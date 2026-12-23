@@ -109,11 +109,12 @@ fn cheapest_buy_market(world: &WorldV2, polity_id: &str, resource_id: &str) -> (
         .and_then(|p| p.fiscal.tariffs.get(resource_id))
         .map(|t| (t.import_bp as i64, t.import_embargo))
         .unwrap_or((1_000, false));
-    if imp_embargo {
+    if imp_embargo || crate::v2::vic3_economy::open_market_partners(world, polity_id).is_empty() {
         return ("domestic", dom);
     }
-    let ship_cost = Milli(world.rules_cfg.shipping_cost_per_hop_milli);
-    let intl_landed = intl.mul_bp(10_000 + imp_bp) + ship_cost;
+    let _ = (intl, imp_bp);
+    let (intl_landed, _, _) =
+        crate::v2::vic3_economy::effective_import_quote(world, polity_id, resource_id);
     if dom <= intl_landed {
         ("domestic", dom)
     } else {
@@ -1547,6 +1548,7 @@ mod tests {
                 happiness_bp: 7_500,
                 crime_bp: 200,
                 deposits: Vec::new(),
+                endowment: Default::default(),
                 dev: Default::default(),
                 tax: Default::default(),
             },
@@ -1567,6 +1569,7 @@ mod tests {
                 happiness_bp: 7_500,
                 crime_bp: 200,
                 deposits: Vec::new(),
+                endowment: Default::default(),
                 dev: Default::default(),
                 tax: Default::default(),
             },
@@ -1621,9 +1624,13 @@ mod tests {
                 pop_pools: pools,
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(600),
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::ZERO,
                 current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(250),
+                wonders: BTreeMap::new(),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
                 defeated: false,

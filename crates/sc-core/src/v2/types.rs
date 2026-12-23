@@ -188,6 +188,9 @@ pub enum AccountId {
     Corp(CorpId),
     NpcEco(CompanyId),
     Households(PolityId),
+    DomesticCorpPool(PolityId),
+    /// Per-planet independent domestic corporation ledger account (`"firm:{planet_id}:{sector}"`).
+    DomesticFirm(String),
     LocalAdmin(PlanetId),
     NobleHouse(HouseId),
     GovernorEstate(CharId),
@@ -434,10 +437,349 @@ pub struct PlanetBuildJob {
     pub funded_by: String,
 }
 
-/// Per-planet independent tax archive (Victoria 3 × CK3 local taxation).
+/// 8 domestic corporate sectors operating on every developed planet.
+/// Domestic firms buy physical inputs from the Domestic Market, pay wages, pay per-sector corporate tax
+/// to the Lord (or local Noble/Governor), and reinvest retained profits into market-funded expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmSector {
+    Mining,
+    EnergyGrid,
+    AgriFood,
+    RareGas,
+    HeavyAlloy,
+    HiTech,
+    LightConsumer,
+    LuxuryAtelier,
+}
+
+impl FirmSector {
+    pub const ALL: [Self; 8] = [
+        Self::Mining,
+        Self::EnergyGrid,
+        Self::AgriFood,
+        Self::RareGas,
+        Self::HeavyAlloy,
+        Self::HiTech,
+        Self::LightConsumer,
+        Self::LuxuryAtelier,
+    ];
+
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::Mining => "矿业开采",
+            Self::EnergyGrid => "电网能源",
+            Self::AgriFood => "星际农产",
+            Self::RareGas => "星云采气",
+            Self::HeavyAlloy => "重工冶金",
+            Self::HiTech => "精密高科",
+            Self::LightConsumer => "轻工民生",
+            Self::LuxuryAtelier => "奢华精品",
+        }
+    }
+
+    pub fn company_suffix(self) -> &'static str {
+        match self {
+            Self::Mining => "矿业公司",
+            Self::EnergyGrid => "电网公司",
+            Self::AgriFood => "农产集团",
+            Self::RareGas => "采气公司",
+            Self::HeavyAlloy => "重工冶金",
+            Self::HiTech => "精密高科",
+            Self::LightConsumer => "轻工民生",
+            Self::LuxuryAtelier => "奢华精品",
+        }
+    }
+
+    pub fn default_tax_bp(self) -> u16 {
+        match self {
+            Self::Mining | Self::EnergyGrid | Self::AgriFood | Self::RareGas => 1_500,
+            Self::HeavyAlloy | Self::HiTech => 1_500,
+            Self::LightConsumer => 1_800,
+            Self::LuxuryAtelier => 2_200,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Mining => "mining",
+            Self::EnergyGrid => "energy_grid",
+            Self::AgriFood => "agri_food",
+            Self::RareGas => "rare_gas",
+            Self::HeavyAlloy => "heavy_alloy",
+            Self::HiTech => "hi_tech",
+            Self::LightConsumer => "light_consumer",
+            Self::LuxuryAtelier => "luxury_atelier",
+        }
+    }
+}
+
+/// Continuous planetary natural resource reserves and ecological/energy carrying caps.
+/// Replaces discrete Stellaris-style mining/generator block stacking:
+/// - Depletable minerals & rare_gas satisfy `0 <= extracted <= recoverable <= geo_cap`
+///   with smooth Michaelis-Menten depletion curve `N = min(r, flow_cap * r / (r + H_r))`.
+/// - Renewable energy & agri_food are bounded by continuous planetary flow caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanetResourceEndowment {
+    pub mineral_geo_cap: Milli,
+    pub mineral_recoverable: Milli,
+    pub mineral_extracted: Milli,
+    pub mineral_flow_cap: Milli,
+    pub mineral_grade_bp: u32,
+    pub rare_gas_geo_cap: Milli,
+    pub rare_gas_recoverable: Milli,
+    pub rare_gas_extracted: Milli,
+    pub rare_gas_flow_cap: Milli,
+    pub rare_gas_grade_bp: u32,
+    pub energy_flow_cap: Milli,
+    pub energy_grade_bp: u32,
+    pub agri_flow_cap: Milli,
+    pub agri_grade_bp: u32,
+}
+
+impl Default for PlanetResourceEndowment {
+    fn default() -> Self {
+        Self {
+            mineral_geo_cap: Milli::from_int(80_000),
+            mineral_recoverable: Milli::from_int(56_000),
+            mineral_extracted: Milli::ZERO,
+            mineral_flow_cap: Milli::from_int(280),
+            mineral_grade_bp: 10_000,
+            rare_gas_geo_cap: Milli::from_int(32_000),
+            rare_gas_recoverable: Milli::from_int(22_000),
+            rare_gas_extracted: Milli::ZERO,
+            rare_gas_flow_cap: Milli::from_int(110),
+            rare_gas_grade_bp: 10_000,
+            energy_flow_cap: Milli::from_int(320),
+            energy_grade_bp: 10_000,
+            agri_flow_cap: Milli::from_int(240),
+            agri_grade_bp: 10_000,
+        }
+    }
+}
+
+/// Local planetary industrial protectionism enacted by direct-rule Lord, Noble House, or Governor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalIndustryPolicy {
+    /// Inter-planet import levy (0..=1500 bp = 0%..15%) protecting local firms from outside rivals.
+    #[serde(default)]
+    pub import_barrier_bp: u16,
+    /// Home-planet preference quota (0..=4500 bp = 0%..45% local demand prioritized for local firms).
+    #[serde(default)]
+    pub local_preference_bp: u16,
+    /// Half-open month bound `[start, anti_takeover_until_month)`: blocks hostile controlling takeovers.
+    #[serde(default)]
+    pub anti_takeover_until_month: u64,
+    /// One focus sector receiving a `-500 bp` local corporate tax rebate.
+    #[serde(default)]
+    pub protected_sector: Option<FirmSector>,
+}
+
+/// Strict 1-level corporate equity ownership (sum of shares always == 10_000 bp;
+/// remainder `10_000 - player_corp_bp - parent_firm_bp` belongs to local planet households).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmOwnership {
+    /// Controlling entity ID: `None` = independent local, `Some("player_corp")` = Player B,
+    /// or `Some(parent_firm_id)` = domestic rival corporate group.
+    #[serde(default)]
+    pub controller_id: Option<String>,
+    /// Player B Chartered MegaCorp equity stake (`0..=10000` bp).
+    #[serde(default)]
+    pub player_corp_bp: u16,
+    /// Domestic rival parent firm equity stake (`0..=10000` bp).
+    #[serde(default)]
+    pub parent_firm_bp: u16,
+    /// Half-open takeover cooldown month `[start, takeover_cooldown_until_month)`.
+    #[serde(default)]
+    pub takeover_cooldown_until_month: u64,
+    /// Player B priority direct-supply contract (requires `player_corp_bp >= 2500`, caps at 40% post-survival stock).
+    #[serde(default)]
+    pub supply_contract_player_corp: bool,
+}
+
+/// Independent per-planet corporate entity with its own SFC ledger account (`AccountId::DomesticFirm`),
+/// continuous capital/scale/efficiency/labor production function, real input & output inventories,
+/// competitive delivered pricing, sales quota realization, CapEx reinvestment, and M&A ownership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomesticFirm {
+    pub id: String,
+    #[serde(default)]
+    pub planet_id: String,
+    pub name: String,
+    pub sector: FirmSector,
+    /// Generation counter incremented on corporate restructuring/re-charter (prevents stale buyout bids).
+    #[serde(default = "default_one_u32")]
+    pub generation: u32,
+    /// Derived display tier (`1..=20`) reflecting installed productive scale.
+    pub level: u16,
+    /// Continuous productive capital stock (book value; depreciates 1.5%/mo without draining cash).
+    #[serde(default)]
+    pub capital_stock: Milli,
+    /// Installed baseline monthly output scale `S` (grows via material-funded Expansion CapEx).
+    #[serde(default)]
+    pub installed_scale: Milli,
+    /// Total Factor Productivity / efficiency in bp (`10_000 = 1.00x`, up to `24_000 = 2.40x`).
+    #[serde(default = "default_ten_thousand_u32")]
+    pub efficiency_bp: u32,
+    /// Actual local workers hired & paid this month.
+    #[serde(default)]
+    pub labor_employed: i64,
+    /// Target full-capacity workforce `L*`.
+    #[serde(default)]
+    pub target_labor: i64,
+    /// Pre-existing raw/intermediate inputs ready for next month's zero-cycle production.
+    #[serde(default)]
+    pub input_inventory: BTreeMap<String, Milli>,
+    /// Unsold finished goods available for domestic/bilateral clearing and intraday spot fills.
+    #[serde(default)]
+    pub output_inventory: BTreeMap<String, Milli>,
+    /// Moving-average book unit cost per finished good (for accurate COGS and floor pricing).
+    #[serde(default)]
+    pub inventory_unit_cost: BTreeMap<String, Milli>,
+    /// Dynamic pricing markup in bp (`-1000..=2200`, adjusted smoothly by inventory coverage).
+    #[serde(default = "default_markup_bp")]
+    pub markup_bp: i32,
+    /// Cached read-only mirror of `world.ledger.balance(&AccountId::DomesticFirm(self.id))`.
+    pub cash: Milli,
+    /// Remaining months of competitiveness & cost-efficiency boost from Lord/Vassal subsidy.
+    #[serde(default)]
+    pub subsidy_buff_months: u8,
+    #[serde(default)]
+    pub loss_streak: u8,
+    #[serde(default)]
+    pub distress_months: u8,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default)]
+    pub valuation: Milli,
+    #[serde(default)]
+    pub ownership: FirmOwnership,
+    /// Monthly realized competitive telemetry.
+    #[serde(default)]
+    pub last_capacity_output: Milli,
+    #[serde(default)]
+    pub last_actual_output: Milli,
+    #[serde(default)]
+    pub last_sales_volume: Milli,
+    #[serde(default)]
+    pub last_sales_share_bp: u16,
+    #[serde(default)]
+    pub last_unit_cost: Milli,
+    #[serde(default)]
+    pub last_realized_price: Milli,
+    pub last_utilization_bp: u32,
+    pub last_revenue: Milli,
+    pub last_input_cost: Milli,
+    pub last_wage_cost: Milli,
+    #[serde(default)]
+    pub last_depreciation: Milli,
+    pub last_gross_profit: Milli,
+    pub last_tax_rate_bp: u16,
+    pub last_tax_paid: Milli,
+    pub last_net_profit: Milli,
+    #[serde(default)]
+    pub last_dividend_paid: Milli,
+    #[serde(default)]
+    pub last_capex_invested: Milli,
+    pub last_status: String,
+    #[serde(default)]
+    pub last_ma_note: String,
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+fn default_ten_thousand_u32() -> u32 {
+    10_000
+}
+fn default_markup_bp() -> i32 {
+    800
+}
+
+/// Credit-only planetary civic infrastructure commissioned by the Space Lord (or fief holder).
+/// Contractors receive Credits and buy real construction materials on the Domestic Market.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImperialProjectKind {
+    OrbitalTradeHub,
+    PlanetaryLogisticsGrid,
+    AdminSpire,
+    ImperialAcademy,
+    PlanetaryFortress,
+}
+
+impl ImperialProjectKind {
+    pub const ALL: [Self; 5] = [
+        Self::OrbitalTradeHub,
+        Self::PlanetaryLogisticsGrid,
+        Self::AdminSpire,
+        Self::ImperialAcademy,
+        Self::PlanetaryFortress,
+    ];
+
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::OrbitalTradeHub => "星港物流枢纽",
+            Self::PlanetaryLogisticsGrid => "行星物流干线网",
+            Self::AdminSpire => "帝国行政官邸",
+            Self::ImperialAcademy => "帝国科学研究院",
+            Self::PlanetaryFortress => "行星防卫堡垒",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImperialBuildJob {
+    pub id: String,
+    pub project: ImperialProjectKind,
+    pub target_level: u8,
+    pub months_left: u8,
+    pub total_months: u8,
+    pub cost_paid: Milli,
+    pub funded_by: String,
+}
+
+/// Empire-wide Sovereign Palace & Interstellar Wonders commissioned purely with Credits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmpireWonderKind {
+    ImperialPalace,
+    GrandExchange,
+    AstralBeacon,
+    VictoryMonument,
+}
+
+impl EmpireWonderKind {
+    pub const ALL: [Self; 4] = [
+        Self::ImperialPalace,
+        Self::GrandExchange,
+        Self::AstralBeacon,
+        Self::VictoryMonument,
+    ];
+
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::ImperialPalace => "星穹皇宫",
+            Self::GrandExchange => "大议会金融塔",
+            Self::AstralBeacon => "星海灯塔观测阵",
+            Self::VictoryMonument => "永恒军功纪念碑",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WonderProgress {
+    pub kind: EmpireWonderKind,
+    pub completed: bool,
+    pub months_left: u8,
+    pub total_months: u8,
+    pub cost_paid: Milli,
+}
+
+/// Per-planet independent tax archive (city consumption tax + per-sector corporate tax overrides).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanetTaxPolicy {
-    /// When `true`, inherits the polity's default poll tax tier & consumption tax list.
+    /// When `true`, inherits the polity's default sector taxes & city consumption tax.
     #[serde(default = "default_true_flag")]
     pub use_empire_default: bool,
     #[serde(default = "default_medium_poll")]
@@ -447,6 +789,12 @@ pub struct PlanetTaxPolicy {
     pub industry_tax_bp: u16,
     #[serde(default)]
     pub consumption_tax_goods: BTreeSet<String>,
+    /// City consumption tax levied on household goods spending (0..=2500 bp, default 1000 = 10%).
+    #[serde(default = "default_city_consumption_tax_bp")]
+    pub city_consumption_tax_bp: u16,
+    /// Optional per-sector corporate profit tax overrides on this planet (0..=4500 bp).
+    #[serde(default)]
+    pub sector_tax_overrides: BTreeMap<FirmSector, u16>,
 }
 
 fn default_true_flag() -> bool {
@@ -458,6 +806,9 @@ fn default_medium_poll() -> PollTaxTier {
 fn default_industry_tax_bp() -> u16 {
     1_500
 }
+fn default_city_consumption_tax_bp() -> u16 {
+    1_000
+}
 
 impl Default for PlanetTaxPolicy {
     fn default() -> Self {
@@ -466,11 +817,13 @@ impl Default for PlanetTaxPolicy {
             poll_tax_tier: PollTaxTier::Medium,
             industry_tax_bp: 1_500,
             consumption_tax_goods: BTreeSet::new(),
+            city_consumption_tax_bp: 1_000,
+            sector_tax_overrides: BTreeMap::new(),
         }
     }
 }
 
-/// Monthly calculated planetary macroeconomic & employment telemetry (pure Rust).
+/// Monthly calculated planetary fiscal & corporate macroeconomic telemetry (pure Rust).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanetEconomySnapshot {
     pub jobs_total: i64,
@@ -485,9 +838,21 @@ pub struct PlanetEconomySnapshot {
     pub shortage_tags: Vec<String>,
     pub production: BTreeMap<String, Milli>,
     pub consumption: BTreeMap<String, Milli>,
+    #[serde(default)]
+    pub household_wage_income: Milli,
+    #[serde(default)]
+    pub city_consumption_spend: Milli,
+    #[serde(default)]
+    pub city_consumption_tax: Milli,
+    #[serde(default)]
+    pub corporate_revenue_total: Milli,
+    #[serde(default)]
+    pub corporate_profit_total: Milli,
+    #[serde(default)]
+    pub corporate_tax_total: Milli,
 }
 
-/// Hardcore planetary farming / development state ("种田" districts, factories, queue & AI intent).
+/// Planetary domestic corporate ecosystem & Credit-funded civic infrastructure state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanetDevelopment {
     pub max_districts: u16,
@@ -495,11 +860,29 @@ pub struct PlanetDevelopment {
     pub buildings: Vec<PlanetBuildingKind>,
     pub queue: Vec<PlanetBuildJob>,
     #[serde(default)]
+    pub firms: BTreeMap<FirmSector, DomesticFirm>,
+    #[serde(default)]
+    pub civic_projects: BTreeMap<ImperialProjectKind, u8>,
+    #[serde(default)]
+    pub civic_queue: Vec<ImperialBuildJob>,
+    #[serde(default)]
+    pub industry_policy: LocalIndustryPolicy,
+    /// Endogenous monthly local wage per 100 workers in Credits (pure integer `Milli`).
+    #[serde(default = "default_local_wage")]
+    pub local_wage_milli: Milli,
+    /// Consecutive months local prices exceeded empire average by >20% (triggers AI barrier rollback).
+    #[serde(default)]
+    pub local_price_premium_months: u8,
+    #[serde(default)]
     pub focus: PlanetDevFocus,
     #[serde(default)]
     pub last_ai_note: String,
     #[serde(default)]
     pub economy: PlanetEconomySnapshot,
+}
+
+fn default_local_wage() -> Milli {
+    Milli::from_int(8)
 }
 
 impl Default for PlanetDevelopment {
@@ -509,6 +892,12 @@ impl Default for PlanetDevelopment {
             districts: BTreeMap::new(),
             buildings: Vec::new(),
             queue: Vec::new(),
+            firms: BTreeMap::new(),
+            civic_projects: BTreeMap::new(),
+            civic_queue: Vec::new(),
+            industry_policy: LocalIndustryPolicy::default(),
+            local_wage_milli: default_local_wage(),
+            local_price_premium_months: 0,
             focus: PlanetDevFocus::Balanced,
             last_ai_note: String::new(),
             economy: PlanetEconomySnapshot::default(),
@@ -533,6 +922,8 @@ pub struct PlanetNode {
     pub happiness_bp: i32,
     pub crime_bp: i32,
     pub deposits: Vec<DepositId>,
+    #[serde(default)]
+    pub endowment: PlanetResourceEndowment,
     #[serde(default)]
     pub dev: PlanetDevelopment,
     #[serde(default)]
@@ -641,9 +1032,21 @@ impl Default for PlanetaryResourceRouting {
 pub struct Vic3FiscalPolicy {
     pub poll_tax_tier: PollTaxTier,
     pub consumption_tax_goods: BTreeSet<String>,
+    #[serde(default = "default_city_consumption_tax_bp")]
+    pub city_consumption_tax_bp: u16,
+    #[serde(default = "default_sector_tax_map")]
+    pub sector_tax_bp: BTreeMap<FirmSector, u16>,
     pub tariffs: BTreeMap<String, ResourceTariffConfig>,
     pub planet_routing: BTreeMap<PlanetId, PlanetaryResourceRouting>,
     pub rd_monthly_subsidy: Milli,
+}
+
+fn default_sector_tax_map() -> BTreeMap<FirmSector, u16> {
+    let mut map = BTreeMap::new();
+    for s in FirmSector::ALL {
+        map.insert(s, s.default_tax_bp());
+    }
+    map
 }
 
 impl Default for Vic3FiscalPolicy {
@@ -666,6 +1069,8 @@ impl Default for Vic3FiscalPolicy {
         Self {
             poll_tax_tier: PollTaxTier::Medium,
             consumption_tax_goods: BTreeSet::new(),
+            city_consumption_tax_bp: 1_000,
+            sector_tax_bp: default_sector_tax_map(),
             tariffs,
             planet_routing: BTreeMap::new(),
             rd_monthly_subsidy: Milli::ZERO,
@@ -680,6 +1085,14 @@ pub struct MarketBook {
     pub base_prices: BTreeMap<String, Milli>,
     pub monthly_supply: BTreeMap<String, Milli>,
     pub monthly_demand: BTreeMap<String, Milli>,
+    /// Preserved last completed month's supply/demand (so UI & CLI see real monthly balance after clearing!).
+    #[serde(default)]
+    pub last_monthly_supply: BTreeMap<String, Milli>,
+    #[serde(default)]
+    pub last_monthly_demand: BTreeMap<String, Milli>,
+    /// Rolling last 12 months of per-commodity settled prices for sparklines & MoM deltas.
+    #[serde(default)]
+    pub price_history: BTreeMap<String, Vec<Milli>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1242,10 +1655,18 @@ pub struct PolityState {
     pub pop_pools: BTreeMap<PlanetId, PlanetPopPool>,
     pub fleets: BTreeMap<FleetId, FleetV2>,
     pub last_monthly_tax_revenue: Milli,
+    #[serde(default)]
+    pub last_city_consumption_tax: Milli,
+    #[serde(default)]
+    pub last_domestic_corp_tax: Milli,
+    #[serde(default)]
+    pub last_player_corp_tax: Milli,
     pub last_monthly_tariff_revenue: Milli,
     #[serde(default)]
     pub current_month_tariff_acc: Milli,
     pub last_monthly_expense: Milli,
+    #[serde(default)]
+    pub wonders: BTreeMap<EmpireWonderKind, WonderProgress>,
     pub capital_occupied_months: u32,
     pub insolvent_months: u32,
     pub defeated: bool,
@@ -1453,6 +1874,49 @@ pub enum SeatCommand {
         planet_id: PlanetId,
         amount: Milli,
     },
+    /// Set corporate profit tax rate (0..=4500 bp) for one of the 8 domestic firm sectors
+    /// empire-wide (`planet_id: None`) or on a single planet (`planet_id: Some(pid)`).
+    SetSectorTax {
+        sector: FirmSector,
+        tax_bp: u16,
+        #[serde(default)]
+        planet_id: Option<PlanetId>,
+    },
+    /// Set city consumption tax rate (0..=2500 bp) empire-wide or on a single planet.
+    SetCityConsumptionTax {
+        tax_bp: u16,
+        #[serde(default)]
+        planet_id: Option<PlanetId>,
+    },
+    /// Sovereign Credit subsidy directly into a specific planet's domestic sector company
+    /// (boosts its cash reserve, expansion pace, and unit cost competitiveness).
+    SubsidizeFirm {
+        planet_id: PlanetId,
+        sector: FirmSector,
+        amount: Milli,
+    },
+    /// Sovereign Credit subsidy directly into Player B's chartered monopoly corporation.
+    SubsidizePlayerCorp {
+        amount: Milli,
+    },
+    /// Sovereign Credit-only planetary civic infrastructure commission (contractors buy materials on Domestic Market).
+    BuildImperialProject {
+        planet_id: PlanetId,
+        project: ImperialProjectKind,
+    },
+    /// Sovereign Credit-only empire-wide Royal Palace / Interstellar Wonder commission.
+    StartEmpireWonder {
+        wonder: EmpireWonderKind,
+    },
+    /// Set local planetary industrial protection policy (import barrier, local preference, anti-takeover shield, focus sector rebate).
+    SetLocalIndustryPolicy {
+        planet_id: PlanetId,
+        import_barrier_bp: u16,
+        local_preference_bp: u16,
+        enable_anti_takeover: bool,
+        #[serde(default)]
+        protected_sector: Option<FirmSector>,
+    },
     SetPlanetRouting {
         planet_id: PlanetId,
         depot_system_id: SystemId,
@@ -1541,6 +2005,20 @@ pub enum SeatCommand {
     RespondHouseDeal { deal_id: String, accept: bool },
     AssignRdTeams { project_id: String, teams: u32 },
     ExpandShipyardBay,
+    /// Player B Chartered MegaCorp acquires equity stake (`1000..=10000 bp`) in a domestic planetary firm
+    /// (earns monthly dividends, unlocks priority direct-supply contracts at >=25%, enforces 60% antitrust).
+    InvestInDomesticFirm {
+        firm_id: String,
+        buy_stake_bp: u16,
+        #[serde(default)]
+        offer_lift_veto: bool,
+    },
+    /// Player B toggles a priority direct-supply contract (<=40% post-survival output at fair transfer price)
+    /// on a domestic planetary firm where Player B holds >=25% equity.
+    ToggleFirmSupplyContract {
+        firm_id: String,
+        enabled: bool,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -1573,6 +2051,13 @@ impl SeatCommand {
             | SeatCommand::DemolishPlanetStructure { .. }
             | SeatCommand::SetPlanetDevFocus { .. }
             | SeatCommand::InvestPlanet { .. }
+            | SeatCommand::SetSectorTax { .. }
+            | SeatCommand::SetCityConsumptionTax { .. }
+            | SeatCommand::SubsidizeFirm { .. }
+            | SeatCommand::SubsidizePlayerCorp { .. }
+            | SeatCommand::BuildImperialProject { .. }
+            | SeatCommand::StartEmpireWonder { .. }
+            | SeatCommand::SetLocalIndustryPolicy { .. }
             | SeatCommand::SetPlanetRouting { .. }
             | SeatCommand::SetRdSubsidy { .. }
             | SeatCommand::SetCorpTaxRate { .. }
@@ -1610,7 +2095,9 @@ impl SeatCommand {
             | SeatCommand::ReplyKickback { .. }
             | SeatCommand::RespondHouseDeal { .. }
             | SeatCommand::AssignRdTeams { .. }
-            | SeatCommand::ExpandShipyardBay => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::ExpandShipyardBay
+            | SeatCommand::InvestInDomesticFirm { .. }
+            | SeatCommand::ToggleFirmSupplyContract { .. } => matches!(seat, Seat::Corp { .. }),
 
             SeatCommand::ProposeCharter { .. } | SeatCommand::RespondCharterProposal { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
@@ -1635,6 +2122,13 @@ impl SeatCommand {
             SeatCommand::DemolishPlanetStructure { .. } => "demolish_planet_structure",
             SeatCommand::SetPlanetDevFocus { .. } => "set_planet_dev_focus",
             SeatCommand::InvestPlanet { .. } => "invest_planet",
+            SeatCommand::SetSectorTax { .. } => "set_sector_tax",
+            SeatCommand::SetCityConsumptionTax { .. } => "set_city_consumption_tax",
+            SeatCommand::SubsidizeFirm { .. } => "subsidize_firm",
+            SeatCommand::SubsidizePlayerCorp { .. } => "subsidize_player_corp",
+            SeatCommand::BuildImperialProject { .. } => "build_imperial_project",
+            SeatCommand::StartEmpireWonder { .. } => "start_empire_wonder",
+            SeatCommand::SetLocalIndustryPolicy { .. } => "set_local_industry_policy",
             SeatCommand::SetPlanetRouting { .. } => "set_planet_routing",
             SeatCommand::SetRdSubsidy { .. } => "set_rd_subsidy",
             SeatCommand::SetCorpTaxRate { .. } => "set_corp_tax_rate",
@@ -1672,6 +2166,8 @@ impl SeatCommand {
             SeatCommand::RespondHouseDeal { .. } => "respond_house_deal",
             SeatCommand::AssignRdTeams { .. } => "assign_rd_teams",
             SeatCommand::ExpandShipyardBay => "expand_shipyard_bay",
+            SeatCommand::InvestInDomesticFirm { .. } => "invest_in_domestic_firm",
+            SeatCommand::ToggleFirmSupplyContract { .. } => "toggle_firm_supply_contract",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -1746,12 +2242,57 @@ impl SeatCommand {
                   f("focus", "enum(balanced|extraction|industry|civic|fortress)", true, "发展导向"),
               ],
               r#"{"type":"set_planet_dev_focus","planet_id":"pl_1","focus":"industry"}"#),
-            c("invest_planet", "lord", "planets", "从国库向直辖星或封臣拨款注资加速基建",
+            c("invest_planet", "lord", "planets", "从国库向封臣或行星注资加速发展",
               vec![
                   f("planet_id", "string", true, "星球 ID"),
-                  f("amount", "number", true, "注资金额 (信用)"),
+                  f("amount", "number", true, "注资金额 (信用币)"),
               ],
               r#"{"type":"invest_planet","planet_id":"pl_1","amount":300}"#),
+            c("set_sector_tax", "lord", "fiscal", "单独调整 8 类国内行业公司税率（帝国默认或单星覆盖，直接影响企业利润与扩产）",
+              vec![
+                  f("sector", "enum(mining|energy_grid|agri_food|rare_gas|heavy_alloy|hi_tech|light_consumer|luxury_atelier)", true, "行业分类"),
+                  f("tax_bp", "u16(0..4500)", true, "行业企业税率基点 (1500=15%)"),
+                  f("planet_id", "string", false, "留空=全帝国默认税率；填星球ID=单星独立覆盖"),
+              ],
+              r#"{"type":"set_sector_tax","sector":"heavy_alloy","tax_bp":1000,"planet_id":null}"#),
+            c("set_city_consumption_tax", "lord", "fiscal", "调整城市消费税率（针对居民生活与奢侈消费征收信用币税收）",
+              vec![
+                  f("tax_bp", "u16(0..2500)", true, "城市消费税率基点 (1000=10%)"),
+                  f("planet_id", "string", false, "留空=帝国默认；填星球ID=单星独立消费税"),
+              ],
+              r#"{"type":"set_city_consumption_tax","tax_bp":1200,"planet_id":null}"#),
+            c("subsidize_firm", "lord", "planets", "用国库信用币定向资助某颗星球的特定行业公司，提升现金流与竞争力",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("sector", "enum(mining|energy_grid|agri_food|rare_gas|heavy_alloy|hi_tech|light_consumer|luxury_atelier)", true, "目标行业公司"),
+                  f("amount", "number", true, "资助金额 (信用币)"),
+              ],
+              r#"{"type":"subsidize_firm","planet_id":"pl_1","sector":"heavy_alloy","amount":300}"#),
+            c("subsidize_player_corp", "lord", "contracts", "用国库信用币直接资助国家垄断公司（玩家 B）提升造船与研发竞争力",
+              vec![
+                  f("amount", "number", true, "资助金额 (信用币)"),
+              ],
+              r#"{"type":"subsidize_player_corp","amount":500}"#),
+            c("build_imperial_project", "lord", "planets", "领主纯信用币修筑行星公共基础设施（由国内承建商采购建材施工）",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("project", "enum(orbital_trade_hub|planetary_logistics_grid|admin_spire|imperial_academy|planetary_fortress)", true, "基础设施类型"),
+              ],
+              r#"{"type":"build_imperial_project","planet_id":"pl_1","project":"orbital_trade_hub"}"#),
+            c("start_empire_wonder", "lord", "planets", "领主纯信用币兴建皇室宫殿与星际奇观（全境宏观增益）",
+              vec![
+                  f("wonder", "enum(imperial_palace|grand_exchange|astral_beacon|victory_monument)", true, "宫殿/奇观类型"),
+              ],
+              r#"{"type":"start_empire_wonder","wonder":"imperial_palace"}"#),
+            c("set_local_industry_policy", "lord", "planets", "制定单星地方产业保护政策（跨星输入壁垒/本地优先配额/6月反恶意收购保护令/重点减税行业）",
+              vec![
+                  f("planet_id", "string", true, "直辖星球 ID"),
+                  f("import_barrier_bp", "u16(0..1500)", true, "跨星输入壁垒基点 (0..15%)"),
+                  f("local_preference_bp", "u16(0..4500)", true, "本星需求优先配额基点 (0..45%)"),
+                  f("enable_anti_takeover", "bool", true, "是否开启 6 个月反恶意收购保护令"),
+                  f("protected_sector", "enum(mining|energy_grid|agri_food|rare_gas|heavy_alloy|hi_tech|light_consumer|luxury_atelier)", false, "重点减税 -5% 扶持行业"),
+              ],
+              r#"{"type":"set_local_industry_policy","planet_id":"pl_0","import_barrier_bp":800,"local_preference_bp":2500,"enable_anti_takeover":true,"protected_sector":"heavy_alloy"}"#),
             c("set_planet_routing", "lord", "planets", "配置星球产出配流比例 (三项之和=10000 bp)",
               vec![
                   f("planet_id", "string", true, "星球 ID"),
@@ -1895,12 +2436,12 @@ impl SeatCommand {
                   f("retreat_threshold_bp", "u32(1000..8000)", true, "撤退耐久阈值基点"),
               ],
               r#"{"type":"set_fleet_doctrine","fleet_id":"flt_1","doctrine":"raider_screen","retreat_threshold_bp":3500}"#),
-            c("set_diplomacy", "lord", "diplomacy", "向已接触列强宣战/议和/缔结通商条约",
+            c("set_diplomacy", "lord", "diplomacy", "向已接触文明宣战/议和/互开市场条约/关闭市场",
               vec![
-                  f("target_polity", "string", true, "目标帝国 ID"),
-                  f("action", "enum(declare_war|offer_peace|trade_pact)", true, "外交动作"),
+                  f("target_polity", "string", true, "已接触的目标文明 ID"),
+                  f("action", "enum(open_market|close_market|trade_pact|declare_war|offer_peace)", true, "外交动作"),
               ],
-              r#"{"type":"set_diplomacy","target_polity":"empire_1","action":"trade_pact"}"#),
+              r#"{"type":"set_diplomacy","target_polity":"empire_1","action":"open_market"}"#),
             c("update_lord_tutorial", "lord", "tutorial", "更新或领取太空领主 6 步新手教学状态",
               vec![
                   f("active", "bool", false, "开关教学浮层"),
@@ -1982,6 +2523,19 @@ impl SeatCommand {
             c("expand_shipyard_bay", "corp", "shipyard", "资本化扩建一座新轨道造船泊位 (1200 Capex)",
               vec![],
               r#"{"type":"expand_shipyard_bay"}"#),
+            c("invest_in_domestic_firm", "corp", "supply", "参股或收购帝国境内某颗星球的独立行业公司股权（享月度股息、持股>=25%可签直供，受60%反垄断与地方反收购令约束）",
+              vec![
+                  f("firm_id", "string", true, "目标星球企业 ID (形如 firm:pl_0:mining)"),
+                  f("buy_stake_bp", "u16(1000..10000)", true, "拟收购股权基点 (2500=25%, 5100=51%控股)"),
+                  f("offer_lift_veto", "bool", false, "若目标星有反收购保护令，true=支付25%溢价和解金解除保护"),
+              ],
+              r#"{"type":"invest_in_domestic_firm","firm_id":"firm:pl_0:mining","buy_stake_bp":3000,"offer_lift_veto":false}"#),
+            c("toggle_firm_supply_contract", "corp", "supply", "对已持股 >=25% 的国内实体企业开启或关闭优先直供协议（每月按公允价直供最多40%剩余产出入总部仓库）",
+              vec![
+                  f("firm_id", "string", true, "已参股国内企业 ID"),
+                  f("enabled", "bool", true, "true=开启优先直供, false=解除"),
+              ],
+              r#"{"type":"toggle_firm_supply_contract","firm_id":"firm:pl_0:mining","enabled":true}"#),
 
             // --- Shared Bilateral Charter ---
             c("propose_charter", "shared", "charter", "发起修订《帝国特许宪章》双边提案",
@@ -2144,6 +2698,37 @@ mod schema_tests {
                 planet_id: "pl_0".into(),
                 amount: Milli::from_int(100),
             },
+            SeatCommand::SetSectorTax {
+                sector: FirmSector::HeavyAlloy,
+                tax_bp: 1000,
+                planet_id: None,
+            },
+            SeatCommand::SetCityConsumptionTax {
+                tax_bp: 1200,
+                planet_id: None,
+            },
+            SeatCommand::SubsidizeFirm {
+                planet_id: "pl_0".into(),
+                sector: FirmSector::HeavyAlloy,
+                amount: Milli::from_int(300),
+            },
+            SeatCommand::SubsidizePlayerCorp {
+                amount: Milli::from_int(500),
+            },
+            SeatCommand::BuildImperialProject {
+                planet_id: "pl_0".into(),
+                project: ImperialProjectKind::OrbitalTradeHub,
+            },
+            SeatCommand::StartEmpireWonder {
+                wonder: EmpireWonderKind::ImperialPalace,
+            },
+            SeatCommand::SetLocalIndustryPolicy {
+                planet_id: "pl_0".into(),
+                import_barrier_bp: 800,
+                local_preference_bp: 2500,
+                enable_anti_takeover: true,
+                protected_sector: Some(FirmSector::HeavyAlloy),
+            },
             SeatCommand::SetPlanetRouting {
                 planet_id: "pl_0".into(),
                 depot_system_id: "sys_0".into(),
@@ -2256,6 +2841,15 @@ mod schema_tests {
             SeatCommand::RespondHouseDeal { deal_id: "hd_1".into(), accept: true },
             SeatCommand::AssignRdTeams { project_id: "rd_1".into(), teams: 1 },
             SeatCommand::ExpandShipyardBay,
+            SeatCommand::InvestInDomesticFirm {
+                firm_id: "firm:pl_0:mining".into(),
+                buy_stake_bp: 3000,
+                offer_lift_veto: false,
+            },
+            SeatCommand::ToggleFirmSupplyContract {
+                firm_id: "firm:pl_0:mining".into(),
+                enabled: true,
+            },
             SeatCommand::ProposeCharter {
                 corp_tax_bp: 2000,
                 profit_share_bp: 1500,

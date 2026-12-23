@@ -770,6 +770,12 @@ fn try_generate_once(
             _ if habitable => 12,
             _ => 8,
         };
+        let dep_refs: Vec<&ResourceDeposit> = dep_ids
+            .iter()
+            .filter_map(|id| deposits.get(id))
+            .collect();
+        let endowment =
+            crate::v2::corporate_market::build_planet_endowment(p_class, &dep_refs, false);
         planets.insert(
             pid.clone(),
             PlanetNode {
@@ -786,6 +792,7 @@ fn try_generate_once(
                 happiness_bp: 7_200,
                 crime_bp: 500,
                 deposits: dep_ids,
+                endowment,
                 dev: crate::v2::types::PlanetDevelopment {
                     max_districts,
                     ..Default::default()

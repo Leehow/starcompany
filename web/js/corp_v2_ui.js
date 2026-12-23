@@ -17,12 +17,14 @@
 
 import { resLabel } from './lord_art.js';
 import { morphHtml } from './dom_morph.js';
+import { renderMarketPricesHtml } from './market_prices_panel.js';
 
 const CORP_TABS = [
   { id: 'shipyard', label: '轨道船坞', title: '轨道造船泊位与四层工业产线', icon: 'shipyard' },
   { id: 'blueprints', label: '蓝图设计院', title: '本地异步蓝图设计沙盒（后端 Rust 实时验算）', icon: 'blueprints' },
   { id: 'orders', label: '军购与商单', title: '72h 国家军购招标与贵族商业/灰市订单', icon: 'orders' },
-  { id: 'supply', label: '含税供应链', title: '含税双市场供应链终端与多地仓库', icon: 'supply' },
+  { id: 'supply', label: '国内市场与并购', title: '国内闭环实体采购、跨星企业股权并购直供与星际条约贸易', icon: 'supply' },
+  { id: 'prices', label: '物价行情', title: '国内与国际 10 种全产业链物资实时价格、涨跌幅、供需与跨文明比价', icon: 'prices' },
   { id: 'concessions', label: '矿权与政商', title: '星球开采权竞标与总督回扣博弈', icon: 'concessions' },
   { id: 'finance', label: '研发与财务', title: '项目制 R&D、帝国宪章与税务财报', icon: 'finance' },
 ];
@@ -90,6 +92,7 @@ function corpDockIconSvg(kind) {
     blueprints: '<path d="M4 17 17 4l3 3L7 20H4v-3Z"/><path d="m14 7 3 3"/><path d="M3 7h4M3 11h2M13 20h7"/>',
     orders: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/>',
     supply: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 10.9 15.7 7.1M8.3 13.1 15.7 16.9"/>',
+    prices: '<path d="M3 19h18"/><path d="m4 15 5-5 4 3 7-7"/><path d="M16 6h4v4"/>',
     concessions: '<polygon points="12 3 20 8 17 20 7 20 4 8"/><path d="M4 8h16M12 3l-3 5 3 12 3-12Z"/>',
     finance: '<path d="M9 3h6M10 3v5.2L5.5 17a2.5 2.5 0 0 0 2.2 3.7h8.6a2.5 2.5 0 0 0 2.2-3.7L14 8.2V3"/><path d="M8.5 14h7"/>',
   };
@@ -354,6 +357,10 @@ function normalizeCorpView(view) {
     charter: view?.charter || {},
     tariffs,
     marketRowsMap,
+    interstellarMarketOpen: Boolean(markets.interstellar_market_open),
+    openMarketPartners: Array.isArray(markets.open_market_partners) ? markets.open_market_partners : [],
+    domesticFirms: Array.isArray(markets.domestic_firms) ? markets.domestic_firms : [],
+    markets,
     domMarket,
     intlMarket,
     systemsMap,
@@ -401,6 +408,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
 
   let factoryItem = 'alloys';
   let factoryQty = 20;
+  let selectedPartnerId = '';
+  let firmSectorFilter = 'all';
+  let pricesCategoryFilter = 'all';
   const tradeQtys = new Map();
   let charterDraft = null;
 
@@ -963,7 +973,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     `);
   }
 
-  // ==================== TAB 4: TARIFF-AWARE SUPPLY TERMINAL ====================
+  // ==================== TAB 4: DOMESTIC CLOSED-LOOP MARKET, INTERSTELLAR GATE & CORPORATE M&A ====================
   function renderSupplyTab(ctx) {
     const wagesPayable = num(ctx.corp.wages_payable, 0);
     const divPayable = num(ctx.corp.dividend_payable, 0);
@@ -972,18 +982,63 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
       0,
     );
     const showLiquidityBanner = wagesPayable > 0 || divPayable > 0 || ctx.cash < 300;
+    const intlOpen = ctx.interstellarMarketOpen;
+    const partners = ctx.openMarketPartners || [];
+    if (intlOpen && (!selectedPartnerId || !partners.some((p) => p.polity_id === selectedPartnerId))) {
+      selectedPartnerId = partners[0]?.polity_id || '';
+    }
+    const activePartner = partners.find((p) => p.polity_id === selectedPartnerId) || partners[0] || null;
+    const intlMarketArg = activePartner ? `partner:${activePartner.polity_id}` : 'international';
+    const domFirms = ctx.domesticFirms || [];
+    const filteredFirms = firmSectorFilter === 'all'
+      ? domFirms
+      : domFirms.filter((f) => f.sector === firmSectorFilter);
+
+    const SECTOR_TABS = [
+      { id: 'all', lbl: `全部 (${domFirms.length})` },
+      { id: 'mining', lbl: '⛏ 矿业' },
+      { id: 'energy_grid', lbl: '⚡ 电网' },
+      { id: 'agri_food', lbl: '🌾 农产' },
+      { id: 'rare_gas', lbl: '💨 采气' },
+      { id: 'heavy_alloy', lbl: '🔥 重工' },
+      { id: 'hi_tech', lbl: '🔬 高科' },
+      { id: 'light_consumer', lbl: '🛍 轻工' },
+      { id: 'luxury_atelier', lbl: '💎 奢华' },
+    ];
 
     morphHtml(stageEl, `
       <div class="v2-section-banner" data-morph-key="corp-supply">
         <div>
-          <h2>📊 含税供应链终端（国内 0 关税市场 vs 国际含关税贸易门）</h2>
-          <p>全部到岸买价与离岸净收均由后端 Rust 关税引擎实时下发，助你精准比价并快速回笼现金。</p>
+          <h2>📊 国内产业闭环市场、星际贸易门 &amp; 企业并购直供台</h2>
+          <p>所有现货均直接向帝国境内各星独立公司实体采购（真实库存扣减与竞争报价）；可参股或控股上游矿企/合金厂赚取月度股息并签订 40% 优先直供协议！</p>
         </div>
         <div class="v2-row">
-          <span class="v2-pill v2-pill-cyan v2-mono">跨区基础运费 ${fmt(ctx.shippingCost, 2)}/单位 · 现金 ${fmt(ctx.cash, 1)}</span>
-          ${surplusRawCount > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-liquidate-surplus>⚡ 一键变现富余原料 (${surplusRawCount})</button>` : ''}
+          <span class="v2-pill ${intlOpen ? 'v2-pill-good' : 'v2-pill-warn'}">${intlOpen ? `🌐 星际互开市场 (${partners.length}国)` : '🔒 星际市场未开'}</span>
+          <span class="v2-pill v2-pill-cyan v2-mono">现金 ${fmt(ctx.cash, 1)} Cr</span>
+          ${surplusRawCount > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-liquidate-surplus>⚡ 变现富余原料 (${surplusRawCount})</button>` : ''}
         </div>
       </div>
+
+      ${!intlOpen ? `
+        <div class="v2-dilemma-card" style="padding:11px 14px;border-color:rgba(245,158,11,0.55)">
+          <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+            <div>
+              <strong style="color:#fde68a">🔒 星际市场尚未开启 — 当前仅限国内产业闭环采购！</strong>
+              <div class="v2-muted" style="font-size:12px;margin-top:2px">等待太空领主在星图探明其他文明并在「列强外交」签署「互开市场条约」后，即可解锁对应伙伴文明的进出口贸易。</div>
+            </div>
+            <span class="v2-pill v2-pill-cyan">国内 0 关税市场全天候开放</span>
+          </div>
+        </div>
+      ` : `
+        <div class="v2-card" style="padding:10px 14px;border-color:rgba(56,189,248,0.45)">
+          <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+            <strong style="color:#7dd3fc">🌐 选择互开市场贸易伙伴文明：</strong>
+            <div class="v2-seg">
+              ${partners.map((pt) => `<button type="button" class="${pt.polity_id === activePartner?.polity_id ? 'is-active' : ''}" data-select-partner="${escapeHtml(pt.polity_id)}">🤝 ${escapeHtml(pt.polity_name)}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+      `}
 
       ${showLiquidityBanner ? `
         <div class="v2-contraband-banner v2-between" style="padding:11px 14px">
@@ -991,23 +1046,23 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
             ${wagesPayable > 0 ? `<strong>⚠ 欠薪危机：应付工资挂账 ${fmt(wagesPayable, 1)}！</strong> ` : ''}
             ${divPayable > 0 ? `<strong>⚠ 应付分红挂账 ${fmt(divPayable, 1)}！</strong> ` : ''}
             ${wagesPayable === 0 && divPayable === 0 ? `<strong>⚠ 企业流动现金偏低 (${fmt(ctx.cash, 1)})</strong> ` : ''}
-            <span>可立即变现仓库富余矿产、能源或工业品回笼现金，避免月末欠薪停摆。</span>
+            <span>可立即变现仓库富余原料回笼现金，避免月末欠薪停摆。</span>
           </div>
           ${surplusRawCount > 0 ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-liquidate-surplus>⚡ 立即变现富余原料</button>' : ''}
         </div>
       ` : ''}
 
       <div class="v2-card">
-        <div class="v2-card-title"><span>DOMESTIC vs INTERNATIONAL TARIFF-INCLUSIVE TERMINAL</span></div>
+        <div class="v2-card-title"><span>DOMESTIC CLOSED-LOOP vs BILATERAL OPEN-MARKET TERMINAL</span></div>
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead>
               <tr>
                 <th>战略物资</th>
                 <th>国内价 (0税)</th>
-                <th>国际基准</th>
-                <th>进口税 → 国际到岸买价</th>
-                <th>出口税 → 国际离岸净收</th>
+                <th>${activePartner ? `${escapeHtml(activePartner.polity_name)} 基准` : '星际市场'}</th>
+                <th>进口税 → 到岸买价</th>
+                <th>出口税 → 离岸净收</th>
                 <th>采购/销售数量与即时成交</th>
               </tr>
             </thead>
@@ -1015,45 +1070,47 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
               ${COMMODITY_META.map((c) => {
                 const mRow = ctx.marketRowsMap.get(c.id);
                 const pDom = num(mRow?.domestic_price, 0);
-                const pIntl = num(mRow?.international_price, 0);
+                const pPartner = activePartner ? num(activePartner.prices?.[c.id], num(mRow?.international_price, 0)) : null;
                 const tCfg = ctx.tariffs?.[c.id] || { import_bp: 0, export_bp: 0 };
                 const impBp = num(tCfg.import_bp, 0);
                 const expBp = num(tCfg.export_bp, 0);
                 const impEmbargo = !!(mRow?.import_embargo || tCfg.import_embargo);
                 const expEmbargo = !!(mRow?.export_embargo || tCfg.export_embargo);
-                // Strictly use Rust-computed landed import & net export prices (ZERO JS tariff math!)
-                const intlBuy = mRow?.corp_landed_import_price != null ? num(mRow.corp_landed_import_price) : null;
-                const intlSell = mRow?.corp_net_export_price != null ? num(mRow.corp_net_export_price) : null;
-                const buyIntlCheaper = !impEmbargo && intlBuy != null && intlBuy < pDom;
-                const sellIntlBetter = !expEmbargo && intlSell != null && intlSell > pDom;
+                const intlBuy = intlOpen && activePartner
+                  ? num(activePartner.landed_import?.[c.id], num(mRow?.corp_landed_import_price, 0))
+                  : null;
+                const intlSell = intlOpen && activePartner
+                  ? num(activePartner.net_export?.[c.id], num(mRow?.corp_net_export_price, 0))
+                  : null;
+                const buyIntlCheaper = intlOpen && !impEmbargo && intlBuy != null && intlBuy < pDom;
+                const sellIntlBetter = intlOpen && !expEmbargo && intlSell != null && intlSell > pDom;
                 const q = tradeQtys.get(c.id) ?? 50;
 
                 return `
                   <tr>
                     <td><strong>${c.name}</strong><div class="v2-mono v2-muted" style="font-size:10.5px">${c.id}</div></td>
                     <td class="v2-mono"><strong style="font-size:13.5px">${fmt(pDom, 2)}</strong></td>
-                    <td class="v2-mono v2-muted">${fmt(pIntl, 2)}</td>
+                    <td class="v2-mono v2-muted">${intlOpen && pPartner != null ? fmt(pPartner, 2) : '🔒 未开启'}</td>
                     <td class="v2-mono">
-                      ${impEmbargo ? '<span class="v2-pill v2-pill-danger">🚫 帝国禁止进口</span>' : `
+                      ${!intlOpen ? '<span class="v2-muted">须签互开市场</span>' : impEmbargo ? '<span class="v2-pill v2-pill-danger">🚫 禁进口</span>' : `
                         <span class="v2-muted">${impBp >= 0 ? '+' : ''}${fmtBp(impBp)} → </span>
                         <strong class="${buyIntlCheaper ? 'v2-good' : 'v2-warn'}">${intlBuy != null ? fmt(intlBuy, 2) : '—'}</strong>
-                        ${intlBuy != null ? (buyIntlCheaper ? '<span class="v2-pill v2-pill-good" style="margin-left:4px">进口更省</span>' : '<span class="v2-pill" style="margin-left:4px">国内更省</span>') : ''}
+                        ${buyIntlCheaper ? '<span class="v2-pill v2-pill-good" style="margin-left:4px">进口更省</span>' : ''}
                       `}
                     </td>
                     <td class="v2-mono">
-                      ${expEmbargo ? '<span class="v2-pill v2-pill-danger">🚫 帝国禁止出口</span>' : `
+                      ${!intlOpen ? '<span class="v2-muted">须签互开市场</span>' : expEmbargo ? '<span class="v2-pill v2-pill-danger">🚫 禁出口</span>' : `
                         <span class="v2-muted">${expBp >= 0 ? '-' : '+'}${fmtBp(Math.abs(expBp))} → </span>
                         <strong class="${sellIntlBetter ? 'v2-cyan' : 'v2-muted'}">${intlSell != null ? fmt(intlSell, 2) : '—'}</strong>
-                        ${sellIntlBetter ? '<span class="v2-pill v2-pill-cyan" style="margin-left:4px">外销溢价</span>' : ''}
                       `}
                     </td>
                     <td>
                       <div class="v2-row" style="flex-wrap:nowrap">
                         <input type="number" class="v2-input v2-mono" data-trade-qty="${c.id}" value="${q}" min="1" step="1" style="width:66px">
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-trade-res="${c.id}" data-market="domestic" data-side="buy">内买</button>
-                        <button type="button" class="v2-btn v2-btn-sm" data-trade-res="${c.id}" data-market="international" data-side="buy" ${impEmbargo ? 'disabled title="帝国已颁布该商品进口禁运令"' : ''}>进口买</button>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-trade-res="${c.id}" data-market="domestic" data-side="sell">内卖</button>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-trade-res="${c.id}" data-market="international" data-side="sell" ${expEmbargo ? 'disabled title="帝国已颁布该商品出口禁运令"' : ''}>出口卖</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-trade-res="${c.id}" data-market="domestic" data-side="buy">国内买</button>
+                        <button type="button" class="v2-btn v2-btn-sm" data-trade-res="${c.id}" data-market="${escapeHtml(intlMarketArg)}" data-side="buy" ${!intlOpen || impEmbargo ? 'disabled title="星际市场尚未开启或被禁运"' : ''}>进口买</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-trade-res="${c.id}" data-market="domestic" data-side="sell">国内卖</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-trade-res="${c.id}" data-market="${escapeHtml(intlMarketArg)}" data-side="sell" ${!intlOpen || expEmbargo ? 'disabled title="星际市场尚未开启或被禁运"' : ''}>出口卖</button>
                       </div>
                     </td>
                   </tr>
@@ -1064,10 +1121,72 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
         </div>
       </div>
 
+      <!-- NEW: Domestic Competing Firms Directory — Equity Investment, M&A Control & 40% Direct Supply -->
+      <div class="v2-card">
+        <div class="v2-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <div>
+            <strong class="v2-mono" style="color:#7dd3fc;font-size:14px">🏢 国内各星独立企业竞争榜 · 股权参股、并购控股与优先直供</strong>
+            <div class="v2-muted" style="font-size:11.5px;margin-top:2px">参股赚取月度现金股息；持股 ≥25% 可开启 40% 优先直供协议（按公允价直入总部仓库）；持股 >50% 实现控股并受帝国 60% 反垄断与地方反收购令约束。</div>
+          </div>
+          <div class="v2-seg" style="flex-wrap:wrap">
+            ${SECTOR_TABS.map((st) => `<button type="button" class="${firmSectorFilter === st.id ? 'is-active' : ''}" data-firm-sec-filter="${st.id}">${st.lbl}</button>`).join('')}
+          </div>
+        </div>
+        ${filteredFirms.length === 0 ? '<div class="v2-empty">当前筛选下暂无在营国内企业。</div>' : `
+          <div class="v2-grid-2">
+            ${filteredFirms.map((fm) => {
+              const myStake = num(fm.player_corp_bp, 0);
+              const parentStake = num(fm.parent_firm_bp, 0);
+              const localStake = Math.max(0, 10000 - myStake - parentStake);
+              const shielded = Boolean(fm.anti_takeover_active);
+              const directOn = Boolean(fm.supply_contract_player_corp);
+              const invEntries = Object.entries(fm.output_inventory || {}).filter(([, v]) => num(v) > 0.5);
+              return `
+                <div class="v2-bay-card">
+                  <div class="v2-between" style="gap:6px">
+                    <div>
+                      <strong style="color:#e0f2fe;font-size:13.5px">${escapeHtml(fm.name)}</strong>
+                      <span class="v2-pill" style="margin-left:5px">${escapeHtml(fm.planet_name)}</span>
+                      <span class="v2-pill v2-pill-cyan" style="margin-left:3px">${escapeHtml(fm.sector_zh)}</span>
+                    </div>
+                    <div class="v2-row" style="gap:4px">
+                      ${shielded ? '<span class="v2-pill v2-pill-danger" title="目标星球开启了反恶意收购保护令">🛡 反收购令</span>' : ''}
+                      <span class="v2-pill ${num(fm.net_profit) >= 0 ? 'v2-pill-good' : 'v2-pill-warn'}">${escapeHtml(fm.status)}</span>
+                    </div>
+                  </div>
+
+                  <div class="v2-stat-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">
+                    <div class="v2-stat-box"><span>出厂报价/成本</span><strong class="v2-cyan">${fmt(fm.ask_price, 2)} / ${fmt(fm.unit_cost, 2)}</strong></div>
+                    <div class="v2-stat-box"><span>市占 / 效率</span><strong>${fmtBp(fm.sales_share_bp)} · ${Math.round(num(fm.efficiency_bp, 10000) / 100)}%</strong></div>
+                    <div class="v2-stat-box"><span>月净利 / 估值</span><strong class="${num(fm.net_profit) >= 0 ? 'v2-good' : 'v2-danger'}">${num(fm.net_profit) >= 0 ? '+' : ''}${fmt(fm.net_profit, 0)} · ${fmt(fm.valuation, 0)}</strong></div>
+                    <div class="v2-stat-box"><span>我司持股</span><strong class="${myStake >= 2500 ? 'v2-good' : 'v2-muted'}">${Math.round(myStake / 100)}%</strong></div>
+                  </div>
+
+                  <div class="v2-stacked-bar" style="height:7px" title="股权结构：蓝=我司 紫=跨星集团 灰=本地民股">
+                    <div class="v2-stacked-seg" style="width:${myStake / 100}%;background:#38bdf8"></div>
+                    <div class="v2-stacked-seg" style="width:${parentStake / 100}%;background:#a855f7"></div>
+                    <div class="v2-stacked-seg" style="width:${localStake / 100}%;background:#475569"></div>
+                  </div>
+
+                  <div class="v2-between" style="font-size:11px;gap:6px;flex-wrap:wrap">
+                    <span class="v2-mono v2-muted">现货：${invEntries.length ? invEntries.map(([k, v]) => `${resLabel(k)} ${fmt(v, 0)}`).join(' · ') : '待月结补货'}</span>
+                    <div class="v2-row" style="gap:5px">
+                      ${myStake < 10000 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="2500" data-lift="false">📈 参股 +25%</button>` : ''}
+                      ${myStake <= 5000 ? `<button type="button" class="v2-btn v2-btn-sm ${shielded ? 'v2-btn-amber' : ''}" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="${Math.max(2500, 5100 - myStake)}" data-lift="${shielded ? 'true' : 'false'}">${shielded ? '⚖ 溢价和解控股' : '👑 控股 51%'}</button>` : ''}
+                      ${myStake >= 2500 ? `<button type="button" class="v2-btn v2-btn-sm ${directOn ? 'v2-btn-good' : 'v2-btn-ghost'}" data-toggle-supply="${escapeHtml(fm.firm_id)}" data-enabled="${directOn ? 'false' : 'true'}">${directOn ? '✓ 40%直供中' : '🔗 开启40%直供'}</button>` : ''}
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      </div>
+
       <!-- Location-Indexed Warehouse Breakdown -->
       <div class="v2-card">
         <div class="v2-card-title"><span>🏭 企业实体仓库地点分布 (AssetRegistry · 含军购留置权标注)</span></div>
-        ${ctx.warehouses.size === 0 ? '<div class="v2-empty">当前仓库库存为零，可在上方国内/国际市场采购或通过特许矿区开采入库。</div>' : `
+        ${ctx.warehouses.size === 0 ? '<div class="v2-empty">当前仓库库存为零，可在上方国内市场采购、签订企业直供协议或通过矿权自采入库。</div>' : `
           <div class="v2-grid-3">
             ${Array.from(ctx.warehouses.entries()).map(([loc, items]) => `
               <div class="v2-bay-card">
@@ -1396,6 +1515,13 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     else if (activeTab === 'blueprints') renderBlueprintsTab(ctx);
     else if (activeTab === 'orders') renderOrdersTab(ctx);
     else if (activeTab === 'supply') renderSupplyTab(ctx);
+    else if (activeTab === 'prices') {
+      morphHtml(stageEl, renderMarketPricesHtml({
+        role: 'corp',
+        markets: ctx.markets,
+        catFilter: pricesCategoryFilter,
+      }));
+    }
     else if (activeTab === 'concessions') renderConcessionsTab(ctx);
     else if (activeTab === 'finance') renderFinanceTab(ctx);
   }
@@ -1430,6 +1556,16 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     const btn = ev.target.closest('button');
     if (!btn) return;
 
+    if (btn.dataset.pricesCat) {
+      pricesCategoryFilter = btn.dataset.pricesCat;
+      renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.pricesGoto) {
+      activeTab = btn.dataset.pricesGoto;
+      renderCurrentTab(true);
+      return;
+    }
     if (btn.dataset.openOther !== undefined) { onOpenOtherRole?.(); return; }
     if (btn.dataset.cmd === 'expand_shipyard_bay') {
       sendCmd?.({ type: 'expand_shipyard_bay' });
@@ -1478,7 +1614,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
         if (surplus <= 0) continue;
         const mRow = ctx.marketRowsMap.get(resId);
         const bestMarket =
-          mRow && num(mRow.corp_net_export_price) > num(mRow.domestic_price)
+          ctx.interstellarMarketOpen && mRow && num(mRow.corp_net_export_price) > num(mRow.domestic_price)
             ? 'international'
             : 'domestic';
         sendCmd?.({
@@ -1489,6 +1625,33 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
           quantity: Math.min(200, surplus),
         });
       }
+      return;
+    }
+    if (btn.dataset.selectPartner) {
+      selectedPartnerId = btn.dataset.selectPartner;
+      renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.firmSecFilter) {
+      firmSectorFilter = btn.dataset.firmSecFilter;
+      renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.investFirm) {
+      sendCmd?.({
+        type: 'invest_in_domestic_firm',
+        firm_id: btn.dataset.investFirm,
+        buy_stake_bp: Math.round(num(btn.dataset.stake, 2500)),
+        offer_lift_veto: btn.dataset.lift === 'true',
+      });
+      return;
+    }
+    if (btn.dataset.toggleSupply) {
+      sendCmd?.({
+        type: 'toggle_firm_supply_contract',
+        firm_id: btn.dataset.toggleSupply,
+        enabled: btn.dataset.enabled === 'true',
+      });
       return;
     }
     if (btn.dataset.tradeRes) {

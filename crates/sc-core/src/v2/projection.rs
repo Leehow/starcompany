@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use crate::milli::Milli;
 use crate::v2::types::{
     fnv1a64, AccountId, ColonizationStage, ControllerKind, DeliveryLotStatus, DiplomaticState,
-    FleetDoctrine, HouseStance, HullClass, LocationId, OwnerId, PlanetBuildJob, PlanetBuildingKind,
+    DomesticFirm, EmpireWonderKind, FirmSector, FleetDoctrine, HouseStance, HullClass,
+    ImperialBuildJob, ImperialProjectKind, LocationId, OwnerId, PlanetBuildJob, PlanetBuildingKind,
     PlanetDevFocus, PlanetDistrictKind, PlanetEconomySnapshot, PlanetGovernance, PlanetTaxPolicy,
-    PollTaxTier, ProcurementStatus, RfqStatus, Seat, TariffPolicy, WorldV2,
+    PollTaxTier, ProcurementStatus, RfqStatus, Seat, TariffPolicy, WonderProgress, WorldV2,
 };
 
 // ============================= Root SeatView =============================
@@ -121,6 +122,35 @@ pub struct ViewBuildingSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewFirmSectorSpec {
+    pub sector: FirmSector,
+    pub name: String,
+    pub company_suffix: String,
+    pub default_tax_bp: u16,
+    pub inputs: Vec<(String, i64)>,
+    pub outputs: Vec<(String, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewImperialProjectSpec {
+    pub kind: ImperialProjectKind,
+    pub name: String,
+    pub cost_trade: i64,
+    pub build_months: u8,
+    pub max_level: u8,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewEmpireWonderSpec {
+    pub kind: EmpireWonderKind,
+    pub name: String,
+    pub cost_trade: i64,
+    pub build_months: u8,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPlanet {
     pub id: String,
     pub system_id: String,
@@ -137,7 +167,11 @@ pub struct ViewPlanet {
     pub governance_mode: String,
     pub cached_hops: Option<u32>,
     pub deposits: Vec<ViewDeposit>,
-    // --- Hardcore Planetary Development ("种田") & Per-Planet Tax (pure Rust!) ---
+    // --- Continuous Natural Endowment, Local Industrial Protection & Independent Firms (pure Rust!) ---
+    pub endowment: crate::v2::types::PlanetResourceEndowment,
+    pub industry_policy: crate::v2::types::LocalIndustryPolicy,
+    pub local_wage_milli: Milli,
+    pub anti_takeover_active: bool,
     pub max_districts: u16,
     pub used_districts: u16,
     pub max_building_slots: u8,
@@ -145,6 +179,9 @@ pub struct ViewPlanet {
     pub districts: BTreeMap<PlanetDistrictKind, u16>,
     pub buildings: Vec<PlanetBuildingKind>,
     pub queue: Vec<PlanetBuildJob>,
+    pub firms: Vec<DomesticFirm>,
+    pub civic_projects: BTreeMap<ImperialProjectKind, u8>,
+    pub civic_queue: Vec<ImperialBuildJob>,
     pub focus: PlanetDevFocus,
     pub last_ai_note: String,
     pub economy: PlanetEconomySnapshot,
@@ -152,6 +189,8 @@ pub struct ViewPlanet {
     pub effective_poll_tier: PollTaxTier,
     pub effective_poll_bp: u16,
     pub effective_industry_bp: u16,
+    pub effective_city_consumption_tax_bp: u16,
+    pub effective_sector_taxes_bp: BTreeMap<FirmSector, u16>,
     pub direct_rule_eff_bp: u32,
     pub direct_rule_admin_est: Milli,
 }
@@ -223,6 +262,9 @@ pub struct ViewGalaxy {
     pub spiral_twist_milli: i32,
     pub district_catalog: Vec<ViewDistrictSpec>,
     pub building_catalog: Vec<ViewBuildingSpec>,
+    pub sector_catalog: Vec<ViewFirmSectorSpec>,
+    pub civic_project_catalog: Vec<ViewImperialProjectSpec>,
+    pub wonder_catalog: Vec<ViewEmpireWonderSpec>,
     pub systems: Vec<ViewSystem>,
     pub territories: Vec<ViewPolityTerritory>,
 }
@@ -405,23 +447,40 @@ pub struct ViewFiscal {
     /// Public tax/tariff schedule visible to both Lord & Corp (Corp needs landed tariff costs).
     pub poll_tax_tier: PollTaxTier,
     pub consumption_tax_goods: BTreeSet<String>,
+    pub city_consumption_tax_bp: u16,
+    pub sector_tax_bp: BTreeMap<FirmSector, u16>,
     pub tariffs: Vec<ViewTariffRow>,
     pub shipping_cost_per_hop_milli: i64,
     /// Lord-only detailed fiscal breakdown (strictly None for Corp!).
     pub treasury: Option<Milli>,
     pub households_balance: Option<Milli>,
+    pub domestic_corp_pool_balance: Option<Milli>,
     pub war_bonds_issued: Option<Milli>,
     pub war_bond_cap: Option<Milli>,
     pub rd_monthly_subsidy: Option<Milli>,
     pub last_monthly_tax_revenue: Option<Milli>,
+    pub last_city_consumption_tax: Option<Milli>,
+    pub last_domestic_corp_tax: Option<Milli>,
+    pub last_player_corp_tax: Option<Milli>,
     pub last_monthly_tariff_revenue: Option<Milli>,
     pub last_monthly_expense: Option<Milli>,
+    pub wonders: Vec<WonderProgress>,
     pub planet_routing: Option<Vec<ViewPlanetRouting>>,
     pub depot_stocks: Option<Vec<ViewStockLine>>,
     pub recent_external_reports: Option<Vec<ViewExternalFlow>>,
 }
 
 // ============================= Dual Markets =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewOpenMarketPartner {
+    pub polity_id: String,
+    pub polity_name: String,
+    pub color: String,
+    pub prices: BTreeMap<String, Milli>,
+    pub landed_import: BTreeMap<String, Milli>,
+    pub net_export: BTreeMap<String, Milli>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewMarketRow {
@@ -439,11 +498,72 @@ pub struct ViewMarketRow {
     pub international_demand: Milli,
     pub import_embargo: bool,
     pub export_embargo: bool,
+    /// Signed month-over-month % change of domestic price in basis points (100 = +1.0%).
+    pub domestic_change_bp: i32,
+    /// Signed % deviation of domestic price vs base price in basis points.
+    pub domestic_vs_base_bp: i32,
+    /// Signed month-over-month % change of international/partner reference price in basis points (0 when closed).
+    pub international_change_bp: i32,
+    /// Signed `(domestic - international) / international` spread in bp (`None` when interstellar market is closed).
+    pub dom_vs_intl_spread_bp: Option<i32>,
+    /// Current active import/export tariff rates in basis points.
+    pub import_tariff_bp: i32,
+    pub export_tariff_bp: i32,
+    /// Aggregate physical finished-goods inventory currently held across domestic operational firms.
+    pub domestic_firm_stock: Milli,
+    /// Lowest current ex-factory ask price among domestic operational firms holding stock.
+    pub cheapest_firm_ask: Option<Milli>,
+    pub cheapest_firm_name: Option<String>,
+    /// Last <=12 settled monthly domestic prices (for zero-math SVG sparklines).
+    pub domestic_history: Vec<Milli>,
+    /// Last <=12 settled monthly partner/international prices (empty when interstellar market is closed).
+    pub international_history: Vec<Milli>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDomesticFirmListing {
+    pub firm_id: String,
+    pub name: String,
+    pub planet_id: String,
+    pub planet_name: String,
+    pub sector: FirmSector,
+    pub sector_zh: String,
+    pub governance_mode: String,
+    pub level: u16,
+    pub capital_stock: Milli,
+    pub installed_scale: Milli,
+    pub efficiency_bp: u32,
+    pub labor_employed: i64,
+    pub target_labor: i64,
+    pub cash: Milli,
+    pub valuation: Milli,
+    pub unit_cost: Milli,
+    pub ask_price: Milli,
+    pub sales_volume: Milli,
+    pub sales_share_bp: u16,
+    pub utilization_bp: u32,
+    pub net_profit: Milli,
+    pub tax_rate_bp: u16,
+    pub tax_paid: Milli,
+    pub dividend_paid: Milli,
+    pub capex_invested: Milli,
+    pub player_corp_bp: u16,
+    pub parent_firm_bp: u16,
+    pub controller_id: Option<String>,
+    pub supply_contract_player_corp: bool,
+    pub anti_takeover_active: bool,
+    pub output_inventory: BTreeMap<String, Milli>,
+    pub status: String,
+    pub ma_note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewMarkets {
+    pub interstellar_market_open: bool,
+    pub open_market_partners: Vec<ViewOpenMarketPartner>,
     pub rows: Vec<ViewMarketRow>,
+    /// All operational domestic competing firms in viewer's empire (for both Lord and Player B M&A/sourcing!).
+    pub domestic_firms: Vec<ViewDomesticFirmListing>,
     pub price_history_index_bp: Vec<u32>,
     pub trade_gate_interventions: u32,
 }
@@ -1051,6 +1171,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                             .unwrap_or_else(|| "none".to_string()),
                         cached_hops: gov_rec.map(|r| r.cached_hops),
                         deposits: deposits_view,
+                        endowment: pl.endowment.clone(),
+                        industry_policy: pl.dev.industry_policy.clone(),
+                        local_wage_milli: pl.dev.local_wage_milli,
+                        anti_takeover_active: pl.dev.industry_policy.anti_takeover_until_month
+                            > (world.clock.month_index() as u64),
                         max_districts: pl.dev.max_districts,
                         used_districts: crate::v2::planetary::used_districts(&pl.dev),
                         max_building_slots: crate::v2::planetary::max_building_slots(&pl.dev),
@@ -1059,6 +1184,24 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         buildings: pl.dev.buildings.clone(),
                         queue: if show_planet_internals || is_system {
                             pl.dev.queue.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        firms: if show_planet_internals || is_system {
+                            FirmSector::ALL
+                                .iter()
+                                .filter_map(|sec| pl.dev.firms.get(sec).cloned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
+                        civic_projects: if show_planet_internals || is_system {
+                            pl.dev.civic_projects.clone()
+                        } else {
+                            BTreeMap::new()
+                        },
+                        civic_queue: if show_planet_internals || is_system {
+                            pl.dev.civic_queue.clone()
                         } else {
                             Vec::new()
                         },
@@ -1077,6 +1220,25 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         effective_poll_tier: eff_tier,
                         effective_poll_bp: eff_poll_bp,
                         effective_industry_bp: eff_ind_bp,
+                        effective_city_consumption_tax_bp: crate::v2::planetary::effective_city_consumption_tax_bp(
+                            world,
+                            viewer_polity_id,
+                            pl,
+                        ),
+                        effective_sector_taxes_bp: FirmSector::ALL
+                            .iter()
+                            .map(|&sec| {
+                                (
+                                    sec,
+                                    crate::v2::planetary::effective_sector_tax_bp(
+                                        world,
+                                        viewer_polity_id,
+                                        pl,
+                                        sec,
+                                    ),
+                                )
+                            })
+                            .collect(),
                         direct_rule_eff_bp: p_direct_eff,
                         direct_rule_admin_est: p_direct_admin,
                     });
@@ -1234,12 +1396,62 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             }
         })
         .collect();
+    let sector_catalog: Vec<ViewFirmSectorSpec> = FirmSector::ALL
+        .iter()
+        .map(|&sec| {
+            let sp = crate::v2::planetary::firm_sector_spec(sec);
+            ViewFirmSectorSpec {
+                sector: sec,
+                name: sec.zh_name().to_string(),
+                company_suffix: sec.company_suffix().to_string(),
+                default_tax_bp: sec.default_tax_bp(),
+                inputs: sp.inputs.iter().map(|&(r, q)| (r.to_string(), q)).collect(),
+                outputs: sp.outputs.iter().map(|&(r, q)| (r.to_string(), q)).collect(),
+            }
+        })
+        .collect();
+    let civic_project_catalog: Vec<ViewImperialProjectSpec> = ImperialProjectKind::ALL
+        .iter()
+        .map(|&pk| {
+            let sp = crate::v2::planetary::imperial_project_spec(pk);
+            ViewImperialProjectSpec {
+                kind: pk,
+                name: pk.zh_name().to_string(),
+                cost_trade: sp.cost_trade,
+                build_months: sp.build_months,
+                max_level: sp.max_level,
+                summary: sp.summary.to_string(),
+            }
+        })
+        .collect();
+    let wonder_catalog: Vec<ViewEmpireWonderSpec> = EmpireWonderKind::ALL
+        .iter()
+        .map(|&wk| {
+            let sp = crate::v2::planetary::empire_wonder_spec(wk);
+            ViewEmpireWonderSpec {
+                kind: wk,
+                name: wk.zh_name().to_string(),
+                cost_trade: sp.cost_trade,
+                build_months: sp.build_months,
+                summary: sp.summary.to_string(),
+            }
+        })
+        .collect();
+    let survey_cost = if crate::v2::planetary::has_completed_wonder(
+        world,
+        viewer_polity_id,
+        EmpireWonderKind::AstralBeacon,
+    ) {
+        Milli::from_int(15)
+    } else {
+        Milli::from_int(25)
+    };
     let galaxy = ViewGalaxy {
         system_count: world.galaxy.report.system_count,
         empire_count: world.galaxy.report.empire_count,
         map_hash: world.galaxy.report.map_hash.clone(),
         chokepoint_count: world.galaxy.report.chokepoint_count,
-        survey_cost: Milli::from_int(25),
+        survey_cost,
         claim_cost: Milli::from_int(150),
         colonize_cost: Milli::from_int(350),
         surveyed_count: surveyed_sys.len() as u32,
@@ -1248,6 +1460,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         spiral_twist_milli: world.galaxy.report.spiral_twist_milli,
         district_catalog,
         building_catalog,
+        sector_catalog,
+        civic_project_catalog,
+        wonder_catalog,
         systems: systems_view,
         territories: territories_view,
     };
@@ -1597,6 +1812,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         consumption_tax_goods: host_polity
             .map(|p| p.fiscal.consumption_tax_goods.clone())
             .unwrap_or_default(),
+        city_consumption_tax_bp: host_polity
+            .map(|p| p.fiscal.city_consumption_tax_bp)
+            .unwrap_or(1_000),
+        sector_tax_bp: host_polity
+            .map(|p| p.fiscal.sector_tax_bp.clone())
+            .unwrap_or_default(),
         tariffs: tariffs_vec,
         shipping_cost_per_hop_milli: world.rules_cfg.shipping_cost_per_hop_milli,
         treasury: if can_see_lord_private {
@@ -1613,6 +1834,15 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 world
                     .ledger
                     .balance(&AccountId::Households(viewer_polity_id.to_string())),
+            )
+        } else {
+            None
+        },
+        domestic_corp_pool_balance: if can_see_lord_private {
+            Some(
+                world
+                    .ledger
+                    .balance(&AccountId::DomesticCorpPool(viewer_polity_id.to_string())),
             )
         } else {
             None
@@ -1637,6 +1867,21 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         } else {
             None
         },
+        last_city_consumption_tax: if can_see_lord_private {
+            host_polity.map(|p| p.last_city_consumption_tax)
+        } else {
+            None
+        },
+        last_domestic_corp_tax: if can_see_lord_private {
+            host_polity.map(|p| p.last_domestic_corp_tax)
+        } else {
+            None
+        },
+        last_player_corp_tax: if can_see_lord_private {
+            host_polity.map(|p| p.last_player_corp_tax)
+        } else {
+            None
+        },
         last_monthly_tariff_revenue: if can_see_lord_private {
             host_polity.map(|p| p.last_monthly_tariff_revenue)
         } else {
@@ -1647,6 +1892,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         } else {
             None
         },
+        wonders: host_polity
+            .map(|p| p.wonders.values().cloned().collect())
+            .unwrap_or_default(),
         planet_routing: if can_see_lord_private {
             host_polity.map(|p| {
                 p.fiscal
@@ -1706,7 +1954,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         },
     };
 
-    // 5. Dual Markets View
+    // 5. Domestic Market & Diplomatic Open-Market Interstellar Partners View
+    let open_partner_ids =
+        crate::v2::vic3_economy::open_market_partners(world, viewer_polity_id);
     let dom_book = world.markets.domestic.get(viewer_polity_id);
     let intl_book = &world.markets.international;
     let mut all_res: BTreeSet<String> = BTreeSet::new();
@@ -1718,7 +1968,134 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             all_res.insert(k.clone());
         }
     }
-    let ship_cost = Milli(world.rules_cfg.shipping_cost_per_hop_milli);
+    let open_market_partners: Vec<ViewOpenMarketPartner> = open_partner_ids
+        .iter()
+        .filter_map(|pid| {
+            let pol = world.polities.get(pid)?;
+            let mut prices = BTreeMap::new();
+            let mut landed_import = BTreeMap::new();
+            let mut net_export = BTreeMap::new();
+            for res in &all_res {
+                let p_dom = crate::v2::vic3_economy::domestic_price(world, pid, res);
+                let (imp_q, _, _) =
+                    crate::v2::vic3_economy::partner_import_quote(world, viewer_polity_id, pid, res);
+                let (exp_q, _, _) =
+                    crate::v2::vic3_economy::partner_export_quote(world, viewer_polity_id, pid, res);
+                prices.insert(res.clone(), p_dom);
+                landed_import.insert(res.clone(), imp_q);
+                net_export.insert(res.clone(), exp_q);
+            }
+            Some(ViewOpenMarketPartner {
+                polity_id: pid.clone(),
+                polity_name: pol.name.clone(),
+                color: pol.color.clone(),
+                prices,
+                landed_import,
+                net_export,
+            })
+        })
+        .collect();
+
+    let now_month_idx = world.clock.month_index() as u64;
+    let mut domestic_firms: Vec<ViewDomesticFirmListing> = Vec::new();
+    let mut firm_stock_by_res: BTreeMap<String, Milli> = BTreeMap::new();
+    let mut cheapest_ask_by_res: BTreeMap<String, (Milli, String)> = BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        if pl.owner_polity.as_deref() != Some(viewer_polity_id)
+            || pl.stage != ColonizationStage::Operational
+        {
+            continue;
+        }
+        let g_mode = world
+            .governance
+            .planets
+            .get(&pl.id)
+            .map(|r| gov_mode_str(&r.governance).to_string())
+            .unwrap_or_else(|| "direct_rule".to_string());
+        let shield_on = pl.dev.industry_policy.anti_takeover_until_month > now_month_idx;
+        for sector in FirmSector::ALL {
+            let Some(f) = pl.dev.firms.get(&sector) else {
+                continue;
+            };
+            let spec = crate::v2::corporate_market::continuous_sector_spec(sector);
+            let primary_res = spec
+                .outputs_per_scale
+                .first()
+                .map(|&(r, _)| r)
+                .unwrap_or("minerals");
+            let ask_p =
+                crate::v2::corporate_market::firm_ask_price(world, f, primary_res, viewer_polity_id);
+            for &(out_res, _) in spec.outputs_per_scale {
+                let st = f.output_inventory.get(out_res).copied().unwrap_or(Milli::ZERO);
+                *firm_stock_by_res.entry(out_res.to_string()).or_insert(Milli::ZERO) += st;
+                let res_ask =
+                    crate::v2::corporate_market::firm_ask_price(world, f, out_res, viewer_polity_id);
+                let replace = match cheapest_ask_by_res.get(out_res) {
+                    None => true,
+                    Some((best_p, _)) => res_ask < *best_p,
+                };
+                if replace {
+                    cheapest_ask_by_res.insert(out_res.to_string(), (res_ask, f.name.clone()));
+                }
+            }
+            domestic_firms.push(ViewDomesticFirmListing {
+                firm_id: f.id.clone(),
+                name: f.name.clone(),
+                planet_id: pl.id.clone(),
+                planet_name: pl.name.clone(),
+                sector,
+                sector_zh: sector.zh_name().to_string(),
+                governance_mode: g_mode.clone(),
+                level: f.level,
+                capital_stock: f.capital_stock,
+                installed_scale: f.installed_scale,
+                efficiency_bp: f.efficiency_bp,
+                labor_employed: f.labor_employed,
+                target_labor: f.target_labor,
+                cash: f.cash,
+                valuation: f.valuation,
+                unit_cost: f.last_unit_cost,
+                ask_price: ask_p,
+                sales_volume: f.last_sales_volume,
+                sales_share_bp: f.last_sales_share_bp,
+                utilization_bp: f.last_utilization_bp,
+                net_profit: f.last_net_profit,
+                tax_rate_bp: f.last_tax_rate_bp,
+                tax_paid: f.last_tax_paid,
+                dividend_paid: f.last_dividend_paid,
+                capex_invested: f.last_capex_invested,
+                player_corp_bp: f.ownership.player_corp_bp,
+                parent_firm_bp: f.ownership.parent_firm_bp,
+                controller_id: f.ownership.controller_id.clone(),
+                supply_contract_player_corp: f.ownership.supply_contract_player_corp,
+                anti_takeover_active: shield_on,
+                output_inventory: f.output_inventory.clone(),
+                status: f.last_status.clone(),
+                ma_note: f.last_ma_note.clone(),
+            });
+        }
+    }
+    domestic_firms.sort_by(|a, b| {
+        a.sector
+            .cmp(&b.sector)
+            .then_with(|| b.sales_share_bp.cmp(&a.sales_share_bp))
+            .then_with(|| a.ask_price.cmp(&b.ask_price))
+            .then_with(|| a.firm_id.cmp(&b.firm_id))
+    });
+
+    let interstellar_open = !open_market_partners.is_empty();
+    let calc_change_bp = |hist: &[Milli]| -> i32 {
+        if hist.len() < 2 {
+            return 0;
+        }
+        let prev = hist[hist.len() - 2].raw();
+        let curr = hist[hist.len() - 1].raw();
+        if prev <= 0 {
+            return 0;
+        }
+        (((curr as i128 - prev as i128) * 10_000) / (prev as i128)).clamp(-9_999, 99_999) as i32
+    };
+
     let mut market_rows = Vec::with_capacity(all_res.len());
     for res in all_res {
         let base_price = intl_book
@@ -1730,21 +2107,112 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         let dom_price = dom_book
             .and_then(|d| d.prices.get(&res).copied())
             .unwrap_or(base_price);
-        let intl_price = intl_book.prices.get(&res).copied().unwrap_or(base_price);
+        let first_partner_book = open_partner_ids
+            .first()
+            .and_then(|pid| world.markets.domestic.get(pid));
+        let intl_price = if let Some(first_p) = open_partner_ids.first() {
+            crate::v2::vic3_economy::domestic_price(world, first_p, &res)
+        } else {
+            intl_book.prices.get(&res).copied().unwrap_or(base_price)
+        };
         let (imp_bp, exp_bp, imp_emb, exp_emb) = host_polity
             .and_then(|p| p.fiscal.tariffs.get(&res))
-            .map(|t| (t.import_bp as i64, t.export_bp as i64, t.import_embargo, t.export_embargo))
+            .map(|t| (t.import_bp, t.export_bp, t.import_embargo, t.export_embargo))
             .unwrap_or((1_000, 1_000, false, false));
-        let landed_import = intl_price.mul_bp(10_000 + imp_bp) + ship_cost;
-        let net_export = intl_price
-            .mul_bp(10_000 - exp_bp)
-            .saturating_sub(ship_cost);
+        let (landed_import, _, _) =
+            crate::v2::vic3_economy::effective_import_quote(world, viewer_polity_id, &res);
+        let (net_export, _, _) =
+            crate::v2::vic3_economy::effective_export_quote(world, viewer_polity_id, &res);
         let dom_sup = dom_book
-            .and_then(|d| d.monthly_supply.get(&res).copied())
+            .and_then(|d| {
+                d.last_monthly_supply
+                    .get(&res)
+                    .copied()
+                    .filter(|v| v.raw() > 0)
+                    .or_else(|| d.monthly_supply.get(&res).copied())
+            })
             .unwrap_or(Milli::ZERO);
         let dom_dem = dom_book
-            .and_then(|d| d.monthly_demand.get(&res).copied())
+            .and_then(|d| {
+                d.last_monthly_demand
+                    .get(&res)
+                    .copied()
+                    .filter(|v| v.raw() > 0)
+                    .or_else(|| d.monthly_demand.get(&res).copied())
+            })
             .unwrap_or(Milli::ZERO);
+        let intl_sup = if let Some(pb) = first_partner_book {
+            pb.last_monthly_supply
+                .get(&res)
+                .copied()
+                .filter(|v| v.raw() > 0)
+                .or_else(|| pb.monthly_supply.get(&res).copied())
+                .unwrap_or(Milli::ZERO)
+        } else {
+            intl_book
+                .last_monthly_supply
+                .get(&res)
+                .copied()
+                .filter(|v| v.raw() > 0)
+                .or_else(|| intl_book.monthly_supply.get(&res).copied())
+                .unwrap_or(Milli::ZERO)
+        };
+        let intl_dem = if let Some(pb) = first_partner_book {
+            pb.last_monthly_demand
+                .get(&res)
+                .copied()
+                .filter(|v| v.raw() > 0)
+                .or_else(|| pb.monthly_demand.get(&res).copied())
+                .unwrap_or(Milli::ZERO)
+        } else {
+            intl_book
+                .last_monthly_demand
+                .get(&res)
+                .copied()
+                .filter(|v| v.raw() > 0)
+                .or_else(|| intl_book.monthly_demand.get(&res).copied())
+                .unwrap_or(Milli::ZERO)
+        };
+        let domestic_history = dom_book
+            .and_then(|d| d.price_history.get(&res).cloned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![dom_price]);
+        let international_history = if interstellar_open {
+            first_partner_book
+                .and_then(|pb| pb.price_history.get(&res).cloned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| intl_book.price_history.get(&res).cloned().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| vec![intl_price])
+        } else {
+            Vec::new()
+        };
+        let domestic_change_bp = calc_change_bp(&domestic_history);
+        let international_change_bp = if interstellar_open {
+            calc_change_bp(&international_history)
+        } else {
+            0
+        };
+        let domestic_vs_base_bp = if base_price.raw() > 0 {
+            (((dom_price.raw() as i128 - base_price.raw() as i128) * 10_000)
+                / (base_price.raw() as i128))
+            .clamp(-9_999, 99_999) as i32
+        } else {
+            0
+        };
+        let dom_vs_intl_spread_bp = if interstellar_open && intl_price.raw() > 0 {
+            Some(
+                (((dom_price.raw() as i128 - intl_price.raw() as i128) * 10_000)
+                    / (intl_price.raw() as i128))
+                .clamp(-9_999, 99_999) as i32,
+            )
+        } else {
+            None
+        };
+        let domestic_firm_stock = firm_stock_by_res.get(&res).copied().unwrap_or(Milli::ZERO);
+        let (cheapest_firm_ask, cheapest_firm_name) = match cheapest_ask_by_res.get(&res) {
+            Some((p, n)) => (Some(*p), Some(n.clone())),
+            None => (None, None),
+        };
         market_rows.push(ViewMarketRow {
             resource_id: res.clone(),
             category: crate::v2::vic3_economy::resource_category(&res).to_string(),
@@ -1756,22 +2224,29 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             domestic_supply: dom_sup,
             domestic_demand: dom_dem,
             domestic_net: dom_sup - dom_dem,
-            international_supply: intl_book
-                .monthly_supply
-                .get(&res)
-                .copied()
-                .unwrap_or(Milli::ZERO),
-            international_demand: intl_book
-                .monthly_demand
-                .get(&res)
-                .copied()
-                .unwrap_or(Milli::ZERO),
+            international_supply: intl_sup,
+            international_demand: intl_dem,
             import_embargo: imp_emb,
             export_embargo: exp_emb,
+            domestic_change_bp,
+            domestic_vs_base_bp,
+            international_change_bp,
+            dom_vs_intl_spread_bp,
+            import_tariff_bp: imp_bp,
+            export_tariff_bp: exp_bp,
+            domestic_firm_stock,
+            cheapest_firm_ask,
+            cheapest_firm_name,
+            domestic_history,
+            international_history,
         });
     }
+
     let markets = ViewMarkets {
+        interstellar_market_open: interstellar_open,
+        open_market_partners,
         rows: market_rows,
+        domestic_firms,
         price_history_index_bp: world.markets.price_history_index_bp.clone(),
         trade_gate_interventions: world.markets.trade_gate_interventions,
     };
@@ -2610,9 +3085,13 @@ mod tests {
                 pop_pools: BTreeMap::new(),
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(900),
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::from_int(120),
                 current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(450),
+                wonders: BTreeMap::new(),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
                 defeated: false,

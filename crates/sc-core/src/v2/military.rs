@@ -296,7 +296,7 @@ pub fn compute_frozen_blueprint_specs(
 }
 
 /// Returns true if two polities are currently at war with each other.
-fn polities_at_war(world: &WorldV2, a: &str, b: &str) -> bool {
+pub(crate) fn polities_at_war(world: &WorldV2, a: &str, b: &str) -> bool {
     if a == b {
         return false;
     }
@@ -905,10 +905,19 @@ pub fn survey_system(
         ));
     }
 
-    let cost = Milli::from_int(SYSTEM_SURVEY_COST_TRADE);
+    let base_cost = Milli::from_int(SYSTEM_SURVEY_COST_TRADE);
+    let cost = if crate::v2::planetary::has_completed_wonder(
+        world,
+        polity_id,
+        crate::v2::types::EmpireWonderKind::AstralBeacon,
+    ) {
+        base_cost.mul_bp(6_000).max(Milli::from_int(10))
+    } else {
+        base_cost
+    };
     world.ledger.transfer(
         AccountId::Polity(polity_id.to_string()),
-        AccountId::Households(polity_id.to_string()),
+        AccountId::DomesticCorpPool(polity_id.to_string()),
         cost,
         format!("深空勘探探测器发射 ({sys_name})"),
         None,
@@ -1254,10 +1263,21 @@ pub fn set_diplomacy(
                 if let Some(planet_ids) = world.galaxy.systems.get(&sid).map(|s| s.planet_ids.clone())
                 {
                     for pid in planet_ids {
-                        if let Some(pl) = world.galaxy.planets.get_mut(&pid) {
-                            if pl.owner_polity.is_some() {
+                        let old_own = world
+                            .galaxy
+                            .planets
+                            .get(&pid)
+                            .and_then(|p| p.owner_polity.clone());
+                        if old_own.is_some() {
+                            if let Some(pl) = world.galaxy.planets.get_mut(&pid) {
                                 pl.owner_polity = Some(new_owner.clone());
                             }
+                            crate::v2::corporate_market::on_planet_owner_changed(
+                                world,
+                                &pid,
+                                old_own.as_deref(),
+                                &new_owner,
+                            );
                         }
                     }
                 }
@@ -1267,13 +1287,29 @@ pub fn set_diplomacy(
                 "与 {target_name} 缔结停战和约（停战期 36 个月，至第 {truce_until} 月）"
             ))
         }
-        "trade_pact" => {
+        "open_market" | "trade_pact" => {
             if matches!(cur, DiplomaticState::War { .. }) {
-                return Err(CoreError::InvalidAction("交战双方无法签署通商协议".into()));
+                return Err(CoreError::InvalidAction("交战双方无法互开星际市场".into()));
             }
             if matches!(cur, DiplomaticState::TradePact) {
                 return Err(CoreError::InvalidAction(format!(
-                    "与 {target_name} 已存在通商协议"
+                    "与 {target_name} 已签署互开市场条约"
+                )));
+            }
+            // Enforce first-contact requirement on standard maps (must have discovered target civilization!)
+            let has_contact = world.galaxy.systems.values().any(|s| {
+                s.owner_polity.as_deref() == Some(target)
+                    && (s.surveyed_by.contains(polity_id)
+                        || s.neighbors.iter().any(|nbr| {
+                            world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                                ns.owner_polity.as_deref() == Some(polity_id)
+                                    || ns.surveyed_by.contains(polity_id)
+                            })
+                        }))
+            }) || world.galaxy.systems.len() <= 6;
+            if !has_contact {
+                return Err(CoreError::InvalidAction(format!(
+                    "尚未探明接触文明「{target_name}」，请先派遣探测器或舰队建立初接触后再签署互开市场条约"
                 )));
             }
             world
@@ -1288,7 +1324,29 @@ pub fn set_diplomacy(
                 .unwrap()
                 .diplomacy
                 .insert(polity_id.to_string(), DiplomaticState::TradePact);
-            Ok(format!("已与 {target_name} 签署跨星区通商协议"))
+            Ok(format!(
+                "已与「{target_name}」签署互开市场条约！双方企业与垄断公司现可跨星际交易"
+            ))
+        }
+        "close_market" => {
+            if !matches!(cur, DiplomaticState::TradePact) {
+                return Err(CoreError::InvalidAction(format!(
+                    "与 {target_name} 当前未签署互开市场条约"
+                )));
+            }
+            world
+                .polities
+                .get_mut(polity_id)
+                .unwrap()
+                .diplomacy
+                .insert(target.to_string(), DiplomaticState::Peace);
+            world
+                .polities
+                .get_mut(target)
+                .unwrap()
+                .diplomacy
+                .insert(polity_id.to_string(), DiplomaticState::Peace);
+            Ok(format!("已终止与「{target_name}」的互开市场条约，双边星际贸易关闭"))
         }
         other => Err(CoreError::InvalidAction(format!("未知外交指令: {other}"))),
     }
@@ -1916,8 +1974,19 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
             }
 
-            // Helper: draw free from strategic depots first, then auto-procure any remaining shortfall
-            // from the domestic market while in friendly unblockaded / connected space (100% SFC internal transfer).
+            // Helper: procure fleet fuel/food/alloys in pure Credits directly from real domestic firms'
+            // finished inventory (`execute_domestic_fill`, with fallback to any existing depot or Market buffer).
+            // VictoryMonument reduces royal fleet resupply expenditure by -15%!
+            let has_victory_monument = crate::v2::planetary::has_completed_wonder(
+                world,
+                pid,
+                crate::v2::types::EmpireWonderKind::VictoryMonument,
+            );
+            let resupply_planet_id = world
+                .polities
+                .get(pid)
+                .map(|p| p.capital_planet_id.clone())
+                .unwrap_or_default();
             let draw_or_procure = |world: &mut WorldV2,
                                    res: &str,
                                    need: Milli|
@@ -1925,56 +1994,50 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 if need.raw() <= 0 {
                     return 10_000;
                 }
+                let eff_need = if has_victory_monument && owner_house.is_none() {
+                    need.mul_bp_floor(8_500).max(Milli(1))
+                } else {
+                    need
+                };
                 let (got_depot, _) = if supply_locs.is_empty() {
                     (Milli::ZERO, 0)
                 } else {
-                    consume_from_locations(world, &supply_owner, &supply_locs, res, need)
+                    consume_from_locations(world, &supply_owner, &supply_locs, res, eff_need)
                 };
                 let mut total_got = got_depot;
-                let shortfall = need - got_depot;
+                let shortfall = eff_need - got_depot;
                 if shortfall.raw() > 0 && can_market_resupply {
-                    let unit_p = crate::v2::vic3_economy::domestic_price(world, pid, res);
-                    if unit_p.raw() > 0 {
-                        let avail_cash = world.ledger.balance(&payer_account);
-                        let full_cost = crate::v2::vic3_economy::mul_milli(shortfall, unit_p);
-                        let (buy_qty, buy_cost) = if avail_cash.raw() >= full_cost.raw() {
-                            (shortfall, full_cost)
-                        } else if avail_cash.raw() > 0 {
-                            let partial_raw = round_div_i128(
-                                avail_cash.raw() as i128 * 1_000,
-                                unit_p.raw() as i128,
-                            ) as i64;
-                            (Milli(partial_raw.clamp(0, shortfall.raw())), avail_cash)
-                        } else {
-                            (Milli::ZERO, Milli::ZERO)
-                        };
-                        if buy_cost.raw() > 0
-                            && world
-                                .ledger
-                                .transfer(
-                                    payer_account.clone(),
-                                    AccountId::Households(pid.clone()),
-                                    buy_cost,
-                                    format!("fleet_market_resupply:{res}"),
-                                    None,
-                                )
-                                .is_ok()
-                        {
-                            if let Some(dom) = world.markets.domestic.get_mut(pid) {
-                                *dom.monthly_demand
-                                    .entry(res.to_string())
-                                    .or_insert(Milli::ZERO) += buy_qty;
-                            }
-                            if let Some(p) = world.polities.get_mut(pid) {
-                                if owner_house.is_none() {
-                                    p.last_monthly_expense += buy_cost;
+                    let avail_cash = world.ledger.balance(&payer_account);
+                    if avail_cash.raw() > 0 {
+                        if let Ok(fill) = crate::v2::corporate_market::execute_domestic_fill(
+                            world,
+                            pid,
+                            &resupply_planet_id,
+                            &payer_account,
+                            res,
+                            shortfall,
+                            avail_cash,
+                            false,
+                            None,
+                            true,
+                        ) {
+                            if fill.total_spent.raw() > 0 {
+                                if let Some(dom) = world.markets.domestic.get_mut(pid) {
+                                    *dom.monthly_demand
+                                        .entry(res.to_string())
+                                        .or_insert(Milli::ZERO) += fill.qty_filled;
                                 }
+                                if let Some(p) = world.polities.get_mut(pid) {
+                                    if owner_house.is_none() {
+                                        p.last_monthly_expense += fill.total_spent;
+                                    }
+                                }
+                                total_got += fill.qty_filled;
                             }
-                            total_got += buy_qty;
                         }
                     }
                 }
-                round_div_i128(total_got.raw() as i128 * 10_000, need.raw() as i128)
+                round_div_i128(total_got.raw() as i128 * 10_000, eff_need.raw() as i128)
                     .clamp(0, 10_000) as u32
             };
 
@@ -2838,6 +2901,7 @@ mod tests {
             happiness_bp: 7_500,
             crime_bp: 300,
             deposits: Vec::new(),
+            endowment: Default::default(),
             dev: Default::default(),
             tax: Default::default(),
         };
@@ -2855,6 +2919,7 @@ mod tests {
             happiness_bp: 7_200,
             crime_bp: 200,
             deposits: Vec::new(),
+            endowment: Default::default(),
             dev: Default::default(),
             tax: Default::default(),
         };
@@ -2910,9 +2975,13 @@ mod tests {
                 pop_pools: pop_pools0,
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(500),
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::ZERO,
                 current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(200),
+                wonders: BTreeMap::new(),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
                 defeated: false,
@@ -2937,9 +3006,13 @@ mod tests {
                 pop_pools: BTreeMap::new(),
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(500),
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::ZERO,
                 current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(200),
+                wonders: BTreeMap::new(),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
                 defeated: false,
@@ -3267,9 +3340,11 @@ mod tests {
     #[test]
     fn friendly_port_auto_resupply_keeps_docked_fleet_fueled_while_hostile_drains() {
         let mut w = make_test_world();
-        // Clear strategic depots completely to prove domestic market auto-procurement rescues docked fleets
-        // while preserving strict SFC I1-I4 ledger invariants!
+        // Clear strategic depots completely and fund real domestic firms on capital pl_0 to prove
+        // pure-Credit domestic firm auto-procurement rescues docked fleets with ZERO phantom stock!
         w.assets = AssetRegistry::default();
+        crate::v2::corporate_market::ensure_planet_firms_funded(&mut w, "emp_0", "pl_0", true, true)
+            .unwrap();
         // Spawn 8 warships docked at friendly capital sys_0 (2 cruisers + 2 destroyers + 4 corvettes)
         let mut docked_ids = Vec::new();
         for _ in 0..2 {

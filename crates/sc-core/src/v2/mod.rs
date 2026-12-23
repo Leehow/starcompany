@@ -9,6 +9,7 @@
 
 pub mod ai;
 pub mod contracts;
+pub mod corporate_market;
 pub mod engine;
 pub mod galaxy_gen;
 pub mod governance;

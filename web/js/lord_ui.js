@@ -28,16 +28,44 @@ import {
   starClassLabel,
   warshipHullSvg,
 } from './lord_art.js';
+import { renderMarketPricesHtml } from './market_prices_panel.js';
 
 const LORD_TABS = [
   { id: 'map', label: '星图疆域', title: '御前星图与疆域总览', icon: 'map' },
-  { id: 'planets', label: '星球种田', title: '硬核星球开发、单星独立税制与封臣/总督AI', icon: 'planets' },
+  { id: 'planets', label: '税政企业', title: '单星独立企业竞争、自然储量上限、城市消费税与地方产业保护', icon: 'planets' },
   { id: 'court', label: '宫廷封臣', title: '贵族世袭封臣与流官审计', icon: 'court' },
-  { id: 'treasury', label: '财政海关', title: '帝国默认税制与10种商品精细独立关税', icon: 'treasury' },
+  { id: 'treasury', label: '财政海关', title: '纯信用币帝国税政、8大行业税率与10种商品精细关税', icon: 'treasury' },
+  { id: 'prices', label: '物价行情', title: '国内与国际 10 种全产业链物资实时价格、涨跌幅、供需与跨文明比价', icon: 'prices' },
   { id: 'warroom', label: '军务战区', title: '兵员守恒、舰队护屏配员与实时战报', icon: 'warroom' },
   { id: 'charter', label: '宪章招标', title: '帝国宪章、战舰招标与托管裁决', icon: 'charter' },
-  { id: 'diplomacy', label: '列强外交', title: '同构列强外交与共同国运监视', icon: 'diplomacy' },
+  { id: 'diplomacy', label: '列强外交', title: '星区列强外交、互开市场条约与共同国运监视', icon: 'diplomacy' },
 ];
+
+const SECTOR_ICONS = {
+  mining: '⛏',
+  energy_grid: '⚡',
+  agri_food: '🌾',
+  rare_gas: '💨',
+  heavy_alloy: '🔥',
+  hi_tech: '🔬',
+  light_consumer: '🛍',
+  luxury_atelier: '💎',
+};
+
+const CIVIC_ICONS = {
+  orbital_trade_hub: '🛰',
+  planetary_logistics_grid: '🚄',
+  admin_spire: '🏛',
+  imperial_academy: '🎓',
+  planetary_fortress: '🛡',
+};
+
+const WONDER_ICONS = {
+  imperial_palace: '👑',
+  grand_exchange: '🏦',
+  astral_beacon: '🔭',
+  victory_monument: '⚔',
+};
 
 const POLL_TIERS = [
   { id: 'very_low', label: '极低', rate: '6%', happy: '+8%' },
@@ -126,6 +154,7 @@ function lordDockIconSvg(kind) {
     planets: '<circle cx="12" cy="12" r="6.5"/><ellipse cx="12" cy="12" rx="10.5" ry="3.4" transform="rotate(-18 12 12)"/><path d="M9 14v-3h2v3M13 14v-5h2v5"/>',
     court: '<path d="M3 18h18l-1.5-9-4.5 3.5L12 5l-3 7.5L4.5 9 3 18Z"/><path d="M5 21h14"/>',
     treasury: '<path d="M12 3v18"/><path d="M5 7h14"/><path d="m7 7-3 6h6l-3-6Zm10 0-3 6h6l-3-6Z"/><path d="M8 21h8"/>',
+    prices: '<path d="M3 19h18"/><path d="m4 15 5-5 4 3 7-7"/><path d="M16 6h4v4"/>',
     warroom: '<path d="M12 3 4.5 6v5.5c0 4.6 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="m9 9 6 6M15 9l-6 6"/>',
     charter: '<path d="M6 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M8 8h8M8 12h8M8 16h4"/><circle cx="15.5" cy="16.5" r="2"/>',
     diplomacy: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/>',
@@ -431,6 +460,13 @@ function normalizeLordView(view) {
     totalSystemCount: num(galaxy.system_count, systemsMap.size),
     districtCatalog: Array.isArray(galaxy.district_catalog) ? galaxy.district_catalog : [],
     buildingCatalog: Array.isArray(galaxy.building_catalog) ? galaxy.building_catalog : [],
+    sectorCatalog: Array.isArray(galaxy.sector_catalog) ? galaxy.sector_catalog : [],
+    civicProjectCatalog: Array.isArray(galaxy.civic_project_catalog) ? galaxy.civic_project_catalog : [],
+    wonderCatalog: Array.isArray(galaxy.wonder_catalog) ? galaxy.wonder_catalog : [],
+    interstellarMarketOpen: Boolean(markets.interstellar_market_open),
+    openMarketPartners: Array.isArray(markets.open_market_partners) ? markets.open_market_partners : [],
+    domesticFirmsAll: Array.isArray(markets.domestic_firms) ? markets.domestic_firms : [],
+    markets,
     directDomainUsed: num(myPolity?.direct_domain_used, 1),
     directDomainLimit: num(myPolity?.direct_domain_limit, 1),
     overDomain: num(myPolity?.over_domain, 0),
@@ -468,6 +504,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
   let selectedSystemId = null;
   let selectedPlanetId = null;
   let tariffCategoryFilter = 'all';
+  let pricesCategoryFilter = 'all';
   let mapOverlay = 'polity';
   let showMapResources = true;
   let mapCtrl = null;
@@ -772,7 +809,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
               </div>
               <div class="v2-row">
                 ${dipState.key !== 'war' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-diplomacy="declare_war" data-target="${escapeHtml(foreignPolity.id)}">⚔ 宣战</button>` : `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-diplomacy="offer_peace" data-target="${escapeHtml(foreignPolity.id)}">🕊 议和</button>`}
-                ${dipState.key === 'peace' ? `<button type="button" class="v2-btn v2-btn-sm" data-diplomacy="trade_pact" data-target="${escapeHtml(foreignPolity.id)}">🤝 通商</button>` : ''}
+                ${dipState.key === 'peace' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-diplomacy="open_market" data-target="${escapeHtml(foreignPolity.id)}">🤝 互开市场</button>` : ''}
+                ${dipState.key === 'trade_pact' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-diplomacy="close_market" data-target="${escapeHtml(foreignPolity.id)}">🔒 关市场</button>` : ''}
               </div>
             </div>
           ` : ''}
@@ -806,14 +844,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
               </div>
               ${stg.kind === 'operational' ? `
                 <div class="v2-row" style="font-size:11px;margin-top:7px;flex-wrap:wrap">
-                  <span class="v2-pill v2-pill-gold">区划 ${num(p.used_districts)}/${num(p.max_districts, 12)}</span>
+                  <span class="v2-pill v2-pill-gold">税基 ${fmt(num(p.economy?.city_consumption_tax) + num(p.economy?.corporate_tax_total), 1)}/月</span>
                   <span class="v2-pill v2-pill-good">GDP ${fmt(p.economy?.monthly_gdp, 0)}/月</span>
                   <span class="v2-pill">稳定 ${fmtBp(p.stability_bp)}</span>
                   <span class="v2-pill ${num(p.crime_bp) > 2500 ? 'v2-pill-danger' : ''}">犯罪 ${fmtBp(p.crime_bp)}</span>
                 </div>
                 ${isMine ? `
                   <div class="v2-row" style="margin-top:7px;gap:6px">
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" style="flex:1" data-inspect-planet="${escapeHtml(p.id)}">🏛 星球种田 / 单星税制</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" style="flex:1" data-inspect-planet="${escapeHtml(p.id)}">🏛 税政企业 / 地方保护</button>
                     ${p.id !== ctx.myPolity?.capital_planet_id && (!govInfo || govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy') ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-jump-enfeoff="${escapeHtml(p.id)}">👑 分封 / 派官</button>` : ''}
                   </div>
                 ` : ''}
@@ -846,7 +884,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     `);
   }
 
-  // ==================== TAB 1B: HARDCORE PLANETARY FARMING ("种田") & PER-PLANET TAX ====================
+  // ==================== TAB 1B: PURE-CREDIT FISCAL, 8-SECTOR INDEPENDENT FIRMS & LOCAL PROTECTION ====================
   function renderPlanetsTab(ctx) {
     const sorted = [...ctx.ownedPlanets].sort((a, b) => {
       const capA = a.id === ctx.myPolity?.capital_planet_id ? 0 : 1;
@@ -864,7 +902,6 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
       return;
     }
 
-    const sys = ctx.systemsMap.get(p.system_id);
     const stg = parseStage(p.stage);
     const isOp = stg.kind === 'operational';
     const isCapital = p.id === ctx.myPolity?.capital_planet_id;
@@ -877,35 +914,40 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     const govObj = isGov ? ctx.governors.find((g) => g.planet_id === p.id) : null;
 
     const econ = p.economy || {};
-    const districts = p.districts || {};
-    const buildings = Array.isArray(p.buildings) ? p.buildings : [];
-    const queue = Array.isArray(p.queue) ? p.queue : [];
-    const maxBld = num(p.max_building_slots, 2);
-    const taxCfg = p.tax || { use_empire_default: true, poll_tax_tier: 'medium', industry_tax_bp: 1500, consumption_tax_goods: [] };
-    const planetCons = new Set(Array.isArray(taxCfg.consumption_tax_goods) ? taxCfg.consumption_tax_goods : []);
-    const effPollTier = p.effective_poll_tier || taxCfg.poll_tax_tier || 'medium';
-    const effIndPct = Math.round(num(p.effective_industry_bp ?? taxCfg.industry_tax_bp, 1500) / 100);
+    const endow = p.endowment || {};
+    const policy = p.industry_policy || { import_barrier_bp: 0, local_preference_bp: 0, anti_takeover_until_month: 0, protected_sector: null };
+    const shieldOn = Boolean(p.anti_takeover_active);
+    const firms = Array.isArray(p.firms) ? p.firms : [];
+    const civicMap = p.civic_projects || {};
+    const civicQueue = Array.isArray(p.civic_queue) ? p.civic_queue : [];
+    const wondersList = Array.isArray(ctx.fiscal?.wonders) ? ctx.fiscal.wonders : [];
+    const wonderByKind = new Map(wondersList.map((w) => [w.kind, w]));
+    const cityTaxBp = num(p.effective_city_consumption_tax_bp, 1000);
     const deps = (p.deposit_ids || []).map((did) => ctx.depositsMap.get(did)).filter(Boolean);
-    const prodEntries = Object.entries(econ.production || {});
-    const consEntries = Object.entries(econ.consumption || {});
-    const allFlowGoods = Array.from(new Set([...prodEntries.map(([k]) => k), ...consEntries.map(([k]) => k)]));
     const showOverAlert = isOp && isDirect && !isCapital;
     const expandedDelegate = openGovFormPlanet.has(p.id);
+
+    const minRec = Math.max(1, num(endow.mineral_recoverable, 50000));
+    const minRem = Math.max(0, minRec - num(endow.mineral_extracted, 0));
+    const minPct = Math.round((minRem / minRec) * 100);
+    const gasRec = Math.max(1, num(endow.rare_gas_recoverable, 20000));
+    const gasRem = Math.max(0, gasRec - num(endow.rare_gas_extracted, 0));
+    const gasPct = Math.round((gasRem / gasRec) * 100);
 
     morphHtml(stageEl, `
       <div class="v2-chamber-wrap" data-morph-key="tab-planets">
         ${imperialChamberStageHtml({
           tabId: 'planets',
           art: LORD_ART.throne,
-          kicker: 'PLANETARY STEWARDSHIP · DISTRICTS, INDUSTRY & LOCAL TAXATION',
-          title: `🏛 星球种田 · ${p.name}`,
-          note: '扩建四大基础区划与八大专精工厂形成真实投入产出链；非首都直辖税效暴跌且超出直辖上限会触发重罚，应及时分封世袭贵族（长远深耕）或委派流官总督（短期高收防贪腐）。',
+          kicker: 'IMPERIAL FISCAL STEWARDSHIP · INDEPENDENT FIRMS, RESERVE CAPS & LOCAL PROTECTION',
+          title: `🏛 税政与独立企业 · ${p.name}`,
+          note: '领主只管信用币与税政，不直接持有资源：每颗星球的 8 家行业公司按自然储量上限、资本投资、效率与本地劳动力自主生产，并在帝国国内市场自由竞争销量配额甚至相互吞并；领主/贵族/总督可调节行业税、资助企业、制定地方产业保护，并用纯信用币修建市政基建、宫殿奇观或资助国家垄断公司。',
           noteOpen: openHelpTabs.has('planets'),
           kpisHtml: `
-            <span class="v2-pill ${ctx.overDomain > 0 ? 'v2-wax-seal' : 'v2-pill-gold'}">👑 直辖 ${ctx.directDomainUsed}/${ctx.directDomainLimit}${ctx.overDomain > 0 ? ' · 超限重罚!' : ''}</span>
-            <span class="v2-pill v2-pill-good">📈 GDP ${fmt(econ.monthly_gdp, 0)}/月</span>
-            <span class="v2-pill v2-pill-cyan">👥 ${fmt(num(p.population) * 10)} / 住 ${fmt(econ.housing_cap, 0)}</span>
-            <span class="v2-pill">⚙ 就业 ${fmtBp(econ.employment_bp ?? 10000)}</span>
+            <span class="v2-pill ${ctx.overDomain > 0 ? 'v2-wax-seal' : 'v2-pill-gold'}">👑 直辖 ${ctx.directDomainUsed}/${ctx.directDomainLimit}${ctx.overDomain > 0 ? ' · 超限!' : ''}</span>
+            <span class="v2-pill v2-pill-good">🏙 城市税 +${fmt(econ.city_consumption_tax, 1)}/月</span>
+            <span class="v2-pill v2-pill-gold">🏭 企业税 +${fmt(econ.corporate_tax_total, 1)}/月</span>
+            <span class="v2-pill v2-pill-cyan">👷 本地薪 ${fmt(p.local_wage_milli, 1)} Cr/百人</span>
           `,
           bottomHtml: `
             <div class="v2-planet-strip">
@@ -915,17 +957,18 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                 const plCap = pl.id === ctx.myPolity?.capital_planet_id;
                 const badgeCls = !plOp ? 'v2-pill-warn' : plCap ? 'v2-pill-gold' : plGov.mode === 'direct_rule' ? 'v2-wax-seal' : plGov.mode === 'feudal_fief' ? 'v2-pill-purple' : 'v2-pill-cyan';
                 const badgeTxt = !plOp ? '建城中' : plCap ? '👑 首都' : plGov.mode === 'direct_rule' ? `⚠ 直辖 ${Math.round(num(pl.direct_rule_eff_bp, 4500) / 100)}%` : plGov.label;
+                const plTaxTot = num(pl.economy?.city_consumption_tax) + num(pl.economy?.corporate_tax_total);
                 return `
                   <button type="button" class="v2-planet-tab-card ${pl.id === p.id ? 'is-active' : ''}" data-select-planet="${escapeHtml(pl.id)}">
                     ${planetOrbSvg(pl.planet_class, pl.id, 34)}
                     <div style="flex:1;min-width:0">
                       <div class="v2-between" style="gap:4px">
                         <strong style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(pl.name)}</strong>
-                        ${pl.queue?.length ? '<span title="施工中">🏗</span>' : ''}
+                        ${pl.anti_takeover_active ? '<span title="反收购保护令生效中">🛡</span>' : ''}
                       </div>
                       <div class="v2-row" style="gap:5px;margin-top:3px">
                         <span class="${badgeCls}" style="font-size:10px;padding:1px 6px">${badgeTxt}</span>
-                        <span class="v2-mono v2-muted" style="font-size:10.5px">${fmt(pl.economy?.monthly_gdp, 0)}</span>
+                        <span class="v2-mono v2-gold" style="font-size:10.5px">税+${fmt(plTaxTot, 0)}</span>
                       </div>
                     </div>
                   </button>
@@ -939,14 +982,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
           <div class="v2-domain-alert">
             <div>
               <strong style="color:#fecaca;font-size:14px">⚠ 「${escapeHtml(p.name)}」处于低效非首都直辖：征税效率仅 <span class="v2-mono">${Math.round(num(p.direct_rule_eff_bp, 4500) / 100)}%</span>，行政耗费约 <span class="v2-mono">${fmt(p.direct_rule_admin_est, 0)}</span>/月！</strong>
-              <div class="v2-muted" style="font-size:12px;margin-top:2px">分封世袭贵族可享 90% 税效并由贵族 AI 长期种田发展；委派流官总督可获当代高忠诚与短期高额解缴。</div>
+              <div class="v2-muted" style="font-size:12px;margin-top:2px">分封世袭贵族可享 90% 税效并由贵族 AI 制定地方产业保护与资助本地企业；委派流官总督可获当代高忠诚与短期高额解缴。</div>
             </div>
             <button type="button" class="v2-btn v2-btn-primary" data-toggle-gov-form="${escapeHtml(p.id)}">${expandedDelegate ? '收起分封诏书' : '👑 立即分封贵族 / 委派总督'}</button>
           </div>
           ${expandedDelegate ? `
             <div class="v2-grid-2">
               <form class="v2-card v2-col" data-form-enfeoff="${escapeHtml(p.id)}" style="border-color:rgba(168,85,247,0.45)">
-                <strong style="color:#d8b4fe">🛡 册封世袭贵族（90% 税效 · 贵族 AI 自主长远种田）</strong>
+                <strong style="color:#d8b4fe">🛡 册封世袭贵族（90% 税效 · 贵族 AI 自主护商减税）</strong>
                 <div class="v2-row">
                   <input class="v2-input" name="house_name" value="${escapeHtml(p.name)}氏族" style="flex:1" required>
                   <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" value="35" style="width:66px" title="上贡(%)">
@@ -955,7 +998,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                 </div>
               </form>
               <form class="v2-card v2-col" data-form-appoint="${escapeHtml(p.id)}" style="border-color:rgba(56,189,248,0.45)">
-                <strong style="color:#7dd3fc">📜 委派流官总督（当代高忠 · 须防贪墨停建）</strong>
+                <strong style="color:#7dd3fc">📜 委派流官总督（当代高忠 · 须防贪墨重税）</strong>
                 <div class="v2-row">
                   <select class="v2-select" name="candidate_id" style="flex:1" ${ctx.candidates.length === 0 ? 'disabled' : ''}>
                     ${ctx.candidates.length === 0 ? '<option value="">候选池暂空</option>' : ctx.candidates.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} · 能力${fmtBp(c.ability_bp)} · 「${escapeHtml(c.trait_hint)}」</option>`).join('')}
@@ -977,7 +1020,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                   <strong class="v2-serif" style="font-size:15px;color:${isFief ? '#e9d5ff' : '#7dd3fc'}">
                     ${isFief ? `🛡 世袭封地 · ${escapeHtml(houseObj?.name || '贵族领地')}` : `📜 流官辖区 · 总督 ${escapeHtml(govObj?.name || '')}`}
                   </strong>
-                  <div style="font-size:12px;color:#f6e3b4;margin-top:3px">${escapeHtml(p.last_ai_note || (isFief ? '🏰 贵族 AI 自主规划封地建设与民税' : '📜 总督 AI 自主执行辖区征税与营建'))}</div>
+                  <div style="font-size:12px;color:#f6e3b4;margin-top:3px">${escapeHtml(p.last_ai_note || (isFief ? '🏰 贵族 AI 自主制定封地行业税与地方产业保护' : '📜 总督 AI 自主执行辖区征税与市政营建'))}</div>
                 </div>
               </div>
               <div class="v2-row" style="gap:7px">
@@ -991,40 +1034,152 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
         ` : ''}
 
         ${!isOp ? `
-          <div class="v2-card"><div class="v2-empty">🚧 「${escapeHtml(p.name)}」尚在 ${escapeHtml(stg.label)}，完工投产后即可扩建区划、修建工厂与分封治理。</div></div>
+          <div class="v2-card"><div class="v2-empty">🚧 「${escapeHtml(p.name)}」尚在 ${escapeHtml(stg.label)}，建城完工后将自动孕育 8 家独立星球行业公司并纳入帝国统一市场。</div></div>
         ` : `
-          <!-- 4 Core Planetary Districts -->
-          <div class="v2-choice-deck">
-            <div class="v2-choice-section-title">
-              <span>🏗 基础区划地块 (${num(p.used_districts)} / ${num(p.max_districts, 12)})</span>
-              <div class="v2-row" style="gap:6px;font-size:11.5px">
-                <span class="v2-pill ${num(econ.net_food) < 0 ? 'v2-pill-danger' : 'v2-pill-good'}">🌾 粮 ${num(econ.net_food) >= 0 ? '+' : ''}${fmt(econ.net_food, 0)}</span>
-                <span class="v2-pill ${num(econ.net_energy) < 0 ? 'v2-pill-danger' : 'v2-pill-cyan'}">⚡ 能 ${num(econ.net_energy) >= 0 ? '+' : ''}${fmt(econ.net_energy, 0)}</span>
-                <span class="v2-pill ${num(econ.net_consumer) < 0 ? 'v2-pill-danger' : ''}">🛍 消 ${num(econ.net_consumer) >= 0 ? '+' : ''}${fmt(econ.net_consumer, 0)}</span>
-                ${(econ.shortage_tags || []).map((t) => `<span class="v2-wax-seal">⚠ ${escapeHtml(t)}</span>`).join('')}
+          <!-- Continuous Natural Endowment Ceilings & Urban Consumption Tax Bar -->
+          <div class="v2-grid-2">
+            <div class="v2-card" style="padding:12px 14px">
+              <div class="v2-between" style="margin-bottom:8px">
+                <strong class="v2-serif" style="color:#f6e3b4">🌍 自然资源储备上限与品位（边际递减约束）</strong>
+                <span class="v2-pill v2-pill-cyan">👥 民工 ${fmt(econ.labor_available, 0)} · 岗 ${fmt(econ.jobs_total, 0)}</span>
+              </div>
+              <div class="v2-endow-grid">
+                <div class="v2-endow-box">
+                  <div class="v2-between" style="font-size:11px"><span>⛏ 矿产储量</span><strong class="v2-mono v2-gold">${minPct}% · ${(num(endow.mineral_grade_bp, 10000) / 10000).toFixed(2)}x</strong></div>
+                  <div class="v2-bar" style="margin:4px 0"><div class="v2-bar-fill is-gold" style="width:${minPct}%"></div></div>
+                  <div class="v2-mono v2-muted" style="font-size:10px">余 ${fmt(minRem, 0)} / ${fmt(minRec, 0)} · 峰 ${fmt(endow.mineral_flow_cap, 0)}/月</div>
+                </div>
+                <div class="v2-endow-box">
+                  <div class="v2-between" style="font-size:11px"><span>💨 稀有气储量</span><strong class="v2-mono v2-purple">${gasPct}% · ${(num(endow.rare_gas_grade_bp, 10000) / 10000).toFixed(2)}x</strong></div>
+                  <div class="v2-bar" style="margin:4px 0"><div class="v2-bar-fill" style="width:${gasPct}%;background:#c084fc"></div></div>
+                  <div class="v2-mono v2-muted" style="font-size:10px">余 ${fmt(gasRem, 0)} / ${fmt(gasRec, 0)} · 峰 ${fmt(endow.rare_gas_flow_cap, 0)}/月</div>
+                </div>
+                <div class="v2-endow-box">
+                  <div class="v2-between" style="font-size:11px"><span>⚡ 能源承载上限</span><strong class="v2-mono v2-cyan">${fmt(endow.energy_flow_cap, 0)}/月</strong></div>
+                  <div class="v2-mono v2-muted" style="font-size:10.5px;margin-top:4px">品位 ${(num(endow.energy_grade_bp, 10000) / 10000).toFixed(2)}x · 可再生上限</div>
+                </div>
+                <div class="v2-endow-box">
+                  <div class="v2-between" style="font-size:11px"><span>🌾 生态农业上限</span><strong class="v2-mono v2-good">${fmt(endow.agri_flow_cap, 0)}/月</strong></div>
+                  <div class="v2-mono v2-muted" style="font-size:10.5px;margin-top:4px">品位 ${(num(endow.agri_grade_bp, 10000) / 10000).toFixed(2)}x · 可再生上限</div>
+                </div>
               </div>
             </div>
-            <div class="v2-district-grid">
-              ${ctx.districtCatalog.map((ds) => {
-                const cnt = num(districts[ds.kind], 0);
-                const pips = Array.from({ length: Math.min(cnt, 10) }, () => '<span class="v2-district-pip"></span>').join('');
-                const canBuild = !isFief && num(p.used_districts) < num(p.max_districts, 12) && queue.length < 3;
+
+            <!-- City Consumption Tax & Local Industry Protection Policy -->
+            <div class="v2-card" style="padding:12px 14px;display:flex;flex-direction:column;gap:9px">
+              <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                <strong class="v2-serif" style="color:#f6e3b4">🏙 城市消费税 &amp; 🛡 地方产业保护政策</strong>
+                <span class="v2-pill ${shieldOn ? 'v2-wax-seal' : ''}">${shieldOn ? '🛡 反恶意收购保护中' : '市场自由并购'}</span>
+              </div>
+              <div class="v2-between" style="padding:7px 9px;border-radius:7px;background:rgba(212,168,79,0.08);border:1px solid rgba(212,168,79,0.24);flex-wrap:wrap;gap:6px">
+                <div style="font-size:11.5px">
+                  居民薪资 <b class="v2-mono">${fmt(econ.household_wage_income, 1)}</b> · 消费 <b class="v2-mono">${fmt(econ.city_consumption_spend, 1)}</b> → 税入 <b class="v2-mono v2-good">+${fmt(econ.city_consumption_tax, 1)} Cr/月</b>
+                </div>
+                <div class="v2-row" style="gap:4px">
+                  <button type="button" class="v2-btn v2-btn-sm" ${isFief || cityTaxBp <= 0 ? 'disabled' : ''} data-city-tax="${escapeHtml(p.id)}" data-bp="${Math.max(0, cityTaxBp - 200)}">−2%</button>
+                  <strong class="v2-mono v2-gold" style="min-width:44px;text-align:center">${(cityTaxBp / 100).toFixed(0)}%</strong>
+                  <button type="button" class="v2-btn v2-btn-sm" ${isFief || cityTaxBp >= 2500 ? 'disabled' : ''} data-city-tax="${escapeHtml(p.id)}" data-bp="${Math.min(2500, cityTaxBp + 200)}">＋2%</button>
+                </div>
+              </div>
+              <div class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11.5px">
+                <span class="v2-muted">跨星壁垒:</span>
+                ${[0, 500, 1000, 1500].map((bp) => `
+                  <button type="button" class="v2-btn v2-btn-sm ${num(policy.import_barrier_bp) === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                    ${isFief ? 'disabled' : ''}
+                    data-local-policy="${escapeHtml(p.id)}"
+                    data-barrier="${bp}"
+                    data-pref="${num(policy.local_preference_bp, 0)}"
+                    data-shield="${shieldOn ? 'true' : 'false'}"
+                    data-focus-sec="${escapeHtml(policy.protected_sector || '')}">${bp / 100}%</button>
+                `).join('')}
+                <span class="v2-muted" style="margin-left:4px">本地优先:</span>
+                ${[0, 1500, 3000, 4500].map((bp) => `
+                  <button type="button" class="v2-btn v2-btn-sm ${num(policy.local_preference_bp) === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                    ${isFief ? 'disabled' : ''}
+                    data-local-policy="${escapeHtml(p.id)}"
+                    data-barrier="${num(policy.import_barrier_bp, 0)}"
+                    data-pref="${bp}"
+                    data-shield="${shieldOn ? 'true' : 'false'}"
+                    data-focus-sec="${escapeHtml(policy.protected_sector || '')}">${bp / 100}%</button>
+                `).join('')}
+                <button type="button" class="v2-btn v2-btn-sm ${shieldOn ? 'v2-btn-danger' : ''}" style="margin-left:auto"
+                  ${isFief ? 'disabled' : ''}
+                  data-local-policy="${escapeHtml(p.id)}"
+                  data-barrier="${num(policy.import_barrier_bp, 0)}"
+                  data-pref="${num(policy.local_preference_bp, 0)}"
+                  data-shield="${shieldOn ? 'false' : 'true'}"
+                  data-focus-sec="${escapeHtml(policy.protected_sector || '')}">
+                  ${shieldOn ? '🛡 解除反收购令' : '🛡 开启6月反收购令 (35/月)'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 8 Independent Per-Planet Domestic Sector Companies Ledger -->
+          <div class="v2-choice-deck">
+            <div class="v2-choice-section-title">
+              <span>🏭 本星 8 大独立行业公司（自由竞争销量配额 · 单独调税影响利润与扩产 · 可定向资助）</span>
+              <span class="v2-mono v2-muted">企业税总计 <b class="v2-gold">+${fmt(econ.corporate_tax_total, 1)} Cr/月</b></span>
+            </div>
+            <div class="v2-firm-grid">
+              ${firms.map((fm) => {
+                const sec = fm.sector;
+                const taxBp = num(fm.last_tax_rate_bp, 1500);
+                const netP = num(fm.last_net_profit, 0);
+                const shareBp = num(fm.last_sales_share_bp, 0);
+                const utilBp = num(fm.last_utilization_bp, 0);
+                const own = fm.ownership || {};
+                const corpBp = num(own.player_corp_bp, 0);
+                const parentBp = num(own.parent_firm_bp, 0);
+                const isProtected = policy.protected_sector === sec;
+                const ownBadge = corpBp > 5000
+                  ? `<span class="v2-pill v2-pill-cyan">🏭 玩家B控股 ${Math.round(corpBp / 100)}%</span>`
+                  : corpBp > 0
+                    ? `<span class="v2-pill v2-pill-cyan">🏭 玩家B参股 ${Math.round(corpBp / 100)}%</span>`
+                    : parentBp > 0
+                      ? `<span class="v2-pill v2-pill-purple">🏢 跨星集团 ${Math.round(parentBp / 100)}%</span>`
+                      : '<span class="v2-pill">独立民企</span>';
+                const statusCls = fm.suspended || netP < 0 ? 'v2-pill-danger' : utilBp >= 7500 ? 'v2-pill-good' : 'v2-pill-gold';
                 return `
-                  <div class="v2-district-tile">
-                    <div class="v2-between">
-                      <strong style="font-size:14px">${DISTRICT_ICONS[ds.kind] || '🏗'} ${escapeHtml(ds.name)}</strong>
-                      <span class="v2-mono v2-gold" style="font-size:17px;font-weight:800">×${cnt}</span>
+                  <div class="v2-firm-card ${fm.suspended || num(fm.distress_months) >= 2 ? 'is-distressed' : ''}">
+                    <div class="v2-between" style="gap:6px">
+                      <div class="v2-row" style="gap:6px">
+                        <span style="font-size:17px">${SECTOR_ICONS[sec] || '🏭'}</span>
+                        <strong style="font-size:13.5px;color:#f6e3b4">${escapeHtml(fm.name)}</strong>
+                        ${isProtected ? '<span class="v2-pill v2-pill-good" style="font-size:10px">★ 减税-5%</span>' : ''}
+                      </div>
+                      <span class="v2-pill ${statusCls}" style="font-size:10.5px">${escapeHtml(fm.last_status || '运营中')}</span>
                     </div>
-                    <div class="v2-district-pips">${pips || '<span class="v2-muted" style="font-size:11px">未开发</span>'}</div>
-                    <div class="v2-muted" style="font-size:11px">
-                      ${ds.primary_output_res ? `产出 +${ds.primary_output_units} ${escapeHtml(resLabel(ds.primary_output_res))}` : `住房 +${fmt(ds.housing_persons)} · 增建筑槽`}
-                      · 岗 ${ds.jobs_persons}
+
+                    <div class="v2-row" style="gap:5px;flex-wrap:wrap;font-size:10.5px">
+                      ${ownBadge}
+                      ${own.supply_contract_player_corp ? '<span class="v2-pill v2-pill-warn">🔗 40%直供玩家B</span>' : ''}
+                      <span class="v2-pill v2-mono">规模 ${fmt(fm.installed_scale, 1)}</span>
+                      <span class="v2-pill v2-mono">效率 ${Math.round(num(fm.efficiency_bp, 10000) / 100)}%</span>
+                      <span class="v2-pill v2-mono">市占 ${fmtBp(shareBp)}</span>
                     </div>
-                    <div class="v2-between" style="margin-top:auto;padding-top:6px;border-top:1px solid rgba(212,168,79,0.16)">
-                      <span class="v2-mono v2-muted" style="font-size:11px">💰 ${ds.cost_trade} · ${ds.build_months}月</span>
-                      ${isFief ? '<span class="v2-pill" style="font-size:10px">封臣自主</span>' : `
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-build-district="${escapeHtml(ds.kind)}" data-planet="${escapeHtml(p.id)}" ${canBuild ? '' : 'disabled'}>＋ 扩建</button>
-                      `}
+
+                    <div class="v2-firm-metrics v2-mono">
+                      <div><span>资本 / 估值</span><strong>${fmt(fm.capital_stock, 0)} / ${fmt(fm.valuation, 0)}</strong></div>
+                      <div><span>产销 / 雇工</span><strong>${Math.round(utilBp / 100)}% · ${fmt(fm.labor_employed, 0)}人</strong></div>
+                      <div><span>营收 / 成本</span><strong>${fmt(fm.last_revenue, 0)} / ${fmt(fm.last_input_cost, 0)}</strong></div>
+                      <div><span>净利 / 现金</span><strong class="${netP >= 0 ? 'v2-good' : 'v2-danger'}">${netP >= 0 ? '+' : ''}${fmt(netP, 1)} · ${fmt(fm.cash, 0)}</strong></div>
+                    </div>
+
+                    ${fm.last_ma_note ? `<div style="font-size:10.5px;color:#d8b4fe">📌 ${escapeHtml(fm.last_ma_note)}</div>` : ''}
+
+                    <div class="v2-between" style="padding-top:6px;border-top:1px solid rgba(212,168,79,0.18);gap:6px;flex-wrap:wrap">
+                      <div class="v2-row" style="gap:4px">
+                        <span class="v2-muted" style="font-size:11px">行业税</span>
+                        <button type="button" class="v2-btn v2-btn-sm" ${isFief || taxBp <= 0 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sec)}" data-planet="${escapeHtml(p.id)}" data-bp="${Math.max(0, taxBp - 500)}">−5%</button>
+                        <strong class="v2-mono v2-gold" style="min-width:36px;text-align:center">${Math.round(taxBp / 100)}%</strong>
+                        <button type="button" class="v2-btn v2-btn-sm" ${isFief || taxBp >= 4500 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sec)}" data-planet="${escapeHtml(p.id)}" data-bp="${Math.min(4500, taxBp + 500)}">＋5%</button>
+                        <span class="v2-mono v2-good" style="font-size:11px">+${fmt(fm.last_tax_paid, 1)}</span>
+                      </div>
+                      <div class="v2-row" style="gap:4px">
+                        ${!isFief ? `<button type="button" class="v2-btn v2-btn-sm ${isProtected ? 'v2-btn-good' : 'v2-btn-ghost'}" data-local-policy="${escapeHtml(p.id)}" data-barrier="${num(policy.import_barrier_bp, 0)}" data-pref="${num(policy.local_preference_bp, 0)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${isProtected ? '' : escapeHtml(sec)}" title="将该行业设为本星重点减税(-5%)扶持对象">${isProtected ? '✓重点' : '设重点'}</button>` : ''}
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-firm="${escapeHtml(p.id)}" data-sector="${escapeHtml(sec)}" data-amount="250">💰 资助 250</button>
+                      </div>
                     </div>
                   </div>
                 `;
@@ -1032,143 +1187,88 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
             </div>
           </div>
 
-          <!-- Specialized Industrial & Civic Buildings -->
+          <!-- Lord Pure-Credit Spending Deck: Planetary Civic Infrastructure + Empire Palace & Wonders + Player B Subsidy -->
           <div class="v2-choice-deck">
             <div class="v2-choice-section-title">
-              <span>🏭 专精工业与行政建筑槽 (${num(p.used_building_slots)} / ${maxBld} · 扩建城市穹顶解锁更多)</span>
-              ${queue.length > 0 ? `<span class="v2-pill v2-pill-warn">🏗 施工队列 ${queue.length}/3</span>` : ''}
+              <span>🏗 领主纯信用币基建发包（承建商自动在国内市场采购建材施工，拉动企业需求）</span>
+              ${civicQueue.length > 0 ? `<span class="v2-pill v2-pill-warn">🏗 在建 ${civicQueue.length}/2</span>` : ''}
             </div>
-
-            ${queue.length > 0 ? `
-              <div class="v2-row" style="gap:8px;flex-wrap:wrap">
-                ${queue.map((j) => {
-                  const lbl = j.target?.district
-                    ? (ctx.districtCatalog.find((d) => d.kind === j.target.district)?.name || j.target.district)
-                    : (ctx.buildingCatalog.find((b) => b.kind === j.target?.building)?.name || j.target?.building);
-                  return `<span class="v2-pill v2-pill-warn">🏗 建设中：<b>${escapeHtml(lbl)}</b> · 剩 ${j.months_left}/${j.total_months} 月（${escapeHtml(fundedByLabel(j.funded_by))}）</span>`;
+            ${civicQueue.length > 0 ? `
+              <div class="v2-row" style="gap:7px;flex-wrap:wrap">
+                ${civicQueue.map((j) => {
+                  const sp = ctx.civicProjectCatalog.find((x) => x.kind === j.project);
+                  return `<span class="v2-pill v2-pill-warn">🏗 施工中：<b>${escapeHtml(sp?.name || j.project)} Lv.${j.target_level}</b> · 剩 ${j.months_left}/${j.total_months} 月（${escapeHtml(j.funded_by)}）</span>`;
                 }).join('')}
               </div>
             ` : ''}
-
             <div class="v2-bldg-grid">
-              ${buildings.map((bk) => {
-                const bs = ctx.buildingCatalog.find((x) => x.kind === bk) || { name: bk, inputs: [], outputs: [] };
-                const inStr = (bs.inputs || []).map(([r, q]) => `${resShort(r)}-${q}`).join(' ');
-                const outStr = (bs.outputs || []).map(([r, q]) => `${resShort(r)}+${q}`).join(' ');
+              ${ctx.civicProjectCatalog.map((pr) => {
+                const lv = num(civicMap[pr.kind], 0);
+                const maxed = lv >= num(pr.max_level, 3);
                 return `
                   <div class="v2-bldg-slot">
                     <div class="v2-between">
-                      <strong style="font-size:12.5px;color:#f6e3b4">${BUILDING_ICONS[bk] || '🏭'} ${escapeHtml(bs.name)}</strong>
-                      ${!isFief ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:1px 5px" data-demolish-bldg="${escapeHtml(bk)}" data-planet="${escapeHtml(p.id)}" title="拆除">✕</button>` : ''}
+                      <strong style="font-size:12.5px;color:#f6e3b4">${CIVIC_ICONS[pr.kind] || '🏛'} ${escapeHtml(pr.name)}</strong>
+                      <span class="v2-pill v2-pill-gold v2-mono">Lv.${lv}/${pr.max_level}</span>
                     </div>
-                    <div class="v2-mono" style="font-size:10.5px;color:#94a3b8">${inStr || '低耗能'}</div>
-                    <div class="v2-mono" style="font-size:11px;color:#6ee7b7">${outStr || (bk === 'admin_spire' ? '+1直辖/+8%税效' : bk === 'research_academy' ? '+1.2%基建/月' : '+40%征兵/-6%犯罪')}</div>
+                    <div class="v2-muted" style="font-size:11px;line-height:1.35">${escapeHtml(pr.summary)}</div>
+                    <div class="v2-between" style="margin-top:auto;padding-top:6px">
+                      <span class="v2-mono v2-gold" style="font-size:11px">💰 ${pr.cost_trade} Cr · ${pr.build_months}月</span>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-build-civic="${escapeHtml(pr.kind)}" data-planet="${escapeHtml(p.id)}" ${maxed || civicQueue.length >= 2 ? 'disabled' : ''}>${maxed ? '已满级' : '出资兴建'}</button>
+                    </div>
                   </div>
                 `;
               }).join('')}
-              ${Array.from({ length: Math.max(0, maxBld - buildings.length) }, () => `<div class="v2-bldg-slot is-empty"><span class="v2-muted" style="font-size:11px">＋ 空建筑槽</span></div>`).join('')}
             </div>
 
-            ${!isFief ? `
-              <div class="v2-row" style="gap:6px;flex-wrap:wrap">
-                ${ctx.buildingCatalog.map((bs) => {
-                  const canBld = num(p.used_building_slots) < maxBld && queue.length < 3;
-                  const outHint = (bs.outputs || []).map(([r, q]) => `${resShort(r)}+${q}`).join('/');
+            <div class="v2-choice-section-title" style="margin-top:4px">
+              <span>👑 皇室宫殿、星际奇观与国家垄断公司扶持（纯信用币消费）</span>
+              <div class="v2-row" style="gap:6px">
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B公司 500 Cr</button>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-corp="1000">🏭 重金扶持玩家B 1000 Cr</button>
+              </div>
+            </div>
+            <div class="v2-grid-4">
+              ${ctx.wonderCatalog.map((w) => {
+                const prog = wonderByKind.get(w.kind);
+                const done = Boolean(prog?.completed);
+                const building = Boolean(prog && !done);
+                return `
+                  <div class="v2-bldg-slot" style="${done ? 'border-color:#f6dc9b;background:rgba(56,36,24,0.65)' : ''}">
+                    <div class="v2-between">
+                      <strong style="font-size:13px;color:#fae4b0">${WONDER_ICONS[w.kind] || '👑'} ${escapeHtml(w.name)}</strong>
+                      <span class="v2-pill ${done ? 'v2-pill-good' : building ? 'v2-pill-warn' : ''}">${done ? '✓ 已竣工' : building ? `剩 ${prog.months_left} 月` : '未敕建'}</span>
+                    </div>
+                    <div class="v2-muted" style="font-size:11px;line-height:1.35">${escapeHtml(w.summary)}</div>
+                    <div class="v2-between" style="margin-top:auto;padding-top:6px">
+                      <span class="v2-mono v2-gold" style="font-size:11px">💰 ${w.cost_trade} Cr · ${w.build_months}月</span>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-start-wonder="${escapeHtml(w.kind)}" ${done || building ? 'disabled' : ''}>${done ? '荣耀永存' : building ? '施工中' : '敕建工程'}</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+
+          ${deps.length ? `
+            <details class="v2-fold" data-fold-key="planet_io_detail" ${openFoldKeys.has('planet_io_detail') ? 'open' : ''}>
+              <summary>
+                <div class="v2-row"><strong>⛏ 可选矿脉特许开采租约（将富矿发包给玩家B公司直采）</strong><span class="v2-pill">${deps.length} 处矿脉</span></div>
+                <span class="v2-fold-chevron"></span>
+              </summary>
+              <div class="v2-fold-body">
+                ${deps.map((dep) => {
+                  const isAuctioning = ctx.activeAuctionDepositIds.has(dep.id);
                   return `
-                    <button type="button" class="v2-btn v2-btn-sm" data-build-building="${escapeHtml(bs.kind)}" data-planet="${escapeHtml(p.id)}" ${canBld ? '' : 'disabled'} title="${escapeHtml(bs.name)} · 造价 ${bs.cost_trade} · 工期 ${bs.build_months}月">
-                      ${BUILDING_ICONS[bs.kind] || '🏭'} ${escapeHtml(bs.name)} <span class="v2-mono v2-gold">${bs.cost_trade}</span>${outHint ? ` <small class="v2-good">${escapeHtml(outHint)}</small>` : ''}
-                    </button>
+                    <div class="v2-between" style="font-size:12px;padding:5px 8px;border-radius:6px;background:rgba(212,168,79,0.06)">
+                      <span>⛏ <b>${escapeHtml(resLabel(dep.resource_id))}</b> · 品位 ${(num(dep.richness_bp, 10000) / 10000).toFixed(2)}x · 储量 ${fmt(dep.remaining_reserve)}</span>
+                      ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许开采</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">竞标中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}">发包采矿租约</button>`}
+                    </div>
                   `;
                 }).join('')}
               </div>
-            ` : ''}
-          </div>
-
-          <!-- Per-Planet Independent Tax Control -->
-          <div class="v2-card" style="padding:13px 15px">
-            <div class="v2-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
-              <div class="v2-row" style="gap:8px">
-                <strong class="v2-serif" style="color:#f6e3b4">⚖ 单星独立税制 · ${escapeHtml(p.name)}</strong>
-                <span class="v2-pill v2-pill-gold">${isFief ? '封臣自主定税' : taxCfg.use_empire_default ? '沿用帝国默认' : '独立定制税率'}</span>
-                <span class="v2-pill ${num(econ.pop_growth_delta) >= 0 ? 'v2-pill-good' : 'v2-pill-danger'}">人口月增 ${num(econ.pop_growth_delta) >= 0 ? '+' : ''}${num(econ.pop_growth_delta) * 10}</span>
-              </div>
-              ${!isFief ? `
-                <button type="button" class="v2-btn v2-btn-sm ${taxCfg.use_empire_default ? '' : 'v2-btn-primary'}"
-                  data-planet-tax-mode="${escapeHtml(p.id)}"
-                  data-use-default="${taxCfg.use_empire_default ? 'false' : 'true'}"
-                  data-poll="${escapeHtml(effPollTier)}"
-                  data-ind="${num(p.effective_industry_bp ?? taxCfg.industry_tax_bp, 1500)}">
-                  ${taxCfg.use_empire_default ? '⚙ 切换为本星独立税制' : '↩ 恢复沿用帝国默认'}
-                </button>
-              ` : ''}
-            </div>
-
-            <div class="v2-row" style="gap:8px;flex-wrap:wrap;align-items:center">
-              <div class="v2-seg">
-                ${POLL_TIERS.map((t) => `
-                  <button type="button" class="${effPollTier === t.id ? 'is-active' : ''}"
-                    ${isFief ? 'disabled' : ''}
-                    data-planet-tax-poll="${escapeHtml(p.id)}"
-                    data-tier="${t.id}"
-                    data-ind="${num(p.effective_industry_bp ?? taxCfg.industry_tax_bp, 1500)}">
-                    ${t.label} ${t.rate}
-                  </button>
-                `).join('')}
-              </div>
-
-              <div class="v2-row" style="gap:6px;margin-left:6px">
-                <span class="v2-muted" style="font-size:12px">工业增值税：</span>
-                <button type="button" class="v2-btn v2-btn-sm" ${isFief || effIndPct <= 5 ? 'disabled' : ''} data-planet-tax-ind="${escapeHtml(p.id)}" data-poll="${escapeHtml(effPollTier)}" data-ind="${Math.max(500, (effIndPct - 5) * 100)}">−5%</button>
-                <strong class="v2-mono v2-gold" style="min-width:42px;text-align:center">${effIndPct}%</strong>
-                <button type="button" class="v2-btn v2-btn-sm" ${isFief || effIndPct >= 35 ? 'disabled' : ''} data-planet-tax-ind="${escapeHtml(p.id)}" data-poll="${escapeHtml(effPollTier)}" data-ind="${Math.min(3500, (effIndPct + 5) * 100)}">＋5%</button>
-              </div>
-
-              ${!isFief ? `
-                <div class="v2-row" style="gap:5px;margin-left:auto">
-                  ${[
-                    { id: 'consumer_goods', lbl: '消费品税' },
-                    { id: 'food', lbl: '粮税' },
-                    { id: 'luxury_goods', lbl: '奢侈税' },
-                  ].map((cg) => {
-                    const on = planetCons.has(cg.id);
-                    return `<button type="button" class="v2-btn v2-btn-sm ${on ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-cons="${escapeHtml(p.id)}" data-good="${cg.id}" data-poll="${escapeHtml(effPollTier)}" data-ind="${num(p.effective_industry_bp ?? taxCfg.industry_tax_bp, 1500)}">${on ? '✓ ' : ''}${cg.lbl}</button>`;
-                  }).join('')}
-                </div>
-              ` : ''}
-            </div>
-          </div>
-
-          <!-- Collapsible: Local Input/Output Ledger + Optional Secondary Mining Concessions -->
-          <details class="v2-fold" data-fold-key="planet_io_detail" ${openFoldKeys.has('planet_io_detail') ? 'open' : ''}>
-            <summary>
-              <div class="v2-row"><strong>📊 本星月度产销明细 &amp; 矿脉特许租约（可选交垄断公司采矿）</strong><span class="v2-pill">${allFlowGoods.length} 项物资 · ${deps.length} 处矿脉</span></div>
-              <span class="v2-fold-chevron"></span>
-            </summary>
-            <div class="v2-fold-body">
-              <div class="v2-row" style="gap:6px;flex-wrap:wrap">
-                ${allFlowGoods.map((g) => {
-                  const pr = num(econ.production?.[g], 0);
-                  const co = num(econ.consumption?.[g], 0);
-                  const net = pr - co;
-                  return `<span class="v2-pill ${net >= 0 ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">${escapeHtml(resLabel(g))} 产${fmt(pr, 0)} / 耗${fmt(co, 0)} (${net >= 0 ? '+' : ''}${fmt(net, 0)})</span>`;
-                }).join('')}
-              </div>
-              ${deps.length ? `
-                <div class="v2-col" style="gap:5px;padding-top:8px;border-top:1px solid var(--v2-border)">
-                  <div class="v2-muted" style="font-size:11.5px">可选矿脉特许开采租约（将单个矿脉发包给特许垄断公司开采，领主收取首付与矿税，非星球分封）：</div>
-                  ${deps.map((dep) => {
-                    const isAuctioning = ctx.activeAuctionDepositIds.has(dep.id);
-                    return `
-                      <div class="v2-between" style="font-size:12px;padding:5px 8px;border-radius:6px;background:rgba(212,168,79,0.06)">
-                        <span>⛏ <b>${escapeHtml(resLabel(dep.resource_id))}</b> · 品位 ${(num(dep.richness_bp, 10000) / 10000).toFixed(2)}x · 储量 ${fmt(dep.remaining_reserve)}</span>
-                        ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许开采</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">竞标中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}">发包采矿租约</button>`}
-                      </div>
-                    `;
-                  }).join('')}
-                </div>
-              ` : ''}
-            </div>
-          </details>
+            </details>
+          ` : ''}
         `}
       </div>
     `);
@@ -1434,98 +1534,115 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     `);
   }
 
-  // ==================== TAB 3: VICTORIA 3 GRAND EXCHEQUER (VISUAL-FIRST) ====================
+  // ==================== TAB 3: IMPERIAL GRAND EXCHEQUER (PURE-CREDIT TAX & CUSTOMS) ====================
   function renderTreasuryTab(ctx) {
     const fiscal = ctx.fiscal || {};
-    const curPoll = fiscal.poll_tax_tier || 'medium';
-    const consGoods = new Set(Array.isArray(fiscal.consumption_tax_goods) ? fiscal.consumption_tax_goods : []);
     const tariffs = ctx.tariffsByRes || {};
     const bondIssued = num(fiscal.war_bonds_issued ?? ctx.myPolity?.war_bonds_issued, 0);
     const bondCap = num(fiscal.war_bond_cap ?? ctx.myPolity?.war_bond_cap, 10000);
     const bondPct = bondCap > 0 ? Math.min(100, Math.round((bondIssued / bondCap) * 100)) : 0;
+    const empCityTaxBp = num(fiscal.city_consumption_tax_bp, 1000);
+    const sectorTaxMap = fiscal.sector_tax_bp || {};
 
     const statePlanets = ctx.ownedPlanets.filter((p) => {
       const rec = ctx.govPlanetsMap.get(p.id);
       return parseGov(rec || p.governance_mode).mode !== 'revolt';
     });
 
-    const depotItems = [
-      { id: 'energy', icon: '⚡', name: '能源', ref: 200, color: '#38bdf8' },
-      { id: 'food', icon: '🌾', name: '粮食', ref: 200, color: '#34d399' },
-      { id: 'alloys', icon: '🔩', name: '合金', ref: 100, color: '#edcb83' },
-      { id: 'minerals', icon: '⛏', name: '矿物', ref: 300, color: '#c084fc' },
+    const revStreams = [
+      { icon: '🏙', name: '城市消费税月入', val: num(fiscal.last_city_consumption_tax, 0), color: '#34d399' },
+      { icon: '🏭', name: '8类行业公司税月入', val: num(fiscal.last_domestic_corp_tax, 0), color: '#edcb83' },
+      { icon: '🚀', name: '国家垄断公司税分成', val: num(fiscal.last_player_corp_tax, 0), color: '#38bdf8' },
+      { icon: '⚓', name: '跨国海关关税月入', val: num(fiscal.last_monthly_tariff_revenue, 0), color: '#c084fc' },
     ];
-    const taxIcons = { very_low: '🕊', low: '🌿', medium: '⚖', high: '👑', very_high: '🔥' };
 
     morphHtml(stageEl, `
       <div class="v2-chamber-wrap" data-morph-key="tab-treasury">
         ${imperialChamberStageHtml({
           tabId: 'treasury',
           art: LORD_ART.exchequer,
-          kicker: 'GRAND EXCHEQUER · TAXATION & CUSTOMS HOUSE',
+          kicker: 'GRAND EXCHEQUER · PURE-CREDIT TAXATION & CUSTOMS HOUSE',
           title: '⚖ 皇家财政部与海关总署',
-          note: '调节分层税率平衡国库与民心；消费税与进/出口关税矩阵直接影响垄断公司原料成本；官营矿脉可一键挂牌拍卖特许开采权。',
+          note: '领主只管理信用币财政，不直接占有实体物资；在此统一调节帝国默认城市消费税、8大行业公司税率与10种商品跨国关税。星际市场默认关闭，须在「列强外交」探明文明并签署互开市场条约后方开启跨国贸易。',
           noteOpen: openHelpTabs.has('treasury'),
           kpisHtml: `
-            <span class="v2-pill v2-pill-gold">💰 国库 ${fmt(ctx.treasury, 1)}</span>
-            <span class="v2-pill v2-pill-good">税入 +${fmt(fiscal.last_monthly_tax_revenue, 1)}/月</span>
-            <span class="v2-pill v2-pill-cyan">关税 ${num(fiscal.last_monthly_tariff_revenue) >= 0 ? '+' : ''}${fmt(fiscal.last_monthly_tariff_revenue, 1)}</span>
+            <span class="v2-pill v2-pill-gold">💰 皇家国库 ${fmt(ctx.treasury, 1)} Cr</span>
+            <span class="v2-pill v2-pill-good">月税总入 +${fmt(fiscal.last_monthly_tax_revenue, 1)} Cr</span>
+            <span class="v2-pill ${ctx.interstellarMarketOpen ? 'v2-pill-cyan' : 'v2-pill-warn'}">${ctx.interstellarMarketOpen ? `🌐 已互开市场 (${ctx.openMarketPartners.length}国)` : '🔒 星际市场封闭'}</span>
           `,
           bottomHtml: `
             <div class="v2-stage-strip">
-              ${depotItems.map((it) => {
-                const qty = num(ctx.depotTotals[it.id], 0);
-                const pct = Math.min(100, Math.round((qty / it.ref) * 100));
-                return `
-                  <div class="v2-stage-glass">
-                    <div class="v2-between" style="font-size:11.5px;margin-bottom:4px">
-                      <span>${it.icon} ${it.name}储备</span>
-                      <strong class="v2-mono" style="color:${it.color}">${fmt(qty, 0)}</strong>
-                    </div>
-                    <div class="v2-bar"><div class="v2-bar-fill" style="width:${pct}%;background:${it.color}"></div></div>
+              ${revStreams.map((it) => `
+                <div class="v2-stage-glass">
+                  <div class="v2-between" style="font-size:11.5px;margin-bottom:3px">
+                    <span>${it.icon} ${it.name}</span>
                   </div>
-                `;
-              }).join('')}
+                  <strong class="v2-mono" style="font-size:16px;color:${it.color}">${it.val >= 0 ? '+' : ''}${fmt(it.val, 1)} Cr</strong>
+                </div>
+              `).join('')}
             </div>
           `,
         })}
 
-        <!-- Center Visual Player-Choice Deck: Empire Default Tax + 10-Commodity Per-Product Fine Tariff Console -->
+        <!-- Center Visual Player-Choice Deck: Empire Default City Tax + 8-Sector Corporate Tax Matrix -->
         <div class="v2-choice-deck">
           <div class="v2-choice-section-title">
-            <span>👑 帝国默认税率（可在「星球种田」为每颗星单独定制税率）</span>
-            <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="planets">🏛 单星独立税制 →</button>
-          </div>
-          <div class="v2-tax-grid">
-            ${POLL_TIERS.map((t) => `
-              <button type="button" class="v2-tax-tile ${curPoll === t.id ? 'is-active' : ''}" data-set-poll-tax="${t.id}">
-                <span class="v2-tax-tile-icon">${taxIcons[t.id] || '⚖'}</span>
-                <span class="v2-tax-tile-rate">${t.rate}</span>
-                <span class="v2-tax-tile-lbl">${t.label}税率</span>
-                <span class="v2-pill ${t.happy.startsWith('+') ? 'v2-pill-good' : t.happy.startsWith('-') ? 'v2-pill-danger' : ''}" style="font-size:10px">民心 ${t.happy}</span>
-              </button>
-            `).join('')}
+            <span>🏙 帝国默认城市消费税 &amp; 8 大行业公司税率（可在「税政企业」按单星单独覆盖）</span>
+            <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="planets">🏛 单星独立税政 →</button>
           </div>
 
-          <div class="v2-choice-section-title"><span>🍷 帝国消费税印玺 (+10%)</span></div>
-          <div class="v2-seal-grid">
-            ${[
-              { id: 'consumer_goods', icon: '🛍', name: '民用消费品' },
-              { id: 'food', icon: '🌾', name: '战略粮食' },
-              { id: 'luxury_goods', icon: '💎', name: '贵族奢侈品' },
-            ].map((g) => {
-              const on = consGoods.has(g.id);
-              return `
-                <button type="button" class="v2-seal-tile ${on ? 'is-active' : ''}" data-toggle-cons="${g.id}" data-enabled="${on ? 'false' : 'true'}">
-                  <div class="v2-row" style="gap:9px">
-                    <span style="font-size:20px">${g.icon}</span>
-                    <strong>${g.name}</strong>
+          <div class="v2-card" style="padding:12px 14px">
+            <div class="v2-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+              <div class="v2-row" style="gap:8px">
+                <strong style="color:#f6e3b4">🏙 帝国默认城市消费税</strong>
+                <span class="v2-muted" style="font-size:12px">对居民生活与奢侈消费征收信用币税，过高抑制民心与人口增长</span>
+              </div>
+              <div class="v2-row" style="gap:5px">
+                <button type="button" class="v2-btn v2-btn-sm" ${empCityTaxBp <= 0 ? 'disabled' : ''} data-city-tax="" data-bp="${Math.max(0, empCityTaxBp - 200)}">−2%</button>
+                <strong class="v2-mono v2-gold" style="min-width:46px;text-align:center;font-size:15px">${(empCityTaxBp / 100).toFixed(0)}%</strong>
+                <button type="button" class="v2-btn v2-btn-sm" ${empCityTaxBp >= 2500 ? 'disabled' : ''} data-city-tax="" data-bp="${Math.min(2500, empCityTaxBp + 200)}">＋2%</button>
+              </div>
+            </div>
+
+            <div class="v2-grid-4">
+              ${ctx.sectorCatalog.map((sc) => {
+                const bp = num(sectorTaxMap[sc.sector] ?? sc.default_tax_bp, 1500);
+                return `
+                  <div class="v2-endow-box">
+                    <div class="v2-between" style="margin-bottom:6px">
+                      <strong style="font-size:12.5px;color:#f6e3b4">${SECTOR_ICONS[sc.sector] || '🏭'} ${escapeHtml(sc.name)}</strong>
+                      <span class="v2-mono v2-gold" style="font-size:14px;font-weight:800">${Math.round(bp / 100)}%</span>
+                    </div>
+                    <div class="v2-between" style="gap:4px">
+                      <button type="button" class="v2-btn v2-btn-sm" style="flex:1" ${bp <= 0 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sc.sector)}" data-planet="" data-bp="${Math.max(0, bp - 500)}">−5% 减税</button>
+                      <button type="button" class="v2-btn v2-btn-sm" style="flex:1" ${bp >= 4500 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sc.sector)}" data-planet="" data-bp="${Math.min(4500, bp + 500)}">＋5% 加税</button>
+                    </div>
                   </div>
-                  <span class="${on ? 'v2-wax-seal' : 'v2-pill'}">${on ? '✓ 已开征' : '未征收'}</span>
-                </button>
-              `;
-            }).join('')}
+                `;
+              }).join('')}
+            </div>
           </div>
+
+          <!-- Interstellar Market Diplomatic Gate Banner -->
+          ${ctx.interstellarMarketOpen ? `
+            <div class="v2-card" style="padding:11px 14px;border-color:rgba(56,189,248,0.45)">
+              <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+                <div class="v2-row" style="gap:8px">
+                  <strong style="color:#7dd3fc">🌐 星际市场已开放 · 互开市场条约伙伴：</strong>
+                  ${ctx.openMarketPartners.map((pt) => `<span class="v2-pill v2-pill-cyan">🤝 ${escapeHtml(pt.polity_name)}</span>`).join('')}
+                </div>
+                <button type="button" class="v2-btn v2-btn-sm" data-jump-tab="diplomacy">🌐 管理互开市场条约 →</button>
+              </div>
+            </div>
+          ` : `
+            <div class="v2-domain-alert" style="border-color:rgba(245,158,11,0.55);background:linear-gradient(135deg,rgba(120,53,15,0.34),rgba(20,14,28,0.92))">
+              <div>
+                <strong style="color:#fde68a;font-size:13.5px">🔒 星际市场尚未开启（当前为国内产业闭环自循环）</strong>
+                <div class="v2-muted" style="font-size:12px;margin-top:2px">请先在星图探明其他星际文明，并在「列强外交」签署「互开市场条约」后，国内与国家垄断公司方可开展跨国进出口贸易。下方可预先设定各商品关税壁垒。</div>
+              </div>
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-jump-tab="diplomacy">🌐 前往列强外交 →</button>
+            </div>
+          `}
 
           <!-- Fine-Grained Per-Commodity Tariff & Embargo Console (All 10 Goods!) -->
           <div class="v2-choice-section-title" style="flex-wrap:wrap;margin-top:4px">
@@ -1557,9 +1674,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                     <div class="v2-row" style="gap:7px">
                       <span style="font-size:17px">${c.icon}</span>
                       <strong>${c.name}</strong>
-                      <span class="v2-pill ${domNet >= 0 ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono" style="font-size:10px">${domNet >= 0 ? `盈余 +${fmt(domNet, 0)}` : `紧缺 ${fmt(domNet, 0)}`}</span>
+                      <span class="v2-pill ${domNet >= 0 ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono" style="font-size:10px">${domNet >= 0 ? `国内盈余 +${fmt(domNet, 0)}` : `国内紧缺 ${fmt(domNet, 0)}`}</span>
                     </div>
-                    <span class="v2-mono" style="font-size:11px">国内 <b class="v2-good">${fmt(pDom, 2)}</b> · 进口到岸 <b class="${landed > pDom ? 'v2-warn' : 'v2-cyan'}">${impEmb ? '禁运' : fmt(landed, 2)}</b></span>
+                    <span class="v2-mono" style="font-size:11px">国内 <b class="v2-good">${fmt(pDom, 2)}</b> · ${ctx.interstellarMarketOpen ? `进口到岸 <b class="${landed > pDom ? 'v2-warn' : 'v2-cyan'}">${impEmb ? '禁运' : fmt(landed, 2)}</b>` : '<span class="v2-muted">外贸未开</span>'}</span>
                   </div>
                   <div class="v2-between" style="font-size:11.5px;gap:6px">
                     <div class="v2-row" style="gap:4px">
@@ -1567,14 +1684,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                       <button type="button" class="v2-btn v2-btn-sm" ${impBp <= -2000 ? 'disabled' : ''} data-fine-tariff="${c.id}" data-imp="${Math.max(-2000, impBp - 1000)}" data-exp="${expBp}" data-imp-emb="${impEmb}" data-exp-emb="${expEmb}">−</button>
                       <strong class="v2-mono ${impBp < 0 ? 'v2-cyan' : impBp >= 2500 ? 'v2-warn' : 'v2-gold'}" style="min-width:42px;text-align:center">${impBp >= 0 ? '+' : ''}${Math.round(impBp / 100)}%</strong>
                       <button type="button" class="v2-btn v2-btn-sm" ${impBp >= 5000 ? 'disabled' : ''} data-fine-tariff="${c.id}" data-imp="${Math.min(5000, impBp + 1000)}" data-exp="${expBp}" data-imp-emb="${impEmb}" data-exp-emb="${expEmb}">＋</button>
-                      <button type="button" class="v2-btn v2-btn-sm ${impEmb ? 'v2-btn-danger' : 'v2-btn-ghost'}" data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${expBp}" data-imp-emb="${!impEmb}" data-exp-emb="${expEmb}" title="禁止公司从国际市场进口此商品">${impEmb ? '🚫禁进' : '禁进'}</button>
+                      <button type="button" class="v2-btn v2-btn-sm ${impEmb ? 'v2-btn-danger' : 'v2-btn-ghost'}" data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${expBp}" data-imp-emb="${!impEmb}" data-exp-emb="${expEmb}" title="禁止公司从星际市场进口此商品">${impEmb ? '🚫禁进' : '禁进'}</button>
                     </div>
                     <div class="v2-row" style="gap:4px">
                       <span class="v2-muted">出口</span>
                       <button type="button" class="v2-btn v2-btn-sm" ${expBp <= -1500 ? 'disabled' : ''} data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${Math.max(-1500, expBp - 1000)}" data-imp-emb="${impEmb}" data-exp-emb="${expEmb}">−</button>
                       <strong class="v2-mono ${expBp < 0 ? 'v2-good' : expBp >= 2500 ? 'v2-warn' : 'v2-gold'}" style="min-width:42px;text-align:center">${expBp >= 0 ? '+' : ''}${Math.round(expBp / 100)}%</strong>
                       <button type="button" class="v2-btn v2-btn-sm" ${expBp >= 5000 ? 'disabled' : ''} data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${Math.min(5000, expBp + 1000)}" data-imp-emb="${impEmb}" data-exp-emb="${expEmb}">＋</button>
-                      <button type="button" class="v2-btn v2-btn-sm ${expEmb ? 'v2-btn-danger' : 'v2-btn-ghost'}" data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${expBp}" data-imp-emb="${impEmb}" data-exp-emb="${!expEmb}" title="禁止此商品流向国际市场">${expEmb ? '🚫禁出' : '禁出'}</button>
+                      <button type="button" class="v2-btn v2-btn-sm ${expEmb ? 'v2-btn-danger' : 'v2-btn-ghost'}" data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${expBp}" data-imp-emb="${impEmb}" data-exp-emb="${!expEmb}" title="禁止此商品流向星际市场">${expEmb ? '🚫禁出' : '禁出'}</button>
                     </div>
                   </div>
                 </div>
@@ -1583,7 +1700,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
           </div>
         </div>
 
-        <!-- Collapsible Secondary Drawers: Optional Mining Concessions, 4-Way Routing & War Bonds -->
+        <!-- Collapsible Secondary Drawers: Optional Mining Concessions & War Bonds / Subsidies -->
         <details class="v2-fold" data-fold-key="treasury_concessions" ${openFoldKeys.has('treasury_concessions') ? 'open' : ''}>
           <summary>
             <div class="v2-row"><strong>⛏ 可选矿脉特许租约（发包公司采矿 · 坐收矿税）</strong><span class="v2-pill">${statePlanets.length} 颗星球</span></div>
@@ -1620,53 +1737,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
           </div>
         </details>
 
-        <details class="v2-fold" data-fold-key="treasury_routing" ${openFoldKeys.has('treasury_routing') ? 'open' : ''}>
-          <summary>
-            <div class="v2-row"><strong>📦 官营星球资源四路配流微调</strong><span class="v2-pill">储运 / 内销 / 外销</span></div>
-            <span class="v2-fold-chevron"></span>
-          </summary>
-          <div class="v2-fold-body">
-            <div class="v2-grid-2">
-              ${statePlanets.map((p) => {
-                const saved = ctx.routingByPlanet[p.id] || {
-                  depot_system_id: ctx.myPolity?.capital_system_id || p.system_id,
-                  store_depot_bp: 2000,
-                  sell_domestic_bp: 6000,
-                  export_intl_bp: 2000,
-                };
-                const draft = routingDrafts.get(p.id) || { ...saved };
-                routingDrafts.set(p.id, draft);
-                const sPct = Math.round(num(draft.store_depot_bp) / 100);
-                const dPct = Math.round(num(draft.sell_domestic_bp) / 100);
-                const ePct = Math.max(0, 100 - sPct - dPct);
-                return `
-                  <div style="padding:11px;border-radius:9px;background:rgba(11,9,16,0.52);border:1px solid rgba(212,168,79,0.24)">
-                    <div class="v2-between" style="margin-bottom:7px">
-                      <strong>${escapeHtml(p.name)}</strong>
-                      <select class="v2-select" data-route-depot="${escapeHtml(p.id)}">
-                        ${ctx.ownedSystems.map((s) => `<option value="${escapeHtml(s.id)}" ${draft.depot_system_id === s.id ? 'selected' : ''}>库：${escapeHtml(s.name)}</option>`).join('')}
-                      </select>
-                    </div>
-                    <div class="v2-stacked-bar" style="margin-bottom:7px">
-                      <div class="v2-stacked-seg" style="width:${sPct}%;background:#d4a84f"></div>
-                      <div class="v2-stacked-seg" style="width:${dPct}%;background:#34d399"></div>
-                      <div class="v2-stacked-seg" style="width:${ePct}%;background:#38bdf8"></div>
-                    </div>
-                    <div class="v2-col" style="gap:5px;font-size:11.5px">
-                      <label class="v2-between"><span>储运 ${sPct}%</span><input type="range" class="v2-range" style="width:140px" min="0" max="100" step="5" value="${sPct}" data-route-slider="store" data-planet="${escapeHtml(p.id)}"></label>
-                      <label class="v2-between"><span>内销 ${dPct}%</span><input type="range" class="v2-range" style="width:140px" min="0" max="100" step="5" value="${dPct}" data-route-slider="domestic" data-planet="${escapeHtml(p.id)}"></label>
-                      <div class="v2-between"><span>外销 ${ePct}%</span><button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-apply-routing="${escapeHtml(p.id)}">应用</button></div>
-                    </div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          </div>
-        </details>
-
         <details class="v2-fold" data-fold-key="treasury_bonds" ${openFoldKeys.has('treasury_bonds') ? 'open' : ''}>
           <summary>
-            <div class="v2-row"><strong>💰 战争债券与对公司科研补贴</strong><span class="v2-pill">债券 ${bondPct}% · 补贴 ${fmt(fiscal.rd_monthly_subsidy, 0)}/月</span></div>
+            <div class="v2-row"><strong>💰 战争债券、垄断公司科研补贴与一次性注资</strong><span class="v2-pill">债券 ${bondPct}% · 科研补贴 ${fmt(fiscal.rd_monthly_subsidy, 0)}/月</span></div>
             <span class="v2-fold-chevron"></span>
           </summary>
           <div class="v2-fold-body">
@@ -1681,6 +1754,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                 <input class="v2-input v2-mono" name="amount" type="number" min="0" step="any" value="${Math.round(num(fiscal.rd_monthly_subsidy, 0))}" style="width:88px">
                 <button type="submit" class="v2-btn v2-btn-sm">调整补贴</button>
               </form>
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B公司 500 Cr</button>
             </div>
           </div>
         </details>
@@ -2197,7 +2271,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                     <div class="v2-row" style="padding-top:8px;border-top:1px solid rgba(212,168,79,0.2)">
                       ${dip.key !== 'war' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-diplomacy="declare_war" data-target="${escapeHtml(p.id)}">⚔ 宣战</button>` : ''}
                       ${dip.key === 'war' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-diplomacy="offer_peace" data-target="${escapeHtml(p.id)}">🕊 议和</button>` : ''}
-                      ${dip.key === 'peace' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-diplomacy="trade_pact" data-target="${escapeHtml(p.id)}">🤝 通商</button>` : ''}
+                      ${dip.key === 'peace' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-diplomacy="open_market" data-target="${escapeHtml(p.id)}">🤝 互开市场条约</button>` : ''}
+                      ${dip.key === 'trade_pact' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-diplomacy="close_market" data-target="${escapeHtml(p.id)}">🔒 关闭星际市场</button>` : ''}
                     </div>
                   </div>
                 `;
@@ -2233,6 +2308,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     if (activeTab === 'planets') renderPlanetsTab(ctx);
     else if (activeTab === 'court') renderCourtTab(ctx);
     else if (activeTab === 'treasury') renderTreasuryTab(ctx);
+    else if (activeTab === 'prices') {
+      morphHtml(stageEl, renderMarketPricesHtml({
+        role: 'lord',
+        markets: ctx.markets,
+        catFilter: pricesCategoryFilter,
+      }));
+    }
     else if (activeTab === 'warroom') renderWarroomTab(ctx);
     else if (activeTab === 'charter') renderCharterTab(ctx);
     else if (activeTab === 'diplomacy') renderDiplomacyTab(ctx);
@@ -2353,6 +2435,17 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
       renderCurrentTab(true);
       return;
     }
+    if (btn.dataset.pricesCat) {
+      pricesCategoryFilter = btn.dataset.pricesCat;
+      renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.pricesGoto) {
+      if (btn.dataset.pricesCatJump) tariffCategoryFilter = btn.dataset.pricesCatJump;
+      activeTab = btn.dataset.pricesGoto;
+      renderCurrentTab(true);
+      return;
+    }
     if (btn.dataset.buildDistrict) {
       sendCmd?.({
         type: 'build_planet_district',
@@ -2382,6 +2475,65 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
         type: 'invest_planet',
         planet_id: btn.dataset.investPlanet,
         amount: Math.max(50, num(btn.dataset.amount, 300)),
+      });
+      return;
+    }
+    if (btn.dataset.sectorTax) {
+      sendCmd?.({
+        type: 'set_sector_tax',
+        sector: btn.dataset.sectorTax,
+        tax_bp: Math.round(num(btn.dataset.bp, 1500)),
+        planet_id: btn.dataset.planet ? btn.dataset.planet : null,
+      });
+      return;
+    }
+    if (btn.dataset.cityTax !== undefined) {
+      sendCmd?.({
+        type: 'set_city_consumption_tax',
+        tax_bp: Math.round(num(btn.dataset.bp, 1000)),
+        planet_id: btn.dataset.cityTax ? btn.dataset.cityTax : null,
+      });
+      return;
+    }
+    if (btn.dataset.subsidizeFirm) {
+      sendCmd?.({
+        type: 'subsidize_firm',
+        planet_id: btn.dataset.subsidizeFirm,
+        sector: btn.dataset.sector,
+        amount: Math.max(50, num(btn.dataset.amount, 250)),
+      });
+      return;
+    }
+    if (btn.dataset.subsidizeCorp) {
+      sendCmd?.({
+        type: 'subsidize_player_corp',
+        amount: Math.max(50, num(btn.dataset.subsidizeCorp, 500)),
+      });
+      return;
+    }
+    if (btn.dataset.buildCivic) {
+      sendCmd?.({
+        type: 'build_imperial_project',
+        planet_id: btn.dataset.planet,
+        project: btn.dataset.buildCivic,
+      });
+      return;
+    }
+    if (btn.dataset.startWonder) {
+      sendCmd?.({
+        type: 'start_empire_wonder',
+        wonder: btn.dataset.startWonder,
+      });
+      return;
+    }
+    if (btn.dataset.localPolicy) {
+      sendCmd?.({
+        type: 'set_local_industry_policy',
+        planet_id: btn.dataset.localPolicy,
+        import_barrier_bp: Math.round(num(btn.dataset.barrier, 0)),
+        local_preference_bp: Math.round(num(btn.dataset.pref, 0)),
+        enable_anti_takeover: btn.dataset.shield === 'true',
+        protected_sector: btn.dataset.focusSec ? btn.dataset.focusSec : null,
       });
       return;
     }

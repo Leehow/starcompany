@@ -125,18 +125,27 @@ fn make_market_book() -> MarketBook {
     let mut base_prices = BTreeMap::new();
     let mut monthly_supply = BTreeMap::new();
     let mut monthly_demand = BTreeMap::new();
+    let mut last_monthly_supply = BTreeMap::new();
+    let mut last_monthly_demand = BTreeMap::new();
+    let mut price_history = BTreeMap::new();
     for &(res, base_raw) in CORE_RESOURCES {
         let key = res.to_string();
         prices.insert(key.clone(), Milli(base_raw));
         base_prices.insert(key.clone(), Milli(base_raw));
         monthly_supply.insert(key.clone(), Milli::ZERO);
-        monthly_demand.insert(key, Milli::ZERO);
+        monthly_demand.insert(key.clone(), Milli::ZERO);
+        last_monthly_supply.insert(key.clone(), Milli::ZERO);
+        last_monthly_demand.insert(key.clone(), Milli::ZERO);
+        price_history.insert(key, vec![Milli(base_raw)]);
     }
     MarketBook {
         prices,
         base_prices,
         monthly_supply,
         monthly_demand,
+        last_monthly_supply,
+        last_monthly_demand,
+        price_history,
     }
 }
 
@@ -168,7 +177,29 @@ pub fn tariff_bp_for_policy(cfg: &V2RulesConfig, policy: TariffPolicy, is_import
     }
 }
 
-/// Compute pure-integer international Trade Gate shipping cost per unit for `polity_id`.
+/// Return deterministic sorted list of civilizations that currently have an active
+/// mutual Open-Market treaty (`DiplomaticState::TradePact`) with `polity_id`.
+/// Empty at game start (`2200.01.01`) — interstellar trade stays locked until First Contact + Treaty!
+pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
+    let Some(pol) = world.polities.get(polity_id) else {
+        return Vec::new();
+    };
+    pol.diplomacy
+        .iter()
+        .filter_map(|(other, state)| {
+            if matches!(state, DiplomaticState::TradePact)
+                && world.polities.get(other).is_some_and(|p| !p.defeated)
+            {
+                Some(other.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Compute pure-integer interstellar shipping cost per unit for `polity_id`
+/// (discounted -15%/lv by Capital `OrbitalTradeHub` civic infrastructure).
 fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
     let per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(0);
     let Some(polity) = world.polities.get(polity_id) else {
@@ -183,12 +214,24 @@ fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
     if cap_blockaded {
         return Milli(per_hop * 4);
     }
-    let has_trade_pact = polity
-        .diplomacy
-        .values()
-        .any(|d| matches!(d, DiplomaticState::TradePact));
-    let hops = if has_trade_pact { 1 } else { 2 };
-    Milli(per_hop * hops)
+    let hub_lv = world
+        .galaxy
+        .planets
+        .get(&polity.capital_planet_id)
+        .map(|p| {
+            crate::v2::planetary::civic_project_level(
+                &p.dev,
+                crate::v2::types::ImperialProjectKind::OrbitalTradeHub,
+            ) as i64
+        })
+        .unwrap_or(0);
+    let discount_bp = (10_000 - hub_lv * 1_500).clamp(5_500, 10_000);
+    let hops = if !open_market_partners(world, polity_id).is_empty() {
+        1
+    } else {
+        2
+    };
+    Milli(per_hop * hops).mul_bp(discount_bp)
 }
 
 pub fn domestic_price(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
@@ -211,9 +254,57 @@ pub fn international_price(world: &WorldV2, res: &str) -> Milli {
         .unwrap_or_else(|| default_base_price(res))
 }
 
-/// Landed unit price when importing `res` from the International Market into `polity_id`:
+/// Bilateral landed unit import price from a specific open-market partner civilization.
+pub fn partner_import_quote(
+    world: &WorldV2,
+    host_pid: &str,
+    partner_pid: &str,
+    res: &str,
+) -> (Milli, Milli, Milli) {
+    let p_partner = domestic_price(world, partner_pid, res);
+    let import_bp = world
+        .polities
+        .get(host_pid)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .map(|t| t.import_bp)
+        .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
+    let tariff_signed = p_partner.mul_bp(import_bp as i64);
+    let shipping = intl_shipping_cost(world, host_pid);
+    let total = (p_partner + tariff_signed + shipping).max(Milli(100));
+    (total, tariff_signed, shipping)
+}
+
+/// Bilateral net unit export proceeds to a specific open-market partner civilization.
+pub fn partner_export_quote(
+    world: &WorldV2,
+    host_pid: &str,
+    partner_pid: &str,
+    res: &str,
+) -> (Milli, Milli, Milli) {
+    let p_partner = domestic_price(world, partner_pid, res);
+    let export_bp = world
+        .polities
+        .get(host_pid)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .map(|t| t.export_bp)
+        .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
+    let tariff_signed = p_partner.mul_bp(export_bp as i64);
+    let shipping = intl_shipping_cost(world, host_pid);
+    let net = (p_partner - tariff_signed - shipping).max(Milli(100));
+    (net, tariff_signed, shipping)
+}
+
+/// Landed unit price when importing `res` via best open-market partner (or reference quote when closed):
 /// returns `(total_landed, tariff_signed, shipping)`.
 pub fn effective_import_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
+    let partners = open_market_partners(world, polity_id);
+    if let Some(best) = partners
+        .iter()
+        .map(|p| partner_import_quote(world, polity_id, p, res))
+        .min_by_key(|q| q.0.raw())
+    {
+        return best;
+    }
     let p_intl = international_price(world, res);
     let import_bp = world
         .polities
@@ -227,10 +318,17 @@ pub fn effective_import_quote(world: &WorldV2, polity_id: &str, res: &str) -> (M
     (total, tariff_signed, shipping)
 }
 
-/// Net unit proceeds when exporting `res` from `polity_id` to the International Market:
+/// Net unit proceeds when exporting `res` via best open-market partner (or reference quote when closed):
 /// returns `(net_proceeds, tariff_signed, shipping)`.
-/// Positive `tariff_signed` is an export tax deducted from seller; negative is an export rebate.
 pub fn effective_export_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
+    let partners = open_market_partners(world, polity_id);
+    if let Some(best) = partners
+        .iter()
+        .map(|p| partner_export_quote(world, polity_id, p, res))
+        .max_by_key(|q| q.0.raw())
+    {
+        return best;
+    }
     let p_intl = international_price(world, res);
     let export_bp = world
         .polities
@@ -274,10 +372,23 @@ pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
         };
         let (eff_tier, _, ind_tax_bp, cons_goods) =
             crate::v2::planetary::effective_planet_tax(world, polity_id, &pl_snap);
+        let city_tax_bp =
+            crate::v2::planetary::effective_city_consumption_tax_bp(world, polity_id, &pl_snap)
+                as i32;
         let tier_idx = poll_tax_index(eff_tier);
-        let tax_happy_delta = world.rules_cfg.poll_tax_happiness_bp[tier_idx];
+        let tax_happy_delta = world.rules_cfg.poll_tax_happiness_bp[tier_idx]
+            - ((city_tax_bp - 1_000) / 2);
         let ind_happy_delta = -(((ind_tax_bp as i32) - 1_500) / 4);
         let ctax_happy_delta = -250 * (cons_goods.len() as i32);
+        let palace_bonus = if crate::v2::planetary::has_completed_wonder(
+            world,
+            polity_id,
+            crate::v2::types::EmpireWonderKind::ImperialPalace,
+        ) {
+            800
+        } else {
+            0
+        };
 
         let blockaded = world
             .galaxy
@@ -304,13 +415,13 @@ pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
             0
         };
 
-        let spires = crate::v2::planetary::count_building(
+        let spires = crate::v2::planetary::civic_project_level(
             &pl_snap.dev,
-            crate::v2::types::PlanetBuildingKind::AdminSpire,
+            crate::v2::types::ImperialProjectKind::AdminSpire,
         ) as i32;
-        let forts = crate::v2::planetary::count_building(
+        let forts = crate::v2::planetary::civic_project_level(
             &pl_snap.dev,
-            crate::v2::types::PlanetBuildingKind::PlanetaryFortress,
+            crate::v2::types::ImperialProjectKind::PlanetaryFortress,
         ) as i32;
         let shortage_pen = if pl_snap
             .dev
@@ -333,13 +444,16 @@ pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
                 + war_delta
                 + blockade_delta
                 + infra_bonus
+                + palace_bonus / 2
                 + shortage_pen)
                 .clamp(1_500, 9_800);
             let crime = ((7_500 - happy).max(0) / 3 + 350 + over_domain_crime
                 - spires * 400
                 - forts * 600)
                 .clamp(50, 5_500);
-            let stability = (happy - crime / 2 + 600 + spires * 500 + forts * 300).clamp(1_800, 9_800);
+            let stability =
+                (happy - crime / 2 + 600 + palace_bonus + spires * 500 + forts * 300)
+                    .clamp(1_800, 9_800);
             pl.happiness_bp = happy;
             pl.crime_bp = crime;
             pl.stability_bp = stability;
@@ -569,9 +683,13 @@ pub fn execute_corp_market_trade(
     if qty.raw() <= 0 {
         return Err(CoreError::InvalidAction("交易数量必须大于 0".into()));
     }
-    if market != "domestic" && market != "international" {
+    let market_norm = market.trim().to_ascii_lowercase();
+    let explicit_partner = market_norm
+        .strip_prefix("partner:")
+        .map(str::to_string);
+    if market_norm != "domestic" && market_norm != "international" && explicit_partner.is_none() {
         return Err(CoreError::InvalidAction(format!(
-            "无效市场类型: `{market}`（应为 domestic 或 international）"
+            "无效市场类型: `{market}`（应为 domestic、international 或 partner:<polity_id>）"
         )));
     }
     if side != "buy" && side != "sell" {
@@ -599,34 +717,51 @@ pub fn execute_corp_market_trade(
     let corp_acc = AccountId::Corp(corp_id.to_string());
     let polity_acc = AccountId::Polity(host_pid.clone());
     let hh_acc = AccountId::Households(host_pid.clone());
+    let corp_pool_acc = AccountId::DomesticCorpPool(host_pid.clone());
     let corp_owner = OwnerId::Corp(corp_id.to_string());
     let mkt_owner = OwnerId::Market(host_pid.clone());
     let hq_loc = LocationId::System(hq_sys_id);
     let cap_loc = LocationId::System(cap_sys_id);
     let item = ItemKey::resource(res);
 
-    if market == "domestic" {
+    if market_norm == "domestic" {
         let price = domestic_price(world, &host_pid, res);
         let gross = mul_milli(qty, price).max(Milli(1));
 
         if side == "buy" {
-            world.ledger.transfer(
-                corp_acc,
-                hh_acc,
-                gross,
-                format!("国内市场采购 {res} x{}", fmt_milli(qty)),
+            // Player B buys physical goods strictly from real domestic planetary firms' `output_inventory`
+            // (or buffered `OwnerId::Market` stock) via the single unified `execute_domestic_fill` primitive!
+            // ZERO phantom commodities; real revenue flows directly into each selling `AccountId::DomesticFirm`!
+            let cap_pid = world
+                .polities
+                .get(&host_pid)
+                .map(|p| p.capital_planet_id.clone())
+                .unwrap_or_default();
+            let corp_cash = world.ledger.balance(&corp_acc);
+            if corp_cash.raw() <= 0 {
+                return Err(CoreError::InvalidAction("公司账户现金不足".into()));
+            }
+            let fill = crate::v2::corporate_market::execute_domestic_fill(
+                world,
+                &host_pid,
+                &cap_pid,
+                &corp_acc,
+                res,
+                qty,
+                corp_cash,
+                false,
                 None,
+                true,
             )?;
-            let mkt_avail = world.assets.total_owner_stock(&mkt_owner, res);
-            if mkt_avail.raw() > 0 {
-                let take = mkt_avail.min(qty);
-                let _ = world
-                    .assets
-                    .consume_any_location(&mkt_owner, &cap_loc, &item, take);
+            if fill.qty_filled.raw() <= 0 {
+                return Err(CoreError::InvalidAction(format!(
+                    "国内市场当前「{}」可售企业现货库存不足或余额不够（请等待国内企业月结产货或扩产/签署互开市场进口）",
+                    resource_zh(res)
+                )));
             }
             world
                 .assets
-                .add_stock(corp_owner, hq_loc, item, None, qty)?;
+                .add_stock(corp_owner, hq_loc, item, None, fill.qty_filled)?;
             let book = world
                 .markets
                 .domestic
@@ -635,32 +770,50 @@ pub fn execute_corp_market_trade(
             *book
                 .monthly_demand
                 .entry(res.to_string())
-                .or_insert(Milli::ZERO) += qty;
+                .or_insert(Milli::ZERO) += fill.qty_filled;
             if let Some(corp) = world.corps.get_mut(corp_id) {
-                corp.monthly_cogs_acc += gross;
+                corp.monthly_cogs_acc += fill.total_spent;
             }
             return Ok(format!(
-                "国内市场买入 {res} {} 单位（零关税），支付 {} 贸易额",
-                fmt_milli(qty),
-                fmt_milli(gross)
+                "国内市场向各星实体企业买入「{}」{} 单位（零关税），支付 {} 信用币",
+                resource_zh(res),
+                fmt_milli(fill.qty_filled),
+                fmt_milli(fill.total_spent)
             ));
         } else {
-            // Sell to domestic market
+            // Sell to domestic market (paid from DomesticCorpPool, falling back to Households if tight)
             let have = world.assets.total_owner_stock(&corp_owner, res);
             if have.raw() < qty.raw() {
                 return Err(CoreError::InvalidAction(format!(
-                    "公司库存不足：{res} 仅有 {}，欲售 {}",
+                    "公司库存不足：{} 仅有 {}，欲售 {}",
+                    resource_zh(res),
                     fmt_milli(have),
                     fmt_milli(qty)
                 )));
             }
-            world.ledger.transfer(
-                hh_acc,
-                corp_acc,
-                gross,
-                format!("国内市场出售 {res} x{}", fmt_milli(qty)),
-                None,
-            )?;
+            let pool_bal = world.ledger.balance(&corp_pool_acc);
+            let from_pool = gross.min(pool_bal);
+            let rem = gross - from_pool;
+            let mut postings = Vec::new();
+            if from_pool.raw() > 0 {
+                postings.push(Posting {
+                    from: corp_pool_acc.clone(),
+                    to: corp_acc.clone(),
+                    amount: from_pool,
+                    reason: format!("国内产业市场出售 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    external_kind: None,
+                });
+            }
+            if rem.raw() > 0 {
+                postings.push(Posting {
+                    from: hh_acc.clone(),
+                    to: corp_acc.clone(),
+                    amount: rem,
+                    reason: format!("国内市场居民承接 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    external_kind: None,
+                });
+            }
+            world.ledger.commit_batch(postings)?;
             world
                 .assets
                 .consume_any_location(&corp_owner, &hq_loc, &item, qty)?;
@@ -680,14 +833,49 @@ pub fn execute_corp_market_trade(
                 corp.monthly_revenue_acc += gross;
             }
             return Ok(format!(
-                "国内市场售出 {res} {} 单位（零关税），实收 {} 贸易额",
+                "国内市场售出「{}」{} 单位（零关税），实收 {} 信用币",
+                resource_zh(res),
                 fmt_milli(qty),
                 fmt_milli(gross)
             ));
         }
     }
 
-    // International Market via External TradeGate + Atomic Tariff/Subsidy Settlement + Embargo Check
+    // Diplomatic Open-Market Gate: interstellar trading is CLOSED until First Contact + Mutual Open-Market Treaty!
+    let partners = open_market_partners(world, &host_pid);
+    if partners.is_empty() {
+        return Err(CoreError::InvalidAction(
+            "星际市场尚未开启：请先在星图探明其他文明并在「列强外交」签署『互开市场条约』后方可进行跨星际贸易！".into(),
+        ));
+    }
+    let partner_pid = if let Some(req_p) = explicit_partner {
+        if !partners.contains(&req_p) {
+            return Err(CoreError::InvalidAction(format!(
+                "尚未与文明 {req_p} 签署互开市场条约，禁止跨国交易"
+            )));
+        }
+        req_p
+    } else if side == "buy" {
+        partners
+            .iter()
+            .min_by_key(|p| partner_import_quote(world, &host_pid, p, res).0.raw())
+            .cloned()
+            .unwrap()
+    } else {
+        partners
+            .iter()
+            .max_by_key(|p| partner_export_quote(world, &host_pid, p, res).0.raw())
+            .cloned()
+            .unwrap()
+    };
+    let partner_name = world
+        .polities
+        .get(&partner_pid)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| partner_pid.clone());
+    let partner_pool_acc = AccountId::DomesticCorpPool(partner_pid.clone());
+
+    // Bilateral Interstellar Trade + Atomic Tariff/Subsidy Settlement + Embargo Check
     let tariff_cfg = world
         .polities
         .get(&host_pid)
@@ -696,7 +884,7 @@ pub fn execute_corp_market_trade(
         .unwrap_or_default();
     if side == "buy" && tariff_cfg.import_embargo {
         return Err(CoreError::InvalidAction(format!(
-            "帝国海关已对「{}」实施国际进口禁运，请转向国内市场采购或自建矿权产线",
+            "帝国海关已对「{}」实施星际进口禁运，请转向国内市场采购",
             resource_zh(res)
         )));
     }
@@ -706,19 +894,18 @@ pub fn execute_corp_market_trade(
             resource_zh(res)
         )));
     }
-    let p_intl = international_price(world, res);
+    let p_partner = domestic_price(world, &partner_pid, res);
     if side == "buy" {
         let (_total_unit, tariff_unit_signed, shipping_unit) =
-            effective_import_quote(world, &host_pid, res);
-        let base_total = mul_milli(qty, p_intl);
+            partner_import_quote(world, &host_pid, &partner_pid, res);
+        let base_total = mul_milli(qty, p_partner);
         let ship_total = mul_milli(qty, shipping_unit);
-        let external_leg = (base_total + ship_total).max(Milli(1));
+        let partner_leg = (base_total + ship_total).max(Milli(1));
         let tariff_total = mul_milli(qty, tariff_unit_signed);
 
         let mut postings = Vec::new();
         let mut net_tariff_polity = Milli::ZERO;
         if tariff_total.raw() < 0 {
-            // Import subsidy: Polity -> Corp (clamped to Polity treasury), placed BEFORE External payment!
             let sub_want = Milli(-tariff_total.raw());
             let sub_actual = sub_want.min(world.ledger.balance(&polity_acc));
             if sub_actual.raw() > 0 {
@@ -726,32 +913,32 @@ pub fn execute_corp_market_trade(
                     from: polity_acc.clone(),
                     to: corp_acc.clone(),
                     amount: sub_actual,
-                    reason: format!("进口补贴 {res} x{}", fmt_milli(qty)),
+                    reason: format!("进口补贴 {} x{}", resource_zh(res), fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = -sub_actual;
             }
             postings.push(Posting {
                 from: corp_acc.clone(),
-                to: AccountId::External,
-                amount: external_leg,
-                reason: format!("国际市场进口 {res} x{}", fmt_milli(qty)),
-                external_kind: Some(ExternalTxKind::TradeGate),
+                to: partner_pool_acc.clone(),
+                amount: partner_leg,
+                reason: format!("从「{partner_name}」星际进口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                external_kind: None,
             });
         } else {
             postings.push(Posting {
                 from: corp_acc.clone(),
-                to: AccountId::External,
-                amount: external_leg,
-                reason: format!("国际市场进口 {res} x{}", fmt_milli(qty)),
-                external_kind: Some(ExternalTxKind::TradeGate),
+                to: partner_pool_acc.clone(),
+                amount: partner_leg,
+                reason: format!("从「{partner_name}」星际进口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                external_kind: None,
             });
             if tariff_total.raw() > 0 {
                 postings.push(Posting {
                     from: corp_acc.clone(),
                     to: polity_acc.clone(),
                     amount: tariff_total,
-                    reason: format!("进口关税 {res} x{}", fmt_milli(qty)),
+                    reason: format!("星际进口关税 {} x{}", resource_zh(res), fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = tariff_total;
@@ -761,13 +948,19 @@ pub fn execute_corp_market_trade(
         world
             .assets
             .add_stock(corp_owner, hq_loc, item, None, qty)?;
+        if let Some(p_book) = world.markets.domestic.get_mut(&partner_pid) {
+            *p_book
+                .monthly_demand
+                .entry(res.to_string())
+                .or_insert(Milli::ZERO) += qty;
+        }
         *world
             .markets
             .international
             .monthly_demand
             .entry(res.to_string())
             .or_insert(Milli::ZERO) += qty;
-        let net_corp_cost = (external_leg + net_tariff_polity).max(Milli::ZERO);
+        let net_corp_cost = (partner_leg + net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_cogs_acc += net_corp_cost;
         }
@@ -779,45 +972,62 @@ pub fn execute_corp_market_trade(
             }
         }
         Ok(format!(
-            "国际市场进口 {res} {} 单位：货款+运费 {}，关税/补贴 {}，净支出 {}",
+            "从「{partner_name}」星际进口「{}」{} 单位：货款+运费 {}，关税/补贴 {}，净支出 {}",
+            resource_zh(res),
             fmt_milli(qty),
-            fmt_milli(external_leg),
+            fmt_milli(partner_leg),
             fmt_milli(net_tariff_polity),
             fmt_milli(net_corp_cost)
         ))
     } else {
-        // Export to International Market
+        // Export to Open-Market Partner Civilization
         let have = world.assets.total_owner_stock(&corp_owner, res);
         if have.raw() < qty.raw() {
             return Err(CoreError::InvalidAction(format!(
-                "公司库存不足：{res} 仅有 {}，欲出口 {}",
+                "公司库存不足：{} 仅有 {}，欲出口 {}",
+                resource_zh(res),
                 fmt_milli(have),
                 fmt_milli(qty)
             )));
         }
         let (_net_unit, tariff_unit_signed, shipping_unit) =
-            effective_export_quote(world, &host_pid, res);
-        let gross_intl = mul_milli(qty, p_intl);
+            partner_export_quote(world, &host_pid, &partner_pid, res);
+        let gross_partner = mul_milli(qty, p_partner);
         let ship_total = mul_milli(qty, shipping_unit);
-        let external_proceeds = gross_intl.saturating_sub(ship_total).max(Milli(1));
+        let partner_proceeds = gross_partner.saturating_sub(ship_total).max(Milli(1));
         let tariff_total = mul_milli(qty, tariff_unit_signed);
 
-        let mut postings = vec![Posting {
-            from: AccountId::External,
-            to: corp_acc.clone(),
-            amount: external_proceeds,
-            reason: format!("国际市场出口 {res} x{}", fmt_milli(qty)),
-            external_kind: Some(ExternalTxKind::TradeGate),
-        }];
+        let partner_bal = world.ledger.balance(&partner_pool_acc);
+        let from_partner = partner_proceeds.min(partner_bal);
+        let bridge_rem = partner_proceeds - from_partner;
+        let mut postings = Vec::new();
+        if from_partner.raw() > 0 {
+            postings.push(Posting {
+                from: partner_pool_acc.clone(),
+                to: corp_acc.clone(),
+                amount: from_partner,
+                reason: format!("向「{partner_name}」星际出口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                external_kind: None,
+            });
+        }
+        if bridge_rem.raw() > 0 {
+            postings.push(Posting {
+                from: AccountId::External,
+                to: corp_acc.clone(),
+                amount: bridge_rem,
+                reason: format!("跨星区清算桥接出口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                external_kind: Some(ExternalTxKind::TradeGate),
+            });
+        }
         let mut net_tariff_polity = Milli::ZERO;
         if tariff_total.raw() > 0 {
-            let tax = tariff_total.min(external_proceeds);
+            let tax = tariff_total.min(partner_proceeds);
             if tax.raw() > 0 {
                 postings.push(Posting {
                     from: corp_acc.clone(),
                     to: polity_acc.clone(),
                     amount: tax,
-                    reason: format!("出口关税 {res} x{}", fmt_milli(qty)),
+                    reason: format!("星际出口关税 {} x{}", resource_zh(res), fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = tax;
@@ -830,7 +1040,7 @@ pub fn execute_corp_market_trade(
                     from: polity_acc.clone(),
                     to: corp_acc.clone(),
                     amount: rebate_actual,
-                    reason: format!("出口退税补贴 {res} x{}", fmt_milli(qty)),
+                    reason: format!("星际出口退税补贴 {} x{}", resource_zh(res), fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = -rebate_actual;
@@ -840,13 +1050,19 @@ pub fn execute_corp_market_trade(
         world
             .assets
             .consume_any_location(&corp_owner, &hq_loc, &item, qty)?;
+        if let Some(p_book) = world.markets.domestic.get_mut(&partner_pid) {
+            *p_book
+                .monthly_supply
+                .entry(res.to_string())
+                .or_insert(Milli::ZERO) += qty;
+        }
         *world
             .markets
             .international
             .monthly_supply
             .entry(res.to_string())
             .or_insert(Milli::ZERO) += qty;
-        let net_corp_rev = (external_proceeds - net_tariff_polity).max(Milli::ZERO);
+        let net_corp_rev = (partner_proceeds - net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_revenue_acc += net_corp_rev;
         }
@@ -858,9 +1074,10 @@ pub fn execute_corp_market_trade(
             }
         }
         Ok(format!(
-            "国际市场出口 {res} {} 单位：毛外汇 {}，关税/退税 {}，净入账 {}",
+            "向「{partner_name}」星际出口「{}」{} 单位：毛外汇 {}，关税/退税 {}，净入账 {}",
+            resource_zh(res),
             fmt_milli(qty),
-            fmt_milli(external_proceeds),
+            fmt_milli(partner_proceeds),
             fmt_milli(net_tariff_polity),
             fmt_milli(net_corp_rev)
         ))
@@ -995,14 +1212,16 @@ pub fn settle_planetary_routing_and_production(
                 } else {
                     Milli::ZERO
                 };
-                // Honor per-commodity export embargo: redirect blocked exports into Domestic Market!
+                // Honor diplomatic open-market gate & per-commodity export embargo:
+                // if no open-market partner exists or commodity is embargoed, keep 100% inside Domestic Market!
                 let exp_embargo = polity
                     .fiscal
                     .tariffs
                     .get(&dep.resource_id)
                     .map(|t| t.export_embargo)
                     .unwrap_or(false);
-                if exp_embargo && q_intl.raw() > 0 {
+                let has_open_intl = !open_market_partners(world, &pid).is_empty();
+                if (!has_open_intl || exp_embargo) && q_intl.raw() > 0 {
                     q_dom += q_intl;
                     q_intl = Milli::ZERO;
                 }
@@ -1137,20 +1356,18 @@ fn clear_market_book(
             continue;
         }
         let cur = book.prices.get(&res).copied().unwrap_or(base);
-        let sup = (book
+        let raw_sup = book
             .monthly_supply
             .get(&res)
             .copied()
-            .unwrap_or(Milli::ZERO)
-            .raw() as i128)
-            + depth;
-        let dem = (book
+            .unwrap_or(Milli::ZERO);
+        let raw_dem = book
             .monthly_demand
             .get(&res)
             .copied()
-            .unwrap_or(Milli::ZERO)
-            .raw() as i128)
-            + depth;
+            .unwrap_or(Milli::ZERO);
+        let sup = (raw_sup.raw() as i128) + depth;
+        let dem = (raw_dem.raw() as i128) + depth;
 
         // ratio_bp = dem / sup in basis points, clamped [5000, 20000]
         let ratio_bp = ((dem * 10_000) / sup.max(1)).clamp(5_000, 20_000) as i64;
@@ -1173,6 +1390,17 @@ fn clear_market_book(
         next = next.max(hard_min).min(hard_max);
 
         book.prices.insert(res.clone(), next);
+        book.last_monthly_supply.insert(res.clone(), raw_sup);
+        book.last_monthly_demand.insert(res.clone(), raw_dem);
+        let hist = book.price_history.entry(res.clone()).or_default();
+        if hist.is_empty() {
+            hist.push(cur);
+        }
+        hist.push(next);
+        if hist.len() > 12 {
+            let drop_n = hist.len() - 12;
+            hist.drain(0..drop_n);
+        }
         book.monthly_supply.insert(res.clone(), Milli::ZERO);
         book.monthly_demand.insert(res, Milli::ZERO);
     }
@@ -1493,6 +1721,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 None,
             )?;
             if let Some(p) = world.polities.get_mut(&host_pid) {
+                p.last_player_corp_tax += tax_paid;
                 p.last_monthly_tax_revenue += tax_paid;
             }
         }
@@ -1516,6 +1745,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 None,
             )?;
             if let Some(p) = world.polities.get_mut(&host_pid) {
+                p.last_player_corp_tax += div_paid;
                 p.last_monthly_tax_revenue += div_paid;
             }
         }
@@ -1715,9 +1945,13 @@ mod tests {
                 pop_pools: BTreeMap::new(),
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(1_000),
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::ZERO,
                 current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::ZERO,
+                wonders: BTreeMap::new(),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
                 defeated: false,
@@ -1813,11 +2047,51 @@ mod tests {
         )
         .unwrap();
 
-        let (imp_min, tar_min, _ship) = effective_import_quote(&w, "empire_0", "minerals");
+        // Day-0 Interstellar Market MUST be strictly locked before signing an Open Market treaty!
+        assert!(open_market_partners(&w, "empire_0").is_empty());
+        assert!(execute_corp_market_trade(
+            &mut w,
+            "corp_0",
+            "international",
+            "buy",
+            "minerals",
+            Milli::from_int(10),
+        )
+        .is_err());
+
+        // Add a second discovered civilization `empire_1` and sign bilateral `open_market` treaty!
+        let p1 = "empire_1".to_string();
+        let mut pol1 = w.polities["empire_0"].clone();
+        pol1.id = p1.clone();
+        pol1.name = "邻邦星盟".into();
+        pol1.is_player_lord = false;
+        pol1.diplomacy.insert("empire_0".into(), DiplomaticState::TradePact);
+        w.polities.insert(p1.clone(), pol1);
+        w.polities
+            .get_mut("empire_0")
+            .unwrap()
+            .diplomacy
+            .insert(p1.clone(), DiplomaticState::TradePact);
+        w.markets
+            .domestic
+            .insert(p1.clone(), make_market_book());
+        w.ledger
+            .transfer(
+                AccountId::External,
+                AccountId::DomesticCorpPool(p1.clone()),
+                Milli::from_int(8_000),
+                "genesis_partner_pool",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        assert_eq!(open_market_partners(&w, "empire_0"), vec!["empire_1".to_string()]);
+
+        let (imp_min, tar_min, _ship) =
+            partner_import_quote(&w, "empire_0", "empire_1", "minerals");
         assert_eq!(tar_min, Milli(600)); // 30% of 2.000
         assert!(imp_min.raw() > 2_600);
 
-        let (_imp_al, tar_al, _) = effective_import_quote(&w, "empire_0", "alloys");
+        let (_imp_al, tar_al, _) = partner_import_quote(&w, "empire_0", "empire_1", "alloys");
         assert_eq!(tar_al, Milli(-550)); // -10% of 5.500
 
         let pol_before = w.ledger.balance(&AccountId::Polity("empire_0".into()));

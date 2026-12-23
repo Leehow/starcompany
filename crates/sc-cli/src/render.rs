@@ -120,7 +120,7 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
         let lim = i(pol, "/direct_domain_limit");
         let over_flag = if used > lim { " [OVER DOMAIN LIMIT!]" } else { "" };
         out.push_str(&format!(
-            "[LORD] {} ({}) | treasury={:.1} | domain={}/{}{} | systems={} | planets={} | pop={} | warships={} | tax={:.1}/m | tariff={:.1}/m\n",
+            "[LORD] {} ({}) | credits={:.1} | domain={}/{}{} | systems={} | planets={} | pop={} | warships={} | city_tax={:.1}/m | corp_tax={:.1}/m | tariff={:.1}/m\n",
             s(pol, "/name"),
             s(pol, "/id"),
             f(pol, "/treasury"),
@@ -131,7 +131,8 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
             i(pol, "/operational_planet_count"),
             i(pol, "/total_population") * 10,
             i(pol, "/warship_count"),
-            f(view, "/fiscal/last_monthly_tax_revenue"),
+            f(view, "/fiscal/last_city_consumption_tax"),
+            f(view, "/fiscal/last_domestic_corp_tax"),
             f(view, "/fiscal/last_monthly_tariff_revenue"),
         ));
     }
@@ -263,55 +264,109 @@ fn render_map(out: &mut String, view: &Value) {
 
 fn render_planets(out: &mut String, view: &Value) {
     let my_id = find_player_polity(view).map(|p| s(p, "/id")).unwrap_or("");
-    out.push_str("[PLANETS]\n");
+    out.push_str("[PLANETS · PURE-CREDIT FISCAL TAX & 8-SECTOR DOMESTIC FIRMS]\n");
     for p in collect_all_planets(view) {
         let owner = p.get("owner_polity").and_then(Value::as_str).unwrap_or("");
         let stg = stage_str(p.get("stage").unwrap_or(&Value::Null));
         if owner != my_id && !(b(p, "/habitable") && stg == "claimed") {
             continue;
         }
-        let bldgs: Vec<&str> = p
-            .get("buildings")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        let civic_str: Vec<String> = p
+            .get("civic_projects")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let lv = v.as_i64().unwrap_or(0);
+                        if lv > 0 { Some(format!("{k}:Lv{lv}")) } else { None }
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        let dist_map = p.get("districts").and_then(Value::as_object);
-        let d_city = dist_map.and_then(|m| m.get("city")).and_then(Value::as_i64).unwrap_or(0);
-        let d_mine = dist_map.and_then(|m| m.get("mining")).and_then(Value::as_i64).unwrap_or(0);
-        let d_en = dist_map.and_then(|m| m.get("energy")).and_then(Value::as_i64).unwrap_or(0);
-        let d_ag = dist_map.and_then(|m| m.get("agri")).and_then(Value::as_i64).unwrap_or(0);
         out.push_str(&format!(
-            "  {} ({}) sys={} stage={} hab={} gov={} eff={} admin_est={:.1}\n    gdp={:.1}/m pop={} housing={:.0} emp={} stability={} crime={} focus={}\n    districts({}/{}): city={} mining={} energy={} agri={}\n    buildings({}/{}): [{}] queue={}\n    tax: default={} poll={} ind={} ai_note=\"{}\"\n",
+            "  {} ({}) sys={} stage={} gov={} eff={} admin_est={:.1}Cr | wage={:.1}Cr/100w\n    endowment: min_rem={:.0}/{:.0}(g={}) gas_rem={:.0}/{:.0}(g={}) en_cap={:.0} food_cap={:.0}\n    local_policy: barrier={} pref={} anti_takeover={} focus_rebate={}\n    city_tax_rate={} spend={:.1}Cr -> city_tax={:.1}Cr/m | corp_tax_total={:.1}Cr/m | gdp={:.1}Cr/m | pop={} stability={}\n    civic=[{}] civic_queue={} ai_note=\"{}\"\n",
             s(p, "/id"),
             s(p, "/name"),
             s(p, "/system_id"),
             stg,
-            b(p, "/habitable"),
             s(p, "/governance_mode"),
             fmt_bp(i(p, "/direct_rule_eff_bp")),
             f(p, "/direct_rule_admin_est"),
+            f(p, "/local_wage_milli"),
+            (f(p, "/endowment/mineral_recoverable") - f(p, "/endowment/mineral_extracted")).max(0.0),
+            f(p, "/endowment/mineral_recoverable"),
+            fmt_bp(i(p, "/endowment/mineral_grade_bp")),
+            (f(p, "/endowment/rare_gas_recoverable") - f(p, "/endowment/rare_gas_extracted")).max(0.0),
+            f(p, "/endowment/rare_gas_recoverable"),
+            fmt_bp(i(p, "/endowment/rare_gas_grade_bp")),
+            f(p, "/endowment/energy_flow_cap"),
+            f(p, "/endowment/agri_flow_cap"),
+            fmt_bp(i(p, "/industry_policy/import_barrier_bp")),
+            fmt_bp(i(p, "/industry_policy/local_preference_bp")),
+            b(p, "/anti_takeover_active"),
+            p.pointer("/industry_policy/protected_sector")
+                .and_then(Value::as_str)
+                .unwrap_or("none"),
+            fmt_bp(i(p, "/effective_city_consumption_tax_bp")),
+            f(p, "/economy/city_consumption_spend"),
+            f(p, "/economy/city_consumption_tax"),
+            f(p, "/economy/corporate_tax_total"),
             f(p, "/economy/monthly_gdp"),
             i(p, "/population") * 10,
-            f(p, "/economy/housing_cap"),
-            fmt_bp(i(p, "/economy/employment_bp")),
             fmt_bp(i(p, "/stability_bp")),
-            fmt_bp(i(p, "/crime_bp")),
-            s(p, "/focus"),
-            i(p, "/used_districts"),
-            i(p, "/max_districts"),
-            d_city,
-            d_mine,
-            d_en,
-            d_ag,
-            i(p, "/used_building_slots"),
-            i(p, "/max_building_slots"),
-            bldgs.join(","),
-            p.get("queue").and_then(Value::as_array).map_or(0, Vec::len),
-            b(p, "/tax/use_empire_default"),
-            s(p, "/effective_poll_tier"),
-            fmt_bp(i(p, "/effective_industry_bp")),
+            civic_str.join(", "),
+            p.get("civic_queue").and_then(Value::as_array).map_or(0, Vec::len),
             s(p, "/last_ai_note"),
         ));
+        if let Some(firms) = p.get("firms").and_then(Value::as_array) {
+            for fm in firms {
+                let corp_bp = i(fm, "/ownership/player_corp_bp");
+                let parent_bp = i(fm, "/ownership/parent_firm_bp");
+                let own_tag = if corp_bp > 5000 {
+                    format!("B控股{}%", corp_bp / 100)
+                } else if corp_bp > 0 {
+                    format!("B参股{}%", corp_bp / 100)
+                } else if parent_bp > 0 {
+                    format!("集团控股{}%", parent_bp / 100)
+                } else {
+                    "独立".to_string()
+                };
+                out.push_str(&format!(
+                    "      [{:<14}] {} ({}) scale={:.1} eff={} cap={:.0} val={:.0} | share={} util={} | rev={:.1} cost={:.1} tax({})={:.1} net={:+.1} cash={:.0} | {} [{}]\n",
+                    s(fm, "/sector"),
+                    s(fm, "/name"),
+                    s(fm, "/id"),
+                    f(fm, "/installed_scale"),
+                    fmt_bp(i(fm, "/efficiency_bp")),
+                    f(fm, "/capital_stock"),
+                    f(fm, "/valuation"),
+                    fmt_bp(i(fm, "/last_sales_share_bp")),
+                    fmt_bp(i(fm, "/last_utilization_bp")),
+                    f(fm, "/last_revenue"),
+                    f(fm, "/last_input_cost"),
+                    fmt_bp(i(fm, "/last_tax_rate_bp")),
+                    f(fm, "/last_tax_paid"),
+                    f(fm, "/last_net_profit"),
+                    f(fm, "/cash"),
+                    s(fm, "/last_status"),
+                    own_tag,
+                ));
+            }
+        }
+    }
+    if let Some(wonders) = view.pointer("/fiscal/wonders").and_then(Value::as_array) {
+        if !wonders.is_empty() {
+            out.push_str("  [EMPIRE WONDERS]\n");
+            for w in wonders {
+                out.push_str(&format!(
+                    "    {} completed={} months_left={}/{}\n",
+                    s(w, "/kind"),
+                    b(w, "/completed"),
+                    i(w, "/months_left"),
+                    i(w, "/total_months"),
+                ));
+            }
+        }
     }
 }
 
@@ -364,34 +419,125 @@ fn render_court(out: &mut String, view: &Value) {
 }
 
 fn render_markets(out: &mut String, view: &Value) {
+    let intl_open = b(view, "/markets/interstellar_market_open");
+    let partners: Vec<String> = view
+        .pointer("/markets/open_market_partners")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| format!("{}({})", s(p, "/polity_name"), s(p, "/polity_id")))
+                .collect()
+        })
+        .unwrap_or_default();
     out.push_str(&format!(
-        "[FISCAL & 10-COMMODITY MARKETS] default_poll_tax={} rd_subsidy={:.1}/m\n",
-        s(view, "/fiscal/poll_tax_tier"),
+        "[DOMESTIC & INTERSTELLAR MARKETS] city_tax={} rd_subsidy={:.1}/m | interstellar={} partners=[{}]\n",
+        fmt_bp(i(view, "/fiscal/city_consumption_tax_bp")),
         f(view, "/fiscal/rd_monthly_subsidy"),
+        if intl_open { "OPEN" } else { "CLOSED (sign open_market treaty first)" },
+        if partners.is_empty() { "none".to_string() } else { partners.join(", ") },
     ));
     let tariffs = view.pointer("/fiscal/tariffs").and_then(Value::as_array);
     if let Some(rows) = view.pointer("/markets/rows").and_then(Value::as_array) {
         for r in rows {
             let rid = s(r, "/resource_id");
             let t_row = tariffs.and_then(|arr| arr.iter().find(|t| s(t, "/resource_id") == rid));
-            let imp_bp = t_row.map(|t| i(t, "/import_bp")).unwrap_or(0);
-            let exp_bp = t_row.map(|t| i(t, "/export_bp")).unwrap_or(0);
+            let imp_bp = if r.pointer("/import_tariff_bp").is_some() {
+                i(r, "/import_tariff_bp")
+            } else {
+                t_row.map(|t| i(t, "/import_bp")).unwrap_or(0)
+            };
+            let exp_bp = if r.pointer("/export_tariff_bp").is_some() {
+                i(r, "/export_tariff_bp")
+            } else {
+                t_row.map(|t| i(t, "/export_bp")).unwrap_or(0)
+            };
             let imp_emb = if b(r, "/import_embargo") { "EMBARGO" } else { "" };
             let exp_emb = if b(r, "/export_embargo") { "EMBARGO" } else { "" };
+            let chg_bp = i(r, "/domestic_change_bp");
+            let chg_str = format!("{:+.1}%", chg_bp as f64 / 100.0);
+            let min_ask_str = if r.pointer("/cheapest_firm_ask").is_some_and(|v| !v.is_null()) {
+                format!("min_ask={:.2}({})", f(r, "/cheapest_firm_ask"), s(r, "/cheapest_firm_name"))
+            } else {
+                "min_ask=n/a".to_string()
+            };
+            let intl_str = if intl_open {
+                let spread_bp = i(r, "/dom_vs_intl_spread_bp");
+                format!(
+                    "intl={:.2} (spread={:+.1}%) | imp={} (landed={:.2} {}) | exp={} (net={:.2} {})",
+                    f(r, "/international_price"),
+                    spread_bp as f64 / 100.0,
+                    fmt_bp(imp_bp),
+                    f(r, "/corp_landed_import_price"),
+                    imp_emb,
+                    fmt_bp(exp_bp),
+                    f(r, "/corp_net_export_price"),
+                    exp_emb,
+                )
+            } else {
+                format!(
+                    "interstellar=CLOSED | tariff_preset imp={} exp={} {}",
+                    fmt_bp(imp_bp),
+                    fmt_bp(exp_bp),
+                    if !imp_emb.is_empty() || !exp_emb.is_empty() { "[EMBARGO]" } else { "" }
+                )
+            };
             out.push_str(&format!(
-                "  {:<16} cat={:<10} dom={:.2} intl={:.2} net={:+.1} | imp={} (landed={:.2} {}) | exp={} (net={:.2} {})\n",
+                "  {:<16} cat={:<10} dom={:.2}({:>6}) sup={:.0}/dem={:.0} net={:+.1} stock={:.0} {} | {intl_str}\n",
                 rid,
                 s(r, "/category"),
                 f(r, "/domestic_price"),
-                f(r, "/international_price"),
+                chg_str,
+                f(r, "/domestic_supply"),
+                f(r, "/domestic_demand"),
                 f(r, "/domestic_net"),
-                fmt_bp(imp_bp),
-                f(r, "/corp_landed_import_price"),
-                imp_emb,
-                fmt_bp(exp_bp),
-                f(r, "/corp_net_export_price"),
-                exp_emb,
+                f(r, "/domestic_firm_stock"),
+                min_ask_str,
             ));
+        }
+    }
+    if intl_open {
+        if let Some(p_arr) = view.pointer("/markets/open_market_partners").and_then(Value::as_array) {
+            if !p_arr.is_empty() {
+                out.push_str("  [BILATERAL OPEN-MARKET PARTNER QUOTES]\n");
+                for p in p_arr {
+                    let pname = s(p, "/polity_name");
+                    let pid = s(p, "/polity_id");
+                    let sample_prices: Vec<String> = ["minerals", "energy", "alloys", "composites", "consumer_goods", "luxury_goods"]
+                        .iter()
+                        .filter_map(|res| {
+                            p.pointer(&format!("/prices/{res}"))
+                                .and_then(Value::as_f64)
+                                .map(|v| format!("{res}={v:.2}"))
+                        })
+                        .collect();
+                    out.push_str(&format!("    {pname} ({pid}): {}\n", sample_prices.join(" ")));
+                }
+            }
+        }
+    }
+    if let Some(firms) = view.pointer("/markets/domestic_firms").and_then(Value::as_array) {
+        if !firms.is_empty() {
+            out.push_str(&format!("  [DOMESTIC COMPETING FIRMS ({}) — Equity / Direct Supply]\n", firms.len()));
+            for fm in firms.iter().take(24) {
+                let shield = if b(fm, "/anti_takeover_active") { " [SHIELD]" } else { "" };
+                let supply = if b(fm, "/supply_contract_player_corp") { " [DIRECT-40%]" } else { "" };
+                out.push_str(&format!(
+                    "    {} ({} @ {}) sec={} ask={:.2} cost={:.2} share={} val={:.0} B_stake={} parent={}{}{} | {}\n",
+                    s(fm, "/firm_id"),
+                    s(fm, "/name"),
+                    s(fm, "/planet_name"),
+                    s(fm, "/sector"),
+                    f(fm, "/ask_price"),
+                    f(fm, "/unit_cost"),
+                    fmt_bp(i(fm, "/sales_share_bp")),
+                    f(fm, "/valuation"),
+                    fmt_bp(i(fm, "/player_corp_bp")),
+                    fmt_bp(i(fm, "/parent_firm_bp")),
+                    shield,
+                    supply,
+                    s(fm, "/status"),
+                ));
+            }
         }
     }
 }

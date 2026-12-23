@@ -84,7 +84,7 @@ pub fn new_world_v2(
         // via deep-space survey -> claim -> colonize (Stellaris frontier progression).
         let settled_planets = vec![(cap_pid.clone(), cap_sid.clone(), 2400_i64, 0_u32)];
 
-        // Genesis treasury + households funding (SFC I1/I2 compliant!)
+        // Genesis pure-Credit treasury + households + domestic corporate working capital pool (SFC I1/I2 compliant!)
         let start_treasury = if is_player {
             Milli::from_int(6_500)
         } else {
@@ -100,28 +100,41 @@ pub fn new_world_v2(
         ledger.transfer(
             AccountId::External,
             AccountId::Households(pid.clone()),
-            Milli::from_int(8_000),
+            Milli::from_int(14_000),
             "genesis_households",
             Some(ExternalTxKind::Genesis),
         )?;
+        ledger.transfer(
+            AccountId::External,
+            AccountId::DomesticCorpPool(pid.clone()),
+            Milli::from_int(3_500),
+            "genesis_domestic_corp_pool",
+            Some(ExternalTxKind::Genesis),
+        )?;
 
-        // Starting strategic depot stocks at capital
+        // Sovereign holds ZERO raw resources: starter industrial & consumer inventory belongs to the Domestic Market!
         for (res, amt) in [
-            ("minerals", 180),
-            ("energy", 220),
-            ("food", 200),
-            ("alloys", 90),
+            ("minerals", 260),
+            ("energy", 300),
+            ("food", 240),
+            ("rare_gas", 90),
+            ("alloys", 120),
+            ("consumer_goods", 140),
+            ("luxury_goods", 60),
+            ("composites", 60),
+            ("superconductors", 40),
+            ("armor_plate", 50),
         ] {
             assets.add_stock(
-                OwnerId::Polity(pid.clone()),
-                LocationId::Depot(cap_sid.clone()),
+                OwnerId::Market(pid.clone()),
+                LocationId::System(cap_sid.clone()),
                 ItemKey::resource(res),
                 None,
                 Milli::from_int(amt),
             )?;
         }
 
-        // Initialize population pools & default Vic3 planetary routing
+        // Initialize population pools & domestic-closed default routing
         let mut pop_pools = BTreeMap::new();
         let mut fiscal = Vic3FiscalPolicy::default();
         for (pl_id, _sid, pop, ring) in &settled_planets {
@@ -144,9 +157,9 @@ pub fn new_world_v2(
                 pl_id.clone(),
                 PlanetaryResourceRouting {
                     depot_system_id: cap_sid.clone(),
-                    store_depot_bp: if *ring == 0 { 2500 } else { 2000 },
-                    sell_domestic_bp: if *ring == 0 { 5500 } else { 5000 },
-                    export_intl_bp: if *ring == 0 { 2000 } else { 3000 },
+                    store_depot_bp: 0,
+                    sell_domestic_bp: 10_000,
+                    export_intl_bp: 0,
                 },
             );
         }
@@ -235,10 +248,14 @@ pub fn new_world_v2(
                 diplomacy: BTreeMap::new(),
                 pop_pools,
                 fleets,
-                last_monthly_tax_revenue: Milli::from_int(400),
+                last_monthly_tax_revenue: Milli::from_int(380),
+                last_city_consumption_tax: Milli::from_int(110),
+                last_domestic_corp_tax: Milli::from_int(270),
+                last_player_corp_tax: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::ZERO,
                 current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(180),
+                wonders: BTreeMap::new(),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
                 defeated: false,
@@ -538,6 +555,13 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
                         | SeatCommand::SetResourceTariff { .. }
                         | SeatCommand::SetCommodityTariffFine { .. }
                         | SeatCommand::SetPlanetTax { .. }
+                        | SeatCommand::SetSectorTax { .. }
+                        | SeatCommand::SetCityConsumptionTax { .. }
+                        | SeatCommand::SubsidizeFirm { .. }
+                        | SeatCommand::SubsidizePlayerCorp { .. }
+                        | SeatCommand::BuildImperialProject { .. }
+                        | SeatCommand::StartEmpireWonder { .. }
+                        | SeatCommand::SetLocalIndustryPolicy { .. }
                         | SeatCommand::SetPlanetRouting { .. }
                         | SeatCommand::ListConcessionAuction { .. } => {
                             world.lord_tutorial.fiscal_action_done = true;
@@ -663,6 +687,93 @@ fn dispatch_command_inner(
         ) => crate::v2::planetary::set_planet_dev_focus(world, polity_id, planet_id, *focus),
         (Seat::Lord { polity_id }, SeatCommand::InvestPlanet { planet_id, amount }) => {
             crate::v2::planetary::invest_planet(world, polity_id, planet_id, *amount)
+        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetSectorTax {
+                sector,
+                tax_bp,
+                planet_id,
+            },
+        ) => {
+            let res = crate::v2::planetary::set_sector_tax(
+                world,
+                polity_id,
+                *sector,
+                *tax_bp,
+                planet_id.as_deref(),
+            )?;
+            if polity_id == &world.player_polity_id {
+                world.lord_tutorial.fiscal_action_done = true;
+            }
+            Ok(res)
+        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetCityConsumptionTax { tax_bp, planet_id },
+        ) => {
+            let res = crate::v2::planetary::set_city_consumption_tax(
+                world,
+                polity_id,
+                *tax_bp,
+                planet_id.as_deref(),
+            )?;
+            if polity_id == &world.player_polity_id {
+                world.lord_tutorial.fiscal_action_done = true;
+            }
+            Ok(res)
+        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SubsidizeFirm {
+                planet_id,
+                sector,
+                amount,
+            },
+        ) => {
+            let res = crate::v2::planetary::subsidize_firm(
+                world, polity_id, planet_id, *sector, *amount,
+            )?;
+            if polity_id == &world.player_polity_id {
+                world.lord_tutorial.fiscal_action_done = true;
+            }
+            Ok(res)
+        }
+        (Seat::Lord { polity_id }, SeatCommand::SubsidizePlayerCorp { amount }) => {
+            crate::v2::planetary::subsidize_player_corp(world, polity_id, *amount)
+        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::BuildImperialProject { planet_id, project },
+        ) => crate::v2::planetary::build_imperial_project(world, polity_id, planet_id, *project),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::StartEmpireWonder { wonder },
+        ) => crate::v2::planetary::start_empire_wonder(world, polity_id, *wonder),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetLocalIndustryPolicy {
+                planet_id,
+                import_barrier_bp,
+                local_preference_bp,
+                enable_anti_takeover,
+                protected_sector,
+            },
+        ) => {
+            let res = crate::v2::corporate_market::set_local_industry_policy(
+                world,
+                polity_id,
+                planet_id,
+                *import_barrier_bp,
+                *local_preference_bp,
+                *enable_anti_takeover,
+                *protected_sector,
+                false,
+            )?;
+            if polity_id == &world.player_polity_id {
+                world.lord_tutorial.fiscal_action_done = true;
+            }
+            Ok(res)
         }
         (
             Seat::Lord { polity_id },
@@ -1056,6 +1167,29 @@ fn dispatch_command_inner(
             corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
             Ok(format!("船坞扩建至 {} 泊位（资本化 24 个月折旧）", corp.shipyard_bays))
         }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::InvestInDomesticFirm {
+                firm_id,
+                buy_stake_bp,
+                offer_lift_veto,
+            },
+        ) => crate::v2::corporate_market::invest_in_domestic_firm(
+            world,
+            corp_id,
+            firm_id,
+            *buy_stake_bp,
+            *offer_lift_veto,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::ToggleFirmSupplyContract { firm_id, enabled },
+        ) => crate::v2::corporate_market::toggle_firm_supply_contract(
+            world,
+            corp_id,
+            firm_id,
+            *enabled,
+        ),
 
         // =================== Shared Charter ===================
         (
@@ -1608,8 +1742,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         governance::refresh_capital_distances(world);
         notes.extend(contracts::settle_concessions_month(world)?);
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
-        notes.extend(vic3_economy::settle_planetary_routing_and_production(world)?);
         notes.extend(governance::settle_governance_month(world)?);
+        notes.extend(crate::v2::corporate_market::settle_post_tax_dividends_capex_and_ma(world)?);
         notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai(world)?);
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
 

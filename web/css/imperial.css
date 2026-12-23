@@ -2267,3 +2267,199 @@
   .v2-district-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .v2-tariff-cards { grid-template-columns: 1fr; }
 }
+
+/* ==================== INDEPENDENT PLANETARY FIRMS & NATURAL ENDOWMENT GRIDS ==================== */
+.v2-endow-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.v2-endow-box {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(11, 8, 19, 0.72);
+  border: 1px solid rgba(212, 168, 79, 0.24);
+}
+.v2-firm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-firm-card {
+  padding: 12px 14px;
+  border-radius: 11px;
+  background:
+    radial-gradient(circle at 92% 10%, rgba(212, 168, 79, 0.09), transparent 50%),
+    linear-gradient(160deg, rgba(22, 15, 34, 0.94), rgba(11, 8, 18, 0.97));
+  border: 1px solid rgba(212, 168, 79, 0.30);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v2-firm-card.is-distressed {
+  border-color: rgba(248, 113, 113, 0.62);
+  box-shadow: inset 0 0 18px rgba(185, 28, 28, 0.14);
+}
+.v2-firm-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  font-size: 11px;
+}
+.v2-firm-metrics > div {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(212, 168, 79, 0.14);
+}
+.v2-firm-metrics span {
+  display: block;
+  font-size: 10px;
+  color: var(--v2-muted);
+}
+.v2-firm-metrics strong {
+  display: block;
+  font-size: 12px;
+  margin-top: 1px;
+}
+@media (max-width: 1040px) {
+  .v2-firm-grid { grid-template-columns: 1fr; }
+}
+
+/* ==================== SHARED DOMESTIC / INTERNATIONAL COMMODITY PRICES TAB ==================== */
+.v2-price-hero {
+  padding: 16px 18px;
+  border-radius: 13px;
+  background:
+    radial-gradient(circle at 86% 18%, rgba(212, 168, 79, 0.14), transparent 52%),
+    linear-gradient(155deg, rgba(24, 17, 37, 0.96), rgba(11, 9, 19, 0.98));
+  border: 1px solid rgba(212, 168, 79, 0.34);
+}
+.v2-price-board[data-price-role="corp"] .v2-price-hero {
+  background:
+    radial-gradient(circle at 86% 18%, rgba(56, 189, 248, 0.14), transparent 52%),
+    linear-gradient(155deg, rgba(13, 22, 36, 0.96), rgba(8, 13, 23, 0.98));
+  border-color: rgba(56, 189, 248, 0.34);
+}
+.v2-price-hero-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.v2-price-kicker {
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: var(--v2-muted);
+  text-transform: uppercase;
+}
+.v2-price-title {
+  margin: 4px 0 4px;
+  font-size: 19px;
+  font-weight: 700;
+}
+.v2-price-sub {
+  font-size: 12px;
+  color: var(--v2-muted);
+  max-width: 720px;
+}
+.v2-price-hero-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.v2-price-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.v2-price-kpi {
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+.v2-price-kpi > span {
+  display: block;
+  font-size: 10px;
+  color: var(--v2-muted);
+}
+.v2-price-kpi strong {
+  display: block;
+  margin-top: 3px;
+  font-size: 13px;
+}
+.v2-price-table-wrap {
+  overflow-x: auto;
+}
+.v2-price-table td {
+  vertical-align: middle;
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+.v2-price-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.v2-price-ico {
+  font-size: 17px;
+  width: 24px;
+  text-align: center;
+}
+.v2-price-cell-flex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.v2-price-main {
+  font-size: 14px;
+}
+.v2-price-delta {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.v2-price-delta.is-up {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.34);
+}
+.v2-price-delta.is-down {
+  background: rgba(52, 211, 153, 0.14);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.32);
+}
+.v2-price-delta.is-flat {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--v2-muted);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.v2-price-locked {
+  font-size: 12px;
+  color: #f59e0b;
+  font-weight: 600;
+}
+.v2-spark {
+  flex: 0 0 auto;
+  display: block;
+}
+.v2-price-partner-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+.v2-price-gate-note {
+  border-color: rgba(245, 158, 11, 0.34);
+}
+@media (max-width: 980px) {
+  .v2-price-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
