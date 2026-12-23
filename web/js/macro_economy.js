@@ -169,7 +169,53 @@ export function createMacroEconomyController({ getRules, getState, doAct, runBus
       monHost.append(gateBox);
     }
 
-    // 3. Independent Polity Fiscal Treasuries Table
+    // 3. Visual Empire Fiscal Pulse Cards (surface visual-first layer) + Detailed Table (collapsed layer)
+    const polVisual = document.getElementById('macroPolitiesVisual');
+    if (polVisual) {
+      polVisual.replaceChildren();
+      for (const p of me.polities || []) {
+        const resPct = Math.min(100, Math.round((Number(p.reserve_months || 0) / 12) * 100));
+        const crowdPct = Math.min(100, Math.round(Number(p.crowding_out_pct || 0)));
+        const fleetPct = Math.min(100, Math.round((Number(p.active_warships || 0) / Math.max(1, Number(p.target_warships || 1))) * 100));
+        const resStatus = p.reserve_months < 3.5 ? 'danger' : p.reserve_months > 11 ? 'amber' : 'emerald';
+
+        const card = el('div', null, 'polity-pulse-card');
+        const head = el('div', null, 'row');
+        const nameBtn = el('button', `${p.polity_name} ↗`, 'eco-map-jump');
+        nameBtn.type = 'button';
+        nameBtn.title = `在星图定位 ${p.polity_name}`;
+        nameBtn.onclick = () => focusMapSystem?.(p.capital_system);
+        head.append(nameBtn, el('span', `购买力 ${fmt2(p.purchasing_power_mult)}x`, 'badge'));
+
+        const treasuryLine = el('div', null, 'polity-pulse-nums');
+        treasuryLine.append(
+          el('strong', `${fmt1(p.treasury)} 信用`),
+          el('small', `税 +${fmt1(p.monthly_tax_revenue)} / 支 -${fmt1(p.monthly_civil_spend + p.monthly_military_spend)}`)
+        );
+
+        const mkBar = (label, valTxt, pct, cls = '') => {
+          const w = el('div', null, 'mini-meter');
+          const r = el('div', null, 'mini-meter-row');
+          r.append(el('small', label), el('small', valTxt, cls === 'is-danger' ? 'neg' : cls === 'is-ok' ? 'pos' : ''));
+          const tr = el('div', null, 'mini-meter-track');
+          const fl = el('div', null, `mini-meter-fill ${cls}`);
+          fl.style.width = `${Math.max(4, pct)}%`;
+          tr.append(fl);
+          w.append(r, tr);
+          return w;
+        };
+
+        card.append(
+          head,
+          treasuryLine,
+          mkBar('财政储备', `${fmt1(p.reserve_months)} 月`, resPct, resStatus === 'danger' ? 'is-danger' : 'is-ok'),
+          mkBar('战时挤出', `${fmt1(p.crowding_out_pct)}%`, crowdPct, crowdPct > 45 ? 'is-danger' : crowdPct > 25 ? 'is-warn' : ''),
+          mkBar('舰队编制', `${p.active_warships}/${p.target_warships} 艘`, fleetPct, fleetPct < 75 ? 'is-warn' : 'is-ok')
+        );
+        polVisual.append(card);
+      }
+    }
+
     const polBody = document.getElementById('macroPolitiesBody');
     if (polBody) {
       polBody.replaceChildren();

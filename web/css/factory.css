@@ -404,8 +404,14 @@
 /* ========== Contract Cards ========== */
 .contract-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}
+@media (max-width: 1080px) {
+  .contract-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 660px) {
+  .contract-grid { grid-template-columns: 1fr; }
 }
 .contract-card {
   display: flex;
@@ -754,5 +760,118 @@
   border-left-color: var(--amber);
   background: color-mix(in srgb, var(--amber) 9%, var(--panel-alt));
 }
+
+/* ========== Visual-First Silhouettes, Empire Pulse Cards & Rival Bars ========== */
+.contract-hero-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 4px;
+}
+.contract-hull-thumb {
+  width: 82px;
+  height: 44px;
+  flex: 0 0 82px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, #08121c 0%, #0d1a26 100%);
+  border: 1px solid var(--rule);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 2px;
+}
+.contract-hull-thumb svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.contract-title-col {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.contract-title-col h3 {
+  margin: 0 0 2px;
+  font-size: 13.5px;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.contract-tag-row {
+  margin: 4px 0;
+}
+
+.polity-pulse-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1020px) {
+  .polity-pulse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .polity-pulse-grid { grid-template-columns: 1fr; }
+}
+.polity-pulse-card {
+  background: var(--panel-alt);
+  border: 1px solid var(--rule);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.polity-pulse-nums {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.polity-pulse-nums strong {
+  font-size: 14.5px;
+  color: var(--amber-hi);
+}
+.mini-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mini-meter-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.mini-meter-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel-hi) 70%, var(--bg));
+  overflow: hidden;
+}
+.mini-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 240ms ease;
+}
+.mini-meter-fill.is-ok { background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+.mini-meter-fill.is-warn { background: var(--amber); }
+.mini-meter-fill.is-danger { background: var(--danger); }
+
+.rival-bar-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 960px) {
+  .rival-bar-grid { grid-template-columns: 1fr; }
+}
+.rival-card {
+  background: var(--panel-alt);
+  border: 1px solid var(--rule);
+  border-radius: 9px;
+  padding: 11px 12px;
+}
+
 
 

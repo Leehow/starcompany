@@ -93,24 +93,24 @@ export function mountFactoryScene(host, callbacks = {}) {
   svgEl('stop', { offset: '0%', 'stop-color': '#f59e0b' }, furnaceGrad);
   svgEl('stop', { offset: '100%', 'stop-color': '#b45309' }, furnaceGrad);
 
-  // Backdrop group
+  // Backdrop group (bespoke deep-space orbital vista composited behind interactive SVG drydocks)
+  const bgClip = svgEl('clipPath', { id: 'fcUpperClip' }, defs);
+  svgEl('rect', { x: 0, y: 0, width: 1120, height: 270, rx: 12 }, bgClip);
+
   const bgG = svgEl('g', { class: 'fc-backdrop' }, svg);
   svgEl('rect', { x: 0, y: 0, width: 1120, height: 448, rx: 12, fill: 'url(#fcSky)' }, bgG);
+  svgEl('image', {
+    href: 'assets/drydock_vista_bg.jpg',
+    x: 0,
+    y: -48,
+    width: 1120,
+    height: 360,
+    preserveAspectRatio: 'xMidYMid slice',
+    opacity: 0.44,
+    'clip-path': 'url(#fcUpperClip)',
+  }, bgG);
+  svgEl('rect', { x: 0, y: 0, width: 1120, height: 270, rx: 12, fill: 'rgba(6, 12, 20, 0.36)' }, bgG);
   svgEl('rect', { x: 0, y: 0, width: 1120, height: 268, rx: 12, fill: 'url(#fcPlanet)' }, bgG);
-
-  // Orbital planet horizon arc visible behind drydocks
-  svgEl('path', {
-    d: 'M 640,260 Q 910,165 1120,210 L 1120,270 L 640,270 Z',
-    fill: '#0c2233',
-    opacity: 0.55,
-  }, bgG);
-  svgEl('path', {
-    d: 'M 640,260 Q 910,165 1120,210',
-    fill: 'none',
-    stroke: '#38bdf8',
-    'stroke-width': 1.5,
-    opacity: 0.45,
-  }, bgG);
 
   // Distant crisp stars
   const stars = [
@@ -118,7 +118,7 @@ export function mountFactoryScene(host, callbacks = {}) {
     [624, 30, 1.6], [748, 42, 1.1], [860, 26, 1.4], [982, 56, 1.2], [1072, 34, 1.5], [168, 72, 0.9],
   ];
   for (const [sx, sy, r] of stars) {
-    svgEl('circle', { cx: sx, cy: sy, r, fill: '#cbd5e1', opacity: 0.65 }, bgG);
+    svgEl('circle', { cx: sx, cy: sy, r, fill: '#cbd5e1', opacity: 0.55 }, bgG);
   }
 
   // Upper deck gantry roof beam & structural pillars

@@ -20,7 +20,7 @@
 
 .starmap-viewport {
   position: relative;
-  height: clamp(500px, 65vh, 690px);
+  height: clamp(560px, calc(100dvh - 148px), 800px);
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid #24384c;
@@ -232,7 +232,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: clamp(500px, 65vh, 690px);
+  max-height: clamp(560px, calc(100dvh - 148px), 800px);
   overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--rule-strong);

@@ -3,6 +3,7 @@ import { mountStarMap } from './map.js';
 import { createShipCompanyController } from './ship_company.js';
 import { createEcosystemController } from './ecosystem.js';
 import { createMacroEconomyController } from './macro_economy.js';
+import { iconSvg, hydrateStaticIcons } from './icons.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -33,6 +34,7 @@ let state = null;
 let ledgers = [];
 let aiLogs = [];
 let currentTab = 'lobby';
+let activeDrawer = null; // 'economy' | 'events' | 'ai' | null
 let mapCtrl = null;
 let busy = false;
 let shipCtrl = null;
@@ -120,7 +122,104 @@ async function runBusy(fn) {
   }
 }
 
-function selectTab(tab) {
+const PRIMARY_VIEWS = ['lobby', 'factory', 'map', 'design', 'contracts', 'ecosystem', 'rd'];
+
+const DRAWER_IDS = {
+  economy: 'drawerEconomy',
+  events: 'drawerEvents',
+  ai: 'drawerAi',
+};
+
+function closeAllDrawers() {
+  activeDrawer = null;
+  const backdrop = $('drawerBackdrop');
+  if (backdrop) backdrop.hidden = true;
+  for (const id of Object.values(DRAWER_IDS)) {
+    const el = $(id);
+    if (el) el.hidden = true;
+  }
+  $('ledgerDrawerBtn')?.classList.remove('is-active');
+  $('eventsDrawerBtn')?.classList.remove('is-active');
+  $('aiDrawerToggleBtn')?.classList.remove('is-active');
+}
+
+function openDrawer(kind) {
+  if (!kind || activeDrawer === kind) {
+    closeAllDrawers();
+    return;
+  }
+  if ((kind === 'economy' || kind === 'events') && !state) return;
+  closeAllDrawers();
+  activeDrawer = kind;
+  const target = $(DRAWER_IDS[kind]);
+  const backdrop = $('drawerBackdrop');
+  if (backdrop) backdrop.hidden = false;
+  if (target) target.hidden = false;
+  if (kind === 'economy') {
+    $('ledgerDrawerBtn')?.classList.add('is-active');
+    loadLedgers();
+  } else if (kind === 'events') {
+    $('eventsDrawerBtn')?.classList.add('is-active');
+  } else if (kind === 'ai') {
+    $('aiDrawerToggleBtn')?.classList.add('is-active');
+  }
+}
+
+function selectSubTab(key) {
+  const [group] = String(key).split(':');
+  if (!group) return;
+  document.querySelectorAll(`[data-subtab^="${group}:"]`).forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.subtab === key);
+  });
+  document.querySelectorAll(`[data-subpanel^="${group}:"]`).forEach((panel) => {
+    panel.hidden = panel.dataset.subpanel !== key;
+  });
+  if (key === 'contracts:fiscal' && state) macroCtrl?.render();
+  if (key === 'contracts:board' && state) shipCtrl?.syncTab?.('contracts');
+  if (key === 'ecosystem:workshop' && state) shipCtrl?.syncTab?.('manufacturing');
+  if ((key === 'ecosystem:network' || key === 'ecosystem:licensing') && state) ecoCtrl?.render();
+}
+
+function selectFactoryPanel(panel) {
+  document.querySelectorAll('[data-factory-panel]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.factoryPanel === panel);
+  });
+  const pOrders = $('factoryPanelOrders');
+  const pGallery = $('factoryPanelGallery');
+  if (pOrders) pOrders.hidden = panel !== 'orders';
+  if (pGallery) pGallery.hidden = panel !== 'gallery';
+}
+
+function selectTab(rawTab) {
+  // Route legacy or drawer-bound tab targets seamlessly into the streamlined 6-view + drawer architecture
+  if (rawTab === 'economy') {
+    openDrawer('economy');
+    return;
+  }
+  if (rawTab === 'events') {
+    openDrawer('events');
+    return;
+  }
+
+  let tab = rawTab;
+  let subKey = null;
+  if (rawTab === 'macro') {
+    tab = 'contracts';
+    subKey = 'contracts:fiscal';
+  } else if (rawTab === 'manufacturing') {
+    tab = 'ecosystem';
+    subKey = 'ecosystem:workshop';
+  } else if (rawTab === 'overview') {
+    tab = 'rd';
+    subKey = 'rd:homeworld';
+  } else if (rawTab === 'industry' || rawTab === 'tasks') {
+    tab = 'rd';
+    subKey = 'rd:ops';
+  }
+
+  if (!PRIMARY_VIEWS.includes(tab)) tab = 'factory';
+  closeAllDrawers();
+
   const tabChanged = tab !== currentTab;
   if (tabChanged) {
     showBanner(null, '');
@@ -136,18 +235,30 @@ function selectTab(tab) {
     mapCtrl = null;
   }
   currentTab = tab;
-  const inGame = Boolean(state);
-  $('gameHeader').hidden = !inGame || tab === 'lobby';
-  $('pendingEventBanner').hidden = !inGame || tab === 'lobby' || !(state?.events?.pending?.length);
 
-  for (const id of ['lobby', 'factory', 'overview', 'contracts', 'ecosystem', 'macro', 'design', 'manufacturing', 'rd', 'economy', 'industry', 'map', 'tasks', 'events']) {
-    $(`view-${id}`).hidden = id !== tab;
+  const inGame = Boolean(state);
+  const showHud = inGame && tab !== 'lobby';
+  $('appShell')?.classList.toggle('is-lobby', !showHud);
+  if ($('primaryDock')) $('primaryDock').hidden = !showHud;
+  if ($('hudLobbyBrand')) $('hudLobbyBrand').hidden = showHud;
+  if ($('hudCompanyInline')) $('hudCompanyInline').hidden = !showHud;
+  if ($('gameHeader')) $('gameHeader').hidden = !showHud;
+  if ($('hudClockCluster')) $('hudClockCluster').hidden = !showHud;
+  if ($('pendingEventBanner')) $('pendingEventBanner').hidden = !showHud || !(state?.events?.pending?.length);
+
+  for (const id of PRIMARY_VIEWS) {
+    const view = $(`view-${id}`);
+    if (view) view.hidden = id !== tab;
   }
   document.querySelectorAll('[data-tab]').forEach((b) => {
     b.disabled = !inGame && b.dataset.tab !== 'lobby';
     if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
   });
+
+  if (subKey) {
+    selectSubTab(subKey);
+  }
 
   if (tab === 'map' && state) {
     mapCtrl = mountStarMap($('starMapHost'), rules, state, {
@@ -165,17 +276,15 @@ function selectTab(tab) {
         ),
     });
   }
-  if (['factory', 'contracts', 'design', 'manufacturing'].includes(tab) && state) {
+  if (['factory', 'contracts', 'design'].includes(tab) && state) {
     shipCtrl?.syncTab?.(tab);
+  }
+  if (tab === 'contracts' && state) {
+    macroCtrl?.render();
   }
   if (tab === 'ecosystem' && state) {
     ecoCtrl?.render();
-  }
-  if (tab === 'macro' && state) {
-    macroCtrl?.render();
-  }
-  if (tab === 'economy' && state) {
-    loadLedgers();
+    shipCtrl?.syncTab?.('manufacturing');
   }
 }
 
@@ -278,10 +387,12 @@ function renderClockBar() {
   const hasPending = Boolean(state.events?.pending?.length);
 
   $('gameDate').textContent = state.date;
+  const dayMetaText = `第 ${dayOfMonth}/30 天 · 下次月结 ${daysToMonthEnd} 天（每月 1 日宏观结算）`;
   const meta = $('monthDayMeta');
-  if (meta) {
-    meta.textContent = `第 ${dayOfMonth}/30 天 · 下次月结 ${daysToMonthEnd} 天`;
-  }
+  if (meta) meta.textContent = dayMetaText;
+  const dateWrap = $('hudDateTooltip');
+  if (dateWrap) dateWrap.title = dayMetaText;
+
   const fill = $('monthProgressFill');
   if (fill) {
     fill.style.width = `${Math.round((dayOfMonth / 30) * 100)}%`;
@@ -299,7 +410,8 @@ function renderClockBar() {
   if (toggleBtn) {
     toggleBtn.disabled = hasPending;
     toggleBtn.classList.toggle('is-running', clockRunning && !hasPending);
-    toggleBtn.innerHTML = clockRunning && !hasPending ? '⏸ 暂停 <kbd>Space</kbd>' : `▶ 继续 ${cfg.label} <kbd>Space</kbd>`;
+    toggleBtn.textContent = clockRunning && !hasPending ? '⏸ 暂停' : `▶ ${cfg.label}`;
+    toggleBtn.title = clockRunning && !hasPending ? '暂停时间 (Space)' : `按 ${cfg.label} 倍速继续 (Space)`;
   }
   const advBtn = $('advanceMonthBtn');
   if (advBtn) {
@@ -436,7 +548,7 @@ async function runDailyTick() {
       await refreshSaves();
     }
     renderAll({ isDailyTick: !majorChange });
-    if (monthSettled && currentTab === 'economy') {
+    if (monthSettled && activeDrawer === 'economy') {
       loadLedgers();
     }
 
@@ -474,24 +586,75 @@ function renderResourceTicker() {
   const r = state.resources || {};
   const fcNet = state.forecast?.net || {};
   const sc = state.ship_company || {};
+  const comp = Math.round(sc.industrial_goods?.composites || 0);
+  const scnd = Math.round(sc.industrial_goods?.superconductors || 0);
+  const arm = Math.round(sc.industrial_goods?.armor_plate || 0);
+  const buildsCnt = (sc.shipyard_builds || []).length;
   const queueLen = (sc.factory_queue || []).length;
-  const dailyFac = ((sc.factory_labor_capacity || 90) / 30).toFixed(1);
 
-  const chips = [
-    ['贸易信用', `${Number(r.trade || 0).toFixed(2)}`, `(${fmtSigned(fcNet.trade)}/月)`, 'is-cash'],
-    ['能量', fmtNum(r.energy), `(${fmtSigned(fcNet.energy)}/月)`, 'is-energy'],
-    ['合金', fmtNum(r.alloys), `(${fmtSigned(fcNet.alloys)})`, 'is-mat'],
-    ['矿物', fmtNum(r.minerals), `(${fmtSigned(fcNet.minerals)})`, 'is-mat'],
-    ['复合材料', fmtNum(sc.industrial_goods?.composites || 0), 'L1', 'is-mat'],
-    ['超导材料', fmtNum(sc.industrial_goods?.superconductors || 0), 'L1', 'is-mat'],
-    ['装甲板', fmtNum(sc.industrial_goods?.armor_plate || 0), 'L1', 'is-mat'],
-    ['船坞产能', `${sc.shipyard_labor_capacity || 0}h/月`, `在建 ${(sc.shipyard_builds || []).length}`, 'is-cap'],
-    ['产线队列', `${queueLen} 项`, `${dailyFac}h/日`, 'is-cap'],
+  const items = [
+    {
+      ico: 'credits',
+      label: '信用',
+      val: Number(r.trade || 0).toFixed(1),
+      delta: fmtSigned(fcNet.trade),
+      cls: 'is-cash',
+      tip: `贸易信用 ${Number(r.trade || 0).toFixed(2)}（月净变化 ${fmtSigned(fcNet.trade)}）`,
+    },
+    {
+      ico: 'energy',
+      label: '能量',
+      val: fmtNum(r.energy),
+      delta: fmtSigned(fcNet.energy),
+      cls: 'is-energy',
+      tip: `能量库存 ${fmtNum(r.energy)}（独立工业能源资源，月净变化 ${fmtSigned(fcNet.energy)}）`,
+    },
+    {
+      ico: 'alloys',
+      label: '合金',
+      val: fmtNum(r.alloys),
+      delta: fmtSigned(fcNet.alloys),
+      cls: 'is-mat',
+      tip: `合金 ${fmtNum(r.alloys)}（月净变化 ${fmtSigned(fcNet.alloys)}）`,
+    },
+    {
+      ico: 'minerals',
+      label: '矿物',
+      val: fmtNum(r.minerals),
+      delta: fmtSigned(fcNet.minerals),
+      cls: 'is-mat',
+      tip: `矿物 ${fmtNum(r.minerals)}（月净变化 ${fmtSigned(fcNet.minerals)}）`,
+    },
+    {
+      ico: 'goods',
+      label: 'L1工材',
+      val: `${comp}/${scnd}/${arm}`,
+      delta: '',
+      cls: 'is-mat',
+      tip: `L1 中层工业品：复合材料 ${comp} · 超导材料 ${scnd} · 装甲板 ${arm}`,
+    },
+    {
+      ico: 'shipyard',
+      label: '船坞',
+      val: `${buildsCnt}/2`,
+      delta: queueLen ? `Q${queueLen}` : '',
+      cls: 'is-cap',
+      tip: `船坞产能 ${sc.shipyard_labor_capacity || 0}h/月 · 在建 ${buildsCnt} 艘 · 产线队列 ${queueLen} 项`,
+    },
   ];
 
-  for (const [label, val, sub, cls] of chips) {
-    const chip = node('div', null, `ticker-chip ${cls}`);
-    chip.append(node('small', label), node('strong', val), node('small', sub));
+  for (const it of items) {
+    const chip = node('div', null, `hud-res-pill ${it.cls}`);
+    chip.title = it.tip;
+    chip.append(
+      iconSvg(it.ico, 14, 'hud-res-ico'),
+      node('span', it.label, 'hud-res-lbl'),
+      node('strong', it.val, 'hud-res-val')
+    );
+    if (it.delta) {
+      const dCls = it.delta.startsWith('-') ? 'hud-res-delta neg' : it.delta.startsWith('+') ? 'hud-res-delta pos' : 'hud-res-delta';
+      chip.append(node('small', it.delta, dCls));
+    }
     host.append(chip);
   }
 }
@@ -499,6 +662,8 @@ function renderResourceTicker() {
 function renderAll({ isDailyTick = false } = {}) {
   const inGame = Boolean(state);
   $('checkpointBtn').disabled = !inGame;
+  if ($('ledgerDrawerBtn')) $('ledgerDrawerBtn').disabled = !inGame;
+  if ($('eventsDrawerBtn')) $('eventsDrawerBtn').disabled = !inGame;
   $('aiControls').hidden = !inGame;
   $('aiIdleHint').hidden = inGame;
   if (!state) return;
@@ -508,16 +673,18 @@ function renderAll({ isDailyTick = false } = {}) {
 
   if (isDailyTick) {
     shipCtrl?.renderAll({ isDailyTick: true });
-    if (currentTab === 'macro') macroCtrl?.render();
+    if (currentTab === 'contracts') macroCtrl?.render();
     return;
   }
 
   const packName = rules?.world_packs?.find((w) => w.id === state.ship_company?.world_pack_id)?.name || state.ship_company?.world_pack_id || '';
-  $('companyTitle').textContent = state.company_name;
-  $('headerWorldPackBadge').textContent = `世界包：${packName}`;
-  $('companyMeta').textContent = `总部星球：${state.homeworld.name}（${state.homeworld.planet_class}）· 人口 ${state.homeworld.population} · 存档 ${state.save_id.slice(0, 8)}${
-    state.save_kind === 'manual' ? '（只读快照，下次操作将自动分支）' : ''
+  const metaText = `总部：${state.homeworld.name}（${state.homeworld.planet_class}）· 人口 ${state.homeworld.population} · 存档 ${state.save_id.slice(0, 8)}${
+    state.save_kind === 'manual' ? '（只读快照）' : ''
   }`;
+  $('companyTitle').textContent = state.company_name;
+  $('headerWorldPackBadge').textContent = packName;
+  $('companyMeta').textContent = metaText;
+  if ($('hudCompanyInline')) $('hudCompanyInline').title = `${state.company_name} · 世界包：${packName} · ${metaText}`;
   $('aiProfileSelect').value = state.ai_profile;
   $('strategySelect').value = state.strategy;
 
@@ -538,6 +705,11 @@ function renderAll({ isDailyTick = false } = {}) {
 function renderPendingEvents() {
   const pending = state.events?.pending || [];
   $('pendingEventBanner').hidden = currentTab === 'lobby' || !pending.length;
+  const badge = $('pendingEventBadge');
+  if (badge) {
+    badge.hidden = !pending.length;
+    badge.textContent = String(pending.length);
+  }
   renderClockBar();
   const host = $('pendingEventList');
   host.replaceChildren();
@@ -1129,7 +1301,7 @@ async function act(action, labelText) {
   }
 
   renderAll();
-  if (currentTab === 'economy') await loadLedgers();
+  if (activeDrawer === 'economy') await loadLedgers();
 
   if (state.events?.pending?.length) {
     pauseClock(`⚠ ${state.date} 触发星际事件，时间已自动暂停`);
@@ -1152,15 +1324,24 @@ function bindEvents() {
   document.querySelectorAll('[data-tab]').forEach((b) => {
     b.onclick = () => selectTab(b.dataset.tab);
   });
+  document.querySelectorAll('[data-subtab]').forEach((b) => {
+    b.onclick = () => selectSubTab(b.dataset.subtab);
+  });
+  document.querySelectorAll('[data-factory-panel]').forEach((b) => {
+    b.onclick = () => selectFactoryPanel(b.dataset.factoryPanel);
+  });
+
+  $('ledgerDrawerBtn')?.addEventListener('click', () => openDrawer('economy'));
+  $('eventsDrawerBtn')?.addEventListener('click', () => openDrawer('events'));
+  $('aiDrawerToggleBtn')?.addEventListener('click', () => openDrawer('ai'));
+  $('openLedgerFromFactoryBtn')?.addEventListener('click', () => openDrawer('economy'));
+  $('drawerBackdrop')?.addEventListener('click', () => closeAllDrawers());
+  document.querySelectorAll('[data-close-drawer]').forEach((b) => {
+    b.onclick = () => closeAllDrawers();
+  });
 
   $('errorBannerClose')?.addEventListener('click', () => showBanner(null, ''));
   $('infoBannerClose')?.addEventListener('click', () => clearInfoBanner());
-
-  $('aiDrawerToggleBtn').onclick = () => {
-    const shell = $('appShell');
-    const isOpen = shell.classList.toggle('drawer-open');
-    $('aiDrawerToggleBtn').textContent = isOpen ? '收起 AI / Lua 面板' : 'AI / Lua 面板';
-  };
 
   $('themeToggle').onclick = () => {
     const root = document.documentElement;
@@ -1202,7 +1383,7 @@ function bindEvents() {
       renderAiDecision(null);
       renderAll();
       selectTab('factory');
-      showBanner('info', `已创立「${state.company_name}」，欢迎进入轨道造船坞！按空格键（Space）即可启动时间流动。`);
+      showBanner('info', `已创立「${state.company_name}」，按空格键（Space）即可启动时间流动。`);
     });
 
   $('checkpointBtn').onclick = () =>
@@ -1227,7 +1408,7 @@ function bindEvents() {
   $('starMapGoContractsBtn')?.addEventListener('click', () => selectTab('contracts'));
   $('starMapGoEcosystemBtn')?.addEventListener('click', () => selectTab('ecosystem'));
 
-  // Global hotkeys: Space = pause/resume, 1-4 = speed tiers, Escape = close modal
+  // Global hotkeys: Space = pause/resume, 1-4 = speed tiers, Escape = close modal/drawer
   window.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = e.target?.tagName || '';
@@ -1240,10 +1421,17 @@ function bindEvents() {
     const ceremony = $('ceremonyBackdrop');
     const modalOpen = Boolean(ceremony && !ceremony.hidden);
 
-    if (e.code === 'Escape' && modalOpen) {
-      e.preventDefault();
-      ceremony.hidden = true;
-      return;
+    if (e.code === 'Escape') {
+      if (modalOpen) {
+        e.preventDefault();
+        ceremony.hidden = true;
+        return;
+      }
+      if (activeDrawer) {
+        e.preventDefault();
+        closeAllDrawers();
+        return;
+      }
     }
 
     if (isTyping || !state || currentTab === 'lobby') return;
@@ -1354,7 +1542,7 @@ function bindEvents() {
       aiLogs = logRes.decisions || [];
       renderAiDecision(state.last_ai_decision);
       renderAll();
-      if (currentTab === 'economy') await loadLedgers();
+      if (activeDrawer === 'economy') await loadLedgers();
       const newDels = state.ship_company?.deliveries || [];
       if (newDels.length > prevDelivCount) {
         shipCtrl?.openDeliveryCeremony(newDels[newDels.length - 1]);
@@ -1396,6 +1584,7 @@ async function boot() {
     runBusy,
     focusMapSystem,
   });
+  hydrateStaticIcons();
   bindEvents();
   syncSpeedButtons();
   shipCtrl.bind();

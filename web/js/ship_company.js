@@ -645,7 +645,14 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
     );
 
     if (lastEval.stock_breakdown) {
-      host.append(renderCostSlip(lastEval.stock_breakdown, '按当前库存实时核算造船用料与现金补采'));
+      const sb = lastEval.stock_breakdown;
+      const bomFold = document.createElement('details');
+      bomFold.className = 'fold-inline';
+      bomFold.style.margin = '8px 0';
+      const bomSum = document.createElement('summary');
+      bomSum.textContent = `备料与补采估算 · 总料值 ${fmt2(sb.total_bom_value)}（库存抵扣 ${fmt2(sb.stock_value_used)} · 现金补采 ${fmt2(sb.cash_to_spend)}）`;
+      bomFold.append(bomSum, renderCostSlip(sb, '按当前库存实时核算造船用料与现金补采'));
+      host.append(bomFold);
     }
 
     // World pack contract acceptance preview
@@ -953,17 +960,21 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
           card.append(track);
 
           if (job.cost_breakdown) {
-            card.append(renderCostSlip(job.cost_breakdown, '本船入坞实际扣料与补采凭证'));
+            const bomDet = document.createElement('details');
+            bomDet.className = 'fold-inline';
+            bomDet.style.marginTop = '6px';
+            const bomSum = document.createElement('summary');
+            bomSum.textContent = `备料核算 · 总料值 ${fmt2(job.cost_breakdown.total_bom_value)}（现金补采 ${fmt2(job.cost_breakdown.cash_to_spend)}）`;
+            bomDet.append(bomSum, renderCostSlip(job.cost_breakdown, '本船入坞实际扣料与补采凭证'));
+            card.append(bomDet);
           }
 
           if (job.stage_history?.length) {
             const det = document.createElement('details');
-            det.style.marginTop = '6px';
+            det.className = 'fold-inline';
+            det.style.marginTop = '4px';
             const sum = document.createElement('summary');
-            sum.style.cursor = 'pointer';
-            sum.style.fontSize = '12px';
-            sum.style.color = 'var(--muted)';
-            sum.textContent = `查看阶段施工履历（${job.stage_history.length} 条）`;
+            sum.textContent = `阶段施工履历（${job.stage_history.length} 条）`;
             det.append(sum);
             for (const line of [...job.stage_history].reverse()) {
               det.append(el('small', `• ${line}`), document.createElement('br'));
@@ -974,6 +985,17 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
           buildsHost.append(card);
         }
       }
+    }
+
+    const ordersTabBtn = document.getElementById('factoryTabOrdersBtn');
+    if (ordersTabBtn) {
+      const actN = (sc.contracts_active || []).length;
+      ordersTabBtn.textContent = actN ? `待排产与归档 (${actN})` : '待排产与归档';
+    }
+    const galleryTabBtn = document.getElementById('factoryTabGalleryBtn');
+    if (galleryTabBtn) {
+      const delN = (sc.deliveries || []).length;
+      galleryTabBtn.textContent = delN ? `已交付展厅 (${delN})` : '已交付展厅';
     }
 
     // Always re-render active contracts & gallery if contracts/builds/deliveries changed;
@@ -1303,7 +1325,12 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       priceStrip.append(el('span', `${label}: ${fmt2(v)}`, 'flag-pill'));
     }
 
-    // Differentiated Open Contract Cards Grid
+    // Differentiated Open Contract Cards Grid (visual ship silhouette + concise spec chips)
+    const ROLE_TO_HULL = {
+      mining: 'hull_utility',
+      transport: 'hull_freighter',
+      warship: 'hull_corvette',
+    };
     const openHost = document.getElementById('openContractsList');
     openHost.replaceChildren();
     for (const ctr of sc.contracts_available || []) {
@@ -1318,78 +1345,89 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
         el('strong', `${fmt2(ctr.reward_trade)} 信用`, 'pos')
       );
       top.append(head);
-      top.append(el('h3', ctr.title));
+
+      const heroRow = el('div', null, 'contract-hero-row');
+      const hullPreview = el('div', null, 'contract-hull-thumb');
+      hullPreview.append(
+        createShipSvg({
+          hullId: ROLE_TO_HULL[ctr.role] || 'hull_utility',
+          slots: [],
+          stage: 4,
+          showPlumes: false,
+        })
+      );
+      const titleCol = el('div', null, 'contract-title-col');
       const openDays = ctr.days_remaining ?? ctr.months_remaining * 30;
-      top.append(el('small', `${ctr.faction_name} · 交期 ${openDays} 天（${ctr.months_remaining} 月）· 研发奖励 ${rdStr}`));
+      titleCol.append(
+        el('h3', ctr.title),
+        el('small', `${ctr.faction_name} · 交期 ${openDays} 天 · 研发 ${rdStr}`)
+      );
+      heroRow.append(hullPreview, titleCol);
+      top.append(heroRow);
 
       if (ctr.tags?.length) {
-        const tagRow = el('div');
-        tagRow.style.margin = '5px 0';
-        for (const t of ctr.tags) {
+        const tagRow = el('div', null, 'contract-tag-row');
+        for (const t of ctr.tags.slice(0, 3)) {
           tagRow.append(el('span', t, 'flag-pill tag-amber'));
         }
         top.append(tagRow);
       }
 
-      // Scheme 3A Contract Provenance Box (75-85% physical gap vs 15-25% event/special)
+      // Concise Scheme 3A Provenance Pill + Map Jump
       if (ctr.trace_reason || ctr.source_kind) {
         const isEvent = ctr.source_kind === 'event_special';
         const layerNames = {
-          commercial_replacement: '商船拆船换新 (1A)',
-          naval_attrition: '军工战损补编',
-          megaproject: '重大工程专船',
-          pop_logistics: '人口与商路运力',
-          event_special: '突发事件/特单',
+          commercial_replacement: '商船换新',
+          naval_attrition: '战损补编',
+          megaproject: '重大工程',
+          pop_logistics: '商路运力',
+          event_special: '突发特单',
         };
         const origName = rules.systems?.find((s) => s.id === ctr.origin_system)?.name || ctr.origin_system || '';
         const destName = rules.systems?.find((s) => s.id === ctr.dest_system)?.name || ctr.dest_system || '';
         const traceBox = el('div', null, `contract-trace-box${isEvent ? ' is-event' : ''}`);
+        if (ctr.trace_reason) traceBox.title = ctr.trace_reason;
         const tHead = el('div', null, 'row');
         tHead.append(
           el(
             'span',
             isEvent
-              ? '⚡ 突发事件 / 特单'
-              : `🔍 物理溯源 · ${layerNames[ctr.source_layer] || ctr.source_layer || '实体缺口'}`,
+              ? '突发特单'
+              : `溯源 · ${layerNames[ctr.source_layer] || '实体缺口'}`,
             isEvent ? 'badge amber' : 'badge emerald'
           )
         );
         if (ctr.origin_system) {
           const rBtn = el(
             'button',
-            `🌌 ${origName}${destName && destName !== origName ? `→${destName}` : ''}${ctr.route_hops ? ` (${ctr.route_hops}跳)` : ''}`,
+            `${origName}${destName && destName !== origName ? `→${destName}` : ''}${ctr.route_hops ? ` (${ctr.route_hops}跳)` : ''} ↗`,
             'eco-map-jump'
           );
           rBtn.type = 'button';
-          rBtn.title = '在星图上定位发单/航线星系';
+          rBtn.title = '在星图定位发单航线';
           rBtn.onclick = () => focusMapSystem?.(ctr.origin_system);
           tHead.append(rBtn);
         }
         traceBox.append(tHead);
-        if (ctr.trace_reason) {
-          traceBox.append(el('small', ctr.trace_reason));
-        }
         top.append(traceBox);
-      } else if (ctr.client_brief) {
-        top.append(el('p', ctr.client_brief));
       }
 
       const specs = el('div', null, 'contract-specs');
       const items = [
-        `装甲≥${r.min_armor}`,
-        `加速≥${r.min_accel}`,
+        `甲≥${r.min_armor}`,
+        `速≥${r.min_accel}`,
         `Δv≥${r.min_delta_v}`,
-        `可靠≥${r.min_reliability}%`,
+        `稳≥${r.min_reliability}%`,
       ];
-      if (r.min_cargo > 0) items.push(`货舱≥${r.min_cargo}t`);
-      if (r.min_mining > 0) items.push(`采矿≥${r.min_mining}`);
-      if (r.min_firepower > 0) items.push(`火力≥${r.min_firepower}`);
+      if (r.min_cargo > 0) items.push(`舱≥${r.min_cargo}t`);
+      if (r.min_mining > 0) items.push(`矿≥${r.min_mining}`);
+      if (r.min_firepower > 0) items.push(`火≥${r.min_firepower}`);
       for (const s of items) specs.append(el('span', s, 'flag-pill'));
       top.append(specs);
 
       const foot = el('div', null, 'row');
       foot.style.marginTop = '8px';
-      foot.append(el('small', `违约罚金 ${fmt2(ctr.penalty_trade)} · 声望 +${ctr.reputation_reward}`));
+      foot.append(el('small', `罚金 ${fmt2(ctr.penalty_trade)} · 声望 +${ctr.reputation_reward}`));
       const acceptBtn = el('button', '承接订单', 'primary');
       acceptBtn.onclick = () =>
         runBusy(async () => {
@@ -1418,7 +1456,42 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       facHost.append(box);
     }
 
-    // NPC Competitors table
+    // Visual NPC Competitor Strength Bars (surface layer) + Full Table (collapsed layer)
+    const npcVisual = document.getElementById('npcCompetitorsVisual');
+    if (npcVisual) {
+      npcVisual.replaceChildren();
+      const npcs = sc.npc_companies || [];
+      const maxWorth = Math.max(1, ...npcs.map((n) => Number(n.net_worth || 0)));
+      for (const npc of npcs) {
+        const pct = Math.max(8, Math.round((Number(npc.net_worth || 0) / maxWorth) * 100));
+        const roles = `矿${npc.deliveries_by_role?.mining || 0} · 货${npc.deliveries_by_role?.transport || 0} · 战${npc.deliveries_by_role?.warship || 0}`;
+        const card = el('div', null, 'rival-card');
+        const head = el('div', null, 'row');
+        head.append(
+          el('strong', npc.name),
+          el('span', npc.strategy, 'badge')
+        );
+        const stat = el('div', null, 'row');
+        stat.style.marginTop = '4px';
+        stat.append(
+          el('small', `净资产 ${fmt2(npc.net_worth)} · 现金 ${fmt2(npc.cash)}`),
+          el('small', `交付 ${npc.total_deliveries} 艘（${roles}）`, 'pos')
+        );
+        const bar = el('div', null, 'mini-meter-track');
+        bar.style.margin = '7px 0 5px';
+        const fill = el('div', null, 'mini-meter-fill is-ok');
+        fill.style.width = `${pct}%`;
+        bar.append(fill);
+        card.append(
+          head,
+          stat,
+          bar,
+          el('small', `专利 ${npc.patents_owned} · 版税收入 ${fmt2(npc.royalty_income_total)} · ${npc.last_action_note || '待命'}`)
+        );
+        npcVisual.append(card);
+      }
+    }
+
     const npcBody = document.getElementById('npcCompetitorsBody');
     npcBody.replaceChildren();
     for (const npc of sc.npc_companies || []) {

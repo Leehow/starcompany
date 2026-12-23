@@ -159,6 +159,12 @@ export function createEcosystemController({ getRules, getState, doAct, runBusy, 
       }
     }
 
+    const activeSummary = document.getElementById('ecoActiveFocusSummary');
+    if (activeSummary) {
+      const fm = FOCUS_MODES.find((x) => x.id === profile.focus_mode) || FOCUS_MODES[0];
+      activeSummary.textContent = `${fm.title} · ${fm.badge}`;
+    }
+
     // 5 Corporate Focus Cards
     const focusHost = document.getElementById('ecoFocusGrid');
     if (focusHost) {
@@ -425,7 +431,8 @@ export function createEcosystemController({ getRules, getState, doAct, runBusy, 
         b.onclick = () => {
           preselectedBuyerId = c.id;
           renderSalesAndLicensing(getState(), getRules());
-          document.getElementById('ecoLicensingCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          document.querySelector('[data-subtab="ecosystem:licensing"]')?.click();
+          document.getElementById('ecoLicensingCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         };
         actions.append(b);
       }
