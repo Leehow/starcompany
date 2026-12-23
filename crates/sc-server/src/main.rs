@@ -261,16 +261,19 @@ async fn v2_blueprint_preview(
 
     let layout = sc_core::v2::corp_industry::hull_slot_layout(req.hull_class);
     let (used_slots, specs) = if let Some(preset) = req.auto_preset.as_deref() {
-        let (auto_t, heavy_arm) = match preset {
-            "heavy_armor" => (req.automation_tier, true),
-            "high_auto" => (2, false),
-            _ => (req.automation_tier, req.armor_tier >= 2),
+        let role = match preset {
+            "heavy_armor" | "heavy_brawler" => "heavy_brawler",
+            "high_auto" | "automated_expedition" => "automated_expedition",
+            "stealth_raider" => "stealth_raider",
+            "laser_hunter" => "laser_hunter",
+            "mirror_escort" => "mirror_escort",
+            "missile_barrage" => "missile_barrage",
+            _ => "balanced",
         };
-        let synth = sc_core::v2::corp_industry::synthesize_slots_for_hull(
+        let synth = sc_core::v2::corp_industry::synthesize_slots_for_role(
             corp_state.as_ref(),
             req.hull_class,
-            auto_t,
-            heavy_arm,
+            role,
         );
         let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs(
             corp_state.as_ref(),
@@ -349,6 +352,45 @@ async fn v2_component_preview(
         req.tuning_bp,
     );
     Json(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct OrderQuoteReq {
+    room_id: String,
+    token: String,
+    blueprint_id: String,
+    #[serde(default)]
+    contract_id: Option<String>,
+    #[serde(default)]
+    deployment_mode: Option<String>,
+    #[serde(default)]
+    channel: sc_core::v2::types::JitProcurementChannel,
+}
+
+/// Authoritative Pure-Rust Live JIT Ship Build Order Quote (`POST /api/v2/order.quote`, zero JS pricing!).
+async fn v2_order_quote(
+    State(st): State<ServerState>,
+    Json(req): Json<OrderQuoteReq>,
+) -> Response {
+    match st
+        .rooms
+        .quote_ship_build_jit(
+            &req.room_id,
+            &req.token,
+            req.blueprint_id,
+            req.contract_id,
+            req.deployment_mode,
+            req.channel,
+        )
+        .await
+    {
+        Ok(quote) => (StatusCode::OK, Json(quote)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "quote_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
 }
 
 async fn room_rollback(
@@ -532,6 +574,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/room.rollback", post(room_rollback))
         .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
         .route("/api/v2/component.preview", post(v2_component_preview))
+        .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))
         .with_state(state)

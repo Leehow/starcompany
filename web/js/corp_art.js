@@ -1,8 +1,8 @@
 /**
- * StarCompany V2.2 · Chartered MegaCorp Precision CAD Visuals, Physics Curve Plotter & Localization
- * -------------------------------------------------------------------------------------------------
+ * StarCompany V2.3 · Chartered MegaCorp Precision CAD Visuals, 7 Workshops × 3 Yards & Physics Curves
+ * ---------------------------------------------------------------------------------------------------
  * Pure declarative presentation helpers (ZERO gameplay, physics, or economy formulas in JS).
- * All curve points, confidence bands, slot coordinates, and engineering numbers come from Rust.
+ * All curve points, confidence bands, slot coordinates, quotes, and engineering numbers come from Rust.
  */
 
 export const CORP_ART = {
@@ -12,7 +12,159 @@ export const CORP_ART = {
   logistics: 'assets/corp_logistics_hub.jpg',
   boardroom: 'assets/corp_boardroom.jpg',
   launch: 'assets/ship_launch_vista.jpg',
+  // V2.3: 7 Dedicated 1:1 Component Workshops
+  workshop_propulsion: 'assets/workshop_propulsion.jpg',
+  workshop_power: 'assets/workshop_power.jpg',
+  workshop_structures: 'assets/workshop_structures.jpg',
+  workshop_habitat: 'assets/workshop_habitat.jpg',
+  workshop_electronics: 'assets/workshop_electronics.jpg',
+  workshop_thermal: 'assets/workshop_thermal.jpg',
+  workshop_ordnance: 'assets/workshop_ordnance.jpg',
+  // V2.3: 3 Size-Scaled Final Assembly Yards
+  yard_slipway: 'assets/yard_slipway.jpg',
+  yard_drydock: 'assets/yard_drydock.jpg',
+  yard_megadock: 'assets/yard_megadock.jpg',
 };
+
+export const WORKSHOP_META = [
+  {
+    id: 'propulsion_shop',
+    category: 'thruster',
+    title: '推进引擎车间',
+    short: '推进车间',
+    art: CORP_ART.workshop_propulsion,
+    accent: '#f59e0b',
+    role: '化学矢量 / 磁等离子 / 霍尔离子 / 聚变火炬',
+  },
+  {
+    id: 'power_shop',
+    category: 'reactor',
+    title: '能源反应堆车间',
+    short: '能源堆车间',
+    art: CORP_ART.workshop_power,
+    accent: '#fbbf24',
+    role: '重水裂变 / 紧凑聚变 / 脉冲爆发电容堆',
+  },
+  {
+    id: 'structures_shop',
+    category: 'hull_shell',
+    title: '船壳与装甲铸造车间',
+    short: '船壳铸造',
+    art: CORP_ART.workshop_structures,
+    accent: '#c084fc',
+    role: '陶钢重甲 / 反激光镜面 / 纳米轻骨 / 吸波隐身壳',
+  },
+  {
+    id: 'habitat_shop',
+    category: 'cabin',
+    title: '功能舱室制造车间',
+    short: '舱室车间',
+    art: CORP_ART.workshop_habitat,
+    accent: '#34d399',
+    role: '维生舱 / 损管舱 / 旗舰指挥 / 货采殖与燃料舱',
+  },
+  {
+    id: 'electronics_shop',
+    category: 'control',
+    title: '飞控与航电洁净车间',
+    short: '飞控洁净室',
+    art: CORP_ART.workshop_electronics,
+    accent: '#38bdf8',
+    role: '人工冗余桥 / 自动减员桥 / 电子战火控核心',
+  },
+  {
+    id: 'thermal_shop',
+    category: 'radiator',
+    title: '热控与散热器车间',
+    short: '热控车间',
+    art: CORP_ART.workshop_thermal,
+    accent: '#22d3ee',
+    role: '液态金属散热翼 / 超导微通道 / 封闭隐身吸热罐',
+  },
+  {
+    id: 'ordnance_shop',
+    category: 'weapon',
+    title: '重型武备兵工厂',
+    short: '武备兵工厂',
+    art: CORP_ART.workshop_ordnance,
+    accent: '#f87171',
+    role: '电磁轨道炮 / 饱和导弹架 / 相控脉冲激光 / 近防反导',
+  },
+];
+
+export const WORKSHOP_META_MAP = new Map(WORKSHOP_META.map((w) => [w.id, w]));
+
+export const YARD_SCALE_META = [
+  {
+    scale: 'small',
+    title: '小型舰艇滑道总装厂',
+    short: '小型滑道',
+    hulls: '护卫舰 · 采矿船 · 货船',
+    art: CORP_ART.yard_slipway,
+    accent: '#38bdf8',
+    expandCost: 900,
+    maxBerths: 6,
+    seriesNote: '快节拍量产（8–15日/艘 · 同型量产学习曲线最高 -25% 工时）',
+  },
+  {
+    scale: 'medium',
+    title: '中型主力舰轨道干船坞',
+    short: '中型干船坞',
+    hulls: '驱逐舰 · 巡洋舰 · 殖民船',
+    art: CORP_ART.yard_drydock,
+    accent: '#f59e0b',
+    expandCost: 1600,
+    maxBerths: 4,
+    seriesNote: '一舰一型定制（42–95日/艘 · 无整舰量产折扣 · 建议每舰派生 Block II/III 改型）',
+  },
+  {
+    scale: 'capital',
+    title: '巨型旗舰星环巨构总装坞',
+    short: '巨构总装坞',
+    hulls: '战列舰 · 星区旗舰',
+    art: CORP_ART.yard_megadock,
+    accent: '#c084fc',
+    expandCost: 1800,
+    maxBerths: 2,
+    seriesNote: '旷日持久旗舰工程（165–195日/艘 · 下龙骨即冻结独立技术基因）',
+  },
+];
+
+export const YARD_SCALE_MAP = new Map(YARD_SCALE_META.map((y) => [y.scale, y]));
+
+export const LINE_MODE_META = [
+  {
+    id: 'dedicated_flow_line',
+    label: '专精流水线',
+    badge: '流水线',
+    cls: 'v2-pill-cyan',
+    desc: '锁定本类已定型 SKU（上限 Lv×2）：0% 附加费、组件工时 -30%、材料 -10%；换线费 120 + 15 日换模期。最适合小船量产！',
+  },
+  {
+    id: 'flexible_job_shop',
+    label: '柔性定制工坊',
+    badge: '柔性工坊',
+    cls: 'v2-pill-good',
+    desc: '可零换模制造本类任意定型部件（+8% 装夹费、组件工时 -10%）。最适合中/巨型主力舰一舰一型技术迭代！',
+  },
+  {
+    id: 'oem_outsource',
+    label: '外部 OEM 协作',
+    badge: '外包OEM',
+    cls: 'v2-pill-warn',
+    desc: '大幅压缩车间固定月运维；标准件直采绕开本车间排队（+26% 外包溢价），自研独门专利件仍转手工小批（+18%）。',
+  },
+];
+
+export const ROLE_PRESETS = [
+  { id: 'balanced', label: '⚖ 均衡通用', hint: '标准稳态全能配装' },
+  { id: 'stealth_raider', label: '🕶 隐身突袭', hint: '吸波船壳 + 封闭吸热罐 + 爆发堆（高闪避短回合突击）' },
+  { id: 'laser_hunter', label: '⚡ 脉冲激光猎手', hint: '相控激光无视65%闪避 + 电子战火控（克制高速小船）' },
+  { id: 'mirror_escort', label: '🛡 镜面近防护航', hint: '烧蚀镜面抗激光 + 电磁近防反导（克制激光与导弹）' },
+  { id: 'heavy_brawler', label: '🧱 陶钢重甲决战', hint: '复合陶钢抗穿甲 + 轨道炮 + 自动化损管抢修' },
+  { id: 'missile_barrage', label: '🚀 饱和导弹齐射', hint: '多联导弹破屏 + 脉冲爆发供电 + 远距压制' },
+  { id: 'automated_expedition', label: '🤖 自动远征减员', hint: '霍尔离子高Δv + 神经自动舰桥（极低舰员，畏惧强电子战）' },
+];
 
 export const RESOURCE_ZH = {
   minerals: '基础矿物',
@@ -32,70 +184,100 @@ export function resLabel(id) {
 }
 
 export const HULL_META = {
-  corvette: { label: '护卫舰 Corvette', short: '护卫舰', role: '高速护屏翼' },
-  destroyer: { label: '驱逐舰 Destroyer', short: '驱逐舰', role: '重型护屏驱逐' },
-  cruiser: { label: '巡洋舰 Cruiser', short: '巡洋舰', role: '中坚战列主力' },
-  battleship: { label: '战列舰 Battleship', short: '战列舰', role: '星区旗舰主炮' },
-  mining: { label: '采矿船 Mining', short: '采矿船', role: '特许矿区驻采增产' },
-  freighter: { label: '货船 Freighter', short: '货船', role: '跨星系实体物流' },
-  colony: { label: '殖民船 Colony', short: '殖民船', role: '皇家拓荒建城提速' },
+  corvette: { label: '护卫舰 Corvette', short: '护卫舰', role: '高速护屏翼', scale: 'small' },
+  destroyer: { label: '驱逐舰 Destroyer', short: '驱逐舰', role: '重型护屏驱逐', scale: 'medium' },
+  cruiser: { label: '巡洋舰 Cruiser', short: '巡洋舰', role: '中坚战列主力', scale: 'medium' },
+  battleship: { label: '战列舰 Battleship', short: '战列舰', role: '星区旗舰主炮', scale: 'capital' },
+  mining: { label: '采矿船 Mining', short: '采矿船', role: '特许矿区驻采增产', scale: 'small' },
+  freighter: { label: '货船 Freighter', short: '货船', role: '跨星系实体物流', scale: 'small' },
+  colony: { label: '殖民船 Colony', short: '殖民船', role: '皇家拓荒建城提速', scale: 'medium' },
 };
 
 export const PROCESS_META = [
-  { id: 'proc_budget_cast', label: '模压廉价', tag: '成本-16% · 增重', accent: '#f59e0b', req: '基础解锁' },
+  { id: 'proc_budget_cast', label: '模压廉价', tag: '成本-14% · 增重', accent: '#f59e0b', req: '基础解锁' },
   { id: 'proc_standard', label: '标准工业', tag: '均衡稳态基准', accent: '#38bdf8', req: '基础解锁' },
-  { id: 'proc_precision_light', label: '精锻轻量', tag: '干重-17% · 高Δv', accent: '#22d3ee', req: '纳米复合表征≥50%' },
+  { id: 'proc_precision_light', label: '精锻轻量', tag: '干重-15% · 高Δv', accent: '#22d3ee', req: '纳米复合表征≥50%' },
   { id: 'proc_mil_spec', label: '军规硬化', tag: '性能+16% · 高可靠', accent: '#34d399', req: '超合金/陶钢表征≥50%' },
   { id: 'proc_cryo_thermal', label: '超导微蚀', tag: '产热-22% · 高热控', accent: '#a78bfa', req: '强场超导表征≥56%' },
 ];
 
 export const PHYSICS_LAW_META = {
-  magnetoplasma: { name: '磁流体与等离子推进定律', short: '磁流体推进', color: '#38bdf8', governs: '推进器比冲与推重比' },
-  fusion_energetics: { name: '高密度聚变与能量转换定律', short: '聚变高能物理', color: '#f59e0b', governs: '反应堆发电与废热比' },
-  radiative_thermo: { name: '辐射传热与微通道相变热力学', short: '辐射相变热学', color: '#34d399', governs: '散热翼阵与装甲热容' },
-  electrodynamics: { name: '超高速电磁弹道与量子飞控场论', short: '电磁弹道飞控', color: '#a78bfa', governs: '武备穿甲与自动减员舰桥' },
+  magnetoplasma: { name: '磁流体与等离子推进定律', short: '磁流体推进', color: '#38bdf8', governs: '推进器比冲、推重比与爆发机动' },
+  fusion_energetics: { name: '高密度聚变与能量转换定律', short: '聚变高能物理', color: '#f59e0b', governs: '反应堆持续发电、爆发电容与废热比' },
+  radiative_thermo: { name: '辐射传热与结构热力学', short: '辐射结构热学', color: '#34d399', governs: '船壳抗热/抗动能、散热翼阵与功能舱室' },
+  electrodynamics: { name: '超高速电磁弹道与量子飞控场论', short: '电磁弹道飞控', color: '#a78bfa', governs: '动能/激光/导弹/近防武备与电子战飞控' },
 };
 
 export const MATERIAL_META = {
   superalloy: { name: '单晶耐热超合金系', short: '单晶超合金', color: '#f97316', unlocks: '军规硬化工艺 / 耐高温室压' },
   nanocomposite: { name: '碳纳米与微晶复合材料系', short: '纳米复合材料', color: '#22d3ee', unlocks: '精锻轻量工艺 / 大幅减干重' },
-  superconductor: { name: '高温强场超导晶格系', short: '强场超导晶格', color: '#38bdf8', unlocks: '超导微蚀工艺 / 聚变与AI舰桥' },
-  metamaterial_armor: { name: '反应式纳米陶钢装甲系', short: '纳米陶钢装甲', color: '#34d399', unlocks: '军规硬化工艺 / 高抗穿甲密度' },
+  superconductor: { name: '高温强场超导晶格系', short: '强场超导晶格', color: '#38bdf8', unlocks: '超导微蚀工艺 / 聚变与电子战飞控' },
+  metamaterial_armor: { name: '反应式纳米陶钢装甲系', short: '纳米陶钢装甲', color: '#34d399', unlocks: '军规硬化工艺 / 高抗穿甲与吸波隐身' },
 };
 
+export const CATEGORY_ZH = {
+  thruster: '推进引擎',
+  reactor: '能源反应堆',
+  hull_shell: '船壳与装甲',
+  cabin: '功能舱室',
+  control: '飞控与航电',
+  radiator: '热控散热',
+  weapon: '舰载武备',
+};
+
+// All 7 Component Categories × 28 Orthogonal Subtypes matching Rust `corp_science.rs`
 export const COMPONENT_SUBTYPES = [
-  { category: 'thruster', subtype: 'plasma_pinch', label: '磁约束等离子推进器', zone: 'stern', defaultMat: 'superalloy' },
-  { category: 'thruster', subtype: 'fusion_torch', label: '大推力聚变火炬推进器', zone: 'stern', defaultMat: 'superconductor' },
-  { category: 'reactor', subtype: 'fission_pile', label: '重水增殖裂变反应堆', zone: 'internal', defaultMat: 'superalloy' },
-  { category: 'reactor', subtype: 'compact_fusion', label: '紧凑磁镜聚变堆芯', zone: 'internal', defaultMat: 'superconductor' },
-  { category: 'radiator', subtype: 'liquid_metal_fin', label: '液态金属外壁散热翼', zone: 'exterior', defaultMat: 'nanocomposite' },
-  { category: 'radiator', subtype: 'cryo_microchannel', label: '超导微通道主动散热阵', zone: 'exterior', defaultMat: 'superconductor' },
-  { category: 'weapon', subtype: 'railgun', label: '超高速电磁轨道穿甲炮', zone: 'hardpoint', defaultMat: 'superalloy' },
-  { category: 'weapon', subtype: 'missile', label: '多联装破屏战术导弹架', zone: 'hardpoint', defaultMat: 'nanocomposite' },
-  { category: 'weapon', subtype: 'laser', label: '高能相控脉冲激光阵', zone: 'hardpoint', defaultMat: 'superconductor' },
-  { category: 'weapon', subtype: 'point_defense', label: '近防电磁速射护屏阵', zone: 'hardpoint', defaultMat: 'superalloy' },
-  { category: 'avionics', subtype: 'neural_auto_bridge', label: '量子神经自动减员舰桥', zone: 'internal', defaultMat: 'superconductor' },
-  { category: 'avionics', subtype: 'manual_cic', label: '强化战术飞控指挥核心', zone: 'internal', defaultMat: 'superconductor' },
-  { category: 'payload', subtype: 'reactive_armor', label: '反应式复合外挂装甲包', zone: 'exterior', defaultMat: 'metamaterial_armor' },
-  { category: 'payload', subtype: 'keel_brace', label: '龙骨承力加强结构桁架', zone: 'internal', defaultMat: 'superalloy' },
-  { category: 'payload', subtype: 'fuel_tank', label: '高压低温推进剂增程舱', zone: 'internal', defaultMat: 'nanocomposite' },
-  { category: 'payload', subtype: 'mining_rig', label: '深空大功率激光选矿舱', zone: 'internal', defaultMat: 'superalloy' },
-  { category: 'payload', subtype: 'cargo_bay', label: '模块化重载集装箱货舱', zone: 'internal', defaultMat: 'nanocomposite' },
-  { category: 'payload', subtype: 'colony_pod', label: '生态维生建城休眠舱', zone: 'internal', defaultMat: 'nanocomposite' },
+  // 1. Thruster (propulsion_shop)
+  { category: 'thruster', subtype: 'plasma_pinch', label: '磁约束等离子推进器 (均衡)', zone: 'stern', defaultMat: 'superalloy' },
+  { category: 'thruster', subtype: 'chemical_vector', label: '高压化学矢量引擎 (高机动闪避/低Δv)', zone: 'stern', defaultMat: 'superalloy' },
+  { category: 'thruster', subtype: 'ion_cruiser', label: '远航霍尔离子引擎 (超高Δv/省补给/低闪避)', zone: 'stern', defaultMat: 'nanocomposite' },
+  { category: 'thruster', subtype: 'fusion_torch', label: '大推力聚变火炬推进器 (主力高推/高热)', zone: 'stern', defaultMat: 'superconductor' },
+  // 2. Reactor (power_shop)
+  { category: 'reactor', subtype: 'fission_pile', label: '重水增殖裂变反应堆 (稳健廉价)', zone: 'internal', defaultMat: 'superalloy' },
+  { category: 'reactor', subtype: 'compact_fusion', label: '紧凑磁镜聚变堆芯 (持续高供电)', zone: 'internal', defaultMat: 'superconductor' },
+  { category: 'reactor', subtype: 'capacitor_pulse', label: '轻质脉冲电容爆发堆 (前4回合爆发/轻量化)', zone: 'internal', defaultMat: 'superconductor' },
+  // 3. HullShell (structures_shop)
+  { category: 'hull_shell', subtype: 'composite_ceramic', label: '复合陶钢重装船壳 (高抗穿甲/重甲)', zone: 'hull_shell', defaultMat: 'metamaterial_armor' },
+  { category: 'hull_shell', subtype: 'ablative_mirror', label: '烧蚀镜面抗激光船壳 (专克脉冲激光)', zone: 'hull_shell', defaultMat: 'nanocomposite' },
+  { category: 'hull_shell', subtype: 'nanoweave_frame', label: '碳纳米轻量化龙骨船壳 (极轻高Δv高闪避)', zone: 'hull_shell', defaultMat: 'nanocomposite' },
+  { category: 'hull_shell', subtype: 'stealth_ram', label: '低特征吸波隐身船壳 (高闪避+强抗电子战)', zone: 'hull_shell', defaultMat: 'metamaterial_armor' },
+  { category: 'hull_shell', subtype: 'reactive_armor', label: '反应式复合外挂装甲包 (外挂动能抗性)', zone: 'exterior', defaultMat: 'metamaterial_armor' },
+  // 4. Cabin (habitat_shop)
+  { category: 'cabin', subtype: 'crew_habitat', label: '远征维生居住舱 (长航补给节省)', zone: 'internal', defaultMat: 'nanocomposite' },
+  { category: 'cabin', subtype: 'damage_control', label: '自动化损管抢修舱 (战中抗毁减伤)', zone: 'internal', defaultMat: 'superalloy' },
+  { category: 'cabin', subtype: 'flag_command', label: '舰队旗舰战术指挥舱 (全舰队火控光环)', zone: 'internal', defaultMat: 'superconductor' },
+  { category: 'cabin', subtype: 'keel_brace', label: '龙骨承力加强舱 (大幅提升结构承重上限)', zone: 'internal', defaultMat: 'superalloy' },
+  { category: 'cabin', subtype: 'fuel_bunker', label: '高压推进剂增程燃料舱 (拉高全舰Δv)', zone: 'internal', defaultMat: 'nanocomposite' },
+  { category: 'cabin', subtype: 'mining_rig', label: '深空激光选矿阵列舱 (特许矿区驻采增产)', zone: 'internal', defaultMat: 'superalloy' },
+  { category: 'cabin', subtype: 'cargo_bay', label: '模块化重载集装箱货舱 (跨星系货船运力)', zone: 'internal', defaultMat: 'nanocomposite' },
+  { category: 'cabin', subtype: 'colony_pod', label: '边疆生态建城休眠舱 (殖民船提速建城)', zone: 'internal', defaultMat: 'nanocomposite' },
+  // 5. Control (electronics_shop)
+  { category: 'control', subtype: 'manual_cic', label: '人工冗余战术指挥桥 (高抗电子战干扰)', zone: 'internal', defaultMat: 'superalloy' },
+  { category: 'control', subtype: 'neural_auto_bridge', label: '神经自动减员舰桥 (大幅省兵员/惧强电子战)', zone: 'internal', defaultMat: 'superconductor' },
+  { category: 'control', subtype: 'ew_firecontrol', label: '相控阵电子战火控核心 (强力压制自动舰桥)', zone: 'internal', defaultMat: 'superconductor' },
+  // 6. Radiator (thermal_shop)
+  { category: 'radiator', subtype: 'droplet_fin', label: '外壁液态金属散热翼 (高持续散热/易暴露)', zone: 'exterior', defaultMat: 'nanocomposite' },
+  { category: 'radiator', subtype: 'cryo_microchannel', label: '超导微通道主动散热阵 (极限持续散热)', zone: 'exterior', defaultMat: 'superconductor' },
+  { category: 'radiator', subtype: 'heatsink_bank', label: '封闭相变隐身吸热罐 (高隐身闪避/仅限短爆发)', zone: 'exterior', defaultMat: 'nanocomposite' },
+  // 7. Weapon (ordnance_shop)
+  { category: 'weapon', subtype: 'railgun', label: '超高速电磁轨道穿甲炮 (高穿甲动能/惧闪避)', zone: 'hardpoint', defaultMat: 'superalloy' },
+  { category: 'weapon', subtype: 'missile', label: '多联装饱和战术导弹架 (高伤齐射/惧近防拦截)', zone: 'hardpoint', defaultMat: 'nanocomposite' },
+  { category: 'weapon', subtype: 'laser', label: '高能相控脉冲激光阵 (无视65%闪避/惧镜面壳)', zone: 'hardpoint', defaultMat: 'superconductor' },
+  { category: 'weapon', subtype: 'point_defense', label: '近防电磁反导速射阵 (全舰队共享拦截导弹)', zone: 'hardpoint', defaultMat: 'superalloy' },
 ];
 
 export const DOCTRINE_META = [
-  { id: 'vertical_titan', label: '全产业链纵向重工', desc: '四大车间日工时 +15%，特许矿场基建升级费 -15%' },
-  { id: 'skunk_works', label: '前沿原型臭鼬院', desc: '基础/材料科学拟合速度 +20%，原型机台架试车周期缩短 + 经验 +25%' },
-  { id: 'defense_prime', label: '皇家军工主承包商', desc: '国家军购船坞总装工时 -12%，主力战列线交付效率拔群' },
+  { id: 'vertical_titan', label: '全产业链纵向重工', desc: '七大组件车间日产能 +15%，特许矿场基建升级费 -15%' },
+  { id: 'skunk_works', label: '前沿原型臭鼬院', desc: '基础/材料科学拟合速度 +20%，部件台架试车加速 + 经验 +25%' },
+  { id: 'defense_prime', label: '皇家军工主承包商', desc: '国家军购总装工时 -12%，主力舰交付效率拔群' },
   { id: 'patent_syndicate', label: '星区专利与标准寡头', desc: '对外开放授权技术专利月度版税收益 +30%' },
-  { id: 'free_trader', label: '星际航运与贸易财团', desc: '自营货船单趟运力 +35%，第三方物流运费 -25%，外销商船溢价 +8%' },
+  { id: 'free_trader', label: '星际航运与贸易财团', desc: '自营货船单趟运力 +35%，外销商船溢价 +8%' },
 ];
 
 export const SMUGGLING_META = [
-  { id: 'none', label: '合规报关', desc: '100% 依法缴纳进出口关税，0 缉私风险' },
-  { id: 'discreet', label: '隐蔽夹带 (-40%税)', desc: '逃避 40% 惩罚性关税，每笔交易 +8% 缉私热度' },
-  { id: 'aggressive', label: '暗道走私 (-75%税)', desc: '逃避 75% 惩罚性关税，热度飙升（宪章开启审计权时高热度将被重罚）' },
+  { id: 'none', label: '合规报关', desc: '100% 依法缴纳进出口关税，0 缉私风险（硬禁运不可突破）' },
+  { id: 'discreet', label: '隐蔽夹带 (-40%税)', desc: '逃避 40% 惩罚性关税，每笔交易 +8% 缉私热度（仍遵守硬禁运）' },
+  { id: 'aggressive', label: '暗道走私 (-75%税)', desc: '逃避 75% 惩罚性关税，热度飙升（硬禁运仍严格不可绕过）' },
 ];
 
 function esc(s) {
@@ -109,7 +291,7 @@ function esc(s) {
 export function corpHeroHtml({ art, kicker, title, desc, actionsHtml = '' }) {
   return `
     <div class="v2-corp-hero">
-      <img class="v2-corp-hero-bg" src="${esc(art)}" alt="${esc(title)}" loading="lazy" onerror="this.style.display='none'">
+      <img class="v2-corp-hero-bg" src="${esc(art)}" alt="${esc(title)}" decoding="sync" onerror="this.style.display='none'">
       <div class="v2-corp-hero-scrim"></div>
       <div class="v2-corp-hero-copy">
         <div class="v2-corp-kicker">${esc(kicker)}</div>
@@ -124,7 +306,7 @@ export function corpHeroHtml({ art, kicker, title, desc, actionsHtml = '' }) {
 /**
  * Render an authoritative Rust-sampled Physics Law regression curve SVG with
  * confidence band `[lower_bound_bp, upper_bound_bp]`, sweet-spot vertical guide,
- * and empirical hardware bench-test scatter points!
+ * and empirical hardware bench-test scatter points.
  */
 export function renderPhysicsLawCurveSvg(law, color = '#38bdf8') {
   const pts = Array.isArray(law?.curve_points) ? law.curve_points : [];
@@ -168,7 +350,8 @@ export function renderPhysicsLawCurveSvg(law, color = '#38bdf8') {
 
 /**
  * Interactive Modular Hull Cross-Section CAD SVG:
- * Renders any of the 7 V2 HullClasses with clickable slot nodes positioned strictly from Rust `hullLayout`.
+ * Renders all 7 V2.3 HullClasses with clickable slot nodes (including mandatory `hull_shell`)
+ * positioned strictly from Rust `hullLayout`.
  */
 export function renderInteractiveHullCadSvg({
   hullClass = 'corvette',
@@ -194,6 +377,7 @@ export function renderInteractiveHullCadSvg({
     internal: '#34d399',
     exterior: '#38bdf8',
     hardpoint: '#f87171',
+    hull_shell: '#c084fc',
   };
 
   const slotInstallMap = new Map();
@@ -222,6 +406,6 @@ export function renderInteractiveHullCadSvg({
         </g>
       `;
     }).join('')}
-    <text x="10" y="13" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="9">SLOT-CAD // ${esc(String(hullClass).toUpperCase())} · 点击任意槽位换装定型部件</text>
+    <text x="10" y="12" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="8.1">SLOT-CAD // ${esc(String(hullClass).toUpperCase())} · 紫=船壳 橙=尾推 绿=堆/舱/控 蓝=热控/挂甲 红=武备</text>
   </svg>`;
 }

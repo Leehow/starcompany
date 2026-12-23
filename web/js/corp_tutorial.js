@@ -1,5 +1,5 @@
 /**
- * StarCompany V2.2 · Chartered MegaCorp 6-Step Guided Chief-Engineer Tutorial Overlay
+ * StarCompany V2.3 · Chartered MegaCorp 6-Step Guided Chief-Engineer Tutorial Overlay
  * -----------------------------------------------------------------------------------
  * Architecture Invariant:
  *   ZERO tutorial completion calculation in JS!
@@ -37,18 +37,18 @@ const STEP_SELECTORS = {
   science_budget: ['[data-form-science-budget] button[type="submit"]', '[data-corp-dock] [data-tab="science"]'],
   prototype_bench: ['[data-form-proto-design] button[type="submit"]', '[data-bench-test]', '[data-corp-dock] [data-tab="science"]'],
   modular_blueprint: ['[data-form-blueprint] button[type="submit"]', '[data-corp-dock] [data-tab="blueprints"]'],
-  workshop_supply: ['[data-form-factory] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
-  drydock_launch: ['[data-launch-build]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="orders"]'],
+  workshop_supply: ['[data-form-workshop-line] button[type="submit"]', '[data-upgrade-ws]', '[data-corp-dock] [data-tab="shipyard"]'],
+  drydock_launch: ['[data-confirm-jit-build]', '[data-open-quote]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
   patent_or_mine: ['[data-file-patent]', '[data-form-bid] button[type="submit"]', '[data-corp-dock] [data-tab="concessions"]'],
 };
 
 const TAB_LABELS = {
   starmap: '星区商路图',
-  shipyard: '轨道船坞',
+  shipyard: '车间与总装厂',
   science: '物理与原型院',
   blueprints: '蓝图设计院',
   orders: '军购与商单',
-  supply: '物流与供应链',
+  supply: '物流与实时行情',
   concessions: '矿权·政商·财报',
 };
 
@@ -139,7 +139,7 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
         </div>
       ` : ''}
       <div class="v2-between" style="gap:8px">
-        <span class="v2-muted" style="font-size:11px">物理定律→原型试车→定型专利闭环</span>
+        <span class="v2-muted" style="font-size:11px">定律拟合→原型试车→产线设计→JIT核价造船</span>
         <div class="v2-row" style="gap:6px">
           ${needJump ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>` : ''}
           ${tut.all_core_done && !tut.reward_claimed ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-ctut-claim>🏭 领取 +500 工业基金</button>' : ''}

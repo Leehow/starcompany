@@ -15,11 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::types::{
-    AccountId, ComponentCategory, ComponentDesignV2, ComponentDevStage, ComponentSpecsV2,
-    ComponentTestReport, CorpDoctrine, CorpScienceBook, CorpState, DetRng, EmpiricalSamplePoint,
-    ItemKey, LocationId, MaterialFamily, MaterialScienceState, OwnerId, PatentPolicy,
-    PatentRecordV2, PhysicsDomain, PhysicsLawState, WorldV2,
+    AccountId, CertifiedComponentSnapshotV2, ComponentCategory, ComponentDesignV2,
+    ComponentDevStage, ComponentSpecsV2, ComponentTestReport, CorpDoctrine, CorpScienceBook,
+    CorpState, DetRng, EmpiricalSamplePoint, ItemKey, JitProcurementChannel, LocationId,
+    MaterialFamily, MaterialScienceState, OwnerId, PatentPolicy, PatentRecordV2, PhysicsDomain,
+    PhysicsLawState, WorldV2,
 };
+use crate::v2::vic3_economy;
 
 const PATENT_FILING_FEE_TRADE: i64 = 120;
 const BENCH_TEST_CASH_COST_TRADE: i64 = 55;
@@ -164,10 +166,13 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
         components: BTreeMap::new(),
         patents: BTreeMap::new(),
         npc_tech_diffusion_bp: 0,
+        certified_snapshots: BTreeMap::new(),
+        sea_trialed_signatures: std::collections::BTreeSet::new(),
     };
 
-    // Seed 15 Certified Gen-0 Baseline Off-the-Shelf Components so Day-0 ships & AI work out of the box.
+    // Seed Certified Gen-0 Baseline Off-the-Shelf Components across ALL 7 Categories with orthogonal mission trade-offs!
     let gen0_defs: &[(&str, &str, ComponentCategory, &str, MaterialFamily, u16, u16)] = &[
+        // 1. Thruster (propulsion_shop)
         (
             "comp_gen0_thruster",
             "电热矢量推进器 Mk.0",
@@ -178,6 +183,25 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
             5_000,
         ),
         (
+            "comp_gen0_chem_thruster",
+            "高压化学矢量引擎 Mk.0",
+            ComponentCategory::Thruster,
+            "chemical_vector",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_ion_thruster",
+            "远航霍尔离子引擎 Mk.0",
+            ComponentCategory::Thruster,
+            "ion_cruiser",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        // 2. Reactor (power_shop)
+        (
             "comp_gen0_reactor",
             "重水模块化裂变堆 Mk.0",
             ComponentCategory::Reactor,
@@ -187,14 +211,190 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
             5_000,
         ),
         (
+            "comp_gen0_fusion_reactor",
+            "紧凑型托卡马克聚变堆 Mk.0",
+            ComponentCategory::Reactor,
+            "compact_fusion",
+            MaterialFamily::Superconductor,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_pulse_reactor",
+            "轻质脉冲电容爆发堆 Mk.0",
+            ComponentCategory::Reactor,
+            "capacitor_pulse",
+            MaterialFamily::Superconductor,
+            4_200,
+            5_000,
+        ),
+        // 3. HullShell (structures_shop) — Mandatory 1 hull_shell slot on every ship!
+        (
+            "comp_gen0_shell_ceramic",
+            "复合陶钢重装船壳 Mk.0",
+            ComponentCategory::HullShell,
+            "composite_ceramic",
+            MaterialFamily::MetamaterialArmor,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_shell_mirror",
+            "烧蚀镜面抗激光船壳 Mk.0",
+            ComponentCategory::HullShell,
+            "ablative_mirror",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_shell_nanoweave",
+            "碳纳米轻量化龙骨船壳 Mk.0",
+            ComponentCategory::HullShell,
+            "nanoweave_frame",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_shell_stealth",
+            "低特征吸波隐身船壳 Mk.0",
+            ComponentCategory::HullShell,
+            "stealth_ram",
+            MaterialFamily::MetamaterialArmor,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_armor",
+            "均质复合外挂装甲 Mk.0",
+            ComponentCategory::HullShell,
+            "reactive_armor",
+            MaterialFamily::MetamaterialArmor,
+            4_200,
+            5_000,
+        ),
+        // 4. Cabin (habitat_shop)
+        (
+            "comp_gen0_crew_hab",
+            "远征维生居住舱 Mk.0",
+            ComponentCategory::Cabin,
+            "crew_habitat",
+            MaterialFamily::Nanocomposite,
+            4_000,
+            5_000,
+        ),
+        (
+            "comp_gen0_dmg_ctrl",
+            "自动化损管抢修舱 Mk.0",
+            ComponentCategory::Cabin,
+            "damage_control",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_flag_cmd",
+            "舰队旗舰战术指挥舱 Mk.0",
+            ComponentCategory::Cabin,
+            "flag_command",
+            MaterialFamily::Superconductor,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_brace",
+            "龙骨承力加强舱 Mk.0",
+            ComponentCategory::Cabin,
+            "keel_brace",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_fuel",
+            "高压推进剂增程燃料舱 Mk.0",
+            ComponentCategory::Cabin,
+            "fuel_bunker",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_mining",
+            "深空激光选矿阵列舱 Mk.0",
+            ComponentCategory::Cabin,
+            "mining_rig",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_cargo",
+            "标准重载集装箱货舱 Mk.0",
+            ComponentCategory::Cabin,
+            "cargo_bay",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_colony",
+            "边疆生态建城休眠舱 Mk.0",
+            ComponentCategory::Cabin,
+            "colony_pod",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        // 5. Control (electronics_shop)
+        (
+            "comp_gen0_avionics",
+            "人工冗余战术指挥桥 Mk.0",
+            ComponentCategory::Control,
+            "manual_cic",
+            MaterialFamily::Superalloy,
+            3_800,
+            5_000,
+        ),
+        (
+            "comp_gen0_auto_cic",
+            "神经自动减员舰桥 Mk.0",
+            ComponentCategory::Control,
+            "neural_auto_bridge",
+            MaterialFamily::Superconductor,
+            4_400,
+            5_200,
+        ),
+        (
+            "comp_gen0_ew_control",
+            "相控阵电子战火控核心 Mk.0",
+            ComponentCategory::Control,
+            "ew_firecontrol",
+            MaterialFamily::Superconductor,
+            4_300,
+            5_000,
+        ),
+        // 6. Radiator (thermal_shop)
+        (
             "comp_gen0_radiator",
             "外壁液态金属散热翼 Mk.0",
             ComponentCategory::Radiator,
-            "liquid_metal_fin",
+            "droplet_fin",
             MaterialFamily::Nanocomposite,
             4_400,
             5_000,
         ),
+        (
+            "comp_gen0_heatsink",
+            "封闭相变隐身吸热罐 Mk.0",
+            ComponentCategory::Radiator,
+            "heatsink_bank",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        // 7. Weapon (ordnance_shop)
         (
             "comp_gen0_railgun",
             "通用电磁轨道炮 Mk.0",
@@ -206,7 +406,7 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
         ),
         (
             "comp_gen0_missile",
-            "多联装破屏导弹架 Mk.0",
+            "多联装饱和导弹架 Mk.0",
             ComponentCategory::Weapon,
             "missile",
             MaterialFamily::Nanocomposite,
@@ -215,7 +415,7 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
         ),
         (
             "comp_gen0_laser",
-            "高能脉冲激光阵 Mk.0",
+            "高能脉冲追踪激光阵 Mk.0",
             ComponentCategory::Weapon,
             "laser",
             MaterialFamily::Superconductor,
@@ -224,83 +424,11 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
         ),
         (
             "comp_gen0_pd",
-            "近防电磁速射阵 Mk.0",
+            "近防电磁反导速射阵 Mk.0",
             ComponentCategory::Weapon,
             "point_defense",
             MaterialFamily::Superalloy,
             4_000,
-            5_000,
-        ),
-        (
-            "comp_gen0_avionics",
-            "标准战术飞控核心 Mk.0",
-            ComponentCategory::Avionics,
-            "manual_cic",
-            MaterialFamily::Superconductor,
-            3_800,
-            5_000,
-        ),
-        (
-            "comp_gen0_auto_cic",
-            "辅助自动减员舰桥 Mk.0",
-            ComponentCategory::Avionics,
-            "neural_auto_bridge",
-            MaterialFamily::Superconductor,
-            4_400,
-            5_200,
-        ),
-        (
-            "comp_gen0_armor",
-            "均质复合外挂装甲 Mk.0",
-            ComponentCategory::Payload,
-            "reactive_armor",
-            MaterialFamily::MetamaterialArmor,
-            4_200,
-            5_000,
-        ),
-        (
-            "comp_gen0_brace",
-            "龙骨承力加强桁架 Mk.0",
-            ComponentCategory::Payload,
-            "keel_brace",
-            MaterialFamily::Superalloy,
-            4_200,
-            5_000,
-        ),
-        (
-            "comp_gen0_fuel",
-            "高压推进剂增程舱 Mk.0",
-            ComponentCategory::Payload,
-            "fuel_tank",
-            MaterialFamily::Nanocomposite,
-            4_200,
-            5_000,
-        ),
-        (
-            "comp_gen0_mining",
-            "深空激光选矿阵列 Mk.0",
-            ComponentCategory::Payload,
-            "mining_rig",
-            MaterialFamily::Superalloy,
-            4_200,
-            5_000,
-        ),
-        (
-            "comp_gen0_cargo",
-            "标准重载集装箱舱 Mk.0",
-            ComponentCategory::Payload,
-            "cargo_bay",
-            MaterialFamily::Nanocomposite,
-            4_200,
-            5_000,
-        ),
-        (
-            "comp_gen0_colony",
-            "边疆生态建城休眠舱 Mk.0",
-            ComponentCategory::Payload,
-            "colony_pod",
-            MaterialFamily::Nanocomposite,
-            4_200,
             5_000,
         ),
     ];
@@ -316,9 +444,26 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
             tune,
             false,
         );
-        // Normalize Gen-0 baseline innovation score to 10_000 (1.00x industry reference) & solid 91% reliability.
         specs.innovation_score_bp = 10_000;
         specs.reliability_bp = specs.reliability_bp.max(9_100);
+        let rev_key = format!("{cid}@r1");
+        book.certified_snapshots.insert(
+            rev_key.clone(),
+            CertifiedComponentSnapshotV2 {
+                revision_key: rev_key,
+                component_id: cid.to_string(),
+                name: cname.to_string(),
+                category: cat,
+                subtype: sub.to_string(),
+                material_family: mat_fam,
+                process_id: "proc_standard".to_string(),
+                revision: 1,
+                intensity_bp: inten,
+                tuning_bp: tune,
+                certified_day: 0,
+                specs: specs.clone(),
+            },
+        );
         book.components.insert(
             cid.to_string(),
             ComponentDesignV2 {
@@ -567,70 +712,214 @@ pub fn evaluate_component_specs(
 
     let base_labor: u32;
     match category {
-        ComponentCategory::Thruster => {
-            let is_torch = subtype == "fusion_torch";
-            specs.mass_milli = scale_val(if is_torch { 34_000 } else { 25_000 }, eff_mass_bp);
-            specs.thrust_milli = scale_val(if is_torch { 2_550_000 } else { 1_950_000 }, eff_perf_bp);
-            specs.isp_milli = scale_val(if is_torch { 19_500 } else { 15_200 }, eff_perf_bp);
-            specs.power_draw_milli = scale_val(if is_torch { 20_000 } else { 12_000 }, 8_500 + inten / 3);
-            specs.heat_gen_milli = scale_val(if is_torch { 24_000 } else { 16_000 }, eff_heat_bp);
-            base_labor = if is_torch { 24 } else { 16 };
-            add_bom(&mut bom, "alloys", 5_000);
-            add_bom(&mut bom, "composites", 2_500);
-            if is_torch || material_family == MaterialFamily::Superconductor {
-                add_bom(&mut bom, "superconductors", 3_500);
+        ComponentCategory::Thruster => match subtype {
+            "chemical_vector" => {
+                // High instantaneous thrust & agility (+evasion), low Isp (short Δv), cheap!
+                specs.mass_milli = scale_val(22_000, eff_mass_bp);
+                specs.thrust_milli = scale_val(2_650_000, eff_perf_bp);
+                specs.isp_milli = scale_val(10_800, eff_perf_bp);
+                specs.evasion_bp = 750;
+                specs.power_draw_milli = scale_val(7_500, 8_500 + inten / 4);
+                specs.heat_gen_milli = scale_val(15_000, eff_heat_bp);
+                base_labor = 14;
+                add_bom(&mut bom, "alloys", 4_500);
+                add_bom(&mut bom, "composites", 2_000);
             }
-        }
-        ComponentCategory::Reactor => {
-            let is_fusion = subtype == "compact_fusion";
-            specs.mass_milli = scale_val(if is_fusion { 42_000 } else { 34_000 }, eff_mass_bp);
-            specs.power_gen_milli = scale_val(if is_fusion { 102_000 } else { 72_000 }, eff_perf_bp);
-            specs.heat_gen_milli = scale_val(if is_fusion { 30_000 } else { 21_000 }, eff_heat_bp);
-            base_labor = if is_fusion { 26 } else { 18 };
-            add_bom(&mut bom, "alloys", 5_500);
-            add_bom(&mut bom, "superconductors", if is_fusion { 4_800 } else { 2_500 });
-            add_bom(&mut bom, "energy", 3_000);
-        }
-        ComponentCategory::Radiator => {
-            let is_cryo = subtype == "cryo_microchannel";
-            specs.mass_milli = scale_val(if is_cryo { 17_000 } else { 14_000 }, eff_mass_bp);
-            specs.heat_diss_milli = scale_val(if is_cryo { 114_000 } else { 88_000 }, eff_perf_bp);
-            specs.power_draw_milli = if is_cryo { 4_500 } else { 2_000 };
-            base_labor = if is_cryo { 16 } else { 11 };
-            add_bom(&mut bom, "composites", 3_500);
-            add_bom(&mut bom, "alloys", 2_000);
-            if is_cryo {
+            "ion_cruiser" => {
+                // Very high Isp (long expedition Δv), low thrust (-evasion), frugal!
+                specs.mass_milli = scale_val(21_000, eff_mass_bp);
+                specs.thrust_milli = scale_val(1_320_000, eff_perf_bp);
+                specs.isp_milli = scale_val(23_500, eff_perf_bp);
+                specs.evasion_bp = -350;
+                specs.power_draw_milli = scale_val(15_000, 8_500 + inten / 3);
+                specs.heat_gen_milli = scale_val(11_500, eff_heat_bp);
+                base_labor = 18;
+                add_bom(&mut bom, "alloys", 3_800);
+                add_bom(&mut bom, "composites", 3_000);
+                add_bom(&mut bom, "superconductors", 2_000);
+            }
+            "fusion_torch" => {
+                // Highest thrust & high Isp, heavy mass, massive power/heat/superconductor bill!
+                specs.mass_milli = scale_val(36_000, eff_mass_bp);
+                specs.thrust_milli = scale_val(2_850_000, eff_perf_bp);
+                specs.isp_milli = scale_val(20_500, eff_perf_bp);
+                specs.evasion_bp = 200;
+                specs.power_draw_milli = scale_val(22_000, 8_500 + inten / 3);
+                specs.heat_gen_milli = scale_val(27_000, eff_heat_bp);
+                base_labor = 26;
+                add_bom(&mut bom, "alloys", 5_500);
+                add_bom(&mut bom, "composites", 2_800);
+                add_bom(&mut bom, "superconductors", 4_200);
+            }
+            _ => {
+                // "plasma_pinch" balanced
+                specs.mass_milli = scale_val(25_000, eff_mass_bp);
+                specs.thrust_milli = scale_val(1_950_000, eff_perf_bp);
+                specs.isp_milli = scale_val(15_200, eff_perf_bp);
+                specs.power_draw_milli = scale_val(12_000, 8_500 + inten / 3);
+                specs.heat_gen_milli = scale_val(16_000, eff_heat_bp);
+                base_labor = 16;
+                add_bom(&mut bom, "alloys", 5_000);
+                add_bom(&mut bom, "composites", 2_500);
+                if material_family == MaterialFamily::Superconductor {
+                    add_bom(&mut bom, "superconductors", 2_500);
+                }
+            }
+        },
+        ComponentCategory::Reactor => match subtype {
+            "compact_fusion" => {
+                specs.mass_milli = scale_val(44_000, eff_mass_bp);
+                specs.power_gen_milli = scale_val(108_000, eff_perf_bp);
+                specs.heat_gen_milli = scale_val(31_000, eff_heat_bp);
+                base_labor = 26;
+                add_bom(&mut bom, "alloys", 5_500);
+                add_bom(&mut bom, "superconductors", 4_800);
+                add_bom(&mut bom, "energy", 3_500);
+            }
+            "capacitor_pulse" => {
+                // Lightweight burst reactor: high 2-round burst support, lower sustained output!
+                specs.mass_milli = scale_val(24_000, eff_mass_bp);
+                specs.power_gen_milli = scale_val(62_000, eff_perf_bp);
+                specs.heat_gen_milli = scale_val(17_500, eff_heat_bp);
+                specs.burst_capacity_bp = 10_000;
+                specs.reliability_bp = specs.reliability_bp.saturating_sub(250);
+                base_labor = 20;
+                add_bom(&mut bom, "alloys", 3_500);
+                add_bom(&mut bom, "composites", 2_500);
+                add_bom(&mut bom, "superconductors", 4_000);
+            }
+            _ => {
+                // "fission_pile" cheap, rugged, low heat/superconductor
+                specs.mass_milli = scale_val(34_000, eff_mass_bp);
+                specs.power_gen_milli = scale_val(74_000, eff_perf_bp);
+                specs.heat_gen_milli = scale_val(20_000, eff_heat_bp);
+                base_labor = 18;
+                add_bom(&mut bom, "alloys", 5_500);
+                add_bom(&mut bom, "superconductors", 2_000);
+                add_bom(&mut bom, "energy", 2_800);
+            }
+        },
+        ComponentCategory::HullShell => match subtype {
+            "ablative_mirror" => {
+                // Laser/Thermal counter (+3500bp thermal resist), weaker against heavy kinetic railguns!
+                specs.mass_milli = scale_val(28_000, eff_mass_bp);
+                specs.armor_milli = scale_val(16_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(75_000, eff_perf_bp);
+                specs.kinetic_resist_bp = 600;
+                specs.thermal_resist_bp = (scale_val(3_500, eff_perf_bp) as u32).clamp(2_400, 5_000);
+                base_labor = 16;
+                add_bom(&mut bom, "composites", 5_500);
+                add_bom(&mut bom, "armor_plate", 2_500);
+            }
+            "nanoweave_frame" => {
+                // Lightweight high-maneuver frame: extra structural cap & evasion, thinner armor!
+                specs.mass_milli = scale_val(16_000, eff_mass_bp);
+                specs.armor_milli = scale_val(11_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(55_000, eff_perf_bp);
+                specs.struct_cap_bonus_milli = scale_val(260_000, eff_perf_bp);
+                specs.evasion_bp = 950;
+                base_labor = 15;
+                add_bom(&mut bom, "composites", 5_000);
+                add_bom(&mut bom, "alloys", 3_000);
+            }
+            "stealth_ram" => {
+                // Low-signature radar-absorbent hull (+1800bp evasion), thinner raw HP, costly!
+                specs.mass_milli = scale_val(22_000, eff_mass_bp);
+                specs.armor_milli = scale_val(12_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(45_000, eff_perf_bp);
+                specs.evasion_bp = (scale_val(1_800, eff_perf_bp) as i32).clamp(1_100, 2_800);
+                specs.ew_resist_bp = 600;
+                base_labor = 20;
+                add_bom(&mut bom, "composites", 5_500);
+                add_bom(&mut bom, "superconductors", 2_500);
+                add_bom(&mut bom, "armor_plate", 2_000);
+            }
+            "reactive_armor" => {
+                // Exterior add-on reactive armor plating
+                specs.mass_milli = scale_val(34_000, eff_mass_bp);
+                specs.armor_milli = scale_val(28_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(95_000, eff_perf_bp);
+                specs.kinetic_resist_bp = (scale_val(1_800, eff_perf_bp) as u32).clamp(1_000, 3_000);
+                specs.evasion_bp = -350;
+                base_labor = 14;
+                add_bom(&mut bom, "armor_plate", 5_500);
+                add_bom(&mut bom, "alloys", 2_500);
+            }
+            _ => {
+                // "composite_ceramic" heavy kinetic battleship/cruiser hull shell
+                specs.mass_milli = scale_val(38_000, eff_mass_bp);
+                specs.armor_milli = scale_val(32_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(120_000, eff_perf_bp);
+                specs.kinetic_resist_bp = (scale_val(2_800, eff_perf_bp) as u32).clamp(1_800, 4_200);
+                specs.thermal_resist_bp = 600;
+                specs.evasion_bp = -550;
+                base_labor = 16;
+                add_bom(&mut bom, "armor_plate", 6_000);
+                add_bom(&mut bom, "alloys", 3_500);
+            }
+        },
+        ComponentCategory::Radiator => match subtype {
+            "cryo_microchannel" => {
+                specs.mass_milli = scale_val(17_000, eff_mass_bp);
+                specs.heat_diss_milli = scale_val(116_000, eff_perf_bp);
+                specs.power_draw_milli = 4_500;
+                specs.evasion_bp = -250;
+                base_labor = 16;
+                add_bom(&mut bom, "composites", 3_500);
+                add_bom(&mut bom, "alloys", 2_000);
                 add_bom(&mut bom, "superconductors", 3_000);
             }
-        }
+            "heatsink_bank" => {
+                // Closed internal thermal sink: zero open IR plume (+1000bp evasion!), 2-round burst, lower steady cooling!
+                specs.mass_milli = scale_val(22_000, eff_mass_bp);
+                specs.heat_diss_milli = scale_val(44_000, eff_perf_bp);
+                specs.burst_capacity_bp = 10_000;
+                specs.evasion_bp = 1_000;
+                specs.power_draw_milli = 1_500;
+                base_labor = 14;
+                add_bom(&mut bom, "alloys", 4_000);
+                add_bom(&mut bom, "composites", 3_000);
+            }
+            _ => {
+                // "droplet_fin" / legacy "liquid_metal_fin"
+                specs.mass_milli = scale_val(14_000, eff_mass_bp);
+                specs.heat_diss_milli = scale_val(88_000, eff_perf_bp);
+                specs.power_draw_milli = 2_000;
+                specs.evasion_bp = -200;
+                base_labor = 11;
+                add_bom(&mut bom, "composites", 3_500);
+                add_bom(&mut bom, "alloys", 2_000);
+            }
+        },
         ComponentCategory::Weapon => match subtype {
             "missile" => {
                 specs.mass_milli = scale_val(24_000, eff_mass_bp);
-                specs.firepower_milli = scale_val(58_000, eff_perf_bp);
-                specs.penetration_milli = scale_val(42_000, eff_perf_bp);
-                specs.screen_bonus_bp = 800;
-                specs.power_draw_milli = 7_500;
-                specs.heat_gen_milli = scale_val(10_000, eff_heat_bp);
+                specs.firepower_milli = scale_val(62_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(44_000, eff_perf_bp);
+                specs.screen_bonus_bp = 600;
+                specs.power_draw_milli = 7_000;
+                specs.heat_gen_milli = scale_val(9_500, eff_heat_bp);
                 base_labor = 18;
                 add_bom(&mut bom, "alloys", 4_500);
                 add_bom(&mut bom, "composites", 3_500);
             }
             "laser" => {
                 specs.mass_milli = scale_val(25_000, eff_mass_bp);
-                specs.firepower_milli = scale_val(52_000, eff_perf_bp);
+                specs.firepower_milli = scale_val(54_000, eff_perf_bp);
                 specs.penetration_milli = scale_val(50_000, eff_perf_bp);
-                specs.accuracy_bonus_bp = 1_200;
-                specs.power_draw_milli = scale_val(18_500, 8_500 + inten / 4);
-                specs.heat_gen_milli = scale_val(21_000, eff_heat_bp);
+                specs.accuracy_bonus_bp = 1_400;
+                specs.power_draw_milli = scale_val(19_500, 8_500 + inten / 4);
+                specs.heat_gen_milli = scale_val(22_000, eff_heat_bp);
                 base_labor = 20;
                 add_bom(&mut bom, "alloys", 4_000);
                 add_bom(&mut bom, "superconductors", 4_200);
             }
             "point_defense" => {
                 specs.mass_milli = scale_val(16_000, eff_mass_bp);
-                specs.firepower_milli = scale_val(28_000, eff_perf_bp);
-                specs.penetration_milli = scale_val(24_000, eff_perf_bp);
-                specs.screen_bonus_bp = 2_200;
+                specs.firepower_milli = scale_val(24_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(22_000, eff_perf_bp);
+                specs.screen_bonus_bp = 2_400;
+                specs.pd_intercept_milli = scale_val(42_000, eff_perf_bp);
                 specs.accuracy_bonus_bp = 1_500;
                 specs.power_draw_milli = 8_000;
                 specs.heat_gen_milli = scale_val(9_500, eff_heat_bp);
@@ -639,44 +928,84 @@ pub fn evaluate_component_specs(
                 add_bom(&mut bom, "superconductors", 2_000);
             }
             _ => {
-                // "railgun" default high-penetration kinetic weapon
-                specs.mass_milli = scale_val(27_000, eff_mass_bp);
-                specs.firepower_milli = scale_val(54_000, eff_perf_bp);
-                specs.penetration_milli = scale_val(68_000, eff_perf_bp);
-                specs.power_draw_milli = scale_val(14_000, 8_500 + inten / 4);
-                specs.heat_gen_milli = scale_val(15_000, eff_heat_bp);
+                // "railgun" default high-penetration kinetic weapon (crushes heavy armor, slower tracking vs nimble hulls)
+                specs.mass_milli = scale_val(28_000, eff_mass_bp);
+                specs.firepower_milli = scale_val(58_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(76_000, eff_perf_bp);
+                specs.accuracy_bonus_bp = -400;
+                specs.power_draw_milli = scale_val(15_000, 8_500 + inten / 4);
+                specs.heat_gen_milli = scale_val(15_500, eff_heat_bp);
                 base_labor = 18;
                 add_bom(&mut bom, "alloys", 5_500);
                 add_bom(&mut bom, "superconductors", 3_000);
             }
         },
-        ComponentCategory::Avionics => {
-            let is_auto = subtype == "neural_auto_bridge";
-            specs.mass_milli = scale_val(if is_auto { 13_000 } else { 10_000 }, eff_mass_bp);
-            specs.power_draw_milli = if is_auto {
-                scale_val(11_000, 8_500 + inten / 3)
-            } else {
-                5_500
-            };
-            specs.heat_gen_milli = scale_val(if is_auto { 9_000 } else { 4_500 }, eff_heat_bp);
-            specs.accuracy_bonus_bp = (scale_val(600, eff_perf_bp)).clamp(200, 2_200) as i32;
-            specs.crew_reduction_bp = if is_auto {
-                (scale_val(1_650, eff_perf_bp) as u32).clamp(1_000, 5_200)
-            } else {
-                0
-            };
-            base_labor = if is_auto { 20 } else { 12 };
-            add_bom(&mut bom, "superconductors", if is_auto { 5_200 } else { 2_000 });
-            add_bom(&mut bom, "composites", 2_000);
-        }
-        ComponentCategory::Payload => match subtype {
-            "reactive_armor" => {
-                specs.mass_milli = scale_val(34_000, eff_mass_bp);
-                specs.armor_milli = scale_val(28_000, eff_perf_bp);
-                specs.hp_bonus_milli = scale_val(95_000, eff_perf_bp);
-                base_labor = 14;
-                add_bom(&mut bom, "armor_plate", 5_500);
+        ComponentCategory::Control => match subtype {
+            "neural_auto_bridge" => {
+                // Cuts crew -35%..-50% (massive Lord manpower savings), costly superconductors & vulnerable to EW!
+                specs.mass_milli = scale_val(13_000, eff_mass_bp);
+                specs.power_draw_milli = scale_val(12_000, 8_500 + inten / 3);
+                specs.heat_gen_milli = scale_val(9_500, eff_heat_bp);
+                specs.accuracy_bonus_bp = (scale_val(700, eff_perf_bp)).clamp(300, 2_000) as i32;
+                specs.crew_reduction_bp = (scale_val(3_800, eff_perf_bp) as u32).clamp(2_400, 5_200);
+                specs.ew_resist_bp = -1_200;
+                base_labor = 20;
+                add_bom(&mut bom, "superconductors", 5_200);
+                add_bom(&mut bom, "composites", 2_000);
+            }
+            "ew_firecontrol" => {
+                // Active EW jammer & precision fire control: shreds enemy automated bridges!
+                specs.mass_milli = scale_val(16_000, eff_mass_bp);
+                specs.power_draw_milli = scale_val(16_500, 8_500 + inten / 3);
+                specs.heat_gen_milli = scale_val(13_000, eff_heat_bp);
+                specs.accuracy_bonus_bp = (scale_val(1_100, eff_perf_bp)).clamp(600, 2_400) as i32;
+                specs.ew_power_bp = (scale_val(1_800, eff_perf_bp) as u32).clamp(1_000, 2_800);
+                specs.ew_resist_bp = 1_400;
+                base_labor = 22;
+                add_bom(&mut bom, "superconductors", 5_000);
+                add_bom(&mut bom, "composites", 2_500);
+            }
+            _ => {
+                // "manual_cic": rugged low-power zero-superconductor, highest EW resistance (+2000 bp)
+                specs.mass_milli = scale_val(10_000, eff_mass_bp);
+                specs.power_draw_milli = 5_000;
+                specs.heat_gen_milli = scale_val(4_500, eff_heat_bp);
+                specs.accuracy_bonus_bp = (scale_val(550, eff_perf_bp)).clamp(200, 1_800) as i32;
+                specs.ew_resist_bp = 2_000;
+                base_labor = 12;
                 add_bom(&mut bom, "alloys", 2_500);
+                add_bom(&mut bom, "composites", 2_000);
+            }
+        },
+        ComponentCategory::Cabin => match subtype {
+            "crew_habitat" => {
+                specs.mass_milli = scale_val(16_000, eff_mass_bp);
+                specs.supply_save_bp = (scale_val(3_200, eff_perf_bp) as u32).clamp(1_800, 4_500);
+                specs.power_draw_milli = 2_500;
+                specs.heat_gen_milli = scale_val(2_500, eff_heat_bp);
+                base_labor = 12;
+                add_bom(&mut bom, "composites", 3_500);
+                add_bom(&mut bom, "consumer_goods", 2_500);
+            }
+            "damage_control" => {
+                specs.mass_milli = scale_val(20_000, eff_mass_bp);
+                specs.damage_control_bp = (scale_val(1_600, eff_perf_bp) as u32).clamp(1_000, 2_500);
+                specs.hp_bonus_milli = scale_val(60_000, eff_perf_bp);
+                specs.power_draw_milli = 4_000;
+                specs.heat_gen_milli = scale_val(3_500, eff_heat_bp);
+                base_labor = 15;
+                add_bom(&mut bom, "alloys", 4_000);
+                add_bom(&mut bom, "composites", 3_000);
+            }
+            "flag_command" => {
+                specs.mass_milli = scale_val(22_000, eff_mass_bp);
+                specs.fleet_cmd_bp = (scale_val(700, eff_perf_bp) as u32).clamp(400, 1_200);
+                specs.ew_resist_bp = 600;
+                specs.power_draw_milli = 8_000;
+                specs.heat_gen_milli = scale_val(6_500, eff_heat_bp);
+                base_labor = 18;
+                add_bom(&mut bom, "composites", 3_500);
+                add_bom(&mut bom, "superconductors", 3_000);
             }
             "keel_brace" => {
                 specs.mass_milli = scale_val(18_000, eff_mass_bp);
@@ -687,9 +1016,9 @@ pub fn evaluate_component_specs(
                 add_bom(&mut bom, "alloys", 4_500);
                 add_bom(&mut bom, "composites", 2_500);
             }
-            "fuel_tank" => {
+            "fuel_tank" | "fuel_bunker" => {
                 specs.mass_milli = scale_val(12_000, eff_mass_bp);
-                specs.fuel_cap_milli = scale_val(85_000, eff_perf_bp);
+                specs.fuel_cap_milli = scale_val(90_000, eff_perf_bp);
                 specs.power_draw_milli = 1_000;
                 base_labor = 10;
                 add_bom(&mut bom, "composites", 3_500);
@@ -930,13 +1259,14 @@ pub fn design_component_prototype(
 }
 
 /// Start a physical Test-Stand Firing Campaign (`BenchTesting`) for a component prototype.
-/// Consumes real test-article material samples + test-stand technician wages via `Ledger`.
+/// Purchases the 50% test-article materials JIT at live market prices (ZERO warehouse hoarding required!)
+/// + pays test-stand technician wages via `Ledger`.
 pub fn run_component_bench_test(
     world: &mut WorldV2,
     corp_id: &str,
     design_id: &str,
 ) -> Result<String, CoreError> {
-    let (host_polity, hq_sys, doctrine, stage, unit_bom, d_name, rev) = {
+    let (host_polity, doctrine, stage, unit_bom, d_name, rev) = {
         let corp = world
             .corps
             .get(corp_id)
@@ -951,7 +1281,6 @@ pub fn run_component_bench_test(
         }
         (
             corp.host_polity_id.clone(),
-            corp.hq_system_id.clone(),
             corp.doctrine,
             d.stage,
             d.predicted_specs.unit_bom.clone(),
@@ -964,8 +1293,41 @@ pub fn run_component_bench_test(
         return Err(CoreError::InvalidAction("该原型机正在台架试车中".into()));
     }
 
-    // Pay test-stand instrumentation & technician fee via Ledger (Corp -> Households).
+    // Build 50% test-article sample BOM & pre-check total cash (fee + JIT material cost) before mutating anything!
+    let mut sample_bom = BTreeMap::new();
+    for (res, &qty) in &unit_bom {
+        let sample = qty.mul_bp_floor(5_000).max(Milli(500));
+        sample_bom.insert(res.clone(), sample);
+    }
     let cash_fee = Milli::from_int(BENCH_TEST_CASH_COST_TRADE);
+    let (_, est_mat_total, _) = vic3_economy::jit_quote_materials_batch(
+        world,
+        corp_id,
+        &sample_bom,
+        JitProcurementChannel::AutoCheapest,
+        None,
+    )?;
+    let corp_bal = world.ledger.balance(&AccountId::Corp(corp_id.to_string()));
+    if corp_bal < cash_fee + est_mat_total {
+        return Err(CoreError::InvalidAction(format!(
+            "台架试车资金不足：试车费 {} + 样机即时料款 {}，当前余额 {}",
+            fmt_milli(cash_fee),
+            fmt_milli(est_mat_total),
+            fmt_milli(corp_bal)
+        )));
+    }
+
+    // 1. JIT procure test-article materials atomically (zero hoarding)
+    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
+        world,
+        corp_id,
+        &sample_bom,
+        JitProcurementChannel::AutoCheapest,
+        None,
+        &format!("原型试车样件 {design_id}"),
+    )?;
+
+    // 2. Pay test-stand instrumentation & technician fee via Ledger (Corp -> Households).
     world.ledger.transfer(
         AccountId::Corp(corp_id.to_string()),
         AccountId::Households(host_polity),
@@ -974,27 +1336,13 @@ pub fn run_component_bench_test(
         None,
     )?;
 
-    // Consume 50% of 1 unit BOM as physical test-article materials if available in HQ stock.
-    let owner = OwnerId::Corp(corp_id.to_string());
-    let hq_loc = LocationId::System(hq_sys);
-    for (res, &qty) in &unit_bom {
-        let sample = qty.mul_bp_floor(5_000).max(Milli(500));
-        let have = world.assets.total_owner_stock(&owner, res);
-        let take = have.min(sample);
-        if take.raw() > 0 {
-            let _ = world
-                .assets
-                .consume_any_location(&owner, &hq_loc, &ItemKey::resource(res), take);
-        }
-    }
-
     let test_days = if doctrine == CorpDoctrine::SkunkWorks {
         6u32
     } else {
         8u32
     };
     if let Some(corp) = world.corps.get_mut(corp_id) {
-        corp.monthly_rd_acc += cash_fee;
+        corp.monthly_rd_acc += cash_fee + mat_paid;
         corp.tutorial.prototype_tested = true;
         if let Some(d) = corp.science.components.get_mut(design_id) {
             d.stage = ComponentDevStage::BenchTesting {
@@ -1005,7 +1353,9 @@ pub fn run_component_bench_test(
     }
 
     Ok(format!(
-        "原型机「{d_name}」(Rev.{rev}) 已装上高能物理试车台，预计 {test_days} 日出实测拟合报告"
+        "原型机「{d_name}」(Rev.{rev}) 已按实时料价 {} 订购样件并装上试车台（含试车费 {}），预计 {test_days} 日出实测报告",
+        fmt_milli(mat_paid),
+        fmt_milli(cash_fee)
     ))
 }
 
@@ -1297,6 +1647,27 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
                     ComponentDevStage::NeedsIteration
                 };
             }
+            // M1: Freeze immutable CertifiedComponentSnapshotV2 archive keyed by "{comp_id}@r{rev}"!
+            if certified {
+                let rev_key = format!("{}@r{}", snapshot.id, snapshot.revision);
+                corp.science.certified_snapshots.insert(
+                    rev_key.clone(),
+                    CertifiedComponentSnapshotV2 {
+                        revision_key: rev_key,
+                        component_id: snapshot.id.clone(),
+                        name: snapshot.name.clone(),
+                        category: snapshot.category,
+                        subtype: snapshot.subtype.clone(),
+                        material_family: snapshot.material_family,
+                        process_id: snapshot.process_id.clone(),
+                        revision: snapshot.revision,
+                        intensity_bp: snapshot.intensity_bp,
+                        tuning_bp: snapshot.tuning_bp,
+                        certified_day: now_day,
+                        specs: measured.clone(),
+                    },
+                );
+            }
 
             if certified {
                 notes.push(format!(
@@ -1587,19 +1958,45 @@ pub fn estimate_patent_monthly_royalty(
     Milli(round_div_i128(base_trade_milli as i128 * doc_bp as i128, 10_000) as i64)
 }
 
-/// Feed whole-ship prototype Stage-4 Sea-Trial coupling residuals back into all governing Physics Laws!
-pub fn record_whole_ship_sea_trial_feedback(corp: &mut CorpState, day: u64) -> u32 {
+/// Feed whole-ship prototype Stage-4 Sea-Trial coupling residuals back into governing Physics Laws!
+/// B6 & M6 Hardening:
+/// - Deduplicates by `(hull_class, sorted_certified_component_revs)` so renaming/cloning identical hulls NEVER farms free science!
+/// - Records ONLY public operating coordinates `(intensity_bp, tuning_bp)` from actual installed components — NEVER touches `law.true_sweet_spot_bp`!
+pub fn record_whole_ship_sea_trial_feedback(
+    corp: &mut CorpState,
+    bp: &crate::v2::types::BlueprintV2,
+    day: u64,
+) -> u32 {
+    let mut rev_parts: Vec<String> = Vec::new();
+    let mut domain_obs: BTreeMap<PhysicsDomain, (u16, u16)> = BTreeMap::new();
+    for inst in &bp.slots {
+        if let Some(comp) = corp.science.components.get(&inst.component_id) {
+            rev_parts.push(format!("{}@r{}", comp.id, comp.revision));
+            let dom = comp.category.governing_law();
+            domain_obs.entry(dom).or_insert((comp.intensity_bp, comp.tuning_bp));
+        }
+    }
+    rev_parts.sort();
+    let sig = format!("{:?}|{}", bp.hull_class, rev_parts.join(","));
+    if !corp.science.sea_trialed_signatures.insert(sig) {
+        return 0;
+    }
+
     let mut total_gain = 0u32;
     for dom in PhysicsDomain::ALL {
+        let Some(&(obs_inten, obs_tune)) = domain_obs.get(&dom) else {
+            continue;
+        };
         if let Some(law) = corp.science.physics_laws.get_mut(&dom) {
             let rem = 10_000u32.saturating_sub(law.fit_precision_bp);
             let gain = (160 + rem / 25).min(rem);
             law.fit_precision_bp += gain;
             law.empirical_test_count += 1;
-            let y = compute_law_yield_bp(law, 6_500, law.true_sweet_spot_bp as u16, true);
+            // Strictly evaluate true yield at the ACTUAL installed public component coordinates (zero secret leak!).
+            let y = compute_law_yield_bp(law, obs_inten, obs_tune, true);
             law.samples.push(EmpiricalSamplePoint {
-                intensity_bp: 6_500,
-                tuning_bp: law.true_sweet_spot_bp as u16,
+                intensity_bp: obs_inten,
+                tuning_bp: obs_tune,
                 measured_yield_bp: y,
                 day,
             });

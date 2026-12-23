@@ -28,13 +28,14 @@ use crate::v2::corp_science::{
 };
 use crate::v2::military::is_warship;
 use crate::v2::types::{
-    fnv1a64, AccountId, BlueprintSlotInstallV2, BranchFacilityV2, ColonizationStage,
-    ComponentCategory, ComponentDevStage, ComponentSpecsV2, ComponentTestReport, ControllerKind,
-    CorpDoctrine, DeliveryLotStatus, DiplomaticState, EmpiricalSamplePoint, FleetDoctrine,
-    HouseStance, HullClass, HullSlotDefV2, LocationId, LogisticsConvoyV2, MaterialFamily, OwnerId,
-    PatentRecordV2, PhysicsDomain, PlanetBuildJob, PlanetBuildingKind, PlanetDevFocus,
-    PlanetDistrictKind, PlanetEconomySnapshot, PlanetGovernance, PlanetTaxPolicy, PollTaxTier,
-    ProcurementStatus, RfqStatus, Seat, SmugglingLevel, TariffPolicy, WorkshopLineState, WorldV2,
+    fnv1a64, AccountId, AssemblyYardState, BlueprintSlotInstallV2, BranchFacilityV2,
+    ColonizationStage, ComponentCategory, ComponentDevStage, ComponentSpecsV2, ComponentTestReport,
+    ControllerKind, CorpDoctrine, DeliveryLotStatus, DiplomaticState, EmpiricalSamplePoint,
+    FleetDoctrine, HouseStance, HullClass, HullSlotDefV2, LocationId, LogisticsConvoyV2,
+    MaterialFamily, OwnerId, PatentRecordV2, PhysicsDomain, PlanetBuildJob, PlanetBuildingKind,
+    PlanetDevFocus, PlanetDistrictKind, PlanetEconomySnapshot, PlanetGovernance, PlanetTaxPolicy,
+    PollTaxTier, ProcurementStatus, RfqStatus, Seat, ShipOriginV2, SmugglingLevel, TariffPolicy,
+    WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
 };
 
 // ============================= Root SeatView =============================
@@ -464,6 +465,9 @@ pub struct ViewBlueprint {
     pub id: String,
     pub name: String,
     pub hull_class: HullClass,
+    pub yard_scale: YardScale,
+    pub parent_blueprint_id: Option<String>,
+    pub block_number: u16,
     pub thruster_tier: u8,
     pub armor_tier: u8,
     pub weapon_tier: u8,
@@ -491,6 +495,20 @@ pub struct ViewBlueprint {
     pub colony_speed_bp: u32,
     pub screen_bonus_bp: u32,
     pub weapon_doctrine: String,
+    pub kinetic_firepower_milli: i64,
+    pub thermal_firepower_milli: i64,
+    pub missile_firepower_milli: i64,
+    pub pd_intercept_milli: i64,
+    pub kinetic_resist_bp: u32,
+    pub thermal_resist_bp: u32,
+    pub evasion_bp: u32,
+    pub ew_power_bp: u32,
+    pub ew_resist_bp: u32,
+    pub damage_control_bp: u32,
+    pub fleet_cmd_bp: u32,
+    pub burst_rounds: u8,
+    pub sustained_duty_bp: u32,
+    pub supply_save_bp: u32,
     pub reliability_bp: u32,
     pub crew_nominal: u32,
     pub crew_min: u32,
@@ -511,6 +529,10 @@ pub struct ViewShipyardJob {
     pub lot_id: Option<String>,
     pub house_deal_id: Option<String>,
     pub deployment_mode: String,
+    pub yard_scale: YardScale,
+    pub hull_custom_name: Option<String>,
+    pub keel_laid_day: u64,
+    pub frozen_origin: Option<ShipOriginV2>,
     pub is_prototype_trial: bool,
     pub l2_parts_prestocked: u32,
     pub total_labor: u32,
@@ -616,6 +638,7 @@ pub struct ViewCorpShip {
     pub colony_speed_bp: u32,
     pub assigned_concession_id: Option<String>,
     pub in_convoy: bool,
+    pub origin: Option<ShipOriginV2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,6 +745,8 @@ pub struct ViewCorpSummary {
     pub recent_filings: Vec<ViewCorpFiling>,
     pub science: Option<ViewCorpScience>,
     pub workshops: Vec<WorkshopLineState>,
+    pub workshop_tasks: Vec<WorkshopOrderTaskV2>,
+    pub assembly_yards: Vec<AssemblyYardState>,
     pub tooling_catalog: Vec<ViewToolingItem>,
     pub unlocked_tooling: BTreeSet<String>,
     pub hull_layouts: BTreeMap<String, Vec<HullSlotDefV2>>,
@@ -878,6 +903,7 @@ pub struct ViewShip {
     pub accel_milli: i64,
     pub location_system_id: Option<String>,
     pub fleet_id: Option<String>,
+    pub origin: Option<ShipOriginV2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1950,6 +1976,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 id: bp.id.clone(),
                 name: bp.name.clone(),
                 hull_class: bp.hull_class,
+                yard_scale: bp.hull_class.yard_scale(),
+                parent_blueprint_id: bp.parent_blueprint_id.clone(),
+                block_number: bp.block_number.max(1),
                 thruster_tier: bp.thruster_tier,
                 armor_tier: bp.armor_tier,
                 weapon_tier: bp.weapon_tier,
@@ -1977,6 +2006,20 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 colony_speed_bp: bp.specs.colony_speed_bp,
                 screen_bonus_bp: bp.specs.screen_bonus_bp,
                 weapon_doctrine: bp.specs.weapon_doctrine.clone(),
+                kinetic_firepower_milli: bp.specs.kinetic_firepower_milli,
+                thermal_firepower_milli: bp.specs.thermal_firepower_milli,
+                missile_firepower_milli: bp.specs.missile_firepower_milli,
+                pd_intercept_milli: bp.specs.pd_intercept_milli,
+                kinetic_resist_bp: bp.specs.kinetic_resist_bp,
+                thermal_resist_bp: bp.specs.thermal_resist_bp,
+                evasion_bp: bp.specs.evasion_bp,
+                ew_power_bp: bp.specs.ew_power_bp,
+                ew_resist_bp: bp.specs.ew_resist_bp,
+                damage_control_bp: bp.specs.damage_control_bp,
+                fleet_cmd_bp: bp.specs.fleet_cmd_bp,
+                burst_rounds: bp.specs.burst_rounds,
+                sustained_duty_bp: bp.specs.sustained_duty_bp,
+                supply_save_bp: bp.specs.supply_save_bp,
                 reliability_bp: bp.specs.reliability_bp,
                 crew_nominal: bp.specs.crew_nominal,
                 crew_min: bp.specs.crew_min,
@@ -2011,6 +2054,15 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 lot_id: j.lot_id.clone(),
                 house_deal_id: j.house_deal_id.clone(),
                 deployment_mode: j.deployment_mode.clone(),
+                yard_scale: j.yard_scale.unwrap_or_else(|| {
+                    c.blueprints
+                        .get(&j.blueprint_id)
+                        .map(|b| b.hull_class.yard_scale())
+                        .unwrap_or(YardScale::Small)
+                }),
+                hull_custom_name: j.hull_custom_name.clone(),
+                keel_laid_day: j.keel_laid_day,
+                frozen_origin: j.frozen_origin.clone(),
                 is_prototype_trial: j.is_prototype_trial,
                 l2_parts_prestocked: j.l2_parts_prestocked,
                 total_labor: j.total_labor,
@@ -2208,7 +2260,32 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         };
 
         let workshops: Vec<WorkshopLineState> = if can_see_corp_private {
-            c.workshops.values().cloned().collect()
+            ComponentCategory::ALL
+                .iter()
+                .filter_map(|cat| c.workshops.get(cat.workshop_id()).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let workshop_tasks: Vec<WorkshopOrderTaskV2> = if can_see_corp_private {
+            c.workshop_tasks.clone()
+        } else {
+            Vec::new()
+        };
+        let assembly_yards: Vec<AssemblyYardState> = if can_see_corp_private {
+            YardScale::ALL
+                .iter()
+                .map(|scale| {
+                    c.assembly_yards
+                        .get(scale)
+                        .cloned()
+                        .unwrap_or(AssemblyYardState {
+                            scale: *scale,
+                            berths: 0,
+                            daily_labor_per_berth: scale.base_daily_labor_per_berth(),
+                        })
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -2267,6 +2344,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     colony_speed_bp: s.specs.colony_speed_bp,
                     assigned_concession_id: c.mining_assignments.get(&s.id).cloned(),
                     in_convoy: busy_convoy_ships.contains(&s.id),
+                    origin: s.origin.clone(),
                 })
                 .collect();
 
@@ -2342,16 +2420,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 },
                 ViewCorpTutorialStep {
                     id: "workshop_supply".into(),
-                    title: "运转四层工业车间或双市场含税采购".into(),
-                    hint: "在「轨道船坞」下达 L1 工业品 / L2 预制部件车间排产，或在「物流与供应链」比价补料。".into(),
+                    title: "规划七大组件车间产线模式".into(),
+                    hint: "在「车间与总装厂」为推进/反应堆/船壳/舱室/飞控/热控/武备配置专精流水线、柔性工坊或外包接口（无需囤货）！".into(),
                     target_tab: "shipyard".into(),
-                    done: t.workshop_or_trade_done || !c.factory_jobs.is_empty(),
+                    done: t.workshop_or_trade_done || !c.workshop_tasks.is_empty(),
                 },
                 ViewCorpTutorialStep {
                     id: "drydock_launch".into(),
-                    title: "竞标军购或启动轨道干船坞造船".into(),
-                    hint: "前往「军购与商单」对 72h 招标报价，或在「轨道船坞」直接排产舰船（可选编入公司自有物流船队）！".into(),
-                    target_tab: "orders".into(),
+                    title: "实时核价直订并启动分级总装厂造船".into(),
+                    hint: "按实时物价与关税 JIT 核价确认后直订开造：小舰走流水滑道享量产学习曲线，中/巨舰走干船坞一舰一型！".into(),
+                    target_tab: "shipyard".into(),
                     done: t.order_or_build_done || c.total_deliveries > 0 || !c.shipyard_jobs.is_empty(),
                 },
                 ViewCorpTutorialStep {
@@ -2432,6 +2510,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             recent_filings,
             science: science_view,
             workshops,
+            workshop_tasks,
+            assembly_yards,
             tooling_catalog,
             unlocked_tooling: if can_see_corp_private {
                 c.unlocked_tooling.clone()
@@ -2493,6 +2573,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             recent_filings: Vec::new(),
             science: None,
             workshops: Vec::new(),
+            workshop_tasks: Vec::new(),
+            assembly_yards: Vec::new(),
             tooling_catalog: Vec::new(),
             unlocked_tooling: BTreeSet::new(),
             hull_layouts: BTreeMap::new(),
@@ -2771,6 +2853,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 accel_milli: s.specs.accel_milli,
                 location_system_id: loc_sys,
                 fleet_id: s.fleet_id.clone(),
+                origin: s.origin.clone(),
             }
         })
         .collect();
@@ -3139,6 +3222,8 @@ mod tests {
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
                 slots: Vec::new(),
+                parent_blueprint_id: None,
+                block_number: 1,
                 prototype_tested: true,
                 maturity_bp: 1_850,
                 patent_id: None,
@@ -3171,6 +3256,10 @@ mod tests {
                     lot_id: None,
                     house_deal_id: None,
                     deployment_mode: "export".into(),
+                    yard_scale: Some(YardScale::Small),
+                    hull_custom_name: None,
+                    keel_laid_day: 0,
+                    frozen_origin: None,
                     is_prototype_trial: false,
                     l2_parts_prestocked: 0,
                     total_labor: 240,
@@ -3194,7 +3283,9 @@ mod tests {
                 total_deliveries: 1,
                 cumulative_profit: Milli::from_int(300),
                 science: Default::default(),
-                workshops: BTreeMap::new(),
+                workshops: crate::v2::corp_industry::init_corp_workshops(),
+                workshop_tasks: Vec::new(),
+                assembly_yards: crate::v2::corp_industry::init_assembly_yards(),
                 unlocked_tooling: BTreeSet::new(),
                 overtime_shift: false,
                 doctrine: Default::default(),

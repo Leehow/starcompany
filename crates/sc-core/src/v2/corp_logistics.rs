@@ -338,51 +338,47 @@ pub fn service_naval_overhaul(
     let alloys_need = Milli::from_int(cmd_size * 8).mul_bp(dmg_ratio_bp).max(Milli::from_int(2));
     let armor_need = Milli::from_int(cmd_size * 5).mul_bp(dmg_ratio_bp).max(Milli::from_int(1));
 
-    let corp_owner = OwnerId::Corp(corp_id.to_string());
-    let hq_loc = LocationId::System(hq_sys);
-    let have_alloys = world
-        .assets
-        .stock(&corp_owner, &hq_loc, &ItemKey::resource("alloys"), None);
-    let have_armor =
-        world
-            .assets
-            .stock(&corp_owner, &hq_loc, &ItemKey::resource("armor_plate"), None);
-    if have_alloys < alloys_need || have_armor < armor_need {
+    // A5: Full JIT material ordering for Naval Overhaul (ZERO warehouse hoarding required!)
+    let mut demands = std::collections::BTreeMap::new();
+    demands.insert("alloys".to_string(), alloys_need);
+    demands.insert("armor_plate".to_string(), armor_need);
+    let (_, est_mat_cost, _) = vic3_economy::jit_quote_materials_batch(
+        world,
+        corp_id,
+        &demands,
+        crate::v2::types::JitProcurementChannel::AutoCheapest,
+        None,
+    )?;
+    let p_alloy = vic3_economy::domestic_price(world, &host_pid, "alloys");
+    let p_armor = vic3_economy::domestic_price(world, &host_pid, "armor_plate");
+    let ref_mat_val =
+        vic3_economy::mul_milli(alloys_need, p_alloy) + vic3_economy::mul_milli(armor_need, p_armor);
+    let service_fee = ref_mat_val.max(est_mat_cost).mul_bp(13_800) + Milli::from_int(cmd_size * 35);
+
+    // Pre-verify Polity treasury can pay the overhaul fee BEFORE procuring JIT materials!
+    let pol_acc = AccountId::Polity(host_pid.clone());
+    if world.ledger.balance(&pol_acc) < service_fee {
         return Err(CoreError::InvalidAction(format!(
-            "总部大修备件不足：需星舰合金 {} (现 {})、装甲板 {} (现 {})",
-            fmt_milli(alloys_need),
-            fmt_milli(have_alloys),
-            fmt_milli(armor_need),
-            fmt_milli(have_armor)
+            "帝国国库余额不足以支付本次战损大修费 {}",
+            fmt_milli(service_fee)
         )));
     }
 
-    let p_alloy = vic3_economy::domestic_price(world, &host_pid, "alloys");
-    let p_armor = vic3_economy::domestic_price(world, &host_pid, "armor_plate");
-    let mat_cost =
-        vic3_economy::mul_milli(alloys_need, p_alloy) + vic3_economy::mul_milli(armor_need, p_armor);
-    let service_fee = mat_cost.mul_bp(13_800) + Milli::from_int(cmd_size * 35);
-
+    // Receive overhaul fee from Polity first (so working capital covers JIT parts), then procure JIT!
     world.ledger.transfer(
-        AccountId::Polity(host_pid.clone()),
+        pol_acc,
         AccountId::Corp(corp_id.to_string()),
         service_fee,
         format!("海军战损舰船入坞大修结算 ({ship_name})"),
         None,
     )?;
-    world.assets.remove_stock(
-        &corp_owner,
-        &hq_loc,
-        &ItemKey::resource("alloys"),
+    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
+        world,
+        corp_id,
+        &demands,
+        crate::v2::types::JitProcurementChannel::AutoCheapest,
         None,
-        alloys_need,
-    )?;
-    world.assets.remove_stock(
-        &corp_owner,
-        &hq_loc,
-        &ItemKey::resource("armor_plate"),
-        None,
-        armor_need,
+        &format!("海军战损大修 {ship_name}"),
     )?;
 
     if let Some(sh) = world.assets.ships.get_mut(ship_id) {
@@ -394,13 +390,15 @@ pub fn service_naval_overhaul(
         pol.last_monthly_expense += service_fee;
     }
     if let Some(corp) = world.corps.get_mut(corp_id) {
-        corp.monthly_cogs_acc += mat_cost;
+        corp.monthly_cogs_acc += mat_paid;
         corp.monthly_revenue_acc += service_fee;
         corp.monthly_state_rev_acc += service_fee;
     }
 
+    let _ = hq_sys;
     Ok(format!(
-        "已完成「{ship_name}」战损结构大修与补给整备，实收海军维修款 {} 贸易额",
+        "已完成「{ship_name}」战损结构大修（实时备件款 {}，实收海军维修款 {} 贸易额）",
+        fmt_milli(mat_paid),
         fmt_milli(service_fee)
     ))
 }
@@ -540,8 +538,17 @@ pub fn build_branch_facility(
         built_day: now_day,
     });
     if kind == BranchFacilityKind::ForwardShipyard {
-        corp.shipyard_bays = (corp.shipyard_bays + 1).min(10);
-        corp.labor_per_day_per_bay = (corp.labor_per_day_per_bay + 8).min(90);
+        let entry = corp
+            .assembly_yards
+            .entry(crate::v2::types::YardScale::Small)
+            .or_insert(crate::v2::types::AssemblyYardState {
+                scale: crate::v2::types::YardScale::Small,
+                berths: 2,
+                daily_labor_per_berth: crate::v2::types::YardScale::Small.base_daily_labor_per_berth(),
+            });
+        entry.berths = (entry.berths + 1).min(crate::v2::types::YardScale::Small.max_berths());
+        entry.daily_labor_per_berth = (entry.daily_labor_per_berth + 4).min(55);
+        crate::v2::corp_industry::sync_legacy_shipyard_bays(corp);
     }
     corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
 

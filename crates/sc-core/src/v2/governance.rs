@@ -1297,6 +1297,20 @@ pub fn respond_house_deal(
             part_bom: BTreeMap::new(),
             valid: true,
             validation_errors: Vec::new(),
+            kinetic_firepower_milli: 44_000,
+            thermal_firepower_milli: 0,
+            missile_firepower_milli: 0,
+            pd_intercept_milli: 0,
+            kinetic_resist_bp: 1_000,
+            thermal_resist_bp: 500,
+            evasion_bp: 1_800,
+            ew_power_bp: 0,
+            ew_resist_bp: 1_200,
+            damage_control_bp: 0,
+            fleet_cmd_bp: 0,
+            burst_rounds: 0,
+            sustained_duty_bp: 10_000,
+            supply_save_bp: 0,
         };
         let fleet_id = {
             let existing = world
@@ -1349,6 +1363,7 @@ pub fn respond_house_deal(
             fleet_id: Some(fleet_id.clone()),
             damage_remainder: 0,
             age_months: 0,
+            origin: None,
         })?;
         if let Some(pol) = world.polities.get_mut(&house_polity) {
             if let Some(fl) = pol.fleets.get_mut(&fleet_id) {
@@ -2291,7 +2306,9 @@ mod tests {
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
                 science: Default::default(),
-                workshops: BTreeMap::new(),
+                workshops: crate::v2::corp_industry::init_corp_workshops(),
+                workshop_tasks: Vec::new(),
+                assembly_yards: crate::v2::corp_industry::init_assembly_yards(),
                 unlocked_tooling: BTreeSet::new(),
                 overtime_shift: false,
                 doctrine: Default::default(),

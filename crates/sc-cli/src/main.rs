@@ -190,6 +190,18 @@ enum Commands {
         tuning_bp: u16,
     },
 
+    /// Pure-Rust live JIT ship build quote (`/api/v2/order.quote`, returns itemized live prices + binding `quote_hash`)
+    OrderQuote {
+        #[arg(long)]
+        blueprint: String,
+        #[arg(long, default_value = "auto_cheapest")]
+        channel: String,
+        #[arg(long)]
+        contract: Option<String>,
+        #[arg(long, default_value = "export")]
+        deployment: String,
+    },
+
     /// Live WebSocket observer stream (prints real-time UI/clock changes without stealing human seat)
     Watch {
         /// Stop after receiving N frames (omit to stream until Ctrl-C)
@@ -1041,6 +1053,100 @@ async fn run() -> Result<(), String> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        }
+
+        Commands::OrderQuote {
+            blueprint,
+            channel,
+            contract,
+            deployment,
+        } => {
+            let auth = sess.resolve(
+                cli.server.as_deref(),
+                cli.room.as_deref(),
+                cli.role.as_deref(),
+                cli.token.as_deref(),
+            )?;
+            let res = http::post_json(
+                &auth.server,
+                "/api/v2/order.quote",
+                &json!({
+                    "room_id": auth.room_id,
+                    "token": auth.token,
+                    "blueprint_id": blueprint,
+                    "contract_id": contract,
+                    "deployment_mode": deployment,
+                    "channel": channel,
+                }),
+            )
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "=== JIT ORDER QUOTE: {} ({}) | scale={} | hash={} ===",
+                    res["blueprint_name"].as_str().unwrap_or(blueprint),
+                    res["hull_class"].as_str().unwrap_or("-"),
+                    res["yard_scale"].as_str().unwrap_or("-"),
+                    res["quote_hash"].as_str().unwrap_or("-"),
+                );
+                println!(
+                    "  valid={} affordable={} | cash_due={:.2} (materials={:.2} + workshop/oem={:.2}, net_tariff={:+.2}, concession_saved={:.2}) | avail={:.2}",
+                    res["valid"].as_bool().unwrap_or(false),
+                    res["affordable"].as_bool().unwrap_or(false),
+                    res["grand_total_cash_due"].as_f64().unwrap_or(0.0),
+                    res["materials_total"].as_f64().unwrap_or(0.0),
+                    res["components_oem_surcharge"].as_f64().unwrap_or(0.0),
+                    res["tariff_net_total"].as_f64().unwrap_or(0.0),
+                    res["concession_savings"].as_f64().unwrap_or(0.0),
+                    res["corp_cash_available"].as_f64().unwrap_or(0.0),
+                );
+                println!(
+                    "  schedule: workshop_wait={}d + assembly={}d = total {}d | bottleneck={} | series_idx={} learning={}bp",
+                    res["workshop_wait_days"].as_i64().unwrap_or(0),
+                    res["assembly_days"].as_i64().unwrap_or(0),
+                    res["estimated_build_days"].as_i64().unwrap_or(0),
+                    res["bottleneck_workshop_id"].as_str().unwrap_or("none"),
+                    res["series_index"].as_i64().unwrap_or(0),
+                    res["series_learning_bp"].as_i64().unwrap_or(10_000),
+                );
+                if let Some(errs) = res["errors"].as_array().filter(|a| !a.is_empty()) {
+                    for e in errs {
+                        println!("  [ERR] {}", e.as_str().unwrap_or("-"));
+                    }
+                }
+                if let Some(clines) = res["component_lines"].as_array() {
+                    println!("  Components ({}):", clines.len());
+                    for l in clines {
+                        println!(
+                            "    {:<20} shop={:<16} x{} src={:<23} surcharge={:.1} labor={}h wait={}d",
+                            l["component_id"].as_str().unwrap_or("-"),
+                            l["workshop_id"].as_str().unwrap_or("-"),
+                            l["quantity"].as_i64().unwrap_or(1),
+                            l["source_kind"].as_str().unwrap_or("-"),
+                            l["subtotal_surcharge"].as_f64().unwrap_or(0.0),
+                            l["workshop_labor_hours"].as_i64().unwrap_or(0),
+                            l["queue_wait_days"].as_i64().unwrap_or(0),
+                        );
+                    }
+                }
+                if let Some(mlines) = res["material_lines"].as_array() {
+                    println!("  Materials JIT ({}):", mlines.len());
+                    for l in mlines {
+                        println!(
+                            "    {:<16} req={:.1} credit={:.1} order={:.1} ch={:<13} unit={:.2} sub={:.2} ({})",
+                            l["resource_id"].as_str().unwrap_or("-"),
+                            l["required_qty"].as_f64().unwrap_or(0.0),
+                            l["concession_credit_qty"].as_f64().unwrap_or(0.0),
+                            l["order_qty"].as_f64().unwrap_or(0.0),
+                            l["channel"].as_str().unwrap_or("-"),
+                            l["unit_price"].as_f64().unwrap_or(0.0),
+                            l["subtotal"].as_f64().unwrap_or(0.0),
+                            l["note"].as_str().unwrap_or(""),
+                        );
+                    }
+                }
+            }
         }
 
         Commands::Watch { max_events } => {

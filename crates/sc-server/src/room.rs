@@ -498,6 +498,14 @@ pub enum RoomMsg {
         rules: V2RulesConfig,
         weights: V2AiWeights,
     },
+    QuoteShipBuild {
+        corp_id: String,
+        blueprint_id: String,
+        contract_id: Option<String>,
+        deployment_mode: Option<String>,
+        channel: sc_core::v2::types::JitProcurementChannel,
+        reply: oneshot::Sender<sc_core::v2::types::ShipBuildQuoteV2>,
+    },
     RollbackLastVerified {
         reason: String,
     },
@@ -1207,6 +1215,37 @@ impl RoomManager {
         }
         let snap = handle.shared.read().ok()?;
         snap.corp_state_for_preview.clone()
+    }
+
+    /// Authoritative Pure-Rust Live JIT Ship Build Quote computed directly inside `RoomActor`
+    /// (authenticated strictly to `corp_token`, zero stale-state drift, returns binding `quote_hash`).
+    pub async fn quote_ship_build_jit(
+        &self,
+        room_id: &str,
+        token: &str,
+        blueprint_id: String,
+        contract_id: Option<String>,
+        deployment_mode: Option<String>,
+        channel: sc_core::v2::types::JitProcurementChannel,
+    ) -> Result<sc_core::v2::types::ShipBuildQuoteV2, String> {
+        let handle = self
+            .get_room_handle(room_id)
+            .ok_or_else(|| format!("找不到房间: {room_id}"))?;
+        if !constant_time_eq(token, &handle.corp_token) {
+            return Err("仅限已鉴权的公司席位令牌查询造船实时核价单".to_string());
+        }
+        let corp_id = handle.corp_id.clone();
+        let (tx, rx) = oneshot::channel();
+        handle.send(RoomMsg::QuoteShipBuild {
+            corp_id,
+            blueprint_id,
+            contract_id,
+            deployment_mode,
+            channel,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间协程未响应实时核价请求".to_string())
     }
 
     /// Trigger manual rollback to last verified monthly snapshot (e.g. after fault freeze).
@@ -2724,6 +2763,25 @@ impl RoomActor {
                 self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.broadcast_seat_updates(Vec::new(), false);
+            }
+
+            RoomMsg::QuoteShipBuild {
+                corp_id,
+                blueprint_id,
+                contract_id,
+                deployment_mode,
+                channel,
+                reply,
+            } => {
+                let q = sc_core::v2::corp_industry::quote_ship_build_jit(
+                    &self.world,
+                    &corp_id,
+                    &blueprint_id,
+                    contract_id.as_deref(),
+                    deployment_mode.as_deref(),
+                    channel,
+                );
+                let _ = reply.send(q);
             }
 
             RoomMsg::RollbackLastVerified { reason } => {

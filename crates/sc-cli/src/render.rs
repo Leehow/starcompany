@@ -608,55 +608,88 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     out.push_str(&format!(
-        "[CORP SHIPYARD & WORKSHOPS] bays={}/{} overtime={} wf={} tooling=[{}]\n",
+        "[CORP WORKSHOPS & SCALED ASSEMBLY YARDS] total_berths={}/{} overtime={} wf={} tooling=[{}]\n",
         corp.get("shipyard_jobs").and_then(Value::as_array).map_or(0, Vec::len),
         i(corp, "/shipyard_bays"),
         b(corp, "/overtime_shift"),
         fmt_bp(i(corp, "/workforce_eff_bp")),
         tools.join(","),
     ));
-    if let Some(ws) = corp.get("workshops").and_then(Value::as_array) {
-        out.push_str("  Workshops (4):\n");
-        for w in ws {
+    if let Some(yards) = corp.get("assembly_yards").and_then(Value::as_array) {
+        out.push_str("  Final Assembly Yards (3 Scales):\n");
+        let sjobs = corp.get("shipyard_jobs").and_then(Value::as_array);
+        for y in yards {
+            let sc = s(y, "/scale");
+            let busy = sjobs
+                .map(|arr| arr.iter().filter(|j| s(j, "/yard_scale") == sc).count())
+                .unwrap_or(0);
             out.push_str(&format!(
-                "    {:<15} ({}) Lv.{} base_labor={}/d\n",
-                s(w, "/id"),
-                s(w, "/name"),
-                i(w, "/level"),
-                i(w, "/base_daily_labor"),
+                "    {:<8} berths={}/{} daily_labor={}h/d/berth\n",
+                sc,
+                busy,
+                i(y, "/berths"),
+                i(y, "/daily_labor_per_berth"),
             ));
         }
     }
-    if let Some(jobs) = corp.get("factory_jobs").and_then(Value::as_array) {
-        if !jobs.is_empty() {
-            out.push_str(&format!("  Active Workshop Jobs ({}):\n", jobs.len()));
-            for j in jobs {
+    if let Some(ws) = corp.get("workshops").and_then(Value::as_array) {
+        out.push_str(&format!("  Component Workshops ({}):\n", ws.len()));
+        for w in ws {
+            let skus: Vec<&str> = w
+                .get("assigned_component_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    {:<17} ({}) Lv.{} mode={:<19} proc={} retool={}d skus=[{}]\n",
+                s(w, "/id"),
+                s(w, "/name"),
+                i(w, "/level"),
+                s(w, "/line_mode"),
+                s(w, "/specialized_process"),
+                i(w, "/retool_days_left"),
+                skus.join(","),
+            ));
+        }
+    }
+    if let Some(wtasks) = corp.get("workshop_tasks").and_then(Value::as_array) {
+        if !wtasks.is_empty() {
+            out.push_str(&format!("  Active Workshop Order Queue ({}):\n", wtasks.len()));
+            for t in wtasks {
                 out.push_str(&format!(
-                    "    {} ws={} item={} x{} labor={}/{}\n",
-                    s(j, "/id"),
-                    s(j, "/workshop_id"),
-                    s(j, "/item_id"),
-                    i(j, "/quantity"),
-                    i(j, "/completed_labor"),
-                    i(j, "/total_labor"),
+                    "    {} job={} shop={} comp={} x{} labor={}/{} ded={}\n",
+                    s(t, "/id"),
+                    s(t, "/ship_job_id"),
+                    s(t, "/workshop_id"),
+                    s(t, "/component_id"),
+                    i(t, "/quantity"),
+                    i(t, "/completed_labor"),
+                    i(t, "/total_labor"),
+                    b(t, "/dedicated_applied"),
                 ));
             }
         }
     }
     if let Some(sjobs) = corp.get("shipyard_jobs").and_then(Value::as_array) {
         if !sjobs.is_empty() {
-            out.push_str(&format!("  Active Drydock Jobs ({}):\n", sjobs.len()));
+            out.push_str(&format!("  Active Assembly Yard Jobs ({}):\n", sjobs.len()));
             for j in sjobs {
+                let stage_lbl = match i(j, "/stage_index") {
+                    0 => "Stage0:车间备件",
+                    1 => "Stage1:龙骨合拢",
+                    2 => "Stage2:舾装联调",
+                    _ => "Stage3:试航交付",
+                };
                 out.push_str(&format!(
-                    "    {} bp={} mode={} proto={} l2_pre={} labor={}/{} stage={}\n",
+                    "    {} bp={} scale={} mode={} {} labor={}/{} name={}\n",
                     s(j, "/id"),
                     s(j, "/blueprint_id"),
+                    s(j, "/yard_scale"),
                     s(j, "/deployment_mode"),
-                    b(j, "/is_prototype_trial"),
-                    i(j, "/l2_parts_prestocked"),
+                    stage_lbl,
                     i(j, "/completed_labor"),
                     i(j, "/total_labor"),
-                    i(j, "/stage_index"),
+                    j.get("hull_custom_name").and_then(Value::as_str).unwrap_or("-"),
                 ));
             }
         }
@@ -665,21 +698,24 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
         out.push_str(&format!("  Blueprints ({}):\n", bps.len()));
         for bp in bps {
             out.push_str(&format!(
-                "    {} ({}) hull={} proc={} pwr={:.0}/{:.0}MW heat={:.0}/{:.0}MW mass={:.0}/{:.0}t dv={:.0} built={} mat={} tested={} cost={:.0}\n",
+                "    {} ({}) Block-{} hull={} scale={} proc={} pwr={:.0}/{:.0}MW heat={:.0}/{:.0}MW duty={} kinR={} thmR={} eva={} ew={}/{} built={} cost={:.0}\n",
                 s(bp, "/id"),
                 s(bp, "/name"),
+                i(bp, "/block_number"),
                 s(bp, "/hull_class"),
+                s(bp, "/yard_scale"),
                 s(bp, "/process_id"),
                 i(bp, "/power_gen_milli") as f64 / 1000.0,
                 i(bp, "/power_draw_milli") as f64 / 1000.0,
                 i(bp, "/heat_diss_milli") as f64 / 1000.0,
                 i(bp, "/heat_gen_milli") as f64 / 1000.0,
-                i(bp, "/wet_mass_milli") as f64 / 1000.0,
-                i(bp, "/max_structural_mass_milli") as f64 / 1000.0,
-                i(bp, "/delta_v_milli") as f64,
+                fmt_bp(i(bp, "/sustained_duty_bp")),
+                fmt_bp(i(bp, "/kinetic_resist_bp")),
+                fmt_bp(i(bp, "/thermal_resist_bp")),
+                fmt_bp(i(bp, "/evasion_bp")),
+                fmt_bp(i(bp, "/ew_power_bp")),
+                fmt_bp(i(bp, "/ew_resist_bp")),
                 i(bp, "/built_count"),
-                fmt_bp(i(bp, "/maturity_bp")),
-                b(bp, "/prototype_tested"),
                 f(bp, "/estimated_cost"),
             ));
         }
@@ -703,14 +739,28 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
     if let Some(ships) = corp.get("corp_ships").and_then(Value::as_array) {
         out.push_str(&format!("  Corporate Fleet ({}):\n", ships.len()));
         for sh in ships {
+            let orig_tag = sh
+                .get("origin")
+                .filter(|v| !v.is_null())
+                .map(|o| {
+                    format!(
+                        " origin=[{} {} keel=d{} comm=d{}]",
+                        s(o, "/hull_serial"),
+                        s(o, "/block_label"),
+                        i(o, "/keel_laid_day"),
+                        i(o, "/commissioned_day")
+                    )
+                })
+                .unwrap_or_default();
             out.push_str(&format!(
-                "    {} ({}) hull={} loc={} convoy={} mining_conc={}\n",
+                "    {} ({}) hull={} loc={} convoy={} mining_conc={}{}\n",
                 s(sh, "/id"),
                 s(sh, "/name"),
                 s(sh, "/hull_class"),
                 s(sh, "/location_label"),
                 b(sh, "/in_convoy"),
                 sh.get("assigned_concession_id").and_then(Value::as_str).unwrap_or("-"),
+                orig_tag,
             ));
         }
     }

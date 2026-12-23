@@ -160,6 +160,10 @@ impl SimClock {
         ((self.day % DAYS_PER_MONTH_V2) + 1) as u32
     }
 
+    pub fn year(&self) -> i32 {
+        self.start_year + ((self.day / DAYS_PER_MONTH_V2) / 12) as i32
+    }
+
     pub fn format_date(&self) -> String {
         let total_months = self.day / DAYS_PER_MONTH_V2;
         let years = (total_months / 12) as i32;
@@ -904,6 +908,94 @@ impl HullClass {
             HullClass::Colony => 50,
         }
     }
+
+    pub fn yard_scale(self) -> YardScale {
+        YardScale::for_hull(self)
+    }
+}
+
+/// Three size-segregated Final Assembly Yard tiers (`Small` / `Medium` / `Capital`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum YardScale {
+    Small,
+    Medium,
+    Capital,
+}
+
+impl YardScale {
+    pub const ALL: [YardScale; 3] = [YardScale::Small, YardScale::Medium, YardScale::Capital];
+
+    pub fn for_hull(hull: HullClass) -> Self {
+        match hull {
+            HullClass::Corvette | HullClass::Mining | HullClass::Freighter => YardScale::Small,
+            HullClass::Destroyer | HullClass::Colony | HullClass::Cruiser => YardScale::Medium,
+            HullClass::Battleship => YardScale::Capital,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            YardScale::Small => "小型舰流水滑道总装厂",
+            YardScale::Medium => "中型舰轨道干船坞总装厂",
+            YardScale::Capital => "巨型主力舰干船坞总装厂",
+        }
+    }
+
+    pub fn art_key(self) -> &'static str {
+        match self {
+            YardScale::Small => "yard_slipway",
+            YardScale::Medium => "yard_drydock",
+            YardScale::Capital => "yard_megadock",
+        }
+    }
+
+    pub fn expand_capex_trade(self) -> i64 {
+        match self {
+            YardScale::Small => 900,
+            YardScale::Medium => 1_600,
+            YardScale::Capital => 1_800,
+        }
+    }
+
+    pub fn base_daily_labor_per_berth(self) -> u32 {
+        match self {
+            YardScale::Small => 30,
+            YardScale::Medium => 26,
+            YardScale::Capital => 22,
+        }
+    }
+
+    pub fn workforce_per_berth(self) -> i64 {
+        match self {
+            YardScale::Small => 85,
+            YardScale::Medium => 140,
+            YardScale::Capital => 220,
+        }
+    }
+
+    pub fn monthly_opex_per_berth(self) -> i64 {
+        match self {
+            YardScale::Small => 85,
+            YardScale::Medium => 155,
+            YardScale::Capital => 240,
+        }
+    }
+
+    pub fn max_berths(self) -> u32 {
+        match self {
+            YardScale::Small => 8,
+            YardScale::Medium => 6,
+            YardScale::Capital => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblyYardState {
+    pub scale: YardScale,
+    pub berths: u32,
+    pub daily_labor_per_berth: u32,
 }
 
 /// Installed component inside a modular hull slot on a V2 ship blueprint.
@@ -973,10 +1065,89 @@ pub struct FrozenShipSpecs {
     pub valid: bool,
     #[serde(default)]
     pub validation_errors: Vec<String>,
+    // --- V2.3 Multi-Axis Anti-Dominant-Meta Combat & Physics Profile ---
+    #[serde(default)]
+    pub kinetic_firepower_milli: i64,
+    #[serde(default)]
+    pub thermal_firepower_milli: i64,
+    #[serde(default)]
+    pub missile_firepower_milli: i64,
+    #[serde(default)]
+    pub pd_intercept_milli: i64,
+    #[serde(default)]
+    pub kinetic_resist_bp: u32,
+    #[serde(default)]
+    pub thermal_resist_bp: u32,
+    #[serde(default)]
+    pub evasion_bp: u32,
+    #[serde(default)]
+    pub ew_power_bp: u32,
+    #[serde(default)]
+    pub ew_resist_bp: u32,
+    #[serde(default)]
+    pub damage_control_bp: u32,
+    #[serde(default)]
+    pub fleet_cmd_bp: u32,
+    #[serde(default)]
+    pub burst_rounds: u8,
+    #[serde(default = "default_10000_bp")]
+    pub sustained_duty_bp: u32,
+    #[serde(default)]
+    pub supply_save_bp: u32,
 }
 
 fn default_true_bool() -> bool {
     true
+}
+
+fn default_10000_bp() -> u32 {
+    10_000
+}
+
+fn default_block_one() -> u16 {
+    1
+}
+
+/// Immutable per-slot certified component snapshot frozen on keel laying (`ShipOriginV2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledComponentSnapV2 {
+    pub slot_id: String,
+    pub category: ComponentCategory,
+    pub component_id: String,
+    pub component_name: String,
+    pub revision: u16,
+    pub subtype: String,
+    pub process_id: String,
+    pub innovation_score_bp: u32,
+}
+
+/// Frozen ship provenance & bespoke technical generation record (`ShipOriginV2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipOriginV2 {
+    pub hull_serial: String,
+    pub block_label: String,
+    pub keel_laid_day: u64,
+    pub commissioned_day: u64,
+    pub yard_scale: YardScale,
+    #[serde(default)]
+    pub installed_components: Vec<InstalledComponentSnapV2>,
+}
+
+/// Immutable archive of a certified component revision (`"{component_id}@r{rev}"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertifiedComponentSnapshotV2 {
+    pub revision_key: String,
+    pub component_id: String,
+    pub name: String,
+    pub category: ComponentCategory,
+    pub subtype: String,
+    pub material_family: MaterialFamily,
+    pub process_id: String,
+    pub revision: u16,
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+    pub certified_day: u64,
+    pub specs: ComponentSpecsV2,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -994,8 +1165,12 @@ pub struct BlueprintV2 {
     #[serde(default)]
     pub slots: Vec<BlueprintSlotInstallV2>,
     #[serde(default)]
+    pub parent_blueprint_id: Option<BlueprintId>,
+    #[serde(default = "default_block_one")]
+    pub block_number: u16,
+    #[serde(default)]
     pub prototype_tested: bool,
-    /// Series production maturity in bp (0..=10000): cuts build labor up to -22% & adds up to +450bp reliability.
+    /// Series production maturity in bp (0..=10000): cuts build labor up to -25% on Small series hulls.
     #[serde(default)]
     pub maturity_bp: u32,
     #[serde(default)]
@@ -1023,6 +1198,8 @@ pub struct ShipInstance {
     pub fleet_id: Option<FleetId>,
     pub damage_remainder: i64,
     pub age_months: u32,
+    #[serde(default)]
+    pub origin: Option<ShipOriginV2>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1435,24 +1612,87 @@ pub struct MaterialScienceState {
 pub enum ComponentCategory {
     Thruster,
     Reactor,
+    #[serde(alias = "hull")]
+    HullShell,
+    #[serde(alias = "payload")]
+    Cabin,
+    #[serde(alias = "avionics")]
+    Control,
     Radiator,
     Weapon,
-    Avionics,
-    Payload,
 }
 
 impl ComponentCategory {
+    pub const ALL: [ComponentCategory; 7] = [
+        ComponentCategory::Thruster,
+        ComponentCategory::Reactor,
+        ComponentCategory::HullShell,
+        ComponentCategory::Cabin,
+        ComponentCategory::Control,
+        ComponentCategory::Radiator,
+        ComponentCategory::Weapon,
+    ];
+
+    pub fn workshop_id(self) -> &'static str {
+        match self {
+            ComponentCategory::Thruster => "propulsion_shop",
+            ComponentCategory::Reactor => "power_shop",
+            ComponentCategory::HullShell => "structures_shop",
+            ComponentCategory::Cabin => "habitat_shop",
+            ComponentCategory::Control => "electronics_shop",
+            ComponentCategory::Radiator => "thermal_shop",
+            ComponentCategory::Weapon => "ordnance_shop",
+        }
+    }
+
+    pub fn workshop_name_zh(self) -> &'static str {
+        match self {
+            ComponentCategory::Thruster => "推进引擎车间",
+            ComponentCategory::Reactor => "能源反应堆车间",
+            ComponentCategory::HullShell => "船壳与装甲铸造车间",
+            ComponentCategory::Cabin => "功能舱室制造车间",
+            ComponentCategory::Control => "飞控与航电洁净车间",
+            ComponentCategory::Radiator => "热控与散热器车间",
+            ComponentCategory::Weapon => "重型武备兵工厂",
+        }
+    }
+
+    pub fn art_key(self) -> &'static str {
+        match self {
+            ComponentCategory::Thruster => "workshop_propulsion",
+            ComponentCategory::Reactor => "workshop_power",
+            ComponentCategory::HullShell => "workshop_structures",
+            ComponentCategory::Cabin => "workshop_habitat",
+            ComponentCategory::Control => "workshop_electronics",
+            ComponentCategory::Radiator => "workshop_thermal",
+            ComponentCategory::Weapon => "workshop_ordnance",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            ComponentCategory::Thruster => "推进引擎",
+            ComponentCategory::Reactor => "能源反应堆",
+            ComponentCategory::HullShell => "舰体外壳装甲",
+            ComponentCategory::Cabin => "功能舱室",
+            ComponentCategory::Control => "飞控与航电",
+            ComponentCategory::Radiator => "热控散热系统",
+            ComponentCategory::Weapon => "舰载武备",
+        }
+    }
+
     pub fn allowed_zone(self, subtype: &str) -> &'static str {
         match self {
             ComponentCategory::Thruster => "stern",
             ComponentCategory::Reactor => "internal",
+            ComponentCategory::HullShell => match subtype {
+                "reactive_armor" => "exterior",
+                _ => "hull_shell",
+            },
+            ComponentCategory::Cabin => "internal",
+            ComponentCategory::Control => "internal",
             ComponentCategory::Radiator => "exterior",
             ComponentCategory::Weapon => "hardpoint",
-            ComponentCategory::Avionics => "internal",
-            ComponentCategory::Payload => match subtype {
-                "reactive_armor" => "exterior",
-                _ => "internal",
-            },
         }
     }
 
@@ -1460,11 +1700,25 @@ impl ComponentCategory {
         match self {
             ComponentCategory::Thruster => PhysicsDomain::Magnetoplasma,
             ComponentCategory::Reactor => PhysicsDomain::FusionEnergetics,
-            ComponentCategory::Radiator => PhysicsDomain::RadiativeThermo,
-            ComponentCategory::Weapon | ComponentCategory::Avionics => {
+            ComponentCategory::HullShell
+            | ComponentCategory::Cabin
+            | ComponentCategory::Radiator => PhysicsDomain::RadiativeThermo,
+            ComponentCategory::Weapon | ComponentCategory::Control => {
                 PhysicsDomain::Electrodynamics
             }
-            ComponentCategory::Payload => PhysicsDomain::RadiativeThermo,
+        }
+    }
+
+    pub fn from_workshop_id(workshop_id: &str) -> Option<Self> {
+        match workshop_id {
+            "propulsion_shop" => Some(ComponentCategory::Thruster),
+            "power_shop" => Some(ComponentCategory::Reactor),
+            "structures_shop" | "foundry" => Some(ComponentCategory::HullShell),
+            "habitat_shop" | "synthetics" => Some(ComponentCategory::Cabin),
+            "electronics_shop" | "cleanroom" => Some(ComponentCategory::Control),
+            "thermal_shop" => Some(ComponentCategory::Radiator),
+            "ordnance_shop" | "subsystem_line" => Some(ComponentCategory::Weapon),
+            _ => None,
         }
     }
 }
@@ -1503,6 +1757,27 @@ pub struct ComponentSpecsV2 {
     pub innovation_score_bp: u32,
     pub unit_labor_hours: u32,
     pub unit_bom: BTreeMap<String, Milli>,
+    // --- V2.3 Orthogonal Anti-Dominant-Meta Component Axes ---
+    #[serde(default)]
+    pub kinetic_resist_bp: u32,
+    #[serde(default)]
+    pub thermal_resist_bp: u32,
+    #[serde(default)]
+    pub evasion_bp: i32,
+    #[serde(default)]
+    pub ew_power_bp: u32,
+    #[serde(default)]
+    pub ew_resist_bp: i32,
+    #[serde(default)]
+    pub damage_control_bp: u32,
+    #[serde(default)]
+    pub fleet_cmd_bp: u32,
+    #[serde(default)]
+    pub supply_save_bp: u32,
+    #[serde(default)]
+    pub burst_capacity_bp: u32,
+    #[serde(default)]
+    pub pd_intercept_milli: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1575,6 +1850,12 @@ pub struct CorpScienceBook {
     pub patents: BTreeMap<String, PatentRecordV2>,
     /// Tech diffusion to NPC shipyards from long-running OpenLicense patents (bp).
     pub npc_tech_diffusion_bp: u32,
+    /// Immutable historical snapshots of certified component revisions (`"{id}@r{rev}"`).
+    #[serde(default)]
+    pub certified_snapshots: BTreeMap<String, CertifiedComponentSnapshotV2>,
+    /// Deduplication registry of `(hull_class, sorted_certified_component_revs)` already sea-trialed.
+    #[serde(default)]
+    pub sea_trialed_signatures: BTreeSet<String>,
 }
 
 impl Default for CorpScienceBook {
@@ -1587,6 +1868,8 @@ impl Default for CorpScienceBook {
             components: BTreeMap::new(),
             patents: BTreeMap::new(),
             npc_tech_diffusion_bp: 0,
+            certified_snapshots: BTreeMap::new(),
+            sea_trialed_signatures: BTreeSet::new(),
         }
     }
 }
@@ -1628,13 +1911,130 @@ pub struct BranchFacilityV2 {
     pub built_day: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductionLineMode {
+    /// Dedicated series flow line locked to `assigned_component_ids` (0% OEM surcharge, -30% component labor, -10% component material; 120 cash + 15d retool)
+    DedicatedFlowLine,
+    /// Flexible multi-model job shop (default: any Certified component in-house at +8% setup surcharge, -10% labor, zero retool)
+    #[default]
+    #[serde(alias = "inhouse_vertical")]
+    FlexibleJobShop,
+    /// External OEM outsource interface (minimal opex/staff, bypasses local workshop queue; +26% OEM markup on Gen-0 parts, proprietary parts stay artisan batch)
+    OemOutsource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JitProcurementChannel {
+    #[default]
+    AutoCheapest,
+    DomesticOnly,
+    InternationalOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentQuoteLineV2 {
+    pub component_id: String,
+    pub component_name: String,
+    pub category: ComponentCategory,
+    #[serde(default)]
+    pub workshop_id: String,
+    pub quantity: u32,
+    /// "inhouse_dedicated_line" | "inhouse_flexible_line" | "artisan_prototype_batch" | "external_oem"
+    pub source_kind: String,
+    pub unit_surcharge: Milli,
+    pub subtotal_surcharge: Milli,
+    pub labor_saved_hours: u32,
+    #[serde(default)]
+    pub workshop_labor_hours: u32,
+    #[serde(default)]
+    pub queue_wait_days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialQuoteLineV2 {
+    pub resource_id: String,
+    pub required_qty: Milli,
+    pub concession_credit_qty: Milli,
+    pub order_qty: Milli,
+    /// "domestic" | "international" | "concession_self" | "blocked"
+    pub channel: String,
+    pub unit_price: Milli,
+    pub tariff_or_subsidy_total: Milli,
+    pub subtotal: Milli,
+    pub embargo_blocked: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipBuildQuoteV2 {
+    pub blueprint_id: String,
+    pub blueprint_name: String,
+    pub hull_class: HullClass,
+    pub yard_scale: YardScale,
+    pub process_id: String,
+    pub deployment_mode: String,
+    pub channel_mode: JitProcurementChannel,
+    pub quote_hash: String,
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub is_prototype_trial: bool,
+    pub series_index: u32,
+    pub series_learning_bp: u32,
+    pub effective_labor_hours: u32,
+    pub workshop_wait_days: u32,
+    pub assembly_days: u32,
+    pub estimated_build_days: u32,
+    pub bottleneck_workshop_id: Option<String>,
+    pub process_match_bonus: bool,
+    pub component_lines: Vec<ComponentQuoteLineV2>,
+    pub material_lines: Vec<MaterialQuoteLineV2>,
+    pub components_oem_surcharge: Milli,
+    pub materials_total: Milli,
+    pub tariff_net_total: Milli,
+    pub concession_savings: Milli,
+    pub grand_total_cash_due: Milli,
+    pub corp_cash_available: Milli,
+    pub affordable: bool,
+    pub hq_blockaded: bool,
+}
+
+/// Real finite-capacity order-bound component sub-task queued inside one of the 7 Component Workshops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkshopOrderTaskV2 {
+    pub id: String,
+    pub ship_job_id: String,
+    pub workshop_id: String,
+    pub component_id: String,
+    pub component_name: String,
+    pub quantity: u32,
+    pub total_labor: u32,
+    pub completed_labor: u32,
+    pub dedicated_applied: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkshopLineState {
-    /// "foundry" | "synthetics" | "cleanroom" | "subsystem_line"
+    /// "propulsion_shop" | "power_shop" | "structures_shop" | "habitat_shop" | "electronics_shop" | "thermal_shop" | "ordnance_shop"
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub category: Option<ComponentCategory>,
+    #[serde(default)]
+    pub art_key: String,
     pub level: u8,
     pub base_daily_labor: u32,
+    #[serde(default)]
+    pub line_mode: ProductionLineMode,
+    #[serde(default = "default_process_std")]
+    pub specialized_process: String,
+    /// Certified Component IDs tooled on this DedicatedFlowLine (capacity = level * 2).
+    #[serde(default)]
+    pub assigned_component_ids: Vec<String>,
+    /// Days remaining before a DedicatedFlowLine retooling finishes (runs at Flexible rate during retool).
+    #[serde(default)]
+    pub retool_days_left: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1716,6 +2116,14 @@ pub struct ShipyardJobV2 {
     #[serde(default = "default_deployment_mode")]
     pub deployment_mode: String,
     #[serde(default)]
+    pub yard_scale: Option<YardScale>,
+    #[serde(default)]
+    pub hull_custom_name: Option<String>,
+    #[serde(default)]
+    pub keel_laid_day: u64,
+    #[serde(default)]
+    pub frozen_origin: Option<ShipOriginV2>,
+    #[serde(default)]
     pub is_prototype_trial: bool,
     #[serde(default)]
     pub l2_parts_prestocked: u32,
@@ -1778,6 +2186,10 @@ pub struct CorpState {
     pub science: CorpScienceBook,
     #[serde(default)]
     pub workshops: BTreeMap<String, WorkshopLineState>,
+    #[serde(default)]
+    pub workshop_tasks: Vec<WorkshopOrderTaskV2>,
+    #[serde(default)]
+    pub assembly_yards: BTreeMap<YardScale, AssemblyYardState>,
     #[serde(default)]
     pub unlocked_tooling: BTreeSet<String>,
     #[serde(default)]
@@ -2001,6 +2413,26 @@ pub enum SeatCommand {
         house_deal_id: Option<String>,
         #[serde(default)]
         deployment_mode: Option<String>,
+        #[serde(default)]
+        hull_custom_name: Option<String>,
+        #[serde(default)]
+        procurement_channel: Option<JitProcurementChannel>,
+        #[serde(default)]
+        max_quote_total: Option<Milli>,
+        #[serde(default)]
+        expected_quote_hash: Option<String>,
+    },
+    CancelShipBuild {
+        job_id: String,
+    },
+    CloneBlueprintBlock {
+        source_blueprint_id: BlueprintId,
+        new_name: String,
+        #[serde(default)]
+        slot_overrides: Vec<BlueprintSlotInstallV2>,
+    },
+    ExpandAssemblyYard {
+        scale: YardScale,
     },
     QueueFactory {
         item_id: String,
@@ -2071,6 +2503,13 @@ pub enum SeatCommand {
     },
     UpgradeWorkshop {
         workshop_id: String,
+    },
+    ConfigureProductionLine {
+        workshop_id: String,
+        line_mode: ProductionLineMode,
+        specialized_process: String,
+        #[serde(default)]
+        assigned_component_ids: Vec<String>,
     },
     UnlockToolingImprovement {
         tooling_id: String,
@@ -2184,6 +2623,9 @@ impl SeatCommand {
             SeatCommand::SaveBlueprint { .. }
             | SeatCommand::SubmitRfqQuote { .. }
             | SeatCommand::StartShipBuild { .. }
+            | SeatCommand::CancelShipBuild { .. }
+            | SeatCommand::CloneBlueprintBlock { .. }
+            | SeatCommand::ExpandAssemblyYard { .. }
             | SeatCommand::QueueFactory { .. }
             | SeatCommand::MarketTrade { .. }
             | SeatCommand::BidConcession { .. }
@@ -2199,6 +2641,7 @@ impl SeatCommand {
             | SeatCommand::RegisterPatent { .. }
             | SeatCommand::SetPatentPolicy { .. }
             | SeatCommand::UpgradeWorkshop { .. }
+            | SeatCommand::ConfigureProductionLine { .. }
             | SeatCommand::UnlockToolingImprovement { .. }
             | SeatCommand::SetShiftPolicy { .. }
             | SeatCommand::SetCorpDoctrine { .. }
@@ -2265,6 +2708,9 @@ impl SeatCommand {
             SeatCommand::SaveBlueprint { .. } => "save_blueprint",
             SeatCommand::SubmitRfqQuote { .. } => "submit_rfq_quote",
             SeatCommand::StartShipBuild { .. } => "start_ship_build",
+            SeatCommand::CancelShipBuild { .. } => "cancel_ship_build",
+            SeatCommand::CloneBlueprintBlock { .. } => "clone_blueprint_block",
+            SeatCommand::ExpandAssemblyYard { .. } => "expand_assembly_yard",
             SeatCommand::QueueFactory { .. } => "queue_factory",
             SeatCommand::MarketTrade { .. } => "market_trade",
             SeatCommand::BidConcession { .. } => "bid_concession",
@@ -2280,6 +2726,7 @@ impl SeatCommand {
             SeatCommand::RegisterPatent { .. } => "register_patent",
             SeatCommand::SetPatentPolicy { .. } => "set_patent_policy",
             SeatCommand::UpgradeWorkshop { .. } => "upgrade_workshop",
+            SeatCommand::ConfigureProductionLine { .. } => "configure_production_line",
             SeatCommand::UnlockToolingImprovement { .. } => "unlock_tooling_improvement",
             SeatCommand::SetShiftPolicy { .. } => "set_shift_policy",
             SeatCommand::SetCorpDoctrine { .. } => "set_corp_doctrine",
@@ -2551,30 +2998,47 @@ impl SeatCommand {
                   f("unit_price", "number", true, "单舰报价"),
               ],
               r#"{"type":"submit_rfq_quote","contract_id":"rfq_1","blueprint_id":"bp_1","unit_price":680}"#),
-            c("start_ship_build", "corp", "shipyard", "占用空闲船坞泊位开工建造战舰/外销商船/自营商船",
+            c("start_ship_build", "corp", "shipyard", "按实时物价即时核价订货并入对应级别总装厂排产（支持 quote_hash 锁价防漂移，严禁囤货）",
               vec![
                   f("blueprint_id", "string", true, "蓝图 ID"),
                   f("contract_id", "string", false, "关联军购合同 ID"),
                   f("lot_id", "string", false, "关联交船批次 ID"),
                   f("house_deal_id", "string", false, "关联贵族直单 ID"),
-                  f("deployment_mode", "enum(export|corp_fleet|contract|house_deal)", false, "交付去向（export=外销变现, corp_fleet=编入公司自营货船/采矿/殖民船队）"),
+                  f("deployment_mode", "enum(export|corp_fleet|contract|house_deal)", false, "交付去向（export=外销变现, corp_fleet=编入公司自营船队）"),
+                  f("hull_custom_name", "string", false, "单舰专属舰名（尤其适合中巨型定制主力舰）"),
+                  f("procurement_channel", "enum(auto_cheapest|domestic_only|international_only)", false, "即时订货渠道策略（默认 auto_cheapest）"),
+                  f("max_quote_total", "number", false, "可选防滑点核价上限"),
+                  f("expected_quote_hash", "string", false, "可选报价哈希（来自 /api/v2/order.quote 或 sc-cli order-quote，不一致则报 QuoteStale 零副作用拒绝）"),
               ],
-              r#"{"type":"start_ship_build","blueprint_id":"bp_1","contract_id":null,"lot_id":null,"house_deal_id":null,"deployment_mode":"export"}"#),
-            c("queue_factory", "corp", "shipyard", "向四大并行车间下达 L1 工业材料或 L2 定型子系统预制件排产单 (1..50)",
+              r#"{"type":"start_ship_build","blueprint_id":"bp_1","contract_id":null,"lot_id":null,"house_deal_id":null,"deployment_mode":"export","hull_custom_name":null,"procurement_channel":"auto_cheapest","max_quote_total":null,"expected_quote_hash":null}"#),
+            c("cancel_ship_build", "corp", "shipyard", "拆解取消在建自建订单（仅按 45% 已付材料残值折现，严禁返还实物材料入仓囤货）",
+              vec![f("job_id", "string", true, "在建船坞任务 ID")],
+              r#"{"type":"cancel_ship_build","job_id":"job_1"}"#),
+            c("clone_blueprint_block", "corp", "blueprints", "基于既有中/巨型舰蓝图一键派生下一代 Block II/III 改型并替换升级槽位部件",
               vec![
-                  f("item_id", "string", true, "L1产物(alloys|armor_plate|composites|consumer_goods|luxury_goods|superconductors) 或 L2已定型部件ID"),
-                  f("quantity", "u32(1..50)", true, "排产数量"),
-                  f("process_id", "string", false, "可选指定工艺 ID（L2部件默认沿用部件原工艺）"),
+                  f("source_blueprint_id", "string", true, "源蓝图 ID"),
+                  f("new_name", "string", true, "新改型蓝图名称"),
+                  f("slot_overrides", "array<object>", false, "要替换的新认证部件 [{slot_id,component_id},...]"),
+              ],
+              r#"{"type":"clone_blueprint_block","source_blueprint_id":"bp_1","new_name":"无畏级 Block II","slot_overrides":[]}"#),
+            c("expand_assembly_yard", "corp", "shipyard", "按舰型规模资本化扩建分级最终组装厂泊位（small=900 / medium=1600 / capital=1800）",
+              vec![f("scale", "enum(small|medium|capital)", true, "总装厂规模层级")],
+              r#"{"type":"expand_assembly_yard","scale":"capital"}"#),
+            c("queue_factory", "corp", "shipyard", "（已由按单 JIT 生产线取代，调用将提示改用 configure_production_line，禁止提前囤货）",
+              vec![
+                  f("item_id", "string", true, "产物 ID"),
+                  f("quantity", "u32(1..50)", true, "数量"),
+                  f("process_id", "string", false, "工艺 ID"),
               ],
               r#"{"type":"queue_factory","item_id":"alloys","quantity":20,"process_id":null}"#),
-            c("market_trade", "corp", "supply", "在国内市场或国际含税市场实时买入/卖出战略物资",
+            c("market_trade", "corp", "supply", "仅限清仓变现矿权自产原矿（side=sell）；严禁 side=buy 手动买料囤货（造船按实时价 JIT 自动订货）",
               vec![
                   f("market", "enum(domestic|international)", true, "市场类型"),
-                  f("side", "enum(buy|sell)", true, "买/卖方向"),
+                  f("side", "enum(sell)", true, "仅允许 sell 清仓自产矿石（buy 已被 JIT 禁囤制度拒绝）"),
                   f("resource_id", "string", true, "10种商品 ID 之一"),
                   f("quantity", "number", true, "交易数量"),
               ],
-              r#"{"type":"market_trade","market":"domestic","side":"buy","resource_id":"minerals","quantity":50}"#),
+              r#"{"type":"market_trade","market":"domestic","side":"sell","resource_id":"minerals","quantity":50}"#),
             c("bid_concession", "corp", "concessions", "对领主挂牌矿权提交密封竞标",
               vec![
                   f("auction_id", "string", true, "拍卖 ID"),
@@ -2617,11 +3081,11 @@ impl SeatCommand {
                   f("materials_weights_bp", "array<u16>", true, "4材料系权重 [超合金,纳米复合,超导,陶钢甲] 和=10000"),
               ],
               r#"{"type":"configure_science_budgets","basic_monthly_budget":140,"materials_monthly_budget":120,"physics_weights_bp":[4000,2000,2000,2000],"materials_weights_bp":[2500,2500,2500,2500]}"#),
-            c("design_component_prototype", "corp", "science", "立项设计新舰船子系统原型机（推进/反应堆/散热/武备/航电/载荷）",
+            c("design_component_prototype", "corp", "science", "立项设计新舰船子系统原型机（推进/反应堆/船壳装甲/舱室/飞控航电/散热/武备七大类）",
               vec![
                   f("name", "string", true, "原型机型号名"),
-                  f("category", "enum(thruster|reactor|radiator|weapon|avionics|payload)", true, "部件大类"),
-                  f("subtype", "string", true, "子型号(如 plasma_pinch|fusion_torch|fission_pile|compact_fusion|droplet_fin|cryo_microchannel|railgun|missile|laser|point_defense|manual_cic|neural_auto_bridge|reactive_armor|keel_brace|fuel_tank|mining_rig|cargo_bay|colony_pod)"),
+                  f("category", "enum(thruster|reactor|hull_shell|cabin|control|radiator|weapon)", true, "部件七大类"),
+                  f("subtype", "string", true, "子型号(如 chemical_vector|plasma_pinch|ion_cruiser|fusion_torch|fission_pile|compact_fusion|capacitor_pulse|composite_ceramic|ablative_mirror|nanoweave_frame|stealth_ram|crew_habitat|damage_control|flag_command|fuel_bunker|mining_rig|cargo_bay|colony_pod|manual_cic|neural_auto_bridge|ew_firecontrol|droplet_fin|cryo_microchannel|heatsink_bank|railgun|missile|laser|point_defense)"),
                   f("material_family", "enum(superalloy|nanocomposite|superconductor|metamaterial_armor)", true, "主体材料系"),
                   f("process_id", "enum(proc_budget_cast|proc_standard|proc_precision_light|proc_mil_spec|proc_cryo_thermal)", true, "制造工艺"),
                   f("intensity_bp", "u16(2000..10000)", true, "额定工况强度基点"),
@@ -2654,10 +3118,18 @@ impl SeatCommand {
               ],
               r#"{"type":"set_patent_policy","patent_id":"pat_1","policy":"proprietary_monopoly"}"#),
 
-            // --- Corp V2.2: 4 Parallel Workshops, Tooling, Shift, Doctrines, Branches & Fleets ---
-            c("upgrade_workshop", "corp", "shipyard", "扩建四大专业车间之一提升日加工工时 (Lv.1->4)",
-              vec![f("workshop_id", "enum(foundry|synthetics|cleanroom|subsystem_line)", true, "车间 ID")],
-              r#"{"type":"upgrade_workshop","workshop_id":"subsystem_line"}"#),
+            // --- Corp V2.3: 7 Dedicated Component Workshops & 3 Size-Scaled Assembly Yards ---
+            c("upgrade_workshop", "corp", "shipyard", "扩建七大专精组件车间等级（提升日产工时与专精流水线可锁 SKU 上限 Lv*2）",
+              vec![f("workshop_id", "enum(propulsion_shop|power_shop|structures_shop|habitat_shop|electronics_shop|thermal_shop|ordnance_shop)", true, "组件车间 ID")],
+              r#"{"type":"upgrade_workshop","workshop_id":"propulsion_shop"}"#),
+            c("configure_production_line", "corp", "shipyard", "配置七大组件车间产线模式（专精流水线锁定小船量产 SKU[120信用/15日换线] vs 柔性定制工坊 vs 外包采购省运维绕排队）",
+              vec![
+                  f("workshop_id", "enum(propulsion_shop|power_shop|structures_shop|habitat_shop|electronics_shop|thermal_shop|ordnance_shop)", true, "组件车间 ID"),
+                  f("line_mode", "enum(dedicated_flow_line|flexible_job_shop|oem_outsource)", true, "车间运行模式"),
+                  f("specialized_process", "enum(proc_budget_cast|proc_standard|proc_precision_light|proc_mil_spec|proc_cryo_thermal)", true, "车间工艺专精（须已解锁）"),
+                  f("assigned_component_ids", "array<string>", false, "专精流水线锁定的本类已定型部件 ID 列表（上限=level*2）"),
+              ],
+              r#"{"type":"configure_production_line","workshop_id":"propulsion_shop","line_mode":"dedicated_flow_line","specialized_process":"proc_standard","assigned_component_ids":["comp_gen0_thruster"]}"#),
             c("unlock_tooling_improvement", "corp", "shipyard", "投资解锁轨道船坞与车间工装夹具改造项目",
               vec![f("tooling_id", "enum(imp_quick_jig|imp_weld_phased_qa|imp_cryo_reclaim_loop)", true, "工装改造项目 ID")],
               r#"{"type":"unlock_tooling_improvement","tooling_id":"imp_quick_jig"}"#),
@@ -2981,7 +3453,18 @@ mod schema_tests {
                 lot_id: None,
                 house_deal_id: None,
                 deployment_mode: None,
+                hull_custom_name: None,
+                procurement_channel: None,
+                max_quote_total: None,
+                expected_quote_hash: None,
             },
+            SeatCommand::CancelShipBuild { job_id: "job_1".into() },
+            SeatCommand::CloneBlueprintBlock {
+                source_blueprint_id: "bp_1".into(),
+                new_name: "Block II".into(),
+                slot_overrides: Vec::new(),
+            },
+            SeatCommand::ExpandAssemblyYard { scale: YardScale::Capital },
             SeatCommand::QueueFactory {
                 item_id: "alloys".into(),
                 quantity: 10,
@@ -3039,7 +3522,13 @@ mod schema_tests {
                 patent_id: "pat_1".into(),
                 policy: PatentPolicy::ProprietaryMonopoly,
             },
-            SeatCommand::UpgradeWorkshop { workshop_id: "foundry".into() },
+            SeatCommand::UpgradeWorkshop { workshop_id: "propulsion_shop".into() },
+            SeatCommand::ConfigureProductionLine {
+                workshop_id: "propulsion_shop".into(),
+                line_mode: ProductionLineMode::DedicatedFlowLine,
+                specialized_process: "proc_standard".into(),
+                assigned_component_ids: vec!["comp_gen0_thruster".into()],
+            },
             SeatCommand::UnlockToolingImprovement { tooling_id: "imp_quick_jig".into() },
             SeatCommand::SetShiftPolicy { overtime: true },
             SeatCommand::SetCorpDoctrine { doctrine: CorpDoctrine::SkunkWorks },
