@@ -1394,3 +1394,78 @@ fn playtest_custom_name_fleet_reroute_and_delivery_sync() {
         Some(mining_ctr_id.as_str())
     );
 }
+
+#[test]
+fn tutorial_persistence_and_graduation_reward_idempotency() {
+    let root = repo_root();
+    let app = AppService::new_in_memory(root.join("data"), root.join("scripts")).unwrap();
+
+    // 1. Create new game with tutorial_mode = true
+    let created = app
+        .dispatch(
+            "saves.new",
+            json!({
+                "preset_id": "omni_star_corp",
+                "world_pack_id": "frontier_trade",
+                "tutorial_mode": true
+            }),
+        )
+        .unwrap();
+    let sid = created["state"]["save_id"].as_str().unwrap().to_string();
+    assert_eq!(created["state"]["tutorial"]["active"], json!(true));
+    assert_eq!(created["state"]["tutorial"]["step"], json!(0));
+    let initial_trade = created["state"]["resources"]["trade"].as_f64().unwrap();
+
+    // 2. Advance step & reload from SQLite to confirm persistence
+    app.dispatch(
+        "game.act",
+        json!({
+            "save_id": sid,
+            "action": { "type": "update_tutorial", "step": 2 }
+        }),
+    )
+    .unwrap();
+    let reloaded = app.dispatch("saves.load", json!({ "save_id": sid })).unwrap();
+    assert_eq!(reloaded["state"]["tutorial"]["step"], json!(2));
+    assert_eq!(reloaded["state"]["tutorial"]["active"], json!(true));
+
+    // 3. Claim graduation reward once -> +120 trade, +30 engineering R&D, flag added
+    let claimed = app
+        .dispatch(
+            "game.act",
+            json!({
+                "save_id": sid,
+                "action": { "type": "update_tutorial", "claim_reward": true, "completed": true }
+            }),
+        )
+        .unwrap();
+    let trade_after_claim = claimed["state"]["resources"]["trade"].as_f64().unwrap();
+    assert!((trade_after_claim - (initial_trade + 120.0)).abs() < 0.01);
+    assert_eq!(
+        claimed["state"]["rd"]["stored_points"]["engineering"].as_f64().unwrap(),
+        30.0
+    );
+    assert_eq!(claimed["state"]["tutorial"]["reward_claimed"], json!(true));
+    assert_eq!(claimed["state"]["tutorial"]["completed"], json!(true));
+    assert_eq!(claimed["state"]["tutorial"]["active"], json!(false));
+    assert!(claimed["state"]["events"]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f.as_str() == Some("首舰启航认证")));
+
+    // 4. Attempting to claim again must be idempotent (no duplicate reward)
+    let claimed_again = app
+        .dispatch(
+            "game.act",
+            json!({
+                "save_id": sid,
+                "action": { "type": "update_tutorial", "claim_reward": true }
+            }),
+        )
+        .unwrap();
+    assert!(
+        (claimed_again["state"]["resources"]["trade"].as_f64().unwrap() - trade_after_claim).abs()
+            < 0.01
+    );
+}

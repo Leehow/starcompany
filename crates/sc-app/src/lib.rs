@@ -92,6 +92,8 @@ struct NewSaveArg {
     world_pack_id: Option<String>,
     #[serde(default)]
     company_name: Option<String>,
+    #[serde(default)]
+    tutorial_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +238,12 @@ impl AppService {
                     if !trimmed.is_empty() {
                         state.company_name = trimmed.chars().take(40).collect();
                     }
+                }
+                if arg.tutorial_mode.unwrap_or(false) {
+                    state.tutorial.active = true;
+                    state.tutorial.step = 0;
+                    state.tutorial.completed = false;
+                    state.tutorial.skipped = false;
                 }
                 let mut storage = self.storage.lock().unwrap();
                 storage.create_save(&state)?;

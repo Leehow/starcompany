@@ -331,6 +331,8 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
         slots: delivery.slots_snapshot || [],
         stage: 4,
         showPlumes: true,
+        backdropImage: 'assets/ship_launch_vista.jpg',
+        backdropOpacity: 0.68,
         titleText: `${delivery.blueprint_name} · 正式下水出坞`,
         subtitleText: `交付至 ${delivery.faction_name} · ${delivery.date}`,
       })
@@ -366,6 +368,7 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
     }
 
     backdrop.hidden = false;
+    window.dispatchEvent(new CustomEvent('starcompany:ceremony-change', { detail: { open: true } }));
   }
 
   async function refreshEvaluation() {
@@ -701,7 +704,7 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       const empty = el('div');
       empty.append(
         el('p', '当前没有进行中的待排产或建造中订单。'),
-        el('small', '可前往「订单与星区竞争」承接新订单，或在「蓝图设计院」启动原型机试航。')
+        el('small', '可前往左侧「订单」承接新订单，或在「设计院」启动原型机试航。')
       );
       host.append(empty);
     }
@@ -1594,15 +1597,15 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
   }
 
   function bind() {
-    document.getElementById('quickGoDesignBtn')?.addEventListener('click', () => selectTab?.('design'));
-    document.getElementById('quickGoContractsBtn')?.addEventListener('click', () => selectTab?.('contracts'));
-    document.getElementById('quickGoEcosystemBtn')?.addEventListener('click', () => selectTab?.('ecosystem'));
+    const closeCeremony = () => {
+      const bd = document.getElementById('ceremonyBackdrop');
+      if (bd) bd.hidden = true;
+      window.dispatchEvent(new CustomEvent('starcompany:ceremony-change', { detail: { open: false } }));
+    };
 
-    document.getElementById('closeCeremonyBtn')?.addEventListener('click', () => {
-      document.getElementById('ceremonyBackdrop').hidden = true;
-    });
+    document.getElementById('closeCeremonyBtn')?.addEventListener('click', closeCeremony);
     document.getElementById('ceremonyBackdrop')?.addEventListener('click', (e) => {
-      if (e.target.id === 'ceremonyBackdrop') e.currentTarget.hidden = true;
+      if (e.target.id === 'ceremonyBackdrop') closeCeremony();
     });
 
     document.getElementById('designerBlueprintSelect').onchange = (e) => {

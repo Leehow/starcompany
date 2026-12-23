@@ -106,10 +106,10 @@ export function mountFactoryScene(host, callbacks = {}) {
     width: 1120,
     height: 360,
     preserveAspectRatio: 'xMidYMid slice',
-    opacity: 0.44,
+    opacity: 0.64,
     'clip-path': 'url(#fcUpperClip)',
   }, bgG);
-  svgEl('rect', { x: 0, y: 0, width: 1120, height: 270, rx: 12, fill: 'rgba(6, 12, 20, 0.36)' }, bgG);
+  svgEl('rect', { x: 0, y: 0, width: 1120, height: 270, rx: 12, fill: 'rgba(6, 12, 20, 0.22)' }, bgG);
   svgEl('rect', { x: 0, y: 0, width: 1120, height: 268, rx: 12, fill: 'url(#fcPlanet)' }, bgG);
 
   // Distant crisp stars

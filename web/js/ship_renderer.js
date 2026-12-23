@@ -514,6 +514,8 @@ export function createShipSvg(options) {
     blueprintStyle = false,
     titleText = '',
     subtitleText = '',
+    backdropImage = null,
+    backdropOpacity = null,
   } = options;
 
   const svg = svgEl('svg', {
@@ -523,24 +525,54 @@ export function createShipSvg(options) {
     'aria-label': titleText || hullId,
   });
 
-  // Subtle background drafting plate or orbital showcase backdrop
+  // Atmospheric hangar / orbital launch vista composited cleanly behind spacecraft schematics
   const defs = svgEl('defs', {}, svg);
-  const bgGrad = svgEl('linearGradient', { id: `shipBg_${hullId}_${blueprintStyle ? 'bp' : 'sc'}`, x1: '0', y1: '0', x2: '1', y2: '1' }, defs);
+  const uid = `${hullId}_${blueprintStyle ? 'bp' : 'sc'}_${Math.random().toString(36).slice(2, 7)}`;
+  const clip = svgEl('clipPath', { id: `shipClip_${uid}` }, defs);
+  svgEl('rect', { x: 0, y: 0, width: 640, height: 300, rx: 10 }, clip);
+
+  const bgGrad = svgEl('linearGradient', { id: `shipBg_${uid}`, x1: '0', y1: '0', x2: '1', y2: '1' }, defs);
   if (blueprintStyle) {
-    svgEl('stop', { offset: '0%', 'stop-color': '#091b2a' }, bgGrad);
-    svgEl('stop', { offset: '100%', 'stop-color': '#0d263a' }, bgGrad);
+    svgEl('stop', { offset: '0%', 'stop-color': '#071726' }, bgGrad);
+    svgEl('stop', { offset: '100%', 'stop-color': '#0b2236' }, bgGrad);
   } else {
-    svgEl('stop', { offset: '0%', 'stop-color': '#081018' }, bgGrad);
-    svgEl('stop', { offset: '100%', 'stop-color': '#101f2d' }, bgGrad);
+    svgEl('stop', { offset: '0%', 'stop-color': '#070f18' }, bgGrad);
+    svgEl('stop', { offset: '100%', 'stop-color': '#0e1d2b' }, bgGrad);
   }
-  svgEl('rect', { x: 0, y: 0, width: 640, height: 300, rx: 10, fill: `url(#shipBg_${hullId}_${blueprintStyle ? 'bp' : 'sc'})` }, svg);
+  svgEl('rect', { x: 0, y: 0, width: 640, height: 300, rx: 10, fill: `url(#shipBg_${uid})` }, svg);
+
+  const resolvedImg = backdropImage !== undefined && backdropImage !== null
+    ? backdropImage
+    : blueprintStyle
+      ? 'assets/blueprint_hangar_bg.jpg'
+      : 'assets/ship_launch_vista.jpg';
+  if (resolvedImg) {
+    svgEl('image', {
+      href: resolvedImg,
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 300,
+      preserveAspectRatio: 'xMidYMid slice',
+      opacity: backdropOpacity != null ? backdropOpacity : blueprintStyle ? 0.34 : 0.52,
+      'clip-path': `url(#shipClip_${uid})`,
+    }, svg);
+    svgEl('rect', {
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 300,
+      rx: 10,
+      fill: blueprintStyle ? 'rgba(6, 18, 30, 0.52)' : 'rgba(6, 12, 20, 0.34)',
+    }, svg);
+  }
 
   if (blueprintStyle) {
     // Technical drafting frame & dimension lines (no clutter grid)
-    svgEl('rect', { x: 10, y: 10, width: 620, height: 280, rx: 6, fill: 'none', stroke: 'rgba(56,189,248,0.28)', 'stroke-width': 1 }, svg);
-    svgEl('line', { x1: 60, y1: 150, x2: 590, y2: 150, stroke: 'rgba(56,189,248,0.16)', 'stroke-dasharray': '10 6' }, svg);
+    svgEl('rect', { x: 10, y: 10, width: 620, height: 280, rx: 6, fill: 'none', stroke: 'rgba(56,189,248,0.32)', 'stroke-width': 1 }, svg);
+    svgEl('line', { x1: 60, y1: 150, x2: 590, y2: 150, stroke: 'rgba(56,189,248,0.2)', 'stroke-dasharray': '10 6' }, svg);
     // Direction callout
-    const bowTxt = svgEl('text', { x: 612, y: 26, 'text-anchor': 'end', fill: 'rgba(125,211,252,0.7)', 'font-size': 10, 'letter-spacing': '0.08em' }, svg);
+    const bowTxt = svgEl('text', { x: 612, y: 26, 'text-anchor': 'end', fill: 'rgba(186,230,253,0.85)', 'font-size': 10, 'letter-spacing': '0.08em' }, svg);
     bowTxt.textContent = '◀ 尾推 STERN  |  船艏 BOW ▶';
   } else {
     // Deep-space starfield streaks for delivery showcase

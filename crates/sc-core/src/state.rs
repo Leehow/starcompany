@@ -423,6 +423,33 @@ pub enum Action {
     FulfillSystemBuyOrder {
         order_id: String,
     },
+    UpdateTutorial {
+        #[serde(default)]
+        active: Option<bool>,
+        #[serde(default)]
+        step: Option<u8>,
+        #[serde(default)]
+        completed: Option<bool>,
+        #[serde(default)]
+        skipped: Option<bool>,
+        #[serde(default)]
+        claim_reward: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TutorialState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    /// 0=HUD/Clock, 1=Accept Contract, 2=Blueprint Studio, 3=Manufacture/Build/Deliver, 4=Map/Ecosystem Graduation
+    #[serde(default)]
+    pub step: u8,
+    #[serde(default)]
+    pub reward_claimed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,6 +485,8 @@ pub struct WorldState {
     pub survey: SurveyState,
     pub events: EventsState,
     pub ship_company: ShipCompanyState,
+    #[serde(default)]
+    pub tutorial: TutorialState,
     pub strategy: String,
     pub ai_profile: String,
     pub tasks: Vec<ScheduledTask>,

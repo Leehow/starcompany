@@ -17,7 +17,7 @@ use crate::state::{
     Action, ActiveRdProject, AiDecision, BuildOrder, EconomyLedger, EventCard, EventHistoryEntry,
     EventsState, FleetState, HomeworldState, IndustryState, LegalAction, MarketQuote, PendingOrder,
     RdState, SaveKind, ScheduledTask, SocietyProgramState, StepSummary, SurveyState,
-    SurveyTargetRecord, WorldState, DAYS_PER_MONTH,
+    SurveyTargetRecord, TutorialState, WorldState, DAYS_PER_MONTH,
 };
 
 pub const STRATEGY_PROFILES: &[&str] = &["balanced", "economy", "science", "defense", "expansion"];
@@ -148,6 +148,7 @@ pub fn new_game_with_world_pack(
             instance_sequence: 0,
         },
         ship_company,
+        tutorial: TutorialState::default(),
         strategy: "balanced".into(),
         ai_profile: preset.default_ai_profile.clone(),
         tasks: Vec::new(),
@@ -881,6 +882,69 @@ fn apply_atomic(
         Action::FulfillSystemBuyOrder { order_id } => {
             let summary = crate::consumption::fulfill_system_buy_order(state, rules, order_id)?;
             record_order(state, "system_buy_order", summary, &before);
+        }
+        Action::UpdateTutorial {
+            active,
+            step,
+            completed,
+            skipped,
+            claim_reward,
+        } => {
+            if let Some(a) = active {
+                state.tutorial.active = *a;
+            }
+            if let Some(s) = step {
+                state.tutorial.step = (*s).min(5);
+            }
+            if let Some(c) = completed {
+                state.tutorial.completed = *c;
+                if *c {
+                    state.tutorial.active = false;
+                }
+            }
+            if let Some(sk) = skipped {
+                state.tutorial.skipped = *sk;
+                if *sk {
+                    state.tutorial.active = false;
+                }
+            }
+            if *claim_reward && !state.tutorial.reward_claimed {
+                let bonus_trade = Milli::from_int(120);
+                let cap = state
+                    .capacity
+                    .get("trade")
+                    .copied()
+                    .unwrap_or(Milli::from_int(50_000));
+                let cur = state.resources.get("trade").copied().unwrap_or(Milli::ZERO);
+                let next_trade = (cur + bonus_trade).min(cap);
+                let added = next_trade - cur;
+                state.resources.insert("trade".into(), next_trade);
+                *state
+                    .rd
+                    .stored_points
+                    .entry("engineering".into())
+                    .or_insert(Milli::ZERO) += Milli::from_int(30);
+                state.events.flags.insert("首舰启航认证".into());
+                state.tutorial.reward_claimed = true;
+                state.tutorial.completed = true;
+                state.tutorial.active = false;
+                state.tutorial.step = 5;
+                state.ship_company.financial_log.push(crate::ship_company::CompanyTxRecord {
+                    date: state.date.clone(),
+                    kind: "tutorial_bonus".into(),
+                    title: "新手教学毕业认证「首舰启航」".into(),
+                    cash_delta: added.to_f64(),
+                    detail: format!(
+                        "星区行商公会启航补贴 +{:.2} 贸易信用 · +30 工程学研发点 · 徽章「首舰启航认证」",
+                        added.to_f64()
+                    ),
+                });
+                if state.ship_company.financial_log.len() > 80 {
+                    let excess = state.ship_company.financial_log.len() - 80;
+                    state.ship_company.financial_log.drain(0..excess);
+                }
+                record_order(state, "tutorial_bonus", "新手教学毕业奖励".into(), &before);
+            }
         }
         Action::Advance { .. } | Action::AdvanceDays { .. } => {
             return Err(CoreError::InvalidAction("Advance / AdvanceDays 应由主循环调度".into()));

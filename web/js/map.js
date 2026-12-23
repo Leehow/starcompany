@@ -296,7 +296,8 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
 
   let state = initialState;
   let selectedSystemId = 'home';
-  let intelMode = 'overview';
+  let intelMode = 'system';
+  const foldOpen = { polities: false, npcs: false, eco: false };
   let disposed = false;
 
   const filters = {
@@ -566,6 +567,17 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     updateViewBox();
   }
 
+  let suppressNextClick = false;
+
+  function selectSystem(sysId) {
+    if (!sysById[sysId]) return;
+    selectedSystemId = sysId;
+    intelMode = 'system';
+    renderDynamicLayers();
+    renderIntelPanel();
+    intel.scrollTop = 0;
+  }
+
   function focusSystem(sysId, targetZoom = 1.35) {
     const s = sysById[sysId];
     if (!s) return;
@@ -579,6 +591,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     updateViewBox();
     renderDynamicLayers();
     renderIntelPanel();
+    intel.scrollTop = 0;
   }
 
   function resetCamera() {
@@ -675,7 +688,11 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
 
       // 4) Territory Watermark (Gothic Emblem + Spaced Polity Title)
       const anchor = computePolityLabelAnchor(polity.id, bucket.systems, systems);
-      const wm = svgEl('g', { class: 'sm-polity-watermark', opacity: 0.9 }, emblemsLayer);
+      const wm = svgEl('g', {
+        class: 'sm-polity-watermark',
+        'data-focus-system': polity.capital_system,
+        opacity: 0.9,
+      }, emblemsLayer);
       appendPolityEmblem(wm, polity.emblem, anchor.x, anchor.y - 16, 30, polity.color, polity.border_color);
 
       const title = svgEl('text', {
@@ -708,6 +725,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       }
 
       wm.addEventListener('click', (e) => {
+        if (suppressNextClick) return;
         e.stopPropagation();
         focusSystem(polity.capital_system, 1.35);
       });
@@ -914,8 +932,18 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
 
       const g = svgEl('g', {
         class: `sm-star-group${isSelected ? ' is-selected' : ''}`,
+        'data-system-id': s.id,
         transform: `translate(${s.x}, ${s.y})`,
       }, systemsLayer);
+
+      // Generous invisible pointer hit target so clicking anywhere on or near the star selects it reliably
+      svgEl('circle', {
+        cx: 0,
+        cy: 0,
+        r: isHome ? 28 : 24,
+        fill: 'transparent',
+        class: 'sm-star-hit',
+      }, g);
 
       svgEl('circle', {
         cx: 0,
@@ -1032,6 +1060,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       if (sysEco.length > 0) {
         const eg = svgEl('g', {
           transform: `translate(${s.x + 24}, ${s.y - 16})`,
+          'data-system-id': s.id,
           style: 'cursor:pointer',
         }, ecosystemLayer);
         const ecoTag = sysEco.length === 1 ? (ECO_TYPE_SHORT[sysEco[0].company_type] || '🏢×1') : `🏢×${sysEco.length}`;
@@ -1056,11 +1085,9 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
         }, eg);
         et.textContent = ecoTag;
         eg.addEventListener('click', (e) => {
+          if (suppressNextClick) return;
           e.stopPropagation();
-          selectedSystemId = s.id;
-          intelMode = 'system';
-          renderDynamicLayers();
-          renderIntelPanel();
+          selectSystem(s.id);
         });
       }
 
@@ -1092,21 +1119,20 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       });
       g.addEventListener('pointerleave', hideTooltip);
       g.addEventListener('click', (e) => {
+        if (suppressNextClick) return;
         e.stopPropagation();
-        selectedSystemId = s.id;
-        intelMode = 'system';
-        renderDynamicLayers();
-        renderIntelPanel();
+        selectSystem(s.id);
       });
 
       // Dedicated High-Visibility Callout for Player HQ & Orbital Shipyard
       if (isHome) {
         const hqG = svgEl('g', {
           transform: `translate(${s.x}, ${s.y - 34})`,
+          'data-system-id': 'home',
           style: 'cursor:pointer',
         }, shipyardsLayer);
-        const hqText = `🏭 己方总部 · 轨道船坞${activeBuilds ? `（在建${activeBuilds}）` : ''}`;
-        const hqW = Math.max(138, hqText.length * 10 + 18);
+        const hqText = `🏭 己方总部 · 船坞${activeBuilds ? `（在建${activeBuilds}）` : ''}`;
+        const hqW = Math.max(128, hqText.length * 10 + 18);
         svgEl('rect', {
           x: -hqW / 2,
           y: -12,
@@ -1127,11 +1153,9 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
         }, hqG);
         hqLbl.textContent = hqText;
         hqG.addEventListener('click', (e) => {
+          if (suppressNextClick) return;
           e.stopPropagation();
-          selectedSystemId = 'home';
-          intelMode = 'system';
-          renderDynamicLayers();
-          renderIntelPanel();
+          selectSystem('home');
         });
       }
 
@@ -1139,6 +1163,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       if (npc) {
         const npcG = svgEl('g', {
           transform: `translate(${s.x}, ${s.y + 42})`,
+          'data-system-id': s.id,
           style: 'cursor:pointer',
         }, shipyardsLayer);
         const tagText = `${NPC_ICONS[npc.id] || '🏭'} ${npc.name}`;
@@ -1163,11 +1188,9 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
         }, npcG);
         t.textContent = tagText;
         npcG.addEventListener('click', (e) => {
+          if (suppressNextClick) return;
           e.stopPropagation();
-          selectedSystemId = s.id;
-          intelMode = 'system';
-          renderDynamicLayers();
-          renderIntelPanel();
+          selectSystem(s.id);
         });
       }
     }
@@ -1243,150 +1266,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       transport_line: '🛰️ 星际航运',
     };
 
-    const tabs = el('div', null, 'starmap-intel-tabs');
-    const bOverview = el('button', '星区势力与生态', intelMode === 'overview' ? 'is-active' : '');
-    bOverview.type = 'button';
-    bOverview.onclick = () => {
-      intelMode = 'overview';
-      renderIntelPanel();
-    };
-    const bSystem = el('button', '当前星系情报', intelMode === 'system' ? 'is-active' : '');
-    bSystem.type = 'button';
-    bSystem.onclick = () => {
-      intelMode = 'system';
-      renderIntelPanel();
-    };
-    tabs.append(bOverview, bSystem);
-    intel.append(tabs);
-
-    if (intelMode === 'overview') {
-      // Top-level Quick Fleet Dispatch Panel (always accessible right from Star Map overview)
-      const fleetOverviewCard = el('div', null, 'sm-intel-card sm-fleet-card');
-      fleetOverviewCard.append(
-        el('h3', `🚀 己方舰队亚空间调度（${fleets.length} 支编队）`),
-        el('small', '选择目标星系即可直接起航或中途改道；编队每月 1 日沿青色虚线推进 1 跳。')
-      );
-      if (!fleets.length) {
-        fleetOverviewCard.append(el('small', '当前无现役编队，可在「基建与舰队」建造护卫舰编队。'));
-      } else {
-        for (const f of fleets) {
-          const item = el('div', null, 'sm-fleet-item');
-          const curSys = sysById[f.system];
-          const inTransit = Boolean(f.route?.length);
-          const routeText = inTransit
-            ? `航行中：${f.route.map((id) => sysById[id]?.name || id).join(' → ')}（剩 ${f.route.length} 跳）`
-            : `驻留待命中`;
-          const head = el('div', null, 'row');
-          head.append(
-            el('strong', `${f.name}（${f.ships} 艘）`),
-            (() => {
-              const locBtn = el('button', `📍 ${curSys?.name || f.system}`, 'sm-neighbor-btn');
-              locBtn.type = 'button';
-              locBtn.onclick = () => focusSystem(f.system, 1.35);
-              return locBtn;
-            })()
-          );
-          item.append(head, el('small', routeText, inTransit ? 'pos' : ''));
-          if (callbacks.onDispatchFleet) {
-            const row = el('div', null, 'sm-fleet-dispatch-row');
-            const sel = buildFleetDestinationSelect(f);
-            const goBtn = el('button', inTransit ? '🔄 改道起航' : '🚀 派遣出航', 'cyan');
-            goBtn.type = 'button';
-            goBtn.disabled = !sel.options.length;
-            goBtn.onclick = () => {
-              const destId = sel.value;
-              const destName = sysById[destId]?.name || destId;
-              callbacks.onDispatchFleet(f.id, destId, destName, inTransit ? 'reroute' : 'dispatch');
-            };
-            row.append(sel, goBtn);
-            if (inTransit) {
-              const stopBtn = el('button', '⏹ 待命');
-              stopBtn.type = 'button';
-              stopBtn.title = '取消航线并留在当前星系';
-              stopBtn.onclick = () =>
-                callbacks.onDispatchFleet(f.id, f.system, curSys?.name || f.system, 'cancel');
-              row.append(stopBtn);
-            }
-            item.append(row);
-          }
-          fleetOverviewCard.append(item);
-        }
-      }
-      intel.append(fleetOverviewCard);
-
-      const polCard = el('div', null, 'sm-intel-card');
-      polCard.append(el('h3', `战锤星区势力版图（${polities.length} 势力 · ${systems.length} 星系）`));
-      for (const p of polities) {
-        const cap = sysById[p.capital_system];
-        const row = el('div', null, `sm-polity-row${selectedSystemId === p.capital_system ? ' is-selected' : ''}`);
-        const emb = el('div', null, 'sm-emblem-mini');
-        emb.append(createMiniEmblemSvg(p));
-        const body = el('div', null, 'sm-polity-body');
-        const rep = p.faction_id ? sc.factions?.[p.faction_id]?.reputation : null;
-        const repStr = rep != null ? ` · 关系 ${rep >= 0 ? `+${rep}` : rep}` : '';
-        body.append(
-          el('strong', `${polityDisplayName(p)}${p.id === 'player_core' ? ' ★' : ''}`),
-          el('small', `核心主星：${cap?.name || p.capital_system}${repStr}`),
-          el('small', `${KIND_LABELS[p.kind] || p.ethos}`)
-        );
-        row.append(emb, body);
-        row.onclick = () => focusSystem(p.capital_system, 1.35);
-        polCard.append(row);
-      }
-      intel.append(polCard);
-
-      const npcCard = el('div', null, 'sm-intel-card');
-      npcCard.append(el('h3', '星区竞争船厂坐标（3 家 NPC）'));
-      for (const s of systems.filter((x) => x.npc_company_id)) {
-        const npc = npcById[s.npc_company_id];
-        if (!npc) continue;
-        const owner = polityById[s.owner_id];
-        const row = el('div', null, `sm-polity-row${selectedSystemId === s.id ? ' is-selected' : ''}`);
-        const badge = el('div', NPC_ICONS[npc.id] || '🏭', 'sm-emblem-mini');
-        const body = el('div', null, 'sm-polity-body');
-        body.append(
-          el('strong', `${npc.name}（${s.name}）`),
-          el('small', `所在疆域：${owner?.short_name || s.owner_id} · 策略 ${npc.strategy}`),
-          el('small', `净资产 ${fmt2(npc.net_worth)} · 累计交付 ${npc.total_deliveries} 艘 · 专利 ${npc.patents_owned}`)
-        );
-        row.append(badge, body);
-        row.onclick = () => focusSystem(s.id, 1.45);
-        npcCard.append(row);
-      }
-      intel.append(npcCard);
-
-      // Dynamic Full-Chain Ecosystem Overview Card
-      const ecoCard = el('div', null, 'sm-intel-card');
-      const upCnt = ecoCompanies.filter((c) => c.tier === 0).length;
-      const midCnt = ecoCompanies.filter((c) => c.tier === 1).length;
-      const downCnt = ecoCompanies.filter((c) => c.tier === 2).length;
-      ecoCard.append(
-        el('h3', `🏢 星区全产业链生态（${ecoCompanies.length} 家活跃公司）`),
-        el('small', `上游矿能 ${upCnt} 家 · 中游材料/部件/设计 ${midCnt} 家 · 下游总装/船厂/航运 ${downCnt} 家`)
-      );
-      for (const c of ecoCompanies.slice(0, 8)) {
-        const sObj = sysById[c.system_id];
-        const row = el('div', null, `sm-polity-row${selectedSystemId === c.system_id ? ' is-selected' : ''}`);
-        const body = el('div', null, 'sm-polity-body');
-        body.append(
-          el('strong', `${c.name}（${sObj?.name || c.system_id}）`),
-          el('small', `${ECO_TYPE_FULL[c.company_type] || c.company_type} · ${c.specialty_label}`)
-        );
-        row.append(body);
-        row.onclick = () => focusSystem(c.system_id, 1.45);
-        ecoCard.append(row);
-      }
-      const goEco = el('button', '🏢 打开产业生态与供应链交易', 'cyan');
-      goEco.type = 'button';
-      goEco.style.marginTop = '8px';
-      goEco.style.width = '100%';
-      goEco.onclick = () => callbacks.onSelectTab?.('ecosystem');
-      ecoCard.append(goEco);
-      intel.append(ecoCard);
-      return;
-    }
-
-    // Selected Star System Inspector
+    // 1. Primary Hero: Selected Star System Inspector (always visible at top)
     const s = sysById[selectedSystemId] || sysById.home || systems[0];
     if (!s) return;
     const polity = polityById[s.owner_id];
@@ -1396,7 +1276,8 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     const sysFleets = fleets.filter((f) => f.system === s.id);
     const surveyed = Object.values(state?.survey?.targets || {}).filter((t) => t.system === s.id).length;
 
-    const headCard = el('div', null, 'sm-intel-card');
+    const headCard = el('div', null, 'sm-intel-card sm-selected-card');
+    headCard.dataset.selectedSystem = s.id;
     const headRow = el('div', null, 'sm-polity-row');
     headRow.style.marginBottom = '8px';
     headRow.style.cursor = 'default';
@@ -1409,7 +1290,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     hBody.append(
       el('strong', `${s.is_capital ? '★ ' : ''}${s.name}（${s.id}）`),
       el('small', `所属势力：${polityDisplayName(polity)}`),
-      el('small', `恒星光谱：${meta.label} · 小行星勘探 ${surveyed}/${s.asteroids}`)
+      el('small', `恒星光谱：${meta.label} · 勘探 ${surveyed}/${s.asteroids}`)
     );
     headRow.append(hBody);
     headCard.append(headRow);
@@ -1440,9 +1321,9 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     headCard.append(nbRow);
     intel.append(headCard);
 
-    // Prominent Fleet Deployment & Hyperlane Dispatch Card (always visible at top of selected system!)
+    // 2. Primary Action: Fleet Deployment & Hyperlane Dispatch
     const flCard = el('div', null, 'sm-intel-card sm-fleet-card');
-    flCard.append(el('h3', `🚀 舰队部署与亚空间调度（本星系驻留 ${sysFleets.length} 支）`));
+    flCard.append(el('h3', `🚀 舰队部署与亚空间调度（驻留 ${sysFleets.length} 支）`));
     if (sysFleets.length) {
       for (const f of sysFleets) {
         const item = el('div', null, 'sm-fleet-item');
@@ -1477,6 +1358,8 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
         }
         flCard.append(item);
       }
+    } else if (!fleets.length) {
+      flCard.append(el('small', '当前无现役编队，可在「研发 → 基建·舰队」建造护卫舰编队。'));
     } else {
       flCard.append(el('small', '当前星系无己方常驻编队，可从下方直接调度其他星系的编队前来。'));
     }
@@ -1519,17 +1402,14 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     }
     intel.append(flCard);
 
+    // 3. Concise Local System Context Cards (HQ / Faction / Megaproject / Local Rival / Local Supply)
     if (s.id === 'home') {
       const hqCard = el('div', null, 'sm-intel-card');
       hqCard.append(
-        el('h3', `🏭 己方总部与轨道船坞：${state?.company_name || ''}`),
-        el('small', `母星：${state?.homeworld?.name || '总部'}（${state?.homeworld?.planet_class || ''}）· 人口 ${state?.homeworld?.population || 0}`),
-        document.createElement('br'),
-        el('small', `船坞产能：${sc.shipyard_labor_capacity || 0}h/月 · 在建 ${(sc.shipyard_builds || []).length} 艘 · 产线队列 ${(sc.factory_queue || []).length} 项`),
-        document.createElement('br'),
-        el('small', `累计交付：${(sc.deliveries || []).length} 艘 · 贸易信用 ${fmt2(state?.resources?.trade || 0)}`)
+        el('h3', `🏭 己方总部船坞：${state?.company_name || ''}`),
+        el('small', `母星：${state?.homeworld?.name || '总部'} · 船坞产能 ${sc.shipyard_labor_capacity || 0}h/月 · 在建 ${(sc.shipyard_builds || []).length} 艘 · 累计交付 ${(sc.deliveries || []).length} 艘`)
       );
-      const goFac = el('button', '🏭 进入轨道厂房与船坞', 'primary');
+      const goFac = el('button', '🏭 前往船坞', 'cyan');
       goFac.type = 'button';
       goFac.style.marginTop = '8px';
       goFac.style.width = '100%';
@@ -1545,21 +1425,19 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       const actCnt = (sc.contracts_active || []).filter((c) => c.faction_id === polity.faction_id).length;
       const fCard = el('div', null, 'sm-intel-card');
       fCard.append(
-        el('h3', `📜 帝国客户派系与独立财政：${polity.name}`),
-        el('small', `当前关系：${fac ? (fac.reputation >= 0 ? `+${fac.reputation}` : fac.reputation) : 0} · 累计交付 ${fac?.completed_contracts || 0} 艘`),
-        document.createElement('br'),
-        el('small', `当前公开招标 ${openCnt} 份 · 在手活跃订单 ${actCnt} 份`)
+        el('h3', `📜 帝国客户与财政：${polity.name}`),
+        el('small', `关系 ${fac ? (fac.reputation >= 0 ? `+${fac.reputation}` : fac.reputation) : 0} · 公开招标 ${openCnt} 份 · 在手 ${actCnt} 份`)
       );
       if (polFiscal) {
         fCard.append(
           document.createElement('br'),
           el(
             'small',
-            `独立金库：${fmt2(polFiscal.treasury)} 信用 · 储备 ${Number(polFiscal.reserve_months).toFixed(1)} 月 · 购买力 ${fmt2(polFiscal.purchasing_power_mult)}x · 挤出 ${Number(polFiscal.crowding_out_pct).toFixed(0)}%`
+            `金库 ${fmt2(polFiscal.treasury)} 信用 · 储备 ${Number(polFiscal.reserve_months).toFixed(1)} 月 · 购买力 ${fmt2(polFiscal.purchasing_power_mult)}x`
           )
         );
       }
-      const goCtr = el('button', '📋 前往订单板承接订单', 'cyan');
+      const goCtr = el('button', '📋 前往订单', 'cyan');
       goCtr.type = 'button';
       goCtr.style.marginTop = '8px';
       goCtr.style.width = '100%';
@@ -1572,23 +1450,21 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     const sysBuyOrders = (sc.macro_economy?.system_buy_orders || []).filter((o) => o.system_id === s.id);
     if (sysMegaprojects.length || sysBuyOrders.length) {
       const mCard = el('div', null, 'sm-intel-card');
-      mCard.append(el('h3', `💰 本星系重大工程与现货买单`));
+      mCard.append(el('h3', '💰 本星系重大工程与直供买单'));
       for (const mp of sysMegaprojects) {
         const pct = Math.min(100, Math.round((mp.months_completed / Math.max(1, mp.duration_months)) * 100));
         mCard.append(
-          el('strong', `🏗️ ${mp.name}（${pct}%）`),
-          document.createElement('br'),
-          el('small', `工期 ${mp.months_completed}/${mp.duration_months} 月 · 主办 ${mp.sponsor_name}`),
+          el('strong', `🏗️ ${mp.name}（${pct}% · ${mp.months_completed}/${mp.duration_months}月）`),
           document.createElement('br')
         );
       }
       for (const o of sysBuyOrders) {
         mCard.append(
-          el('small', `📦 现货急购：${o.item_label} ×${o.quantity} @ ${fmt2(o.unit_price)} 信用（${o.polity_name}）`),
+          el('small', `📦 急购 ${o.item_label} ×${o.quantity} @ ${fmt2(o.unit_price)} 信用（${o.polity_name}）`),
           document.createElement('br')
         );
       }
-      const goMacro = el('button', '💰 前往星区财政与直供交付', 'primary');
+      const goMacro = el('button', '💰 前往订单 · 星区买单', 'cyan');
       goMacro.type = 'button';
       goMacro.style.marginTop = '8px';
       goMacro.style.width = '100%';
@@ -1601,34 +1477,29 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       const nCard = el('div', null, 'sm-intel-card');
       const roles = `矿${npc.deliveries_by_role?.mining || 0} / 货${npc.deliveries_by_role?.transport || 0} / 战${npc.deliveries_by_role?.warship || 0}`;
       nCard.append(
-        el('h3', `${NPC_ICONS[npc.id] || '🏭'} 竞争船厂：${npc.name}`),
-        el('small', `${npc.tagline || ''}`),
+        el('h3', `${NPC_ICONS[npc.id] || '🏭'} 驻扎竞争船厂：${npc.name}`),
+        el('small', `净资产 ${fmt2(npc.net_worth)} · 交付 ${npc.total_deliveries} 艘（${roles}）· 专利 ${npc.patents_owned}`),
         document.createElement('br'),
-        el('small', `净资产 ${fmt2(npc.net_worth)} · 现金 ${fmt2(npc.cash)} · 船坞产能 ${npc.shipyard_capacity}`),
-        document.createElement('br'),
-        el('small', `累计交付 ${npc.total_deliveries} 艘（${roles}）· 持有专利 ${npc.patents_owned}`),
-        document.createElement('br'),
-        el('small', `最新动态：${npc.last_action_note || '待命'}`)
+        el('small', `动态：${npc.last_action_note || '待命'}`)
       );
       intel.append(nCard);
     }
 
     if (sysEco.length) {
       const eCard = el('div', null, 'sm-intel-card');
-      eCard.append(el('h3', `🏢 本星系驻扎产业链公司（${sysEco.length} 家）`));
+      eCard.append(el('h3', `🏢 本星系供应链企业（${sysEco.length} 家）`));
       for (const c of sysEco) {
         const box = el('div', null, 'sm-polity-row');
         box.style.cursor = 'default';
         const body = el('div', null, 'sm-polity-body');
         body.append(
           el('strong', `${c.name} · ${ECO_TYPE_FULL[c.company_type] || c.company_type}`),
-          el('small', `主营：${c.specialty_label}`),
-          el('small', `报价 ${fmt2(c.unit_price)} · 本月余量 ${c.available_stock}/${c.capacity} · 利润率 ${Number(c.margin_pct || 0).toFixed(1)}%`)
+          el('small', `主营 ${c.specialty_label} · 报价 ${fmt2(c.unit_price)} · 余量 ${c.available_stock}/${c.capacity}`)
         );
         box.append(body);
         eCard.append(box);
       }
-      const goEco = el('button', '🏢 前往产业供应链下单 / 合作', 'primary');
+      const goEco = el('button', '🏢 前往供应链', 'cyan');
       goEco.type = 'button';
       goEco.style.marginTop = '8px';
       goEco.style.width = '100%';
@@ -1636,6 +1507,88 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       eCard.append(goEco);
       intel.append(eCard);
     }
+
+    // 4. Collapsible Sector Directories (collapsed by default for clean progressive disclosure!)
+    const makeFold = (key, titleText, populateFn) => {
+      const det = document.createElement('details');
+      det.className = 'fold-panel sm-fold';
+      det.dataset.smFold = key;
+      det.open = Boolean(foldOpen[key]);
+      det.addEventListener('toggle', () => {
+        foldOpen[key] = det.open;
+      });
+      const sum = document.createElement('summary');
+      sum.textContent = titleText;
+      const body = el('div', null, 'fold-body sm-fold-body');
+      populateFn(body);
+      det.append(sum, body);
+      intel.append(det);
+    };
+
+    makeFold('polities', `星区势力版图（${polities.length} 势力 · ${systems.length} 星系）`, (body) => {
+      for (const p of polities) {
+        const cap = sysById[p.capital_system];
+        const row = el('div', null, `sm-polity-row${selectedSystemId === p.capital_system ? ' is-selected' : ''}`);
+        const emb = el('div', null, 'sm-emblem-mini');
+        emb.append(createMiniEmblemSvg(p));
+        const info = el('div', null, 'sm-polity-body');
+        const rep = p.faction_id ? sc.factions?.[p.faction_id]?.reputation : null;
+        const repStr = rep != null ? ` · 关系 ${rep >= 0 ? `+${rep}` : rep}` : '';
+        info.append(
+          el('strong', `${polityDisplayName(p)}${p.id === 'player_core' ? ' ★' : ''}`),
+          el('small', `主星：${cap?.name || p.capital_system}${repStr} · ${KIND_LABELS[p.kind] || p.ethos}`)
+        );
+        row.append(emb, info);
+        row.onclick = () => focusSystem(p.capital_system, 1.35);
+        body.append(row);
+      }
+    });
+
+    const npcSystems = systems.filter((x) => x.npc_company_id && npcById[x.npc_company_id]);
+    makeFold('npcs', `星区竞争船厂（${npcSystems.length} 家）`, (body) => {
+      for (const sys of npcSystems) {
+        const rival = npcById[sys.npc_company_id];
+        const owner = polityById[sys.owner_id];
+        const row = el('div', null, `sm-polity-row${selectedSystemId === sys.id ? ' is-selected' : ''}`);
+        const badge = el('div', NPC_ICONS[rival.id] || '🏭', 'sm-emblem-mini');
+        const info = el('div', null, 'sm-polity-body');
+        info.append(
+          el('strong', `${rival.name}（${sys.name}）`),
+          el('small', `${owner?.short_name || sys.owner_id} · 净资产 ${fmt2(rival.net_worth)} · 交付 ${rival.total_deliveries} 艘`)
+        );
+        row.append(badge, info);
+        row.onclick = () => focusSystem(sys.id, 1.45);
+        body.append(row);
+      }
+    });
+
+    makeFold('eco', `星区供应链企业（${ecoCompanies.length} 家活跃）`, (body) => {
+      const upCnt = ecoCompanies.filter((c) => c.tier === 0).length;
+      const midCnt = ecoCompanies.filter((c) => c.tier === 1).length;
+      const downCnt = ecoCompanies.filter((c) => c.tier === 2).length;
+      const sumNote = el('small', `上游 ${upCnt} · 中游 ${midCnt} · 下游 ${downCnt}（点击定位星系）`);
+      sumNote.style.display = 'block';
+      sumNote.style.marginBottom = '6px';
+      body.append(sumNote);
+      for (const c of ecoCompanies) {
+        const sObj = sysById[c.system_id];
+        const row = el('div', null, `sm-polity-row${selectedSystemId === c.system_id ? ' is-selected' : ''}`);
+        const info = el('div', null, 'sm-polity-body');
+        info.append(
+          el('strong', `${c.name}（${sObj?.name || c.system_id}）`),
+          el('small', `${ECO_TYPE_FULL[c.company_type] || c.company_type} · ${c.specialty_label}`)
+        );
+        row.append(info);
+        row.onclick = () => focusSystem(c.system_id, 1.45);
+        body.append(row);
+      }
+      const goEco = el('button', '🏢 前往供应链', 'cyan');
+      goEco.type = 'button';
+      goEco.style.marginTop = '8px';
+      goEco.style.width = '100%';
+      goEco.onclick = () => callbacks.onSelectTab?.('ecosystem');
+      body.append(goEco);
+    });
   }
 
   const ac = new AbortController();
@@ -1650,14 +1603,35 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     { passive: false }
   );
 
+  // Thresholded drag-pan (>5px) so direct clicks on star nodes or names are NEVER stolen by setPointerCapture!
   on('pointerdown', (e) => {
     if (drag || e.button !== 0 || e.target.closest('button, .starmap-hud-tl, .starmap-hud-tr, .starmap-hud-bl')) return;
-    viewport.setPointerCapture(e.pointerId);
-    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, startCamX: cam.x, startCamY: cam.y };
+    const hitSystemEl = e.target.closest?.('[data-system-id]');
+    const hitFocusEl = !hitSystemEl ? e.target.closest?.('[data-focus-system]') : null;
+    drag = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      startCamX: cam.x,
+      startCamY: cam.y,
+      moved: false,
+      captured: false,
+      hitSystemId: hitSystemEl?.getAttribute('data-system-id') || null,
+      hitFocusId: hitFocusEl?.getAttribute('data-focus-system') || null,
+    };
   });
 
   on('pointermove', (e) => {
     if (drag?.id !== e.pointerId) return;
+    const dist = Math.hypot(e.clientX - drag.x, e.clientY - drag.y);
+    if (!drag.moved) {
+      if (dist <= 5) return;
+      drag.moved = true;
+      try {
+        viewport.setPointerCapture(e.pointerId);
+        drag.captured = true;
+      } catch {}
+    }
     const rect = viewport.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const dx = ((e.clientX - drag.x) / rect.width) * cam.w;
@@ -1668,8 +1642,40 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     updateViewBox();
   });
 
+  const finishPointer = (e, isCancel = false) => {
+    if (drag?.id !== e.pointerId) return;
+    const finished = drag;
+    drag = null;
+    if (finished.captured) {
+      try {
+        if (viewport.hasPointerCapture?.(e.pointerId)) {
+          viewport.releasePointerCapture(e.pointerId);
+        }
+      } catch {}
+    }
+    if (isCancel) return;
+    if (finished.moved) {
+      suppressNextClick = true;
+      setTimeout(() => { suppressNextClick = false; }, 60);
+      return;
+    }
+    if (finished.hitSystemId) {
+      suppressNextClick = true;
+      queueMicrotask(() => { suppressNextClick = false; });
+      selectSystem(finished.hitSystemId);
+    } else if (finished.hitFocusId) {
+      suppressNextClick = true;
+      queueMicrotask(() => { suppressNextClick = false; });
+      focusSystem(finished.hitFocusId, 1.35);
+    }
+  };
+
+  on('pointerup', (e) => finishPointer(e, false));
+  on('pointercancel', (e) => finishPointer(e, true));
   on('lostpointercapture', (e) => {
-    if (drag?.id === e.pointerId) drag = null;
+    if (drag?.id === e.pointerId && drag.moved) {
+      drag = null;
+    }
   });
 
   updateViewBox();
@@ -1678,11 +1684,12 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
 
   return {
     focusSystem,
+    selectSystem,
     update(next) {
       if (disposed) return;
       if (state?.save_id !== next?.save_id) {
         selectedSystemId = 'home';
-        intelMode = 'overview';
+        intelMode = 'system';
         resetCamera();
       }
       state = next;

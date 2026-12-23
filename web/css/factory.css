@@ -486,6 +486,8 @@
   overflow: hidden;
   border-radius: 10px;
   margin: 12px 0;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--rule-strong));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 28px rgba(245, 158, 11, 0.14);
 }
 .ceremony-stage .ship-art {
   animation: shipLaunchGlide 1.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;

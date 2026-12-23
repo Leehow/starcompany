@@ -13,8 +13,8 @@
   --panel-hi: #152230;
   --rule: rgba(148, 179, 206, 0.16);
   --rule-strong: rgba(148, 179, 206, 0.28);
-  --ink: #e6eff7;
-  --muted: #849bb0;
+  --ink: #ecf3fa;
+  --muted: #9eb4c8;
   --accent: #38bdf8;
   --accent-2: #34d399;
   --amber: #f59e0b;
@@ -37,7 +37,7 @@
   --rule: rgba(15, 38, 60, 0.14);
   --rule-strong: rgba(15, 38, 60, 0.26);
   --ink: #11202d;
-  --muted: #52687b;
+  --muted: #465d70;
   --accent: #0284c7;
   --accent-2: #059669;
   --amber: #d97706;
@@ -73,9 +73,9 @@ h1 { font-size: 22px; line-height: 1.25; letter-spacing: 0.02em; font-weight: 70
 h2 { font-size: 14.5px; margin-bottom: 8px; color: var(--ink); letter-spacing: 0.015em; font-weight: 600; }
 h3 { font-size: 13px; margin: 10px 0 6px; color: var(--accent); font-weight: 600; }
 p { margin: 4px 0; overflow-wrap: anywhere; }
-small, label { color: var(--muted); font-size: 12px; }
-.muted-note { color: var(--muted); font-size: 12.5px; }
-.muted-tag { color: var(--muted); font-size: 11.5px; }
+small, label { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.muted-note { color: color-mix(in srgb, var(--ink) 78%, var(--muted)); font-size: 13px; line-height: 1.5; }
+.muted-tag { color: var(--muted); font-size: 12px; }
 .ui-ico { display: inline-block; flex-shrink: 0; vertical-align: middle; }
 
 /* ===================== Unified Single-Row Top Command HUD ===================== */
@@ -902,6 +902,165 @@ th { font-size: 11.5px; color: var(--muted); font-weight: 600; }
 .pos { color: var(--accent-2); }
 .neg { color: var(--danger); }
 .warn { color: var(--amber-hi); }
+
+/* ===================== Lobby Tutorial Launcher Strip ===================== */
+.lobby-tutorial-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 48%, var(--rule-strong));
+  background: linear-gradient(105deg, color-mix(in srgb, var(--amber) 14%, var(--panel)) 0%, color-mix(in srgb, var(--accent) 10%, var(--panel)) 100%);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+.lobby-tutorial-copy {
+  flex: 1 1 420px;
+  min-width: 0;
+}
+.lobby-tutorial-copy h2 {
+  margin: 6px 0 3px;
+  font-size: 16.5px;
+  color: var(--ink);
+}
+.lobby-tutorial-cta {
+  flex-shrink: 0;
+  padding: 10px 20px;
+  font-size: 14.5px;
+  box-shadow: 0 6px 20px rgba(245, 158, 11, 0.28);
+}
+.lobby-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--ink);
+  font-size: 13px;
+}
+.lobby-check-row input {
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+
+/* ===================== Non-Blocking Interactive Tutorial Overlay ===================== */
+.tutorial-spotlight {
+  position: fixed;
+  z-index: 94;
+  pointer-events: none;
+  border-radius: 11px;
+  border: 2px solid var(--amber-hi);
+  box-shadow:
+    0 0 0 4px rgba(245, 158, 11, 0.22),
+    0 0 26px rgba(245, 158, 11, 0.42),
+    inset 0 0 14px rgba(251, 191, 36, 0.14);
+  transition: top 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    left 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    width 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    height 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: tutSpotPulse 2.1s ease-in-out infinite;
+}
+@keyframes tutSpotPulse {
+  0%, 100% {
+    box-shadow:
+      0 0 0 4px rgba(245, 158, 11, 0.22),
+      0 0 22px rgba(245, 158, 11, 0.36);
+  }
+  50% {
+    box-shadow:
+      0 0 0 7px rgba(245, 158, 11, 0.32),
+      0 0 34px rgba(56, 189, 248, 0.45);
+  }
+}
+
+.tutorial-coach {
+  position: fixed;
+  z-index: 96;
+  width: min(378px, calc(100vw - 24px));
+  padding: 13px 15px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-elev) 96%, transparent);
+  backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--amber) 62%, var(--rule-strong));
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.62), 0 0 22px rgba(245, 158, 11, 0.18);
+  color: var(--ink);
+  transition: top 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    left 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.tut-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.tut-step-pill {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #10161e;
+  background: linear-gradient(135deg, var(--amber-hi), var(--amber));
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.tut-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.tut-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--rule-strong);
+  transition: width 160ms ease, background 160ms ease;
+}
+.tut-dot.is-done {
+  background: var(--accent-2);
+}
+.tut-dot.is-now {
+  width: 18px;
+  background: var(--amber-hi);
+}
+.tut-title {
+  margin: 2px 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.tut-body {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: color-mix(in srgb, var(--ink) 86%, var(--muted));
+}
+.tut-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tut-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tut-skip-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 6px;
+}
+.tut-skip-btn:hover {
+  color: var(--ink);
+  background: var(--panel-hi);
+}
 
 /* Responsive collapse */
 @media (max-width: 1180px) {

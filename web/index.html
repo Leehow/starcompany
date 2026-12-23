@@ -83,6 +83,10 @@
           <span data-icon="ai" data-icon-size="15"></span>
           <span>AI</span>
         </button>
+        <button type="button" class="hud-tool-btn" id="tutorialToggleBtn" disabled title="新手分步引导（可随时重看或跳过）">
+          <span data-icon="guide" data-icon-size="15"></span>
+          <span>引导</span>
+        </button>
         <button type="button" class="hud-icon-btn" id="checkpointBtn" disabled title="创建不可变存档快照">
           <span data-icon="snapshot" data-icon-size="15"></span>
         </button>
@@ -97,29 +101,29 @@
   </header>
 
   <main class="shell is-lobby" id="appShell">
-    <!-- 极简 6 核心主视图侧边图标坞（收敛原 14 个后台标签） -->
+    <!-- 极简 6 核心主视图侧边图标坞（船坞 / 星图 / 设计院 / 订单 / 供应链 / 研发） -->
     <nav class="dock-rail" id="primaryDock" aria-label="主指挥视图" hidden>
-      <button type="button" class="dock-btn" data-tab="factory" disabled title="轨道造船坞与实时厂房实景">
+      <button type="button" class="dock-btn" data-tab="factory" disabled title="船坞：轨道造船泊位与实时厂房">
         <span data-icon="dock" data-icon-size="20"></span>
         <span>船坞</span>
       </button>
-      <button type="button" class="dock-btn" data-tab="map" disabled title="战锤卡利克西斯星区星图与舰队调度">
+      <button type="button" class="dock-btn" data-tab="map" disabled title="星图：卡利克西斯星区势力与舰队调度">
         <span data-icon="starmap" data-icon-size="20"></span>
         <span>星图</span>
       </button>
-      <button type="button" class="dock-btn" data-tab="design" disabled title="模块化飞船蓝图设计院">
+      <button type="button" class="dock-btn" data-tab="design" disabled title="设计院：模块化飞船蓝图与工程验收">
         <span data-icon="blueprint" data-icon-size="20"></span>
         <span>设计院</span>
       </button>
-      <button type="button" class="dock-btn" data-tab="contracts" disabled title="公开招标、星区买单、帝国财政与竞争压测">
+      <button type="button" class="dock-btn" data-tab="contracts" disabled title="订单：公开招标、星区买单与帝国财政">
         <span data-icon="contracts" data-icon-size="20"></span>
         <span>订单</span>
       </button>
-      <button type="button" class="dock-btn" data-tab="ecosystem" disabled title="全产业链公司生态、自建工坊与专利授权">
+      <button type="button" class="dock-btn" data-tab="ecosystem" disabled title="供应链：全产业链企业、自建工坊与专利授权">
         <span data-icon="supply" data-icon-size="20"></span>
         <span>供应链</span>
       </button>
-      <button type="button" class="dock-btn" data-tab="rd" disabled title="项目制研发、总部星球、现货市场与基建舰队">
+      <button type="button" class="dock-btn" data-tab="rd" disabled title="研发：项目制课题、总部星球与基建舰队">
         <span data-icon="rd" data-icon-size="20"></span>
         <span>研发</span>
       </button>
@@ -156,9 +160,18 @@
           </div>
         </div>
 
+        <section class="lobby-tutorial-strip" aria-label="新手教学关卡入口">
+          <div class="lobby-tutorial-copy">
+            <span class="badge amber">新手推荐 · 5 步实战</span>
+            <h2>新手教学关卡：首舰启航</h2>
+            <p class="muted-note">边玩边学完整经营闭环：认识指挥台 → 接单 → 设计院 → 船坞造船与下水仪式 → 星图派遣舰队，毕业赠 +120 信用与 +30 工程研发点。</p>
+          </div>
+          <button type="button" class="primary btn-lg lobby-tutorial-cta" id="newTutorialGameBtn">🚀 新手教学：首舰启航</button>
+        </section>
+
         <div class="lobby-grid">
           <article class="surface-card">
-            <h2>创立新飞船公司</h2>
+            <h2>创立新飞船公司（自由开局）</h2>
             <div class="form-stack">
               <label>公司预设背景
                 <select id="presetSelect"></select>
@@ -167,8 +180,8 @@
 
               <label>自定义公司名称
                 <div class="controls" style="align-items:center">
-                  <input id="companyNameInput" type="text" maxlength="40" placeholder="输入公司名称（留空沿用预设）" style="flex:1;min-width:200px">
-                  <button type="button" id="resetCompanyNameBtn" title="恢复当前预设的默认公司名">填入预设名</button>
+                  <input id="companyNameInput" type="text" value="" maxlength="40" placeholder="自定义公司名（留空自动使用预设名）" style="flex:1;min-width:200px">
+                  <button type="button" id="resetCompanyNameBtn" title="填入当前预设的默认公司名">填入预设名</button>
                 </div>
               </label>
 
@@ -177,8 +190,13 @@
               </label>
               <p id="worldPackDesc" class="muted-note"></p>
 
-              <div class="controls" style="margin-top:6px">
-                <button type="button" class="primary btn-lg" id="newGameBtn">创立公司并进入轨道船坞</button>
+              <label class="lobby-check-row">
+                <input type="checkbox" id="newGameTutorialCheck">
+                <span>开启新手分步引导（可随时跳过或重看）</span>
+              </label>
+
+              <div class="controls" style="margin-top:4px">
+                <button type="button" class="primary btn-lg" id="newGameBtn">创立公司并进入船坞</button>
               </div>
             </div>
           </article>
@@ -193,18 +211,13 @@
         </div>
       </section>
 
-      <!-- ===================== 主场景 1：轨道厂房与船坞 ===================== -->
+      <!-- ===================== 主场景 1：船坞 ===================== -->
       <section id="view-factory" hidden>
         <div class="factory-stage-shell">
           <div class="stage-bar">
             <div class="stage-bar-left">
-              <span class="stage-title">轨道造船坞</span>
+              <span class="stage-title">船坞 · 轨道造船与厂房</span>
               <span class="badge emerald" id="shipyardCapBadge"></span>
-            </div>
-            <div class="controls">
-              <button type="button" class="cyan" id="quickGoDesignBtn">蓝图设计院</button>
-              <button type="button" id="quickGoContractsBtn">星区招标</button>
-              <button type="button" id="quickGoEcosystemBtn">供应链</button>
             </div>
           </div>
 
@@ -240,25 +253,20 @@
         </div>
       </section>
 
-      <!-- ===================== 主场景 2：星区星图（高占屏比） ===================== -->
+      <!-- ===================== 主场景 2：星图（高占屏比） ===================== -->
       <section id="view-map" hidden>
         <div class="map-stage-shell">
           <div class="stage-bar">
             <div class="stage-bar-left">
-              <span class="stage-title">卡利克西斯星区星图</span>
+              <span class="stage-title">星图 · 卡利克西斯星区</span>
               <span class="badge amber" id="starMapEraBadge"></span>
-            </div>
-            <div class="controls">
-              <button type="button" class="cyan" id="starMapGoFactoryBtn">返回船坞</button>
-              <button type="button" id="starMapGoContractsBtn">星区订单</button>
-              <button type="button" id="starMapGoEcosystemBtn">供应链</button>
             </div>
           </div>
           <div id="starMapHost"></div>
         </div>
       </section>
 
-      <!-- ===================== 主场景 3：蓝图设计院 ===================== -->
+      <!-- ===================== 主场景 3：设计院 ===================== -->
       <section id="view-design" hidden>
         <div class="design-toolbar">
           <div class="controls">
@@ -812,6 +820,10 @@
       <div id="ceremonySettlement"></div>
     </article>
   </div>
+
+  <!-- 新手教学关卡非遮挡高亮框与智能避让引导气泡 -->
+  <div id="tutorialSpotlight" class="tutorial-spotlight" hidden aria-hidden="true"></div>
+  <aside id="tutorialCoach" class="tutorial-coach" role="region" aria-label="新手教学引导" hidden></aside>
 
   <script type="module" src="js/app.js"></script>
 </body>

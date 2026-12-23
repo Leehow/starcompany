@@ -3,6 +3,7 @@ import { mountStarMap } from './map.js';
 import { createShipCompanyController } from './ship_company.js';
 import { createEcosystemController } from './ecosystem.js';
 import { createMacroEconomyController } from './macro_economy.js';
+import { createTutorialController } from './tutorial.js';
 import { iconSvg, hydrateStaticIcons } from './icons.js';
 
 const $ = (id) => document.getElementById(id);
@@ -40,6 +41,7 @@ let busy = false;
 let shipCtrl = null;
 let ecoCtrl = null;
 let macroCtrl = null;
+let tutorialCtrl = null;
 
 // Stellaris-style continuous daily clock state (persists speed across auto-pauses & reloads)
 function readInitialClockSpeed() {
@@ -54,7 +56,6 @@ let clockSpeed = readInitialClockSpeed();
 let resumeClockSpeed = clockSpeed;
 let clockTimer = null;
 let tickInFlight = false;
-let companyNameCustomEdited = false;
 
 function node(tag, text, cls) {
   const el = document.createElement(tag);
@@ -178,6 +179,7 @@ function selectSubTab(key) {
   if (key === 'contracts:board' && state) shipCtrl?.syncTab?.('contracts');
   if (key === 'ecosystem:workshop' && state) shipCtrl?.syncTab?.('manufacturing');
   if ((key === 'ecosystem:network' || key === 'ecosystem:licensing') && state) ecoCtrl?.render();
+  tutorialCtrl?.sync();
 }
 
 function selectFactoryPanel(panel) {
@@ -286,6 +288,7 @@ function selectTab(rawTab) {
     ecoCtrl?.render();
     shipCtrl?.syncTab?.('manufacturing');
   }
+  tutorialCtrl?.sync();
 }
 
 function focusMapSystem(sysId) {
@@ -352,9 +355,8 @@ function updatePresetDesc() {
   if (!p) return;
   $('presetDesc').textContent = `${p.tagline} 总部星球：${p.homeworld_name}（${p.planet_class}），初始研发团队 ${p.initial_team_capacity} 支，默认 AI 档案：${p.default_ai_profile}。`;
   const nameInput = $('companyNameInput');
-  if (nameInput && (!companyNameCustomEdited || !nameInput.value.trim())) {
-    nameInput.value = p.company_name;
-    companyNameCustomEdited = false;
+  if (nameInput) {
+    nameInput.placeholder = `自定义公司名（留空默认：${p.company_name}）`;
   }
 }
 
@@ -450,6 +452,7 @@ function startClock() {
   const ceremony = $('ceremonyBackdrop');
   if (ceremony && !ceremony.hidden) {
     ceremony.hidden = true;
+    window.dispatchEvent(new CustomEvent('starcompany:ceremony-change', { detail: { open: false } }));
   }
   // Always restore the exact speed active prior to pause / auto-pause.
   if (SPEED_CONFIG[resumeClockSpeed]) {
@@ -458,6 +461,7 @@ function startClock() {
   clearInfoBanner();
   clockRunning = true;
   renderClockBar();
+  tutorialCtrl?.sync();
   scheduleNextTick(40);
 }
 
@@ -666,7 +670,10 @@ function renderAll({ isDailyTick = false } = {}) {
   if ($('eventsDrawerBtn')) $('eventsDrawerBtn').disabled = !inGame;
   $('aiControls').hidden = !inGame;
   $('aiIdleHint').hidden = inGame;
-  if (!state) return;
+  if (!state) {
+    tutorialCtrl?.sync();
+    return;
+  }
 
   renderClockBar();
   renderResourceTicker();
@@ -674,6 +681,7 @@ function renderAll({ isDailyTick = false } = {}) {
   if (isDailyTick) {
     shipCtrl?.renderAll({ isDailyTick: true });
     if (currentTab === 'contracts') macroCtrl?.render();
+    tutorialCtrl?.sync();
     return;
   }
 
@@ -700,6 +708,7 @@ function renderAll({ isDailyTick = false } = {}) {
   macroCtrl?.render();
   renderAiHistory();
   if (currentTab === 'map' && mapCtrl) mapCtrl.update(state);
+  tutorialCtrl?.sync();
 }
 
 function renderPendingEvents() {
@@ -1334,6 +1343,7 @@ function bindEvents() {
   $('ledgerDrawerBtn')?.addEventListener('click', () => openDrawer('economy'));
   $('eventsDrawerBtn')?.addEventListener('click', () => openDrawer('events'));
   $('aiDrawerToggleBtn')?.addEventListener('click', () => openDrawer('ai'));
+  $('tutorialToggleBtn')?.addEventListener('click', () => tutorialCtrl?.toggleOrReplay());
   $('openLedgerFromFactoryBtn')?.addEventListener('click', () => openDrawer('economy'));
   $('drawerBackdrop')?.addEventListener('click', () => closeAllDrawers());
   document.querySelectorAll('[data-close-drawer]').forEach((b) => {
@@ -1351,27 +1361,22 @@ function bindEvents() {
 
   $('presetSelect').onchange = updatePresetDesc;
   $('worldPackSelect').onchange = updateWorldPackDesc;
-  $('companyNameInput')?.addEventListener('input', (e) => {
-    const p = rules?.presets?.find((x) => x.id === $('presetSelect').value);
-    const val = e.target.value.trim();
-    companyNameCustomEdited = Boolean(val) && val !== p?.company_name;
-  });
   $('resetCompanyNameBtn')?.addEventListener('click', () => {
     const p = rules?.presets?.find((x) => x.id === $('presetSelect').value);
     if (p && $('companyNameInput')) {
       $('companyNameInput').value = p.company_name;
-      companyNameCustomEdited = false;
     }
   });
   $('refreshSavesBtn').onclick = () => runBusy(refreshSaves);
 
-  $('newGameBtn').onclick = () =>
+  const launchNewCompany = ({ tutorialMode = false, useTutorialDefaults = false } = {}) =>
     runBusy(async () => {
       pauseClock();
       const customName = $('companyNameInput')?.value?.trim() || '';
       const payload = {
-        preset_id: $('presetSelect').value,
-        world_pack_id: $('worldPackSelect').value,
+        preset_id: useTutorialDefaults ? 'omni_star_corp' : $('presetSelect').value,
+        world_pack_id: useTutorialDefaults ? 'frontier_trade' : $('worldPackSelect').value,
+        tutorial_mode: Boolean(tutorialMode),
       };
       if (customName) payload.company_name = customName;
       const res = await rpc('saves.new', payload);
@@ -1383,7 +1388,22 @@ function bindEvents() {
       renderAiDecision(null);
       renderAll();
       selectTab('factory');
-      showBanner('info', `已创立「${state.company_name}」，按空格键（Space）即可启动时间流动。`);
+      showBanner(
+        'info',
+        tutorialMode
+          ? `🚀 欢迎进入「首舰启航」新手教学！跟着高亮引导完成第一艘飞船制造吧。`
+          : `已创立「${state.company_name}」，按空格键（Space）即可启动时间流动。`
+      );
+    });
+
+  $('newTutorialGameBtn')?.addEventListener('click', () =>
+    launchNewCompany({ tutorialMode: true, useTutorialDefaults: true })
+  );
+
+  $('newGameBtn').onclick = () =>
+    launchNewCompany({
+      tutorialMode: Boolean($('newGameTutorialCheck')?.checked),
+      useTutorialDefaults: false,
     });
 
   $('checkpointBtn').onclick = () =>
@@ -1404,10 +1424,6 @@ function bindEvents() {
     runBusy(() => act({ type: 'advance', months: 1 }, '快进 1 个月（30 天）'));
   };
 
-  $('starMapGoFactoryBtn')?.addEventListener('click', () => selectTab('factory'));
-  $('starMapGoContractsBtn')?.addEventListener('click', () => selectTab('contracts'));
-  $('starMapGoEcosystemBtn')?.addEventListener('click', () => selectTab('ecosystem'));
-
   // Global hotkeys: Space = pause/resume, 1-4 = speed tiers, Escape = close modal/drawer
   window.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1425,6 +1441,7 @@ function bindEvents() {
       if (modalOpen) {
         e.preventDefault();
         ceremony.hidden = true;
+        window.dispatchEvent(new CustomEvent('starcompany:ceremony-change', { detail: { open: false } }));
         return;
       }
       if (activeDrawer) {
@@ -1444,6 +1461,7 @@ function bindEvents() {
       e.preventDefault();
       if (modalOpen) {
         ceremony.hidden = true;
+        window.dispatchEvent(new CustomEvent('starcompany:ceremony-change', { detail: { open: false } }));
         return;
       }
       toggleClock();
@@ -1558,6 +1576,39 @@ function bindEvents() {
   $('aiStep12Btn').onclick = () => runAiMonths(12);
 }
 
+async function persistTutorialState(patch, { silent = false } = {}) {
+  if (!state) return;
+  const doPersist = async () => {
+    while (tickInFlight) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const prevId = state.save_id;
+    const res = await rpc('game.act', {
+      save_id: state.save_id,
+      action: { type: 'update_tutorial', ...patch },
+    });
+    state = res.state;
+    if (state.save_id !== prevId) {
+      await refreshSaves();
+    }
+    renderAll();
+  };
+  if (silent) {
+    while (busy || tickInFlight) {
+      await new Promise((r) => setTimeout(r, 35));
+    }
+    if (!state) return;
+    busy = true;
+    try {
+      await doPersist();
+    } catch {} finally {
+      busy = false;
+    }
+    return;
+  }
+  await runBusy(doPersist);
+}
+
 async function boot() {
   shipCtrl = createShipCompanyController({
     getRules: () => rules,
@@ -1583,6 +1634,19 @@ async function boot() {
     doAct: act,
     runBusy,
     focusMapSystem,
+  });
+  tutorialCtrl = createTutorialController({
+    getState: () => state,
+    getCurrentTab: () => currentTab,
+    selectTab,
+    selectSubTab,
+    persistTutorial: persistTutorialState,
+    startClockAtSpeed: (spd) => {
+      setClockSpeed(spd);
+      startClock();
+    },
+    isClockRunning: () => clockRunning,
+    showBanner,
   });
   hydrateStaticIcons();
   bindEvents();
