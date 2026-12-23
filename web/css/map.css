@@ -1,0 +1,71 @@
+.game-map {
+  --gm-space: #0b1822;
+  --gm-glow: #173846;
+  --gm-line: #4e8790;
+  --gm-star: #86e3d3;
+  --gm-planet: #f5c982;
+  --gm-fleet: #8db5ff;
+  --gm-label: #edf6fa;
+}
+:root[data-theme="light"] .game-map {
+  --gm-space: #e8eff2;
+  --gm-glow: #cde0e3;
+  --gm-line: #5b7e84;
+  --gm-star: #0f6b5f;
+  --gm-planet: #995c0f;
+  --gm-fleet: #2b52a8;
+  --gm-label: #162b34;
+}
+.game-map nav, .game-map .gm-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+.game-map .gm-stage {
+  position: relative;
+  overflow: hidden;
+  height: clamp(320px, 48vh, 520px);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+  background: radial-gradient(ellipse at 50% 48%, var(--gm-glow), var(--gm-space) 74%);
+}
+.game-map .gm-stage:active { cursor: grabbing; }
+.game-map .gm-stage svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.game-map .gm-stage line { stroke: var(--gm-line); stroke-width: 1.6; }
+.game-map .gm-node {
+  --gm-color: var(--gm-star);
+  position: absolute;
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  background: none;
+  border: 0;
+  padding: 0 4px;
+  white-space: nowrap;
+  color: var(--gm-label);
+  transform: translate(-50%, -10px) scale(var(--gm-scale, 1));
+  transform-origin: 50% 10px;
+}
+.game-map .gm-node[data-kind="总部星球"],
+.game-map .gm-node[data-kind="总部星系"] { --gm-color: var(--gm-planet); }
+.game-map .gm-node[data-kind="舰队"] { --gm-color: var(--gm-fleet); }
+.game-map .gm-node i {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--gm-color);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 32%, var(--gm-color), var(--gm-glow) 85%);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--gm-color) 45%, transparent);
+}
+.game-map .gm-node b, .game-map .gm-node small {
+  background: var(--gm-space);
+  border-radius: 3px;
+  padding: 1px 4px;
+}
+.game-map .gm-node small { font-size: 11px; color: var(--gm-color); }

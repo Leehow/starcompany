@@ -1,0 +1,38 @@
+[
+  {
+    "id": "home",
+    "name": "总部星系",
+    "neighbors": ["relay", "haven", "belt"],
+    "asteroids": 12
+  },
+  {
+    "id": "relay",
+    "name": "中继星系",
+    "neighbors": ["home", "rim"],
+    "asteroids": 12
+  },
+  {
+    "id": "haven",
+    "name": "静湾星系",
+    "neighbors": ["home", "frontier"],
+    "asteroids": 12
+  },
+  {
+    "id": "belt",
+    "name": "主矿带星系",
+    "neighbors": ["home", "rim"],
+    "asteroids": 12
+  },
+  {
+    "id": "rim",
+    "name": "边境星系",
+    "neighbors": ["relay", "belt", "frontier"],
+    "asteroids": 12
+  },
+  {
+    "id": "frontier",
+    "name": "开拓前哨",
+    "neighbors": ["haven", "rim"],
+    "asteroids": 12
+  }
+]

@@ -1,0 +1,16 @@
+[package]
+name = "sc-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sc-data.workspace = true
+sc-core.workspace = true
+sc-script.workspace = true
+sc-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

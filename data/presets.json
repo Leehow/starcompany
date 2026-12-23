@@ -1,0 +1,35 @@
+[
+  {
+    "id": "omni_star_corp",
+    "stellaris_preset_ref": "humans1_1",
+    "company_name": "环宇星际集团",
+    "homeworld_name": "新地球总部",
+    "planet_class": "pc_continental",
+    "tagline": "均衡扩张型综合星际财团，拥有稳健的供应链与双支标准研发团队。",
+    "initial_team_capacity": 2,
+    "starting_resources_bonus": {},
+    "default_ai_profile": "balanced"
+  },
+  {
+    "id": "pan_stellar_mining",
+    "stellaris_preset_ref": "humans2_1",
+    "company_name": "泛星矿业联合",
+    "homeworld_name": "团结矿都",
+    "planet_class": "pc_arid",
+    "tagline": "重工业与采掘起家的星际矿企，开局具备更充裕的矿物与合金储备。",
+    "initial_team_capacity": 2,
+    "starting_resources_bonus": { "minerals": 150, "alloys": 20 },
+    "default_ai_profile": "industrial"
+  },
+  {
+    "id": "dawn_frontier_labs",
+    "stellaris_preset_ref": "humans1_1",
+    "company_name": "黎明前沿研究院",
+    "homeworld_name": "蔚蓝学城",
+    "planet_class": "pc_ocean",
+    "tagline": "以项目制 R&D 为核心驱动的科技公司，开局即配备 3 支可并行攻关研发团队与额外贸易经费。",
+    "initial_team_capacity": 3,
+    "starting_resources_bonus": { "trade": 120, "consumer_goods": 30 },
+    "default_ai_profile": "rd_rush"
+  }
+]

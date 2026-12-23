@@ -1,0 +1,1416 @@
+//! Core game engine transitions, action validation, legal action enumeration,
+//! event effect execution, and scheduled task conflict checking.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use sc_data::GameRules;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::economy;
+use crate::hooks::{CoreError, EffectCommand, EventCardDraft, ScriptHooks, SurveyTriggerCtx};
+use crate::milli::Milli;
+use crate::rng::DeterministicRng;
+use crate::state::{
+    Action, ActiveRdProject, AiDecision, BuildOrder, EconomyLedger, EventCard, EventHistoryEntry,
+    EventsState, FleetState, HomeworldState, IndustryState, LegalAction, MarketQuote, PendingOrder,
+    RdState, SaveKind, ScheduledTask, SocietyProgramState, StepSummary, SurveyState,
+    SurveyTargetRecord, WorldState,
+};
+
+pub const STRATEGY_PROFILES: &[&str] = &["balanced", "economy", "science", "defense", "expansion"];
+pub const AI_PROFILES: &[&str] = &["balanced", "industrial", "rd_rush", "security_first"];
+
+#[derive(Debug, Clone)]
+pub struct ActionOutcome {
+    pub state: WorldState,
+    pub settled_ledgers: Vec<EconomyLedger>,
+    pub resolved_events: Vec<EventHistoryEntry>,
+}
+
+pub fn new_game(
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    preset_id: &str,
+) -> Result<WorldState, CoreError> {
+    let preset = rules
+        .preset(preset_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司预设: {preset_id}")))?;
+    let planet_def = rules
+        .planets
+        .classes
+        .iter()
+        .find(|p| p.id == preset.planet_class);
+
+    let mut resources = BTreeMap::new();
+    let mut capacity = BTreeMap::new();
+    let mut market = BTreeMap::new();
+    for res in &rules.resources {
+        let bonus = preset
+            .starting_resources_bonus
+            .get(&res.id)
+            .copied()
+            .unwrap_or(0.0);
+        resources.insert(res.id.clone(), Milli::from_f64(res.opening_stock + bonus));
+        capacity.insert(res.id.clone(), Milli::from_f64(res.capacity));
+        if res.tradable {
+            market.insert(
+                res.id.clone(),
+                MarketQuote {
+                    buy: Milli::from_int(res.base_market_price + 1),
+                    sell: Milli::from_int(res.base_market_price),
+                },
+            );
+        }
+    }
+
+    let save_id = Uuid::new_v4().simple().to_string();
+    let seed = Uuid::new_v4().simple().to_string();
+    let start_date = WorldState::format_date(rules.defines.start_year, 0);
+
+    let mut state = WorldState {
+        save_id,
+        save_kind: SaveKind::Active,
+        preset_id: preset.id.clone(),
+        stellaris_preset_ref: preset.stellaris_preset_ref.clone(),
+        company_name: preset.company_name.clone(),
+        date: start_date,
+        months_elapsed: 0,
+        seed,
+        resources,
+        capacity,
+        market,
+        pending_orders: Vec::new(),
+        homeworld: HomeworldState {
+            name: preset.homeworld_name.clone(),
+            planet_class: preset.planet_class.clone(),
+            stellaris_planet_class: planet_def.and_then(|p| p.stellaris_id.clone()),
+            population: rules.defines.economy.initial_population,
+            base_slots: rules.planets.default_homeworld_base_slots.clone(),
+            buildings: BTreeMap::new(),
+            priority_job: None,
+            society_program: None,
+        },
+        rd: RdState {
+            base_team_capacity: preset.initial_team_capacity,
+            team_capacity: preset.initial_team_capacity,
+            completed: Vec::new(),
+            active: Vec::new(),
+            stored_points: BTreeMap::from([
+                ("physics".to_string(), Milli::ZERO),
+                ("society".to_string(), Milli::ZERO),
+                ("engineering".to_string(), Milli::ZERO),
+            ]),
+            unlocked_modifiers: BTreeMap::new(),
+        },
+        industry: IndustryState {
+            queue: Vec::new(),
+            fleets: vec![FleetState {
+                id: "fleet_1".into(),
+                name: "第1护航编队".into(),
+                ship_type: "corvette".into(),
+                ships: 1,
+                system: "home".into(),
+                route: Vec::new(),
+            }],
+            next_order_id: 1,
+        },
+        survey: SurveyState {
+            enabled: false,
+            failures: 0,
+            last_month: None,
+            targets: BTreeMap::new(),
+        },
+        events: EventsState {
+            pending: Vec::new(),
+            history: Vec::new(),
+            flags: BTreeSet::new(),
+            vars: BTreeMap::new(),
+            instance_sequence: 0,
+        },
+        strategy: "balanced".into(),
+        ai_profile: preset.default_ai_profile.clone(),
+        tasks: Vec::new(),
+        forecast: None,
+        last_ledger: None,
+        recent_reports: Vec::new(),
+        last_ai_decision: None,
+    };
+
+    refresh(&mut state, rules, hooks)?;
+    Ok(state)
+}
+
+pub fn refresh(
+    state: &mut WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+) -> Result<(), CoreError> {
+    recompute_rd_capacity_and_modifiers(state, rules);
+    let mods = hooks.compute_modifiers(state)?;
+
+    // Allow Lua to customize market buy spread.
+    if let Some(spread) = mods.market_buy_spread {
+        for res in &rules.resources {
+            if res.tradable {
+                let sell = Milli::from_int(res.base_market_price);
+                let buy = Milli::from_f64((res.base_market_price as f64) + spread.max(0.0));
+                state.market.insert(res.id.clone(), MarketQuote { buy, sell });
+            }
+        }
+    }
+
+    let forecast = economy::forecast(state, rules, &mods);
+    state.forecast = Some(forecast);
+    refresh_task_previews(state, rules);
+    Ok(())
+}
+
+fn recompute_rd_capacity_and_modifiers(state: &mut WorldState, rules: &GameRules) {
+    let mut aggregated = BTreeMap::new();
+    for proj_id in &state.rd.completed {
+        if let Some(def) = rules.rd_project(proj_id) {
+            for (k, &v) in &def.modifiers {
+                *aggregated.entry(k.clone()).or_insert(0.0) += v;
+            }
+        }
+    }
+    let building_team_bonus: u32 = rules
+        .buildings
+        .iter()
+        .map(|b| {
+            let cnt = state.homeworld.buildings.get(&b.id).copied().unwrap_or(0);
+            cnt * b.rd_team_slot_bonus
+        })
+        .sum();
+    let rd_team_bonus = aggregated
+        .get("rd_team_capacity_add")
+        .copied()
+        .unwrap_or(0.0)
+        .max(0.0) as u32;
+    state.rd.team_capacity = state.rd.base_team_capacity + building_team_bonus + rd_team_bonus;
+    state.rd.unlocked_modifiers = aggregated;
+}
+
+pub fn find_route(rules: &GameRules, origin: &str, destination: &str) -> Option<Vec<String>> {
+    if origin == destination {
+        return Some(Vec::new());
+    }
+    let mut frontier = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    frontier.push_back((origin.to_string(), Vec::new()));
+    visited.insert(origin.to_string());
+
+    while let Some((curr, route)) = frontier.pop_front() {
+        if curr == destination {
+            return Some(route);
+        }
+        if let Some(sys) = rules.system(&curr) {
+            for n in &sys.neighbors {
+                if visited.insert(n.clone()) {
+                    let mut next_route = route.clone();
+                    next_route.push(n.clone());
+                    frontier.push_back((n.clone(), next_route));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn publish_event(state: &mut WorldState, draft: EventCardDraft) {
+    state.events.instance_sequence += 1;
+    let seq = state.events.instance_sequence;
+    let instance_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("sc-event:{}:{}:{}:{}", state.seed, seq, state.date, draft.id).as_bytes(),
+    )
+    .simple()
+    .to_string();
+
+    if let Some(ref target_id) = draft.target {
+        if let Some(rec) = state.survey.targets.get_mut(target_id) {
+            rec.status = "pending".into();
+            rec.event_id = Some(draft.id.clone());
+            rec.outcome = "待决异常事件".into();
+        }
+    }
+
+    state.events.pending.push(EventCard {
+        instance_id,
+        id: draft.id,
+        title: draft.title,
+        text: draft.text,
+        source: draft.source,
+        target: draft.target,
+        date: state.date.clone(),
+        options: draft.options,
+    });
+}
+
+fn apply_effect_command(state: &mut WorldState, cmd: EffectCommand) -> Result<(), CoreError> {
+    match cmd {
+        EffectCommand::AddResource { resource, amount } => {
+            if !state.resources.contains_key(&resource) {
+                return Err(CoreError::Script(format!("事件引用未知资源: {resource}")));
+            }
+            let cap = state
+                .capacity
+                .get(&resource)
+                .copied()
+                .unwrap_or(Milli::from_int(50_000));
+            let cur = state
+                .resources
+                .get(&resource)
+                .copied()
+                .unwrap_or(Milli::ZERO);
+            let next = (cur + Milli::from_f64(amount)).max(Milli::ZERO).min(cap);
+            state.resources.insert(resource, next);
+        }
+        EffectCommand::AddStoredResearch { discipline, amount } => {
+            if !matches!(discipline.as_str(), "physics" | "society" | "engineering") {
+                return Err(CoreError::Script(format!("未知研发学科: {discipline}")));
+            }
+            let entry = state
+                .rd
+                .stored_points
+                .entry(discipline)
+                .or_insert(Milli::ZERO);
+            *entry = (*entry + Milli::from_f64(amount)).max(Milli::ZERO);
+        }
+        EffectCommand::SetFlag { flag } => {
+            state.events.flags.insert(flag);
+        }
+        EffectCommand::ClearFlag { flag } => {
+            state.events.flags.remove(&flag);
+        }
+        EffectCommand::AddVar { key, delta } => {
+            *state.events.vars.entry(key).or_insert(0.0) += delta;
+        }
+        EffectCommand::AddSurveyDeposit { target_id, deposit } => {
+            if let Some(rec) = state.survey.targets.get_mut(&target_id) {
+                rec.deposits.push(deposit);
+            }
+        }
+        EffectCommand::AddSurveyModifier {
+            target_id,
+            modifier,
+        } => {
+            if let Some(rec) = state.survey.targets.get_mut(&target_id) {
+                rec.modifiers.push(modifier);
+            }
+        }
+        EffectCommand::PublishEvent { draft } => {
+            publish_event(state, draft);
+        }
+    }
+    Ok(())
+}
+
+fn record_order(state: &mut WorldState, action: &str, summary: String, before: &BTreeMap<String, Milli>) {
+    let mut delta = BTreeMap::new();
+    for (k, &after) in &state.resources {
+        let prev = before.get(k).copied().unwrap_or(Milli::ZERO);
+        if after != prev {
+            delta.insert(k.clone(), after - prev);
+        }
+    }
+    if !delta.is_empty() {
+        state.pending_orders.push(PendingOrder {
+            action: action.to_string(),
+            summary,
+            delta,
+        });
+    }
+}
+
+fn apply_atomic(
+    state: &mut WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    action: &Action,
+    resolved_events: &mut Vec<EventHistoryEntry>,
+) -> Result<(), CoreError> {
+    let before = state.resources.clone();
+    match action {
+        Action::Wait => {}
+        Action::Trade {
+            side,
+            resource,
+            amount,
+        } => {
+            if !matches!(side.as_str(), "buy" | "sell") || *amount <= 0 {
+                return Err(CoreError::InvalidAction(
+                    "交易方向须为 buy/sell，数量须为正整数".into(),
+                ));
+            }
+            let quote = state
+                .market
+                .get(resource)
+                .cloned()
+                .ok_or_else(|| CoreError::InvalidAction(format!("不可交易资源: {resource}")))?;
+            let unit_price = if side == "buy" { quote.buy } else { quote.sell };
+            let total_trade = Milli(unit_price.raw() * amount);
+            let qty = Milli::from_int(*amount);
+
+            let (debit_key, credit_key, cost, gain) = if side == "buy" {
+                ("trade", resource.as_str(), total_trade, qty)
+            } else {
+                (resource.as_str(), "trade", qty, total_trade)
+            };
+
+            let debit_stock = state
+                .resources
+                .get(debit_key)
+                .copied()
+                .unwrap_or(Milli::ZERO);
+            if debit_stock < cost {
+                return Err(CoreError::InvalidAction("库存不足，无法完成市场交易".into()));
+            }
+            let credit_stock = state
+                .resources
+                .get(credit_key)
+                .copied()
+                .unwrap_or(Milli::ZERO);
+            let credit_cap = state
+                .capacity
+                .get(credit_key)
+                .copied()
+                .unwrap_or(Milli::from_int(50_000));
+            if credit_stock + gain > credit_cap {
+                return Err(CoreError::InvalidAction("交易将超出仓储上限".into()));
+            }
+            state.resources.insert(debit_key.to_string(), debit_stock - cost);
+            state
+                .resources
+                .insert(credit_key.to_string(), credit_stock + gain);
+            let res_name = rules
+                .resource(resource)
+                .map(|r| r.name.as_str())
+                .unwrap_or(resource);
+            record_order(
+                state,
+                "trade",
+                format!(
+                    "{} {} {}",
+                    if side == "buy" { "买入" } else { "卖出" },
+                    amount,
+                    res_name
+                ),
+                &before,
+            );
+        }
+        Action::Build { item_id } => {
+            if let Some(b) = rules.building(item_id) {
+                for pre in &b.prerequisites {
+                    if !state.rd.completed.contains(pre) {
+                        let pname = rules
+                            .rd_project(pre)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or(pre);
+                        return Err(CoreError::InvalidAction(format!(
+                            "需要先完成研发课题「{pname}」"
+                        )));
+                    }
+                }
+                if b.planet_limit > 0 {
+                    let built = state.homeworld.buildings.get(&b.id).copied().unwrap_or(0);
+                    let queued = state
+                        .industry
+                        .queue
+                        .iter()
+                        .filter(|o| o.item_id == b.id)
+                        .count() as u32;
+                    if built + queued >= b.planet_limit {
+                        return Err(CoreError::InvalidAction(format!(
+                            "总部星球最多建设 {} 座「{}」（含在建）",
+                            b.planet_limit, b.name
+                        )));
+                    }
+                }
+                for (res, &amt) in &b.cost {
+                    let need = Milli::from_f64(amt);
+                    let have = state.resources.get(res).copied().unwrap_or(Milli::ZERO);
+                    if have < need {
+                        return Err(CoreError::InvalidAction("建造资源不足".into()));
+                    }
+                }
+                for (res, &amt) in &b.cost {
+                    let entry = state.resources.entry(res.clone()).or_insert(Milli::ZERO);
+                    *entry -= Milli::from_f64(amt);
+                }
+                let id = state.industry.next_order_id;
+                state.industry.next_order_id += 1;
+                state.industry.queue.push(BuildOrder {
+                    id,
+                    item_id: b.id.clone(),
+                    kind: "building".into(),
+                    remaining_months: b.build_months,
+                });
+                record_order(state, "build", format!("建造 {}", b.name), &before);
+            } else if let Some(s) = rules.ship(item_id) {
+                for pre in &s.prerequisites {
+                    if !state.rd.completed.contains(pre) {
+                        let pname = rules
+                            .rd_project(pre)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or(pre);
+                        return Err(CoreError::InvalidAction(format!(
+                            "需要先完成研发课题「{pname}」"
+                        )));
+                    }
+                }
+                for (res, &amt) in &s.cost {
+                    let need = Milli::from_f64(amt);
+                    let have = state.resources.get(res).copied().unwrap_or(Milli::ZERO);
+                    if have < need {
+                        return Err(CoreError::InvalidAction("造船资源不足".into()));
+                    }
+                }
+                for (res, &amt) in &s.cost {
+                    let entry = state.resources.entry(res.clone()).or_insert(Milli::ZERO);
+                    *entry -= Milli::from_f64(amt);
+                }
+                let id = state.industry.next_order_id;
+                state.industry.next_order_id += 1;
+                state.industry.queue.push(BuildOrder {
+                    id,
+                    item_id: s.id.clone(),
+                    kind: "ship".into(),
+                    remaining_months: s.build_months,
+                });
+                record_order(state, "build", format!("建造 {}", s.name), &before);
+            } else {
+                return Err(CoreError::InvalidAction(format!(
+                    "未知建造或舰船项目: {item_id}"
+                )));
+            }
+        }
+        Action::MoveFleet {
+            fleet_id,
+            destination,
+        } => {
+            if rules.system(destination).is_none() {
+                return Err(CoreError::InvalidAction(format!("未知星系: {destination}")));
+            }
+            let fleet = state
+                .industry
+                .fleets
+                .iter_mut()
+                .find(|f| f.id == *fleet_id)
+                .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰队: {fleet_id}")))?;
+            if !fleet.route.is_empty() {
+                return Err(CoreError::InvalidAction("该舰队正在航行中".into()));
+            }
+            if fleet.system == *destination {
+                return Err(CoreError::InvalidAction("舰队已位于目标星系".into()));
+            }
+            let route = find_route(rules, &fleet.system, destination)
+                .ok_or_else(|| CoreError::InvalidAction("星系间无可用超空间航线".into()))?;
+            fleet.route = route;
+        }
+        Action::PrioritizeJob { job_id } => {
+            if !rules.jobs.iter().any(|j| j.id == *job_id) {
+                return Err(CoreError::InvalidAction(format!("未知岗位: {job_id}")));
+            }
+            state.homeworld.priority_job = Some(job_id.clone());
+        }
+        Action::GovernHomeworld { months } => {
+            if *months == 0 || *months > 1200 {
+                return Err(CoreError::InvalidAction("福利治理期限须为 1~1200 个月".into()));
+            }
+            if state
+                .homeworld
+                .society_program
+                .as_ref()
+                .is_some_and(|p| p.status == "active")
+            {
+                return Err(CoreError::InvalidAction("总部星球已有进行中的福利治理项目".into()));
+            }
+            let base = state
+                .forecast
+                .as_ref()
+                .map(|f| (f.planet_society.happiness, f.planet_society.crime))
+                .unwrap_or((rules.defines.society.base_happiness, 24.0));
+            state.homeworld.society_program = Some(SocietyProgramState {
+                status: "active".into(),
+                started_on: state.date.clone(),
+                months: *months,
+                elapsed: 0,
+                remaining: *months,
+                funded_months: 0,
+                total_paid: Milli::ZERO,
+                baseline_happiness: base.0,
+                baseline_crime: base.1,
+                last_installment: None,
+            });
+        }
+        Action::SetSurvey { enabled } => {
+            state.survey.enabled = *enabled;
+        }
+        Action::StartRdProject { project_id, teams } => {
+            let def = rules
+                .rd_project(project_id)
+                .ok_or_else(|| CoreError::InvalidAction(format!("未知研发课题: {project_id}")))?;
+            if state.rd.completed.contains(project_id) {
+                return Err(CoreError::InvalidAction("该研发课题已经结项".into()));
+            }
+            if state.rd.active.iter().any(|p| p.project_id == *project_id) {
+                return Err(CoreError::InvalidAction("该研发课题已在攻关中".into()));
+            }
+            for pre in &def.prerequisites {
+                if !state.rd.completed.contains(pre) {
+                    let pname = rules
+                        .rd_project(pre)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or(pre);
+                    return Err(CoreError::InvalidAction(format!(
+                        "需要先结项前置课题「{pname}」"
+                    )));
+                }
+            }
+            if *teams == 0 || *teams > def.max_teams {
+                return Err(CoreError::InvalidAction(format!(
+                    "课题「{}」允许分配 1~{} 支研发团队",
+                    def.name, def.max_teams
+                )));
+            }
+            if *teams > state.free_rd_teams() {
+                return Err(CoreError::InvalidAction(format!(
+                    "空闲研发团队不足（当前空闲 {} 支，需要 {} 支）",
+                    state.free_rd_teams(),
+                    teams
+                )));
+            }
+            state.rd.active.push(ActiveRdProject {
+                project_id: def.id.clone(),
+                assigned_teams: *teams,
+                progress: Milli::ZERO,
+                work_required: Milli::from_f64(def.work_required),
+                started_on: state.date.clone(),
+                months_spent: 0,
+                total_budget_spent: BTreeMap::new(),
+                funded_last_month: true,
+            });
+        }
+        Action::AssignRdTeams { project_id, teams } => {
+            let def = rules
+                .rd_project(project_id)
+                .ok_or_else(|| CoreError::InvalidAction(format!("未知研发课题: {project_id}")))?;
+            if *teams == 0 || *teams > def.max_teams {
+                return Err(CoreError::InvalidAction(format!(
+                    "课题「{}」允许分配 1~{} 支研发团队",
+                    def.name, def.max_teams
+                )));
+            }
+            let current_teams = state
+                .rd
+                .active
+                .iter()
+                .find(|p| p.project_id == *project_id)
+                .map(|p| p.assigned_teams)
+                .ok_or_else(|| CoreError::InvalidAction("该研发课题当前未立项".into()))?;
+            let available = state.free_rd_teams() + current_teams;
+            if *teams > available {
+                return Err(CoreError::InvalidAction(format!(
+                    "可用研发团队上限为 {available} 支"
+                )));
+            }
+            if let Some(proj) = state.rd.active.iter_mut().find(|p| p.project_id == *project_id) {
+                proj.assigned_teams = *teams;
+            }
+        }
+        Action::CancelRdProject { project_id } => {
+            let idx = state
+                .rd
+                .active
+                .iter()
+                .position(|p| p.project_id == *project_id)
+                .ok_or_else(|| CoreError::InvalidAction("找不到进行中的研发课题".into()))?;
+            state.rd.active.remove(idx);
+        }
+        Action::ResolveEvent {
+            instance_id,
+            option_id,
+        } => {
+            let idx = state
+                .events
+                .pending
+                .iter()
+                .position(|c| c.instance_id == *instance_id)
+                .ok_or_else(|| CoreError::InvalidAction("找不到对应的待决事件实例".into()))?;
+            let card = state.events.pending[idx].clone();
+            let opt = card
+                .options
+                .iter()
+                .find(|o| o.id == *option_id)
+                .ok_or_else(|| CoreError::InvalidAction("此事件不存在所选选项".into()))?
+                .clone();
+
+            let resolution = hooks.resolve_event_choice(state, &card, option_id)?;
+            state.events.pending.remove(idx);
+            for cmd in resolution.commands {
+                apply_effect_command(state, cmd)?;
+            }
+            if let Some(ref target_id) = card.target {
+                if let Some(rec) = state.survey.targets.get_mut(target_id) {
+                    rec.status = "resolved".into();
+                    rec.outcome = resolution.outcome.clone();
+                }
+            }
+            let entry = EventHistoryEntry {
+                instance_id: card.instance_id,
+                id: card.id,
+                title: card.title,
+                date: state.date.clone(),
+                option_id: opt.id,
+                option_label: opt.label,
+                outcome: resolution.outcome,
+                target: card.target,
+            };
+            state.events.history.push(entry.clone());
+            resolved_events.push(entry);
+            record_order(state, "event", "事件处置".into(), &before);
+        }
+        Action::SetStrategy { profile } => {
+            if !STRATEGY_PROFILES.contains(&profile.as_str()) {
+                return Err(CoreError::InvalidAction("无效的战略倾向".into()));
+            }
+            state.strategy = profile.clone();
+        }
+        Action::SetAiProfile { profile } => {
+            if !AI_PROFILES.contains(&profile.as_str()) {
+                return Err(CoreError::InvalidAction("无效的传统 AI 策略档案".into()));
+            }
+            state.ai_profile = profile.clone();
+        }
+        Action::ScheduleTask { offset, action } => {
+            if *offset > 1200 {
+                return Err(CoreError::InvalidAction("排程偏移须在 0~1200 个月内".into()));
+            }
+            if matches!(
+                action.as_ref(),
+                Action::Advance { .. }
+                    | Action::ScheduleTask { .. }
+                    | Action::CancelTask { .. }
+                    | Action::ResolveEvent { .. }
+            ) {
+                return Err(CoreError::InvalidAction("该动作不支持排入任务序列".into()));
+            }
+            let due_date =
+                WorldState::format_date(rules.defines.start_year, state.months_elapsed + offset);
+            state.tasks.push(ScheduledTask {
+                id: Uuid::new_v4().simple().to_string(),
+                scheduled_on: state.date.clone(),
+                date: due_date,
+                status: "pending".into(),
+                weight: task_weight(&state.strategy, action),
+                preview: "待核验".into(),
+                outcome: String::new(),
+                action: (**action).clone(),
+            });
+        }
+        Action::CancelTask { task_id } => {
+            let task = state
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == *task_id && t.status == "pending")
+                .ok_or_else(|| CoreError::InvalidAction("只能撤销待执行的排程任务".into()))?;
+            task.status = "cancelled".into();
+            task.outcome = "已撤销".into();
+        }
+        Action::Advance { .. } => {
+            return Err(CoreError::InvalidAction("Advance 应由主循环调度".into()));
+        }
+    }
+    Ok(())
+}
+
+fn task_category(action: &Action) -> &'static str {
+    match action {
+        Action::StartRdProject { .. }
+        | Action::AssignRdTeams { .. }
+        | Action::CancelRdProject { .. }
+        | Action::SetSurvey { .. } => "science",
+        Action::MoveFleet { .. } => "defense",
+        Action::Build { item_id } if item_id == "corvette" || item_id == "survey_vessel" => {
+            "defense"
+        }
+        Action::Build { item_id } if item_id.contains("research") || item_id.contains("rd_") => {
+            "science"
+        }
+        _ => "economy",
+    }
+}
+
+fn task_weight(strategy: &str, action: &Action) -> i32 {
+    if task_category(action) == strategy {
+        2
+    } else {
+        1
+    }
+}
+
+fn refresh_task_previews(state: &mut WorldState, rules: &GameRules) {
+    let strategy = state.strategy.clone();
+    let current_date = state.date.clone();
+    let mut trial = state.clone();
+    let hooks = crate::hooks::DefaultHooks;
+    let mut dummy_events = Vec::new();
+
+    // Update weights first.
+    for t in &mut state.tasks {
+        if t.status == "pending" {
+            t.weight = task_weight(&strategy, &t.action);
+        }
+    }
+
+    // Collect indices due this month sorted by weight desc.
+    let mut due_indices: Vec<usize> = state
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.status == "pending" && t.date == current_date)
+        .map(|(i, _)| i)
+        .collect();
+    due_indices.sort_by(|&a, &b| state.tasks[b].weight.cmp(&state.tasks[a].weight));
+
+    for idx in due_indices {
+        let act = state.tasks[idx].action.clone();
+        match apply_atomic(&mut trial, rules, &hooks, &act, &mut dummy_events) {
+            Ok(()) => state.tasks[idx].preview = "预计可执行".into(),
+            Err(e) => state.tasks[idx].preview = e.to_string(),
+        }
+    }
+
+    for t in &mut state.tasks {
+        if t.status == "pending" && t.date > current_date {
+            t.preview = "到期核算库存与条件".into();
+        }
+    }
+}
+
+fn execute_due_tasks(
+    state: &mut WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    notes: &mut Vec<String>,
+    resolved_events: &mut Vec<EventHistoryEntry>,
+) {
+    let current_date = state.date.clone();
+    let mut due_indices: Vec<usize> = state
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.status == "pending" && t.date == current_date)
+        .map(|(i, _)| i)
+        .collect();
+    due_indices.sort_by(|&a, &b| state.tasks[b].weight.cmp(&state.tasks[a].weight));
+
+    for idx in due_indices {
+        let act = state.tasks[idx].action.clone();
+        match apply_atomic(state, rules, hooks, &act, resolved_events) {
+            Ok(()) => {
+                state.tasks[idx].status = "done".into();
+                state.tasks[idx].outcome = "已执行".into();
+                notes.push(format!("{} · 执行排程任务成功", current_date));
+            }
+            Err(e) => {
+                state.tasks[idx].status = "failed".into();
+                state.tasks[idx].outcome = e.to_string();
+                notes.push(format!("{} · 排程任务失败: {}", current_date, e));
+            }
+        }
+    }
+}
+
+fn advance_single_month(
+    state: &mut WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    notes: &mut Vec<String>,
+    resolved_events: &mut Vec<EventHistoryEntry>,
+) -> Result<EconomyLedger, CoreError> {
+    // 1. Execute tasks scheduled for the start of this month.
+    execute_due_tasks(state, rules, hooks, notes, resolved_events);
+
+    // 2. Advance date by 1 month.
+    state.months_elapsed += 1;
+    state.date = WorldState::format_date(rules.defines.start_year, state.months_elapsed);
+
+    // 3. Economy + R&D + Society monthly settlement.
+    recompute_rd_capacity_and_modifiers(state, rules);
+    let mods = hooks.compute_modifiers(state)?;
+    let mut ledger = economy::forecast(state, rules, &mods);
+    ledger.date = Some(state.date.clone());
+
+    state.resources = ledger.closing.clone();
+    state.pending_orders.clear();
+    state.homeworld.population += ledger.growth;
+
+    // Persist society welfare progress.
+    if let (Some(prog), Some(inst)) = (
+        state.homeworld.society_program.as_mut(),
+        ledger.society_program.clone(),
+    ) {
+        prog.elapsed += 1;
+        prog.remaining = prog.remaining.saturating_sub(1);
+        if inst.funded {
+            prog.funded_months += 1;
+        }
+        prog.total_paid += inst.paid;
+        prog.last_installment = Some(inst);
+        if prog.remaining == 0 {
+            prog.status = "completed".into();
+            notes.push(format!(
+                "{} · 总部福利治理项目到期（累计投入消费品 {}）",
+                state.date,
+                prog.total_paid.to_f64()
+            ));
+        }
+    }
+
+    // Persist project-based R&D progress and handle completions.
+    let mut completed_now = Vec::new();
+    let mut used_stored_by_disc: BTreeMap<String, Milli> = BTreeMap::new();
+    for line in &ledger.rd_progress {
+        if let Some(proj) = state
+            .rd
+            .active
+            .iter_mut()
+            .find(|p| p.project_id == line.project_id)
+        {
+            proj.progress = line.progress_after;
+            proj.months_spent += 1;
+            proj.funded_last_month = line.budget_funded;
+            // Track stored points consumption (capped by discipline monthly output).
+            if let Some(def) = rules.rd_project(&proj.project_id) {
+                let base_out = ledger
+                    .research_points
+                    .get(&def.discipline)
+                    .copied()
+                    .unwrap_or(Milli::ZERO);
+                let bank = state
+                    .rd
+                    .stored_points
+                    .get(&def.discipline)
+                    .copied()
+                    .unwrap_or(Milli::ZERO);
+                if bank.raw() > 0 {
+                    let spent = bank.min(base_out);
+                    used_stored_by_disc
+                        .entry(def.discipline.clone())
+                        .and_modify(|v| *v = (*v).max(spent))
+                        .or_insert(spent);
+                }
+            }
+            if line.completed {
+                completed_now.push((line.project_id.clone(), line.project_name.clone()));
+            }
+        }
+    }
+    for (disc, spent) in used_stored_by_disc {
+        if let Some(bank) = state.rd.stored_points.get_mut(&disc) {
+            *bank = bank.saturating_sub(spent);
+        }
+    }
+    for (pid, pname) in completed_now {
+        state.rd.active.retain(|p| p.project_id != pid);
+        if !state.rd.completed.contains(&pid) {
+            state.rd.completed.push(pid);
+        }
+        notes.push(format!("{} · 研发结项「{}」", state.date, pname));
+    }
+
+    // 4. Advance fleet movement & build queue.
+    for fleet in &mut state.industry.fleets {
+        if !fleet.route.is_empty() {
+            let next_sys = fleet.route.remove(0);
+            fleet.system = next_sys.clone();
+            let sname = rules
+                .system(&next_sys)
+                .map(|s| s.name.as_str())
+                .unwrap_or(&next_sys);
+            notes.push(format!(
+                "{} · {} {} {}",
+                state.date,
+                fleet.name,
+                if fleet.route.is_empty() {
+                    "抵达"
+                } else {
+                    "途经"
+                },
+                sname
+            ));
+        }
+    }
+
+    if let Some(order) = state.industry.queue.first_mut() {
+        order.remaining_months = order.remaining_months.saturating_sub(1);
+    }
+    if state
+        .industry
+        .queue
+        .first()
+        .is_some_and(|o| o.remaining_months == 0)
+    {
+        let finished = state.industry.queue.remove(0);
+        if finished.kind == "ship" {
+            let num = state.industry.fleets.len() + 1;
+            let ship_name = rules
+                .ship(&finished.item_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or("舰船");
+            state.industry.fleets.push(FleetState {
+                id: format!("fleet_{num}"),
+                name: format!("第{num}{ship_name}编队"),
+                ship_type: finished.item_id.clone(),
+                ships: 1,
+                system: "home".into(),
+                route: Vec::new(),
+            });
+            notes.push(format!("{} · 舰船竣工「{}」", state.date, ship_name));
+        } else {
+            *state
+                .homeworld
+                .buildings
+                .entry(finished.item_id.clone())
+                .or_insert(0) += 1;
+            let bname = rules
+                .building(&finished.item_id)
+                .map(|b| b.name.as_str())
+                .unwrap_or(&finished.item_id);
+            notes.push(format!("{} · 建筑竣工「{}」", state.date, bname));
+        }
+    }
+
+    recompute_rd_capacity_and_modifiers(state, rules);
+
+    // 5. Asteroid survey progression + deterministic anomaly roll.
+    let mut survey_ctx = None;
+    if state.survey.enabled && state.events.pending.is_empty() {
+        let total_slots: usize = rules.systems.iter().map(|s| s.asteroids as usize).sum();
+        let done_count = state.survey.targets.len();
+        if done_count < total_slots {
+            // Find next un-surveyed system/asteroid deterministically.
+            let mut cursor = done_count;
+            let mut chosen = None;
+            for sys in &rules.systems {
+                let count = sys.asteroids as usize;
+                if cursor < count {
+                    chosen = Some((sys.id.clone(), sys.name.clone(), (cursor as u32) + 1));
+                    break;
+                }
+                cursor -= count;
+            }
+            if let Some((sys_id, sys_name, idx)) = chosen {
+                let target_id = format!("{sys_id}:{idx}");
+                state.survey.targets.insert(
+                    target_id.clone(),
+                    SurveyTargetRecord {
+                        target_id: target_id.clone(),
+                        system: sys_id.clone(),
+                        asteroid_index: idx,
+                        survey_date: state.date.clone(),
+                        status: "no_anomaly".into(),
+                        event_id: None,
+                        deposits: Vec::new(),
+                        modifiers: Vec::new(),
+                        outcome: "未发现异常。".into(),
+                    },
+                );
+                state.survey.last_month = Some(state.months_elapsed);
+
+                let survey_ship_bonus: f64 = state
+                    .industry
+                    .fleets
+                    .iter()
+                    .filter_map(|f| rules.ship(&f.ship_type).map(|s| s.survey_bonus * f64::from(f.ships)))
+                    .sum();
+                let bonus_400 = ((mods.survey_chance_bonus + survey_ship_bonus)
+                    * f64::from(rules.defines.survey.scale_400))
+                    .round() as u32;
+                let threshold = rules.defines.survey.base_chance_400
+                    + rules.defines.survey.failure_increment_400 * state.survey.failures
+                    + bonus_400;
+
+                let mut rng = DeterministicRng::from_label(&state.seed, &target_id);
+                let roll = rng.randrange(rules.defines.survey.scale_400);
+                let anomaly_hit = roll < threshold;
+                let anomaly_roll = rng.randrange(1000);
+                if anomaly_hit {
+                    state.survey.failures = 0;
+                    notes.push(format!(
+                        "{} · 调查 {} 第 {} 号小行星发现异常信号",
+                        state.date, sys_name, idx
+                    ));
+                } else {
+                    state.survey.failures += 1;
+                }
+                survey_ctx = Some(SurveyTriggerCtx {
+                    target_id,
+                    system_id: sys_id,
+                    system_name: sys_name,
+                    asteroid_index: idx,
+                    anomaly_hit,
+                    anomaly_roll,
+                });
+            }
+        }
+    }
+
+    // 6. Lua monthly events & survey anomalies.
+    let mut month_rng = DeterministicRng::from_label(&state.seed, &format!("month:{}", state.months_elapsed));
+    let month_roll = month_rng.randrange(1000);
+    let drafts = hooks.on_month_tick(state, month_roll, survey_ctx.as_ref())?;
+    for draft in drafts {
+        notes.push(format!("{} · 触发事件「{}」", state.date, draft.title));
+        publish_event(state, draft);
+    }
+
+    state.last_ledger = Some(ledger.clone());
+    Ok(ledger)
+}
+
+pub fn apply_action(
+    state: &WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    action: &Action,
+) -> Result<ActionOutcome, CoreError> {
+    let mut next = state.clone();
+    let mut settled_ledgers = Vec::new();
+    let mut resolved_events = Vec::new();
+
+    match action {
+        Action::Advance { months } => {
+            if *months == 0 || *months > 1200 {
+                return Err(CoreError::InvalidAction("推进月数须为 1~1200".into()));
+            }
+            if !next.events.pending.is_empty() {
+                return Err(CoreError::EventPending);
+            }
+            let start_date = next.date.clone();
+            let before = next.resources.clone();
+            let mut notes = Vec::new();
+            let mut actual = 0;
+            for _ in 0..*months {
+                let ledger =
+                    advance_single_month(&mut next, rules, hooks, &mut notes, &mut resolved_events)?;
+                settled_ledgers.push(ledger);
+                actual += 1;
+                if !next.events.pending.is_empty() {
+                    break;
+                }
+            }
+            let mut delta = BTreeMap::new();
+            for (k, &after) in &next.resources {
+                let prev = before.get(k).copied().unwrap_or(Milli::ZERO);
+                delta.insert(k.clone(), after - prev);
+            }
+            next.recent_reports.push(StepSummary {
+                start_date,
+                end_date: next.date.clone(),
+                months: actual,
+                resource_delta: delta,
+                notes,
+                interrupted_by_event: !next.events.pending.is_empty(),
+            });
+            if next.recent_reports.len() > 24 {
+                let excess = next.recent_reports.len() - 24;
+                next.recent_reports.drain(0..excess);
+            }
+        }
+        other => {
+            apply_atomic(&mut next, rules, hooks, other, &mut resolved_events)?;
+        }
+    }
+
+    refresh(&mut next, rules, hooks)?;
+    Ok(ActionOutcome {
+        state: next,
+        settled_ledgers,
+        resolved_events,
+    })
+}
+
+/// Enumerate all currently legal actions for both UI affordances and traditional Lua AI scoring.
+pub fn enumerate_legal_actions(state: &WorldState, rules: &GameRules) -> Vec<LegalAction> {
+    let mut list = Vec::new();
+
+    // If events are pending, only resolving pending events is considered by AI.
+    if !state.events.pending.is_empty() {
+        for card in &state.events.pending {
+            for opt in &card.options {
+                list.push(LegalAction {
+                    action: Action::ResolveEvent {
+                        instance_id: card.instance_id.clone(),
+                        option_id: opt.id.clone(),
+                    },
+                    category: "event".into(),
+                    label: format!("事件「{}」选择：{}", card.title, opt.label),
+                    meta: json!({
+                        "event_id": card.id,
+                        "option_id": opt.id,
+                    }),
+                });
+            }
+        }
+        return list;
+    }
+
+    list.push(LegalAction {
+        action: Action::Wait,
+        category: "wait".into(),
+        label: "维持现状并推进下月".into(),
+        meta: json!({}),
+    });
+
+    // R&D project starts & team re-assignments when teams are available.
+    let free_teams = state.free_rd_teams();
+    if free_teams > 0 {
+        for proj in &rules.rd_projects {
+            if state.rd.completed.contains(&proj.id) {
+                continue;
+            }
+            if let Some(active) = state.rd.active.iter().find(|p| p.project_id == proj.id) {
+                if active.assigned_teams < proj.max_teams {
+                    let next_teams = active.assigned_teams + 1;
+                    list.push(LegalAction {
+                        action: Action::AssignRdTeams {
+                            project_id: proj.id.clone(),
+                            teams: next_teams,
+                        },
+                        category: "rd_boost".into(),
+                        label: format!("研发增派：{}（{} 支团队）", proj.name, next_teams),
+                        meta: json!({
+                            "project_id": proj.id,
+                            "domain": proj.domain,
+                            "discipline": proj.discipline,
+                            "tier": proj.tier,
+                            "teams": next_teams,
+                            "monthly_budget": proj.monthly_budget,
+                        }),
+                    });
+                }
+                continue;
+            }
+            if proj
+                .prerequisites
+                .iter()
+                .all(|pre| state.rd.completed.contains(pre))
+            {
+                list.push(LegalAction {
+                    action: Action::StartRdProject {
+                        project_id: proj.id.clone(),
+                        teams: 1,
+                    },
+                    category: "rd_start".into(),
+                    label: format!("立项研发：{}（1 支团队）", proj.name),
+                    meta: json!({
+                        "project_id": proj.id,
+                        "domain": proj.domain,
+                        "discipline": proj.discipline,
+                        "tier": proj.tier,
+                        "work_required": proj.work_required,
+                        "monthly_budget": proj.monthly_budget,
+                        "unlocks_buildings": proj.unlocks_buildings,
+                        "unlocks_ships": proj.unlocks_ships,
+                    }),
+                });
+            }
+        }
+    }
+
+    // Legal buildings (only propose if build queue is short so AI doesn't over-queue).
+    if state.industry.queue.len() < 2 {
+        for b in &rules.buildings {
+            let prereq_ok = b
+                .prerequisites
+                .iter()
+                .all(|pre| state.rd.completed.contains(pre));
+            if !prereq_ok {
+                continue;
+            }
+            if b.planet_limit > 0 {
+                let built = state.homeworld.buildings.get(&b.id).copied().unwrap_or(0);
+                let queued = state
+                    .industry
+                    .queue
+                    .iter()
+                    .filter(|o| o.item_id == b.id)
+                    .count() as u32;
+                if built + queued >= b.planet_limit {
+                    continue;
+                }
+            }
+            let affordable = b.cost.iter().all(|(res, &amt)| {
+                state.resources.get(res).copied().unwrap_or(Milli::ZERO) >= Milli::from_f64(amt)
+            });
+            if affordable {
+                list.push(LegalAction {
+                    action: Action::Build {
+                        item_id: b.id.clone(),
+                    },
+                    category: "build_building".into(),
+                    label: format!("建造：{}", b.name),
+                    meta: json!({
+                        "item_id": b.id,
+                        "cost": b.cost,
+                        "job_slots": b.job_slots,
+                        "rd_team_slot_bonus": b.rd_team_slot_bonus,
+                        "built_count": state.homeworld.buildings.get(&b.id).copied().unwrap_or(0),
+                    }),
+                });
+            }
+        }
+
+        for s in &rules.ships {
+            let prereq_ok = s
+                .prerequisites
+                .iter()
+                .all(|pre| state.rd.completed.contains(pre));
+            let affordable = s.cost.iter().all(|(res, &amt)| {
+                state.resources.get(res).copied().unwrap_or(Milli::ZERO) >= Milli::from_f64(amt)
+            });
+            if prereq_ok && affordable {
+                list.push(LegalAction {
+                    action: Action::Build {
+                        item_id: s.id.clone(),
+                    },
+                    category: "build_ship".into(),
+                    label: format!("建造舰船：{}", s.name),
+                    meta: json!({
+                        "item_id": s.id,
+                        "role": s.role,
+                        "cost": s.cost,
+                        "fleet_count": state.industry.fleets.len(),
+                    }),
+                });
+            }
+        }
+    }
+
+    // Prioritize unfilled jobs.
+    if let Some(ref fc) = state.forecast {
+        for (job_id, report) in &fc.jobs {
+            if state.homeworld.priority_job.as_deref() != Some(job_id.as_str())
+                && report.slots > report.staffed
+            {
+                list.push(LegalAction {
+                    action: Action::PrioritizeJob {
+                        job_id: job_id.clone(),
+                    },
+                    category: "prioritize_job".into(),
+                    label: format!("优先配员：{}", report.name),
+                    meta: json!({
+                        "job_id": job_id,
+                        "slots": report.slots,
+                        "staffed": report.staffed,
+                    }),
+                });
+            }
+        }
+    }
+
+    // Market trades in practical batch sizes (25 / 50).
+    for (res_id, quote) in &state.market {
+        let trade_stock = state.resources.get("trade").copied().unwrap_or(Milli::ZERO);
+        let res_stock = state.resources.get(res_id).copied().unwrap_or(Milli::ZERO);
+        let res_cap = state
+            .capacity
+            .get(res_id)
+            .copied()
+            .unwrap_or(Milli::from_int(15_000));
+        let trade_cap = state
+            .capacity
+            .get("trade")
+            .copied()
+            .unwrap_or(Milli::from_int(50_000));
+        let res_name = rules
+            .resource(res_id)
+            .map(|r| r.name.as_str())
+            .unwrap_or(res_id);
+
+        let buy_amt = 25_i64;
+        let buy_cost = Milli(quote.buy.raw() * buy_amt);
+        if trade_stock >= buy_cost && res_stock + Milli::from_int(buy_amt) <= res_cap {
+            list.push(LegalAction {
+                action: Action::Trade {
+                    side: "buy".into(),
+                    resource: res_id.clone(),
+                    amount: buy_amt,
+                },
+                category: "trade_buy".into(),
+                label: format!("市场买入 {} {}", buy_amt, res_name),
+                meta: json!({
+                    "resource": res_id,
+                    "amount": buy_amt,
+                    "unit_price": quote.buy,
+                }),
+            });
+        }
+
+        let sell_amt = 50_i64;
+        let sell_gain = Milli(quote.sell.raw() * sell_amt);
+        if res_stock >= Milli::from_int(sell_amt) && trade_stock + sell_gain <= trade_cap {
+            list.push(LegalAction {
+                action: Action::Trade {
+                    side: "sell".into(),
+                    resource: res_id.clone(),
+                    amount: sell_amt,
+                },
+                category: "trade_sell".into(),
+                label: format!("市场卖出 {} {}", sell_amt, res_name),
+                meta: json!({
+                    "resource": res_id,
+                    "amount": sell_amt,
+                    "unit_price": quote.sell,
+                }),
+            });
+        }
+    }
+
+    // Homeworld welfare governance option.
+    if !state
+        .homeworld
+        .society_program
+        .as_ref()
+        .is_some_and(|p| p.status == "active")
+    {
+        list.push(LegalAction {
+            action: Action::GovernHomeworld { months: 6 },
+            category: "govern".into(),
+            label: "启动 6 个月总部福利治理".into(),
+            meta: json!({ "months": 6 }),
+        });
+    }
+
+    // Toggle survey team on if targets remain.
+    let total_asteroids: usize = rules.systems.iter().map(|s| s.asteroids as usize).sum();
+    if !state.survey.enabled && state.survey.targets.len() < total_asteroids {
+        list.push(LegalAction {
+            action: Action::SetSurvey { enabled: true },
+            category: "survey".into(),
+            label: "启动深空小行星调查队".into(),
+            meta: json!({ "remaining": total_asteroids - state.survey.targets.len() }),
+        });
+    }
+
+    list
+}
+
+/// Evaluate traditional Lua AI without mutating state.
+pub fn preview_ai(
+    state: &WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    profile_override: Option<&str>,
+) -> Result<AiDecision, CoreError> {
+    let profile = profile_override.unwrap_or(&state.ai_profile);
+    if !AI_PROFILES.contains(&profile) {
+        return Err(CoreError::InvalidAction(format!("无效的 AI 策略档案: {profile}")));
+    }
+    let candidates = enumerate_legal_actions(state, rules);
+    hooks.choose_ai_action(state, &candidates, profile)
+}

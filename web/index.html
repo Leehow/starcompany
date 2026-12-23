@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>StarCompany · 星际公司操作盘</title>
+  <script>
+    try {
+      if (localStorage.getItem('starcompany.theme') === 'light') {
+        document.documentElement.dataset.theme = 'light';
+      }
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/map.css">
+</head>
+<body>
+  <header class="mast">
+    <div class="mast-title">
+      <strong>StarCompany</strong>
+      <small>Rust 内核 · Lua 脚本 · SQLite · Stellaris 4.6.1 基础层</small>
+    </div>
+    <div class="mast-meta">
+      <span class="badge" id="runtimeBadge">模式检测中</span>
+      <span class="badge" id="scriptBadge">Lua r1</span>
+      <button type="button" id="checkpointBtn" disabled>创建快照</button>
+      <button type="button" id="themeToggle">切换主题</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <nav class="rail" aria-label="主导航">
+      <div class="rail-group">公司总控</div>
+      <button type="button" data-tab="lobby">公司大厅</button>
+      <button type="button" data-tab="overview" disabled>公司总览</button>
+      <button type="button" data-tab="map" disabled>星图拓扑</button>
+
+      <div class="rail-group">核心业务</div>
+      <button type="button" data-tab="rd" disabled>项目制研发</button>
+      <button type="button" data-tab="economy" disabled>经济与账本</button>
+      <button type="button" data-tab="industry" disabled>基建与舰队</button>
+      <button type="button" data-tab="tasks" disabled>任务排程</button>
+      <button type="button" data-tab="events" disabled>事件中心</button>
+    </nav>
+
+    <section class="center">
+      <div id="errorBanner" class="banner error" role="alert" hidden></div>
+      <div id="infoBanner" class="banner info" role="status" hidden></div>
+
+      <!-- 大厅 -->
+      <section id="view-lobby">
+        <div class="card">
+          <h1>建立或载入星际公司</h1>
+          <small id="baselineNote"></small>
+        </div>
+        <div class="grid-2">
+          <article class="card">
+            <h2>创立新公司</h2>
+            <label>选择公司预设
+              <select id="presetSelect"></select>
+            </label>
+            <p id="presetDesc"></p>
+            <div class="controls" style="margin-top:10px">
+              <button type="button" class="primary" id="newGameBtn">创立公司并开局</button>
+            </div>
+          </article>
+          <article class="card">
+            <h2>SQLite 存档与快照</h2>
+            <div id="savesList"></div>
+            <div class="controls" style="margin-top:10px">
+              <button type="button" id="refreshSavesBtn">刷新列表</button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 局内抬头与待决事件 -->
+      <div id="gameHeader" class="card" hidden>
+        <div class="row">
+          <div>
+            <h1 id="companyTitle"></h1>
+            <small id="companyMeta"></small>
+          </div>
+          <div class="controls">
+            <strong id="gameDate" style="font-size:20px;color:var(--accent)"></strong>
+            <select id="advanceMonths" aria-label="推进月数">
+              <option value="1">1 个月</option>
+              <option value="3">3 个月</option>
+              <option value="6">6 个月</option>
+              <option value="12">12 个月</option>
+            </select>
+            <button type="button" class="primary" id="advanceBtn">推进时间</button>
+          </div>
+        </div>
+      </div>
+
+      <section id="pendingEventBanner" class="card event-alert" hidden>
+        <h2>待决事件（推进已挂起）</h2>
+        <div id="pendingEventList"></div>
+      </section>
+
+      <!-- 总览 -->
+      <section id="view-overview" hidden>
+        <div class="grid-3" id="overviewKpis" style="margin-bottom:12px"></div>
+        <div class="grid-2">
+          <article class="card">
+            <h2>总部星球治理与治安</h2>
+            <div id="societySummary"></div>
+            <form id="governForm" class="controls" style="margin-top:10px">
+              <label>消费品福利月数
+                <input id="governMonths" type="number" min="1" max="120" value="6" required>
+              </label>
+              <button type="submit">启动福利治理</button>
+            </form>
+          </article>
+          <article class="card">
+            <h2>星际现货市场</h2>
+            <form id="tradeForm" class="controls">
+              <label>方向
+                <select id="tradeSide">
+                  <option value="buy">买入</option>
+                  <option value="sell">卖出</option>
+                </select>
+              </label>
+              <label>资源
+                <select id="tradeResource"></select>
+              </label>
+              <label>数量
+                <input id="tradeAmount" type="number" min="1" step="1" value="25" required>
+              </label>
+              <button type="submit" class="primary">成交</button>
+            </form>
+            <p id="tradeQuote"></p>
+          </article>
+        </div>
+        <article class="card">
+          <h2>公司资源国库（Stellaris 4.6.1 基础层）</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>资源</th><th>群星 ID</th><th>当前库存</th><th>下月预计净变</th><th>仓储上限</th></tr></thead>
+              <tbody id="treasuryBody"></tbody>
+            </table>
+          </div>
+        </article>
+        <article class="card">
+          <h2>近期推进摘要</h2>
+          <div id="recentReports"></div>
+        </article>
+      </section>
+
+      <!-- 项目制研发 R&D -->
+      <section id="view-rd" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>项目制研发中心（Enterprise R&D）</h2>
+              <small>按课题立项并分配多支并行研发团队；团队并行遵循 Lua 效率曲线，按月扣除课题经费预算。</small>
+            </div>
+            <div id="rdTeamSummary" class="badge"></div>
+          </div>
+          <div class="grid-3" id="rdDisciplineBars" style="margin-top:10px"></div>
+        </article>
+        <article class="card">
+          <h2>进行中的研发课题</h2>
+          <div id="activeRdList"></div>
+        </article>
+        <article class="card">
+          <div class="row">
+            <h2>公司研发课题库</h2>
+            <select id="rdDomainFilter" aria-label="研发领域筛选">
+              <option value="">全部领域</option>
+              <option value="mining_industry">采掘与工业工艺</option>
+              <option value="energy_propulsion">能源与推进系统</option>
+              <option value="life_governance">生态与公司治理</option>
+              <option value="commerce_logistics">星际商贸与物流</option>
+            </select>
+          </div>
+          <div id="rdCatalogList"></div>
+        </article>
+      </section>
+
+      <!-- 经济与完整账本 -->
+      <section id="view-economy" hidden>
+        <article class="card">
+          <h2>总部岗位就业与优先级调度</h2>
+          <p id="employmentSummary"></p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>岗位</th><th>容量</th><th>在岗</th><th>预计投入</th><th>预计产出</th><th>调度</th></tr></thead>
+              <tbody id="jobsBody"></tbody>
+            </table>
+          </div>
+        </article>
+        <article class="card">
+          <div class="row">
+            <h2>SQLite 历史月结账本</h2>
+            <div class="controls">
+              <select id="ledgerSelect" aria-label="选择历史月份"></select>
+              <button type="button" id="reloadLedgersBtn">刷新账本</button>
+            </div>
+          </div>
+          <div id="ledgerDetail"></div>
+        </article>
+      </section>
+
+      <!-- 基建与舰队 -->
+      <section id="view-industry" hidden>
+        <div class="grid-2">
+          <article class="card">
+            <h2>总部基建与建筑蓝图</h2>
+            <div id="buildingList"></div>
+          </article>
+          <article class="card">
+            <h2>建造队列 &amp; 舰队调度</h2>
+            <h3>当前施工队列</h3>
+            <div id="buildQueue"></div>
+            <h3>星际造船坞</h3>
+            <div id="shipDesigns"></div>
+            <h3>现役编队</h3>
+            <div id="fleetList"></div>
+            <h3>深空小行星调查队</h3>
+            <div id="surveyPanel"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 星图 -->
+      <section id="view-map" hidden>
+        <article class="card">
+          <h2>星际拓扑星图</h2>
+          <div id="starMapHost"></div>
+        </article>
+      </section>
+
+      <!-- 任务排程 -->
+      <section id="view-tasks" hidden>
+        <article class="card">
+          <div class="row">
+            <h2>战略排程与任务队列</h2>
+            <label>战略权重倾向
+              <select id="strategySelect">
+                <option value="balanced">均衡</option>
+                <option value="economy">经济优先</option>
+                <option value="science">研发优先</option>
+                <option value="defense">防务优先</option>
+                <option value="expansion">扩张优先</option>
+              </select>
+            </label>
+          </div>
+          <form id="scheduleTaskForm" class="controls" style="margin-top:10px">
+            <label>偏移月数
+              <input id="taskOffset" type="number" min="0" max="1200" value="1">
+            </label>
+            <label>快捷排程动作
+              <select id="taskPresetAction">
+                <option value="buy_minerals_25">市场买入 25 矿物</option>
+                <option value="buy_cg_25">市场买入 25 消费品</option>
+                <option value="sell_food_50">市场卖出 50 食物</option>
+                <option value="build_lab">建造综合研发实验室</option>
+                <option value="build_commercial">建造星际商贸中心</option>
+                <option value="start_survey">启动深空调查队</option>
+                <option value="stop_survey">暂停深空调查队</option>
+              </select>
+            </label>
+            <button type="submit">排入序列</button>
+          </form>
+        </article>
+        <article class="card">
+          <h2>待执行与历史任务</h2>
+          <div id="tasksList"></div>
+        </article>
+      </section>
+
+      <!-- 事件中心 -->
+      <section id="view-events" hidden>
+        <article class="card">
+          <h2>公司历史标签（Flags）</h2>
+          <div id="flagsList"></div>
+        </article>
+        <article class="card">
+          <h2>已处理事件记录</h2>
+          <div id="eventHistoryList"></div>
+        </article>
+      </section>
+    </section>
+
+    <!-- 右侧常驻：传统 AI 与 Lua 热重载控制台 -->
+    <aside class="side">
+      <article class="card ai-panel">
+        <div class="row">
+          <h2>传统 AI &amp; Lua 控制台</h2>
+          <button type="button" id="reloadLuaBtn" title="重新加载 scripts/*.lua 无需重启">热重载 Lua</button>
+        </div>
+        <small id="luaFilesInfo"></small>
+
+        <div id="aiControls" hidden style="margin-top:10px">
+          <label>AI 经营策略档案（scripts/ai/utility_ai.lua）
+            <select id="aiProfileSelect">
+              <option value="balanced">balanced · 均衡稳健</option>
+              <option value="industrial">industrial · 重工矿业</option>
+              <option value="rd_rush">rd_rush · 研发冲刺</option>
+              <option value="security_first">security_first · 治安民生</option>
+            </select>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:8px">
+            <input type="checkbox" id="aiAutoEvents">
+            <span>托管期间由 AI 自动决策事件</span>
+          </label>
+          <div class="controls" style="margin-top:8px">
+            <button type="button" id="aiPreviewBtn">预览打分</button>
+            <button type="button" class="primary" id="aiStep1Btn">AI 托管 1 月</button>
+            <button type="button" id="aiStep6Btn">AI 托管 6 月</button>
+            <button type="button" id="aiStep12Btn">12 月</button>
+          </div>
+          <h3>效用打分透视</h3>
+          <div id="aiPreviewBox"><small>点击「预览打分」查看 Lua 传统 AI 对所有合法候选动作的评分拆解。</small></div>
+          <h3>近期 AI 决策日志（SQLite）</h3>
+          <div id="aiHistoryBox"></div>
+        </div>
+        <p id="aiIdleHint" style="margin-top:10px"><small>创立或载入公司后，可使用传统效用 AI 预览评分、连续托管或实时热重载 Lua 规则。</small></p>
+      </article>
+    </aside>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

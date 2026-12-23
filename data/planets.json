@@ -1,0 +1,55 @@
+{
+  "default_homeworld_base_slots": {
+    "technician": 300,
+    "farmer": 450,
+    "miner": 700,
+    "artisan": 200,
+    "foundry": 100,
+    "trader": 100,
+    "physicist": 100,
+    "biologist": 100,
+    "engineer": 100
+  },
+  "classes": [
+    {
+      "id": "pc_continental",
+      "stellaris_id": "pc_continental",
+      "name": "大陆型行星",
+      "climate": "wet",
+      "habitability_base": 0.8,
+      "source": "common/planet_classes/00_planet_classes.txt"
+    },
+    {
+      "id": "pc_ocean",
+      "stellaris_id": "pc_ocean",
+      "name": "海洋型行星",
+      "climate": "wet",
+      "habitability_base": 0.8,
+      "source": "common/planet_classes/00_planet_classes.txt"
+    },
+    {
+      "id": "pc_arid",
+      "stellaris_id": "pc_arid",
+      "name": "干旱型行星",
+      "climate": "dry",
+      "habitability_base": 0.8,
+      "source": "common/planet_classes/00_planet_classes.txt"
+    },
+    {
+      "id": "pc_arctic",
+      "stellaris_id": "pc_arctic",
+      "name": "极地型行星",
+      "climate": "cold",
+      "habitability_base": 0.8,
+      "source": "common/planet_classes/00_planet_classes.txt"
+    },
+    {
+      "id": "pc_savannah",
+      "stellaris_id": "pc_savannah",
+      "name": "草原型行星",
+      "climate": "dry",
+      "habitability_base": 0.8,
+      "source": "common/planet_classes/00_planet_classes.txt"
+    }
+  ]
+}

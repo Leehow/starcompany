@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "stellaris_baseline": "Corona Borealis v4.6.1 (25d2)",
+  "start_year": 2200,
+  "days_per_month": 30,
+  "economy": {
+    "pop_group_unit": 100,
+    "initial_population": 2400,
+    "max_population_demo": 3000,
+    "monthly_pop_growth": 1,
+    "household_food_per_100": 1.0,
+    "household_goods_per_100": 0.2,
+    "welfare_goods_per_100": 0.25,
+    "welfare_happiness_bonus": 5.0,
+    "fleet_energy_upkeep_per_ship": 1.0,
+    "source": "common/defines/00_defines.txt & common/species_rights/living_standards/00_living_standards.txt"
+  },
+  "society": {
+    "base_happiness": 50.0,
+    "pop_crime_per_pop": 0.02,
+    "base_planet_stability": 50.0,
+    "low_happiness_stability_effect": 1.0,
+    "high_happiness_stability_effect": 0.6,
+    "enforcer_crime_per_100": -25.0,
+    "enforcer_stability_per_100": 0.2,
+    "source": "common/defines/00_defines.txt"
+  },
+  "survey": {
+    "asteroids_per_system": 12,
+    "base_chance_400": 20,
+    "failure_increment_400": 1,
+    "scale_400": 400,
+    "source": "common/defines/00_defines.txt"
+  },
+  "rd": {
+    "base_research_supply": {
+      "physics": 10.0,
+      "society": 10.0,
+      "engineering": 10.0
+    },
+    "default_team_capacity": 2,
+    "team_efficiency_curve": [1.0, 1.85, 2.55],
+    "source": "starcompany custom R&D engine (referencing Stellaris 4.6.1 research output scale)"
+  }
+}

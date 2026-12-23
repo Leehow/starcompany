@@ -1,0 +1,26 @@
+[
+  {
+    "id": "corvette",
+    "stellaris_id": "corvette",
+    "name": "护航护卫舰",
+    "role": "escort",
+    "build_months": 1,
+    "cost": { "alloys": 20 },
+    "upkeep": { "energy": 1 },
+    "prerequisites": [],
+    "survey_bonus": 0.0,
+    "source": "common/ship_sizes/00_ship_sizes.txt"
+  },
+  {
+    "id": "survey_vessel",
+    "stellaris_id": "science",
+    "name": "深空勘探舰",
+    "role": "survey",
+    "build_months": 2,
+    "cost": { "alloys": 25, "consumer_goods": 10 },
+    "upkeep": { "energy": 1 },
+    "prerequisites": ["rd_modular_hull_spec"],
+    "survey_bonus": 0.025,
+    "source": "common/ship_sizes/00_ship_sizes.txt"
+  }
+]

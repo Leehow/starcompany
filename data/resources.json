@@ -1,0 +1,74 @@
+[
+  {
+    "id": "trade",
+    "stellaris_id": "trade",
+    "name": "贸易信用",
+    "category": "currency",
+    "opening_stock": 200,
+    "capacity": 50000,
+    "base_company_supply": 0,
+    "tradable": false,
+    "base_market_price": 1,
+    "source": "common/strategic_resources/00_strategic_resources.txt"
+  },
+  {
+    "id": "energy",
+    "stellaris_id": "energy",
+    "name": "能量币",
+    "category": "basic",
+    "opening_stock": 200,
+    "capacity": 50000,
+    "base_company_supply": 20,
+    "tradable": true,
+    "base_market_price": 1,
+    "source": "common/strategic_resources/00_strategic_resources.txt"
+  },
+  {
+    "id": "minerals",
+    "stellaris_id": "minerals",
+    "name": "矿物",
+    "category": "basic",
+    "opening_stock": 500,
+    "capacity": 15000,
+    "base_company_supply": 20,
+    "tradable": true,
+    "base_market_price": 1,
+    "source": "common/strategic_resources/00_strategic_resources.txt"
+  },
+  {
+    "id": "food",
+    "stellaris_id": "food",
+    "name": "食物",
+    "category": "basic",
+    "opening_stock": 60,
+    "capacity": 15000,
+    "base_company_supply": 20,
+    "tradable": true,
+    "base_market_price": 1,
+    "source": "common/strategic_resources/00_strategic_resources.txt"
+  },
+  {
+    "id": "consumer_goods",
+    "stellaris_id": "consumer_goods",
+    "name": "消费品",
+    "category": "advanced",
+    "opening_stock": 40,
+    "capacity": 15000,
+    "base_company_supply": 15,
+    "tradable": true,
+    "base_market_price": 2,
+    "source": "common/strategic_resources/00_strategic_resources.txt"
+  },
+  {
+    "id": "alloys",
+    "stellaris_id": "alloys",
+    "name": "合金",
+    "category": "advanced",
+    "opening_stock": 30,
+    "capacity": 15000,
+    "base_company_supply": 5,
+    "tradable": true,
+    "base_market_price": 4,
+    "source": "common/strategic_resources/00_strategic_resources.txt"
+  }
+]
