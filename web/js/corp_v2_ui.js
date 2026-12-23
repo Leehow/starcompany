@@ -1,164 +1,89 @@
 /**
- * StarCompany V2 · Chartered MegaCorp Industrial Tycoon UI
- * ---------------------------------------------------------------------
- * Genre Aesthetic: Precision Interstellar Engineering & Industrial Tycoon
- *   (Anno 1800 × IXION × Factorio — obsidian steel, blueprint grids,
- *    neon cyan & industrial amber instrumentation, tabular monospace readouts)
+ * StarCompany V2.2 · Chartered MegaCorp Hardcore Industrial & Scientific Command UI
+ * ---------------------------------------------------------------------------------
+ * 7 Deep Command Tabs:
+ *   1. starmap     — 星区商路图 (Ore veins, Concessions, Multi-system Warehouses, InTransit Convoys, Blockades)
+ *   2. shipyard    — 轨道船坞 (Live Canvas Welding-Spark Multi-Bay Drydock, 4 Parallel Workshops, Tooling, Overhaul)
+ *   3. science     — 物理与原型院 (Basic & Materials Science Law-Fitting Curves, Prototype Test Stand, Patent Office)
+ *   4. blueprints  — 蓝图设计院 (Interactive Slot-by-Slot Hull Cross-Section CAD, Power/Thermal/Mass Balance, Maturity)
+ *   5. orders      — 军购与商单 (72h State RFQs, Multi-Lot Escrow, True Shipyard-Built Noble Deals, Naval Overhaul)
+ *   6. supply      — 物流与供应链 (Vic3 Tariff Terminal, Smuggling Posture, Own Freighter/Mining/Colony Fleet)
+ *   7. concessions — 矿权·政商·财报 (Concession Auctions, Kickbacks, Noble Lobbying, Doctrines, Branches, Bonds, Filings)
  *
- * Exports:
- *   createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole })
- *     -> { render(view, clock), setTab(tabId), getActiveTab(), destroy() }
+ * Strict Architecture Invariant:
+ *   ZERO gameplay, physics, BOM, or tariff calculations in JS.
+ *   All component & ship specs come from Rust `/api/v2/component.preview` and `/api/v2/blueprint.preview`.
  */
 
+import { createGalaxyV2Map } from './galaxy_v2_map.js';
+import { mountCorpDrydockScene } from './corp_v2_scene.js';
+import { createCorpTutorialOverlay } from './corp_tutorial.js';
+import {
+  COMPONENT_SUBTYPES,
+  CORP_ART,
+  DOCTRINE_META,
+  HULL_META,
+  MATERIAL_META,
+  PHYSICS_LAW_META,
+  PROCESS_META,
+  SMUGGLING_META,
+  corpHeroHtml,
+  renderInteractiveHullCadSvg,
+  renderPhysicsLawCurveSvg,
+  resLabel,
+} from './corp_art.js';
+
 const CORP_TABS = [
-  { id: 'shipyard', label: '轨道船坞', title: '轨道造船泊位与四层工业产线', icon: 'shipyard' },
-  { id: 'blueprints', label: '蓝图设计院', title: '本地异步蓝图设计沙盒（无需暂停）', icon: 'blueprints' },
-  { id: 'orders', label: '军购与商单', title: '72h 国家军购招标与贵族商业/灰市订单', icon: 'orders' },
-  { id: 'supply', label: '含税供应链', title: '维多利亚 3 含税双市场终端与多地仓库', icon: 'supply' },
-  { id: 'concessions', label: '矿权与政商', title: '星球开采权竞标与总督回扣博弈', icon: 'concessions' },
-  { id: 'finance', label: '研发与财务', title: '项目制 R&D、帝国宪章与税务财报', icon: 'finance' },
-];
-
-const HULL_SPECS = {
-  corvette: { label: '护卫舰 Corvette', role: '高速护屏翼', baseMass: 180, baseHp: 1200, baseArmor: 28, baseFire: 26, baseCrew: 40, baseLabor: 160, baseCost: 1150, bom: { alloys: 120, composites: 45, superconductors: 18, armor_plate: 35 } },
-  destroyer: { label: '驱逐舰 Destroyer', role: '重型护屏驱逐', baseMass: 340, baseHp: 2400, baseArmor: 46, baseFire: 54, baseCrew: 90, baseLabor: 280, baseCost: 2250, bom: { alloys: 240, composites: 85, superconductors: 38, armor_plate: 75 } },
-  cruiser: { label: '巡洋舰 Cruiser', role: '中坚战列主力', baseMass: 720, baseHp: 5200, baseArmor: 88, baseFire: 115, baseCrew: 200, baseLabor: 520, baseCost: 4800, bom: { alloys: 480, composites: 170, superconductors: 80, armor_plate: 175 } },
-  battleship: { label: '战列舰 Battleship', role: '星区旗舰主炮', baseMass: 1450, baseHp: 11200, baseArmor: 165, baseFire: 240, baseCrew: 450, baseLabor: 960, baseCost: 10200, bom: { alloys: 950, composites: 340, superconductors: 180, armor_plate: 380 } },
-  mining: { label: '采矿船 Mining', role: '深空矿带采集', baseMass: 210, baseHp: 900, baseArmor: 18, baseFire: 6, baseCrew: 20, baseLabor: 120, baseCost: 850, bom: { alloys: 95, composites: 40, superconductors: 10, armor_plate: 15 } },
-  freighter: { label: '货船 Freighter', role: '星际物流运输', baseMass: 280, baseHp: 1100, baseArmor: 20, baseFire: 8, baseCrew: 20, baseLabor: 140, baseCost: 980, bom: { alloys: 115, composites: 55, superconductors: 12, armor_plate: 18 } },
-  colony: { label: '殖民船 Colony', role: '边疆建城投送', baseMass: 460, baseHp: 1800, baseArmor: 25, baseFire: 5, baseCrew: 50, baseLabor: 260, baseCost: 1950, bom: { alloys: 210, composites: 120, superconductors: 28, armor_plate: 25 } },
-};
-
-const PROCESS_RECIPES = [
-  { id: 'proc_budget_cast', label: '模压廉价', tag: 'COST -18%', massMul: 1.12, statMul: 0.90, relBp: 8100, costMul: 0.82, laborMul: 0.85, accent: '#f59e0b' },
-  { id: 'proc_standard', label: '标准工业', tag: 'BALANCED', massMul: 1.00, statMul: 1.00, relBp: 9000, costMul: 1.00, laborMul: 1.00, accent: '#38bdf8' },
-  { id: 'proc_precision_light', label: '精锻轻量', tag: 'Δv +16%', massMul: 0.86, statMul: 1.08, relBp: 9400, costMul: 1.24, laborMul: 1.18, accent: '#22d3ee' },
-  { id: 'proc_mil_spec', label: '军规精工', tag: 'REL 98%', massMul: 0.96, statMul: 1.18, relBp: 9800, costMul: 1.38, laborMul: 1.28, accent: '#34d399' },
+  { id: 'starmap', label: '星区商路图', title: '矿脉分布、多地仓库、在途船队与封锁预警', icon: 'starmap' },
+  { id: 'shipyard', label: '轨道船坞', title: '实时电焊干船坞、四大并行车间与工装改造', icon: 'shipyard' },
+  { id: 'science', label: '物理与原型院', title: '基础/材料科学定律拟合、部件台架试车与专利局', icon: 'science' },
+  { id: 'blueprints', label: '蓝图设计院', title: '模块化槽位船体 CAD、水电热平衡与量产熟练度', icon: 'blueprints' },
+  { id: 'orders', label: '军购与商单', title: '72h 国家军购、贵族实体造船单与战损大修', icon: 'orders' },
+  { id: 'supply', label: '物流与供应链', title: '含税双市场、走私关务与企业自营货运/采矿船队', icon: 'supply' },
+  { id: 'concessions', label: '矿权·政商·财报', title: '矿权拍卖、总督回扣、贵族公关、企业债与财报', icon: 'concessions' },
 ];
 
 const COMMODITY_META = [
   { id: 'minerals', name: '基础矿物', factory: false },
   { id: 'energy', name: '能源电池', factory: false },
   { id: 'food', name: '战略粮食', factory: false },
-  { id: 'alloys', name: '星舰合金', factory: true },
-  { id: 'consumer_goods', name: '民用消费品', factory: true },
-  { id: 'composites', name: '复合材料', factory: true },
-  { id: 'superconductors', name: '超导元件', factory: true },
-  { id: 'armor_plate', name: '舰用装甲板', factory: true },
+  { id: 'alloys', name: '星舰合金', factory: true, recipe: '2矿+1电 · 冶金车间' },
+  { id: 'armor_plate', name: '舰用复合装甲板', factory: true, recipe: '2合金+1矿+1电 · 冶金车间' },
+  { id: 'composites', name: '轻量化复合材料', factory: true, recipe: '2矿+1电 · 合成车间' },
+  { id: 'consumer_goods', name: '民用消费品', factory: true, recipe: '1矿+1电 · 合成车间' },
+  { id: 'superconductors', name: '高温超导元件', factory: true, recipe: '1矿+1合金+2电 · 洁净室' },
 ];
 
-const STAGE_NAMES = ['1.龙骨铺设', '2.船体合拢', '3.舾装动力', '4.海试验收'];
+const LOT_STATUS_ZH = {
+  queued: '待开工',
+  in_production: '船坞在建',
+  delivered: '已交付',
+  accepted: '已验收',
+  defaulted: '超期违约',
+};
+
+const STAGE_ZH = {
+  draft: { label: 'CAD 草稿 · 待上台架', cls: 'v2-pill-warn' },
+  bench_testing: { label: '🔥 台架点火试车中', cls: 'v2-pill-cyan' },
+  needs_iteration: { label: '⚠ 需调谐迭代改进', cls: 'v2-pill-danger' },
+  certified: { label: '✓ 已定型投产 (Certified)', cls: 'v2-pill-good' },
+};
+
+function hullLabel(hc) {
+  return HULL_META[hc]?.label || String(hc || '');
+}
 
 function corpDockIconSvg(kind) {
   const paths = {
+    starmap: '<circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="17" cy="17" r="1.8"/><path d="M7.8 16.2 16.2 7.8M8.2 17.8l7-.6"/>',
     shipyard: '<path d="M3 20h18"/><path d="M5 20V8l7-4 7 4v12"/><path d="M9 20v-6h6v6"/><path d="M9 10h6"/>',
+    science: '<circle cx="12" cy="12" r="2.2"/><ellipse cx="12" cy="12" rx="9" ry="3.8" transform="rotate(30 12 12)"/><ellipse cx="12" cy="12" rx="9" ry="3.8" transform="rotate(-30 12 12)"/>',
     blueprints: '<path d="M4 17 17 4l3 3L7 20H4v-3Z"/><path d="m14 7 3 3"/><path d="M3 7h4M3 11h2M13 20h7"/>',
     orders: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/>',
-    supply: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 10.9 15.7 7.1M8.3 13.1 15.7 16.9"/>',
+    supply: '<rect x="2" y="7" width="13" height="10" rx="1.8"/><path d="M15 10h4l3 3v4h-7Z"/><circle cx="6.5" cy="18.5" r="1.7"/><circle cx="18.5" cy="18.5" r="1.7"/>',
     concessions: '<polygon points="12 3 20 8 17 20 7 20 4 8"/><path d="M4 8h16M12 3l-3 5 3 12 3-12Z"/>',
-    finance: '<path d="M9 3h6M10 3v5.2L5.5 17a2.5 2.5 0 0 0 2.2 3.7h8.6a2.5 2.5 0 0 0 2.2-3.7L14 8.2V3"/><path d="M8.5 14h7"/>',
   };
-  return `<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[kind] || paths.shipyard}</svg>`;
-}
-
-/** Precision CAD SVG blueprint silhouette for all 7 V2 hull classes */
-function hullBlueprintSvg(hullClass, draft = {}, compact = false) {
-  const proc = PROCESS_RECIPES.find((p) => p.id === draft.process_id) || PROCESS_RECIPES[1];
-  const accent = proc.accent || '#38bdf8';
-  const shapes = {
-    corvette: 'M 42,58 L 94,42 L 195,47 L 268,68 L 278,75 L 268,82 L 195,103 L 94,108 L 42,92 L 54,75 Z',
-    destroyer: 'M 36,52 L 96,35 L 208,42 L 284,64 L 296,75 L 284,86 L 208,108 L 96,115 L 36,98 L 48,75 Z',
-    cruiser: 'M 28,44 L 88,28 L 210,34 L 292,58 L 308,75 L 292,92 L 210,116 L 88,122 L 28,106 L 44,75 Z',
-    battleship: 'M 20,38 L 86,20 L 222,26 L 302,54 L 316,75 L 302,96 L 222,124 L 86,130 L 20,112 L 38,75 Z',
-    mining: 'M 44,48 L 122,40 L 228,44 L 262,56 L 262,94 L 228,106 L 122,110 L 44,102 L 56,75 Z',
-    freighter: 'M 34,46 L 106,38 L 244,40 L 280,58 L 280,92 L 244,110 L 106,112 L 34,104 L 46,75 Z',
-    colony: 'M 32,50 L 98,30 L 226,32 L 288,60 L 296,75 L 288,90 L 226,118 L 98,120 L 32,100 L 46,75 Z',
-  };
-  const path = shapes[hullClass] || shapes.corvette;
-  const thr = num(draft.thruster_tier, 1);
-  const arm = num(draft.armor_tier, 1);
-  const wpn = num(draft.weapon_tier, 1);
-  const auto = num(draft.automation_tier, 0);
-
-  return `<svg viewBox="0 0 336 150" style="width:100%;max-height:${compact ? '86px' : '155px'};display:block" aria-hidden="true">
-    <line x1="8" y1="75" x2="328" y2="75" stroke="rgba(56,189,248,0.22)" stroke-dasharray="5 4"/>
-    <path d="${path}" fill="rgba(14,35,56,0.78)" stroke="${accent}" stroke-width="${1.6 + arm * 0.45}"/>
-    <path d="M 66,64 H 236 M 66,86 H 236" stroke="rgba(148,197,235,0.26)" stroke-width="1"/>
-    ${[96, 136, 176, 216].map((x) => `<line x1="${x}" y1="48" x2="${x}" y2="102" stroke="rgba(56,189,248,0.18)"/>`).join('')}
-    <!-- Thruster Plume -->
-    <polygon points="36,64 ${14 - thr * 4},75 36,86" fill="${accent}" opacity="${0.35 + thr * 0.18}"/>
-    <!-- Automation Avionics Core -->
-    <circle cx="156" cy="75" r="${7 + auto * 2.2}" fill="rgba(56,189,248,${0.18 + auto * 0.16})" stroke="#7dd3fc" stroke-width="1.3"/>
-    <circle cx="156" cy="75" r="3" fill="${auto >= 2 ? '#34d399' : '#38bdf8'}"/>
-    <!-- Weapon Hardpoints -->
-    ${wpn > 0 ? `<rect x="218" y="54" width="${14 + wpn * 5}" height="5" rx="2" fill="#f59e0b"/><rect x="218" y="91" width="${14 + wpn * 5}" height="5" rx="2" fill="#f59e0b"/>` : ''}
-    ${compact ? '' : `
-      <text x="14" y="18" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10">CAD://HULL.${String(hullClass || 'corvette').toUpperCase()} · ${proc.label}</text>
-      <text x="14" y="140" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5">THR T${thr} | ARM T${arm} | WPN T${wpn} | AUTO T${auto}</text>
-    `}
-  </svg>`;
-}
-
-/** Local deterministic engineering sandbox estimator (mirrors V2 integer specs cleanly) */
-function estimateBlueprint(draft, domPrices = {}) {
-  const h = HULL_SPECS[draft.hull_class] || HULL_SPECS.corvette;
-  const proc = PROCESS_RECIPES.find((p) => p.id === draft.process_id) || PROCESS_RECIPES[1];
-  const thr = Math.max(0, Math.min(3, num(draft.thruster_tier, 1)));
-  const arm = Math.max(0, Math.min(3, num(draft.armor_tier, 1)));
-  const wpn = Math.max(0, Math.min(3, num(draft.weapon_tier, 1)));
-  const auto = Math.max(0, Math.min(3, num(draft.automation_tier, 0)));
-
-  const dryMass = Math.round(h.baseMass * proc.massMul * (1 + arm * 0.14 + wpn * 0.08 + thr * 0.05));
-  const fuelMass = Math.round(dryMass * (0.34 + thr * 0.07));
-  const wetMass = dryMass + fuelMass;
-  const isp = 5200 + thr * 1450;
-  const deltaV = Math.round(isp * Math.log(wetMass / Math.max(1, dryMass)));
-  const armor = Math.round(h.baseArmor * (1 + arm * 0.35) * proc.statMul);
-  const firepower = Math.round(h.baseFire * (1 + wpn * 0.38) * proc.statMul);
-  const penetration = Math.round(firepower * (0.65 + wpn * 0.12));
-  const maxHp = Math.round(h.baseHp * (1 + arm * 0.22) * proc.statMul);
-  const reliabilityBp = Math.min(9900, proc.relBp - auto * 120 + (proc.id === 'proc_mil_spec' ? 100 : 0));
-
-  // Automation cuts crew up to 45% (15% per tier)
-  const autoReductionPct = auto * 15;
-  const crewNominal = Math.max(8, Math.round(h.baseCrew * (100 - autoReductionPct) / 100));
-  const crewMin = Math.ceil(crewNominal * 0.5);
-  const laborHours = Math.round(h.baseLabor * proc.laborMul * (1 + (thr + arm + wpn + auto) * 0.06));
-  const supplyPerDay = Number((0.45 + crewNominal * 0.015 + wpn * 0.18).toFixed(2));
-
-  const bom = {
-    alloys: Math.round(h.bom.alloys * proc.costMul * (1 + arm * 0.15)),
-    composites: Math.round(h.bom.composites * proc.costMul * (1 + thr * 0.18)),
-    superconductors: Math.round(h.bom.superconductors * (1 + auto * 0.55 + wpn * 0.22)),
-    armor_plate: Math.round(h.bom.armor_plate * (1 + arm * 0.35)),
-  };
-
-  const pAlloy = num(domPrices.alloys, 4.5);
-  const pComp = num(domPrices.composites, 5.5);
-  const pSuper = num(domPrices.superconductors, 9.0);
-  const pArm = num(domPrices.armor_plate, 6.0);
-  const bomCost = Math.round(
-    bom.alloys * pAlloy + bom.composites * pComp + bom.superconductors * pSuper + bom.armor_plate * pArm,
-  );
-  const estimatedCost = Math.round(Math.max(bomCost, h.baseCost * proc.costMul * (1 + (thr + arm + wpn + auto) * 0.11)));
-
-  return {
-    dryMass,
-    wetMass,
-    deltaV,
-    armor,
-    firepower,
-    penetration,
-    maxHp,
-    reliabilityBp,
-    autoReductionPct,
-    crewNominal,
-    crewMin,
-    laborHours,
-    supplyPerDay,
-    bom,
-    estimatedCost,
-  };
+  return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[kind] || paths.shipyard}</svg>`;
 }
 
 function toList(x) {
@@ -207,22 +132,22 @@ function fmtBp(bp) {
 }
 
 function formatLocation(loc, systemsMap) {
-  if (!loc) return '公司总部仓库';
-  if (typeof loc === 'string') return systemsMap.get(loc)?.name || loc;
-  if (loc.kind === 'system' || loc.system) {
-    const id = loc.system || loc.id || loc.value || '';
-    return `星系：${systemsMap.get(id)?.name || id}`;
+  if (!loc) return '总部主仓库';
+  const s = String(loc);
+  if (s.startsWith('system:')) {
+    const id = s.slice(7);
+    return `星系仓 · ${systemsMap.get(id)?.name || id}`;
   }
-  if (loc.kind === 'depot' || loc.depot) {
-    const id = loc.depot || loc.id || '';
-    return `仓库节点：${systemsMap.get(id)?.name || id}`;
+  if (s.startsWith('depot:')) {
+    const id = s.slice(6);
+    return `战备库 · ${systemsMap.get(id)?.name || id}`;
   }
-  if (loc.kind === 'in_transit' || loc.in_transit) {
-    const t = loc.in_transit || loc;
-    return `航道运输中 (${systemsMap.get(t.from)?.name || t.from} → ${systemsMap.get(t.to)?.name || t.to})`;
+  if (s.startsWith('transit:') || s.startsWith('in_transit:')) {
+    const body = s.replace(/^in_transit:|^transit:/, '');
+    const [from, to] = body.split('->');
+    return `航道在途 (${systemsMap.get(from)?.name || from} → ${systemsMap.get(to)?.name || to})`;
   }
-  if (loc.kind === 'trade_gate' || loc === 'trade_gate') return '跨星区贸易门';
-  return JSON.stringify(loc);
+  return systemsMap.get(s)?.name || s;
 }
 
 function parseConcessionStatus(st) {
@@ -232,9 +157,21 @@ function parseConcessionStatus(st) {
     suspended_revolt: { label: '⚔ 叛乱停产·免违约', cls: 'v2-pill-danger' },
     depleted: { label: '矿脉枯竭·退保证金', cls: 'v2-pill' },
     expired: { label: '租期届满', cls: 'v2-pill' },
-    revoked: { label: '已收回特许', cls: 'v2-pill-danger' },
+    revoked: { label: '违约收回', cls: 'v2-pill-danger' },
   };
   return map[st] || { label: String(st || '运营中'), cls: 'v2-pill' };
+}
+
+function bpMeetsTender(bp, t) {
+  const minArm = num(t.min_armor_milli ?? t.spec?.min_armor_milli);
+  const minFire = num(t.min_firepower_milli ?? t.spec?.min_firepower_milli);
+  const minDv = num(t.min_delta_v_milli ?? t.spec?.min_delta_v_milli);
+  const maxCrew = num(t.max_crew_nominal ?? t.spec?.max_crew_nominal, 0);
+  const arm = num(bp.armor_milli ?? bp.specs?.armor_milli);
+  const fire = num(bp.firepower_milli ?? bp.specs?.firepower_milli);
+  const dv = num(bp.delta_v_milli ?? bp.specs?.delta_v_milli);
+  const crew = num(bp.crew_nominal ?? bp.specs?.crew_nominal);
+  return arm >= minArm && fire >= minFire && dv >= minDv && (maxCrew === 0 || crew <= maxCrew);
 }
 
 function normalizeCorpView(view) {
@@ -243,7 +180,6 @@ function normalizeCorpView(view) {
   const planetsMap = toMap(galaxy.planets || view?.planets, 'id');
   const depositsMap = toMap(galaxy.deposits || view?.deposits, 'id');
 
-  // Unpack SeatView nested `sys.planets` & `planet.deposits`
   for (const sys of systemsMap.values()) {
     if (Array.isArray(sys.planets)) {
       for (const p of sys.planets) {
@@ -256,177 +192,304 @@ function normalizeCorpView(view) {
     }
   }
 
-  const politiesMap = toMap(view?.polities, 'id');
-
-  const corp =
-    view?.corp ||
-    view?.my_corp ||
-    (view?.player_corp_id ? view?.corps?.[view.player_corp_id] : null) ||
-    toList(view?.corps)[0] ||
-    {};
-
+  const corp = view?.corp || view?.my_corp || {};
   const hostPolityId = corp.host_polity_id || view?.player_polity_id || '';
-  const hostPolity = view?.host_polity || view?.polity || politiesMap.get(hostPolityId) || {};
-  const fiscal = view?.fiscal || hostPolity?.fiscal || {};
-
+  const fiscal = view?.fiscal || {};
   const tariffs = {};
-  if (Array.isArray(fiscal.tariffs)) {
-    for (const row of fiscal.tariffs) {
-      if (row?.resource_id) tariffs[row.resource_id] = row;
-    }
-  } else if (fiscal.tariffs && typeof fiscal.tariffs === 'object') {
-    Object.assign(tariffs, fiscal.tariffs);
-  } else if (view?.tariffs && typeof view.tariffs === 'object') {
-    Object.assign(tariffs, view.tariffs);
+  for (const row of toList(fiscal.tariffs)) {
+    if (row?.resource_id) tariffs[row.resource_id] = row;
   }
 
   const markets = view?.markets || {};
   const marketRowsMap = toMap(markets.rows, 'resource_id');
-  const domMarket = markets.domestic?.[hostPolityId] || markets.domestic_mine || view?.domestic_market || {};
-  const intlMarket = markets.international || view?.international_market || {};
-
-  const domPrices = { ...(domMarket.prices || {}) };
-  for (const [resId, row] of marketRowsMap.entries()) {
-    domPrices[resId] = row.domestic_price;
-  }
-
   const contracts = view?.contracts || {};
-  const tenders = toList(contracts.tenders);
-  const procurements = toList(contracts.procurements);
-  const auctions = toList(contracts.auctions);
-  const concessions = toList(contracts.concessions);
-
   const gov = view?.governance || {};
-  const kickbacks = toList(gov.active_kickbacks || view?.active_kickbacks);
-  const houseDeals = toList(gov.active_house_deals || view?.active_house_deals);
+  const science = corp.science || {
+    basic_monthly_budget: 120,
+    materials_monthly_budget: 120,
+    unlocked_processes: ['proc_budget_cast', 'proc_standard'],
+    physics_laws: [],
+    materials: [],
+    components: [],
+    patents: [],
+  };
 
-  const cash =
-    corp.cash ??
-    view?.cash ??
-    view?.corp_cash ??
-    view?.my_cash ??
-    view?.balances?.corp ??
-    0;
+  const componentsList = toList(science.components);
+  const componentsMap = toMap(componentsList, 'id');
+  const certifiedComponents = componentsList.filter((c) => c.stage?.state === 'certified' || c.stage === 'certified');
 
-  // Normalize corporate inventory across locations (natively reads SeatView `corp.stocks: ViewStockLine[]`)
-  const rawInv = corp.stocks || view?.inventory || view?.corp_inventory || view?.assets?.stocks || [];
-  const warehouses = new Map();
-  if (Array.isArray(rawInv)) {
-    for (const entry of rawInv) {
-      if (!entry) continue;
-      const locLabel = entry.location_label
-        ? entry.location_label
-        : formatLocation(entry.location || entry.location_id, systemsMap);
-      const list = warehouses.get(locLabel) || [];
-      list.push({
-        item: entry.item_id || entry.item?.item_id || entry.resource_id || 'unknown',
-        process: entry.process_id || entry.item?.process_id || null,
-        qty: num(entry.quantity ?? entry.amount, 0),
-        lien: entry.lien_contract_id || entry.lien || null,
-      });
-      warehouses.set(locLabel, list);
-    }
-  } else if (rawInv && typeof rawInv === 'object') {
-    for (const [k, v] of Object.entries(rawInv)) {
-      if (typeof v === 'number') {
-        const list = warehouses.get('总部主仓库') || [];
-        list.push({ item: k, process: null, qty: v, lien: null });
-        warehouses.set('总部主仓库', list);
-      } else if (v && typeof v === 'object') {
-        const locLabel = systemsMap.get(k)?.name || k;
-        const list = warehouses.get(locLabel) || [];
-        for (const [itemId, qty] of Object.entries(v)) {
-          list.push({ item: itemId, process: null, qty: num(qty, 0), lien: null });
-        }
-        warehouses.set(locLabel, list);
+  const rawInv = toList(corp.stocks);
+  const warehouses = new Map(); // locLabel -> items
+  const stocksBySystem = new Map(); // systemId -> [{ item, process, qty, lien }]
+  const hqRawTotals = new Map();
+  const freeRawTotals = new Map();
+
+  for (const entry of rawInv) {
+    if (!entry) continue;
+    const rawLoc = String(entry.location_label || '');
+    const sysId = rawLoc.startsWith('system:') ? rawLoc.slice(7) : '';
+    const locLabel = formatLocation(rawLoc, systemsMap);
+    const item = entry.item_id || 'unknown';
+    const qty = num(entry.quantity, 0);
+    const proc = entry.process_id || null;
+    const lien = entry.lien_contract_id || null;
+
+    const row = { item, process: proc, qty, lien, sysId };
+    const list = warehouses.get(locLabel) || [];
+    list.push(row);
+    warehouses.set(locLabel, list);
+
+    if (sysId) {
+      const sl = stocksBySystem.get(sysId) || [];
+      sl.push(row);
+      stocksBySystem.set(sysId, sl);
+      if (sysId === corp.hq_system_id && !lien && !proc) {
+        hqRawTotals.set(item, (hqRawTotals.get(item) || 0) + qty);
       }
+    }
+    if (!lien && !proc) {
+      freeRawTotals.set(item, (freeRawTotals.get(item) || 0) + qty);
     }
   }
 
   return {
     raw: view || {},
-    day: num(view?.day ?? view?.clock?.day, 0),
+    day: num(view?.day, 0),
     corp,
-    cash: num(cash, 0),
+    cash: num(corp.cash, 0),
     hostPolityId,
-    hostPolity,
     charter: view?.charter || {},
     tariffs,
     marketRowsMap,
-    domPrices,
-    domMarket,
-    intlMarket,
     systemsMap,
     planetsMap,
     depositsMap,
+    science,
+    componentsList,
+    componentsMap,
+    certifiedComponents,
+    patents: toList(science.patents),
+    unlockedProcesses: new Set(science.unlocked_processes || ['proc_budget_cast', 'proc_standard']),
+    hullLayouts: corp.hull_layouts || {},
     blueprints: toList(corp.blueprints),
     shipyardJobs: toList(corp.shipyard_jobs),
     factoryJobs: toList(corp.factory_jobs),
-    rdProjects: toList(corp.rd_projects),
-    filings: toList(corp.recent_filings || corp.filings),
-    tenders,
-    procurements,
-    auctions,
-    concessions,
-    kickbacks,
-    houseDeals,
+    workshops: toList(corp.workshops),
+    toolingCatalog: toList(corp.tooling_catalog),
+    convoys: toList(corp.convoys),
+    corpShips: toList(corp.corp_ships),
+    damagedNavalShips: toList(corp.damaged_naval_ships),
+    branches: toList(corp.branches),
+    filings: toList(corp.recent_filings),
+    tenders: toList(contracts.tenders),
+    procurements: toList(contracts.procurements),
+    auctions: toList(contracts.auctions),
+    concessions: toList(contracts.concessions),
+    houses: toList(gov.houses).filter((h) => !hostPolityId || h.polity_id === hostPolityId),
+    kickbacks: toList(gov.active_kickbacks),
+    houseDeals: toList(gov.active_house_deals),
     warehouses,
-    postings: toList(view?.recent_postings || view?.ledger?.recent_postings),
-    shippingCost: num(fiscal.shipping_cost_per_hop_milli ?? view?.rules_cfg?.shipping_cost_per_hop_milli, 120) / 1000,
+    stocksBySystem,
+    hqRawTotals,
+    freeRawTotals,
+    shippingCost: num(fiscal.shipping_cost_per_hop_milli, 120) / 1000,
   };
 }
 
-export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {}) {
+export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOtherRole } = {}) {
   let activeTab = 'shipyard';
   let lastView = null;
   let pendingRender = false;
   let destroyed = false;
 
-  // Persistent local asynchronous Blueprint Drafting Sandbox state (NEVER wiped by live ticks!)
-  const bpDraft = {
-    name: '天枢 MK-I 高自动化护卫舰',
-    hull_class: 'corvette',
-    thruster_tier: 1,
-    armor_tier: 1,
-    weapon_tier: 1,
-    automation_tier: 1,
+  // Retained Canvas/SVG controllers (kept alive across daily ticks!)
+  let drydockScene = null;
+  let corpMap = null;
+  let selectedMapSystemId = '';
+  let mapOverlay = 'polity';
+
+  // Science & Component Prototype Workbench local draft state
+  const protoDraft = {
+    name: '天枢磁约束推进器 Mk-II',
+    subtypeIdx: 0,
+    material_family: 'superalloy',
     process_id: 'proc_standard',
+    intensity_bp: 5800,
+    tuning_bp: 6200,
   };
+  let compPreview = null;
+  let compPreviewKey = '';
+  let compPreviewSeq = 0;
+
+  // Modular Slot-Based Ship Blueprint CAD local draft state
+  const bpDraft = {
+    name: '星铸模块化护卫舰 Mk-II',
+    hull_class: 'corvette',
+    process_id: 'proc_standard',
+    slots: null, // Array<{ slot_id, component_id }> populated from Rust preset or user slot clicks
+    selected_slot_id: 'stern_1',
+    pending_preset: 'standard',
+  };
+  let bpPreviewSpecs = null;
+  let bpPreviewKey = '';
+  let bpPreviewError = '';
+  let bpPreviewSeq = 0;
 
   let factoryItem = 'alloys';
-  let factoryQty = 40;
+  let factoryQty = 15;
+  let shipDeployMode = 'export';
   const tradeQtys = new Map();
   let charterDraft = null;
 
   rootEl.innerHTML = `
     <div class="v2-shell">
       <nav class="v2-dock" data-corp-dock aria-label="垄断公司主指挥坞"></nav>
-      <section class="v2-stage" data-corp-stage></section>
+      <section class="v2-stage" data-corp-stage>
+        <div data-corp-map-mount hidden></div>
+        <div data-corp-scene-mount hidden></div>
+        <div data-corp-body></div>
+      </section>
     </div>
   `;
 
   const dockEl = rootEl.querySelector('[data-corp-dock]');
   const stageEl = rootEl.querySelector('[data-corp-stage]');
+  const mapMountEl = rootEl.querySelector('[data-corp-map-mount]');
+  const sceneMountEl = rootEl.querySelector('[data-corp-scene-mount]');
+  const bodyMountEl = rootEl.querySelector('[data-corp-body]');
+
+  const tutorial = createCorpTutorialOverlay(rootEl, {
+    sendCmd,
+    getActiveTab: () => activeTab,
+    setTab: (t) => setTab(t),
+  });
 
   function isUserEditing() {
     const ae = document.activeElement;
-    if (!ae || !stageEl.contains(ae)) return false;
+    if (!ae || !bodyMountEl.contains(ae)) return false;
     return ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA';
+  }
+
+  // ==================== RUST AUTHORITATIVE CAD PREVIEWS ====================
+  function currentProtoSub() {
+    return COMPONENT_SUBTYPES[protoDraft.subtypeIdx] || COMPONENT_SUBTYPES[0];
+  }
+
+  function compDraftKey() {
+    const sub = currentProtoSub();
+    const auth = getRoomAuth?.() || {};
+    return [
+      auth.roomId || '',
+      sub.category,
+      sub.subtype,
+      protoDraft.material_family,
+      protoDraft.process_id,
+      protoDraft.intensity_bp,
+      protoDraft.tuning_bp,
+    ].join('|');
+  }
+
+  async function requestComponentPreview() {
+    const key = compDraftKey();
+    if (key === compPreviewKey && compPreview) return;
+    const seq = ++compPreviewSeq;
+    const sub = currentProtoSub();
+    const auth = getRoomAuth?.() || {};
+    try {
+      const res = await fetch('/api/v2/component.preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          room_id: auth.roomId || null,
+          token: auth.token || null,
+          category: sub.category,
+          subtype: sub.subtype,
+          material_family: protoDraft.material_family,
+          process_id: protoDraft.process_id,
+          intensity_bp: protoDraft.intensity_bp,
+          tuning_bp: protoDraft.tuning_bp,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (destroyed || seq !== compPreviewSeq) return;
+      compPreview = data;
+      compPreviewKey = key;
+      if (activeTab === 'science' && !isUserEditing()) renderCurrentTab(true);
+    } catch {
+      // Ignore transient preview errors
+    }
+  }
+
+  function bpDraftKey() {
+    const auth = getRoomAuth?.() || {};
+    const slotsStr = Array.isArray(bpDraft.slots)
+      ? bpDraft.slots.map((s) => `${s.slot_id}:${s.component_id}`).join(',')
+      : `preset:${bpDraft.pending_preset}`;
+    return `${auth.roomId || ''}|${bpDraft.hull_class}|${bpDraft.process_id}|${slotsStr}`;
+  }
+
+  async function requestBlueprintPreview() {
+    const key = bpDraftKey();
+    if (key === bpPreviewKey && bpPreviewSpecs) return;
+    const seq = ++bpPreviewSeq;
+    const auth = getRoomAuth?.() || {};
+    bpPreviewError = '';
+    try {
+      const body = {
+        room_id: auth.roomId || null,
+        token: auth.token || null,
+        hull_class: bpDraft.hull_class,
+        process_id: bpDraft.process_id,
+      };
+      if (Array.isArray(bpDraft.slots) && bpDraft.slots.length > 0 && !bpDraft.pending_preset) {
+        body.slots = bpDraft.slots;
+      } else {
+        body.auto_preset = bpDraft.pending_preset || 'standard';
+      }
+      const res = await fetch('/api/v2/blueprint.preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (destroyed || seq !== bpPreviewSeq) return;
+      bpPreviewSpecs = data;
+      if (Array.isArray(data.slots)) {
+        bpDraft.slots = data.slots;
+        bpDraft.pending_preset = null;
+      }
+      bpPreviewKey = bpDraftKey();
+      if (activeTab === 'blueprints' && !isUserEditing()) renderCurrentTab(true);
+    } catch (err) {
+      if (destroyed || seq !== bpPreviewSeq) return;
+      bpPreviewError = err?.message || '后端验算暂不可用';
+      if (activeTab === 'blueprints') renderCurrentTab(true);
+    }
   }
 
   function renderDock(ctx) {
     const openOrders =
-      ctx.tenders.filter((t) => t.status === 'open').length + ctx.houseDeals.length;
-    const urgentConcessions = ctx.kickbacks.length + ctx.auctions.length;
-    const financeAlert =
+      ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length +
+      ctx.houseDeals.length +
+      ctx.damagedNavalShips.length;
+    const protoAttention = ctx.componentsList.filter(
+      (c) => !c.is_baseline_gen0 && (c.stage?.state === 'needs_iteration' || c.stage === 'needs_iteration'),
+    ).length;
+    const concAlerts =
+      ctx.kickbacks.length +
+      ctx.auctions.length +
       (ctx.corp.receivership_active ? 1 : 0) +
-      (num(ctx.corp.dividend_payable) > 0 ? 1 : 0) +
       (ctx.charter?.pending_proposal?.proposer?.kind === 'lord' ? 1 : 0);
 
     const badges = {
+      science: protoAttention,
       orders: openOrders,
-      concessions: urgentConcessions,
-      finance: financeAlert,
+      supply: ctx.convoys.length,
+      concessions: concAlerts,
     };
 
     dockEl.innerHTML = CORP_TABS.map((t) => `
@@ -438,337 +501,747 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     `).join('');
   }
 
-  // ==================== TAB 1: ORBITAL SHIPYARD ====================
-  function renderShipyardTab(ctx) {
-    const bays = Math.max(1, num(ctx.corp.shipyard_bays, 2));
-    const jobs = ctx.shipyardJobs;
-    const laborPerBay = num(ctx.corp.labor_per_day_per_bay, 12);
-
-    // Gather buildable queued procurement lots
-    const queuedLots = [];
-    for (const c of ctx.procurements) {
-      if (!c.seller_is_player_corp || c.status !== 'active') continue;
-      for (const lot of c.lots || []) {
-        if (lot.status === 'queued') {
-          queuedLots.push({ contract: c, lot });
-        }
-      }
-    }
-
-    const slots = [];
-    for (let i = 0; i < bays; i++) {
-      const job = jobs[i] || null;
-      if (job) {
-        const bp = ctx.blueprints.find((b) => b.id === job.blueprint_id);
-        const pct = Math.min(100, Math.round((num(job.completed_labor) / Math.max(1, num(job.total_labor, 1))) * 100));
-        const stageIdx = Math.min(3, Math.max(0, num(job.stage_index, Math.floor(pct / 25))));
-        slots.push(`
-          <div class="v2-bay-card">
-            <div class="v2-between">
-              <strong class="v2-mono" style="color:#7dd3fc">BAY-0${i + 1} · ${escapeHtml(bp?.name || job.blueprint_id)}</strong>
-              <span class="v2-pill ${job.contract_id ? 'v2-pill-cyan' : job.house_deal_id ? 'v2-pill-purple' : 'v2-pill-good'}">
-                ${job.contract_id ? `军购单 ${escapeHtml(job.contract_id)}` : job.house_deal_id ? '贵族订单' : '商业自造'}
-              </span>
-            </div>
-            ${hullBlueprintSvg(bp?.hull_class || 'corvette', bp || {}, true)}
-            <div class="v2-stage-steps">
-              ${STAGE_NAMES.map((name, idx) => `<div class="v2-stage-step ${idx < stageIdx ? 'is-done' : idx === stageIdx ? 'is-now' : ''}">${name}</div>`).join('')}
-            </div>
-            <div>
-              <div class="v2-between" style="font-size:11.5px;margin-bottom:3px">
-                <span class="v2-mono">工时进度 ${num(job.completed_labor)} / ${num(job.total_labor)} h</span>
-                <strong class="v2-mono v2-cyan">${pct}%</strong>
+  // ==================== TAB 1: SECTOR TRADE ROUTE & ORE STAR MAP ====================
+  function ensureMapMounted(ctx) {
+    if (!corpMap) {
+      mapMountEl.innerHTML = `
+        <div class="v2-corp-map-layout">
+          <div class="v2-corp-map-stage">
+            <canvas class="v2-corp-map-canvas" data-corp-map-canvas></canvas>
+            <div class="v2-corp-map-hud">
+              <div class="v2-seg">
+                <button type="button" data-map-ov="polity" class="is-active">疆域与矿区</button>
+                <button type="button" data-map-ov="governance">封臣商机</button>
+                <button type="button" data-map-ov="distance">首都跳数</button>
+                <button type="button" data-map-ov="war">封锁与咽喉</button>
               </div>
-              <div class="v2-bar"><div class="v2-bar-fill" style="width:${pct}%"></div></div>
-            </div>
-            <div class="v2-between v2-muted" style="font-size:11px">
-              <span>已付 BOM：<b class="v2-mono">${fmt(job.bom_cost_paid, 1)}</b></span>
-              <span>船坞星系：${escapeHtml(ctx.systemsMap.get(job.system_id)?.name || job.system_id || '总部')}</span>
+              <button type="button" class="v2-btn v2-btn-sm" data-map-fit>⌖ 居中总览</button>
             </div>
           </div>
-        `);
-      } else {
-        slots.push(`
-          <div class="v2-bay-card is-idle">
-            <div class="v2-between">
-              <strong class="v2-mono v2-muted">BAY-0${i + 1} · STANDBY</strong>
-              <span class="v2-pill">空闲泊位</span>
-            </div>
-            <div style="padding:24px 0;text-align:center;color:var(--v2-muted);font-size:12px">
-              泊位待命 · 日产能 <b class="v2-mono">${laborPerBay} h/日</b><br>可在下方一键排产军购批次或商业船体
-            </div>
-          </div>
-        `);
-      }
+          <div class="v2-col" data-corp-map-dossier></div>
+        </div>
+      `;
+      const canvas = mapMountEl.querySelector('[data-corp-map-canvas]');
+      corpMap = createGalaxyV2Map(canvas, {
+        role: 'corp',
+        onSelectSystem: (sysId) => {
+          selectedMapSystemId = sysId || '';
+          if (lastView) renderMapDossier(normalizeCorpView(lastView));
+        },
+      });
+      mapMountEl.addEventListener('click', (ev) => {
+        const ovBtn = ev.target.closest('[data-map-ov]');
+        if (ovBtn) {
+          mapOverlay = ovBtn.dataset.mapOv;
+          corpMap?.setOverlay(mapOverlay);
+          mapMountEl.querySelectorAll('[data-map-ov]').forEach((b) =>
+            b.classList.toggle('is-active', b.dataset.mapOv === mapOverlay),
+          );
+          return;
+        }
+        if (ev.target.closest('[data-map-fit]')) {
+          corpMap?.fitToScreen();
+        }
+      });
+    }
+    if (!selectedMapSystemId) {
+      selectedMapSystemId = ctx.corp.hq_system_id || Array.from(ctx.systemsMap.keys())[0] || '';
+      if (selectedMapSystemId) corpMap.setSelected(selectedMapSystemId);
+    }
+    corpMap.update(ctx.raw);
+    renderMapDossier(ctx);
+  }
+
+  function renderMapDossier(ctx) {
+    const dosEl = mapMountEl.querySelector('[data-corp-map-dossier]');
+    if (!dosEl) return;
+    const sys = ctx.systemsMap.get(selectedMapSystemId);
+    if (!sys) {
+      dosEl.innerHTML = `<div class="v2-card"><div class="v2-empty">点击左侧星图任意恒星系，勘查矿脉储量、仓库库存、封锁态势与分厂选址。</div></div>`;
+      return;
     }
 
-    stageEl.innerHTML = `
-      <div class="v2-photo-stage">
-        <img class="v2-photo-stage-bg" src="assets/drydock_vista_bg.jpg" alt="轨道造船坞全景">
-        <div class="v2-photo-stage-scrim"></div>
-        <div class="v2-photo-stage-body v2-between">
-          <div>
-            <div class="v2-mono" style="font-size:11px;color:#38bdf8;letter-spacing:.12em">ORBITAL SHIPYARD TELEMETRY // HQ ${escapeHtml(ctx.systemsMap.get(ctx.corp.hq_system_id)?.name || ctx.corp.hq_system_id || 'SECTOR-01')}</div>
-            <h2 class="v2-mono" style="margin:4px 0;font-size:21px;color:#f0f9ff">🏭 轨道造船坞与四层精密工业链</h2>
-            <p style="margin:0;color:#cbd5e1;font-size:12.5px">多批次并行排产（解除同合同单艘限制）· 扩建泊位资本化按 24 月折旧 · 严守实体仓库物料与军购留置权。</p>
-          </div>
-          <div class="v2-row">
-            <div class="v2-stat-box"><span>泊位占用</span><strong class="v2-cyan">${jobs.length} / ${bays}</strong></div>
-            <div class="v2-stat-box"><span>单坞日工时</span><strong>${laborPerBay} h/d</strong></div>
-            <div class="v2-stat-box"><span>累计交付</span><strong class="v2-good">${num(ctx.corp.total_deliveries, 0)} 艘</strong></div>
-            <button type="button" class="v2-btn v2-btn-amber" data-cmd="expand_shipyard_bay">＋ 扩建船坞泊位 (Capex)</button>
-          </div>
-        </div>
-      </div>
+    const localStocks = ctx.stocksBySystem.get(sys.id) || [];
+    const sysConcs = ctx.concessions.filter((c) => c.system_id === sys.id);
+    const sysAuctions = ctx.auctions.filter((a) => a.system_id === sys.id);
+    const sysConvoys = ctx.convoys.filter((cv) => cv.from_system_id === sys.id || cv.to_system_id === sys.id);
+    const isHq = sys.id === ctx.corp.hq_system_id;
+    const blockaded = num(sys.blockaded_days) > 0 || Boolean(sys.occupied_by);
 
+    dosEl.innerHTML = `
       <div class="v2-card">
-        <div class="v2-card-title"><span>ACTIVE DRYDOCK BAYS · 实时造船泊位 (${jobs.length}/${bays})</span></div>
-        <div class="v2-grid-2">${slots.join('')}</div>
-      </div>
-
-      <div class="v2-grid-2">
-        <!-- Quick-Launch Build Deck -->
-        <div class="v2-card">
-          <div class="v2-card-title"><span>⚡ 快捷排产台（在手军单批次 &amp; 商业船体）</span></div>
-          ${queuedLots.length > 0 ? `
-            <div class="v2-col" style="margin-bottom:12px">
-              <div class="v2-mono v2-cyan" style="font-size:11px">待开工国家军购批次 (${queuedLots.length})</div>
-              ${queuedLots.map(({ contract, lot }) => `
-                <div class="v2-between" style="padding:8px 10px;border-radius:6px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28)">
-                  <div>
-                    <strong class="v2-mono">${escapeHtml(lot.lot_id)}</strong> · ${escapeHtml(HULL_SPECS[contract.hull_class]?.label || contract.hull_class)}
-                    <div class="v2-muted" style="font-size:11px">单价 ${fmt(lot.unit_price)} · 蓝图 ${escapeHtml(contract.blueprint_id || '需匹配')}</div>
-                  </div>
-                  <button type="button" class="v2-btn v2-btn-sm v2-btn-primary"
-                    data-launch-build="${escapeHtml(contract.blueprint_id || ctx.blueprints[0]?.id || '')}"
-                    data-contract="${escapeHtml(contract.id)}"
-                    data-lot="${escapeHtml(lot.lot_id)}">排产开工</button>
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
-
-          <div class="v2-mono v2-muted" style="font-size:11px;margin-bottom:6px">商业现货排产（已定型企业蓝图 ${ctx.blueprints.length} 款）</div>
-          ${ctx.blueprints.length === 0 ? '<div class="v2-empty">尚未定型蓝图，请前往「蓝图设计院」设计并发布首款舰船蓝图。</div>' : `
-            <div class="v2-col">
-              ${ctx.blueprints.map((bp) => `
-                <div class="v2-between" style="padding:7px 10px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid var(--v2-border)">
-                  <div>
-                    <strong>${escapeHtml(bp.name)}</strong>
-                    <span class="v2-pill" style="margin-left:5px">${escapeHtml(bp.hull_class)}</span>
-                    <div class="v2-mono v2-muted" style="font-size:11px">成本 ~${fmt(bp.estimated_cost ?? bp.specs?.estimated_cost)} · 舰员 ${bp.crew_nominal ?? bp.specs?.crew_nominal} · Δv ${fmt(num(bp.delta_v_milli ?? bp.specs?.delta_v_milli) / 1000, 1)}k</div>
-                  </div>
-                  <button type="button" class="v2-btn v2-btn-sm" data-launch-build="${escapeHtml(bp.id)}">自造 1 艘</button>
-                </div>
-              `).join('')}
-            </div>
-          `}
+        <div class="v2-between">
+          <div>
+            <div class="v2-mono v2-cyan" style="font-size:10.5px">SECTOR LOGISTICS DOSSIER // ${escapeHtml(sys.id)}</div>
+            <h3 style="margin:2px 0;font-size:16px">${escapeHtml(sys.name)} ${isHq ? '<span class="v2-pill v2-pill-cyan">企业总部船坞</span>' : ''}</h3>
+          </div>
+          ${blockaded ? '<span class="v2-pill v2-pill-danger">⛔ 战火封锁断航</span>' : '<span class="v2-pill v2-pill-good">✓ 航道畅通</span>'}
         </div>
 
-        <!-- L1 / L2 Factory Queue -->
-        <div class="v2-card">
-          <div class="v2-card-title"><span>⚙ L1 / L2 精密工业加工产线</span><span class="v2-mono">${ctx.factoryJobs.length} 条在制</span></div>
-          <form class="v2-row" data-form-factory style="margin-bottom:12px">
-            <select class="v2-select" name="item_id" style="flex:1">
-              ${COMMODITY_META.filter((c) => c.factory).map((c) => `<option value="${c.id}" ${factoryItem === c.id ? 'selected' : ''}>${c.name} (${c.id})</option>`).join('')}
-            </select>
-            <input class="v2-input v2-mono" name="quantity" type="number" min="1" max="500" step="1" value="${factoryQty}" style="width:82px">
-            <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">下达加工单</button>
-          </form>
-          ${ctx.factoryJobs.length === 0 ? '<div class="v2-empty">加工产线空闲。可将基础矿物精炼为星舰合金、复合材料、超导元件与舰用装甲板。</div>' : `
-            <div class="v2-col">
-              ${ctx.factoryJobs.map((j) => {
-                const pct = Math.min(100, Math.round((num(j.completed_labor) / Math.max(1, num(j.total_labor, 1))) * 100));
-                return `
-                  <div style="padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border)">
-                    <div class="v2-between" style="font-size:12px;margin-bottom:4px">
-                      <strong>${escapeHtml(j.item_id)} × ${j.quantity}</strong>
-                      <span class="v2-mono v2-cyan">${pct}% (${j.completed_labor}/${j.total_labor}h)</span>
-                    </div>
-                    <div class="v2-bar"><div class="v2-bar-fill is-good" style="width:${pct}%"></div></div>
+        <div class="v2-col" style="margin-top:10px;gap:8px">
+          <div style="padding:8px;border-radius:6px;background:rgba(0,0,0,0.3)">
+            <div class="v2-mono v2-muted" style="font-size:11px;margin-bottom:4px">📍 本星系企业实体库存 (${localStocks.length} 批)</div>
+            ${localStocks.length === 0 ? '<div class="v2-muted" style="font-size:11.5px">当地无企业库存</div>' : localStocks.map((st) => `
+              <div class="v2-between" style="font-size:12px;margin-top:3px">
+                <span>${escapeHtml(resLabel(st.item))}${st.process ? ` <small class="v2-cyan">[L2]</small>` : ''}</span>
+                <div class="v2-row" style="gap:6px">
+                  <strong class="v2-mono">${fmt(st.qty, 1)}</strong>
+                  ${!isHq && !st.process && !st.lien && !blockaded ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-haul-from="${escapeHtml(sys.id)}" data-haul-item="${escapeHtml(st.item)}" data-haul-qty="${Math.floor(st.qty)}">运回总部</button>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          ${(sys.planets || []).map((pl) => {
+            const ownedByHost = pl.owner_polity === ctx.hostPolityId && pl.stage === 'operational';
+            const hasRefinery = ctx.branches.some((b) => b.planet_id === pl.id && b.kind === 'regional_refinery');
+            const hasFwdDock = ctx.branches.some((b) => b.planet_id === pl.id && b.kind === 'forward_shipyard');
+            return `
+              <div class="v2-bay-card" style="padding:9px 10px">
+                <div class="v2-between">
+                  <strong>🌍 ${escapeHtml(pl.name)}</strong>
+                  <span class="v2-pill">${escapeHtml(pl.governance_mode || '未建制')}</span>
+                </div>
+                <div class="v2-muted" style="font-size:11px">人口 ${fmt(num(pl.population) * 10)} 人 · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
+                ${(pl.deposits || []).map((d) => `
+                  <div class="v2-between" style="font-size:11.5px;padding-top:4px;border-top:1px dashed rgba(148,163,184,0.16)">
+                    <span>⛏ ${escapeHtml(resLabel(d.resource_id))} (品位 ${(num(d.richness_bp) / 10000).toFixed(1)}x · Lv.${d.infra_level})</span>
+                    <span class="v2-mono">${d.concession_id ? '<b class="v2-good">已特许</b>' : `月潜 ${fmt(d.base_capacity, 0)}`}</span>
                   </div>
-                `;
-              }).join('')}
-            </div>
-          `}
+                `).join('')}
+                ${ownedByHost ? `
+                  <div class="v2-row" style="margin-top:6px;gap:5px">
+                    ${hasRefinery ? '<span class="v2-pill v2-pill-good">✓ 已有区域精炼厂</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-build-branch="${escapeHtml(pl.id)}" data-branch-kind="regional_refinery">＋建区域精炼厂 (650)</button>`}
+                    ${hasFwdDock ? '<span class="v2-pill v2-pill-cyan">✓ 已有前进分船坞</span>' : `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-build-branch="${escapeHtml(pl.id)}" data-branch-kind="forward_shipyard">＋建前进分船坞 (1100)</button>`}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+
+          ${sysAuctions.length > 0 ? `<button type="button" class="v2-btn v2-btn-primary" data-jump-tab="concessions">🏛 本星系有 ${sysAuctions.length} 处矿权挂牌拍卖 → 去竞标</button>` : ''}
+          ${sysConcs.length > 0 ? `<div class="v2-pill v2-pill-good">本星系运营中特许矿权：${sysConcs.length} 处</div>` : ''}
+          ${sysConvoys.length > 0 ? `<div class="v2-pill v2-pill-cyan">途经本星系在途船队：${sysConvoys.length} 支</div>` : ''}
         </div>
       </div>
     `;
   }
 
-  // ==================== TAB 2: ASYNC BLUEPRINT SANDBOX ====================
-  function renderBlueprintsTab(ctx) {
-    const est = estimateBlueprint(bpDraft, ctx.domPrices);
-    const matchingRfqs = ctx.tenders.filter((t) => (t.status === 'open' || t.status === 'corp_quoted') && (t.hull_class || t.spec?.hull_class) === bpDraft.hull_class);
+  // ==================== TAB 2: LIVE ORBITAL SHIPYARD & 4 WORKSHOPS ====================
+  function renderShipyardTab(ctx) {
+    if (!drydockScene) {
+      drydockScene = mountCorpDrydockScene(sceneMountEl, {
+        onUpgradeWorkshop: (wsId) => sendCmd?.({ type: 'upgrade_workshop', workshop_id: wsId }),
+      });
+    }
+    drydockScene.update(ctx);
 
-    stageEl.innerHTML = `
-      <div class="v2-photo-stage" style="min-height:130px">
-        <img class="v2-photo-stage-bg" src="assets/blueprint_hangar_bg.jpg" alt="蓝图设计院">
-        <div class="v2-photo-stage-scrim"></div>
-        <div class="v2-photo-stage-body v2-between">
-          <div>
-            <span class="v2-pill v2-pill-good">⚡ ASYNC LOCAL CAD SANDBOX · 无需暂停时钟自由设计</span>
-            <h2 class="v2-mono" style="margin:6px 0 2px;font-size:20px;color:#e0f2fe">📐 蓝图设计院 · 物理定点冻结与自动化减员</h2>
-            <p style="margin:0;color:#cbd5e1;font-size:12.5px">定型发布时所有工程指标（质量/Δv/装甲/火力/舰员）立即冻结为纯整数；高自动化 Tier 3 最高削减 45% 舰员需求！</p>
+    const bays = Math.max(1, num(ctx.corp.shipyard_bays, 2));
+    const jobs = ctx.shipyardJobs;
+    const wfBp = num(ctx.corp.workforce_eff_bp, 10000);
+    const overtime = Boolean(ctx.corp.overtime_shift);
+
+    const queuedLots = [];
+    for (const c of ctx.procurements) {
+      if (!c.seller_is_player_corp || c.status !== 'active') continue;
+      for (const lot of c.lots || []) {
+        if (lot.status === 'queued') queuedLots.push({ contract: c, lot });
+      }
+    }
+
+    bodyMountEl.innerHTML = `
+      <div class="v2-card" style="margin-top:10px">
+        <div class="v2-between" style="flex-wrap:wrap;gap:10px">
+          <div class="v2-row" style="gap:10px">
+            <div class="v2-stat-box"><span>轨道泊位</span><strong class="v2-cyan">${jobs.length} / ${bays}</strong></div>
+            <div class="v2-stat-box"><span>星球工位充裕度</span><strong class="${wfBp < 8500 ? 'v2-danger' : 'v2-good'}">${fmtBp(wfBp)}</strong></div>
+            <div class="v2-stat-box"><span>自营商船队</span><strong class="v2-cyan">${ctx.corpShips.length} 艘</strong></div>
+            <div class="v2-stat-box"><span>累计交付</span><strong class="v2-good">${num(ctx.corp.total_deliveries)} 艘</strong></div>
+          </div>
+          <div class="v2-row" style="gap:8px">
+            <button type="button" class="v2-btn v2-btn-sm ${overtime ? 'v2-btn-amber' : ''}" data-toggle-shift="${!overtime}">
+              ${overtime ? '🔥 双班赶工中 (+60%工时 / +45%薪资)' : '⏱ 切换双班赶工 (+60%工时)'}
+            </button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-cmd="expand_shipyard_bay">＋ 扩建轨道泊位 (1200 Capex)</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-reopen-tut>🎓 总师教学</button>
           </div>
         </div>
       </div>
 
-      <div class="v2-split-main">
-        <!-- Left: Interactive Drafting Controls -->
-        <form class="v2-card" data-form-blueprint>
-          <div class="v2-card-title"><span>1. 船体、组件等级与工艺配方配置</span></div>
-          <div class="v2-field" style="margin-bottom:12px">
-            <label>蓝图代号</label>
-            <input class="v2-input v2-mono" name="name" data-bp-field="name" value="${escapeHtml(bpDraft.name)}" required>
+      <div class="v2-grid-2">
+        <!-- Left: Drydock Launchpad -->
+        <div class="v2-card">
+          <div class="v2-card-title">
+            <span>🚀 轨道船坞排产台（预制 L2 部件最多省 35% 工时！）</span>
           </div>
 
-          <div class="v2-field" style="margin-bottom:12px">
-            <label>舰体级别 (Hull Class)</label>
-            <div class="v2-grid-4" style="grid-template-columns:repeat(auto-fit,minmax(125px,1fr))">
-              ${Object.entries(HULL_SPECS).map(([id, h]) => `
-                <button type="button" class="v2-btn ${bpDraft.hull_class === id ? 'v2-btn-primary' : ''}" style="flex-direction:column;align-items:flex-start;padding:8px 10px" data-bp-hull="${id}">
-                  <span>${h.label.split(' ')[0]}</span>
-                  <small style="font-weight:400;opacity:.75;font-size:10.5px">${h.role}</small>
-                </button>
+          ${queuedLots.length > 0 ? `
+            <div class="v2-col" style="margin-bottom:12px">
+              <div class="v2-mono v2-cyan" style="font-size:11px">待开工国家军购批次 (${queuedLots.length})</div>
+              ${queuedLots.map(({ contract, lot }) => `
+                <div class="v2-between" style="padding:8px 10px;border-radius:6px;background:rgba(56,189,248,0.09);border:1px solid rgba(56,189,248,0.3)">
+                  <div>
+                    <strong class="v2-mono">${escapeHtml(lot.lot_id)}</strong> · ${escapeHtml(hullLabel(contract.hull_class))}
+                    <div class="v2-muted" style="font-size:11px">合同单价 ${fmt(lot.unit_price)} · 交期第 ${contract.deadline_day} 日</div>
+                  </div>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-primary"
+                    data-launch-build="${escapeHtml(contract.blueprint_id || ctx.blueprints[0]?.id || '')}"
+                    data-contract="${escapeHtml(contract.id)}"
+                    data-lot="${escapeHtml(lot.lot_id)}">军购开工</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+
+          <div class="v2-between" style="margin-bottom:8px">
+            <span class="v2-mono v2-muted" style="font-size:11px">企业蓝图排产（民用船可编入自有船队执行跨星系拉矿/驻矿/殖民！）</span>
+            <div class="v2-seg">
+              <button type="button" class="${shipDeployMode === 'export' ? 'is-active' : ''}" data-deploy-mode="export">外贸出口变现</button>
+              <button type="button" class="${shipDeployMode === 'corp_fleet' ? 'is-active' : ''}" data-deploy-mode="corp_fleet">编入自营船队</button>
+            </div>
+          </div>
+
+          <div class="v2-col">
+            ${ctx.blueprints.map((bp) => {
+              const isProto = !bp.prototype_tested && num(bp.built_count) === 0;
+              const canFleet = ['freighter', 'mining', 'colony'].includes(bp.hull_class);
+              const effMode = shipDeployMode === 'corp_fleet' && canFleet ? 'corp_fleet' : 'export';
+              return `
+                <div class="v2-between" style="padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid var(--v2-border)">
+                  <div>
+                    <strong>${escapeHtml(bp.name)}</strong>
+                    <span class="v2-pill" style="margin-left:5px">${escapeHtml(HULL_META[bp.hull_class]?.short || bp.hull_class)}</span>
+                    ${isProto ? '<span class="v2-pill v2-pill-warn" style="margin-left:4px">★首舰试航原型</span>' : `<span class="v2-pill v2-pill-good" style="margin-left:4px">熟练度 ${fmtBp(bp.maturity_bp)}</span>`}
+                    <div class="v2-mono v2-muted" style="font-size:11px">
+                      参考成本 ~${fmt(bp.estimated_cost, 0)} · 工时 ${bp.labor_hours}h · 舰员 ${bp.crew_nominal} · Δv ${bp.delta_v_milli} m/s
+                    </div>
+                  </div>
+                  <button type="button" class="v2-btn v2-btn-sm ${effMode === 'corp_fleet' ? 'v2-btn-amber' : 'v2-btn-primary'}"
+                    data-launch-build="${escapeHtml(bp.id)}"
+                    data-deploy="${effMode}">
+                    ${effMode === 'corp_fleet' ? '造入自营队' : '排产外销'}
+                  </button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- Right: 4-Workshop L1 & L2 Machining + Tooling Improvements -->
+        <div class="v2-col">
+          <div class="v2-card">
+            <div class="v2-card-title">
+              <span>⚙ 四层工业车间排产（L1 精炼工业材 &amp; L2 定型核心部件）</span>
+              <span class="v2-mono">总部矿 ${fmt(ctx.hqRawTotals.get('minerals') || 0, 0)} · 电 ${fmt(ctx.hqRawTotals.get('energy') || 0, 0)} · 合金 ${fmt(ctx.hqRawTotals.get('alloys') || 0, 0)}</span>
+            </div>
+            <form class="v2-row" data-form-factory style="margin-bottom:10px">
+              <select class="v2-select" name="item_id" style="flex:1">
+                <optgroup label="Layer 1 · 多原料精炼工业材">
+                  ${COMMODITY_META.filter((c) => c.factory).map((c) => `<option value="${c.id}" ${factoryItem === c.id ? 'selected' : ''}>${c.name} (${c.recipe})</option>`).join('')}
+                </optgroup>
+                <optgroup label="Layer 2 · 已定型核心子系统 (预制省35%船坞工时)">
+                  ${ctx.certifiedComponents.map((comp) => `<option value="${escapeHtml(comp.id)}" ${factoryItem === comp.id ? 'selected' : ''}>[L2部件] ${escapeHtml(comp.name)} (${escapeHtml(comp.allowed_zone)})</option>`).join('')}
+                </optgroup>
+              </select>
+              <input class="v2-input v2-mono" name="quantity" type="number" min="1" max="50" value="${factoryQty}" style="width:74px">
+              <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">车间排产</button>
+            </form>
+
+            <div class="v2-grid-2" style="gap:8px">
+              ${ctx.workshops.map((w) => `
+                <div style="padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.3);border:1px solid var(--v2-border)" class="v2-between">
+                  <div>
+                    <strong style="font-size:12px">${escapeHtml(w.name)}</strong>
+                    <div class="v2-mono v2-muted" style="font-size:10.5px">Lv.${w.level} · 基准 ${w.base_daily_labor}h/日</div>
+                  </div>
+                  ${w.level < 3 ? `<button type="button" class="v2-btn v2-btn-sm" data-upgrade-ws="${escapeHtml(w.id)}">扩建 (${w.level === 1 ? 550 : 950})</button>` : '<span class="v2-pill v2-pill-good">满级</span>'}
+                </div>
               `).join('')}
             </div>
           </div>
 
-          <div class="v2-grid-2" style="margin-bottom:12px">
-            ${[
-              { key: 'thruster_tier', label: '推进器等级 (Δv & 机动)', hint: '提升比冲与续航 Δv' },
-              { key: 'armor_tier', label: '复合装甲等级 (护甲 & 耐久)', hint: '显著增强耐久但增加干重' },
-              { key: 'weapon_tier', label: '武备火力等级 (输出 & 穿甲)', hint: '拉升单舰火力与穿甲系数' },
-              { key: 'automation_tier', label: '自动化航电 (减员核心!)', hint: '每级 -15% 舰员，消耗超导元件' },
-            ].map((item) => `
-              <div style="padding:10px;border-radius:7px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border)">
-                <div class="v2-between" style="margin-bottom:6px">
-                  <strong style="font-size:12px">${item.label}</strong>
-                  <span class="v2-mono v2-cyan">Tier ${bpDraft[item.key]}</span>
+          <div class="v2-card">
+            <div class="v2-card-title"><span>🔧 轨道工装实用专利改造</span></div>
+            <div class="v2-col" style="gap:8px">
+              ${ctx.toolingCatalog.map((t) => `
+                <div class="v2-between" style="padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border)">
+                  <div>
+                    <strong style="font-size:12.5px;color:#e0f2fe">${escapeHtml(t.name)}</strong>
+                    <div class="v2-muted" style="font-size:11px">${escapeHtml(t.summary)}</div>
+                  </div>
+                  ${t.unlocked ? '<span class="v2-pill v2-pill-good">✓ 已投产</span>' : `
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-unlock-tooling="${escapeHtml(t.id)}">
+                      改造 (${t.cash_cost} + ${t.material_qty}${escapeHtml(resLabel(t.material_id))})
+                    </button>
+                  `}
                 </div>
-                <div class="v2-seg" style="width:100%">
-                  ${[0, 1, 2, 3].map((lv) => `<button type="button" class="${bpDraft[item.key] === lv ? 'is-active' : ''}" data-bp-tier="${item.key}" data-tier-val="${lv}">T${lv}</button>`).join('')}
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==================== TAB 3: PHYSICS LAWS, MATERIALS, PROTOTYPE TEST STAND & PATENTS ====================
+  function renderScienceTab(ctx) {
+    requestComponentPreview();
+    const sci = ctx.science;
+    const laws = toList(sci.physics_laws);
+    const mats = toList(sci.materials);
+    const customComps = ctx.componentsList.filter((c) => !c.is_baseline_gen0);
+    const subMeta = currentProtoSub();
+
+    bodyMountEl.innerHTML = `
+      ${corpHeroHtml({
+        art: CORP_ART.science,
+        kicker: 'FIRST-PRINCIPLES R&D // PHYSICS LAW REGRESSION × MATERIALS GENOME × TEST-STAND PROTOTYPING',
+        title: '🔬 物理定律拟合院与部件台架试车场',
+        desc: '告别传统科技树走格子：投入基础科学与材料科学经费收敛四大宇宙物理定律与材料本构曲线，立项子系统原型机上高能试车台点火实测，用实验残差反哺理论突破并申请帝国技术专利！',
+      })}
+
+      <!-- Science Budget & 4 Physics Laws Regression Curves -->
+      <form class="v2-card" data-form-science-budget>
+        <div class="v2-between" style="flex-wrap:wrap;gap:10px;margin-bottom:10px">
+          <div class="v2-card-title" style="margin:0"><span>1. 基础科学与材料科学月度经费配置（经费 + 台架实验共同决定拟合收敛速度）</span></div>
+          <div class="v2-row" style="gap:10px">
+            <label class="v2-row" style="font-size:12px">基础科学月经费 <input class="v2-input v2-mono" name="basic_budget" type="number" min="0" max="5000" step="20" value="${Math.round(num(sci.basic_monthly_budget, 120))}" style="width:86px"></label>
+            <label class="v2-row" style="font-size:12px">材料科学月经费 <input class="v2-input v2-mono" name="materials_budget" type="number" min="0" max="5000" step="20" value="${Math.round(num(sci.materials_monthly_budget, 120))}" style="width:86px"></label>
+            <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">💾 更新科学经费与权重</button>
+          </div>
+        </div>
+
+        <div class="v2-law-grid">
+          ${laws.map((law, idx) => {
+            const meta = PHYSICS_LAW_META[law.domain] || { color: '#38bdf8', governs: '' };
+            return `
+              <div class="v2-law-card">
+                <div class="v2-between">
+                  <strong style="font-size:12.5px;color:${meta.color}">${escapeHtml(law.label_zh)}</strong>
+                  <span class="v2-pill v2-pill-cyan v2-mono">拟合 ${fmtBp(law.fit_precision_bp)}</span>
                 </div>
-                <small class="v2-muted" style="display:block;margin-top:4px;font-size:11px">${item.hint}</small>
+                ${renderPhysicsLawCurveSvg(law, meta.color)}
+                <div class="v2-between v2-mono" style="font-size:10.5px;color:#94a3b8">
+                  <span>预测谐振甜点 ~${law.estimated_sweet_spot_bp} bp</span>
+                  <span>误差带 ±${fmtBp(law.uncertainty_band_bp)} · 实测 ${law.empirical_test_count} 次</span>
+                </div>
+                <div class="v2-between" style="font-size:11px">
+                  <span class="v2-muted">${escapeHtml(meta.governs)}</span>
+                  <label class="v2-row">权重% <input class="v2-input v2-mono" name="pw_${idx}" type="number" min="5" max="85" value="${Math.round(num(law.allocated_weight_bp, 2500) / 100)}" style="width:54px;padding:3px 6px"></label>
+                </div>
               </div>
-            `).join('')}
-          </div>
+            `;
+          }).join('')}
+        </div>
 
-          <div class="v2-field" style="margin-bottom:14px">
-            <label>精密制造工艺配方 (Process Recipe)</label>
-            <div class="v2-grid-4">
-              ${PROCESS_RECIPES.map((pr) => `
-                <button type="button" class="v2-btn ${bpDraft.process_id === pr.id ? 'v2-btn-primary' : ''}" style="flex-direction:column;padding:8px" data-bp-proc="${pr.id}">
-                  <span>${pr.label}</span>
-                  <small class="v2-mono" style="font-size:10px;opacity:.8">${pr.tag}</small>
-                </button>
-              `).join('')}
+        <!-- 4 Material Families -->
+        <div class="v2-grid-4" style="margin-top:12px">
+          ${mats.map((m, idx) => {
+            const meta = MATERIAL_META[m.family] || { color: '#34d399', unlocks: '' };
+            return `
+              <div style="padding:10px;border-radius:8px;background:rgba(0,0,0,0.32);border:1px solid rgba(148,163,184,0.2)">
+                <div class="v2-between">
+                  <strong style="font-size:12px;color:${meta.color}">${escapeHtml(m.label_zh)}</strong>
+                  <span class="v2-pill v2-pill-good">Mk.${m.grade_unlocked} · ${fmtBp(m.characterization_bp)}</span>
+                </div>
+                <div class="v2-bar" style="margin:6px 0"><div class="v2-bar-fill is-good" style="width:${Math.round(num(m.characterization_bp) / 100)}%"></div></div>
+                <div class="v2-mono v2-muted" style="font-size:10.5px">耐受安全强度上限 ~${m.estimated_safe_intensity_bp} bp · 试样:${escapeHtml(resLabel(m.feed_resource))}</div>
+                <div class="v2-between" style="font-size:10.5px;margin-top:4px">
+                  <span class="v2-muted">${escapeHtml(meta.unlocks)}</span>
+                  <label class="v2-row">权重% <input class="v2-input v2-mono" name="mw_${idx}" type="number" min="5" max="85" value="${Math.round(num(m.allocated_weight_bp, 2500) / 100)}" style="width:50px;padding:2px 5px"></label>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </form>
+
+      <!-- Component Prototype Workbench & Active Test-Stand Prototypes -->
+      <div class="v2-split-main">
+        <form class="v2-card" data-form-proto-design>
+          <div class="v2-card-title"><span>2. 部件级原型机设计工作台（设计 → 上台架试车 → 调谐迭代 → 定型）</span></div>
+          <div class="v2-form-grid">
+            <div class="v2-field">
+              <label>新一代部件代号</label>
+              <input class="v2-input v2-mono" name="proto_name" data-proto-name value="${escapeHtml(protoDraft.name)}" required>
+            </div>
+            <div class="v2-field">
+              <label>子系统构型 (6 大类 18 种工程构型)</label>
+              <select class="v2-select" data-proto-subtype>
+                ${COMPONENT_SUBTYPES.map((s, i) => `<option value="${i}" ${protoDraft.subtypeIdx === i ? 'selected' : ''}>[${s.zone}] ${s.label}</option>`).join('')}
+              </select>
+            </div>
+            <div class="v2-field">
+              <label>核心结构/功能材料系</label>
+              <select class="v2-select" data-proto-mat>
+                ${Object.entries(MATERIAL_META).map(([id, m]) => `<option value="${id}" ${protoDraft.material_family === id ? 'selected' : ''}>${m.name}</option>`).join('')}
+              </select>
+            </div>
+            <div class="v2-field">
+              <label>制造工艺（高阶工艺由材料表征解锁）</label>
+              <select class="v2-select" data-proto-proc>
+                ${PROCESS_META.map((p) => {
+                  const ok = ctx.unlockedProcesses.has(p.id);
+                  return `<option value="${p.id}" ${protoDraft.process_id === p.id ? 'selected' : ''} ${!ok ? 'disabled' : ''}>${ok ? '✓ ' : '🔒 '}${p.label} (${ok ? p.tag : p.req})</option>`;
+                }).join('')}
+              </select>
             </div>
           </div>
+
+          <div class="v2-grid-2" style="margin:12px 0">
+            <div style="padding:10px;border-radius:7px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border)">
+              <div class="v2-between" style="font-size:12px">
+                <strong>运行能量/室压强度 (Intensity)</strong>
+                <span class="v2-mono v2-warn">${protoDraft.intensity_bp} bp</span>
+              </div>
+              <input type="range" min="2500" max="9800" step="100" value="${protoDraft.intensity_bp}" data-proto-intensity style="width:100%;margin:6px 0">
+              <small class="v2-muted">拉高强度大幅提升输出，但若超过当前材料耐受安全线（~${compPreview?.estimated_safe_intensity_bp || 5800} bp）将触发热蠕变与可靠度暴跌！</small>
+            </div>
+
+            <div style="padding:10px;border-radius:7px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border)">
+              <div class="v2-between" style="font-size:12px">
+                <strong>几何/场谐振调谐参数 (Tuning)</strong>
+                <span class="v2-mono v2-cyan">${protoDraft.tuning_bp} bp</span>
+              </div>
+              <input type="range" min="2000" max="9500" step="100" value="${protoDraft.tuning_bp}" data-proto-tuning style="width:100%;margin:6px 0">
+              <small class="v2-muted">对准物理定律最佳谐振甜点（当前理论估计 ~${compPreview?.estimated_sweet_spot_bp || 6000} bp）可激发 +17% 额外效率！</small>
+            </div>
+          </div>
+
+          ${compPreview ? `
+            <div style="padding:10px 12px;border-radius:8px;background:rgba(14,35,56,0.55);border:1px solid rgba(56,189,248,0.32);margin-bottom:12px">
+              <div class="v2-between" style="font-size:12px;margin-bottom:6px">
+                <strong class="v2-cyan">⚡ Rust 理论预测指标（受当前定律误差带 ±${fmtBp(compPreview.uncertainty_band_bp)} 约束）</strong>
+                <span class="v2-mono">预计创新指数 <b>${(num(compPreview.predicted_specs?.innovation_score_bp) / 10000).toFixed(2)}x</b></span>
+              </div>
+              <div class="v2-row v2-mono" style="font-size:11.5px;color:#e2e8f0;gap:12px">
+                <span>质量 ${fmt(num(compPreview.predicted_specs?.mass_milli) / 1000, 1)}t</span>
+                ${compPreview.predicted_specs?.thrust_milli > 0 ? `<span>推力 ${fmt(compPreview.predicted_specs.thrust_milli / 1000, 0)}kN · Isp ${fmt(compPreview.predicted_specs.isp_milli / 1000, 1)}</span>` : ''}
+                ${compPreview.predicted_specs?.power_gen_milli > 0 ? `<span class="v2-good">发电 +${fmt(compPreview.predicted_specs.power_gen_milli / 1000, 1)}MW</span>` : ''}
+                ${compPreview.predicted_specs?.power_draw_milli > 0 ? `<span>耗电 ${fmt(compPreview.predicted_specs.power_draw_milli / 1000, 1)}MW</span>` : ''}
+                ${compPreview.predicted_specs?.heat_diss_milli > 0 ? `<span class="v2-cyan">散热 +${fmt(compPreview.predicted_specs.heat_diss_milli / 1000, 1)}MW</span>` : `<span>产热 ${fmt(num(compPreview.predicted_specs?.heat_gen_milli) / 1000, 1)}MW</span>`}
+                ${compPreview.predicted_specs?.firepower_milli > 0 ? `<span class="v2-warn">火力 ${fmt(compPreview.predicted_specs.firepower_milli / 1000, 1)} · 穿甲 ${fmt(compPreview.predicted_specs.penetration_milli / 1000, 1)}</span>` : ''}
+                ${compPreview.predicted_specs?.crew_reduction_bp > 0 ? `<span class="v2-good">减员 -${fmtBp(compPreview.predicted_specs.crew_reduction_bp)}</span>` : ''}
+                <span>预计可靠 ${fmtBp(compPreview.predicted_specs?.reliability_bp)}</span>
+              </div>
+            </div>
+          ` : ''}
 
           <div class="v2-between">
-            <span class="v2-muted" style="font-size:12px">所有参数提交后端后将以纯整数定点冻结，供投标与排产使用。</span>
-            <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg">💾 定型发布蓝图 (SaveBlueprint)</button>
+            <span class="v2-muted" style="font-size:11.5px">安装分区：<b class="v2-mono">${escapeHtml(subMeta.zone)}</b> · 立项后送上台架点火试车（55 贸易额 + 少量试件）</span>
+            <button type="submit" class="v2-btn v2-btn-primary">🧪 立项建造原型机</button>
           </div>
         </form>
 
-        <!-- Right: Live CAD Telemetry Preview -->
-        <div class="v2-col">
-          <div class="v2-blueprint-preview-box">
-            ${hullBlueprintSvg(bpDraft.hull_class, bpDraft, false)}
-            <div class="v2-stat-grid">
-              <div class="v2-stat-box"><span>干重 / 湿重</span><strong>${est.dryMass} / ${est.wetMass}t</strong></div>
-              <div class="v2-stat-box"><span>估算 Δv</span><strong class="v2-cyan">${est.deltaV} m/s</strong></div>
-              <div class="v2-stat-box"><span>装甲 / 耐久</span><strong>${est.armor} / ${est.maxHp}</strong></div>
-              <div class="v2-stat-box"><span>火力 / 穿甲</span><strong class="v2-warn">${est.firepower} / ${est.penetration}</strong></div>
-              <div class="v2-stat-box"><span>工程可靠度</span><strong class="v2-good">${fmtBp(est.reliabilityBp)}</strong></div>
-              <div class="v2-stat-box"><span>满编 / 最低舰员</span><strong class="v2-cyan">${est.crewNominal} / ${est.crewMin} 人</strong></div>
-              <div class="v2-stat-box"><span>自动化减员</span><strong class="v2-good">-${est.autoReductionPct}%</strong></div>
-              <div class="v2-stat-box"><span>预估造价 / 工时</span><strong class="v2-warn">${fmt(est.estimatedCost)} · ${est.laborHours}h</strong></div>
-            </div>
-            <div style="font-size:11.5px;padding-top:6px;border-top:1px solid rgba(56,189,248,0.2)">
-              <span class="v2-muted">估算 BOM：</span>
-              <span class="v2-mono">合金 ${est.bom.alloys} · 复材 ${est.bom.composites} · 超导 ${est.bom.superconductors} · 装甲板 ${est.bom.armor_plate} · 日补给 ${est.supplyPerDay}</span>
-            </div>
-          </div>
-
-          ${matchingRfqs.length > 0 ? `
-            <div class="v2-card">
-              <div class="v2-card-title"><span>✓ 同级领主招标达标校验</span></div>
-              ${matchingRfqs.map((r) => {
-                const minArm = num(r.min_armor_milli ?? r.spec?.min_armor_milli);
-                const minFire = num(r.min_firepower_milli ?? r.spec?.min_firepower_milli);
-                const minDv = num(r.min_delta_v_milli ?? r.spec?.min_delta_v_milli);
-                const maxCrew = num(r.max_crew_nominal ?? r.spec?.max_crew_nominal, 999);
-                const okArm = est.armor * 1000 >= minArm;
-                const okFire = est.firepower * 1000 >= minFire;
-                const okDv = est.deltaV >= minDv;
-                const okCrew = est.crewNominal <= maxCrew;
+        <!-- Right: Active Prototypes & Test-Stand Firing Telemetry -->
+        <div class="v2-card">
+          <div class="v2-card-title"><span>🔥 自研部件原型机与台架实测队列 (${customComps.length} 款)</span></div>
+          ${customComps.length === 0 ? '<div class="v2-empty">尚未立项自定义部件原型机。在左侧调整运行强度与调谐参数后点击「立项建造原型机」，即可点火试车突破初代标准件极限！</div>' : `
+            <div class="v2-col">
+              ${[...customComps].reverse().map((c) => {
+                const stKey = typeof c.stage === 'string' ? c.stage : c.stage?.state || 'draft';
+                const stMeta = STAGE_ZH[stKey] || STAGE_ZH.draft;
+                const specs = c.measured_specs || c.predicted_specs || {};
+                const rep = c.last_report;
+                const canPatent = stKey === 'certified' && !c.patent_id && num(specs.innovation_score_bp) >= 10600;
                 return `
-                  <div style="font-size:12px;padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.26);margin-bottom:6px">
-                    <strong>${escapeHtml(r.title)}</strong>
-                    <div class="v2-row" style="margin-top:4px;font-size:11px">
-                      <span class="v2-pill ${okArm ? 'v2-pill-good' : 'v2-pill-danger'}">${okArm ? '✓' : '✗'} 装甲</span>
-                      <span class="v2-pill ${okFire ? 'v2-pill-good' : 'v2-pill-danger'}">${okFire ? '✓' : '✗'} 火力</span>
-                      <span class="v2-pill ${okDv ? 'v2-pill-good' : 'v2-pill-danger'}">${okDv ? '✓' : '✗'} Δv</span>
-                      <span class="v2-pill ${okCrew ? 'v2-pill-good' : 'v2-pill-danger'}">${okCrew ? '✓' : '✗'} 舰员≤${maxCrew}</span>
+                  <div class="v2-bay-card">
+                    <div class="v2-between">
+                      <div>
+                        <strong style="color:#e0f2fe">${escapeHtml(c.name)}</strong>
+                        <span class="v2-mono v2-muted" style="font-size:11px;margin-left:5px">Rev.${c.revision} · [${escapeHtml(c.allowed_zone)}]</span>
+                      </div>
+                      <span class="v2-pill ${stMeta.cls}">${stMeta.label}${stKey === 'bench_testing' && c.stage?.days_left ? ` (剩${c.stage.days_left}日)` : ''}</span>
+                    </div>
+                    <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
+                      强度 ${c.intensity_bp} bp · 调谐 ${c.tuning_bp} bp · 实测拟合 ${fmtBp(c.empirical_fit_bp)} · 创新指数 <b class="v2-cyan">${(num(specs.innovation_score_bp) / 10000).toFixed(2)}x</b> · 可靠 ${fmtBp(specs.reliability_bp)}
+                    </div>
+                    ${rep ? `
+                      <div style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.35);font-size:11.5px;border-left:3px solid ${rep.certified ? '#34d399' : '#f59e0b'}">
+                        <div><b>台架遥测 (第${rep.day}日 · 定律+${rep.law_fit_gain_bp}bp / 材料+${rep.material_fit_gain_bp}bp)：</b>${escapeHtml(rep.tuning_hint)}</div>
+                        ${rep.failure_mode ? `<div style="color:#fca5a5;margin-top:3px">⚠ ${escapeHtml(rep.failure_mode)}</div>` : '<div class="v2-good" style="margin-top:3px">✓ 各项热力与疲劳指标通过定型考核，已准入蓝图设计院与 L2 总装线！</div>'}
+                      </div>
+                    ` : ''}
+                    <div class="v2-between" style="gap:6px;flex-wrap:wrap">
+                      ${stKey === 'draft' || stKey === 'needs_iteration' ? `
+                        <div class="v2-row" style="gap:5px;flex:1">
+                          <input class="v2-input v2-mono" type="number" min="2500" max="9800" step="100" value="${c.intensity_bp}" data-iter-int="${escapeHtml(c.id)}" style="width:74px" title="调整运行强度 bp">
+                          <input class="v2-input v2-mono" type="number" min="2000" max="9500" step="100" value="${c.tuning_bp}" data-iter-tune="${escapeHtml(c.id)}" style="width:74px" title="调整几何调谐 bp">
+                          <button type="button" class="v2-btn v2-btn-sm" data-iterate-comp="${escapeHtml(c.id)}">保存改型 Rev.${c.revision + 1}</button>
+                        </div>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-bench-test="${escapeHtml(c.id)}">🔥 点火台架试车 (55)</button>
+                      ` : ''}
+                      ${canPatent ? `
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-file-patent="component" data-pat-target="${escapeHtml(c.id)}" data-pat-policy="open_license">📜 申请开放授权专利 (收版税)</button>
+                        <button type="button" class="v2-btn v2-btn-sm" data-file-patent="component" data-pat-target="${escapeHtml(c.id)}" data-pat-policy="proprietary_monopoly">🔒 申请独占保密专利</button>
+                      ` : ''}
+                      ${c.patent_id ? `<span class="v2-pill v2-pill-good">已获专利 ${escapeHtml(c.patent_id)}</span>` : ''}
                     </div>
                   </div>
                 `;
               }).join('')}
             </div>
-          ` : ''}
+          `}
         </div>
       </div>
 
-      <!-- Saved Blueprint Library -->
+      <!-- Imperial Patent Registry & Licensing Royalties -->
       <div class="v2-card">
-        <div class="v2-card-title"><span>📚 已定型冻结蓝图库 (${ctx.blueprints.length} 款)</span></div>
-        ${ctx.blueprints.length === 0 ? '<div class="v2-empty">尚未定型任何蓝图。请在上方点击「定型发布蓝图」。</div>' : `
+        <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+          <div class="v2-card-title" style="margin:0"><span>📜 帝国专利组合与技术授权战略 (${ctx.patents.length} 项 · NPC 技术扩散 +${fmtBp(sci.npc_tech_diffusion_bp)})</span></div>
+          <div class="v2-row" style="gap:6px">
+            ${['proc_precision_light', 'proc_mil_spec', 'proc_cryo_thermal']
+              .filter((pid) => ctx.unlockedProcesses.has(pid) && !ctx.patents.some((p) => p.target_id === pid))
+              .map((pid) => {
+                const pm = PROCESS_META.find((x) => x.id === pid);
+                return `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-file-patent="process" data-pat-target="${pid}" data-pat-policy="open_license">＋ 申请「${pm?.label || pid}」工艺专利 (120)</button>`;
+              }).join('')}
+          </div>
+        </div>
+        ${ctx.patents.length === 0 ? '<div class="v2-empty">尚未注册技术专利。当自研部件创新指数 ≥1.06x 定型、解锁高阶材料工艺或完成新船首航后，即可申请专利：选择「开放授权」每月向星区 NPC 船厂收取稳定版税，或选择「独占保密」锁死技术代差！</div>' : `
           <div class="v2-grid-3">
-            ${ctx.blueprints.map((bp) => `
-              <div class="v2-bay-card">
-                <div class="v2-between">
-                  <strong style="color:#e0f2fe">${escapeHtml(bp.name)}</strong>
-                  <span class="v2-pill v2-pill-cyan">${escapeHtml(bp.hull_class)}</span>
+            ${ctx.patents.map((p) => {
+              const isOpen = p.policy === 'open_license';
+              return `
+                <div class="v2-bay-card">
+                  <div class="v2-between">
+                    <strong>${escapeHtml(p.title)}</strong>
+                    <span class="v2-pill ${isOpen ? 'v2-pill-good' : 'v2-pill-purple'}">${isOpen ? '开放授权收版税' : '核心保密垄断'}</span>
+                  </div>
+                  <div class="v2-mono" style="font-size:11.5px">
+                    创新度 ${(num(p.innovation_score_bp) / 10000).toFixed(2)}x · 月版税 <b class="v2-good">+${fmt(p.monthly_royalty_est, 1)}</b> · 累计已收 <b>${fmt(p.total_royalties_earned, 1)}</b>
+                  </div>
+                  <div class="v2-row" style="justify-content:flex-end">
+                    <button type="button" class="v2-btn v2-btn-sm" data-toggle-patent="${escapeHtml(p.id)}" data-next-policy="${isOpen ? 'proprietary_monopoly' : 'open_license'}">
+                      切换为${isOpen ? '独占保密' : '开放授权'}
+                    </button>
+                  </div>
                 </div>
-                ${hullBlueprintSvg(bp.hull_class, bp, true)}
-                <div class="v2-mono" style="font-size:11.5px;color:#cbd5e1">
-                  装甲 ${fmt(num(bp.armor_milli ?? bp.specs?.armor_milli) / 1000, 1)} · 火力 ${fmt(num(bp.firepower_milli ?? bp.specs?.firepower_milli) / 1000, 1)} · Δv ${fmt(num(bp.delta_v_milli ?? bp.specs?.delta_v_milli) / 1000, 2)}k<br>
-                  满编 ${bp.crew_nominal ?? bp.specs?.crew_nominal} 人 · 可靠 ${fmtBp(bp.reliability_bp ?? bp.specs?.reliability_bp)} · 已建 ${num(bp.built_count)} 艘
-                </div>
-                <div class="v2-between" style="padding-top:6px;border-top:1px solid var(--v2-border)">
-                  <span class="v2-mono v2-warn">成本 ~${fmt(bp.estimated_cost ?? bp.specs?.estimated_cost)}</span>
-                  <button type="button" class="v2-btn v2-btn-sm" data-launch-build="${escapeHtml(bp.id)}">直接排产</button>
-                </div>
-              </div>
-            `).join('')}
+              `;
+            }).join('')}
           </div>
         `}
       </div>
     `;
   }
 
-  // ==================== TAB 3: ORDERS, RFQs & HOUSE DEALS ====================
+  // ==================== TAB 4: MODULAR SLOT-BASED BLUEPRINT CAD ====================
+  function renderBlueprintsTab(ctx) {
+    requestBlueprintPreview();
+    const specs = bpPreviewSpecs;
+    const layout = specs?.hull_layout || ctx.hullLayouts?.[bpDraft.hull_class] || [];
+    const activeSlot = layout.find((s) => s.slot_id === bpDraft.selected_slot_id) || layout[0] || null;
+    if (activeSlot && bpDraft.selected_slot_id !== activeSlot.slot_id) {
+      bpDraft.selected_slot_id = activeSlot.slot_id;
+    }
+    const curSlotMap = new Map((bpDraft.slots || []).map((s) => [s.slot_id, s.component_id]));
+    const curCompId = activeSlot ? curSlotMap.get(activeSlot.slot_id) || '' : '';
+    const compatibleComps = activeSlot
+      ? ctx.certifiedComponents.filter((c) => c.allowed_zone === activeSlot.zone)
+      : [];
+
+    const matchingRfqs = ctx.tenders.filter(
+      (t) => (t.status === 'open' || t.status === 'corp_quoted') && (t.hull_class || t.spec?.hull_class) === bpDraft.hull_class,
+    );
+
+    const pwrOk = specs ? num(specs.power_gen_milli) >= num(specs.power_draw_milli) : true;
+    const thmOk = specs ? num(specs.heat_diss_milli) >= num(specs.heat_gen_milli) : true;
+    const masOk = specs ? num(specs.wet_mass_milli) <= num(specs.max_structural_mass_milli) : true;
+
+    bodyMountEl.innerHTML = `
+      ${corpHeroHtml({
+        art: CORP_ART.blueprints,
+        kicker: 'MODULAR SPACECRAFT CAD // SLOT TOPOLOGY × POWER/THERMAL/MASS BALANCE × SERIES MATURITY',
+        title: '📐 模块化舰船蓝图设计院（槽位级硬物理总装）',
+        desc: '点击剖面图任意槽位换装定型自研部件，严格平衡反应堆发电、外壁辐射散热与龙骨结构承重；新蓝图首艘下水执行整舰耦合试航反哺物理定律，后续量产最高降低 22% 船坞工时！',
+      })}
+
+      <div class="v2-split-main">
+        <!-- Left: Hull Picker, Interactive Slot Cross-Section & Component Selector -->
+        <form class="v2-card" data-form-blueprint>
+          <div class="v2-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <div class="v2-card-title" style="margin:0"><span>1. 舰体骨架、总师一键配装与槽位精调</span></div>
+            <div class="v2-row" style="gap:5px">
+              <button type="button" class="v2-btn v2-btn-sm" data-bp-preset="standard">⚡ 智能均衡配装</button>
+              <button type="button" class="v2-btn v2-btn-sm" data-bp-preset="heavy_armor">🛡 重甲决战配装</button>
+              <button type="button" class="v2-btn v2-btn-sm" data-bp-preset="high_auto">🤖 高自动减员配装</button>
+            </div>
+          </div>
+
+          <div class="v2-form-grid" style="margin-bottom:10px">
+            <div class="v2-field">
+              <label>蓝图型号名称</label>
+              <input class="v2-input v2-mono" name="name" data-bp-field="name" value="${escapeHtml(bpDraft.name)}" required>
+            </div>
+            <div class="v2-field">
+              <label>整舰龙骨工艺</label>
+              <select class="v2-select" data-bp-proc-sel>
+                ${PROCESS_META.map((p) => {
+                  const ok = ctx.unlockedProcesses.has(p.id);
+                  return `<option value="${p.id}" ${bpDraft.process_id === p.id ? 'selected' : ''} ${!ok ? 'disabled' : ''}>${ok ? '✓ ' : '🔒 '}${p.label} (${ok ? p.tag : p.req})</option>`;
+                }).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="v2-grid-4" style="grid-template-columns:repeat(auto-fit,minmax(108px,1fr));margin-bottom:12px">
+            ${Object.entries(HULL_META).map(([id, h]) => `
+              <button type="button" class="v2-btn ${bpDraft.hull_class === id ? 'v2-btn-primary' : ''}" style="flex-direction:column;align-items:flex-start;padding:7px 9px" data-bp-hull="${id}">
+                <span>${h.short}</span>
+                <small style="font-weight:400;opacity:.75;font-size:10px">${h.role}</small>
+              </button>
+            `).join('')}
+          </div>
+
+          <!-- Interactive SVG Slot Cross-Section -->
+          <div class="v2-cad-wrap" style="margin-bottom:12px">
+            ${renderInteractiveHullCadSvg({
+              hullClass: bpDraft.hull_class,
+              hullLayout: layout,
+              slots: bpDraft.slots || [],
+              componentsMap: ctx.componentsMap,
+              selectedSlotId: bpDraft.selected_slot_id,
+              processId: bpDraft.process_id,
+            })}
+          </div>
+
+          ${activeSlot ? `
+            <div style="padding:10px 12px;border-radius:8px;background:rgba(0,0,0,0.32);border:1px solid rgba(56,189,248,0.28);margin-bottom:12px">
+              <div class="v2-between" style="margin-bottom:6px">
+                <strong style="font-size:12.5px;color:#7dd3fc">当前选中槽位：${escapeHtml(activeSlot.label)} (<span class="v2-mono">${escapeHtml(activeSlot.zone)}</span>)</strong>
+                <span class="v2-muted" style="font-size:11px">兼容已定型部件 ${compatibleComps.length} 款</span>
+              </div>
+              <select class="v2-select" data-slot-comp-picker="${escapeHtml(activeSlot.slot_id)}">
+                ${compatibleComps.map((c) => {
+                  const sp = c.measured_specs || c.predicted_specs || {};
+                  return `<option value="${escapeHtml(c.id)}" ${c.id === curCompId ? 'selected' : ''}>${c.is_baseline_gen0 ? '[标准] ' : '★[自研] '}${escapeHtml(c.name)} (创新${(num(sp.innovation_score_bp) / 10000).toFixed(2)}x · 质量${fmt(num(sp.mass_milli) / 1000, 0)}t · 可靠${fmtBp(sp.reliability_bp)})</option>`;
+                }).join('')}
+              </select>
+            </div>
+          ` : ''}
+
+          <div class="v2-between">
+            <span class="v2-muted" style="font-size:11.5px">定型后参数纯整数比特级冻结，首艘入坞自动执行整舰试航。</span>
+            <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg" ${specs && specs.valid === false ? 'disabled' : ''}>💾 定型发布蓝图 (SaveBlueprint)</button>
+          </div>
+        </form>
+
+        <!-- Right: Hard Physics Balance Telemetry -->
+        <div class="v2-col">
+          <div class="v2-card" data-rust-bp-preview>
+            <div class="v2-card-title"><span>⚡ Rust 纯整数五维物理校验遥测</span></div>
+            ${specs ? `
+              ${specs.valid === false && Array.isArray(specs.validation_errors) ? `
+                <div class="v2-contraband-banner" style="margin-bottom:10px">
+                  <strong>🚨 物理工程硬约束拦截（必须修正后方可定型）：</strong>
+                  <ul style="margin:4px 0 0 18px;padding:0;font-size:11.5px">
+                    ${specs.validation_errors.map((e) => `<li>${escapeHtml(e)}</li>`).join('')}
+                  </ul>
+                </div>
+              ` : '<div class="v2-pill v2-pill-good" style="margin-bottom:10px">✓ 发电平衡、辐射散热与龙骨结构承重全部通过硬物理校验</div>'}
+
+              <div class="v2-meter-row" style="margin-bottom:10px">
+                <div class="v2-meter-card ${pwrOk ? 'is-ok' : 'is-bad'}">
+                  <div class="v2-muted" style="font-size:10.5px">⚡ 反应堆发电 / 功耗</div>
+                  <strong class="v2-mono ${pwrOk ? 'v2-good' : 'v2-danger'}">${fmt(num(specs.power_gen_milli) / 1000, 1)} / ${fmt(num(specs.power_draw_milli) / 1000, 1)} MW</strong>
+                </div>
+                <div class="v2-meter-card ${thmOk ? 'is-ok' : 'is-bad'}">
+                  <div class="v2-muted" style="font-size:10.5px">🌡 外壁散热 / 满载产热</div>
+                  <strong class="v2-mono ${thmOk ? 'v2-cyan' : 'v2-danger'}">${fmt(num(specs.heat_diss_milli) / 1000, 1)} / ${fmt(num(specs.heat_gen_milli) / 1000, 1)} MW</strong>
+                </div>
+                <div class="v2-meter-card ${masOk ? 'is-ok' : 'is-bad'}">
+                  <div class="v2-muted" style="font-size:10.5px">🏗 满载湿重 / 承重上限</div>
+                  <strong class="v2-mono ${masOk ? '' : 'v2-danger'}">${fmt(num(specs.wet_mass_milli) / 1000, 0)} / ${fmt(num(specs.max_structural_mass_milli) / 1000, 0)} t</strong>
+                </div>
+              </div>
+
+              <div class="v2-stat-grid">
+                <div class="v2-stat-box"><span>齐氏航程 Δv</span><strong class="v2-cyan" data-spec-dv>${num(specs.delta_v_milli)} m/s</strong></div>
+                <div class="v2-stat-box"><span>加速度</span><strong class="v2-mono">${fmt(num(specs.accel_milli) / 1000, 2)} g</strong></div>
+                <div class="v2-stat-box"><span>装甲 / 耐久</span><strong data-spec-armor>${fmt(num(specs.armor_milli) / 1000, 1)} / ${fmt(num(specs.max_hp_milli) / 1000, 0)}</strong></div>
+                <div class="v2-stat-box"><span>火力 / 穿甲 (${escapeHtml(specs.weapon_doctrine || 'std')})</span><strong class="v2-warn" data-spec-fire>${fmt(num(specs.firepower_milli) / 1000, 1)} / ${fmt(num(specs.penetration_milli) / 1000, 1)}</strong></div>
+                <div class="v2-stat-box"><span>满编 / 最低舰员 (-${fmtBp(specs.automation_bp)})</span><strong class="v2-good" data-spec-crew>${specs.crew_nominal} / ${specs.crew_min} 人</strong></div>
+                <div class="v2-stat-box"><span>可靠度 / 工时 / 造价</span><strong class="v2-warn" data-spec-cost>${fmtBp(specs.reliability_bp)} · ${specs.labor_hours}h · ~${fmt(specs.estimated_cost, 0)}</strong></div>
+              </div>
+
+              <div style="font-size:11.5px;margin-top:8px;padding-top:8px;border-top:1px solid rgba(56,189,248,0.2)">
+                <div><span class="v2-muted">L2 子系统清单：</span><span class="v2-mono v2-cyan">${Object.entries(specs.part_bom || {}).map(([cid, cnt]) => `${ctx.componentsMap.get(cid)?.name || cid} ×${cnt}`).join(' · ') || '标准集成'}</span></div>
+                <div style="margin-top:3px"><span class="v2-muted">折算 L1 总物料：</span><span class="v2-mono">${Object.entries(specs.material_bom || {}).map(([k, v]) => `${resLabel(k)} ${fmt(v, 1)}`).join(' · ')}</span></div>
+              </div>
+            ` : `<div class="v2-empty">${bpPreviewError ? escapeHtml(bpPreviewError) : '⏳ 正在请求 Rust 内核模块化槽位物理验算...'}</div>`}
+          </div>
+
+          ${matchingRfqs.length > 0 && specs ? `
+            <div class="v2-card">
+              <div class="v2-card-title"><span>✓ 同舰体领主招标书指标即时对标</span></div>
+              ${matchingRfqs.map((r) => {
+                const okArm = num(specs.armor_milli) >= num(r.min_armor_milli);
+                const okFire = num(specs.firepower_milli) >= num(r.min_firepower_milli);
+                const okDv = num(specs.delta_v_milli) >= num(r.min_delta_v_milli);
+                const okCrew = num(r.max_crew_nominal) === 0 || num(specs.crew_nominal) <= num(r.max_crew_nominal);
+                return `
+                  <div style="font-size:12px;padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.26);margin-bottom:6px">
+                    <strong>${escapeHtml(r.title)}</strong>
+                    <div class="v2-row" style="margin-top:4px;font-size:11px">
+                      <span class="v2-pill ${okArm ? 'v2-pill-good' : 'v2-pill-danger'}">装甲≥${fmt(r.min_armor_milli / 1000, 1)}</span>
+                      <span class="v2-pill ${okFire ? 'v2-pill-good' : 'v2-pill-danger'}">火力≥${fmt(r.min_firepower_milli / 1000, 1)}</span>
+                      <span class="v2-pill ${okDv ? 'v2-pill-good' : 'v2-pill-danger'}">Δv≥${r.min_delta_v_milli}</span>
+                      <span class="v2-pill ${okCrew ? 'v2-pill-good' : 'v2-pill-danger'}">舰员≤${r.max_crew_nominal || '不限'}</span>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
+        </div>
+      </div>
+
+      <!-- Saved Blueprint Library with Series Maturity & Platform Patent Button -->
+      <div class="v2-card">
+        <div class="v2-card-title"><span>📚 已冻结舰船蓝图库与量产学习曲线 (${ctx.blueprints.length} 款)</span></div>
+        <div class="v2-grid-3">
+          ${ctx.blueprints.map((bp) => {
+            const canPat = (bp.prototype_tested || num(bp.built_count) > 0) && !bp.patent_id;
+            return `
+              <div class="v2-bay-card">
+                <div class="v2-between">
+                  <strong style="color:#e0f2fe">${escapeHtml(bp.name)}</strong>
+                  <span class="v2-pill v2-pill-cyan">${escapeHtml(HULL_META[bp.hull_class]?.short || bp.hull_class)}</span>
+                </div>
+                <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
+                  装甲 ${fmt(num(bp.armor_milli) / 1000, 1)} · 火力 ${fmt(num(bp.firepower_milli) / 1000, 1)} · Δv ${bp.delta_v_milli} m/s · 舰员 ${bp.crew_nominal}<br>
+                  已建 <b>${num(bp.built_count)}</b> 艘 · ${bp.prototype_tested ? `量产熟练度 <b class="v2-good">${fmtBp(bp.maturity_bp)}</b>` : '<b class="v2-warn">待首舰原型试航</b>'}
+                </div>
+                <div class="v2-between" style="padding-top:6px;border-top:1px solid var(--v2-border)">
+                  <span class="v2-mono v2-warn">~${fmt(bp.estimated_cost, 0)} · ${bp.labor_hours}h</span>
+                  <div class="v2-row" style="gap:5px">
+                    ${canPat ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-file-patent="ship_platform" data-pat-target="${escapeHtml(bp.id)}" data-pat-policy="open_license">申专利</button>` : ''}
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-launch-build="${escapeHtml(bp.id)}">排产</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  // ==================== TAB 5: STATE RFQs, TRUE HOUSE SHIPYARD DEALS & NAVAL OVERHAULS ====================
   function renderOrdersTab(ctx) {
     const openRfqs = ctx.tenders.filter(
-      (t) =>
-        (t.status === 'open' || t.status === 'corp_quoted') &&
-        (!ctx.hostPolityId || !t.buyer_polity || t.buyer_polity === ctx.hostPolityId),
+      (t) => (t.status === 'open' || t.status === 'corp_quoted') && (!ctx.hostPolityId || t.buyer_polity === ctx.hostPolityId),
     );
     const activeProcs = ctx.procurements.filter((p) => p.seller_is_player_corp);
     const armsAllowed = Boolean(ctx.charter?.arms_export);
 
-    stageEl.innerHTML = `
+    bodyMountEl.innerHTML = `
       <div class="v2-section-banner">
         <div>
-          <h2>📋 军购投标中心与世袭贵族商单</h2>
-          <p>领主发标后本公司享有 72 小时优先匹配权（对标可成交 NPC 船厂基准价）；同步对接忠诚贵族的基建/民船长单与抗命贵族的高利灰市军贸！</p>
+          <h2>📋 国家军购投标、贵族实体造船单与战损舰队大修</h2>
+          <p>所有军购与贵族私单均须绑定真实企业蓝图、扣减实体 BOM 并入船坞排产建造；皇家舰队战损回港后可在此承接高毛利入坞大修工单！</p>
         </div>
-        <div class="v2-row">
-          <span class="v2-pill ${armsAllowed ? 'v2-pill-good' : 'v2-pill-danger'}">宪章贵族军售：${armsAllowed ? '允许' : '严禁 (违者面临审计罚没)'}</span>
-        </div>
+        <span class="v2-pill ${armsAllowed ? 'v2-pill-good' : 'v2-pill-danger'}">宪章贵族军售：${armsAllowed ? '合法允许' : '严禁 (违者增走私热度并受审计重罚)'}</span>
       </div>
 
       <!-- Open 72h RFQs -->
@@ -777,37 +1250,34 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
         ${openRfqs.length === 0 ? '<div class="v2-empty">领主当前未发布待报价的军购招标。</div>' : `
           <div class="v2-col">
             ${openRfqs.map((t) => {
-              const hullClass = t.hull_class || t.spec?.hull_class;
-              const qty = t.quantity ?? t.spec?.quantity;
-              const priceCap = t.price_cap_per_ship ?? t.spec?.price_cap_per_ship;
-              const minArm = num(t.min_armor_milli ?? t.spec?.min_armor_milli);
-              const minFire = num(t.min_firepower_milli ?? t.spec?.min_firepower_milli);
-              const minDv = num(t.min_delta_v_milli ?? t.spec?.min_delta_v_milli);
-              const maxCrew = t.max_crew_nominal ?? t.spec?.max_crew_nominal;
-              const npcName = t.npc_anchor_name || t.npc_anchor?.npc_name || '通用厂';
-              const npcPrice = num(t.npc_anchor_unit_price ?? t.npc_anchor?.unit_price, 2000);
-              const matchingBps = ctx.blueprints.filter((b) => b.hull_class === hullClass);
-              const defaultBid = Math.round(Math.min(num(priceCap, npcPrice), npcPrice * 0.96));
+              const hullClass = t.hull_class;
+              const npcPrice = num(t.npc_anchor_unit_price, 2000);
+              const matchingBps = ctx.blueprints
+                .filter((b) => b.hull_class === hullClass)
+                .map((b) => ({ bp: b, ok: bpMeetsTender(b, t) }))
+                .sort((a, b) => Number(b.ok) - Number(a.ok));
+              const selectedBpId = t.corp_quote_blueprint_id || matchingBps.find((x) => x.ok)?.bp.id || matchingBps[0]?.bp.id || '';
+              const defaultBid = Math.round(Math.min(num(t.price_cap_per_ship, npcPrice), npcPrice * 0.96));
               const matchLeft = Math.max(0, num(t.matching_deadline_day) - ctx.day);
               return `
                 <form class="v2-bay-card" data-form-quote="${escapeHtml(t.id)}">
                   <div class="v2-between">
                     <div>
                       <strong style="font-size:14.5px;color:#7dd3fc">${escapeHtml(t.title)}</strong>
-                      <span class="v2-pill v2-pill-cyan" style="margin-left:6px">${escapeHtml(hullClass)} × ${qty}</span>
-                      <span class="v2-pill" style="margin-left:4px">限价 ${fmt(priceCap)}/艘</span>
+                      <span class="v2-pill v2-pill-cyan" style="margin-left:6px">${escapeHtml(hullLabel(hullClass))} × ${t.quantity}</span>
+                      <span class="v2-pill" style="margin-left:4px">限价 ${fmt(t.price_cap_per_ship)}/艘</span>
                     </div>
                     <span class="v2-pill ${matchLeft > 0 ? 'v2-pill-warn' : 'v2-pill-danger'}">匹配窗口剩 ${matchLeft} 日</span>
                   </div>
                   <div class="v2-row v2-mono" style="font-size:11.5px;color:#cbd5e1">
-                    <span>指标：装甲≥${fmt(minArm / 1000, 1)} · 火力≥${fmt(minFire / 1000, 1)} · Δv≥${fmt(minDv / 1000, 2)}k · 舰员≤${maxCrew}</span>
-                    <span style="color:#fbbf24">NPC 竞争基准 (${escapeHtml(npcName)})：${fmt(npcPrice, 1)}/艘</span>
+                    <span>指标：装甲≥${fmt(num(t.min_armor_milli) / 1000, 1)} · 火力≥${fmt(num(t.min_firepower_milli) / 1000, 1)} · Δv≥${t.min_delta_v_milli} · 舰员≤${t.max_crew_nominal || '不限'}</span>
+                    <span style="color:#fbbf24">NPC 竞争基准 (${escapeHtml(t.npc_anchor_name)})：${fmt(npcPrice, 1)}/艘</span>
                   </div>
                   <div class="v2-row" style="margin-top:4px">
                     <select class="v2-select" name="blueprint_id" style="flex:1" ${matchingBps.length === 0 ? 'disabled' : ''}>
-                      ${matchingBps.length === 0 ? `<option value="">暂无 ${escapeHtml(hullClass)} 级蓝图 — 请先去蓝图设计院定型</option>` : matchingBps.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)} (成本~${fmt(b.estimated_cost ?? b.specs?.estimated_cost)} · 舰员${b.crew_nominal ?? b.specs?.crew_nominal})</option>`).join('')}
+                      ${matchingBps.length === 0 ? `<option value="">暂无 ${escapeHtml(hullLabel(hullClass))} 蓝图 — 请先去蓝图设计院定型</option>` : matchingBps.map(({ bp, ok }) => `<option value="${escapeHtml(bp.id)}" ${bp.id === selectedBpId ? 'selected' : ''}>${ok ? '✓ ' : '[不达标] '}${escapeHtml(bp.name)} (成本~${fmt(bp.estimated_cost, 0)} · 舰员${bp.crew_nominal})</option>`).join('')}
                     </select>
-                    <input class="v2-input v2-mono" name="unit_price" type="number" min="50" step="any" value="${t.corp_quote_unit_price ?? defaultBid}" style="width:110px" title="单舰报价">
+                    <input class="v2-input v2-mono" name="unit_price" type="number" min="50" step="any" value="${t.corp_quote_unit_price ?? defaultBid}" style="width:110px">
                     <button type="submit" class="v2-btn v2-btn-primary" ${matchingBps.length === 0 ? 'disabled' : ''}>${t.corp_quote_unit_price != null ? '更新报价' : '提交报价'}</button>
                   </div>
                 </form>
@@ -819,16 +1289,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
 
       <!-- Active Multi-Lot Contracts -->
       <div class="v2-card">
-        <div class="v2-card-title"><span>📦 在履约多批次军购合同（20% 备料 / 30% 进度 / 50% 尾款托管）</span></div>
-        ${activeProcs.length === 0 ? '<div class="v2-empty">尚未承接国家军购合同。</div>' : `
+        <div class="v2-card-title"><span>📦 在履约多批次军购合同（20%备料 / 30%龙骨 / 50%尾款托管 · 逾期>30日触发违约清算）</span></div>
+        ${activeProcs.length === 0 ? '<div class="v2-empty">当前无在履约军购合同。</div>' : `
           <div class="v2-col">
             ${activeProcs.map((c) => `
               <div class="v2-bay-card">
                 <div class="v2-between">
                   <div>
-                    <strong class="v2-mono">${escapeHtml(c.id)}</strong> · ${escapeHtml(c.hull_class)} × ${c.lots?.length || 0}
-                    ${c.is_requisition ? '<span class="v2-pill v2-pill-danger" style="margin-left:5px">战时征用 (+8%加工费)</span>' : ''}
-                    <span class="v2-pill v2-pill-good" style="margin-left:5px">锁定签约税率 ${fmtBp(c.tax_bp_at_award)}</span>
+                    <strong class="v2-mono">${escapeHtml(c.id)}</strong> · ${escapeHtml(hullLabel(c.hull_class))} × ${c.lots?.length || 0}
+                    <span class="v2-pill v2-pill-good" style="margin-left:5px">锁定税率 ${fmtBp(c.tax_bp_at_award)}</span>
                   </div>
                   <span class="v2-mono">总额 ${fmt(c.total_price)} · 交期第 ${c.deadline_day} 日</span>
                 </div>
@@ -837,12 +1306,12 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
                     <div class="v2-between" style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.3);font-size:12px">
                       <div class="v2-row">
                         <strong class="v2-mono">${escapeHtml(lot.lot_id)}</strong>
-                        <span class="v2-pill ${lot.status === 'delivered' ? 'v2-pill-good' : lot.status === 'in_production' ? 'v2-pill-cyan' : 'v2-pill'}">${escapeHtml(lot.status)}</span>
+                        <span class="v2-pill ${lot.status === 'delivered' ? 'v2-pill-good' : lot.status === 'defaulted' ? 'v2-pill-danger' : 'v2-pill-cyan'}">${escapeHtml(LOT_STATUS_ZH[lot.status] || lot.status)}</span>
                         <span class="v2-pill ${lot.advance_released ? 'v2-pill-good' : ''}">20%备料</span>
                         <span class="v2-pill ${lot.progress_released ? 'v2-pill-good' : ''}">30%进度</span>
                         <span class="v2-pill ${lot.retention_released ? 'v2-pill-good' : ''}">50%尾款</span>
                       </div>
-                      ${lot.status === 'queued' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-launch-build="${escapeHtml(c.blueprint_id || ctx.blueprints[0]?.id || '')}" data-contract="${escapeHtml(c.id)}" data-lot="${escapeHtml(lot.lot_id)}">一键排产</button>` : `<span class="v2-mono v2-muted">${fmt(lot.unit_price)}</span>`}
+                      ${lot.status === 'queued' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-launch-build="${escapeHtml(c.blueprint_id || ctx.blueprints[0]?.id || '')}" data-contract="${escapeHtml(c.id)}" data-lot="${escapeHtml(lot.lot_id)}">一键入坞</button>` : `<span class="v2-mono v2-muted">${fmt(lot.unit_price)}</span>`}
                     </div>
                   `).join('')}
                 </div>
@@ -852,105 +1321,216 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
         `}
       </div>
 
-      <!-- CK Noble House Commercial & Gray-Market Arms Deals -->
-      <div class="v2-card">
-        <div class="v2-card-title"><span>👑 CK 世袭贵族商业与灰色军贸直单 (${ctx.houseDeals.length} 份)</span></div>
-        ${ctx.houseDeals.length === 0 ? '<div class="v2-empty">当前暂无世袭贵族向公司询价。忠诚贵族会采购民船/基建船，抗命贵族则会高溢价私求武装舰船。</div>' : `
-          <div class="v2-grid-2">
-            ${ctx.houseDeals.map((d) => {
-              const illegal = d.is_arms_contraband && !armsAllowed;
-              return `
-                <div class="v2-bay-card" style="${illegal ? 'border-color:rgba(239,68,68,0.68)' : ''}">
-                  <div class="v2-between">
-                    <strong>${escapeHtml(d.house_name)}</strong>
-                    <span class="v2-pill ${d.is_arms_contraband ? 'v2-pill-danger' : 'v2-pill-purple'}">${d.is_arms_contraband ? '⚔ 武装护航私单' : '🚢 民用商业长单'}</span>
-                  </div>
-                  <div class="v2-mono" style="font-size:12px">
-                    需求：<b>${escapeHtml(d.hull_class)}</b> (${escapeHtml(d.ship_role)}) · 报价 <b class="v2-good">${fmt(d.reward_trade, 1)}</b> · 有效期至第 ${d.expires_day} 日
-                  </div>
-                  ${illegal ? `
-                    <div class="v2-contraband-banner">
-                      🚨 <b>宪章违禁军火警报</b>：当前《帝国宪章》禁止对贵族军售！接单虽可赚取暴利黑金，但若被领主审计查获将按宪章罚没，且可能武装叛军危及我方矿区！
+      <div class="v2-grid-2">
+        <!-- CK Noble House True Shipyard Orders -->
+        <div class="v2-card">
+          <div class="v2-card-title"><span>👑 CK 世袭贵族实体造船单 (${ctx.houseDeals.length} 份 · 20%定金+80%完工交船托管)</span></div>
+          ${ctx.houseDeals.length === 0 ? '<div class="v2-empty">暂无贵族询价单。可前往「矿权·政商·财报」主动商务游说贵族家族催生高溢价商单！</div>' : `
+            <div class="v2-col">
+              ${ctx.houseDeals.map((d) => {
+                const illegal = d.is_arms_contraband && !armsAllowed;
+                const bps = ctx.blueprints.filter((b) => b.hull_class === d.hull_class);
+                return `
+                  <div class="v2-bay-card" style="${illegal ? 'border-color:rgba(239,68,68,0.68)' : ''}">
+                    <div class="v2-between">
+                      <strong>${escapeHtml(d.house_name)}</strong>
+                      <span class="v2-pill ${d.is_arms_contraband ? 'v2-pill-danger' : 'v2-pill-purple'}">${d.is_arms_contraband ? '⚔ 封地私军护航舰' : '🚢 封地民船基建单'}</span>
                     </div>
-                  ` : ''}
-                  <div class="v2-row" style="justify-content:flex-end">
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-house-deal="${escapeHtml(d.id)}" data-accept="false">婉拒</button>
-                    <button type="button" class="v2-btn v2-btn-sm ${illegal ? 'v2-btn-amber' : 'v2-btn-primary'}" data-house-deal="${escapeHtml(d.id)}" data-accept="true">${illegal ? '冒风险接黑单' : '签约承接'}</button>
+                    <div class="v2-mono" style="font-size:12px">
+                      舰型：<b>${escapeHtml(hullLabel(d.hull_class))}</b> · 合同价 <b class="v2-good">${fmt(d.reward_trade, 1)}</b> · 须占 1 座空闲泊位真实建造
+                    </div>
+                    <div class="v2-row" style="justify-content:space-between;margin-top:4px">
+                      <select class="v2-select" data-hdeal-bp="${escapeHtml(d.id)}" style="flex:1">
+                        ${bps.length === 0 ? '<option value="">自动匹配标准蓝图</option>' : bps.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)} (~${fmt(b.estimated_cost, 0)})</option>`).join('')}
+                      </select>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-house-deal="${escapeHtml(d.id)}" data-accept="false">婉拒</button>
+                      <button type="button" class="v2-btn v2-btn-sm ${illegal ? 'v2-btn-amber' : 'v2-btn-primary'}" data-house-deal="${escapeHtml(d.id)}" data-accept="true">${illegal ? '冒险接黑单排产' : '签约入坞排产'}</button>
+                    </div>
                   </div>
-                </div>
-              `;
-            }).join('')}
-          </div>
-        `}
+                `;
+              }).join('')}
+            </div>
+          `}
+        </div>
+
+        <!-- Naval Battle-Damage Overhaul Work Orders -->
+        <div class="v2-card">
+          <div class="v2-card-title"><span>🛠 皇家海军战损入坞大修工单 (${ctx.damagedNavalShips.length} 艘待修)</span></div>
+          ${ctx.damagedNavalShips.length === 0 ? '<div class="v2-empty">皇家舰队当前无在港受损军舰。对外战争或平叛交火受损回港的战舰将在此生成高利润维修单！</div>' : `
+            <div class="v2-col">
+              ${ctx.damagedNavalShips.map((sh) => {
+                const hpPct = Math.round((num(sh.hp_milli) / Math.max(1, num(sh.max_hp_milli))) * 100);
+                return `
+                  <div class="v2-bay-card">
+                    <div class="v2-between">
+                      <strong>⚓ ${escapeHtml(sh.name)} (${escapeHtml(HULL_META[sh.hull_class]?.short || sh.hull_class)})</strong>
+                      <span class="v2-pill v2-pill-danger">结构残余 ${hpPct}%</span>
+                    </div>
+                    <div class="v2-mono v2-muted" style="font-size:11.5px">
+                      驻泊：${escapeHtml(ctx.systemsMap.get(sh.system_id)?.name || sh.system_id)} · 耗总部备件：合金 ${fmt(sh.est_alloys_need, 1)} + 装甲板 ${fmt(sh.est_armor_need, 1)}
+                    </div>
+                    <div style="text-align:right">
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-overhaul-ship="${escapeHtml(sh.id)}">🔧 承接大修并即时收款</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `}
+        </div>
       </div>
     `;
   }
 
-  // ==================== TAB 4: TARIFF-AWARE SUPPLY TERMINAL ====================
+  // ==================== TAB 6: LOGISTICS FLEETS, MULTI-SYSTEM WAREHOUSES & TARIFF/SMUGGLING ====================
   function renderSupplyTab(ctx) {
-    stageEl.innerHTML = `
-      <div class="v2-section-banner">
-        <div>
-          <h2>📊 含税供应链终端（国内 0 关税市场 vs 国际含关税贸易门）</h2>
-          <p>实时穿透领主海关进/出口关税矩阵：自动计算国际到岸买价（含进口税 + 运费）与离岸卖价（扣出口税），把握双市场套利窗口！</p>
+    const smug = ctx.corp.smuggling_level || 'none';
+    const smugHeat = num(ctx.corp.smuggling_heat_bp, 0);
+    const activeConcs = ctx.concessions.filter((c) => c.holder_is_player_corp && c.status === 'active');
+
+    bodyMountEl.innerHTML = `
+      ${corpHeroHtml({
+        art: CORP_ART.logistics,
+        kicker: 'INTERSTELLAR SUPPLY CHAIN // VIC3 TARIFF TERMINAL × OWN FREIGHTER CONVOYS × CUSTOMS SMUGGLING',
+        title: '🚚 跨星系实体物流网、自营商船队与含税贸易终端',
+        desc: '外环特许矿区开采的原矿真实存放于当地星系仓库，须由公司自营货船沿畅通航道免费运回总部（或付第三方运费）；面对领主高关税，可权衡国内采购、矿权自给或冒险走私！',
+      })}
+
+      <!-- Customs Smuggling & Auto-Haul Control Strip -->
+      <div class="v2-card">
+        <div class="v2-between" style="flex-wrap:wrap;gap:10px">
+          <div>
+            <strong style="font-size:13px">🕵 国际贸易关务与走私姿态</strong>
+            <span class="v2-pill ${smugHeat >= 3500 ? 'v2-pill-danger' : 'v2-pill-warn'} v2-mono" style="margin-left:8px">海关缉私热度 ${fmtBp(smugHeat)}</span>
+            <div class="v2-muted" style="font-size:11.5px;margin-top:2px">当《帝国宪章》开启审计权且走私热度 ≥36% 时，月结海关审计将查获逃税并处以罚没！</div>
+          </div>
+          <div class="v2-row" style="gap:8px">
+            <div class="v2-seg">
+              ${SMUGGLING_META.map((m) => `<button type="button" class="${smug === m.id ? 'is-active' : ''}" data-set-smuggling="${m.id}" title="${escapeHtml(m.desc)}">${m.label}</button>`).join('')}
+            </div>
+            <button type="button" class="v2-btn v2-btn-sm ${ctx.corp.auto_haul_concessions ? 'v2-btn-good' : ''}" data-toggle-autohaul="${!ctx.corp.auto_haul_concessions}">
+              ${ctx.corp.auto_haul_concessions ? '✓ 外环矿产自动回运: 开' : '○ 外环矿产自动回运: 关'}
+            </button>
+          </div>
         </div>
-        <span class="v2-pill v2-pill-cyan v2-mono">跨区基础运费 ${fmt(ctx.shippingCost, 2)}/单位 · 现金 ${fmt(ctx.cash, 1)}</span>
       </div>
 
+      <!-- Corporate Own Commercial Fleet & Active Convoys -->
+      <div class="v2-grid-2">
+        <div class="v2-card">
+          <div class="v2-card-title">
+            <span>🚢 企业自营商船队 (${ctx.corpShips.length} 艘 · 货船免运费拉矿 / 采矿船驻矿+20% / 殖民船供领主)</span>
+          </div>
+          ${ctx.corpShips.length === 0 ? '<div class="v2-empty">当前尚无自营商船。可在「轨道船坞」切至「编入自营船队」排产货船 (Freighter)、采矿船 (Mining) 或殖民船 (Colony)！</div>' : `
+            <div class="v2-col">
+              ${ctx.corpShips.map((sh) => `
+                <div class="v2-between" style="padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border)">
+                  <div>
+                    <strong>${escapeHtml(sh.name)}</strong>
+                    <span class="v2-pill v2-pill-cyan" style="margin-left:5px">${escapeHtml(HULL_META[sh.hull_class]?.short || sh.hull_class)}</span>
+                    <div class="v2-mono v2-muted" style="font-size:11px">
+                      位置：${escapeHtml(formatLocation(sh.location_label, ctx.systemsMap))}
+                      ${sh.hull_class === 'freighter' ? ` · 货舱 ${fmt(num(sh.cargo_cap_milli) / 1000, 0)}t ${sh.in_convoy ? '(航运在途)' : '(待命免运费)'}` : ''}
+                      ${sh.hull_class === 'mining' ? ` · 采掘加成 +${fmtBp(Math.max(2000, num(sh.mining_yield_bp)))}` : ''}
+                      ${sh.hull_class === 'colony' ? ' · 领主殖民时自动高价采购并缩短建城周期一半！' : ''}
+                    </div>
+                  </div>
+                  ${sh.hull_class === 'mining' ? `
+                    <select class="v2-select" data-assign-miner="${escapeHtml(sh.id)}" style="width:165px">
+                      <option value="">停泊总部待命</option>
+                      ${activeConcs.map((c) => `<option value="${escapeHtml(c.id)}" ${sh.assigned_concession_id === c.id ? 'selected' : ''}>派驻 ${escapeHtml(ctx.planetsMap.get(c.planet_id)?.name || c.id)} (${escapeHtml(resLabel(c.resource_id))})</option>`).join('')}
+                    </select>
+                  ` : ''}
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="v2-card">
+          <div class="v2-card-title"><span>📦 跨星系在途物流船队 (${ctx.convoys.length} 支) &amp; 多地实体仓库</span></div>
+          ${ctx.convoys.length > 0 ? `
+            <div class="v2-col" style="margin-bottom:10px">
+              ${ctx.convoys.map((cv) => {
+                const pct = Math.round(((num(cv.total_days) - num(cv.days_left)) / Math.max(1, num(cv.total_days))) * 100);
+                return `
+                  <div style="padding:7px 10px;border-radius:6px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28)">
+                    <div class="v2-between" style="font-size:12px;margin-bottom:3px">
+                      <span>🚚 <b>${escapeHtml(resLabel(cv.item?.item_id))} × ${fmt(cv.quantity, 1)}</b> (${escapeHtml(ctx.systemsMap.get(cv.from_system_id)?.name || cv.from_system_id)} → ${escapeHtml(ctx.systemsMap.get(cv.to_system_id)?.name || cv.to_system_id)})</span>
+                      <span class="v2-mono v2-cyan">剩 ${cv.days_left} 日</span>
+                    </div>
+                    <div class="v2-bar"><div class="v2-bar-fill" style="width:${pct}%"></div></div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
+
+          <div class="v2-grid-2" style="gap:8px">
+            ${Array.from(ctx.warehouses.entries()).map(([loc, items]) => `
+              <div style="padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.3);border:1px solid var(--v2-border)">
+                <strong class="v2-mono v2-cyan" style="font-size:11.5px">📍 ${escapeHtml(loc)}</strong>
+                ${items.map((it) => `
+                  <div class="v2-between" style="font-size:11.5px;margin-top:3px">
+                    <span>${escapeHtml(resLabel(it.item))}${it.process ? ' <small class="v2-good">[L2]</small>' : ''}${it.lien ? ` <small class="v2-warn">[留置]</small>` : ''}</span>
+                    <div class="v2-row" style="gap:4px">
+                      <b class="v2-mono">${fmt(it.qty, 1)}</b>
+                      ${it.sysId && it.sysId !== ctx.corp.hq_system_id && !it.process && !it.lien ? `<button type="button" class="v2-btn v2-btn-sm" style="padding:1px 6px;font-size:10.5px" data-haul-from="${escapeHtml(it.sysId)}" data-haul-item="${escapeHtml(it.item)}" data-haul-qty="${Math.floor(it.qty)}">调回总部</button>` : ''}
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+
+      <!-- Vic3 Tariff-Inclusive Dual Market Table -->
       <div class="v2-card">
-        <div class="v2-card-title"><span>DOMESTIC vs INTERNATIONAL TARIFF-INCLUSIVE TERMINAL</span></div>
+        <div class="v2-card-title"><span>📊 国内 0 关税市场 vs 国际含税贸易门实时比价终端</span></div>
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead>
               <tr>
                 <th>战略物资</th>
+                <th>总部可用现货</th>
                 <th>国内价 (0税)</th>
-                <th>国际基准</th>
-                <th>进口税 → 国际到岸买价</th>
-                <th>出口税 → 国际离岸净收</th>
-                <th>采购/销售数量与即时成交</th>
+                <th>国际到岸买价 (含税+运)</th>
+                <th>国际离岸净收</th>
+                <th>即时成交</th>
               </tr>
             </thead>
             <tbody>
               ${COMMODITY_META.map((c) => {
                 const mRow = ctx.marketRowsMap.get(c.id);
-                const pDom = num(mRow?.domestic_price ?? ctx.domMarket?.prices?.[c.id], 2.0);
-                const pIntl = num(mRow?.international_price ?? ctx.intlMarket?.prices?.[c.id], 2.2);
-                const tCfg = ctx.tariffs?.[c.id] || { import_bp: 1000, export_bp: 1000 };
-                const impBp = num(tCfg.import_bp, 1000);
-                const expBp = num(tCfg.export_bp, 1000);
-                const intlBuy = mRow?.corp_landed_import_price != null
-                  ? num(mRow.corp_landed_import_price)
-                  : pIntl * (10000 + impBp) / 10000 + ctx.shippingCost;
-                const intlSell = mRow?.corp_net_export_price != null
-                  ? num(mRow.corp_net_export_price)
-                  : Math.max(0.05, pIntl * (10000 - expBp) / 10000 - ctx.shippingCost * 0.5);
-                const buyIntlCheaper = intlBuy < pDom;
+                const pDom = num(mRow?.domestic_price, 0);
+                const intlBuy = num(mRow?.corp_landed_import_price, 0);
+                const intlSell = num(mRow?.corp_net_export_price, 0);
+                const tCfg = ctx.tariffs?.[c.id] || { import_bp: 0, export_bp: 0 };
+                const buyIntlCheaper = intlBuy > 0 && intlBuy < pDom;
                 const sellIntlBetter = intlSell > pDom;
-                const q = tradeQtys.get(c.id) ?? 50;
-
+                const q = tradeQtys.get(c.id) ?? 40;
+                const hqHave = ctx.hqRawTotals.get(c.id) || 0;
                 return `
                   <tr>
-                    <td><strong>${c.name}</strong><div class="v2-mono v2-muted" style="font-size:10.5px">${c.id}</div></td>
-                    <td class="v2-mono"><strong style="font-size:13.5px">${fmt(pDom, 2)}</strong></td>
-                    <td class="v2-mono v2-muted">${fmt(pIntl, 2)}</td>
+                    <td><strong>${c.name}</strong></td>
+                    <td class="v2-mono">${fmt(hqHave, 1)}</td>
+                    <td class="v2-mono"><strong>${fmt(pDom, 2)}</strong></td>
                     <td class="v2-mono">
-                      <span class="v2-muted">${impBp >= 0 ? '+' : ''}${fmtBp(impBp)} → </span>
+                      <span class="v2-muted">${num(tCfg.import_bp) >= 0 ? '+' : ''}${fmtBp(tCfg.import_bp)} → </span>
                       <strong class="${buyIntlCheaper ? 'v2-good' : 'v2-warn'}">${fmt(intlBuy, 2)}</strong>
-                      ${buyIntlCheaper ? '<span class="v2-pill v2-pill-good" style="margin-left:4px">进口更省</span>' : '<span class="v2-pill" style="margin-left:4px">国内更省</span>'}
                     </td>
                     <td class="v2-mono">
-                      <span class="v2-muted">-${fmtBp(expBp)} → </span>
+                      <span class="v2-muted">-${fmtBp(tCfg.export_bp)} → </span>
                       <strong class="${sellIntlBetter ? 'v2-cyan' : 'v2-muted'}">${fmt(intlSell, 2)}</strong>
-                      ${sellIntlBetter ? '<span class="v2-pill v2-pill-cyan" style="margin-left:4px">外销溢价</span>' : ''}
                     </td>
                     <td>
                       <div class="v2-row" style="flex-wrap:nowrap">
-                        <input type="number" class="v2-input v2-mono" data-trade-qty="${c.id}" value="${q}" min="1" step="1" style="width:66px">
+                        <input type="number" class="v2-input v2-mono" data-trade-qty="${c.id}" value="${q}" min="1" step="1" style="width:62px">
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-trade-res="${c.id}" data-market="domestic" data-side="buy">内买</button>
-                        <button type="button" class="v2-btn v2-btn-sm" data-trade-res="${c.id}" data-market="international" data-side="buy">进口买</button>
+                        <button type="button" class="v2-btn v2-btn-sm" data-trade-res="${c.id}" data-market="international" data-side="buy">进口</button>
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-trade-res="${c.id}" data-market="domestic" data-side="sell">内卖</button>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-trade-res="${c.id}" data-market="international" data-side="sell">出口卖</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-trade-res="${c.id}" data-market="international" data-side="sell">出口</button>
                       </div>
                     </td>
                   </tr>
@@ -960,149 +1540,12 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
           </table>
         </div>
       </div>
-
-      <!-- Location-Indexed Warehouse Breakdown -->
-      <div class="v2-card">
-        <div class="v2-card-title"><span>🏭 企业实体仓库地点分布 (AssetRegistry · 含军购留置权标注)</span></div>
-        ${ctx.warehouses.size === 0 ? '<div class="v2-empty">当前仓库库存为零，可在上方国内/国际市场采购或通过特许矿区开采入库。</div>' : `
-          <div class="v2-grid-3">
-            ${Array.from(ctx.warehouses.entries()).map(([loc, items]) => `
-              <div class="v2-bay-card">
-                <strong class="v2-mono v2-cyan">📍 ${escapeHtml(loc)}</strong>
-                <div class="v2-col" style="gap:4px">
-                  ${items.map((it) => `
-                    <div class="v2-between" style="font-size:12px">
-                      <span>${escapeHtml(it.item)}${it.process ? ` <small class="v2-muted">(${escapeHtml(it.process)})</small>` : ''}${it.lien ? ` <span class="v2-pill v2-pill-warn">留置:${escapeHtml(it.lien)}</span>` : ''}</span>
-                      <strong class="v2-mono">${fmt(it.qty, 1)}</strong>
-                    </div>
-                  `).join('')}
-                </div>
-              </div>
-            `).join('')}
-          </div>
-        `}
-      </div>
     `;
   }
 
-  // ==================== TAB 5: CONCESSIONS & KICKBACK DILEMMAS ====================
+  // ==================== TAB 7: CONCESSIONS, INTRIGUE, DOCTRINES, BONDS & FILINGS ====================
   function renderConcessionsTab(ctx) {
-    const myConcessions = ctx.concessions.filter((c) => c.holder_is_player_corp);
-
-    stageEl.innerHTML = `
-      <div class="v2-section-banner">
-        <div>
-          <h2>⛏ 星球矿脉特许权与政商灰幕博弈</h2>
-          <p>竞标领主挂牌的富矿开采权自采直供船坞；面对流官总督的灰色回扣索贿，审慎抉择行贿合谋、硬刚拒贿（系统同步下调考核线免罚没）或向领主铁证举报！</p>
-        </div>
-      </div>
-
-      <!-- Governor Kickback Dilemma Cards -->
-      ${ctx.kickbacks.length > 0 ? `
-        <div class="v2-col">
-          ${ctx.kickbacks.map((kd) => {
-            const pName = ctx.planetsMap.get(kd.planet_id)?.name || kd.planet_id;
-            return `
-              <div class="v2-dilemma-card">
-                <div class="v2-between">
-                  <strong style="font-size:15px;color:#fcd34d">⚠ 政商抉择：总督「${escapeHtml(kd.gov_name)}」索要灰色回扣</strong>
-                  <span class="v2-pill v2-pill-warn">星球 ${escapeHtml(pName)} · 矿权 ${escapeHtml(kd.concession_id)}</span>
-                </div>
-                <p style="margin:0;font-size:12.5px;color:#f1f5f9">
-                  当地总督暗中要求支付 <b class="v2-mono v2-warn">${fmt(kd.bribe_amount, 1)}</b> 贿金，声称可替公司在地方账目中隐匿 <b class="v2-mono v2-good">${fmtBp(kd.royalty_evasion_bp)}</b> 的上缴矿税。请选择企业应对策略：
-                </p>
-                <div class="v2-grid-3">
-                  <button type="button" class="v2-btn v2-btn-amber" data-kickback="${escapeHtml(kd.id)}" data-reply="pay">
-                    💰 行贿合谋 (Pay)<br><small style="font-weight:400">逃避矿税，但领主审计查获重罚</small>
-                  </button>
-                  <button type="button" class="v2-btn" data-kickback="${escapeHtml(kd.id)}" data-reply="refuse">
-                    🛡 硬刚拒贿 (Refuse · 免罚没)<br><small style="font-weight:400">开工率-15%，考核线同步-15%绝不罚没</small>
-                  </button>
-                  <button type="button" class="v2-btn v2-btn-good" data-kickback="${escapeHtml(kd.id)}" data-reply="report">
-                    📣 向领主举报 (Report)<br><small style="font-weight:400">向领主注入高额铁证助其合法抄家</small>
-                  </button>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      ` : ''}
-
-      <!-- Active Planetary Extraction Auctions -->
-      <div class="v2-card">
-        <div class="v2-card-title"><span>🏛 领主挂牌矿权密封拍卖 (${ctx.auctions.length} 处)</span><span class="v2-muted" style="font-size:11.5px">评分标 = 首付 + 矿税现值 (单资源国内份额上限60%)</span></div>
-        ${ctx.auctions.length === 0 ? '<div class="v2-empty">领主当前尚未挂牌新的星球开采权拍卖。可与领主协商将远疆富矿发包为特许经营权。</div>' : `
-          <div class="v2-grid-2">
-            ${ctx.auctions.map((a) => {
-              const pName = ctx.planetsMap.get(a.planet_id)?.name || a.planet_id;
-              const prevBid = a.my_sealed_bid || a.corp_bid;
-              return `
-                <form class="v2-bay-card" data-form-bid="${escapeHtml(a.id)}">
-                  <div class="v2-between">
-                    <strong>⛏ ${escapeHtml(pName)} · ${escapeHtml(a.resource_id)}</strong>
-                    <span class="v2-pill v2-pill-cyan">租期 ${a.term_months}月 · 矿税 ${fmtBp(a.royalty_bp)}</span>
-                  </div>
-                  <div class="v2-mono v2-muted" style="font-size:11.5px">
-                    起拍首付 ≥ ${fmt(a.min_upfront)} · 履约保证金 ${fmt(a.performance_bond)} · 截标第 ${a.closes_month} 月
-                  </div>
-                  ${prevBid ? `<div class="v2-pill v2-pill-good">已提交密封标：首付 ${fmt(prevBid[0])} · 承诺月产 ${fmt(prevBid[1])}</div>` : ''}
-                  <div class="v2-row">
-                    <div class="v2-field" style="flex:1"><label>首付出价</label><input class="v2-input v2-mono" name="upfront_bid" type="number" min="${Math.round(num(a.min_upfront, 50))}" step="any" value="${Math.round(num(prevBid?.[0], Math.max(num(a.min_upfront, 50), num(a.min_upfront, 500) * 1.1)))}"></div>
-                    <div class="v2-field" style="flex:1"><label>承诺月产出 (考核线)</label><input class="v2-input v2-mono" name="committed_output" type="number" min="10" step="any" value="${Math.round(num(prevBid?.[1], 120))}"></div>
-                    <button type="submit" class="v2-btn v2-btn-primary" style="align-self:flex-end">提交密封标</button>
-                  </div>
-                </form>
-              `;
-            }).join('')}
-          </div>
-        `}
-      </div>
-
-      <!-- Active Owned Concessions -->
-      <div class="v2-card">
-        <div class="v2-card-title"><span>⚙ 我司持有矿权与矿区基建 (${myConcessions.length} 处)</span></div>
-        ${myConcessions.length === 0 ? '<div class="v2-empty">尚未中标任何星球开采特许权。</div>' : `
-          <div class="v2-grid-2">
-            ${myConcessions.map((c) => {
-              const st = parseConcessionStatus(c.status);
-              const dep = ctx.depositsMap.get(c.deposit_id);
-              const infra = num(dep?.infra_level, 1);
-              const pName = ctx.planetsMap.get(c.planet_id)?.name || c.planet_id;
-              const ratioPct = Math.min(130, Math.round((num(c.last_month_output) / Math.max(1, num(c.committed_output, 1))) * 100));
-              return `
-                <div class="v2-bay-card">
-                  <div class="v2-between">
-                    <strong>⛏ ${escapeHtml(pName)} · ${escapeHtml(c.resource_id)}</strong>
-                    <span class="v2-pill ${st.cls}">${st.label}</span>
-                  </div>
-                  <div class="v2-stat-grid">
-                    <div class="v2-stat-box"><span>矿区基建</span><strong class="v2-cyan">Lv.${infra} / 3</strong></div>
-                    <div class="v2-stat-box"><span>剩余租期</span><strong>${c.remaining_months} 月</strong></div>
-                    <div class="v2-stat-box"><span>持续矿税</span><strong>${fmtBp(c.royalty_bp)}</strong></div>
-                    <div class="v2-stat-box"><span>安保备付金</span><strong class="v2-good">${fmt(c.security_reserve)}</strong></div>
-                  </div>
-                  <div>
-                    <div class="v2-between" style="font-size:11.5px;margin-bottom:3px">
-                      <span>上月实产 / 承诺考核线</span>
-                      <strong class="v2-mono ${ratioPct >= 80 ? 'v2-good' : 'v2-danger'}">${fmt(c.last_month_output, 1)} / ${fmt(c.committed_output, 1)} (${ratioPct}%)</strong>
-                    </div>
-                    <div class="v2-bar"><div class="v2-bar-fill ${ratioPct >= 80 ? 'is-good' : 'is-danger'}" style="width:${Math.min(100, ratioPct)}%"></div></div>
-                  </div>
-                  <div class="v2-between" style="padding-top:6px;border-top:1px solid var(--v2-border)">
-                    <span class="v2-muted" style="font-size:11px">累计封锁停产 ${num(c.blockaded_days_total)} 日 (自动顺延租期)</span>
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-upgrade-concession="${escapeHtml(c.id)}" ${infra >= 3 ? 'disabled' : ''}>${infra >= 3 ? '已满级 Lv.3' : `升级基建至 Lv.${infra + 1}`}</button>
-                  </div>
-                </div>
-              `;
-            }).join('')}
-          </div>
-        `}
-      </div>
-    `;
-  }
-
-  // ==================== TAB 6: R&D, CHARTER & CORPORATE FINANCE ====================
-  function renderFinanceTab(ctx) {
+    const myConcs = ctx.concessions.filter((c) => c.holder_is_player_corp);
     const ch = ctx.charter || {};
     if (!charterDraft) {
       charterDraft = {
@@ -1115,74 +1558,141 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     }
     const proposal = ch.pending_proposal;
     const isIncoming = proposal && proposal.proposer?.kind === 'lord';
-    const assignedTotal = ctx.rdProjects.reduce((s, p) => s + num(p.assigned_teams), 0);
-    const teamCap = Math.max(1, num(ctx.corp.rd_team_capacity, 4));
+    const bonds = num(ctx.corp.corp_bonds_issued, 0);
     const divPayable = num(ctx.corp.dividend_payable, 0);
     const wagesPayable = num(ctx.corp.wages_payable, 0);
 
-    stageEl.innerHTML = `
-      <div class="v2-section-banner">
-        <div>
-          <h2>🔬 研发实验室、帝国宪章与公司财务审计台</h2>
-          <p>研发费用当月抵税封顶 30% 毛利（超额结转 12 月）；最低替代税 AMT = 2% 国单收入；应付分红未清偿前自动冻结新矿权竞标。</p>
-        </div>
-        ${typeof onOpenOtherRole === 'function' ? '<button type="button" class="v2-btn v2-btn-sm" data-open-other>👑 在新标签页查看领主视角</button>' : ''}
-      </div>
+    bodyMountEl.innerHTML = `
+      ${corpHeroHtml({
+        art: CORP_ART.boardroom,
+        kicker: 'CORPORATE GOVERNANCE // EXTRACTION CONCESSIONS × NOBLE LOBBYING × CORPORATE BONDS × TAX AUDIT',
+        title: '🏛 董事会战略、星球矿权、政商游说与穿透财报',
+        desc: '确立五大企业经营信条，竞拍外环富矿开采权，主动公关世袭贵族催生高利订单，灵活运用民间企业债杠杆扩产，并与太空领主博弈《帝国宪章》税率与审计权！',
+      })}
 
       ${(divPayable > 0 || wagesPayable > 0 || ctx.corp.receivership_active) ? `
-        <div class="v2-contraband-banner" style="padding:12px 14px">
-          ${ctx.corp.receivership_active ? '<b>🚨 破产托管激活</b>：公司已进入托管程序，等待领主裁决救助/变现方案！ ' : ''}
-          ${divPayable > 0 ? `<b>⚠ 应付国有利润分成欠款 ${fmt(divPayable, 1)}</b>（清偿前冻结新矿权竞标与新开高额研发）。 ` : ''}
-          ${wagesPayable > 0 ? `<b>⚠ 应付欠薪 ${fmt(wagesPayable, 1)}</b>（严守 I3 账本非负）。` : ''}
+        <div class="v2-contraband-banner" style="padding:11px 14px">
+          ${ctx.corp.receivership_active ? '<b>🚨 破产托管激活</b>：等待领主裁决救助/重组方案！ ' : ''}
+          ${divPayable > 0 ? `<b>⚠ 应付国有利润分成挂账 ${fmt(divPayable, 1)}</b>（清偿前冻结新矿权竞拍）。 ` : ''}
+          ${wagesPayable > 0 ? `<b>⚠ 应付欠薪 ${fmt(wagesPayable, 1)}</b>。` : ''}
         </div>
       ` : ''}
 
-      <div class="v2-grid-4">
-        <div class="v2-stat-box"><span>公司账面现金</span><strong class="v2-cyan">${fmt(ctx.cash, 1)}</strong></div>
-        <div class="v2-stat-box"><span>应付分红 DividendPayable</span><strong class="${divPayable > 0 ? 'v2-danger' : 'v2-good'}">${fmt(divPayable, 1)}</strong></div>
-        <div class="v2-stat-box"><span>应付欠薪 WagesPayable</span><strong class="${wagesPayable > 0 ? 'v2-danger' : 'v2-good'}">${fmt(wagesPayable, 1)}</strong></div>
-        <div class="v2-stat-box"><span>研发抵税结转池</span><strong class="v2-warn">${fmt(ctx.corp.rd_carryforward, 1)}</strong></div>
-      </div>
-
-      <!-- Project-Based R&D Lab -->
-      <div class="v2-card">
-        <div class="v2-card-title">
-          <span>🔬 项目制研发课题分配</span>
-          <span class="v2-pill v2-pill-cyan v2-mono">已派研发团队 ${assignedTotal} / ${teamCap}</span>
-        </div>
-        ${ctx.rdProjects.length === 0 ? '<div class="v2-empty">暂无可选研发课题。</div>' : `
-          <div class="v2-grid-2">
-            ${ctx.rdProjects.map((pr) => {
-              const pct = pr.completed ? 100 : Math.min(100, Math.round((num(pr.progress) / Math.max(1, num(pr.work_required, 1))) * 100));
-              const teams = num(pr.assigned_teams, 0);
+      <!-- Corporate Strategic Doctrine & Industrial Bond Desk -->
+      <div class="v2-split-main">
+        <div class="v2-card">
+          <div class="v2-card-title"><span>🧭 董事会五大核心经营信条 (Corporate Doctrine)</span></div>
+          <div class="v2-grid-2" style="gap:8px">
+            ${DOCTRINE_META.map((d) => {
+              const active = ctx.corp.doctrine === d.id;
               return `
-                <div class="v2-bay-card">
-                  <div class="v2-between">
-                    <div>
-                      <strong>${escapeHtml(pr.name)}</strong>
-                      <span class="v2-pill" style="margin-left:5px">${escapeHtml(pr.discipline)}</span>
-                    </div>
-                    <span class="v2-pill ${pr.completed ? 'v2-pill-good' : 'v2-pill-cyan'}">${pr.completed ? '✓ 已解锁' : `${pct}%`}</span>
-                  </div>
-                  <div class="v2-bar"><div class="v2-bar-fill ${pr.completed ? 'is-good' : ''}" style="width:${pct}%"></div></div>
-                  <div class="v2-between" style="font-size:12px">
-                    <span class="v2-muted">月耗 ${fmt(pr.monthly_cost)} · 解锁 <b class="v2-mono">${escapeHtml(pr.unlock_tag)}</b></span>
-                    ${pr.completed ? '<span class="v2-good">研发完成</span>' : `
-                      <div class="v2-row">
-                        <button type="button" class="v2-btn v2-btn-sm" data-rd-id="${escapeHtml(pr.id)}" data-rd-teams="${Math.max(0, teams - 1)}" ${teams <= 0 ? 'disabled' : ''}>−</button>
-                        <strong class="v2-mono" style="min-width:44px;text-align:center">${teams} 队</strong>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-rd-id="${escapeHtml(pr.id)}" data-rd-teams="${teams + 1}" ${assignedTotal >= teamCap ? 'disabled' : ''}>＋</button>
-                      </div>
-                    `}
-                  </div>
-                </div>
+                <button type="button" class="v2-btn ${active ? 'v2-btn-primary' : ''}" style="flex-direction:column;align-items:flex-start;text-align:left;padding:9px 11px" data-set-doctrine="${d.id}">
+                  <strong>${active ? '✓ ' : ''}${d.label}</strong>
+                  <small style="font-weight:400;opacity:.84;font-size:11px;margin-top:2px">${d.desc}</small>
+                </button>
               `;
             }).join('')}
           </div>
-        `}
+        </div>
+
+        <div class="v2-card">
+          <div class="v2-card-title"><span>🏦 企业扩产债券台 (国内民间储蓄认购 · 月息 1.2% · 上限 3500)</span></div>
+          <div class="v2-grid-2" style="margin-bottom:10px">
+            <div class="v2-stat-box"><span>公司账面现金</span><strong class="v2-cyan">${fmt(ctx.cash, 1)}</strong></div>
+            <div class="v2-stat-box"><span>未偿企业债本金</span><strong class="${bonds > 0 ? 'v2-warn' : 'v2-good'}">${fmt(bonds, 1)} / 3500</strong></div>
+          </div>
+          <div class="v2-row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-issue-bond="500">＋ 发行 500 企业债</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-issue-bond="1000">＋ 发行 1000 企业债</button>
+            ${bonds > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-repay-bond="500">偿还 500 本金</button>` : ''}
+          </div>
+        </div>
       </div>
 
-      <!-- Charter & Counter-Proposal -->
+      <!-- Governor Kickback Dilemmas -->
+      ${ctx.kickbacks.length > 0 ? `
+        <div class="v2-col">
+          ${ctx.kickbacks.map((kd) => `
+            <div class="v2-dilemma-card">
+              <div class="v2-between">
+                <strong style="color:#fcd34d">⚠ 流官总督「${escapeHtml(kd.gov_name)}」索要灰色矿税回扣</strong>
+                <span class="v2-pill v2-pill-warn">星球 ${escapeHtml(ctx.planetsMap.get(kd.planet_id)?.name || kd.planet_id)}</span>
+              </div>
+              <p style="margin:0;font-size:12.5px">索贿 <b>${fmt(kd.bribe_amount, 1)}</b>，承诺暗降上缴矿税 <b>${fmtBp(kd.royalty_evasion_bp)}</b>：</p>
+              <div class="v2-grid-3">
+                <button type="button" class="v2-btn v2-btn-amber" data-kickback="${escapeHtml(kd.id)}" data-reply="pay">💰 行贿合谋 (逃税留把柄)</button>
+                <button type="button" class="v2-btn" data-kickback="${escapeHtml(kd.id)}" data-reply="refuse">🛡 硬刚拒贿 (考核同步-15%免罚没)</button>
+                <button type="button" class="v2-btn v2-btn-good" data-kickback="${escapeHtml(kd.id)}" data-reply="report">📣 铁证举报给领主</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      <!-- Concession Auctions & Owned Concessions -->
+      <div class="v2-grid-2">
+        <div class="v2-card">
+          <div class="v2-card-title"><span>⛏ 领主挂牌矿权密封拍卖 (${ctx.auctions.length} 处)</span></div>
+          ${ctx.auctions.length === 0 ? '<div class="v2-empty">当前暂无挂牌中的矿权拍卖。</div>' : `
+            <div class="v2-col">
+              ${ctx.auctions.map((a) => {
+                const pName = ctx.planetsMap.get(a.planet_id)?.name || a.planet_id;
+                const prevBid = a.my_sealed_bid;
+                const defOut = Math.max(10, Math.round(num(prevBid?.[1], a.suggested_committed_output ?? 60)));
+                const defUp = Math.round(num(prevBid?.[0], Math.max(50, num(a.min_upfront, 400) * 1.1)));
+                return `
+                  <form class="v2-bay-card" data-form-bid="${escapeHtml(a.id)}">
+                    <div class="v2-between">
+                      <strong>${escapeHtml(pName)} · ${escapeHtml(resLabel(a.resource_id))}</strong>
+                      <span class="v2-pill v2-pill-cyan">${a.term_months}月 · 矿税 ${fmtBp(a.royalty_bp)}</span>
+                    </div>
+                    <div class="v2-mono v2-muted" style="font-size:11px">底价首付 ${fmt(a.min_upfront)} · 保证金 ${fmt(a.performance_bond)}</div>
+                    ${prevBid ? `<div class="v2-pill v2-pill-good">已投密封标：首付 ${fmt(prevBid[0])} · 承诺月产 ${fmt(prevBid[1])}</div>` : ''}
+                    <div class="v2-row">
+                      <input class="v2-input v2-mono" name="upfront_bid" type="number" min="${Math.ceil(num(a.min_upfront, 50))}" value="${defUp}" style="width:100px" title="首付出价">
+                      <input class="v2-input v2-mono" name="committed_output" type="number" min="5" value="${defOut}" style="width:90px" title="承诺月产">
+                      <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">提交密封标</button>
+                    </div>
+                  </form>
+                `;
+              }).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="v2-card">
+          <div class="v2-card-title"><span>🏭 在营特许矿区 (${myConcs.length} 处) &amp; 主动公关世袭贵族 (${ctx.houses.length} 家)</span></div>
+          ${myConcs.map((c) => {
+            const st = parseConcessionStatus(c.status);
+            return `
+              <div class="v2-between" style="padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.28);margin-bottom:6px;font-size:12px">
+                <div>
+                  <strong>${escapeHtml(ctx.planetsMap.get(c.planet_id)?.name || c.planet_id)} · ${escapeHtml(resLabel(c.resource_id))}</strong>
+                  <span class="v2-pill ${st.cls}" style="margin-left:5px">${st.label}</span>
+                  <div class="v2-mono v2-muted" style="font-size:11px">上月实采 ${fmt(c.last_month_output, 1)} / 承诺 ${fmt(c.committed_output, 1)} · 剩 ${c.remaining_months} 月</div>
+                </div>
+                <button type="button" class="v2-btn v2-btn-sm" data-upgrade-conc="${escapeHtml(c.id)}">升级矿井基建</button>
+              </div>
+            `;
+          }).join('')}
+
+          ${ctx.houses.length > 0 ? `
+            <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--v2-border)">
+              <div class="v2-mono v2-muted" style="font-size:11px;margin-bottom:6px">👑 主动商务公关受封贵族（赞助 150 信用即刻催生高毛利定向造船单）</div>
+              <div class="v2-col" style="gap:6px">
+                ${ctx.houses.map((h) => `
+                  <div class="v2-between" style="font-size:12px">
+                    <span><b>${escapeHtml(h.name)}</b> (第${h.generation}代 · 态势: ${escapeHtml(h.stance_label)})</span>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-lobby-house="${escapeHtml(h.id)}">💼 商务游说 (150)</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : '<div class="v2-muted" style="font-size:11.5px;margin-top:6px">领主分封世袭贵族后，可在此主动游说贵族获取高溢价订单。</div>'}
+        </div>
+      </div>
+
+      <!-- Bilateral Imperial Charter & Monthly Filings -->
       ${isIncoming ? `
         <div class="v2-dilemma-card">
           <div class="v2-between">
@@ -1203,73 +1713,47 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
       ` : ''}
 
       <div class="v2-grid-2">
-        <div class="v2-card">
-          <div class="v2-card-title"><span>📜 当前帝国宪章条款</span>${ch.pending_tax_bp ? `<span class="v2-pill v2-pill-warn">税改预警 → ${fmtBp(ch.pending_tax_bp[0])}</span>` : ''}</div>
-          <div class="v2-stat-grid">
-            <div class="v2-stat-box"><span>企业税率</span><strong>${fmtBp(ch.corp_tax_bp)}</strong></div>
-            <div class="v2-stat-box"><span>利润分成</span><strong>${fmtBp(ch.profit_share_bp)}</strong></div>
-            <div class="v2-stat-box"><span>领主审计权</span><strong>${ch.audit_right ? '开启' : '关闭'}</strong></div>
-            <div class="v2-stat-box"><span>豁免工位</span><strong class="v2-good">${fmtBp(ch.reserved_labor_bp)}</strong></div>
-            <div class="v2-stat-box"><span>对贵族军售</span><strong class="${ch.arms_export ? 'v2-good' : 'v2-warn'}">${ch.arms_export ? '合法' : '禁止'}</strong></div>
-          </div>
-        </div>
-
         <form class="v2-card" data-form-propose-charter>
-          <div class="v2-card-title"><span>✍ 向领主提出宪章对等修订案</span></div>
+          <div class="v2-card-title"><span>📜 帝国宪章条款与对等修订提案（现行税 ${fmtBp(ch.corp_tax_bp)} · 分成 ${fmtBp(ch.profit_share_bp)}）</span></div>
           <div class="v2-form-grid">
-            <div class="v2-field"><label>企业税 (bp)</label><input class="v2-input v2-mono" name="corp_tax_bp" type="number" min="500" max="4500" step="1" value="${charterDraft.corp_tax_bp}"></div>
-            <div class="v2-field"><label>利润分成 (bp)</label><input class="v2-input v2-mono" name="profit_share_bp" type="number" min="1000" max="4500" step="1" value="${charterDraft.profit_share_bp}"></div>
-            <div class="v2-field"><label>豁免工位 (bp)</label><input class="v2-input v2-mono" name="reserved_labor_bp" type="number" min="500" max="4000" step="1" value="${charterDraft.reserved_labor_bp}"></div>
+            <div class="v2-field"><label>企业税 (%)</label><input class="v2-input v2-mono" name="corp_tax_pct" type="number" min="5" max="45" value="${Math.round(charterDraft.corp_tax_bp / 100)}"></div>
+            <div class="v2-field"><label>利润分成 (%)</label><input class="v2-input v2-mono" name="profit_share_pct" type="number" min="10" max="45" value="${Math.round(charterDraft.profit_share_bp / 100)}"></div>
+            <div class="v2-field"><label>豁免工位 (%)</label><input class="v2-input v2-mono" name="reserved_labor_pct" type="number" min="5" max="40" value="${Math.round(charterDraft.reserved_labor_bp / 100)}"></div>
             <div class="v2-field" style="justify-content:flex-end">
               <label class="v2-row"><input type="checkbox" name="audit_right" ${charterDraft.audit_right ? 'checked' : ''}> 开放成本审计权</label>
-              <label class="v2-row"><input type="checkbox" name="arms_export" ${charterDraft.arms_export ? 'checked' : ''}> 申请对贵族军售许可</label>
+              <label class="v2-row"><input type="checkbox" name="arms_export" ${charterDraft.arms_export ? 'checked' : ''}> 申请贵族军售许可</label>
             </div>
           </div>
-          <div style="margin-top:10px;text-align:right">
-            <button type="submit" class="v2-btn v2-btn-primary">呈递宪章修订提案</button>
+          <div class="v2-between" style="margin-top:10px">
+            ${typeof onOpenOtherRole === 'function' ? '<button type="button" class="v2-btn v2-btn-sm" data-open-other>👑 开启领主视角</button>' : '<span></span>'}
+            <button type="submit" class="v2-btn v2-btn-primary">呈递宪章修订案</button>
           </div>
         </form>
-      </div>
 
-      <!-- Corporate Monthly Financial Filings -->
-      <div class="v2-card">
-        <div class="v2-card-title"><span>📑 月度财务报表与税务穿透账本（30% R&amp;D 抵扣上限 · 2% AMT 最低税）</span></div>
-        ${ctx.filings.length === 0 ? '<div class="v2-empty">首个月结日后将在此生成完整的企业损益、AMT 税款与利润分成报表。</div>' : `
-          <div class="v2-table-wrap">
-            <table class="v2-table v2-mono">
-              <thead>
-                <tr>
-                  <th>月份</th>
-                  <th>营收 Revenue</th>
-                  <th>成本 COGS</th>
-                  <th>工资运维</th>
-                  <th>研发支出</th>
-                  <th>毛利 Gross</th>
-                  <th>实缴税 (含AMT)</th>
-                  <th>利润分成</th>
-                  <th>应付分红</th>
-                  <th>期末现金</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${[...ctx.filings].reverse().slice(0, 12).map((f) => `
-                  <tr>
-                    <td>M${f.month}</td>
-                    <td class="v2-good">${fmt(f.revenue, 1)}</td>
-                    <td>${fmt(f.cogs, 1)}</td>
-                    <td>${fmt(f.wages_and_opex, 1)}</td>
-                    <td>${fmt(f.rd_expense, 1)}</td>
-                    <td class="${num(f.gross_profit) >= 0 ? 'v2-good' : 'v2-danger'}">${fmt(f.gross_profit, 1)}</td>
-                    <td class="v2-warn">${fmt(f.tax_paid, 1)}</td>
-                    <td class="v2-cyan">${fmt(f.profit_share_paid, 1)}</td>
-                    <td class="${num(f.dividend_payable) > 0 ? 'v2-danger' : ''}">${fmt(f.dividend_payable, 1)}</td>
-                    <td><strong>${fmt(f.cash_closing, 1)}</strong></td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        `}
+        <div class="v2-card">
+          <div class="v2-card-title"><span>📑 近 8 期企业损益与 AMT / 研发抵税财报（抵税结转池 ${fmt(ctx.corp.rd_carryforward, 1)}）</span></div>
+          ${ctx.filings.length === 0 ? '<div class="v2-empty">首个月结日后生成企业穿透损益表。</div>' : `
+            <div class="v2-table-wrap">
+              <table class="v2-table v2-mono" style="font-size:11.5px">
+                <thead><tr><th>月</th><th>营收</th><th>成本</th><th>科研</th><th>毛利</th><th>税(AMT)</th><th>分成</th><th>现金</th></tr></thead>
+                <tbody>
+                  ${[...ctx.filings].reverse().slice(0, 8).map((f) => `
+                    <tr>
+                      <td>M${f.month}</td>
+                      <td class="v2-good">${fmt(f.revenue, 0)}</td>
+                      <td>${fmt(f.cogs, 0)}</td>
+                      <td>${fmt(f.rd_expense, 0)}</td>
+                      <td class="${num(f.gross_profit) >= 0 ? 'v2-good' : 'v2-danger'}">${fmt(f.gross_profit, 0)}</td>
+                      <td class="v2-warn">${fmt(f.tax_paid, 0)}</td>
+                      <td class="v2-cyan">${fmt(f.profit_share_paid, 0)}</td>
+                      <td><b>${fmt(f.cash_closing, 0)}</b></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
       </div>
     `;
   }
@@ -1278,31 +1762,52 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     if (destroyed) return;
     const view = lastView || getView?.();
     if (!view) {
-      stageEl.innerHTML = `<div class="v2-card"><div class="v2-empty">正在同步轨道公司工业遥测快照...</div></div>`;
+      bodyMountEl.innerHTML = `<div class="v2-card"><div class="v2-empty">正在同步国家垄断公司精密工业遥测快照...</div></div>`;
       return;
     }
     const ctx = normalizeCorpView(view);
     renderDock(ctx);
+    tutorial.render(view);
+
+    mapMountEl.hidden = activeTab !== 'starmap';
+    sceneMountEl.hidden = activeTab !== 'shipyard';
+
+    if (activeTab === 'starmap') {
+      bodyMountEl.innerHTML = '';
+      ensureMapMounted(ctx);
+      return;
+    }
+
+    if (activeTab === 'shipyard' && drydockScene) {
+      drydockScene.update(ctx);
+    }
 
     if (!force && isUserEditing()) {
       pendingRender = true;
       return;
     }
     pendingRender = false;
+
     if (activeTab === 'shipyard') renderShipyardTab(ctx);
+    else if (activeTab === 'science') renderScienceTab(ctx);
     else if (activeTab === 'blueprints') renderBlueprintsTab(ctx);
     else if (activeTab === 'orders') renderOrdersTab(ctx);
     else if (activeTab === 'supply') renderSupplyTab(ctx);
     else if (activeTab === 'concessions') renderConcessionsTab(ctx);
-    else if (activeTab === 'finance') renderFinanceTab(ctx);
+  }
+
+  function setTab(tabId) {
+    if (!CORP_TABS.some((t) => t.id === tabId)) return;
+    activeTab = tabId;
+    if (activeTab === 'blueprints') requestBlueprintPreview();
+    if (activeTab === 'science') requestComponentPreview();
+    renderCurrentTab(true);
   }
 
   // ==================== EVENT DELEGATION ====================
   dockEl.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-tab]');
-    if (!btn) return;
-    activeTab = btn.dataset.tab;
-    renderCurrentTab(true);
+    if (btn) setTab(btn.dataset.tab);
   });
 
   stageEl.addEventListener('focusout', () => {
@@ -1317,18 +1822,88 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
     const t = ev.target;
     if (t.dataset.bpField === 'name') {
       bpDraft.name = t.value;
+    } else if (t.dataset.protoName !== undefined) {
+      protoDraft.name = t.value;
+    } else if (t.dataset.protoIntensity !== undefined) {
+      protoDraft.intensity_bp = Number(t.value);
+      requestComponentPreview();
+      renderCurrentTab(true);
+    } else if (t.dataset.protoTuning !== undefined) {
+      protoDraft.tuning_bp = Number(t.value);
+      requestComponentPreview();
+      renderCurrentTab(true);
     } else if (t.dataset.tradeQty) {
-      tradeQtys.set(t.dataset.tradeQty, Math.max(1, num(t.value, 50)));
+      tradeQtys.set(t.dataset.tradeQty, Math.max(1, num(t.value, 40)));
+    }
+  });
+
+  stageEl.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (t.dataset.protoSubtype !== undefined) {
+      protoDraft.subtypeIdx = Number(t.value);
+      protoDraft.material_family = currentProtoSub().defaultMat;
+      requestComponentPreview();
+      renderCurrentTab(true);
+    } else if (t.dataset.protoMat !== undefined) {
+      protoDraft.material_family = t.value;
+      requestComponentPreview();
+      renderCurrentTab(true);
+    } else if (t.dataset.protoProc !== undefined) {
+      protoDraft.process_id = t.value;
+      requestComponentPreview();
+      renderCurrentTab(true);
+    } else if (t.dataset.bpProcSel !== undefined) {
+      bpDraft.process_id = t.value;
+      requestBlueprintPreview();
+      renderCurrentTab(true);
+    } else if (t.dataset.slotCompPicker) {
+      const slotId = t.dataset.slotCompPicker;
+      const compId = t.value;
+      if (Array.isArray(bpDraft.slots)) {
+        const found = bpDraft.slots.find((s) => s.slot_id === slotId);
+        if (found) found.component_id = compId;
+        else bpDraft.slots.push({ slot_id: slotId, component_id: compId });
+      }
+      bpDraft.pending_preset = null;
+      requestBlueprintPreview();
+      renderCurrentTab(true);
+    } else if (t.dataset.assignMiner) {
+      sendCmd?.({
+        type: 'assign_mining_vessel',
+        ship_id: t.dataset.assignMiner,
+        concession_id: t.value || null,
+      });
     }
   });
 
   stageEl.addEventListener('click', (ev) => {
+    const slotNode = ev.target.closest('[data-select-slot]');
+    if (slotNode) {
+      bpDraft.selected_slot_id = slotNode.getAttribute('data-select-slot');
+      renderCurrentTab(true);
+      return;
+    }
+
     const btn = ev.target.closest('button');
     if (!btn) return;
 
+    if (btn.dataset.jumpTab) { setTab(btn.dataset.jumpTab); return; }
     if (btn.dataset.openOther !== undefined) { onOpenOtherRole?.(); return; }
+    if (btn.dataset.reopenTut !== undefined) {
+      sendCmd?.({ type: 'update_corp_tutorial', active: true, skipped: false });
+      return;
+    }
     if (btn.dataset.cmd === 'expand_shipyard_bay') {
       sendCmd?.({ type: 'expand_shipyard_bay' });
+      return;
+    }
+    if (btn.dataset.toggleShift !== undefined) {
+      sendCmd?.({ type: 'set_shift_policy', overtime: btn.dataset.toggleShift === 'true' });
+      return;
+    }
+    if (btn.dataset.deployMode) {
+      shipDeployMode = btn.dataset.deployMode;
+      renderCurrentTab(true);
       return;
     }
     if (btn.dataset.launchBuild) {
@@ -1338,36 +1913,113 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
         contract_id: btn.dataset.contract || null,
         lot_id: btn.dataset.lot || null,
         house_deal_id: btn.dataset.houseDeal || null,
+        deployment_mode: btn.dataset.deploy || 'export',
+      });
+      return;
+    }
+    if (btn.dataset.upgradeWs) {
+      sendCmd?.({ type: 'upgrade_workshop', workshop_id: btn.dataset.upgradeWs });
+      return;
+    }
+    if (btn.dataset.unlockTooling) {
+      sendCmd?.({ type: 'unlock_tooling_improvement', tooling_id: btn.dataset.unlockTooling });
+      return;
+    }
+    if (btn.dataset.benchTest) {
+      sendCmd?.({ type: 'run_component_bench_test', design_id: btn.dataset.benchTest });
+      return;
+    }
+    if (btn.dataset.iterateComp) {
+      const cid = btn.dataset.iterateComp;
+      const intEl = stageEl.querySelector(`[data-iter-int="${CSS.escape(cid)}"]`);
+      const tuneEl = stageEl.querySelector(`[data-iter-tune="${CSS.escape(cid)}"]`);
+      sendCmd?.({
+        type: 'iterate_component_prototype',
+        design_id: cid,
+        intensity_bp: Math.round(num(intEl?.value, 5800)),
+        tuning_bp: Math.round(num(tuneEl?.value, 6200)),
+      });
+      return;
+    }
+    if (btn.dataset.filePatent) {
+      sendCmd?.({
+        type: 'register_patent',
+        target_kind: btn.dataset.filePatent,
+        target_id: btn.dataset.patTarget,
+        policy: btn.dataset.patPolicy || 'open_license',
+      });
+      return;
+    }
+    if (btn.dataset.togglePatent) {
+      sendCmd?.({
+        type: 'set_patent_policy',
+        patent_id: btn.dataset.togglePatent,
+        policy: btn.dataset.nextPolicy,
       });
       return;
     }
     if (btn.dataset.bpHull) {
       bpDraft.hull_class = btn.dataset.bpHull;
+      bpDraft.slots = null;
+      bpDraft.pending_preset = 'standard';
+      bpDraft.selected_slot_id = 'stern_1';
+      requestBlueprintPreview();
       renderCurrentTab(true);
       return;
     }
-    if (btn.dataset.bpTier) {
-      bpDraft[btn.dataset.bpTier] = Number(btn.dataset.tierVal);
-      renderCurrentTab(true);
-      return;
-    }
-    if (btn.dataset.bpProc) {
-      bpDraft.process_id = btn.dataset.bpProc;
+    if (btn.dataset.bpPreset) {
+      bpDraft.slots = null;
+      bpDraft.pending_preset = btn.dataset.bpPreset;
+      requestBlueprintPreview();
       renderCurrentTab(true);
       return;
     }
     if (btn.dataset.houseDeal) {
+      const did = btn.dataset.houseDeal;
+      const sel = stageEl.querySelector(`[data-hdeal-bp="${CSS.escape(did)}"]`);
       sendCmd?.({
         type: 'respond_house_deal',
-        deal_id: btn.dataset.houseDeal,
+        deal_id: did,
         accept: btn.dataset.accept === 'true',
+        blueprint_id: sel?.value || null,
+      });
+      return;
+    }
+    if (btn.dataset.overhaulShip) {
+      sendCmd?.({ type: 'service_naval_overhaul', ship_id: btn.dataset.overhaulShip });
+      return;
+    }
+    if (btn.dataset.setSmuggling) {
+      sendCmd?.({ type: 'set_smuggling_posture', level: btn.dataset.setSmuggling });
+      return;
+    }
+    if (btn.dataset.toggleAutohaul !== undefined) {
+      sendCmd?.({ type: 'set_auto_haul_concessions', enabled: btn.dataset.toggleAutohaul === 'true' });
+      return;
+    }
+    if (btn.dataset.haulFrom) {
+      const ctx = normalizeCorpView(lastView || getView?.());
+      sendCmd?.({
+        type: 'dispatch_warehouse_haul',
+        from_system_id: btn.dataset.haulFrom,
+        to_system_id: ctx.corp.hq_system_id,
+        item_id: btn.dataset.haulItem,
+        quantity: Math.max(1, num(btn.dataset.haulQty, 20)),
+      });
+      return;
+    }
+    if (btn.dataset.buildBranch) {
+      sendCmd?.({
+        type: 'build_branch_facility',
+        planet_id: btn.dataset.buildBranch,
+        kind: btn.dataset.branchKind,
       });
       return;
     }
     if (btn.dataset.tradeRes) {
       const resId = btn.dataset.tradeRes;
       const inp = stageEl.querySelector(`[data-trade-qty="${CSS.escape(resId)}"]`);
-      const qty = Math.max(1, num(inp?.value, tradeQtys.get(resId) ?? 50));
+      const qty = Math.max(1, num(inp?.value, tradeQtys.get(resId) ?? 40));
       tradeQtys.set(resId, qty);
       sendCmd?.({
         type: 'market_trade',
@@ -1378,24 +2030,28 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
       });
       return;
     }
+    if (btn.dataset.setDoctrine) {
+      sendCmd?.({ type: 'set_corp_doctrine', doctrine: btn.dataset.setDoctrine });
+      return;
+    }
+    if (btn.dataset.issueBond) {
+      sendCmd?.({ type: 'issue_corp_bond', amount: Number(btn.dataset.issueBond) });
+      return;
+    }
+    if (btn.dataset.repayBond) {
+      sendCmd?.({ type: 'repay_corp_bond', amount: Number(btn.dataset.repayBond) });
+      return;
+    }
     if (btn.dataset.kickback) {
-      sendCmd?.({
-        type: 'reply_kickback',
-        demand_id: btn.dataset.kickback,
-        reply: btn.dataset.reply,
-      });
+      sendCmd?.({ type: 'reply_kickback', demand_id: btn.dataset.kickback, reply: btn.dataset.reply });
       return;
     }
-    if (btn.dataset.upgradeConcession) {
-      sendCmd?.({ type: 'upgrade_concession_infra', concession_id: btn.dataset.upgradeConcession });
+    if (btn.dataset.upgradeConc) {
+      sendCmd?.({ type: 'upgrade_concession_infra', concession_id: btn.dataset.upgradeConc });
       return;
     }
-    if (btn.dataset.rdId) {
-      sendCmd?.({
-        type: 'assign_rd_teams',
-        project_id: btn.dataset.rdId,
-        teams: Math.max(0, Number(btn.dataset.rdTeams)),
-      });
+    if (btn.dataset.lobbyHouse) {
+      sendCmd?.({ type: 'lobby_noble_house', house_id: btn.dataset.lobbyHouse, gift: 150 });
       return;
     }
     if (btn.dataset.charterResp) {
@@ -1410,33 +2066,56 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
 
     if (form.matches('[data-form-factory]')) {
       factoryItem = String(fd.get('item_id') || 'alloys');
-      factoryQty = Math.max(1, Math.round(num(fd.get('quantity'), 40)));
+      factoryQty = Math.max(1, Math.min(50, Math.round(num(fd.get('quantity'), 15))));
       sendCmd?.({ type: 'queue_factory', item_id: factoryItem, quantity: factoryQty });
       return;
     }
+    if (form.matches('[data-form-science-budget]')) {
+      const pw = [0, 1, 2, 3].map((i) => Math.max(100, Math.round(num(fd.get(`pw_${i}`), 25) * 100)));
+      const mw = [0, 1, 2, 3].map((i) => Math.max(100, Math.round(num(fd.get(`mw_${i}`), 25) * 100)));
+      sendCmd?.({
+        type: 'configure_science_budgets',
+        basic_monthly_budget: Math.max(0, num(fd.get('basic_budget'), 120)),
+        materials_monthly_budget: Math.max(0, num(fd.get('materials_budget'), 120)),
+        physics_weights_bp: pw,
+        materials_weights_bp: mw,
+      });
+      return;
+    }
+    if (form.matches('[data-form-proto-design]')) {
+      const sub = currentProtoSub();
+      protoDraft.name = String(fd.get('proto_name') || protoDraft.name).trim() || '新部件原型';
+      sendCmd?.({
+        type: 'design_component_prototype',
+        name: protoDraft.name,
+        category: sub.category,
+        subtype: sub.subtype,
+        material_family: protoDraft.material_family,
+        process_id: protoDraft.process_id,
+        intensity_bp: protoDraft.intensity_bp,
+        tuning_bp: protoDraft.tuning_bp,
+      });
+      return;
+    }
     if (form.matches('[data-form-blueprint]')) {
-      bpDraft.name = String(fd.get('name') || bpDraft.name).trim() || '自定义蓝图';
+      bpDraft.name = String(fd.get('name') || bpDraft.name).trim() || '模块化蓝图';
       sendCmd?.({
         type: 'save_blueprint',
         name: bpDraft.name,
         hull_class: bpDraft.hull_class,
-        thruster_tier: bpDraft.thruster_tier,
-        armor_tier: bpDraft.armor_tier,
-        weapon_tier: bpDraft.weapon_tier,
-        automation_tier: bpDraft.automation_tier,
         process_id: bpDraft.process_id,
+        slots: Array.isArray(bpDraft.slots) && bpDraft.slots.length > 0 ? bpDraft.slots : null,
       });
       return;
     }
     if (form.dataset.formQuote) {
       const bpId = String(fd.get('blueprint_id') || '');
-      const price = Math.max(50, num(fd.get('unit_price'), 1500));
       if (bpId) {
         sendCmd?.({
           type: 'submit_rfq_quote',
           contract_id: form.dataset.formQuote,
           blueprint_id: bpId,
-          unit_price: price,
+          unit_price: Math.max(50, num(fd.get('unit_price'), 1200)),
         });
       }
       return;
@@ -1445,17 +2124,17 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
       sendCmd?.({
         type: 'bid_concession',
         auction_id: form.dataset.formBid,
-        upfront_bid: Math.max(50, num(fd.get('upfront_bid'), 500)),
-        committed_output: Math.max(10, num(fd.get('committed_output'), 100)),
+        upfront_bid: Math.max(50, num(fd.get('upfront_bid'), 400)),
+        committed_output: Math.max(5, num(fd.get('committed_output'), 60)),
       });
       return;
     }
     if (form.matches('[data-form-propose-charter]')) {
       charterDraft = {
-        corp_tax_bp: Math.round(num(fd.get('corp_tax_bp'), 2000)),
-        profit_share_bp: Math.round(num(fd.get('profit_share_bp'), 1500)),
+        corp_tax_bp: Math.round(num(fd.get('corp_tax_pct'), 20)) * 100,
+        profit_share_bp: Math.round(num(fd.get('profit_share_pct'), 15)) * 100,
         audit_right: fd.get('audit_right') === 'on',
-        reserved_labor_bp: Math.round(num(fd.get('reserved_labor_bp'), 2000)),
+        reserved_labor_bp: Math.round(num(fd.get('reserved_labor_pct'), 20)) * 100,
         arms_export: fd.get('arms_export') === 'on',
       };
       sendCmd?.({ type: 'propose_charter', ...charterDraft });
@@ -1467,17 +2146,13 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, onOpenOtherRole } = {
       lastView = view;
       renderCurrentTab(false);
     },
-    setTab(tabId) {
-      if (CORP_TABS.some((t) => t.id === tabId)) {
-        activeTab = tabId;
-        renderCurrentTab(true);
-      }
-    },
-    getActiveTab() {
-      return activeTab;
-    },
+    setTab,
+    getActiveTab: () => activeTab,
     destroy() {
       destroyed = true;
+      tutorial.destroy();
+      drydockScene?.destroy();
+      corpMap?.destroy();
       rootEl.innerHTML = '';
     },
   };

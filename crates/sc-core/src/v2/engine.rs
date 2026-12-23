@@ -7,18 +7,20 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::ai::{self, V2AiWeights};
 use crate::v2::contracts;
+use crate::v2::corp_industry;
+use crate::v2::corp_logistics;
+use crate::v2::corp_science;
 use crate::v2::galaxy_gen::generate_galaxy;
 use crate::v2::governance;
 use crate::v2::ledger::{AssetRegistry, Ledger};
 use crate::v2::military;
 use crate::v2::types::{
     AccountId, BlueprintV2, ColonizationStage, CommandEnvelope, CommandReceipt, ContractBook,
-    ControllerKind, CorpRdProject, CorpState, DetRng, DiplomaticState, EscrowSubAccount,
-    ExternalTxKind, FactoryJobV2, FleetDoctrine, FleetV2, GalaxySpec, GovernanceBook, HullClass,
-    IdAllocator, ImperialCharter, ItemKey, LocationId, OwnerId, PlanetaryResourceRouting,
-    PlanetGovRecord, PlanetGovernance, PlanetPopPool, PolityState, Seat, SeatCommand, ShipInstance,
-    ShipyardJobV2, SimClock, V2RulesConfig, Vic3FiscalPolicy, WorldV2, DAYS_PER_MONTH_V2,
-    PERSONS_PER_POP, V2_SCHEMA_VERSION,
+    ControllerKind, CorpRdProject, CorpState, DetRng, DiplomaticState, ExternalTxKind,
+    FleetDoctrine, FleetV2, GalaxySpec, GovernanceBook, HullClass, IdAllocator, ImperialCharter,
+    ItemKey, LocationId, OwnerId, PlanetaryResourceRouting, PlanetGovRecord, PlanetGovernance,
+    PlanetPopPool, PolityState, Seat, SeatCommand, ShipInstance, SimClock, V2RulesConfig,
+    Vic3FiscalPolicy, WorldV2, DAYS_PER_MONTH_V2, PERSONS_PER_POP, V2_SCHEMA_VERSION,
 };
 use crate::v2::vic3_economy;
 
@@ -350,13 +352,19 @@ pub fn new_world_v2(
         )?;
     }
 
+    let science_book = corp_science::init_corp_science(&rng_secret);
+    let workshops_book = corp_industry::init_corp_workshops();
+
     let mut starter_bps = BTreeMap::new();
     for (bp_id, bp_name, hc, auto_tier, proc_id) in [
         ("bp_corvette_mk1", "猎隼级护航护卫舰", HullClass::Corvette, 0, "proc_standard"),
         ("bp_cruiser_mk1", "壁垒级主力巡洋舰", HullClass::Cruiser, 1, "proc_mil_spec"),
         ("bp_destroyer_mk1", "铁卫级防空驱逐舰", HullClass::Destroyer, 1, "proc_standard"),
         ("bp_battleship_mk1", "天穹级战列旗舰", HullClass::Battleship, 2, "proc_mil_spec"),
+        ("bp_freighter_mk1", "星河级重载物流货船", HullClass::Freighter, 0, "proc_standard"),
+        ("bp_mining_mk1", "深掘级激光采矿船", HullClass::Mining, 0, "proc_standard"),
     ] {
+        let slots = corp_industry::synthesize_slots_for_hull(None, hc, auto_tier, proc_id == "proc_mil_spec");
         let specs = military::compute_frozen_blueprint_specs(hc, 1, 1, 1, auto_tier, proc_id);
         starter_bps.insert(
             bp_id.to_string(),
@@ -370,6 +378,10 @@ pub fn new_world_v2(
                 weapon_tier: 1,
                 automation_tier: auto_tier,
                 process_id: proc_id.to_string(),
+                slots,
+                prototype_tested: true,
+                maturity_bp: 1_850,
+                patent_id: None,
                 specs,
                 built_count: 0,
                 created_day: 0,
@@ -449,6 +461,23 @@ pub fn new_world_v2(
             filings: Vec::new(),
             total_deliveries: 0,
             cumulative_profit: Milli::ZERO,
+            science: science_book,
+            workshops: workshops_book,
+            unlocked_tooling: BTreeSet::new(),
+            overtime_shift: false,
+            doctrine: crate::v2::types::CorpDoctrine::VerticalTitan,
+            branches: Vec::new(),
+            convoys: Vec::new(),
+            auto_haul_concessions: true,
+            mining_assignments: BTreeMap::new(),
+            smuggling_level: crate::v2::types::SmugglingLevel::None,
+            smuggling_heat_bp: 0,
+            corp_bonds_issued: Milli::ZERO,
+            last_workforce_eff_bp: 10_000,
+            tutorial: crate::v2::types::CorpTutorialState {
+                active: !corp_is_ai,
+                ..Default::default()
+            },
         },
     );
 
@@ -781,20 +810,44 @@ fn dispatch_command_inner(
                 weapon_tier,
                 automation_tier,
                 process_id,
+                slots,
             },
         ) => {
             let clean_name = name.trim();
             if clean_name.is_empty() {
                 return Err(CoreError::InvalidAction("蓝图名称不能为空".into()));
             }
-            let specs = military::compute_frozen_blueprint_specs(
-                *hull_class,
-                (*thruster_tier).clamp(1, 3),
-                (*armor_tier).clamp(1, 3),
-                (*weapon_tier).clamp(1, 3),
-                (*automation_tier).clamp(0, 3),
-                process_id,
-            );
+            let (final_slots, specs) = if let Some(custom_slots) = slots {
+                let s = corp_industry::evaluate_modular_blueprint_specs(
+                    world.corps.get(corp_id),
+                    *hull_class,
+                    custom_slots,
+                    process_id,
+                );
+                if !s.valid {
+                    return Err(CoreError::InvalidAction(format!(
+                        "蓝图物理工程校验未通过：{}",
+                        s.validation_errors.join("；")
+                    )));
+                }
+                (custom_slots.clone(), s)
+            } else {
+                let synth = corp_industry::synthesize_slots_for_hull(
+                    world.corps.get(corp_id),
+                    *hull_class,
+                    (*automation_tier).clamp(0, 3),
+                    *armor_tier >= 2,
+                );
+                let s = military::compute_frozen_blueprint_specs(
+                    *hull_class,
+                    (*thruster_tier).clamp(1, 3),
+                    (*armor_tier).clamp(1, 3),
+                    (*weapon_tier).clamp(1, 3),
+                    (*automation_tier).clamp(0, 3),
+                    process_id,
+                );
+                (synth, s)
+            };
             let bp_id = world.ids.alloc("bp");
             let bp = BlueprintV2 {
                 id: bp_id.clone(),
@@ -806,6 +859,10 @@ fn dispatch_command_inner(
                 weapon_tier: (*weapon_tier).clamp(1, 3),
                 automation_tier: (*automation_tier).clamp(0, 3),
                 process_id: process_id.clone(),
+                slots: final_slots,
+                prototype_tested: false,
+                maturity_bp: 0,
+                patent_id: None,
                 specs,
                 built_count: 0,
                 created_day: world.clock.day,
@@ -814,8 +871,11 @@ fn dispatch_command_inner(
                 .corps
                 .get_mut(corp_id)
                 .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
+            corp.tutorial.blueprint_saved = true;
             corp.blueprints.insert(bp_id.clone(), bp);
-            Ok(format!("定型并冻结蓝图「{clean_name}」({bp_id})"))
+            Ok(format!(
+                "定型并冻结蓝图「{clean_name}」({bp_id} · 首艘入坞将执行原型试航拟合)"
+            ))
         }
         (
             Seat::Corp { corp_id },
@@ -824,7 +884,14 @@ fn dispatch_command_inner(
                 blueprint_id,
                 unit_price,
             },
-        ) => contracts::submit_rfq_quote(world, corp_id, contract_id, blueprint_id, *unit_price),
+        ) => {
+            let msg =
+                contracts::submit_rfq_quote(world, corp_id, contract_id, blueprint_id, *unit_price)?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.tutorial.order_or_build_done = true;
+            }
+            Ok(msg)
+        }
         (
             Seat::Corp { corp_id },
             SeatCommand::StartShipBuild {
@@ -832,11 +899,31 @@ fn dispatch_command_inner(
                 contract_id,
                 lot_id,
                 house_deal_id,
+                deployment_mode,
             },
-        ) => start_ship_build(world, corp_id, blueprint_id, contract_id.as_deref(), lot_id.as_deref(), house_deal_id.as_deref()),
-        (Seat::Corp { corp_id }, SeatCommand::QueueFactory { item_id, quantity }) => {
-            queue_factory_job(world, corp_id, item_id, *quantity)
-        }
+        ) => corp_industry::start_ship_build_v2(
+            world,
+            corp_id,
+            blueprint_id,
+            contract_id.as_deref(),
+            lot_id.as_deref(),
+            house_deal_id.as_deref(),
+            deployment_mode.as_deref(),
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::QueueFactory {
+                item_id,
+                quantity,
+                process_id,
+            },
+        ) => corp_industry::queue_workshop_job_v2(
+            world,
+            corp_id,
+            item_id,
+            *quantity,
+            process_id.clone(),
+        ),
         (
             Seat::Corp { corp_id },
             SeatCommand::MarketTrade {
@@ -853,15 +940,255 @@ fn dispatch_command_inner(
                 upfront_bid,
                 committed_output,
             },
-        ) => contracts::bid_concession(world, corp_id, auction_id, *upfront_bid, *committed_output),
+        ) => {
+            let msg =
+                contracts::bid_concession(world, corp_id, auction_id, *upfront_bid, *committed_output)?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.tutorial.patent_or_concession_done = true;
+            }
+            Ok(msg)
+        }
         (Seat::Corp { corp_id }, SeatCommand::UpgradeConcessionInfra { concession_id }) => {
             contracts::upgrade_concession_infra(world, corp_id, concession_id)
         }
         (Seat::Corp { corp_id }, SeatCommand::ReplyKickback { demand_id, reply }) => {
             governance::reply_kickback(world, corp_id, demand_id, reply)
         }
-        (Seat::Corp { corp_id }, SeatCommand::RespondHouseDeal { deal_id, accept }) => {
-            governance::respond_house_deal(world, corp_id, deal_id, *accept)
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::RespondHouseDeal {
+                deal_id,
+                accept,
+                blueprint_id,
+            },
+        ) => corp_industry::respond_house_deal_v2(
+            world,
+            corp_id,
+            deal_id,
+            *accept,
+            blueprint_id.as_deref(),
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::ConfigureScienceBudgets {
+                basic_monthly_budget,
+                materials_monthly_budget,
+                physics_weights_bp,
+                materials_weights_bp,
+            },
+        ) => corp_science::configure_science_budgets(
+            world,
+            corp_id,
+            *basic_monthly_budget,
+            *materials_monthly_budget,
+            *physics_weights_bp,
+            *materials_weights_bp,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::DesignComponentPrototype {
+                name,
+                category,
+                subtype,
+                material_family,
+                process_id,
+                intensity_bp,
+                tuning_bp,
+            },
+        ) => corp_science::design_component_prototype(
+            world,
+            corp_id,
+            name.clone(),
+            *category,
+            subtype.clone(),
+            *material_family,
+            process_id.clone(),
+            *intensity_bp,
+            *tuning_bp,
+        ),
+        (Seat::Corp { corp_id }, SeatCommand::RunComponentBenchTest { design_id }) => {
+            corp_science::run_component_bench_test(world, corp_id, design_id)
+        }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::IterateComponentPrototype {
+                design_id,
+                intensity_bp,
+                tuning_bp,
+                material_family,
+                process_id,
+            },
+        ) => corp_science::iterate_component_prototype(
+            world,
+            corp_id,
+            design_id,
+            *intensity_bp,
+            *tuning_bp,
+            *material_family,
+            process_id.clone(),
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::RegisterPatent {
+                target_kind,
+                target_id,
+                policy,
+            },
+        ) => corp_science::register_patent(world, corp_id, target_kind, target_id, *policy),
+        (Seat::Corp { corp_id }, SeatCommand::SetPatentPolicy { patent_id, policy }) => {
+            corp_science::set_patent_policy(world, corp_id, patent_id, *policy)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::UpgradeWorkshop { workshop_id }) => {
+            corp_industry::upgrade_workshop(world, corp_id, workshop_id)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::UnlockToolingImprovement { tooling_id }) => {
+            corp_industry::unlock_tooling_improvement(world, corp_id, tooling_id)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::SetShiftPolicy { overtime }) => {
+            let corp = world
+                .corps
+                .get_mut(corp_id)
+                .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
+            corp.overtime_shift = *overtime;
+            Ok(if *overtime {
+                "已启用双班赶工制：船坞与四大车间日工时 +60%，月度固定薪资运维 +45%".into()
+            } else {
+                "已恢复标准常白班制：薪资运维与工时回归正常基准".into()
+            })
+        }
+        (Seat::Corp { corp_id }, SeatCommand::SetCorpDoctrine { doctrine }) => {
+            let corp = world
+                .corps
+                .get_mut(corp_id)
+                .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
+            corp.doctrine = *doctrine;
+            Ok(format!("董事会已切换企业核心经营信条至 {:?}", doctrine))
+        }
+        (Seat::Corp { corp_id }, SeatCommand::BuildBranchFacility { planet_id, kind }) => {
+            corp_logistics::build_branch_facility(world, corp_id, planet_id, *kind)
+        }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::DispatchWarehouseHaul {
+                from_system_id,
+                to_system_id,
+                item_id,
+                quantity,
+            },
+        ) => corp_logistics::dispatch_warehouse_haul(
+            world,
+            corp_id,
+            from_system_id,
+            to_system_id,
+            item_id,
+            *quantity,
+        ),
+        (Seat::Corp { corp_id }, SeatCommand::SetAutoHaulConcessions { enabled }) => {
+            let corp = world
+                .corps
+                .get_mut(corp_id)
+                .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
+            corp.auto_haul_concessions = *enabled;
+            Ok(if *enabled {
+                "已开启外环矿区自动回运：闲置货船或商业船队将沿畅通航道自动将外地矿砂调回总部".into()
+            } else {
+                "已关闭外环矿区自动回运（外地矿产将留存当地仓库待手动调拨）".into()
+            })
+        }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::AssignMiningVessel {
+                ship_id,
+                concession_id,
+            },
+        ) => corp_logistics::assign_mining_vessel(
+            world,
+            corp_id,
+            ship_id,
+            concession_id.as_deref(),
+        ),
+        (Seat::Corp { corp_id }, SeatCommand::ServiceNavalOverhaul { ship_id }) => {
+            corp_logistics::service_naval_overhaul(world, corp_id, ship_id)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::LobbyNobleHouse { house_id, gift }) => {
+            corp_logistics::lobby_noble_house(world, corp_id, house_id, *gift)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::SetSmugglingPosture { level }) => {
+            let corp = world
+                .corps
+                .get_mut(corp_id)
+                .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
+            corp.smuggling_level = *level;
+            Ok(format!("国际贸易关务策略已切换为 {:?}", level))
+        }
+        (Seat::Corp { corp_id }, SeatCommand::IssueCorpBond { amount }) => {
+            corp_logistics::issue_corp_bond(world, corp_id, *amount)
+        }
+        (Seat::Corp { corp_id }, SeatCommand::RepayCorpBond { amount }) => {
+            corp_logistics::repay_corp_bond(world, corp_id, *amount)
+        }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::UpdateCorpTutorial {
+                active,
+                skipped,
+                claim_reward,
+            },
+        ) => {
+            let host_pid = world
+                .corps
+                .get(corp_id)
+                .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?
+                .host_polity_id
+                .clone();
+            if *claim_reward {
+                let already = world.corps[corp_id].tutorial.reward_claimed;
+                if !already {
+                    // Closed SFC reward transfer from Households angel venture pool (or Genesis if low)!
+                    let hh_acc = AccountId::Households(host_pid);
+                    let bonus = Milli::from_int(500);
+                    if world.ledger.balance(&hh_acc) >= bonus + Milli::from_int(500) {
+                        world.ledger.transfer(
+                            hh_acc,
+                            AccountId::Corp(corp_id.clone()),
+                            bonus,
+                            "tutorial_corp_graduation_venture_grant",
+                            None,
+                        )?;
+                    } else {
+                        world.ledger.transfer(
+                            AccountId::External,
+                            AccountId::Corp(corp_id.clone()),
+                            bonus,
+                            "tutorial_corp_graduation_genesis_grant",
+                            Some(ExternalTxKind::Genesis),
+                        )?;
+                    }
+                    let c = world.corps.get_mut(corp_id).unwrap();
+                    c.tutorial.reward_claimed = true;
+                    c.tutorial.completed = true;
+                    c.tutorial.active = false;
+                    return Ok("🏭 恭喜从星港重工总师研修班毕业！企业账户获拨 +500 工业启动基金".into());
+                }
+            }
+            let c = world.corps.get_mut(corp_id).unwrap();
+            if let Some(a) = active {
+                c.tutorial.active = *a;
+                if *a {
+                    c.tutorial.skipped = false;
+                }
+            }
+            if let Some(sk) = skipped {
+                c.tutorial.skipped = *sk;
+                if *sk {
+                    c.tutorial.active = false;
+                }
+            }
+            Ok(if c.tutorial.active {
+                "企业总师新手引导已开启".into()
+            } else {
+                "企业总师新手引导已隐藏".into()
+            })
         }
         (Seat::Corp { corp_id }, SeatCommand::AssignRdTeams { project_id, teams }) => {
             let corp = world
@@ -964,319 +1291,6 @@ fn dispatch_command_inner(
         }
         _ => Err(CoreError::InvalidAction("席位与指令不匹配".into())),
     }
-}
-
-fn queue_factory_job(
-    world: &mut WorldV2,
-    corp_id: &str,
-    item_id: &str,
-    quantity: u32,
-) -> Result<String, CoreError> {
-    if quantity == 0 || quantity > 50 {
-        return Err(CoreError::InvalidAction("单次加工排产数量需在 1..=50".into()));
-    }
-    let (input_res, input_per_unit, labor_per_unit): (&str, i64, u32) = match item_id {
-        "alloys" => ("minerals", 2, 4),
-        "composites" => ("minerals", 2, 5),
-        "superconductors" => ("energy", 3, 7),
-        "armor_plate" => ("alloys", 2, 6),
-        "consumer_goods" => ("minerals", 2, 4),
-        _ => return Err(CoreError::InvalidAction(format!("不支持的加工品: {item_id}"))),
-    };
-    let hq_sys = world
-        .corps
-        .get(corp_id)
-        .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?
-        .hq_system_id
-        .clone();
-    let need = Milli::from_int(input_per_unit * (quantity as i64));
-    world.assets.consume_any_location(
-        &OwnerId::Corp(corp_id.to_string()),
-        &LocationId::System(hq_sys.clone()),
-        &ItemKey::resource(input_res),
-        need,
-    )?;
-    let job_id = world.ids.alloc("fjob");
-    if let Some(c) = world.corps.get_mut(corp_id) {
-        c.factory_jobs.push(FactoryJobV2 {
-            id: job_id,
-            item_id: item_id.to_string(),
-            quantity,
-            total_labor: labor_per_unit * quantity,
-            completed_labor: 0,
-            location: LocationId::System(hq_sys),
-        });
-    }
-    Ok(format!("工厂排产 {quantity}× {item_id}（已扣 {input_res}）"))
-}
-
-fn start_ship_build(
-    world: &mut WorldV2,
-    corp_id: &str,
-    blueprint_id: &str,
-    contract_id: Option<&str>,
-    lot_id: Option<&str>,
-    house_deal_id: Option<&str>,
-) -> Result<String, CoreError> {
-    let (bays, active_jobs, hq_sys, host_polity, bp) = {
-        let corp = world
-            .corps
-            .get(corp_id)
-            .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
-        let bp = corp
-            .blueprints
-            .get(blueprint_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到蓝图: {blueprint_id}")))?
-            .clone();
-        (
-            corp.shipyard_bays,
-            corp.shipyard_jobs.len() as u32,
-            corp.hq_system_id.clone(),
-            corp.host_polity_id.clone(),
-            bp,
-        )
-    };
-    if active_jobs >= bays {
-        return Err(CoreError::InvalidAction(format!(
-            "轨道船坞泊位已满 ({active_jobs}/{bays})，请等待完工或扩建船坞"
-        )));
-    }
-
-    // Consume available stock and purchase any missing BOM materials honestly from Domestic Market
-    // (or via pre-funded Requisition escrow if applicable).
-    let owner = OwnerId::Corp(corp_id.to_string());
-    let pref_loc = LocationId::System(hq_sys.clone());
-    let mut cash_to_buy = Milli::ZERO;
-    let mut buy_lines: Vec<(String, Milli, Milli)> = Vec::new();
-    let mut stock_deducts: Vec<(String, Milli)> = Vec::new();
-    let mut bom_value = Milli::ZERO;
-
-    for (res, &need) in &bp.specs.material_bom {
-        let unit_p = vic3_economy::domestic_price(world, &host_polity, res);
-        bom_value += vic3_economy::mul_milli(need, unit_p);
-        let have = world.assets.total_owner_stock(&owner, res);
-        let take_stock = have.min(need);
-        if take_stock.raw() > 0 {
-            stock_deducts.push((res.clone(), take_stock));
-        }
-        let missing = need - take_stock;
-        if missing.raw() > 0 {
-            let line_cost = vic3_economy::mul_milli(missing, unit_p);
-            cash_to_buy += line_cost;
-            buy_lines.push((res.clone(), missing, line_cost));
-        }
-    }
-
-    if cash_to_buy.raw() > 0 {
-        // Check if a pre-funded Requisition Advance escrow can fund missing BOM directly!
-        let mut paid_from_escrow = false;
-        if let Some(cid) = contract_id {
-            let adv_acc = AccountId::Escrow {
-                contract_id: cid.to_string(),
-                sub: EscrowSubAccount::Advance,
-            };
-            if world.ledger.balance(&adv_acc).raw() >= cash_to_buy.raw() {
-                world.ledger.transfer(
-                    adv_acc,
-                    AccountId::Households(host_polity.clone()),
-                    cash_to_buy,
-                    "ship_build_bom_from_requisition_escrow",
-                    None,
-                )?;
-                paid_from_escrow = true;
-            }
-        }
-        if !paid_from_escrow {
-            world.ledger.transfer(
-                AccountId::Corp(corp_id.to_string()),
-                AccountId::Households(host_polity.clone()),
-                cash_to_buy,
-                "ship_build_bom_domestic_procure",
-                None,
-            )?;
-        }
-        if let Some(dm) = world.markets.domestic.get_mut(&host_polity) {
-            for (res, qty, _) in &buy_lines {
-                *dm.monthly_demand.entry(res.clone()).or_insert(Milli::ZERO) += *qty;
-            }
-        }
-    }
-
-    for (res, qty) in stock_deducts {
-        world
-            .assets
-            .consume_any_location(&owner, &pref_loc, &ItemKey::resource(res), qty)?;
-    }
-
-    // Bind lot if building for a multi-lot procurement contract
-    let mut chosen_lot_id = lot_id.map(|s| s.to_string());
-    let job_id = world.ids.alloc("sjob");
-    if let Some(cid) = contract_id {
-        if let Some(ctr) = world.contracts.procurements.get_mut(cid) {
-            let lot = if let Some(lid) = lot_id {
-                ctr.lots.iter_mut().find(|l| l.lot_id == lid)
-            } else {
-                ctr.lots
-                    .iter_mut()
-                    .find(|l| matches!(l.status, crate::v2::types::DeliveryLotStatus::Queued))
-            };
-            if let Some(l) = lot {
-                l.status = crate::v2::types::DeliveryLotStatus::InProduction;
-                l.build_job_id = Some(job_id.clone());
-                chosen_lot_id = Some(l.lot_id.clone());
-            }
-        }
-    }
-
-    if let Some(c) = world.corps.get_mut(corp_id) {
-        c.monthly_cogs_acc += bom_value;
-        c.shipyard_jobs.push(ShipyardJobV2 {
-            id: job_id,
-            blueprint_id: blueprint_id.to_string(),
-            contract_id: contract_id.map(|s| s.to_string()),
-            lot_id: chosen_lot_id,
-            house_deal_id: house_deal_id.map(|s| s.to_string()),
-            total_labor: bp.specs.labor_hours.max(20),
-            completed_labor: 0,
-            stage_index: 0,
-            bom_cost_paid: bom_value,
-            system_id: hq_sys,
-        });
-    }
-
-    Ok(format!("船坞入坞开工「{}」（总工时 {}）", bp.name, bp.specs.labor_hours))
-}
-
-fn step_corp_production_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
-    let mut notes = Vec::new();
-    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
-
-    for cid in corp_ids {
-        // 1. Factory L1/L2 queue
-        let mut finished_factory = Vec::new();
-        if let Some(corp) = world.corps.get_mut(&cid) {
-            if let Some(job) = corp.factory_jobs.first_mut() {
-                job.completed_labor += 6;
-                if job.completed_labor >= job.total_labor {
-                    finished_factory.push(corp.factory_jobs.remove(0));
-                }
-            }
-        }
-        for fj in finished_factory {
-            world.assets.add_stock(
-                OwnerId::Corp(cid.clone()),
-                fj.location,
-                ItemKey::resource(fj.item_id.clone()),
-                None,
-                Milli::from_int(fj.quantity as i64),
-            )?;
-            notes.push(format!("工厂完工入库 {}× {}", fj.quantity, fj.item_id));
-        }
-
-        // 2. Shipyard bays progress -> milestone 50% release -> 100% delivery!
-        let mut progress_milestones: Vec<(String, String)> = Vec::new();
-        let mut completed_builds: Vec<(ShipyardJobV2, BlueprintV2, String)> = Vec::new();
-        if let Some(corp) = world.corps.get_mut(&cid) {
-            let daily_rate = corp.labor_per_day_per_bay.max(6);
-            let host_polity = corp.host_polity_id.clone();
-            let mut remaining = Vec::new();
-            for mut job in corp.shipyard_jobs.drain(..) {
-                let prev_pct = (job.completed_labor * 100) / job.total_labor.max(1);
-                job.completed_labor = (job.completed_labor + daily_rate).min(job.total_labor);
-                let new_pct = (job.completed_labor * 100) / job.total_labor.max(1);
-                job.stage_index = match new_pct {
-                    0..=24 => 0,
-                    25..=49 => 1,
-                    50..=79 => 2,
-                    _ => 3,
-                };
-                if prev_pct < 50 && new_pct >= 50 {
-                    if let (Some(ctr_id), Some(lid)) = (&job.contract_id, &job.lot_id) {
-                        progress_milestones.push((ctr_id.clone(), lid.clone()));
-                    }
-                }
-                if job.completed_labor >= job.total_labor {
-                    if let Some(bp) = corp.blueprints.get_mut(&job.blueprint_id) {
-                        bp.built_count += 1;
-                        completed_builds.push((job, bp.clone(), host_polity.clone()));
-                    }
-                } else {
-                    remaining.push(job);
-                }
-            }
-            corp.shipyard_jobs = remaining;
-        }
-
-        for (ctr_id, lid) in progress_milestones {
-            let _ = contracts::release_lot_progress(world, &ctr_id, &lid);
-        }
-
-        for (job, bp, host_polity) in completed_builds {
-            let ship_id = world.ids.alloc("shp");
-            let cap_sys = world
-                .polities
-                .get(&host_polity)
-                .map(|p| p.capital_system_id.clone())
-                .unwrap_or_else(|| job.system_id.clone());
-
-            world.assets.register_ship(ShipInstance {
-                id: ship_id.clone(),
-                name: format!("{} #{:02}", bp.name, bp.built_count),
-                owner: OwnerId::Corp(cid.clone()),
-                blueprint_id: bp.id.clone(),
-                hp_milli: bp.specs.max_hp_milli,
-                remaining_dv_milli: bp.specs.delta_v_milli,
-                specs: bp.specs.clone(),
-                crew_assigned: 0,
-                training_bp: 10_000,
-                fuel_ratio_bp: 10_000,
-                supply_ratio_bp: 10_000,
-                location: LocationId::System(cap_sys.clone()),
-                fleet_id: None,
-                damage_remainder: 0,
-                age_months: 0,
-            })?;
-
-            if let (Some(ctr_id), Some(lid)) = (job.contract_id, job.lot_id) {
-                let payout = contracts::complete_lot_delivery(world, &ctr_id, &lid, ship_id.clone())?;
-                // Commission delivered hull into Lord's capital fleet (awaiting Lord crew assignment!)
-                if let Some(pol) = world.polities.get_mut(&host_polity) {
-                    if let Some(flt) = pol.fleets.values_mut().next() {
-                        flt.ship_ids.push(ship_id.clone());
-                        if let Some(s) = world.assets.ships.get_mut(&ship_id) {
-                            s.fleet_id = Some(flt.id.clone());
-                        }
-                    }
-                }
-                notes.push(format!(
-                    "船坞交付军购舰「{}」入列领主舰队（尾款 {:.1}，待领主配员）",
-                    bp.name,
-                    payout.to_f64()
-                ));
-            } else {
-                // Commercial direct sale to sector trade gate
-                let sale_val = bp.specs.estimated_cost.mul_bp(13_000);
-                let _ = world.ledger.transfer(
-                    AccountId::External,
-                    AccountId::Corp(cid.clone()),
-                    sale_val,
-                    "commercial_ship_export",
-                    Some(ExternalTxKind::TradeGate),
-                );
-                if let Some(c) = world.corps.get_mut(&cid) {
-                    c.monthly_revenue_acc += sale_val;
-                    c.total_deliveries += 1;
-                }
-                world.assets.ships.remove(&ship_id);
-                notes.push(format!(
-                    "商船「{}」外销交付，营收 {:.1} 信用",
-                    bp.name,
-                    sale_val.to_f64()
-                ));
-            }
-        }
-    }
-    Ok(notes)
 }
 
 fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
@@ -1408,8 +1422,10 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     }
     let mut notes = Vec::new();
 
-    // 1. Corp daily production & shipyard deliveries
-    notes.extend(step_corp_production_day(world)?);
+    // 1. Corp daily test-stand firing, 4-workshop manufacturing, drydock builds & physical logistics convoys!
+    notes.extend(corp_science::step_science_bench_tests_day(world));
+    notes.extend(corp_industry::step_corp_industry_day(world)?);
+    notes.extend(corp_logistics::step_corp_logistics_day(world)?);
 
     // 2. NPC shipyard contract deliveries
     notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
@@ -1444,8 +1460,10 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     if world.clock.day % DAYS_PER_MONTH_V2 == 0 {
         let month = world.clock.month_index();
         notes.extend(settle_colonies_and_rd_month(world));
+        notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);
         notes.extend(contracts::settle_concessions_month(world)?);
+        notes.extend(corp_logistics::settle_corp_logistics_and_finance_month(world)?);
         notes.extend(vic3_economy::settle_planetary_routing_and_production(world)?);
         notes.extend(governance::settle_governance_month(world)?);
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
@@ -1643,6 +1661,7 @@ mod tests {
                     weapon_tier: 2,
                     automation_tier: 2,
                     process_id: "proc_mil_spec".into(),
+                    slots: None,
                 },
             },
         );
@@ -1703,6 +1722,7 @@ mod tests {
                     contract_id: Some(rfq_id),
                     lot_id: None,
                     house_deal_id: None,
+                    deployment_mode: None,
                 },
             },
         );
@@ -1814,5 +1834,1134 @@ mod tests {
             elapsed,
             total_tx
         );
+    }
+
+    #[test]
+    fn physics_laws_bench_test_iteration_certification_patent_and_zero_leak() {
+        use crate::v2::types::{
+            ComponentCategory, ComponentDevStage, MaterialFamily, PatentPolicy, PhysicsDomain,
+        };
+
+        let spec = GalaxySpec {
+            map_seed: "corp_science_v22_seed".into(),
+            system_count: 36,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_sci".into(),
+            &spec,
+            "星穹皇室".into(),
+            "深空物理院重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let lord = Seat::Lord {
+            polity_id: world.player_polity_id.clone(),
+        };
+        let corp = Seat::Corp {
+            corp_id: world.player_corp_id.clone(),
+        };
+        let mut seq = 1u64;
+        let mut exec = |w: &mut WorldV2, seat: Seat, cmd: SeatCommand| -> CommandReceipt {
+            let s = seq;
+            seq += 1;
+            apply_command(
+                w,
+                &CommandEnvelope {
+                    room_id: "room_sci".into(),
+                    server_seq: s,
+                    seat,
+                    nonce: s,
+                    target_day: None,
+                    cmd,
+                },
+            )
+        };
+
+        // 1. Configure Basic Science + Materials Science budgets concentrating on Magnetoplasma & Nanocomposite
+        let r_bud = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::ConfigureScienceBudgets {
+                basic_monthly_budget: Milli::from_int(140),
+                materials_monthly_budget: Milli::from_int(120),
+                physics_weights_bp: [7_000, 1_000, 1_000, 1_000],
+                materials_weights_bp: [2_000, 5_000, 2_000, 1_000],
+            },
+        );
+        assert!(r_bud.ok, "{}", r_bud.message);
+
+        let fit0 = world.corps[&world.player_corp_id].science.physics_laws
+            [&PhysicsDomain::Magnetoplasma]
+            .fit_precision_bp;
+        let weights = V2AiWeights::default();
+        // Step 2 months: theoretical funding fits law & unlocks `proc_precision_light` once Nanocomposite >= 5000 bp
+        for _ in 0..(2 * DAYS_PER_MONTH_V2) {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        let fit_after_theory = world.corps[&world.player_corp_id].science.physics_laws
+            [&PhysicsDomain::Magnetoplasma]
+            .fit_precision_bp;
+        assert!(
+            fit_after_theory > fit0,
+            "Basic science funding must advance law fit: {fit0} -> {fit_after_theory}"
+        );
+
+        // 2. Design a custom Thruster prototype (`fusion_torch`), initially off-sweet-spot so we exercise bench test -> iteration
+        let r_des = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::DesignComponentPrototype {
+                name: "猎户座磁等离子体火炬".into(),
+                category: ComponentCategory::Thruster,
+                subtype: "fusion_torch".into(),
+                material_family: MaterialFamily::Superconductor,
+                process_id: "proc_standard".into(),
+                intensity_bp: 5_800,
+                tuning_bp: 5_200,
+            },
+        );
+        assert!(r_des.ok, "{}", r_des.message);
+
+        let comp_id = world.corps[&world.player_corp_id]
+            .science
+            .components
+            .values()
+            .find(|c| !c.is_baseline_gen0)
+            .unwrap()
+            .id
+            .clone();
+
+        // Uncertified prototype CANNOT be patented yet
+        let r_pat_early = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::RegisterPatent {
+                target_kind: "component".into(),
+                target_id: comp_id.clone(),
+                policy: PatentPolicy::OpenLicense,
+            },
+        );
+        assert!(!r_pat_early.ok);
+
+        // 3. Fire physical bench test (8 days) -> empirical residual increases law fit & material characterization!
+        let r_bench1 = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::RunComponentBenchTest {
+                design_id: comp_id.clone(),
+            },
+        );
+        assert!(r_bench1.ok, "{}", r_bench1.message);
+        for _ in 0..10 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+
+        let c_after_b1 = world.corps[&world.player_corp_id]
+            .science
+            .components
+            .get(&comp_id)
+            .unwrap()
+            .clone();
+        assert_eq!(c_after_b1.tests_run, 1);
+        assert!(c_after_b1.last_report.is_some());
+        let law_after_b1 = world.corps[&world.player_corp_id]
+            .science
+            .physics_laws[&PhysicsDomain::Magnetoplasma]
+            .clone();
+        assert!(law_after_b1.empirical_test_count >= 1);
+        assert!(!law_after_b1.samples.is_empty());
+
+        // If NeedsIteration (or even to optimize closer to estimated sweet spot), iterate and certify!
+        if c_after_b1.stage != ComponentDevStage::Certified {
+            let est_sweet =
+                corp_science::estimated_law_sweet_spot_bp(&law_after_b1).clamp(3_500, 9_200) as u16;
+            let r_iter = exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::IterateComponentPrototype {
+                    design_id: comp_id.clone(),
+                    intensity_bp: 5_800,
+                    tuning_bp: est_sweet,
+                    material_family: None,
+                    process_id: None,
+                },
+            );
+            assert!(r_iter.ok, "{}", r_iter.message);
+            let r_bench2 = exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::RunComponentBenchTest {
+                    design_id: comp_id.clone(),
+                },
+            );
+            assert!(r_bench2.ok, "{}", r_bench2.message);
+            for _ in 0..10 {
+                step_day_v2(&mut world, &weights).unwrap();
+            }
+        }
+
+        let c_cert = world.corps[&world.player_corp_id]
+            .science
+            .components
+            .get(&comp_id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            c_cert.stage,
+            ComponentDevStage::Certified,
+            "Prototype should certify after guided iteration: {:?}",
+            c_cert.last_report
+        );
+
+        // 4. File OpenLicense Patent -> advance across month boundary -> verify real NpcEco -> Corp royalties!
+        let r_pat = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::RegisterPatent {
+                target_kind: "component".into(),
+                target_id: comp_id.clone(),
+                policy: PatentPolicy::OpenLicense,
+            },
+        );
+        assert!(r_pat.ok, "{}", r_pat.message);
+        let pat_id = world.corps[&world.player_corp_id]
+            .science
+            .patents
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+
+        for _ in 0..DAYS_PER_MONTH_V2 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        let earned_open = world.corps[&world.player_corp_id].science.patents[&pat_id]
+            .total_royalties_earned;
+        assert!(
+            earned_open.raw() > 0,
+            "OpenLicense patent must earn monthly closed-ledger royalties from NpcEco"
+        );
+
+        // Switch to ProprietaryMonopoly -> monthly royalty estimate drops to 0
+        let r_mono = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::SetPatentPolicy {
+                patent_id: pat_id.clone(),
+                policy: PatentPolicy::ProprietaryMonopoly,
+            },
+        );
+        assert!(r_mono.ok, "{}", r_mono.message);
+        assert_eq!(
+            world.corps[&world.player_corp_id].science.patents[&pat_id]
+                .monthly_royalty_est
+                .raw(),
+            0
+        );
+
+        // 5. Strict Non-Interference Secrecy Check: hidden `true_*` constants & `rng_secret` NEVER leak to SeatView!
+        let (v_lord, v_corp) = project_both_seats(&world, &lord, &corp);
+        let j_lord = serde_json::to_string(&v_lord).unwrap();
+        let j_corp = serde_json::to_string(&v_corp).unwrap();
+        for forbidden in [
+            world.rng_secret.as_str(),
+            "true_sweet_spot_bp",
+            "true_peak_efficiency_bp",
+            "true_stress_limit_bp",
+            "true_thermal_ceiling_bp",
+        ] {
+            assert!(!j_lord.contains(forbidden), "Lord view leaked {forbidden}");
+            assert!(!j_corp.contains(forbidden), "Corp view leaked {forbidden}");
+        }
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn modular_slot_blueprint_constraints_workshops_sea_trial_and_series_maturity() {
+        use crate::v2::types::{
+            BlueprintSlotInstallV2, ComponentCategory, MaterialFamily, PatentPolicy, PhysicsDomain,
+        };
+
+        let spec = GalaxySpec {
+            map_seed: "corp_modular_bp_v22".into(),
+            system_count: 36,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_mod_bp".into(),
+            &spec,
+            "星穹皇室".into(),
+            "天工模块化船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let corp = Seat::Corp {
+            corp_id: world.player_corp_id.clone(),
+        };
+        let mut seq = 1u64;
+        let mut exec = |w: &mut WorldV2, cmd: SeatCommand| -> CommandReceipt {
+            let s = seq;
+            seq += 1;
+            apply_command(
+                w,
+                &CommandEnvelope {
+                    room_id: "room_mod_bp".into(),
+                    server_seq: s,
+                    seat: corp.clone(),
+                    nonce: s,
+                    target_day: None,
+                    cmd,
+                },
+            )
+        };
+
+        // Verify ALL 7 hull classes produce valid physical specs out-of-the-box via `synthesize_slots_for_hull`!
+        {
+            let corp_ref = world.corps.get(&world.player_corp_id);
+            for hc in [
+                HullClass::Corvette,
+                HullClass::Destroyer,
+                HullClass::Cruiser,
+                HullClass::Battleship,
+                HullClass::Mining,
+                HullClass::Freighter,
+                HullClass::Colony,
+            ] {
+                for &(auto_t, heavy) in &[(0u8, false), (1u8, true)] {
+                    let s = corp_industry::synthesize_slots_for_hull(corp_ref, hc, auto_t, heavy);
+                    let sp = corp_industry::evaluate_modular_blueprint_specs(
+                        corp_ref,
+                        hc,
+                        &s,
+                        "proc_standard",
+                    );
+                    assert!(
+                        sp.valid,
+                        "Synthesized {:?} (auto={auto_t}, heavy={heavy}) failed validation: {:?}",
+                        hc,
+                        sp.validation_errors
+                    );
+                }
+            }
+        }
+
+        // 1. Reject slot blueprint missing core radiator / weapon or wrong zone placement
+        let r_bad_zone = exec(
+            &mut world,
+            SeatCommand::SaveBlueprint {
+                name: "错误分区舰".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 0,
+                process_id: "proc_standard".into(),
+                slots: Some(vec![
+                    // Thruster illegally placed in `internal` core_1 slot!
+                    BlueprintSlotInstallV2 {
+                        slot_id: "core_1".into(),
+                        component_id: "comp_gen0_thruster".into(),
+                    },
+                ]),
+            },
+        );
+        assert!(!r_bad_zone.ok);
+
+        // 2. Reject uncertified prototype component in blueprint slot
+        let r_proto = exec(
+            &mut world,
+            SeatCommand::DesignComponentPrototype {
+                name: "未定型高能激光".into(),
+                category: ComponentCategory::Weapon,
+                subtype: "laser".into(),
+                material_family: MaterialFamily::Superconductor,
+                process_id: "proc_standard".into(),
+                intensity_bp: 7_000,
+                tuning_bp: 6_000,
+            },
+        );
+        assert!(r_proto.ok);
+        let uncert_id = world.corps[&world.player_corp_id]
+            .science
+            .components
+            .values()
+            .find(|c| !c.is_baseline_gen0)
+            .unwrap()
+            .id
+            .clone();
+
+        let r_uncert_bp = exec(
+            &mut world,
+            SeatCommand::SaveBlueprint {
+                name: "违规装舰测试".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 0,
+                process_id: "proc_standard".into(),
+                slots: Some(vec![
+                    BlueprintSlotInstallV2 {
+                        slot_id: "stern_1".into(),
+                        component_id: "comp_gen0_thruster".into(),
+                    },
+                    BlueprintSlotInstallV2 {
+                        slot_id: "core_1".into(),
+                        component_id: "comp_gen0_reactor".into(),
+                    },
+                    BlueprintSlotInstallV2 {
+                        slot_id: "bridge_1".into(),
+                        component_id: "comp_gen0_avionics".into(),
+                    },
+                    BlueprintSlotInstallV2 {
+                        slot_id: "ext_1".into(),
+                        component_id: "comp_gen0_radiator".into(),
+                    },
+                    BlueprintSlotInstallV2 {
+                        slot_id: "hp_1".into(),
+                        component_id: uncert_id,
+                    },
+                ]),
+            },
+        );
+        assert!(!r_uncert_bp.ok, "Uncertified component must be rejected from SaveBlueprint");
+
+        // 3. Save a valid modular slot-engineered Corvette blueprint
+        let valid_slots = vec![
+            BlueprintSlotInstallV2 {
+                slot_id: "stern_1".into(),
+                component_id: "comp_gen0_thruster".into(),
+            },
+            BlueprintSlotInstallV2 {
+                slot_id: "core_1".into(),
+                component_id: "comp_gen0_reactor".into(),
+            },
+            BlueprintSlotInstallV2 {
+                slot_id: "bridge_1".into(),
+                component_id: "comp_gen0_auto_cic".into(),
+            },
+            BlueprintSlotInstallV2 {
+                slot_id: "util_1".into(),
+                component_id: "comp_gen0_fuel".into(),
+            },
+            BlueprintSlotInstallV2 {
+                slot_id: "ext_1".into(),
+                component_id: "comp_gen0_radiator".into(),
+            },
+            BlueprintSlotInstallV2 {
+                slot_id: "ext_2".into(),
+                component_id: "comp_gen0_armor".into(),
+            },
+            BlueprintSlotInstallV2 {
+                slot_id: "hp_1".into(),
+                component_id: "comp_gen0_railgun".into(),
+            },
+        ];
+        let r_valid_bp = exec(
+            &mut world,
+            SeatCommand::SaveBlueprint {
+                name: "模块化轻护卫舰V2".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 1,
+                process_id: "proc_standard".into(),
+                slots: Some(valid_slots),
+            },
+        );
+        assert!(r_valid_bp.ok, "{}", r_valid_bp.message);
+        let bp_id = world.corps[&world.player_corp_id]
+            .blueprints
+            .values()
+            .find(|b| b.name == "模块化轻护卫舰V2")
+            .unwrap()
+            .id
+            .clone();
+
+        // 4. Upgrade `subsystem_line` workshop, unlock tooling `imp_quick_jig`, and pre-build L2 subsystems in parallel with L1 alloys!
+        let _ = exec(
+            &mut world,
+            SeatCommand::MarketTrade {
+                market: "domestic".into(),
+                side: "buy".into(),
+                resource_id: "composites".into(),
+                quantity: Milli::from_int(30),
+            },
+        );
+        let _ = exec(
+            &mut world,
+            SeatCommand::MarketTrade {
+                market: "domestic".into(),
+                side: "buy".into(),
+                resource_id: "superconductors".into(),
+                quantity: Milli::from_int(25),
+            },
+        );
+        let _ = exec(
+            &mut world,
+            SeatCommand::MarketTrade {
+                market: "domestic".into(),
+                side: "buy".into(),
+                resource_id: "alloys".into(),
+                quantity: Milli::from_int(40),
+            },
+        );
+        let _ = exec(
+            &mut world,
+            SeatCommand::MarketTrade {
+                market: "domestic".into(),
+                side: "buy".into(),
+                resource_id: "armor_plate".into(),
+                quantity: Milli::from_int(25),
+            },
+        );
+
+        let r_tool = exec(
+            &mut world,
+            SeatCommand::UnlockToolingImprovement {
+                tooling_id: "imp_quick_jig".into(),
+            },
+        );
+        assert!(r_tool.ok, "{}", r_tool.message);
+
+        let r_upg = exec(
+            &mut world,
+            SeatCommand::UpgradeWorkshop {
+                workshop_id: "subsystem_line".into(),
+            },
+        );
+        assert!(r_upg.ok, "{}", r_upg.message);
+
+        // Queue L1 alloys in `foundry` AND L2 certified thruster + reactor in `subsystem_line` simultaneously!
+        assert!(
+            exec(
+                &mut world,
+                SeatCommand::QueueFactory {
+                    item_id: "alloys".into(),
+                    quantity: 4,
+                    process_id: None,
+                }
+            )
+            .ok
+        );
+        assert!(
+            exec(
+                &mut world,
+                SeatCommand::QueueFactory {
+                    item_id: "comp_gen0_thruster".into(),
+                    quantity: 2,
+                    process_id: None,
+                }
+            )
+            .ok
+        );
+        assert!(
+            exec(
+                &mut world,
+                SeatCommand::QueueFactory {
+                    item_id: "comp_gen0_reactor".into(),
+                    quantity: 2,
+                    process_id: None,
+                }
+            )
+            .ok
+        );
+
+        let weights = V2AiWeights::default();
+        for _ in 0..8 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+
+        // 5. Build Hull #1 (Prototype Sea Trial) with L2 pre-stocked parts -> verify sea-trial law feedback & Hull #2 maturity reduction!
+        let law_fit_before_trial = world.corps[&world.player_corp_id].science.physics_laws
+            [&PhysicsDomain::Magnetoplasma]
+            .fit_precision_bp;
+        let r_hull1 = exec(
+            &mut world,
+            SeatCommand::StartShipBuild {
+                blueprint_id: bp_id.clone(),
+                contract_id: None,
+                lot_id: None,
+                house_deal_id: None,
+                deployment_mode: Some("export".into()),
+            },
+        );
+        assert!(r_hull1.ok, "{}", r_hull1.message);
+        let job1 = world.corps[&world.player_corp_id].shipyard_jobs[0].clone();
+        assert!(job1.is_prototype_trial, "First hull of custom blueprint must run Prototype Sea Trial");
+        assert!(job1.l2_parts_prestocked >= 2, "Pre-built L2 subsystems must be consumed from HQ stock");
+
+        for _ in 0..35 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        let bp_after_1 = world.corps[&world.player_corp_id].blueprints[&bp_id].clone();
+        assert!(bp_after_1.prototype_tested);
+        assert_eq!(bp_after_1.built_count, 1);
+        assert!(bp_after_1.maturity_bp > 0);
+        let law_fit_after_trial = world.corps[&world.player_corp_id].science.physics_laws
+            [&PhysicsDomain::Magnetoplasma]
+            .fit_precision_bp;
+        assert!(
+            law_fit_after_trial > law_fit_before_trial,
+            "Prototype sea trial must feed empirical coupling data back into Physics Laws"
+        );
+
+        // Now ship_platform patent can be filed on the flight-tested blueprint!
+        let r_ship_pat = exec(
+            &mut world,
+            SeatCommand::RegisterPatent {
+                target_kind: "ship_platform".into(),
+                target_id: bp_id.clone(),
+                policy: PatentPolicy::OpenLicense,
+            },
+        );
+        assert!(r_ship_pat.ok, "{}", r_ship_pat.message);
+
+        // Build Hull #2 (no prestocked L2 vs Hull #1 prototype) or check maturity profile directly
+        let (_, mult_proto, _) = corp_industry::blueprint_maturity_profile(false, 0);
+        let (_, mult_series, rel_bonus) =
+            corp_industry::blueprint_maturity_profile(bp_after_1.prototype_tested, bp_after_1.built_count);
+        assert!(mult_series < mult_proto);
+        assert!(rel_bonus > 0);
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn corporate_fleets_convoy_blockade_mining_house_deal_overhaul_and_bonds() {
+        use crate::v2::types::{
+            BranchFacilityKind, CorpDoctrine, HouseDealOffer, ItemKey, LocationId, OwnerId,
+            PlanetGovernance, SmugglingLevel,
+        };
+
+        let spec = GalaxySpec {
+            map_seed: "corp_logistics_v22_seed".into(),
+            system_count: 48,
+            empire_count: 4,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_log".into(),
+            &spec,
+            "星穹皇室".into(),
+            "泛星系远洋重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let lord = Seat::Lord {
+            polity_id: world.player_polity_id.clone(),
+        };
+        let corp = Seat::Corp {
+            corp_id: world.player_corp_id.clone(),
+        };
+        let mut seq = 1u64;
+        let mut exec = |w: &mut WorldV2, seat: Seat, cmd: SeatCommand| -> CommandReceipt {
+            let s = seq;
+            seq += 1;
+            apply_command(
+                w,
+                &CommandEnvelope {
+                    room_id: "room_log".into(),
+                    server_seq: s,
+                    seat,
+                    nonce: s,
+                    target_day: None,
+                    cmd,
+                },
+            )
+        };
+
+        // 1. Set corporate doctrine, issue corporate bond, build regional refinery branch, and buy BOM stocks
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::SetCorpDoctrine {
+                    doctrine: CorpDoctrine::FreeTrader,
+                }
+            )
+            .ok
+        );
+        let r_bond = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::IssueCorpBond {
+                amount: Milli::from_int(1_200),
+            },
+        );
+        assert!(r_bond.ok, "{}", r_bond.message);
+
+        let cap_planet = world.polities[&world.player_polity_id].capital_planet_id.clone();
+        let r_branch = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::BuildBranchFacility {
+                planet_id: cap_planet,
+                kind: BranchFacilityKind::RegionalRefinery,
+            },
+        );
+        assert!(r_branch.ok, "{}", r_branch.message);
+
+        for (res, qty) in [
+            ("alloys", 90),
+            ("composites", 60),
+            ("armor_plate", 50),
+            ("superconductors", 35),
+            ("energy", 60),
+        ] {
+            let _ = exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::MarketTrade {
+                    market: "domestic".into(),
+                    side: "buy".into(),
+                    resource_id: res.into(),
+                    quantity: Milli::from_int(qty),
+                },
+            );
+        }
+
+        // 2. Save & build a corporate `Freighter` + corporate `Mining` vessel into `OwnerId::Corp`!
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::SaveBlueprint {
+                    name: "远洋集装箱母舰".into(),
+                    hull_class: HullClass::Freighter,
+                    thruster_tier: 1,
+                    armor_tier: 1,
+                    weapon_tier: 1,
+                    automation_tier: 0,
+                    process_id: "proc_standard".into(),
+                    slots: None,
+                }
+            )
+            .ok
+        );
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::SaveBlueprint {
+                    name: "深空采掘工程船".into(),
+                    hull_class: HullClass::Mining,
+                    thruster_tier: 1,
+                    armor_tier: 1,
+                    weapon_tier: 1,
+                    automation_tier: 0,
+                    process_id: "proc_standard".into(),
+                    slots: None,
+                }
+            )
+            .ok
+        );
+
+        let freighter_bp = world.corps[&world.player_corp_id]
+            .blueprints
+            .values()
+            .find(|b| b.hull_class == HullClass::Freighter)
+            .unwrap()
+            .id
+            .clone();
+        let mining_bp = world.corps[&world.player_corp_id]
+            .blueprints
+            .values()
+            .find(|b| b.hull_class == HullClass::Mining)
+            .unwrap()
+            .id
+            .clone();
+
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::StartShipBuild {
+                    blueprint_id: freighter_bp,
+                    contract_id: None,
+                    lot_id: None,
+                    house_deal_id: None,
+                    deployment_mode: Some("corp_fleet".into()),
+                }
+            )
+            .ok
+        );
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::StartShipBuild {
+                    blueprint_id: mining_bp,
+                    contract_id: None,
+                    lot_id: None,
+                    house_deal_id: None,
+                    deployment_mode: Some("corp_fleet".into()),
+                }
+            )
+            .ok
+        );
+
+        let weights = V2AiWeights::default();
+        for _ in 0..32 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+
+        let corp_owner = OwnerId::Corp(world.player_corp_id.clone());
+        let freighter_ship_id = world
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner == corp_owner && s.specs.hull_class == HullClass::Freighter)
+            .expect("Corporate Freighter should be commissioned into OwnerId::Corp")
+            .id
+            .clone();
+        let mining_ship_id = world
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner == corp_owner && s.specs.hull_class == HullClass::Mining)
+            .expect("Corporate Mining vessel should be commissioned into OwnerId::Corp")
+            .id
+            .clone();
+
+        // 3. Test Inter-System Physical Convoy via own `Freighter` (0 freight cost, real `InTransit` stock) + Blockade Cutoff!
+        let hq_sys = world.corps[&world.player_corp_id].hq_system_id.clone();
+        let remote_sys = world
+            .galaxy
+            .systems
+            .values()
+            .find(|s| {
+                s.id != hq_sys
+                    && s.owner_polity.as_deref() == Some(world.player_polity_id.as_str())
+                    && military::find_system_route(
+                        &world,
+                        &s.id,
+                        &hq_sys,
+                        Some(&world.player_polity_id),
+                    )
+                    .is_some()
+            })
+            .unwrap()
+            .id
+            .clone();
+
+        // Seed 25 minerals at remote outpost warehouse
+        world
+            .assets
+            .add_stock(
+                corp_owner.clone(),
+                LocationId::System(remote_sys.clone()),
+                ItemKey::resource("minerals"),
+                None,
+                Milli::from_int(25),
+            )
+            .unwrap();
+
+        // Disable auto-haul briefly so we test explicit `DispatchWarehouseHaul`
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::SetAutoHaulConcessions { enabled: false }
+            )
+            .ok
+        );
+
+        // If `remote_sys` is blockaded, convoy dispatch MUST fail!
+        world.galaxy.systems.get_mut(&remote_sys).unwrap().blockaded_days = 4;
+        let r_blocked = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::DispatchWarehouseHaul {
+                from_system_id: remote_sys.clone(),
+                to_system_id: hq_sys.clone(),
+                item_id: "minerals".into(),
+                quantity: Milli::from_int(20),
+            },
+        );
+        assert!(!r_blocked.ok, "Blockaded system must block warehouse convoy dispatch");
+        world.galaxy.systems.get_mut(&remote_sys).unwrap().blockaded_days = 0;
+
+        let cash_before_haul = world
+            .ledger
+            .balance(&crate::v2::types::AccountId::Corp(world.player_corp_id.clone()));
+        let r_haul = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::DispatchWarehouseHaul {
+                from_system_id: remote_sys.clone(),
+                to_system_id: hq_sys.clone(),
+                item_id: "minerals".into(),
+                quantity: Milli::from_int(20),
+            },
+        );
+        assert!(r_haul.ok, "{}", r_haul.message);
+        let cash_after_haul = world
+            .ledger
+            .balance(&crate::v2::types::AccountId::Corp(world.player_corp_id.clone()));
+        assert_eq!(
+            cash_before_haul, cash_after_haul,
+            "Corporate Freighter convoy must charge 0 third-party freight fee"
+        );
+        assert_eq!(
+            world.corps[&world.player_corp_id].convoys[0].ship_id.as_deref(),
+            Some(freighter_ship_id.as_str())
+        );
+        let in_transit_qty = world.assets.stock(
+            &corp_owner,
+            &LocationId::InTransit {
+                from: remote_sys.clone(),
+                to: hq_sys.clone(),
+            },
+            &ItemKey::resource("minerals"),
+            None,
+        );
+        assert_eq!(in_transit_qty, Milli::from_int(20));
+
+        // Step until convoy arrives at HQ warehouse
+        for _ in 0..16 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        assert!(world.corps[&world.player_corp_id].convoys.is_empty());
+
+        // 4. Auction & win a mining concession, deploy the corporate `Mining` vessel, and verify bonus yield!
+        let dep_id = world
+            .galaxy
+            .deposits
+            .values()
+            .find(|d| {
+                d.concession_id.is_none()
+                    && d.remaining_reserve.raw() > 0
+                    && !world.contracts.auctions.values().any(|a| a.deposit_id == d.id)
+                    && world.galaxy.planets.get(&d.planet_id).is_some_and(|p| {
+                        p.owner_polity.as_deref() == Some(world.player_polity_id.as_str())
+                            && p.stage == crate::v2::types::ColonizationStage::Operational
+                    })
+            })
+            .unwrap()
+            .id
+            .clone();
+        let r_list = exec(
+            &mut world,
+            lord.clone(),
+            SeatCommand::ListConcessionAuction {
+                deposit_id: dep_id.clone(),
+                term_months: 24,
+                min_upfront: Milli::from_int(80),
+                royalty_bp: 2_000,
+            },
+        );
+        assert!(r_list.ok, "{}", r_list.message);
+        let auc_id = world
+            .contracts
+            .auctions
+            .values()
+            .find(|a| a.deposit_id == dep_id)
+            .unwrap()
+            .id
+            .clone();
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::BidConcession {
+                    auction_id: auc_id,
+                    upfront_bid: Milli::from_int(100),
+                    committed_output: Milli::from_int(6),
+                }
+            )
+            .ok
+        );
+        for _ in 0..DAYS_PER_MONTH_V2 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        let conc_id = world
+            .contracts
+            .concessions
+            .values()
+            .find(|c| c.holder_id == world.player_corp_id)
+            .unwrap()
+            .id
+            .clone();
+        let r_assign = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::AssignMiningVessel {
+                ship_id: mining_ship_id,
+                concession_id: Some(conc_id.clone()),
+            },
+        );
+        assert!(r_assign.ok, "{}", r_assign.message);
+        assert!(
+            corp_logistics::concession_mining_ship_bonus_bp(
+                &world,
+                &world.player_corp_id,
+                &conc_id
+            ) >= 1_000
+        );
+
+        // 5. True Noble House Shipyard Escrow Deal (no magic instant ship spawn!) + Lobbying
+        let non_cap = world
+            .galaxy
+            .planets
+            .values()
+            .find(|p| {
+                p.owner_polity.as_deref() == Some(world.player_polity_id.as_str())
+                    && p.id != world.polities[&world.player_polity_id].capital_planet_id
+                    && world
+                        .governance
+                        .planets
+                        .get(&p.id)
+                        .is_some_and(|g| matches!(g.governance, PlanetGovernance::DirectRule))
+            })
+            .unwrap()
+            .id
+            .clone();
+        assert!(
+            exec(
+                &mut world,
+                lord.clone(),
+                SeatCommand::EnfeoffNoble {
+                    planet_id: non_cap.clone(),
+                    house_name: "猎户公爵府".into(),
+                    due_bp: 3_500,
+                    seed_grant: Milli::from_int(900),
+                }
+            )
+            .ok
+        );
+        let house_id = world.governance.houses.keys().next().unwrap().clone();
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::LobbyNobleHouse {
+                    house_id: house_id.clone(),
+                    gift: Milli::from_int(120),
+                }
+            )
+            .ok
+        );
+
+        // Insert a HouseDealOffer for 1 Corvette and accept via `RespondHouseDeal` -> locks Escrow & queues real drydock job!
+        world.governance.active_house_deals.push(HouseDealOffer {
+            id: "hdeal_test_1".into(),
+            house_id: house_id.clone(),
+            house_name: "猎户公爵府".into(),
+            planet_id: non_cap,
+            is_arms_contraband: false,
+            ship_role: "领地护航艇".into(),
+            hull_class: HullClass::Corvette,
+            reward_trade: Milli::from_int(550),
+            expires_day: world.clock.day + 120,
+        });
+        let house_ships_before = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| s.owner == OwnerId::NobleHouse(house_id.clone()))
+            .count();
+        let corvette_bp = world.corps[&world.player_corp_id]
+            .blueprints
+            .values()
+            .find(|b| b.hull_class == HullClass::Corvette)
+            .unwrap()
+            .id
+            .clone();
+        let r_hdeal = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::RespondHouseDeal {
+                deal_id: "hdeal_test_1".into(),
+                accept: true,
+                blueprint_id: Some(corvette_bp),
+            },
+        );
+        assert!(r_hdeal.ok, "{}", r_hdeal.message);
+        let house_ships_immediate = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| s.owner == OwnerId::NobleHouse(house_id.clone()))
+            .count();
+        assert_eq!(
+            house_ships_before, house_ships_immediate,
+            "House deal must NOT magically spawn instant ships before drydock completion!"
+        );
+        for _ in 0..32 {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        let house_ships_after = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| s.owner == OwnerId::NobleHouse(house_id.clone()))
+            .count();
+        assert_eq!(
+            house_ships_after,
+            house_ships_before + 1,
+            "Completed drydock job must deliver real warship to Noble House fleet and settle Escrow"
+        );
+
+        // 6. Damage a Lord warship and service Naval Battle-Damage Overhaul + Repay Bond + Smuggling posture!
+        let lord_ship_id = world
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner == OwnerId::Polity(world.player_polity_id.clone()))
+            .unwrap()
+            .id
+            .clone();
+        {
+            let sh = world.assets.ships.get_mut(&lord_ship_id).unwrap();
+            sh.hp_milli = sh.specs.max_hp_milli / 2;
+        }
+        let r_ovh = exec(
+            &mut world,
+            corp.clone(),
+            SeatCommand::ServiceNavalOverhaul {
+                ship_id: lord_ship_id.clone(),
+            },
+        );
+        assert!(r_ovh.ok, "{}", r_ovh.message);
+        assert_eq!(
+            world.assets.ships[&lord_ship_id].hp_milli,
+            world.assets.ships[&lord_ship_id].specs.max_hp_milli
+        );
+
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::SetSmugglingPosture {
+                    level: SmugglingLevel::Discreet,
+                }
+            )
+            .ok
+        );
+        assert!(
+            exec(
+                &mut world,
+                corp.clone(),
+                SeatCommand::RepayCorpBond {
+                    amount: Milli::from_int(600),
+                }
+            )
+            .ok
+        );
+
+        world.ledger.verify_invariants().unwrap();
     }
 }

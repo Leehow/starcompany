@@ -255,6 +255,7 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                     weapon_tier: chosen.2,
                     automation_tier: chosen.3,
                     process_id: chosen.4.to_string(),
+                    slots: None,
                 },
             ));
         }
@@ -313,6 +314,7 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                             contract_id: Some(ctr.id.clone()),
                             lot_id: Some(lot.lot_id.clone()),
                             house_deal_id: None,
+                            deployment_mode: None,
                         },
                     ));
                     free_bays -= 1;
@@ -344,6 +346,7 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                             contract_id: Some(ctr.id.clone()),
                             lot_id: Some(lot.lot_id.clone()),
                             house_deal_id: None,
+                            deployment_mode: None,
                         },
                     ));
                     free_bays -= 1;
@@ -704,6 +707,7 @@ fn plan_corp_month(
                 weapon_tier: 1,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: None,
             },
         ));
     }
@@ -722,8 +726,156 @@ fn plan_corp_month(
                 weapon_tier: 1,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: None,
             },
         ));
+    }
+
+    // 1b. AI Physics/Materials Science & Component Prototype-Test-Patent Loop!
+    // STRICT NON-INTERFERENCE INVARIANT: AI reads ONLY public fitted estimates (`estimated_law_sweet_spot_bp`),
+    // NEVER hidden `true_*` constants!
+    if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
+        let target_sci = (corp_cash.mul_bp(350)).clamp(Milli::from_int(80), Milli::from_int(260));
+        if (corp.science.basic_monthly_budget - target_sci).raw().abs() >= 40_000 {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::ConfigureScienceBudgets {
+                    basic_monthly_budget: target_sci,
+                    materials_monthly_budget: target_sci,
+                    physics_weights_bp: [2_800, 2_600, 2_200, 2_400],
+                    materials_weights_bp: [2_600, 2_600, 2_600, 2_200],
+                },
+            ));
+        }
+
+        let any_testing = corp
+            .science
+            .components
+            .values()
+            .any(|d| matches!(d.stage, crate::v2::types::ComponentDevStage::BenchTesting { .. }));
+        if !any_testing {
+            if let Some(draft) = corp
+                .science
+                .components
+                .values()
+                .find(|d| !d.is_baseline_gen0 && d.stage == crate::v2::types::ComponentDevStage::Draft)
+            {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::RunComponentBenchTest {
+                        design_id: draft.id.clone(),
+                    },
+                ));
+            } else if let Some(iter_d) = corp.science.components.values().find(|d| {
+                !d.is_baseline_gen0
+                    && d.stage == crate::v2::types::ComponentDevStage::NeedsIteration
+            }) {
+                let law_dom = iter_d.category.governing_law();
+                let est_tune = corp
+                    .science
+                    .physics_laws
+                    .get(&law_dom)
+                    .map(crate::v2::corp_science::estimated_law_sweet_spot_bp)
+                    .unwrap_or(6_500) as u16;
+                let safe_int = corp
+                    .science
+                    .materials
+                    .get(&iter_d.material_family)
+                    .map(|m| {
+                        crate::v2::corp_science::estimated_safe_intensity_bp(
+                            m,
+                            &iter_d.process_id,
+                            false,
+                        )
+                    })
+                    .unwrap_or(5_800)
+                    .clamp(4_500, 8_800) as u16;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::IterateComponentPrototype {
+                        design_id: iter_d.id.clone(),
+                        intensity_bp: safe_int,
+                        tuning_bp: est_tune,
+                        material_family: None,
+                        process_id: None,
+                    },
+                ));
+            } else {
+                let custom_cnt = corp
+                    .science
+                    .components
+                    .values()
+                    .filter(|d| !d.is_baseline_gen0)
+                    .count();
+                if custom_cnt < 4 {
+                    let (cname, cat, sub, mat) = match custom_cnt {
+                        0 => (
+                            "磁镜等离子推进器 Mk-II",
+                            crate::v2::types::ComponentCategory::Thruster,
+                            "plasma_pinch",
+                            crate::v2::types::MaterialFamily::Superalloy,
+                        ),
+                        1 => (
+                            "紧凑磁约束聚变堆 Mk-II",
+                            crate::v2::types::ComponentCategory::Reactor,
+                            "compact_fusion",
+                            crate::v2::types::MaterialFamily::Superconductor,
+                        ),
+                        2 => (
+                            "高超音速轨道穿甲炮 Mk-II",
+                            crate::v2::types::ComponentCategory::Weapon,
+                            "railgun",
+                            crate::v2::types::MaterialFamily::Superalloy,
+                        ),
+                        _ => (
+                            "量子神经减员舰桥 Mk-II",
+                            crate::v2::types::ComponentCategory::Avionics,
+                            "neural_auto_bridge",
+                            crate::v2::types::MaterialFamily::Superconductor,
+                        ),
+                    };
+                    let est_tune = corp
+                        .science
+                        .physics_laws
+                        .get(&cat.governing_law())
+                        .map(crate::v2::corp_science::estimated_law_sweet_spot_bp)
+                        .unwrap_or(6_200) as u16;
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::DesignComponentPrototype {
+                            name: cname.into(),
+                            category: cat,
+                            subtype: sub.into(),
+                            material_family: mat,
+                            process_id: "proc_standard".into(),
+                            intensity_bp: 5_800,
+                            tuning_bp: est_tune,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // File patent on any newly Certified custom component not yet patented!
+        if let Some(cert) = corp.science.components.values().find(|d| {
+            !d.is_baseline_gen0
+                && d.stage == crate::v2::types::ComponentDevStage::Certified
+                && d.patent_id.is_none()
+                && d.measured_specs
+                    .as_ref()
+                    .unwrap_or(&d.predicted_specs)
+                    .innovation_score_bp
+                    >= 10_600
+        }) {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::RegisterPatent {
+                    target_kind: "component".into(),
+                    target_id: cert.id.clone(),
+                    policy: crate::v2::types::PatentPolicy::OpenLicense,
+                },
+            ));
+        }
     }
 
     // 2. Allocate idle R&D teams to incomplete R&D projects.
@@ -840,6 +992,7 @@ fn plan_corp_month(
                 SeatCommand::RespondHouseDeal {
                     deal_id: deal.id.clone(),
                     accept,
+                    blueprint_id: None,
                 },
             ));
         }
@@ -1602,6 +1755,10 @@ mod tests {
                 weapon_tier: 1,
                 automation_tier: 0,
                 process_id: "proc_standard".into(),
+                slots: Vec::new(),
+                prototype_tested: true,
+                maturity_bp: 0,
+                patent_id: None,
                 specs: specs.clone(),
                 built_count: 0,
                 created_day: 0,
@@ -1641,6 +1798,20 @@ mod tests {
                 filings: Vec::new(),
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
+                science: Default::default(),
+                workshops: std::collections::BTreeMap::new(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: Vec::new(),
+                convoys: Vec::new(),
+                auto_haul_concessions: true,
+                mining_assignments: std::collections::BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 

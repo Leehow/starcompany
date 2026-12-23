@@ -531,15 +531,31 @@ pub fn execute_corp_market_trade(
         }
     }
 
-    // International Market via External TradeGate + Atomic Tariff/Subsidy Settlement
+    // International Market via External TradeGate + Atomic Tariff/Subsidy Settlement (with Smuggling evasion)
     let p_intl = international_price(world, res);
+    let smug_lvl = world
+        .corps
+        .get(corp_id)
+        .map(|c| c.smuggling_level)
+        .unwrap_or_default();
+    let (smug_keep_bp, smug_heat_add): (i64, u32) = match smug_lvl {
+        crate::v2::types::SmugglingLevel::None => (10_000, 0),
+        crate::v2::types::SmugglingLevel::Discreet => (6_000, 800),
+        crate::v2::types::SmugglingLevel::Aggressive => (2_500, 1_800),
+    };
+
     if side == "buy" {
         let (_total_unit, tariff_unit_signed, shipping_unit) =
             effective_import_quote(world, &host_pid, res);
         let base_total = mul_milli(qty, p_intl);
         let ship_total = mul_milli(qty, shipping_unit);
         let external_leg = (base_total + ship_total).max(Milli(1));
-        let tariff_total = mul_milli(qty, tariff_unit_signed);
+        let raw_tariff_total = mul_milli(qty, tariff_unit_signed);
+        let tariff_total = if raw_tariff_total.raw() > 0 {
+            raw_tariff_total.mul_bp_floor(smug_keep_bp)
+        } else {
+            raw_tariff_total
+        };
 
         let mut postings = Vec::new();
         let mut net_tariff_polity = Milli::ZERO;
@@ -596,6 +612,10 @@ pub fn execute_corp_market_trade(
         let net_corp_cost = (external_leg + net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_cogs_acc += net_corp_cost;
+            corp.tutorial.workshop_or_trade_done = true;
+            if raw_tariff_total.raw() > 0 && smug_heat_add > 0 {
+                corp.smuggling_heat_bp = (corp.smuggling_heat_bp + smug_heat_add).min(10_000);
+            }
         }
         if let Some(polity) = world.polities.get_mut(&host_pid) {
             polity.last_monthly_tariff_revenue += net_tariff_polity;
@@ -625,7 +645,12 @@ pub fn execute_corp_market_trade(
         let gross_intl = mul_milli(qty, p_intl);
         let ship_total = mul_milli(qty, shipping_unit);
         let external_proceeds = gross_intl.saturating_sub(ship_total).max(Milli(1));
-        let tariff_total = mul_milli(qty, tariff_unit_signed);
+        let raw_tariff_total = mul_milli(qty, tariff_unit_signed);
+        let tariff_total = if raw_tariff_total.raw() > 0 {
+            raw_tariff_total.mul_bp_floor(smug_keep_bp)
+        } else {
+            raw_tariff_total
+        };
 
         let mut postings = vec![Posting {
             from: AccountId::External,
@@ -674,6 +699,10 @@ pub fn execute_corp_market_trade(
         let net_corp_rev = (external_proceeds - net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_revenue_acc += net_corp_rev;
+            corp.tutorial.workshop_or_trade_done = true;
+            if raw_tariff_total.raw() > 0 && smug_heat_add > 0 {
+                corp.smuggling_heat_bp = (corp.smuggling_heat_bp + smug_heat_add).min(10_000);
+            }
         }
         if let Some(polity) = world.polities.get_mut(&host_pid) {
             polity.last_monthly_tariff_revenue += net_tariff_polity;
@@ -1193,10 +1222,26 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     let profit_share_bp = world.charter.profit_share_bp as i64;
 
     for cid in &corp_ids {
-        let (host_pid, revenue, state_rev, cogs, rd_cur, bays, rd_teams, prev_wages_payable) = {
+        let (
+            host_pid,
+            revenue,
+            state_rev,
+            cogs,
+            rd_cur,
+            bays,
+            rd_teams,
+            prev_wages_payable,
+            overtime,
+            extra_workshop_lvls,
+        ) = {
             let Some(c) = world.corps.get(cid) else {
                 continue;
             };
+            let extra_w: i64 = c
+                .workshops
+                .values()
+                .map(|w| (w.level.saturating_sub(1)) as i64)
+                .sum();
             (
                 c.host_polity_id.clone(),
                 c.monthly_revenue_acc,
@@ -1206,6 +1251,8 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 c.shipyard_bays,
                 c.rd_team_capacity,
                 c.wages_payable,
+                c.overtime_shift,
+                extra_w,
             )
         };
 
@@ -1213,9 +1260,14 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let hh_acc = AccountId::Households(host_pid.clone());
         let pol_acc = AccountId::Polity(host_pid.clone());
 
-        // Fixed monthly payroll + facility overhead
-        let monthly_fixed_opex =
-            Milli::from_int((bays.max(1) as i64) * 180 + (rd_teams as i64) * 60 + 120);
+        // Fixed monthly payroll + facility overhead (+45% overtime shift multiplier when active!)
+        let base_opex =
+            Milli::from_int((bays.max(1) as i64) * 180 + (rd_teams as i64) * 60 + extra_workshop_lvls * 40 + 120);
+        let monthly_fixed_opex = if overtime {
+            base_opex.mul_bp(14_500)
+        } else {
+            base_opex
+        };
 
         // 5a. Wages paid to Households (shortfall accrues to wages_payable, triggers receivership at distress >= 3)
         let total_wages_due = monthly_fixed_opex + prev_wages_payable;
@@ -1560,6 +1612,20 @@ mod tests {
                 filings: vec![],
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
+                science: Default::default(),
+                workshops: BTreeMap::new(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: vec![],
+                convoys: vec![],
+                auto_haul_concessions: true,
+                mining_assignments: BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 

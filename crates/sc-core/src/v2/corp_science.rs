@@ -1,0 +1,1901 @@
+//! Authentic Physics-Law Fitting, Materials Science Characterization,
+//! Subsystem Prototype Bench-Testing, Iterative Engineering Refinement, and Patent Registry.
+//!
+//! Hard engineering invariants:
+//! - 100% pure-integer fixed-point math (`Milli(i64)` / `i64` / `i128` / `bp`), ZERO `f64`.
+//! - Deterministic `BTreeMap` / `BTreeSet` iteration only (ZERO `HashMap`).
+//! - Hidden `true_*` physical/material constants derive from `world.rng_secret` and NEVER leak to `SeatView`.
+//! - All research budgets, bench-test outlays, patent filing fees, and NPC licensing royalties
+//!   settle strictly through `world.ledger` honoring SFC I1–I4.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::hooks::CoreError;
+use crate::milli::Milli;
+use crate::v2::types::{
+    AccountId, ComponentCategory, ComponentDesignV2, ComponentDevStage, ComponentSpecsV2,
+    ComponentTestReport, CorpDoctrine, CorpScienceBook, CorpState, DetRng, EmpiricalSamplePoint,
+    ItemKey, LocationId, MaterialFamily, MaterialScienceState, OwnerId, PatentPolicy,
+    PatentRecordV2, PhysicsDomain, PhysicsLawState, WorldV2,
+};
+
+const PATENT_FILING_FEE_TRADE: i64 = 120;
+const BENCH_TEST_CASH_COST_TRADE: i64 = 55;
+
+#[inline]
+fn round_div_i128(num: i128, den: i128) -> i128 {
+    if den <= 0 {
+        return 0;
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+/// Pure-integer floor square root via binary/Newton iteration (`isqrt(x)` for `x >= 0`).
+#[inline]
+pub fn isqrt_i64(x: i64) -> i64 {
+    if x <= 0 {
+        return 0;
+    }
+    (x as u64).isqrt() as i64
+}
+
+fn fmt_milli(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = (abs % 1000) / 10;
+    format!("{sign}{whole}.{frac:02}")
+}
+
+/// Public curve point projected to UI for scientific regression & confidence-band plotting (zero JS math).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawCurveSampleView {
+    pub intensity_bp: u16,
+    pub predicted_yield_bp: i64,
+    pub lower_bound_bp: i64,
+    pub upper_bound_bp: i64,
+}
+
+/// Pure-Rust preview payload for `POST /api/v2/component.preview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentPreviewResponse {
+    pub category: ComponentCategory,
+    pub subtype: String,
+    pub governing_law: PhysicsDomain,
+    pub material_family: MaterialFamily,
+    pub process_id: String,
+    pub process_unlocked: bool,
+    pub predicted_yield_bp: i64,
+    pub uncertainty_band_bp: u32,
+    pub estimated_sweet_spot_bp: i64,
+    pub estimated_safe_intensity_bp: i64,
+    pub predicted_specs: ComponentSpecsV2,
+}
+
+/// Check whether a manufacturing process is unlocked by the corporation's Materials Science characterization.
+pub fn is_process_unlocked(science: &CorpScienceBook, unlocked_tags: &std::collections::BTreeSet<String>, process_id: &str) -> bool {
+    match process_id {
+        "proc_standard" | "proc_budget_cast" => true,
+        "proc_precision_light" => {
+            unlocked_tags.contains("proc_precision_light")
+                || science
+                    .materials
+                    .get(&MaterialFamily::Nanocomposite)
+                    .is_some_and(|m| m.characterization_bp >= 5_000)
+        }
+        "proc_mil_spec" => {
+            unlocked_tags.contains("proc_mil_spec")
+                || science
+                    .materials
+                    .get(&MaterialFamily::Superalloy)
+                    .is_some_and(|m| m.characterization_bp >= 5_000)
+                || science
+                    .materials
+                    .get(&MaterialFamily::MetamaterialArmor)
+                    .is_some_and(|m| m.characterization_bp >= 5_000)
+        }
+        "proc_cryo_thermal" => {
+            unlocked_tags.contains("proc_cryo_thermal")
+                || science
+                    .materials
+                    .get(&MaterialFamily::Superconductor)
+                    .is_some_and(|m| m.characterization_bp >= 5_600)
+        }
+        _ => false,
+    }
+}
+
+/// Initialize the corporation's Physics Laws, Material Families, and 15 Certified Gen-0 Baseline Subsystems.
+pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
+    let mut physics_laws = BTreeMap::new();
+    for domain in PhysicsDomain::ALL {
+        let mut rng = DetRng::from_parts(rng_secret, "v2_physics_law", domain.index() as u64 + 1);
+        let true_sweet_spot_bp = rng.range_i64(5_800, 8_200);
+        let true_gain_slope_bp = rng.range_i64(9_300, 11_300);
+        let true_instability_knee_bp = rng.range_i64(7_100, 8_700);
+        physics_laws.insert(
+            domain,
+            PhysicsLawState {
+                domain,
+                true_sweet_spot_bp,
+                true_gain_slope_bp,
+                true_instability_knee_bp,
+                fit_precision_bp: 3_000,
+                allocated_weight_bp: 2_500,
+                empirical_test_count: 0,
+                samples: Vec::new(),
+            },
+        );
+    }
+
+    let mut materials = BTreeMap::new();
+    for family in MaterialFamily::ALL {
+        let mut rng =
+            DetRng::from_parts(rng_secret, "v2_material_science", family.index() as u64 + 101);
+        let true_stress_ceiling_bp = rng.range_i64(9_000, 11_000);
+        let true_mass_saving_bp = rng.range_i64(9_200, 11_000);
+        materials.insert(
+            family,
+            MaterialScienceState {
+                family,
+                true_stress_ceiling_bp,
+                true_mass_saving_bp,
+                characterization_bp: 3_800,
+                grade_unlocked: 1,
+                allocated_weight_bp: 2_500,
+                empirical_test_count: 0,
+                samples: Vec::new(),
+            },
+        );
+    }
+
+    let mut book = CorpScienceBook {
+        basic_monthly_budget: Milli::from_int(120),
+        materials_monthly_budget: Milli::from_int(120),
+        physics_laws,
+        materials,
+        components: BTreeMap::new(),
+        patents: BTreeMap::new(),
+        npc_tech_diffusion_bp: 0,
+    };
+
+    // Seed 15 Certified Gen-0 Baseline Off-the-Shelf Components so Day-0 ships & AI work out of the box.
+    let gen0_defs: &[(&str, &str, ComponentCategory, &str, MaterialFamily, u16, u16)] = &[
+        (
+            "comp_gen0_thruster",
+            "电热矢量推进器 Mk.0",
+            ComponentCategory::Thruster,
+            "plasma_pinch",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_reactor",
+            "重水模块化裂变堆 Mk.0",
+            ComponentCategory::Reactor,
+            "fission_pile",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_radiator",
+            "外壁液态金属散热翼 Mk.0",
+            ComponentCategory::Radiator,
+            "liquid_metal_fin",
+            MaterialFamily::Nanocomposite,
+            4_400,
+            5_000,
+        ),
+        (
+            "comp_gen0_railgun",
+            "通用电磁轨道炮 Mk.0",
+            ComponentCategory::Weapon,
+            "railgun",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_missile",
+            "多联装破屏导弹架 Mk.0",
+            ComponentCategory::Weapon,
+            "missile",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_laser",
+            "高能脉冲激光阵 Mk.0",
+            ComponentCategory::Weapon,
+            "laser",
+            MaterialFamily::Superconductor,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_pd",
+            "近防电磁速射阵 Mk.0",
+            ComponentCategory::Weapon,
+            "point_defense",
+            MaterialFamily::Superalloy,
+            4_000,
+            5_000,
+        ),
+        (
+            "comp_gen0_avionics",
+            "标准战术飞控核心 Mk.0",
+            ComponentCategory::Avionics,
+            "manual_cic",
+            MaterialFamily::Superconductor,
+            3_800,
+            5_000,
+        ),
+        (
+            "comp_gen0_auto_cic",
+            "辅助自动减员舰桥 Mk.0",
+            ComponentCategory::Avionics,
+            "neural_auto_bridge",
+            MaterialFamily::Superconductor,
+            4_400,
+            5_200,
+        ),
+        (
+            "comp_gen0_armor",
+            "均质复合外挂装甲 Mk.0",
+            ComponentCategory::Payload,
+            "reactive_armor",
+            MaterialFamily::MetamaterialArmor,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_brace",
+            "龙骨承力加强桁架 Mk.0",
+            ComponentCategory::Payload,
+            "keel_brace",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_fuel",
+            "高压推进剂增程舱 Mk.0",
+            ComponentCategory::Payload,
+            "fuel_tank",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_mining",
+            "深空激光选矿阵列 Mk.0",
+            ComponentCategory::Payload,
+            "mining_rig",
+            MaterialFamily::Superalloy,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_cargo",
+            "标准重载集装箱舱 Mk.0",
+            ComponentCategory::Payload,
+            "cargo_bay",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+        (
+            "comp_gen0_colony",
+            "边疆生态建城休眠舱 Mk.0",
+            ComponentCategory::Payload,
+            "colony_pod",
+            MaterialFamily::Nanocomposite,
+            4_200,
+            5_000,
+        ),
+    ];
+
+    for &(cid, cname, cat, sub, mat_fam, inten, tune) in gen0_defs {
+        let mut specs = evaluate_component_specs(
+            &book,
+            cat,
+            sub,
+            mat_fam,
+            "proc_standard",
+            inten,
+            tune,
+            false,
+        );
+        // Normalize Gen-0 baseline innovation score to 10_000 (1.00x industry reference) & solid 91% reliability.
+        specs.innovation_score_bp = 10_000;
+        specs.reliability_bp = specs.reliability_bp.max(9_100);
+        book.components.insert(
+            cid.to_string(),
+            ComponentDesignV2 {
+                id: cid.to_string(),
+                name: cname.to_string(),
+                category: cat,
+                subtype: sub.to_string(),
+                material_family: mat_fam,
+                process_id: "proc_standard".to_string(),
+                intensity_bp: inten,
+                tuning_bp: tune,
+                is_baseline_gen0: true,
+                stage: ComponentDevStage::Certified,
+                revision: 1,
+                tests_run: 1,
+                empirical_fit_bp: 10_000,
+                predicted_specs: specs.clone(),
+                measured_specs: Some(specs),
+                last_report: None,
+                patent_id: None,
+                built_units: 0,
+                created_day: 0,
+            },
+        );
+    }
+
+    book
+}
+
+/// Public estimated sweet-spot tuning parameter (converges smoothly to `true_sweet_spot_bp` as `fit_precision_bp -> 10_000`,
+/// WITHOUT leaking `true_sweet_spot_bp` when `fit_precision_bp` is low!).
+pub fn estimated_law_sweet_spot_bp(law: &PhysicsLawState) -> i64 {
+    let p = (law.fit_precision_bp.min(10_000)) as i128;
+    // Below 4000 bp, model mostly sees the classical 5200 prior; above 4000 bp it locks onto the true physical peak!
+    let lock_weight = ((p - 2_500).max(0) * 10_000) / 7_500;
+    let prior: i128 = 5_200 + (law.domain.index() as i128) * 250;
+    let est = round_div_i128(
+        prior * (10_000 - lock_weight) + (law.true_sweet_spot_bp as i128) * lock_weight,
+        10_000,
+    );
+    est.clamp(3_500, 9_200) as i64
+}
+
+pub fn law_uncertainty_band_bp(law: &PhysicsLawState) -> u32 {
+    let rem = 10_000u32.saturating_sub(law.fit_precision_bp.min(10_000));
+    ((rem * 42) / 100).max(50)
+}
+
+/// Safe operating intensity ceiling governed by Materials Science characterization & process.
+pub fn estimated_safe_intensity_bp(mat: &MaterialScienceState, process_id: &str, use_true: bool) -> i64 {
+    let proc_bonus: i64 = match process_id {
+        "proc_budget_cast" => -550,
+        "proc_precision_light" => 200,
+        "proc_mil_spec" => 550,
+        "proc_cryo_thermal" => 450,
+        _ => 0,
+    };
+    let char_bp = mat.characterization_bp.min(10_000) as i64;
+    let base_ceiling = 3_600 + (char_bp * 58) / 100 + proc_bonus;
+    if use_true {
+        (round_div_i128(
+            base_ceiling as i128 * mat.true_stress_ceiling_bp as i128,
+            10_000,
+        ) as i64)
+            .clamp(3_200, 9_900)
+    } else {
+        base_ceiling.clamp(3_200, 9_800)
+    }
+}
+
+/// Compute governing physical law response yield in bp (`10_000 == 1.00x Gen-0 reference`).
+/// When `use_true == false`, uses the corporation's current fitted model (`estimated_law_sweet_spot_bp`);
+/// when `use_true == true` (inside test-stand firing!), uses the universe's true governing constants!
+pub fn compute_law_yield_bp(
+    law: &PhysicsLawState,
+    intensity_bp: u16,
+    tuning_bp: u16,
+    use_true: bool,
+) -> i64 {
+    let inten = (intensity_bp.clamp(2_000, 10_000)) as i64;
+    let tune = (tuning_bp.min(10_000)) as i64;
+
+    let sweet = if use_true {
+        law.true_sweet_spot_bp
+    } else {
+        estimated_law_sweet_spot_bp(law)
+    };
+    let slope_bp = if use_true {
+        law.true_gain_slope_bp
+    } else {
+        let p = law.fit_precision_bp.min(10_000) as i64;
+        (10_000 * (10_000 - p) + law.true_gain_slope_bp * p) / 10_000
+    };
+    let knee = if use_true {
+        law.true_instability_knee_bp
+    } else {
+        7_800
+    };
+
+    // Base intensity scaling: 4200 bp intensity -> ~9100 bp (~10000 bp near sweet spot); 8500 bp -> ~15600 bp; 10000 bp -> ~17500 bp.
+    let base_gain = 4_000 + (inten * 95) / 100 + isqrt_i64(inten) * 14;
+    let scaled_gain = round_div_i128(base_gain as i128 * slope_bp as i128, 10_000) as i64;
+
+    // Harmonic / Geometry Resonance alignment around sweet spot:
+    let diff = (tune - sweet).abs();
+    let res_mult_bp = (11_700 - (diff * diff) / 9_000 - diff / 5).clamp(6_400, 11_700);
+
+    // High-energy nonlinear knee turbulence penalty if tuning is misaligned above knee:
+    let over_knee = (inten - knee).max(0);
+    let knee_turbulence_bp = if over_knee > 0 {
+        ((over_knee * (diff + 300)) / 9_500).min(2_800)
+    } else {
+        0
+    };
+
+    let raw_yield =
+        round_div_i128(scaled_gain as i128 * res_mult_bp as i128, 10_000) as i64 - knee_turbulence_bp;
+    raw_yield.clamp(5_500, 23_500)
+}
+
+/// Precompute 10 curve points across `intensity = 2000..=10000` at optimal estimated tuning for UI plotting.
+pub fn sample_law_curve_for_view(law: &PhysicsLawState) -> Vec<LawCurveSampleView> {
+    let est_tune = estimated_law_sweet_spot_bp(law) as u16;
+    let band = law_uncertainty_band_bp(law) as i64;
+    let mut pts = Vec::with_capacity(9);
+    let mut x = 2_000u16;
+    while x <= 10_000 {
+        let pred = compute_law_yield_bp(law, x, est_tune, false);
+        // Uncertainty widens in high-energy regimes (> 5000 bp)
+        let regime_scale_bp = 7_500 + (x as i64 * 55) / 100;
+        let local_err = round_div_i128(band as i128 * regime_scale_bp as i128, 10_000) as i64;
+        pts.push(LawCurveSampleView {
+            intensity_bp: x,
+            predicted_yield_bp: pred,
+            lower_bound_bp: (pred - local_err).max(3_000),
+            upper_bound_bp: pred + local_err,
+        });
+        x += 1_000;
+    }
+    pts
+}
+
+/// Evaluate complete pure-integer subsystem specifications (`ComponentSpecsV2`) either from the
+/// player's current fitted theoretical model (`use_true = false`) or true test-stand physics (`use_true = true`).
+pub fn evaluate_component_specs(
+    science: &CorpScienceBook,
+    category: ComponentCategory,
+    subtype: &str,
+    material_family: MaterialFamily,
+    process_id: &str,
+    intensity_bp: u16,
+    tuning_bp: u16,
+    use_true: bool,
+) -> ComponentSpecsV2 {
+    let law_dom = category.governing_law();
+    let default_law = PhysicsLawState {
+        domain: law_dom,
+        true_sweet_spot_bp: 6_800,
+        true_gain_slope_bp: 10_000,
+        true_instability_knee_bp: 7_800,
+        fit_precision_bp: 3_000,
+        allocated_weight_bp: 2_500,
+        empirical_test_count: 0,
+        samples: Vec::new(),
+    };
+    let default_mat = MaterialScienceState {
+        family: material_family,
+        true_stress_ceiling_bp: 10_000,
+        true_mass_saving_bp: 10_000,
+        characterization_bp: 3_800,
+        grade_unlocked: 1,
+        allocated_weight_bp: 2_500,
+        empirical_test_count: 0,
+        samples: Vec::new(),
+    };
+    let law = science.physics_laws.get(&law_dom).unwrap_or(&default_law);
+    let mat = science.materials.get(&material_family).unwrap_or(&default_mat);
+
+    let yield_bp = compute_law_yield_bp(law, intensity_bp, tuning_bp, use_true);
+    let safe_ceil = estimated_safe_intensity_bp(mat, process_id, use_true);
+    let inten = intensity_bp.clamp(2_000, 10_000) as i64;
+    let over_stress = (inten - safe_ceil).max(0);
+
+    // Process modifiers: (mass_bp, perf_bp, heat_bp, cost_bp, labor_bp, rel_delta_bp)
+    let (proc_mass_bp, proc_perf_bp, proc_heat_bp, proc_bom_bp, proc_labor_bp, proc_rel_delta): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = match process_id {
+        "proc_budget_cast" => (11_200, 9_400, 10_800, 8_400, 8_400, -450),
+        "proc_precision_light" => (8_300, 11_000, 9_300, 11_600, 11_500, 450),
+        "proc_mil_spec" => (10_500, 11_600, 10_300, 12_500, 12_200, 750),
+        "proc_cryo_thermal" => (9_200, 11_200, 7_800, 12_000, 11_800, 550),
+        _ => (10_000, 10_000, 10_000, 10_000, 10_000, 0),
+    };
+
+    // Material mass efficiency improves as characterization rises (up to -16% dry mass for Nanocomposite!)
+    let mat_char = mat.characterization_bp.min(10_000) as i64;
+    let fam_mass_bonus = if material_family == MaterialFamily::Nanocomposite {
+        (mat_char * 16) / 100
+    } else {
+        (mat_char * 7) / 100
+    };
+    let true_mass_adj = if use_true {
+        20_000 - mat.true_mass_saving_bp
+    } else {
+        10_000
+    };
+    let eff_mass_bp = round_div_i128(
+        (proc_mass_bp - fam_mass_bonus).max(6_800) as i128 * true_mass_adj as i128,
+        10_000,
+    ) as i64;
+
+    let eff_perf_bp =
+        round_div_i128(yield_bp as i128 * proc_perf_bp as i128, 10_000).clamp(5_500, 26_000) as i64;
+
+    // Waste heat rises with operating intensity and spikes if over-stressed beyond material ceiling:
+    let stress_heat_mult_bp = 10_000 + (over_stress * 35) / 10;
+    let eff_heat_bp = round_div_i128(
+        round_div_i128((7_500 + inten * 62 / 100) as i128 * proc_heat_bp as i128, 10_000)
+            * stress_heat_mult_bp as i128,
+        10_000,
+    ) as i64;
+
+    // Reliability: starts from material characterization + law fit + process bonus, minus over-stress penalty!
+    let base_rel = 8_350 + (mat_char * 7) / 100 + (law.fit_precision_bp as i64 * 5) / 100 + proc_rel_delta;
+    let stress_rel_penalty = (over_stress * 28) / 10; // -280 bp per 100 bp over-stress!
+    let reliability_bp = (base_rel - stress_rel_penalty).clamp(5_000, 9_950) as u32;
+
+    let scale_val = |base: i64, bp: i64| -> i64 {
+        round_div_i128(base as i128 * bp as i128, 10_000) as i64
+    };
+
+    let mut specs = ComponentSpecsV2 {
+        reliability_bp,
+        ..ComponentSpecsV2::default()
+    };
+    let mut bom = BTreeMap::new();
+    let add_bom = |map: &mut BTreeMap<String, Milli>, res: &str, base_milli: i64| {
+        let q = round_div_i128(base_milli as i128 * proc_bom_bp as i128, 10_000).max(500) as i64;
+        *map.entry(res.to_string()).or_insert(Milli::ZERO) += Milli(q);
+    };
+
+    let base_labor: u32;
+    match category {
+        ComponentCategory::Thruster => {
+            let is_torch = subtype == "fusion_torch";
+            specs.mass_milli = scale_val(if is_torch { 34_000 } else { 25_000 }, eff_mass_bp);
+            specs.thrust_milli = scale_val(if is_torch { 2_550_000 } else { 1_950_000 }, eff_perf_bp);
+            specs.isp_milli = scale_val(if is_torch { 19_500 } else { 15_200 }, eff_perf_bp);
+            specs.power_draw_milli = scale_val(if is_torch { 20_000 } else { 12_000 }, 8_500 + inten / 3);
+            specs.heat_gen_milli = scale_val(if is_torch { 24_000 } else { 16_000 }, eff_heat_bp);
+            base_labor = if is_torch { 24 } else { 16 };
+            add_bom(&mut bom, "alloys", 5_000);
+            add_bom(&mut bom, "composites", 2_500);
+            if is_torch || material_family == MaterialFamily::Superconductor {
+                add_bom(&mut bom, "superconductors", 3_500);
+            }
+        }
+        ComponentCategory::Reactor => {
+            let is_fusion = subtype == "compact_fusion";
+            specs.mass_milli = scale_val(if is_fusion { 42_000 } else { 34_000 }, eff_mass_bp);
+            specs.power_gen_milli = scale_val(if is_fusion { 102_000 } else { 72_000 }, eff_perf_bp);
+            specs.heat_gen_milli = scale_val(if is_fusion { 30_000 } else { 21_000 }, eff_heat_bp);
+            base_labor = if is_fusion { 26 } else { 18 };
+            add_bom(&mut bom, "alloys", 5_500);
+            add_bom(&mut bom, "superconductors", if is_fusion { 4_800 } else { 2_500 });
+            add_bom(&mut bom, "energy", 3_000);
+        }
+        ComponentCategory::Radiator => {
+            let is_cryo = subtype == "cryo_microchannel";
+            specs.mass_milli = scale_val(if is_cryo { 17_000 } else { 14_000 }, eff_mass_bp);
+            specs.heat_diss_milli = scale_val(if is_cryo { 114_000 } else { 88_000 }, eff_perf_bp);
+            specs.power_draw_milli = if is_cryo { 4_500 } else { 2_000 };
+            base_labor = if is_cryo { 16 } else { 11 };
+            add_bom(&mut bom, "composites", 3_500);
+            add_bom(&mut bom, "alloys", 2_000);
+            if is_cryo {
+                add_bom(&mut bom, "superconductors", 3_000);
+            }
+        }
+        ComponentCategory::Weapon => match subtype {
+            "missile" => {
+                specs.mass_milli = scale_val(24_000, eff_mass_bp);
+                specs.firepower_milli = scale_val(58_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(42_000, eff_perf_bp);
+                specs.screen_bonus_bp = 800;
+                specs.power_draw_milli = 7_500;
+                specs.heat_gen_milli = scale_val(10_000, eff_heat_bp);
+                base_labor = 18;
+                add_bom(&mut bom, "alloys", 4_500);
+                add_bom(&mut bom, "composites", 3_500);
+            }
+            "laser" => {
+                specs.mass_milli = scale_val(25_000, eff_mass_bp);
+                specs.firepower_milli = scale_val(52_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(50_000, eff_perf_bp);
+                specs.accuracy_bonus_bp = 1_200;
+                specs.power_draw_milli = scale_val(18_500, 8_500 + inten / 4);
+                specs.heat_gen_milli = scale_val(21_000, eff_heat_bp);
+                base_labor = 20;
+                add_bom(&mut bom, "alloys", 4_000);
+                add_bom(&mut bom, "superconductors", 4_200);
+            }
+            "point_defense" => {
+                specs.mass_milli = scale_val(16_000, eff_mass_bp);
+                specs.firepower_milli = scale_val(28_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(24_000, eff_perf_bp);
+                specs.screen_bonus_bp = 2_200;
+                specs.accuracy_bonus_bp = 1_500;
+                specs.power_draw_milli = 8_000;
+                specs.heat_gen_milli = scale_val(9_500, eff_heat_bp);
+                base_labor = 14;
+                add_bom(&mut bom, "alloys", 3_500);
+                add_bom(&mut bom, "superconductors", 2_000);
+            }
+            _ => {
+                // "railgun" default high-penetration kinetic weapon
+                specs.mass_milli = scale_val(27_000, eff_mass_bp);
+                specs.firepower_milli = scale_val(54_000, eff_perf_bp);
+                specs.penetration_milli = scale_val(68_000, eff_perf_bp);
+                specs.power_draw_milli = scale_val(14_000, 8_500 + inten / 4);
+                specs.heat_gen_milli = scale_val(15_000, eff_heat_bp);
+                base_labor = 18;
+                add_bom(&mut bom, "alloys", 5_500);
+                add_bom(&mut bom, "superconductors", 3_000);
+            }
+        },
+        ComponentCategory::Avionics => {
+            let is_auto = subtype == "neural_auto_bridge";
+            specs.mass_milli = scale_val(if is_auto { 13_000 } else { 10_000 }, eff_mass_bp);
+            specs.power_draw_milli = if is_auto {
+                scale_val(11_000, 8_500 + inten / 3)
+            } else {
+                5_500
+            };
+            specs.heat_gen_milli = scale_val(if is_auto { 9_000 } else { 4_500 }, eff_heat_bp);
+            specs.accuracy_bonus_bp = (scale_val(600, eff_perf_bp)).clamp(200, 2_200) as i32;
+            specs.crew_reduction_bp = if is_auto {
+                (scale_val(1_650, eff_perf_bp) as u32).clamp(1_000, 5_200)
+            } else {
+                0
+            };
+            base_labor = if is_auto { 20 } else { 12 };
+            add_bom(&mut bom, "superconductors", if is_auto { 5_200 } else { 2_000 });
+            add_bom(&mut bom, "composites", 2_000);
+        }
+        ComponentCategory::Payload => match subtype {
+            "reactive_armor" => {
+                specs.mass_milli = scale_val(34_000, eff_mass_bp);
+                specs.armor_milli = scale_val(28_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(95_000, eff_perf_bp);
+                base_labor = 14;
+                add_bom(&mut bom, "armor_plate", 5_500);
+                add_bom(&mut bom, "alloys", 2_500);
+            }
+            "keel_brace" => {
+                specs.mass_milli = scale_val(18_000, eff_mass_bp);
+                specs.struct_cap_bonus_milli = scale_val(240_000, eff_perf_bp);
+                specs.armor_milli = scale_val(8_000, eff_perf_bp);
+                specs.hp_bonus_milli = scale_val(55_000, eff_perf_bp);
+                base_labor = 12;
+                add_bom(&mut bom, "alloys", 4_500);
+                add_bom(&mut bom, "composites", 2_500);
+            }
+            "fuel_tank" => {
+                specs.mass_milli = scale_val(12_000, eff_mass_bp);
+                specs.fuel_cap_milli = scale_val(85_000, eff_perf_bp);
+                specs.power_draw_milli = 1_000;
+                base_labor = 10;
+                add_bom(&mut bom, "composites", 3_500);
+                add_bom(&mut bom, "alloys", 2_000);
+            }
+            "mining_rig" => {
+                specs.mass_milli = scale_val(26_000, eff_mass_bp);
+                specs.mining_yield_bp = (scale_val(1_800, eff_perf_bp) as u32).clamp(1_000, 4_500);
+                specs.cargo_cap_milli = 45_000;
+                specs.power_draw_milli = 11_000;
+                specs.heat_gen_milli = scale_val(12_000, eff_heat_bp);
+                base_labor = 16;
+                add_bom(&mut bom, "alloys", 4_500);
+                add_bom(&mut bom, "superconductors", 2_500);
+            }
+            "colony_pod" => {
+                specs.mass_milli = scale_val(48_000, eff_mass_bp);
+                specs.colony_speed_bp = (scale_val(4_500, eff_perf_bp) as u32).clamp(2_500, 6_500);
+                specs.power_draw_milli = 9_500;
+                specs.heat_gen_milli = scale_val(8_500, eff_heat_bp);
+                base_labor = 22;
+                add_bom(&mut bom, "composites", 5_500);
+                add_bom(&mut bom, "consumer_goods", 4_500);
+                add_bom(&mut bom, "alloys", 3_500);
+            }
+            _ => {
+                // "cargo_bay"
+                specs.mass_milli = scale_val(16_000, eff_mass_bp);
+                specs.cargo_cap_milli = scale_val(140_000, eff_perf_bp);
+                specs.power_draw_milli = 1_500;
+                base_labor = 11;
+                add_bom(&mut bom, "composites", 4_500);
+                add_bom(&mut bom, "alloys", 2_000);
+            }
+        },
+    }
+
+    specs.unit_labor_hours =
+        (round_div_i128(base_labor as i128 * proc_labor_bp as i128, 10_000) as u32).max(6);
+    specs.unit_bom = bom;
+
+    // Composite innovation score vs Gen-0 industry baseline (10_000 = 1.00x):
+    // rewards high physical yield, light mass, and high reliability!
+    let mass_bonus_bp = (10_000 - eff_mass_bp).clamp(-1_500, 2_500);
+    let rel_bonus_bp = (specs.reliability_bp as i64 - 9_000).clamp(-2_000, 1_000);
+    specs.innovation_score_bp = (eff_perf_bp + mass_bonus_bp / 2 + rel_bonus_bp / 2)
+        .clamp(6_000, 25_000) as u32;
+
+    specs
+}
+
+/// Pure-Rust preview helper for UI Component Workbench (`POST /api/v2/component.preview`).
+pub fn preview_component_design(
+    corp: Option<&CorpState>,
+    category: ComponentCategory,
+    subtype: &str,
+    material_family: MaterialFamily,
+    process_id: &str,
+    intensity_bp: u16,
+    tuning_bp: u16,
+) -> ComponentPreviewResponse {
+    let fallback = init_corp_science("preview_default");
+    let science = corp.map(|c| &c.science).unwrap_or(&fallback);
+    let empty_tags = std::collections::BTreeSet::new();
+    let tags = corp.map(|c| &c.unlocked_tags).unwrap_or(&empty_tags);
+    let law_dom = category.governing_law();
+    let law = science
+        .physics_laws
+        .get(&law_dom)
+        .unwrap_or_else(|| &fallback.physics_laws[&law_dom]);
+    let mat = science
+        .materials
+        .get(&material_family)
+        .unwrap_or_else(|| &fallback.materials[&material_family]);
+
+    let predicted_specs = evaluate_component_specs(
+        science,
+        category,
+        subtype,
+        material_family,
+        process_id,
+        intensity_bp,
+        tuning_bp,
+        false,
+    );
+    ComponentPreviewResponse {
+        category,
+        subtype: subtype.to_string(),
+        governing_law: law_dom,
+        material_family,
+        process_id: process_id.to_string(),
+        process_unlocked: is_process_unlocked(science, tags, process_id),
+        predicted_yield_bp: compute_law_yield_bp(law, intensity_bp, tuning_bp, false),
+        uncertainty_band_bp: law_uncertainty_band_bp(law),
+        estimated_sweet_spot_bp: estimated_law_sweet_spot_bp(law),
+        estimated_safe_intensity_bp: estimated_safe_intensity_bp(mat, process_id, false),
+        predicted_specs,
+    }
+}
+
+/// Configure monthly Basic Science & Materials Science funding and 4-way domain weight allocations.
+pub fn configure_science_budgets(
+    world: &mut WorldV2,
+    corp_id: &str,
+    basic_monthly_budget: Milli,
+    materials_monthly_budget: Milli,
+    physics_weights_bp: [u16; 4],
+    materials_weights_bp: [u16; 4],
+) -> Result<String, CoreError> {
+    if basic_monthly_budget.raw() < 0 || materials_monthly_budget.raw() < 0 {
+        return Err(CoreError::InvalidAction("基础科学与材料科学月经费不能为负".into()));
+    }
+    if basic_monthly_budget > Milli::from_int(5_000)
+        || materials_monthly_budget > Milli::from_int(5_000)
+    {
+        return Err(CoreError::InvalidAction("单项科学月经费上限为 5000 贸易额".into()));
+    }
+
+    let normalize_4 = |w: [u16; 4]| -> [u16; 4] {
+        let sum: u32 = w.iter().map(|&v| v as u32).sum();
+        if sum == 0 {
+            return [2_500, 2_500, 2_500, 2_500];
+        }
+        let mut out = [0u16; 4];
+        let mut acc = 0u16;
+        for i in 0..3 {
+            let v = (((w[i] as u64) * 10_000) / (sum as u64)) as u16;
+            out[i] = v;
+            acc = acc.saturating_add(v);
+        }
+        out[3] = 10_000u16.saturating_sub(acc);
+        out
+    };
+
+    let pw = normalize_4(physics_weights_bp);
+    let mw = normalize_4(materials_weights_bp);
+
+    let corp = world
+        .corps
+        .get_mut(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+    if corp.science.physics_laws.is_empty() {
+        corp.science = init_corp_science(&world.rng_secret);
+    }
+
+    corp.science.basic_monthly_budget = basic_monthly_budget;
+    corp.science.materials_monthly_budget = materials_monthly_budget;
+    for dom in PhysicsDomain::ALL {
+        if let Some(law) = corp.science.physics_laws.get_mut(&dom) {
+            law.allocated_weight_bp = pw[dom.index()];
+        }
+    }
+    for fam in MaterialFamily::ALL {
+        if let Some(mat) = corp.science.materials.get_mut(&fam) {
+            mat.allocated_weight_bp = mw[fam.index()];
+        }
+    }
+    corp.tutorial.science_configured = true;
+
+    Ok(format!(
+        "科学预算已更新：基础科学 {}/月 · 材料科学 {}/月（将在每月 1 日拟合定律本构曲线）",
+        fmt_milli(basic_monthly_budget),
+        fmt_milli(materials_monthly_budget)
+    ))
+}
+
+/// Draft a new Subsystem Component Prototype (`Draft` stage) using current theoretical predictions.
+pub fn design_component_prototype(
+    world: &mut WorldV2,
+    corp_id: &str,
+    name: String,
+    category: ComponentCategory,
+    subtype: String,
+    material_family: MaterialFamily,
+    process_id: String,
+    intensity_bp: u16,
+    tuning_bp: u16,
+) -> Result<String, CoreError> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(CoreError::InvalidAction("部件原型名称不能为空".into()));
+    }
+    let inten = intensity_bp.clamp(2_000, 10_000);
+    let tune = tuning_bp.min(10_000);
+    let cid = world.ids.alloc("comp");
+    let now_day = world.clock.day;
+    let rng_secret = world.rng_secret.clone();
+
+    let corp = world
+        .corps
+        .get_mut(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+    if corp.science.physics_laws.is_empty() {
+        corp.science = init_corp_science(&rng_secret);
+    }
+    if !is_process_unlocked(&corp.science, &corp.unlocked_tags, &process_id) {
+        return Err(CoreError::InvalidAction(format!(
+            "制造工艺 `{process_id}` 尚未完成材料科学表征解锁（请先提高对应材料系表征度至 ≥50%）"
+        )));
+    }
+
+    let predicted = evaluate_component_specs(
+        &corp.science,
+        category,
+        &subtype,
+        material_family,
+        &process_id,
+        inten,
+        tune,
+        false,
+    );
+    let design = ComponentDesignV2 {
+        id: cid.clone(),
+        name: clean_name.chars().take(36).collect(),
+        category,
+        subtype,
+        material_family,
+        process_id,
+        intensity_bp: inten,
+        tuning_bp: tune,
+        is_baseline_gen0: false,
+        stage: ComponentDevStage::Draft,
+        revision: 1,
+        tests_run: 0,
+        empirical_fit_bp: 0,
+        predicted_specs: predicted,
+        measured_specs: None,
+        last_report: None,
+        patent_id: None,
+        built_units: 0,
+        created_day: now_day,
+    };
+    corp.science.components.insert(cid.clone(), design);
+
+    Ok(format!(
+        "已立项部件原型机「{clean_name}」({cid} · Rev.1)，请送入台架试车场点火实测拟合"
+    ))
+}
+
+/// Start a physical Test-Stand Firing Campaign (`BenchTesting`) for a component prototype.
+/// Consumes real test-article material samples + test-stand technician wages via `Ledger`.
+pub fn run_component_bench_test(
+    world: &mut WorldV2,
+    corp_id: &str,
+    design_id: &str,
+) -> Result<String, CoreError> {
+    let (host_polity, hq_sys, doctrine, stage, unit_bom, d_name, rev) = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let d = corp
+            .science
+            .components
+            .get(design_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到部件原型: {design_id}")))?;
+        if d.is_baseline_gen0 {
+            return Err(CoreError::InvalidAction("初代标准货架件无需重复台架试车".into()));
+        }
+        (
+            corp.host_polity_id.clone(),
+            corp.hq_system_id.clone(),
+            corp.doctrine,
+            d.stage,
+            d.predicted_specs.unit_bom.clone(),
+            d.name.clone(),
+            d.revision,
+        )
+    };
+
+    if matches!(stage, ComponentDevStage::BenchTesting { .. }) {
+        return Err(CoreError::InvalidAction("该原型机正在台架试车中".into()));
+    }
+
+    // Pay test-stand instrumentation & technician fee via Ledger (Corp -> Households).
+    let cash_fee = Milli::from_int(BENCH_TEST_CASH_COST_TRADE);
+    world.ledger.transfer(
+        AccountId::Corp(corp_id.to_string()),
+        AccountId::Households(host_polity),
+        cash_fee,
+        format!("部件原型 {design_id} Rev.{rev} 台架试车费"),
+        None,
+    )?;
+
+    // Consume 50% of 1 unit BOM as physical test-article materials if available in HQ stock.
+    let owner = OwnerId::Corp(corp_id.to_string());
+    let hq_loc = LocationId::System(hq_sys);
+    for (res, &qty) in &unit_bom {
+        let sample = qty.mul_bp_floor(5_000).max(Milli(500));
+        let have = world.assets.total_owner_stock(&owner, res);
+        let take = have.min(sample);
+        if take.raw() > 0 {
+            let _ = world
+                .assets
+                .consume_any_location(&owner, &hq_loc, &ItemKey::resource(res), take);
+        }
+    }
+
+    let test_days = if doctrine == CorpDoctrine::SkunkWorks {
+        6u32
+    } else {
+        8u32
+    };
+    if let Some(corp) = world.corps.get_mut(corp_id) {
+        corp.monthly_rd_acc += cash_fee;
+        corp.tutorial.prototype_tested = true;
+        if let Some(d) = corp.science.components.get_mut(design_id) {
+            d.stage = ComponentDevStage::BenchTesting {
+                days_left: test_days,
+                total_days: test_days,
+            };
+        }
+    }
+
+    Ok(format!(
+        "原型机「{d_name}」(Rev.{rev}) 已装上高能物理试车台，预计 {test_days} 日出实测拟合报告"
+    ))
+}
+
+/// Modify operating intensity, harmonic tuning, material family, or process for the next prototype revision.
+pub fn iterate_component_prototype(
+    world: &mut WorldV2,
+    corp_id: &str,
+    design_id: &str,
+    intensity_bp: u16,
+    tuning_bp: u16,
+    material_family: Option<MaterialFamily>,
+    process_id: Option<String>,
+) -> Result<String, CoreError> {
+    let inten = intensity_bp.clamp(2_000, 10_000);
+    let tune = tuning_bp.min(10_000);
+    let corp = world
+        .corps
+        .get_mut(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+
+    let (cat, sub, cur_mat, cur_proc, is_gen0, stage) = {
+        let d = corp
+            .science
+            .components
+            .get(design_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到部件原型: {design_id}")))?;
+        (
+            d.category,
+            d.subtype.clone(),
+            d.material_family,
+            d.process_id.clone(),
+            d.is_baseline_gen0,
+            d.stage,
+        )
+    };
+    if is_gen0 {
+        return Err(CoreError::InvalidAction(
+            "初代标准件不可直接改型，请新建自定义部件原型机".into(),
+        ));
+    }
+    if matches!(stage, ComponentDevStage::BenchTesting { .. }) {
+        return Err(CoreError::InvalidAction("台架试车进行中，请待本轮实测结束后迭代".into()));
+    }
+
+    let next_mat = material_family.unwrap_or(cur_mat);
+    let next_proc = process_id.unwrap_or(cur_proc);
+    if !is_process_unlocked(&corp.science, &corp.unlocked_tags, &next_proc) {
+        return Err(CoreError::InvalidAction(format!(
+            "制造工艺 `{next_proc}` 尚未通过材料科学表征解锁"
+        )));
+    }
+
+    let new_pred = evaluate_component_specs(
+        &corp.science,
+        cat,
+        &sub,
+        next_mat,
+        &next_proc,
+        inten,
+        tune,
+        false,
+    );
+    let d = corp.science.components.get_mut(design_id).unwrap();
+    d.intensity_bp = inten;
+    d.tuning_bp = tune;
+    d.material_family = next_mat;
+    d.process_id = next_proc;
+    d.revision = d.revision.saturating_add(1);
+    // Preserve 70% of accumulated lineage empirical knowledge across iterative tweaks!
+    d.empirical_fit_bp = ((d.empirical_fit_bp as u64 * 7_000) / 10_000) as u32;
+    d.predicted_specs = new_pred;
+    d.stage = ComponentDevStage::Draft;
+
+    Ok(format!(
+        "部件「{}」已迭代至 Rev.{}（强度 {} bp · 调谐 {} bp），可再次上台架点火验证",
+        d.name, d.revision, inten, tune
+    ))
+}
+
+/// Pure-Rust daily tick advancing active component bench-test campaigns (STRICTLY 0 Lua calls!).
+pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
+    let mut notes = Vec::new();
+    let now_day = world.clock.day;
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+
+    for cid in corp_ids {
+        let Some(corp) = world.corps.get_mut(&cid) else {
+            continue;
+        };
+        let completed_ids: Vec<String> = corp
+            .science
+            .components
+            .iter_mut()
+            .filter_map(|(id, d)| {
+                if let ComponentDevStage::BenchTesting {
+                    days_left,
+                    total_days,
+                } = d.stage
+                {
+                    if days_left <= 1 {
+                        Some(id.clone())
+                    } else {
+                        d.stage = ComponentDevStage::BenchTesting {
+                            days_left: days_left - 1,
+                            total_days,
+                        };
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for comp_id in completed_ids {
+            let Some(snapshot) = corp.science.components.get(&comp_id).cloned() else {
+                continue;
+            };
+            let law_dom = snapshot.category.governing_law();
+            let mat_fam = snapshot.material_family;
+
+            // 1. Measure TRUE physical response vs predicted model BEFORE updating law fit!
+            let (pred_yield, true_yield, sweet_true) = {
+                let Some(law) = corp.science.physics_laws.get(&law_dom) else {
+                    continue;
+                };
+                (
+                    compute_law_yield_bp(law, snapshot.intensity_bp, snapshot.tuning_bp, false),
+                    compute_law_yield_bp(law, snapshot.intensity_bp, snapshot.tuning_bp, true),
+                    law.true_sweet_spot_bp,
+                )
+            };
+            let safe_true = corp
+                .science
+                .materials
+                .get(&mat_fam)
+                .map(|m| estimated_safe_intensity_bp(m, &snapshot.process_id, true))
+                .unwrap_or(6_500);
+            let stress_margin_bp = safe_true - (snapshot.intensity_bp as i64);
+
+            // 2. Empirical feedback directly raises Physics Law fit & Material characterization!
+            let skunk_mult: u32 = if corp.doctrine == CorpDoctrine::SkunkWorks {
+                125
+            } else {
+                100
+            };
+            let mut law_fit_gain = 0u32;
+            if let Some(law) = corp.science.physics_laws.get_mut(&law_dom) {
+                let rem = 10_000u32.saturating_sub(law.fit_precision_bp);
+                let gain = (((280 + rem / 16) * skunk_mult) / 100).min(rem);
+                law.fit_precision_bp += gain;
+                law.empirical_test_count += 1;
+                law.samples.push(EmpiricalSamplePoint {
+                    intensity_bp: snapshot.intensity_bp,
+                    tuning_bp: snapshot.tuning_bp,
+                    measured_yield_bp: true_yield,
+                    day: now_day,
+                });
+                if law.samples.len() > 24 {
+                    law.samples.remove(0);
+                }
+                law_fit_gain = gain;
+            }
+
+            let mut mat_fit_gain = 0u32;
+            if let Some(mat) = corp.science.materials.get_mut(&mat_fam) {
+                let rem = 10_000u32.saturating_sub(mat.characterization_bp);
+                let gain = (((250 + rem / 18) * skunk_mult) / 100).min(rem);
+                mat.characterization_bp += gain;
+                mat.empirical_test_count += 1;
+                mat.grade_unlocked = material_grade_for_bp(mat.characterization_bp);
+                mat.samples.push(EmpiricalSamplePoint {
+                    intensity_bp: snapshot.intensity_bp,
+                    tuning_bp: snapshot.tuning_bp,
+                    measured_yield_bp: safe_true,
+                    day: now_day,
+                });
+                if mat.samples.len() > 24 {
+                    mat.samples.remove(0);
+                }
+                mat_fit_gain = gain;
+            }
+            sync_science_unlocked_tags(corp);
+
+            // 3. Compute true measured subsystem specs & diagnostic guidance!
+            let measured = evaluate_component_specs(
+                &corp.science,
+                snapshot.category,
+                &snapshot.subtype,
+                snapshot.material_family,
+                &snapshot.process_id,
+                snapshot.intensity_bp,
+                snapshot.tuning_bp,
+                true,
+            );
+            let law_fit_now = corp
+                .science
+                .physics_laws
+                .get(&law_dom)
+                .map(|l| l.fit_precision_bp)
+                .unwrap_or(3_500);
+            let mat_fit_now = corp
+                .science
+                .materials
+                .get(&mat_fam)
+                .map(|m| m.characterization_bp)
+                .unwrap_or(3_800);
+
+            let emp_boost = 4_700 + law_fit_now / 3 + mat_fit_now / 4;
+            let next_emp_fit = (snapshot.empirical_fit_bp + emp_boost).min(10_000);
+
+            let tune_diff = sweet_true - (snapshot.tuning_bp as i64);
+            let tuning_hint = if tune_diff.abs() <= 350 {
+                "✓ 几何/谐振调谐已精准锁定物理定律最佳甜点区！".to_string()
+            } else if tune_diff > 0 {
+                let step = ((tune_diff * 7) / 10).max(250);
+                format!(
+                    "实测场耦合欠调谐：建议下一版将「几何/谐振调谐」上调约 +{} bp 以逼近峰值效率",
+                    step
+                )
+            } else {
+                let step = (((-tune_diff) * 7) / 10).max(250);
+                format!(
+                    "实测场耦合过调谐振荡：建议下一版将「几何/谐振调谐」下调约 -{} bp 以消除损耗",
+                    step
+                )
+            };
+
+            let failure_mode = if stress_margin_bp < -350 {
+                Some(format!(
+                    "材料本构超限 ({} bp)：满负荷试车出现热蠕变/微裂纹，可靠度跌至 {}.{}%！请将运行强度降至 ~{} bp 以下或提升{}表征",
+                    stress_margin_bp,
+                    measured.reliability_bp / 100,
+                    (measured.reliability_bp % 100) / 10,
+                    safe_true,
+                    mat_fam.label_zh()
+                ))
+            } else if measured.reliability_bp < 8_100 {
+                Some(format!(
+                    "连续工况可靠度 {}.{}% 未达量产定型红线 (81.0%)，建议迭代优化调谐或升级精密工艺",
+                    measured.reliability_bp / 100,
+                    (measured.reliability_bp % 100) / 10
+                ))
+            } else if next_emp_fit < 7_600 {
+                Some(format!(
+                    "定律实测拟合度 {}.{}% 尚未越过定型阈值 (76.0%)，再完成一轮改进试车即可定型投产",
+                    next_emp_fit / 100,
+                    (next_emp_fit % 100) / 10
+                ))
+            } else {
+                None
+            };
+
+            let certified = failure_mode.is_none();
+            let refreshed_pred = evaluate_component_specs(
+                &corp.science,
+                snapshot.category,
+                &snapshot.subtype,
+                snapshot.material_family,
+                &snapshot.process_id,
+                snapshot.intensity_bp,
+                snapshot.tuning_bp,
+                false,
+            );
+
+            let report = ComponentTestReport {
+                revision_tested: snapshot.revision,
+                day: now_day,
+                measured_yield_bp: true_yield,
+                predicted_yield_bp: pred_yield,
+                model_residual_bp: true_yield - pred_yield,
+                stress_margin_bp,
+                law_fit_gain_bp: law_fit_gain,
+                material_fit_gain_bp: mat_fit_gain,
+                tuning_hint,
+                failure_mode: failure_mode.clone(),
+                certified,
+            };
+
+            if let Some(d) = corp.science.components.get_mut(&comp_id) {
+                d.tests_run = d.tests_run.saturating_add(1);
+                d.empirical_fit_bp = next_emp_fit;
+                d.predicted_specs = refreshed_pred;
+                d.measured_specs = Some(measured.clone());
+                d.last_report = Some(report);
+                d.stage = if certified {
+                    ComponentDevStage::Certified
+                } else {
+                    ComponentDevStage::NeedsIteration
+                };
+            }
+
+            if certified {
+                notes.push(format!(
+                    "原型机定型成功！「{}」(Rev.{}) 台架试车达标（创新指数 {}.{:02}x · 可靠度 {}.{}%），可批量投产、装舰与申请专利！",
+                    snapshot.name,
+                    snapshot.revision,
+                    measured.innovation_score_bp / 10_000,
+                    (measured.innovation_score_bp % 10_000) / 100,
+                    measured.reliability_bp / 100,
+                    (measured.reliability_bp % 100) / 10
+                ));
+            } else if let Some(err) = failure_mode {
+                notes.push(format!(
+                    "台架试车反馈「{}」(Rev.{}): {}（定律拟合 +{} bp）",
+                    snapshot.name, snapshot.revision, err, law_fit_gain
+                ));
+            }
+        }
+    }
+
+    notes
+}
+
+fn material_grade_for_bp(bp: u32) -> u8 {
+    if bp >= 8_800 {
+        4
+    } else if bp >= 7_000 {
+        3
+    } else if bp >= 5_000 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Synchronize backward-compatible `unlocked_tags` whenever science laws/materials/components advance.
+pub fn sync_science_unlocked_tags(corp: &mut CorpState) {
+    if corp
+        .science
+        .materials
+        .get(&MaterialFamily::Nanocomposite)
+        .is_some_and(|m| m.characterization_bp >= 5_000)
+    {
+        corp.unlocked_tags.insert("proc_precision_light".into());
+    }
+    if corp
+        .science
+        .materials
+        .get(&MaterialFamily::Superalloy)
+        .is_some_and(|m| m.characterization_bp >= 5_000)
+        || corp
+            .science
+            .materials
+            .get(&MaterialFamily::MetamaterialArmor)
+            .is_some_and(|m| m.characterization_bp >= 5_000)
+    {
+        corp.unlocked_tags.insert("proc_mil_spec".into());
+    }
+    if corp
+        .science
+        .materials
+        .get(&MaterialFamily::Superconductor)
+        .is_some_and(|m| m.characterization_bp >= 5_600)
+    {
+        corp.unlocked_tags.insert("proc_cryo_thermal".into());
+    }
+    if corp
+        .science
+        .physics_laws
+        .get(&PhysicsDomain::Magnetoplasma)
+        .is_some_and(|l| l.fit_precision_bp >= 5_800)
+    {
+        corp.unlocked_tags.insert("thruster_t3".into());
+    }
+    if corp
+        .science
+        .materials
+        .get(&MaterialFamily::MetamaterialArmor)
+        .is_some_and(|m| m.characterization_bp >= 5_800)
+    {
+        corp.unlocked_tags.insert("armor_t3".into());
+    }
+    if corp
+        .science
+        .physics_laws
+        .get(&PhysicsDomain::Electrodynamics)
+        .is_some_and(|l| l.fit_precision_bp >= 5_800)
+    {
+        corp.unlocked_tags.insert("automation_t3".into());
+    }
+}
+
+/// File a corporate Patent on a Certified Component (`innovation_score_bp >= 10800`), unlocked Tier-2 Process,
+/// or flight-tested Ship Blueprint Platform, paying registration fee to the host Polity Patent Office.
+pub fn register_patent(
+    world: &mut WorldV2,
+    corp_id: &str,
+    target_kind: &str,
+    target_id: &str,
+    policy: PatentPolicy,
+) -> Result<String, CoreError> {
+    let (host_polity, title, innovation_bp) = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        if corp
+            .science
+            .patents
+            .values()
+            .any(|p| p.target_kind == target_kind && p.target_id == target_id)
+        {
+            return Err(CoreError::InvalidAction("该技术标的已注册专利，无需重复申请".into()));
+        }
+
+        match target_kind {
+            "component" => {
+                let comp = corp
+                    .science
+                    .components
+                    .get(target_id)
+                    .ok_or_else(|| CoreError::InvalidAction(format!("找不到部件: {target_id}")))?;
+                if comp.is_baseline_gen0 {
+                    return Err(CoreError::InvalidAction(
+                        "公有领域初代标准件不具备专利新颖性，请申请自研定型部件专利".into(),
+                    ));
+                }
+                if comp.stage != ComponentDevStage::Certified {
+                    return Err(CoreError::InvalidAction(
+                        "部件须先通过台架试车完成定型 (Certified) 后方可申请专利".into(),
+                    ));
+                }
+                let specs = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+                if specs.innovation_score_bp < 10_600 {
+                    return Err(CoreError::InvalidAction(format!(
+                        "部件创新度 ({} bp) 未超行业基准 10600 bp，不符合专利授权门槛",
+                        specs.innovation_score_bp
+                    )));
+                }
+                (
+                    corp.host_polity_id.clone(),
+                    format!("{} (Rev.{})", comp.name, comp.revision),
+                    specs.innovation_score_bp,
+                )
+            }
+            "process" => {
+                if !matches!(
+                    target_id,
+                    "proc_precision_light" | "proc_mil_spec" | "proc_cryo_thermal"
+                ) {
+                    return Err(CoreError::InvalidAction(
+                        "仅材料科学解锁的高阶特种制造工艺可申请工艺专利".into(),
+                    ));
+                }
+                if !is_process_unlocked(&corp.science, &corp.unlocked_tags, target_id) {
+                    return Err(CoreError::InvalidAction("该特种工艺尚未完成材料表征解锁".into()));
+                }
+                let label = match target_id {
+                    "proc_precision_light" => "微晶纳米复合轻量化精锻工艺",
+                    "proc_mil_spec" => "单晶超合金军规硬化冗余工艺",
+                    "proc_cryo_thermal" => "强场超导微通道相变热蚀工艺",
+                    _ => target_id,
+                };
+                (corp.host_polity_id.clone(), label.to_string(), 12_800)
+            }
+            "ship_platform" => {
+                let bp = corp
+                    .blueprints
+                    .get(target_id)
+                    .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰船蓝图: {target_id}")))?;
+                if !bp.prototype_tested && bp.built_count == 0 {
+                    return Err(CoreError::InvalidAction(
+                        "整舰平台专利须至少完成首艘原型舰下水试航验证后方可申请".into(),
+                    ));
+                }
+                let score = 11_600 + (bp.maturity_bp / 5).min(2_400);
+                (
+                    corp.host_polity_id.clone(),
+                    format!("{} 整舰总体平台", bp.name),
+                    score,
+                )
+            }
+            _ => {
+                return Err(CoreError::InvalidAction(format!(
+                    "不支持的专利标的类型: {target_kind}"
+                )))
+            }
+        }
+    };
+
+    let fee = Milli::from_int(PATENT_FILING_FEE_TRADE);
+    world.ledger.transfer(
+        AccountId::Corp(corp_id.to_string()),
+        AccountId::Polity(host_polity.clone()),
+        fee,
+        format!("帝国专利局技术专利审查登记费 ({title})"),
+        None,
+    )?;
+    if let Some(p) = world.polities.get_mut(&host_polity) {
+        p.last_monthly_tax_revenue += fee;
+    }
+
+    let pat_id = world.ids.alloc("pat");
+    let now_day = world.clock.day;
+    let est_roy = estimate_patent_monthly_royalty(innovation_bp, policy, CorpDoctrine::VerticalTitan);
+
+    let corp = world.corps.get_mut(corp_id).unwrap();
+    let est_roy_doc = estimate_patent_monthly_royalty(innovation_bp, policy, corp.doctrine);
+    let _ = est_roy;
+    corp.monthly_rd_acc += fee;
+    corp.tutorial.patent_or_concession_done = true;
+
+    if target_kind == "component" {
+        if let Some(c) = corp.science.components.get_mut(target_id) {
+            c.patent_id = Some(pat_id.clone());
+        }
+    } else if target_kind == "ship_platform" {
+        if let Some(b) = corp.blueprints.get_mut(target_id) {
+            b.patent_id = Some(pat_id.clone());
+        }
+    }
+
+    corp.science.patents.insert(
+        pat_id.clone(),
+        PatentRecordV2 {
+            id: pat_id.clone(),
+            target_kind: target_kind.to_string(),
+            target_id: target_id.to_string(),
+            title: title.clone(),
+            innovation_score_bp: innovation_bp,
+            policy,
+            monthly_royalty_est: est_roy_doc,
+            total_royalties_earned: Milli::ZERO,
+            months_licensed: 0,
+            filed_day: now_day,
+        },
+    );
+
+    Ok(format!(
+        "帝国专利授权证 ({pat_id})：「{title}」已获批（策略：{:?}，预计月版税 {}）",
+        policy,
+        fmt_milli(est_roy_doc)
+    ))
+}
+
+pub fn set_patent_policy(
+    world: &mut WorldV2,
+    corp_id: &str,
+    patent_id: &str,
+    policy: PatentPolicy,
+) -> Result<String, CoreError> {
+    let corp = world
+        .corps
+        .get_mut(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+    let doctrine = corp.doctrine;
+    let pat = corp
+        .science
+        .patents
+        .get_mut(patent_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到专利: {patent_id}")))?;
+    pat.policy = policy;
+    pat.monthly_royalty_est =
+        estimate_patent_monthly_royalty(pat.innovation_score_bp, policy, doctrine);
+    Ok(format!(
+        "专利「{}」授权策略切换为 {:?}（预计月版税 {}）",
+        pat.title,
+        policy,
+        fmt_milli(pat.monthly_royalty_est)
+    ))
+}
+
+pub fn estimate_patent_monthly_royalty(
+    innovation_score_bp: u32,
+    policy: PatentPolicy,
+    doctrine: CorpDoctrine,
+) -> Milli {
+    if policy == PatentPolicy::ProprietaryMonopoly {
+        return Milli::ZERO;
+    }
+    let excess_bp = innovation_score_bp.saturating_sub(10_000) as i64;
+    let base_trade_milli = 22_000 + excess_bp * 16; // e.g. 12500 bp -> 62.0 trade/month
+    let doc_bp = if doctrine == CorpDoctrine::PatentSyndicate {
+        13_000
+    } else {
+        10_000
+    };
+    Milli(round_div_i128(base_trade_milli as i128 * doc_bp as i128, 10_000) as i64)
+}
+
+/// Feed whole-ship prototype Stage-4 Sea-Trial coupling residuals back into all governing Physics Laws!
+pub fn record_whole_ship_sea_trial_feedback(corp: &mut CorpState, day: u64) -> u32 {
+    let mut total_gain = 0u32;
+    for dom in PhysicsDomain::ALL {
+        if let Some(law) = corp.science.physics_laws.get_mut(&dom) {
+            let rem = 10_000u32.saturating_sub(law.fit_precision_bp);
+            let gain = (160 + rem / 25).min(rem);
+            law.fit_precision_bp += gain;
+            law.empirical_test_count += 1;
+            let y = compute_law_yield_bp(law, 6_500, law.true_sweet_spot_bp as u16, true);
+            law.samples.push(EmpiricalSamplePoint {
+                intensity_bp: 6_500,
+                tuning_bp: law.true_sweet_spot_bp as u16,
+                measured_yield_bp: y,
+                day,
+            });
+            if law.samples.len() > 24 {
+                law.samples.remove(0);
+            }
+            total_gain += gain;
+        }
+    }
+    sync_science_unlocked_tags(corp);
+    total_gain
+}
+
+/// Monthly settlement of Basic Science law fitting, Materials Science constitutive fitting,
+/// and Open-License Patent Royalties (`NpcEco -> Corp`, strictly SFC zero-sum!).
+pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+
+    for cid in corp_ids {
+        let (host_pid, hq_sys, doctrine, dividend_blocked, want_basic, want_mat) = {
+            let Some(c) = world.corps.get_mut(&cid) else {
+                continue;
+            };
+            if c.science.physics_laws.is_empty() {
+                c.science = init_corp_science(&world.rng_secret);
+            }
+            (
+                c.host_polity_id.clone(),
+                c.hq_system_id.clone(),
+                c.doctrine,
+                c.dividend_payable.raw() > 0,
+                c.science.basic_monthly_budget,
+                c.science.materials_monthly_budget,
+            )
+        };
+
+        let corp_acc = AccountId::Corp(cid.clone());
+        let hh_acc = AccountId::Households(host_pid.clone());
+        let corp_owner = OwnerId::Corp(cid.clone());
+        let hq_loc = LocationId::System(hq_sys);
+
+        // Keep at least 250 trade reserve for monthly wages before spending discretionary science budget.
+        let avail_for_sci = if dividend_blocked {
+            Milli::ZERO
+        } else {
+            (world.ledger.balance(&corp_acc) - Milli::from_int(250)).max(Milli::ZERO)
+        };
+        let total_want = want_basic + want_mat;
+        let (paid_basic, paid_mat) = if total_want.raw() <= 0 || avail_for_sci.raw() <= 0 {
+            (Milli::ZERO, Milli::ZERO)
+        } else if avail_for_sci >= total_want {
+            (want_basic, want_mat)
+        } else {
+            let pb = Milli(
+                ((avail_for_sci.raw() as i128 * want_basic.raw() as i128)
+                    / (total_want.raw() as i128)) as i64,
+            );
+            (pb, avail_for_sci - pb)
+        };
+
+        let total_sci_paid = paid_basic + paid_mat;
+        if total_sci_paid.raw() > 0 {
+            world.ledger.transfer(
+                corp_acc.clone(),
+                hh_acc,
+                total_sci_paid,
+                "基础科学与材料科学实验室月度经费",
+                None,
+            )?;
+        }
+
+        // Optional physical lab catalyst samples (+20% fitting velocity when HQ stock has surplus!)
+        let mut energy_catalyst = false;
+        if paid_basic.raw() > 0
+            && world.assets.total_owner_stock(&corp_owner, "energy") >= Milli::from_int(20)
+        {
+            if world
+                .assets
+                .consume_any_location(&corp_owner, &hq_loc, &ItemKey::resource("energy"), Milli::from_int(2))
+                .is_ok()
+            {
+                energy_catalyst = true;
+            }
+        }
+
+        let mut mat_catalysts = [false; 4];
+        if paid_mat.raw() > 0 {
+            for fam in MaterialFamily::ALL {
+                let feed = fam.feed_resource();
+                if world.assets.total_owner_stock(&corp_owner, feed) >= Milli::from_int(15)
+                    && world
+                        .assets
+                        .consume_any_location(
+                            &corp_owner,
+                            &hq_loc,
+                            &ItemKey::resource(feed),
+                            Milli::from_int(1),
+                        )
+                        .is_ok()
+                {
+                    mat_catalysts[fam.index()] = true;
+                }
+            }
+        }
+
+        let doc_sci_mult: i64 = if doctrine == CorpDoctrine::SkunkWorks {
+            12_000
+        } else {
+            10_000
+        };
+
+        // Advance Basic Science Physics Law Fitting & Materials Science Characterization!
+        if let Some(corp) = world.corps.get_mut(&cid) {
+            corp.monthly_rd_acc += total_sci_paid;
+
+            if paid_basic.raw() > 0 {
+                let cat_bp: i64 = if energy_catalyst { 12_000 } else { 10_000 };
+                for dom in PhysicsDomain::ALL {
+                    if let Some(law) = corp.science.physics_laws.get_mut(&dom) {
+                        let domain_spend_milli =
+                            (paid_basic.raw() * (law.allocated_weight_bp as i64)) / 10_000;
+                        if domain_spend_milli <= 0 {
+                            continue;
+                        }
+                        // Concave sqrt funding velocity: 30 trade -> ~173 bp/month; 120 trade -> ~346 bp/month
+                        let raw_vel = isqrt_i64(domain_spend_milli) * 1;
+                        let vel = round_div_i128(
+                            round_div_i128(raw_vel as i128 * doc_sci_mult as i128, 10_000)
+                                * cat_bp as i128,
+                            10_000,
+                        ) as u32;
+                        // Armchair theory ceiling: 7300 bp without empirical prototype tests; rises +600 bp per test up to 10000!
+                        let theory_cap =
+                            (7_300 + law.empirical_test_count.saturating_mul(600)).min(10_000);
+                        if law.fit_precision_bp < theory_cap {
+                            law.fit_precision_bp = (law.fit_precision_bp + vel).min(theory_cap);
+                        } else if law.fit_precision_bp < 10_000 {
+                            // Slow residual theoretical crawl above plateau without experiment
+                            law.fit_precision_bp = (law.fit_precision_bp + (vel / 6).max(8)).min(10_000);
+                        }
+                    }
+                }
+            }
+
+            if paid_mat.raw() > 0 {
+                for fam in MaterialFamily::ALL {
+                    if let Some(mat) = corp.science.materials.get_mut(&fam) {
+                        let fam_spend_milli =
+                            (paid_mat.raw() * (mat.allocated_weight_bp as i64)) / 10_000;
+                        if fam_spend_milli <= 0 {
+                            continue;
+                        }
+                        let cat_bp: i64 = if mat_catalysts[fam.index()] {
+                            12_500
+                        } else {
+                            10_000
+                        };
+                        let raw_vel = isqrt_i64(fam_spend_milli);
+                        let vel = round_div_i128(
+                            round_div_i128(raw_vel as i128 * doc_sci_mult as i128, 10_000)
+                                * cat_bp as i128,
+                            10_000,
+                        ) as u32;
+                        let prev_grade = mat.grade_unlocked;
+                        let theory_cap =
+                            (7_500 + mat.empirical_test_count.saturating_mul(550)).min(10_000);
+                        if mat.characterization_bp < theory_cap {
+                            mat.characterization_bp =
+                                (mat.characterization_bp + vel).min(theory_cap);
+                        } else if mat.characterization_bp < 10_000 {
+                            mat.characterization_bp =
+                                (mat.characterization_bp + (vel / 5).max(10)).min(10_000);
+                        }
+                        mat.grade_unlocked = material_grade_for_bp(mat.characterization_bp);
+                        if mat.grade_unlocked > prev_grade {
+                            notes.push(format!(
+                                "材料科学突破：「{}」本构表征晋升至 Mk.{} 级（解锁更高极限工况与精密工艺）",
+                                fam.label_zh(),
+                                mat.grade_unlocked
+                            ));
+                        }
+                    }
+                }
+            }
+
+            sync_science_unlocked_tags(corp);
+
+            // Refresh predicted specs on all un-certified drafts as law/material models sharpen!
+            let sci_clone = corp.science.clone();
+            for d in corp.science.components.values_mut() {
+                if !d.is_baseline_gen0 && d.stage != ComponentDevStage::Certified {
+                    d.predicted_specs = evaluate_component_specs(
+                        &sci_clone,
+                        d.category,
+                        &d.subtype,
+                        d.material_family,
+                        &d.process_id,
+                        d.intensity_bp,
+                        d.tuning_bp,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // Settle Open-License Patent Royalties from NPC sector manufacturers (strictly closed Ledger!).
+        let trade_pacts = world
+            .polities
+            .get(&host_pid)
+            .map(|p| {
+                p.diplomacy
+                    .values()
+                    .filter(|d| matches!(d, crate::v2::types::DiplomaticState::TradePact))
+                    .count()
+            })
+            .unwrap_or(0) as i64;
+        let pact_mult_bp = 10_000 + (trade_pacts * 1_500).min(4_500);
+
+        let patent_snapshots: Vec<(String, String, u32, PatentPolicy, u32)> = world
+            .corps
+            .get(&cid)
+            .map(|c| {
+                c.science
+                    .patents
+                    .values()
+                    .map(|p| {
+                        (
+                            p.id.clone(),
+                            p.title.clone(),
+                            p.innovation_score_bp,
+                            p.policy,
+                            p.months_licensed,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let npc_payers = [
+            "npc_shipyard_iron",
+            "npc_mining_guild",
+            "npc_energy_grid",
+        ];
+        let mut total_royalties = Milli::ZERO;
+        let mut open_mature_count = 0u32;
+
+        for (idx, (pat_id, _title, inno_bp, policy, months_lic)) in
+            patent_snapshots.into_iter().enumerate()
+        {
+            if policy != PatentPolicy::OpenLicense {
+                continue;
+            }
+            let est = estimate_patent_monthly_royalty(inno_bp, policy, doctrine)
+                .mul_bp(pact_mult_bp);
+            let payer_id = npc_payers[idx % npc_payers.len()];
+            let payer_acc = AccountId::NpcEco(payer_id.to_string());
+            let pay = est.min(world.ledger.balance(&payer_acc).mul_bp_floor(1_500));
+            if pay.raw() > 0 {
+                world.ledger.transfer(
+                    payer_acc,
+                    corp_acc.clone(),
+                    pay,
+                    format!("专利授权版税 ({pat_id})"),
+                    None,
+                )?;
+                total_royalties += pay;
+            }
+            if months_lic >= 6 {
+                open_mature_count += 1;
+            }
+            if let Some(c) = world.corps.get_mut(&cid) {
+                if let Some(pat) = c.science.patents.get_mut(&pat_id) {
+                    pat.monthly_royalty_est = est;
+                    pat.total_royalties_earned += pay;
+                    pat.months_licensed += 1;
+                }
+            }
+        }
+
+        if let Some(c) = world.corps.get_mut(&cid) {
+            if total_royalties.raw() > 0 {
+                c.monthly_revenue_acc += total_royalties;
+                notes.push(format!(
+                    "专利组合月度授权版税到账 {} 贸易额（开放授权 {} 项）",
+                    fmt_milli(total_royalties),
+                    c.science
+                        .patents
+                        .values()
+                        .filter(|p| p.policy == PatentPolicy::OpenLicense)
+                        .count()
+                ));
+            }
+            c.science.npc_tech_diffusion_bp = (open_mature_count * 250).min(1_500);
+        }
+    }
+
+    Ok(notes)
+}

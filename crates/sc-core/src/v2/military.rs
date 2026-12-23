@@ -291,6 +291,29 @@ pub fn compute_frozen_blueprint_specs(
         labor_hours,
         material_bom,
         estimated_cost,
+        max_structural_mass_milli: (wet_mass_milli * 125) / 100,
+        power_gen_milli: 48_000 + t_thr * 12_000 + t_wpn * 10_000,
+        power_draw_milli: 34_000 + t_thr * 9_000 + t_wpn * 8_000 + t_auto * 6_000,
+        heat_gen_milli: 28_000 + t_thr * 8_000 + t_wpn * 7_000,
+        heat_diss_milli: 42_000 + t_arm * 6_000 + t_thr * 7_000,
+        cargo_cap_milli: if hull_class == HullClass::Freighter {
+            260_000
+        } else if hull_class == HullClass::Mining {
+            60_000
+        } else {
+            0
+        },
+        mining_yield_bp: if hull_class == HullClass::Mining { 2_000 } else { 0 },
+        colony_speed_bp: if hull_class == HullClass::Colony { 4_500 } else { 0 },
+        screen_bonus_bp: if hull_class.is_small_screen() { 1_200 } else { 0 },
+        weapon_doctrine: if combat_hull {
+            "railgun".to_string()
+        } else {
+            "civilian".to_string()
+        },
+        part_bom: BTreeMap::new(),
+        valid: true,
+        validation_errors: Vec::new(),
     }
 }
 
@@ -997,8 +1020,16 @@ pub fn colonize_planet(
             last_admin_cost: Milli::ZERO,
         });
 
+    let colony_ship_note =
+        crate::v2::corp_logistics::try_consume_corp_colony_ship_for_lord(world, polity_id, planet_id)
+            .unwrap_or_default();
+    let months_note = match world.galaxy.planets.get(planet_id).map(|p| p.stage) {
+        Some(ColonizationStage::Colony { months_left }) => months_left,
+        _ => 12,
+    };
+
     Ok(format!(
-        "已在 {planet_name} 启动殖民建设（耗资 {PLANET_COLONIZE_COST_TRADE} 贸易额，12 个月后建成运营）"
+        "已在 {planet_name} 启动殖民建设（耗资 {PLANET_COLONIZE_COST_TRADE} 贸易额，{months_note} 个月后建成运营）{colony_ship_note}"
     ))
 }
 

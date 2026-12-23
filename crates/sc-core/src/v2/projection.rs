@@ -21,10 +21,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::milli::Milli;
+use crate::v2::corp_industry::{hull_slot_layout, TOOLING_CATALOG};
+use crate::v2::corp_science::{
+    estimated_law_sweet_spot_bp, estimated_safe_intensity_bp, is_process_unlocked,
+    law_uncertainty_band_bp, sample_law_curve_for_view, LawCurveSampleView,
+};
+use crate::v2::military::is_warship;
 use crate::v2::types::{
-    fnv1a64, AccountId, ColonizationStage, ControllerKind, DeliveryLotStatus, DiplomaticState,
-    FleetDoctrine, HouseStance, HullClass, LocationId, OwnerId, PlanetGovernance, PollTaxTier,
-    ProcurementStatus, RfqStatus, Seat, TariffPolicy, WorldV2,
+    fnv1a64, AccountId, BlueprintSlotInstallV2, BranchFacilityV2, ColonizationStage,
+    ComponentCategory, ComponentDevStage, ComponentSpecsV2, ComponentTestReport, ControllerKind,
+    CorpDoctrine, DeliveryLotStatus, DiplomaticState, EmpiricalSamplePoint, FleetDoctrine,
+    HouseStance, HullClass, HullSlotDefV2, LocationId, LogisticsConvoyV2, MaterialFamily, OwnerId,
+    PatentRecordV2, PhysicsDomain, PlanetGovernance, PollTaxTier, ProcurementStatus,
+    RfqStatus, Seat, SmugglingLevel, TariffPolicy, WorkshopLineState, WorldV2,
 };
 
 // ============================= Root SeatView =============================
@@ -328,14 +337,28 @@ pub struct ViewBlueprint {
     pub weapon_tier: u8,
     pub automation_tier: u8,
     pub process_id: String,
+    pub slots: Vec<BlueprintSlotInstallV2>,
+    pub prototype_tested: bool,
+    pub maturity_bp: u32,
+    pub patent_id: Option<String>,
     pub dry_mass_milli: i64,
     pub wet_mass_milli: i64,
+    pub max_structural_mass_milli: i64,
+    pub power_gen_milli: i64,
+    pub power_draw_milli: i64,
+    pub heat_gen_milli: i64,
+    pub heat_diss_milli: i64,
     pub accel_milli: i64,
     pub delta_v_milli: i64,
     pub armor_milli: i64,
     pub firepower_milli: i64,
     pub penetration_milli: i64,
     pub max_hp_milli: i64,
+    pub cargo_cap_milli: i64,
+    pub mining_yield_bp: u32,
+    pub colony_speed_bp: u32,
+    pub screen_bonus_bp: u32,
+    pub weapon_doctrine: String,
     pub reliability_bp: u32,
     pub crew_nominal: u32,
     pub crew_min: u32,
@@ -345,6 +368,7 @@ pub struct ViewBlueprint {
     /// Hidden from Lord unless `charter.audit_right == true`!
     pub estimated_cost: Option<Milli>,
     pub material_bom: Option<BTreeMap<String, Milli>>,
+    pub part_bom: Option<BTreeMap<String, u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +377,10 @@ pub struct ViewShipyardJob {
     pub blueprint_id: String,
     pub contract_id: Option<String>,
     pub lot_id: Option<String>,
+    pub house_deal_id: Option<String>,
+    pub deployment_mode: String,
+    pub is_prototype_trial: bool,
+    pub l2_parts_prestocked: u32,
     pub total_labor: u32,
     pub completed_labor: u32,
     pub stage_index: u8,
@@ -364,11 +392,130 @@ pub struct ViewShipyardJob {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewFactoryJob {
     pub id: String,
+    pub workshop_id: String,
     pub item_id: String,
+    pub process_id: Option<String>,
     pub quantity: u32,
     pub total_labor: u32,
     pub completed_labor: u32,
     pub location_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPhysicsLaw {
+    pub domain: PhysicsDomain,
+    pub label_zh: String,
+    pub fit_precision_bp: u32,
+    pub allocated_weight_bp: u16,
+    pub empirical_test_count: u32,
+    pub uncertainty_band_bp: u32,
+    pub estimated_sweet_spot_bp: i64,
+    pub curve_points: Vec<LawCurveSampleView>,
+    pub samples: Vec<EmpiricalSamplePoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMaterialScience {
+    pub family: MaterialFamily,
+    pub label_zh: String,
+    pub feed_resource: String,
+    pub characterization_bp: u32,
+    pub grade_unlocked: u8,
+    pub allocated_weight_bp: u16,
+    pub empirical_test_count: u32,
+    pub estimated_safe_intensity_bp: i64,
+    pub samples: Vec<EmpiricalSamplePoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewComponentDesign {
+    pub id: String,
+    pub name: String,
+    pub category: ComponentCategory,
+    pub allowed_zone: String,
+    pub subtype: String,
+    pub material_family: MaterialFamily,
+    pub process_id: String,
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+    pub is_baseline_gen0: bool,
+    pub stage: ComponentDevStage,
+    pub revision: u16,
+    pub tests_run: u16,
+    pub empirical_fit_bp: u32,
+    pub predicted_specs: ComponentSpecsV2,
+    pub measured_specs: Option<ComponentSpecsV2>,
+    pub last_report: Option<ComponentTestReport>,
+    pub patent_id: Option<String>,
+    pub built_units: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCorpScience {
+    pub basic_monthly_budget: Milli,
+    pub materials_monthly_budget: Milli,
+    pub npc_tech_diffusion_bp: u32,
+    pub unlocked_processes: Vec<String>,
+    pub physics_laws: Vec<ViewPhysicsLaw>,
+    pub materials: Vec<ViewMaterialScience>,
+    pub components: Vec<ViewComponentDesign>,
+    pub patents: Vec<PatentRecordV2>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewToolingItem {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub cash_cost: i64,
+    pub material_id: String,
+    pub material_qty: i64,
+    pub unlocked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCorpShip {
+    pub id: String,
+    pub name: String,
+    pub hull_class: HullClass,
+    pub location_label: String,
+    pub cargo_cap_milli: i64,
+    pub mining_yield_bp: u32,
+    pub colony_speed_bp: u32,
+    pub assigned_concession_id: Option<String>,
+    pub in_convoy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDamagedNavalShip {
+    pub id: String,
+    pub name: String,
+    pub hull_class: HullClass,
+    pub system_id: String,
+    pub hp_milli: i64,
+    pub max_hp_milli: i64,
+    pub est_alloys_need: Milli,
+    pub est_armor_need: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCorpTutorialStep {
+    pub id: String,
+    pub title: String,
+    pub hint: String,
+    pub target_tab: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCorpTutorial {
+    pub active: bool,
+    pub skipped: bool,
+    pub completed: bool,
+    pub reward_claimed: bool,
+    pub current_step: u8,
+    pub all_core_done: bool,
+    pub steps: Vec<ViewCorpTutorialStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,11 +578,29 @@ pub struct ViewCorpSummary {
     pub cumulative_profit: Option<Milli>,
     pub blueprints: Vec<ViewBlueprint>,
     pub shipyard_jobs: Vec<ViewShipyardJob>,
-    /// Corp-only operational queues & inventory (empty for Lord).
+    pub patent_count: u32,
+    pub doctrine: CorpDoctrine,
+    pub overtime_shift: bool,
+    pub workforce_eff_bp: u32,
+    pub branches: Vec<BranchFacilityV2>,
+    /// Corp-only operational queues, science laws, prototypes, logistics & inventory (empty/None for Lord).
     pub factory_jobs: Vec<ViewFactoryJob>,
     pub rd_projects: Vec<ViewRdProject>,
     pub stocks: Vec<ViewStockLine>,
     pub recent_filings: Vec<ViewCorpFiling>,
+    pub science: Option<ViewCorpScience>,
+    pub workshops: Vec<WorkshopLineState>,
+    pub tooling_catalog: Vec<ViewToolingItem>,
+    pub unlocked_tooling: BTreeSet<String>,
+    pub hull_layouts: BTreeMap<String, Vec<HullSlotDefV2>>,
+    pub convoys: Vec<LogisticsConvoyV2>,
+    pub auto_haul_concessions: bool,
+    pub corp_ships: Vec<ViewCorpShip>,
+    pub damaged_naval_ships: Vec<ViewDamagedNavalShip>,
+    pub smuggling_level: SmugglingLevel,
+    pub smuggling_heat_bp: Option<u32>,
+    pub corp_bonds_issued: Option<Milli>,
+    pub tutorial: Option<ViewCorpTutorial>,
 }
 
 // ============================= Contracts =============================
@@ -1241,14 +1406,28 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 weapon_tier: bp.weapon_tier,
                 automation_tier: bp.automation_tier,
                 process_id: bp.process_id.clone(),
+                slots: bp.slots.clone(),
+                prototype_tested: bp.prototype_tested,
+                maturity_bp: bp.maturity_bp,
+                patent_id: bp.patent_id.clone(),
                 dry_mass_milli: bp.specs.dry_mass_milli,
                 wet_mass_milli: bp.specs.wet_mass_milli,
+                max_structural_mass_milli: bp.specs.max_structural_mass_milli,
+                power_gen_milli: bp.specs.power_gen_milli,
+                power_draw_milli: bp.specs.power_draw_milli,
+                heat_gen_milli: bp.specs.heat_gen_milli,
+                heat_diss_milli: bp.specs.heat_diss_milli,
                 accel_milli: bp.specs.accel_milli,
                 delta_v_milli: bp.specs.delta_v_milli,
                 armor_milli: bp.specs.armor_milli,
                 firepower_milli: bp.specs.firepower_milli,
                 penetration_milli: bp.specs.penetration_milli,
                 max_hp_milli: bp.specs.max_hp_milli,
+                cargo_cap_milli: bp.specs.cargo_cap_milli,
+                mining_yield_bp: bp.specs.mining_yield_bp,
+                colony_speed_bp: bp.specs.colony_speed_bp,
+                screen_bonus_bp: bp.specs.screen_bonus_bp,
+                weapon_doctrine: bp.specs.weapon_doctrine.clone(),
                 reliability_bp: bp.specs.reliability_bp,
                 crew_nominal: bp.specs.crew_nominal,
                 crew_min: bp.specs.crew_min,
@@ -1265,6 +1444,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
+                part_bom: if can_see_corp_bom {
+                    Some(bp.specs.part_bom.clone())
+                } else {
+                    None
+                },
             })
             .collect();
 
@@ -1276,6 +1460,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 blueprint_id: j.blueprint_id.clone(),
                 contract_id: j.contract_id.clone(),
                 lot_id: j.lot_id.clone(),
+                house_deal_id: j.house_deal_id.clone(),
+                deployment_mode: j.deployment_mode.clone(),
+                is_prototype_trial: j.is_prototype_trial,
+                l2_parts_prestocked: j.l2_parts_prestocked,
                 total_labor: j.total_labor,
                 completed_labor: j.completed_labor,
                 stage_index: j.stage_index,
@@ -1293,7 +1481,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .iter()
                 .map(|j| ViewFactoryJob {
                     id: j.id.clone(),
+                    workshop_id: j.workshop_id.clone(),
                     item_id: j.item_id.clone(),
+                    process_id: j.process_id.clone(),
                     quantity: j.quantity,
                     total_labor: j.total_labor,
                     completed_labor: j.completed_labor,
@@ -1378,6 +1568,269 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             })
             .collect();
 
+        let science_view: Option<ViewCorpScience> = if can_see_corp_private {
+            let mut unlocked_processes = Vec::new();
+            for pid in [
+                "proc_budget_cast",
+                "proc_standard",
+                "proc_precision_light",
+                "proc_mil_spec",
+                "proc_cryo_thermal",
+            ] {
+                if is_process_unlocked(&c.science, &c.unlocked_tags, pid) {
+                    unlocked_processes.push(pid.to_string());
+                }
+            }
+            let physics_laws: Vec<ViewPhysicsLaw> = c
+                .science
+                .physics_laws
+                .values()
+                .map(|law| ViewPhysicsLaw {
+                    domain: law.domain,
+                    label_zh: law.domain.label_zh().to_string(),
+                    fit_precision_bp: law.fit_precision_bp,
+                    allocated_weight_bp: law.allocated_weight_bp,
+                    empirical_test_count: law.empirical_test_count,
+                    uncertainty_band_bp: law_uncertainty_band_bp(law),
+                    estimated_sweet_spot_bp: estimated_law_sweet_spot_bp(law),
+                    curve_points: sample_law_curve_for_view(law),
+                    samples: law.samples.clone(),
+                })
+                .collect();
+            let materials: Vec<ViewMaterialScience> = c
+                .science
+                .materials
+                .values()
+                .map(|mat| ViewMaterialScience {
+                    family: mat.family,
+                    label_zh: mat.family.label_zh().to_string(),
+                    feed_resource: mat.family.feed_resource().to_string(),
+                    characterization_bp: mat.characterization_bp,
+                    grade_unlocked: mat.grade_unlocked,
+                    allocated_weight_bp: mat.allocated_weight_bp,
+                    empirical_test_count: mat.empirical_test_count,
+                    estimated_safe_intensity_bp: estimated_safe_intensity_bp(
+                        mat,
+                        "proc_standard",
+                        false,
+                    ),
+                    samples: mat.samples.clone(),
+                })
+                .collect();
+            let components: Vec<ViewComponentDesign> = c
+                .science
+                .components
+                .values()
+                .map(|d| ViewComponentDesign {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    category: d.category,
+                    allowed_zone: d.category.allowed_zone(&d.subtype).to_string(),
+                    subtype: d.subtype.clone(),
+                    material_family: d.material_family,
+                    process_id: d.process_id.clone(),
+                    intensity_bp: d.intensity_bp,
+                    tuning_bp: d.tuning_bp,
+                    is_baseline_gen0: d.is_baseline_gen0,
+                    stage: d.stage,
+                    revision: d.revision,
+                    tests_run: d.tests_run,
+                    empirical_fit_bp: d.empirical_fit_bp,
+                    predicted_specs: d.predicted_specs.clone(),
+                    measured_specs: d.measured_specs.clone(),
+                    last_report: d.last_report.clone(),
+                    patent_id: d.patent_id.clone(),
+                    built_units: d.built_units,
+                })
+                .collect();
+            let patents: Vec<PatentRecordV2> = c.science.patents.values().cloned().collect();
+            Some(ViewCorpScience {
+                basic_monthly_budget: c.science.basic_monthly_budget,
+                materials_monthly_budget: c.science.materials_monthly_budget,
+                npc_tech_diffusion_bp: c.science.npc_tech_diffusion_bp,
+                unlocked_processes,
+                physics_laws,
+                materials,
+                components,
+                patents,
+            })
+        } else {
+            None
+        };
+
+        let workshops: Vec<WorkshopLineState> = if can_see_corp_private {
+            c.workshops.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+
+        let tooling_catalog: Vec<ViewToolingItem> = if can_see_corp_private {
+            TOOLING_CATALOG
+                .iter()
+                .map(|e| ViewToolingItem {
+                    id: e.id.to_string(),
+                    name: e.name.to_string(),
+                    summary: e.summary.to_string(),
+                    cash_cost: e.cash_cost,
+                    material_id: e.material_id.to_string(),
+                    material_qty: e.material_qty,
+                    unlocked: c.unlocked_tooling.contains(e.id),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut hull_layouts = BTreeMap::new();
+        if can_see_corp_private {
+            for (k, hc) in [
+                ("corvette", HullClass::Corvette),
+                ("destroyer", HullClass::Destroyer),
+                ("cruiser", HullClass::Cruiser),
+                ("battleship", HullClass::Battleship),
+                ("mining", HullClass::Mining),
+                ("freighter", HullClass::Freighter),
+                ("colony", HullClass::Colony),
+            ] {
+                hull_layouts.insert(k.to_string(), hull_slot_layout(hc));
+            }
+        }
+
+        let (corp_ships, damaged_naval_ships) = if can_see_corp_private {
+            let corp_owner = OwnerId::Corp(c.id.clone());
+            let busy_convoy_ships: BTreeSet<String> = c
+                .convoys
+                .iter()
+                .filter_map(|cv| cv.ship_id.clone())
+                .collect();
+            let cs: Vec<ViewCorpShip> = world
+                .assets
+                .ships
+                .values()
+                .filter(|s| s.owner == corp_owner)
+                .map(|s| ViewCorpShip {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    hull_class: s.specs.hull_class,
+                    location_label: format_location(&s.location),
+                    cargo_cap_milli: s.specs.cargo_cap_milli,
+                    mining_yield_bp: s.specs.mining_yield_bp,
+                    colony_speed_bp: s.specs.colony_speed_bp,
+                    assigned_concession_id: c.mining_assignments.get(&s.id).cloned(),
+                    in_convoy: busy_convoy_ships.contains(&s.id),
+                })
+                .collect();
+
+            let pol_owner = OwnerId::Polity(c.host_polity_id.clone());
+            let dns: Vec<ViewDamagedNavalShip> = world
+                .assets
+                .ships
+                .values()
+                .filter(|s| {
+                    s.owner == pol_owner
+                        && is_warship(s.specs.hull_class)
+                        && s.hp_milli > 0
+                        && s.hp_milli < s.specs.max_hp_milli
+                })
+                .filter_map(|s| {
+                    let sys_id = match &s.location {
+                        LocationId::System(sid) | LocationId::Depot(sid) => sid.clone(),
+                        _ => return None,
+                    };
+                    let cmd = s.specs.hull_class.command_size() as i64;
+                    let dmg_bp = (((s.specs.max_hp_milli - s.hp_milli).max(1) as i128 * 10_000)
+                        / (s.specs.max_hp_milli.max(1) as i128))
+                    .clamp(500, 9_500) as i64;
+                    Some(ViewDamagedNavalShip {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        hull_class: s.specs.hull_class,
+                        system_id: sys_id,
+                        hp_milli: s.hp_milli,
+                        max_hp_milli: s.specs.max_hp_milli,
+                        est_alloys_need: Milli::from_int(cmd * 8)
+                            .mul_bp(dmg_bp)
+                            .max(Milli::from_int(2)),
+                        est_armor_need: Milli::from_int(cmd * 5)
+                            .mul_bp(dmg_bp)
+                            .max(Milli::from_int(1)),
+                    })
+                })
+                .collect();
+            (cs, dns)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let tutorial_view = if can_see_corp_private {
+            let t = &c.tutorial;
+            let has_custom_cert = c
+                .science
+                .components
+                .values()
+                .any(|d| !d.is_baseline_gen0 && d.stage == ComponentDevStage::Certified);
+            let steps = vec![
+                ViewCorpTutorialStep {
+                    id: "science_budget".into(),
+                    title: "配置基础科学与材料科学经费".into(),
+                    hint: "前往「物理与原型院」，调整四大物理定律与材料系的月度科研预算，推动本构曲线收敛！".into(),
+                    target_tab: "science".into(),
+                    done: t.science_configured,
+                },
+                ViewCorpTutorialStep {
+                    id: "prototype_bench".into(),
+                    title: "设计部件原型机并点火台架试车".into(),
+                    hint: "在「部件原型试车台」设定运行强度与谐振调谐，立项新一代子系统并送上台架实测拟合定律！".into(),
+                    target_tab: "science".into(),
+                    done: t.prototype_tested || has_custom_cert,
+                },
+                ViewCorpTutorialStep {
+                    id: "modular_blueprint".into(),
+                    title: "在模块化槽位设计院定型舰船蓝图".into(),
+                    hint: "前往「蓝图设计院」，校验反应堆发电、外壁散热与龙骨承重平衡，保存定型首款自定义蓝图。".into(),
+                    target_tab: "blueprints".into(),
+                    done: t.blueprint_saved,
+                },
+                ViewCorpTutorialStep {
+                    id: "workshop_supply".into(),
+                    title: "运转四层工业车间或双市场含税采购".into(),
+                    hint: "在「轨道船坞」下达 L1 工业品 / L2 预制部件车间排产，或在「物流与供应链」比价补料。".into(),
+                    target_tab: "shipyard".into(),
+                    done: t.workshop_or_trade_done || !c.factory_jobs.is_empty(),
+                },
+                ViewCorpTutorialStep {
+                    id: "drydock_launch".into(),
+                    title: "竞标军购或启动轨道干船坞造船".into(),
+                    hint: "前往「军购与商单」对 72h 招标报价，或在「轨道船坞」直接排产舰船（可选编入公司自有物流船队）！".into(),
+                    target_tab: "orders".into(),
+                    done: t.order_or_build_done || c.total_deliveries > 0 || !c.shipyard_jobs.is_empty(),
+                },
+                ViewCorpTutorialStep {
+                    id: "patent_or_mine".into(),
+                    title: "注册技术专利收版税或竞拍外环矿权".into(),
+                    hint: "定型部件达标后可在「物理与原型院」申请帝国专利赚取月度版税，或在「矿权·政商·财报」竞拍星球矿脉！".into(),
+                    target_tab: "concessions".into(),
+                    done: t.patent_or_concession_done || !c.science.patents.is_empty(),
+                },
+            ];
+            let current_step = steps
+                .iter()
+                .position(|s| !s.done)
+                .unwrap_or(steps.len() - 1) as u8;
+            let all_core_done = steps.iter().all(|s| s.done);
+            Some(ViewCorpTutorial {
+                active: t.active && !t.skipped && !t.completed,
+                skipped: t.skipped,
+                completed: t.completed,
+                reward_claimed: t.reward_claimed,
+                current_step,
+                all_core_done,
+                steps,
+            })
+        } else {
+            None
+        };
+
         ViewCorpSummary {
             id: c.id.clone(),
             name: c.name.clone(),
@@ -1419,10 +1872,44 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             },
             blueprints,
             shipyard_jobs,
+            patent_count: c.science.patents.len() as u32,
+            doctrine: c.doctrine,
+            overtime_shift: c.overtime_shift,
+            workforce_eff_bp: c.last_workforce_eff_bp.max(4_000),
+            branches: c.branches.clone(),
             factory_jobs,
             rd_projects,
             stocks,
             recent_filings,
+            science: science_view,
+            workshops,
+            tooling_catalog,
+            unlocked_tooling: if can_see_corp_private {
+                c.unlocked_tooling.clone()
+            } else {
+                BTreeSet::new()
+            },
+            hull_layouts,
+            convoys: if can_see_corp_private {
+                c.convoys.clone()
+            } else {
+                Vec::new()
+            },
+            auto_haul_concessions: c.auto_haul_concessions,
+            corp_ships,
+            damaged_naval_ships,
+            smuggling_level: c.smuggling_level,
+            smuggling_heat_bp: if can_see_corp_private {
+                Some(c.smuggling_heat_bp)
+            } else {
+                None
+            },
+            corp_bonds_issued: if can_see_corp_bom {
+                Some(c.corp_bonds_issued)
+            } else {
+                None
+            },
+            tutorial: tutorial_view,
         }
     } else {
         ViewCorpSummary {
@@ -1446,10 +1933,28 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             cumulative_profit: None,
             blueprints: Vec::new(),
             shipyard_jobs: Vec::new(),
+            patent_count: 0,
+            doctrine: CorpDoctrine::VerticalTitan,
+            overtime_shift: false,
+            workforce_eff_bp: 10_000,
+            branches: Vec::new(),
             factory_jobs: Vec::new(),
             rd_projects: Vec::new(),
             stocks: Vec::new(),
             recent_filings: Vec::new(),
+            science: None,
+            workshops: Vec::new(),
+            tooling_catalog: Vec::new(),
+            unlocked_tooling: BTreeSet::new(),
+            hull_layouts: BTreeMap::new(),
+            convoys: Vec::new(),
+            auto_haul_concessions: true,
+            corp_ships: Vec::new(),
+            damaged_naval_ships: Vec::new(),
+            smuggling_level: SmugglingLevel::None,
+            smuggling_heat_bp: None,
+            corp_bonds_issued: None,
+            tutorial: None,
         }
     };
 
@@ -1923,6 +2428,10 @@ mod tests {
                 weapon_tier: 1,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: Vec::new(),
+                prototype_tested: true,
+                maturity_bp: 1_850,
+                patent_id: None,
                 specs,
                 built_count: 1,
                 created_day: 0,
@@ -1951,6 +2460,9 @@ mod tests {
                     contract_id: None,
                     lot_id: None,
                     house_deal_id: None,
+                    deployment_mode: "export".into(),
+                    is_prototype_trial: false,
+                    l2_parts_prestocked: 0,
                     total_labor: 240,
                     completed_labor: 60,
                     stage_index: 1,
@@ -1971,6 +2483,20 @@ mod tests {
                 filings: Vec::new(),
                 total_deliveries: 1,
                 cumulative_profit: Milli::from_int(300),
+                science: Default::default(),
+                workshops: BTreeMap::new(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: Vec::new(),
+                convoys: Vec::new(),
+                auto_haul_concessions: true,
+                mining_assignments: BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 

@@ -410,6 +410,7 @@ struct RoomSharedSnapshot {
     lord_hash: String,
     corp_view: Value,
     corp_hash: String,
+    corp_state_for_preview: Option<sc_core::v2::types::CorpState>,
     clock: ClockStatePayload,
     game_over_reason: Option<String>,
 }
@@ -618,6 +619,7 @@ impl RoomManager {
             lord_hash,
             corp_view: corp_val,
             corp_hash,
+            corp_state_for_preview: world.corps.get(&world.player_corp_id).cloned(),
             clock: init_clock,
             game_over_reason: world.game_over_reason.clone(),
         }));
@@ -988,6 +990,21 @@ impl RoomManager {
         } else {
             Err("无效的席位访问令牌".to_string())
         }
+    }
+
+    /// Read-only access to the authenticated Corporation's live engineering state for CAD preview endpoints
+    /// (ONLY returns `Some(CorpState)` when `token` matches `corp_token`; callers strictly run `use_true = false`!).
+    pub fn get_corp_preview_state(
+        &self,
+        room_id: &str,
+        token: &str,
+    ) -> Option<sc_core::v2::types::CorpState> {
+        let handle = self.get_room_handle(room_id)?;
+        if !constant_time_eq(token, &handle.corp_token) {
+            return None;
+        }
+        let snap = handle.shared.read().ok()?;
+        snap.corp_state_for_preview.clone()
     }
 
     /// Trigger manual rollback to last verified monthly snapshot (e.g. after fault freeze).
@@ -1733,6 +1750,7 @@ impl RoomActor {
             snap.lord_hash = lord_hash;
             snap.corp_view = corp_val;
             snap.corp_hash = corp_hash;
+            snap.corp_state_for_preview = self.world.corps.get(&self.world.player_corp_id).cloned();
             snap.clock = clock;
             snap.game_over_reason = self.world.game_over_reason.clone();
         }
@@ -2615,6 +2633,7 @@ mod tests {
             lord_hash: lh,
             corp_view: cv,
             corp_hash: ch,
+            corp_state_for_preview: None,
             clock: init_clock,
             game_over_reason: None,
         }));

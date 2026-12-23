@@ -712,6 +712,24 @@ impl HullClass {
     }
 }
 
+/// Installed component inside a modular hull slot on a V2 ship blueprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlueprintSlotInstallV2 {
+    pub slot_id: String,
+    pub component_id: String,
+}
+
+/// Authoritative hull slot definition (pure-integer coordinates & zone rule).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HullSlotDefV2 {
+    pub slot_id: String,
+    /// "stern" | "internal" | "exterior" | "hardpoint"
+    pub zone: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+}
+
 /// Pure-integer engineering stats frozen at `SaveBlueprint` (zero `f64` in combat/procurement!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenShipSpecs {
@@ -733,6 +751,38 @@ pub struct FrozenShipSpecs {
     pub labor_hours: u32,
     pub material_bom: BTreeMap<String, Milli>,
     pub estimated_cost: Milli,
+    // --- Hardcore Engineering 2.0 Extended Telemetry (serde-defaulted for backward compatibility) ---
+    #[serde(default)]
+    pub max_structural_mass_milli: i64,
+    #[serde(default)]
+    pub power_gen_milli: i64,
+    #[serde(default)]
+    pub power_draw_milli: i64,
+    #[serde(default)]
+    pub heat_gen_milli: i64,
+    #[serde(default)]
+    pub heat_diss_milli: i64,
+    #[serde(default)]
+    pub cargo_cap_milli: i64,
+    #[serde(default)]
+    pub mining_yield_bp: u32,
+    #[serde(default)]
+    pub colony_speed_bp: u32,
+    #[serde(default)]
+    pub screen_bonus_bp: u32,
+    #[serde(default)]
+    pub weapon_doctrine: String,
+    /// Required Layer-2 certified component counts (`component_id -> count`).
+    #[serde(default)]
+    pub part_bom: BTreeMap<String, u32>,
+    #[serde(default = "default_true_bool")]
+    pub valid: bool,
+    #[serde(default)]
+    pub validation_errors: Vec<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -746,7 +796,16 @@ pub struct BlueprintV2 {
     pub armor_tier: u8,
     pub weapon_tier: u8,
     pub automation_tier: u8, // 0..=3: cuts crew up to 45%, costs superconductors & power
-    pub process_id: String,  // proc_budget_cast | proc_standard | proc_precision_light | proc_mil_spec
+    pub process_id: String,  // proc_budget_cast | proc_standard | proc_precision_light | proc_mil_spec | proc_cryo_thermal
+    #[serde(default)]
+    pub slots: Vec<BlueprintSlotInstallV2>,
+    #[serde(default)]
+    pub prototype_tested: bool,
+    /// Series production maturity in bp (0..=10000): cuts build labor up to -22% & adds up to +450bp reliability.
+    #[serde(default)]
+    pub maturity_bp: u32,
+    #[serde(default)]
+    pub patent_id: Option<String>,
     pub specs: FrozenShipSpecs,
     pub built_count: u32,
     pub created_day: u64,
@@ -1055,6 +1114,369 @@ pub struct PolityState {
     pub defeated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsDomain {
+    Magnetoplasma,
+    FusionEnergetics,
+    RadiativeThermo,
+    Electrodynamics,
+}
+
+impl PhysicsDomain {
+    pub const ALL: [PhysicsDomain; 4] = [
+        PhysicsDomain::Magnetoplasma,
+        PhysicsDomain::FusionEnergetics,
+        PhysicsDomain::RadiativeThermo,
+        PhysicsDomain::Electrodynamics,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            PhysicsDomain::Magnetoplasma => 0,
+            PhysicsDomain::FusionEnergetics => 1,
+            PhysicsDomain::RadiativeThermo => 2,
+            PhysicsDomain::Electrodynamics => 3,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            PhysicsDomain::Magnetoplasma => "磁流体与等离子推进定律",
+            PhysicsDomain::FusionEnergetics => "高密度聚变与能量转换定律",
+            PhysicsDomain::RadiativeThermo => "辐射传热与微通道相变热力学",
+            PhysicsDomain::Electrodynamics => "超高速电磁弹道与量子飞控场论",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialFamily {
+    Superalloy,
+    Nanocomposite,
+    Superconductor,
+    MetamaterialArmor,
+}
+
+impl MaterialFamily {
+    pub const ALL: [MaterialFamily; 4] = [
+        MaterialFamily::Superalloy,
+        MaterialFamily::Nanocomposite,
+        MaterialFamily::Superconductor,
+        MaterialFamily::MetamaterialArmor,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            MaterialFamily::Superalloy => 0,
+            MaterialFamily::Nanocomposite => 1,
+            MaterialFamily::Superconductor => 2,
+            MaterialFamily::MetamaterialArmor => 3,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            MaterialFamily::Superalloy => "单晶耐热超合金系",
+            MaterialFamily::Nanocomposite => "碳纳米与微晶复合材料系",
+            MaterialFamily::Superconductor => "高温强场超导晶格系",
+            MaterialFamily::MetamaterialArmor => "反应式纳米陶钢装甲系",
+        }
+    }
+
+    pub fn feed_resource(self) -> &'static str {
+        match self {
+            MaterialFamily::Superalloy => "alloys",
+            MaterialFamily::Nanocomposite => "composites",
+            MaterialFamily::Superconductor => "superconductors",
+            MaterialFamily::MetamaterialArmor => "armor_plate",
+        }
+    }
+}
+
+/// Empirical measurement point recorded on a Physical Law or Material curve from real prototype testing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmpiricalSamplePoint {
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+    pub measured_yield_bp: i64,
+    pub day: u64,
+}
+
+/// Authoritative Physical Law state (hidden `true_*` constants are NEVER serialized into `SeatView`!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhysicsLawState {
+    pub domain: PhysicsDomain,
+    /// Hidden per-universe true physical constants derived from `rng_secret`.
+    pub true_sweet_spot_bp: i64,
+    pub true_gain_slope_bp: i64,
+    pub true_instability_knee_bp: i64,
+    /// Public fitted model accuracy in bp (2500..=10000).
+    pub fit_precision_bp: u32,
+    pub allocated_weight_bp: u16,
+    pub empirical_test_count: u32,
+    pub samples: Vec<EmpiricalSamplePoint>,
+}
+
+/// Authoritative Materials Science characterization state (hidden `true_*` constants NEVER leak to `SeatView`!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialScienceState {
+    pub family: MaterialFamily,
+    /// Hidden per-universe material failure & synthesis constants.
+    pub true_stress_ceiling_bp: i64,
+    pub true_mass_saving_bp: i64,
+    /// Public constitutive characterization fit in bp (2800..=10000).
+    pub characterization_bp: u32,
+    pub grade_unlocked: u8,
+    pub allocated_weight_bp: u16,
+    pub empirical_test_count: u32,
+    pub samples: Vec<EmpiricalSamplePoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentCategory {
+    Thruster,
+    Reactor,
+    Radiator,
+    Weapon,
+    Avionics,
+    Payload,
+}
+
+impl ComponentCategory {
+    pub fn allowed_zone(self, subtype: &str) -> &'static str {
+        match self {
+            ComponentCategory::Thruster => "stern",
+            ComponentCategory::Reactor => "internal",
+            ComponentCategory::Radiator => "exterior",
+            ComponentCategory::Weapon => "hardpoint",
+            ComponentCategory::Avionics => "internal",
+            ComponentCategory::Payload => match subtype {
+                "reactive_armor" => "exterior",
+                _ => "internal",
+            },
+        }
+    }
+
+    pub fn governing_law(self) -> PhysicsDomain {
+        match self {
+            ComponentCategory::Thruster => PhysicsDomain::Magnetoplasma,
+            ComponentCategory::Reactor => PhysicsDomain::FusionEnergetics,
+            ComponentCategory::Radiator => PhysicsDomain::RadiativeThermo,
+            ComponentCategory::Weapon | ComponentCategory::Avionics => {
+                PhysicsDomain::Electrodynamics
+            }
+            ComponentCategory::Payload => PhysicsDomain::RadiativeThermo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ComponentDevStage {
+    Draft,
+    BenchTesting { days_left: u32, total_days: u32 },
+    NeedsIteration,
+    Certified,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentSpecsV2 {
+    pub mass_milli: i64,
+    pub thrust_milli: i64,
+    pub isp_milli: i64,
+    pub power_gen_milli: i64,
+    pub power_draw_milli: i64,
+    pub heat_gen_milli: i64,
+    pub heat_diss_milli: i64,
+    pub armor_milli: i64,
+    pub hp_bonus_milli: i64,
+    pub struct_cap_bonus_milli: i64,
+    pub firepower_milli: i64,
+    pub penetration_milli: i64,
+    pub screen_bonus_bp: u32,
+    pub accuracy_bonus_bp: i32,
+    pub crew_reduction_bp: u32,
+    pub fuel_cap_milli: i64,
+    pub cargo_cap_milli: i64,
+    pub mining_yield_bp: u32,
+    pub colony_speed_bp: u32,
+    pub reliability_bp: u32,
+    pub innovation_score_bp: u32,
+    pub unit_labor_hours: u32,
+    pub unit_bom: BTreeMap<String, Milli>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentTestReport {
+    pub revision_tested: u16,
+    pub day: u64,
+    pub measured_yield_bp: i64,
+    pub predicted_yield_bp: i64,
+    pub model_residual_bp: i64,
+    pub stress_margin_bp: i64,
+    pub law_fit_gain_bp: u32,
+    pub material_fit_gain_bp: u32,
+    pub tuning_hint: String,
+    pub failure_mode: Option<String>,
+    pub certified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentDesignV2 {
+    pub id: String,
+    pub name: String,
+    pub category: ComponentCategory,
+    pub subtype: String,
+    pub material_family: MaterialFamily,
+    pub process_id: String,
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+    pub is_baseline_gen0: bool,
+    pub stage: ComponentDevStage,
+    pub revision: u16,
+    pub tests_run: u16,
+    pub empirical_fit_bp: u32,
+    pub predicted_specs: ComponentSpecsV2,
+    pub measured_specs: Option<ComponentSpecsV2>,
+    pub last_report: Option<ComponentTestReport>,
+    pub patent_id: Option<String>,
+    pub built_units: u32,
+    pub created_day: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatentPolicy {
+    OpenLicense,
+    ProprietaryMonopoly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatentRecordV2 {
+    pub id: String,
+    /// "component" | "process" | "ship_platform"
+    pub target_kind: String,
+    pub target_id: String,
+    pub title: String,
+    pub innovation_score_bp: u32,
+    pub policy: PatentPolicy,
+    pub monthly_royalty_est: Milli,
+    pub total_royalties_earned: Milli,
+    pub months_licensed: u32,
+    pub filed_day: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorpScienceBook {
+    pub basic_monthly_budget: Milli,
+    pub materials_monthly_budget: Milli,
+    pub physics_laws: BTreeMap<PhysicsDomain, PhysicsLawState>,
+    pub materials: BTreeMap<MaterialFamily, MaterialScienceState>,
+    pub components: BTreeMap<String, ComponentDesignV2>,
+    pub patents: BTreeMap<String, PatentRecordV2>,
+    /// Tech diffusion to NPC shipyards from long-running OpenLicense patents (bp).
+    pub npc_tech_diffusion_bp: u32,
+}
+
+impl Default for CorpScienceBook {
+    fn default() -> Self {
+        Self {
+            basic_monthly_budget: Milli::from_int(120),
+            materials_monthly_budget: Milli::from_int(120),
+            physics_laws: BTreeMap::new(),
+            materials: BTreeMap::new(),
+            components: BTreeMap::new(),
+            patents: BTreeMap::new(),
+            npc_tech_diffusion_bp: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CorpDoctrine {
+    #[default]
+    VerticalTitan,
+    SkunkWorks,
+    DefensePrime,
+    PatentSyndicate,
+    FreeTrader,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SmugglingLevel {
+    #[default]
+    None,
+    Discreet,
+    Aggressive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchFacilityKind {
+    RegionalRefinery,
+    ForwardShipyard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchFacilityV2 {
+    pub id: String,
+    pub planet_id: PlanetId,
+    pub system_id: SystemId,
+    pub kind: BranchFacilityKind,
+    pub level: u8,
+    pub built_day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkshopLineState {
+    /// "foundry" | "synthetics" | "cleanroom" | "subsystem_line"
+    pub id: String,
+    pub name: String,
+    pub level: u8,
+    pub base_daily_labor: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogisticsConvoyV2 {
+    pub id: String,
+    pub ship_id: Option<ShipId>,
+    pub from_system_id: SystemId,
+    pub to_system_id: SystemId,
+    pub item: ItemKey,
+    pub quantity: Milli,
+    pub days_left: u32,
+    pub total_days: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpTutorialState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub reward_claimed: bool,
+    #[serde(default)]
+    pub science_configured: bool,
+    #[serde(default)]
+    pub prototype_tested: bool,
+    #[serde(default)]
+    pub blueprint_saved: bool,
+    #[serde(default)]
+    pub workshop_or_trade_done: bool,
+    #[serde(default)]
+    pub order_or_build_done: bool,
+    #[serde(default)]
+    pub patent_or_concession_done: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpRdProject {
     pub id: String,
@@ -1071,11 +1493,20 @@ pub struct CorpRdProject {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactoryJobV2 {
     pub id: String,
+    /// "foundry" | "synthetics" | "cleanroom" | "subsystem_line"
+    #[serde(default = "default_workshop_id")]
+    pub workshop_id: String,
     pub item_id: String,
+    #[serde(default)]
+    pub process_id: Option<String>,
     pub quantity: u32,
     pub total_labor: u32,
     pub completed_labor: u32,
     pub location: LocationId,
+}
+
+fn default_workshop_id() -> String {
+    "foundry".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1085,11 +1516,22 @@ pub struct ShipyardJobV2 {
     pub contract_id: Option<ContractId>,
     pub lot_id: Option<DeliveryLotId>,
     pub house_deal_id: Option<String>,
+    /// "export" | "corp_fleet" | "contract" | "house_deal"
+    #[serde(default = "default_deployment_mode")]
+    pub deployment_mode: String,
+    #[serde(default)]
+    pub is_prototype_trial: bool,
+    #[serde(default)]
+    pub l2_parts_prestocked: u32,
     pub total_labor: u32,
     pub completed_labor: u32,
     pub stage_index: u8,
     pub bom_cost_paid: Milli,
     pub system_id: SystemId,
+}
+
+fn default_deployment_mode() -> String {
+    "export".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1135,6 +1577,36 @@ pub struct CorpState {
     pub filings: Vec<CorpMonthlyFiling>,
     pub total_deliveries: u32,
     pub cumulative_profit: Milli,
+    // --- Deepened Corporate Industrial, Scientific & Logistics State ---
+    #[serde(default)]
+    pub science: CorpScienceBook,
+    #[serde(default)]
+    pub workshops: BTreeMap<String, WorkshopLineState>,
+    #[serde(default)]
+    pub unlocked_tooling: BTreeSet<String>,
+    #[serde(default)]
+    pub overtime_shift: bool,
+    #[serde(default)]
+    pub doctrine: CorpDoctrine,
+    #[serde(default)]
+    pub branches: Vec<BranchFacilityV2>,
+    #[serde(default)]
+    pub convoys: Vec<LogisticsConvoyV2>,
+    #[serde(default = "default_true_bool")]
+    pub auto_haul_concessions: bool,
+    /// Map of corporate `Mining` ShipId -> assigned `ConcessionContract` ID.
+    #[serde(default)]
+    pub mining_assignments: BTreeMap<ShipId, ContractId>,
+    #[serde(default)]
+    pub smuggling_level: SmugglingLevel,
+    #[serde(default)]
+    pub smuggling_heat_bp: u32,
+    #[serde(default)]
+    pub corp_bonds_issued: Milli,
+    #[serde(default)]
+    pub last_workforce_eff_bp: u32,
+    #[serde(default)]
+    pub tutorial: CorpTutorialState,
 }
 
 // ============================= Lua Hot-Reloadable V2 Rules =============================
@@ -1238,11 +1710,18 @@ pub enum SeatCommand {
     SaveBlueprint {
         name: String,
         hull_class: HullClass,
+        #[serde(default = "default_tier_one")]
         thruster_tier: u8,
+        #[serde(default = "default_tier_one")]
         armor_tier: u8,
+        #[serde(default = "default_tier_one")]
         weapon_tier: u8,
+        #[serde(default)]
         automation_tier: u8,
+        #[serde(default = "default_process_std")]
         process_id: String,
+        #[serde(default)]
+        slots: Option<Vec<BlueprintSlotInstallV2>>,
     },
     SubmitRfqQuote {
         contract_id: ContractId,
@@ -1254,8 +1733,15 @@ pub enum SeatCommand {
         contract_id: Option<ContractId>,
         lot_id: Option<DeliveryLotId>,
         house_deal_id: Option<String>,
+        #[serde(default)]
+        deployment_mode: Option<String>,
     },
-    QueueFactory { item_id: String, quantity: u32 },
+    QueueFactory {
+        item_id: String,
+        quantity: u32,
+        #[serde(default)]
+        process_id: Option<String>,
+    },
     MarketTrade {
         market: String, // "domestic" | "international"
         side: String,   // "buy" | "sell"
@@ -1272,9 +1758,104 @@ pub enum SeatCommand {
         demand_id: String,
         reply: String, // "pay" | "refuse" | "report"
     },
-    RespondHouseDeal { deal_id: String, accept: bool },
+    RespondHouseDeal {
+        deal_id: String,
+        accept: bool,
+        #[serde(default)]
+        blueprint_id: Option<BlueprintId>,
+    },
     AssignRdTeams { project_id: String, teams: u32 },
     ExpandShipyardBay,
+    // --- Deepened Corp Physics Laws, Materials, Component Prototypes, Patents & Logistics ---
+    ConfigureScienceBudgets {
+        basic_monthly_budget: Milli,
+        materials_monthly_budget: Milli,
+        physics_weights_bp: [u16; 4],
+        materials_weights_bp: [u16; 4],
+    },
+    DesignComponentPrototype {
+        name: String,
+        category: ComponentCategory,
+        subtype: String,
+        material_family: MaterialFamily,
+        process_id: String,
+        intensity_bp: u16,
+        tuning_bp: u16,
+    },
+    RunComponentBenchTest {
+        design_id: String,
+    },
+    IterateComponentPrototype {
+        design_id: String,
+        intensity_bp: u16,
+        tuning_bp: u16,
+        #[serde(default)]
+        material_family: Option<MaterialFamily>,
+        #[serde(default)]
+        process_id: Option<String>,
+    },
+    RegisterPatent {
+        target_kind: String, // "component" | "process" | "ship_platform"
+        target_id: String,
+        policy: PatentPolicy,
+    },
+    SetPatentPolicy {
+        patent_id: String,
+        policy: PatentPolicy,
+    },
+    UpgradeWorkshop {
+        workshop_id: String,
+    },
+    UnlockToolingImprovement {
+        tooling_id: String,
+    },
+    SetShiftPolicy {
+        overtime: bool,
+    },
+    SetCorpDoctrine {
+        doctrine: CorpDoctrine,
+    },
+    BuildBranchFacility {
+        planet_id: PlanetId,
+        kind: BranchFacilityKind,
+    },
+    DispatchWarehouseHaul {
+        from_system_id: SystemId,
+        to_system_id: SystemId,
+        item_id: String,
+        quantity: Milli,
+    },
+    SetAutoHaulConcessions {
+        enabled: bool,
+    },
+    AssignMiningVessel {
+        ship_id: ShipId,
+        concession_id: Option<ContractId>,
+    },
+    ServiceNavalOverhaul {
+        ship_id: ShipId,
+    },
+    LobbyNobleHouse {
+        house_id: HouseId,
+        gift: Milli,
+    },
+    SetSmugglingPosture {
+        level: SmugglingLevel,
+    },
+    IssueCorpBond {
+        amount: Milli,
+    },
+    RepayCorpBond {
+        amount: Milli,
+    },
+    UpdateCorpTutorial {
+        #[serde(default)]
+        active: Option<bool>,
+        #[serde(default)]
+        skipped: Option<bool>,
+        #[serde(default)]
+        claim_reward: bool,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -1335,7 +1916,27 @@ impl SeatCommand {
             | SeatCommand::ReplyKickback { .. }
             | SeatCommand::RespondHouseDeal { .. }
             | SeatCommand::AssignRdTeams { .. }
-            | SeatCommand::ExpandShipyardBay => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::ExpandShipyardBay
+            | SeatCommand::ConfigureScienceBudgets { .. }
+            | SeatCommand::DesignComponentPrototype { .. }
+            | SeatCommand::RunComponentBenchTest { .. }
+            | SeatCommand::IterateComponentPrototype { .. }
+            | SeatCommand::RegisterPatent { .. }
+            | SeatCommand::SetPatentPolicy { .. }
+            | SeatCommand::UpgradeWorkshop { .. }
+            | SeatCommand::UnlockToolingImprovement { .. }
+            | SeatCommand::SetShiftPolicy { .. }
+            | SeatCommand::SetCorpDoctrine { .. }
+            | SeatCommand::BuildBranchFacility { .. }
+            | SeatCommand::DispatchWarehouseHaul { .. }
+            | SeatCommand::SetAutoHaulConcessions { .. }
+            | SeatCommand::AssignMiningVessel { .. }
+            | SeatCommand::ServiceNavalOverhaul { .. }
+            | SeatCommand::LobbyNobleHouse { .. }
+            | SeatCommand::SetSmugglingPosture { .. }
+            | SeatCommand::IssueCorpBond { .. }
+            | SeatCommand::RepayCorpBond { .. }
+            | SeatCommand::UpdateCorpTutorial { .. } => matches!(seat, Seat::Corp { .. }),
 
             SeatCommand::ProposeCharter { .. } | SeatCommand::RespondCharterProposal { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
@@ -1363,6 +1964,14 @@ pub struct CommandReceipt {
     pub day: u64,
     pub ok: bool,
     pub message: String,
+}
+
+fn default_tier_one() -> u8 {
+    1
+}
+
+fn default_process_std() -> String {
+    "proc_standard".to_string()
 }
 
 // ============================= WorldV2 Root =============================

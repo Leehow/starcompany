@@ -1,0 +1,239 @@
+/**
+ * StarCompany V2.2 · Chartered MegaCorp Precision Industrial & Science Lab Stylesheet
+ * Dedicated obsidian-cyan-amber engineering theme (isolated from Lord's imperial.css).
+ */
+
+[data-role="corp"] .v2-corp-hero {
+  position: relative;
+  border-radius: 11px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: linear-gradient(135deg, #060d17 0%, #0b1929 60%, #0f1f30 100%);
+  min-height: 126px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(125, 211, 252, 0.16);
+}
+
+.v2-corp-hero-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.38;
+  pointer-events: none;
+}
+
+.v2-corp-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, rgba(5, 11, 19, 0.93) 0%, rgba(7, 16, 28, 0.78) 55%, rgba(8, 18, 30, 0.88) 100%);
+  pointer-events: none;
+}
+
+.v2-corp-hero-copy,
+.v2-corp-hero-actions {
+  position: relative;
+  z-index: 1;
+}
+
+.v2-corp-kicker {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #38bdf8;
+  margin-bottom: 4px;
+}
+
+.v2-corp-hero-copy h2 {
+  margin: 0 0 5px;
+  font-size: 19.5px;
+  color: #f0f9ff;
+  letter-spacing: 0.02em;
+}
+
+.v2-corp-hero-copy p {
+  margin: 0;
+  font-size: 12.5px;
+  color: #cbd5e1;
+  max-width: 720px;
+  line-height: 1.48;
+}
+
+/* Physics Law Regression Curve Cards */
+.v2-law-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.v2-law-card {
+  border-radius: 9px;
+  padding: 12px;
+  background: linear-gradient(180deg, rgba(10, 22, 36, 0.92), rgba(6, 13, 22, 0.96));
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v2-law-svg {
+  width: 100%;
+  height: 122px;
+  display: block;
+  border-radius: 6px;
+  background: rgba(3, 8, 15, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.16);
+}
+
+/* Interactive Ship Slot CAD Canvas */
+.v2-cad-wrap {
+  border-radius: 10px;
+  padding: 12px;
+  background:
+    linear-gradient(rgba(56, 189, 248, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.05) 1px, transparent 1px),
+    radial-gradient(circle at 50% 50%, rgba(14, 42, 68, 0.65), rgba(5, 11, 19, 0.96));
+  background-size: 18px 18px, 18px 18px, 100% 100%;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.v2-cad-slot-node {
+  cursor: pointer;
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+
+.v2-cad-slot-node:hover {
+  filter: brightness(1.25) drop-shadow(0 0 6px rgba(56, 189, 248, 0.65));
+}
+
+.v2-meter-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.v2-meter-card {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(4, 11, 20, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.v2-meter-card.is-bad {
+  border-color: rgba(239, 68, 68, 0.78);
+  background: rgba(69, 10, 10, 0.36);
+}
+
+.v2-meter-card.is-ok {
+  border-color: rgba(52, 211, 153, 0.38);
+}
+
+/* Live V2 Orbital Drydock & 4-Workshop Animated Scene */
+.v2-drydock-scene-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: #060c14;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.v2-drydock-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.v2-drydock-fx-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+@keyframes corpConveyorFlow {
+  from { stroke-dashoffset: 44; }
+  to { stroke-dashoffset: 0; }
+}
+
+.v2-conveyor-active {
+  animation: corpConveyorFlow 1.4s linear infinite;
+}
+
+/* Corporate Sector Trade & Ore Star Map Layout */
+.v2-corp-map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 350px;
+  gap: 12px;
+  min-height: 540px;
+}
+
+@media (max-width: 1080px) {
+  .v2-corp-map-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.v2-corp-map-stage {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: #040810;
+  min-height: 520px;
+}
+
+.v2-corp-map-canvas {
+  width: 100%;
+  height: 540px;
+  display: block;
+}
+
+.v2-corp-map-hud {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.v2-corp-map-hud > * {
+  pointer-events: auto;
+}
+
+/* Corporate Guided Tutorial Spotlight & Coach */
+.v2-corp-tut-spot {
+  position: fixed;
+  z-index: 940;
+  pointer-events: none;
+  border-radius: 9px;
+  border: 2px solid #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22), 0 0 22px rgba(56, 189, 248, 0.55);
+  transition: all 0.18s ease;
+}
+
+.v2-corp-tut-coach {
+  position: fixed;
+  z-index: 945;
+  right: 20px;
+  bottom: 20px;
+  width: min(420px, calc(100vw - 32px));
+  padding: 14px 16px;
+  border-radius: 11px;
+  background: linear-gradient(165deg, rgba(7, 18, 31, 0.97), rgba(4, 10, 19, 0.98));
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  color: #e2e8f0;
+}

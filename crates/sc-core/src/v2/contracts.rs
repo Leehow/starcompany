@@ -129,16 +129,23 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         .mul_bp(spec_mult_bp)
         .max((bom_val + labor_cost).mul_bp(12_000));
 
+    let diff_bp = world
+        .corps
+        .get(&world.player_corp_id)
+        .map(|c| c.science.npc_tech_diffusion_bp as i64)
+        .unwrap_or(0);
+    let diff_mult_bp = 10_000 + diff_bp;
+
     let specs = FrozenShipSpecs {
         hull_class: spec.hull_class,
         dry_mass_milli: (alloys_q + armor_q + comp_q) * 2_000,
         wet_mass_milli: (alloys_q + armor_q + comp_q + energy_q) * 2_500,
         accel_milli: base_accel,
         delta_v_milli: eff_dv,
-        armor_milli: eff_armor,
-        firepower_milli: eff_fire,
+        armor_milli: (eff_armor * diff_mult_bp) / 10_000,
+        firepower_milli: (eff_fire * diff_mult_bp) / 10_000,
         penetration_milli: base_pen.max(eff_fire / 2),
-        max_hp_milli: base_hp.max(eff_armor * 5),
+        max_hp_milli: (base_hp.max(eff_armor * 5) * diff_mult_bp) / 10_000,
         reliability_bp: 8_800,
         crew_nominal: nominal_crew,
         crew_min: nominal_crew.div_ceil(2),
@@ -147,6 +154,19 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         labor_hours,
         material_bom: bom,
         estimated_cost: bom_val + labor_cost,
+        max_structural_mass_milli: (alloys_q + armor_q + comp_q + energy_q) * 3_200,
+        power_gen_milli: 52_000,
+        power_draw_milli: 40_000,
+        heat_gen_milli: 32_000,
+        heat_diss_milli: 45_000,
+        cargo_cap_milli: 0,
+        mining_yield_bp: 0,
+        colony_speed_bp: 0,
+        screen_bonus_bp: 0,
+        weapon_doctrine: "railgun".into(),
+        part_bom: BTreeMap::new(),
+        valid: true,
+        validation_errors: Vec::new(),
     };
 
     NpcShipyardQuote {
@@ -1508,10 +1528,19 @@ pub fn upgrade_concession_infra(
     if cur_lvl >= 3 {
         return Err(CoreError::InvalidAction("矿床设施已达最高等级 (Lv.3)".into()));
     }
-    let cost = if cur_lvl <= 1 {
+    let base_cost = if cur_lvl <= 1 {
         Milli::from_int(800)
     } else {
         Milli::from_int(1_600)
+    };
+    let is_vertical_titan = world
+        .corps
+        .get(corp_id)
+        .is_some_and(|c| c.doctrine == crate::v2::types::CorpDoctrine::VerticalTitan);
+    let cost = if is_vertical_titan {
+        base_cost.mul_bp(8_500)
+    } else {
+        base_cost
     };
 
     world.ledger.transfer(
@@ -1909,12 +1938,17 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             continue;
         }
 
-        // Monthly Extraction: Q = min(V_remain, eta_corp * base_cap * infra) * stability * security
-        let eta_corp_bp: i128 = match dep.infra_level {
+        // Monthly Extraction: Q = min(V_remain, (eta_corp + mining_ship_bonus) * base_cap * infra) * stability * security
+        let ship_rig_bonus_bp = if conc.holder_is_player_corp {
+            crate::v2::corp_logistics::concession_mining_ship_bonus_bp(world, &conc.holder_id, &cid)
+        } else {
+            0
+        };
+        let eta_corp_bp: i128 = (match dep.infra_level {
             0 | 1 => 10_000,
             2 => 11_800,
             _ => 13_500,
-        };
+        }) + ship_rig_bonus_bp;
         let cap_raw = ((dep.base_capacity.raw() as i128)
             * (dep.infra_level.max(1) as i128)
             * eta_corp_bp)
@@ -2365,6 +2399,10 @@ mod tests {
                 weapon_tier: 2,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: Vec::new(),
+                prototype_tested: true,
+                maturity_bp: 0,
+                patent_id: None,
                 specs: FrozenShipSpecs {
                     hull_class: HullClass::Corvette,
                     dry_mass_milli: 120_000,
@@ -2383,6 +2421,19 @@ mod tests {
                     labor_hours: 110,
                     material_bom: bom,
                     estimated_cost: Milli::from_int(600),
+                    max_structural_mass_milli: 300_000,
+                    power_gen_milli: 50_000,
+                    power_draw_milli: 35_000,
+                    heat_gen_milli: 28_000,
+                    heat_diss_milli: 42_000,
+                    cargo_cap_milli: 0,
+                    mining_yield_bp: 0,
+                    colony_speed_bp: 0,
+                    screen_bonus_bp: 1_000,
+                    weapon_doctrine: "railgun".into(),
+                    part_bom: BTreeMap::new(),
+                    valid: true,
+                    validation_errors: Vec::new(),
                 },
                 built_count: 0,
                 created_day: 0,
@@ -2420,6 +2471,20 @@ mod tests {
                 filings: vec![],
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
+                science: Default::default(),
+                workshops: BTreeMap::new(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: vec![],
+                convoys: vec![],
+                auto_haul_concessions: true,
+                mining_assignments: BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 
