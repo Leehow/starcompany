@@ -2220,6 +2220,535 @@ impl SeatCommand {
             SeatCommand::SystemSwitchController { .. } => matches!(seat, Seat::System),
         }
     }
+
+    /// Exhaustive canonical snake_case command name matching serde's `#[serde(tag = "type")]`.
+    /// No wildcard arm: adding a new `SeatCommand` variant forces updating both this match
+    /// and `schema_catalog()` (verified by unit test `seat_command_schema_catalog_is_exhaustive`).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            SeatCommand::SetPollTaxTier { .. } => "set_poll_tax_tier",
+            SeatCommand::ToggleConsumptionTax { .. } => "toggle_consumption_tax",
+            SeatCommand::SetResourceTariff { .. } => "set_resource_tariff",
+            SeatCommand::SetCommodityTariffFine { .. } => "set_commodity_tariff_fine",
+            SeatCommand::SetPlanetTax { .. } => "set_planet_tax",
+            SeatCommand::BuildPlanetDistrict { .. } => "build_planet_district",
+            SeatCommand::BuildPlanetBuilding { .. } => "build_planet_building",
+            SeatCommand::DemolishPlanetStructure { .. } => "demolish_planet_structure",
+            SeatCommand::SetPlanetDevFocus { .. } => "set_planet_dev_focus",
+            SeatCommand::InvestPlanet { .. } => "invest_planet",
+            SeatCommand::SetPlanetRouting { .. } => "set_planet_routing",
+            SeatCommand::SetRdSubsidy { .. } => "set_rd_subsidy",
+            SeatCommand::SetCorpTaxRate { .. } => "set_corp_tax_rate",
+            SeatCommand::EnfeoffNoble { .. } => "enfeoff_noble",
+            SeatCommand::AppointGovernor { .. } => "appoint_governor",
+            SeatCommand::DismissGovernor { .. } => "dismiss_governor",
+            SeatCommand::AuditPlanet { .. } => "audit_planet",
+            SeatCommand::PurgeGovernor { .. } => "purge_governor",
+            SeatCommand::AppeaseHouse { .. } => "appease_house",
+            SeatCommand::RevokeHouse { .. } => "revoke_house",
+            SeatCommand::SurveySystem { .. } => "survey_system",
+            SeatCommand::ClaimSystem { .. } => "claim_system",
+            SeatCommand::ColonizePlanet { .. } => "colonize_planet",
+            SeatCommand::UpdateLordTutorial { .. } => "update_lord_tutorial",
+            SeatCommand::PublishRfq { .. } => "publish_rfq",
+            SeatCommand::AwardRfq { .. } => "award_rfq",
+            SeatCommand::IssueRequisition { .. } => "issue_requisition",
+            SeatCommand::ResolveReceivership { .. } => "resolve_receivership",
+            SeatCommand::ListConcessionAuction { .. } => "list_concession_auction",
+            SeatCommand::DraftAndTrainCrew { .. } => "draft_and_train_crew",
+            SeatCommand::DemobilizeCrew { .. } => "demobilize_crew",
+            SeatCommand::AssignShipCrew { .. } => "assign_ship_crew",
+            SeatCommand::MoveFleet { .. } => "move_fleet",
+            SeatCommand::SetFleetDoctrine { .. } => "set_fleet_doctrine",
+            SeatCommand::SetDiplomacy { .. } => "set_diplomacy",
+            SeatCommand::IssueWarBond { .. } => "issue_war_bond",
+            SeatCommand::SaveBlueprint { .. } => "save_blueprint",
+            SeatCommand::SubmitRfqQuote { .. } => "submit_rfq_quote",
+            SeatCommand::StartShipBuild { .. } => "start_ship_build",
+            SeatCommand::QueueFactory { .. } => "queue_factory",
+            SeatCommand::MarketTrade { .. } => "market_trade",
+            SeatCommand::BidConcession { .. } => "bid_concession",
+            SeatCommand::UpgradeConcessionInfra { .. } => "upgrade_concession_infra",
+            SeatCommand::ReplyKickback { .. } => "reply_kickback",
+            SeatCommand::RespondHouseDeal { .. } => "respond_house_deal",
+            SeatCommand::AssignRdTeams { .. } => "assign_rd_teams",
+            SeatCommand::ExpandShipyardBay => "expand_shipyard_bay",
+            SeatCommand::ConfigureScienceBudgets { .. } => "configure_science_budgets",
+            SeatCommand::DesignComponentPrototype { .. } => "design_component_prototype",
+            SeatCommand::RunComponentBenchTest { .. } => "run_component_bench_test",
+            SeatCommand::IterateComponentPrototype { .. } => "iterate_component_prototype",
+            SeatCommand::RegisterPatent { .. } => "register_patent",
+            SeatCommand::SetPatentPolicy { .. } => "set_patent_policy",
+            SeatCommand::UpgradeWorkshop { .. } => "upgrade_workshop",
+            SeatCommand::UnlockToolingImprovement { .. } => "unlock_tooling_improvement",
+            SeatCommand::SetShiftPolicy { .. } => "set_shift_policy",
+            SeatCommand::SetCorpDoctrine { .. } => "set_corp_doctrine",
+            SeatCommand::BuildBranchFacility { .. } => "build_branch_facility",
+            SeatCommand::DispatchWarehouseHaul { .. } => "dispatch_warehouse_haul",
+            SeatCommand::SetAutoHaulConcessions { .. } => "set_auto_haul_concessions",
+            SeatCommand::AssignMiningVessel { .. } => "assign_mining_vessel",
+            SeatCommand::ServiceNavalOverhaul { .. } => "service_naval_overhaul",
+            SeatCommand::LobbyNobleHouse { .. } => "lobby_noble_house",
+            SeatCommand::SetSmugglingPosture { .. } => "set_smuggling_posture",
+            SeatCommand::IssueCorpBond { .. } => "issue_corp_bond",
+            SeatCommand::RepayCorpBond { .. } => "repay_corp_bond",
+            SeatCommand::UpdateCorpTutorial { .. } => "update_corp_tutorial",
+            SeatCommand::ProposeCharter { .. } => "propose_charter",
+            SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
+            SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
+        }
+    }
+
+    /// Single-source-of-truth command schema shared by Web UI, `GET /api/v2/schema`, and `sc-cli`.
+    pub fn schema_catalog() -> Vec<CommandSchemaSpec> {
+        let f = |name: &str, ty: &str, required: bool, desc: &str| CommandFieldSpec {
+            name: name.to_string(),
+            ty: ty.to_string(),
+            required,
+            desc: desc.to_string(),
+        };
+        let c = |command: &str,
+                 seat: &str,
+                 category: &str,
+                 summary: &str,
+                 fields: Vec<CommandFieldSpec>,
+                 example_json: &str| CommandSchemaSpec {
+            command: command.to_string(),
+            seat: seat.to_string(),
+            category: category.to_string(),
+            summary: summary.to_string(),
+            fields,
+            example_json: example_json.to_string(),
+        };
+
+        vec![
+            // --- Lord: Exploration & Expansion ---
+            c("survey_system", "lord", "map", "发射深空勘探探测器揭开邻近迷雾星系",
+              vec![f("system_id", "string", true, "目标星系 ID (见 state --section map)")],
+              r#"{"type":"survey_system","system_id":"sys_1"}"#),
+            c("claim_system", "lord", "map", "宣称已探明无主星系主权",
+              vec![f("system_id", "string", true, "已探明无主星系 ID")],
+              r#"{"type":"claim_system","system_id":"sys_1"}"#),
+            c("colonize_planet", "lord", "map", "向已宣称星系的宜居星派遣殖民团建城",
+              vec![f("planet_id", "string", true, "宜居行星 ID")],
+              r#"{"type":"colonize_planet","planet_id":"pl_1"}"#),
+
+            // --- Lord: Planetary Farming & Local Taxation ---
+            c("build_planet_district", "lord", "planets", "在直辖星球扩建基础区划 (city|mining|energy|agri)",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("district", "enum(city|mining|energy|agri)", true, "区划类型"),
+              ],
+              r#"{"type":"build_planet_district","planet_id":"pl_0","district":"mining"}"#),
+            c("build_planet_building", "lord", "planets", "在直辖星球兴建专精工业/行政建筑",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("building", "enum(alloy_foundry|consumer_plant|luxury_atelier|hi_tech_fab|gas_harvester|admin_spire|research_academy|planetary_fortress)", true, "建筑类型"),
+              ],
+              r#"{"type":"build_planet_building","planet_id":"pl_0","building":"gas_harvester"}"#),
+            c("demolish_planet_structure", "lord", "planets", "拆除直辖星球已有区划或建筑",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("target", "object({kind:'district',district:...}|{kind:'building',building:...})", true, "拆除目标"),
+              ],
+              r#"{"type":"demolish_planet_structure","planet_id":"pl_0","target":{"kind":"building","building":"alloy_foundry"}}"#),
+            c("set_planet_tax", "lord", "planets", "为单颗星球配置独立税制或恢复沿用帝国默认",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("use_empire_default", "bool", true, "true=沿用帝国默认, false=本星独立税制"),
+                  f("poll_tax_tier", "enum(very_low|low|medium|high|very_high)", true, "人头税档位"),
+                  f("industry_tax_bp", "u16(500..3500)", true, "工业增值税基点 (1500=15%)"),
+                  f("consumption_tax_goods", "array<string>", false, "本星消费税商品列表 (consumer_goods|food|luxury_goods)"),
+              ],
+              r#"{"type":"set_planet_tax","planet_id":"pl_0","use_empire_default":false,"poll_tax_tier":"low","industry_tax_bp":2000,"consumption_tax_goods":["luxury_goods"]}"#),
+            c("set_planet_dev_focus", "lord", "planets", "向星球/封臣下达发展导向诏令",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("focus", "enum(balanced|extraction|industry|civic|fortress)", true, "发展导向"),
+              ],
+              r#"{"type":"set_planet_dev_focus","planet_id":"pl_1","focus":"industry"}"#),
+            c("invest_planet", "lord", "planets", "从国库向直辖星或封臣拨款注资加速基建",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("amount", "number", true, "注资金额 (信用)"),
+              ],
+              r#"{"type":"invest_planet","planet_id":"pl_1","amount":300}"#),
+            c("set_planet_routing", "lord", "planets", "配置星球产出配流比例 (三项之和=10000 bp)",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("depot_system_id", "string", true, "储运目标星系 ID"),
+                  f("store_depot_bp", "u16", true, "战略储运基点"),
+                  f("sell_domestic_bp", "u16", true, "内销基点"),
+                  f("export_intl_bp", "u16", true, "出口基点"),
+              ],
+              r#"{"type":"set_planet_routing","planet_id":"pl_0","depot_system_id":"sys_0","store_depot_bp":2000,"sell_domestic_bp":6000,"export_intl_bp":2000}"#),
+
+            // --- Lord: Court, Enfeoffment & Governors ---
+            c("enfeoff_noble", "lord", "court", "将非首都星球分封给世袭贵族（90%税效+贵族AI自主种田）",
+              vec![
+                  f("planet_id", "string", true, "目标星球 ID"),
+                  f("house_name", "string", true, "新册封贵族氏族名"),
+                  f("due_bp", "u16(1500..6000)", true, "上贡比例基点 (3500=35%)"),
+                  f("seed_grant", "number", true, "开府启动金"),
+              ],
+              r#"{"type":"enfeoff_noble","planet_id":"pl_1","house_name":"铁卫氏族","due_bp":3500,"seed_grant":500}"#),
+            c("appoint_governor", "lord", "court", "向星球委派流官总督",
+              vec![
+                  f("planet_id", "string", true, "目标星球 ID"),
+                  f("candidate_id", "string", true, "候选官 ID (见 state --section court)"),
+              ],
+              r#"{"type":"appoint_governor","planet_id":"pl_1","candidate_id":"char_1"}"#),
+            c("dismiss_governor", "lord", "court", "罢免星球现任总督",
+              vec![f("planet_id", "string", true, "星球 ID")],
+              r#"{"type":"dismiss_governor","planet_id":"pl_1"}"#),
+            c("audit_planet", "lord", "court", "派钦差审计星球流官贪墨账目",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("budget", "number", true, "审计经费 (建议 150)"),
+              ],
+              r#"{"type":"audit_planet","planet_id":"pl_1","budget":150}"#),
+            c("purge_governor", "lord", "court", "凭审计铁证抄家惩办贪腐总督",
+              vec![f("planet_id", "string", true, "星球 ID")],
+              r#"{"type":"purge_governor","planet_id":"pl_1"}"#),
+            c("appease_house", "lord", "court", "向贵族世家赏赐安抚提升忠诚度",
+              vec![
+                  f("house_id", "string", true, "贵族氏族 ID"),
+                  f("gift", "number", true, "赐金金额"),
+              ],
+              r#"{"type":"appease_house","house_id":"house_1","gift":300}"#),
+            c("revoke_house", "lord", "court", "削藩收回贵族封地（低忠时可能触发叛乱）",
+              vec![f("house_id", "string", true, "贵族氏族 ID")],
+              r#"{"type":"revoke_house","house_id":"house_1"}"#),
+
+            // --- Lord: Imperial Fiscal & Fine Tariffs ---
+            c("set_poll_tax_tier", "lord", "fiscal", "设置帝国默认人头税档位",
+              vec![f("tier", "enum(very_low|low|medium|high|very_high)", true, "税率档位")],
+              r#"{"type":"set_poll_tax_tier","tier":"medium"}"#),
+            c("toggle_consumption_tax", "lord", "fiscal", "开关帝国默认 10% 定向消费税",
+              vec![
+                  f("resource_id", "enum(consumer_goods|food|luxury_goods)", true, "征税消费品"),
+                  f("enabled", "bool", true, "是否开启"),
+              ],
+              r#"{"type":"toggle_consumption_tax","resource_id":"luxury_goods","enabled":true}"#),
+            c("set_resource_tariff", "lord", "fiscal", "按三档策略粗调商品关税 (旧兼容入口)",
+              vec![
+                  f("resource_id", "string", true, "10种商品 ID 之一"),
+                  f("import_policy", "enum(encourage|balanced|protect)", true, "进口档位"),
+                  f("export_policy", "enum(encourage|balanced|protect)", true, "出口档位"),
+              ],
+              r#"{"type":"set_resource_tariff","resource_id":"minerals","import_policy":"protect","export_policy":"balanced"}"#),
+            c("set_commodity_tariff_fine", "lord", "fiscal", "精细设定单商品进出口数值税率及硬禁运令",
+              vec![
+                  f("resource_id", "enum(minerals|energy|food|rare_gas|alloys|composites|superconductors|armor_plate|consumer_goods|luxury_goods)", true, "商品 ID"),
+                  f("import_bp", "i32(-2000..5000)", true, "进口税率基点 (负数为进口补贴)"),
+                  f("export_bp", "i32(-1500..5000)", true, "出口税率基点 (负数为出口退税)"),
+                  f("import_embargo", "bool", false, "true=禁止进口该商品"),
+                  f("export_embargo", "bool", false, "true=禁止出口该商品"),
+              ],
+              r#"{"type":"set_commodity_tariff_fine","resource_id":"rare_gas","import_bp":2000,"export_bp":1000,"import_embargo":true,"export_embargo":false}"#),
+            c("set_rd_subsidy", "lord", "fiscal", "设定每月拨付给国家垄断公司的科研补贴",
+              vec![f("monthly_amount", "number", true, "月补贴额")],
+              r#"{"type":"set_rd_subsidy","monthly_amount":150}"#),
+            c("set_corp_tax_rate", "lord", "fiscal", "按宪章上限微调垄断公司所得税率",
+              vec![f("new_tax_bp", "u16(500..5000)", true, "税率基点")],
+              r#"{"type":"set_corp_tax_rate","new_tax_bp":2200}"#),
+            c("issue_war_bond", "lord", "fiscal", "发行帝国战争债券筹集国库现金",
+              vec![f("amount", "number", true, "发债金额")],
+              r#"{"type":"issue_war_bond","amount":1000}"#),
+            c("list_concession_auction", "lord", "fiscal", "将星球某矿脉挂牌发包特许开采权（可选）",
+              vec![
+                  f("deposit_id", "string", true, "矿脉 ID"),
+                  f("term_months", "u32", true, "租期月数"),
+                  f("min_upfront", "number", true, "最低首付"),
+                  f("royalty_bp", "u16", true, "持续矿税基点"),
+              ],
+              r#"{"type":"list_concession_auction","deposit_id":"dep_1","term_months":36,"min_upfront":400,"royalty_bp":1500}"#),
+
+            // --- Lord: Charter, Procurement & Receivership ---
+            c("publish_rfq", "lord", "contracts", "发布国家定制战舰军购招标书",
+              vec![
+                  f("title", "string", true, "招标标题"),
+                  f("spec", "object(RfqSpec)", true, "舰船规格指标"),
+              ],
+              r#"{"type":"publish_rfq","title":"第一批次近卫护卫舰招标","spec":{"hull_class":"corvette","quantity":2,"min_armor_milli":1000,"min_firepower_milli":1000,"min_delta_v_milli":1500,"max_crew_nominal":60,"deadline_day":180,"price_cap_per_ship":800}}"#),
+            c("award_rfq", "lord", "contracts", "决标授予垄断公司或外包 NPC 船厂",
+              vec![
+                  f("contract_id", "string", true, "招标合同 ID"),
+                  f("to_corp", "bool", true, "true=授予垄断公司, false=外包 NPC 船厂"),
+              ],
+              r#"{"type":"award_rfq","contract_id":"rfq_1","to_corp":true}"#),
+            c("issue_requisition", "lord", "contracts", "战时紧急征用强制下达军工预付订单",
+              vec![f("contract_id", "string", true, "合同 ID")],
+              r#"{"type":"issue_requisition","contract_id":"rfq_1"}"#),
+            c("resolve_receivership", "lord", "contracts", "裁决垄断公司破产托管方案 (1=注资增股 2=开放变现 3=纯变现)",
+              vec![f("branch", "u8(1|2|3)", true, "托管方案编号")],
+              r#"{"type":"resolve_receivership","branch":1}"#),
+
+            // --- Lord: Military & Diplomacy ---
+            c("draft_and_train_crew", "lord", "military", "从星球民口征召新兵入训（60日结业入预备役）",
+              vec![
+                  f("planet_id", "string", true, "征兵星球 ID"),
+                  f("persons", "i64", true, "征召人数"),
+              ],
+              r#"{"type":"draft_and_train_crew","planet_id":"pl_0","persons":120}"#),
+            c("demobilize_crew", "lord", "military", "复员海军预备役回流民口（30日完成）",
+              vec![
+                  f("planet_id", "string", true, "星球 ID"),
+                  f("persons", "i64", true, "复员人数"),
+              ],
+              r#"{"type":"demobilize_crew","planet_id":"pl_0","persons":60}"#),
+            c("assign_ship_crew", "lord", "military", "为单艘战舰分配舰员编制",
+              vec![
+                  f("ship_id", "string", true, "舰船 ID"),
+                  f("crew_count", "u32", true, "目标编制人数"),
+              ],
+              r#"{"type":"assign_ship_crew","ship_id":"ship_1","crew_count":40}"#),
+            c("move_fleet", "lord", "military", "沿超空间航道调遣舰队前往目标星系",
+              vec![
+                  f("fleet_id", "string", true, "舰队 ID"),
+                  f("destination", "string", true, "目标星系 ID"),
+              ],
+              r#"{"type":"move_fleet","fleet_id":"flt_1","destination":"sys_1"}"#),
+            c("set_fleet_doctrine", "lord", "military", "调整舰队作战条令与撤退阈值",
+              vec![
+                  f("fleet_id", "string", true, "舰队 ID"),
+                  f("doctrine", "enum(battle_line|raider_screen|patrol_escort)", true, "作战条令"),
+                  f("retreat_threshold_bp", "u32(1000..8000)", true, "撤退耐久阈值基点"),
+              ],
+              r#"{"type":"set_fleet_doctrine","fleet_id":"flt_1","doctrine":"raider_screen","retreat_threshold_bp":3500}"#),
+            c("set_diplomacy", "lord", "diplomacy", "向已接触列强宣战/议和/缔结通商条约",
+              vec![
+                  f("target_polity", "string", true, "目标帝国 ID"),
+                  f("action", "enum(declare_war|offer_peace|trade_pact)", true, "外交动作"),
+              ],
+              r#"{"type":"set_diplomacy","target_polity":"empire_1","action":"trade_pact"}"#),
+            c("update_lord_tutorial", "lord", "tutorial", "更新或领取太空领主 6 步新手教学状态",
+              vec![
+                  f("active", "bool", false, "开关教学浮层"),
+                  f("skipped", "bool", false, "跳过教学"),
+                  f("mark_court_visited", "bool", false, "标记已阅宫廷封臣"),
+                  f("claim_reward", "bool", false, "领取 +500 国库毕业奖"),
+              ],
+              r#"{"type":"update_lord_tutorial","active":false,"skipped":true,"mark_court_visited":false,"claim_reward":false}"#),
+
+            // --- Corp: Blueprints, Shipyard, Factory, Market, Concessions & R&D ---
+            c("save_blueprint", "corp", "blueprints", "设计并定型新舰船蓝图（支持槽位级硬物理总装或分级配槽）",
+              vec![
+                  f("name", "string", true, "蓝图名称"),
+                  f("hull_class", "enum(corvette|destroyer|cruiser|battleship|mining|freighter|colony)", true, "船体级别"),
+                  f("thruster_tier", "u8(1..3)", false, "推进器等级（未传 slots 时使用，默认 1）"),
+                  f("armor_tier", "u8(1..3)", false, "装甲等级（未传 slots 时使用，默认 1）"),
+                  f("weapon_tier", "u8(1..3)", false, "武器等级（未传 slots 时使用，默认 1）"),
+                  f("automation_tier", "u8(0..3)", false, "自动化减员等级（默认 0）"),
+                  f("process_id", "enum(proc_budget_cast|proc_standard|proc_precision_light|proc_mil_spec|proc_cryo_thermal)", false, "船体制造工艺（默认 proc_standard）"),
+                  f("slots", "array<object>", false, "槽位级部件清单 [{slot_id,component_id},...]（须均为 Certified 部件且满足水电热质量平衡）"),
+              ],
+              r#"{"type":"save_blueprint","name":"天枢 MK-I 护卫舰","hull_class":"corvette","thruster_tier":1,"armor_tier":1,"weapon_tier":1,"automation_tier":1,"process_id":"proc_standard","slots":null}"#),
+            c("submit_rfq_quote", "corp", "contracts", "向领主招标提交蓝图与单舰报价",
+              vec![
+                  f("contract_id", "string", true, "招标合同 ID"),
+                  f("blueprint_id", "string", true, "符合指标的蓝图 ID"),
+                  f("unit_price", "number", true, "单舰报价"),
+              ],
+              r#"{"type":"submit_rfq_quote","contract_id":"rfq_1","blueprint_id":"bp_1","unit_price":680}"#),
+            c("start_ship_build", "corp", "shipyard", "占用空闲船坞泊位开工建造战舰/外销商船/自营商船",
+              vec![
+                  f("blueprint_id", "string", true, "蓝图 ID"),
+                  f("contract_id", "string", false, "关联军购合同 ID"),
+                  f("lot_id", "string", false, "关联交船批次 ID"),
+                  f("house_deal_id", "string", false, "关联贵族直单 ID"),
+                  f("deployment_mode", "enum(export|corp_fleet|contract|house_deal)", false, "交付去向（export=外销变现, corp_fleet=编入公司自营货船/采矿/殖民船队）"),
+              ],
+              r#"{"type":"start_ship_build","blueprint_id":"bp_1","contract_id":null,"lot_id":null,"house_deal_id":null,"deployment_mode":"export"}"#),
+            c("queue_factory", "corp", "shipyard", "向四大并行车间下达 L1 工业材料或 L2 定型子系统预制件排产单 (1..50)",
+              vec![
+                  f("item_id", "string", true, "L1产物(alloys|armor_plate|composites|consumer_goods|luxury_goods|superconductors) 或 L2已定型部件ID"),
+                  f("quantity", "u32(1..50)", true, "排产数量"),
+                  f("process_id", "string", false, "可选指定工艺 ID（L2部件默认沿用部件原工艺）"),
+              ],
+              r#"{"type":"queue_factory","item_id":"alloys","quantity":20,"process_id":null}"#),
+            c("market_trade", "corp", "supply", "在国内市场或国际含税市场实时买入/卖出战略物资",
+              vec![
+                  f("market", "enum(domestic|international)", true, "市场类型"),
+                  f("side", "enum(buy|sell)", true, "买/卖方向"),
+                  f("resource_id", "string", true, "10种商品 ID 之一"),
+                  f("quantity", "number", true, "交易数量"),
+              ],
+              r#"{"type":"market_trade","market":"domestic","side":"buy","resource_id":"minerals","quantity":50}"#),
+            c("bid_concession", "corp", "concessions", "对领主挂牌矿权提交密封竞标",
+              vec![
+                  f("auction_id", "string", true, "拍卖 ID"),
+                  f("upfront_bid", "number", true, "首付出价"),
+                  f("committed_output", "number", true, "承诺月产"),
+              ],
+              r#"{"type":"bid_concession","auction_id":"auc_1","upfront_bid":500,"committed_output":80}"#),
+            c("upgrade_concession_infra", "corp", "concessions", "升级持有矿区的开采基建等级 (Lv.1->3)",
+              vec![f("concession_id", "string", true, "特许权 ID")],
+              r#"{"type":"upgrade_concession_infra","concession_id":"conc_1"}"#),
+            c("reply_kickback", "corp", "concessions", "回应总督灰色回扣索贿 (pay|refuse|report)",
+              vec![
+                  f("demand_id", "string", true, "索贿事件 ID"),
+                  f("reply", "enum(pay|refuse|report)", true, "行贿/硬刚/举报"),
+              ],
+              r#"{"type":"reply_kickback","demand_id":"kb_1","reply":"report"}"#),
+            c("respond_house_deal", "corp", "contracts", "接受或拒绝世袭贵族实体造船直单（接单需绑定蓝图并真实入坞建造）",
+              vec![
+                  f("deal_id", "string", true, "贵族订单 ID"),
+                  f("accept", "bool", true, "是否接单"),
+                  f("blueprint_id", "string", false, "可选指定用于履约的蓝图 ID"),
+              ],
+              r#"{"type":"respond_house_deal","deal_id":"hd_1","accept":true,"blueprint_id":null}"#),
+            c("assign_rd_teams", "corp", "finance", "（旧课题兼容）向企业传统科研课题分配研发团队",
+              vec![
+                  f("project_id", "string", true, "课题 ID"),
+                  f("teams", "u32", true, "分配团队数"),
+              ],
+              r#"{"type":"assign_rd_teams","project_id":"rd_ai_firecontrol","teams":1}"#),
+            c("expand_shipyard_bay", "corp", "shipyard", "资本化扩建一座新轨道造船泊位 (1200 Capex)",
+              vec![],
+              r#"{"type":"expand_shipyard_bay"}"#),
+
+            // --- Corp V2.2: First-Principles Physics Laws, Materials, Component Prototyping & Patents ---
+            c("configure_science_budgets", "corp", "science", "配置基础科学与材料科学月度预算及四定律/四材料权重(各组和=10000 bp)",
+              vec![
+                  f("basic_monthly_budget", "number", true, "基础科学月经费 (0..5000)"),
+                  f("materials_monthly_budget", "number", true, "材料科学月经费 (0..5000)"),
+                  f("physics_weights_bp", "array<u16>", true, "4物理定律权重 [磁流体,聚变,热学,电磁] 和=10000"),
+                  f("materials_weights_bp", "array<u16>", true, "4材料系权重 [超合金,纳米复合,超导,陶钢甲] 和=10000"),
+              ],
+              r#"{"type":"configure_science_budgets","basic_monthly_budget":140,"materials_monthly_budget":120,"physics_weights_bp":[4000,2000,2000,2000],"materials_weights_bp":[2500,2500,2500,2500]}"#),
+            c("design_component_prototype", "corp", "science", "立项设计新舰船子系统原型机（推进/反应堆/散热/武备/航电/载荷）",
+              vec![
+                  f("name", "string", true, "原型机型号名"),
+                  f("category", "enum(thruster|reactor|radiator|weapon|avionics|payload)", true, "部件大类"),
+                  f("subtype", "string", true, "子型号(如 plasma_pinch|fusion_torch|fission_pile|compact_fusion|droplet_fin|cryo_microchannel|railgun|missile|laser|point_defense|manual_cic|neural_auto_bridge|reactive_armor|keel_brace|fuel_tank|mining_rig|cargo_bay|colony_pod)"),
+                  f("material_family", "enum(superalloy|nanocomposite|superconductor|metamaterial_armor)", true, "主体材料系"),
+                  f("process_id", "enum(proc_budget_cast|proc_standard|proc_precision_light|proc_mil_spec|proc_cryo_thermal)", true, "制造工艺"),
+                  f("intensity_bp", "u16(2000..10000)", true, "额定工况强度基点"),
+                  f("tuning_bp", "u16(2000..10000)", true, "几何/场耦合谐振调谐基点"),
+              ],
+              r#"{"type":"design_component_prototype","name":"青鸾-I 磁等离子体推进器","category":"thruster","subtype":"plasma_pinch","material_family":"superalloy","process_id":"proc_standard","intensity_bp":5600,"tuning_bp":5800}"#),
+            c("run_component_bench_test", "corp", "science", "将部件原型机装上高能物理试车台点火实测（8日出实测残差与调谐建议，反哺定律拟合）",
+              vec![f("design_id", "string", true, "部件原型机 ID (见 state --section science)")],
+              r#"{"type":"run_component_bench_test","design_id":"comp_1"}"#),
+            c("iterate_component_prototype", "corp", "science", "根据台架试车诊断报告迭代改进原型机参数（升级 Rev.N 后可再试车定型）",
+              vec![
+                  f("design_id", "string", true, "部件原型机 ID"),
+                  f("intensity_bp", "u16(2000..10000)", true, "新版运行强度基点"),
+                  f("tuning_bp", "u16(2000..10000)", true, "新版几何/谐振调谐基点"),
+                  f("material_family", "enum(superalloy|nanocomposite|superconductor|metamaterial_armor)", false, "可选更换材料系"),
+                  f("process_id", "string", false, "可选更换已解锁制造工艺"),
+              ],
+              r#"{"type":"iterate_component_prototype","design_id":"comp_1","intensity_bp":5400,"tuning_bp":6400,"material_family":null,"process_id":null}"#),
+            c("register_patent", "corp", "science", "向帝国专利局申请技术专利（支持自研定型部件/特种工艺/首舰试航整舰平台）",
+              vec![
+                  f("target_kind", "enum(component|process|ship_platform)", true, "专利标的类型"),
+                  f("target_id", "string", true, "标的 ID (部件ID / 工艺ID / 蓝图ID)"),
+                  f("policy", "enum(open_license|proprietary_monopoly)", true, "授权策略（open_license 月收版税 / proprietary_monopoly 独占保密）"),
+              ],
+              r#"{"type":"register_patent","target_kind":"component","target_id":"comp_1","policy":"open_license"}"#),
+            c("set_patent_policy", "corp", "science", "在对外开放收版税与独占技术保密之间切换已有专利策略",
+              vec![
+                  f("patent_id", "string", true, "专利编号 ID"),
+                  f("policy", "enum(open_license|proprietary_monopoly)", true, "目标授权策略"),
+              ],
+              r#"{"type":"set_patent_policy","patent_id":"pat_1","policy":"proprietary_monopoly"}"#),
+
+            // --- Corp V2.2: 4 Parallel Workshops, Tooling, Shift, Doctrines, Branches & Fleets ---
+            c("upgrade_workshop", "corp", "shipyard", "扩建四大专业车间之一提升日加工工时 (Lv.1->4)",
+              vec![f("workshop_id", "enum(foundry|synthetics|cleanroom|subsystem_line)", true, "车间 ID")],
+              r#"{"type":"upgrade_workshop","workshop_id":"subsystem_line"}"#),
+            c("unlock_tooling_improvement", "corp", "shipyard", "投资解锁轨道船坞与车间工装夹具改造项目",
+              vec![f("tooling_id", "enum(imp_quick_jig|imp_weld_phased_qa|imp_cryo_reclaim_loop)", true, "工装改造项目 ID")],
+              r#"{"type":"unlock_tooling_improvement","tooling_id":"imp_quick_jig"}"#),
+            c("set_shift_policy", "corp", "shipyard", "开关船坞与车间双班赶工制（产能+60%，月度薪资+45%）",
+              vec![f("overtime", "bool", true, "true=开启双班赶工, false=标准单班")],
+              r#"{"type":"set_shift_policy","overtime":true}"#),
+            c("set_corp_doctrine", "corp", "concessions", "确立公司五大核心董事会战略信条",
+              vec![f("doctrine", "enum(vertical_titan|skunk_works|defense_prime|patent_syndicate|free_trader)", true, "企业信条")],
+              r#"{"type":"set_corp_doctrine","doctrine":"skunk_works"}"#),
+            c("build_branch_facility", "corp", "supply", "在本国已建城星球投建区域精炼厂或前进分船坞",
+              vec![
+                  f("planet_id", "string", true, "目标星球 ID"),
+                  f("kind", "enum(regional_refinery|forward_shipyard)", true, "分支设施类型"),
+              ],
+              r#"{"type":"build_branch_facility","planet_id":"pl_0","kind":"regional_refinery"}"#),
+            c("dispatch_warehouse_haul", "corp", "supply", "派遣自营货船(免运费)或包船沿安全航道跨星系实体调拨物资",
+              vec![
+                  f("from_system_id", "string", true, "调出星系 ID"),
+                  f("to_system_id", "string", true, "目标星系 ID"),
+                  f("item_id", "string", true, "物资 ID"),
+                  f("quantity", "number", true, "调运数量"),
+              ],
+              r#"{"type":"dispatch_warehouse_haul","from_system_id":"sys_1","to_system_id":"sys_0","item_id":"minerals","quantity":40}"#),
+            c("set_auto_haul_concessions", "corp", "supply", "开关外环矿区月产自动调运回总部仓库",
+              vec![f("enabled", "bool", true, "是否自动回运")],
+              r#"{"type":"set_auto_haul_concessions","enabled":true}"#),
+            c("assign_mining_vessel", "corp", "supply", "将企业自营采矿船派驻或撤离指定特许矿区（驻矿直接增产）",
+              vec![
+                  f("ship_id", "string", true, "企业自营采矿船 ID"),
+                  f("concession_id", "string", false, "目标特许矿权 ID（null 表示撤回总部待命）"),
+              ],
+              r#"{"type":"assign_mining_vessel","ship_id":"shp_1","concession_id":"conc_1"}"#),
+            c("service_naval_overhaul", "corp", "contracts", "消耗总部合金与装甲板承接皇家海军受损军舰入坞大修并收款",
+              vec![f("ship_id", "string", true, "在港受损皇家军舰 ID")],
+              r#"{"type":"service_naval_overhaul","ship_id":"shp_1"}"#),
+            c("lobby_noble_house", "corp", "concessions", "向本国世袭贵族世家赠送商务礼金提升关系并催生高溢价造船单",
+              vec![
+                  f("house_id", "string", true, "本国贵族氏族 ID"),
+                  f("gift", "number", true, "商务公关礼金"),
+              ],
+              r#"{"type":"lobby_noble_house","house_id":"house_1","gift":120}"#),
+            c("set_smuggling_posture", "corp", "supply", "设置国际贸易门海关走私姿态（none=合规|discreet=-40%税|aggressive=-75%税且可强闯禁运）",
+              vec![f("level", "enum(none|discreet|aggressive)", true, "走私姿态")],
+              r#"{"type":"set_smuggling_posture","level":"discreet"}"#),
+            c("issue_corp_bond", "corp", "concessions", "向国内民间储蓄发行企业扩产债（月息 1.2%，总上限 3500）",
+              vec![f("amount", "number", true, "发债金额")],
+              r#"{"type":"issue_corp_bond","amount":500}"#),
+            c("repay_corp_bond", "corp", "concessions", "提前偿还企业扩产债本金降低月息负担",
+              vec![f("amount", "number", true, "还本金额")],
+              r#"{"type":"repay_corp_bond","amount":500}"#),
+            c("update_corp_tutorial", "corp", "tutorial", "更新或领取公司 6 步总师教学状态与 +400 科研奖励",
+              vec![
+                  f("active", "bool", false, "开关教学浮层"),
+                  f("skipped", "bool", false, "跳过教学"),
+                  f("claim_reward", "bool", false, "领取 +400 毕业奖励"),
+              ],
+              r#"{"type":"update_corp_tutorial","active":false,"skipped":true,"claim_reward":false}"#),
+
+            // --- Shared Bilateral Charter ---
+            c("propose_charter", "shared", "charter", "发起修订《帝国特许宪章》双边提案",
+              vec![
+                  f("corp_tax_bp", "u16(500..5000)", true, "公司所得税基点"),
+                  f("profit_share_bp", "u16(0..4000)", true, "国有分红基点"),
+                  f("audit_right", "bool", true, "是否允许皇室查账"),
+                  f("reserved_labor_bp", "u16(500..4000)", true, "船坞豁免工位比例基点"),
+                  f("arms_export", "bool", true, "是否允许向贵族出口武装舰"),
+              ],
+              r#"{"type":"propose_charter","corp_tax_bp":2000,"profit_share_bp":1500,"audit_right":true,"reserved_labor_bp":2000,"arms_export":false}"#),
+            c("respond_charter_proposal", "shared", "charter", "批准或否决对方的《帝国特许宪章》修订案",
+              vec![f("accept", "bool", true, "是否批准")],
+              r#"{"type":"respond_charter_proposal","accept":true}"#),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandFieldSpec {
+    pub name: String,
+    pub ty: String,
+    pub required: bool,
+    pub desc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSchemaSpec {
+    pub command: String,
+    pub seat: String,
+    pub category: String,
+    pub summary: String,
+    pub fields: Vec<CommandFieldSpec>,
+    pub example_json: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2302,4 +2831,299 @@ pub struct WorldV2 {
     pub total_months_settled: u32,
     #[serde(default)]
     pub lord_tutorial: LordTutorialState,
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Exhaustive compile-time guard: adding a new `SeatCommand` variant MUST be added here
+    /// and to `SeatCommand::schema_catalog()`, guaranteeing Web UI and headless CLI never drift.
+    fn all_non_system_command_names() -> BTreeSet<&'static str> {
+        let samples: Vec<SeatCommand> = vec![
+            SeatCommand::SetPollTaxTier { tier: PollTaxTier::Medium },
+            SeatCommand::ToggleConsumptionTax { resource_id: "food".into(), enabled: true },
+            SeatCommand::SetResourceTariff {
+                resource_id: "minerals".into(),
+                import_policy: TariffPolicy::Balanced,
+                export_policy: TariffPolicy::Balanced,
+            },
+            SeatCommand::SetCommodityTariffFine {
+                resource_id: "rare_gas".into(),
+                import_bp: 1000,
+                export_bp: 1000,
+                import_embargo: false,
+                export_embargo: false,
+            },
+            SeatCommand::SetPlanetTax {
+                planet_id: "pl_0".into(),
+                use_empire_default: true,
+                poll_tax_tier: PollTaxTier::Medium,
+                industry_tax_bp: 1500,
+                consumption_tax_goods: BTreeSet::new(),
+            },
+            SeatCommand::BuildPlanetDistrict {
+                planet_id: "pl_0".into(),
+                district: PlanetDistrictKind::Mining,
+            },
+            SeatCommand::BuildPlanetBuilding {
+                planet_id: "pl_0".into(),
+                building: PlanetBuildingKind::GasHarvester,
+            },
+            SeatCommand::DemolishPlanetStructure {
+                planet_id: "pl_0".into(),
+                target: PlanetBuildTarget::District {
+                    district: PlanetDistrictKind::Mining,
+                },
+            },
+            SeatCommand::SetPlanetDevFocus {
+                planet_id: "pl_0".into(),
+                focus: PlanetDevFocus::Balanced,
+            },
+            SeatCommand::InvestPlanet {
+                planet_id: "pl_0".into(),
+                amount: Milli::from_int(100),
+            },
+            SeatCommand::SetPlanetRouting {
+                planet_id: "pl_0".into(),
+                depot_system_id: "sys_0".into(),
+                store_depot_bp: 2000,
+                sell_domestic_bp: 6000,
+                export_intl_bp: 2000,
+            },
+            SeatCommand::SetRdSubsidy { monthly_amount: Milli::from_int(100) },
+            SeatCommand::SetCorpTaxRate { new_tax_bp: 2000 },
+            SeatCommand::EnfeoffNoble {
+                planet_id: "pl_1".into(),
+                house_name: "Test".into(),
+                due_bp: 3500,
+                seed_grant: Milli::from_int(500),
+            },
+            SeatCommand::AppointGovernor {
+                planet_id: "pl_1".into(),
+                candidate_id: "char_1".into(),
+            },
+            SeatCommand::DismissGovernor { planet_id: "pl_1".into() },
+            SeatCommand::AuditPlanet {
+                planet_id: "pl_1".into(),
+                budget: Milli::from_int(150),
+            },
+            SeatCommand::PurgeGovernor { planet_id: "pl_1".into() },
+            SeatCommand::AppeaseHouse {
+                house_id: "h_1".into(),
+                gift: Milli::from_int(200),
+            },
+            SeatCommand::RevokeHouse { house_id: "h_1".into() },
+            SeatCommand::SurveySystem { system_id: "sys_1".into() },
+            SeatCommand::ClaimSystem { system_id: "sys_1".into() },
+            SeatCommand::ColonizePlanet { planet_id: "pl_1".into() },
+            SeatCommand::UpdateLordTutorial {
+                active: Some(false),
+                skipped: Some(true),
+                mark_court_visited: false,
+                claim_reward: false,
+            },
+            SeatCommand::PublishRfq {
+                title: "Test".into(),
+                spec: RfqSpec {
+                    hull_class: HullClass::Corvette,
+                    quantity: 1,
+                    min_armor_milli: 1000,
+                    min_firepower_milli: 1000,
+                    min_delta_v_milli: 1000,
+                    max_crew_nominal: 60,
+                    deadline_day: 90,
+                    price_cap_per_ship: Milli::from_int(800),
+                },
+            },
+            SeatCommand::AwardRfq { contract_id: "c_1".into(), to_corp: true },
+            SeatCommand::IssueRequisition { contract_id: "c_1".into() },
+            SeatCommand::ResolveReceivership { branch: 1 },
+            SeatCommand::ListConcessionAuction {
+                deposit_id: "dep_1".into(),
+                term_months: 36,
+                min_upfront: Milli::from_int(300),
+                royalty_bp: 1500,
+            },
+            SeatCommand::DraftAndTrainCrew { planet_id: "pl_0".into(), persons: 100 },
+            SeatCommand::DemobilizeCrew { planet_id: "pl_0".into(), persons: 50 },
+            SeatCommand::AssignShipCrew { ship_id: "s_1".into(), crew_count: 40 },
+            SeatCommand::MoveFleet { fleet_id: "f_1".into(), destination: "sys_1".into() },
+            SeatCommand::SetFleetDoctrine {
+                fleet_id: "f_1".into(),
+                doctrine: FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 3000,
+            },
+            SeatCommand::SetDiplomacy {
+                target_polity: "empire_1".into(),
+                action: "trade_pact".into(),
+            },
+            SeatCommand::IssueWarBond { amount: Milli::from_int(500) },
+            SeatCommand::SaveBlueprint {
+                name: "Test".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 1,
+                process_id: "proc_standard".into(),
+                slots: None,
+            },
+            SeatCommand::SubmitRfqQuote {
+                contract_id: "c_1".into(),
+                blueprint_id: "bp_1".into(),
+                unit_price: Milli::from_int(600),
+            },
+            SeatCommand::StartShipBuild {
+                blueprint_id: "bp_1".into(),
+                contract_id: None,
+                lot_id: None,
+                house_deal_id: None,
+                deployment_mode: None,
+            },
+            SeatCommand::QueueFactory {
+                item_id: "alloys".into(),
+                quantity: 10,
+                process_id: None,
+            },
+            SeatCommand::MarketTrade {
+                market: "domestic".into(),
+                side: "buy".into(),
+                resource_id: "minerals".into(),
+                quantity: Milli::from_int(20),
+            },
+            SeatCommand::BidConcession {
+                auction_id: "auc_1".into(),
+                upfront_bid: Milli::from_int(400),
+                committed_output: Milli::from_int(50),
+            },
+            SeatCommand::UpgradeConcessionInfra { concession_id: "conc_1".into() },
+            SeatCommand::ReplyKickback { demand_id: "kb_1".into(), reply: "refuse".into() },
+            SeatCommand::RespondHouseDeal {
+                deal_id: "hd_1".into(),
+                accept: true,
+                blueprint_id: None,
+            },
+            SeatCommand::AssignRdTeams { project_id: "rd_1".into(), teams: 1 },
+            SeatCommand::ExpandShipyardBay,
+            SeatCommand::ConfigureScienceBudgets {
+                basic_monthly_budget: Milli::from_int(120),
+                materials_monthly_budget: Milli::from_int(120),
+                physics_weights_bp: [2500, 2500, 2500, 2500],
+                materials_weights_bp: [2500, 2500, 2500, 2500],
+            },
+            SeatCommand::DesignComponentPrototype {
+                name: "Proto".into(),
+                category: ComponentCategory::Thruster,
+                subtype: "plasma_pinch".into(),
+                material_family: MaterialFamily::Superalloy,
+                process_id: "proc_standard".into(),
+                intensity_bp: 5500,
+                tuning_bp: 5800,
+            },
+            SeatCommand::RunComponentBenchTest { design_id: "comp_1".into() },
+            SeatCommand::IterateComponentPrototype {
+                design_id: "comp_1".into(),
+                intensity_bp: 5400,
+                tuning_bp: 6200,
+                material_family: None,
+                process_id: None,
+            },
+            SeatCommand::RegisterPatent {
+                target_kind: "component".into(),
+                target_id: "comp_1".into(),
+                policy: PatentPolicy::OpenLicense,
+            },
+            SeatCommand::SetPatentPolicy {
+                patent_id: "pat_1".into(),
+                policy: PatentPolicy::ProprietaryMonopoly,
+            },
+            SeatCommand::UpgradeWorkshop { workshop_id: "foundry".into() },
+            SeatCommand::UnlockToolingImprovement { tooling_id: "imp_quick_jig".into() },
+            SeatCommand::SetShiftPolicy { overtime: true },
+            SeatCommand::SetCorpDoctrine { doctrine: CorpDoctrine::SkunkWorks },
+            SeatCommand::BuildBranchFacility {
+                planet_id: "pl_0".into(),
+                kind: BranchFacilityKind::RegionalRefinery,
+            },
+            SeatCommand::DispatchWarehouseHaul {
+                from_system_id: "sys_1".into(),
+                to_system_id: "sys_0".into(),
+                item_id: "minerals".into(),
+                quantity: Milli::from_int(20),
+            },
+            SeatCommand::SetAutoHaulConcessions { enabled: true },
+            SeatCommand::AssignMiningVessel {
+                ship_id: "shp_1".into(),
+                concession_id: Some("conc_1".into()),
+            },
+            SeatCommand::ServiceNavalOverhaul { ship_id: "shp_1".into() },
+            SeatCommand::LobbyNobleHouse {
+                house_id: "house_1".into(),
+                gift: Milli::from_int(120),
+            },
+            SeatCommand::SetSmugglingPosture { level: SmugglingLevel::Discreet },
+            SeatCommand::IssueCorpBond { amount: Milli::from_int(500) },
+            SeatCommand::RepayCorpBond { amount: Milli::from_int(500) },
+            SeatCommand::UpdateCorpTutorial {
+                active: Some(false),
+                skipped: Some(true),
+                claim_reward: false,
+            },
+            SeatCommand::ProposeCharter {
+                corp_tax_bp: 2000,
+                profit_share_bp: 1500,
+                audit_right: true,
+                reserved_labor_bp: 2000,
+                arms_export: false,
+            },
+            SeatCommand::RespondCharterProposal { accept: true },
+        ];
+        samples.iter().map(SeatCommand::kind_name).collect()
+    }
+
+    #[test]
+    fn seat_command_schema_catalog_is_exhaustive_and_roundtrips() {
+        let catalog = SeatCommand::schema_catalog();
+        let mut seen = BTreeSet::new();
+        let lord_seat = Seat::Lord { polity_id: "empire_0".into() };
+        let corp_seat = Seat::Corp { corp_id: "corp_0".into() };
+
+        for spec in &catalog {
+            assert!(
+                seen.insert(spec.command.as_str()),
+                "duplicate schema_catalog entry: {}",
+                spec.command
+            );
+            let parsed: SeatCommand = serde_json::from_str(&spec.example_json).unwrap_or_else(|e| {
+                panic!(
+                    "schema_catalog example_json failed to deserialize for {}: {} -> {e}",
+                    spec.command, spec.example_json
+                )
+            });
+            assert_eq!(parsed.kind_name(), spec.command.as_str());
+            match spec.seat.as_str() {
+                "lord" => {
+                    assert!(parsed.allowed_for(&lord_seat), "{} should allow lord", spec.command);
+                    assert!(!parsed.allowed_for(&corp_seat), "{} should reject corp", spec.command);
+                }
+                "corp" => {
+                    assert!(parsed.allowed_for(&corp_seat), "{} should allow corp", spec.command);
+                    assert!(!parsed.allowed_for(&lord_seat), "{} should reject lord", spec.command);
+                }
+                "shared" => {
+                    assert!(parsed.allowed_for(&lord_seat), "{} should allow lord", spec.command);
+                    assert!(parsed.allowed_for(&corp_seat), "{} should allow corp", spec.command);
+                }
+                other => panic!("unexpected seat class {other} for {}", spec.command),
+            }
+        }
+
+        let expected = all_non_system_command_names();
+        assert_eq!(
+            seen, expected,
+            "SeatCommand::schema_catalog() must cover every non-system SeatCommand variant"
+        );
+    }
 }

@@ -1,0 +1,47 @@
+# StarCompany Engineering & Agent Contract
+
+Read this file before adding features, changing mechanics, or refactoring interfaces in this repository.
+
+## 1. Single Authoritative Interface (Web UI + Headless CLI Co-Evolution)
+
+Web UI (`web/`) and Headless CLI (`crates/sc-cli`) are **two transports over one authoritative interface**, never two separate feature implementations.
+
+- **One command contract**: Every player/agent gameplay action lives in `SeatCommand` (`crates/sc-core/src/v2/types.rs`). Both WebSocket UI (`ClientWsMsg::Cmd`) and headless HTTP CLI (`POST /api/room.cmd`, `sc-cli cmd`) deserialize into `SeatCommand` and execute through the single `RoomActor::execute_seat_command()` path (`crates/sc-server/src/room.rs`).
+- **One state contract**: Every visible metric, cost, catalog, GDP, tax efficiency, tariff quote, and alert is projected by Rust `SeatView` (`crates/sc-core/src/v2/projection.rs`). Both the browser UI and `sc-cli state` consume that identical JSON projection.
+- **One real-time sync bus**: Any action executed via `sc-cli` (command, `step`, `clock`, `ai`, `lua-reload`, `rollback`) runs inside the authoritative `RoomActor`, persists to SQLite, and immediately broadcasts live `Patch` / `ClockState` frames to all connected WebSocket browsers (`lord_subs` and `corp_subs`). Local agents attach to an already-open browser seat via `sc-cli room attach <room_id> --role <lord|corp>` (`copilot: true` on loopback only, never kicking the browser); live monitoring uses `sc-cli watch` (`observer: true`, never claiming the human seat or affecting `TimedLease` timers).
+
+### Mandatory Co-Evolution Checklist for Every Feature or Change
+
+When adding or modifying any gameplay command, rule, resource, or panel, complete every applicable item in the same change:
+
+1. **Command & Schema**: Add/update the `SeatCommand` variant, its exhaustive arm in `SeatCommand::kind_name()`, its entry in `SeatCommand::schema_catalog()`, and the exhaustiveness test `seat_command_schema_catalog_is_exhaustive_and_roundtrips` in `crates/sc-core/src/v2/types.rs`. (`GET /api/v2/schema`, `sc-cli schema`, and `sc-cli cmd <type> k=v` update automatically from this single registry.)
+2. **Authoritative Execution**: Implement state mutation in `crates/sc-core/src/v2/` and route through `RoomActor` (`crates/sc-server/src/room.rs`) so HTTP CLI and WebSocket UI share one execution, persistence, and broadcast path. Keep acting-seat `【CLI同步】` notices strictly scoped to the acting seat (zero cross-seat leakage).
+3. **Projection & Headless Readability**: Expose new read fields in `SeatView` (`crates/sc-core/src/v2/projection.rs`) and surface actionable fields/IDs in `crates/sc-cli/src/render.rs` so an Agent playing purely via `sc-cli state` has full decision parity with a browser player.
+4. **Web UI**: Render the feature in `web/js/` strictly from `SeatView` without duplicating server logic.
+
+## 2. Core Simulation & Performance Invariants
+
+- **Zero JS gameplay math**: Frontend JS (`web/js/`) is a pure view and input layer. Compute all physics, ship specs (`/api/v2/blueprint.preview`), costs, recipes, GDP, tax efficiency, tariffs, Voronoi territory geometry, and tutorial completion in Rust.
+- **Deterministic multi-core Rust**: Use pure-integer fixed-point `Milli(i64)` / `i128` / basis points (`bp`) and ordered `BTreeMap` / `BTreeSet` in `sc-core`. Parallelize independent workloads across CPU cores via `rayon`, committing results back in deterministic sorted ID order. Keep `world.ledger.verify_invariants()` passing after every command and monthly tick.
+- **Rust core + Lua hot-reload split**: High-frequency daily ticks run in pure Rust with zero Lua calls. Keep tunable economy/governance/AI weights and monthly narrative events in `scripts/rules/*.lua` and `scripts/events/*.lua` so `sc-cli lua-reload` / UI hot-reload applies atomically.
+- **Live persistence**: Persist live world state and `v2_cmd_log` continuously in SQLite (`crates/sc-storage`) so server restarts restore mid-month state cleanly.
+
+## 3. UI & Copy Standards
+
+- **Zero-flicker DOM updates**: Patch active V2 views through `morphHtml` (`web/js/dom_morph.js`) rather than replacing chamber containers with raw `innerHTML`, and use `decoding="sync"` on chamber artwork.
+- **Visual-first presentation**: Keep primary screens centered on imagery, indicators, and player choices; fold secondary tables and rules into collapsible `<details class="v2-fold">`.
+- **In-universe copy only**: Keep all player-facing UI text, tooltips, and tutorial copy strictly inside StarCompany's own setting; omit references to external game titles in user-visible strings.
+
+## 4. Verification Gate (Run Before Finishing)
+
+Every change is done only when all applicable checks pass:
+
+```bash
+cargo test --workspace
+cargo build --release -p sc-server -p sc-cli
+node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js web/js/corp_v2_ui.js web/js/galaxy_v2_map.js web/js/lord_tutorial.js
+```
+
+When modifying live gameplay commands, server sync, or V2 UI, additionally verify end-to-end against a running `sc-server` that:
+- `sc-cli schema` and `sc-cli cmd` execute cleanly on the modified feature, and
+- an open browser UI on the same room reflects `sc-cli` actions in real time without refreshing.
