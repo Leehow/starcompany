@@ -123,6 +123,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   let roomsList = [];
   let createdRoomInfo = null;
   let lobbyLoading = false;
+  let lobbyPollTimer = 0;
 
   // Room & WS state
   let roomId = null;
@@ -472,6 +473,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         showToast('已请求热重载 Lua 规则与 AI 脚本...', 'info', 2200);
       } else if (btn.dataset.hudAction === 'open-other') {
         openOtherRoleTab(roomId, role);
+      } else if (btn.dataset.hudAction === 'copy-invite') {
+        const other = role === 'lord' ? 'corp' : 'lord';
+        const link = buildShareUrl(roomId, other);
+        navigator.clipboard?.writeText(link).catch(() => {});
+        showToast(`已复制「${other === 'lord' ? '太空领主' : '国家垄断公司'}」邀请链接（房间号 ${roomId}）`, 'ok', 4200);
       } else if (btn.dataset.hudAction === 'toggle-chronicle') {
         chronicleOpen = !chronicleOpen;
         renderChronicleDrawer();
@@ -535,6 +541,13 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
     const wsDotCls = wsState === 'open' ? 'is-open' : wsState === 'reconnecting' || wsState === 'connecting' ? 'is-warn' : 'is-err';
     const otherLabel = role === 'lord' ? '🏭 开公司页' : '👑 开领主页';
+    const partnerConnected = role === 'lord' ? Boolean(currentClock?.corp_connected) : Boolean(currentClock?.lord_connected);
+    const partnerIsAi = role === 'lord' ? Boolean(currentClock?.corp_is_ai) : Boolean(currentClock?.lord_is_ai);
+    const partnerBadge = partnerConnected
+      ? '<span class="v2-pill v2-pill-good" style="padding:1px 6px;font-size:10px" data-partner-status="online">● 玩家2已在线</span>'
+      : partnerIsAi
+        ? '<span class="v2-pill v2-pill-warn" style="padding:1px 6px;font-size:10px" data-partner-status="ai">🤖 搭档AI托管</span>'
+        : '<span class="v2-pill" style="padding:1px 6px;font-size:10px" data-partner-status="waiting">○ 等待玩家2加入</span>';
 
     hudEl.innerHTML = `
       <div class="v2-hud-identity">
@@ -544,6 +557,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <div class="v2-hud-sub">
             <span class="v2-ws-dot ${wsDotCls}" title="WS 状态: ${wsState}"></span>
             <span class="v2-mono">${role === 'lord' ? '👑 太空领主' : '🏭 国家垄断公司'} · 房 ${escapeHtml(roomId)}</span>
+            ${partnerBadge}
             <span class="v2-pill" style="padding:1px 6px;font-size:10px">Lua r${luaRev}</span>
           </div>
         </div>
@@ -567,6 +581,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
         <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI托管中' : '🤖 AI托管'}</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 热重载Lua</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给玩家2直接加入">🔗 邀请玩家2</button>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新浏览器标签页同局操控另一角色">${otherLabel}</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle">📜 编年 (${eventFeed.length})</button>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-hud-action="back-lobby">大厅</button>
@@ -653,6 +668,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     }
     saveToken(targetRoomId, cleanRole, tok);
 
+    stopLobbyPoll();
     mode = 'room';
     roomId = targetRoomId;
     role = cleanRole;
@@ -669,14 +685,81 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   }
 
   // ==================== V2 TWO-PLAYER LOBBY ====================
-  async function refreshRooms() {
+  function stopLobbyPoll() {
+    if (lobbyPollTimer) {
+      clearInterval(lobbyPollTimer);
+      lobbyPollTimer = 0;
+    }
+  }
+
+  function startLobbyPoll() {
+    stopLobbyPoll();
+    lobbyPollTimer = setInterval(() => {
+      if (destroyed || mode !== 'lobby') {
+        stopLobbyPoll();
+        return;
+      }
+      refreshRooms(true);
+    }, 4000);
+  }
+
+  function renderRoomCardsHtml() {
+    if (roomsList.length === 0) {
+      return '<div class="v2-empty">当前尚无活跃 V2 房间。玩家 1 在左侧创建新局后，玩家 2 将自动在此看到房间并一键加入。</div>';
+    }
+    return roomsList.map((r) => {
+      const lordOnline = Boolean(r.lord_connected);
+      const corpOnline = Boolean(r.corp_connected);
+      const lordStatus = lordOnline
+        ? '<span class="v2-pill v2-pill-good">👑 领主: 在线</span>'
+        : r.lord_is_ai
+          ? '<span class="v2-pill v2-pill-warn">👑 领主: AI</span>'
+          : '<span class="v2-pill">👑 领主: 空位</span>';
+      const corpStatus = corpOnline
+        ? '<span class="v2-pill v2-pill-good">🏭 公司: 在线</span>'
+        : r.corp_is_ai
+          ? '<span class="v2-pill v2-pill-warn">🏭 公司: AI</span>'
+          : '<span class="v2-pill">🏭 公司: 空位</span>';
+      const inviteRole = lordOnline && !corpOnline ? 'corp' : (!lordOnline && corpOnline ? 'lord' : 'corp');
+      const lordBtnCls = !lordOnline ? 'v2-btn-primary' : '';
+      const corpBtnCls = lordOnline && !corpOnline ? 'v2-btn-primary' : (!corpOnline && !lordOnline ? '' : '');
+      return `
+        <div class="v2-room-item" data-room-card="${escapeHtml(r.room_id)}">
+          <div class="v2-room-item-head">
+            <strong>${escapeHtml(r.name || r.room_id)}</strong>
+            <span class="v2-pill v2-mono">${escapeHtml(r.date || `第 ${num(r.day, 0)} 日`)} · ${escapeHtml(r.map_seed || '')}</span>
+          </div>
+          <div class="v2-row" style="font-size:11.5px;gap:6px;flex-wrap:wrap">
+            <span class="v2-muted">房间号：<b class="v2-mono">${escapeHtml(r.room_id)}</b></span>
+            ${lordStatus}
+            ${corpStatus}
+          </div>
+          <div class="v2-row">
+            <button type="button" class="v2-btn v2-btn-sm ${lordBtnCls}" data-join-room="${escapeHtml(r.room_id)}" data-join-role="lord">${lordOnline ? '👑 重连领主' : '👑 以太空领主加入'}</button>
+            <button type="button" class="v2-btn v2-btn-sm ${corpBtnCls}" data-join-room="${escapeHtml(r.room_id)}" data-join-role="corp">${corpOnline ? '🏭 重连公司' : '🏭 以垄断公司加入'}</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-copy-room="${escapeHtml(r.room_id)}" data-copy-role="${inviteRole}">复制邀请链接</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function refreshRooms(partialOnly = false) {
     try {
       const res = await postApi('room.list', {});
       roomsList = Array.isArray(res?.rooms) ? res.rooms : [];
     } catch {
       roomsList = [];
     }
-    if (mode === 'lobby') renderLobby();
+    if (mode !== 'lobby') return;
+    if (partialOnly) {
+      const listEl = bodyEl.querySelector('[data-v2-room-list]');
+      const countEl = bodyEl.querySelector('[data-v2-room-count]');
+      if (listEl) listEl.innerHTML = renderRoomCardsHtml();
+      if (countEl) countEl.textContent = `(${roomsList.length})`;
+      return;
+    }
+    renderLobby();
   }
 
   function openLobby() {
@@ -693,6 +776,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     clearUrlParams();
     renderLobby();
     refreshRooms();
+    startLobbyPoll();
   }
 
   function renderLobby() {
@@ -837,26 +921,17 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           </form>
 
           <div class="v2-lobby-panel">
-            <h3><span>🛰 在线房间列表 (${roomsList.length})</span><span class="v2-muted" style="font-size:11.5px">随时任选一方加入</span></h3>
-            <div class="v2-room-list">
-              ${roomsList.length === 0 ? '<div class="v2-empty">当前尚无活跃 V2 房间。请在左侧创建新局，或刷新列表。</div>' : roomsList.map((r) => `
-                <div class="v2-room-item">
-                  <div class="v2-room-item-head">
-                    <strong>${escapeHtml(r.name || r.room_id)}</strong>
-                    <span class="v2-pill v2-mono">第 ${num(r.day, 0)} 日 · ${escapeHtml(r.map_seed || '')}</span>
-                  </div>
-                  <div class="v2-muted" style="font-size:11.5px">
-                    房间号：<b class="v2-mono">${escapeHtml(r.room_id)}</b>
-                    ${r.lord_name ? ` · 👑 ${escapeHtml(r.lord_name)}` : ''}
-                    ${r.corp_name ? ` · 🏭 ${escapeHtml(r.corp_name)}` : ''}
-                  </div>
-                  <div class="v2-row">
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-join-room="${escapeHtml(r.room_id)}" data-join-role="lord">👑 以太空领主加入</button>
-                    <button type="button" class="v2-btn v2-btn-sm" data-join-room="${escapeHtml(r.room_id)}" data-join-role="corp">🏭 以垄断公司加入</button>
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-copy-room="${escapeHtml(r.room_id)}">复制链接</button>
-                  </div>
-                </div>
-              `).join('')}
+            <h3><span>🛰 在线房间列表 <span data-v2-room-count>(${roomsList.length})</span></span><span class="v2-muted" style="font-size:11.5px">每 4 秒自动刷新 · 玩家 2 任选空位加入</span></h3>
+            <form class="v2-row" data-form-join-code style="margin-bottom:12px;padding:9px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--v2-border)">
+              <input class="v2-input v2-mono" name="room_id" placeholder="输入房间号 (如 room_xxxx)" style="flex:1;min-width:150px" required>
+              <select class="v2-select" name="role" style="width:136px">
+                <option value="corp">🏭 垄断公司</option>
+                <option value="lord">👑 太空领主</option>
+              </select>
+              <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">凭房号加入</button>
+            </form>
+            <div class="v2-room-list" data-v2-room-list>
+              ${renderRoomCardsHtml()}
             </div>
           </div>
         </div>
@@ -927,15 +1002,29 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       return;
     }
     if (btn.dataset.copyRoom) {
-      const link = buildShareUrl(btn.dataset.copyRoom, 'corp');
+      const targetRole = btn.dataset.copyRole || 'corp';
+      const link = buildShareUrl(btn.dataset.copyRoom, targetRole);
       navigator.clipboard?.writeText(link).catch(() => {});
-      showToast('已复制房间邀请链接到剪贴板', 'ok');
+      showToast(`已复制「${targetRole === 'lord' ? '太空领主' : '国家垄断公司'}」邀请链接（房间号 ${btn.dataset.copyRoom}）`, 'ok');
     }
   });
 
   bodyEl.addEventListener('submit', async (ev) => {
     if (mode !== 'lobby') return;
     const form = ev.target;
+    if (form.matches('[data-form-join-code]')) {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const rid = String(fd.get('room_id') || '').trim();
+      const targetRole = String(fd.get('role') || 'corp');
+      if (!rid) return;
+      try {
+        await joinRoom(rid, targetRole);
+      } catch (err) {
+        showToast(`加入房间失败: ${err.message}`, 'err', 4500);
+      }
+      return;
+    }
     if (!form.matches('[data-form-create-room]')) return;
     ev.preventDefault();
     const fd = new FormData(form);
@@ -1005,6 +1094,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   } else {
     renderLobby();
     refreshRooms();
+    startLobbyPoll();
   }
 
   return {
@@ -1012,6 +1102,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     joinRoom,
     destroy() {
       destroyed = true;
+      stopLobbyPoll();
       window.removeEventListener('keydown', onKeyDown);
       closeWs();
       if (roleUi) {
