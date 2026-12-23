@@ -72,6 +72,15 @@ const STAGE_ZH = {
   certified: { label: '✓ 已定型投产 (Certified)', cls: 'v2-pill-good' },
 };
 
+const GOV_MODE_ZH = {
+  direct_rule: '中央直辖',
+  feudal_fief: '世袭贵族',
+  appointed_gov: '流官总督',
+  vacancy: '官缺看守',
+  revolt: '封臣叛乱',
+  none: '未建制',
+};
+
 function hullLabel(hc) {
   return HULL_META[hc]?.label || String(hc || '');
 }
@@ -607,7 +616,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               <div class="v2-bay-card" style="padding:9px 10px">
                 <div class="v2-between">
                   <strong>🌍 ${escapeHtml(pl.name)}</strong>
-                  <span class="v2-pill">${escapeHtml(pl.governance_mode || '未建制')}</span>
+                  <span class="v2-pill">${escapeHtml(GOV_MODE_ZH[pl.governance_mode] || pl.governance_mode || '未建制')}</span>
                 </div>
                 <div class="v2-muted" style="font-size:11px">人口 ${fmt(num(pl.population) * 10)} 人 · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
                 ${(pl.deposits || []).map((d) => `
@@ -1331,7 +1340,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       <div class="v2-grid-2">
         <!-- CK Noble House True Shipyard Orders -->
         <div class="v2-card">
-          <div class="v2-card-title"><span>👑 CK 世袭贵族实体造船单 (${ctx.houseDeals.length} 份 · 20%定金+80%完工交船托管)</span></div>
+          <div class="v2-card-title"><span>👑 世袭贵族实体造船单 (${ctx.houseDeals.length} 份 · 20%定金+80%完工交船托管)</span></div>
           ${ctx.houseDeals.length === 0 ? '<div class="v2-empty">暂无贵族询价单。可前往「矿权·政商·财报」主动商务游说贵族家族催生高溢价商单！</div>' : `
             <div class="v2-col">
               ${ctx.houseDeals.map((d) => {
@@ -1398,7 +1407,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.logistics,
-        kicker: 'INTERSTELLAR SUPPLY CHAIN // VIC3 TARIFF TERMINAL × OWN FREIGHTER CONVOYS × CUSTOMS SMUGGLING',
+        kicker: 'INTERSTELLAR SUPPLY CHAIN // CUSTOMS TARIFF TERMINAL × OWN FREIGHTER CONVOYS × SMUGGLING',
         title: '🚚 跨星系实体物流网、自营商船队与含税贸易终端',
         desc: '外环特许矿区开采的原矿真实存放于当地星系仓库，须由公司自营货船沿畅通航道免费运回总部（或付第三方运费）；面对领主高关税，可权衡国内采购、矿权自给或冒险走私！',
       })}
@@ -1598,9 +1607,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
             ${DOCTRINE_META.map((d) => {
               const active = ctx.corp.doctrine === d.id;
               return `
-                <button type="button" class="v2-btn ${active ? 'v2-btn-primary' : ''}" style="flex-direction:column;align-items:flex-start;text-align:left;padding:9px 11px" data-set-doctrine="${d.id}">
+                <button type="button" class="v2-doctrine-card ${active ? 'is-active' : ''}" data-set-doctrine="${d.id}">
                   <strong>${active ? '✓ ' : ''}${d.label}</strong>
-                  <small style="font-weight:400;opacity:.84;font-size:11px;margin-top:2px">${d.desc}</small>
+                  <small>${d.desc}</small>
                 </button>
               `;
             }).join('')}

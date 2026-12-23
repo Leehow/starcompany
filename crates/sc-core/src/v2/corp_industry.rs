@@ -2003,17 +2003,27 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     bp.name, bp.hull_class
                 ));
             } else {
-                // Standard external commercial ship export via Sector Trade Gate
+                // Standard external commercial ship export via Sector Trade Gate:
+                // Modest baseline margin (+16% standard / +24% FreeTrader + up to +6.5% quality/maturity),
+                // leaving high margins (+30%..+55%) for State RFQs, Noble House Orders, Overhauls, & Patents!
                 let margin_bp = if world
                     .corps
                     .get(&cid)
                     .is_some_and(|c| c.doctrine == CorpDoctrine::FreeTrader)
                 {
-                    13_800
+                    12_900
                 } else {
-                    13_000
+                    12_100
                 };
-                let sale_val = bp.specs.estimated_cost.mul_bp(margin_bp);
+                let labor_val = Milli((bp.specs.labor_hours as i64) * 400);
+                let cost_basis = bp.specs.estimated_cost.max(job.bom_cost_paid + labor_val);
+                let quality_bonus_bp: i64 = if bp.prototype_tested {
+                    ((bp.specs.reliability_bp as i64 - 8_800).max(0) / 3).min(400)
+                        + (bp.maturity_bp as i64 / 40).min(250)
+                } else {
+                    0
+                };
+                let sale_val = cost_basis.mul_bp(margin_bp + quality_bonus_bp);
                 let _ = world.ledger.transfer(
                     AccountId::External,
                     AccountId::Corp(cid.clone()),

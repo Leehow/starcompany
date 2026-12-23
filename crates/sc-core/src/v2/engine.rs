@@ -348,7 +348,7 @@ pub fn new_world_v2(
             discipline: "physics".into(),
             work_required: Milli::from_int(120),
             progress: Milli::ZERO,
-            assigned_teams: 1,
+            assigned_teams: 0,
             monthly_cost: Milli::from_int(80),
             completed: false,
             unlock_tag: "automation_t3".into(),
@@ -359,7 +359,7 @@ pub fn new_world_v2(
             discipline: "engineering".into(),
             work_required: Milli::from_int(140),
             progress: Milli::ZERO,
-            assigned_teams: 1,
+            assigned_teams: 0,
             monthly_cost: Milli::from_int(90),
             completed: false,
             unlock_tag: "armor_t3".into(),
@@ -392,7 +392,7 @@ pub fn new_world_v2(
                 ControllerKind::Human { session_id: None }
             },
             shipyard_bays: 2,
-            labor_per_day_per_bay: 40,
+            labor_per_day_per_bay: 30,
             rd_team_capacity: 3,
             rd_projects,
             unlocked_tags: BTreeSet::new(),
@@ -3297,5 +3297,518 @@ mod tests {
         assert!(r_rep.ok, "{}", r_rep.message);
 
         world.ledger.verify_invariants().unwrap();
+    }
+
+    /// True zero-cheat, public-`SeatView`-only 24-month Company playthrough with AI Lord active:
+    /// - Starts strictly from Day 0 (`5000` cash, default starting stocks, ZERO stock seeding, ZERO peeking at `true_*`!)
+    /// - Reads ONLY `project_seat_view(&world, &corp)` to make every decision (science budgets, prototype design,
+    ///   bench testing, reading public `estimated_sweet_spot_bp` + `tuning_hint` to iterate -> Certify -> Patent,
+    ///   mounting the certified component into a slot-engineered blueprint, L1+L2 workshop manufacturing,
+    ///   buying scarce inputs on the cheaper domestic/intl market, building Prototype Sea Trial + Series hulls,
+    ///   bidding/delivering real AI Lord RFQs, and collecting patent royalties).
+    #[test]
+    fn zero_cheat_24_month_public_seatview_company_closure() {
+        use crate::v2::projection::project_seat_view;
+        use crate::v2::types::{
+            BlueprintSlotInstallV2, ComponentCategory, ComponentDevStage, MaterialFamily,
+            PatentPolicy, PhysicsDomain,
+        };
+
+        let spec = GalaxySpec {
+            map_seed: "true_closure_24m_seed".into(),
+            system_count: 36,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_closure_24m".into(),
+            &spec,
+            "星穹皇室".into(),
+            "实测闭环重工".into(),
+            true,  // AI Lord plays actively!
+            false, // Corp controlled purely by our public-SeatView human-equivalent driver!
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let corp = Seat::Corp {
+            corp_id: world.player_corp_id.clone(),
+        };
+        let mut seq = 1u64;
+        let mut send = |w: &mut WorldV2, cmd: SeatCommand| -> CommandReceipt {
+            let s = seq;
+            seq += 1;
+            apply_command(
+                w,
+                &CommandEnvelope {
+                    room_id: "room_closure_24m".into(),
+                    server_seq: s,
+                    seat: corp.clone(),
+                    nonce: s,
+                    target_day: None,
+                    cmd,
+                },
+            )
+        };
+
+        let mut custom_comp_id: Option<String> = None;
+        let mut custom_bp_id: Option<String> = None;
+        let mut component_patented = false;
+        let mut platform_patented = false;
+        let mut min_cash_raw: i64 = i64::MAX;
+        let mut ever_distressed = false;
+        let mut ever_wages_unpaid = false;
+        let mut bench_tests_started = 0u32;
+        let mut rfq_quotes_sent = 0u32;
+        let mut l2_jobs_queued = 0u32;
+        let mut ships_started = 0u32;
+
+        // Day 0: Configure science budgets (moderate sustainable pace) & design a custom Thruster prototype
+        let r0 = send(
+            &mut world,
+            SeatCommand::ConfigureScienceBudgets {
+                basic_monthly_budget: Milli::from_int(140),
+                materials_monthly_budget: Milli::from_int(120),
+                physics_weights_bp: [5_500, 1_500, 1_500, 1_500],
+                materials_weights_bp: [2_500, 3_500, 2_500, 1_500],
+            },
+        );
+        assert!(r0.ok, "Day 0 science config failed: {}", r0.message);
+
+        let r1 = send(
+            &mut world,
+            SeatCommand::DesignComponentPrototype {
+                name: "青鸾-I 磁等离子体引擎".into(),
+                category: ComponentCategory::Thruster,
+                subtype: "plasma_pinch".into(),
+                material_family: MaterialFamily::Superalloy,
+                process_id: "proc_standard".into(),
+                intensity_bp: 5_200,
+                tuning_bp: 5_400,
+            },
+        );
+        assert!(r1.ok, "Day 0 prototype design failed: {}", r1.message);
+
+        let weights = V2AiWeights::default();
+        for day in 0..(24 * DAYS_PER_MONTH_V2) {
+            let v = project_seat_view(&world, &corp);
+            let cash = v.corp.cash.unwrap_or(Milli::ZERO);
+            if cash.raw() < min_cash_raw {
+                min_cash_raw = cash.raw();
+            }
+            if v.corp.receivership_active {
+                ever_distressed = true;
+            }
+            if v.corp.wages_payable.unwrap_or(Milli::ZERO).raw() > 0 {
+                ever_wages_unpaid = true;
+            }
+
+            // Read ONLY public `v.corp.science` to drive Prototype -> Bench Test -> Iterate -> Certify -> Patent!
+            if let Some(sci) = v.corp.science.as_ref() {
+                if custom_comp_id.is_none() {
+                    custom_comp_id = sci
+                        .components
+                        .iter()
+                        .find(|c| !c.is_baseline_gen0)
+                        .map(|c| c.id.clone());
+                }
+
+                if let Some(ref cid) = custom_comp_id {
+                    if let Some(comp) = sci.components.iter().find(|c| &c.id == cid) {
+                        let law_est = sci
+                            .physics_laws
+                            .iter()
+                            .find(|l| l.domain == PhysicsDomain::Magnetoplasma)
+                            .map(|l| l.estimated_sweet_spot_bp)
+                            .unwrap_or(6_200);
+                        let safe_inten = sci
+                            .materials
+                            .iter()
+                            .find(|m| m.family == comp.material_family)
+                            .map(|m| m.estimated_safe_intensity_bp)
+                            .unwrap_or(5_600);
+
+                        match comp.stage {
+                            ComponentDevStage::Draft => {
+                                if cash.raw() > 600_000 {
+                                    let r = send(
+                                        &mut world,
+                                        SeatCommand::RunComponentBenchTest {
+                                            design_id: cid.clone(),
+                                        },
+                                    );
+                                    if r.ok {
+                                        bench_tests_started += 1;
+                                    }
+                                }
+                            }
+                            ComponentDevStage::NeedsIteration => {
+                                // Pure public-hint steering: read ONLY `last_report.tuning_hint` & `stress_margin_bp`!
+                                let mut next_inten = comp.intensity_bp;
+                                let mut next_tune = law_est.clamp(4_000, 8_800) as u16;
+                                if let Some(rep) = comp.last_report.as_ref() {
+                                    if rep.stress_margin_bp < 0 {
+                                        next_inten = ((comp.intensity_bp as i64)
+                                            + rep.stress_margin_bp
+                                            - 250)
+                                            .clamp(3_500, safe_inten)
+                                            as u16;
+                                    } else if comp.intensity_bp < (safe_inten - 300) as u16 {
+                                        next_inten = (safe_inten - 300).clamp(4_500, 8_200) as u16;
+                                    }
+                                    if rep.tuning_hint.contains("上调") {
+                                        next_tune = (comp.tuning_bp as i64 + 650).clamp(4_000, 9_000) as u16;
+                                    } else if rep.tuning_hint.contains("下调") {
+                                        next_tune = (comp.tuning_bp as i64 - 650).clamp(4_000, 9_000) as u16;
+                                    }
+                                }
+                                let r_it = send(
+                                    &mut world,
+                                    SeatCommand::IterateComponentPrototype {
+                                        design_id: cid.clone(),
+                                        intensity_bp: next_inten,
+                                        tuning_bp: next_tune,
+                                        material_family: None,
+                                        process_id: None,
+                                    },
+                                );
+                                if r_it.ok {
+                                    let r_bt = send(
+                                        &mut world,
+                                        SeatCommand::RunComponentBenchTest {
+                                            design_id: cid.clone(),
+                                        },
+                                    );
+                                    if r_bt.ok {
+                                        bench_tests_started += 1;
+                                    }
+                                }
+                            }
+                            ComponentDevStage::Certified => {
+                                if !component_patented && cash.raw() > 800_000 {
+                                    let r_p = send(
+                                        &mut world,
+                                        SeatCommand::RegisterPatent {
+                                            target_kind: "component".into(),
+                                            target_id: cid.clone(),
+                                            policy: PatentPolicy::OpenLicense,
+                                        },
+                                    );
+                                    if r_p.ok {
+                                        component_patented = true;
+                                    }
+                                }
+                                // Save modular slot-engineered Corvette mounting our newly Certified Thruster!
+                                if custom_bp_id.is_none() {
+                                    let slots = vec![
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "stern_1".into(),
+                                            component_id: cid.clone(),
+                                        },
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "core_1".into(),
+                                            component_id: "comp_gen0_reactor".into(),
+                                        },
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "bridge_1".into(),
+                                            component_id: "comp_gen0_auto_cic".into(),
+                                        },
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "util_1".into(),
+                                            component_id: "comp_gen0_fuel".into(),
+                                        },
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "ext_1".into(),
+                                            component_id: "comp_gen0_radiator".into(),
+                                        },
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "ext_2".into(),
+                                            component_id: "comp_gen0_armor".into(),
+                                        },
+                                        BlueprintSlotInstallV2 {
+                                            slot_id: "hp_1".into(),
+                                            component_id: "comp_gen0_railgun".into(),
+                                        },
+                                    ];
+                                    let r_bp = send(
+                                        &mut world,
+                                        SeatCommand::SaveBlueprint {
+                                            name: "青鸾改模块化护卫舰".into(),
+                                            hull_class: HullClass::Corvette,
+                                            thruster_tier: 1,
+                                            armor_tier: 1,
+                                            weapon_tier: 1,
+                                            automation_tier: 1,
+                                            process_id: "proc_standard".into(),
+                                            slots: Some(slots),
+                                        },
+                                    );
+                                    assert!(r_bp.ok, "Custom slot BP failed: {}", r_bp.message);
+                                    let v2 = project_seat_view(&world, &corp);
+                                    custom_bp_id = v2
+                                        .corp
+                                        .blueprints
+                                        .iter()
+                                        .find(|b| b.name == "青鸾改模块化护卫舰")
+                                        .map(|b| b.id.clone());
+                                }
+                            }
+                            ComponentDevStage::BenchTesting { .. } => {}
+                        }
+                    }
+                }
+            }
+
+            // Quote any open AI Lord RFQ that matches one of our blueprints
+            for rfq in &v.contracts.tenders {
+                if rfq.status == crate::v2::types::RfqStatus::Open && rfq.corp_quote_unit_price.is_none() {
+                    if let Some(bp) = v.corp.blueprints.iter().find(|b| {
+                        b.hull_class == rfq.hull_class
+                            && b.armor_milli >= rfq.min_armor_milli
+                            && b.firepower_milli >= rfq.min_firepower_milli
+                            && b.delta_v_milli >= rfq.min_delta_v_milli
+                            && b.crew_nominal <= rfq.max_crew_nominal
+                    }) {
+                        let est = bp.estimated_cost.unwrap_or(Milli::from_int(700));
+                        let quote = est.mul_bp(12_800).min(rfq.price_cap_per_ship);
+                        if quote.raw() >= est.raw() {
+                            let r_q = send(
+                                &mut world,
+                                SeatCommand::SubmitRfqQuote {
+                                    contract_id: rfq.id.clone(),
+                                    blueprint_id: bp.id.clone(),
+                                    unit_price: quote,
+                                },
+                            );
+                            if r_q.ok {
+                                rfq_quotes_sent += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Keep HQ warehouse stocked via Workshop refining (L1 + L2 custom component) & Market replenishment
+            let hq_tag = format!("system:{}", v.corp.hq_system_id);
+            let hq_stock = |item: &str| -> Milli {
+                v.corp
+                    .stocks
+                    .iter()
+                    .filter(|s| {
+                        s.location_label == hq_tag
+                            && s.item_id == item
+                            && s.process_id.is_none()
+                            && s.lien_contract_id.is_none()
+                    })
+                    .fold(Milli::ZERO, |acc, s| acc + s.quantity)
+            };
+
+            // Buy raw / critical inputs when low on the cheaper market (zero embargo violation)
+            if day % 5 == 0 && cash.raw() > 900_000 {
+                for (res, target_int) in [
+                    ("minerals", 100),
+                    ("energy", 90),
+                    ("alloys", 70),
+                    ("composites", 45),
+                    ("armor_plate", 35),
+                    ("superconductors", 30),
+                ] {
+                    let have = hq_stock(res);
+                    if have.raw() < target_int * 1_000 {
+                        let need = ((target_int * 1_000 - have.raw()) / 1_000).clamp(10, 45);
+                        let mrow = v.markets.rows.iter().find(|r| r.resource_id == res);
+                        let use_intl = mrow.is_some_and(|r| {
+                            !r.import_embargo
+                                && r.corp_landed_import_price.raw() < r.domestic_price.raw()
+                        });
+                        let _ = send(
+                            &mut world,
+                            SeatCommand::MarketTrade {
+                                market: if use_intl { "international" } else { "domestic" }.into(),
+                                side: "buy".into(),
+                                resource_id: res.into(),
+                                quantity: Milli::from_int(need),
+                            },
+                        );
+                    }
+                }
+            }
+
+            // Keep L1 Foundry + L2 Subsystem Line humming in parallel!
+            let active_ws: std::collections::BTreeSet<&str> = v
+                .corp
+                .factory_jobs
+                .iter()
+                .map(|j| j.workshop_id.as_str())
+                .collect();
+            if !active_ws.contains("foundry") && hq_stock("minerals").raw() >= 25_000 && hq_stock("energy").raw() >= 15_000 {
+                let _ = send(
+                    &mut world,
+                    SeatCommand::QueueFactory {
+                        item_id: "alloys".into(),
+                        quantity: 8,
+                        process_id: None,
+                    },
+                );
+            }
+            if !active_ws.contains("subsystem_line") {
+                if let Some(ref cid) = custom_comp_id {
+                    if v.corp.science.as_ref().is_some_and(|s| {
+                        s.components
+                            .iter()
+                            .any(|c| &c.id == cid && c.stage == ComponentDevStage::Certified)
+                    }) {
+                        let r_l2 = send(
+                            &mut world,
+                            SeatCommand::QueueFactory {
+                                item_id: cid.clone(),
+                                quantity: 2,
+                                process_id: None,
+                            },
+                        );
+                        if r_l2.ok {
+                            l2_jobs_queued += 1;
+                        }
+                    }
+                }
+            }
+
+            // Keep drydock bays continuously productive: first fulfill won State RFQs, otherwise build custom Corvette / commercial export!
+            if (v.corp.shipyard_jobs.len() as u32) < v.corp.shipyard_bays {
+                let mut launched = false;
+                for pc in &v.contracts.procurements {
+                    if pc.seller_is_player_corp && pc.status == crate::v2::types::ProcurementStatus::Active {
+                        if let Some(lot) = pc.lots.iter().find(|l| l.status == crate::v2::types::DeliveryLotStatus::Queued) {
+                            if let Some(bp_id) = pc.blueprint_id.clone() {
+                                let r_b = send(
+                                    &mut world,
+                                    SeatCommand::StartShipBuild {
+                                        blueprint_id: bp_id,
+                                        contract_id: Some(pc.id.clone()),
+                                        lot_id: Some(lot.lot_id.clone()),
+                                        house_deal_id: None,
+                                        deployment_mode: Some("contract".into()),
+                                    },
+                                );
+                                if r_b.ok {
+                                    ships_started += 1;
+                                    launched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !launched {
+                    let bp_pick = custom_bp_id
+                        .clone()
+                        .unwrap_or_else(|| "bp_corvette_mk1".to_string());
+                    let r_b = send(
+                        &mut world,
+                        SeatCommand::StartShipBuild {
+                            blueprint_id: bp_pick,
+                            contract_id: None,
+                            lot_id: None,
+                            house_deal_id: None,
+                            deployment_mode: Some("export".into()),
+                        },
+                    );
+                    if r_b.ok {
+                        ships_started += 1;
+                    }
+                }
+            }
+
+            // File ship_platform patent once our custom Corvette finishes its Prototype Sea Trial!
+            if !platform_patented {
+                if let Some(ref bpid) = custom_bp_id {
+                    if v.corp
+                        .blueprints
+                        .iter()
+                        .any(|b| &b.id == bpid && b.prototype_tested && b.built_count >= 1)
+                        && cash.raw() > 800_000
+                    {
+                        let r_sp = send(
+                            &mut world,
+                            SeatCommand::RegisterPatent {
+                                target_kind: "ship_platform".into(),
+                                target_id: bpid.clone(),
+                                policy: PatentPolicy::OpenLicense,
+                            },
+                        );
+                        if r_sp.ok {
+                            platform_patented = true;
+                        }
+                    }
+                }
+            }
+
+            step_day_v2(&mut world, &weights).unwrap();
+
+            if (day + 1) % (6 * DAYS_PER_MONTH_V2) == 0 {
+                let vf = project_seat_view(&world, &corp);
+                let sci = vf.corp.science.as_ref().unwrap();
+                let mag_fit = sci
+                    .physics_laws
+                    .iter()
+                    .find(|l| l.domain == PhysicsDomain::Magnetoplasma)
+                    .map(|l| l.fit_precision_bp)
+                    .unwrap_or(0);
+                let roy_total: i64 = sci
+                    .patents
+                    .iter()
+                    .map(|p| p.total_royalties_earned.raw())
+                    .sum();
+                eprintln!(
+                    "[24m Zero-Cheat Closure M{:02}] cash={:.1} deliv={} patents={} royalties={:.1} mag_fit={:.1}% wages_due={:.1} distress={}",
+                    (day + 1) / DAYS_PER_MONTH_V2,
+                    vf.corp.cash.unwrap_or(Milli::ZERO).to_f64(),
+                    vf.corp.total_deliveries,
+                    vf.corp.patent_count,
+                    Milli(roy_total).to_f64(),
+                    mag_fit as f64 / 100.0,
+                    vf.corp.wages_payable.unwrap_or(Milli::ZERO).to_f64(),
+                    vf.corp.receivership_active,
+                );
+            }
+        }
+
+        let v_end = project_seat_view(&world, &corp);
+        let sci_end = v_end.corp.science.as_ref().unwrap();
+        let royalties_total: i64 = sci_end
+            .patents
+            .iter()
+            .map(|p| p.total_royalties_earned.raw())
+            .sum();
+        let custom_bp_end = custom_bp_id
+            .as_ref()
+            .and_then(|id| v_end.corp.blueprints.iter().find(|b| &b.id == id));
+
+        eprintln!(
+            "[24m SUMMARY] end_cash={:.1} min_cash={:.1} deliveries={} ships_started={} l2_jobs={} bench_tests={} rfq_quotes={} comp_pat={} plat_pat={} royalties={:.1} custom_bp_built={} maturity_bp={} ever_wages_unpaid={} ever_distressed={}",
+            v_end.corp.cash.unwrap_or(Milli::ZERO).to_f64(),
+            Milli(min_cash_raw).to_f64(),
+            v_end.corp.total_deliveries,
+            ships_started,
+            l2_jobs_queued,
+            bench_tests_started,
+            rfq_quotes_sent,
+            component_patented,
+            platform_patented,
+            Milli(royalties_total).to_f64(),
+            custom_bp_end.map(|b| b.built_count).unwrap_or(0),
+            custom_bp_end.map(|b| b.maturity_bp).unwrap_or(0),
+            ever_wages_unpaid,
+            ever_distressed,
+        );
+
+        world.ledger.verify_invariants().unwrap();
+        assert!(component_patented, "Custom component should certify & patent purely from public hints");
+        assert!(platform_patented, "Custom slot-engineered ship platform should complete sea trial & patent");
+        assert!(l2_jobs_queued >= 1, "L2 subsystem workshop should produce custom component pre-stocks");
+        assert!(royalties_total > 0, "Open-license patents should pay real monthly royalties");
+        assert!(v_end.corp.total_deliveries >= 15, "Shipyard should maintain steady series production");
+        assert!(!ever_distressed, "Healthy zero-cheat player company must NOT fall into receivership!");
+        assert!(!ever_wages_unpaid, "Healthy zero-cheat player company must NOT miss payroll!");
     }
 }

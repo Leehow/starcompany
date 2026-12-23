@@ -1449,7 +1449,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 c.monthly_cogs_acc,
                 c.monthly_rd_acc,
                 c.shipyard_bays,
-                c.rd_team_capacity,
+                c.rd_projects.iter().map(|p| p.assigned_teams).sum::<u32>(),
                 c.wages_payable,
                 c.overtime_shift,
                 extra_w,
@@ -1461,8 +1461,10 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let pol_acc = AccountId::Polity(host_pid.clone());
 
         // Fixed monthly payroll + facility overhead (+45% overtime shift multiplier when active!)
-        let base_opex =
-            Milli::from_int((bays.max(1) as i64) * 180 + (rd_teams as i64) * 60 + extra_workshop_lvls * 40 + 120);
+        // Only active legacy R&D teams incur legacy payroll; V2.2 Science budgets settle in `corp_science`.
+        let base_opex = Milli::from_int(
+            (bays.max(1) as i64) * 160 + (rd_teams as i64) * 60 + extra_workshop_lvls * 40 + 100,
+        );
         let monthly_fixed_opex = if overtime {
             base_opex.mul_bp(14_500)
         } else {

@@ -65,11 +65,60 @@
   line-height: 1.48;
 }
 
-/* Physics Law Regression Curve Cards */
+/* Physics Law Regression Curve Cards (clean 2x2 symmetric grid on desktop) */
 .v2-law-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+@media (max-width: 860px) {
+  .v2-law-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* High-Contrast Corporate Strategic Doctrine Cards */
+.v2-doctrine-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(9, 20, 34, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.v2-doctrine-card:hover {
+  border-color: rgba(56, 189, 248, 0.6);
+  background: rgba(12, 32, 54, 0.92);
+}
+
+.v2-doctrine-card.is-active {
+  background: linear-gradient(135deg, rgba(14, 116, 144, 0.48), rgba(8, 51, 82, 0.86));
+  border-color: #38bdf8;
+  box-shadow: inset 0 0 0 1px rgba(125, 211, 252, 0.35), 0 0 14px rgba(56, 189, 248, 0.22);
+  color: #f8fafc;
+}
+
+.v2-doctrine-card small {
+  font-weight: 400;
+  color: #cbd5e1;
+  font-size: 11px;
+  margin-top: 3px;
+  line-height: 1.38;
+}
+
+.v2-doctrine-card.is-active small {
+  color: #e0f2fe;
+}
+
+[data-role="corp"] .v2-stage {
+  padding-bottom: 116px;
 }
 
 .v2-law-card {
