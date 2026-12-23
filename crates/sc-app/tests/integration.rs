@@ -1223,3 +1223,174 @@ fn consumption_fiscal_monetary_and_ten_year_peacetime_flywheel() {
         "iron_bastion wartime crowding-out ({bastion_crowding:.1}%) must clearly exceed frontier_trade ({frontier_crowding:.1}%)"
     );
 }
+
+#[test]
+fn playtest_custom_name_fleet_reroute_and_delivery_sync() {
+    let root = repo_root();
+    let app = AppService::new_in_memory(root.join("data"), root.join("scripts")).unwrap();
+
+    // 1. Custom company name persists in state and saves.list
+    let created = app
+        .dispatch(
+            "saves.new",
+            json!({
+                "preset_id": "omni_star_corp",
+                "world_pack_id": "frontier_trade",
+                "company_name": "  晨星轨道重工集团  "
+            }),
+        )
+        .unwrap();
+    let sid = created["state"]["save_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["state"]["company_name"].as_str().unwrap(),
+        "晨星轨道重工集团"
+    );
+    let list = app.dispatch("saves.list", json!({})).unwrap();
+    assert_eq!(
+        list["saves"][0]["company_name"].as_str().unwrap(),
+        "晨星轨道重工集团"
+    );
+
+    // 2. Fleet dispatch from home -> belt, reroute while in transit -> forge_alpha, then halt at home
+    let moved = app
+        .dispatch(
+            "game.act",
+            json!({
+                "save_id": sid,
+                "action": { "type": "move_fleet", "fleet_id": "fleet_1", "destination": "belt" }
+            }),
+        )
+        .unwrap();
+    assert!(
+        !moved["state"]["industry"]["fleets"][0]["route"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "fleet should have active hyperlane route after dispatch"
+    );
+    let rerouted = app
+        .dispatch(
+            "game.act",
+            json!({
+                "save_id": sid,
+                "action": { "type": "move_fleet", "fleet_id": "fleet_1", "destination": "cinder_rift" }
+            }),
+        )
+        .unwrap();
+    let route_end = rerouted["state"]["industry"]["fleets"][0]["route"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(route_end, "cinder_rift");
+
+    let halted = app
+        .dispatch(
+            "game.act",
+            json!({
+                "save_id": sid,
+                "action": { "type": "move_fleet", "fleet_id": "fleet_1", "destination": "home" }
+            }),
+        )
+        .unwrap();
+    assert!(
+        halted["state"]["industry"]["fleets"][0]["route"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "targeting current system while in transit should cleanly cancel route"
+    );
+
+    // 3. Accept a mining contract, build it to delivery, verify contracts_active is cleared and contract_id is recorded
+    let mining_ctr_id = halted["state"]["ship_company"]["contracts_available"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["role"] == "mining")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bp_id = halted["state"]["ship_company"]["blueprints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["hull_id"] == "hull_utility")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    app.dispatch(
+        "game.act",
+        json!({ "save_id": sid, "action": { "type": "accept_contract", "contract_id": mining_ctr_id } }),
+    )
+    .unwrap();
+    app.dispatch(
+        "game.act",
+        json!({
+            "save_id": sid,
+            "action": {
+                "type": "start_shipyard_build",
+                "blueprint_id": bp_id,
+                "contract_id": mining_ctr_id,
+                "auto_procure": true
+            }
+        }),
+    )
+    .unwrap();
+
+    let mut delivered_state = json!({});
+    for _ in 0..30 {
+        let step = app
+            .dispatch(
+                "game.act",
+                json!({
+                    "save_id": sid,
+                    "action": { "type": "advance_days", "days": 5, "stop_on_delivery": true }
+                }),
+            )
+            .unwrap();
+        let st = step["state"].clone();
+        if st["auto_pause_reason"].as_str() == Some("event") {
+            let card = &st["events"]["pending"][0];
+            app.dispatch(
+                "game.act",
+                json!({
+                    "save_id": sid,
+                    "action": {
+                        "type": "resolve_event",
+                        "instance_id": card["instance_id"],
+                        "option_id": card["options"][0]["id"]
+                    }
+                }),
+            )
+            .unwrap();
+            continue;
+        }
+        if st["auto_pause_reason"].as_str() == Some("ship_delivered") {
+            delivered_state = st;
+            break;
+        }
+    }
+    assert!(
+        delivered_state["ship_company"]["contracts_active"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "delivered contract must be removed from contracts_active"
+    );
+    assert!(
+        delivered_state["ship_company"]["shipyard_builds"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "completed build must be removed from shipyard_builds"
+    );
+    assert_eq!(
+        delivered_state["ship_company"]["deliveries"][0]["contract_id"].as_str(),
+        Some(mining_ctr_id.as_str())
+    );
+}

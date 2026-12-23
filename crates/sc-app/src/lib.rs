@@ -90,6 +90,8 @@ struct NewSaveArg {
     preset_id: String,
     #[serde(default)]
     world_pack_id: Option<String>,
+    #[serde(default)]
+    company_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,7 +229,14 @@ impl AppService {
                 let arg: NewSaveArg = parse_params(params)?;
                 let pack_id = arg.world_pack_id.as_deref().unwrap_or("frontier_trade");
                 let lua = self.lua.lock().unwrap();
-                let state = new_game_with_world_pack(&self.rules, &*lua, &arg.preset_id, pack_id)?;
+                let mut state =
+                    new_game_with_world_pack(&self.rules, &*lua, &arg.preset_id, pack_id)?;
+                if let Some(raw_name) = arg.company_name {
+                    let trimmed = raw_name.trim();
+                    if !trimmed.is_empty() {
+                        state.company_name = trimmed.chars().take(40).collect();
+                    }
+                }
                 let mut storage = self.storage.lock().unwrap();
                 storage.create_save(&state)?;
                 Ok(json!({ "state": state }))

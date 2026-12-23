@@ -836,7 +836,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     renderTerritoriesAndEmblems();
     renderHyperlanes();
 
-    // Active Fleet Transit Routes
+    // Active Fleet Transit Routes + Destination Beacons
     routesLayer.replaceChildren();
     for (const f of fleets) {
       if (!f.route?.length) continue;
@@ -848,10 +848,32 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
           x2: pts[i + 1].x,
           y2: pts[i + 1].y,
           stroke: '#38bdf8',
-          'stroke-width': 2.6,
+          'stroke-width': 2.8,
           'stroke-dasharray': '7 5',
           class: 'sm-fleet-route',
         }, routesLayer);
+      }
+      const dest = pts[pts.length - 1];
+      if (dest) {
+        svgEl('circle', {
+          cx: dest.x,
+          cy: dest.y,
+          r: 22,
+          fill: 'none',
+          stroke: '#38bdf8',
+          'stroke-width': 2,
+          'stroke-dasharray': '4 3',
+          class: 'sm-fleet-route',
+        }, routesLayer);
+        const tag = svgEl('text', {
+          x: dest.x,
+          y: dest.y - 26,
+          'text-anchor': 'middle',
+          fill: '#7dd3fc',
+          'font-size': 9.8,
+          'font-weight': 700,
+        }, routesLayer);
+        tag.textContent = `🚀 ${f.name} · 剩${f.route.length}跳`;
       }
     }
 
@@ -1166,6 +1188,44 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     applyLayerVisibility();
   }
 
+  function findRoute(fromId, toId) {
+    if (!fromId || !toId || fromId === toId) return [];
+    const queue = [[fromId]];
+    const visited = new Set([fromId]);
+    while (queue.length) {
+      const path = queue.shift();
+      const cur = path[path.length - 1];
+      const neighbors = sysById[cur]?.neighbors || [];
+      for (const nb of neighbors) {
+        if (visited.has(nb)) continue;
+        const next = [...path, nb];
+        if (nb === toId) return next.slice(1);
+        visited.add(nb);
+        queue.push(next);
+      }
+    }
+    return null;
+  }
+
+  function buildFleetDestinationSelect(fleet, excludeId = null) {
+    const sel = document.createElement('select');
+    const candidates = systems
+      .filter((sys) => sys.id !== fleet.system && sys.id !== excludeId)
+      .map((sys) => ({ sys, route: findRoute(fleet.system, sys.id) }))
+      .filter((x) => Array.isArray(x.route) && x.route.length > 0)
+      .sort((a, b) => a.route.length - b.route.length || a.sys.name.localeCompare(b.sys.name, 'zh-CN'));
+
+    for (const item of candidates) {
+      const opt = new Option(`${item.sys.name}（${item.route.length} 跳）`, item.sys.id);
+      sel.add(opt);
+    }
+    const curTarget = fleet.route?.length ? fleet.route[fleet.route.length - 1] : null;
+    if (curTarget && candidates.some((x) => x.sys.id === curTarget)) {
+      sel.value = curTarget;
+    }
+    return sel;
+  }
+
   function renderIntelPanel() {
     intel.replaceChildren();
     const sc = state?.ship_company || {};
@@ -1200,6 +1260,60 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     intel.append(tabs);
 
     if (intelMode === 'overview') {
+      // Top-level Quick Fleet Dispatch Panel (always accessible right from Star Map overview)
+      const fleetOverviewCard = el('div', null, 'sm-intel-card sm-fleet-card');
+      fleetOverviewCard.append(
+        el('h3', `🚀 己方舰队亚空间调度（${fleets.length} 支编队）`),
+        el('small', '选择目标星系即可直接起航或中途改道；编队每月 1 日沿青色虚线推进 1 跳。')
+      );
+      if (!fleets.length) {
+        fleetOverviewCard.append(el('small', '当前无现役编队，可在「基建与舰队」建造护卫舰编队。'));
+      } else {
+        for (const f of fleets) {
+          const item = el('div', null, 'sm-fleet-item');
+          const curSys = sysById[f.system];
+          const inTransit = Boolean(f.route?.length);
+          const routeText = inTransit
+            ? `航行中：${f.route.map((id) => sysById[id]?.name || id).join(' → ')}（剩 ${f.route.length} 跳）`
+            : `驻留待命中`;
+          const head = el('div', null, 'row');
+          head.append(
+            el('strong', `${f.name}（${f.ships} 艘）`),
+            (() => {
+              const locBtn = el('button', `📍 ${curSys?.name || f.system}`, 'sm-neighbor-btn');
+              locBtn.type = 'button';
+              locBtn.onclick = () => focusSystem(f.system, 1.35);
+              return locBtn;
+            })()
+          );
+          item.append(head, el('small', routeText, inTransit ? 'pos' : ''));
+          if (callbacks.onDispatchFleet) {
+            const row = el('div', null, 'sm-fleet-dispatch-row');
+            const sel = buildFleetDestinationSelect(f);
+            const goBtn = el('button', inTransit ? '🔄 改道起航' : '🚀 派遣出航', 'cyan');
+            goBtn.type = 'button';
+            goBtn.disabled = !sel.options.length;
+            goBtn.onclick = () => {
+              const destId = sel.value;
+              const destName = sysById[destId]?.name || destId;
+              callbacks.onDispatchFleet(f.id, destId, destName, inTransit ? 'reroute' : 'dispatch');
+            };
+            row.append(sel, goBtn);
+            if (inTransit) {
+              const stopBtn = el('button', '⏹ 待命');
+              stopBtn.type = 'button';
+              stopBtn.title = '取消航线并留在当前星系';
+              stopBtn.onclick = () =>
+                callbacks.onDispatchFleet(f.id, f.system, curSys?.name || f.system, 'cancel');
+              row.append(stopBtn);
+            }
+            item.append(row);
+          }
+          fleetOverviewCard.append(item);
+        }
+      }
+      intel.append(fleetOverviewCard);
+
       const polCard = el('div', null, 'sm-intel-card');
       polCard.append(el('h3', `战锤星区势力版图（${polities.length} 势力 · ${systems.length} 星系）`));
       for (const p of polities) {
@@ -1326,6 +1440,85 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     headCard.append(nbRow);
     intel.append(headCard);
 
+    // Prominent Fleet Deployment & Hyperlane Dispatch Card (always visible at top of selected system!)
+    const flCard = el('div', null, 'sm-intel-card sm-fleet-card');
+    flCard.append(el('h3', `🚀 舰队部署与亚空间调度（本星系驻留 ${sysFleets.length} 支）`));
+    if (sysFleets.length) {
+      for (const f of sysFleets) {
+        const item = el('div', null, 'sm-fleet-item');
+        const inTransit = Boolean(f.route?.length);
+        const routeStr = inTransit
+          ? `航向：${f.route.map((id) => sysById[id]?.name || id).join(' → ')}（剩 ${f.route.length} 跳）`
+          : '驻留待命中';
+        item.append(
+          el('strong', `${f.name}（${f.ships} 艘）`),
+          document.createElement('br'),
+          el('small', routeStr, inTransit ? 'pos' : '')
+        );
+        if (callbacks.onDispatchFleet) {
+          const outRow = el('div', null, 'sm-fleet-dispatch-row');
+          const destSel = buildFleetDestinationSelect(f);
+          const launchBtn = el('button', inTransit ? '🔄 改道起航' : '🚀 从此派遣', 'primary');
+          launchBtn.type = 'button';
+          launchBtn.disabled = !destSel.options.length;
+          launchBtn.onclick = () => {
+            const destId = destSel.value;
+            const destName = sysById[destId]?.name || destId;
+            callbacks.onDispatchFleet(f.id, destId, destName, inTransit ? 'reroute' : 'dispatch');
+          };
+          outRow.append(destSel, launchBtn);
+          if (inTransit) {
+            const haltBtn = el('button', '⏹ 取消航线');
+            haltBtn.type = 'button';
+            haltBtn.onclick = () => callbacks.onDispatchFleet(f.id, s.id, s.name, 'cancel');
+            outRow.append(haltBtn);
+          }
+          item.append(outRow);
+        }
+        flCard.append(item);
+      }
+    } else {
+      flCard.append(el('small', '当前星系无己方常驻编队，可从下方直接调度其他星系的编队前来。'));
+    }
+
+    const otherFleets = fleets.filter((f) => f.system !== s.id);
+    if (otherFleets.length && callbacks.onDispatchFleet) {
+      const inWrap = el('div', null, 'sm-fleet-item');
+      inWrap.append(el('small', `调派编队前往「${s.name}」：`));
+      const dispatchRow = el('div', null, 'sm-fleet-dispatch-row');
+      const sel = document.createElement('select');
+      for (const f of otherFleets) {
+        const rt = findRoute(f.system, s.id);
+        const hops = rt ? `${rt.length} 跳` : '不可达';
+        const statusTag = f.route?.length ? ' · 航行中可改道' : '';
+        sel.add(
+          new Option(
+            `${f.name}（现驻 ${sysById[f.system]?.name || f.system} · ${hops}${statusTag}）`,
+            f.id
+          )
+        );
+      }
+      const goBtn = el('button', '🚀 派遣至此', 'primary');
+      goBtn.type = 'button';
+      const syncBtnLabel = () => {
+        const chosen = otherFleets.find((x) => x.id === sel.value);
+        const rt = chosen ? findRoute(chosen.system, s.id) : null;
+        goBtn.disabled = !rt || !rt.length;
+        goBtn.textContent = chosen?.route?.length ? '🔄 改道至此' : '🚀 派遣至此';
+      };
+      sel.onchange = syncBtnLabel;
+      syncBtnLabel();
+      goBtn.onclick = () => {
+        const chosen = otherFleets.find((x) => x.id === sel.value);
+        const mode = chosen?.route?.length ? 'reroute' : 'dispatch';
+        callbacks.onDispatchFleet(sel.value, s.id, s.name, mode);
+      };
+      dispatchRow.append(sel, goBtn);
+      inWrap.append(dispatchRow);
+      flCard.append(inWrap);
+    }
+    intel.append(flCard);
+
     if (s.id === 'home') {
       const hqCard = el('div', null, 'sm-intel-card');
       hqCard.append(
@@ -1443,34 +1636,6 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
       eCard.append(goEco);
       intel.append(eCard);
     }
-
-    const flCard = el('div', null, 'sm-intel-card');
-    flCard.append(el('h3', `🚀 舰队部署与亚空间调度（驻留 ${sysFleets.length} 支）`));
-    if (sysFleets.length) {
-      for (const f of sysFleets) {
-        const routeStr = f.route?.length ? `航向：${f.route.map((id) => sysById[id]?.name || id).join(' → ')}` : '待命中';
-        flCard.append(el('small', `• ${f.name}（${f.ships} 艘）· ${routeStr}`), document.createElement('br'));
-      }
-    } else {
-      flCard.append(el('small', '当前星系无己方常驻编队。'));
-    }
-
-    const idleElsewhere = fleets.filter((f) => f.system !== s.id && !(f.route && f.route.length));
-    if (idleElsewhere.length && callbacks.onDispatchFleet) {
-      const dispatchRow = el('div', null, 'controls');
-      dispatchRow.style.marginTop = '8px';
-      const sel = document.createElement('select');
-      sel.style.flex = '1';
-      for (const f of idleElsewhere) {
-        sel.add(new Option(`${f.name}（现驻 ${sysById[f.system]?.name || f.system}）`, f.id));
-      }
-      const goBtn = el('button', '派遣至此', 'cyan');
-      goBtn.type = 'button';
-      goBtn.onclick = () => callbacks.onDispatchFleet(sel.value, s.id, s.name);
-      dispatchRow.append(sel, goBtn);
-      flCard.append(dispatchRow);
-    }
-    intel.append(flCard);
   }
 
   const ac = new AbortController();

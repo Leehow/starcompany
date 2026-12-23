@@ -179,6 +179,8 @@ pub struct NpcCompanyState {
 pub struct DeliveryRecord {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub contract_id: Option<String>,
     pub date: String,
     pub contract_title: String,
     pub faction_name: String,
@@ -2166,6 +2168,7 @@ pub fn advance_day(
                     .position(|c| c.id == cid)
                 {
                     let contract = state.ship_company.contracts_active.remove(pos);
+                    state.ship_company.contracts_active.retain(|c| c.id != cid);
                     let reward_milli = Milli::from_f64(contract.reward_trade);
                     let cap = state
                         .capacity
@@ -2254,6 +2257,7 @@ pub fn advance_day(
                     );
                     state.ship_company.deliveries.push(DeliveryRecord {
                         id: format!("del_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        contract_id: Some(cid),
                         date,
                         contract_title: contract.title,
                         faction_name: contract.faction_name,
@@ -2294,6 +2298,7 @@ pub fn advance_day(
                 );
                 state.ship_company.deliveries.push(DeliveryRecord {
                     id: format!("del_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    contract_id: None,
                     date,
                     contract_title: "内部原型下水试航".into(),
                     faction_name: state.company_name.clone(),

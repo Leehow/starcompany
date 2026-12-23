@@ -226,6 +226,17 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
   let benchmarkRunning = false;
   let sceneCtrl = null;
   let evalCacheByBp = new Map(); // blueprint_id -> eval response for active contract assignment preview
+  const contractRenderToken = new WeakMap();
+  let lastFactoryContractSig = '';
+  let lastBoardContractSig = '';
+
+  function contractStructuralSignature(sc) {
+    if (!sc) return '';
+    const active = (sc.contracts_active || []).map((c) => c.id).join(',');
+    const builds = (sc.shipyard_builds || []).map((b) => `${b.id}:${b.contract_id || ''}`).join(',');
+    const delivs = (sc.deliveries || []).map((d) => `${d.id}:${d.contract_id || ''}`).join(',');
+    return `${active}|${builds}|${delivs}`;
+  }
 
   function cloneBlueprint(bp) {
     return JSON.parse(JSON.stringify(bp));
@@ -665,20 +676,31 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
     const state = getState();
     if (!host || !state) return;
     const sc = state.ship_company;
+    const token = (contractRenderToken.get(host) || 0) + 1;
+    contractRenderToken.set(host, token);
     host.replaceChildren();
 
-    if (!sc.contracts_active.length) {
+    const deliveredContractIds = new Set(
+      (sc.deliveries || []).map((d) => d.contract_id).filter(Boolean)
+    );
+    const activeContracts = (sc.contracts_active || []).filter(
+      (c) => !deliveredContractIds.has(c.id)
+    );
+    const deliveredOrders = [...(sc.deliveries || [])]
+      .filter((d) => Number(d.reward_trade || 0) > 0)
+      .reverse();
+
+    if (!activeContracts.length) {
       const empty = el('div');
       empty.append(
-        el('p', '当前没有待排产的已承接订单。'),
-        el('small', '请前往「订单与星区竞争」挑选高溢价订单，或直接在「蓝图设计院」启动原型机试航。')
+        el('p', '当前没有进行中的待排产或建造中订单。'),
+        el('small', '可前往「订单与星区竞争」承接新订单，或在「蓝图设计院」启动原型机试航。')
       );
       host.append(empty);
-      return;
     }
 
-    for (const ctr of sc.contracts_active) {
-      const inBuild = sc.shipyard_builds.some((b) => b.contract_id === ctr.id);
+    for (const ctr of activeContracts) {
+      const activeBuild = (sc.shipyard_builds || []).find((b) => b.contract_id === ctr.id);
       const box = el('div', null, 'item-row');
       box.style.alignItems = 'stretch';
       box.style.flexDirection = 'column';
@@ -686,14 +708,30 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       const top = el('div', null, 'row');
       const titleBox = el('div');
       const remDays = ctr.days_remaining ?? ctr.months_remaining * 30;
-      titleBox.append(
-        el('strong', `${ctr.title} · ${ctr.faction_name}`),
-        el('small', `报酬 ${fmt2(ctr.reward_trade)} 贸易信用 · 剩余期限 ${remDays} 天（${ctr.months_remaining} 月）· 违约罚金 ${fmt2(ctr.penalty_trade)}`)
+      const metaEl = el(
+        'small',
+        `报酬 ${fmt2(ctr.reward_trade)} 贸易信用 · 剩余期限 ${remDays} 天（${ctr.months_remaining} 月）· 违约罚金 ${fmt2(ctr.penalty_trade)}`
       );
+      metaEl.dataset.remContract = ctr.id;
+      titleBox.append(el('strong', `${ctr.title} · ${ctr.faction_name}`), metaEl);
       top.append(titleBox);
 
-      if (inBuild) {
-        top.append(el('span', '船坞建造中', 'badge emerald'));
+      if (activeBuild) {
+        const pct = Math.min(
+          100,
+          Math.round(
+            ((activeBuild.completed_labor_exact ?? activeBuild.completed_labor ?? 0) /
+              Math.max(1, activeBuild.total_labor || 1)) *
+              100
+          )
+        );
+        const stBadge = el(
+          'span',
+          `船坞建造中 · ${activeBuild.stage_name || '施工中'} (${pct}%)`,
+          'badge emerald'
+        );
+        stBadge.dataset.buildStatusContract = ctr.id;
+        top.append(stBadge);
         box.append(top);
         host.append(box);
         continue;
@@ -726,14 +764,18 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       const updateAssignPreview = async () => {
         const bp = sc.blueprints.find((b) => b.id === bpSel.value);
         if (!bp) return;
-        let ev = evalCacheByBp.get(`${state.save_id}:${state.months_elapsed}:${bp.id}:${state.resources.trade}:${JSON.stringify(sc.industrial_goods)}`);
+        const cacheKey = `${state.save_id}:${state.months_elapsed}:${bp.id}:${state.resources.trade}:${JSON.stringify(sc.industrial_goods)}`;
+        let ev = evalCacheByBp.get(cacheKey);
         if (!ev) {
           try {
             ev = await rpc('ship.evaluate', { save_id: state.save_id, blueprint: bp });
-            evalCacheByBp.set(`${state.save_id}:${state.months_elapsed}:${bp.id}:${state.resources.trade}:${JSON.stringify(sc.industrial_goods)}`, ev);
+            evalCacheByBp.set(cacheKey, ev);
           } catch {
             return;
           }
+        }
+        if (contractRenderToken.get(host) !== token || !host.contains(previewSlot)) {
+          return;
         }
         previewSlot.replaceChildren();
         const chk = ev.contract_checks?.[ctr.id];
@@ -787,6 +829,37 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       box.append(top, previewSlot);
       host.append(box);
       updateAssignPreview();
+    }
+
+    // Delivered customer contracts archive (unmistakable post-delivery status sync)
+    if (deliveredOrders.length) {
+      const archWrap = el('div');
+      archWrap.style.marginTop = '12px';
+      archWrap.style.paddingTop = '10px';
+      archWrap.style.borderTop = '1px dashed var(--rule)';
+      archWrap.append(
+        el('h3', `✅ 已交付订单归档（共 ${deliveredOrders.length} 笔）`)
+      );
+      for (const d of deliveredOrders.slice(0, 5)) {
+        const row = el('div', null, 'item-row');
+        const info = el('div', null, 'item-info');
+        info.append(
+          el('strong', `${d.contract_title} · ${d.faction_name}`),
+          el(
+            'small',
+            `${d.date} 交付「${d.blueprint_name}」· 回款 +${fmt2(d.reward_trade)} 信用 · 估算毛利 ${fmtSigned2(d.net_profit)}`
+          )
+        );
+        const right = el('div', null, 'controls');
+        right.append(el('span', '✅ 已交付', 'badge emerald'));
+        const viewBtn = el('button', '验收凭证');
+        viewBtn.type = 'button';
+        viewBtn.onclick = () => openDeliveryCeremony(d);
+        right.append(viewBtn);
+        row.append(info, right);
+        archWrap.append(row);
+      }
+      host.append(archWrap);
     }
   }
 
@@ -903,14 +976,42 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       }
     }
 
-    // During smooth daily playback, preserve dropdown selections in pending contracts unless major state changed
-    if (!isDailyTick) {
+    // Always re-render active contracts & gallery if contracts/builds/deliveries changed;
+    // on pure mid-build daily ticks, update remaining days & build % in place without disrupting selects.
+    const contractSig = contractStructuralSignature(sc);
+    const shouldRefreshContracts = !isDailyTick || contractSig !== lastFactoryContractSig;
+    if (shouldRefreshContracts) {
+      lastFactoryContractSig = contractSig;
       renderContractAssignmentList(document.getElementById('factoryActiveContracts'));
+    } else {
+      const facHost = document.getElementById('factoryActiveContracts');
+      if (facHost) {
+        for (const ctr of sc.contracts_active || []) {
+          const remEl = facHost.querySelector(`[data-rem-contract="${ctr.id}"]`);
+          if (remEl) {
+            const remDays = ctr.days_remaining ?? ctr.months_remaining * 30;
+            remEl.textContent = `报酬 ${fmt2(ctr.reward_trade)} 贸易信用 · 剩余期限 ${remDays} 天（${ctr.months_remaining} 月）· 违约罚金 ${fmt2(ctr.penalty_trade)}`;
+          }
+          const stEl = facHost.querySelector(`[data-build-status-contract="${ctr.id}"]`);
+          const activeBuild = (sc.shipyard_builds || []).find((b) => b.contract_id === ctr.id);
+          if (stEl && activeBuild) {
+            const pct = Math.min(
+              100,
+              Math.round(
+                ((activeBuild.completed_labor_exact ?? activeBuild.completed_labor ?? 0) /
+                  Math.max(1, activeBuild.total_labor || 1)) *
+                  100
+              )
+            );
+            stEl.textContent = `船坞建造中 · ${activeBuild.stage_name || '施工中'} (${pct}%)`;
+          }
+        }
+      }
     }
 
     // 4. Delivered ships showcase gallery
     const gallery = document.getElementById('deliveredGallery');
-    if (gallery && !isDailyTick) {
+    if (gallery && shouldRefreshContracts) {
       gallery.replaceChildren();
       const dels = [...(sc.deliveries || [])].reverse();
       if (!dels.length) {
@@ -1301,6 +1402,7 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
     }
 
     // Active contracts assignment panel in Contracts view too
+    lastBoardContractSig = contractStructuralSignature(sc);
     renderContractAssignmentList(document.getElementById('activeContractsList'));
 
     // Factions
@@ -1591,11 +1693,53 @@ export function createShipCompanyController({ getRules, getState, getClockInfo, 
       selectedSlotId = null;
       lastEval = null;
       evalCacheByBp.clear();
+      lastFactoryContractSig = '';
+      lastBoardContractSig = '';
+    },
+    syncTab(tab) {
+      if (tab === 'factory') {
+        renderFactoryView({ isDailyTick: false });
+      } else if (tab === 'contracts') {
+        renderContractsAndMarket();
+      } else if (tab === 'manufacturing') {
+        renderManufacturing({ isDailyTick: false });
+      } else if (tab === 'design') {
+        renderDesigner();
+      }
     },
     renderAll({ isDailyTick = false } = {}) {
       if (isDailyTick) {
         renderFactoryView({ isDailyTick: true });
         renderManufacturing({ isDailyTick: true });
+        const sc = getState()?.ship_company;
+        const sig = contractStructuralSignature(sc);
+        if (sig !== lastBoardContractSig) {
+          renderContractsAndMarket();
+        } else if (sc) {
+          const boardHost = document.getElementById('activeContractsList');
+          if (boardHost) {
+            for (const ctr of sc.contracts_active || []) {
+              const remEl = boardHost.querySelector(`[data-rem-contract="${ctr.id}"]`);
+              if (remEl) {
+                const remDays = ctr.days_remaining ?? ctr.months_remaining * 30;
+                remEl.textContent = `报酬 ${fmt2(ctr.reward_trade)} 贸易信用 · 剩余期限 ${remDays} 天（${ctr.months_remaining} 月）· 违约罚金 ${fmt2(ctr.penalty_trade)}`;
+              }
+              const stEl = boardHost.querySelector(`[data-build-status-contract="${ctr.id}"]`);
+              const activeBuild = (sc.shipyard_builds || []).find((b) => b.contract_id === ctr.id);
+              if (stEl && activeBuild) {
+                const pct = Math.min(
+                  100,
+                  Math.round(
+                    ((activeBuild.completed_labor_exact ?? activeBuild.completed_labor ?? 0) /
+                      Math.max(1, activeBuild.total_labor || 1)) *
+                      100
+                  )
+                );
+                stEl.textContent = `船坞建造中 · ${activeBuild.stage_name || '施工中'} (${pct}%)`;
+              }
+            }
+          }
+        }
         return;
       }
       evalCacheByBp.clear();

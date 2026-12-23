@@ -59,8 +59,14 @@
     </nav>
 
     <section class="center">
-      <div id="errorBanner" class="banner error" role="alert" hidden></div>
-      <div id="infoBanner" class="banner info" role="status" hidden></div>
+      <div id="errorBanner" class="banner error" role="alert" hidden>
+        <span class="banner-text" id="errorBannerText"></span>
+        <button type="button" class="banner-close" id="errorBannerClose" aria-label="关闭提示">✕</button>
+      </div>
+      <div id="infoBanner" class="banner info" role="status" hidden>
+        <span class="banner-text" id="infoBannerText"></span>
+        <button type="button" class="banner-close" id="infoBannerClose" aria-label="关闭提示">✕</button>
+      </div>
 
       <!-- 大厅 -->
       <section id="view-lobby">
@@ -71,10 +77,16 @@
         <div class="grid-2">
           <article class="card">
             <h2>创立新飞船公司</h2>
-            <label>选择公司预设
+            <label>选择公司预设（含初始母星、研发团队与快捷名称填充）
               <select id="presetSelect"></select>
             </label>
             <p id="presetDesc"></p>
+            <label style="margin-top:10px">自定义公司名称（可直接编辑，切换预设时自动快捷填充）
+              <div class="controls" style="align-items:center">
+                <input id="companyNameInput" type="text" maxlength="40" placeholder="输入自定义飞船公司名称（留空则沿用预设名）" style="flex:1;min-width:210px">
+                <button type="button" id="resetCompanyNameBtn" title="填入当前预设的默认公司名称">填入预设名</button>
+              </div>
+            </label>
             <label style="margin-top:10px">选择世界包（决定资源稀缺度、订单结构与飞船验收标准）
               <select id="worldPackSelect"></select>
             </label>
@@ -737,7 +749,10 @@
           <h1 id="ceremonyTitle" style="margin-top:8px"></h1>
           <small id="ceremonySub"></small>
         </div>
-        <button type="button" id="closeCeremonyBtn" class="primary">收入名录</button>
+        <div class="controls">
+          <button type="button" id="closeCeremonyBtn">收入名录（保持暂停）</button>
+          <button type="button" id="resumeAfterCeremonyBtn" class="primary">▶ 收入并继续</button>
+        </div>
       </div>
       <div class="ceremony-stage" id="ceremonyShipHost"></div>
       <div class="grid-3" id="ceremonySpecs"></div>

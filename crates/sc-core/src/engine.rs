@@ -519,15 +519,17 @@ fn apply_atomic(
                 .iter_mut()
                 .find(|f| f.id == *fleet_id)
                 .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰队: {fleet_id}")))?;
-            if !fleet.route.is_empty() {
-                return Err(CoreError::InvalidAction("该舰队正在航行中".into()));
-            }
             if fleet.system == *destination {
-                return Err(CoreError::InvalidAction("舰队已位于目标星系".into()));
+                if !fleet.route.is_empty() {
+                    fleet.route.clear();
+                } else {
+                    return Err(CoreError::InvalidAction("舰队已驻留于目标星系".into()));
+                }
+            } else {
+                let route = find_route(rules, &fleet.system, destination)
+                    .ok_or_else(|| CoreError::InvalidAction("星系间无可用超空间航线".into()))?;
+                fleet.route = route;
             }
-            let route = find_route(rules, &fleet.system, destination)
-                .ok_or_else(|| CoreError::InvalidAction("星系间无可用超空间航线".into()))?;
-            fleet.route = route;
         }
         Action::PrioritizeJob { job_id } => {
             if !rules.jobs.iter().any(|j| j.id == *job_id) {

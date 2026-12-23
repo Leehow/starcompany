@@ -39,11 +39,20 @@ let shipCtrl = null;
 let ecoCtrl = null;
 let macroCtrl = null;
 
-// Stellaris-style continuous daily clock state
+// Stellaris-style continuous daily clock state (persists speed across auto-pauses & reloads)
+function readInitialClockSpeed() {
+  try {
+    const saved = Number(localStorage.getItem('starcompany.clockSpeed'));
+    if (SPEED_CONFIG[saved]) return saved;
+  } catch {}
+  return 1;
+}
 let clockRunning = false;
-let clockSpeed = 1;
+let clockSpeed = readInitialClockSpeed();
+let resumeClockSpeed = clockSpeed;
 let clockTimer = null;
 let tickInFlight = false;
+let companyNameCustomEdited = false;
 
 function node(tag, text, cls) {
   const el = document.createElement(tag);
@@ -68,15 +77,30 @@ function resName(id) {
   return rules?.resources?.find((r) => r.id === id)?.name || id;
 }
 
+function clearInfoBanner() {
+  const info = $('infoBanner');
+  if (info) info.hidden = true;
+  const txt = $('infoBannerText');
+  if (txt) txt.textContent = '';
+}
+
 function showBanner(kind, message) {
   const err = $('errorBanner');
   const info = $('infoBanner');
-  err.hidden = true;
-  info.hidden = true;
-  if (!message) return;
+  const errTxt = $('errorBannerText');
+  const infoTxt = $('infoBannerText');
+  if (err) err.hidden = true;
+  if (info) info.hidden = true;
+  if (!message) {
+    if (errTxt) errTxt.textContent = '';
+    if (infoTxt) infoTxt.textContent = '';
+    return;
+  }
   const target = kind === 'error' ? err : info;
-  target.textContent = message;
-  target.hidden = false;
+  const textNode = kind === 'error' ? errTxt : infoTxt;
+  if (textNode) textNode.textContent = message;
+  else if (target) target.textContent = message;
+  if (target) target.hidden = false;
 }
 
 async function runBusy(fn) {
@@ -97,8 +121,15 @@ async function runBusy(fn) {
 }
 
 function selectTab(tab) {
+  const tabChanged = tab !== currentTab;
+  if (tabChanged) {
+    showBanner(null, '');
+  }
   if (tab === 'lobby') {
     pauseClock();
+    if (rules && tabChanged) {
+      refreshSaves();
+    }
   }
   if (currentTab === 'map' && tab !== 'map' && mapCtrl) {
     mapCtrl.destroy();
@@ -121,11 +152,21 @@ function selectTab(tab) {
   if (tab === 'map' && state) {
     mapCtrl = mountStarMap($('starMapHost'), rules, state, {
       onSelectTab: (nextTab) => selectTab(nextTab),
-      onDispatchFleet: (fleetId, destId, destName) =>
+      onDispatchFleet: (fleetId, destId, destName, mode = 'dispatch') =>
         runBusy(() =>
-          act({ type: 'move_fleet', fleet_id: fleetId, destination: destId }, `派遣编队前往「${destName}」`)
+          act(
+            { type: 'move_fleet', fleet_id: fleetId, destination: destId },
+            mode === 'cancel'
+              ? `取消航线并令编队驻留「${destName}」`
+              : mode === 'reroute'
+                ? `编队改道前往「${destName}」`
+                : `派遣编队前往「${destName}」`
+          )
         ),
     });
+  }
+  if (['factory', 'contracts', 'design', 'manufacturing'].includes(tab) && state) {
+    shipCtrl?.syncTab?.(tab);
   }
   if (tab === 'ecosystem' && state) {
     ecoCtrl?.render();
@@ -201,6 +242,11 @@ function updatePresetDesc() {
   const p = rules.presets.find((x) => x.id === $('presetSelect').value);
   if (!p) return;
   $('presetDesc').textContent = `${p.tagline} 总部星球：${p.homeworld_name}（${p.planet_class}），初始研发团队 ${p.initial_team_capacity} 支，默认 AI 档案：${p.default_ai_profile}。`;
+  const nameInput = $('companyNameInput');
+  if (nameInput && (!companyNameCustomEdited || !nameInput.value.trim())) {
+    nameInput.value = p.company_name;
+    companyNameCustomEdited = false;
+  }
 }
 
 function updateWorldPackDesc() {
@@ -209,13 +255,27 @@ function updateWorldPackDesc() {
   $('worldPackDesc').textContent = `${w.tagline}（战争驱动 ${(w.war_intensity * 100).toFixed(0)}%）`;
 }
 
+function syncSpeedButtons() {
+  const activeSpeed = SPEED_CONFIG[clockSpeed] ? clockSpeed : 1;
+  document.querySelectorAll('.speed-btn').forEach((btn) => {
+    const isMatch = Number(btn.dataset.speed) === activeSpeed;
+    btn.classList.toggle('is-active', isMatch);
+    btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+  });
+}
+
 function renderClockBar() {
+  syncSpeedButtons();
+  const cfg = SPEED_CONFIG[clockSpeed] || SPEED_CONFIG[1];
+  const resumeBtn = $('resumeAfterCeremonyBtn');
+  if (resumeBtn) {
+    resumeBtn.textContent = `▶ 收入并按 ${cfg.label} 继续`;
+  }
   if (!state) return;
   const daysElapsed = Number(state.days_elapsed ?? (state.months_elapsed || 0) * 30);
   const dayOfMonth = (daysElapsed % 30) + 1;
   const daysToMonthEnd = 30 - (daysElapsed % 30);
   const hasPending = Boolean(state.events?.pending?.length);
-  const cfg = SPEED_CONFIG[clockSpeed] || SPEED_CONFIG[1];
 
   $('gameDate').textContent = state.date;
   const meta = $('monthDayMeta');
@@ -228,26 +288,30 @@ function renderClockBar() {
   }
   const pill = $('clockStatusPill');
   if (pill) {
-    pill.textContent = hasPending ? '事件挂起' : clockRunning ? `运行中 · ${cfg.label}` : '已暂停';
+    pill.textContent = hasPending
+      ? `事件挂起 · ${cfg.label}`
+      : clockRunning
+        ? `运行中 · ${cfg.label}`
+        : `已暂停 · ${cfg.label}`;
     pill.classList.toggle('is-running', clockRunning && !hasPending);
   }
   const toggleBtn = $('clockToggleBtn');
   if (toggleBtn) {
     toggleBtn.disabled = hasPending;
     toggleBtn.classList.toggle('is-running', clockRunning && !hasPending);
-    toggleBtn.innerHTML = clockRunning && !hasPending ? '⏸ 暂停 <kbd>Space</kbd>' : '▶ 继续 <kbd>Space</kbd>';
+    toggleBtn.innerHTML = clockRunning && !hasPending ? '⏸ 暂停 <kbd>Space</kbd>' : `▶ 继续 ${cfg.label} <kbd>Space</kbd>`;
   }
   const advBtn = $('advanceMonthBtn');
   if (advBtn) {
     advBtn.disabled = hasPending;
   }
-  document.querySelectorAll('.speed-btn').forEach((btn) => {
-    btn.classList.toggle('is-active', Number(btn.dataset.speed) === clockSpeed);
-  });
   shipCtrl?.syncClock();
 }
 
 function pauseClock(bannerMsg = '') {
+  if (SPEED_CONFIG[clockSpeed]) {
+    resumeClockSpeed = clockSpeed;
+  }
   clockRunning = false;
   if (clockTimer) {
     clearTimeout(clockTimer);
@@ -275,6 +339,11 @@ function startClock() {
   if (ceremony && !ceremony.hidden) {
     ceremony.hidden = true;
   }
+  // Always restore the exact speed active prior to pause / auto-pause.
+  if (SPEED_CONFIG[resumeClockSpeed]) {
+    clockSpeed = resumeClockSpeed;
+  }
+  clearInfoBanner();
   clockRunning = true;
   renderClockBar();
   scheduleNextTick(40);
@@ -288,6 +357,10 @@ function toggleClock() {
 function setClockSpeed(speed) {
   if (!SPEED_CONFIG[speed]) return;
   clockSpeed = speed;
+  resumeClockSpeed = speed;
+  try {
+    localStorage.setItem('starcompany.clockSpeed', String(speed));
+  } catch {}
   renderClockBar();
   if (clockRunning && !tickInFlight) {
     scheduleNextTick(40);
@@ -316,6 +389,8 @@ async function runDailyTick() {
   const autoPause = Boolean($('autoPauseCheck')?.checked);
   const prevId = state.save_id;
   const prevDelivCount = (state.ship_company?.deliveries || []).length;
+  const prevBuildsCount = (state.ship_company?.shipyard_builds || []).length;
+  const prevActiveContractsCount = (state.ship_company?.contracts_active || []).length;
   const prevQueue = [...(state.ship_company?.factory_queue || [])];
   const prevMonth = state.months_elapsed;
 
@@ -342,10 +417,20 @@ async function runDailyTick() {
 
     const newDels = state.ship_company?.deliveries || [];
     const deliveredNow = newDels.length > prevDelivCount;
+    const buildsChanged = (state.ship_company?.shipyard_builds || []).length !== prevBuildsCount;
+    const activeContractsChanged =
+      (state.ship_company?.contracts_active || []).length !== prevActiveContractsCount;
     const monthSettled = (res.settled_months || 0) > 0 || state.months_elapsed !== prevMonth;
     const hasPending = Boolean(state.events?.pending?.length);
     const saveForked = state.save_id !== prevId;
-    const majorChange = monthSettled || deliveredNow || hasPending || saveForked || anyFactoryDone;
+    const majorChange =
+      monthSettled ||
+      deliveredNow ||
+      buildsChanged ||
+      activeContractsChanged ||
+      hasPending ||
+      saveForked ||
+      anyFactoryDone;
 
     if (saveForked) {
       await refreshSaves();
@@ -356,14 +441,14 @@ async function runDailyTick() {
     }
 
     if (hasPending || state.auto_pause_reason === 'event') {
-      pauseClock(`⚠ ${state.date} 触发星际事件，时间已自动暂停`);
+      pauseClock(`⚠ ${state.date} 触发星际事件，时间已自动暂停（恢复后将保持 ${cfg.label} 倍速）`);
       return;
     }
 
     if (deliveredNow) {
       const latest = newDels[newDels.length - 1];
       if (autoPause || state.auto_pause_reason === 'ship_delivered') {
-        pauseClock(`🚀 ${state.date} 飞船「${latest.blueprint_name}」竣工交付，时间已自动暂停`);
+        pauseClock(`🚀 ${state.date} 飞船「${latest.blueprint_name}」竣工交付，时间已自动暂停（恢复后将保持 ${cfg.label} 倍速）`);
         shipCtrl?.openDeliveryCeremony(latest);
         return;
       }
@@ -394,6 +479,7 @@ function renderResourceTicker() {
 
   const chips = [
     ['贸易信用', `${Number(r.trade || 0).toFixed(2)}`, `(${fmtSigned(fcNet.trade)}/月)`, 'is-cash'],
+    ['能量', fmtNum(r.energy), `(${fmtSigned(fcNet.energy)}/月)`, 'is-energy'],
     ['合金', fmtNum(r.alloys), `(${fmtSigned(fcNet.alloys)})`, 'is-mat'],
     ['矿物', fmtNum(r.minerals), `(${fmtSigned(fcNet.minerals)})`, 'is-mat'],
     ['复合材料', fmtNum(sc.industrial_goods?.composites || 0), 'L1', 'is-mat'],
@@ -1067,6 +1153,9 @@ function bindEvents() {
     b.onclick = () => selectTab(b.dataset.tab);
   });
 
+  $('errorBannerClose')?.addEventListener('click', () => showBanner(null, ''));
+  $('infoBannerClose')?.addEventListener('click', () => clearInfoBanner());
+
   $('aiDrawerToggleBtn').onclick = () => {
     const shell = $('appShell');
     const isOpen = shell.classList.toggle('drawer-open');
@@ -1081,15 +1170,30 @@ function bindEvents() {
 
   $('presetSelect').onchange = updatePresetDesc;
   $('worldPackSelect').onchange = updateWorldPackDesc;
+  $('companyNameInput')?.addEventListener('input', (e) => {
+    const p = rules?.presets?.find((x) => x.id === $('presetSelect').value);
+    const val = e.target.value.trim();
+    companyNameCustomEdited = Boolean(val) && val !== p?.company_name;
+  });
+  $('resetCompanyNameBtn')?.addEventListener('click', () => {
+    const p = rules?.presets?.find((x) => x.id === $('presetSelect').value);
+    if (p && $('companyNameInput')) {
+      $('companyNameInput').value = p.company_name;
+      companyNameCustomEdited = false;
+    }
+  });
   $('refreshSavesBtn').onclick = () => runBusy(refreshSaves);
 
   $('newGameBtn').onclick = () =>
     runBusy(async () => {
       pauseClock();
-      const res = await rpc('saves.new', {
+      const customName = $('companyNameInput')?.value?.trim() || '';
+      const payload = {
         preset_id: $('presetSelect').value,
         world_pack_id: $('worldPackSelect').value,
-      });
+      };
+      if (customName) payload.company_name = customName;
+      const res = await rpc('saves.new', payload);
       state = res.state;
       shipCtrl?.resetDraft();
       aiLogs = [];
@@ -1110,6 +1214,7 @@ function bindEvents() {
 
   // Stellaris-style continuous daily clock controls
   $('clockToggleBtn').onclick = () => toggleClock();
+  $('resumeAfterCeremonyBtn')?.addEventListener('click', () => startClock());
   document.querySelectorAll('.speed-btn').forEach((btn) => {
     btn.onclick = () => setClockSpeed(Number(btn.dataset.speed));
   });
@@ -1292,6 +1397,7 @@ async function boot() {
     focusMapSystem,
   });
   bindEvents();
+  syncSpeedButtons();
   shipCtrl.bind();
   await runBusy(async () => {
     const [info, cat, saveRes] = await Promise.all([
