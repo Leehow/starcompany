@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>StarCompany · 星际公司操作盘</title>
+  <title>StarCompany · 星际飞船工厂与轨道船坞</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1620'/%3E%3Cpath d='M6 16 L16 7 L26 16 L16 25 Z' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%2338bdf8'/%3E%3C/svg%3E">
+  <meta name="description" content="原创星际工业与飞船制造模拟：可视化轨道船坞、四层工业链、模块化飞船蓝图设计院、世界包解耦与多策略 NPC 竞争。">
   <script>
     try {
       if (localStorage.getItem('starcompany.theme') === 'light') {
@@ -12,40 +14,48 @@
     } catch {}
   </script>
   <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/factory.css">
   <link rel="stylesheet" href="css/map.css">
 </head>
 <body>
   <header class="mast">
     <div class="mast-title">
-      <strong>StarCompany</strong>
-      <small>Rust 内核 · Lua 脚本 · SQLite · Stellaris 4.6.1 基础层</small>
+      <div class="mast-logo" aria-hidden="true">SC</div>
+      <div>
+        <strong>STARCOMPANY</strong>
+        <small style="margin-left:8px">轨道飞船工厂 · Rust 内核 + Lua 5.4 热更新 · Stellaris 4.6.1 底座</small>
+      </div>
     </div>
     <div class="mast-meta">
       <span class="badge" id="runtimeBadge">模式检测中</span>
-      <span class="badge" id="scriptBadge">Lua r1</span>
+      <span class="badge emerald" id="scriptBadge">Lua r1</span>
+      <button type="button" id="aiDrawerToggleBtn" class="cyan">AI / Lua 面板</button>
       <button type="button" id="checkpointBtn" disabled>创建快照</button>
       <button type="button" id="themeToggle">切换主题</button>
     </div>
   </header>
 
-  <main class="shell">
+  <main class="shell" id="appShell">
     <nav class="rail" aria-label="主导航">
-      <div class="rail-group">公司总控</div>
-      <button type="button" data-tab="lobby">公司大厅</button>
-      <button type="button" data-tab="overview" disabled>公司总览</button>
-      <button type="button" data-tab="map" disabled>星图拓扑</button>
+      <div class="rail-group">飞船工厂与星区</div>
+      <button type="button" data-tab="factory" disabled>🏭 轨道厂房与船坞</button>
+      <button type="button" data-tab="map" disabled>🌌 星区星图</button>
+      <button type="button" data-tab="design" disabled>📐 蓝图设计院</button>
+      <button type="button" data-tab="contracts" disabled>📋 订单与星区竞争</button>
+      <button type="button" data-tab="ecosystem" disabled>🏢 产业生态与供应链</button>
+      <button type="button" data-tab="macro" disabled>💰 消费端与星区财政</button>
+      <button type="button" data-tab="manufacturing" disabled>⚙️ 产线与专利工坊</button>
 
-      <div class="rail-group">飞船公司</div>
-      <button type="button" data-tab="contracts" disabled>订单与竞争</button>
-      <button type="button" data-tab="design" disabled>飞船设计院</button>
-      <button type="button" data-tab="manufacturing" disabled>四层制造与专利</button>
+      <div class="rail-group">研发与财务</div>
+      <button type="button" data-tab="rd" disabled>🔬 项目制研发</button>
+      <button type="button" data-tab="economy" disabled>📊 财务账本与岗位</button>
+      <button type="button" data-tab="overview" disabled>🌐 总部星球与市场</button>
 
-      <div class="rail-group">基地与研发</div>
-      <button type="button" data-tab="rd" disabled>项目制研发</button>
-      <button type="button" data-tab="economy" disabled>经济与账本</button>
-      <button type="button" data-tab="industry" disabled>基建与舰队</button>
-      <button type="button" data-tab="tasks" disabled>任务排程</button>
-      <button type="button" data-tab="events" disabled>事件中心</button>
+      <div class="rail-group">深空与系统</div>
+      <button type="button" data-tab="industry" disabled>🏗️ 基建与舰队</button>
+      <button type="button" data-tab="tasks" disabled>⏱️ 任务排程</button>
+      <button type="button" data-tab="events" disabled>📡 事件中心</button>
+      <button type="button" data-tab="lobby">🚪 公司大厅 / 存档</button>
     </nav>
 
     <section class="center">
@@ -55,26 +65,26 @@
       <!-- 大厅 -->
       <section id="view-lobby">
         <div class="card">
-          <h1>建立或载入星际公司</h1>
+          <h1>创立或载入你的星际飞船制造公司</h1>
           <small id="baselineNote"></small>
         </div>
         <div class="grid-2">
           <article class="card">
-            <h2>创立新公司</h2>
+            <h2>创立新飞船公司</h2>
             <label>选择公司预设
               <select id="presetSelect"></select>
             </label>
             <p id="presetDesc"></p>
-            <label style="margin-top:8px">选择世界包（决定技术准入、资源稀缺度与飞船验收标准）
+            <label style="margin-top:10px">选择世界包（决定资源稀缺度、订单结构与飞船验收标准）
               <select id="worldPackSelect"></select>
             </label>
             <p id="worldPackDesc"></p>
-            <div class="controls" style="margin-top:10px">
-              <button type="button" class="primary" id="newGameBtn">创立公司并开局</button>
+            <div class="controls" style="margin-top:12px">
+              <button type="button" class="primary" id="newGameBtn">创立公司并进入轨道船坞</button>
             </div>
           </article>
           <article class="card">
-            <h2>SQLite 存档与快照</h2>
+            <h2>SQLite 存档与不可变快照</h2>
             <div id="savesList"></div>
             <div class="controls" style="margin-top:10px">
               <button type="button" id="refreshSavesBtn">刷新列表</button>
@@ -83,32 +93,408 @@
         </div>
       </section>
 
-      <!-- 局内抬头与待决事件 -->
-      <div id="gameHeader" class="card" hidden>
-        <div class="row">
+      <!-- 局内游戏指挥抬头 + 《群星》式按日时钟调速条 + 实时资源与产能条 -->
+      <div id="gameHeader" class="command-bar" hidden>
+        <div class="command-top">
           <div>
-            <h1 id="companyTitle"></h1>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <h1 id="companyTitle"></h1>
+              <span class="badge amber" id="headerWorldPackBadge"></span>
+            </div>
             <small id="companyMeta"></small>
           </div>
-          <div class="controls">
-            <strong id="gameDate" style="font-size:20px;color:var(--accent)"></strong>
-            <select id="advanceMonths" aria-label="推进月数">
-              <option value="1">1 个月</option>
-              <option value="3">3 个月</option>
-              <option value="6">6 个月</option>
-              <option value="12">12 个月</option>
-            </select>
-            <button type="button" class="primary" id="advanceBtn">推进时间</button>
+          <div class="clock-console" role="group" aria-label="时间推进控制">
+            <div class="clock-date-block">
+              <div class="clock-date-row">
+                <strong id="gameDate" class="clock-date">2200.01.01</strong>
+                <span id="clockStatusPill" class="badge clock-status-pill">已暂停</span>
+              </div>
+              <div class="month-micro-meta">
+                <small id="monthDayMeta">第 1/30 天 · 月结倒计时 30 天</small>
+              </div>
+              <div class="month-micro-track" title="每月 30 天进度条（每月 1 日进行宏观资源与 NPC 经济结算）">
+                <div id="monthProgressFill" class="month-micro-fill" style="width:3%"></div>
+              </div>
+            </div>
+
+            <div class="clock-controls-block">
+              <div class="clock-btn-row">
+                <button type="button" class="primary clock-toggle" id="clockToggleBtn" title="快捷键：空格键 (Space) 切换暂停/继续">
+                  ▶ 继续 <kbd>Space</kbd>
+                </button>
+                <div class="speed-seg" role="group" aria-label="模拟倍速">
+                  <button type="button" class="speed-btn is-active" data-speed="1">1x</button>
+                  <button type="button" class="speed-btn" data-speed="2">2x</button>
+                  <button type="button" class="speed-btn" data-speed="3">3x</button>
+                  <button type="button" class="speed-btn" data-speed="4">极速</button>
+                </div>
+                <button type="button" id="advanceMonthBtn" title="立即快进 1 个月（30 天）">+1月</button>
+              </div>
+              <label class="clock-autopause">
+                <input type="checkbox" id="autoPauseCheck" checked>
+                <span>飞船完工 / 关键事件自动暂停</span>
+              </label>
+            </div>
           </div>
         </div>
+        <div class="ticker-strip" id="resourceTicker"></div>
       </div>
 
       <section id="pendingEventBanner" class="card event-alert" hidden>
-        <h2>待决事件（推进已挂起）</h2>
+        <h2>⚠ 待决星际事件（时间推进已自动暂停）</h2>
         <div id="pendingEventList"></div>
       </section>
 
-      <!-- 总览 -->
+      <!-- 主场景：轨道厂房与船坞 -->
+      <section id="view-factory" hidden>
+        <article class="card factory-hero-card">
+          <div class="row" style="margin-bottom:8px">
+            <div>
+              <h2 style="margin:0">轨道造船坞与四层制造厂房实景</h2>
+              <small>点击下方加工机投料排产，按空格启动时间即可实时观看机械运转、按日推进加工队列与 4 阶段船体成型。</small>
+            </div>
+            <div class="controls">
+              <button type="button" class="cyan" id="quickGoDesignBtn">📐 打开蓝图设计院</button>
+              <button type="button" id="quickGoContractsBtn">📋 浏览公开订单</button>
+              <button type="button" id="quickGoEcosystemBtn">🏢 产业供应链</button>
+            </div>
+          </div>
+          <div id="factorySceneHost"></div>
+          <div id="factoryQueueHost" class="factory-queue-strip"></div>
+        </article>
+
+        <div class="grid-2">
+          <article class="card">
+            <div class="row">
+              <h2>船坞 4 阶段建造进度与备料对账</h2>
+              <span class="badge emerald" id="shipyardCapBadge"></span>
+            </div>
+            <div id="factoryBuildsHost"></div>
+          </article>
+
+          <article class="card">
+            <div class="row">
+              <h2>待排产订单（实时核算库存与补采）</h2>
+              <small>入坞前透明核对总料值、库存抵扣与现金补采</small>
+            </div>
+            <div id="factoryActiveContracts"></div>
+          </article>
+        </div>
+
+        <div class="grid-2">
+          <article class="card">
+            <div class="row">
+              <h2>完工下水船坞展厅</h2>
+              <small>点击任意已交付飞船可重播下水验收仪式与利润明细</small>
+            </div>
+            <div id="deliveredGallery" class="gallery-strip" style="margin-top:8px"></div>
+          </article>
+
+          <article class="card">
+            <div class="row">
+              <h2>公司实时资金与备料流水</h2>
+              <small>精确至小数点后两位，与月结账本完全对齐</small>
+            </div>
+            <div id="factoryTxLog" style="margin-top:6px"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 蓝图设计院（可视化船体剖面） -->
+      <section id="view-design" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>模块化飞船蓝图设计院</h2>
+              <small>点击蓝图上的空间槽位（尾推 / 外壁散热与装甲 / 内舱 / 挂架）即可选装部件并实时观看飞船结构变化。</small>
+            </div>
+            <div class="controls">
+              <button type="button" class="primary" id="saveBlueprintBtn">💾 保存蓝图</button>
+              <button type="button" class="cyan" id="buildPrototypeBtn">🚀 原型机入坞试航</button>
+            </div>
+          </div>
+          <div class="controls" style="margin-top:10px">
+            <label>载入蓝图
+              <select id="designerBlueprintSelect"></select>
+            </label>
+            <label>船体骨架
+              <select id="designerHullSelect"></select>
+            </label>
+            <label>蓝图名称
+              <input id="designerNameInput" type="text" style="width:15rem" maxlength="60">
+            </label>
+          </div>
+        </article>
+
+        <div class="blueprint-workbench">
+          <div>
+            <article class="card" style="padding:12px">
+              <div id="designerBlueprintCanvas"></div>
+              <div id="designerSlotInspector" class="slot-inspector"></div>
+            </article>
+            <article class="card">
+              <div class="row">
+                <h2>全舰槽位总表（点击可快速定位）</h2>
+                <small>虚线表示邻接拓扑，为后续能源/热控管网预留</small>
+              </div>
+              <div id="designerSlots"></div>
+            </article>
+          </div>
+          <div>
+            <article class="card">
+              <h2>实时物理校验 · 备料估算 · 订单验收对照</h2>
+              <div id="designerEval"></div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 订单大厅与星区竞争 -->
+      <section id="view-contracts" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>世界包规则与星区材料行市</h2>
+              <small id="activeWorldPackDesc"></small>
+            </div>
+            <div class="controls">
+              <select id="activeWorldPackSelect" aria-label="切换世界包"></select>
+              <button type="button" class="cyan" id="switchWorldPackBtn">切换世界包</button>
+            </div>
+          </div>
+          <div id="regionalPriceStrip" style="margin-top:8px"></div>
+        </article>
+
+        <article class="card">
+          <div class="row">
+            <h2>星区公开订单板（差异化需求：急单 / 重甲 / 远洋 / 武装商船 / 走量）</h2>
+            <small>订单池自动维持多角色、多工况组合，避免同质刷屏</small>
+          </div>
+          <div id="openContractsList" class="contract-grid" style="margin-top:10px"></div>
+        </article>
+
+        <div class="grid-2">
+          <article class="card">
+            <h2>已承接订单（可在此或轨道厂房页排产）</h2>
+            <div id="activeContractsList"></div>
+          </article>
+          <article class="card">
+            <h2>客户派系与政军关系</h2>
+            <div class="grid-3" id="factionsList"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>星区 NPC 竞争公司格局 &amp; 10 年稳态压测</h2>
+              <small>点击无头压测按钮后将实时展示进度条，不会刷新重载页面。</small>
+            </div>
+            <button type="button" class="primary" id="runBenchmarkBtn">📊 一键无头跑 10 年 (120 月)</button>
+          </div>
+          <div class="table-wrap" style="margin-top:10px">
+            <table>
+              <thead><tr><th>竞争公司 (策略)</th><th>现金</th><th>净资产</th><th>累计交付 (矿/货/战)</th><th>专利 / 版税收入</th><th>最新动态</th></tr></thead>
+              <tbody id="npcCompetitorsBody"></tbody>
+            </table>
+          </div>
+          <h3>10 年无头跑测报告与价格稳态曲线</h3>
+          <div id="benchmarkOutput"></div>
+        </article>
+      </section>
+
+      <!-- 全产业链产业生态与外购/自造供应链 -->
+      <section id="view-ecosystem" hidden>
+        <div id="ecoKpiStrip" class="eco-kpi-grid"></div>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>公司战略定位与「自研自造 vs 外购外包」决策中枢</h2>
+              <small>既可深耕某一高利细分环节（如设计院卖蓝图版税、专精特种部件外销、纯总装快单交付），也可选择纵向一体化包揽全链。</small>
+            </div>
+          </div>
+          <div id="ecoFocusGrid" class="eco-focus-grid"></div>
+          <div id="ecoSourcingBar" class="eco-policy-bar"></div>
+        </article>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>星区 8 大产业赛道景气度雷达（点击可筛选对应企业）</h2>
+              <small>每月 1 日根据星区价格、战争烈度与赛道拥挤度自动演化：蓝海高利催生新公司，拥挤亏损触发转型或破产。</small>
+            </div>
+          </div>
+          <div id="ecoNicheGrid" class="eco-niche-grid"></div>
+        </article>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>星区活跃供应链公司名录（跨星系外购 / 成品蓝图 / 总装外包）</h2>
+              <small>每家公司均真实驻扎在战锤星图对应星系；点击星系标签可直接跳转星图查看疆域坐标。</small>
+            </div>
+          </div>
+          <div id="ecoFilterTabs" class="controls" style="margin-top:10px"></div>
+          <div id="ecoCompaniesGrid" class="eco-company-grid"></div>
+        </article>
+
+        <div class="grid-2">
+          <article class="card" id="ecoLicensingCard">
+            <h2>己方对外供货与飞船蓝图授权台</h2>
+            <small>把多余工业品与高工艺零部件卖入星区供应链，或把成熟飞船蓝图授权给外部船厂与航运公司赚取长期月版税。</small>
+            <h3>向星区下游外销库存（L1 工业品 / L2 预制部件）</h3>
+            <div id="ecoSellHost"></div>
+            <h3 style="margin-top:14px">对外签署飞船蓝图授权合约</h3>
+            <div class="controls" style="margin-top:8px">
+              <label style="flex:1">选择己方成熟蓝图
+                <select id="ecoLicenseBpSelect"></select>
+              </label>
+              <label style="flex:1">目标买方（船厂 / 航运 / 总装）
+                <select id="ecoLicenseBuyerSelect"></select>
+              </label>
+              <button type="button" class="primary" id="ecoSignLicenseBtn" style="align-self:flex-end">✍️ 签约授权</button>
+            </div>
+            <h3 style="margin-top:12px">已生效蓝图授权清单（每月 1 日自动入账）</h3>
+            <div id="ecoActiveLicensesHost"></div>
+          </article>
+
+          <article class="card">
+            <h2>星区产业生态兴衰编年史</h2>
+            <small>实时记录各星系的新设创业、扩产、赛道转型、破产清算以及我方 B2B 供应链交易。</small>
+            <div id="ecoChronicleHost" style="margin-top:8px"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 五层消费端、独立国库财政与半开放货币体系 -->
+      <section id="view-macro" hidden>
+        <div id="macroKpiStrip" class="eco-kpi-grid"></div>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>2A 半开放货币稳态（贸易信用）与跨星区贸易门双向泄压阀</h2>
+              <small>贸易信用 (trade) 为唯一结算币，能量 (energy) 为独立可交易基础资源；税基造币、维护回笼与贸易门缓冲防止通缩死锁。</small>
+            </div>
+          </div>
+          <div id="macroMonetaryHost" style="margin-top:10px"></div>
+        </article>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>6 大帝国 / 派系独立财政金库（3–12 月财政储备 · 封顶战争债券 · 战时挤出效应）</h2>
+              <small>全星区统一使用贸易信用结算，但各势力独立征税、独立储备、独立发债；战时军费与债息挤出民用支出。</small>
+            </div>
+          </div>
+          <div class="table-wrap" style="margin-top:10px">
+            <table>
+              <thead>
+                <tr>
+                  <th>帝国 / 派系</th>
+                  <th>独立金库 (信用)</th>
+                  <th>月税入 / 月支出</th>
+                  <th>财政储备</th>
+                  <th>战争债券 / 上限</th>
+                  <th>购买力</th>
+                  <th>战时挤出</th>
+                  <th>战舰编制 (现/目)</th>
+                </tr>
+              </thead>
+              <tbody id="macroPolitiesBody"></tbody>
+            </table>
+          </div>
+        </article>
+
+        <div class="grid-2">
+          <article class="card">
+            <h2>五层终极消费端与日级 DemandLedger 账本</h2>
+            <small>每日纯 Rust 累计实体消耗与里程磨损，月末统一转化为市场需求与可溯源招标。</small>
+            <div id="macroLayersHost" style="margin-top:8px"></div>
+          </article>
+
+          <article class="card">
+            <h2>星系可溯源现货买单（一键直供卖电 / 卖料赚贸易信用）</h2>
+            <small>由星球人口、舰队国防与重大工程实时缺口派生，成交后由对应帝国财政金库直接结算。</small>
+            <div id="macroSystemBuyOrdersHost" style="margin-top:8px"></div>
+          </article>
+        </div>
+
+        <div class="grid-2">
+          <article class="card">
+            <h2>Layer 3 · 商业公司船队生命周期（方案 1A：船龄 + 可靠度 → 维修费 → 拆船换新）</h2>
+            <small>廉价低可靠船维修费暴涨逼迫船主拆船换新，高工艺可靠船服役更久，形成和平期持续 L3 造船飞轮。</small>
+            <div id="macroCommercialFleetsHost" style="margin-top:8px"></div>
+          </article>
+
+          <article class="card">
+            <h2>Layer 4 · 星区重大工程（12–36 个月项目）</h2>
+            <small>殖民穹顶、星门中继、巨型矿港与轨道防线持续拉动 L0/L1 材料与 L3 工程/护航专船订单。</small>
+            <div id="macroMegaprojectsHost" style="margin-top:8px"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 四层工业制造与专利工坊 -->
+      <section id="view-manufacturing" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>四层工业经济：基础原料 → 工业品 → 工艺零部件 → 飞船</h2>
+              <small>所有加工单按日推进完工入库；公司间差异来自中层制造工艺与早期厂房实用专利。</small>
+            </div>
+            <span class="badge emerald" id="factoryLaborBadge"></span>
+          </div>
+          <div id="mfgQueueHost" class="factory-queue-strip"></div>
+        </article>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>早期实用工艺改良（开局即可投资并自动注册实用专利）</h2>
+              <small>无需等待深层科技结项，立即增强船坞效率/散热/可靠性，并可向星区 NPC 推广授权。</small>
+            </div>
+          </div>
+          <div id="workshopImprovementsHost" class="improvement-grid" style="margin-top:10px"></div>
+        </article>
+
+        <div class="grid-2">
+          <article class="card">
+            <h2>Layer 1 · 中层工业品加工</h2>
+            <div id="layer1GoodsList"></div>
+          </article>
+          <article class="card">
+            <h2>Layer 2 · 工艺零部件预制与库存</h2>
+            <form id="mfgPartForm" class="controls">
+              <label>零部件
+                <select id="mfgPartSelect"></select>
+              </label>
+              <label>制造工艺配方
+                <select id="mfgProcessSelect"></select>
+              </label>
+              <label>数量
+                <input id="mfgPartQty" type="number" min="1" max="50" value="2">
+              </label>
+              <button type="submit" class="primary">排产入库</button>
+            </form>
+            <h3>当前零部件批次库存（部件@工艺）</h3>
+            <div id="layer2PartsInv"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>星区工艺专利与双向技术授权中心</h2>
+              <small>既可推广己方专利向 NPC 收取月度版税，也可付费引进 NPC 率先研发出的高端工艺立即投入造船。</small>
+            </div>
+          </div>
+          <div id="patentsPanel" style="margin-top:8px"></div>
+        </article>
+      </section>
+
+      <!-- 总部星球与现货市场（原总览） -->
       <section id="view-overview" hidden>
         <div class="grid-3" id="overviewKpis" style="margin-bottom:12px"></div>
         <div class="grid-2">
@@ -162,8 +548,8 @@
         <article class="card">
           <div class="row">
             <div>
-              <h2>项目制研发中心（Enterprise R&D）</h2>
-              <small>按课题立项并分配多支并行研发团队；团队并行遵循 Lua 效率曲线，按月扣除课题经费预算。</small>
+              <h2>项目制研发中心（Enterprise R&amp;D）</h2>
+              <small>按课题立项并分配多支并行研发团队；造船交付获得的研发点会自动注入对应学科加速结项。</small>
             </div>
             <div id="rdTeamSummary" class="badge"></div>
           </div>
@@ -188,8 +574,18 @@
         </article>
       </section>
 
-      <!-- 经济与完整账本 -->
+      <!-- 财务账本与岗位 -->
       <section id="view-economy" hidden>
+        <article class="card">
+          <div class="row">
+            <h2>SQLite 历史月结账本（含造船交付、专利版税与备料扣减明细）</h2>
+            <div class="controls">
+              <select id="ledgerSelect" aria-label="选择历史月份"></select>
+              <button type="button" id="reloadLedgersBtn">刷新账本</button>
+            </div>
+          </div>
+          <div id="ledgerDetail"></div>
+        </article>
         <article class="card">
           <h2>总部岗位就业与优先级调度</h2>
           <p id="employmentSummary"></p>
@@ -199,16 +595,6 @@
               <tbody id="jobsBody"></tbody>
             </table>
           </div>
-        </article>
-        <article class="card">
-          <div class="row">
-            <h2>SQLite 历史月结账本</h2>
-            <div class="controls">
-              <select id="ledgerSelect" aria-label="选择历史月份"></select>
-              <button type="button" id="reloadLedgersBtn">刷新账本</button>
-            </div>
-          </div>
-          <div id="ledgerDetail"></div>
         </article>
       </section>
 
@@ -223,7 +609,7 @@
             <h2>建造队列 &amp; 舰队调度</h2>
             <h3>当前施工队列</h3>
             <div id="buildQueue"></div>
-            <h3>星际造船坞</h3>
+            <h3>星际造船坞（基础编队）</h3>
             <div id="shipDesigns"></div>
             <h3>现役编队</h3>
             <div id="fleetList"></div>
@@ -233,10 +619,21 @@
         </div>
       </section>
 
-      <!-- 星图 -->
+      <!-- 星区星图（战锤 40K × 群星风格） -->
       <section id="view-map" hidden>
-        <article class="card">
-          <h2>星际拓扑星图</h2>
+        <article class="card starmap-card">
+          <div class="row" style="margin-bottom:10px">
+            <div>
+              <h2 style="margin:0">🌌 卡利克西斯星区星图 · 势力疆域、亚空间航道与船厂坐标</h2>
+              <small>哥特星历星盘与亚空间风暴裂隙实景：拖拽平移、滚轮缩放，点击任意恒星系、帝国军徽或 NPC 船厂可查阅战区情报并派遣舰队。</small>
+            </div>
+            <div class="controls">
+              <span class="badge amber" id="starMapEraBadge"></span>
+              <button type="button" class="cyan" id="starMapGoFactoryBtn">🏭 返回轨道船坞</button>
+              <button type="button" id="starMapGoContractsBtn">📋 查看星区订单</button>
+              <button type="button" id="starMapGoEcosystemBtn">🏢 产业供应链</button>
+            </div>
+          </div>
           <div id="starMapHost"></div>
         </article>
       </section>
@@ -291,139 +688,9 @@
           <div id="eventHistoryList"></div>
         </article>
       </section>
-
-      <!-- 订单大厅与星区竞争 -->
-      <section id="view-contracts" hidden>
-        <article class="card">
-          <div class="row">
-            <div>
-              <h2>世界包规则与星区价格指数</h2>
-              <small id="activeWorldPackDesc"></small>
-            </div>
-            <div class="controls">
-              <select id="activeWorldPackSelect" aria-label="切换世界包"></select>
-              <button type="button" id="switchWorldPackBtn">切换世界包</button>
-            </div>
-          </div>
-          <div id="regionalPriceStrip" style="margin-top:8px"></div>
-        </article>
-
-        <article class="card">
-          <h2>船坞多阶段建造队列（备料 → 龙骨 → 动力热控 → 试航验收）</h2>
-          <div id="shipyardBuildsList"></div>
-        </article>
-
-        <div class="grid-2">
-          <article class="card">
-            <h2>已承接订单（指派蓝图入坞）</h2>
-            <div id="activeContractsList"></div>
-          </article>
-          <article class="card">
-            <h2>星区公开订单板（矿业 / 运输 / 军工）</h2>
-            <div id="openContractsList"></div>
-          </article>
-        </div>
-
-        <article class="card">
-          <h2>客户派系与政军关系</h2>
-          <div class="grid-3" id="factionsList"></div>
-        </article>
-
-        <article class="card">
-          <div class="row">
-            <h2>星区 NPC 竞争公司格局 &amp; 10 年稳态检验</h2>
-            <button type="button" class="primary" id="runBenchmarkBtn">一键无头跑 10 年 (120 月)</button>
-          </div>
-          <div class="table-wrap" style="margin-top:8px">
-            <table>
-              <thead><tr><th>竞争公司 (策略)</th><th>现金</th><th>净资产</th><th>累计交付 (矿/货/战)</th><th>专利 / 版税收入</th><th>最新动态</th></tr></thead>
-              <tbody id="npcCompetitorsBody"></tbody>
-            </table>
-          </div>
-          <h3>10 年无头跑测报告</h3>
-          <div id="benchmarkOutput"></div>
-        </article>
-      </section>
-
-      <!-- 模块化飞船设计院 -->
-      <section id="view-design" hidden>
-        <article class="card">
-          <div class="row">
-            <div>
-              <h2>模块化飞船设计院</h2>
-              <small>空间分区（尾推 / 外壁散热与装甲 / 内舱 / 武器挂架）、能源、热控与质量航程强耦合校验。</small>
-            </div>
-            <div class="controls">
-              <button type="button" class="primary" id="saveBlueprintBtn">保存蓝图</button>
-              <button type="button" id="buildPrototypeBtn">原型机入坞试航</button>
-            </div>
-          </div>
-          <div class="controls" style="margin-top:10px">
-            <label>载入蓝图
-              <select id="designerBlueprintSelect"></select>
-            </label>
-            <label>船体骨架
-              <select id="designerHullSelect"></select>
-            </label>
-            <label>蓝图名称
-              <input id="designerNameInput" type="text" style="width:14rem" maxlength="60">
-            </label>
-          </div>
-        </article>
-        <div class="grid-2">
-          <article class="card">
-            <h2>结构槽位与制造工艺配置</h2>
-            <div id="designerSlots"></div>
-          </article>
-          <article class="card">
-            <h2>实时物理校验 &amp; 订单验收对照</h2>
-            <div id="designerEval"></div>
-          </article>
-        </div>
-      </section>
-
-      <!-- 四层工业制造与专利授权 -->
-      <section id="view-manufacturing" hidden>
-        <article class="card">
-          <div class="row">
-            <div>
-              <h2>四层工业经济：基础原料 → 工业品 → 工艺零部件 → 飞船</h2>
-              <small>公司间核心差异来自中层制造工艺（质量 / 推力效率 / 产热 / 成本 / 可靠性），无需堆砌基础原料。</small>
-            </div>
-            <span class="badge" id="factoryLaborBadge"></span>
-          </div>
-        </article>
-        <div class="grid-2">
-          <article class="card">
-            <h2>Layer 1 · 中层工业品加工</h2>
-            <div id="layer1GoodsList"></div>
-          </article>
-          <article class="card">
-            <h2>Layer 2 · 工艺零部件排产与库存</h2>
-            <form id="mfgPartForm" class="controls">
-              <label>零部件
-                <select id="mfgPartSelect"></select>
-              </label>
-              <label>制造工艺配方
-                <select id="mfgProcessSelect"></select>
-              </label>
-              <label>数量
-                <input id="mfgPartQty" type="number" min="1" max="50" value="2">
-              </label>
-              <button type="submit" class="primary">排产入库</button>
-            </form>
-            <h3>当前零部件批次库存（部件@工艺）</h3>
-            <div id="layer2PartsInv"></div>
-          </article>
-        </div>
-        <article class="card">
-          <h2>工艺专利登记与对外授权版税</h2>
-          <div id="patentsPanel"></div>
-        </article>
-      </section>
     </section>
 
-    <!-- 右侧常驻：传统 AI 与 Lua 热重载控制台 -->
+    <!-- 右侧可折叠抽屉：传统 AI 与 Lua 热重载控制台 -->
     <aside class="side">
       <article class="card ai-panel">
         <div class="row">
@@ -460,6 +727,23 @@
       </article>
     </aside>
   </main>
+
+  <!-- 竣工下水与交付验收仪式弹窗 -->
+  <div id="ceremonyBackdrop" class="modal-backdrop" hidden>
+    <article class="ceremony-modal" role="dialog" aria-modal="true" aria-labelledby="ceremonyTitle">
+      <div class="row">
+        <div>
+          <span class="stamp-badge" id="ceremonyStamp">✅ 验收合格 · 竣工交付</span>
+          <h1 id="ceremonyTitle" style="margin-top:8px"></h1>
+          <small id="ceremonySub"></small>
+        </div>
+        <button type="button" id="closeCeremonyBtn" class="primary">收入名录</button>
+      </div>
+      <div class="ceremony-stage" id="ceremonyShipHost"></div>
+      <div class="grid-3" id="ceremonySpecs"></div>
+      <div id="ceremonySettlement"></div>
+    </article>
+  </div>
 
   <script type="module" src="js/app.js"></script>
 </body>

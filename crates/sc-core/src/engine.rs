@@ -17,7 +17,7 @@ use crate::state::{
     Action, ActiveRdProject, AiDecision, BuildOrder, EconomyLedger, EventCard, EventHistoryEntry,
     EventsState, FleetState, HomeworldState, IndustryState, LegalAction, MarketQuote, PendingOrder,
     RdState, SaveKind, ScheduledTask, SocietyProgramState, StepSummary, SurveyState,
-    SurveyTargetRecord, WorldState,
+    SurveyTargetRecord, WorldState, DAYS_PER_MONTH,
 };
 
 pub const STRATEGY_PROFILES: &[&str] = &["balanced", "economy", "science", "defense", "expansion"];
@@ -82,7 +82,7 @@ pub fn new_game_with_world_pack(
 
     let save_id = Uuid::new_v4().simple().to_string();
     let seed = Uuid::new_v4().simple().to_string();
-    let start_date = WorldState::format_date(rules.defines.start_year, 0);
+    let start_date = WorldState::format_date_from_days(rules.defines.start_year, 0);
     let ship_company = ship_company::initial_state(rules, world_pack_id, &start_date, &seed)?;
 
     let mut state = WorldState {
@@ -92,7 +92,9 @@ pub fn new_game_with_world_pack(
         stellaris_preset_ref: preset.stellaris_preset_ref.clone(),
         company_name: preset.company_name.clone(),
         date: start_date,
+        days_elapsed: 0,
         months_elapsed: 0,
+        auto_pause_reason: None,
         seed,
         resources,
         capacity,
@@ -775,14 +777,111 @@ fn apply_atomic(
                 contract_id.as_deref(),
                 *auto_procure,
             )?;
-            record_order(state, "shipyard", format!("船坞排产 {blueprint_id}"), &before);
+            let summary = state
+                .ship_company
+                .shipyard_builds
+                .last()
+                .map(|j| {
+                    format!(
+                        "船坞排产「{}」（总料值 {:.2}，现金补采 {:.2}）",
+                        j.blueprint_name,
+                        j.cost_breakdown.total_bom_value,
+                        j.cost_breakdown.cash_to_spend
+                    )
+                })
+                .unwrap_or_else(|| format!("船坞排产 {blueprint_id}"));
+            record_order(state, "shipyard", summary, &before);
         }
         Action::RegisterPatent { process_id } => {
             ship_company::register_patent(state, rules, process_id)?;
             record_order(state, "patent", format!("登记工艺专利 {process_id}"), &before);
         }
-        Action::Advance { .. } => {
-            return Err(CoreError::InvalidAction("Advance 应由主循环调度".into()));
+        Action::UnlockWorkshopImprovement { improvement_id } => {
+            ship_company::unlock_workshop_improvement(state, rules, improvement_id)?;
+            record_order(
+                state,
+                "workshop_improvement",
+                format!("落地厂房实用专利 {improvement_id}"),
+                &before,
+            );
+        }
+        Action::LicensePatent { patent_id } => {
+            ship_company::license_patent(state, rules, patent_id)?;
+            record_order(
+                state,
+                "patent_license",
+                format!("签约引进工艺专利 {patent_id}"),
+                &before,
+            );
+        }
+        Action::PromotePatent { patent_id } => {
+            ship_company::promote_patent(state, patent_id)?;
+            record_order(
+                state,
+                "patent_promote",
+                format!("商业推广专利授权 {patent_id}"),
+                &before,
+            );
+        }
+        Action::SetCorporateStrategy {
+            focus_mode,
+            sourcing_policies,
+        } => {
+            crate::ecosystem::set_corporate_strategy(state, focus_mode, sourcing_policies.clone())?;
+            ship_company::refresh_capacities_pub(state);
+        }
+        Action::BuyFromEcosystemCompany {
+            company_id,
+            quantity,
+        } => {
+            let summary =
+                crate::ecosystem::buy_from_ecosystem_company(state, rules, company_id, *quantity)?;
+            record_order(state, "b2b_buy", summary, &before);
+        }
+        Action::SellToEcosystem {
+            item_kind,
+            item_id,
+            quantity,
+        } => {
+            let summary =
+                crate::ecosystem::sell_to_ecosystem(state, rules, item_kind, item_id, *quantity)?;
+            record_order(state, "b2b_sell", summary, &before);
+        }
+        Action::LicenseBlueprintOut {
+            blueprint_id,
+            buyer_company_id,
+        } => {
+            let summary = crate::ecosystem::license_blueprint_out(
+                state,
+                rules,
+                blueprint_id,
+                buyer_company_id,
+            )?;
+            record_order(state, "blueprint_license", summary, &before);
+        }
+        Action::BuyStudioBlueprint { company_id } => {
+            let summary = crate::ecosystem::buy_studio_blueprint(state, rules, company_id)?;
+            record_order(state, "b2b_blueprint", summary, &before);
+        }
+        Action::OutsourceBuildAssembly {
+            build_id,
+            company_id,
+            labor_hours,
+        } => {
+            let summary = crate::ecosystem::outsource_build_assembly(
+                state,
+                build_id,
+                company_id,
+                *labor_hours,
+            )?;
+            record_order(state, "b2b_outsource", summary, &before);
+        }
+        Action::FulfillSystemBuyOrder { order_id } => {
+            let summary = crate::consumption::fulfill_system_buy_order(state, rules, order_id)?;
+            record_order(state, "system_buy_order", summary, &before);
+        }
+        Action::Advance { .. } | Action::AdvanceDays { .. } => {
+            return Err(CoreError::InvalidAction("Advance / AdvanceDays 应由主循环调度".into()));
         }
     }
     Ok(())
@@ -886,21 +985,13 @@ fn execute_due_tasks(
     }
 }
 
-fn advance_single_month(
+fn advance_monthly_macro(
     state: &mut WorldState,
     rules: &GameRules,
     hooks: &dyn ScriptHooks,
     notes: &mut Vec<String>,
-    resolved_events: &mut Vec<EventHistoryEntry>,
 ) -> Result<EconomyLedger, CoreError> {
-    // 1. Execute tasks scheduled for the start of this month.
-    execute_due_tasks(state, rules, hooks, notes, resolved_events);
-
-    // 2. Advance date by 1 month.
-    state.months_elapsed += 1;
-    state.date = WorldState::format_date(rules.defines.start_year, state.months_elapsed);
-
-    // 3. Economy + R&D + Society monthly settlement.
+    // Economy + R&D + Society monthly settlement on the 1st of each month.
     recompute_rd_capacity_and_modifiers(state, rules);
     let mods = hooks.compute_modifiers(state)?;
     let mut ledger = economy::forecast(state, rules, &mods);
@@ -1121,8 +1212,41 @@ fn advance_single_month(
         }
     }
 
-    // 5.5. Ship company builds, contract deliveries, patents, NPC competitors & market clearing.
-    ship_company::advance_month(state, rules, hooks, notes)?;
+    // 5.5. Ship company Monthly 1st macro settlement (patent royalties, coarse Lua NPCs, market clearing).
+    let sc_settlement = ship_company::advance_month_macro(state, rules, hooks, notes)?;
+    if !sc_settlement.cashflows.is_empty() {
+        let mut affected = BTreeSet::new();
+        for cf in sc_settlement.cashflows {
+            affected.insert(cf.resource.clone());
+            if cf.amount.raw() > 0 {
+                *ledger
+                    .produced
+                    .entry(cf.resource.clone())
+                    .or_insert(Milli::ZERO) += cf.amount;
+            } else if cf.amount.raw() < 0 {
+                *ledger
+                    .consumed
+                    .entry(cf.resource.clone())
+                    .or_insert(Milli::ZERO) += -cf.amount;
+            }
+            ledger.cashflows.push(cf);
+        }
+        for res in affected {
+            let actual_close = state.resources.get(&res).copied().unwrap_or(Milli::ZERO);
+            let open = ledger.opening.get(&res).copied().unwrap_or(Milli::ZERO);
+            let prod = ledger.produced.get(&res).copied().unwrap_or(Milli::ZERO);
+            let cons = ledger.consumed.get(&res).copied().unwrap_or(Milli::ZERO);
+            let raw_end = open + prod - cons;
+            let over = if raw_end > actual_close {
+                raw_end - actual_close
+            } else {
+                Milli::ZERO
+            };
+            ledger.overflow.insert(res.clone(), over);
+            ledger.closing.insert(res.clone(), actual_close);
+            ledger.net.insert(res, actual_close - open);
+        }
+    }
 
     // 6. Lua monthly events & survey anomalies.
     let mut month_rng = DeterministicRng::from_label(&state.seed, &format!("month:{}", state.months_elapsed));
@@ -1137,6 +1261,51 @@ fn advance_single_month(
     Ok(ledger)
 }
 
+struct DayTickInfo {
+    settled_month: bool,
+    ship_delivered: bool,
+}
+
+fn advance_single_day(
+    state: &mut WorldState,
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    notes: &mut Vec<String>,
+    resolved_events: &mut Vec<EventHistoryEntry>,
+    settled_ledgers: &mut Vec<EconomyLedger>,
+) -> Result<DayTickInfo, CoreError> {
+    // Normalize older saves created before `days_elapsed` existed.
+    if state.days_elapsed == 0 && state.months_elapsed > 0 {
+        state.days_elapsed = state.months_elapsed * DAYS_PER_MONTH;
+    }
+
+    // Execute scheduled tasks due on the 1st before stepping into the month.
+    if state.days_elapsed % DAYS_PER_MONTH == 0 {
+        execute_due_tasks(state, rules, hooks, notes, resolved_events);
+    }
+
+    // Advance calendar by 1 day (fixed 30 days / month, 360 days / year).
+    state.days_elapsed += 1;
+    state.date = WorldState::format_date_from_days(rules.defines.start_year, state.days_elapsed);
+
+    // Daily pure-Rust tick: factory queues, 4-stage shipyard builds, contract countdowns.
+    let daily = ship_company::advance_day(state, rules, notes);
+
+    // Monthly 1st macro settlement (every 30 days).
+    let mut settled_month = false;
+    if state.days_elapsed % DAYS_PER_MONTH == 0 {
+        state.months_elapsed = state.days_elapsed / DAYS_PER_MONTH;
+        let ledger = advance_monthly_macro(state, rules, hooks, notes)?;
+        settled_ledgers.push(ledger);
+        settled_month = true;
+    }
+
+    Ok(DayTickInfo {
+        settled_month,
+        ship_delivered: daily.ship_delivered,
+    })
+}
+
 pub fn apply_action(
     state: &WorldState,
     rules: &GameRules,
@@ -1144,9 +1313,11 @@ pub fn apply_action(
     action: &Action,
 ) -> Result<ActionOutcome, CoreError> {
     let mut next = state.clone();
+    next.auto_pause_reason = None;
     let mut settled_ledgers = Vec::new();
     let mut resolved_events = Vec::new();
 
+    let mut need_refresh = true;
     match action {
         Action::Advance { months } => {
             if *months == 0 || *months > 1200 {
@@ -1158,13 +1329,22 @@ pub fn apply_action(
             let start_date = next.date.clone();
             let before = next.resources.clone();
             let mut notes = Vec::new();
-            let mut actual = 0;
-            for _ in 0..*months {
-                let ledger =
-                    advance_single_month(&mut next, rules, hooks, &mut notes, &mut resolved_events)?;
-                settled_ledgers.push(ledger);
-                actual += 1;
+            let mut months_settled = 0_u32;
+            let total_days = (*months).saturating_mul(DAYS_PER_MONTH);
+            for _ in 0..total_days {
+                let info = advance_single_day(
+                    &mut next,
+                    rules,
+                    hooks,
+                    &mut notes,
+                    &mut resolved_events,
+                    &mut settled_ledgers,
+                )?;
+                if info.settled_month {
+                    months_settled += 1;
+                }
                 if !next.events.pending.is_empty() {
+                    next.auto_pause_reason = Some("event".into());
                     break;
                 }
             }
@@ -1176,7 +1356,7 @@ pub fn apply_action(
             next.recent_reports.push(StepSummary {
                 start_date,
                 end_date: next.date.clone(),
-                months: actual,
+                months: months_settled,
                 resource_delta: delta,
                 notes,
                 interrupted_by_event: !next.events.pending.is_empty(),
@@ -1186,12 +1366,84 @@ pub fn apply_action(
                 next.recent_reports.drain(0..excess);
             }
         }
+        Action::AdvanceDays {
+            days,
+            stop_on_delivery,
+        } => {
+            if *days == 0 || *days > 36_000 {
+                return Err(CoreError::InvalidAction("推进天数须为 1~36000".into()));
+            }
+            if !next.events.pending.is_empty() {
+                return Err(CoreError::EventPending);
+            }
+            let start_date = next.date.clone();
+            let before = next.resources.clone();
+            let mut notes = Vec::new();
+            let mut months_settled = 0_u32;
+            let mut any_delivered = false;
+
+            for _ in 0..*days {
+                let info = advance_single_day(
+                    &mut next,
+                    rules,
+                    hooks,
+                    &mut notes,
+                    &mut resolved_events,
+                    &mut settled_ledgers,
+                )?;
+                if info.settled_month {
+                    months_settled += 1;
+                }
+                if info.ship_delivered {
+                    any_delivered = true;
+                }
+                if !next.events.pending.is_empty() {
+                    next.auto_pause_reason = Some("event".into());
+                    break;
+                }
+                if *stop_on_delivery && info.ship_delivered {
+                    next.auto_pause_reason = Some("ship_delivered".into());
+                    break;
+                }
+            }
+
+            let resources_changed = next.resources != before;
+            // Pure mid-month daily progress ticks require zero Lua calls!
+            need_refresh = months_settled > 0
+                || any_delivered
+                || resources_changed
+                || !next.events.pending.is_empty()
+                || next.forecast.is_none();
+
+            // Record StepSummary only when notable milestones occurred so 1-day ticks stay tidy.
+            if months_settled > 0 || any_delivered || !next.events.pending.is_empty() || !notes.is_empty() {
+                let mut delta = BTreeMap::new();
+                for (k, &after) in &next.resources {
+                    let prev = before.get(k).copied().unwrap_or(Milli::ZERO);
+                    delta.insert(k.clone(), after - prev);
+                }
+                next.recent_reports.push(StepSummary {
+                    start_date,
+                    end_date: next.date.clone(),
+                    months: months_settled,
+                    resource_delta: delta,
+                    notes,
+                    interrupted_by_event: !next.events.pending.is_empty(),
+                });
+                if next.recent_reports.len() > 24 {
+                    let excess = next.recent_reports.len() - 24;
+                    next.recent_reports.drain(0..excess);
+                }
+            }
+        }
         other => {
             apply_atomic(&mut next, rules, hooks, other, &mut resolved_events)?;
         }
     }
 
-    refresh(&mut next, rules, hooks)?;
+    if need_refresh {
+        refresh(&mut next, rules, hooks)?;
+    }
     Ok(ActionOutcome {
         state: next,
         settled_ledgers,

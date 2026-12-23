@@ -544,6 +544,7 @@ pub fn forecast(state: &WorldState, rules: &GameRules, mods: &ScriptModifiers) -
         net,
         shortages: book.shortages,
         expenses: book.expenses,
+        cashflows: Vec::new(),
         orders: state.pending_orders.clone(),
         population,
         growth,

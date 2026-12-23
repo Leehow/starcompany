@@ -9,7 +9,7 @@
       "base_armor": 8.0,
       "base_reliability": 76.0,
       "base_cost_materials": { "alloys": 14, "composites": 6 },
-      "build_labor": 60,
+      "build_labor": 72,
       "prerequisite_rd": null,
       "slots": [
         { "id": "stern_1", "zone": "stern", "pos": [0, 1], "adjacent": ["int_1", "ext_1"] },

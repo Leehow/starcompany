@@ -1,0 +1,93 @@
+[
+  {
+    "id": "player_core",
+    "name": "己方行商特许铸造区",
+    "short_name": "己方总部·特许区",
+    "kind": "player_hq",
+    "faction_id": null,
+    "color": "#d97706",
+    "border_color": "#fbbf24",
+    "emblem": "aquila_gear",
+    "capital_system": "home",
+    "ethos": "行商浪人特许状 · 轨道干船坞枢纽",
+    "description": "我方飞船公司母星与轨道双泊位造船坞所在的特许工业星区，手握跨星区商贸与造船特许状，扼守帝国星语中继与多方亚空间稳定航道枢纽。"
+  },
+  {
+    "id": "mining_guild",
+    "name": "星带矿业联盟 · 机械铸造团",
+    "short_name": "矿业联盟·铸造团",
+    "kind": "client_faction",
+    "faction_id": "mining_guild",
+    "color": "#c2410c",
+    "border_color": "#fb923c",
+    "emblem": "cog_skull",
+    "capital_system": "belt",
+    "ethos": "机械神教铸造支脉 · 重工矿带开采",
+    "description": "奉行神圣机械教义的铸造采掘联合体，掌控西北巨型富矿小行星带，长期采购重型耐辐射矿船以抵御外环绿皮劫掠。"
+  },
+  {
+    "id": "transit_consortium",
+    "name": "环宇航运商会 · 导航者行会",
+    "short_name": "航运商会·导航者",
+    "kind": "client_faction",
+    "faction_id": "transit_consortium",
+    "color": "#0369a1",
+    "border_color": "#38bdf8",
+    "emblem": "navigator_wings",
+    "capital_system": "meridian_gate",
+    "ethos": "帝国导航者家族 · 跨星域远洋商路",
+    "description": "由古老导航者家族与商团联合执掌的远洋航运巨头，依托星炬航标维系星区补给命脉，高价招标大货舱、长航程 Delta-v 商船。"
+  },
+  {
+    "id": "sector_navy",
+    "name": "星区防卫海军 · 战区舰队",
+    "short_name": "帝国战区海军",
+    "kind": "client_faction",
+    "faction_id": "sector_navy",
+    "color": "#4338ca",
+    "border_color": "#818cf8",
+    "emblem": "imperial_shield",
+    "capital_system": "bastion_prime",
+    "ethos": "帝国海军哥特战区 · 圣盾要塞防线",
+    "description": "驻守南疆卡迪亚级要塞群与边境咽喉的帝国战区舰队，常年直面亚空间裂隙中的混沌舰队，高溢价采购重装甲军规战船。"
+  },
+  {
+    "id": "aeldari_craftworld",
+    "name": "艾达星灵方舟舰队",
+    "short_name": "星灵方舟舰队",
+    "kind": "galactic_empire",
+    "faction_id": null,
+    "color": "#059669",
+    "border_color": "#34d399",
+    "emblem": "eldar_rune",
+    "capital_system": "aurelia_core",
+    "ethos": "远古异形方舟世界 · 网道秘境守护者",
+    "description": "徘徊在东北星域古老网道门附近的星灵方舟世家，对人类帝国保持冷峻警惕但偶有高精尖灵骨光电贸易往来。"
+  },
+  {
+    "id": "chaos_warband",
+    "name": "混沌钢铁战帮",
+    "short_name": "混沌钢铁战帮",
+    "kind": "galactic_empire",
+    "faction_id": null,
+    "color": "#be123c",
+    "border_color": "#fb7185",
+    "emblem": "chaos_star",
+    "capital_system": "krieg_throne",
+    "ethos": "黑暗机械教与混沌军阀 · 恐惧裂隙远征",
+    "description": "盘踞西南亚空间风暴裂隙深处的叛变钢铁军阀与恶魔铸造厂，频繁沿灰烬血战走廊叩关，是「铁幕军备纪元」战火的根源。"
+  },
+  {
+    "id": "ork_waaagh",
+    "name": "碎颅兽人劫掠团",
+    "short_name": "兽人 WAAAGH!",
+    "kind": "galactic_empire",
+    "faction_id": null,
+    "color": "#4d7c0f",
+    "border_color": "#a3e635",
+    "emblem": "ork_jaw",
+    "capital_system": "rok_grinder",
+    "ethos": "绿皮废铁巨岩堡 · 无序劫掠潮",
+    "description": "盘踞最西北碎石废铁带的绿皮兽人劫掠星团，常驾驶拼装废铁战舰突袭矿业联盟外环航道，迫使民用矿船不断加厚外壁装甲。"
+  }
+]

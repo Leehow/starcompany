@@ -42,6 +42,16 @@
         "min_reliability_add": 0.0,
         "reward_mult": 0.95
       }
+    },
+    "consumption_profile": {
+      "civilian_share": 0.70,
+      "military_share": 0.30,
+      "route_piracy_threat": 0.25,
+      "war_attrition_rate": 0.025,
+      "trade_gate_floor_mult": 0.70,
+      "trade_gate_ceil_mult": 1.65,
+      "trade_gate_capacity_mult": 1.25,
+      "megaproject_cadence_mult": 1.20
     }
   },
   {
@@ -87,6 +97,16 @@
         "min_reliability_add": 5.0,
         "reward_mult": 1.38
       }
+    },
+    "consumption_profile": {
+      "civilian_share": 0.30,
+      "military_share": 0.70,
+      "route_piracy_threat": 0.82,
+      "war_attrition_rate": 0.095,
+      "trade_gate_floor_mult": 0.70,
+      "trade_gate_ceil_mult": 1.65,
+      "trade_gate_capacity_mult": 0.55,
+      "megaproject_cadence_mult": 0.95
     }
   }
 ]

@@ -47,6 +47,42 @@ pub struct ContractRequirements {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanyEngineeringBonuses {
+    pub thermal_mult: f64,
+    pub reliability_add: f64,
+    pub licensed_processes: Vec<String>,
+}
+
+impl Default for CompanyEngineeringBonuses {
+    fn default() -> Self {
+        Self {
+            thermal_mult: 1.0,
+            reliability_add: 0.0,
+            licensed_processes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialCostLine {
+    pub id: String,
+    pub label: String,
+    pub quantity: f64,
+    pub unit_price: f64,
+    pub total_value: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildCostBreakdown {
+    pub total_bom_value: f64,
+    pub parts_used: Vec<MaterialCostLine>,
+    pub stock_used: Vec<MaterialCostLine>,
+    pub procured: Vec<MaterialCostLine>,
+    pub stock_value_used: f64,
+    pub cash_to_spend: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShipEngineeringReport {
     pub valid: bool,
     pub hull_id: String,
@@ -75,6 +111,8 @@ pub struct ShipEngineeringReport {
     pub estimated_material_cost: f64,
     pub material_bom: BTreeMap<String, f64>,
     pub part_bom: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub slot_errors: BTreeMap<String, String>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -96,10 +134,28 @@ pub fn evaluate_blueprint(
     unlocked_rd: Option<&[String]>,
     market_prices: Option<&BTreeMap<String, f64>>,
 ) -> ShipEngineeringReport {
+    evaluate_blueprint_with_bonuses(
+        rules,
+        blueprint,
+        unlocked_rd,
+        market_prices,
+        &CompanyEngineeringBonuses::default(),
+    )
+}
+
+/// Evaluate a modular ship blueprint including company workshop improvements and licensed processes.
+pub fn evaluate_blueprint_with_bonuses(
+    rules: &GameRules,
+    blueprint: &ShipBlueprint,
+    unlocked_rd: Option<&[String]>,
+    market_prices: Option<&BTreeMap<String, f64>>,
+    bonuses: &CompanyEngineeringBonuses,
+) -> ShipEngineeringReport {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut material_bom: BTreeMap<String, f64> = BTreeMap::new();
     let mut part_bom: BTreeMap<String, u32> = BTreeMap::new();
+    let mut slot_errors: BTreeMap<String, String> = BTreeMap::new();
 
     let Some(hull) = rules.hull(&blueprint.hull_id) else {
         return ShipEngineeringReport {
@@ -130,6 +186,7 @@ pub fn evaluate_blueprint(
             estimated_material_cost: 0.0,
             material_bom,
             part_bom,
+            slot_errors,
             errors: vec![format!("找不到船体骨架: {}", blueprint.hull_id)],
             warnings,
         };
@@ -191,24 +248,34 @@ pub fn evaluate_blueprint(
 
         // Hard spatial zone placement rule (e.g., radiators on exterior, thrusters on stern).
         if !part.allowed_zones.iter().any(|z| z == &slot_def.zone) {
-            errors.push(format!(
+            let msg = format!(
                 "位置违规：部件「{}」只能装在 [{}]，不可装入槽位 {}（区域：{}）",
                 part.name,
                 part.allowed_zones.join("/"),
                 slot_def.id,
                 slot_def.zone
-            ));
+            );
+            slot_errors.insert(slot_def.id.clone(), msg.clone());
+            errors.push(msg);
         }
 
         if let Some(unlocked) = unlocked_rd {
             if let Some(ref pre) = part.prerequisite_rd {
                 if !unlocked.contains(pre) {
-                    errors.push(format!("部件「{}」尚未解锁前置研发 {pre}", part.name));
+                    let msg = format!("部件「{}」尚未解锁前置研发 {pre}", part.name);
+                    slot_errors.entry(slot_def.id.clone()).or_insert_with(|| msg.clone());
+                    errors.push(msg);
                 }
             }
             if let Some(ref pre) = proc.prerequisite_rd {
-                if !unlocked.contains(pre) {
-                    errors.push(format!("工艺「{}」尚未解锁前置研发 {pre}", proc.name));
+                let is_licensed = bonuses.licensed_processes.contains(&proc.id);
+                if !unlocked.contains(pre) && !is_licensed {
+                    let msg = format!(
+                        "工艺「{}」尚未解锁前置研发 {pre}（也可在专利页购买授权）",
+                        proc.name
+                    );
+                    slot_errors.entry(slot_def.id.clone()).or_insert_with(|| msg.clone());
+                    errors.push(msg);
                 }
             }
         }
@@ -244,7 +311,7 @@ pub fn evaluate_blueprint(
         power_gen += part.power_gen * proc.performance_mult;
         power_draw += part.power_draw;
         heat_gen += part.heat_gen * proc.heat_mult;
-        heat_dissipation += part.heat_dissipation * proc.performance_mult;
+        heat_dissipation += part.heat_dissipation * proc.performance_mult * bonuses.thermal_mult;
         armor += part.armor * proc.performance_mult;
         cargo_capacity += part.cargo_capacity;
         fuel_mass += part.fuel_capacity;
@@ -253,9 +320,9 @@ pub fn evaluate_blueprint(
         reliability += part.reliability_delta + proc.reliability_bonus * 0.45;
     }
 
-    // Prototype / maturity learning curve improves reliability & trims build labor.
+    // Prototype / maturity learning curve + workshop QA improvements improve reliability & trims build labor.
     let maturity_bonus = (f64::from(blueprint.maturity.min(10))) * 1.2;
-    reliability = (reliability + maturity_bonus).clamp(20.0, 99.5);
+    reliability = (reliability + maturity_bonus + bonuses.reliability_add).clamp(20.0, 99.5);
     let maturity_labor_factor = (1.0 - f64::from(blueprint.maturity.min(6)) * 0.04).max(0.75);
     let total_labor_hours = (total_labor * maturity_labor_factor).round().max(20.0) as u32;
 
@@ -347,7 +414,7 @@ pub fn evaluate_blueprint(
             })
             .or_else(|| rules.industrial_good(mat).map(|g| g.base_price))
             .unwrap_or(5.0);
-        estimated_material_cost += qty * unit;
+        estimated_material_cost += round2(qty * unit);
     }
 
     ShipEngineeringReport {
@@ -378,6 +445,7 @@ pub fn evaluate_blueprint(
         estimated_material_cost: round2(estimated_material_cost),
         material_bom,
         part_bom,
+        slot_errors,
         errors,
         warnings,
     }

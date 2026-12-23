@@ -102,6 +102,14 @@ pub struct RdProgressLine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashflowLine {
+    pub kind: String,
+    pub label: String,
+    pub resource: String,
+    pub amount: Milli,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EconomyLedger {
     pub date: Option<String>,
     pub before_orders: BTreeMap<String, Milli>,
@@ -113,6 +121,8 @@ pub struct EconomyLedger {
     pub net: BTreeMap<String, Milli>,
     pub shortages: BTreeMap<String, BTreeMap<String, Milli>>,
     pub expenses: Vec<ExpenseLine>,
+    #[serde(default)]
+    pub cashflows: Vec<CashflowLine>,
     pub orders: Vec<PendingOrder>,
     pub population: i64,
     pub growth: i64,
@@ -284,12 +294,20 @@ pub struct AiDecision {
     pub top_candidates: Vec<AiCandidateScore>,
 }
 
+pub const DAYS_PER_MONTH: u32 = 30;
+pub const MONTHS_PER_YEAR: u32 = 12;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
     Wait,
     Advance {
         months: u32,
+    },
+    AdvanceDays {
+        days: u32,
+        #[serde(default)]
+        stop_on_delivery: bool,
     },
     Trade {
         side: String,
@@ -367,6 +385,44 @@ pub enum Action {
     RegisterPatent {
         process_id: String,
     },
+    UnlockWorkshopImprovement {
+        improvement_id: String,
+    },
+    LicensePatent {
+        patent_id: String,
+    },
+    PromotePatent {
+        patent_id: String,
+    },
+    SetCorporateStrategy {
+        focus_mode: String,
+        #[serde(default)]
+        sourcing_policies: BTreeMap<String, String>,
+    },
+    BuyFromEcosystemCompany {
+        company_id: String,
+        quantity: u32,
+    },
+    SellToEcosystem {
+        item_kind: String,
+        item_id: String,
+        quantity: u32,
+    },
+    LicenseBlueprintOut {
+        blueprint_id: String,
+        buyer_company_id: String,
+    },
+    BuyStudioBlueprint {
+        company_id: String,
+    },
+    OutsourceBuildAssembly {
+        build_id: String,
+        company_id: String,
+        labor_hours: u32,
+    },
+    FulfillSystemBuyOrder {
+        order_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,7 +442,11 @@ pub struct WorldState {
     pub stellaris_preset_ref: Option<String>,
     pub company_name: String,
     pub date: String,
+    #[serde(default)]
+    pub days_elapsed: u32,
     pub months_elapsed: u32,
+    #[serde(default)]
+    pub auto_pause_reason: Option<String>,
     pub seed: String,
     pub resources: BTreeMap<String, Milli>,
     pub capacity: BTreeMap<String, Milli>,
@@ -408,10 +468,20 @@ pub struct WorldState {
 }
 
 impl WorldState {
+    pub fn format_date_from_days(start_year: i32, days_elapsed: u32) -> String {
+        let total_months = days_elapsed / DAYS_PER_MONTH;
+        let day = (days_elapsed % DAYS_PER_MONTH) + 1;
+        let years = (total_months / MONTHS_PER_YEAR) as i32;
+        let month = (total_months % MONTHS_PER_YEAR) + 1;
+        format!("{:04}.{:02}.{:02}", start_year + years, month, day)
+    }
+
     pub fn format_date(start_year: i32, months_elapsed: u32) -> String {
-        let years = (months_elapsed / 12) as i32;
-        let month = (months_elapsed % 12) + 1;
-        format!("{:04}.{:02}.01", start_year + years, month)
+        Self::format_date_from_days(start_year, months_elapsed * DAYS_PER_MONTH)
+    }
+
+    pub fn day_of_month(&self) -> u32 {
+        (self.days_elapsed % DAYS_PER_MONTH) + 1
     }
 
     pub fn used_rd_teams(&self) -> u32 {

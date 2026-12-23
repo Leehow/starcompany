@@ -156,5 +156,43 @@
       "preferred_process": "proc_precision_light",
       "tagline": "重仓项目制研发与轻量化精锻，靠长航程高端船与专利授权构建复利。"
     }
+  ],
+  "workshop_improvements": [
+    {
+      "id": "imp_quick_jig",
+      "name": "模块化快换工装夹具",
+      "tagline": "开局可用的早期实用专利：标准化龙骨定位夹具，缩短船坞排产周期。",
+      "cost_trade": 45,
+      "cost_materials": { "composites": 8 },
+      "shipyard_efficiency_bonus": 0.12,
+      "thermal_bonus": 0.0,
+      "reliability_bonus": 0.0,
+      "factory_labor_bonus": 0,
+      "royalty_per_month": 6
+    },
+    {
+      "id": "imp_thermal_coating",
+      "name": "外壁陶瓷辐射涂层",
+      "tagline": "开局可用的早期实用专利：提升全舰外壁散热翼板黑体辐射效率 +8%。",
+      "cost_trade": 55,
+      "cost_materials": { "composites": 6, "superconductors": 4 },
+      "shipyard_efficiency_bonus": 0.0,
+      "thermal_bonus": 0.08,
+      "reliability_bonus": 0.0,
+      "factory_labor_bonus": 0,
+      "royalty_per_month": 8
+    },
+    {
+      "id": "imp_hull_weld_qa",
+      "name": "自动化龙骨焊缝质检",
+      "tagline": "开局可用的早期实用专利：全系蓝图基础可靠性 +3%，并增加月度产线工时 +15。",
+      "cost_trade": 50,
+      "cost_materials": { "alloys": 8 },
+      "shipyard_efficiency_bonus": 0.0,
+      "thermal_bonus": 0.0,
+      "reliability_bonus": 3.0,
+      "factory_labor_bonus": 15,
+      "royalty_per_month": 7
+    }
   ]
 }

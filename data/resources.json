@@ -14,7 +14,7 @@
   {
     "id": "energy",
     "stellaris_id": "energy",
-    "name": "能量币",
+    "name": "能量",
     "category": "basic",
     "opening_stock": 200,
     "capacity": 50000,

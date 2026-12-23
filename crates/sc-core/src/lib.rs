@@ -1,6 +1,8 @@
 //! Pure Rust simulation kernel for StarCompany built on Stellaris 4.6.1 economy & planet baselines.
 
+pub mod consumption;
 pub mod economy;
+pub mod ecosystem;
 pub mod engine;
 pub mod hooks;
 pub mod milli;
@@ -9,6 +11,15 @@ pub mod ship_company;
 pub mod ship_design;
 pub mod state;
 
+pub use consumption::{
+    summarize_macro_economy, CommercialVessel, DemandLedger, MacroEconomySummary, MonetaryMetrics,
+    PendingShipGap, PlanetaryConsumptionSnapshot, PolityTreasury, SectorMacroEconomy,
+    SectorMegaproject, SystemBuyOrder, TradeGateActionLog, TradeGateState,
+};
+pub use ecosystem::{
+    summarize_ecosystem, BlueprintLicenseContract, EcosystemCompany, EcosystemEventLog,
+    EcosystemState, EcosystemSummary, PlayerCorporateProfile, SectorNicheHealth,
+};
 pub use engine::{
     apply_action, enumerate_legal_actions, find_route, new_game, new_game_with_world_pack,
     preview_ai, refresh, ActionOutcome, AI_PROFILES, STRATEGY_PROFILES,
@@ -18,12 +29,16 @@ pub use hooks::{
     ScriptHooks, ScriptModifiers, SurveyTriggerCtx, WorldMarketAdjustment,
 };
 pub use milli::Milli;
-pub use ship_company::ShipCompanyState;
+pub use ship_company::{company_engineering_bonuses, preview_build_cost, FactoryJob, ShipCompanyState};
 pub use ship_design::{
-    check_contract_acceptance, evaluate_blueprint, AcceptanceCheckResult, ContractRequirements,
-    ShipBlueprint, ShipEngineeringReport, SlotInstall,
+    check_contract_acceptance, evaluate_blueprint, evaluate_blueprint_with_bonuses,
+    AcceptanceCheckResult, BuildCostBreakdown, CompanyEngineeringBonuses, ContractRequirements,
+    MaterialCostLine, ShipBlueprint, ShipEngineeringReport, SlotInstall,
 };
-pub use state::{Action, AiDecision, EconomyLedger, EventCard, LegalAction, SaveKind, WorldState};
+pub use state::{
+    Action, AiDecision, CashflowLine, EconomyLedger, EventCard, LegalAction, SaveKind, WorldState,
+    DAYS_PER_MONTH,
+};
 
 #[cfg(test)]
 mod tests {
@@ -243,5 +258,30 @@ mod tests {
         assert!(r_precision.acceleration_ms2 > r_budget.acceleration_ms2);
         assert!(r_precision.reliability > r_budget.reliability);
         assert!(r_precision.estimated_material_cost > r_budget.estimated_material_cost);
+    }
+
+    #[test]
+    fn trade_gate_bidirectional_relief_valve_thresholds() {
+        let rules = load_rules();
+        let hooks = DefaultHooks;
+        let mut state = new_game_with_world_pack(&rules, &hooks, "omni_star_corp", "frontier_trade").unwrap();
+
+        // 1. Inside [0.70x, 1.65x] -> Trade Gate stays completely silent!
+        let mut notes = Vec::new();
+        consumption::advance_macro_economy_month(&mut state, &rules, &mut notes);
+        assert_eq!(state.ship_company.macro_economy.trade_gate.last_status, "silent");
+        assert_eq!(state.ship_company.macro_economy.trade_gate.total_floor_interventions, 0);
+        assert_eq!(state.ship_company.macro_economy.trade_gate.total_ceil_interventions, 0);
+
+        // 2. Crash composites below 0.70x AND spike alloys above 1.65x -> dual relief triggers!
+        state.ship_company.market_prices.insert("composites".into(), 3.0); // base 6.0 -> 0.50x < 0.70x
+        state.ship_company.market_prices.insert("alloys".into(), 10.5); // base 5.25 -> 2.00x > 1.65x
+        consumption::advance_macro_economy_month(&mut state, &rules, &mut notes);
+        let tg = &state.ship_company.macro_economy.trade_gate;
+        assert_eq!(tg.last_status, "dual_active");
+        assert_eq!(tg.total_floor_interventions, 1);
+        assert_eq!(tg.total_ceil_interventions, 1);
+        assert!(tg.cumulative_trade_injected > 0.0);
+        assert!(tg.cumulative_trade_drained > 0.0);
     }
 }

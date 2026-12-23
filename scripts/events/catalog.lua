@@ -93,7 +93,7 @@ function M.on_month_tick(ctx)
   end
 
   -- 2. StarCompany 公司经营节点事件（不与异常同月叠加）
-  if #drafts == 0 and state.months_elapsed == 6 and not has_flag(state, "event_first_board_review") then
+  if #drafts == 0 and state.months_elapsed >= 6 and not has_flag(state, "event_first_board_review") then
     table.insert(drafts, {
       id = "sc_corp.board_review",
       title = "董事会半年度战略复盘",

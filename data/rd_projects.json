@@ -53,7 +53,7 @@
     "domain": "energy_propulsion",
     "discipline": "physics",
     "tier": 1,
-    "description": "降低总部星球输电损耗，提升全体能源技工的能量币产出。",
+    "description": "降低总部星球输电损耗，提升全体能源技工的能量产出。",
     "work_required": 360,
     "monthly_budget": { "trade": 8, "consumer_goods": 2 },
     "max_teams": 2,

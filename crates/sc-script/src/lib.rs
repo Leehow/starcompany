@@ -379,6 +379,7 @@ impl ScriptHooks for LuaEngine {
         rules: &sc_data::GameRules,
     ) -> Result<WorldMarketAdjustment, CoreError> {
         let pack = rules.world_pack(&state.ship_company.world_pack_id);
+        let macro_summary = sc_core::summarize_macro_economy(&state.ship_company.macro_economy);
         self.runtime.call_hook(
             "evaluate_world_market",
             serde_json::json!({
@@ -388,6 +389,7 @@ impl ScriptHooks for LuaEngine {
                 "market_prices": state.ship_company.market_prices,
                 "open_contracts": state.ship_company.contracts_available.len(),
                 "active_builds": state.ship_company.shipyard_builds.len(),
+                "macro_summary": macro_summary,
             }),
         )
     }

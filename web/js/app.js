@@ -1,6 +1,8 @@
 import { rpc, runtimeMode } from './transport.js';
 import { mountStarMap } from './map.js';
 import { createShipCompanyController } from './ship_company.js';
+import { createEcosystemController } from './ecosystem.js';
+import { createMacroEconomyController } from './macro_economy.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,6 +19,13 @@ const DISCIPLINE_NAMES = {
   engineering: '工程学算力',
 };
 
+const SPEED_CONFIG = {
+  1: { label: '1x', days: 1, intervalMs: 650 },
+  2: { label: '2x', days: 1, intervalMs: 260 },
+  3: { label: '3x', days: 2, intervalMs: 170 },
+  4: { label: '极速', days: 5, intervalMs: 110 },
+};
+
 let sysInfo = null;
 let rules = null;
 let saves = [];
@@ -27,6 +36,14 @@ let currentTab = 'lobby';
 let mapCtrl = null;
 let busy = false;
 let shipCtrl = null;
+let ecoCtrl = null;
+let macroCtrl = null;
+
+// Stellaris-style continuous daily clock state
+let clockRunning = false;
+let clockSpeed = 1;
+let clockTimer = null;
+let tickInFlight = false;
 
 function node(tag, text, cls) {
   const el = document.createElement(tag);
@@ -67,6 +84,10 @@ async function runBusy(fn) {
   busy = true;
   showBanner(null, '');
   try {
+    // Wait for any in-flight daily tick to settle before mutating the save atomically.
+    while (tickInFlight) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     await fn();
   } catch (err) {
     showBanner('error', err.message || String(err));
@@ -76,6 +97,9 @@ async function runBusy(fn) {
 }
 
 function selectTab(tab) {
+  if (tab === 'lobby') {
+    pauseClock();
+  }
   if (currentTab === 'map' && tab !== 'map' && mapCtrl) {
     mapCtrl.destroy();
     mapCtrl = null;
@@ -85,7 +109,7 @@ function selectTab(tab) {
   $('gameHeader').hidden = !inGame || tab === 'lobby';
   $('pendingEventBanner').hidden = !inGame || tab === 'lobby' || !(state?.events?.pending?.length);
 
-  for (const id of ['lobby', 'overview', 'contracts', 'design', 'manufacturing', 'rd', 'economy', 'industry', 'map', 'tasks', 'events']) {
+  for (const id of ['lobby', 'factory', 'overview', 'contracts', 'ecosystem', 'macro', 'design', 'manufacturing', 'rd', 'economy', 'industry', 'map', 'tasks', 'events']) {
     $(`view-${id}`).hidden = id !== tab;
   }
   document.querySelectorAll('[data-tab]').forEach((b) => {
@@ -95,11 +119,31 @@ function selectTab(tab) {
   });
 
   if (tab === 'map' && state) {
-    mapCtrl = mountStarMap($('starMapHost'), rules, state);
+    mapCtrl = mountStarMap($('starMapHost'), rules, state, {
+      onSelectTab: (nextTab) => selectTab(nextTab),
+      onDispatchFleet: (fleetId, destId, destName) =>
+        runBusy(() =>
+          act({ type: 'move_fleet', fleet_id: fleetId, destination: destId }, `派遣编队前往「${destName}」`)
+        ),
+    });
+  }
+  if (tab === 'ecosystem' && state) {
+    ecoCtrl?.render();
+  }
+  if (tab === 'macro' && state) {
+    macroCtrl?.render();
   }
   if (tab === 'economy' && state) {
     loadLedgers();
   }
+}
+
+function focusMapSystem(sysId) {
+  if (!state) return;
+  if (currentTab !== 'map') {
+    selectTab('map');
+  }
+  mapCtrl?.focusSystem?.(sysId, 1.45);
 }
 
 function renderSystemBadges() {
@@ -165,19 +209,229 @@ function updateWorldPackDesc() {
   $('worldPackDesc').textContent = `${w.tagline}（战争驱动 ${(w.war_intensity * 100).toFixed(0)}%）`;
 }
 
-function renderAll() {
+function renderClockBar() {
+  if (!state) return;
+  const daysElapsed = Number(state.days_elapsed ?? (state.months_elapsed || 0) * 30);
+  const dayOfMonth = (daysElapsed % 30) + 1;
+  const daysToMonthEnd = 30 - (daysElapsed % 30);
+  const hasPending = Boolean(state.events?.pending?.length);
+  const cfg = SPEED_CONFIG[clockSpeed] || SPEED_CONFIG[1];
+
+  $('gameDate').textContent = state.date;
+  const meta = $('monthDayMeta');
+  if (meta) {
+    meta.textContent = `第 ${dayOfMonth}/30 天 · 下次月结 ${daysToMonthEnd} 天`;
+  }
+  const fill = $('monthProgressFill');
+  if (fill) {
+    fill.style.width = `${Math.round((dayOfMonth / 30) * 100)}%`;
+  }
+  const pill = $('clockStatusPill');
+  if (pill) {
+    pill.textContent = hasPending ? '事件挂起' : clockRunning ? `运行中 · ${cfg.label}` : '已暂停';
+    pill.classList.toggle('is-running', clockRunning && !hasPending);
+  }
+  const toggleBtn = $('clockToggleBtn');
+  if (toggleBtn) {
+    toggleBtn.disabled = hasPending;
+    toggleBtn.classList.toggle('is-running', clockRunning && !hasPending);
+    toggleBtn.innerHTML = clockRunning && !hasPending ? '⏸ 暂停 <kbd>Space</kbd>' : '▶ 继续 <kbd>Space</kbd>';
+  }
+  const advBtn = $('advanceMonthBtn');
+  if (advBtn) {
+    advBtn.disabled = hasPending;
+  }
+  document.querySelectorAll('.speed-btn').forEach((btn) => {
+    btn.classList.toggle('is-active', Number(btn.dataset.speed) === clockSpeed);
+  });
+  shipCtrl?.syncClock();
+}
+
+function pauseClock(bannerMsg = '') {
+  clockRunning = false;
+  if (clockTimer) {
+    clearTimeout(clockTimer);
+    clockTimer = null;
+  }
+  renderClockBar();
+  if (bannerMsg) showBanner('info', bannerMsg);
+}
+
+function scheduleNextTick(delayOverride = null) {
+  if (!clockRunning) return;
+  if (clockTimer) clearTimeout(clockTimer);
+  const cfg = SPEED_CONFIG[clockSpeed] || SPEED_CONFIG[1];
+  const delay = delayOverride != null ? delayOverride : cfg.intervalMs;
+  clockTimer = setTimeout(runDailyTick, delay);
+}
+
+function startClock() {
+  if (!state || currentTab === 'lobby') return;
+  if (state.events?.pending?.length) {
+    showBanner('error', '存在待决星际事件，请先处置后再继续推进时间。');
+    return;
+  }
+  const ceremony = $('ceremonyBackdrop');
+  if (ceremony && !ceremony.hidden) {
+    ceremony.hidden = true;
+  }
+  clockRunning = true;
+  renderClockBar();
+  scheduleNextTick(40);
+}
+
+function toggleClock() {
+  if (clockRunning) pauseClock();
+  else startClock();
+}
+
+function setClockSpeed(speed) {
+  if (!SPEED_CONFIG[speed]) return;
+  clockSpeed = speed;
+  renderClockBar();
+  if (clockRunning && !tickInFlight) {
+    scheduleNextTick(40);
+  }
+}
+
+async function runDailyTick() {
+  clockTimer = null;
+  if (!clockRunning || !state || currentTab === 'lobby') return;
+  if (state.events?.pending?.length) {
+    pauseClock('⚠ 存在待决星际事件，时间已自动暂停');
+    return;
+  }
+  const ceremony = $('ceremonyBackdrop');
+  if (ceremony && !ceremony.hidden) {
+    pauseClock();
+    return;
+  }
+  if (busy || tickInFlight) {
+    scheduleNextTick(70);
+    return;
+  }
+
+  tickInFlight = true;
+  const cfg = SPEED_CONFIG[clockSpeed] || SPEED_CONFIG[1];
+  const autoPause = Boolean($('autoPauseCheck')?.checked);
+  const prevId = state.save_id;
+  const prevDelivCount = (state.ship_company?.deliveries || []).length;
+  const prevQueue = [...(state.ship_company?.factory_queue || [])];
+  const prevMonth = state.months_elapsed;
+
+  try {
+    const res = await rpc('game.act', {
+      save_id: state.save_id,
+      action: {
+        type: 'advance_days',
+        days: cfg.days,
+        stop_on_delivery: autoPause,
+      },
+    });
+    state = res.state;
+
+    // Detect completed factory machine batches and fire emerald completion toasts!
+    const nextQueueIds = new Set((state.ship_company?.factory_queue || []).map((j) => j.id));
+    let anyFactoryDone = false;
+    for (const job of prevQueue) {
+      if (!nextQueueIds.has(job.id)) {
+        anyFactoryDone = true;
+        shipCtrl?.triggerFactoryBurst(job.machine_id, `+${job.quantity} ${job.label} 入库`, 'emerald');
+      }
+    }
+
+    const newDels = state.ship_company?.deliveries || [];
+    const deliveredNow = newDels.length > prevDelivCount;
+    const monthSettled = (res.settled_months || 0) > 0 || state.months_elapsed !== prevMonth;
+    const hasPending = Boolean(state.events?.pending?.length);
+    const saveForked = state.save_id !== prevId;
+    const majorChange = monthSettled || deliveredNow || hasPending || saveForked || anyFactoryDone;
+
+    if (saveForked) {
+      await refreshSaves();
+    }
+    renderAll({ isDailyTick: !majorChange });
+    if (monthSettled && currentTab === 'economy') {
+      loadLedgers();
+    }
+
+    if (hasPending || state.auto_pause_reason === 'event') {
+      pauseClock(`⚠ ${state.date} 触发星际事件，时间已自动暂停`);
+      return;
+    }
+
+    if (deliveredNow) {
+      const latest = newDels[newDels.length - 1];
+      if (autoPause || state.auto_pause_reason === 'ship_delivered') {
+        pauseClock(`🚀 ${state.date} 飞船「${latest.blueprint_name}」竣工交付，时间已自动暂停`);
+        shipCtrl?.openDeliveryCeremony(latest);
+        return;
+      }
+      showBanner('info', `🚀 ${state.date} 飞船「${latest.blueprint_name}」竣工交付！已收录至船坞展厅。`);
+    }
+  } catch (err) {
+    pauseClock();
+    showBanner('error', err.message || String(err));
+    return;
+  } finally {
+    tickInFlight = false;
+  }
+
+  if (clockRunning) {
+    scheduleNextTick();
+  }
+}
+
+function renderResourceTicker() {
+  const host = $('resourceTicker');
+  if (!host || !state) return;
+  host.replaceChildren();
+  const r = state.resources || {};
+  const fcNet = state.forecast?.net || {};
+  const sc = state.ship_company || {};
+  const queueLen = (sc.factory_queue || []).length;
+  const dailyFac = ((sc.factory_labor_capacity || 90) / 30).toFixed(1);
+
+  const chips = [
+    ['贸易信用', `${Number(r.trade || 0).toFixed(2)}`, `(${fmtSigned(fcNet.trade)}/月)`, 'is-cash'],
+    ['合金', fmtNum(r.alloys), `(${fmtSigned(fcNet.alloys)})`, 'is-mat'],
+    ['矿物', fmtNum(r.minerals), `(${fmtSigned(fcNet.minerals)})`, 'is-mat'],
+    ['复合材料', fmtNum(sc.industrial_goods?.composites || 0), 'L1', 'is-mat'],
+    ['超导材料', fmtNum(sc.industrial_goods?.superconductors || 0), 'L1', 'is-mat'],
+    ['装甲板', fmtNum(sc.industrial_goods?.armor_plate || 0), 'L1', 'is-mat'],
+    ['船坞产能', `${sc.shipyard_labor_capacity || 0}h/月`, `在建 ${(sc.shipyard_builds || []).length}`, 'is-cap'],
+    ['产线队列', `${queueLen} 项`, `${dailyFac}h/日`, 'is-cap'],
+  ];
+
+  for (const [label, val, sub, cls] of chips) {
+    const chip = node('div', null, `ticker-chip ${cls}`);
+    chip.append(node('small', label), node('strong', val), node('small', sub));
+    host.append(chip);
+  }
+}
+
+function renderAll({ isDailyTick = false } = {}) {
   const inGame = Boolean(state);
   $('checkpointBtn').disabled = !inGame;
   $('aiControls').hidden = !inGame;
   $('aiIdleHint').hidden = inGame;
   if (!state) return;
 
+  renderClockBar();
+  renderResourceTicker();
+
+  if (isDailyTick) {
+    shipCtrl?.renderAll({ isDailyTick: true });
+    if (currentTab === 'macro') macroCtrl?.render();
+    return;
+  }
+
   const packName = rules?.world_packs?.find((w) => w.id === state.ship_company?.world_pack_id)?.name || state.ship_company?.world_pack_id || '';
   $('companyTitle').textContent = state.company_name;
-  $('companyMeta').textContent = `世界包：${packName} · 总部星球：${state.homeworld.name}（${state.homeworld.planet_class}）· 人口 ${state.homeworld.population} · 存档 ${state.save_id.slice(0, 8)}${
+  $('headerWorldPackBadge').textContent = `世界包：${packName}`;
+  $('companyMeta').textContent = `总部星球：${state.homeworld.name}（${state.homeworld.planet_class}）· 人口 ${state.homeworld.population} · 存档 ${state.save_id.slice(0, 8)}${
     state.save_kind === 'manual' ? '（只读快照，下次操作将自动分支）' : ''
   }`;
-  $('gameDate').textContent = state.date;
   $('aiProfileSelect').value = state.ai_profile;
   $('strategySelect').value = state.strategy;
 
@@ -188,7 +442,9 @@ function renderAll() {
   renderIndustry();
   renderTasks();
   renderEventsTab();
-  shipCtrl?.renderAll();
+  shipCtrl?.renderAll({ isDailyTick: false });
+  ecoCtrl?.render();
+  macroCtrl?.render();
   renderAiHistory();
   if (currentTab === 'map' && mapCtrl) mapCtrl.update(state);
 }
@@ -196,7 +452,7 @@ function renderAll() {
 function renderPendingEvents() {
   const pending = state.events?.pending || [];
   $('pendingEventBanner').hidden = currentTab === 'lobby' || !pending.length;
-  $('advanceBtn').disabled = pending.length > 0;
+  renderClockBar();
   const host = $('pendingEventList');
   host.replaceChildren();
   for (const card of pending) {
@@ -292,7 +548,7 @@ function renderOverview() {
   repHost.replaceChildren();
   const reports = [...(state.recent_reports || [])].reverse();
   if (!reports.length) {
-    repHost.append(node('small', '点击右上角「推进时间」或右侧「AI 托管」后，这里会汇总逐期变化与事件。'));
+    repHost.append(node('small', '按空格键（Space）或点击右上角时间控制栏启动运行（或使用右侧「AI 托管」）后，这里会汇总逐期变化与事件。'));
     return;
   }
   for (const r of reports.slice(0, 6)) {
@@ -514,8 +770,40 @@ function renderLedgerDetail() {
   wrap.append(tbl);
   host.append(wrap);
 
+  if (ledger.orders?.length) {
+    host.append(node('h3', '当月即时操作与备料扣减（订单前 → 期初）'));
+    const ordBox = node('div');
+    for (const o of ledger.orders) {
+      const deltaStr = Object.entries(o.delta || {})
+        .map(([k, v]) => `${resName(k)} ${fmtSigned(v)}`)
+        .join('、');
+      ordBox.append(
+        node('small', `[${o.action}] ${o.summary}（${deltaStr}）`),
+        document.createElement('br')
+      );
+    }
+    host.append(ordBox);
+  }
+
+  if (ledger.cashflows?.length) {
+    host.append(node('h3', '当月飞船公司结算流水（已计入上表产出/消耗与期末余额）'));
+    const cfBox = node('div');
+    for (const cf of ledger.cashflows) {
+      const amt = Number(cf.amount || 0);
+      cfBox.append(
+        node(
+          'small',
+          `[${cf.kind}] ${cf.label} · ${resName(cf.resource)} ${amt >= 0 ? '+' : ''}${amt.toFixed(2)}`,
+          amt >= 0 ? 'pos' : 'neg'
+        ),
+        document.createElement('br')
+      );
+    }
+    host.append(cfBox);
+  }
+
   if (ledger.expenses?.length) {
-    host.append(node('h3', '当月支出流水'));
+    host.append(node('h3', '当月星球维护与研发支出流水'));
     const ul = node('div');
     for (const e of ledger.expenses) {
       ul.append(
@@ -723,6 +1011,7 @@ async function refreshSaves() {
 }
 
 async function loadSave(saveId) {
+  pauseClock();
   const res = await rpc('saves.load', { save_id: saveId });
   state = res.state;
   shipCtrl?.resetDraft();
@@ -730,27 +1019,59 @@ async function loadSave(saveId) {
   aiLogs = logRes.decisions || [];
   renderAiDecision(state.last_ai_decision);
   renderAll();
-  selectTab('contracts');
+  selectTab('factory');
   await loadLedgers();
 }
 
 async function act(action, labelText) {
   if (!state) return;
   const prevId = state.save_id;
+  const prevDelivCount = (state.ship_company?.deliveries || []).length;
+  const prevQueue = [...(state.ship_company?.factory_queue || [])];
   const res = await rpc('game.act', { save_id: state.save_id, action });
   state = res.state;
   if (state.save_id !== prevId) {
     await refreshSaves();
   }
+
+  // Detect any factory jobs finished during manual month step
+  const nextQueueIds = new Set((state.ship_company?.factory_queue || []).map((j) => j.id));
+  for (const job of prevQueue) {
+    if (!nextQueueIds.has(job.id)) {
+      shipCtrl?.triggerFactoryBurst(job.machine_id, `+${job.quantity} ${job.label} 入库`, 'emerald');
+    }
+  }
+
   renderAll();
   if (currentTab === 'economy') await loadLedgers();
-  if (labelText) showBanner('info', `${state.date} · ${labelText} 已完成`);
+
+  if (state.events?.pending?.length) {
+    pauseClock(`⚠ ${state.date} 触发星际事件，时间已自动暂停`);
+  }
+
+  // Trigger celebratory Ship Launch & Acceptance Ceremony whenever new ships complete!
+  const newDels = state.ship_company?.deliveries || [];
+  if (newDels.length > prevDelivCount) {
+    pauseClock();
+    const latest = newDels[newDels.length - 1];
+    shipCtrl?.openDeliveryCeremony(latest);
+  }
+
+  if (labelText && !state.events?.pending?.length) {
+    showBanner('info', `${state.date} · ${labelText} 已完成`);
+  }
 }
 
 function bindEvents() {
   document.querySelectorAll('[data-tab]').forEach((b) => {
     b.onclick = () => selectTab(b.dataset.tab);
   });
+
+  $('aiDrawerToggleBtn').onclick = () => {
+    const shell = $('appShell');
+    const isOpen = shell.classList.toggle('drawer-open');
+    $('aiDrawerToggleBtn').textContent = isOpen ? '收起 AI / Lua 面板' : 'AI / Lua 面板';
+  };
 
   $('themeToggle').onclick = () => {
     const root = document.documentElement;
@@ -764,6 +1085,7 @@ function bindEvents() {
 
   $('newGameBtn').onclick = () =>
     runBusy(async () => {
+      pauseClock();
       const res = await rpc('saves.new', {
         preset_id: $('presetSelect').value,
         world_pack_id: $('worldPackSelect').value,
@@ -775,8 +1097,8 @@ function bindEvents() {
       await refreshSaves();
       renderAiDecision(null);
       renderAll();
-      selectTab('contracts');
-      showBanner('info', `已创立「${state.company_name}」`);
+      selectTab('factory');
+      showBanner('info', `已创立「${state.company_name}」，欢迎进入轨道造船坞！按空格键（Space）即可启动时间流动。`);
     });
 
   $('checkpointBtn').onclick = () =>
@@ -786,8 +1108,60 @@ function bindEvents() {
       showBanner('info', `已创建不可变快照 ${res.snapshot.save_id.slice(0, 8)}（${res.snapshot.date}）`);
     });
 
-  $('advanceBtn').onclick = () =>
-    runBusy(() => act({ type: 'advance', months: Number($('advanceMonths').value) }, '推进时间'));
+  // Stellaris-style continuous daily clock controls
+  $('clockToggleBtn').onclick = () => toggleClock();
+  document.querySelectorAll('.speed-btn').forEach((btn) => {
+    btn.onclick = () => setClockSpeed(Number(btn.dataset.speed));
+  });
+  $('advanceMonthBtn').onclick = () => {
+    pauseClock();
+    runBusy(() => act({ type: 'advance', months: 1 }, '快进 1 个月（30 天）'));
+  };
+
+  $('starMapGoFactoryBtn')?.addEventListener('click', () => selectTab('factory'));
+  $('starMapGoContractsBtn')?.addEventListener('click', () => selectTab('contracts'));
+  $('starMapGoEcosystemBtn')?.addEventListener('click', () => selectTab('ecosystem'));
+
+  // Global hotkeys: Space = pause/resume, 1-4 = speed tiers, Escape = close modal
+  window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = e.target?.tagName || '';
+    const isTyping =
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      (tag === 'INPUT' && e.target.type !== 'checkbox') ||
+      Boolean(e.target?.isContentEditable);
+
+    const ceremony = $('ceremonyBackdrop');
+    const modalOpen = Boolean(ceremony && !ceremony.hidden);
+
+    if (e.code === 'Escape' && modalOpen) {
+      e.preventDefault();
+      ceremony.hidden = true;
+      return;
+    }
+
+    if (isTyping || !state || currentTab === 'lobby') return;
+
+    if (e.code === 'Space') {
+      if (e.repeat) {
+        e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      if (modalOpen) {
+        ceremony.hidden = true;
+        return;
+      }
+      toggleClock();
+      return;
+    }
+
+    if (!modalOpen && ['Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(e.code)) {
+      const spd = Number(e.code.slice(-1));
+      setClockSpeed(spd);
+    }
+  });
 
   $('governForm').onsubmit = (e) => {
     e.preventDefault();
@@ -860,7 +1234,9 @@ function bindEvents() {
 
   const runAiMonths = (months) =>
     runBusy(async () => {
+      pauseClock();
       const prevId = state.save_id;
+      const prevDelivCount = (state.ship_company?.deliveries || []).length;
       const res = await rpc('ai.run', {
         save_id: state.save_id,
         months,
@@ -874,6 +1250,10 @@ function bindEvents() {
       renderAiDecision(state.last_ai_decision);
       renderAll();
       if (currentTab === 'economy') await loadLedgers();
+      const newDels = state.ship_company?.deliveries || [];
+      if (newDels.length > prevDelivCount) {
+        shipCtrl?.openDeliveryCeremony(newDels[newDels.length - 1]);
+      }
       showBanner(
         'info',
         `AI 托管完成 ${res.months_simulated} 个月${res.stopped_reason ? ` · ${res.stopped_reason}` : ''}`
@@ -889,9 +1269,27 @@ async function boot() {
   shipCtrl = createShipCompanyController({
     getRules: () => rules,
     getState: () => state,
+    getClockInfo: () => ({ running: clockRunning, speed: clockSpeed }),
     doAct: act,
     runBusy,
     showBanner,
+    selectTab,
+    focusMapSystem,
+  });
+  ecoCtrl = createEcosystemController({
+    getRules: () => rules,
+    getState: () => state,
+    doAct: act,
+    runBusy,
+    selectTab,
+    focusMapSystem,
+  });
+  macroCtrl = createMacroEconomyController({
+    getRules: () => rules,
+    getState: () => state,
+    doAct: act,
+    runBusy,
+    focusMapSystem,
   });
   bindEvents();
   shipCtrl.bind();

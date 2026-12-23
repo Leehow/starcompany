@@ -4,7 +4,7 @@
 //! so both Lua scripts and the browser UI work with intuitive human-scale values.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::ops::{Add, AddAssign, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 
 pub const SCALE: i64 = 1000;
 
@@ -66,6 +66,13 @@ impl Sub for Milli {
 impl SubAssign for Milli {
     fn sub_assign(&mut self, rhs: Self) {
         self.0 -= rhs.0;
+    }
+}
+
+impl Neg for Milli {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self(-self.0)
     }
 }
 

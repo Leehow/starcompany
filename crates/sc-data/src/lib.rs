@@ -186,6 +186,48 @@ pub struct SystemDef {
     pub name: String,
     pub neighbors: Vec<String>,
     pub asteroids: u32,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default = "default_star_class")]
+    pub star_class: String,
+    #[serde(default = "default_owner_id")]
+    pub owner_id: String,
+    #[serde(default)]
+    pub is_capital: bool,
+    #[serde(default)]
+    pub npc_company_id: Option<String>,
+    #[serde(default)]
+    pub strategic_role: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_star_class() -> String {
+    "G".into()
+}
+
+fn default_owner_id() -> String {
+    "player_core".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StarPolityDef {
+    pub id: String,
+    pub name: String,
+    pub short_name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub faction_id: Option<String>,
+    pub color: String,
+    pub border_color: String,
+    pub emblem: String,
+    pub capital_system: String,
+    #[serde(default)]
+    pub ethos: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +253,33 @@ pub struct AcceptanceModifierDef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldPackConsumptionProfile {
+    pub civilian_share: f64,
+    pub military_share: f64,
+    pub route_piracy_threat: f64,
+    pub war_attrition_rate: f64,
+    pub trade_gate_floor_mult: f64,
+    pub trade_gate_ceil_mult: f64,
+    pub trade_gate_capacity_mult: f64,
+    pub megaproject_cadence_mult: f64,
+}
+
+impl Default for WorldPackConsumptionProfile {
+    fn default() -> Self {
+        Self {
+            civilian_share: 0.65,
+            military_share: 0.35,
+            route_piracy_threat: 0.30,
+            war_attrition_rate: 0.03,
+            trade_gate_floor_mult: 0.70,
+            trade_gate_ceil_mult: 1.65,
+            trade_gate_capacity_mult: 1.0,
+            megaproject_cadence_mult: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldPackDef {
     pub id: String,
     pub name: String,
@@ -220,6 +289,8 @@ pub struct WorldPackDef {
     pub resource_scarcity: BTreeMap<String, f64>,
     pub contract_weights: BTreeMap<String, u32>,
     pub acceptance_modifiers: BTreeMap<String, AcceptanceModifierDef>,
+    #[serde(default)]
+    pub consumption_profile: WorldPackConsumptionProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,11 +342,33 @@ pub struct NpcCompanyDef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkshopImprovementDef {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub cost_trade: f64,
+    #[serde(default)]
+    pub cost_materials: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub shipyard_efficiency_bonus: f64,
+    #[serde(default)]
+    pub thermal_bonus: f64,
+    #[serde(default)]
+    pub reliability_bonus: f64,
+    #[serde(default)]
+    pub factory_labor_bonus: u32,
+    #[serde(default)]
+    pub royalty_per_month: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManufacturingCatalog {
     pub industrial_goods: Vec<IndustrialGoodDef>,
     pub processes: Vec<ProcessRecipeDef>,
     pub factions: Vec<FactionDef>,
     pub npc_companies: Vec<NpcCompanyDef>,
+    #[serde(default)]
+    pub workshop_improvements: Vec<WorkshopImprovementDef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +435,7 @@ pub struct GameRules {
     pub rd_projects: Vec<RdProjectDef>,
     pub ships: Vec<ShipDef>,
     pub systems: Vec<SystemDef>,
+    pub star_polities: Vec<StarPolityDef>,
     pub presets: Vec<CompanyPreset>,
     pub world_packs: Vec<WorldPackDef>,
     pub manufacturing: ManufacturingCatalog,
@@ -383,6 +477,7 @@ impl GameRules {
             rd_projects: read_json(dir, "rd_projects.json")?,
             ships: read_json(dir, "ships.json")?,
             systems: read_json(dir, "systems.json")?,
+            star_polities: read_json(dir, "star_polities.json")?,
             presets: read_json(dir, "presets.json")?,
             world_packs: read_json(dir, "world_packs.json")?,
             manufacturing: read_json(dir, "manufacturing.json")?,
@@ -486,7 +581,40 @@ impl GameRules {
         if !sys_map.contains_key("home") {
             return Err(DataError::Validation("systems.json 必须包含 home 星系".into()));
         }
+        let polity_ids: BTreeSet<&str> = self
+            .star_polities
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        let npc_ids: BTreeSet<&str> = self
+            .manufacturing
+            .npc_companies
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        for p in &self.star_polities {
+            if !sys_map.contains_key(p.capital_system.as_str()) {
+                return Err(DataError::Validation(format!(
+                    "势力 {} 的首都星系 {} 不存在",
+                    p.id, p.capital_system
+                )));
+            }
+        }
         for s in &self.systems {
+            if !polity_ids.is_empty() && !polity_ids.contains(s.owner_id.as_str()) {
+                return Err(DataError::Validation(format!(
+                    "星系 {} 引用了未知势力 {}",
+                    s.id, s.owner_id
+                )));
+            }
+            if let Some(ref npc_id) = s.npc_company_id {
+                if !npc_ids.contains(npc_id.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "星系 {} 引用了未知 NPC 竞争船厂 {}",
+                        s.id, npc_id
+                    )));
+                }
+            }
             for n in &s.neighbors {
                 let Some(other) = sys_map.get(n.as_str()) else {
                     return Err(DataError::Validation(format!(
@@ -610,6 +738,16 @@ impl GameRules {
                 }
             }
         }
+        for imp in &self.manufacturing.workshop_improvements {
+            for mat in imp.cost_materials.keys() {
+                if !all_materials.contains(mat.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "早期工艺改良 {} 引用了未知材料 {}",
+                        imp.id, mat
+                    )));
+                }
+            }
+        }
 
         Ok(())
     }
@@ -651,6 +789,13 @@ impl GameRules {
 
     pub fn process(&self, id: &str) -> Option<&ProcessRecipeDef> {
         self.manufacturing.processes.iter().find(|p| p.id == id)
+    }
+
+    pub fn workshop_improvement(&self, id: &str) -> Option<&WorkshopImprovementDef> {
+        self.manufacturing
+            .workshop_improvements
+            .iter()
+            .find(|i| i.id == id)
     }
 
     pub fn hull(&self, id: &str) -> Option<&HullDef> {
@@ -712,7 +857,12 @@ mod tests {
         assert_eq!(rules.world_packs.len(), 2);
         assert_eq!(rules.manufacturing.industrial_goods.len(), 3);
         assert_eq!(rules.manufacturing.processes.len(), 5);
+        assert!(rules.manufacturing.workshop_improvements.len() >= 3);
         assert_eq!(rules.ship_parts.hulls.len(), 3);
         assert!(rules.ship_parts.parts.len() >= 14);
+        assert!(rules.systems.len() >= 20);
+        assert!(rules.star_polities.len() >= 7);
+        let mapped_npcs = rules.systems.iter().filter(|s| s.npc_company_id.is_some()).count();
+        assert_eq!(mapped_npcs, rules.manufacturing.npc_companies.len());
     }
 }

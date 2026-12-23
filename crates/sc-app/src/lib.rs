@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sc_core::{
-    apply_action, check_contract_acceptance, enumerate_legal_actions, evaluate_blueprint,
+    apply_action, check_contract_acceptance, enumerate_legal_actions,
     new_game_with_world_pack, preview_ai, refresh, Action, AiDecision, CoreError, ShipBlueprint,
     AI_PROFILES, STRATEGY_PROFILES,
 };
@@ -234,32 +234,42 @@ impl AppService {
             }
             "ship.evaluate" => {
                 let arg: ShipEvaluateArg = parse_params(params)?;
-                let (unlocked_rd, prices, contracts) = if let Some(ref sid) = arg.save_id {
+                let loaded_state = if let Some(ref sid) = arg.save_id {
                     let storage = self.storage.lock().unwrap();
-                    let state = storage.load_save(sid)?;
-                    let mut ctrs = state.ship_company.contracts_available.clone();
-                    ctrs.extend(state.ship_company.contracts_active.clone());
-                    (
-                        Some(state.rd.completed),
-                        Some(state.ship_company.market_prices),
-                        ctrs,
-                    )
+                    Some(storage.load_save(sid)?)
                 } else {
-                    (None, None, Vec::new())
+                    None
                 };
-                let report = evaluate_blueprint(
+                let bonuses = loaded_state
+                    .as_ref()
+                    .map(|s| sc_core::company_engineering_bonuses(s, &self.rules))
+                    .unwrap_or_default();
+                let report = sc_core::evaluate_blueprint_with_bonuses(
                     &self.rules,
                     &arg.blueprint,
-                    unlocked_rd.as_deref(),
-                    prices.as_ref(),
+                    loaded_state.as_ref().map(|s| s.rd.completed.as_slice()),
+                    loaded_state.as_ref().map(|s| &s.ship_company.market_prices),
+                    &bonuses,
                 );
+                let stock_breakdown = loaded_state
+                    .as_ref()
+                    .map(|s| sc_core::preview_build_cost(s, &self.rules, &arg.blueprint, &report));
                 let mut contract_checks = serde_json::Map::new();
-                for c in &contracts {
-                    let check = check_contract_acceptance(&report, &c.requirements);
-                    contract_checks.insert(c.id.clone(), serde_json::to_value(check).unwrap());
+                if let Some(ref st) = loaded_state {
+                    for c in st
+                        .ship_company
+                        .contracts_available
+                        .iter()
+                        .chain(st.ship_company.contracts_active.iter())
+                    {
+                        let check = check_contract_acceptance(&report, &c.requirements);
+                        contract_checks.insert(c.id.clone(), serde_json::to_value(check).unwrap());
+                    }
                 }
                 Ok(json!({
                     "report": report,
+                    "stock_breakdown": stock_breakdown,
+                    "bonuses": bonuses,
                     "contract_checks": contract_checks,
                 }))
             }
@@ -315,7 +325,12 @@ impl AppService {
                     "price_index_range": { "min": min_idx, "max": max_idx },
                     "final_market_prices": state.ship_company.market_prices,
                     "npc_companies": state.ship_company.npc_companies,
+                    "ecosystem_summary": sc_core::summarize_ecosystem(&state.ship_company.ecosystem),
+                    "ecosystem_companies": state.ship_company.ecosystem.companies,
+                    "macro_summary": sc_core::summarize_macro_economy(&state.ship_company.macro_economy),
+                    "polity_treasuries": state.ship_company.macro_economy.polities,
                     "patents": state.ship_company.patents,
+                    "market_history": prices,
                     "market_history_tail": prices.iter().rev().take(12).cloned().collect::<Vec<_>>(),
                 }))
             }
