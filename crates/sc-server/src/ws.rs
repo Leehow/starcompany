@@ -28,6 +28,10 @@ pub enum ClientWsMsg {
         token: String,
         #[serde(default)]
         last_rev: Option<u64>,
+        /// When true (`sc-cli watch`), subscribe to live seat updates without counting
+        /// as an interactive seat controller or blocking browser join/TimedLease timers.
+        #[serde(default)]
+        observer: bool,
     },
     Cmd {
         nonce: u64,
@@ -230,8 +234,10 @@ async fn reject_and_close(socket: &mut WebSocket, code: &str, message: impl Into
     let _ = socket.send(Message::Close(None)).await;
 }
 
-/// Wait for the mandatory first-frame `ClientWsMsg::Hello { token, last_rev }`.
-async fn read_hello_frame(socket: &mut WebSocket) -> Result<(String, Option<u64>), (&'static str, String)> {
+/// Wait for the mandatory first-frame `ClientWsMsg::Hello { token, last_rev, observer }`.
+async fn read_hello_frame(
+    socket: &mut WebSocket,
+) -> Result<(String, Option<u64>, bool), (&'static str, String)> {
     let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -267,7 +273,11 @@ async fn read_hello_frame(socket: &mut WebSocket) -> Result<(String, Option<u64>
                     ("BAD_HELLO_JSON", format!("首帧 Hello JSON 解析失败: {e}"))
                 })?;
                 return match parsed {
-                    ClientWsMsg::Hello { token, last_rev } => Ok((token, last_rev)),
+                    ClientWsMsg::Hello {
+                        token,
+                        last_rev,
+                        observer,
+                    } => Ok((token, last_rev, observer)),
                     _ => Err((
                         "AUTH_REQUIRED",
                         "首帧必须为 type=\"hello\" 认证消息".into(),
@@ -280,7 +290,7 @@ async fn read_hello_frame(socket: &mut WebSocket) -> Result<(String, Option<u64>
 
 async fn handle_ws_session(mut socket: WebSocket, room_id: String, rooms: Arc<RoomManager>) {
     // 1. First-frame authentication (strictly no token in query string).
-    let (token, _last_rev) = match read_hello_frame(&mut socket).await {
+    let (token, _last_rev, observer) = match read_hello_frame(&mut socket).await {
         Ok(v) => v,
         Err((code, msg)) => {
             reject_and_close(&mut socket, code, msg).await;
@@ -299,6 +309,7 @@ async fn handle_ws_session(mut socket: WebSocket, room_id: String, rooms: Arc<Ro
     if let Err(err) = auth.handle.send(RoomMsg::Subscribe {
         seat: auth.seat.clone(),
         session_id: auth.session_id.clone(),
+        observer,
         tx: out_tx,
         reply: snap_tx,
     }) {
@@ -595,7 +606,8 @@ mod tests {
             hello,
             ClientWsMsg::Hello {
                 ref token,
-                last_rev: Some(3)
+                last_rev: Some(3),
+                observer: false,
             } if token == "lord_abc"
         ));
 

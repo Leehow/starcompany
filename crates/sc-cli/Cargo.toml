@@ -1,0 +1,17 @@
+[package]
+name = "sc-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sc-cli"
+path = "src/main.rs"
+
+[dependencies]
+sc-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+tokio-tungstenite.workspace = true
+futures-util.workspace = true

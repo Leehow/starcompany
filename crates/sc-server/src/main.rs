@@ -9,7 +9,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,7 +21,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
-use crate::room::{CreateRoomReq, JoinRoomReq, RoomManager};
+use crate::room::{
+    CreateRoomReq, JoinRoomReq, RoomClockReq, RoomCmdReq, RoomManager, RoomStepReq, RoomToggleAiReq,
+};
 use crate::ws::OriginPolicy;
 
 #[derive(Clone)]
@@ -80,8 +83,27 @@ async fn room_create(
     }
 }
 
-async fn room_join(State(st): State<ServerState>, Json(req): Json<JoinRoomReq>) -> Response {
-    match st.rooms.join_room(req) {
+struct MaybePeerAddr(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(a)| *a);
+        Ok(Self(addr))
+    }
+}
+
+async fn room_join(
+    State(st): State<ServerState>,
+    MaybePeerAddr(peer): MaybePeerAddr,
+    Json(req): Json<JoinRoomReq>,
+) -> Response {
+    let is_loopback = peer.is_some_and(|addr| addr.ip().is_loopback());
+    match st.rooms.join_room_with_origin(req, is_loopback) {
         Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
@@ -89,6 +111,77 @@ async fn room_join(State(st): State<ServerState>, Json(req): Json<JoinRoomReq>) 
         )
             .into_response(),
     }
+}
+
+async fn room_cmd(State(st): State<ServerState>, Json(req): Json<RoomCmdReq>) -> Response {
+    match st.rooms.submit_cmd_sync(req).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "room_cmd_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_step(State(st): State<ServerState>, Json(req): Json<RoomStepReq>) -> Response {
+    match st.rooms.step_days_sync(req).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "room_step_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_clock(State(st): State<ServerState>, Json(req): Json<RoomClockReq>) -> Response {
+    match st.rooms.clock_vote_sync(req).await {
+        Ok(clock) => (StatusCode::OK, Json(json!({ "ok": true, "clock": clock }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "room_clock_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_toggle_ai(
+    State(st): State<ServerState>,
+    Json(req): Json<RoomToggleAiReq>,
+) -> Response {
+    match st.rooms.toggle_ai_sync(req).await {
+        Ok(clock) => (StatusCode::OK, Json(json!({ "ok": true, "clock": clock }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "room_toggle_ai_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+/// Self-describing unified V2 command schema shared by Web UI and headless `sc-cli`.
+async fn v2_schema() -> impl IntoResponse {
+    Json(json!({
+        "schema_version": sc_core::v2::types::V2_SCHEMA_VERSION,
+        "endpoints": {
+            "health": "GET /api/health",
+            "schema": "GET /api/v2/schema",
+            "room_list": "POST /api/room.list",
+            "room_create": "POST /api/room.create",
+            "room_join": "POST /api/room.join",
+            "room_snapshot": "POST /api/room.snapshot",
+            "room_cmd": "POST /api/room.cmd",
+            "room_step": "POST /api/room.step",
+            "room_clock": "POST /api/room.clock",
+            "room_toggle_ai": "POST /api/room.toggle_ai",
+            "room_reload_lua": "POST /api/room.reload_lua",
+            "room_rollback": "POST /api/room.rollback",
+            "blueprint_preview": "POST /api/v2/blueprint.preview",
+            "ws_stream": "GET /ws/rooms/{room_id}"
+        },
+        "commands": sc_core::v2::types::SeatCommand::schema_catalog(),
+    }))
 }
 
 async fn room_list(State(st): State<ServerState>) -> impl IntoResponse {
@@ -183,6 +276,7 @@ async fn ws_room_route(
 /// Classic single-player RPC dispatcher (explicitly isolated from V2 rooms).
 async fn rpc_dispatch(
     State(st): State<ServerState>,
+    peer: MaybePeerAddr,
     Path(method): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
@@ -200,7 +294,7 @@ async fn rpc_dispatch(
             }
         },
         "room.join" => match serde_json::from_value::<JoinRoomReq>(params) {
-            Ok(req) => return room_join(State(st), Json(req)).await,
+            Ok(req) => return room_join(State(st), peer, Json(req)).await,
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -212,6 +306,46 @@ async fn rpc_dispatch(
         "room.list" => return room_list(State(st)).await.into_response(),
         "room.snapshot" => match serde_json::from_value::<TokenRoomArg>(params) {
             Ok(arg) => return room_snapshot(State(st), Json(arg)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.cmd" => match serde_json::from_value::<RoomCmdReq>(params) {
+            Ok(req) => return room_cmd(State(st), Json(req)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.step" => match serde_json::from_value::<RoomStepReq>(params) {
+            Ok(req) => return room_step(State(st), Json(req)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.clock" => match serde_json::from_value::<RoomClockReq>(params) {
+            Ok(req) => return room_clock(State(st), Json(req)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.toggle_ai" => match serde_json::from_value::<RoomToggleAiReq>(params) {
+            Ok(req) => return room_toggle_ai(State(st), Json(req)).await,
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -284,10 +418,15 @@ async fn rpc_dispatch(
 pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/v2/schema", get(v2_schema))
         .route("/api/room.create", post(room_create))
         .route("/api/room.join", post(room_join))
         .route("/api/room.list", post(room_list))
         .route("/api/room.snapshot", post(room_snapshot))
+        .route("/api/room.cmd", post(room_cmd))
+        .route("/api/room.step", post(room_step))
+        .route("/api/room.clock", post(room_clock))
+        .route("/api/room.toggle_ai", post(room_toggle_ai))
         .route("/api/room.reload_lua", post(room_reload_lua))
         .route("/api/room.rollback", post(room_rollback))
         .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
@@ -339,7 +478,10 @@ async fn main() {
         restored_count,
         if allow_lan { "已开启" } else { "仅本机" }
     );
-    axum::serve(listener, router(state, web_dir))
-        .await
-        .expect("HTTP 服务异常退出");
+    axum::serve(
+        listener,
+        router(state, web_dir).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("HTTP 服务异常退出");
 }

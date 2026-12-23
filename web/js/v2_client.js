@@ -416,6 +416,13 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         }
         syncAiStateFromView(currentView, currentClock);
         pushEvents(msg.events);
+        if (Array.isArray(msg.events)) {
+          for (const evTxt of msg.events) {
+            if (typeof evTxt === 'string' && evTxt.startsWith('【CLI同步】')) {
+              showToast(`🤖 ${evTxt}`, 'info', 3400);
+            }
+          }
+        }
         renderRoomUpdates();
         break;
       }

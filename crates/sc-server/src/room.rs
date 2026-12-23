@@ -11,7 +11,7 @@
 //!   room clock, persists an audit incident, emits a critical alert, and rolls back to
 //!   the last verified snapshot without panicking.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -248,6 +248,79 @@ pub struct JoinRoomReq {
     pub token: Option<String>,
     #[serde(default)]
     pub player_name: Option<String>,
+    /// Local co-pilot attach flag (only honored on loopback `127.0.0.1` / `::1` connections
+    /// so a local headless CLI agent can sync with an already-open browser on the same seat).
+    #[serde(default)]
+    pub copilot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomCmdReq {
+    pub room_id: String,
+    pub token: String,
+    pub cmd: SeatCommand,
+    #[serde(default)]
+    pub nonce: Option<u64>,
+    #[serde(default)]
+    pub target_day: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncCmdResp {
+    pub receipt: CommandReceipt,
+    pub day: u64,
+    pub date: String,
+    pub rev: u64,
+    pub clock: ClockStatePayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomStepReq {
+    pub room_id: String,
+    pub token: String,
+    #[serde(default = "default_step_one")]
+    pub days: u32,
+    #[serde(default)]
+    pub pause_first: bool,
+}
+
+fn default_step_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStepResp {
+    pub ok: bool,
+    pub from_day: u64,
+    pub to_day: u64,
+    pub date: String,
+    pub month_index: u32,
+    pub events: Vec<String>,
+    pub clock: ClockStatePayload,
+    pub game_over_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomClockReq {
+    pub room_id: String,
+    pub token: String,
+    pub paused: bool,
+    #[serde(default = "default_clock_speed")]
+    pub speed: u8,
+}
+
+fn default_clock_speed() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomToggleAiReq {
+    pub room_id: String,
+    pub token: String,
+    pub enabled: bool,
+    /// `"self"` (default) or `"partner"`.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +430,7 @@ pub enum RoomMsg {
     Subscribe {
         seat: Seat,
         session_id: String,
+        observer: bool,
         tx: mpsc::UnboundedSender<ServerWsMsg>,
         reply: oneshot::Sender<ServerWsMsg>,
     },
@@ -371,10 +445,23 @@ pub enum RoomMsg {
         target_day: Option<u64>,
         cmd: SeatCommand,
     },
+    SubmitCmdSync {
+        seat: Seat,
+        nonce: u64,
+        target_day: Option<u64>,
+        cmd: SeatCommand,
+        reply: oneshot::Sender<SyncCmdResp>,
+    },
     ClockVote {
         seat: Seat,
         paused: bool,
         speed: u8,
+    },
+    ClockVoteSync {
+        seat: Seat,
+        paused: bool,
+        speed: u8,
+        reply: oneshot::Sender<ClockStatePayload>,
     },
     RequestSnapshot {
         seat: Seat,
@@ -385,6 +472,12 @@ pub enum RoomMsg {
         enabled: bool,
         reason: String,
     },
+    ToggleAiSync {
+        target_seat: Seat,
+        enabled: bool,
+        reason: String,
+        reply: oneshot::Sender<ClockStatePayload>,
+    },
     SwitchController {
         seat: Seat,
         controller: ControllerKind,
@@ -394,6 +487,12 @@ pub enum RoomMsg {
         session_id: String,
         seat: Seat,
         days: u32,
+    },
+    StepDaysSync {
+        seat: Seat,
+        days: u32,
+        pause_first: bool,
+        reply: oneshot::Sender<Result<SyncStepResp, String>>,
     },
     UpdateRules {
         rules: V2RulesConfig,
@@ -837,6 +936,14 @@ impl RoomManager {
     }
 
     pub fn join_room(&self, req: JoinRoomReq) -> Result<JoinRoomResp, String> {
+        self.join_room_with_origin(req, false)
+    }
+
+    pub fn join_room_with_origin(
+        &self,
+        req: JoinRoomReq,
+        is_loopback: bool,
+    ) -> Result<JoinRoomResp, String> {
         let role = req.role.trim().to_ascii_lowercase();
         if role != "lord" && role != "corp" {
             return Err("席位角色必须为 \"lord\" 或 \"corp\"".to_string());
@@ -873,9 +980,10 @@ impl RoomManager {
                 .token
                 .as_deref()
                 .is_some_and(|t| constant_time_eq(t, &expected_token));
-            if !valid_reclaim {
+            let local_copilot_ok = req.copilot && is_loopback;
+            if !valid_reclaim && !local_copilot_ok {
                 return Err(format!(
-                    "席位 {role} 已有真人玩家在线；如需重连请携带原席位令牌"
+                    "席位 {role} 已有真人玩家在线；如需重连请携带原席位令牌（本机 CLI 协同请使用 copilot/attach）"
                 ));
             }
         }
@@ -903,6 +1011,89 @@ impl RoomManager {
             token: expected_token,
             clock_mode: handle.clock_mode,
         })
+    }
+
+    /// Execute a `SeatCommand` synchronously via the exact same authoritative `RoomActor` path
+    /// as WebSocket UI frames, immediately broadcasting live `Patch` updates to all connected browsers.
+    pub async fn submit_cmd_sync(&self, req: RoomCmdReq) -> Result<SyncCmdResp, String> {
+        static CLI_NONCE: AtomicU64 = AtomicU64::new(9_000_000_000_000);
+        let auth = self
+            .resolve_token(&req.room_id, &req.token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let nonce = req
+            .nonce
+            .unwrap_or_else(|| CLI_NONCE.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::SubmitCmdSync {
+            seat: auth.seat,
+            nonce,
+            target_day: req.target_day,
+            cmd: req.cmd,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间线程在返回命令回执前关闭".to_string())
+    }
+
+    /// Advance 1..360 simulation days synchronously via `RoomActor`, broadcasting live updates to all browsers.
+    pub async fn step_days_sync(&self, req: RoomStepReq) -> Result<SyncStepResp, String> {
+        let auth = self
+            .resolve_token(&req.room_id, &req.token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::StepDaysSync {
+            seat: auth.seat,
+            days: req.days,
+            pause_first: req.pause_first,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间线程在推进推演前关闭".to_string())?
+    }
+
+    /// Update pause/speed vote synchronously via `RoomActor` and broadcast `ClockState` to all browsers.
+    pub async fn clock_vote_sync(&self, req: RoomClockReq) -> Result<ClockStatePayload, String> {
+        let auth = self
+            .resolve_token(&req.room_id, &req.token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::ClockVoteSync {
+            seat: auth.seat,
+            paused: req.paused,
+            speed: req.speed,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间线程在更新时钟前关闭".to_string())
+    }
+
+    /// Toggle AI takeover on own or partner seat synchronously and broadcast updates to all browsers.
+    pub async fn toggle_ai_sync(&self, req: RoomToggleAiReq) -> Result<ClockStatePayload, String> {
+        let auth = self
+            .resolve_token(&req.room_id, &req.token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let is_partner = req
+            .target
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("partner"));
+        let target_seat = if is_partner {
+            auth.partner_seat
+        } else {
+            auth.seat
+        };
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::ToggleAiSync {
+            target_seat,
+            enabled: req.enabled,
+            reason: if is_partner {
+                "cli_toggle_partner_ai".to_string()
+            } else {
+                "cli_toggle_ai".to_string()
+            },
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间线程在切换 AI 托管前关闭".to_string())
     }
 
     pub fn list_rooms(&self) -> Vec<RoomListItem> {
@@ -1411,6 +1602,8 @@ struct RoomActor {
     corp_seat: Seat,
     lord_subs: BTreeMap<String, mpsc::UnboundedSender<ServerWsMsg>>,
     corp_subs: BTreeMap<String, mpsc::UnboundedSender<ServerWsMsg>>,
+    lord_observer_subs: BTreeSet<String>,
+    corp_observer_subs: BTreeSet<String>,
     prev_lord_view: SeatView,
     prev_corp_view: SeatView,
     lord_rev: u64,
@@ -1456,6 +1649,8 @@ impl RoomActor {
             corp_seat,
             lord_subs: BTreeMap::new(),
             corp_subs: BTreeMap::new(),
+            lord_observer_subs: BTreeSet::new(),
+            corp_observer_subs: BTreeSet::new(),
             prev_lord_view,
             prev_corp_view,
             lord_rev: 1,
@@ -2103,16 +2298,228 @@ impl RoomActor {
         }
     }
 
+    /// Unified authoritative command execution path shared identically by WebSocket UI
+    /// and headless HTTP CLI callers. Broadcasts live seat diffs to all connected browsers.
+    fn execute_seat_command(
+        &mut self,
+        seat: Seat,
+        nonce: u64,
+        target_day: Option<u64>,
+        cmd: SeatCommand,
+        cli_sync_notice: bool,
+    ) -> CommandReceipt {
+        let key = (seat.clone(), nonce);
+        if let Some(cached) = self.nonce_receipts.get(&key).cloned() {
+            return cached;
+        }
+
+        if let Some(ref err) = self.frozen_fault {
+            return CommandReceipt {
+                server_seq: 0,
+                nonce,
+                day: self.world.clock.day,
+                ok: false,
+                message: format!("房间已冻结，请先回滚恢复：{err}"),
+            };
+        }
+
+        let seq = self.alloc_seq();
+        let env = CommandEnvelope {
+            room_id: self.room_id.clone(),
+            server_seq: seq,
+            seat: seat.clone(),
+            nonce,
+            target_day,
+            cmd,
+        };
+
+        let receipt = if !env.cmd.allowed_for(&seat) {
+            CommandReceipt {
+                server_seq: seq,
+                nonce,
+                day: self.world.clock.day,
+                ok: false,
+                message: "权限拒绝：该命令不属于当前席位".to_string(),
+            }
+        } else {
+            apply_command(&mut self.world, &env)
+        };
+
+        if let Err(inv_err) = self.world.ledger.verify_invariants() {
+            self.trigger_fault_containment(format!(
+                "command seq={seq} violated ledger invariants: {inv_err}"
+            ));
+            return CommandReceipt {
+                server_seq: seq,
+                nonce,
+                day: self.world.clock.day,
+                ok: false,
+                message: format!("命令触发账本守恒保护并已回滚: {inv_err}"),
+            };
+        }
+
+        self.world.last_applied_seq = self.world.last_applied_seq.max(seq);
+        if let Err(err) = self.store.append_cmd_log(&self.room_id, &env, &receipt) {
+            eprintln!(
+                "[room:{}] failed to persist cmd_log seq={seq}: {err}",
+                self.room_id
+            );
+        }
+        if receipt.ok {
+            self.persist_live_state();
+        }
+        self.cache_receipt(key, receipt.clone());
+
+        let mut lord_events = Vec::new();
+        let mut corp_events = Vec::new();
+        if cli_sync_notice && receipt.ok && !receipt.message.is_empty() {
+            let notice = format!("【CLI同步】{}", receipt.message);
+            if seat == self.lord_seat {
+                lord_events.push(notice);
+            } else if seat == self.corp_seat {
+                corp_events.push(notice);
+            }
+        }
+        self.broadcast_seat_updates_split(lord_events, corp_events, false);
+        receipt
+    }
+
+    /// Unified authoritative step-days execution path shared by WebSocket UI and headless CLI.
+    fn execute_step_days(
+        &mut self,
+        seat: &Seat,
+        days: u32,
+        pause_first: bool,
+    ) -> Result<SyncStepResp, (String, String)> {
+        if let Some(ref err) = self.frozen_fault {
+            return Err(("ROOM_FROZEN".to_string(), err.clone()));
+        }
+        if !self.is_paused() {
+            if pause_first {
+                self.clock.lord_want_paused = true;
+                self.clock.corp_want_paused = true;
+                self.clock.next_day_tick = None;
+                self.broadcast_clock();
+            } else {
+                return Err((
+                    "NOT_PAUSED".to_string(),
+                    "仅在暂停状态下允许步进推演 (StepDays)；CLI 可加 --pause 先暂停".to_string(),
+                ));
+            }
+        }
+        let from_day = self.world.clock.day;
+        let steps = days.clamp(1, MAX_STEP_DAYS);
+        let mut lord_events = Vec::new();
+        let mut corp_events = Vec::new();
+        let mut any_month_crossed = false;
+        for _ in 0..steps {
+            match self.step_one_day_core(&mut lord_events, &mut corp_events) {
+                Ok(crossed) => {
+                    if crossed {
+                        any_month_crossed = true;
+                    }
+                    if self.world.game_over_reason.is_some() {
+                        break;
+                    }
+                }
+                Err(()) => {
+                    return Err((
+                        "FAULT_CONTAINMENT".to_string(),
+                        self.frozen_fault
+                            .clone()
+                            .unwrap_or_else(|| "推演触发守恒保护并已回滚".to_string()),
+                    ));
+                }
+            }
+        }
+        self.persist_live_state();
+        let caller_events = if seat == &self.lord_seat {
+            lord_events.clone()
+        } else {
+            corp_events.clone()
+        };
+        self.broadcast_seat_updates_split(lord_events, corp_events, any_month_crossed);
+        Ok(SyncStepResp {
+            ok: true,
+            from_day,
+            to_day: self.world.clock.day,
+            date: self.world.clock.format_date(),
+            month_index: self.world.clock.month_index(),
+            events: caller_events,
+            clock: self.clock_payload(),
+            game_over_reason: self.world.game_over_reason.clone(),
+        })
+    }
+
+    fn apply_clock_vote(&mut self, seat: &Seat, paused: bool, speed: u8) -> ClockStatePayload {
+        let now = Instant::now();
+        self.process_timed_lease_accounting(now);
+        let is_lord = seat == &self.lord_seat;
+        self.clock.set_vote(is_lord, paused, speed);
+        let (eff_paused, eff_speed) = self.clock.effective(
+            is_lord_ai(&self.world),
+            is_corp_ai(&self.world),
+            self.frozen_fault.is_some(),
+            self.world.game_over_reason.is_some(),
+        );
+        if eff_paused {
+            self.clock.next_day_tick = None;
+        } else {
+            self.clock.next_day_tick = Some(now + speed_interval(eff_speed));
+        }
+        self.broadcast_clock();
+        self.clock_payload()
+    }
+
+    fn apply_toggle_ai(&mut self, target_seat: Seat, enabled: bool, reason: String) -> ClockStatePayload {
+        self.process_timed_lease_accounting(Instant::now());
+        let controller = if enabled {
+            ControllerKind::Ai {
+                profile: "balanced".to_string(),
+            }
+        } else {
+            ControllerKind::Human { session_id: None }
+        };
+        let _ = self.apply_system_command(SeatCommand::SystemSwitchController {
+            seat: target_seat,
+            controller,
+            reason,
+        });
+        if enabled {
+            self.clock.auto_paused_by_disconnect = false;
+        }
+        self.broadcast_clock();
+        self.broadcast_seat_updates(Vec::new(), false);
+        self.clock_payload()
+    }
+
     fn handle_msg(&mut self, msg: RoomMsg) -> bool {
         match msg {
             RoomMsg::Subscribe {
                 seat,
                 session_id,
+                observer,
                 tx,
                 reply,
             } => {
                 self.process_timed_lease_accounting(Instant::now());
                 let is_lord = seat == self.lord_seat;
+                if observer {
+                    if is_lord {
+                        self.lord_observer_subs.insert(session_id.clone());
+                    } else {
+                        self.corp_observer_subs.insert(session_id.clone());
+                    }
+                    let snap_msg = self.build_seat_snapshot_msg(&seat);
+                    let _ = reply.send(snap_msg);
+                    if is_lord {
+                        self.lord_subs.insert(session_id, tx);
+                    } else {
+                        self.corp_subs.insert(session_id, tx);
+                    }
+                    return true;
+                }
+
                 let was_ai = if is_lord {
                     is_lord_ai(&self.world)
                 } else {
@@ -2149,14 +2556,28 @@ impl RoomActor {
             RoomMsg::Unsubscribe { seat, session_id } => {
                 self.process_timed_lease_accounting(Instant::now());
                 let is_lord = seat == self.lord_seat;
-                let empty_now = if is_lord {
+                let was_observer = if is_lord {
                     self.lord_subs.remove(&session_id);
-                    self.lord_subs.is_empty()
+                    self.lord_observer_subs.remove(&session_id)
                 } else {
                     self.corp_subs.remove(&session_id);
-                    self.corp_subs.is_empty()
+                    self.corp_observer_subs.remove(&session_id)
                 };
-                if empty_now {
+                if was_observer {
+                    return true;
+                }
+                let active_non_obs = if is_lord {
+                    self.lord_subs
+                        .keys()
+                        .filter(|k| !self.lord_observer_subs.contains(*k))
+                        .count()
+                } else {
+                    self.corp_subs
+                        .keys()
+                        .filter(|k| !self.corp_observer_subs.contains(*k))
+                        .count()
+                };
+                if active_non_obs == 0 {
                     let seat_is_ai = if is_lord {
                         is_lord_ai(&self.world)
                     } else {
@@ -2174,81 +2595,27 @@ impl RoomActor {
                 target_day,
                 cmd,
             } => {
-                let key = (seat.clone(), nonce);
-                if let Some(cached) = self.nonce_receipts.get(&key).cloned() {
-                    self.send_to_session(&seat, &session_id, ServerWsMsg::CmdAck { receipt: cached });
-                    return true;
-                }
-
-                if let Some(ref err) = self.frozen_fault {
-                    let receipt = CommandReceipt {
-                        server_seq: 0,
-                        nonce,
-                        day: self.world.clock.day,
-                        ok: false,
-                        message: format!("房间已冻结，请先回滚恢复：{err}"),
-                    };
-                    self.send_to_session(&seat, &session_id, ServerWsMsg::CmdAck { receipt });
-                    return true;
-                }
-
-                let seq = self.alloc_seq();
-                let env = CommandEnvelope {
-                    room_id: self.room_id.clone(),
-                    server_seq: seq,
-                    seat: seat.clone(),
-                    nonce,
-                    target_day,
-                    cmd,
-                };
-
-                let receipt = if !env.cmd.allowed_for(&seat) {
-                    CommandReceipt {
-                        server_seq: seq,
-                        nonce,
-                        day: self.world.clock.day,
-                        ok: false,
-                        message: "权限拒绝：该命令不属于当前席位".to_string(),
-                    }
-                } else {
-                    apply_command(&mut self.world, &env)
-                };
-
-                if let Err(inv_err) = self.world.ledger.verify_invariants() {
-                    self.trigger_fault_containment(format!(
-                        "command seq={seq} violated ledger invariants: {inv_err}"
-                    ));
-                    let fail_receipt = CommandReceipt {
-                        server_seq: seq,
-                        nonce,
-                        day: self.world.clock.day,
-                        ok: false,
-                        message: format!("命令触发账本守恒保护并已回滚: {inv_err}"),
-                    };
-                    self.send_to_session(
-                        &seat,
-                        &session_id,
-                        ServerWsMsg::CmdAck {
-                            receipt: fail_receipt,
-                        },
-                    );
-                    return true;
-                }
-
-                self.world.last_applied_seq = self.world.last_applied_seq.max(seq);
-                if let Err(err) = self.store.append_cmd_log(&self.room_id, &env, &receipt) {
-                    eprintln!(
-                        "[room:{}] failed to persist cmd_log seq={seq}: {err}",
-                        self.room_id
-                    );
-                }
-                if receipt.ok {
-                    self.persist_live_state();
-                }
-                self.cache_receipt(key, receipt.clone());
-
+                let receipt = self.execute_seat_command(seat.clone(), nonce, target_day, cmd, false);
                 self.send_to_session(&seat, &session_id, ServerWsMsg::CmdAck { receipt });
-                self.broadcast_seat_updates(Vec::new(), false);
+            }
+
+            RoomMsg::SubmitCmdSync {
+                seat,
+                nonce,
+                target_day,
+                cmd,
+                reply,
+            } => {
+                let is_lord = seat == self.lord_seat;
+                let receipt = self.execute_seat_command(seat, nonce, target_day, cmd, true);
+                let rev = if is_lord { self.lord_rev } else { self.corp_rev };
+                let _ = reply.send(SyncCmdResp {
+                    receipt,
+                    day: self.world.clock.day,
+                    date: self.world.clock.format_date(),
+                    rev,
+                    clock: self.clock_payload(),
+                });
             }
 
             RoomMsg::ClockVote {
@@ -2256,22 +2623,17 @@ impl RoomActor {
                 paused,
                 speed,
             } => {
-                let now = Instant::now();
-                self.process_timed_lease_accounting(now);
-                let is_lord = seat == self.lord_seat;
-                self.clock.set_vote(is_lord, paused, speed);
-                let (eff_paused, eff_speed) = self.clock.effective(
-                    is_lord_ai(&self.world),
-                    is_corp_ai(&self.world),
-                    self.frozen_fault.is_some(),
-                    self.world.game_over_reason.is_some(),
-                );
-                if eff_paused {
-                    self.clock.next_day_tick = None;
-                } else {
-                    self.clock.next_day_tick = Some(now + speed_interval(eff_speed));
-                }
-                self.broadcast_clock();
+                let _ = self.apply_clock_vote(&seat, paused, speed);
+            }
+
+            RoomMsg::ClockVoteSync {
+                seat,
+                paused,
+                speed,
+                reply,
+            } => {
+                let clock = self.apply_clock_vote(&seat, paused, speed);
+                let _ = reply.send(clock);
             }
 
             RoomMsg::RequestSnapshot { seat, session_id } => {
@@ -2284,24 +2646,17 @@ impl RoomActor {
                 enabled,
                 reason,
             } => {
-                self.process_timed_lease_accounting(Instant::now());
-                let controller = if enabled {
-                    ControllerKind::Ai {
-                        profile: "balanced".to_string(),
-                    }
-                } else {
-                    ControllerKind::Human { session_id: None }
-                };
-                let _ = self.apply_system_command(SeatCommand::SystemSwitchController {
-                    seat: target_seat,
-                    controller,
-                    reason,
-                });
-                if enabled {
-                    self.clock.auto_paused_by_disconnect = false;
-                }
-                self.broadcast_clock();
-                self.broadcast_seat_updates(Vec::new(), false);
+                let _ = self.apply_toggle_ai(target_seat, enabled, reason);
+            }
+
+            RoomMsg::ToggleAiSync {
+                target_seat,
+                enabled,
+                reason,
+                reply,
+            } => {
+                let clock = self.apply_toggle_ai(target_seat, enabled, reason);
+                let _ = reply.send(clock);
             }
 
             RoomMsg::SwitchController {
@@ -2323,50 +2678,23 @@ impl RoomActor {
                 seat,
                 days,
             } => {
-                if let Some(ref err) = self.frozen_fault {
-                    self.send_to_session(
-                        &seat,
-                        &session_id,
-                        ServerWsMsg::Error {
-                            code: "ROOM_FROZEN".to_string(),
-                            message: err.clone(),
-                        },
-                    );
-                    return true;
-                }
-                if !self.is_paused() {
-                    self.send_to_session(
-                        &seat,
-                        &session_id,
-                        ServerWsMsg::Error {
-                            code: "NOT_PAUSED".to_string(),
-                            message: "仅在暂停状态下允许步进推演 (StepDays)".to_string(),
-                        },
-                    );
-                    return true;
-                }
-                let steps = days.clamp(1, MAX_STEP_DAYS);
-                let mut lord_events = Vec::new();
-                let mut corp_events = Vec::new();
-                let mut any_month_crossed = false;
-                for _ in 0..steps {
-                    match self.step_one_day_core(&mut lord_events, &mut corp_events) {
-                        Ok(crossed) => {
-                            if crossed {
-                                any_month_crossed = true;
-                            }
-                            if self.world.game_over_reason.is_some() {
-                                break;
-                            }
-                        }
-                        Err(()) => {
-                            // Fault containment already broadcasted error + rolled-back snapshot.
-                            return true;
-                        }
+                if let Err((code, message)) = self.execute_step_days(&seat, days, false) {
+                    if code != "FAULT_CONTAINMENT" {
+                        self.send_to_session(&seat, &session_id, ServerWsMsg::Error { code, message });
                     }
                 }
-                self.persist_live_state();
-                self.broadcast_seat_updates_split(lord_events, corp_events, any_month_crossed);
+            }
+
+            RoomMsg::StepDaysSync {
+                seat,
+                days,
+                pause_first,
+                reply,
+            } => {
+                let res = self
+                    .execute_step_days(&seat, days, pause_first)
+                    .map_err(|(_, msg)| msg);
+                let _ = reply.send(res);
             }
 
             RoomMsg::UpdateRules { rules, weights } => {
@@ -2701,5 +3029,175 @@ mod tests {
         assert!(fired_dual, "expected at least one v2_events.lua monthly event within 36 months");
         assert!(shifted_market, "expected Lua monthly event to actually shift market prices or next-month supply/demand");
         actor.world.ledger.verify_invariants().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_sync_cmd_and_step_broadcast_live_patch_to_ws_subscribers_and_copilot_join() {
+        let db_path = std::env::temp_dir().join(format!(
+            "sc_sync_cli_test_{}.sqlite",
+            generate_secret_hex(6)
+        ));
+        let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts");
+        let mgr = RoomManager::new(db_path.clone(), scripts_dir);
+        let created = mgr
+            .create_room(CreateRoomReq {
+                name: "CLI Sync Test".into(),
+                map_seed: Some("cli_sync_seed_42".into()),
+                system_count: 30,
+                empire_count: 3,
+                use_static_test_map: false,
+                lord_name: "测试帝国".into(),
+                corp_name: "测试公司".into(),
+                lord_is_ai: false,
+                corp_is_ai: true,
+                lord_tutorial: false,
+                clock_mode: ClockMode::CoopFlexible,
+            })
+            .unwrap();
+
+        let lord_auth = mgr.resolve_token(&created.room_id, &created.lord_token).unwrap();
+        let corp_auth = mgr.resolve_token(&created.room_id, &created.corp_token).unwrap();
+
+        // 1. Connect a simulated Web UI browser on the Lord seat AND an observer CLI watcher on Corp.
+        let (lord_tx, mut lord_rx) = mpsc::unbounded_channel();
+        let (lord_snap_tx, lord_snap_rx) = oneshot::channel();
+        lord_auth
+            .handle
+            .send(RoomMsg::Subscribe {
+                seat: lord_auth.seat.clone(),
+                session_id: "browser_lord_1".into(),
+                observer: false,
+                tx: lord_tx,
+                reply: lord_snap_tx,
+            })
+            .unwrap();
+        let _init_snap = lord_snap_rx.await.unwrap();
+
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (obs_snap_tx, obs_snap_rx) = oneshot::channel();
+        corp_auth
+            .handle
+            .send(RoomMsg::Subscribe {
+                seat: corp_auth.seat.clone(),
+                session_id: "cli_observer_corp".into(),
+                observer: true,
+                tx: obs_tx,
+                reply: obs_snap_tx,
+            })
+            .unwrap();
+        let _obs_snap = obs_snap_rx.await.unwrap();
+
+        // Drain initial ClockState pushed on subscribe.
+        let _ = tokio::time::timeout(Duration::from_millis(200), lord_rx.recv()).await;
+
+        // 2. Verify copilot join policy: remote copilot without token MUST fail; loopback copilot succeeds!
+        let remote_join = mgr.join_room_with_origin(
+            JoinRoomReq {
+                room_id: created.room_id.clone(),
+                role: "lord".into(),
+                token: None,
+                player_name: Some("remote_attacker".into()),
+                copilot: true,
+            },
+            false,
+        );
+        assert!(remote_join.is_err(), "non-loopback copilot attach without token must be rejected");
+
+        let local_attach = mgr
+            .join_room_with_origin(
+                JoinRoomReq {
+                    room_id: created.room_id.clone(),
+                    role: "lord".into(),
+                    token: None,
+                    player_name: Some("local_agent_cli".into()),
+                    copilot: true,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(local_attach.token, created.lord_token);
+
+        // Observer on Corp MUST NOT mark corp_connected = true!
+        let snap_before = mgr.get_seat_snapshot(&created.room_id, &created.lord_token).unwrap();
+        assert_eq!(snap_before["clock"]["lord_connected"], json!(true));
+        assert_eq!(snap_before["clock"]["corp_connected"], json!(false));
+
+        // 3. Submit a Lord fine-tariff command via HTTP sync endpoint -> browser WS MUST receive live Patch + 【CLI同步】!
+        let cmd_resp = mgr
+            .submit_cmd_sync(RoomCmdReq {
+                room_id: created.room_id.clone(),
+                token: local_attach.token.clone(),
+                cmd: SeatCommand::SetCommodityTariffFine {
+                    resource_id: "rare_gas".into(),
+                    import_bp: 3000,
+                    export_bp: 1000,
+                    import_embargo: true,
+                    export_embargo: false,
+                },
+                nonce: None,
+                target_day: None,
+            })
+            .await
+            .unwrap();
+        assert!(cmd_resp.receipt.ok, "tariff cmd should succeed: {}", cmd_resp.receipt.message);
+
+        // Verify Lord browser got live Patch containing 【CLI同步】 notice!
+        let mut saw_lord_cli_patch = false;
+        for _ in 0..4 {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), lord_rx.recv()).await {
+                if let ServerWsMsg::Patch { events, sections, .. } = msg {
+                    if events.iter().any(|e| e.starts_with("【CLI同步】")) && sections.contains_key("fiscal") {
+                        saw_lord_cli_patch = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_lord_cli_patch, "connected Lord browser WS must immediately receive Patch with 【CLI同步】");
+
+        // Verify Corp observer got its projected tariff/market diff WITHOUT leaking Lord's 【CLI同步】 notice!
+        let mut saw_corp_patch = false;
+        let mut leaked_lord_notice = false;
+        for _ in 0..4 {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), obs_rx.recv()).await {
+                if let ServerWsMsg::Patch { events, .. } = msg {
+                    if events.iter().any(|e| e.starts_with("【CLI同步】")) {
+                        leaked_lord_notice = true;
+                    }
+                    saw_corp_patch = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_corp_patch, "Corp observer must receive live Patch when Lord changes tariffs");
+        assert!(!leaked_lord_notice, "Lord CLI sync notice must NEVER leak to Corp seat");
+
+        // 4. Advance 5 days via HTTP sync endpoint -> Lord browser MUST receive day=5 update!
+        let step_resp = mgr
+            .step_days_sync(RoomStepReq {
+                room_id: created.room_id.clone(),
+                token: local_attach.token.clone(),
+                days: 5,
+                pause_first: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(step_resp.to_day, 5);
+        let mut saw_day5 = false;
+        for _ in 0..4 {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), lord_rx.recv()).await {
+                match msg {
+                    ServerWsMsg::Patch { day, .. } | ServerWsMsg::Snapshot { day, .. } if day == 5 => {
+                        saw_day5 = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_day5, "connected browser WS must receive live day=5 update after CLI step");
+        drop(mgr);
+        let _ = std::fs::remove_file(&db_path);
     }
 }
