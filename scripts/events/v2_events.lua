@@ -10,9 +10,9 @@ M.catalog = {
     id = "evt_01_frontier_ore_strike",
     title = "边疆富矿脉勘探突破",
     category = "economy",
-    min_month = 3,
+    min_month = 2,
     roll_min = 0,
-    roll_max = 899,
+    roll_max = 1199,
     condition = function(ctx)
       return (ctx.operational_planets or 0) >= 2
     end,

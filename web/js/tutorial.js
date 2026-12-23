@@ -207,7 +207,7 @@ export function createTutorialController({
       return {
         stepIdx: 0,
         badge: '第 1/5 步 · 认识指挥台',
-        title: '熟悉资源条与群星时钟',
+        title: '熟悉资源条与星际时钟',
         body: '顶栏实时展示信用、独立能量与船坞占用；右上角按天连续推进、每月 1 日自动宏观结算，空格键随时暂停/继续。',
         selectors: ['.hud-top'],
         primary: {
@@ -388,7 +388,7 @@ export function createTutorialController({
           stepIdx: 4,
           badge: '第 5/5 步 · 拓展星图视野',
           title: '去「星图」体验舰队派遣',
-          body: '首舰回款已入账！点左侧「星图」，一览战锤星区势力并派遣护航舰队巡航。',
+          body: '首舰回款已入账！点左侧「星图」，一览星区势力分布并派遣护航舰队巡航。',
           selectors: ['[data-tab="map"]'],
           primary: {
             label: '前往星图 →',

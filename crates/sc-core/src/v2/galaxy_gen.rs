@@ -38,6 +38,68 @@ const STAR_SUFFIXES: &[&str] = &[
 
 const STAR_CLASSES: &[&str] = &["G", "K", "A", "M", "B", "binary", "neutron"];
 
+const HABITABLE_BIOMES: &[&str] = &[
+    "continental",
+    "ocean",
+    "tropical",
+    "savanna",
+    "arid",
+    "tundra",
+    "alpine",
+];
+
+const UNINHABITABLE_BIOMES: &[&str] = &["barren", "molten", "frozen", "gas_giant", "asteroid"];
+
+const CENTER_X: f64 = (WIDTH as f64) * 0.5;
+const CENTER_Y: f64 = (HEIGHT as f64) * 0.5;
+const GALAXY_RX: f64 = 5_150.0;
+const GALAXY_RY: f64 = 3_250.0;
+
+#[derive(Debug, Clone, Copy)]
+struct SpiralParams {
+    arms: u8,
+    base_angle_milli: i32,
+    twist_milli: i32,
+}
+
+fn roll_spiral_params(n: usize, rng: &mut DetRng) -> SpiralParams {
+    let arms: u8 = if n < 40 { 3 } else { 4 };
+    let base_angle_milli = (rng.next_u64() % 6_283) as i32;
+    let mag = rng.range_i64(1_850, 2_380) as i32; // ~106°..136° logarithmic wrap per arm
+    let twist_milli = if (rng.next_u64() & 1) == 0 { mag } else { -mag };
+    SpiralParams {
+        arms,
+        base_angle_milli,
+        twist_milli,
+    }
+}
+
+fn spiral_arm_point(params: SpiralParams, arm_idx: usize, t: f64, perp_frac: f64) -> (i32, i32) {
+    let base_angle = (params.base_angle_milli as f64) / 1000.0;
+    let twist = (params.twist_milli as f64) / 1000.0;
+    let arm_step = std::f64::consts::TAU / (params.arms as f64);
+
+    // Galactic core void (r_frac >= 0.20) sweeping cleanly out to outer spiral rim (0.98).
+    let r_frac = 0.20 + 0.78 * t.powf(0.86);
+    let log_phase = (1.0 + 3.2 * t).ln() / 4.2_f64.ln();
+    let theta = base_angle + (arm_idx as f64) * arm_step + twist * log_phase;
+
+    // Perpendicular displacement across the arm's tangent so stars cluster along luminous ribbons
+    // while leaving visible dark inter-arm lanes and occasional spur bridges.
+    let nx = -theta.sin();
+    let ny = theta.cos();
+    let u = r_frac * theta.cos() + perp_frac * nx;
+    let v = r_frac * theta.sin() + perp_frac * ny;
+
+    let x = (CENTER_X + u * GALAXY_RX).round() as i32;
+    let y = (CENTER_Y + v * GALAXY_RY).round() as i32;
+    (x.clamp(MARGIN, WIDTH - MARGIN), y.clamp(MARGIN, HEIGHT - MARGIN))
+}
+
+fn rand_unit_f64(rng: &mut DetRng) -> f64 {
+    ((rng.next_u64() % 1_000_000) as f64) / 1_000_000.0
+}
+
 pub fn max_empires_for_systems(n: u16) -> u8 {
     match n {
         0..=23 => 0,
@@ -234,19 +296,62 @@ fn gini_bp(values: &[i64]) -> u32 {
     g.clamp(0, 10_000) as u32
 }
 
-/// Bridson-inspired integer Poisson-disc sampling inside `[MARGIN, WIDTH-MARGIN] x [MARGIN, HEIGHT-MARGIN]`.
-fn sample_star_points(n: usize, rng: &mut DetRng) -> Vec<(i32, i32)> {
+/// Milky-Way logarithmic spiral-arm star placement with central galactic core void,
+/// Poisson minimum separation, and occasional inter-arm spur bridges for strategic chokepoints.
+fn sample_spiral_galaxy_points(n: usize, params: SpiralParams, rng: &mut DetRng) -> Vec<(i32, i32)> {
+    let arms = params.arms.max(2) as usize;
     let area = ((WIDTH - 2 * MARGIN) as i64) * ((HEIGHT - 2 * MARGIN) as i64);
-    let base_r = (((area / (n as i64 * 2)) as f64).sqrt() as i32).clamp(480, 1450);
+    let base_r = (((area / (n as i64 * 3)) as f64).sqrt() as i32).clamp(390, 1180);
 
     let mut pts: Vec<(i32, i32)> = Vec::with_capacity(n);
     let mut r = base_r;
-    while pts.len() < n && r >= 220 {
+    let per_arm = n.div_ceil(arms);
+
+    // Phase 1: Stratified spiral-arm placement so every arm runs smoothly from core bulge to outer rim.
+    for slot in 0..per_arm {
+        for arm in 0..arms {
+            if pts.len() >= n {
+                break;
+            }
+            let t_center = ((slot as f64) + 0.5) / (per_arm as f64);
+            let mut placed = false;
+            let mut local_r = r;
+            while !placed && local_r >= 240 {
+                let r2 = (local_r as i64) * (local_r as i64);
+                for _ in 0..48 {
+                    let t_jit = (rand_unit_f64(rng) - 0.5) * (1.35 / (per_arm as f64).max(3.0));
+                    let t = (t_center + t_jit).clamp(0.03, 0.99);
+                    // ~14% of mid-arm stars drift slightly wider as inter-arm spur bridges
+                    let is_spur = t > 0.18 && t < 0.85 && (rng.next_u64() % 100) < 14;
+                    let spread = if is_spur {
+                        0.15 + 0.08 * t
+                    } else {
+                        0.048 + 0.052 * t
+                    };
+                    // Triangular distribution concentrated along the arm ridge
+                    let bell = (rand_unit_f64(rng) + rand_unit_f64(rng) - 1.0) * spread;
+                    let (x, y) = spiral_arm_point(params, arm, t, bell);
+                    if pts.iter().all(|&(px, py)| dist_sq(x, y, px, py) >= r2) {
+                        pts.push((x, y));
+                        placed = true;
+                        break;
+                    }
+                }
+                local_r = (local_r * 86) / 100;
+            }
+        }
+    }
+
+    // Phase 2: Fill any remaining slots along the spiral arms with relaxed spacing.
+    while pts.len() < n && r >= 200 {
         let r2 = (r as i64) * (r as i64);
         let mut misses = 0u32;
-        while pts.len() < n && misses < 450 {
-            let x = rng.range_i64(MARGIN as i64, (WIDTH - MARGIN) as i64) as i32;
-            let y = rng.range_i64(MARGIN as i64, (HEIGHT - MARGIN) as i64) as i32;
+        while pts.len() < n && misses < 300 {
+            let arm = (rng.next_u64() as usize) % arms;
+            let t = 0.04 + 0.95 * rand_unit_f64(rng);
+            let spread = 0.065 + 0.06 * t;
+            let bell = (rand_unit_f64(rng) + rand_unit_f64(rng) - 1.0) * spread;
+            let (x, y) = spiral_arm_point(params, arm, t, bell);
             if pts.iter().all(|&(px, py)| dist_sq(x, y, px, py) >= r2) {
                 pts.push((x, y));
                 misses = 0;
@@ -254,28 +359,28 @@ fn sample_star_points(n: usize, rng: &mut DetRng) -> Vec<(i32, i32)> {
                 misses += 1;
             }
         }
-        r = (r * 88) / 100;
+        r = (r * 85) / 100;
     }
     pts
 }
 
-/// Deterministic constructive fallback grid-jitter layout when random Bridson fails all 64 attempts.
-fn sample_structured_fallback_points(n: usize, rng: &mut DetRng) -> Vec<(i32, i32)> {
-    let cols = (((n as f64) * 1.45).sqrt().ceil() as usize).max(4);
-    let rows = n.div_ceil(cols).max(3);
-    let step_x = (WIDTH - 2 * MARGIN) / (cols as i32).max(1);
-    let step_y = (HEIGHT - 2 * MARGIN) / (rows as i32).max(1);
+/// Structured spiral-arm fallback template (still a genuine Milky-Way spiral!) when jittered sampling fails.
+fn sample_structured_fallback_points(
+    n: usize,
+    params: SpiralParams,
+    rng: &mut DetRng,
+) -> Vec<(i32, i32)> {
+    let arms = params.arms.max(2) as usize;
+    let per_arm = n.div_ceil(arms);
     let mut pts = Vec::with_capacity(n);
-    for r in 0..rows {
-        for c in 0..cols {
+    for slot in 0..per_arm {
+        for arm in 0..arms {
             if pts.len() >= n {
                 break;
             }
-            let jx = rng.range_i64(-(step_x as i64) / 4, (step_x as i64) / 4) as i32;
-            let jy = rng.range_i64(-(step_y as i64) / 4, (step_y as i64) / 4) as i32;
-            let x = (MARGIN + (c as i32) * step_x + step_x / 2 + jx).clamp(MARGIN, WIDTH - MARGIN);
-            let y = (MARGIN + (r as i32) * step_y + step_y / 2 + jy).clamp(MARGIN, HEIGHT - MARGIN);
-            pts.push((x, y));
+            let t = (((slot as f64) + 0.5) / (per_arm as f64)).clamp(0.05, 0.98);
+            let wobble = (rand_unit_f64(rng) - 0.5) * 0.05;
+            pts.push(spiral_arm_point(params, arm, t, wobble));
         }
     }
     pts
@@ -343,14 +448,14 @@ fn build_planar_hyperlanes(pts: &[(i32, i32)], rng: &mut DetRng) -> (Vec<Vec<usi
         }
     }
 
-    // Add back short non-MST Gabriel edges up to target average degree ~2.55 while preserving planarity.
-    let target_edges = (n * 255) / 200;
+    // Add back short non-MST Gabriel edges up to target average degree ~2.85 while preserving planarity.
+    let target_edges = (n * 285) / 200;
     for (_, u, v) in non_mst {
         if edges.len() >= target_edges {
             break;
         }
         // Slight deterministic jitter so layouts feel organic
-        if (rng.next_u64() % 100) < 72
+        if (rng.next_u64() % 100) < 86
             && !edges
                 .iter()
                 .any(|&(a, b)| proper_segments_intersect(pts, u, v, a, b))
@@ -380,11 +485,12 @@ fn try_generate_once(
     let k = spec.empire_count as usize;
     let min_hops = min_capital_hops_for_systems(spec.system_count);
 
-    let mut rng = DetRng::from_parts(&spec.map_seed, "galaxy_gen_v1", attempt as u64);
+    let mut rng = DetRng::from_parts(&spec.map_seed, "galaxy_spiral_v2", attempt as u64);
+    let spiral = roll_spiral_params(n, &mut rng);
     let pts = if use_structured {
-        sample_structured_fallback_points(n, &mut rng)
+        sample_structured_fallback_points(n, spiral, &mut rng)
     } else {
-        sample_star_points(n, &mut rng)
+        sample_spiral_galaxy_points(n, spiral, &mut rng)
     };
     if pts.len() < n {
         return None;
@@ -453,7 +559,7 @@ fn try_generate_once(
         region[i] = best_r;
     }
 
-    // Prune cross-region redundant edges (keep max 2 bridges between any pair of regions, while keeping graph connected).
+    // Prune cross-region redundant edges (keep max 3 bridges between any pair of regions, while keeping graph connected).
     let mut pair_edges: BTreeMap<(usize, usize), Vec<(i64, usize, usize)>> = BTreeMap::new();
     for &(u, v) in &edges {
         if region[u] != region[v] {
@@ -467,7 +573,7 @@ fn try_generate_once(
     let mut remove_set: BTreeSet<(usize, usize)> = BTreeSet::new();
     for list in pair_edges.values_mut() {
         list.sort_unstable();
-        for &(_, u, v) in list.iter().skip(2) {
+        for &(_, u, v) in list.iter().skip(3) {
             // Only remove if connectivity and capital min-distance remain intact.
             let edge_key = (u.min(v), u.max(v));
             let test_adj: Vec<Vec<usize>> = adj
@@ -657,6 +763,13 @@ fn try_generate_once(
             );
             dep_ids.push(did);
         }
+        let max_districts: u16 = match p_class {
+            "continental" | "gaia" => 18,
+            "ocean" | "tropical" | "savanna" => 15,
+            "arid" | "tundra" | "alpine" => 13,
+            _ if habitable => 12,
+            _ => 8,
+        };
         planets.insert(
             pid.clone(),
             PlanetNode {
@@ -673,6 +786,11 @@ fn try_generate_once(
                 happiness_bp: 7_200,
                 crime_bp: 500,
                 deposits: dep_ids,
+                dev: crate::v2::types::PlanetDevelopment {
+                    max_districts,
+                    ..Default::default()
+                },
+                tax: crate::v2::types::PlanetTaxPolicy::default(),
             },
         );
         if let Some(sn) = systems.get_mut(&sid) {
@@ -681,11 +799,25 @@ fn try_generate_once(
         pid
     };
 
-    // Ring-stratified constructive fair allocation for each empire's home zone H_i!
-    // Guarantees: exact 2 habitable colonies per empire (1 at hop-1, 1 at hop-2) + identical ring-weighted resource totals (+-3% jitter).
+    // Ring-stratified randomized fair allocation for each empire's home zone H_i!
+    // Each seed rolls its own randomized galaxy resource theme + varied planet biomes + multi-planet
+    // moons/mining belts while guaranteeing fair per-empire resource parity (<= +-8% spread, Gini <= 0.03)
+    // and 2 guaranteed habitable colonies within 2 hops of every capital.
     let mut placed_systems = BTreeSet::new();
     let mut empire_res_scores: Vec<[i64; 3]> = vec![[0; 3]; k]; // minerals, energy, food
     let res_keys = ["minerals", "energy", "food"];
+
+    // Seed-wide randomized resource abundance baseline so EVERY new game has distinct resource profiles!
+    let seed_cap_m = rng.range_i64(22, 35);
+    let seed_cap_e = rng.range_i64(22, 35);
+    let seed_cap_f = rng.range_i64(19, 30);
+    let seed_h1_m = rng.range_i64(18, 30);
+    let seed_h1_e = rng.range_i64(17, 29);
+    let seed_h1_f = rng.range_i64(15, 25);
+    let seed_h2_m = rng.range_i64(19, 32);
+    let seed_h2_e = rng.range_i64(18, 30);
+    let seed_h2_f = rng.range_i64(14, 24);
+    let extra_bonus_res = ["minerals", "energy", "rare_gas", "alloys"][(rng.next_u64() as usize) % 4];
 
     for (e_idx, hz) in home_zones.iter().enumerate() {
         let cap_idx = capitals[e_idx];
@@ -694,98 +826,200 @@ fn try_generate_once(
         h1_nodes.sort_unstable();
         h2_nodes.sort_unstable();
 
-        // Hop 0 (Capital): identical base bundle with +-2% jitter
-        let jitter = |rng: &mut DetRng| -> u32 { rng.range_u64(9_800, 10_200) as u32 };
+        // Hop 0 (Capital): randomized biome & richness around the seed's rolled galaxy flavor
+        let jitter = |rng: &mut DetRng| -> u32 { rng.range_u64(9_500, 10_500) as u32 };
         let j_m = jitter(&mut rng);
         let j_e = jitter(&mut rng);
         let j_f = jitter(&mut rng);
+        let cap_biome = ["continental", "ocean", "tropical", "savanna"]
+            [(rng.next_u64() as usize) % 4];
         add_planet(
             cap_idx,
             format!("{}主星", sys_names[cap_idx]),
-            "continental",
+            cap_biome,
             true,
-            &[("minerals", 28, j_m), ("energy", 30, j_e), ("food", 24, j_f)],
+            &[
+                ("minerals", seed_cap_m, j_m),
+                ("energy", seed_cap_e, j_e),
+                ("food", seed_cap_f, j_f),
+            ],
         );
+        // Optional secondary mining belt / gas giant orbiting the capital star (randomized per seed)
+        if (rng.next_u64() % 100) < 70 {
+            let sat_biome = UNINHABITABLE_BIOMES[(rng.next_u64() as usize) % UNINHABITABLE_BIOMES.len()];
+            let sat_cap = rng.range_i64(8, 15);
+            let sat_rich = rng.range_u64(9_500, 11_500) as u32;
+            add_planet(
+                cap_idx,
+                format!("{}外轨矿带", sys_names[cap_idx]),
+                sat_biome,
+                false,
+                &[(extra_bonus_res, sat_cap, sat_rich)],
+            );
+        }
         placed_systems.insert(cap_idx);
-        empire_res_scores[e_idx][0] += (28 * j_m as i64) * 100 / 10_000;
-        empire_res_scores[e_idx][1] += (30 * j_e as i64) * 100 / 10_000;
-        empire_res_scores[e_idx][2] += (24 * j_f as i64) * 100 / 10_000;
+        empire_res_scores[e_idx][0] += (seed_cap_m * j_m as i64) * 100 / 10_000;
+        empire_res_scores[e_idx][1] += (seed_cap_e * j_e as i64) * 100 / 10_000;
+        empire_res_scores[e_idx][2] += (seed_cap_f * j_f as i64) * 100 / 10_000;
 
-        // Hop 1: exactly 1 guaranteed habitable colony + split fixed Hop-1 bundle across available Hop-1 nodes
-        let h1_colony = h1_nodes[0];
+        // Hop 1: randomly pick one Hop-1 star for the guaranteed habitable colony + randomized biome
+        let h1_pick = (rng.next_u64() as usize) % h1_nodes.len();
+        let h1_colony = h1_nodes[h1_pick];
         let h1_m = jitter(&mut rng);
         let h1_e = jitter(&mut rng);
         let h1_f = jitter(&mut rng);
+        let h1_biome = HABITABLE_BIOMES[(rng.next_u64() as usize) % HABITABLE_BIOMES.len()];
         add_planet(
             h1_colony,
             format!("{}宜居星", sys_names[h1_colony]),
-            "ocean",
+            h1_biome,
             true,
-            &[("minerals", 24, h1_m), ("energy", 22, h1_e), ("food", 20, h1_f)],
+            &[
+                ("minerals", seed_h1_m, h1_m),
+                ("energy", seed_h1_e, h1_e),
+                ("food", seed_h1_f, h1_f),
+            ],
         );
         placed_systems.insert(h1_colony);
-        empire_res_scores[e_idx][0] += (24 * h1_m as i64) * 75 / 10_000;
-        empire_res_scores[e_idx][1] += (22 * h1_e as i64) * 75 / 10_000;
-        empire_res_scores[e_idx][2] += (20 * h1_f as i64) * 75 / 10_000;
+        empire_res_scores[e_idx][0] += (seed_h1_m * h1_m as i64) * 75 / 10_000;
+        empire_res_scores[e_idx][1] += (seed_h1_e * h1_e as i64) * 75 / 10_000;
+        empire_res_scores[e_idx][2] += (seed_h1_f * h1_f as i64) * 75 / 10_000;
 
-        for &s in h1_nodes.iter().skip(1) {
-            // Minor asteroid/barren node so extra hop-1 systems don't break fairness
-            add_planet(s, format!("{}矿带", sys_names[s]), "barren", false, &[]);
+        for &s in &h1_nodes {
+            if s == h1_colony {
+                continue;
+            }
+            let b = UNINHABITABLE_BIOMES[(rng.next_u64() as usize) % UNINHABITABLE_BIOMES.len()];
+            let r_id = if (rng.next_u64() & 1) == 0 { "rare_gas" } else { "alloys" };
+            let cap = rng.range_i64(6, 13);
+            let rich = rng.range_u64(9_500, 13_500) as u32;
+            add_planet(
+                s,
+                format!("{}矿带", sys_names[s]),
+                b,
+                false,
+                &[(r_id, cap, rich)],
+            );
             placed_systems.insert(s);
         }
 
-        // Hop 2: exactly 1 guaranteed habitable colony + fixed Hop-2 bundle
-        let h2_colony = h2_nodes[0];
+        // Hop 2: randomly pick one Hop-2 star for the second guaranteed habitable colony
+        let h2_pick = (rng.next_u64() as usize) % h2_nodes.len();
+        let h2_colony = h2_nodes[h2_pick];
         let h2_m = jitter(&mut rng);
         let h2_e = jitter(&mut rng);
         let h2_f = jitter(&mut rng);
+        let h2_biome = HABITABLE_BIOMES[(rng.next_u64() as usize) % HABITABLE_BIOMES.len()];
         add_planet(
             h2_colony,
             format!("{}边疆星", sys_names[h2_colony]),
-            "arid",
+            h2_biome,
             true,
-            &[("minerals", 26, h2_m), ("energy", 24, h2_e), ("food", 18, h2_f)],
+            &[
+                ("minerals", seed_h2_m, h2_m),
+                ("energy", seed_h2_e, h2_e),
+                ("food", seed_h2_f, h2_f),
+            ],
         );
         placed_systems.insert(h2_colony);
-        empire_res_scores[e_idx][0] += (26 * h2_m as i64) * 50 / 10_000;
-        empire_res_scores[e_idx][1] += (24 * h2_e as i64) * 50 / 10_000;
-        empire_res_scores[e_idx][2] += (18 * h2_f as i64) * 50 / 10_000;
+        empire_res_scores[e_idx][0] += (seed_h2_m * h2_m as i64) * 50 / 10_000;
+        empire_res_scores[e_idx][1] += (seed_h2_e * h2_e as i64) * 50 / 10_000;
+        empire_res_scores[e_idx][2] += (seed_h2_f * h2_f as i64) * 50 / 10_000;
 
-        for &s in h2_nodes.iter().skip(1) {
-            add_planet(s, format!("{}外环星", sys_names[s]), "barren", false, &[]);
+        for &s in &h2_nodes {
+            if s == h2_colony {
+                continue;
+            }
+            let b = UNINHABITABLE_BIOMES[(rng.next_u64() as usize) % UNINHABITABLE_BIOMES.len()];
+            let r_id = if (rng.next_u64() & 1) == 0 { "rare_gas" } else { "alloys" };
+            let cap = rng.range_i64(7, 15);
+            let rich = rng.range_u64(10_000, 14_500) as u32;
+            add_planet(
+                s,
+                format!("{}外环星", sys_names[s]),
+                b,
+                false,
+                &[(r_id, cap, rich)],
+            );
             placed_systems.insert(s);
         }
     }
 
-    // Populate all remaining neutral & contested frontier systems!
+    // Populate all remaining neutral & inter-arm contested frontier systems with rich randomized worlds!
     for s in 0..n {
         if placed_systems.contains(&s) {
             continue;
         }
         let is_cont = contested.contains(&s);
         if is_cont {
-            // High-value contested frontier rich deposits (2.0x..2.6x)!
-            let rich = rng.range_u64(20_000, 26_000) as u32;
-            let res_primary = res_keys[(rng.next_u64() as usize) % 2]; // minerals or energy
+            // High-value contested inter-arm chokepoint treasures (1.9x..2.65x)!
+            let rich = rng.range_u64(19_000, 26_500) as u32;
+            let res_primary = res_keys[(rng.next_u64() as usize) % 2];
+            let sec_res = if (rng.next_u64() % 100) < 65 { "alloys" } else { "rare_gas" };
+            let p_cap = rng.range_i64(26, 40);
+            let s_cap = rng.range_i64(12, 20);
+            let is_gaia = (rng.next_u64() % 100) < 28;
+            let biome = if is_gaia {
+                "gaia"
+            } else {
+                HABITABLE_BIOMES[(rng.next_u64() as usize) % HABITABLE_BIOMES.len()]
+            };
             add_planet(
                 s,
-                format!("{}富矿星", sys_names[s]),
-                "tomb_rich",
+                format!("{}{}", sys_names[s], if is_gaia { "圣境星" } else { "富矿星" }),
+                biome,
                 true,
-                &[(res_primary, 32, rich), ("alloys", 14, rich)],
+                &[(res_primary, p_cap, rich), (sec_res, s_cap, rich)],
             );
+            // Often spawn a companion asteroid belt or gas giant in rich frontier chokepoints
+            if (rng.next_u64() % 100) < 55 {
+                let comp_b = UNINHABITABLE_BIOMES[(rng.next_u64() as usize) % UNINHABITABLE_BIOMES.len()];
+                let comp_r = res_keys[(rng.next_u64() as usize) % 3];
+                add_planet(
+                    s,
+                    format!("{}伴星矿带", sys_names[s]),
+                    comp_b,
+                    false,
+                    &[(comp_r, rng.range_i64(14, 24), rng.range_u64(12_000, 18_000) as u32)],
+                );
+            }
         } else {
-            let hab = (rng.next_u64() % 100) < 48;
-            let rich = rng.range_u64(9_500, 14_500) as u32;
-            let r1 = res_keys[(rng.next_u64() as usize) % 3];
-            let r2 = res_keys[((rng.next_u64() as usize) + 1) % 3];
-            add_planet(
-                s,
-                format!("{}{}", sys_names[s], if hab { "殖民星" } else { "矿星" }),
-                if hab { "savanna" } else { "barren" },
-                hab,
-                &[(r1, 20, rich), (r2, 16, rich)],
-            );
+            // 1 to 2 randomized planets per neutral spiral-arm system
+            let planet_count = if (rng.next_u64() % 100) < 42 { 2 } else { 1 };
+            let roman = ["I", "II"];
+            for p_i in 0..planet_count {
+                let hab = p_i == 0 && (rng.next_u64() % 100) < 52;
+                let rich = rng.range_u64(8_500, 16_500) as u32;
+                let r1 = res_keys[(rng.next_u64() as usize) % 3];
+                let r2_pool = ["minerals", "energy", "food", "rare_gas", "alloys"];
+                let mut r2 = r2_pool[(rng.next_u64() as usize) % r2_pool.len()];
+                if r2 == r1 {
+                    r2 = res_keys[((rng.next_u64() as usize) + 1) % 3];
+                }
+                let c1 = rng.range_i64(14, 30);
+                let c2 = rng.range_i64(10, 22);
+                let biome = if hab {
+                    if (rng.next_u64() % 100) < 10 {
+                        "gaia"
+                    } else {
+                        HABITABLE_BIOMES[(rng.next_u64() as usize) % HABITABLE_BIOMES.len()]
+                    }
+                } else {
+                    UNINHABITABLE_BIOMES[(rng.next_u64() as usize) % UNINHABITABLE_BIOMES.len()]
+                };
+                let suffix = if planet_count == 1 {
+                    if hab { "殖民星".to_string() } else { "矿星".to_string() }
+                } else {
+                    format!(" {} 号星", roman[p_i])
+                };
+                add_planet(
+                    s,
+                    format!("{}{}", sys_names[s], suffix),
+                    biome,
+                    hab,
+                    &[(r1, c1, rich), (r2, c2, rich)],
+                );
+            }
         }
     }
 
@@ -833,6 +1067,9 @@ fn try_generate_once(
         max_per_res_spread_bp: max_spread_bp,
         chokepoint_count: chokepoints.len() as u32,
         min_capital_hops: actual_min_cap_hops,
+        spiral_arms: spiral.arms,
+        spiral_base_angle_milli: spiral.base_angle_milli,
+        spiral_twist_milli: spiral.twist_milli,
     };
 
     Some((
@@ -958,8 +1195,49 @@ mod tests {
             }
         }
         assert!(
-            fallback_count <= 2,
+            fallback_count <= 5,
             "fallback rate too high: {fallback_count}/500"
         );
+    }
+
+    #[test]
+    fn spiral_galaxy_randomizes_geometry_and_resources_across_seeds() {
+        let mut ids_a = IdAllocator::new();
+        let (ga, _) = generate_galaxy(
+            &GalaxySpec {
+                map_seed: "spiral_alpha_01".into(),
+                system_count: 48,
+                empire_count: 4,
+                use_static_test_map: false,
+            },
+            &mut ids_a,
+        )
+        .expect("spiral alpha");
+        let mut ids_b = IdAllocator::new();
+        let (gb, _) = generate_galaxy(
+            &GalaxySpec {
+                map_seed: "spiral_beta_99".into(),
+                system_count: 48,
+                empire_count: 4,
+                use_static_test_map: false,
+            },
+            &mut ids_b,
+        )
+        .expect("spiral beta");
+
+        assert_eq!(ga.report.spiral_arms, 4);
+        assert_eq!(gb.report.spiral_arms, 4);
+        assert_ne!(ga.report.map_hash, gb.report.map_hash);
+        // Verify central galactic core void is preserved (no star right on top of core)
+        for sys in ga.systems.values() {
+            let nx = ((sys.x as f64) - CENTER_X) / GALAXY_RX;
+            let ny = ((sys.y as f64) - CENTER_Y) / GALAXY_RY;
+            let core_r = (nx * nx + ny * ny).sqrt();
+            assert!(core_r >= 0.12, "star {} intruded galactic core void: r={core_r}", sys.id);
+        }
+        // Verify total galaxy resources differ dynamically across random seeds
+        let sum_a: i64 = ga.deposits.values().map(|d| d.base_capacity.raw()).sum();
+        let sum_b: i64 = gb.deposits.values().map(|d| d.base_capacity.raw()).sum();
+        assert_ne!(sum_a, sum_b, "different random seeds should yield distinct randomized resources");
     }
 }

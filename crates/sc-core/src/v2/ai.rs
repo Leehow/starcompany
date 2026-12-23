@@ -103,12 +103,15 @@ fn cheapest_buy_market(world: &WorldV2, polity_id: &str, resource_id: &str) -> (
         .get(resource_id)
         .copied()
         .unwrap_or(base);
-    let imp_bp = world
+    let (imp_bp, imp_embargo) = world
         .polities
         .get(polity_id)
         .and_then(|p| p.fiscal.tariffs.get(resource_id))
-        .map(|t| t.import_bp as i64)
-        .unwrap_or(1_000);
+        .map(|t| (t.import_bp as i64, t.import_embargo))
+        .unwrap_or((1_000, false));
+    if imp_embargo {
+        return ("domestic", dom);
+    }
     let ship_cost = Milli(world.rules_cfg.shipping_cost_per_hop_milli);
     let intl_landed = intl.mul_bp(10_000 + imp_bp) + ship_cost;
     if dom <= intl_landed {
@@ -215,11 +218,14 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
             }
         } else if !saved_bp_for_hull.contains(&tender.spec.hull_class) {
             // Synthesize a blueprint that satisfies the RFQ's engineering constraints so we can quote tomorrow.
+            let max_auto = if corp.unlocked_tags.contains("automation_t3") { 3u8 } else { 2u8 };
+            let max_arm = if corp.unlocked_tags.contains("armor_t3") { 3u8 } else { 2u8 };
+            let max_thr = if corp.unlocked_tags.contains("thruster_t3") { 3u8 } else { 2u8 };
             let mut chosen = (1u8, 1u8, 1u8, 0u8, "proc_standard");
-            'tier_search: for auto in 0..=3u8 {
-                for arm in 1..=3u8 {
+            'tier_search: for auto in 0..=max_auto {
+                for arm in 1..=max_arm {
                     for wpn in 1..=3u8 {
-                        for thr in 1..=3u8 {
+                        for thr in 1..=max_thr {
                             let specs = compute_frozen_blueprint_specs(
                                 tender.spec.hull_class,
                                 thr,
@@ -1053,11 +1059,40 @@ fn plan_polity_month(
         }
     }
 
-    // 4. Claim an adjacent neutral system (prioritize contested frontier / chokepoints / habitable planets).
+    // 4a. Deep-space survey up to 2 adjacent unsurveyed systems per month so AI expands through fog legitimately.
+    if spendable >= Milli::from_int(50) {
+        let mut survey_targets: Vec<String> = Vec::new();
+        for sys in world.galaxy.systems.values() {
+            if sys.surveyed_by.contains(&polity.id)
+                || sys.owner_polity.as_deref() == Some(polity.id.as_str())
+            {
+                continue;
+            }
+            let adj_known = sys.neighbors.iter().any(|nbr| {
+                world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                    ns.owner_polity.as_deref() == Some(polity.id.as_str())
+                        || ns.surveyed_by.contains(&polity.id)
+                })
+            });
+            if adj_known {
+                survey_targets.push(sys.id.clone());
+            }
+        }
+        survey_targets.sort();
+        for sid in survey_targets.into_iter().take(2) {
+            if spendable < Milli::from_int(25) {
+                break;
+            }
+            spendable = spendable.saturating_sub(Milli::from_int(25));
+            cmds.push((seat.clone(), SeatCommand::SurveySystem { system_id: sid }));
+        }
+    }
+
+    // 4b. Claim an adjacent SURVEYED neutral system (prioritize contested frontier / chokepoints / habitable planets).
     if spendable >= Milli::from_int(200) {
         let mut best_claim: Option<(i64, String)> = None;
         for sys in world.galaxy.systems.values() {
-            if sys.owner_polity.is_some() {
+            if sys.owner_polity.is_some() || !sys.surveyed_by.contains(&polity.id) {
                 continue;
             }
             let adjacent = sys.neighbors.iter().any(|nbr| {
@@ -1125,7 +1160,8 @@ fn plan_polity_month(
         }
     }
 
-    // 6. CK Governance: Enfeoff distant direct-rule planets, appoint governors, appease & purge.
+    // 6. CK Governance: Obey brutal Domain Limit! Enfeoff or appoint governors on non-capital worlds.
+    let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &polity.id);
     let owned_houses_count = world
         .governance
         .houses
@@ -1147,10 +1183,11 @@ fn plan_polity_month(
             continue;
         }
         if matches!(rec.governance, PlanetGovernance::DirectRule) {
+            let need_delegate = domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops;
             if !enfeoffed_this_month
-                && rec.cached_hops >= weights.lord_enfeoff_min_hops
-                && pl.population >= 400
-                && owned_houses_count < 3
+                && need_delegate
+                && pl.population >= 200
+                && owned_houses_count < 4
                 && spendable >= Milli::from_int(250)
             {
                 enfeoffed_this_month = true;
@@ -1164,7 +1201,7 @@ fn plan_polity_month(
                         seed_grant: Milli::from_int(200),
                     },
                 ));
-            } else if rec.cached_hops >= weights.lord_gov_min_hops
+            } else if (domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_gov_min_hops)
                 && !world.governance.candidates.is_empty()
             {
                 if let Some(best_cand) = world
@@ -1491,7 +1528,7 @@ mod tests {
                 engagement_width: 16,
                 blockaded_days: 0,
                 planet_ids: vec!["pl_1".into()],
-                surveyed_by: BTreeSet::new(),
+                surveyed_by: BTreeSet::from(["emp_0".to_string()]),
             },
         );
         planets.insert(
@@ -1510,6 +1547,8 @@ mod tests {
                 happiness_bp: 7_500,
                 crime_bp: 200,
                 deposits: Vec::new(),
+                dev: Default::default(),
+                tax: Default::default(),
             },
         );
         planets.insert(
@@ -1528,6 +1567,8 @@ mod tests {
                 happiness_bp: 7_500,
                 crime_bp: 200,
                 deposits: Vec::new(),
+                dev: Default::default(),
+                tax: Default::default(),
             },
         );
 
@@ -1581,6 +1622,7 @@ mod tests {
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(600),
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(250),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -1743,6 +1785,9 @@ mod tests {
                     max_per_res_spread_bp: 0,
                     chokepoint_count: 1,
                     min_capital_hops: 0,
+                    spiral_arms: 4,
+                    spiral_base_angle_milli: 0,
+                    spiral_twist_milli: 2000,
                 },
             },
             ledger,
@@ -1761,6 +1806,7 @@ mod tests {
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 12,
+            lord_tutorial: Default::default(),
         }
     }
 

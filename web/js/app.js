@@ -45,7 +45,7 @@ let macroCtrl = null;
 let tutorialCtrl = null;
 let v2Ctrl = null;
 
-function enterV2Mode() {
+function enterV2Mode({ startLordTutorial = false } = {}) {
   pauseClock();
   const mount = $('v2AppMount');
   const classicHeader = document.querySelector('header.hud-top');
@@ -63,8 +63,11 @@ function enterV2Mode() {
           if (classicShell) classicShell.hidden = false;
         },
       });
-    } else {
+    } else if (!startLordTutorial) {
       v2Ctrl.openLobby();
+    }
+    if (startLordTutorial) {
+      v2Ctrl.startLordTutorial?.();
     }
   }
 }
@@ -329,7 +332,7 @@ function renderSystemBadges() {
   $('runtimeBadge').textContent = runtimeMode() === 'tauri' ? 'Tauri 2 桌面端' : 'Web 网页端';
   if (!sysInfo) return;
   $('scriptBadge').textContent = `Lua r${sysInfo.scripts.revision} (${sysInfo.scripts.loaded_files.length} 脚本)`;
-  $('baselineNote').textContent = `数据基底：${sysInfo.stellaris_baseline} · 四层星际工业 + 可解耦世界包 · 研发体系：项目制 R&D · 传统效用 AI`;
+  $('baselineNote').textContent = '四层星际工业链 · 可解耦星区世界包 · 项目制 R&D · 多核异步内核';
   $('luaFilesInfo').textContent = `已加载：${sysInfo.scripts.loaded_files.join('、')}`;
 }
 
@@ -1678,6 +1681,7 @@ async function boot() {
   bindEvents();
   $('openV2ModeBtn')?.addEventListener('click', () => enterV2Mode());
   $('lobbyEnterV2Btn')?.addEventListener('click', () => enterV2Mode());
+  $('newLordTutorialBtn')?.addEventListener('click', () => enterV2Mode({ startLordTutorial: true }));
   syncSpeedButtons();
   shipCtrl.bind();
   const urlParams = new URLSearchParams(window.location.search);

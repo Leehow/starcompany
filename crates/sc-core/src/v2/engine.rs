@@ -80,58 +80,9 @@ pub fn new_world_v2(
             pl.population = 2400; // 24,000 persons
         }
 
-        // Find the empire's 2 guaranteed habitable colonies within 1..=2 hops and pre-settle them
-        // so both CK governance (Direct vs Noble vs Governor) and Vic3 4-way routing are playable from Day 1!
-        let mut settled_planets = vec![(cap_pid.clone(), cap_sid.clone(), 2400_i64, 0_u32)];
-        let mut hop1_sys: Vec<String> = galaxy
-            .systems
-            .get(cap_sid)
-            .map(|s| s.neighbors.clone())
-            .unwrap_or_default();
-        hop1_sys.sort();
-        let mut hop2_sys: Vec<String> = Vec::new();
-        for s1 in &hop1_sys {
-            if let Some(sn1) = galaxy.systems.get(s1) {
-                for nb in &sn1.neighbors {
-                    if nb != cap_sid && !hop1_sys.contains(nb) && !hop2_sys.contains(nb) {
-                        hop2_sys.push(nb.clone());
-                    }
-                }
-            }
-        }
-        hop2_sys.sort();
-
-        // Pick first habitable planet in hop 1 and first habitable planet in hop 2
-        for (ring, candidates) in [(1_u32, &hop1_sys), (2_u32, &hop2_sys)] {
-            'ring_loop: for sid in candidates {
-                let Some(sn) = galaxy.systems.get(sid) else {
-                    continue;
-                };
-                if sn.owner_polity.is_some() {
-                    continue;
-                }
-                for pl_id in &sn.planet_ids {
-                    if let Some(pl) = galaxy.planets.get(pl_id) {
-                        if pl.habitable {
-                            let pl_id_c = pl_id.clone();
-                            let sid_c = sid.clone();
-                            if let Some(s_mut) = galaxy.systems.get_mut(&sid_c) {
-                                s_mut.owner_polity = Some(pid.clone());
-                                s_mut.surveyed_by.insert(pid.clone());
-                            }
-                            let pop = if ring == 1 { 1400 } else { 1100 };
-                            if let Some(p_mut) = galaxy.planets.get_mut(&pl_id_c) {
-                                p_mut.stage = ColonizationStage::Operational;
-                                p_mut.owner_polity = Some(pid.clone());
-                                p_mut.population = pop;
-                            }
-                            settled_planets.push((pl_id_c, sid_c, pop, ring));
-                            break 'ring_loop;
-                        }
-                    }
-                }
-            }
-        }
+        // Every empire starts strictly from its single capital star system and expands outward
+        // via deep-space survey -> claim -> colonize (Stellaris frontier progression).
+        let settled_planets = vec![(cap_pid.clone(), cap_sid.clone(), 2400_i64, 0_u32)];
 
         // Genesis treasury + households funding (SFC I1/I2 compliant!)
         let start_treasury = if is_player {
@@ -286,6 +237,7 @@ pub fn new_world_v2(
                 fleets,
                 last_monthly_tax_revenue: Milli::from_int(400),
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(180),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -490,9 +442,10 @@ pub fn new_world_v2(
         game_over_reason: None,
         daily_lua_calls: 0,
         total_months_settled: 0,
+        lord_tutorial: crate::v2::types::LordTutorialState::default(),
     };
     world.logs[0] = format!(
-        "2200.01.01 · 星区纪元开启：{} 星系 / {} 帝国（纯整数均衡星图，Gini {}bp，单资源偏差 ≤{}bp，{} 处咽喉）",
+        "2200.01.01 · 星区纪元开启：{} 星系 / {} 帝国从各自母星启航（纯整数均衡星图，Gini {}bp，单资源偏差 ≤{}bp，{} 处咽喉）",
         world.galaxy.report.system_count,
         world.galaxy.report.empire_count,
         world.galaxy.report.gini_bp,
@@ -500,13 +453,36 @@ pub fn new_world_v2(
         world.galaxy.report.chokepoint_count,
     );
 
-    // Initialize CK governance & capital hop distances for all polities!
+    // Initialize CK governance, starter capital development & capital hop distances for all polities!
+    let cap_pids: Vec<String> = world
+        .polities
+        .values()
+        .map(|p| p.capital_planet_id.clone())
+        .collect();
+    for cpid in cap_pids {
+        if let Some(pl) = world.galaxy.planets.get_mut(&cpid) {
+            crate::v2::planetary::init_capital_development(pl);
+        }
+    }
     for pid in &polity_ids {
         governance::init_polity_governance(&mut world, pid);
     }
     governance::refresh_capital_distances(&mut world);
+    // Compute initial Day-0 planetary GDP, employment & production telemetry without advancing pop/queues!
+    let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     world.ledger.verify_invariants()?;
     Ok(world)
+}
+
+/// Enable the 6-step guided Space Lord tutorial campaign on a newly created V2 world.
+pub fn enable_lord_tutorial(world: &mut WorldV2) {
+    world.lord_tutorial.active = true;
+    world.lord_tutorial.skipped = false;
+    world.lord_tutorial.completed = false;
+    world.logs.push(
+        "2200.01.01 · 👑 太空领主新手教学关启动：从母星启程，拨开星海迷雾、拓荒殖民并执掌帝国朝政！"
+            .to_string(),
+    );
 }
 
 pub fn update_rules_v2(world: &mut WorldV2, rules_cfg: V2RulesConfig) {
@@ -554,6 +530,34 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
     world.last_applied_seq = world.last_applied_seq.max(env.server_seq);
     match res {
         Ok(msg) => {
+            if let Seat::Lord { polity_id } = &env.seat {
+                if polity_id == &world.player_polity_id {
+                    match &env.cmd {
+                        SeatCommand::SetPollTaxTier { .. }
+                        | SeatCommand::ToggleConsumptionTax { .. }
+                        | SeatCommand::SetResourceTariff { .. }
+                        | SeatCommand::SetCommodityTariffFine { .. }
+                        | SeatCommand::SetPlanetTax { .. }
+                        | SeatCommand::SetPlanetRouting { .. }
+                        | SeatCommand::ListConcessionAuction { .. } => {
+                            world.lord_tutorial.fiscal_action_done = true;
+                        }
+                        SeatCommand::DraftAndTrainCrew { .. }
+                        | SeatCommand::MoveFleet { .. }
+                        | SeatCommand::AssignShipCrew { .. } => {
+                            world.lord_tutorial.draft_or_sortie_done = true;
+                        }
+                        SeatCommand::EnfeoffNoble { .. }
+                        | SeatCommand::AppointGovernor { .. }
+                        | SeatCommand::AuditPlanet { .. }
+                        | SeatCommand::BuildPlanetDistrict { .. }
+                        | SeatCommand::BuildPlanetBuilding { .. } => {
+                            world.lord_tutorial.court_action_done = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             push_log(world, format!("{} · {}", world.clock.format_date(), msg));
             CommandReceipt {
                 server_seq: env.server_seq,
@@ -599,6 +603,67 @@ fn dispatch_command_inner(
             *import_policy,
             *export_policy,
         ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetCommodityTariffFine {
+                resource_id,
+                import_bp,
+                export_bp,
+                import_embargo,
+                export_embargo,
+            },
+        ) => vic3_economy::set_commodity_tariff_fine(
+            world,
+            polity_id,
+            resource_id,
+            *import_bp,
+            *export_bp,
+            *import_embargo,
+            *export_embargo,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetPlanetTax {
+                planet_id,
+                use_empire_default,
+                poll_tax_tier,
+                industry_tax_bp,
+                consumption_tax_goods,
+            },
+        ) => crate::v2::planetary::set_planet_tax(
+            world,
+            polity_id,
+            planet_id,
+            *use_empire_default,
+            *poll_tax_tier,
+            *industry_tax_bp,
+            consumption_tax_goods.clone(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::BuildPlanetDistrict {
+                planet_id,
+                district,
+            },
+        ) => crate::v2::planetary::lord_build_district(world, polity_id, planet_id, *district),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::BuildPlanetBuilding {
+                planet_id,
+                building,
+            },
+        ) => crate::v2::planetary::lord_build_building(world, polity_id, planet_id, *building),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::DemolishPlanetStructure { planet_id, target },
+        ) => crate::v2::planetary::lord_demolish_structure(world, polity_id, planet_id, *target),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetPlanetDevFocus { planet_id, focus },
+        ) => crate::v2::planetary::set_planet_dev_focus(world, polity_id, planet_id, *focus),
+        (Seat::Lord { polity_id }, SeatCommand::InvestPlanet { planet_id, amount }) => {
+            crate::v2::planetary::invest_planet(world, polity_id, planet_id, *amount)
+        }
         (
             Seat::Lord { polity_id },
             SeatCommand::SetPlanetRouting {
@@ -669,11 +734,63 @@ fn dispatch_command_inner(
         (Seat::Lord { polity_id }, SeatCommand::RevokeHouse { house_id }) => {
             governance::revoke_house(world, polity_id, house_id)
         }
+        (Seat::Lord { polity_id }, SeatCommand::SurveySystem { system_id }) => {
+            military::survey_system(world, polity_id, system_id)
+        }
         (Seat::Lord { polity_id }, SeatCommand::ClaimSystem { system_id }) => {
             military::claim_system(world, polity_id, system_id)
         }
         (Seat::Lord { polity_id }, SeatCommand::ColonizePlanet { planet_id }) => {
             military::colonize_planet(world, polity_id, planet_id)
+        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::UpdateLordTutorial {
+                active,
+                skipped,
+                mark_court_visited,
+                claim_reward,
+            },
+        ) => {
+            if let Some(a) = active {
+                world.lord_tutorial.active = *a;
+                if *a {
+                    world.lord_tutorial.skipped = false;
+                }
+            }
+            if let Some(sk) = skipped {
+                world.lord_tutorial.skipped = *sk;
+                if *sk {
+                    world.lord_tutorial.active = false;
+                }
+            }
+            if *mark_court_visited {
+                world.lord_tutorial.court_action_done = true;
+            }
+            if *claim_reward {
+                if !world.lord_tutorial.reward_claimed {
+                    world.ledger.transfer(
+                        AccountId::External,
+                        AccountId::Polity(polity_id.clone()),
+                        Milli::from_int(500),
+                        "tutorial_lord_graduation_grant",
+                        Some(ExternalTxKind::Genesis),
+                    )?;
+                    world.lord_tutorial.reward_claimed = true;
+                    world.lord_tutorial.completed = true;
+                    world.lord_tutorial.active = false;
+                    return Ok("👑 恭喜完成太空领主新手教学关！皇家国库获赠 +500 启航嘉奖基金".into());
+                } else {
+                    world.lord_tutorial.completed = true;
+                    world.lord_tutorial.active = false;
+                    return Ok("太空领主教学关已毕业（嘉奖已领取）".into());
+                }
+            }
+            Ok(if world.lord_tutorial.active {
+                "太空领主教学引导已开启".into()
+            } else {
+                "太空领主教学引导已隐藏".into()
+            })
         }
         (Seat::Lord { polity_id }, SeatCommand::PublishRfq { title, spec }) => {
             let cid = contracts::publish_rfq(world, polity_id, title.clone(), spec.clone())?;
@@ -787,12 +904,37 @@ fn dispatch_command_inner(
             if clean_name.is_empty() {
                 return Err(CoreError::InvalidAction("蓝图名称不能为空".into()));
             }
+            let t_thr = (*thruster_tier).clamp(1, 3);
+            let t_arm = (*armor_tier).clamp(1, 3);
+            let t_wpn = (*weapon_tier).clamp(1, 3);
+            let t_auto = (*automation_tier).clamp(0, 3);
+            {
+                let corp = world
+                    .corps
+                    .get(corp_id)
+                    .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
+                if t_thr >= 3 && !corp.unlocked_tags.contains("thruster_t3") {
+                    return Err(CoreError::InvalidAction(
+                        "推进器 T3 需先完成「高比冲磁约束等离子推进」研发课题解锁".into(),
+                    ));
+                }
+                if t_arm >= 3 && !corp.unlocked_tags.contains("armor_t3") {
+                    return Err(CoreError::InvalidAction(
+                        "复合装甲 T3 需先完成「纳米陶钢复合装甲锻造」研发课题解锁".into(),
+                    ));
+                }
+                if t_auto >= 3 && !corp.unlocked_tags.contains("automation_t3") {
+                    return Err(CoreError::InvalidAction(
+                        "自动化航电 T3 需先完成「AI 自动化火控与减员舰桥」研发课题解锁".into(),
+                    ));
+                }
+            }
             let specs = military::compute_frozen_blueprint_specs(
                 *hull_class,
-                (*thruster_tier).clamp(1, 3),
-                (*armor_tier).clamp(1, 3),
-                (*weapon_tier).clamp(1, 3),
-                (*automation_tier).clamp(0, 3),
+                t_thr,
+                t_arm,
+                t_wpn,
+                t_auto,
                 process_id,
             );
             let bp_id = world.ids.alloc("bp");
@@ -801,10 +943,10 @@ fn dispatch_command_inner(
                 owner_corp: corp_id.clone(),
                 name: clean_name.chars().take(36).collect(),
                 hull_class: *hull_class,
-                thruster_tier: (*thruster_tier).clamp(1, 3),
-                armor_tier: (*armor_tier).clamp(1, 3),
-                weapon_tier: (*weapon_tier).clamp(1, 3),
-                automation_tier: (*automation_tier).clamp(0, 3),
+                thruster_tier: t_thr,
+                armor_tier: t_arm,
+                weapon_tier: t_wpn,
+                automation_tier: t_auto,
                 process_id: process_id.clone(),
                 specs,
                 built_count: 0,
@@ -1312,6 +1454,9 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
     }
 
     for (pid, pl_id, _sid) in completed_colonies {
+        if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
+            crate::v2::planetary::init_new_colony_development(pl);
+        }
         let cap_sys = world
             .polities
             .get(&pid)
@@ -1348,7 +1493,15 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
                 last_tax_remitted: Milli::ZERO,
                 last_admin_cost: Milli::ZERO,
             });
-        notes.push(format!("新殖民地 {pl_id} 建成投产，领主可决定直辖/分封贵族/委任总督"));
+        if pid == world.player_polity_id {
+            let pname = world
+                .galaxy
+                .planets
+                .get(&pl_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pl_id.clone());
+            notes.push(format!("新殖民地「{pname}」建成投产，领主可决定直辖/分封贵族/委任总督"));
+        }
     }
 
     // 2. Advance Corporate R&D projects
@@ -1443,11 +1596,21 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     // 6. Monthly 1st Macro Boundary
     if world.clock.day % DAYS_PER_MONTH_V2 == 0 {
         let month = world.clock.month_index();
+        // Reset per-month fiscal accumulators so HUD & war-bond cap reflect genuine monthly flows,
+        // NOT multi-month cumulative sums!
+        for pol in world.polities.values_mut() {
+            pol.last_monthly_tax_revenue = Milli::ZERO;
+            pol.last_monthly_expense = Milli::ZERO;
+            pol.last_monthly_tariff_revenue = pol.current_month_tariff_acc;
+            pol.current_month_tariff_acc = Milli::ZERO;
+        }
         notes.extend(settle_colonies_and_rd_month(world));
         governance::refresh_capital_distances(world);
         notes.extend(contracts::settle_concessions_month(world)?);
+        notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
         notes.extend(vic3_economy::settle_planetary_routing_and_production(world)?);
         notes.extend(governance::settle_governance_month(world)?);
+        notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai(world)?);
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
 
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
@@ -1565,47 +1728,74 @@ mod tests {
         );
         assert!(r_dom.ok, "{}", r_dom.message);
 
-        // Lord enfeoffs a Noble House on a DirectRule non-capital colony
-        let non_cap_planet = world
-            .galaxy
-            .planets
-            .values()
-            .find(|p| {
-                p.owner_polity.as_deref() == Some(world.player_polity_id.as_str())
-                    && p.id != world.polities[&world.player_polity_id].capital_planet_id
-                    && world
-                        .governance
-                        .planets
-                        .get(&p.id)
-                        .is_some_and(|g| matches!(g.governance, PlanetGovernance::DirectRule))
+        // Lord starts with 1 capital system -> surveys an adjacent habitable system, claims it,
+        // colonizes it, waits 12 months for completion, and enfeoffs a Noble House!
+        let cap_sys_id = world.polities[&world.player_polity_id].capital_system_id.clone();
+        let (target_sys_id, target_pl_id) = world.galaxy.systems[&cap_sys_id]
+            .neighbors
+            .iter()
+            .find_map(|nbr| {
+                let s = world.galaxy.systems.get(nbr)?;
+                if s.owner_polity.is_some() {
+                    return None;
+                }
+                let pl = s.planet_ids.iter().find(|pid| {
+                    world.galaxy.planets.get(*pid).is_some_and(|p| p.habitable)
+                })?;
+                Some((nbr.clone(), pl.clone()))
             })
-            .unwrap()
-            .id
-            .clone();
-        let r_enf = apply_command(
+            .expect("capital must have an adjacent habitable frontier system");
+
+        let r_surv = apply_command(
             &mut world,
             &CommandEnvelope {
                 room_id: "room_e2e".into(),
                 server_seq: 4,
                 seat: lord.clone(),
-                nonce: 2,
+                nonce: 20,
                 target_day: None,
-                cmd: SeatCommand::EnfeoffNoble {
-                    planet_id: non_cap_planet.clone(),
-                    house_name: "天狼星大公府".into(),
-                    due_bp: 4000,
-                    seed_grant: Milli::from_int(300),
+                cmd: SeatCommand::SurveySystem {
+                    system_id: target_sys_id.clone(),
                 },
             },
         );
-        assert!(r_enf.ok, "{}", r_enf.message);
-
-        // Lord publishes RFQ -> Corp designs automated blueprint -> quotes -> Lord awards -> Corp builds -> delivers!
-        let r_rfq = apply_command(
+        assert!(r_surv.ok, "{}", r_surv.message);
+        let r_claim = apply_command(
             &mut world,
             &CommandEnvelope {
                 room_id: "room_e2e".into(),
                 server_seq: 5,
+                seat: lord.clone(),
+                nonce: 21,
+                target_day: None,
+                cmd: SeatCommand::ClaimSystem {
+                    system_id: target_sys_id.clone(),
+                },
+            },
+        );
+        assert!(r_claim.ok, "{}", r_claim.message);
+        let r_col = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: "room_e2e".into(),
+                server_seq: 6,
+                seat: lord.clone(),
+                nonce: 22,
+                target_day: None,
+                cmd: SeatCommand::ColonizePlanet {
+                    planet_id: target_pl_id.clone(),
+                },
+            },
+        );
+        assert!(r_col.ok, "{}", r_col.message);
+
+        // Lord publishes RFQ -> Corp designs automated blueprint -> quotes -> Lord awards -> Corp builds -> delivers!
+        let rfq_deadline = world.clock.day + 120;
+        let r_rfq = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: "room_e2e".into(),
+                server_seq: 8,
                 seat: lord.clone(),
                 nonce: 3,
                 target_day: None,
@@ -1618,14 +1808,24 @@ mod tests {
                         min_firepower_milli: 20_000,
                         min_delta_v_milli: 4_000,
                         max_crew_nominal: 180,
-                        deadline_day: 120,
+                        deadline_day: rfq_deadline,
                         price_cap_per_ship: Milli::from_int(1_500),
                     },
                 },
             },
         );
         assert!(r_rfq.ok, "{}", r_rfq.message);
-        let rfq_id = world.contracts.tenders.keys().next().unwrap().clone();
+        let rfq_id = world
+            .contracts
+            .tenders
+            .values()
+            .find(|t| {
+                t.buyer_polity == world.player_polity_id
+                    && matches!(t.status, crate::v2::types::RfqStatus::Open)
+            })
+            .unwrap()
+            .id
+            .clone();
 
         let r_bp = apply_command(
             &mut world,
@@ -1722,6 +1922,28 @@ mod tests {
         }
         assert_eq!(world.total_months_settled, 3);
         assert!(world.corps[&world.player_corp_id].total_deliveries >= 1);
+
+        // Step remaining 9 months (270 days) -> frontier colony finishes -> Lord enfeoffs a Noble House!
+        for _ in 0..(9 * DAYS_PER_MONTH_V2) {
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        let r_enf = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: "room_e2e".into(),
+                server_seq: 20,
+                seat: lord.clone(),
+                nonce: 25,
+                target_day: None,
+                cmd: SeatCommand::EnfeoffNoble {
+                    planet_id: target_pl_id,
+                    house_name: "天狼星大公府".into(),
+                    due_bp: 4000,
+                    seed_grant: Milli::from_int(300),
+                },
+            },
+        );
+        assert!(r_enf.ok, "{}", r_enf.message);
         world.ledger.verify_invariants().unwrap();
     }
 

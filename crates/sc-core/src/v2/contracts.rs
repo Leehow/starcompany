@@ -1071,10 +1071,12 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                     sh.fleet_id = Some(fleet_id);
                 }
 
-                logs.push(format!(
-                    "NPC船厂完成合同 {cid} 交付舰船 {ship_id}，已编入帝国舰队（尾款 {}）",
-                    fmt_milli(payout)
-                ));
+                if pc.buyer_polity == world.player_polity_id {
+                    logs.push(format!(
+                        "NPC船厂完成合同 {cid} 交付舰船 {ship_id}，已编入皇家舰队（尾款 {}）",
+                        fmt_milli(payout)
+                    ));
+                }
             }
         }
     }
@@ -1635,26 +1637,31 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             (upfront.raw() as i128) + pv_months * monthly_roy
         };
 
-        // Evaluate valid player Corp bid
+        // Evaluate valid player Corp bid (capturing exact disqualification reason for transparent UX)
         let corp_id = world.player_corp_id.clone();
+        let mut corp_reject_reason: Option<String> = None;
         let corp_candidate = auc.corp_bid.and_then(|(upfront, committed)| {
             let corp = world.corps.get(&corp_id)?;
             if corp.dividend_payable.raw() > 0 {
+                corp_reject_reason = Some("存在未清偿应付分红，暂冻新矿权中标资格".to_string());
                 return None;
             }
-            if check_domestic_resource_share_cap(
+            if let Err(err) = check_domestic_resource_share_cap(
                 world,
                 &auc.polity_id,
                 &corp_id,
                 &auc.resource_id,
                 &auc.deposit_id,
-            )
-            .is_err()
-            {
+            ) {
+                corp_reject_reason = Some(err.to_string());
                 return None;
             }
             let need = upfront + auc.performance_bond;
             if world.ledger.balance(&AccountId::Corp(corp_id.clone())).raw() < need.raw() {
+                corp_reject_reason = Some(format!(
+                    "公司现金不足以覆盖首付+履约保证金（需 {}）",
+                    fmt_milli(need)
+                ));
                 return None;
             }
             Some((upfront, committed, score_bid(upfront, committed)))
@@ -1793,14 +1800,36 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                     last_month_output: Milli::ZERO,
                 },
             );
+            let planet_label = world
+                .galaxy
+                .planets
+                .get(&auc.planet_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or(auc.planet_id.as_str());
+            let res_zh = match auc.resource_id.as_str() {
+                "minerals" => "基础矿物",
+                "energy" => "能源电池",
+                "food" => "战略粮食",
+                "rare_gas" => "稀有气体",
+                other => other,
+            };
             logs.push(format!(
-                "矿权密封标开标：{holder_name} 中标 {} ({cid})，首付 {}（含15%安保备付金 {}）",
-                auc.deposit_id,
+                "矿权密封标开标：{holder_name} 中标「{planet_label} · {res_zh}」，首付 {}（含15%安保备付金 {}）",
                 fmt_milli(upfront),
                 fmt_milli(sec_res)
             ));
         } else {
-            logs.push(format!("矿权拍卖 {} 因无有效合规报价而流拍", auc.id));
+            let planet_label = world
+                .galaxy
+                .planets
+                .get(&auc.planet_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or(auc.planet_id.as_str());
+            if let Some(reason) = corp_reject_reason {
+                logs.push(format!("「{planet_label}」矿权拍卖流拍（{reason}）"));
+            } else {
+                logs.push(format!("「{planet_label}」矿权拍卖因无有效合规报价而流拍"));
+            }
         }
     }
 
@@ -2342,6 +2371,7 @@ mod tests {
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(1_000),
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::ZERO,
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -2470,6 +2500,7 @@ mod tests {
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
+            lord_tutorial: Default::default(),
         };
         (world, cap_sys, cap_pl, dep_id)
     }

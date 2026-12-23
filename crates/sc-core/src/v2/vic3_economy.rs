@@ -22,17 +22,53 @@ use crate::v2::types::{
     WorldV2, BASELINE_COLONY_POP,
 };
 
-/// Canonical 8 core commodities and their base unit prices in `Milli` (`1.000 == 1000`).
+/// Canonical 10 full-chain commodities (Raw / Industrial / Consumer-Luxury) and base prices in `Milli`.
 pub const CORE_RESOURCES: &[(&str, i64)] = &[
     ("minerals", 2_000),
     ("energy", 1_800),
     ("food", 1_500),
+    ("rare_gas", 4_200),
     ("alloys", 5_500),
     ("consumer_goods", 3_800),
+    ("luxury_goods", 6_800),
     ("composites", 6_000),
     ("superconductors", 9_500),
     ("armor_plate", 7_500),
 ];
+
+pub fn resource_zh(res: &str) -> &'static str {
+    match res {
+        "minerals" => "基础矿物",
+        "energy" => "能源电池",
+        "food" => "战略粮食",
+        "rare_gas" => "稀有星云气",
+        "alloys" => "星舰合金",
+        "consumer_goods" => "民用消费品",
+        "luxury_goods" => "贵族奢侈品",
+        "composites" => "复合材料",
+        "superconductors" => "超导元件",
+        "armor_plate" => "舰用装甲板",
+        _ => "战略物资",
+    }
+}
+
+pub fn resource_category(res: &str) -> &'static str {
+    match res {
+        "minerals" | "energy" | "food" | "rare_gas" => "raw",
+        "alloys" | "composites" | "superconductors" | "armor_plate" => "industrial",
+        _ => "consumer",
+    }
+}
+
+pub fn poll_tax_zh(tier: PollTaxTier) -> &'static str {
+    match tier {
+        PollTaxTier::VeryLow => "极低税率",
+        PollTaxTier::Low => "低税率",
+        PollTaxTier::Medium => "均衡税率",
+        PollTaxTier::High => "高税率",
+        PollTaxTier::VeryHigh => "苛税",
+    }
+}
 
 /// Permitted Vic3 consumption-tax commodities.
 const CONSUMPTION_TAX_GOODS: &[&str] = &["consumer_goods", "food", "luxury_goods"];
@@ -208,20 +244,18 @@ pub fn effective_export_quote(world: &WorldV2, polity_id: &str, res: &str) -> (M
     (net, tariff_signed, shipping)
 }
 
-/// Idempotently recompute planet happiness, crime, and stability for `polity_id` from fiscal policy.
-fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
+/// Idempotently recompute per-planet happiness, crime, and stability for `polity_id`
+/// using each planet's own independent tax policy, local buildings, over-domain strain, and shortages!
+pub fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
     let Some(polity) = world.polities.get(polity_id) else {
         return;
     };
-    let tier_idx = poll_tax_index(polity.fiscal.poll_tax_tier);
-    let tax_happy_delta = world.rules_cfg.poll_tax_happiness_bp[tier_idx];
-    let ctax_count = polity.fiscal.consumption_tax_goods.len() as i32;
-    let ctax_happy_delta = -250 * ctax_count;
     let at_war = polity
         .diplomacy
         .values()
         .any(|d| matches!(d, DiplomaticState::War { .. }));
     let war_delta = if at_war { -400 } else { 0 };
+    let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, polity_id);
 
     let planet_ids: Vec<String> = world
         .galaxy
@@ -235,20 +269,77 @@ fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
         .collect();
 
     for pid in planet_ids {
+        let Some(pl_snap) = world.galaxy.planets.get(&pid).cloned() else {
+            continue;
+        };
+        let (eff_tier, _, ind_tax_bp, cons_goods) =
+            crate::v2::planetary::effective_planet_tax(world, polity_id, &pl_snap);
+        let tier_idx = poll_tax_index(eff_tier);
+        let tax_happy_delta = world.rules_cfg.poll_tax_happiness_bp[tier_idx];
+        let ind_happy_delta = -(((ind_tax_bp as i32) - 1_500) / 4);
+        let ctax_happy_delta = -250 * (cons_goods.len() as i32);
+
         let blockaded = world
             .galaxy
-            .planets
-            .get(&pid)
-            .and_then(|p| world.galaxy.systems.get(&p.system_id))
+            .systems
+            .get(&pl_snap.system_id)
             .map(|s| s.blockaded_days > 0)
             .unwrap_or(false);
         let blockade_delta = if blockaded { -1_000 } else { 0 };
+
+        let is_direct = world
+            .governance
+            .planets
+            .get(&pid)
+            .map(|r| matches!(r.governance, PlanetGovernance::DirectRule))
+            .unwrap_or(true);
+        let is_capital = world
+            .polities
+            .get(polity_id)
+            .map(|p| p.capital_planet_id == pid)
+            .unwrap_or(false);
+        let over_domain_crime = if is_direct && !is_capital {
+            (domain_stats.over_domain as i32) * 450
+        } else {
+            0
+        };
+
+        let spires = crate::v2::planetary::count_building(
+            &pl_snap.dev,
+            crate::v2::types::PlanetBuildingKind::AdminSpire,
+        ) as i32;
+        let forts = crate::v2::planetary::count_building(
+            &pl_snap.dev,
+            crate::v2::types::PlanetBuildingKind::PlanetaryFortress,
+        ) as i32;
+        let shortage_pen = if pl_snap
+            .dev
+            .economy
+            .shortage_tags
+            .iter()
+            .any(|t| t.contains("粮") || t.contains("消费"))
+        {
+            -550
+        } else {
+            0
+        };
+
         if let Some(pl) = world.galaxy.planets.get_mut(&pid) {
             let infra_bonus = (((pl.infra_score_bp as i32) - 10_000) / 5).clamp(-500, 1_200);
-            let happy = (7_200 + tax_happy_delta + ctax_happy_delta + war_delta + blockade_delta + infra_bonus)
+            let happy = (7_200
+                + tax_happy_delta
+                + ind_happy_delta
+                + ctax_happy_delta
+                + war_delta
+                + blockade_delta
+                + infra_bonus
+                + shortage_pen)
                 .clamp(1_500, 9_800);
-            let crime = ((7_500 - happy).max(0) / 3 + 350).clamp(100, 4_500);
-            let stability = (happy - crime / 2 + 600).clamp(2_000, 9_800);
+            let crime = ((7_500 - happy).max(0) / 3 + 350 + over_domain_crime
+                - spires * 400
+                - forts * 600)
+                .clamp(50, 5_500);
+            let stability = (happy - crime / 2 + 600 + spires * 500 + forts * 300).clamp(1_800, 9_800);
             pl.happiness_bp = happy;
             pl.crime_bp = crime;
             pl.stability_bp = stability;
@@ -256,7 +347,7 @@ fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
     }
 }
 
-/// Change a polity's Vic3 stratified poll/land tax tier.
+/// Change a polity's default Vic3 stratified poll/land tax tier (applies to planets inheriting empire defaults).
 pub fn set_poll_tax_tier(
     world: &mut WorldV2,
     polity_id: &str,
@@ -270,8 +361,8 @@ pub fn set_poll_tax_tier(
     let rate_bp = poll_tax_rate_bp(&world.rules_cfg, tier);
     refresh_polity_planet_mood(world, polity_id);
     Ok(format!(
-        "已调整人头/土地税档位至 {:?}（税率 {}.{}%）",
-        tier,
+        "已调整帝国默认人头/土地税至 {}（税率 {}.{}%）",
+        poll_tax_zh(tier),
         rate_bp / 100,
         (rate_bp % 100) / 10
     ))
@@ -286,7 +377,8 @@ pub fn toggle_consumption_tax(
 ) -> Result<String, CoreError> {
     if !CONSUMPTION_TAX_GOODS.contains(&res) {
         return Err(CoreError::InvalidAction(format!(
-            "不支持对 `{res}` 征收消费税（仅支持 consumer_goods / food / luxury_goods）"
+            "不支持对「{}」征收消费税（仅支持民用消费品 / 战略粮食 / 贵族奢侈品）",
+            resource_zh(res)
         )));
     }
     let polity = world
@@ -300,12 +392,23 @@ pub fn toggle_consumption_tax(
     }
     refresh_polity_planet_mood(world, polity_id);
     Ok(format!(
-        "已{}对 `{res}` 加征 10% 精准消费税",
-        if enabled { "开启" } else { "取消" }
+        "已{}对「{}」加征 10% 精准消费税",
+        if enabled { "开启" } else { "取消" },
+        resource_zh(res)
     ))
 }
 
-/// Set import and export tariff policies for a specific commodity.
+fn classify_tariff_bucket(bp: i32) -> TariffPolicy {
+    if bp <= 0 {
+        TariffPolicy::Encourage
+    } else if bp >= 2_200 {
+        TariffPolicy::Protect
+    } else {
+        TariffPolicy::Balanced
+    }
+}
+
+/// Set coarse 3-tier import/export tariff policies for a specific commodity (backwards-compatible).
 pub fn set_resource_tariff(
     world: &mut WorldV2,
     polity_id: &str,
@@ -322,6 +425,7 @@ pub fn set_resource_tariff(
         .polities
         .get_mut(polity_id)
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    let prev = polity.fiscal.tariffs.get(res).cloned().unwrap_or_default();
     polity.fiscal.tariffs.insert(
         res.to_string(),
         ResourceTariffConfig {
@@ -329,11 +433,63 @@ pub fn set_resource_tariff(
             export_policy,
             import_bp,
             export_bp,
+            import_embargo: prev.import_embargo,
+            export_embargo: prev.export_embargo,
         },
     );
     Ok(format!(
-        "已更新 `{res}` 关税矩阵：进口 {:?} ({} bp) / 出口 {:?} ({} bp)",
-        import_policy, import_bp, export_policy, export_bp
+        "已更新「{}」关税：进口 {:+.0}% / 出口 {:+.0}%",
+        resource_zh(res),
+        (import_bp as f64) / 100.0,
+        (export_bp as f64) / 100.0
+    ))
+}
+
+/// Fine-grained per-commodity tariff & embargo control (`-20%..+50%` import, `-15%..+50%` export + embargo).
+pub fn set_commodity_tariff_fine(
+    world: &mut WorldV2,
+    polity_id: &str,
+    res: &str,
+    import_bp: i32,
+    export_bp: i32,
+    import_embargo: bool,
+    export_embargo: bool,
+) -> Result<String, CoreError> {
+    if !is_known_resource(res) && !world.markets.international.base_prices.contains_key(res) {
+        return Err(CoreError::InvalidAction(format!("未知关税商品: {res}")));
+    }
+    let imp = import_bp.clamp(-2_000, 5_000);
+    let exp = export_bp.clamp(-1_500, 5_000);
+    let polity = world
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    polity.fiscal.tariffs.insert(
+        res.to_string(),
+        ResourceTariffConfig {
+            import_policy: classify_tariff_bucket(imp),
+            export_policy: classify_tariff_bucket(exp),
+            import_bp: imp,
+            export_bp: exp,
+            import_embargo,
+            export_embargo,
+        },
+    );
+    let imp_str = if import_embargo {
+        "禁运".to_string()
+    } else {
+        format!("{:+}%", imp / 100)
+    };
+    let exp_str = if export_embargo {
+        "禁出口".to_string()
+    } else {
+        format!("{:+}%", exp / 100)
+    };
+    Ok(format!(
+        "已细调「{}」海关税则：进口 {} / 出口 {}",
+        resource_zh(res),
+        imp_str,
+        exp_str
     ))
 }
 
@@ -531,7 +687,25 @@ pub fn execute_corp_market_trade(
         }
     }
 
-    // International Market via External TradeGate + Atomic Tariff/Subsidy Settlement
+    // International Market via External TradeGate + Atomic Tariff/Subsidy Settlement + Embargo Check
+    let tariff_cfg = world
+        .polities
+        .get(&host_pid)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .cloned()
+        .unwrap_or_default();
+    if side == "buy" && tariff_cfg.import_embargo {
+        return Err(CoreError::InvalidAction(format!(
+            "帝国海关已对「{}」实施国际进口禁运，请转向国内市场采购或自建矿权产线",
+            resource_zh(res)
+        )));
+    }
+    if side == "sell" && tariff_cfg.export_embargo {
+        return Err(CoreError::InvalidAction(format!(
+            "帝国海关已对「{}」实施战略出口禁令，仅限国内市场流通",
+            resource_zh(res)
+        )));
+    }
     let p_intl = international_price(world, res);
     if side == "buy" {
         let (_total_unit, tariff_unit_signed, shipping_unit) =
@@ -598,7 +772,8 @@ pub fn execute_corp_market_trade(
             corp.monthly_cogs_acc += net_corp_cost;
         }
         if let Some(polity) = world.polities.get_mut(&host_pid) {
-            polity.last_monthly_tariff_revenue += net_tariff_polity;
+            polity.current_month_tariff_acc += net_tariff_polity;
+            polity.last_monthly_tariff_revenue = polity.current_month_tariff_acc;
             if net_tariff_polity.raw() < 0 {
                 polity.last_monthly_expense += Milli(-net_tariff_polity.raw());
             }
@@ -676,7 +851,8 @@ pub fn execute_corp_market_trade(
             corp.monthly_revenue_acc += net_corp_rev;
         }
         if let Some(polity) = world.polities.get_mut(&host_pid) {
-            polity.last_monthly_tariff_revenue += net_tariff_polity;
+            polity.current_month_tariff_acc += net_tariff_polity;
+            polity.last_monthly_tariff_revenue = polity.current_month_tariff_acc;
             if net_tariff_polity.raw() < 0 {
                 polity.last_monthly_expense += Milli(-net_tariff_polity.raw());
             }
@@ -704,7 +880,6 @@ struct DepositRoutingPlan {
 #[derive(Debug, Clone)]
 struct PlanetRoutingPlan {
     planet_id: String,
-    planet_name: String,
     polity_id: String,
     cap_sys_id: String,
     depot_system_id: String,
@@ -814,12 +989,23 @@ pub fn settle_planetary_routing_and_production(
                     continue;
                 }
                 let q_store = q.mul_bp_floor(eff_store_bp);
-                let q_dom = q.mul_bp_floor(eff_dom_bp);
-                let q_intl = if eff_intl_bp > 0 {
+                let mut q_dom = q.mul_bp_floor(eff_dom_bp);
+                let mut q_intl = if eff_intl_bp > 0 {
                     (q - q_store - q_dom).max(Milli::ZERO)
                 } else {
                     Milli::ZERO
                 };
+                // Honor per-commodity export embargo: redirect blocked exports into Domestic Market!
+                let exp_embargo = polity
+                    .fiscal
+                    .tariffs
+                    .get(&dep.resource_id)
+                    .map(|t| t.export_embargo)
+                    .unwrap_or(false);
+                if exp_embargo && q_intl.raw() > 0 {
+                    q_dom += q_intl;
+                    q_intl = Milli::ZERO;
+                }
                 let q_store_final = q - q_dom - q_intl;
                 dep_plans.push(DepositRoutingPlan {
                     deposit_id: dep_id,
@@ -833,7 +1019,6 @@ pub fn settle_planetary_routing_and_production(
 
             Some(PlanetRoutingPlan {
                 planet_id: planet.id.clone(),
-                planet_name: planet.name.clone(),
                 polity_id: pid.clone(),
                 cap_sys_id,
                 depot_system_id: routing.depot_system_id,
@@ -850,7 +1035,7 @@ pub fn settle_planetary_routing_and_production(
     plans.sort_by(|a, b| a.planet_id.cmp(&b.planet_id));
 
     // Phase 2 (Deterministic Sequential Commit): apply reserve deductions, AssetRegistry & Ledger transfers.
-    let mut logs = Vec::with_capacity(plans.len());
+    let logs = Vec::new();
     for plan in plans {
         for dp in plan.deposits {
             if let Some(dep) = world.galaxy.deposits.get_mut(&dp.deposit_id) {
@@ -926,7 +1111,6 @@ pub fn settle_planetary_routing_and_production(
                 }
             }
         }
-        logs.push(format!("行星 {} 官营资源产出与三路储销已结算", plan.planet_name));
     }
 
     Ok(logs)
@@ -1040,12 +1224,22 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 if let Some(p) = world.polities.get_mut(&host_pid) {
                     p.last_monthly_expense += pay;
                 }
-                logs.push(format!(
-                    "政权 {} 向公司 {} 拨付月度研发补贴 {}",
-                    host_pid,
-                    cid,
-                    fmt_milli(pay)
-                ));
+                if host_pid == world.player_polity_id {
+                    let pol_name = world
+                        .polities
+                        .get(&host_pid)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or(host_pid.as_str());
+                    let corp_name = world
+                        .corps
+                        .get(cid.as_str())
+                        .map(|c| c.name.as_str())
+                        .unwrap_or(cid.as_str());
+                    logs.push(format!(
+                        "{pol_name} 向 {corp_name} 拨付月度研发补贴 {}",
+                        fmt_milli(pay)
+                    ));
+                }
             }
         }
     }
@@ -1522,6 +1716,7 @@ mod tests {
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(1_000),
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::ZERO,
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -1593,6 +1788,7 @@ mod tests {
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
+            lord_tutorial: Default::default(),
         }
     }
 

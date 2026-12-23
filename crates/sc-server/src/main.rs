@@ -121,6 +121,42 @@ async fn room_reload_lua(State(st): State<ServerState>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct BlueprintPreviewReq {
+    hull_class: sc_core::v2::types::HullClass,
+    #[serde(default = "default_tier_one")]
+    thruster_tier: u8,
+    #[serde(default = "default_tier_one")]
+    armor_tier: u8,
+    #[serde(default = "default_tier_one")]
+    weapon_tier: u8,
+    #[serde(default)]
+    automation_tier: u8,
+    #[serde(default = "default_proc_std")]
+    process_id: String,
+}
+
+fn default_tier_one() -> u8 {
+    1
+}
+
+fn default_proc_std() -> String {
+    "proc_standard".to_string()
+}
+
+/// Pure-Rust blueprint engineering preview — single source of truth so frontend JS does ZERO physics/cost calculation.
+async fn v2_blueprint_preview(Json(req): Json<BlueprintPreviewReq>) -> impl IntoResponse {
+    let specs = sc_core::v2::military::compute_frozen_blueprint_specs(
+        req.hull_class,
+        req.thruster_tier.clamp(1, 3),
+        req.armor_tier.clamp(1, 3),
+        req.weapon_tier.clamp(1, 3),
+        req.automation_tier.clamp(0, 3),
+        &req.process_id,
+    );
+    Json(specs)
+}
+
 async fn room_rollback(
     State(st): State<ServerState>,
     Json(arg): Json<TokenRoomArg>,
@@ -254,6 +290,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/room.snapshot", post(room_snapshot))
         .route("/api/room.reload_lua", post(room_reload_lua))
         .route("/api/room.rollback", post(room_rollback))
+        .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))
         .with_state(state)

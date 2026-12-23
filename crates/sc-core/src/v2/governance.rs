@@ -20,7 +20,7 @@ use crate::v2::types::{
     fnv1a64, AccountId, ColonizationStage, ConcessionStatus, DetRng, FleetDoctrine, FleetV2,
     FrozenShipSpecs, GovCandidate, Governor, HouseDealOffer, HouseStance, HullClass, ItemKey,
     KickbackDemand, LocationId, NobleHouse, OwnerId, PlanetGovRecord, PlanetGovernance,
-    PollTaxTier, ShipInstance, V2RulesConfig, WorldV2, BASELINE_COLONY_POP,
+    ShipInstance, WorldV2, BASELINE_COLONY_POP,
 };
 
 const GOV_SURNAMES: &[&str] = &[
@@ -40,17 +40,6 @@ fn fmt_milli(m: Milli) -> String {
     let whole = abs / 1000;
     let frac = (abs % 1000) / 10;
     format!("{sign}{whole}.{frac:02}")
-}
-
-fn poll_tax_rate_bp(cfg: &V2RulesConfig, tier: PollTaxTier) -> u16 {
-    let idx = match tier {
-        PollTaxTier::VeryLow => 0,
-        PollTaxTier::Low => 1,
-        PollTaxTier::Medium => 2,
-        PollTaxTier::High => 3,
-        PollTaxTier::VeryHigh => 4,
-    };
-    cfg.poll_tax_rates_bp[idx]
 }
 
 /// Deterministic integer `round_toward(diff, div)` moving at least 1 bp toward target whenever `diff != 0`.
@@ -1445,20 +1434,39 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             continue;
         }
 
-        let poll_tier = world
-            .polities
-            .get(&pid)
-            .map(|p| p.fiscal.poll_tax_tier)
-            .unwrap_or(PollTaxTier::Medium);
-        let poll_bp = poll_tax_rate_bp(&world.rules_cfg, poll_tier) as i128;
+        let (eff_tier, poll_bp_u16, ind_tax_bp, cons_goods) =
+            crate::v2::planetary::effective_planet_tax(world, &pid, &planet);
+        let _ = eff_tier;
+        let poll_bp = poll_bp_u16 as i128;
         let pop = planet.population.max(100) as i128;
         let infra_bp = planet.infra_score_bp.clamp(5_000, 25_000) as i128;
 
-        // Baseline monthly taxable income: 3000 trade per 2000 pop * infra_score_bp / 10000
-        let tax_base_milli = (pop * 3_000_000i128 * infra_bp)
+        // Per-planet Real Economic Tax Base = Citizen Poll Tax + Real Planetary GDP Industry Tax + Local Consumption Tax!
+        let citizen_base_milli = (pop * 2_200_000i128 * infra_bp)
             / ((BASELINE_COLONY_POP as i128) * 10_000i128);
-        let t_p = Milli(((tax_base_milli * poll_bp) / 10_000i128) as i64);
+        let poll_tax_raw = (citizen_base_milli * poll_bp) / 10_000i128;
+        let ind_tax_raw =
+            (planet.dev.economy.monthly_gdp.raw() as i128 * (ind_tax_bp as i128)) / 10_000i128;
+        let mut cons_tax_raw = 0i128;
+        for cg in &cons_goods {
+            let qty = planet
+                .dev
+                .economy
+                .consumption
+                .get(cg)
+                .copied()
+                .unwrap_or(Milli::ZERO);
+            let p_dom = crate::v2::vic3_economy::domestic_price(world, &pid, cg);
+            cons_tax_raw +=
+                (crate::v2::vic3_economy::mul_milli(qty, p_dom).raw() as i128) * 1_000 / 10_000;
+        }
+        let t_p = Milli((poll_tax_raw + ind_tax_raw + cons_tax_raw).max(0) as i64);
         let s_p_milli = (pop * 1_000i128) / (BASELINE_COLONY_POP as i128);
+        let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &pid);
+        let has_admin_spire = crate::v2::planetary::count_building(
+            &planet.dev,
+            crate::v2::types::PlanetBuildingKind::AdminSpire,
+        ) > 0;
 
         let rec_snapshot = match world.governance.planets.get(&planet_id) {
             Some(r) => r.clone(),
@@ -1476,16 +1484,22 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
 
         match rec_snapshot.governance.clone() {
             PlanetGovernance::DirectRule => {
-                // eta = max(2500, 10000 - 900d - 100d^2)
-                let eta_base = (10_000 - 900 * d - 100 * d * d).max(2_500);
-                let eta = (eta_base - turnover_pen).max(1_500);
+                // Brutal CK3 Domain Limit + steep off-capital tax collapse forcing players to enfeoff/appoint!
+                let eta = crate::v2::planetary::direct_rule_efficiency_bp(
+                    rec_snapshot.effective_hops,
+                    has_admin_spire,
+                    domain_stats.over_domain,
+                    turnover_pen,
+                    &world.rules_cfg,
+                );
                 let collected = t_p.mul_bp_floor(eta).min(world.ledger.balance(&hh_acc));
-                // admin = (12 + 3d^2) * pop / P_0 (0 at capital d == 0)
-                let admin_cost = if d == 0 {
-                    Milli::ZERO
-                } else {
-                    Milli(((12 + 3 * d * d) as i128 * s_p_milli) as i64)
-                };
+                let admin_cost = crate::v2::planetary::direct_rule_admin_cost(
+                    rec_snapshot.effective_hops,
+                    planet.population,
+                    has_admin_spire,
+                    domain_stats.over_domain,
+                    &world.rules_cfg,
+                );
 
                 if collected.raw() > 0 {
                     world.ledger.transfer(
@@ -1527,8 +1541,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
             }
             PlanetGovernance::FeudalFief { house_id, due_bp } => {
-                // eta = 9000, R_house = (1 - due)*C + resistance withholding W when loyalty < 5500
-                let eta = (9_000 - turnover_pen).max(2_000);
+                // Feudal Fiefs enjoy high local collection efficiency (90% + 5% with AdminSpire, ZERO distance collapse!)
+                let eta = (9_000 + if has_admin_spire { 500 } else { 0 } - turnover_pen).clamp(2_000, 9_600);
                 let collected = t_p.mul_bp_floor(eta).min(world.ledger.balance(&hh_acc));
                 let (loyalty, stance) = world
                     .governance
@@ -1587,9 +1601,15 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
             }
             PlanetGovernance::AppointedGov { gov_id, salary } => {
-                // eta = max(6800, 9500 - 300d), single calibrated Olson skim formula
-                let eta_base = (9_500 - 300 * d).max(6_800);
-                let eta = (eta_base - turnover_pen).max(4_000);
+                // Governor jurisdiction avoids direct-rule collapse (82%..95% scaled by ability & AdminSpire)
+                let ability_bonus = world
+                    .governance
+                    .governors
+                    .get(&gov_id)
+                    .map(|g| ((g.ability_bp as i64) - 10_000) / 4)
+                    .unwrap_or(0);
+                let eta_base = (9_400 - 220 * d + ability_bonus + if has_admin_spire { 500 } else { 0 }).clamp(7_000, 9_700);
+                let eta = (eta_base - turnover_pen).max(4_500);
                 let collected = t_p.mul_bp_floor(eta).min(world.ledger.balance(&hh_acc));
 
                 let s_bp = world
@@ -1836,7 +1856,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             created_month: now_month,
                         });
                         logs.push(format!(
-                            "总督 {} 向矿权持牌公司发出灰色回扣索求（{} 贸易额）",
+                            "[CORP_ONLY] 总督「{}」暗中向我司矿权索要灰色回扣 {} 贸易额（请前往「矿权与政商」裁决）",
                             gov.name,
                             fmt_milli(bribe)
                         ));
@@ -2096,8 +2116,8 @@ mod tests {
     use crate::v2::ledger::{AssetRegistry, Ledger};
     use crate::v2::types::{
         ContractBook, ControllerKind, CorpState, DualMarketState, ExternalTxKind, GalaxySpec,
-        GovernanceBook, IdAllocator, ImperialCharter, PolityState, SimClock, Vic3FiscalPolicy,
-        V2_SCHEMA_VERSION,
+        GovernanceBook, IdAllocator, ImperialCharter, PolityState, SimClock, V2RulesConfig,
+        Vic3FiscalPolicy, V2_SCHEMA_VERSION,
     };
     use std::collections::BTreeSet;
 
@@ -2218,6 +2238,7 @@ mod tests {
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::ZERO,
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::ZERO,
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -2288,6 +2309,7 @@ mod tests {
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
+            lord_tutorial: Default::default(),
         };
         init_polity_governance(&mut world, &pid);
         (world, cap_pl, h1_pl, h2_pl)

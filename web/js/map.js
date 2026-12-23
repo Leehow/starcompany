@@ -328,7 +328,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
     viewBox: `0 0 ${MAP_W} ${MAP_H}`,
     class: 'starmap-svg',
     role: 'img',
-    'aria-label': '战锤星区战略星图',
+    'aria-label': '星区战略星图',
   });
   viewport.append(svg);
 
