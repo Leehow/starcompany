@@ -10,6 +10,7 @@ pub mod rng;
 pub mod ship_company;
 pub mod ship_design;
 pub mod state;
+pub mod v2;
 
 pub use consumption::{
     summarize_macro_economy, CommercialVessel, DemandLedger, MacroEconomySummary, MonetaryMetrics,

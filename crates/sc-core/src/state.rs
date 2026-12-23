@@ -494,6 +494,9 @@ pub struct WorldState {
     pub last_ledger: Option<EconomyLedger>,
     pub recent_reports: Vec<StepSummary>,
     pub last_ai_decision: Option<AiDecision>,
+    /// Cached monthly Lua modifiers so mid-month daily ticks (`AdvanceDays`) execute with 0 Lua calls.
+    #[serde(default)]
+    pub cached_monthly_mods: Option<crate::hooks::ScriptModifiers>,
 }
 
 impl WorldState {

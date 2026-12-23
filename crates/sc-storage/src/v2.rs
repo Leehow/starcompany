@@ -1,0 +1,708 @@
+//! SQLite persistence layer (WAL mode) for StarCompany V2 multiplayer rooms,
+//! atomic monthly snapshots, append-only deterministic command logs, and fault audit records.
+
+use std::fs;
+use std::path::Path;
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use sc_core::v2::types::{CommandEnvelope, CommandReceipt, Seat, SeatCommand, WorldV2};
+use serde::{Deserialize, Serialize};
+
+use crate::StorageError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V2RoomAuthMeta {
+    pub room_id: String,
+    pub name: String,
+    pub map_seed: String,
+    pub lord_token: String,
+    pub corp_token: String,
+    pub clock_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V2RoomSummary {
+    pub room_id: String,
+    pub name: String,
+    pub map_seed: String,
+    pub schema_version: u32,
+    pub latest_month: u32,
+    pub last_applied_seq: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V2CmdLogEntry {
+    pub room_id: String,
+    pub server_seq: u64,
+    pub day: u64,
+    pub seat: Seat,
+    pub nonce: u64,
+    pub status: String,
+    pub cmd: SeatCommand,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V2AuditIncident {
+    pub id: i64,
+    pub room_id: String,
+    pub day: u64,
+    pub reason: String,
+    pub created_at: String,
+}
+
+pub struct V2Store {
+    conn: Connection,
+}
+
+const SCHEMA_V2: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS v2_rooms (
+    room_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    map_seed TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    lord_token TEXT NOT NULL DEFAULT '',
+    corp_token TEXT NOT NULL DEFAULT '',
+    clock_mode TEXT NOT NULL DEFAULT 'coop_flexible',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS v2_snapshots (
+    room_id TEXT NOT NULL,
+    month_index INTEGER NOT NULL,
+    last_applied_seq INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    PRIMARY KEY (room_id, month_index)
+);
+CREATE INDEX IF NOT EXISTS idx_v2_snapshots_room_month
+    ON v2_snapshots(room_id, month_index DESC);
+
+CREATE TABLE IF NOT EXISTS v2_cmd_log (
+    room_id TEXT NOT NULL,
+    server_seq INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    seat_json TEXT NOT NULL,
+    nonce INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    cmd_json TEXT NOT NULL,
+    message TEXT NOT NULL,
+    PRIMARY KEY (room_id, server_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_v2_cmd_log_room_day
+    ON v2_cmd_log(room_id, day, server_seq);
+
+CREATE TABLE IF NOT EXISTS v2_audit_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_v2_audit_incidents_room
+    ON v2_audit_incidents(room_id, id DESC);
+"#;
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn non_neg_u64(v: i64) -> u64 {
+    if v < 0 {
+        0
+    } else {
+        v as u64
+    }
+}
+
+fn non_neg_u32(v: i64) -> u32 {
+    if v < 0 {
+        0
+    } else {
+        u32::try_from(v).unwrap_or(u32::MAX)
+    }
+}
+
+fn ensure_v2_room_auth_columns(conn: &Connection) -> Result<(), StorageError> {
+    for stmt in [
+        "ALTER TABLE v2_rooms ADD COLUMN lord_token TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE v2_rooms ADD COLUMN corp_token TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE v2_rooms ADD COLUMN clock_mode TEXT NOT NULL DEFAULT 'coop_flexible'",
+    ] {
+        if let Err(err) = conn.execute(stmt, []) {
+            let msg = err.to_string().to_lowercase();
+            if !msg.contains("duplicate column") {
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl V2Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA_V2)?;
+        ensure_v2_room_auth_columns(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_V2)?;
+        ensure_v2_room_auth_columns(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Persist room seat tokens and clock mode so rooms & player sessions survive server restarts.
+    pub fn save_room_auth(
+        &mut self,
+        room_id: &str,
+        lord_token: &str,
+        corp_token: &str,
+        clock_mode: &str,
+    ) -> Result<(), StorageError> {
+        let ts = now_iso();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE v2_rooms
+             SET lord_token = ?1, corp_token = ?2, clock_mode = ?3, updated_at = ?4
+             WHERE room_id = ?5",
+            params![lord_token, corp_token, clock_mode, ts, room_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List all persisted V2 rooms with their stored seat tokens & clock mode for boot-time restoration.
+    pub fn list_rooms_for_restore(&self) -> Result<Vec<V2RoomAuthMeta>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT room_id, name, map_seed, lord_token, corp_token, clock_mode
+             FROM v2_rooms
+             ORDER BY updated_at DESC, room_id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V2RoomAuthMeta {
+                room_id: r.get(0)?,
+                name: r.get(1)?,
+                map_seed: r.get(2)?,
+                lord_token: r.get(3)?,
+                corp_token: r.get(4)?,
+                clock_mode: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Atomically upsert room metadata and the verified monthly snapshot
+    /// (`month_index` + `last_applied_seq` + `state_json`) in a single IMMEDIATE transaction.
+    pub fn save_snapshot_atomic(
+        &mut self,
+        world: &WorldV2,
+        room_name: &str,
+    ) -> Result<(), StorageError> {
+        let ts = now_iso();
+        let month_index = world.clock.month_index();
+        let last_applied_seq = world.last_applied_seq;
+        let state_json = serde_json::to_string(world)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO v2_rooms(room_id, name, map_seed, schema_version, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id) DO UPDATE SET
+                name = excluded.name,
+                map_seed = excluded.map_seed,
+                schema_version = excluded.schema_version,
+                updated_at = excluded.updated_at",
+            params![
+                world.room_id,
+                room_name,
+                world.map_seed,
+                i64::from(world.schema_version),
+                ts,
+                ts,
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO v2_snapshots(room_id, month_index, last_applied_seq, state_json)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(room_id, month_index) DO UPDATE SET
+                last_applied_seq = excluded.last_applied_seq,
+                state_json = excluded.state_json",
+            params![
+                world.room_id,
+                i64::from(month_index),
+                last_applied_seq as i64,
+                state_json,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Append a sequenced command envelope & receipt (including `Seat::System` wall-clock transitions)
+    /// to `v2_cmd_log` for deterministic replay and auditability.
+    pub fn append_cmd_log(
+        &mut self,
+        room_id: &str,
+        env: &CommandEnvelope,
+        receipt: &CommandReceipt,
+    ) -> Result<(), StorageError> {
+        let seat_json = serde_json::to_string(&env.seat)?;
+        let cmd_json = serde_json::to_string(&env.cmd)?;
+        let status = if receipt.ok { "applied" } else { "rejected" };
+        let ts = now_iso();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO v2_cmd_log(
+                room_id, server_seq, day, seat_json, nonce, status, cmd_json, message
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                room_id,
+                env.server_seq as i64,
+                receipt.day as i64,
+                seat_json,
+                env.nonce as i64,
+                status,
+                cmd_json,
+                receipt.message,
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE v2_rooms SET updated_at = ?1 WHERE room_id = ?2",
+            params![ts, room_id],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the latest verified snapshot for a room (highest `month_index`).
+    pub fn load_latest_snapshot(&self, room_id: &str) -> Result<Option<WorldV2>, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM v2_snapshots
+                 WHERE room_id = ?1
+                 ORDER BY month_index DESC, last_applied_seq DESC
+                 LIMIT 1",
+                params![room_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Load the snapshot stored for a specific `month_index`.
+    pub fn load_snapshot_at_month(
+        &self,
+        room_id: &str,
+        month_index: u32,
+    ) -> Result<Option<WorldV2>, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM v2_snapshots
+                 WHERE room_id = ?1 AND month_index = ?2",
+                params![room_id, i64::from(month_index)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Load the most recent verified snapshot strictly prior to `before_month` (for rollback).
+    pub fn load_previous_verified_snapshot(
+        &self,
+        room_id: &str,
+        before_month: u32,
+    ) -> Result<Option<WorldV2>, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM v2_snapshots
+                 WHERE room_id = ?1 AND month_index < ?2
+                 ORDER BY month_index DESC, last_applied_seq DESC
+                 LIMIT 1",
+                params![room_id, i64::from(before_month)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => self.load_latest_snapshot(room_id),
+        }
+    }
+
+    /// List all persisted V2 rooms ordered by most recently updated first.
+    pub fn list_rooms(&self) -> Result<Vec<V2RoomSummary>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.room_id,
+                    r.name,
+                    r.map_seed,
+                    r.schema_version,
+                    COALESCE(MAX(s.month_index), 0) AS latest_month,
+                    COALESCE(MAX(s.last_applied_seq), 0) AS last_applied_seq,
+                    r.created_at,
+                    r.updated_at
+             FROM v2_rooms r
+             LEFT JOIN v2_snapshots s ON s.room_id = r.room_id
+             GROUP BY r.room_id
+             ORDER BY r.updated_at DESC, r.room_id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V2RoomSummary {
+                room_id: r.get(0)?,
+                name: r.get(1)?,
+                map_seed: r.get(2)?,
+                schema_version: non_neg_u32(r.get::<_, i64>(3)?),
+                latest_month: non_neg_u32(r.get::<_, i64>(4)?),
+                last_applied_seq: non_neg_u64(r.get::<_, i64>(5)?),
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Read sequenced command log entries for deterministic replay from `from_seq` inclusive.
+    pub fn list_cmd_log(
+        &self,
+        room_id: &str,
+        from_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<V2CmdLogEntry>, StorageError> {
+        let cap = i64::from(limit.clamp(1, 5000));
+        let mut stmt = self.conn.prepare(
+            "SELECT room_id, server_seq, day, seat_json, nonce, status, cmd_json, message
+             FROM v2_cmd_log
+             WHERE room_id = ?1 AND server_seq >= ?2
+             ORDER BY server_seq ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![room_id, from_seq as i64, cap], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (rid, seq, day, seat_json, nonce, status, cmd_json, message) = row?;
+            out.push(V2CmdLogEntry {
+                room_id: rid,
+                server_seq: non_neg_u64(seq),
+                day: non_neg_u64(day),
+                seat: serde_json::from_str(&seat_json)?,
+                nonce: non_neg_u64(nonce),
+                status,
+                cmd: serde_json::from_str(&cmd_json)?,
+                message,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Record a fault-containment incident (e.g. ledger invariant violation) without overwriting
+    /// verified snapshots in `v2_snapshots`.
+    pub fn save_audit_incident(
+        &mut self,
+        room_id: &str,
+        day: u64,
+        reason: &str,
+        world: &WorldV2,
+    ) -> Result<(), StorageError> {
+        let ts = now_iso();
+        let state_json = serde_json::to_string(world)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO v2_audit_incidents(room_id, day, reason, state_json, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![room_id, day as i64, reason, state_json, ts],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_audit_incidents(
+        &self,
+        room_id: &str,
+        limit: u32,
+    ) -> Result<Vec<V2AuditIncident>, StorageError> {
+        let cap = i64::from(limit.clamp(1, 200));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, room_id, day, reason, created_at
+             FROM v2_audit_incidents
+             WHERE room_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![room_id, cap], |r| {
+            Ok(V2AuditIncident {
+                id: r.get(0)?,
+                room_id: r.get(1)?,
+                day: non_neg_u64(r.get::<_, i64>(2)?),
+                reason: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use sc_core::v2::ledger::{AssetRegistry, Ledger};
+    use sc_core::v2::types::{
+        ContractBook, ControllerKind, DualMarketState, GalaxyState, GovernanceBook, IdAllocator,
+        ImperialCharter, MapGenReport, PollTaxTier, SimClock, V2RulesConfig, GALAXY_GEN_VERSION,
+        V2_SCHEMA_VERSION,
+    };
+
+    use super::*;
+
+    fn sample_world(room_id: &str, day: u64, last_applied_seq: u64) -> WorldV2 {
+        WorldV2 {
+            schema_version: V2_SCHEMA_VERSION,
+            room_id: room_id.to_string(),
+            map_seed: "seed_test_48".to_string(),
+            rng_secret: "secret_never_projected".to_string(),
+            ids: IdAllocator::new(),
+            clock: SimClock {
+                day,
+                start_year: 2200,
+            },
+            player_polity_id: "polity_0".to_string(),
+            player_corp_id: "corp_0".to_string(),
+            galaxy: GalaxyState {
+                systems: BTreeMap::new(),
+                planets: BTreeMap::new(),
+                deposits: BTreeMap::new(),
+                report: MapGenReport {
+                    gen_version: GALAXY_GEN_VERSION,
+                    map_seed: "seed_test_48".to_string(),
+                    map_hash: "0123456789abcdef".to_string(),
+                    system_count: 48,
+                    empire_count: 4,
+                    attempts: 1,
+                    used_fallback: false,
+                    intersections: 0,
+                    connected: true,
+                    gini_bp: 120,
+                    max_per_res_spread_bp: 450,
+                    chokepoint_count: 6,
+                    min_capital_hops: 5,
+                },
+            },
+            ledger: Ledger::new(),
+            assets: AssetRegistry::default(),
+            polities: BTreeMap::new(),
+            corps: BTreeMap::new(),
+            charter: ImperialCharter::default(),
+            governance: GovernanceBook::default(),
+            contracts: ContractBook::default(),
+            markets: DualMarketState::default(),
+            battles: Vec::new(),
+            battle_reports: Vec::new(),
+            logs: Vec::new(),
+            rules_cfg: V2RulesConfig::default(),
+            last_applied_seq,
+            game_over_reason: None,
+            daily_lua_calls: 0,
+            total_months_settled: (day / 30) as u32,
+        }
+    }
+
+    #[test]
+    fn snapshot_atomic_roundtrip_and_room_listing() {
+        let mut store = V2Store::open_in_memory().unwrap();
+        let w0 = sample_world("room_alpha", 0, 0);
+        store.save_snapshot_atomic(&w0, "Alpha Sector").unwrap();
+
+        let w1 = sample_world("room_alpha", 30, 12);
+        store.save_snapshot_atomic(&w1, "Alpha Sector").unwrap();
+
+        let w2 = sample_world("room_beta", 60, 40);
+        store.save_snapshot_atomic(&w2, "Beta Frontier").unwrap();
+
+        let latest = store.load_latest_snapshot("room_alpha").unwrap().unwrap();
+        assert_eq!(latest.clock.day, 30);
+        assert_eq!(latest.last_applied_seq, 12);
+        assert_eq!(latest.rng_secret, "secret_never_projected");
+
+        let m0 = store.load_snapshot_at_month("room_alpha", 0).unwrap().unwrap();
+        assert_eq!(m0.clock.day, 0);
+        assert_eq!(m0.last_applied_seq, 0);
+
+        let prev = store
+            .load_previous_verified_snapshot("room_alpha", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prev.clock.day, 0);
+
+        let missing = store.load_latest_snapshot("room_unknown").unwrap();
+        assert!(missing.is_none());
+
+        let rooms = store.list_rooms().unwrap();
+        assert_eq!(rooms.len(), 2);
+        let alpha = rooms.iter().find(|r| r.room_id == "room_alpha").unwrap();
+        assert_eq!(alpha.name, "Alpha Sector");
+        assert_eq!(alpha.latest_month, 1);
+        assert_eq!(alpha.last_applied_seq, 12);
+        assert_eq!(alpha.schema_version, V2_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn cmd_log_append_and_replay_order() {
+        let mut store = V2Store::open_in_memory().unwrap();
+        let w0 = sample_world("room_log", 0, 0);
+        store.save_snapshot_atomic(&w0, "Log Room").unwrap();
+
+        let env1 = CommandEnvelope {
+            room_id: "room_log".to_string(),
+            server_seq: 1,
+            seat: Seat::Lord {
+                polity_id: "polity_0".to_string(),
+            },
+            nonce: 100,
+            target_day: Some(0),
+            cmd: SeatCommand::SetPollTaxTier {
+                tier: PollTaxTier::High,
+            },
+        };
+        let rec1 = CommandReceipt {
+            server_seq: 1,
+            nonce: 100,
+            day: 0,
+            ok: true,
+            message: "税率已更新".to_string(),
+        };
+        store.append_cmd_log("room_log", &env1, &rec1).unwrap();
+
+        let env2 = CommandEnvelope {
+            room_id: "room_log".to_string(),
+            server_seq: 2,
+            seat: Seat::System,
+            nonce: 2,
+            target_day: Some(5),
+            cmd: SeatCommand::SystemSwitchController {
+                seat: Seat::Corp {
+                    corp_id: "corp_0".to_string(),
+                },
+                controller: ControllerKind::Ai {
+                    profile: "balanced".to_string(),
+                },
+                reason: "timed_lease_disconnect_60s".to_string(),
+            },
+        };
+        let rec2 = CommandReceipt {
+            server_seq: 2,
+            nonce: 2,
+            day: 5,
+            ok: true,
+            message: "AI 已接管".to_string(),
+        };
+        store.append_cmd_log("room_log", &env2, &rec2).unwrap();
+
+        let entries = store.list_cmd_log("room_log", 1, 100).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].server_seq, 1);
+        assert_eq!(entries[0].status, "applied");
+        assert_eq!(entries[1].server_seq, 2);
+        assert_eq!(entries[1].seat, Seat::System);
+        assert_eq!(entries[1].day, 5);
+    }
+
+    #[test]
+    fn audit_incident_preserves_verified_snapshot_and_wal_mode_works() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "sc_v2_wal_test_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let mut store = V2Store::open(&tmp_path).unwrap();
+            let mode: String = store
+                .conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal");
+
+            let good = sample_world("room_fc", 30, 5);
+            store.save_snapshot_atomic(&good, "Fault Test").unwrap();
+
+            let bad = sample_world("room_fc", 60, 9);
+            store
+                .save_audit_incident("room_fc", 60, "I1 residual != 0", &bad)
+                .unwrap();
+
+            let latest = store.load_latest_snapshot("room_fc").unwrap().unwrap();
+            assert_eq!(latest.clock.day, 30);
+
+            let incidents = store.list_audit_incidents("room_fc", 10).unwrap();
+            assert_eq!(incidents.len(), 1);
+            assert_eq!(incidents[0].day, 60);
+            assert!(incidents[0].reason.contains("I1"));
+
+            store
+                .save_room_auth("room_fc", "lord_tok_123", "corp_tok_456", "timed_lease")
+                .unwrap();
+        }
+        {
+            let reopened = V2Store::open(&tmp_path).unwrap();
+            let restored = reopened.list_rooms_for_restore().unwrap();
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].room_id, "room_fc");
+            assert_eq!(restored[0].lord_token, "lord_tok_123");
+            assert_eq!(restored[0].corp_token, "corp_tok_456");
+            assert_eq!(restored[0].clock_mode, "timed_lease");
+        }
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(format!("{}-wal", tmp_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", tmp_path.display()));
+    }
+}

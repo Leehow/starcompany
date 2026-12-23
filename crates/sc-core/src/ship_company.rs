@@ -2204,8 +2204,7 @@ pub fn advance_day(
                         f.reputation = (f.reputation + contract.reputation_reward).clamp(-100, 100);
                         f.completed_contracts += 1;
                     }
-                    // Charge the buying polity's independent fiscal treasury & commission the delivered hull
-                    // into the sector fleet registry with its real engineering reliability (Scheme 1A payoff!).
+                    // Charge the buying polity's independent fiscal treasury symmetrically (no floor minting, respects war_bond_cap).
                     if let Some(pol) = state
                         .ship_company
                         .macro_economy
@@ -2213,7 +2212,14 @@ pub fn advance_day(
                         .iter_mut()
                         .find(|p| p.faction_id.as_deref() == Some(contract.faction_id.as_str()))
                     {
-                        pol.treasury = round2((pol.treasury - contract.reward_trade).max(180.0));
+                        let paid_from_treasury = contract.reward_trade.min(pol.treasury.max(0.0));
+                        pol.treasury = round2((pol.treasury - paid_from_treasury).max(0.0));
+                        let shortfall = (contract.reward_trade - paid_from_treasury).max(0.0);
+                        let bond_room = (pol.war_bond_cap - pol.war_bonds_issued).max(0.0);
+                        let bond_draw = shortfall.min(bond_room);
+                        if bond_draw > 0.01 {
+                            pol.war_bonds_issued = round2(pol.war_bonds_issued + bond_draw);
+                        }
                     }
                     let delivered_rel = if job.specs_summary.reliability > 1.0 {
                         job.specs_summary.reliability
@@ -2525,7 +2531,8 @@ fn apply_npc_instructions(
         {
             let npc = &mut state.ship_company.npc_companies[npc_idx];
             let overhead = 24.0 + (f64::from(npc.shipyard_capacity) * 0.12);
-            npc.cash = round2((npc.cash - overhead).max(80.0));
+            let paid_overhead = overhead.min(npc.cash.max(0.0));
+            npc.cash = round2((npc.cash - paid_overhead).max(0.0));
 
             if npc.active_build_months > 0 {
                 npc.active_build_months -= 1;
@@ -2566,7 +2573,14 @@ fn apply_npc_instructions(
                 .iter_mut()
                 .find(|p| p.faction_id.as_deref() == Some(faction_id))
             {
-                pol.treasury = round2((pol.treasury - reward * 0.35).max(180.0));
+                let paid_from_treasury = reward.min(pol.treasury.max(0.0));
+                pol.treasury = round2((pol.treasury - paid_from_treasury).max(0.0));
+                let shortfall = (reward - paid_from_treasury).max(0.0);
+                let bond_room = (pol.war_bond_cap - pol.war_bonds_issued).max(0.0);
+                let bond_draw = shortfall.min(bond_room);
+                if bond_draw > 0.01 {
+                    pol.war_bonds_issued = round2(pol.war_bonds_issued + bond_draw);
+                }
             }
             crate::consumption::commission_delivered_vessel(
                 state,

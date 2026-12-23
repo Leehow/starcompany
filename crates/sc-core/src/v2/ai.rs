@@ -1,0 +1,1808 @@
+//! StarCompany V2 Deterministic Parallel AI: Daily Tactical Reactor & Monthly Strategic Planner.
+//!
+//! Architecture:
+//! - Strictly 0 Lua calls inside daily ticks (`react_daily`) and pure integer arithmetic (ZERO `f64`, ZERO `HashMap`).
+//! - Multi-core parallel evaluation via `rayon::prelude::*` (`par_iter()` / `rayon::join`) over read-only `&WorldV2`,
+//!   followed by deterministic sorted merge -> 100% bit-exact regardless of CPU core count or thread schedule.
+//! - Strategic utility weights (`V2AiWeights`) are hot-reloadable from `scripts/ai/v2_ai.lua`.
+
+use std::collections::BTreeSet;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::milli::Milli;
+use crate::v2::military::{compute_frozen_blueprint_specs, find_system_route, is_warship};
+use crate::v2::types::{
+    AccountId, BlueprintV2, ColonizationStage, ControllerKind, CorpState, DeliveryLotStatus,
+    DiplomaticState, HouseStance, HullClass, OwnerId, PlanetGovernance, PolityState, PollTaxTier,
+    ProcurementStatus, RfqSpec, RfqStatus, Seat, SeatCommand, TariffPolicy, WorldV2,
+};
+
+/// Hot-reloadable strategic AI weights (overrideable from `scripts/ai/v2_ai.lua`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct V2AiWeights {
+    /// Corp RFQ markup in bp above estimated BOM/cost (e.g. 12200 = 1.22x).
+    pub corp_rfq_markup_bp: u32,
+    /// Max fraction of Corp cash spent per month on raw-material restocking (bp).
+    pub corp_restock_cash_bp: u32,
+    /// Minimum cash reserve before Corp expands a shipyard bay (raw Milli).
+    pub corp_expand_cash_milli: i64,
+    /// Target warships per owned system in bp (e.g. 15000 = 1.50 warships/system).
+    pub lord_ships_per_system_bp: u32,
+    /// Treasury floor reserved before claiming/colonizing/enfeoffing (raw Milli).
+    pub lord_treasury_floor_milli: i64,
+    /// Minimum hop distance from capital to consider enfeoffing a planet to a noble house.
+    pub lord_enfeoff_min_hops: u32,
+    /// Minimum hop distance from capital to appoint a bureaucratic governor.
+    pub lord_gov_min_hops: u32,
+    /// Player Lord AI aggression weight in bp (10000 = baseline).
+    pub lord_aggression_bp: u32,
+    /// Minimum relative fleet strength ratio (bp) required before AI declares war (e.g. 13500 = 1.35x).
+    pub war_strength_ratio_bp: u32,
+    /// Rival AI Empire aggression weight in bp.
+    pub rival_aggression_bp: u32,
+    /// Rival AI Empire expansion preference in bp.
+    pub rival_expansion_bp: u32,
+    /// Raise import tariff to Protect when `dom_price * 10000 < intl_price * tariff_protect_ratio_bp`.
+    pub tariff_protect_ratio_bp: u32,
+    /// Fraction of monthly draft cap an AI polity utilizes when short on crew (bp).
+    pub ai_draft_utilization_bp: u32,
+}
+
+impl Default for V2AiWeights {
+    fn default() -> Self {
+        Self {
+            corp_rfq_markup_bp: 12_200,
+            corp_restock_cash_bp: 2_500,
+            corp_expand_cash_milli: 2_500_000,
+            lord_ships_per_system_bp: 15_000,
+            lord_treasury_floor_milli: 800_000,
+            lord_enfeoff_min_hops: 2,
+            lord_gov_min_hops: 3,
+            lord_aggression_bp: 10_000,
+            war_strength_ratio_bp: 13_500,
+            rival_aggression_bp: 11_500,
+            rival_expansion_bp: 11_000,
+            tariff_protect_ratio_bp: 8_800,
+            ai_draft_utilization_bp: 8_000,
+        }
+    }
+}
+
+/// Check if a blueprint satisfies an RFQ's hard engineering requirements.
+fn blueprint_matches_rfq(bp: &BlueprintV2, spec: &RfqSpec) -> bool {
+    bp.hull_class == spec.hull_class
+        && bp.specs.armor_milli >= spec.min_armor_milli
+        && bp.specs.firepower_milli >= spec.min_firepower_milli
+        && bp.specs.delta_v_milli >= spec.min_delta_v_milli
+        && (spec.max_crew_nominal == 0 || bp.specs.crew_nominal <= spec.max_crew_nominal)
+}
+
+/// Choose the cheaper purchasing market (`"domestic"` vs `"international"`) and landed unit price
+/// for `corp`'s host polity, accounting for Vic3 import tariffs and shipping.
+fn cheapest_buy_market(world: &WorldV2, polity_id: &str, resource_id: &str) -> (&'static str, Milli) {
+    let base = world
+        .markets
+        .international
+        .base_prices
+        .get(resource_id)
+        .copied()
+        .unwrap_or(Milli::from_int(3));
+    let dom = world
+        .markets
+        .domestic
+        .get(polity_id)
+        .and_then(|b| b.prices.get(resource_id).copied())
+        .unwrap_or(base);
+    let intl = world
+        .markets
+        .international
+        .prices
+        .get(resource_id)
+        .copied()
+        .unwrap_or(base);
+    let imp_bp = world
+        .polities
+        .get(polity_id)
+        .and_then(|p| p.fiscal.tariffs.get(resource_id))
+        .map(|t| t.import_bp as i64)
+        .unwrap_or(1_000);
+    let ship_cost = Milli(world.rules_cfg.shipping_cost_per_hop_milli);
+    let intl_landed = intl.mul_bp(10_000 + imp_bp) + ship_cost;
+    if dom <= intl_landed {
+        ("domestic", dom)
+    } else {
+        ("international", intl_landed)
+    }
+}
+
+/// Estimate total operational warship combat power of a polity (pure integer).
+fn polity_warship_power(world: &WorldV2, polity_id: &str) -> i64 {
+    let owner = OwnerId::Polity(polity_id.to_string());
+    let mut power: i64 = 0;
+    for ship in world.assets.ships.values() {
+        if ship.owner == owner && is_warship(ship.specs.hull_class) && ship.hp_milli > 0 {
+            let crew_factor_bp = if ship.crew_assigned < ship.specs.crew_min {
+                2_000
+            } else if ship.specs.crew_nominal > 0 {
+                ((ship.crew_assigned.min(ship.specs.crew_nominal) as i64) * 10_000)
+                    / (ship.specs.crew_nominal as i64)
+            } else {
+                10_000
+            };
+            let base = ship.specs.firepower_milli + ship.specs.max_hp_milli / 5;
+            power += ((base as i128 * crew_factor_bp as i128) / 10_000) as i64;
+        }
+    }
+    power
+}
+
+/// Check whether two polities share at least one direct hyperlane border or lie within `max_hops`.
+fn polities_within_hops(world: &WorldV2, a: &str, b: &str, max_hops: usize) -> bool {
+    let (Some(pa), Some(pb)) = (world.polities.get(a), world.polities.get(b)) else {
+        return false;
+    };
+    if let Some(path) = find_system_route(world, &pa.capital_system_id, &pb.capital_system_id, None)
+    {
+        if path.len().saturating_sub(1) <= max_hops {
+            return true;
+        }
+    }
+    // Check direct border adjacency between owned systems.
+    for sys in world.galaxy.systems.values() {
+        if sys.owner_polity.as_deref() == Some(a) {
+            for nbr in &sys.neighbors {
+                if world
+                    .galaxy
+                    .systems
+                    .get(nbr)
+                    .is_some_and(|ns| ns.owner_polity.as_deref() == Some(b))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate daily tactical commands for a single AI corporation (pure read-only over `&WorldV2`).
+fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand)> {
+    let mut cmds = Vec::new();
+    let seat = Seat::Corp {
+        corp_id: corp.id.clone(),
+    };
+    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+    let corp_owner = OwnerId::Corp(corp.id.clone());
+
+    // 1. Auto-quote on open 72h RFQs for our host polity!
+    let mut saved_bp_for_hull: BTreeSet<HullClass> = BTreeSet::new();
+    for tender in world.contracts.tenders.values() {
+        if tender.status != RfqStatus::Open
+            || tender.buyer_polity != corp.host_polity_id
+            || world.clock.day > tender.matching_deadline_day
+        {
+            continue;
+        }
+        // Find lowest-cost matching blueprint deterministically (BTreeMap order).
+        let matching_bp = corp
+            .blueprints
+            .values()
+            .filter(|bp| blueprint_matches_rfq(bp, &tender.spec))
+            .min_by(|a, b| {
+                a.specs
+                    .estimated_cost
+                    .cmp(&b.specs.estimated_cost)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+        if let Some(bp) = matching_bp {
+            let cost_floor = bp.specs.estimated_cost.mul_bp(11_800);
+            let competitive = tender.npc_anchor.unit_price.mul_bp(9_800);
+            let desired = cost_floor.max(competitive);
+            let unit_price = desired.min(tender.spec.price_cap_per_ship);
+            if unit_price.raw() > 0 {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SubmitRfqQuote {
+                        contract_id: tender.id.clone(),
+                        blueprint_id: bp.id.clone(),
+                        unit_price,
+                    },
+                ));
+            }
+        } else if !saved_bp_for_hull.contains(&tender.spec.hull_class) {
+            // Synthesize a blueprint that satisfies the RFQ's engineering constraints so we can quote tomorrow.
+            let mut chosen = (1u8, 1u8, 1u8, 0u8, "proc_standard");
+            'tier_search: for auto in 0..=3u8 {
+                for arm in 1..=3u8 {
+                    for wpn in 1..=3u8 {
+                        for thr in 1..=3u8 {
+                            let specs = compute_frozen_blueprint_specs(
+                                tender.spec.hull_class,
+                                thr,
+                                arm,
+                                wpn,
+                                auto,
+                                "proc_standard",
+                            );
+                            if specs.armor_milli >= tender.spec.min_armor_milli
+                                && specs.firepower_milli >= tender.spec.min_firepower_milli
+                                && specs.delta_v_milli >= tender.spec.min_delta_v_milli
+                                && (tender.spec.max_crew_nominal == 0
+                                    || specs.crew_nominal <= tender.spec.max_crew_nominal)
+                            {
+                                chosen = (thr, arm, wpn, auto, "proc_standard");
+                                break 'tier_search;
+                            }
+                        }
+                    }
+                }
+            }
+            saved_bp_for_hull.insert(tender.spec.hull_class);
+            cmds.push((
+                seat.clone(),
+                SeatCommand::SaveBlueprint {
+                    name: format!(
+                        "{:?}-T{}{}{}-A{}",
+                        tender.spec.hull_class, chosen.0, chosen.1, chosen.2, chosen.3
+                    ),
+                    hull_class: tender.spec.hull_class,
+                    thruster_tier: chosen.0,
+                    armor_tier: chosen.1,
+                    weapon_tier: chosen.2,
+                    automation_tier: chosen.3,
+                    process_id: chosen.4.to_string(),
+                },
+            ));
+        }
+    }
+
+    // 2. Start builds for awarded procurement lots up to free shipyard bays!
+    let mut free_bays = corp
+        .shipyard_bays
+        .saturating_sub(corp.shipyard_jobs.len() as u32);
+    let mut budget_cash = corp_cash;
+
+    if free_bays > 0 {
+        for ctr in world.contracts.procurements.values() {
+            if free_bays == 0 {
+                break;
+            }
+            if !ctr.seller_is_player_corp
+                || ctr.seller_id != corp.id
+                || ctr.status != ProcurementStatus::Active
+            {
+                continue;
+            }
+            let bp = ctr
+                .blueprint_id
+                .as_ref()
+                .and_then(|id| corp.blueprints.get(id))
+                .or_else(|| {
+                    corp.blueprints
+                        .values()
+                        .find(|b| b.hull_class == ctr.hull_class)
+                });
+            let Some(bp) = bp else {
+                continue;
+            };
+
+            for lot in &ctr.lots {
+                if free_bays == 0 {
+                    break;
+                }
+                if lot.status != DeliveryLotStatus::Queued || lot.build_job_id.is_some() {
+                    continue;
+                }
+                // Check BOM stock; buy any deficit first if affordable.
+                let mut missing: Vec<(String, Milli)> = Vec::new();
+                for (res_id, &need) in &bp.specs.material_bom {
+                    let have = world.assets.total_owner_stock(&corp_owner, res_id);
+                    if have < need {
+                        missing.push((res_id.clone(), need - have));
+                    }
+                }
+                if missing.is_empty() {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::StartShipBuild {
+                            blueprint_id: bp.id.clone(),
+                            contract_id: Some(ctr.id.clone()),
+                            lot_id: Some(lot.lot_id.clone()),
+                            house_deal_id: None,
+                        },
+                    ));
+                    free_bays -= 1;
+                } else {
+                    for (res_id, deficit) in missing {
+                        let (market, unit_price) =
+                            cheapest_buy_market(world, &corp.host_polity_id, &res_id);
+                        let est_total = Milli(
+                            ((deficit.raw() as i128 * unit_price.raw() as i128) / 1_000) as i64,
+                        );
+                        if budget_cash >= est_total && est_total.raw() > 0 {
+                            budget_cash -= est_total;
+                            cmds.push((
+                                seat.clone(),
+                                SeatCommand::MarketTrade {
+                                    market: market.to_string(),
+                                    side: "buy".to_string(),
+                                    resource_id: res_id,
+                                    quantity: deficit,
+                                },
+                            ));
+                        }
+                    }
+                    // Queue build right after buy commands (same daily batch executes sequentially).
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::StartShipBuild {
+                            blueprint_id: bp.id.clone(),
+                            contract_id: Some(ctr.id.clone()),
+                            lot_id: Some(lot.lot_id.clone()),
+                            house_deal_id: None,
+                        },
+                    ));
+                    free_bays -= 1;
+                }
+            }
+        }
+    }
+
+    // 3. Respond to active governor kickback demands (only for player corp).
+    if corp.id == world.player_corp_id {
+        for kb in &world.governance.active_kickbacks {
+            let reply = if world.charter.audit_right {
+                "report"
+            } else {
+                "refuse"
+            };
+            cmds.push((
+                seat.clone(),
+                SeatCommand::ReplyKickback {
+                    demand_id: kb.id.clone(),
+                    reply: reply.to_string(),
+                },
+            ));
+        }
+    }
+
+    cmds
+}
+
+/// Evaluate daily tactical commands for a single AI polity (pure read-only over `&WorldV2`).
+fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatCommand)> {
+    let mut cmds = Vec::new();
+    if polity.defeated {
+        return cmds;
+    }
+    let seat = Seat::Lord {
+        polity_id: polity.id.clone(),
+    };
+
+    // 1. Award quoted RFQs (or award expired unmatched tenders to NPC anchor so fleet production never stalls).
+    for tender in world.contracts.tenders.values() {
+        if tender.buyer_polity != polity.id {
+            continue;
+        }
+        match tender.status {
+            RfqStatus::CorpQuoted => {
+                let to_corp = tender.corp_quote_unit_price.is_some_and(|q| {
+                    let npc_limit = tender.npc_anchor.unit_price.mul_bp(11_500);
+                    q <= tender.spec.price_cap_per_ship && q <= npc_limit
+                });
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AwardRfq {
+                        contract_id: tender.id.clone(),
+                        to_corp,
+                    },
+                ));
+            }
+            RfqStatus::Open if world.clock.day > tender.matching_deadline_day => {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AwardRfq {
+                        contract_id: tender.id.clone(),
+                        to_corp: false,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Appoint governors to vacant operational planets.
+    if !world.governance.candidates.is_empty() {
+        let mut sorted_cands: Vec<&crate::v2::types::GovCandidate> =
+            world.governance.candidates.iter().collect();
+        sorted_cands.sort_by(|a, b| b.ability_bp.cmp(&a.ability_bp).then_with(|| a.id.cmp(&b.id)));
+        let mut cand_idx = 0usize;
+        for (pid, rec) in &world.governance.planets {
+            if cand_idx >= sorted_cands.len() {
+                break;
+            }
+            let owned = world.galaxy.planets.get(pid).is_some_and(|p| {
+                p.owner_polity.as_deref() == Some(polity.id.as_str())
+                    && p.stage == ColonizationStage::Operational
+            });
+            if owned && matches!(rec.governance, PlanetGovernance::Vacancy { .. }) {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AppointGovernor {
+                        planet_id: pid.clone(),
+                        candidate_id: sorted_cands[cand_idx].id.clone(),
+                    },
+                ));
+                cand_idx += 1;
+            }
+        }
+    }
+
+    // 3. Assign naval reserve crew to undercrewed ships (prioritizing warships below crew_min).
+    let mut avail_reserve: i64 = polity
+        .pop_pools
+        .values()
+        .map(|p| p.naval_reserve_persons)
+        .sum();
+    if avail_reserve > 0 {
+        let owner = OwnerId::Polity(polity.id.clone());
+        let mut undercrewed: Vec<(u8, &crate::v2::types::ShipInstance)> = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| s.owner == owner && s.crew_assigned < s.specs.crew_nominal)
+            .map(|s| {
+                let prio = if is_warship(s.specs.hull_class) && s.crew_assigned < s.specs.crew_min {
+                    0u8
+                } else if is_warship(s.specs.hull_class) {
+                    1u8
+                } else {
+                    2u8
+                };
+                (prio, s)
+            })
+            .collect();
+        undercrewed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+
+        for (_, ship) in undercrewed {
+            if avail_reserve <= 0 {
+                break;
+            }
+            let need = (ship.specs.crew_nominal - ship.crew_assigned) as i64;
+            let add = need.min(avail_reserve);
+            if add > 0 {
+                avail_reserve -= add;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AssignShipCrew {
+                        ship_id: ship.id.clone(),
+                        crew_count: ship.crew_assigned + (add as u32),
+                    },
+                ));
+            }
+        }
+    }
+
+    // 4. Dispatch idle fleets during war or rebellion (and recall crippled/low-fuel fleets to capital).
+    let active_war_enemies: BTreeSet<String> = polity
+        .diplomacy
+        .iter()
+        .filter_map(|(other, dip)| {
+            if matches!(dip, DiplomaticState::War { .. }) {
+                Some(other.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut rebel_systems: BTreeSet<String> = BTreeSet::new();
+    for h in world.governance.houses.values() {
+        if h.polity_id == polity.id && h.stance == HouseStance::Revolting {
+            if let Some(pl) = world.galaxy.planets.get(&h.planet_id) {
+                rebel_systems.insert(pl.system_id.clone());
+            }
+        }
+    }
+
+    let in_battle_sys: BTreeSet<String> = world.battles.iter().map(|b| b.system_id.clone()).collect();
+
+    let mut war_targets: Vec<String> = Vec::new();
+    // Priority 1: liberate our own occupied systems & suppress rebel systems.
+    for sys in world.galaxy.systems.values() {
+        if (sys.owner_polity.as_deref() == Some(polity.id.as_str()) && sys.occupied_by.is_some())
+            || rebel_systems.contains(&sys.id)
+        {
+            war_targets.push(sys.id.clone());
+        }
+    }
+    // Priority 2: attack enemy non-occupied systems.
+    if !active_war_enemies.is_empty() {
+        for sys in world.galaxy.systems.values() {
+            if let Some(ref own) = sys.owner_polity {
+                if active_war_enemies.contains(own)
+                    && sys.occupied_by.as_deref() != Some(polity.id.as_str())
+                {
+                    war_targets.push(sys.id.clone());
+                }
+            }
+        }
+    }
+
+    for fleet in polity.fleets.values() {
+        if fleet.owner_house.is_some()
+            || fleet.ship_ids.is_empty()
+            || !fleet.route.is_empty()
+            || in_battle_sys.contains(&fleet.system_id)
+        {
+            continue;
+        }
+        // Verify fleet is combat-ready (all warships crewed >= crew_min and fuel > 0).
+        let mut can_depart = true;
+        let mut low_fuel_or_hp = false;
+        for sid in &fleet.ship_ids {
+            let Some(ship) = world.assets.ships.get(sid) else {
+                can_depart = false;
+                break;
+            };
+            if (is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min)
+                || ship.fuel_ratio_bp == 0
+            {
+                can_depart = false;
+                break;
+            }
+            if ship.fuel_ratio_bp < 2_500 || ship.hp_milli * 100 < ship.specs.max_hp_milli * 45 {
+                low_fuel_or_hp = true;
+            }
+        }
+        if !can_depart {
+            continue;
+        }
+
+        if low_fuel_or_hp && fleet.system_id != polity.capital_system_id {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::MoveFleet {
+                    fleet_id: fleet.id.clone(),
+                    destination: polity.capital_system_id.clone(),
+                },
+            ));
+            continue;
+        }
+
+        if !war_targets.is_empty() {
+            // Pick nearest target by hyperlane hop count (deterministic tie-break by system id).
+            let best_target = war_targets
+                .iter()
+                .filter(|t| *t != &fleet.system_id)
+                .filter_map(|t| {
+                    find_system_route(world, &fleet.system_id, t, None)
+                        .map(|p| (p.len(), t.clone()))
+                })
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, t)| t);
+            if let Some(dest) = best_target {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::MoveFleet {
+                        fleet_id: fleet.id.clone(),
+                        destination: dest,
+                    },
+                ));
+            }
+        }
+    }
+
+    cmds
+}
+
+/// Pure-Rust daily tactical reactor (0 Lua calls!).
+///
+/// Minimum AI polity count before fanning out to Rayon work-stealing (avoids thread-sync overhead on small ticks).
+const PAR_AI_POLITY_THRESHOLD: usize = 12;
+
+/// Evaluates AI Corps and AI Polities cleanly: sequential for small polity counts (zero Rayon
+/// barrier overhead), or parallel via `rayon::join` + `par_iter()` when scaling to large worlds,
+/// always merging outputs in strictly deterministic sorted order.
+pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
+    let ai_corps: Vec<&CorpState> = world
+        .corps
+        .values()
+        .filter(|c| matches!(c.controller, ControllerKind::Ai { .. }))
+        .collect();
+    let ai_polities: Vec<&PolityState> = world
+        .polities
+        .values()
+        .filter(|p| !p.defeated && matches!(p.controller, ControllerKind::Ai { .. }))
+        .collect();
+
+    let (mut corp_buckets, mut polity_buckets): (
+        Vec<(String, Vec<(Seat, SeatCommand)>)>,
+        Vec<(String, Vec<(Seat, SeatCommand)>)>,
+    ) = if ai_polities.len() >= PAR_AI_POLITY_THRESHOLD {
+        rayon::join(
+            || {
+                ai_corps
+                    .par_iter()
+                    .map(|c| (c.id.clone(), react_corp_daily(world, c)))
+                    .collect()
+            },
+            || {
+                ai_polities
+                    .par_iter()
+                    .map(|p| (p.id.clone(), react_polity_daily(world, p)))
+                    .collect()
+            },
+        )
+    } else {
+        (
+            ai_corps
+                .iter()
+                .map(|c| (c.id.clone(), react_corp_daily(world, c)))
+                .collect(),
+            ai_polities
+                .iter()
+                .map(|p| (p.id.clone(), react_polity_daily(world, p)))
+                .collect(),
+        )
+    };
+
+    corp_buckets.sort_by(|a, b| a.0.cmp(&b.0));
+    polity_buckets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    let mut used_candidates: BTreeSet<String> = BTreeSet::new();
+    for (_, cmds) in corp_buckets {
+        out.extend(cmds);
+    }
+    for (_, cmds) in polity_buckets {
+        for (seat, cmd) in cmds {
+            if let SeatCommand::AppointGovernor {
+                ref candidate_id, ..
+            } = cmd
+            {
+                if !used_candidates.insert(candidate_id.clone()) {
+                    continue;
+                }
+            }
+            out.push((seat, cmd));
+        }
+    }
+    out
+}
+
+/// Evaluate monthly strategic decisions for one AI corporation (pure read-only over `&WorldV2`).
+fn plan_corp_month(
+    world: &WorldV2,
+    corp: &CorpState,
+    weights: &V2AiWeights,
+) -> Vec<(Seat, SeatCommand)> {
+    let mut cmds = Vec::new();
+    let seat = Seat::Corp {
+        corp_id: corp.id.clone(),
+    };
+    let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+    let corp_owner = OwnerId::Corp(corp.id.clone());
+
+    // 1. Ensure baseline Corvette & Cruiser blueprints exist.
+    let has_corvette = corp
+        .blueprints
+        .values()
+        .any(|b| b.hull_class == HullClass::Corvette);
+    if !has_corvette {
+        cmds.push((
+            seat.clone(),
+            SeatCommand::SaveBlueprint {
+                name: "标准护卫舰 Mk-I".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 1,
+                process_id: "proc_standard".into(),
+            },
+        ));
+    }
+    let has_cruiser = corp
+        .blueprints
+        .values()
+        .any(|b| b.hull_class == HullClass::Cruiser);
+    if !has_cruiser {
+        cmds.push((
+            seat.clone(),
+            SeatCommand::SaveBlueprint {
+                name: "标准巡洋舰 Mk-I".into(),
+                hull_class: HullClass::Cruiser,
+                thruster_tier: 1,
+                armor_tier: 2,
+                weapon_tier: 1,
+                automation_tier: 1,
+                process_id: "proc_standard".into(),
+            },
+        ));
+    }
+
+    // 2. Allocate idle R&D teams to incomplete R&D projects.
+    let used_teams: u32 = corp
+        .rd_projects
+        .iter()
+        .filter(|p| !p.completed)
+        .map(|p| p.assigned_teams)
+        .sum();
+    let mut free_teams = corp.rd_team_capacity.saturating_sub(used_teams);
+    if free_teams > 0 && corp.dividend_payable.raw() == 0 {
+        let mut pending: Vec<&crate::v2::types::CorpRdProject> =
+            corp.rd_projects.iter().filter(|p| !p.completed).collect();
+        pending.sort_by(|a, b| {
+            (a.work_required - a.progress)
+                .cmp(&(b.work_required - b.progress))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for proj in pending {
+            if free_teams == 0 {
+                break;
+            }
+            let target_teams = (proj.assigned_teams + free_teams).min(3);
+            if target_teams > proj.assigned_teams {
+                let delta = target_teams - proj.assigned_teams;
+                free_teams -= delta;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::AssignRdTeams {
+                        project_id: proj.id.clone(),
+                        teams: target_teams,
+                    },
+                ));
+            }
+        }
+    }
+
+    // 3. Expand shipyard bay when well-capitalized and bays are utilized.
+    if corp_cash.raw() >= weights.corp_expand_cash_milli
+        && corp.shipyard_bays < 5
+        && corp.shipyard_jobs.len() >= corp.shipyard_bays as usize
+    {
+        cmds.push((seat.clone(), SeatCommand::ExpandShipyardBay));
+    }
+
+    // 4. Bid on open ConcessionAuctions if no dividend arrears and ample cash.
+    let mut reserved_cash = Milli::ZERO;
+    if corp.id == world.player_corp_id && corp.dividend_payable.raw() == 0 {
+        for auc in world.contracts.auctions.values() {
+            if auc.corp_bid.is_some() || auc.polity_id != corp.host_polity_id {
+                continue;
+            }
+            let upfront_bid = auc.min_upfront.mul_bp(10_500);
+            let total_needed = upfront_bid + auc.performance_bond + Milli::from_int(600);
+            if corp_cash.saturating_sub(reserved_cash) >= total_needed {
+                let dep_cap = world
+                    .galaxy
+                    .deposits
+                    .get(&auc.deposit_id)
+                    .map(|d| d.base_capacity)
+                    .unwrap_or(Milli::from_int(20));
+                let committed = dep_cap.mul_bp(8_500).max(Milli::from_int(5));
+                reserved_cash += upfront_bid + auc.performance_bond;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::BidConcession {
+                        auction_id: auc.id.clone(),
+                        upfront_bid,
+                        committed_output: committed,
+                    },
+                ));
+                break; // Bid at most 1 concession per month
+            }
+        }
+    }
+
+    // 5. Restock critical shipbuilding materials from the cheaper (domestic vs international) market.
+    let mut restock_budget = corp_cash
+        .saturating_sub(reserved_cash)
+        .mul_bp(weights.corp_restock_cash_bp as i64);
+    for (res_id, target_int) in [
+        ("alloys", 120i64),
+        ("armor_plate", 50),
+        ("composites", 50),
+        ("superconductors", 35),
+    ] {
+        let target = Milli::from_int(target_int);
+        let have = world.assets.total_owner_stock(&corp_owner, res_id);
+        if have < target && restock_budget.raw() > 50_000 {
+            let need = (target - have).min(Milli::from_int(40));
+            let (market, unit_price) = cheapest_buy_market(world, &corp.host_polity_id, res_id);
+            let cost = Milli(((need.raw() as i128 * unit_price.raw() as i128) / 1_000) as i64);
+            if cost.raw() > 0 && restock_budget >= cost {
+                restock_budget -= cost;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::MarketTrade {
+                        market: market.to_string(),
+                        side: "buy".to_string(),
+                        resource_id: res_id.to_string(),
+                        quantity: need,
+                    },
+                ));
+            }
+        }
+    }
+
+    // 6. Accept legal commercial Noble House deals (and arms deals only when charter permits).
+    if corp.id == world.player_corp_id {
+        for deal in &world.governance.active_house_deals {
+            let accept = !deal.is_arms_contraband || world.charter.arms_export;
+            cmds.push((
+                seat.clone(),
+                SeatCommand::RespondHouseDeal {
+                    deal_id: deal.id.clone(),
+                    accept,
+                },
+            ));
+        }
+
+        // 7. Respond to pending bilateral CharterProposal initiated by Lord.
+        if let Some(ref prop) = world.charter.pending_proposal {
+            if matches!(prop.proposer, Seat::Lord { .. }) {
+                let accept = prop.corp_tax_bp <= 3_000
+                    && prop.profit_share_bp <= 2_500
+                    && prop.reserved_labor_bp >= 1_500;
+                cmds.push((seat.clone(), SeatCommand::RespondCharterProposal { accept }));
+            }
+        }
+    }
+
+    cmds
+}
+
+/// Evaluate monthly strategic decisions for one AI polity (AI Player Lord OR Rival AI Empire).
+fn plan_polity_month(
+    world: &WorldV2,
+    polity: &PolityState,
+    weights: &V2AiWeights,
+) -> Vec<(Seat, SeatCommand)> {
+    let mut cmds = Vec::new();
+    if polity.defeated {
+        return cmds;
+    }
+    let seat = Seat::Lord {
+        polity_id: polity.id.clone(),
+    };
+    let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
+    let mut spendable = treasury.saturating_sub(Milli(weights.lord_treasury_floor_milli));
+    let is_rival = !polity.is_player_lord;
+    let at_war = polity
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::War { .. }));
+
+    // 1. Resolve player corp receivership if we are AI Player Lord.
+    if polity.is_player_lord {
+        if let Some(c) = world.corps.get(&world.player_corp_id) {
+            if c.receivership_active {
+                let branch = if treasury >= Milli::from_int(1_500) {
+                    1
+                } else {
+                    2
+                };
+                cmds.push((seat.clone(), SeatCommand::ResolveReceivership { branch }));
+            }
+        }
+    }
+
+    // 2. Crew drafting when reserve + training is below unfilled ship slots + readiness buffer.
+    let owner = OwnerId::Polity(polity.id.clone());
+    let unfilled_crew: i64 = world
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.owner == owner && is_warship(s.specs.hull_class))
+        .map(|s| s.specs.crew_nominal.saturating_sub(s.crew_assigned) as i64)
+        .sum();
+    let reserve_and_training: i64 = polity
+        .pop_pools
+        .values()
+        .map(|p| p.naval_reserve_persons + p.training_persons)
+        .sum();
+    let desired_buffer: i64 = if at_war { 160 } else { 80 };
+    let crew_shortfall = (unfilled_crew + desired_buffer).saturating_sub(reserve_and_training);
+    if crew_shortfall > 0 && treasury >= Milli::from_int(200) {
+        let reserved_bp: i64 = if polity.is_player_lord {
+            world.charter.reserved_labor_bp as i64
+        } else {
+            2_000
+        };
+        let protected_bp = (2_500 + reserved_bp).clamp(2_500, 9_500);
+
+        let mut best_draft: Option<(String, i64)> = None;
+        for (pid, pool) in &polity.pop_pools {
+            let operational = world.galaxy.planets.get(pid).is_some_and(|p| {
+                p.owner_polity.as_deref() == Some(polity.id.as_str())
+                    && p.stage == ColonizationStage::Operational
+            });
+            if !operational {
+                continue;
+            }
+            // Skip planets under revolt or non-loyal noble fief.
+            if let Some(rec) = world.governance.planets.get(pid) {
+                if matches!(rec.governance, PlanetGovernance::Revolt { .. }) {
+                    continue;
+                }
+                if let PlanetGovernance::FeudalFief { ref house_id, .. } = rec.governance {
+                    if world
+                        .governance
+                        .houses
+                        .get(house_id)
+                        .is_some_and(|h| h.stance != HouseStance::Loyal)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let total = pool.total_persons();
+            let cap =
+                ((total as i128 * world.rules_cfg.max_monthly_draft_bp as i128) / 10_000) as i64;
+            let rem_cap = cap.saturating_sub(pool.monthly_drafted_persons);
+            let floor = ((total as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
+            let avail_civ = pool.civilian_persons.saturating_sub(floor);
+            let allowed = rem_cap.min(avail_civ);
+            let want = ((allowed as i128 * weights.ai_draft_utilization_bp as i128) / 10_000)
+                .min(crew_shortfall as i128) as i64;
+            if want >= 10 {
+                if best_draft.as_ref().is_none_or(|(_, prev)| want > *prev) {
+                    best_draft = Some((pid.clone(), want));
+                }
+            }
+        }
+        if let Some((pid, persons)) = best_draft {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::DraftAndTrainCrew {
+                    planet_id: pid,
+                    persons,
+                },
+            ));
+        }
+    }
+
+    // 3. Naval Procurement (PublishRfq) to build balanced screens + capitals.
+    let owned_systems: Vec<String> = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| s.owner_polity.as_deref() == Some(polity.id.as_str()))
+        .map(|s| s.id.clone())
+        .collect();
+    let owned_sys_count = owned_systems.len().max(1);
+
+    let mut small_warships = 0usize;
+    let mut cap_warships = 0usize;
+    for s in world.assets.ships.values() {
+        if s.owner == owner && is_warship(s.specs.hull_class) {
+            if s.specs.hull_class.is_small_screen() {
+                small_warships += 1;
+            } else {
+                cap_warships += 1;
+            }
+        }
+    }
+    let pending_tender_ships: usize = world
+        .contracts
+        .tenders
+        .values()
+        .filter(|t| {
+            t.buyer_polity == polity.id
+                && matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted)
+        })
+        .map(|t| t.spec.quantity as usize)
+        .sum();
+    let pending_proc_ships: usize = world
+        .contracts
+        .procurements
+        .values()
+        .filter(|p| p.buyer_polity == polity.id && p.status == ProcurementStatus::Active)
+        .map(|p| {
+            p.lots
+                .iter()
+                .filter(|l| matches!(l.status, DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction))
+                .count()
+        })
+        .sum();
+
+    let mut target_ships =
+        ((owned_sys_count as u64 * weights.lord_ships_per_system_bp as u64) / 10_000).max(3)
+            as usize;
+    if at_war {
+        target_ships = (target_ships * 3) / 2;
+    }
+    let current_plus_pending = small_warships + cap_warships + pending_tender_ships + pending_proc_ships;
+
+    if current_plus_pending < target_ships && pending_tender_ships == 0 && spendable >= Milli::from_int(700) {
+        let hull = if small_warships <= cap_warships * 2 {
+            HullClass::Corvette
+        } else if spendable >= Milli::from_int(2_000) {
+            HullClass::Cruiser
+        } else {
+            HullClass::Destroyer
+        };
+        let qty = if hull == HullClass::Corvette { 2 } else { 1 };
+        let baseline = compute_frozen_blueprint_specs(hull, 1, 1, 1, 0, "proc_standard");
+        let cap_price = baseline.estimated_cost.mul_bp(13_500);
+        let total_cap = Milli(cap_price.raw() * (qty as i64));
+        if spendable >= total_cap {
+            spendable -= total_cap;
+            cmds.push((
+                seat.clone(),
+                SeatCommand::PublishRfq {
+                    title: format!("{} 舰队扩编招标 ({hull:?})", polity.name),
+                    spec: RfqSpec {
+                        hull_class: hull,
+                        quantity: qty,
+                        min_armor_milli: baseline.armor_milli * 9 / 10,
+                        min_firepower_milli: baseline.firepower_milli * 9 / 10,
+                        min_delta_v_milli: baseline.delta_v_milli * 9 / 10,
+                        max_crew_nominal: baseline.crew_nominal,
+                        deadline_day: world.clock.day + 90,
+                        price_cap_per_ship: cap_price,
+                    },
+                },
+            ));
+        }
+    }
+
+    // 4. Claim an adjacent neutral system (prioritize contested frontier / chokepoints / habitable planets).
+    if spendable >= Milli::from_int(200) {
+        let mut best_claim: Option<(i64, String)> = None;
+        for sys in world.galaxy.systems.values() {
+            if sys.owner_polity.is_some() {
+                continue;
+            }
+            let adjacent = sys.neighbors.iter().any(|nbr| {
+                world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                    ns.owner_polity.as_deref() == Some(polity.id.as_str())
+                        && ns.occupied_by.is_none()
+                })
+            });
+            if !adjacent {
+                continue;
+            }
+            let mut score: i64 = 100;
+            if sys.is_contested_frontier {
+                score += 180;
+            }
+            if sys.is_chokepoint {
+                score += 90;
+            }
+            let has_hab = sys
+                .planet_ids
+                .iter()
+                .any(|pid| world.galaxy.planets.get(pid).is_some_and(|p| p.habitable));
+            if has_hab {
+                score += 140;
+            }
+            if is_rival {
+                score = (score * weights.rival_expansion_bp as i64) / 10_000;
+            }
+            let better = match &best_claim {
+                None => true,
+                Some((best_s, best_id)) => score > *best_s || (score == *best_s && sys.id < *best_id),
+            };
+            if better {
+                best_claim = Some((score, sys.id.clone()));
+            }
+        }
+        if let Some((_, sid)) = best_claim {
+            spendable = spendable.saturating_sub(Milli::from_int(150));
+            cmds.push((seat.clone(), SeatCommand::ClaimSystem { system_id: sid }));
+        }
+    }
+
+    // 5. Colonize habitable unowned planets in owned systems.
+    if spendable >= Milli::from_int(350) {
+        let target_planet = world
+            .galaxy
+            .planets
+            .values()
+            .find(|pl| {
+                pl.habitable
+                    && pl.owner_polity.is_none()
+                    && matches!(
+                        pl.stage,
+                        ColonizationStage::Claimed | ColonizationStage::Unexplored
+                    )
+                    && world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
+                        s.owner_polity.as_deref() == Some(polity.id.as_str())
+                            && s.occupied_by.is_none()
+                    })
+            })
+            .map(|pl| pl.id.clone());
+        if let Some(pid) = target_planet {
+            spendable = spendable.saturating_sub(Milli::from_int(350));
+            cmds.push((seat.clone(), SeatCommand::ColonizePlanet { planet_id: pid }));
+        }
+    }
+
+    // 6. CK Governance: Enfeoff distant direct-rule planets, appoint governors, appease & purge.
+    let owned_houses_count = world
+        .governance
+        .houses
+        .values()
+        .filter(|h| h.polity_id == polity.id)
+        .count();
+
+    let mut enfeoffed_this_month = false;
+    for (pid, rec) in &world.governance.planets {
+        if *pid == polity.capital_planet_id {
+            continue;
+        }
+        let Some(pl) = world.galaxy.planets.get(pid) else {
+            continue;
+        };
+        if pl.owner_polity.as_deref() != Some(polity.id.as_str())
+            || pl.stage != ColonizationStage::Operational
+        {
+            continue;
+        }
+        if matches!(rec.governance, PlanetGovernance::DirectRule) {
+            if !enfeoffed_this_month
+                && rec.cached_hops >= weights.lord_enfeoff_min_hops
+                && pl.population >= 400
+                && owned_houses_count < 3
+                && spendable >= Milli::from_int(250)
+            {
+                enfeoffed_this_month = true;
+                spendable = spendable.saturating_sub(Milli::from_int(200));
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::EnfeoffNoble {
+                        planet_id: pid.clone(),
+                        house_name: format!("{}领主府", pl.name),
+                        due_bp: 4_000,
+                        seed_grant: Milli::from_int(200),
+                    },
+                ));
+            } else if rec.cached_hops >= weights.lord_gov_min_hops
+                && !world.governance.candidates.is_empty()
+            {
+                if let Some(best_cand) = world
+                    .governance
+                    .candidates
+                    .iter()
+                    .max_by(|a, b| a.ability_bp.cmp(&b.ability_bp).then_with(|| b.id.cmp(&a.id)))
+                {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::AppointGovernor {
+                            planet_id: pid.clone(),
+                            candidate_id: best_cand.id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    // Appease restive houses before Ultimatum if affordable.
+    for h in world.governance.houses.values() {
+        if h.polity_id == polity.id
+            && h.loyalty_bp < 4_200
+            && h.stance != HouseStance::Revolting
+            && h.appease_count < 2
+            && spendable >= Milli::from_int(200)
+        {
+            spendable = spendable.saturating_sub(Milli::from_int(180));
+            cmds.push((
+                seat.clone(),
+                SeatCommand::AppeaseHouse {
+                    house_id: h.id.clone(),
+                    gift: Milli::from_int(180),
+                },
+            ));
+            break;
+        }
+    }
+
+    // Purge governors with proven corruption; otherwise periodically audit long-serving governors.
+    for g in world.governance.governors.values() {
+        if g.polity_id != polity.id {
+            continue;
+        }
+        if g.proven_illicit >= Milli::from_int(100) {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::PurgeGovernor {
+                    planet_id: g.planet_id.clone(),
+                },
+            ));
+            break;
+        } else if g.audited_reveal_month.is_none()
+            && world.clock.month_index().saturating_sub(g.appointed_month) >= 12
+            && spendable >= Milli::from_int(150)
+        {
+            let _ = spendable.saturating_sub(Milli::from_int(100));
+            cmds.push((
+                seat.clone(),
+                SeatCommand::AuditPlanet {
+                    planet_id: g.planet_id.clone(),
+                    budget: Milli::from_int(100),
+                },
+            ));
+            break;
+        }
+    }
+
+    // 7. Victoria 3 Poll Tax & Tariff Matrix Tuning (only emit when desired policy changes!).
+    let desired_poll = if treasury < Milli(weights.lord_treasury_floor_milli / 2) {
+        PollTaxTier::High
+    } else if treasury > Milli(weights.lord_treasury_floor_milli * 3) && !at_war {
+        PollTaxTier::Low
+    } else {
+        PollTaxTier::Medium
+    };
+    if desired_poll != polity.fiscal.poll_tax_tier {
+        cmds.push((
+            seat.clone(),
+            SeatCommand::SetPollTaxTier { tier: desired_poll },
+        ));
+    }
+
+    if let Some(dom_book) = world.markets.domestic.get(&polity.id) {
+        let intl_book = &world.markets.international;
+        for res_id in ["minerals", "energy", "alloys"] {
+            let (Some(&dom_p), Some(&intl_p)) =
+                (dom_book.prices.get(res_id), intl_book.prices.get(res_id))
+            else {
+                continue;
+            };
+            if intl_p.raw() <= 0 {
+                continue;
+            }
+            let (want_imp, want_exp) = if at_war && res_id == "alloys" {
+                (TariffPolicy::Encourage, TariffPolicy::Protect)
+            } else if (dom_p.raw() as i128) * 10_000
+                < (intl_p.raw() as i128) * (weights.tariff_protect_ratio_bp as i128)
+            {
+                (TariffPolicy::Protect, TariffPolicy::Balanced)
+            } else if (dom_p.raw() as i128) * 10_000 > (intl_p.raw() as i128) * 12_500 {
+                (TariffPolicy::Encourage, TariffPolicy::Protect)
+            } else {
+                (TariffPolicy::Balanced, TariffPolicy::Balanced)
+            };
+
+            let changed = polity
+                .fiscal
+                .tariffs
+                .get(res_id)
+                .is_none_or(|c| c.import_policy != want_imp || c.export_policy != want_exp);
+            if changed {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SetResourceTariff {
+                        resource_id: res_id.to_string(),
+                        import_policy: want_imp,
+                        export_policy: want_exp,
+                    },
+                ));
+            }
+        }
+    }
+
+    // 8. Diplomacy & War Decisions (with Year-1 grace period and strength/opportunism checks).
+    let now_month = world.clock.month_index();
+    let own_power = polity_warship_power(world, &polity.id);
+    let aggr_bp = if is_rival {
+        weights.rival_aggression_bp
+    } else {
+        weights.lord_aggression_bp
+    }
+    .max(1_000);
+
+    for (other_id, other_pol) in &world.polities {
+        if *other_id == polity.id || other_pol.defeated {
+            continue;
+        }
+        let dip = polity
+            .diplomacy
+            .get(other_id)
+            .copied()
+            .unwrap_or(DiplomaticState::Peace);
+
+        match dip {
+            DiplomaticState::War { war_score_bp } => {
+                if war_score_bp >= 4_500 || (war_score_bp <= -4_500 && own_power < 150_000) {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::SetDiplomacy {
+                            target_polity: other_id.clone(),
+                            action: "offer_peace".into(),
+                        },
+                    ));
+                }
+            }
+            DiplomaticState::Peace if !at_war && now_month >= 12 => {
+                if !polities_within_hops(world, &polity.id, other_id, 6) {
+                    continue;
+                }
+                let target_power = polity_warship_power(world, other_id).max(100_000);
+                let target_has_revolt = world.governance.houses.values().any(|h| {
+                    h.polity_id == *other_id && h.stance == HouseStance::Revolting
+                });
+                let mut threshold_bp =
+                    ((weights.war_strength_ratio_bp as i128) * 10_000) / (aggr_bp as i128);
+                if target_has_revolt {
+                    threshold_bp = (threshold_bp * 8_000) / 10_000;
+                }
+                if own_power >= 400_000
+                    && (own_power as i128) * 10_000 >= (target_power as i128) * threshold_bp
+                {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::SetDiplomacy {
+                            target_polity: other_id.clone(),
+                            action: "declare_war".into(),
+                        },
+                    ));
+                    break; // Declare at most 1 war per month
+                } else if (target_power as i128) * 10_000 > (own_power as i128) * 14_000
+                    && now_month % 6 == 0
+                {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::SetDiplomacy {
+                            target_polity: other_id.clone(),
+                            action: "trade_pact".into(),
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    cmds
+}
+
+/// Monthly strategic planner for AI Lord, AI Corp, and ALL Rival AI Empires.
+///
+/// Evaluates all AI polities and AI corps concurrently via `rayon::join` + `par_iter()` over
+/// read-only `&WorldV2`, then merges in deterministic sorted order (100% bit-exact!).
+pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatCommand)> {
+    let ai_corps: Vec<&CorpState> = world
+        .corps
+        .values()
+        .filter(|c| matches!(c.controller, ControllerKind::Ai { .. }))
+        .collect();
+    let ai_polities: Vec<&PolityState> = world
+        .polities
+        .values()
+        .filter(|p| !p.defeated && matches!(p.controller, ControllerKind::Ai { .. }))
+        .collect();
+
+    let (mut corp_buckets, mut polity_buckets): (
+        Vec<(String, Vec<(Seat, SeatCommand)>)>,
+        Vec<(String, Vec<(Seat, SeatCommand)>)>,
+    ) = if ai_polities.len() >= PAR_AI_POLITY_THRESHOLD {
+        rayon::join(
+            || {
+                ai_corps
+                    .par_iter()
+                    .map(|c| (c.id.clone(), plan_corp_month(world, c, weights)))
+                    .collect()
+            },
+            || {
+                ai_polities
+                    .par_iter()
+                    .map(|p| (p.id.clone(), plan_polity_month(world, p, weights)))
+                    .collect()
+            },
+        )
+    } else {
+        (
+            ai_corps
+                .iter()
+                .map(|c| (c.id.clone(), plan_corp_month(world, c, weights)))
+                .collect(),
+            ai_polities
+                .iter()
+                .map(|p| (p.id.clone(), plan_polity_month(world, p, weights)))
+                .collect(),
+        )
+    };
+
+    corp_buckets.sort_by(|a, b| a.0.cmp(&b.0));
+    polity_buckets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    let mut used_candidates: BTreeSet<String> = BTreeSet::new();
+    for (_, cmds) in corp_buckets {
+        out.extend(cmds);
+    }
+    for (_, cmds) in polity_buckets {
+        for (seat, cmd) in cmds {
+            if let SeatCommand::AppointGovernor {
+                ref candidate_id, ..
+            } = cmd
+            {
+                if !used_candidates.insert(candidate_id.clone()) {
+                    continue;
+                }
+            }
+            out.push((seat, cmd));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::v2::ledger::{AssetRegistry, Ledger};
+    use crate::v2::types::{
+        ContractBook, DualMarketState, ExternalTxKind, GalaxyState, GovCandidate, GovernanceBook,
+        IdAllocator, ImperialCharter, MapGenReport, MarketBook, NpcShipyardQuote, PlanetGovRecord,
+        PlanetNode, PlanetPopPool, RfqTender, SimClock, SystemNode, V2RulesConfig,
+        Vic3FiscalPolicy, DAYS_PER_MONTH_V2, V2_SCHEMA_VERSION,
+    };
+
+    fn make_ai_world() -> WorldV2 {
+        let mut systems = BTreeMap::new();
+        let mut planets = BTreeMap::new();
+        systems.insert(
+            "sys_0".into(),
+            SystemNode {
+                id: "sys_0".into(),
+                name: "天枢".into(),
+                x: 1000,
+                y: 1000,
+                star_class: "G".into(),
+                neighbors: vec!["sys_1".into()],
+                owner_polity: Some("emp_0".into()),
+                occupied_by: None,
+                starbase_hp: 1_000_000,
+                starbase_max_hp: 1_000_000,
+                is_chokepoint: false,
+                is_contested_frontier: false,
+                engagement_width: 20,
+                blockaded_days: 0,
+                planet_ids: vec!["pl_0".into()],
+                surveyed_by: BTreeSet::new(),
+            },
+        );
+        systems.insert(
+            "sys_1".into(),
+            SystemNode {
+                id: "sys_1".into(),
+                name: "新边疆".into(),
+                x: 2000,
+                y: 1000,
+                star_class: "K".into(),
+                neighbors: vec!["sys_0".into()],
+                owner_polity: None,
+                occupied_by: None,
+                starbase_hp: 1_000_000,
+                starbase_max_hp: 1_000_000,
+                is_chokepoint: true,
+                is_contested_frontier: true,
+                engagement_width: 16,
+                blockaded_days: 0,
+                planet_ids: vec!["pl_1".into()],
+                surveyed_by: BTreeSet::new(),
+            },
+        );
+        planets.insert(
+            "pl_0".into(),
+            PlanetNode {
+                id: "pl_0".into(),
+                system_id: "sys_0".into(),
+                name: "天枢主星".into(),
+                planet_class: "continental".into(),
+                habitable: true,
+                stage: ColonizationStage::Operational,
+                owner_polity: Some("emp_0".into()),
+                population: 2_000,
+                infra_score_bp: 10_000,
+                stability_bp: 8_000,
+                happiness_bp: 7_500,
+                crime_bp: 200,
+                deposits: Vec::new(),
+            },
+        );
+        planets.insert(
+            "pl_1".into(),
+            PlanetNode {
+                id: "pl_1".into(),
+                system_id: "sys_1".into(),
+                name: "边疆宜居星".into(),
+                planet_class: "ocean".into(),
+                habitable: true,
+                stage: ColonizationStage::Unexplored,
+                owner_polity: None,
+                population: 0,
+                infra_score_bp: 10_000,
+                stability_bp: 7_500,
+                happiness_bp: 7_500,
+                crime_bp: 200,
+                deposits: Vec::new(),
+            },
+        );
+
+        let mut ledger = Ledger::new();
+        ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Polity("emp_0".into()),
+                Milli::from_int(5_000),
+                "genesis",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Corp("corp_0".into()),
+                Milli::from_int(4_000),
+                "genesis",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+
+        let mut polities = BTreeMap::new();
+        let mut pools = BTreeMap::new();
+        pools.insert(
+            "pl_0".into(),
+            PlanetPopPool {
+                civilian_persons: 20_000,
+                naval_reserve_persons: 200,
+                ..Default::default()
+            },
+        );
+        polities.insert(
+            "emp_0".into(),
+            PolityState {
+                id: "emp_0".into(),
+                name: "天枢帝国".into(),
+                color: "#d4a84f".into(),
+                is_player_lord: true,
+                controller: ControllerKind::Ai {
+                    profile: "balanced".into(),
+                },
+                capital_system_id: "sys_0".into(),
+                capital_planet_id: "pl_0".into(),
+                war_bonds_issued: Milli::ZERO,
+                war_bond_cap: Milli::from_int(8_000),
+                fiscal: Vic3FiscalPolicy::default(),
+                diplomacy: BTreeMap::new(),
+                pop_pools: pools,
+                fleets: BTreeMap::new(),
+                last_monthly_tax_revenue: Milli::from_int(600),
+                last_monthly_tariff_revenue: Milli::ZERO,
+                last_monthly_expense: Milli::from_int(250),
+                capital_occupied_months: 0,
+                insolvent_months: 0,
+                defeated: false,
+            },
+        );
+
+        let specs = compute_frozen_blueprint_specs(HullClass::Corvette, 1, 1, 1, 0, "proc_standard");
+        let mut blueprints = BTreeMap::new();
+        blueprints.insert(
+            "bp_corv".into(),
+            BlueprintV2 {
+                id: "bp_corv".into(),
+                owner_corp: "corp_0".into(),
+                name: "天隼护卫舰".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 0,
+                process_id: "proc_standard".into(),
+                specs: specs.clone(),
+                built_count: 0,
+                created_day: 0,
+            },
+        );
+
+        let mut corps = BTreeMap::new();
+        corps.insert(
+            "corp_0".into(),
+            CorpState {
+                id: "corp_0".into(),
+                name: "星铸重工".into(),
+                host_polity_id: "emp_0".into(),
+                hq_system_id: "sys_0".into(),
+                controller: ControllerKind::Ai {
+                    profile: "balanced".into(),
+                },
+                shipyard_bays: 2,
+                labor_per_day_per_bay: 40,
+                rd_team_capacity: 2,
+                rd_projects: Vec::new(),
+                unlocked_tags: BTreeSet::new(),
+                blueprints,
+                factory_jobs: Vec::new(),
+                shipyard_jobs: Vec::new(),
+                monthly_revenue_acc: Milli::ZERO,
+                monthly_state_rev_acc: Milli::ZERO,
+                monthly_cogs_acc: Milli::ZERO,
+                monthly_rd_acc: Milli::ZERO,
+                rd_carryforward: Milli::ZERO,
+                capex_depreciation: Vec::new(),
+                dividend_payable: Milli::ZERO,
+                wages_payable: Milli::ZERO,
+                distress_months: 0,
+                receivership_active: false,
+                matching_suspended_until_month: 0,
+                filings: Vec::new(),
+                total_deliveries: 0,
+                cumulative_profit: Milli::ZERO,
+            },
+        );
+
+        let mut contracts = ContractBook::default();
+        contracts.tenders.insert(
+            "rfq_1".into(),
+            RfqTender {
+                id: "rfq_1".into(),
+                buyer_polity: "emp_0".into(),
+                title: "边防护卫舰招标".into(),
+                spec: RfqSpec {
+                    hull_class: HullClass::Corvette,
+                    quantity: 2,
+                    min_armor_milli: specs.armor_milli / 2,
+                    min_firepower_milli: specs.firepower_milli / 2,
+                    min_delta_v_milli: specs.delta_v_milli / 2,
+                    max_crew_nominal: specs.crew_nominal,
+                    deadline_day: 90,
+                    price_cap_per_ship: specs.estimated_cost.mul_bp(14_000),
+                },
+                created_day: 0,
+                matching_deadline_day: 3,
+                corp_quote_unit_price: None,
+                corp_quote_blueprint_id: None,
+                npc_anchor: NpcShipyardQuote {
+                    npc_id: "npc_1".into(),
+                    npc_name: "通用船厂".into(),
+                    unit_price: specs.estimated_cost.mul_bp(13_000),
+                    delivery_days_per_ship: 20,
+                    specs,
+                },
+                is_requisition: false,
+                status: RfqStatus::Open,
+            },
+        );
+
+        let mut governance = GovernanceBook::default();
+        governance.planets.insert(
+            "pl_0".into(),
+            PlanetGovRecord {
+                planet_id: "pl_0".into(),
+                governance: PlanetGovernance::Vacancy { since_month: 0 },
+                cached_hops: 0,
+                effective_hops: 0,
+                blockade_hysteresis_months: 0,
+                turnover_penalty_months: 0,
+                kickback_refused_months: 0,
+                last_tax_gross: Milli::ZERO,
+                last_tax_remitted: Milli::ZERO,
+                last_admin_cost: Milli::ZERO,
+            },
+        );
+        governance.candidates.push(GovCandidate {
+            id: "cand_1".into(),
+            name: "严明远".into(),
+            ability_bp: 8_400,
+            greed_bp: 1_000,
+            trait_hint: "清廉".into(),
+            expected_salary: Milli::from_int(25),
+        });
+
+        let mut dom_book = MarketBook::default();
+        let mut intl_book = MarketBook::default();
+        for (res, p) in [("minerals", 2), ("energy", 2), ("alloys", 5)] {
+            dom_book.prices.insert(res.into(), Milli::from_int(p));
+            intl_book.prices.insert(res.into(), Milli::from_int(p));
+            intl_book.base_prices.insert(res.into(), Milli::from_int(p));
+        }
+        let mut markets = DualMarketState::default();
+        markets.domestic.insert("emp_0".into(), dom_book);
+        markets.international = intl_book;
+
+        WorldV2 {
+            schema_version: V2_SCHEMA_VERSION,
+            room_id: "ai_test".into(),
+            map_seed: "seed".into(),
+            rng_secret: "secret".into(),
+            ids: IdAllocator::new(),
+            clock: SimClock {
+                day: 12 * DAYS_PER_MONTH_V2,
+                start_year: 2200,
+            },
+            player_polity_id: "emp_0".into(),
+            player_corp_id: "corp_0".into(),
+            galaxy: GalaxyState {
+                systems,
+                planets,
+                deposits: BTreeMap::new(),
+                report: MapGenReport {
+                    gen_version: 1,
+                    map_seed: "seed".into(),
+                    map_hash: "h".into(),
+                    system_count: 2,
+                    empire_count: 1,
+                    attempts: 1,
+                    used_fallback: false,
+                    intersections: 0,
+                    connected: true,
+                    gini_bp: 0,
+                    max_per_res_spread_bp: 0,
+                    chokepoint_count: 1,
+                    min_capital_hops: 0,
+                },
+            },
+            ledger,
+            assets: AssetRegistry::default(),
+            polities,
+            corps,
+            charter: ImperialCharter::default(),
+            governance,
+            contracts,
+            markets,
+            battles: Vec::new(),
+            battle_reports: Vec::new(),
+            logs: Vec::new(),
+            rules_cfg: V2RulesConfig::default(),
+            last_applied_seq: 0,
+            game_over_reason: None,
+            daily_lua_calls: 0,
+            total_months_settled: 12,
+        }
+    }
+
+    #[test]
+    fn daily_and_monthly_parallel_ai_emit_valid_deterministic_commands() {
+        let mut w = make_ai_world();
+        // Set tender matching deadline to cover day 360.
+        w.contracts.tenders.get_mut("rfq_1").unwrap().matching_deadline_day = w.clock.day + 3;
+
+        let daily1 = react_daily(&w);
+        let daily2 = react_daily(&w);
+        assert_eq!(
+            serde_json::to_string(&daily1).unwrap(),
+            serde_json::to_string(&daily2).unwrap()
+        );
+        // Must auto-quote RFQ and appoint governor to vacant planet!
+        assert!(daily1
+            .iter()
+            .any(|(_, c)| matches!(c, SeatCommand::SubmitRfqQuote { .. })));
+        assert!(daily1
+            .iter()
+            .any(|(_, c)| matches!(c, SeatCommand::AppointGovernor { .. })));
+        for (seat, cmd) in &daily1 {
+            assert!(cmd.allowed_for(seat));
+        }
+
+        let weights = V2AiWeights::default();
+        let monthly1 = plan_month_ai(&w, &weights);
+        let monthly2 = plan_month_ai(&w, &weights);
+        assert_eq!(
+            serde_json::to_string(&monthly1).unwrap(),
+            serde_json::to_string(&monthly2).unwrap()
+        );
+        // Must claim adjacent neutral system and save missing cruiser blueprint!
+        assert!(monthly1
+            .iter()
+            .any(|(_, c)| matches!(c, SeatCommand::ClaimSystem { .. })));
+        assert!(monthly1
+            .iter()
+            .any(|(_, c)| matches!(c, SeatCommand::SaveBlueprint { hull_class: HullClass::Cruiser, .. })));
+        for (seat, cmd) in &monthly1 {
+            assert!(cmd.allowed_for(seat));
+        }
+    }
+}

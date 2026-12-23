@@ -5,6 +5,7 @@ import { createEcosystemController } from './ecosystem.js';
 import { createMacroEconomyController } from './macro_economy.js';
 import { createTutorialController } from './tutorial.js';
 import { iconSvg, hydrateStaticIcons } from './icons.js';
+import { initV2App } from './v2_client.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,6 +43,31 @@ let shipCtrl = null;
 let ecoCtrl = null;
 let macroCtrl = null;
 let tutorialCtrl = null;
+let v2Ctrl = null;
+
+function enterV2Mode() {
+  pauseClock();
+  const mount = $('v2AppMount');
+  const classicHeader = document.querySelector('header.hud-top');
+  const classicShell = $('appShell');
+  if (classicHeader) classicHeader.hidden = true;
+  if (classicShell) classicShell.hidden = true;
+  if (mount) {
+    mount.hidden = false;
+    if (!v2Ctrl) {
+      v2Ctrl = initV2App(mount, {
+        onReturnClassic: () => {
+          mount.hidden = true;
+          delete document.documentElement.dataset.role;
+          if (classicHeader) classicHeader.hidden = false;
+          if (classicShell) classicShell.hidden = false;
+        },
+      });
+    } else {
+      v2Ctrl.openLobby();
+    }
+  }
+}
 
 // Stellaris-style continuous daily clock state (persists speed across auto-pauses & reloads)
 function readInitialClockSpeed() {
@@ -1650,8 +1676,15 @@ async function boot() {
   });
   hydrateStaticIcons();
   bindEvents();
+  $('openV2ModeBtn')?.addEventListener('click', () => enterV2Mode());
+  $('lobbyEnterV2Btn')?.addEventListener('click', () => enterV2Mode());
   syncSpeedButtons();
   shipCtrl.bind();
+  const urlParams = new URLSearchParams(window.location.search);
+  if (urlParams.has('v2room') || urlParams.get('mode') === 'v2') {
+    enterV2Mode();
+    return;
+  }
   await runBusy(async () => {
     const [info, cat, saveRes] = await Promise.all([
       rpc('system.info'),

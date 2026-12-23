@@ -1,0 +1,39 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-23T11:28:28.284108+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/two-player-asymmetric/tri-party/ck_addendum/01_draft_codex.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 107.26,
+      "output_bytes": 14506,
+      "stderr_tail": "续补任总督完成6次届满；零重复追缴、零人口超占、零无偿资产生成 |\n| Phase 2，接入现有 Phase 3 | 抗税、最后通牒、平叛、双人视图、同规则AI | 30/64/128星系各100种子运行120月，零崩溃、零账差、零失主资产；治理月结P95额外耗时≤原月结15% |\n\n另设**平衡验收**，独立于正确性验收。使用同地图、同税基、同公司供货策略的配对实验：\n\n- 标准近郊 \\(d=1\\) 直辖首年净收入最高，远郊 \\(d≥5\\) 至少一种代理模式比直辖高30%标准应征税额。\n- 供货充分且无战争时，贵族星第60月实际税基中位数比总督星高15%–35%。\n- 无干预且具备采购条件的贵族，在120个月内发生至少一次最后通牒的比例为35%–65%；正常治理AI下同时叛乱星球占比P95低于15%。\n- 同一贵族危机分别运行公司接受军购、拒绝军购两个分支，必须观察到实际托管余额、交付资产、战力或平叛时间差异。\n- 60、120、300月三个局长分别进行策略对照，任何单一治理模式均不得在全部距离、资源等级与局长组合中同时支配财政收入、税基增长和政治安全。\n\n**最终验收重点**是能否产生可预见、可干预且有真实财政代价的政治选择。领主今日授权地方积累的资本，未来既可能成为公司最大的订单来源，也可能成为中央必须向公司采购武器才能解决的军事威胁。\ntokens used\n20,301\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-23T11:29:10.308518+00:00",
+      "party": "claude",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/two-player-asymmetric/tri-party/ck_addendum/01_draft_claude.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "fable",
+      "canonical_model": "claude-fable-5-2",
+      "effort": "medium",
+      "duration_sec": 149.91,
+      "output_bytes": 11723,
+      "stderr_tail": "",
+      "meta": {
+        "cost_usd": 0.627672,
+        "duration_api_ms": 148002,
+        "is_error": false
+      },
+      "attempts": 1
+    }
+  ]
+}

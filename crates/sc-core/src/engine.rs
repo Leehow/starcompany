@@ -156,6 +156,7 @@ pub fn new_game_with_world_pack(
         last_ledger: None,
         recent_reports: Vec::new(),
         last_ai_decision: None,
+        cached_monthly_mods: None,
     };
 
     refresh(&mut state, rules, hooks)?;
@@ -169,7 +170,23 @@ pub fn refresh(
 ) -> Result<(), CoreError> {
     recompute_rd_capacity_and_modifiers(state, rules);
     let mods = hooks.compute_modifiers(state)?;
+    state.cached_monthly_mods = Some(mods.clone());
+    refresh_with_mods(state, rules, &mods);
+    Ok(())
+}
 
+/// Pure-Rust forecast refresh using cached monthly Lua modifiers (strictly 0 Lua calls mid-month).
+pub fn refresh_cached(state: &mut WorldState, rules: &GameRules) {
+    recompute_rd_capacity_and_modifiers(state, rules);
+    let mods = state.cached_monthly_mods.clone().unwrap_or_default();
+    refresh_with_mods(state, rules, &mods);
+}
+
+fn refresh_with_mods(
+    state: &mut WorldState,
+    rules: &GameRules,
+    mods: &crate::hooks::ScriptModifiers,
+) {
     // Allow Lua to customize market buy spread.
     if let Some(spread) = mods.market_buy_spread {
         for res in &rules.resources {
@@ -181,10 +198,9 @@ pub fn refresh(
         }
     }
 
-    let forecast = economy::forecast(state, rules, &mods);
+    let forecast = economy::forecast(state, rules, mods);
     state.forecast = Some(forecast);
     refresh_task_previews(state, rules);
-    Ok(())
 }
 
 fn recompute_rd_capacity_and_modifiers(state: &mut WorldState, rules: &GameRules) {
@@ -1474,12 +1490,16 @@ pub fn apply_action(
             }
 
             let resources_changed = next.resources != before;
-            // Pure mid-month daily progress ticks require zero Lua calls!
-            need_refresh = months_settled > 0
-                || any_delivered
-                || resources_changed
-                || !next.events.pending.is_empty()
-                || next.forecast.is_none();
+            // Pure mid-month daily progress ticks require ZERO Lua calls:
+            // only invoke Lua `refresh()` if a month settled or cached mods are absent;
+            // mid-month deliveries / resource shifts refresh forecast from cached monthly modifiers.
+            let need_cached_only = months_settled == 0
+                && next.cached_monthly_mods.is_some()
+                && (any_delivered || resources_changed || !next.events.pending.is_empty() || next.forecast.is_none());
+            need_refresh = months_settled > 0 || next.cached_monthly_mods.is_none();
+            if need_cached_only {
+                refresh_cached(&mut next, rules);
+            }
 
             // Record StepSummary only when notable milestones occurred so 1-day ticks stay tidy.
             if months_settled > 0 || any_delivered || !next.events.pending.is_empty() || !notes.is_empty() {

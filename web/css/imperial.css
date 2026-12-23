@@ -1,0 +1,1293 @@
+/* ============================================================================
+ * StarCompany V2 · Dual-Genre Asymmetric UI Stylesheet
+ * ----------------------------------------------------------------------------
+ * Genre A (`:root[data-role="lord"]`):
+ *   Imperial Political Grand Strategy (CK3 × Victoria 3 × Stellaris)
+ *   Obsidian-plum velvet, antique gold filigree, burnished brass double borders,
+ *   imperial crimson wax seals, classical serif display typography.
+ *
+ * Genre B (`:root[data-role="corp"]`):
+ *   Precision Interstellar Industrial Tycoon (Anno 1800 × IXION × Factorio)
+ *   Obsidian steel + blueprint grid overlay, precision cyan & industrial amber
+ *   instrumentation, tabular monospace telemetry, orbital drydock backdrops.
+ * ============================================================================ */
+
+:root {
+  --v2-serif: "Cinzel", "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  --v2-sans: "Inter", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --v2-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Default (Lobby / Neutral) Tokens */
+  --v2-bg: #080910;
+  --v2-bg-elev: #10131e;
+  --v2-card: #131724;
+  --v2-card-hi: #1a2133;
+  --v2-border: rgba(164, 184, 210, 0.18);
+  --v2-border-strong: rgba(164, 184, 210, 0.34);
+  --v2-ink: #eef2f8;
+  --v2-muted: #9aa7bc;
+  --v2-primary: #d4a84f;
+  --v2-primary-rgb: 212, 168, 79;
+  --v2-secondary: #38bdf8;
+  --v2-secondary-rgb: 56, 189, 248;
+  --v2-good: #34d399;
+  --v2-warn: #f59e0b;
+  --v2-danger: #ef4444;
+  --v2-crimson: #b91c1c;
+  --v2-radius: 10px;
+  --v2-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+}
+
+/* ==================== ROLE THEME 1: SPACE LORD (IMPERIAL) ==================== */
+:root[data-role="lord"] {
+  --v2-bg: #0d0914;
+  --v2-bg-elev: #150f20;
+  --v2-card: #171121;
+  --v2-card-hi: #1f172c;
+  --v2-border: rgba(212, 168, 79, 0.30);
+  --v2-border-strong: rgba(212, 168, 79, 0.58);
+  --v2-brass: #9e7731;
+  --v2-gold: #d4a84f;
+  --v2-gold-hi: #f2cf7e;
+  --v2-ink: #f6efe0;
+  --v2-muted: #b6a594;
+  --v2-primary: #d4a84f;
+  --v2-primary-rgb: 212, 168, 79;
+  --v2-secondary: #c084fc;
+  --v2-secondary-rgb: 192, 132, 252;
+  --v2-good: #4ade80;
+  --v2-warn: #f59e0b;
+  --v2-danger: #ef4444;
+  --v2-crimson: #b91c1c;
+  --v2-radius: 8px;
+}
+
+/* ==================== ROLE THEME 2: MEGACORP (INDUSTRIAL) ==================== */
+:root[data-role="corp"] {
+  --v2-bg: #060b12;
+  --v2-bg-elev: #0a121c;
+  --v2-card: #0d1723;
+  --v2-card-hi: #132132;
+  --v2-border: rgba(56, 189, 248, 0.22);
+  --v2-border-strong: rgba(56, 189, 248, 0.48);
+  --v2-ink: #e8f3fc;
+  --v2-muted: #8ca6be;
+  --v2-primary: #38bdf8;
+  --v2-primary-rgb: 56, 189, 248;
+  --v2-secondary: #f59e0b;
+  --v2-secondary-rgb: 245, 158, 11;
+  --v2-good: #34d399;
+  --v2-warn: #f59e0b;
+  --v2-danger: #f87171;
+  --v2-crimson: #dc2626;
+  --v2-radius: 6px;
+}
+
+/* ==================== ROOT SHELL & ATMOSPHERIC BACKGROUNDS ==================== */
+.v2-root {
+  min-height: 100dvh;
+  color: var(--v2-ink);
+  font-family: var(--v2-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  background-color: var(--v2-bg);
+  position: relative;
+  overflow-x: hidden;
+}
+
+:root[data-role="lord"] .v2-root {
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -8%, rgba(212, 168, 79, 0.16), transparent 62%),
+    radial-gradient(ellipse 55% 45% at 92% 95%, rgba(185, 28, 28, 0.12), transparent 58%),
+    radial-gradient(ellipse 50% 40% at 8% 82%, rgba(126, 34, 206, 0.10), transparent 55%),
+    repeating-linear-gradient(135deg, rgba(212, 168, 79, 0.018) 0 1px, transparent 1px 22px);
+}
+
+:root[data-role="corp"] .v2-root {
+  background-image:
+    radial-gradient(ellipse 75% 42% at 22% -10%, rgba(56, 189, 248, 0.14), transparent 58%),
+    radial-gradient(ellipse 50% 40% at 88% 100%, rgba(245, 158, 11, 0.09), transparent 54%),
+    linear-gradient(rgba(56, 189, 248, 0.036) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.036) 1px, transparent 1px);
+  background-size: auto, auto, 28px 28px, 28px 28px;
+}
+
+.v2-root * { box-sizing: border-box; }
+.v2-mono { font-family: var(--v2-mono); font-variant-numeric: tabular-nums; }
+.v2-serif { font-family: var(--v2-serif); letter-spacing: 0.04em; }
+.v2-muted { color: var(--v2-muted); }
+.v2-good { color: var(--v2-good); }
+.v2-warn { color: var(--v2-warn); }
+.v2-danger { color: var(--v2-danger); }
+.v2-gold { color: #f2cf7e; }
+.v2-cyan { color: #38bdf8; }
+
+/* ==================== SHARED FORM CONTROLS & BUTTONS ==================== */
+.v2-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--v2-radius);
+  border: 1px solid var(--v2-border-strong);
+  background: var(--v2-card-hi);
+  color: var(--v2-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  white-space: nowrap;
+}
+.v2-btn:hover:not(:disabled) {
+  border-color: var(--v2-primary);
+  box-shadow: 0 0 0 1px rgba(var(--v2-primary-rgb), 0.25);
+  transform: translateY(-1px);
+}
+.v2-btn:active:not(:disabled) { transform: translateY(0); }
+.v2-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.v2-btn-sm { padding: 4px 9px; font-size: 11.5px; }
+.v2-btn-lg { padding: 10px 18px; font-size: 14px; }
+
+.v2-btn-primary {
+  background: linear-gradient(135deg, rgba(var(--v2-primary-rgb), 0.92), rgba(var(--v2-primary-rgb), 0.72));
+  color: #09080c;
+  border-color: rgba(var(--v2-primary-rgb), 0.95);
+  font-weight: 700;
+}
+:root[data-role="lord"] .v2-btn-primary {
+  background: linear-gradient(180deg, #e7c068 0%, #b88832 100%);
+  color: #160e05;
+  border-color: #f6dc9b;
+  box-shadow: inset 0 1px 0 rgba(255, 248, 220, 0.55), 0 4px 14px rgba(180, 128, 36, 0.32);
+}
+:root[data-role="corp"] .v2-btn-primary {
+  background: linear-gradient(180deg, #38bdf8 0%, #0284c7 100%);
+  color: #03101a;
+  border-color: #7dd3fc;
+  box-shadow: 0 4px 14px rgba(56, 189, 248, 0.28);
+}
+
+.v2-btn-amber {
+  background: linear-gradient(180deg, #fbbf24 0%, #d97706 100%);
+  color: #180e02;
+  border-color: #fde68a;
+  font-weight: 700;
+}
+.v2-btn-danger {
+  background: linear-gradient(180deg, #b91c1c 0%, #7f1d1d 100%);
+  color: #fef2f2;
+  border-color: rgba(248, 113, 113, 0.6);
+}
+.v2-btn-good {
+  background: linear-gradient(180deg, #10b981 0%, #047857 100%);
+  color: #ecfdf5;
+  border-color: rgba(110, 231, 183, 0.55);
+}
+.v2-btn-ghost {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--v2-border);
+  color: var(--v2-muted);
+}
+.v2-btn-ghost:hover:not(:disabled) { color: var(--v2-ink); }
+
+.v2-input,
+.v2-select {
+  background: rgba(5, 7, 13, 0.72);
+  border: 1px solid var(--v2-border-strong);
+  border-radius: var(--v2-radius);
+  color: var(--v2-ink);
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  min-width: 0;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.v2-input:focus,
+.v2-select:focus {
+  border-color: var(--v2-primary);
+  box-shadow: 0 0 0 2px rgba(var(--v2-primary-rgb), 0.2);
+}
+.v2-range {
+  width: 100%;
+  accent-color: var(--v2-primary);
+  cursor: pointer;
+}
+
+/* ==================== V2 TWO-PLAYER LOBBY ==================== */
+.v2-lobby {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 20px 22px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.v2-lobby-hero {
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
+  min-height: 220px;
+  border: 1px solid rgba(212, 168, 79, 0.34);
+  box-shadow: var(--v2-shadow);
+  display: flex;
+  align-items: flex-end;
+  padding: 26px 30px;
+}
+.v2-lobby-hero-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: brightness(0.45) saturate(1.15);
+}
+.v2-lobby-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgba(13, 9, 20, 0.92) 0%, rgba(10, 12, 22, 0.65) 50%, rgba(6, 11, 18, 0.92) 100%),
+    linear-gradient(180deg, rgba(8, 9, 16, 0.15) 0%, rgba(8, 9, 16, 0.92) 100%);
+}
+.v2-lobby-hero-inner {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.v2-lobby-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--v2-mono);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #f2cf7e;
+  margin-bottom: 6px;
+}
+.v2-lobby-hero h1 {
+  font-family: var(--v2-serif);
+  font-size: 30px;
+  font-weight: 700;
+  margin: 0 0 6px;
+  background: linear-gradient(90deg, #fae2a8 0%, #ffffff 48%, #7dd3fc 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.v2-lobby-hero p {
+  max-width: 720px;
+  color: #cbd5e1;
+  font-size: 13.5px;
+  margin: 0;
+}
+
+/* Role Comparison Showcase */
+.v2-role-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.v2-role-card {
+  position: relative;
+  border-radius: 14px;
+  padding: 20px 22px;
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+  overflow: hidden;
+}
+.v2-role-card:hover { transform: translateY(-2px); }
+
+.v2-role-card--lord {
+  background:
+    radial-gradient(circle at 90% 10%, rgba(212, 168, 79, 0.18), transparent 48%),
+    linear-gradient(145deg, #1a1126 0%, #110b1b 100%);
+  border: 1px solid rgba(212, 168, 79, 0.44);
+  box-shadow: inset 0 0 0 3px #120c1b, inset 0 0 0 4px rgba(158, 119, 49, 0.28), 0 12px 28px rgba(0, 0, 0, 0.48);
+}
+.v2-role-card--lord.is-selected {
+  border-color: #f4d382;
+  box-shadow: inset 0 0 0 3px #120c1b, inset 0 0 0 4px rgba(242, 207, 126, 0.52), 0 0 28px rgba(212, 168, 79, 0.28);
+}
+.v2-role-card--lord h2 {
+  font-family: var(--v2-serif);
+  color: #f4d382;
+  font-size: 20px;
+  margin: 0;
+}
+
+.v2-role-card--corp {
+  background:
+    radial-gradient(circle at 90% 10%, rgba(56, 189, 248, 0.18), transparent 48%),
+    linear-gradient(rgba(56, 189, 248, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.04) 1px, transparent 1px),
+    linear-gradient(145deg, #0b1623 0%, #070e17 100%);
+  background-size: auto, 22px 22px, 22px 22px, auto;
+  border: 1px solid rgba(56, 189, 248, 0.40);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+}
+.v2-role-card--corp.is-selected {
+  border-color: #7dd3fc;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45), 0 0 28px rgba(56, 189, 248, 0.26);
+}
+.v2-role-card--corp h2 {
+  font-family: var(--v2-mono);
+  color: #7dd3fc;
+  font-size: 19px;
+  margin: 0;
+}
+
+.v2-role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.v2-role-title-wrap { display: flex; align-items: center; gap: 12px; }
+.v2-role-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  letter-spacing: 0.06em;
+}
+.v2-role-card--lord .v2-role-badge {
+  background: rgba(185, 28, 28, 0.35);
+  border: 1px solid rgba(212, 168, 79, 0.6);
+  color: #fde68a;
+}
+.v2-role-card--corp .v2-role-badge {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+  font-family: var(--v2-mono);
+}
+.v2-role-bullets {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 14px;
+  font-size: 12.5px;
+  color: #d6deeb;
+}
+.v2-role-bullets li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+/* Lobby Config & Rooms Grid */
+.v2-lobby-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 0.95fr;
+  gap: 18px;
+}
+.v2-lobby-panel {
+  background: linear-gradient(180deg, #131827 0%, #0d111c 100%);
+  border: 1px solid var(--v2-border);
+  border-radius: 14px;
+  padding: 18px 20px;
+  box-shadow: var(--v2-shadow);
+}
+.v2-lobby-panel h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.v2-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 14px;
+}
+.v2-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.v2-field label {
+  font-size: 11.5px;
+  color: var(--v2-muted);
+  font-weight: 600;
+}
+.v2-seg {
+  display: inline-flex;
+  border-radius: var(--v2-radius);
+  overflow: hidden;
+  border: 1px solid var(--v2-border-strong);
+  background: rgba(5, 7, 13, 0.65);
+}
+.v2-seg button {
+  flex: 1;
+  border: 0;
+  border-right: 1px solid var(--v2-border);
+  background: transparent;
+  color: var(--v2-muted);
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.v2-seg button:last-child { border-right: 0; }
+.v2-seg button.is-active {
+  background: rgba(var(--v2-primary-rgb), 0.22);
+  color: var(--v2-ink);
+  box-shadow: inset 0 -2px 0 var(--v2-primary);
+}
+.v2-room-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 410px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.v2-room-item {
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--v2-border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v2-room-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.v2-invite-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 15px;
+  border-radius: 10px;
+  background: linear-gradient(90deg, rgba(212, 168, 79, 0.14), rgba(56, 189, 248, 0.14));
+  border: 1px solid rgba(212, 168, 79, 0.36);
+}
+.v2-map-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* ==================== IN-GAME WORKSPACE: TOP HUD + SLIM DOCK ==================== */
+.v2-hud {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  min-height: 58px;
+  padding: 6px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--v2-border-strong);
+}
+:root[data-role="lord"] .v2-hud {
+  background: linear-gradient(180deg, rgba(26, 17, 38, 0.96) 0%, rgba(15, 10, 23, 0.94) 100%);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.55), inset 0 -1px 0 rgba(212, 168, 79, 0.35);
+}
+:root[data-role="corp"] .v2-hud {
+  background: linear-gradient(180deg, rgba(11, 20, 31, 0.96) 0%, rgba(7, 13, 21, 0.94) 100%);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5), inset 0 -1px 0 rgba(56, 189, 248, 0.32);
+}
+
+.v2-hud-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.v2-emblem-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+:root[data-role="lord"] .v2-emblem-badge {
+  background: radial-gradient(circle at 30% 25%, #3d2246, #180c21);
+  border: 1.5px solid #d4a84f;
+  box-shadow: 0 0 12px rgba(212, 168, 79, 0.28);
+  color: #f5d482;
+}
+:root[data-role="corp"] .v2-emblem-badge {
+  background: linear-gradient(135deg, #0d2638, #071420);
+  border: 1.5px solid #38bdf8;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+  color: #7dd3fc;
+}
+
+.v2-hud-title-col { display: flex; flex-direction: column; min-width: 0; }
+.v2-hud-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root[data-role="lord"] .v2-hud-name { font-family: var(--v2-serif); color: #f6dc9b; }
+:root[data-role="corp"] .v2-hud-name { font-family: var(--v2-mono); color: #e0f2fe; }
+.v2-hud-sub {
+  font-size: 11px;
+  color: var(--v2-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v2-hud-kpis {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.v2-kpi-chip {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--v2-border);
+  min-width: 82px;
+}
+.v2-kpi-chip span { font-size: 10px; color: var(--v2-muted); line-height: 1.2; }
+.v2-kpi-chip strong {
+  font-family: var(--v2-mono);
+  font-size: 13px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-hud-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.v2-clock-cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--v2-border-strong);
+  background: rgba(0, 0, 0, 0.32);
+}
+.v2-clock-date-box {
+  display: flex;
+  flex-direction: column;
+  min-width: 96px;
+  padding-right: 4px;
+}
+.v2-clock-date {
+  font-family: var(--v2-mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.v2-clock-track {
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  margin-top: 3px;
+}
+.v2-clock-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--v2-primary), var(--v2-secondary));
+  transition: width 0.2s ease;
+}
+
+.v2-ws-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  display: inline-block;
+}
+.v2-ws-dot.is-open { background: #34d399; box-shadow: 0 0 8px #34d399; }
+.v2-ws-dot.is-warn { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+.v2-ws-dot.is-err { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+
+/* Workspace Body */
+.v2-shell {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr);
+  min-height: calc(100dvh - 58px);
+}
+.v2-dock {
+  position: sticky;
+  top: 58px;
+  height: calc(100dvh - 58px);
+  padding: 12px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-right: 1px solid var(--v2-border-strong);
+  z-index: 40;
+}
+:root[data-role="lord"] .v2-dock {
+  background: linear-gradient(180deg, #160e22 0%, #0e0917 100%);
+  box-shadow: inset -1px 0 0 rgba(212, 168, 79, 0.24);
+}
+:root[data-role="corp"] .v2-dock {
+  background: linear-gradient(180deg, #0b1420 0%, #060b12 100%);
+  box-shadow: inset -1px 0 0 rgba(56, 189, 248, 0.2);
+}
+
+.v2-dock-btn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 10px 4px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--v2-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  transition: all 0.16s ease;
+}
+.v2-dock-btn:hover {
+  color: var(--v2-ink);
+  background: rgba(var(--v2-primary-rgb), 0.08);
+  border-color: var(--v2-border);
+}
+.v2-dock-btn.is-active {
+  color: var(--v2-ink);
+  background: rgba(var(--v2-primary-rgb), 0.16);
+  border-color: var(--v2-primary);
+  box-shadow: 0 0 16px rgba(var(--v2-primary-rgb), 0.18);
+}
+.v2-dock-btn.is-active::before {
+  content: "";
+  position: absolute;
+  left: -7px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 4px 4px 0;
+  background: var(--v2-primary);
+}
+.v2-dock-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--v2-crimson);
+  color: #fff;
+  font-family: var(--v2-mono);
+  font-size: 10px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.v2-stage {
+  padding: 16px 20px 36px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ==================== IMPERIAL vs INDUSTRIAL CARD SIGNATURES ==================== */
+.v2-card {
+  background: var(--v2-card);
+  border: 1px solid var(--v2-border);
+  border-radius: var(--v2-radius);
+  padding: 15px 17px;
+  position: relative;
+  box-shadow: var(--v2-shadow);
+}
+
+/* Lord Imperial Double-Gilded Filigree Card */
+:root[data-role="lord"] .v2-card {
+  background: linear-gradient(180deg, rgba(31, 23, 44, 0.94) 0%, rgba(21, 15, 32, 0.97) 100%);
+  border: 1px solid rgba(212, 168, 79, 0.38);
+  box-shadow:
+    inset 0 0 0 3px #120c1b,
+    inset 0 0 0 4px rgba(158, 119, 49, 0.24),
+    0 12px 30px rgba(0, 0, 0, 0.5);
+}
+:root[data-role="lord"] .v2-card-title {
+  font-family: var(--v2-serif);
+  color: #f3d284;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 9px;
+  margin: 0 0 12px;
+  border-bottom: 1px solid rgba(212, 168, 79, 0.24);
+}
+
+/* Corp Precision Engineering Card */
+:root[data-role="corp"] .v2-card {
+  background: linear-gradient(180deg, rgba(15, 26, 39, 0.95) 0%, rgba(10, 18, 28, 0.98) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(125, 211, 252, 0.10);
+}
+:root[data-role="corp"] .v2-card-title {
+  font-family: var(--v2-mono);
+  color: #7dd3fc;
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin: 0 0 12px;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.18);
+}
+
+/* Banners & Hero Strips */
+.v2-section-banner {
+  position: relative;
+  border-radius: var(--v2-radius);
+  overflow: hidden;
+  padding: 16px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  border: 1px solid var(--v2-border-strong);
+}
+:root[data-role="lord"] .v2-section-banner {
+  background:
+    radial-gradient(ellipse at 12% 50%, rgba(185, 28, 28, 0.22), transparent 55%),
+    radial-gradient(ellipse at 85% 20%, rgba(212, 168, 79, 0.18), transparent 55%),
+    linear-gradient(135deg, #1d132b 0%, #120b1b 100%);
+}
+:root[data-role="corp"] .v2-section-banner {
+  background:
+    radial-gradient(ellipse at 14% 50%, rgba(56, 189, 248, 0.18), transparent 55%),
+    radial-gradient(ellipse at 88% 25%, rgba(245, 158, 11, 0.14), transparent 50%),
+    linear-gradient(135deg, #0d1a29 0%, #07101a 100%);
+}
+.v2-section-banner h2 {
+  margin: 0 0 3px;
+  font-size: 18px;
+}
+:root[data-role="lord"] .v2-section-banner h2 { font-family: var(--v2-serif); color: #f6dc9b; }
+:root[data-role="corp"] .v2-section-banner h2 { font-family: var(--v2-mono); color: #e0f2fe; }
+.v2-section-banner p { margin: 0; font-size: 12.5px; color: var(--v2-muted); }
+
+/* Photographic Industrial Stage Backdrops (Corp Shipyard & Blueprint Hangar) */
+.v2-photo-stage {
+  position: relative;
+  border-radius: var(--v2-radius);
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  min-height: 175px;
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+}
+.v2-photo-stage-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: brightness(0.42) contrast(1.08);
+}
+.v2-photo-stage-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, rgba(6, 11, 18, 0.92) 0%, rgba(6, 11, 18, 0.52) 55%, rgba(6, 11, 18, 0.88) 100%);
+}
+.v2-photo-stage-body { position: relative; z-index: 2; }
+
+/* ==================== PILLS, WAX SEALS, BARS & TABLES ==================== */
+.v2-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--v2-border-strong);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--v2-ink);
+  white-space: nowrap;
+}
+.v2-pill-gold { background: rgba(212, 168, 79, 0.16); border-color: rgba(212, 168, 79, 0.55); color: #f6dc9b; }
+.v2-pill-cyan { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.52); color: #7dd3fc; }
+.v2-pill-good { background: rgba(52, 211, 153, 0.15); border-color: rgba(52, 211, 153, 0.5); color: #6ee7b7; }
+.v2-pill-warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.55); color: #fcd34d; }
+.v2-pill-danger { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.58); color: #fca5a5; }
+.v2-pill-purple { background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.55); color: #d8b4fe; }
+
+/* Crimson Imperial Wax Seal Badge */
+.v2-wax-seal {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: radial-gradient(circle at 35% 30%, #dc2626 0%, #881313 75%, #5c0c0c 100%);
+  border: 1.5px solid #f2cf7e;
+  color: #fef3c7;
+  font-family: var(--v2-serif);
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 3px 10px rgba(185, 28, 28, 0.45), inset 0 1px 0 rgba(255, 224, 178, 0.45);
+}
+
+/* Progress / Gauge Meters */
+.v2-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  position: relative;
+}
+.v2-bar-lg { height: 12px; }
+.v2-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--v2-primary), var(--v2-secondary));
+  transition: width 0.25s ease;
+}
+.v2-bar-fill.is-good { background: linear-gradient(90deg, #10b981, #34d399); }
+.v2-bar-fill.is-warn { background: linear-gradient(90deg, #d97706, #fbbf24); }
+.v2-bar-fill.is-danger { background: linear-gradient(90deg, #b91c1c, #f87171); }
+.v2-bar-fill.is-gold { background: linear-gradient(90deg, #9e7731, #f2cf7e); }
+
+/* Stacked Bar (4-Way Resource Routing & Population Conservation) */
+.v2-stacked-bar {
+  display: flex;
+  height: 14px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--v2-border-strong);
+  background: rgba(0, 0, 0, 0.35);
+}
+.v2-stacked-seg {
+  height: 100%;
+  transition: width 0.25s ease;
+}
+
+/* Grids & Layouts */
+.v2-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; }
+.v2-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.v2-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.v2-split-main { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.95fr); gap: 16px; }
+.v2-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.v2-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.v2-col { display: flex; flex-direction: column; gap: 8px; }
+
+/* Tables */
+.v2-table-wrap { overflow-x: auto; border-radius: 8px; border: 1px solid var(--v2-border); }
+.v2-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.v2-table th,
+.v2-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--v2-border);
+  vertical-align: middle;
+}
+.v2-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--v2-muted);
+  background: rgba(0, 0, 0, 0.26);
+  white-space: nowrap;
+}
+.v2-table tr:last-child td { border-bottom: 0; }
+.v2-table tbody tr:hover { background: rgba(var(--v2-primary-rgb), 0.05); }
+
+/* ==================== GALAXY V2 MAP STAGE ==================== */
+.v2-map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 370px;
+  gap: 14px;
+  min-height: calc(100dvh - 115px);
+}
+.v2-map-stage {
+  position: relative;
+  border-radius: var(--v2-radius);
+  overflow: hidden;
+  border: 1px solid var(--v2-border-strong);
+  background: #06060d;
+  min-height: 540px;
+  display: flex;
+  flex-direction: column;
+}
+.v2-map-canvas {
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  display: block;
+  cursor: grab;
+}
+.v2-map-canvas:active { cursor: grabbing; }
+.v2-map-toolbar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+  z-index: 5;
+}
+.v2-map-toolbar > * { pointer-events: auto; }
+.v2-map-legend {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 11px;
+  border-radius: 8px;
+  background: rgba(8, 10, 18, 0.84);
+  border: 1px solid var(--v2-border);
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  color: var(--v2-muted);
+  z-index: 5;
+}
+.v2-map-tooltip {
+  position: absolute;
+  z-index: 10;
+  pointer-events: none;
+  min-width: 210px;
+  max-width: 280px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(11, 10, 20, 0.95);
+  border: 1px solid var(--v2-border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  font-size: 12px;
+  display: none;
+}
+.v2-map-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: calc(100dvh - 110px);
+  overflow-y: auto;
+}
+
+/* ==================== LORD COURT HERALDRY & CARDS ==================== */
+.v2-house-card {
+  border-radius: 10px;
+  padding: 14px;
+  background: linear-gradient(155deg, rgba(35, 24, 52, 0.92), rgba(18, 12, 27, 0.96));
+  border: 1px solid rgba(212, 168, 79, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.v2-house-card.is-danger {
+  border-color: rgba(239, 68, 68, 0.72);
+  box-shadow: 0 0 20px rgba(185, 28, 28, 0.24);
+}
+.v2-heraldry-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.v2-heraldry-shield {
+  width: 48px;
+  height: 54px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.6));
+}
+
+.v2-gov-card {
+  border-radius: 10px;
+  padding: 13px;
+  background: linear-gradient(160deg, rgba(22, 26, 44, 0.9), rgba(15, 13, 27, 0.96));
+  border: 1px solid rgba(56, 189, 248, 0.30);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+/* ==================== CORP SHIPYARD, BLUEPRINTS & DILEMMAS ==================== */
+.v2-bay-card {
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: rgba(7, 15, 24, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.v2-bay-card.is-idle {
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.25);
+  background: rgba(7, 15, 24, 0.45);
+}
+.v2-stage-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+.v2-stage-step {
+  padding: 3px 5px;
+  text-align: center;
+  font-size: 10.5px;
+  font-family: var(--v2-mono);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--v2-muted);
+  border: 1px solid transparent;
+}
+.v2-stage-step.is-done {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.4);
+}
+.v2-stage-step.is-now {
+  background: rgba(56, 189, 248, 0.2);
+  color: #e0f2fe;
+  border-color: #38bdf8;
+}
+
+.v2-blueprint-preview-box {
+  border-radius: 8px;
+  padding: 14px;
+  background:
+    linear-gradient(rgba(56, 189, 248, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.07) 1px, transparent 1px),
+    radial-gradient(circle at 50% 50%, rgba(14, 42, 68, 0.72), rgba(5, 11, 19, 0.95));
+  background-size: 20px 20px, 20px 20px, auto;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v2-dilemma-card {
+  border-radius: 10px;
+  padding: 16px;
+  background:
+    radial-gradient(circle at 100% 0%, rgba(245, 158, 11, 0.2), transparent 55%),
+    linear-gradient(135deg, rgba(38, 22, 14, 0.92), rgba(16, 14, 24, 0.96));
+  border: 1.5px solid rgba(245, 158, 11, 0.65);
+  box-shadow: 0 0 24px rgba(245, 158, 11, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v2-contraband-banner {
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: rgba(185, 28, 28, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fecaca;
+  font-size: 12px;
+}
+
+.v2-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 8px;
+}
+.v2-stat-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--v2-border);
+}
+.v2-stat-box span { display: block; font-size: 10.5px; color: var(--v2-muted); }
+.v2-stat-box strong {
+  display: block;
+  font-family: var(--v2-mono);
+  font-size: 14px;
+  margin-top: 2px;
+}
+
+/* ==================== CHRONICLE DRAWER & TOASTS ==================== */
+.v2-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  z-index: 80;
+}
+.v2-drawer {
+  position: fixed;
+  top: 58px;
+  right: 0;
+  bottom: 0;
+  width: min(410px, 94vw);
+  background: var(--v2-bg-elev);
+  border-left: 1px solid var(--v2-border-strong);
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.6);
+}
+.v2-drawer-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--v2-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.v2-drawer-body {
+  padding: 12px 16px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v2-log-item {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border-left: 3px solid var(--v2-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.v2-toast-stack {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 390px;
+  pointer-events: none;
+}
+.v2-toast {
+  pointer-events: auto;
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: var(--v2-bg-elev);
+  border: 1px solid var(--v2-border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.6);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  animation: v2ToastIn 0.2s ease;
+}
+.v2-toast.is-ok { border-left: 4px solid var(--v2-good); }
+.v2-toast.is-err { border-left: 4px solid var(--v2-danger); }
+.v2-toast.is-info { border-left: 4px solid var(--v2-primary); }
+
+@keyframes v2ToastIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.v2-empty {
+  padding: 22px 16px;
+  text-align: center;
+  color: var(--v2-muted);
+  border: 1px dashed var(--v2-border);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.v2-game-over-banner {
+  padding: 16px 20px;
+  border-radius: 10px;
+  background: linear-gradient(90deg, rgba(185, 28, 28, 0.42), rgba(127, 29, 29, 0.65));
+  border: 1.5px solid #f87171;
+  color: #fef2f2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* ==================== RESPONSIVE BREAKPOINTS ==================== */
+@media (max-width: 1120px) {
+  .v2-map-layout { grid-template-columns: 1fr; }
+  .v2-map-stage { min-height: 460px; }
+  .v2-map-drawer { max-height: none; }
+  .v2-lobby-grid,
+  .v2-split-main { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 860px) {
+  .v2-role-picker-grid,
+  .v2-grid-2,
+  .v2-grid-3,
+  .v2-grid-4,
+  .v2-form-grid { grid-template-columns: 1fr; }
+  .v2-shell { grid-template-columns: 1fr; }
+  .v2-dock {
+    position: static;
+    height: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--v2-border-strong);
+  }
+  .v2-dock-btn { min-width: 68px; }
+  .v2-dock-btn.is-active::before {
+    left: 10px;
+    right: 10px;
+    top: auto;
+    bottom: -7px;
+    width: auto;
+    height: 3px;
+    border-radius: 4px 4px 0 0;
+  }
+}

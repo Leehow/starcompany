@@ -4,6 +4,8 @@
 //! events/anomalies, and traditional utility-based AI scoring) while Rust owns
 //! authoritative state, validation, and fixed-point persistence.
 
+pub mod v2;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

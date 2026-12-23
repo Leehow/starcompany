@@ -1,0 +1,2179 @@
+//! Zero-Leakage Role-Specific Privacy Projection (`SeatView`) & Dirty-Section Diffing.
+//!
+//! Strict privacy & non-interference invariants:
+//! - `world.rng_secret` is NEVER read or included in any `SeatView`.
+//! - `Governor::greed_bp` and `Governor::death_month` are NEVER exposed to any player seat.
+//! - `Governor::last_month_skim`, `cumulative_skim`, and `GovernorEstate` balance are hidden
+//!   unless `Audit` completed with a 1-month lag (`now_month > audited_reveal_month`), and even
+//!   then are visible ONLY to the Lord seat (never Corp).
+//! - `GovCandidate::greed_bp` is NEVER exposed (only `trait_hint`).
+//! - `NobleHouse::next_handover_month` is NEVER exposed; exact `loyalty_bp` / `treasury` /
+//!   `tax_arrears` are visible to Lord ONLY while Corp sees only the 5-tier `stance_label`.
+//! - Corp `bom_cost_paid`, blueprint `estimated_cost` / `material_bom`, and filing `cogs` /
+//!   `gross_profit` are HIDDEN from Lord unless `world.charter.audit_right == true`.
+//! - Lord detailed fiscal breakdown (treasury, revenue lines, war bonds, planet routing) and
+//!   private pop/reserve breakdowns are HIDDEN from Corp.
+//! - Sealed `ConcessionAuction::corp_bid`, `active_kickbacks`, and `active_house_deals` are
+//!   visible to Corp ONLY (never leaked to Lord).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::milli::Milli;
+use crate::v2::types::{
+    fnv1a64, AccountId, ColonizationStage, ControllerKind, DeliveryLotStatus, DiplomaticState,
+    FleetDoctrine, HouseStance, HullClass, LocationId, OwnerId, PlanetGovernance, PollTaxTier,
+    ProcurementStatus, RfqStatus, Seat, TariffPolicy, WorldV2,
+};
+
+// ============================= Root SeatView =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatView {
+    pub schema_version: u32,
+    pub room_id: String,
+    pub map_seed: String,
+    pub seat: Seat,
+    pub day: u64,
+    pub month: u32,
+    pub day_of_month: u32,
+    pub date: String,
+    pub game_over_reason: Option<String>,
+    pub galaxy: ViewGalaxy,
+    pub polities: Vec<ViewPolitySummary>,
+    pub governance: ViewGovernance,
+    pub fiscal: ViewFiscal,
+    pub markets: ViewMarkets,
+    pub corp: ViewCorpSummary,
+    pub contracts: ViewContracts,
+    pub military: ViewMilitary,
+    pub charter: ViewCharter,
+    pub recent_logs: Vec<String>,
+    pub view_hash: String,
+}
+
+// ============================= Galaxy =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDeposit {
+    pub id: String,
+    pub resource_id: String,
+    pub remaining_reserve: Milli,
+    pub base_capacity: Milli,
+    pub infra_level: u8,
+    pub richness_bp: u32,
+    pub concession_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPlanet {
+    pub id: String,
+    pub system_id: String,
+    pub name: String,
+    pub planet_class: String,
+    pub habitable: bool,
+    pub stage: ColonizationStage,
+    pub owner_polity: Option<String>,
+    pub population: i64,
+    pub infra_score_bp: u32,
+    pub stability_bp: i32,
+    pub happiness_bp: i32,
+    pub crime_bp: i32,
+    pub governance_mode: String,
+    pub cached_hops: Option<u32>,
+    pub deposits: Vec<ViewDeposit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSystem {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub star_class: String,
+    pub neighbors: Vec<String>,
+    pub owner_polity: Option<String>,
+    pub occupied_by: Option<String>,
+    pub starbase_hp: i64,
+    pub starbase_max_hp: i64,
+    pub is_chokepoint: bool,
+    pub is_contested_frontier: bool,
+    pub engagement_width: u32,
+    pub blockaded_days: u32,
+    pub planets: Vec<ViewPlanet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGalaxy {
+    pub system_count: u16,
+    pub empire_count: u8,
+    pub map_hash: String,
+    pub chokepoint_count: u32,
+    pub systems: Vec<ViewSystem>,
+}
+
+// ============================= Polities =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPolitySummary {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub is_player_lord: bool,
+    pub controller_kind: String,
+    pub capital_system_id: String,
+    pub capital_planet_id: String,
+    pub owned_system_count: u32,
+    pub operational_planet_count: u32,
+    pub total_population: i64,
+    pub warship_count: u32,
+    pub diplomacy_with_player: Option<DiplomaticState>,
+    pub defeated: bool,
+    /// Only populated for the polity's own Lord seat or System; hidden from Corp and rivals.
+    pub treasury: Option<Milli>,
+}
+
+// ============================= CK Governance =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewHouse {
+    pub id: String,
+    pub polity_id: String,
+    pub name: String,
+    pub crest_color: String,
+    pub planet_id: String,
+    pub head_name: String,
+    pub generation: u16,
+    pub handovers_completed: u16,
+    /// 5-tier public stance label: "loyal" | "restive" | "defiant" | "ultimatum" | "revolting".
+    pub stance_label: String,
+    pub ultimatum_deadline_month: Option<u32>,
+    pub fleet_id: Option<String>,
+    /// Exact loyalty & financial internals visible ONLY to Lord (hidden from Corp!).
+    pub loyalty_bp: Option<i32>,
+    pub honors_bp: Option<i32>,
+    pub tax_arrears: Option<Milli>,
+    pub treasury: Option<Milli>,
+    pub last_monthly_retention: Option<Milli>,
+}
+
+/// Strictly redacted governor view:
+/// NEVER exposes `greed_bp` or `death_month`.
+/// Exposes audited skim & estate balance ONLY to Lord with 1-month audit lag!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGovernor {
+    pub id: String,
+    pub polity_id: String,
+    pub name: String,
+    pub planet_id: String,
+    pub appointed_month: u32,
+    pub term_end_month: u32,
+    pub ability_bp: u16,
+    pub loyalty_bp: i32,
+    pub audit_completed: bool,
+    /// Visible ONLY to Lord; None for Corp.
+    pub proven_illicit: Option<Milli>,
+    /// Delayed 1-month post-audit reveal ONLY to Lord; None before audit+1 month or for Corp!
+    pub audited_last_month_skim: Option<Milli>,
+    pub audited_cumulative_skim: Option<Milli>,
+    pub audited_estate_balance: Option<Milli>,
+}
+
+/// Strictly omits `greed_bp` — shows only public `trait_hint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGovCandidate {
+    pub id: String,
+    pub name: String,
+    pub ability_bp: u16,
+    pub trait_hint: String,
+    pub expected_salary: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewKickbackDemand {
+    pub id: String,
+    pub planet_id: String,
+    pub gov_id: String,
+    pub gov_name: String,
+    pub concession_id: String,
+    pub bribe_amount: Milli,
+    pub royalty_evasion_bp: u16,
+    pub created_month: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewHouseDealOffer {
+    pub id: String,
+    pub house_id: String,
+    pub house_name: String,
+    pub planet_id: String,
+    pub is_arms_contraband: bool,
+    pub ship_role: String,
+    pub hull_class: HullClass,
+    pub reward_trade: Milli,
+    pub expires_day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPlanetGov {
+    pub planet_id: String,
+    pub mode: String,
+    pub house_id: Option<String>,
+    pub due_bp: Option<u16>,
+    pub gov_id: Option<String>,
+    pub cached_hops: u32,
+    pub effective_hops: u32,
+    /// Lord-only fiscal telemetry per planet; None for Corp.
+    pub last_tax_gross: Option<Milli>,
+    pub last_tax_remitted: Option<Milli>,
+    pub last_admin_cost: Option<Milli>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGovernance {
+    pub planets: Vec<ViewPlanetGov>,
+    pub houses: Vec<ViewHouse>,
+    pub governors: Vec<ViewGovernor>,
+    /// Lord-only candidate pool (without hidden `greed_bp`); empty for Corp.
+    pub candidates: Vec<ViewGovCandidate>,
+    pub tyranny_bp: Option<i32>,
+    pub tyranny_months_left: Option<u32>,
+    pub lord_tenure_ema_milli: Option<i64>,
+    /// Corp-only secret political-business interactions; empty for Lord.
+    pub active_kickbacks: Vec<ViewKickbackDemand>,
+    pub active_house_deals: Vec<ViewHouseDealOffer>,
+}
+
+// ============================= Victoria 3 Fiscal & Tariffs =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewTariffRow {
+    pub resource_id: String,
+    pub import_policy: TariffPolicy,
+    pub export_policy: TariffPolicy,
+    pub import_bp: i32,
+    pub export_bp: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPlanetRouting {
+    pub planet_id: String,
+    pub depot_system_id: String,
+    pub store_depot_bp: u16,
+    pub sell_domestic_bp: u16,
+    pub export_intl_bp: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewExternalFlow {
+    pub month: u32,
+    pub net_external_flow: Milli,
+    pub internal_money_supply: Milli,
+    pub zero_sum_residual: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewFiscal {
+    /// Public tax/tariff schedule visible to both Lord & Corp (Corp needs landed tariff costs).
+    pub poll_tax_tier: PollTaxTier,
+    pub consumption_tax_goods: BTreeSet<String>,
+    pub tariffs: Vec<ViewTariffRow>,
+    pub shipping_cost_per_hop_milli: i64,
+    /// Lord-only detailed fiscal breakdown (strictly None for Corp!).
+    pub treasury: Option<Milli>,
+    pub households_balance: Option<Milli>,
+    pub war_bonds_issued: Option<Milli>,
+    pub war_bond_cap: Option<Milli>,
+    pub rd_monthly_subsidy: Option<Milli>,
+    pub last_monthly_tax_revenue: Option<Milli>,
+    pub last_monthly_tariff_revenue: Option<Milli>,
+    pub last_monthly_expense: Option<Milli>,
+    pub planet_routing: Option<Vec<ViewPlanetRouting>>,
+    pub recent_external_reports: Option<Vec<ViewExternalFlow>>,
+}
+
+// ============================= Dual Markets =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMarketRow {
+    pub resource_id: String,
+    pub base_price: Milli,
+    pub domestic_price: Milli,
+    pub international_price: Milli,
+    pub corp_landed_import_price: Milli,
+    pub corp_net_export_price: Milli,
+    pub domestic_supply: Milli,
+    pub domestic_demand: Milli,
+    pub international_supply: Milli,
+    pub international_demand: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMarkets {
+    pub rows: Vec<ViewMarketRow>,
+    pub price_history_index_bp: Vec<u32>,
+    pub trade_gate_interventions: u32,
+}
+
+// ============================= Corp Summary =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewBlueprint {
+    pub id: String,
+    pub name: String,
+    pub hull_class: HullClass,
+    pub thruster_tier: u8,
+    pub armor_tier: u8,
+    pub weapon_tier: u8,
+    pub automation_tier: u8,
+    pub process_id: String,
+    pub dry_mass_milli: i64,
+    pub wet_mass_milli: i64,
+    pub accel_milli: i64,
+    pub delta_v_milli: i64,
+    pub armor_milli: i64,
+    pub firepower_milli: i64,
+    pub penetration_milli: i64,
+    pub max_hp_milli: i64,
+    pub reliability_bp: u32,
+    pub crew_nominal: u32,
+    pub crew_min: u32,
+    pub automation_bp: u32,
+    pub labor_hours: u32,
+    pub built_count: u32,
+    /// Hidden from Lord unless `charter.audit_right == true`!
+    pub estimated_cost: Option<Milli>,
+    pub material_bom: Option<BTreeMap<String, Milli>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShipyardJob {
+    pub id: String,
+    pub blueprint_id: String,
+    pub contract_id: Option<String>,
+    pub lot_id: Option<String>,
+    pub total_labor: u32,
+    pub completed_labor: u32,
+    pub stage_index: u8,
+    pub system_id: String,
+    /// Hidden from Lord unless `charter.audit_right == true`!
+    pub bom_cost_paid: Option<Milli>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewFactoryJob {
+    pub id: String,
+    pub item_id: String,
+    pub quantity: u32,
+    pub total_labor: u32,
+    pub completed_labor: u32,
+    pub location_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewRdProject {
+    pub id: String,
+    pub name: String,
+    pub discipline: String,
+    pub work_required: Milli,
+    pub progress: Milli,
+    pub assigned_teams: u32,
+    pub monthly_cost: Milli,
+    pub completed: bool,
+    pub unlock_tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCorpFiling {
+    pub month: u32,
+    pub revenue: Milli,
+    pub tax_paid: Milli,
+    pub profit_share_paid: Milli,
+    pub dividend_payable: Milli,
+    /// Cost & profit internals hidden from Lord unless `charter.audit_right == true`!
+    pub cogs: Option<Milli>,
+    pub wages_and_opex: Option<Milli>,
+    pub rd_expense: Option<Milli>,
+    pub gross_profit: Option<Milli>,
+    pub cash_closing: Option<Milli>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewStockLine {
+    pub location_label: String,
+    pub item_id: String,
+    pub process_id: Option<String>,
+    pub lien_contract_id: Option<String>,
+    pub quantity: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCorpSummary {
+    pub id: String,
+    pub name: String,
+    pub host_polity_id: String,
+    pub hq_system_id: String,
+    pub controller_kind: String,
+    pub shipyard_bays: u32,
+    pub labor_per_day_per_bay: u32,
+    pub rd_team_capacity: u32,
+    pub unlocked_tags: BTreeSet<String>,
+    pub receivership_active: bool,
+    pub matching_suspended_until_month: u32,
+    pub total_deliveries: u32,
+    pub audit_cost_visible: bool,
+    /// Financial internals visible to Corp, or to Lord only when `charter.audit_right == true`.
+    pub cash: Option<Milli>,
+    pub dividend_payable: Option<Milli>,
+    pub wages_payable: Option<Milli>,
+    pub rd_carryforward: Option<Milli>,
+    pub cumulative_profit: Option<Milli>,
+    pub blueprints: Vec<ViewBlueprint>,
+    pub shipyard_jobs: Vec<ViewShipyardJob>,
+    /// Corp-only operational queues & inventory (empty for Lord).
+    pub factory_jobs: Vec<ViewFactoryJob>,
+    pub rd_projects: Vec<ViewRdProject>,
+    pub stocks: Vec<ViewStockLine>,
+    pub recent_filings: Vec<ViewCorpFiling>,
+}
+
+// ============================= Contracts =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewRfqTender {
+    pub id: String,
+    pub buyer_polity: String,
+    pub title: String,
+    pub hull_class: HullClass,
+    pub quantity: u32,
+    pub min_armor_milli: i64,
+    pub min_firepower_milli: i64,
+    pub min_delta_v_milli: i64,
+    pub max_crew_nominal: u32,
+    pub deadline_day: u64,
+    pub price_cap_per_ship: Milli,
+    pub matching_deadline_day: u64,
+    pub corp_quote_unit_price: Option<Milli>,
+    pub corp_quote_blueprint_id: Option<String>,
+    pub npc_anchor_name: String,
+    pub npc_anchor_unit_price: Milli,
+    pub is_requisition: bool,
+    pub status: RfqStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDeliveryLot {
+    pub lot_id: String,
+    pub unit_price: Milli,
+    pub advance_released: bool,
+    pub progress_released: bool,
+    pub retention_released: bool,
+    pub build_job_id: Option<String>,
+    pub delivered_ship_id: Option<String>,
+    pub status: DeliveryLotStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewProcurement {
+    pub id: String,
+    pub buyer_polity: String,
+    pub seller_is_player_corp: bool,
+    pub seller_id: String,
+    pub blueprint_id: Option<String>,
+    pub hull_class: HullClass,
+    pub total_price: Milli,
+    pub tax_bp_at_award: u16,
+    pub deadline_day: u64,
+    pub is_requisition: bool,
+    pub status: ProcurementStatus,
+    pub lots: Vec<ViewDeliveryLot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewConcessionAuction {
+    pub id: String,
+    pub polity_id: String,
+    pub deposit_id: String,
+    pub planet_id: String,
+    pub system_id: String,
+    pub resource_id: String,
+    pub term_months: u32,
+    pub min_upfront: Milli,
+    pub royalty_bp: u16,
+    pub performance_bond: Milli,
+    pub opens_month: u32,
+    pub closes_month: u32,
+    pub has_corp_bid: bool,
+    /// Sealed bid visible ONLY to Corp until auction closes; None for Lord!
+    pub my_sealed_bid: Option<(Milli, Milli)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewConcession {
+    pub id: String,
+    pub polity_id: String,
+    pub deposit_id: String,
+    pub planet_id: String,
+    pub system_id: String,
+    pub resource_id: String,
+    pub holder_is_player_corp: bool,
+    pub holder_name: String,
+    pub term_months: u32,
+    pub remaining_months: u32,
+    pub royalty_bp: u16,
+    pub committed_output: Milli,
+    pub performance_bond: Milli,
+    pub security_reserve: Milli,
+    pub underperform_months: u8,
+    pub blockaded_days_total: u32,
+    pub status: crate::v2::types::ConcessionStatus,
+    pub last_month_output: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewContracts {
+    pub tenders: Vec<ViewRfqTender>,
+    pub procurements: Vec<ViewProcurement>,
+    pub auctions: Vec<ViewConcessionAuction>,
+    pub concessions: Vec<ViewConcession>,
+}
+
+// ============================= Military =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPopPool {
+    pub planet_id: String,
+    pub civilian_persons: i64,
+    pub training_persons: i64,
+    pub naval_reserve_persons: i64,
+    pub demob_persons: i64,
+    pub assigned_ship_persons: i64,
+    pub total_persons: i64,
+    pub monthly_drafted_persons: i64,
+    pub monthly_draft_cap: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShip {
+    pub id: String,
+    pub name: String,
+    pub owner_polity: Option<String>,
+    pub hull_class: HullClass,
+    pub hp_milli: i64,
+    pub max_hp_milli: i64,
+    pub crew_assigned: u32,
+    pub crew_nominal: u32,
+    pub crew_min: u32,
+    pub training_bp: u32,
+    pub fuel_ratio_bp: u32,
+    pub supply_ratio_bp: u32,
+    pub reliability_bp: u32,
+    pub firepower_milli: i64,
+    pub armor_milli: i64,
+    pub accel_milli: i64,
+    pub location_system_id: Option<String>,
+    pub fleet_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewFleet {
+    pub id: String,
+    pub name: String,
+    pub owner_polity: String,
+    pub owner_house: Option<String>,
+    pub system_id: String,
+    pub route: Vec<String>,
+    pub travel_days_left: u32,
+    pub ship_ids: Vec<String>,
+    pub ship_count: u32,
+    pub total_command_size: u32,
+    pub doctrine: FleetDoctrine,
+    pub retreat_threshold_bp: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewBattle {
+    pub id: String,
+    pub system_id: String,
+    pub attacker_polity: String,
+    pub defender_polity: String,
+    pub started_day: u64,
+    pub rounds: u32,
+    pub attacker_losses: u32,
+    pub defender_losses: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewBattleReport {
+    pub id: String,
+    pub system_id: String,
+    pub system_name: String,
+    pub attacker_polity: String,
+    pub defender_polity: String,
+    pub winner_polity: Option<String>,
+    pub day: u64,
+    pub rounds: u32,
+    pub attacker_ships_lost: u32,
+    pub defender_ships_lost: u32,
+    pub attacker_crew_lost: i64,
+    pub defender_crew_lost: i64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMilitary {
+    /// Lord-only manpower & reserve breakdown; empty for Corp.
+    pub pop_pools: Vec<ViewPopPool>,
+    pub fleets: Vec<ViewFleet>,
+    pub ships: Vec<ViewShip>,
+    pub active_battles: Vec<ViewBattle>,
+    pub recent_reports: Vec<ViewBattleReport>,
+}
+
+// ============================= Charter =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCharterProposal {
+    pub id: String,
+    pub proposer: Seat,
+    pub corp_tax_bp: u16,
+    pub profit_share_bp: u16,
+    pub audit_right: bool,
+    pub reserved_labor_bp: u16,
+    pub arms_export: bool,
+    pub created_day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCharter {
+    pub corp_tax_bp: u16,
+    pub pending_tax_bp: Option<(u16, u64)>,
+    pub profit_share_bp: u16,
+    pub audit_right: bool,
+    pub reserved_labor_bp: u16,
+    pub arms_export: bool,
+    pub last_tax_change_day: u64,
+    pub pending_proposal: Option<ViewCharterProposal>,
+}
+
+// ============================= Projection Helpers =============================
+
+fn controller_label(c: &ControllerKind) -> String {
+    match c {
+        ControllerKind::Human { .. } => "human".to_string(),
+        ControllerKind::Ai { profile } => format!("ai:{profile}"),
+    }
+}
+
+fn stance_label(s: HouseStance) -> (&'static str, Option<u32>) {
+    match s {
+        HouseStance::Loyal => ("loyal", None),
+        HouseStance::Restive => ("restive", None),
+        HouseStance::Defiant => ("defiant", None),
+        HouseStance::Ultimatum { deadline_month } => ("ultimatum", Some(deadline_month)),
+        HouseStance::Revolting => ("revolting", None),
+    }
+}
+
+fn gov_mode_str(g: &PlanetGovernance) -> &'static str {
+    match g {
+        PlanetGovernance::DirectRule => "direct_rule",
+        PlanetGovernance::FeudalFief { .. } => "feudal_fief",
+        PlanetGovernance::AppointedGov { .. } => "appointed_gov",
+        PlanetGovernance::Vacancy { .. } => "vacancy",
+        PlanetGovernance::Revolt { .. } => "revolt",
+    }
+}
+
+fn format_location(loc: &LocationId) -> String {
+    match loc {
+        LocationId::System(s) => format!("system:{s}"),
+        LocationId::Depot(s) => format!("depot:{s}"),
+        LocationId::InTransit { from, to } => format!("transit:{from}->{to}"),
+        LocationId::TradeGate => "trade_gate".to_string(),
+    }
+}
+
+/// Project an authoritative `WorldV2` into a zero-leakage, frontend-ready `SeatView` for `seat`.
+///
+/// Strictly NEVER includes `world.rng_secret` or hidden private fields!
+pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
+    let now_month = world.clock.month_index();
+    let is_lord = matches!(seat, Seat::Lord { .. });
+    let is_corp = matches!(seat, Seat::Corp { .. });
+    let is_system = matches!(seat, Seat::System);
+    let viewer_polity_id = match seat {
+        Seat::Lord { polity_id } => polity_id.as_str(),
+        Seat::Corp { corp_id } => world
+            .corps
+            .get(corp_id)
+            .map(|c| c.host_polity_id.as_str())
+            .unwrap_or(world.player_polity_id.as_str()),
+        Seat::System => world.player_polity_id.as_str(),
+    };
+    let viewer_corp_id = match seat {
+        Seat::Corp { corp_id } => corp_id.as_str(),
+        _ => world.player_corp_id.as_str(),
+    };
+    let can_see_lord_private = is_lord || is_system;
+    let can_see_corp_private = is_corp || is_system;
+    let can_see_corp_bom = can_see_corp_private || world.charter.audit_right;
+
+    // 1. Galaxy View
+    let mut systems_view = Vec::with_capacity(world.galaxy.systems.len());
+    for sys in world.galaxy.systems.values() {
+        let mut planets_view = Vec::with_capacity(sys.planet_ids.len());
+        for pid in &sys.planet_ids {
+            if let Some(pl) = world.galaxy.planets.get(pid) {
+                let gov_rec = world.governance.planets.get(pid);
+                let mut deposits_view = Vec::with_capacity(pl.deposits.len());
+                for did in &pl.deposits {
+                    if let Some(dep) = world.galaxy.deposits.get(did) {
+                        deposits_view.push(ViewDeposit {
+                            id: dep.id.clone(),
+                            resource_id: dep.resource_id.clone(),
+                            remaining_reserve: dep.remaining_reserve,
+                            base_capacity: dep.base_capacity,
+                            infra_level: dep.infra_level,
+                            richness_bp: dep.richness_bp,
+                            concession_id: dep.concession_id.clone(),
+                        });
+                    }
+                }
+                planets_view.push(ViewPlanet {
+                    id: pl.id.clone(),
+                    system_id: pl.system_id.clone(),
+                    name: pl.name.clone(),
+                    planet_class: pl.planet_class.clone(),
+                    habitable: pl.habitable,
+                    stage: pl.stage,
+                    owner_polity: pl.owner_polity.clone(),
+                    population: pl.population,
+                    infra_score_bp: pl.infra_score_bp,
+                    stability_bp: pl.stability_bp,
+                    happiness_bp: pl.happiness_bp,
+                    crime_bp: pl.crime_bp,
+                    governance_mode: gov_rec
+                        .map(|r| gov_mode_str(&r.governance).to_string())
+                        .unwrap_or_else(|| "none".to_string()),
+                    cached_hops: gov_rec.map(|r| r.cached_hops),
+                    deposits: deposits_view,
+                });
+            }
+        }
+        systems_view.push(ViewSystem {
+            id: sys.id.clone(),
+            name: sys.name.clone(),
+            x: sys.x,
+            y: sys.y,
+            star_class: sys.star_class.clone(),
+            neighbors: sys.neighbors.clone(),
+            owner_polity: sys.owner_polity.clone(),
+            occupied_by: sys.occupied_by.clone(),
+            starbase_hp: sys.starbase_hp,
+            starbase_max_hp: sys.starbase_max_hp,
+            is_chokepoint: sys.is_chokepoint,
+            is_contested_frontier: sys.is_contested_frontier,
+            engagement_width: sys.engagement_width,
+            blockaded_days: sys.blockaded_days,
+            planets: planets_view,
+        });
+    }
+    let galaxy = ViewGalaxy {
+        system_count: world.galaxy.report.system_count,
+        empire_count: world.galaxy.report.empire_count,
+        map_hash: world.galaxy.report.map_hash.clone(),
+        chokepoint_count: world.galaxy.report.chokepoint_count,
+        systems: systems_view,
+    };
+
+    // 2. Polities Summary
+    let mut polities_view = Vec::with_capacity(world.polities.len());
+    for pol in world.polities.values() {
+        let owned_system_count = world
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| s.owner_polity.as_deref() == Some(pol.id.as_str()))
+            .count() as u32;
+        let mut operational_planet_count = 0u32;
+        let mut total_population = 0i64;
+        for pl in world.galaxy.planets.values() {
+            if pl.owner_polity.as_deref() == Some(pol.id.as_str()) {
+                total_population += pl.population;
+                if pl.stage == ColonizationStage::Operational {
+                    operational_planet_count += 1;
+                }
+            }
+        }
+        let warship_count = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| {
+                s.owner == OwnerId::Polity(pol.id.clone())
+                    && matches!(
+                        s.specs.hull_class,
+                        HullClass::Corvette
+                            | HullClass::Destroyer
+                            | HullClass::Cruiser
+                            | HullClass::Battleship
+                    )
+            })
+            .count() as u32;
+        let dip_with_player = if pol.id == viewer_polity_id {
+            None
+        } else {
+            world
+                .polities
+                .get(viewer_polity_id)
+                .and_then(|vp| vp.diplomacy.get(&pol.id).copied())
+                .or(Some(DiplomaticState::Peace))
+        };
+        let treasury = if can_see_lord_private && (is_system || pol.id == viewer_polity_id) {
+            Some(world.ledger.balance(&AccountId::Polity(pol.id.clone())))
+        } else {
+            None
+        };
+        polities_view.push(ViewPolitySummary {
+            id: pol.id.clone(),
+            name: pol.name.clone(),
+            color: pol.color.clone(),
+            is_player_lord: pol.is_player_lord,
+            controller_kind: controller_label(&pol.controller),
+            capital_system_id: pol.capital_system_id.clone(),
+            capital_planet_id: pol.capital_planet_id.clone(),
+            owned_system_count,
+            operational_planet_count,
+            total_population,
+            warship_count,
+            diplomacy_with_player: dip_with_player,
+            defeated: pol.defeated,
+            treasury,
+        });
+    }
+
+    // 3. CK Governance View (strictly redacting hidden traits/lifespans/un-audited skims!)
+    let mut gov_planets = Vec::with_capacity(world.governance.planets.len());
+    for rec in world.governance.planets.values() {
+        let (house_id, due_bp, gov_id) = match &rec.governance {
+            PlanetGovernance::FeudalFief { house_id, due_bp } => {
+                (Some(house_id.clone()), Some(*due_bp), None)
+            }
+            PlanetGovernance::AppointedGov { gov_id, .. } => (None, None, Some(gov_id.clone())),
+            PlanetGovernance::Revolt { house_id, .. } => (Some(house_id.clone()), None, None),
+            _ => (None, None, None),
+        };
+        gov_planets.push(ViewPlanetGov {
+            planet_id: rec.planet_id.clone(),
+            mode: gov_mode_str(&rec.governance).to_string(),
+            house_id,
+            due_bp,
+            gov_id,
+            cached_hops: rec.cached_hops,
+            effective_hops: rec.effective_hops,
+            last_tax_gross: if can_see_lord_private {
+                Some(rec.last_tax_gross)
+            } else {
+                None
+            },
+            last_tax_remitted: if can_see_lord_private {
+                Some(rec.last_tax_remitted)
+            } else {
+                None
+            },
+            last_admin_cost: if can_see_lord_private {
+                Some(rec.last_admin_cost)
+            } else {
+                None
+            },
+        });
+    }
+
+    let mut houses_view = Vec::with_capacity(world.governance.houses.len());
+    for h in world.governance.houses.values() {
+        let (st_lbl, ult_deadline) = stance_label(h.stance);
+        let show_exact = can_see_lord_private && (is_system || h.polity_id == viewer_polity_id);
+        houses_view.push(ViewHouse {
+            id: h.id.clone(),
+            polity_id: h.polity_id.clone(),
+            name: h.name.clone(),
+            crest_color: h.crest_color.clone(),
+            planet_id: h.planet_id.clone(),
+            head_name: h.head_name.clone(),
+            generation: h.generation,
+            handovers_completed: h.handovers_completed,
+            stance_label: st_lbl.to_string(),
+            ultimatum_deadline_month: ult_deadline,
+            fleet_id: h.fleet_id.clone(),
+            loyalty_bp: if show_exact { Some(h.loyalty_bp) } else { None },
+            honors_bp: if show_exact { Some(h.honors_bp) } else { None },
+            tax_arrears: if show_exact { Some(h.tax_arrears) } else { None },
+            treasury: if show_exact {
+                Some(world.ledger.balance(&AccountId::NobleHouse(h.id.clone())))
+            } else {
+                None
+            },
+            last_monthly_retention: if show_exact {
+                Some(h.last_monthly_retention)
+            } else {
+                None
+            },
+        });
+    }
+
+    let mut governors_view = Vec::with_capacity(world.governance.governors.len());
+    for g in world.governance.governors.values() {
+        // Delayed 1-month reveal after Audit (ONLY for owning Lord / System; NEVER greed_bp or death_month!).
+        let revealed = g
+            .audited_reveal_month
+            .is_some_and(|reveal_m| now_month > reveal_m);
+        let lord_owns = can_see_lord_private && (is_system || g.polity_id == viewer_polity_id);
+        governors_view.push(ViewGovernor {
+            id: g.id.clone(),
+            polity_id: g.polity_id.clone(),
+            name: g.name.clone(),
+            planet_id: g.planet_id.clone(),
+            appointed_month: g.appointed_month,
+            term_end_month: g.term_end_month,
+            ability_bp: g.ability_bp,
+            loyalty_bp: g.loyalty_bp,
+            audit_completed: g.audited_reveal_month.is_some(),
+            proven_illicit: if lord_owns {
+                Some(g.proven_illicit)
+            } else {
+                None
+            },
+            audited_last_month_skim: if lord_owns && revealed {
+                Some(g.last_month_skim)
+            } else {
+                None
+            },
+            audited_cumulative_skim: if lord_owns && revealed {
+                Some(g.cumulative_skim)
+            } else {
+                None
+            },
+            audited_estate_balance: if lord_owns && revealed {
+                Some(
+                    world
+                        .ledger
+                        .balance(&AccountId::GovernorEstate(g.id.clone())),
+                )
+            } else {
+                None
+            },
+        });
+    }
+
+    let candidates_view = if can_see_lord_private {
+        world
+            .governance
+            .candidates
+            .iter()
+            .map(|c| ViewGovCandidate {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                ability_bp: c.ability_bp,
+                trait_hint: c.trait_hint.clone(),
+                expected_salary: c.expected_salary,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let active_kickbacks = if can_see_corp_private {
+        world
+            .governance
+            .active_kickbacks
+            .iter()
+            .map(|k| ViewKickbackDemand {
+                id: k.id.clone(),
+                planet_id: k.planet_id.clone(),
+                gov_id: k.gov_id.clone(),
+                gov_name: k.gov_name.clone(),
+                concession_id: k.concession_id.clone(),
+                bribe_amount: k.bribe_amount,
+                royalty_evasion_bp: k.royalty_evasion_bp,
+                created_month: k.created_month,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let active_house_deals = if can_see_corp_private {
+        world
+            .governance
+            .active_house_deals
+            .iter()
+            .map(|d| ViewHouseDealOffer {
+                id: d.id.clone(),
+                house_id: d.house_id.clone(),
+                house_name: d.house_name.clone(),
+                planet_id: d.planet_id.clone(),
+                is_arms_contraband: d.is_arms_contraband,
+                ship_role: d.ship_role.clone(),
+                hull_class: d.hull_class,
+                reward_trade: d.reward_trade,
+                expires_day: d.expires_day,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let governance = ViewGovernance {
+        planets: gov_planets,
+        houses: houses_view,
+        governors: governors_view,
+        candidates: candidates_view,
+        tyranny_bp: if can_see_lord_private {
+            Some(world.governance.tyranny_bp)
+        } else {
+            None
+        },
+        tyranny_months_left: if can_see_lord_private {
+            Some(world.governance.tyranny_months_left)
+        } else {
+            None
+        },
+        lord_tenure_ema_milli: if can_see_lord_private {
+            Some(world.governance.lord_tenure_ema_milli)
+        } else {
+            None
+        },
+        active_kickbacks,
+        active_house_deals,
+    };
+
+    // 4. Victoria 3 Fiscal & Tariffs View
+    let host_polity = world.polities.get(viewer_polity_id);
+    let tariffs_vec: Vec<ViewTariffRow> = host_polity
+        .map(|p| {
+            p.fiscal
+                .tariffs
+                .iter()
+                .map(|(res, cfg)| ViewTariffRow {
+                    resource_id: res.clone(),
+                    import_policy: cfg.import_policy,
+                    export_policy: cfg.export_policy,
+                    import_bp: cfg.import_bp,
+                    export_bp: cfg.export_bp,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let fiscal = ViewFiscal {
+        poll_tax_tier: host_polity
+            .map(|p| p.fiscal.poll_tax_tier)
+            .unwrap_or(PollTaxTier::Medium),
+        consumption_tax_goods: host_polity
+            .map(|p| p.fiscal.consumption_tax_goods.clone())
+            .unwrap_or_default(),
+        tariffs: tariffs_vec,
+        shipping_cost_per_hop_milli: world.rules_cfg.shipping_cost_per_hop_milli,
+        treasury: if can_see_lord_private {
+            Some(
+                world
+                    .ledger
+                    .balance(&AccountId::Polity(viewer_polity_id.to_string())),
+            )
+        } else {
+            None
+        },
+        households_balance: if can_see_lord_private {
+            Some(
+                world
+                    .ledger
+                    .balance(&AccountId::Households(viewer_polity_id.to_string())),
+            )
+        } else {
+            None
+        },
+        war_bonds_issued: if can_see_lord_private {
+            host_polity.map(|p| p.war_bonds_issued)
+        } else {
+            None
+        },
+        war_bond_cap: if can_see_lord_private {
+            host_polity.map(|p| p.war_bond_cap)
+        } else {
+            None
+        },
+        rd_monthly_subsidy: if can_see_lord_private {
+            host_polity.map(|p| p.fiscal.rd_monthly_subsidy)
+        } else {
+            None
+        },
+        last_monthly_tax_revenue: if can_see_lord_private {
+            host_polity.map(|p| p.last_monthly_tax_revenue)
+        } else {
+            None
+        },
+        last_monthly_tariff_revenue: if can_see_lord_private {
+            host_polity.map(|p| p.last_monthly_tariff_revenue)
+        } else {
+            None
+        },
+        last_monthly_expense: if can_see_lord_private {
+            host_polity.map(|p| p.last_monthly_expense)
+        } else {
+            None
+        },
+        planet_routing: if can_see_lord_private {
+            host_polity.map(|p| {
+                p.fiscal
+                    .planet_routing
+                    .iter()
+                    .map(|(pid, r)| ViewPlanetRouting {
+                        planet_id: pid.clone(),
+                        depot_system_id: r.depot_system_id.clone(),
+                        store_depot_bp: r.store_depot_bp,
+                        sell_domestic_bp: r.sell_domestic_bp,
+                        export_intl_bp: r.export_intl_bp,
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        },
+        recent_external_reports: if can_see_lord_private {
+            Some(
+                world
+                    .ledger
+                    .external_reports
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .rev()
+                    .map(|r| ViewExternalFlow {
+                        month: r.month,
+                        net_external_flow: r.net_external_flow,
+                        internal_money_supply: r.internal_money_supply,
+                        zero_sum_residual: r.zero_sum_residual,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        },
+    };
+
+    // 5. Dual Markets View
+    let dom_book = world.markets.domestic.get(viewer_polity_id);
+    let intl_book = &world.markets.international;
+    let mut all_res: BTreeSet<String> = BTreeSet::new();
+    for k in intl_book.prices.keys() {
+        all_res.insert(k.clone());
+    }
+    if let Some(db) = dom_book {
+        for k in db.prices.keys() {
+            all_res.insert(k.clone());
+        }
+    }
+    let ship_cost = Milli(world.rules_cfg.shipping_cost_per_hop_milli);
+    let mut market_rows = Vec::with_capacity(all_res.len());
+    for res in all_res {
+        let base_price = intl_book
+            .base_prices
+            .get(&res)
+            .copied()
+            .or_else(|| dom_book.and_then(|d| d.base_prices.get(&res).copied()))
+            .unwrap_or(Milli::from_int(2));
+        let dom_price = dom_book
+            .and_then(|d| d.prices.get(&res).copied())
+            .unwrap_or(base_price);
+        let intl_price = intl_book.prices.get(&res).copied().unwrap_or(base_price);
+        let (imp_bp, exp_bp) = host_polity
+            .and_then(|p| p.fiscal.tariffs.get(&res))
+            .map(|t| (t.import_bp as i64, t.export_bp as i64))
+            .unwrap_or((1_000, 1_000));
+        let landed_import = intl_price.mul_bp(10_000 + imp_bp) + ship_cost;
+        let net_export = intl_price
+            .mul_bp(10_000 - exp_bp)
+            .saturating_sub(ship_cost);
+        market_rows.push(ViewMarketRow {
+            resource_id: res.clone(),
+            base_price,
+            domestic_price: dom_price,
+            international_price: intl_price,
+            corp_landed_import_price: landed_import,
+            corp_net_export_price: net_export,
+            domestic_supply: dom_book
+                .and_then(|d| d.monthly_supply.get(&res).copied())
+                .unwrap_or(Milli::ZERO),
+            domestic_demand: dom_book
+                .and_then(|d| d.monthly_demand.get(&res).copied())
+                .unwrap_or(Milli::ZERO),
+            international_supply: intl_book
+                .monthly_supply
+                .get(&res)
+                .copied()
+                .unwrap_or(Milli::ZERO),
+            international_demand: intl_book
+                .monthly_demand
+                .get(&res)
+                .copied()
+                .unwrap_or(Milli::ZERO),
+        });
+    }
+    let markets = ViewMarkets {
+        rows: market_rows,
+        price_history_index_bp: world.markets.price_history_index_bp.clone(),
+        trade_gate_interventions: world.markets.trade_gate_interventions,
+    };
+
+    // 6. Corp Summary View (respecting `charter.audit_right`!)
+    let corp = if let Some(c) = world.corps.get(viewer_corp_id) {
+        let blueprints: Vec<ViewBlueprint> = c
+            .blueprints
+            .values()
+            .map(|bp| ViewBlueprint {
+                id: bp.id.clone(),
+                name: bp.name.clone(),
+                hull_class: bp.hull_class,
+                thruster_tier: bp.thruster_tier,
+                armor_tier: bp.armor_tier,
+                weapon_tier: bp.weapon_tier,
+                automation_tier: bp.automation_tier,
+                process_id: bp.process_id.clone(),
+                dry_mass_milli: bp.specs.dry_mass_milli,
+                wet_mass_milli: bp.specs.wet_mass_milli,
+                accel_milli: bp.specs.accel_milli,
+                delta_v_milli: bp.specs.delta_v_milli,
+                armor_milli: bp.specs.armor_milli,
+                firepower_milli: bp.specs.firepower_milli,
+                penetration_milli: bp.specs.penetration_milli,
+                max_hp_milli: bp.specs.max_hp_milli,
+                reliability_bp: bp.specs.reliability_bp,
+                crew_nominal: bp.specs.crew_nominal,
+                crew_min: bp.specs.crew_min,
+                automation_bp: bp.specs.automation_bp,
+                labor_hours: bp.specs.labor_hours,
+                built_count: bp.built_count,
+                estimated_cost: if can_see_corp_bom {
+                    Some(bp.specs.estimated_cost)
+                } else {
+                    None
+                },
+                material_bom: if can_see_corp_bom {
+                    Some(bp.specs.material_bom.clone())
+                } else {
+                    None
+                },
+            })
+            .collect();
+
+        let shipyard_jobs: Vec<ViewShipyardJob> = c
+            .shipyard_jobs
+            .iter()
+            .map(|j| ViewShipyardJob {
+                id: j.id.clone(),
+                blueprint_id: j.blueprint_id.clone(),
+                contract_id: j.contract_id.clone(),
+                lot_id: j.lot_id.clone(),
+                total_labor: j.total_labor,
+                completed_labor: j.completed_labor,
+                stage_index: j.stage_index,
+                system_id: j.system_id.clone(),
+                bom_cost_paid: if can_see_corp_bom {
+                    Some(j.bom_cost_paid)
+                } else {
+                    None
+                },
+            })
+            .collect();
+
+        let factory_jobs: Vec<ViewFactoryJob> = if can_see_corp_private {
+            c.factory_jobs
+                .iter()
+                .map(|j| ViewFactoryJob {
+                    id: j.id.clone(),
+                    item_id: j.item_id.clone(),
+                    quantity: j.quantity,
+                    total_labor: j.total_labor,
+                    completed_labor: j.completed_labor,
+                    location_label: format_location(&j.location),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let rd_projects: Vec<ViewRdProject> = if can_see_corp_private {
+            c.rd_projects
+                .iter()
+                .map(|r| ViewRdProject {
+                    id: r.id.clone(),
+                    name: r.name.clone(),
+                    discipline: r.discipline.clone(),
+                    work_required: r.work_required,
+                    progress: r.progress,
+                    assigned_teams: r.assigned_teams,
+                    monthly_cost: r.monthly_cost,
+                    completed: r.completed,
+                    unlock_tag: r.unlock_tag.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let stocks: Vec<ViewStockLine> = if can_see_corp_private {
+            let corp_owner = OwnerId::Corp(c.id.clone());
+            world
+                .assets
+                .stocks
+                .iter()
+                .filter(|(k, v)| k.owner == corp_owner && v.raw() > 0)
+                .map(|(k, &v)| ViewStockLine {
+                    location_label: format_location(&k.location),
+                    item_id: k.item.item_id.clone(),
+                    process_id: k.item.process_id.clone(),
+                    lien_contract_id: k.lien.clone(),
+                    quantity: v,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let recent_filings: Vec<ViewCorpFiling> = c
+            .filings
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .map(|f| ViewCorpFiling {
+                month: f.month,
+                revenue: f.revenue,
+                tax_paid: f.tax_paid,
+                profit_share_paid: f.profit_share_paid,
+                dividend_payable: f.dividend_payable,
+                cogs: if can_see_corp_bom { Some(f.cogs) } else { None },
+                wages_and_opex: if can_see_corp_bom {
+                    Some(f.wages_and_opex)
+                } else {
+                    None
+                },
+                rd_expense: if can_see_corp_bom {
+                    Some(f.rd_expense)
+                } else {
+                    None
+                },
+                gross_profit: if can_see_corp_bom {
+                    Some(f.gross_profit)
+                } else {
+                    None
+                },
+                cash_closing: if can_see_corp_bom {
+                    Some(f.cash_closing)
+                } else {
+                    None
+                },
+            })
+            .collect();
+
+        ViewCorpSummary {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            host_polity_id: c.host_polity_id.clone(),
+            hq_system_id: c.hq_system_id.clone(),
+            controller_kind: controller_label(&c.controller),
+            shipyard_bays: c.shipyard_bays,
+            labor_per_day_per_bay: c.labor_per_day_per_bay,
+            rd_team_capacity: c.rd_team_capacity,
+            unlocked_tags: c.unlocked_tags.clone(),
+            receivership_active: c.receivership_active,
+            matching_suspended_until_month: c.matching_suspended_until_month,
+            total_deliveries: c.total_deliveries,
+            audit_cost_visible: can_see_corp_bom,
+            cash: if can_see_corp_bom {
+                Some(world.ledger.balance(&AccountId::Corp(c.id.clone())))
+            } else {
+                None
+            },
+            dividend_payable: if can_see_corp_bom {
+                Some(c.dividend_payable)
+            } else {
+                None
+            },
+            wages_payable: if can_see_corp_bom {
+                Some(c.wages_payable)
+            } else {
+                None
+            },
+            rd_carryforward: if can_see_corp_private {
+                Some(c.rd_carryforward)
+            } else {
+                None
+            },
+            cumulative_profit: if can_see_corp_bom {
+                Some(c.cumulative_profit)
+            } else {
+                None
+            },
+            blueprints,
+            shipyard_jobs,
+            factory_jobs,
+            rd_projects,
+            stocks,
+            recent_filings,
+        }
+    } else {
+        ViewCorpSummary {
+            id: viewer_corp_id.to_string(),
+            name: String::new(),
+            host_polity_id: viewer_polity_id.to_string(),
+            hq_system_id: String::new(),
+            controller_kind: "none".to_string(),
+            shipyard_bays: 0,
+            labor_per_day_per_bay: 0,
+            rd_team_capacity: 0,
+            unlocked_tags: BTreeSet::new(),
+            receivership_active: false,
+            matching_suspended_until_month: 0,
+            total_deliveries: 0,
+            audit_cost_visible: can_see_corp_bom,
+            cash: None,
+            dividend_payable: None,
+            wages_payable: None,
+            rd_carryforward: None,
+            cumulative_profit: None,
+            blueprints: Vec::new(),
+            shipyard_jobs: Vec::new(),
+            factory_jobs: Vec::new(),
+            rd_projects: Vec::new(),
+            stocks: Vec::new(),
+            recent_filings: Vec::new(),
+        }
+    };
+
+    // 7. Contracts View (scoped to viewer's polity / player corp so rival AI tenders do not leak)
+    let tenders: Vec<ViewRfqTender> = world
+        .contracts
+        .tenders
+        .values()
+        .filter(|t| is_system || t.buyer_polity == viewer_polity_id)
+        .map(|t| ViewRfqTender {
+            id: t.id.clone(),
+            buyer_polity: t.buyer_polity.clone(),
+            title: t.title.clone(),
+            hull_class: t.spec.hull_class,
+            quantity: t.spec.quantity,
+            min_armor_milli: t.spec.min_armor_milli,
+            min_firepower_milli: t.spec.min_firepower_milli,
+            min_delta_v_milli: t.spec.min_delta_v_milli,
+            max_crew_nominal: t.spec.max_crew_nominal,
+            deadline_day: t.spec.deadline_day,
+            price_cap_per_ship: t.spec.price_cap_per_ship,
+            matching_deadline_day: t.matching_deadline_day,
+            corp_quote_unit_price: t.corp_quote_unit_price,
+            corp_quote_blueprint_id: t.corp_quote_blueprint_id.clone(),
+            npc_anchor_name: t.npc_anchor.npc_name.clone(),
+            npc_anchor_unit_price: t.npc_anchor.unit_price,
+            is_requisition: t.is_requisition,
+            status: t.status,
+        })
+        .collect();
+
+    let procurements: Vec<ViewProcurement> = world
+        .contracts
+        .procurements
+        .values()
+        .filter(|p| is_system || p.buyer_polity == viewer_polity_id || p.seller_is_player_corp)
+        .map(|p| ViewProcurement {
+            id: p.id.clone(),
+            buyer_polity: p.buyer_polity.clone(),
+            seller_is_player_corp: p.seller_is_player_corp,
+            seller_id: p.seller_id.clone(),
+            blueprint_id: p.blueprint_id.clone(),
+            hull_class: p.hull_class,
+            total_price: p.total_price,
+            tax_bp_at_award: p.tax_bp_at_award,
+            deadline_day: p.deadline_day,
+            is_requisition: p.is_requisition,
+            status: p.status,
+            lots: p
+                .lots
+                .iter()
+                .map(|l| ViewDeliveryLot {
+                    lot_id: l.lot_id.clone(),
+                    unit_price: l.unit_price,
+                    advance_released: l.advance_released,
+                    progress_released: l.progress_released,
+                    retention_released: l.retention_released,
+                    build_job_id: l.build_job_id.clone(),
+                    delivered_ship_id: l.delivered_ship_id.clone(),
+                    status: l.status,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let auctions: Vec<ViewConcessionAuction> = world
+        .contracts
+        .auctions
+        .values()
+        .filter(|a| is_system || a.polity_id == viewer_polity_id)
+        .map(|a| ViewConcessionAuction {
+            id: a.id.clone(),
+            polity_id: a.polity_id.clone(),
+            deposit_id: a.deposit_id.clone(),
+            planet_id: a.planet_id.clone(),
+            system_id: a.system_id.clone(),
+            resource_id: a.resource_id.clone(),
+            term_months: a.term_months,
+            min_upfront: a.min_upfront,
+            royalty_bp: a.royalty_bp,
+            performance_bond: a.performance_bond,
+            opens_month: a.opens_month,
+            closes_month: a.closes_month,
+            has_corp_bid: a.corp_bid.is_some(),
+            my_sealed_bid: if can_see_corp_private { a.corp_bid } else { None },
+        })
+        .collect();
+
+    let concessions: Vec<ViewConcession> = world
+        .contracts
+        .concessions
+        .values()
+        .filter(|c| is_system || c.polity_id == viewer_polity_id || c.holder_is_player_corp)
+        .map(|c| ViewConcession {
+            id: c.id.clone(),
+            polity_id: c.polity_id.clone(),
+            deposit_id: c.deposit_id.clone(),
+            planet_id: c.planet_id.clone(),
+            system_id: c.system_id.clone(),
+            resource_id: c.resource_id.clone(),
+            holder_is_player_corp: c.holder_is_player_corp,
+            holder_name: c.holder_name.clone(),
+            term_months: c.term_months,
+            remaining_months: c.remaining_months,
+            royalty_bp: c.royalty_bp,
+            committed_output: c.committed_output,
+            performance_bond: c.performance_bond,
+            security_reserve: c.security_reserve,
+            underperform_months: c.underperform_months,
+            blockaded_days_total: c.blockaded_days_total,
+            status: c.status,
+            last_month_output: c.last_month_output,
+        })
+        .collect();
+
+    let contracts = ViewContracts {
+        tenders,
+        procurements,
+        auctions,
+        concessions,
+    };
+
+    // 8. Military View
+    let pop_pools: Vec<ViewPopPool> = if can_see_lord_private {
+        host_polity
+            .map(|p| {
+                p.pop_pools
+                    .iter()
+                    .map(|(pid, pool)| {
+                        let total = pool.total_persons();
+                        let cap = ((total as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
+                            / 10_000) as i64;
+                        ViewPopPool {
+                            planet_id: pid.clone(),
+                            civilian_persons: pool.civilian_persons,
+                            training_persons: pool.training_persons,
+                            naval_reserve_persons: pool.naval_reserve_persons,
+                            demob_persons: pool.demob_persons,
+                            assigned_ship_persons: pool.assigned_ship_persons,
+                            total_persons: total,
+                            monthly_drafted_persons: pool.monthly_drafted_persons,
+                            monthly_draft_cap: cap,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut fleets_view = Vec::new();
+    for pol in world.polities.values() {
+        for flt in pol.fleets.values() {
+            if flt.ship_ids.is_empty() {
+                continue;
+            }
+            let total_cmd: u32 = flt
+                .ship_ids
+                .iter()
+                .filter_map(|sid| world.assets.ships.get(sid))
+                .map(|s| s.specs.hull_class.command_size())
+                .sum();
+            let hide_route = !can_see_lord_private && flt.owner_polity == viewer_polity_id
+                || (is_lord && flt.owner_polity != viewer_polity_id);
+            fleets_view.push(ViewFleet {
+                id: flt.id.clone(),
+                name: flt.name.clone(),
+                owner_polity: flt.owner_polity.clone(),
+                owner_house: flt.owner_house.clone(),
+                system_id: flt.system_id.clone(),
+                route: if hide_route {
+                    Vec::new()
+                } else {
+                    flt.route.clone()
+                },
+                travel_days_left: if hide_route { 0 } else { flt.travel_days_left },
+                ship_ids: flt.ship_ids.clone(),
+                ship_count: flt.ship_ids.len() as u32,
+                total_command_size: total_cmd,
+                doctrine: flt.doctrine,
+                retreat_threshold_bp: flt.retreat_threshold_bp,
+            });
+        }
+    }
+
+    let ships_view: Vec<ViewShip> = world
+        .assets
+        .ships
+        .values()
+        .filter(|s| {
+            if is_system {
+                true
+            } else if is_lord {
+                s.owner == OwnerId::Polity(viewer_polity_id.to_string())
+            } else {
+                // Corp sees ships belonging to Corp or host polity (without Lord secret logistics)
+                s.owner == OwnerId::Corp(viewer_corp_id.to_string())
+                    || s.owner == OwnerId::Polity(viewer_polity_id.to_string())
+            }
+        })
+        .map(|s| {
+            let owner_pol = match &s.owner {
+                OwnerId::Polity(p) => Some(p.clone()),
+                _ => None,
+            };
+            let loc_sys = match &s.location {
+                LocationId::System(sid) | LocationId::Depot(sid) => Some(sid.clone()),
+                LocationId::InTransit { from, .. } => Some(from.clone()),
+                LocationId::TradeGate => None,
+            };
+            ViewShip {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                owner_polity: owner_pol,
+                hull_class: s.specs.hull_class,
+                hp_milli: s.hp_milli,
+                max_hp_milli: s.specs.max_hp_milli,
+                crew_assigned: s.crew_assigned,
+                crew_nominal: s.specs.crew_nominal,
+                crew_min: s.specs.crew_min,
+                training_bp: s.training_bp,
+                fuel_ratio_bp: s.fuel_ratio_bp,
+                supply_ratio_bp: s.supply_ratio_bp,
+                reliability_bp: s.specs.reliability_bp,
+                firepower_milli: s.specs.firepower_milli,
+                armor_milli: s.specs.armor_milli,
+                accel_milli: s.specs.accel_milli,
+                location_system_id: loc_sys,
+                fleet_id: s.fleet_id.clone(),
+            }
+        })
+        .collect();
+
+    let active_battles: Vec<ViewBattle> = world
+        .battles
+        .iter()
+        .map(|b| ViewBattle {
+            id: b.id.clone(),
+            system_id: b.system_id.clone(),
+            attacker_polity: b.attacker_polity.clone(),
+            defender_polity: b.defender_polity.clone(),
+            started_day: b.started_day,
+            rounds: b.rounds,
+            attacker_losses: b.attacker_losses,
+            defender_losses: b.defender_losses,
+        })
+        .collect();
+
+    let recent_reports: Vec<ViewBattleReport> = world
+        .battle_reports
+        .iter()
+        .rev()
+        .take(20)
+        .rev()
+        .map(|r| ViewBattleReport {
+            id: r.id.clone(),
+            system_id: r.system_id.clone(),
+            system_name: r.system_name.clone(),
+            attacker_polity: r.attacker_polity.clone(),
+            defender_polity: r.defender_polity.clone(),
+            winner_polity: r.winner_polity.clone(),
+            day: r.day,
+            rounds: r.rounds,
+            attacker_ships_lost: r.attacker_ships_lost,
+            defender_ships_lost: r.defender_ships_lost,
+            attacker_crew_lost: r.attacker_crew_lost,
+            defender_crew_lost: r.defender_crew_lost,
+            summary: r.summary.clone(),
+        })
+        .collect();
+
+    let military = ViewMilitary {
+        pop_pools,
+        fleets: fleets_view,
+        ships: ships_view,
+        active_battles,
+        recent_reports,
+    };
+
+    // 9. Imperial Charter View
+    let charter = ViewCharter {
+        corp_tax_bp: world.charter.corp_tax_bp,
+        pending_tax_bp: world.charter.pending_tax_bp,
+        profit_share_bp: world.charter.profit_share_bp,
+        audit_right: world.charter.audit_right,
+        reserved_labor_bp: world.charter.reserved_labor_bp,
+        arms_export: world.charter.arms_export,
+        last_tax_change_day: world.charter.last_tax_change_day,
+        pending_proposal: world.charter.pending_proposal.as_ref().map(|p| {
+            ViewCharterProposal {
+                id: p.id.clone(),
+                proposer: p.proposer.clone(),
+                corp_tax_bp: p.corp_tax_bp,
+                profit_share_bp: p.profit_share_bp,
+                audit_right: p.audit_right,
+                reserved_labor_bp: p.reserved_labor_bp,
+                arms_export: p.arms_export,
+                created_day: p.created_day,
+            }
+        }),
+    };
+
+    // 10. Recent logs (last 40 entries)
+    let recent_logs: Vec<String> = world.logs.iter().rev().take(40).rev().cloned().collect();
+
+    let mut view = SeatView {
+        schema_version: world.schema_version,
+        room_id: world.room_id.clone(),
+        map_seed: world.map_seed.clone(),
+        seat: seat.clone(),
+        day: world.clock.day,
+        month: now_month,
+        day_of_month: world.clock.day_of_month(),
+        date: world.clock.format_date(),
+        game_over_reason: world.game_over_reason.clone(),
+        galaxy,
+        polities: polities_view,
+        governance,
+        fiscal,
+        markets,
+        corp,
+        contracts,
+        military,
+        charter,
+        recent_logs,
+        view_hash: String::new(),
+    };
+
+    let canonical = serde_json::to_string(&view).unwrap_or_default();
+    view.view_hash = format!("{:016x}", fnv1a64(canonical.as_bytes()));
+    view
+}
+
+/// Concurrently project both players' `SeatView`s across CPU cores via `rayon::join`.
+///
+/// 100% bit-exact equivalent to calling `project_seat_view` sequentially for both seats.
+pub fn project_both_seats(
+    world: &WorldV2,
+    lord_seat: &Seat,
+    corp_seat: &Seat,
+) -> (SeatView, SeatView) {
+    rayon::join(
+        || project_seat_view(world, lord_seat),
+        || project_seat_view(world, corp_seat),
+    )
+}
+
+/// Compare two `SeatView` snapshots and return the ordered list of changed top-level section names.
+pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
+    let mut dirty = Vec::new();
+    if prev.day != next.day
+        || prev.month != next.month
+        || prev.date != next.date
+        || prev.game_over_reason != next.game_over_reason
+    {
+        dirty.push("clock".to_string());
+    }
+    if prev.galaxy != next.galaxy {
+        dirty.push("galaxy".to_string());
+    }
+    if prev.polities != next.polities {
+        dirty.push("polities".to_string());
+    }
+    if prev.governance != next.governance {
+        dirty.push("governance".to_string());
+    }
+    if prev.fiscal != next.fiscal {
+        dirty.push("fiscal".to_string());
+    }
+    if prev.markets != next.markets {
+        dirty.push("markets".to_string());
+    }
+    if prev.corp != next.corp {
+        dirty.push("corp".to_string());
+    }
+    if prev.contracts != next.contracts {
+        dirty.push("contracts".to_string());
+    }
+    if prev.military != next.military {
+        dirty.push("military".to_string());
+    }
+    if prev.charter != next.charter {
+        dirty.push("charter".to_string());
+    }
+    if prev.recent_logs != next.recent_logs {
+        dirty.push("logs".to_string());
+    }
+    dirty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::ledger::{AssetRegistry, Ledger};
+    use crate::v2::military::compute_frozen_blueprint_specs;
+    use crate::v2::types::{
+        BlueprintV2, ContractBook, CorpState, DualMarketState, ExternalTxKind, GalaxyState,
+        GovCandidate, GovernanceBook, Governor, IdAllocator, ImperialCharter, MapGenReport,
+        NobleHouse, PlanetGovRecord, PolityState, ShipyardJobV2, SimClock, V2RulesConfig,
+        Vic3FiscalPolicy, DAYS_PER_MONTH_V2, V2_SCHEMA_VERSION,
+    };
+
+    fn sample_world() -> WorldV2 {
+        let mut ledger = Ledger::new();
+        ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Polity("emp_0".into()),
+                Milli::from_int(5_000),
+                "genesis",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Corp("corp_0".into()),
+                Milli::from_int(3_000),
+                "genesis",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        ledger
+            .transfer(
+                AccountId::External,
+                AccountId::GovernorEstate("gov_1".into()),
+                Milli::from_int(420),
+                "genesis",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+
+        let mut polities = BTreeMap::new();
+        polities.insert(
+            "emp_0".into(),
+            PolityState {
+                id: "emp_0".into(),
+                name: "天枢帝国".into(),
+                color: "#d4a84f".into(),
+                is_player_lord: true,
+                controller: ControllerKind::Human { session_id: None },
+                capital_system_id: "sys_0".into(),
+                capital_planet_id: "pl_0".into(),
+                war_bonds_issued: Milli::ZERO,
+                war_bond_cap: Milli::from_int(8_000),
+                fiscal: Vic3FiscalPolicy::default(),
+                diplomacy: BTreeMap::new(),
+                pop_pools: BTreeMap::new(),
+                fleets: BTreeMap::new(),
+                last_monthly_tax_revenue: Milli::from_int(900),
+                last_monthly_tariff_revenue: Milli::from_int(120),
+                last_monthly_expense: Milli::from_int(450),
+                capital_occupied_months: 0,
+                insolvent_months: 0,
+                defeated: false,
+            },
+        );
+
+        let specs = compute_frozen_blueprint_specs(HullClass::Corvette, 1, 1, 1, 1, "proc_standard");
+        let mut blueprints = BTreeMap::new();
+        blueprints.insert(
+            "bp_1".into(),
+            BlueprintV2 {
+                id: "bp_1".into(),
+                owner_corp: "corp_0".into(),
+                name: "天隼护卫舰".into(),
+                hull_class: HullClass::Corvette,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 1,
+                automation_tier: 1,
+                process_id: "proc_standard".into(),
+                specs,
+                built_count: 1,
+                created_day: 0,
+            },
+        );
+
+        let mut corps = BTreeMap::new();
+        corps.insert(
+            "corp_0".into(),
+            CorpState {
+                id: "corp_0".into(),
+                name: "星铸重工".into(),
+                host_polity_id: "emp_0".into(),
+                hq_system_id: "sys_0".into(),
+                controller: ControllerKind::Human { session_id: None },
+                shipyard_bays: 2,
+                labor_per_day_per_bay: 40,
+                rd_team_capacity: 2,
+                rd_projects: Vec::new(),
+                unlocked_tags: BTreeSet::new(),
+                blueprints,
+                factory_jobs: Vec::new(),
+                shipyard_jobs: vec![ShipyardJobV2 {
+                    id: "job_1".into(),
+                    blueprint_id: "bp_1".into(),
+                    contract_id: None,
+                    lot_id: None,
+                    house_deal_id: None,
+                    total_labor: 240,
+                    completed_labor: 60,
+                    stage_index: 1,
+                    bom_cost_paid: Milli::from_int(195),
+                    system_id: "sys_0".into(),
+                }],
+                monthly_revenue_acc: Milli::ZERO,
+                monthly_state_rev_acc: Milli::ZERO,
+                monthly_cogs_acc: Milli::ZERO,
+                monthly_rd_acc: Milli::ZERO,
+                rd_carryforward: Milli::ZERO,
+                capex_depreciation: Vec::new(),
+                dividend_payable: Milli::ZERO,
+                wages_payable: Milli::ZERO,
+                distress_months: 0,
+                receivership_active: false,
+                matching_suspended_until_month: 0,
+                filings: Vec::new(),
+                total_deliveries: 1,
+                cumulative_profit: Milli::from_int(300),
+            },
+        );
+
+        let mut governance = GovernanceBook::default();
+        governance.governors.insert(
+            "gov_1".into(),
+            Governor {
+                id: "gov_1".into(),
+                polity_id: "emp_0".into(),
+                name: "张总督".into(),
+                planet_id: "pl_1".into(),
+                appointed_month: 0,
+                term_end_month: 27,
+                death_month: 41,
+                greed_bp: 2_100,
+                ability_bp: 7_500,
+                loyalty_bp: 9_100,
+                proven_illicit: Milli::ZERO,
+                cumulative_skim: Milli::from_int(320),
+                last_month_skim: Milli::from_int(45),
+                audited_reveal_month: Some(5),
+            },
+        );
+        governance.candidates.push(GovCandidate {
+            id: "cand_1".into(),
+            name: "李幕僚".into(),
+            ability_bp: 8_200,
+            greed_bp: 1_900,
+            trait_hint: "精明务实".into(),
+            expected_salary: Milli::from_int(30),
+        });
+        governance.houses.insert(
+            "house_1".into(),
+            NobleHouse {
+                id: "house_1".into(),
+                polity_id: "emp_0".into(),
+                name: "玄武伯爵府".into(),
+                crest_color: "#7c3aed".into(),
+                planet_id: "pl_2".into(),
+                head_name: "玄武一世".into(),
+                generation: 1,
+                handovers_completed: 0,
+                next_handover_month: 30,
+                loyalty_bp: 7_850,
+                stance: HouseStance::Loyal,
+                defiant_months: 0,
+                appease_count: 0,
+                honors_bp: 0,
+                tax_arrears: Milli::ZERO,
+                last_monthly_retention: Milli::from_int(80),
+                fleet_id: None,
+            },
+        );
+        governance.planets.insert(
+            "pl_1".into(),
+            PlanetGovRecord {
+                planet_id: "pl_1".into(),
+                governance: PlanetGovernance::AppointedGov {
+                    gov_id: "gov_1".into(),
+                    salary: Milli::from_int(25),
+                },
+                cached_hops: 2,
+                effective_hops: 2,
+                blockade_hysteresis_months: 0,
+                turnover_penalty_months: 0,
+                kickback_refused_months: 0,
+                last_tax_gross: Milli::from_int(200),
+                last_tax_remitted: Milli::from_int(140),
+                last_admin_cost: Milli::from_int(25),
+            },
+        );
+
+        WorldV2 {
+            schema_version: V2_SCHEMA_VERSION,
+            room_id: "room_1".into(),
+            map_seed: "public_seed".into(),
+            rng_secret: "TOP_SECRET_A".into(),
+            ids: IdAllocator::new(),
+            clock: SimClock {
+                day: 5 * DAYS_PER_MONTH_V2, // month 5 (same month as audit -> still hidden!)
+                start_year: 2200,
+            },
+            player_polity_id: "emp_0".into(),
+            player_corp_id: "corp_0".into(),
+            galaxy: GalaxyState {
+                systems: BTreeMap::new(),
+                planets: BTreeMap::new(),
+                deposits: BTreeMap::new(),
+                report: MapGenReport {
+                    gen_version: 1,
+                    map_seed: "public_seed".into(),
+                    map_hash: "deadbeef".into(),
+                    system_count: 0,
+                    empire_count: 1,
+                    attempts: 1,
+                    used_fallback: false,
+                    intersections: 0,
+                    connected: true,
+                    gini_bp: 0,
+                    max_per_res_spread_bp: 0,
+                    chokepoint_count: 0,
+                    min_capital_hops: 0,
+                },
+            },
+            ledger,
+            assets: AssetRegistry::default(),
+            polities,
+            corps,
+            charter: ImperialCharter {
+                audit_right: false,
+                ..Default::default()
+            },
+            governance,
+            contracts: ContractBook::default(),
+            markets: DualMarketState::default(),
+            battles: Vec::new(),
+            battle_reports: Vec::new(),
+            logs: Vec::new(),
+            rules_cfg: V2RulesConfig::default(),
+            last_applied_seq: 0,
+            game_over_reason: None,
+            daily_lua_calls: 0,
+            total_months_settled: 5,
+        }
+    }
+
+    #[test]
+    fn non_interference_hides_rng_secret_and_governor_secrets() {
+        let mut w1 = sample_world();
+        let mut w2 = sample_world();
+        // Mutate every hidden field in w2!
+        w2.rng_secret = "COMPLETELY_DIFFERENT_SECRET_999".into();
+        let gov2 = w2.governance.governors.get_mut("gov_1").unwrap();
+        gov2.greed_bp = 650;
+        gov2.death_month = 99;
+        gov2.last_month_skim = Milli::from_int(999);
+        gov2.cumulative_skim = Milli::from_int(9999);
+        w2.governance.candidates[0].greed_bp = 777;
+        w2.governance.houses.get_mut("house_1").unwrap().next_handover_month = 99;
+
+        let lord_seat = Seat::Lord {
+            polity_id: "emp_0".into(),
+        };
+        let corp_seat = Seat::Corp {
+            corp_id: "corp_0".into(),
+        };
+
+        let (l1, c1) = project_both_seats(&w1, &lord_seat, &corp_seat);
+        let (l2, c2) = project_both_seats(&w2, &lord_seat, &corp_seat);
+        assert_eq!(l1, l2);
+        assert_eq!(c1, c2);
+        assert_eq!(l1.view_hash, l2.view_hash);
+        assert_eq!(c1.view_hash, c2.view_hash);
+
+        // Verify stringified JSON never contains rng_secret!
+        let l_json = serde_json::to_string(&l1).unwrap();
+        assert!(!l_json.contains("TOP_SECRET_A"));
+
+        // Verify Corp does not see Lord's fiscal treasury or exact noble loyalty!
+        assert!(c1.fiscal.treasury.is_none());
+        assert!(c1.governance.houses[0].loyalty_bp.is_none());
+        assert_eq!(c1.governance.houses[0].stance_label, "loyal");
+
+        // Verify Lord does not see Corp's BOM cost when `audit_right == false`!
+        assert!(l1.corp.blueprints[0].estimated_cost.is_none());
+        assert!(l1.corp.shipyard_jobs[0].bom_cost_paid.is_none());
+
+        // Enable `audit_right == true` and advance 1 month past audit -> Lord sees BOM + delayed governor skim!
+        w1.charter.audit_right = true;
+        w1.clock.day = 6 * DAYS_PER_MONTH_V2;
+        let l_after = project_seat_view(&w1, &lord_seat);
+        let c_after = project_seat_view(&w1, &corp_seat);
+        assert!(l_after.corp.blueprints[0].estimated_cost.is_some());
+        assert_eq!(
+            l_after.corp.shipyard_jobs[0].bom_cost_paid,
+            Some(Milli::from_int(195))
+        );
+        assert_eq!(
+            l_after.governance.governors[0].audited_last_month_skim,
+            Some(Milli::from_int(45))
+        );
+        assert_eq!(
+            l_after.governance.governors[0].audited_estate_balance,
+            Some(Milli::from_int(420))
+        );
+        // Corp STILL never sees Lord's governor audit secrets!
+        assert!(c_after.governance.governors[0].audited_last_month_skim.is_none());
+        assert!(c_after.governance.governors[0].audited_estate_balance.is_none());
+    }
+
+    #[test]
+    fn diff_seat_views_reports_exact_dirty_sections() {
+        let mut w = sample_world();
+        let lord_seat = Seat::Lord {
+            polity_id: "emp_0".into(),
+        };
+        let v1 = project_seat_view(&w, &lord_seat);
+        let v2 = project_seat_view(&w, &lord_seat);
+        assert!(diff_seat_views(&v1, &v2).is_empty());
+
+        w.charter.arms_export = true;
+        w.logs.push("新宪章生效".into());
+        let v3 = project_seat_view(&w, &lord_seat);
+        assert_eq!(diff_seat_views(&v1, &v3), vec!["charter", "logs"]);
+    }
+}

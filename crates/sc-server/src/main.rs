@@ -1,4 +1,9 @@
-//! Web HTTP server hosting the native `web/` frontend and exposing `sc-app` RPC methods.
+//! Web HTTP + WebSocket server hosting the native `web/` frontend:
+//! - Classic single-player RPC (`sc-app`)
+//! - V2 Asymmetric Two-Player Multiplayer Authoritative Room Server (`/api/room.*` + `/ws/rooms/{room_id}`)
+
+mod room;
+mod ws;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,11 +16,22 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use sc_app::{AppConfig, AppService};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
+use crate::room::{CreateRoomReq, JoinRoomReq, RoomManager};
+use crate::ws::OriginPolicy;
+
+#[derive(Clone)]
+pub struct ServerState {
+    pub app: Arc<AppService>,
+    pub rooms: Arc<RoomManager>,
+    pub origin_policy: Arc<OriginPolicy>,
+}
+
 #[derive(Debug, Parser)]
-#[command(name = "sc-server", about = "StarCompany Web 控制台服务器")]
+#[command(name = "sc-server", about = "StarCompany Web 控制台与双人联机权威服务器")]
 struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -25,22 +41,196 @@ struct Cli {
     root: PathBuf,
     #[arg(long)]
     db: Option<PathBuf>,
+    /// 允许局域网私网 IP (192.168.*/10.*/172.16-31.*/100.64-127.*) 与 *.local 来源的 WebSocket 联机；
+    /// 当 --host 绑定非回环地址（如 0.0.0.0）时自动开启。
+    #[arg(long, default_value_t = false)]
+    allow_lan_origins: bool,
+    /// 额外信任的 WebSocket Origin 白名单（可重复传入，例如 --allow-origin https://game.example.com）
+    #[arg(long = "allow-origin")]
+    allow_origins: Vec<String>,
 }
 
-async fn health() -> impl IntoResponse {
-    Json(json!({ "ok": true, "app": "StarCompany" }))
+async fn health(State(st): State<ServerState>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "app": "StarCompany",
+        "v2_multiplayer": true,
+        "cpu_threads": rayon::current_num_threads(),
+        "lua_v2_revision": st.rooms.lua_revision(),
+    }))
 }
 
+#[derive(Debug, Deserialize)]
+struct TokenRoomArg {
+    room_id: String,
+    token: String,
+}
+
+async fn room_create(
+    State(st): State<ServerState>,
+    Json(req): Json<CreateRoomReq>,
+) -> Response {
+    match st.rooms.create_room(req) {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "room_create_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_join(State(st): State<ServerState>, Json(req): Json<JoinRoomReq>) -> Response {
+    match st.rooms.join_room(req) {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "room_join_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_list(State(st): State<ServerState>) -> impl IntoResponse {
+    let rooms = st.rooms.list_rooms();
+    Json(json!({ "rooms": rooms }))
+}
+
+async fn room_snapshot(
+    State(st): State<ServerState>,
+    Json(arg): Json<TokenRoomArg>,
+) -> Response {
+    match st.rooms.get_seat_snapshot(&arg.room_id, &arg.token) {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(msg) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": { "code": "forbidden", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_reload_lua(State(st): State<ServerState>) -> Response {
+    match st.rooms.reload_lua_all() {
+        Ok(rev) => (StatusCode::OK, Json(json!({ "reloaded": true, "lua_revision": rev }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "lua_reload_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn room_rollback(
+    State(st): State<ServerState>,
+    Json(arg): Json<TokenRoomArg>,
+) -> Response {
+    match st.rooms.rollback_room(&arg.room_id, &arg.token) {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "rollback_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ws_room_route(
+    path: Path<String>,
+    headers: axum::http::HeaderMap,
+    ws_up: axum::extract::ws::WebSocketUpgrade,
+    State(st): State<ServerState>,
+) -> Response {
+    ws::ws_room_handler(path, headers, ws_up, st.rooms, st.origin_policy).await
+}
+
+/// Classic single-player RPC dispatcher (explicitly isolated from V2 rooms).
 async fn rpc_dispatch(
-    State(app): State<Arc<AppService>>,
+    State(st): State<ServerState>,
     Path(method): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
+    // Route V2 room methods cleanly even when called via `/api/room.*`
     let params = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    match app.dispatch(&method, params) {
+    match method.as_str() {
+        "room.create" => match serde_json::from_value::<CreateRoomReq>(params) {
+            Ok(req) => return room_create(State(st), Json(req)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.join" => match serde_json::from_value::<JoinRoomReq>(params) {
+            Ok(req) => return room_join(State(st), Json(req)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.list" => return room_list(State(st)).await.into_response(),
+        "room.snapshot" => match serde_json::from_value::<TokenRoomArg>(params) {
+            Ok(arg) => return room_snapshot(State(st), Json(arg)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        "room.reload_lua" => return room_reload_lua(State(st)).await,
+        "room.rollback" => match serde_json::from_value::<TokenRoomArg>(params) {
+            Ok(arg) => return room_rollback(State(st), Json(arg)).await,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "bad_request", "message": e.to_string() } })),
+                )
+                    .into_response();
+            }
+        },
+        _ => {}
+    }
+
+    // Strict Classic RPC whitelist (prevents untrusted arbitrary methods or V2 bypass).
+    const CLASSIC_WHITELIST: &[&str] = &[
+        "system.info",
+        "system.reload_scripts",
+        "rules.catalog",
+        "saves.list",
+        "saves.new",
+        "saves.load",
+        "saves.checkpoint",
+        "saves.delete",
+        "game.act",
+        "game.legal_actions",
+        "game.ledgers",
+        "game.events",
+        "ship.evaluate",
+        "ai.preview",
+        "ai.run",
+        "ai.decisions",
+        "sim.headless_benchmark",
+    ];
+    if !CLASSIC_WHITELIST.contains(&method.as_str()) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "unknown_method", "message": format!("未授权或未知 RPC 方法: {method}") } })),
+        )
+            .into_response();
+    }
+
+    match st.app.dispatch(&method, params) {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
         Err(err) => {
-            let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let status = StatusCode::from_u16(err.http_status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             (
                 status,
                 Json(json!({
@@ -55,11 +245,18 @@ async fn rpc_dispatch(
     }
 }
 
-pub fn router(app: Arc<AppService>, web_dir: PathBuf) -> Router {
+pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/room.create", post(room_create))
+        .route("/api/room.join", post(room_join))
+        .route("/api/room.list", post(room_list))
+        .route("/api/room.snapshot", post(room_snapshot))
+        .route("/api/room.reload_lua", post(room_reload_lua))
+        .route("/api/room.rollback", post(room_rollback))
+        .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))
-        .with_state(app)
+        .with_state(state)
         .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
 }
 
@@ -70,17 +267,42 @@ async fn main() {
     if let Some(db) = cli.db {
         cfg.db_path = db;
     }
+    let v2_db_path = cfg
+        .db_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("starcompany_v2.sqlite");
+    let scripts_dir = cfg.scripts_dir.clone();
     let web_dir = cli.root.join("web");
-    let app = Arc::new(AppService::new(cfg).expect("初始化 StarCompany 应用服务失败"));
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port)
         .parse()
         .expect("无效的监听地址");
+    let allow_lan = cli.allow_lan_origins || !addr.ip().is_loopback();
+    let origin_policy = Arc::new(OriginPolicy {
+        allow_lan,
+        extra_origins: cli.allow_origins,
+    });
+
+    let app = Arc::new(AppService::new(cfg).expect("初始化 StarCompany Classic 服务失败"));
+    let rooms = Arc::new(RoomManager::new(v2_db_path, scripts_dir));
+    let restored_count = rooms.list_rooms().len();
+    let state = ServerState {
+        app,
+        rooms,
+        origin_policy,
+    };
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("端口绑定失败");
-    println!("StarCompany Web 控制台已启动: http://{addr}/");
-    axum::serve(listener, router(app, web_dir))
+    println!(
+        "StarCompany V2 双人联机与 Web 控制台已启动: http://{addr}/ (CPU 线程: {}, 恢复持久化房间: {}, LAN Origin: {})",
+        rayon::current_num_threads(),
+        restored_count,
+        if allow_lan { "已开启" } else { "仅本机" }
+    );
+    axum::serve(listener, router(state, web_dir))
         .await
         .expect("HTTP 服务异常退出");
 }

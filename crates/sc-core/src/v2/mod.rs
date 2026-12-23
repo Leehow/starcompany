@@ -1,0 +1,19 @@
+//! StarCompany V2: Asymmetric Two-Player Grand Strategy & MegaCorp Simulation Engine.
+//!
+//! Architecture:
+//! - Pure-Rust deterministic multi-core (`rayon`) kernel:
+//!   `types`, `ledger`, `galaxy_gen`, `vic3_economy`, `governance`, `contracts`,
+//!   `military`, `projection`, `ai`, `engine`.
+//! - Hot-reloadable Lua rules & strategic AI (`scripts/rules/v2_rules.lua`, `scripts/ai/v2_ai.lua`)
+//!   evaluated strictly at Monthly 1st boundaries (0 Lua crossings during daily ticks!).
+
+pub mod ai;
+pub mod contracts;
+pub mod engine;
+pub mod galaxy_gen;
+pub mod governance;
+pub mod ledger;
+pub mod military;
+pub mod projection;
+pub mod types;
+pub mod vic3_economy;

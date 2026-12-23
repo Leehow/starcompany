@@ -1,0 +1,47 @@
+-- StarCompany V2 热重载宏观规则配置 (`scripts/rules/v2_rules.lua`)
+-- 严禁在日级循环中调用；仅在服务启动加载或点击「热重载 Lua 规则」时由 Rust 解析并推送到房间。
+-- 所有数值均为确定性整数（bp = 万分比，10000 = 100%；milli = 千分比，1000 = 1.0）。
+
+return {
+  -- ==================== Victoria 3 分层税制 ====================
+  -- 人头/土地税 5 档税率（VeryLow / Low / Medium / High / VeryHigh）
+  poll_tax_rates_bp = { 600, 1000, 1500, 2200, 3000 },
+
+  -- 人头/土地税 5 档对星球幸福度的线性修正（bp）
+  poll_tax_happiness_bp = { 800, 300, 0, -600, -1400 },
+
+  -- 进/出口关税 3 档矩阵（Encourage / Balanced / Protect）
+  -- 进口：-1000 bp (10% 补贴) / +1000 bp (10% 关税) / +3000 bp (30% 保护性高关税)
+  tariff_import_bp = { -1000, 1000, 3000 },
+  -- 出口：-500 bp (5% 退税鼓励外销) / +1000 bp (10% 关税) / +3000 bp (30% 限制外流保内供)
+  tariff_export_bp = { -500, 1000, 3000 },
+
+  -- ==================== 帝国宪章反避税与企业税制 ====================
+  -- R&D 月度税前抵扣上限（占公司总毛利的 bp，超额结转 12 月）
+  rd_deduction_cap_bp = 3000,
+  -- 最低替代税 AMT 下限（占国单军购收入的 bp）
+  amt_state_rev_bp = 200,
+
+  -- ==================== CK 世袭贵族与流官总督治理 ====================
+  -- 家督传承区间（月）：默认 24-36 月（均值 30 月），120 月标准局中位数传承 >= 3 次
+  noble_handover_min_months = 24,
+  noble_handover_max_months = 36,
+  -- 世袭贵族每代均衡忠诚衰减因子（7800 = 0.78x）
+  noble_loyalty_decay_bp = 7800,
+
+  -- 流官总督标准任期（月，24-30 月标定均值 27）
+  gov_term_months = 27,
+  -- 奥尔森预期视界标定常数 H_0（月）：s = clamp(greed + 120*min(d,6) + floor(2400*H0/(H+H0)) - deterrence, 600, 4200)
+  gov_olson_h0 = 18,
+  -- 合法抄家追缴上限比例（bp，6500 = 65% of proven_illicit，确保「养肥再抄」净 ROI < 0）
+  gov_purge_recovery_bp = 6500,
+
+  -- ==================== 军事征兵、贸易门与物流 ====================
+  -- 每月单星最高征兵上限（占该星总人口的 bp，150 = 1.5%）
+  max_monthly_draft_bp = 150,
+  -- 跨星区贸易门双向稳价泄压区间（相对于基准价的 bp：0.70x .. 1.65x）
+  trade_gate_floor_bp = 7000,
+  trade_gate_ceil_bp = 16500,
+  -- 国际市场/跨星区单跳物流运费（Milli，120 = 0.120 贸易额/单位）
+  shipping_cost_per_hop_milli = 120,
+}

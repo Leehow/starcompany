@@ -5,7 +5,12 @@ edition.workspace = true
 
 [dependencies]
 sc-app.workspace = true
+sc-core.workspace = true
+sc-script.workspace = true
+sc-storage.workspace = true
 axum.workspace = true
+rayon.workspace = true
+serde.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 clap.workspace = true

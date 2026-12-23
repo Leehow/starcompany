@@ -1,0 +1,1017 @@
+/**
+ * StarCompany V2 · Live Two-Player WebSocket Client & Asymmetric Lobby Shell
+ * --------------------------------------------------------------------------
+ * Exports:
+ *   initV2App(mountEl, { onReturnClassic })
+ *     -> { openLobby(), joinRoom(roomId, role, token), destroy() }
+ */
+
+import { createLordUi } from './lord_ui.js';
+import { createCorpV2Ui } from './corp_v2_ui.js';
+
+const SYSTEM_COUNTS = [
+  { n: 30, maxEmpires: 3, label: '30 星 · 迷你' },
+  { n: 48, maxEmpires: 4, label: '48 星 · 推荐' },
+  { n: 72, maxEmpires: 6, label: '72 星 · 中型' },
+  { n: 100, maxEmpires: 7, label: '100 星 · 宏大' },
+  { n: 128, maxEmpires: 7, label: '128 星 · 史诗' },
+];
+
+function maxEmpiresFor(n) {
+  const found = SYSTEM_COUNTS.find((x) => x.n === Number(n));
+  return found ? found.maxEmpires : 4;
+}
+
+function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function fmt(v, digits = 0) {
+  const n = num(v, 0);
+  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(n) >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  return n.toFixed(digits);
+}
+
+function formatSimDate(clockOrDay, startYear = 2200) {
+  const day = typeof clockOrDay === 'object' ? num(clockOrDay?.day, 0) : num(clockOrDay, 0);
+  const yr0 = typeof clockOrDay === 'object' ? num(clockOrDay?.start_year, startYear) : startYear;
+  const totalMonths = Math.floor(day / 30);
+  const years = Math.floor(totalMonths / 12);
+  const month = (totalMonths % 12) + 1;
+  const dom = (day % 30) + 1;
+  const yStr = String(yr0 + years).padStart(4, '0');
+  const mStr = String(month).padStart(2, '0');
+  const dStr = String(dom).padStart(2, '0');
+  return { text: `${yStr}.${mStr}.${dStr}`, dayOfMonth: dom, monthIndex: totalMonths };
+}
+
+function tokenStorageKey(roomId, role) {
+  return `starcompany.v2.token.${roomId}.${role}`;
+}
+
+function saveToken(roomId, role, token) {
+  if (!roomId || !role || !token) return;
+  try { localStorage.setItem(tokenStorageKey(roomId, role), token); } catch {}
+}
+
+function loadToken(roomId, role) {
+  if (!roomId || !role) return null;
+  try { return localStorage.getItem(tokenStorageKey(roomId, role)); } catch { return null; }
+}
+
+function imperialEmblemSvg(size = 24) {
+  return `<svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+    <path d="M4 13 L11 11 L13 6 L16 10 L19 6 L21 11 L28 13 L23 18 L25 24 L16 21 L7 24 L9 18 Z" fill="rgba(212,168,79,0.25)" stroke="#f2cf7e" stroke-width="1.6" stroke-linejoin="round"/>
+    <circle cx="16" cy="15" r="3" fill="#b91c1c" stroke="#f6dc9b" stroke-width="1.2"/>
+    <path d="M9 26 H23" stroke="#d4a84f" stroke-width="1.8" stroke-linecap="round"/>
+  </svg>`;
+}
+
+function corpEmblemSvg(size = 24) {
+  return `<svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+    <polygon points="16,3 27,9.5 27,22.5 16,29 5,22.5 5,9.5" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" stroke-width="1.6"/>
+    <circle cx="16" cy="16" r="5.2" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="3 2"/>
+    <circle cx="16" cy="16" r="2.2" fill="#7dd3fc"/>
+  </svg>`;
+}
+
+async function postApi(method, body = {}) {
+  const res = await fetch(`/api/${encodeURIComponent(method)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || payload?.error) {
+    const msg =
+      typeof payload?.error === 'string'
+        ? payload.error
+        : payload?.error?.message || payload?.message || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return payload;
+}
+
+export function initV2App(mountEl, { onReturnClassic } = {}) {
+  let destroyed = false;
+  let mode = 'lobby'; // 'lobby' | 'room'
+
+  // Lobby state
+  const lobbyDraft = {
+    selectedRole: 'lord',
+    name: '星区双雄 · 帝国与巨企',
+    map_seed: `star_v2_${Math.floor(1000 + Math.random() * 8999)}`,
+    system_count: 48,
+    empire_count: 4,
+    lord_name: '天枢星际帝国',
+    corp_name: '圣铸轨道垄断集团',
+    lord_is_ai: false,
+    corp_is_ai: false,
+    clock_mode: 'coop_flexible',
+  };
+  let roomsList = [];
+  let createdRoomInfo = null;
+  let lobbyLoading = false;
+
+  // Room & WS state
+  let roomId = null;
+  let role = null; // 'lord' | 'corp'
+  let token = null;
+  let ws = null;
+  let wsState = 'closed'; // 'connecting' | 'open' | 'reconnecting' | 'closed'
+  let reconnectTimer = 0;
+  let reconnectDelay = 1000;
+  let localRev = 0;
+  let nonceSeq = 1;
+  let currentView = null;
+  let currentClock = { paused: true, effective_speed: 1, speed: 1, day: 0 };
+  let luaRevision = 1;
+  let aiEnabled = false;
+  let eventFeed = [];
+  let chronicleOpen = false;
+  let roleUi = null;
+
+  // Root DOM scaffold
+  mountEl.innerHTML = `
+    <div class="v2-root" data-v2-root>
+      <div data-v2-body></div>
+      <div class="v2-toast-stack" data-v2-toasts></div>
+    </div>
+  `;
+  const bodyEl = mountEl.querySelector('[data-v2-body]');
+  const toastsEl = mountEl.querySelector('[data-v2-toasts]');
+
+  function showToast(message, kind = 'info', durationMs = 3400) {
+    if (destroyed || !toastsEl) return;
+    const node = document.createElement('div');
+    node.className = `v2-toast is-${kind}`;
+    node.innerHTML = `<span>${escapeHtml(message)}</span><button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:2px 6px">✕</button>`;
+    node.querySelector('button').addEventListener('click', () => node.remove());
+    toastsEl.appendChild(node);
+    while (toastsEl.children.length > 5) toastsEl.firstChild.remove();
+    setTimeout(() => node.remove(), durationMs);
+  }
+
+  function buildShareUrl(rid, targetRole) {
+    const url = new URL(window.location.href);
+    url.searchParams.set('v2room', rid);
+    url.searchParams.set('role', targetRole);
+    return url.toString();
+  }
+
+  function openOtherRoleTab(rid = roomId, curRole = role) {
+    if (!rid) return;
+    const other = curRole === 'lord' ? 'corp' : 'lord';
+    const url = buildShareUrl(rid, other);
+    window.open(url, '_blank', 'noopener');
+    showToast(`已在新标签页开启「${other === 'lord' ? '太空领主' : '国家垄断公司'}」视角`, 'info');
+  }
+
+  function clearUrlParams() {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('v2room');
+      url.searchParams.delete('role');
+      window.history.replaceState({}, '', url.toString());
+    } catch {}
+  }
+
+  function setUrlParams(rid, r) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('v2room', rid);
+      url.searchParams.set('role', r);
+      window.history.replaceState({}, '', url.toString());
+    } catch {}
+  }
+
+  // ==================== WEBSOCKET ENGINE ====================
+  function closeWs() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
+    }
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try { ws.close(); } catch {}
+      ws = null;
+    }
+    wsState = 'closed';
+  }
+
+  function wsSend(frame) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast('连接未就绪，正在等待 WebSocket 重连...', 'err');
+      return false;
+    }
+    ws.send(JSON.stringify(frame));
+    return true;
+  }
+
+  function sendCmd(cmd) {
+    const nonce = nonceSeq++;
+    const ok = wsSend({ type: 'cmd', nonce, target_day: null, cmd });
+    if (ok) {
+      // Lightweight feedback only on ack or failure
+    }
+  }
+
+  function sendClockVote(paused, speed) {
+    wsSend({ type: 'clock_vote', paused: Boolean(paused), speed: Number(speed) || 1 });
+  }
+
+  function sendStepDays(days) {
+    wsSend({ type: 'step_days', days: Number(days) || 1 });
+  }
+
+  function sendToggleAi(enabled) {
+    wsSend({ type: 'toggle_ai', enabled: Boolean(enabled) });
+  }
+
+  function sendReloadLua() {
+    wsSend({ type: 'reload_lua' });
+  }
+
+  function connectWs() {
+    if (destroyed || !roomId || !token) return;
+    closeWs();
+    wsState = 'connecting';
+    updateHud();
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/rooms/${encodeURIComponent(roomId)}`;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      wsState = 'reconnecting';
+      showToast(`无法建立 WebSocket: ${err.message}`, 'err');
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = () => {
+      if (destroyed) return;
+      wsState = 'open';
+      reconnectDelay = 1000;
+      wsSend({ type: 'hello', token, last_rev: localRev });
+      updateHud();
+    };
+
+    ws.onmessage = (ev) => {
+      if (destroyed) return;
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      handleServerFrame(msg);
+    };
+
+    ws.onerror = () => {
+      // onclose handles reconnect
+    };
+
+    ws.onclose = () => {
+      if (destroyed || mode !== 'room') return;
+      wsState = 'reconnecting';
+      updateHud();
+      scheduleReconnect();
+    };
+  }
+
+  function scheduleReconnect() {
+    if (destroyed || mode !== 'room') return;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      reconnectDelay = Math.min(8000, reconnectDelay * 1.8);
+      connectWs();
+    }, reconnectDelay);
+  }
+
+  function pushEvents(list) {
+    if (!Array.isArray(list) || list.length === 0) return;
+    for (const item of list) {
+      const txt = typeof item === 'string' ? item : item?.message || item?.summary || JSON.stringify(item);
+      if (txt) eventFeed.unshift({ day: currentClock?.day ?? currentView?.clock?.day ?? 0, text: txt });
+    }
+    if (eventFeed.length > 80) eventFeed.length = 80;
+  }
+
+  function syncAiStateFromView(view, clock) {
+    if (clock && typeof clock === 'object') {
+      if (role === 'lord' && typeof clock.lord_is_ai === 'boolean') {
+        aiEnabled = clock.lord_is_ai;
+        return;
+      }
+      if (role === 'corp' && typeof clock.corp_is_ai === 'boolean') {
+        aiEnabled = clock.corp_is_ai;
+        return;
+      }
+    }
+    if (!view) return;
+    if (role === 'lord') {
+      const myPol = (Array.isArray(view.polities) ? view.polities.find((p) => p.is_player_lord) : null) || view.my_polity || view.polity;
+      if (typeof myPol?.controller_kind === 'string') aiEnabled = myPol.controller_kind.startsWith('ai');
+      else if (myPol?.controller?.kind) aiEnabled = myPol.controller.kind === 'ai';
+    } else {
+      const corp = view.corp || view.my_corp;
+      if (typeof corp?.controller_kind === 'string') aiEnabled = corp.controller_kind.startsWith('ai');
+      else if (corp?.controller?.kind) aiEnabled = corp.controller.kind === 'ai';
+    }
+  }
+
+  function mergeClock(incoming, dayOpt, dateOpt) {
+    if (incoming && typeof incoming === 'object') {
+      const spd = num(incoming.effective_speed ?? incoming.speed, currentClock.effective_speed || 1);
+      currentClock = {
+        ...currentClock,
+        ...incoming,
+        effective_speed: spd,
+        speed: spd,
+        day: dayOpt ?? incoming.day ?? currentClock.day,
+        date: dateOpt ?? incoming.date ?? currentClock.date,
+      };
+    } else if (dayOpt != null) {
+      currentClock = { ...currentClock, day: dayOpt, date: dateOpt ?? currentClock.date };
+    }
+  }
+
+  function handleServerFrame(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.type) {
+      case 'snapshot': {
+        localRev = num(msg.rev, localRev);
+        mergeClock(msg.clock, msg.day, msg.date);
+        if (msg.view) {
+          currentView = msg.view;
+          if (msg.view.rules_cfg?.lua_revision) luaRevision = num(msg.view.rules_cfg.lua_revision, luaRevision);
+          syncAiStateFromView(currentView, currentClock);
+          const initLogs = currentView.recent_logs || currentView.logs;
+          if (Array.isArray(initLogs) && eventFeed.length === 0) {
+            pushEvents([...initLogs].slice(-25));
+          }
+        }
+        renderRoomUpdates();
+        break;
+      }
+      case 'patch': {
+        const baseRev = num(msg.base_rev, localRev);
+        if (localRev > 0 && baseRev !== localRev) {
+          wsSend({ type: 'request_snapshot' });
+          return;
+        }
+        localRev = num(msg.to_rev, localRev + 1);
+        mergeClock(msg.clock, msg.day, msg.date);
+        const sectionPatch = msg.sections && typeof msg.sections === 'object' ? msg.sections : null;
+        const viewPatch = msg.view && typeof msg.view === 'object' ? msg.view : null;
+        if (sectionPatch || viewPatch) {
+          currentView = {
+            ...(currentView || {}),
+            ...(sectionPatch || {}),
+            ...(viewPatch || {}),
+            day: msg.day ?? currentView?.day,
+            date: msg.date ?? currentView?.date,
+          };
+        } else if (currentView) {
+          currentView = { ...currentView, day: msg.day ?? currentView.day, date: msg.date ?? currentView.date };
+        }
+        syncAiStateFromView(currentView, currentClock);
+        pushEvents(msg.events);
+        renderRoomUpdates();
+        break;
+      }
+      case 'clock_state': {
+        mergeClock(msg.clock, msg.day, msg.date);
+        syncAiStateFromView(currentView, currentClock);
+        updateHud();
+        break;
+      }
+      case 'lua_reloaded': {
+        luaRevision = num(msg.revision, luaRevision + 1);
+        showToast(`🔥 Lua 规则与 AI 脚本热重载完成 (r${luaRevision})`, 'ok', 3000);
+        updateHud();
+        break;
+      }
+      case 'cmd_ack': {
+        const rec = msg.receipt || msg;
+        if (rec.ok) {
+          if (rec.message) showToast(`✓ ${rec.message}`, 'ok', 2800);
+        } else {
+          showToast(`✗ ${rec.message || '指令被规则拒绝'}`, 'err', 4500);
+        }
+        break;
+      }
+      case 'error': {
+        showToast(`⚠ ${msg.message || '服务端错误'}`, 'err', 4800);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // ==================== ROOM SHELL & SHARED TOP HUD ====================
+  function mountRoomShell() {
+    document.documentElement.dataset.role = role;
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    if (roleUi) {
+      roleUi.destroy();
+      roleUi = null;
+    }
+
+    bodyEl.innerHTML = `
+      <header class="v2-hud" data-v2-hud></header>
+      <div data-v2-gameover></div>
+      <div data-v2-role-mount></div>
+      <div data-v2-drawer-root></div>
+    `;
+
+    const roleMount = bodyEl.querySelector('[data-v2-role-mount]');
+    const commonDeps = {
+      sendCmd,
+      getView: () => currentView,
+      onOpenOtherRole: () => openOtherRoleTab(roomId, role),
+    };
+    roleUi = role === 'lord' ? createLordUi(roleMount, commonDeps) : createCorpV2Ui(roleMount, commonDeps);
+
+    const hudEl = bodyEl.querySelector('[data-v2-hud]');
+    hudEl.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.hudAction === 'toggle-play') {
+        sendClockVote(!currentClock.paused, currentClock.speed || 1);
+      } else if (btn.dataset.hudSpeed) {
+        sendClockVote(false, Number(btn.dataset.hudSpeed));
+      } else if (btn.dataset.hudStep) {
+        sendStepDays(Number(btn.dataset.hudStep));
+      } else if (btn.dataset.hudAction === 'toggle-ai') {
+        aiEnabled = !aiEnabled;
+        sendToggleAi(aiEnabled);
+        updateHud();
+      } else if (btn.dataset.hudAction === 'reload-lua') {
+        sendReloadLua();
+        showToast('已请求热重载 Lua 规则与 AI 脚本...', 'info', 2200);
+      } else if (btn.dataset.hudAction === 'open-other') {
+        openOtherRoleTab(roomId, role);
+      } else if (btn.dataset.hudAction === 'toggle-chronicle') {
+        chronicleOpen = !chronicleOpen;
+        renderChronicleDrawer();
+      } else if (btn.dataset.hudAction === 'back-lobby') {
+        openLobby();
+      }
+    });
+
+    updateHud();
+  }
+
+  function updateHud() {
+    const hudEl = bodyEl.querySelector('[data-v2-hud]');
+    if (!hudEl || mode !== 'room') return;
+
+    const v = currentView || {};
+    const dayVal = num(currentClock?.day ?? v?.day ?? v?.clock?.day, 0);
+    const dateInfo = formatSimDate({ day: dayVal, start_year: v?.clock?.start_year ?? 2200 });
+    const dateText = currentClock?.date || v?.date || dateInfo.text;
+    const paused = Boolean(currentClock?.paused ?? true);
+    const speed = num(currentClock?.effective_speed ?? currentClock?.speed, 1);
+    const luaRev = num(v?.rules_cfg?.lua_revision, luaRevision);
+
+    let title = role === 'lord' ? '太空领主 · 皇家御前' : '国家垄断公司 · 工业总部';
+    let kpisHtml = '';
+
+    if (role === 'lord') {
+      const polList = Array.isArray(v.polities) ? v.polities : [];
+      const myPol = polList.find((p) => p.is_player_lord) || v.my_polity || v.polity || {};
+      if (myPol.name) title = myPol.name;
+      const treasury = v.fiscal?.treasury ?? myPol.treasury ?? v.treasury ?? v.my_treasury ?? 0;
+      const mySysCount = myPol.owned_system_count ?? (Array.isArray(v.galaxy?.systems) ? v.galaxy.systems.filter((s) => s.owner_polity === myPol.id).length : 0);
+      const myFleetsCount = Array.isArray(v.military?.fleets)
+        ? v.military.fleets.filter((f) => !myPol.id || f.owner_polity === myPol.id).length
+        : (myPol.fleets ? Object.keys(myPol.fleets).length : 0);
+      const monthlyRev = num(v.fiscal?.last_monthly_tax_revenue ?? myPol.last_monthly_tax_revenue) + num(v.fiscal?.last_monthly_tariff_revenue ?? myPol.last_monthly_tariff_revenue);
+      kpisHtml = `
+        <div class="v2-kpi-chip"><span>皇家国库</span><strong class="v2-gold">${fmt(treasury, 1)}</strong></div>
+        <div class="v2-kpi-chip"><span>实控疆域</span><strong>${mySysCount} 星系</strong></div>
+        <div class="v2-kpi-chip"><span>月税 + 关税</span><strong class="v2-good">+${fmt(monthlyRev, 1)}</strong></div>
+        <div class="v2-kpi-chip"><span>皇家舰队</span><strong>${myFleetsCount} 支</strong></div>
+      `;
+    } else {
+      const corp = v.corp || v.my_corp || {};
+      if (corp.name) title = corp.name;
+      const cash = corp.cash ?? v.cash ?? v.corp_cash ?? v.my_cash ?? 0;
+      const bays = num(corp.shipyard_bays, 2);
+      const jobs = Array.isArray(corp.shipyard_jobs) ? corp.shipyard_jobs.length : 0;
+      const tendersArr = Array.isArray(v.contracts?.tenders)
+        ? v.contracts.tenders
+        : (v.contracts?.tenders ? Object.values(v.contracts.tenders) : []);
+      const openRfqs = tendersArr.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length;
+      const divPay = num(corp.dividend_payable, 0);
+      kpisHtml = `
+        <div class="v2-kpi-chip"><span>公司现金</span><strong class="v2-cyan">${fmt(cash, 1)}</strong></div>
+        <div class="v2-kpi-chip"><span>船坞泊位</span><strong>${jobs} / ${bays}</strong></div>
+        <div class="v2-kpi-chip"><span>活跃军购单</span><strong class="v2-warn">${openRfqs} 项</strong></div>
+        <div class="v2-kpi-chip"><span>应付分红</span><strong class="${divPay > 0 ? 'v2-danger' : 'v2-good'}">${fmt(divPay, 1)}</strong></div>
+      `;
+    }
+
+    const wsDotCls = wsState === 'open' ? 'is-open' : wsState === 'reconnecting' || wsState === 'connecting' ? 'is-warn' : 'is-err';
+    const otherLabel = role === 'lord' ? '🏭 开公司页' : '👑 开领主页';
+
+    hudEl.innerHTML = `
+      <div class="v2-hud-identity">
+        <div class="v2-emblem-badge">${role === 'lord' ? imperialEmblemSvg(24) : corpEmblemSvg(24)}</div>
+        <div class="v2-hud-title-col">
+          <strong class="v2-hud-name">${escapeHtml(title)}</strong>
+          <div class="v2-hud-sub">
+            <span class="v2-ws-dot ${wsDotCls}" title="WS 状态: ${wsState}"></span>
+            <span class="v2-mono">${role === 'lord' ? '👑 太空领主' : '🏭 国家垄断公司'} · 房 ${escapeHtml(roomId)}</span>
+            <span class="v2-pill" style="padding:1px 6px;font-size:10px">Lua r${luaRev}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="v2-hud-kpis">${kpisHtml}</div>
+
+      <div class="v2-hud-controls">
+        <div class="v2-clock-cluster">
+          <div class="v2-clock-date-box">
+            <span class="v2-clock-date">${escapeHtml(dateText)}</span>
+            <div class="v2-clock-track"><div class="v2-clock-fill" style="width:${(dateInfo.dayOfMonth / 30) * 100}%"></div></div>
+          </div>
+          <button type="button" class="v2-btn v2-btn-sm ${paused ? 'v2-btn-primary' : ''}" data-hud-action="toggle-play" title="空格键 暂停/继续">${paused ? '▶ 继续' : '⏸ 暂停'}</button>
+          <div class="v2-seg">
+            ${[1, 2, 3].map((sp) => `<button type="button" class="${!paused && speed === sp ? 'is-active' : ''}" data-hud-speed="${sp}">${sp}x</button>`).join('')}
+          </div>
+          <button type="button" class="v2-btn v2-btn-sm" data-hud-step="1" title="单步推进 1 日">+1日</button>
+          <button type="button" class="v2-btn v2-btn-sm" data-hud-step="30" title="单步推进 1 月 (30日)">+1月</button>
+        </div>
+
+        <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI托管中' : '🤖 AI托管'}</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 热重载Lua</button>
+        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新浏览器标签页同局操控另一角色">${otherLabel}</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle">📜 编年 (${eventFeed.length})</button>
+        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-hud-action="back-lobby">大厅</button>
+      </div>
+    `;
+  }
+
+  function renderGameOverBanner() {
+    const slot = bodyEl.querySelector('[data-v2-gameover]');
+    if (!slot) return;
+    const reason = currentView?.game_over_reason || currentClock?.frozen_fault;
+    if (!reason) {
+      slot.innerHTML = '';
+      return;
+    }
+    const isFault = Boolean(currentClock?.frozen_fault && !currentView?.game_over_reason);
+    slot.innerHTML = `
+      <div style="padding:12px 20px 0">
+        <div class="v2-game-over-banner">
+          <div>
+            <strong>${isFault ? '⚠ 守恒自保冻结 · 房间已安全回滚上月快照' : '🚨 共同败局触发 · 帝国与特许公司命运终结'}</strong>
+            <p style="margin:3px 0 0;font-size:12.5px">${escapeHtml(reason)}</p>
+          </div>
+          <button type="button" class="v2-btn v2-btn-sm" data-go-lobby>返回双人大厅</button>
+        </div>
+      </div>
+    `;
+    slot.querySelector('[data-go-lobby]')?.addEventListener('click', () => openLobby());
+  }
+
+  function renderChronicleDrawer() {
+    const root = bodyEl.querySelector('[data-v2-drawer-root]');
+    if (!root) return;
+    if (!chronicleOpen) {
+      root.innerHTML = '';
+      return;
+    }
+    const fallbackLogs = currentView?.recent_logs || currentView?.logs || [];
+    const logs = eventFeed.length ? eventFeed : fallbackLogs.slice(-30).reverse().map((t) => ({ day: currentClock?.day ?? 0, text: t }));
+    root.innerHTML = `
+      <div class="v2-drawer-backdrop" data-close-drawer></div>
+      <aside class="v2-drawer">
+        <div class="v2-drawer-head">
+          <strong class="${role === 'lord' ? 'v2-serif v2-gold' : 'v2-mono v2-cyan'}">📜 星区实时编年与事件流</strong>
+          <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-close-drawer>✕ 关闭</button>
+        </div>
+        <div class="v2-drawer-body">
+          ${logs.length === 0 ? '<div class="v2-empty">尚未记录星区事件。</div>' : logs.map((e) => `
+            <div class="v2-log-item">
+              <div class="v2-mono v2-muted" style="font-size:10.5px">第 ${num(e.day)} 日</div>
+              <div>${escapeHtml(e.text)}</div>
+            </div>
+          `).join('')}
+        </div>
+      </aside>
+    `;
+    root.querySelectorAll('[data-close-drawer]').forEach((el) =>
+      el.addEventListener('click', () => {
+        chronicleOpen = false;
+        renderChronicleDrawer();
+      }),
+    );
+  }
+
+  function renderRoomUpdates() {
+    updateHud();
+    renderGameOverBanner();
+    roleUi?.render(currentView, currentClock);
+    if (chronicleOpen) renderChronicleDrawer();
+  }
+
+  // ==================== ROOM JOIN FLOW ====================
+  async function joinRoom(targetRoomId, targetRole, providedToken = null) {
+    const cleanRole = targetRole === 'corp' ? 'corp' : 'lord';
+    let tok = providedToken || null;
+    if (!tok) {
+      const cachedTok = loadToken(targetRoomId, cleanRole);
+      const res = await postApi('room.join', {
+        room_id: targetRoomId,
+        role: cleanRole,
+        token: cachedTok || undefined,
+      });
+      tok = res.token;
+    }
+    saveToken(targetRoomId, cleanRole, tok);
+
+    mode = 'room';
+    roomId = targetRoomId;
+    role = cleanRole;
+    token = tok;
+    localRev = 0;
+    currentView = null;
+    currentClock = { paused: true, speed: 1, day: 0 };
+    eventFeed = [];
+    chronicleOpen = false;
+
+    setUrlParams(roomId, role);
+    mountRoomShell();
+    connectWs();
+  }
+
+  // ==================== V2 TWO-PLAYER LOBBY ====================
+  async function refreshRooms() {
+    try {
+      const res = await postApi('room.list', {});
+      roomsList = Array.isArray(res?.rooms) ? res.rooms : [];
+    } catch {
+      roomsList = [];
+    }
+    if (mode === 'lobby') renderLobby();
+  }
+
+  function openLobby() {
+    closeWs();
+    if (roleUi) {
+      roleUi.destroy();
+      roleUi = null;
+    }
+    mode = 'lobby';
+    roomId = null;
+    role = null;
+    token = null;
+    delete document.documentElement.dataset.role;
+    clearUrlParams();
+    renderLobby();
+    refreshRooms();
+  }
+
+  function renderLobby() {
+    if (destroyed || mode !== 'lobby') return;
+    const maxK = maxEmpiresFor(lobbyDraft.system_count);
+    if (lobbyDraft.empire_count > maxK) lobbyDraft.empire_count = maxK;
+
+    bodyEl.innerHTML = `
+      <div class="v2-lobby">
+        <div class="v2-lobby-hero">
+          <img class="v2-lobby-hero-bg" src="assets/orbital_shipyard_hero.jpg" alt="StarCompany V2 非对称双人战略">
+          <div class="v2-lobby-hero-scrim"></div>
+          <div class="v2-lobby-hero-inner">
+            <div>
+              <div class="v2-lobby-kicker">STARCOMPANY V2 · ASYMMETRIC TWO-PLAYER GRAND STRATEGY × INDUSTRIAL TYCOON</div>
+              <h1>帝国皇权 × 国家垄断巨企</h1>
+              <p>同一片纯整数程序化均衡星海，两套截然不同的沉浸玩法：一人执掌星图疆域、CK 贵族封臣、维多利亚 3 税关与皇家舰队，一人经营轨道船坞、蓝图设计院、含税供应链与矿权政商博弈。</p>
+            </div>
+            <div class="v2-row">
+              ${typeof onReturnClassic === 'function' ? '<button type="button" class="v2-btn" data-return-classic>← 返回 Classic 单人模式</button>' : ''}
+              <button type="button" class="v2-btn v2-btn-primary" data-refresh-rooms>↻ 刷新房间列表</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Role Comparison Picker -->
+        <div class="v2-role-picker-grid">
+          <div class="v2-role-card v2-role-card--lord ${lobbyDraft.selectedRole === 'lord' ? 'is-selected' : ''}" data-pick-role="lord">
+            <div class="v2-role-head">
+              <div class="v2-role-title-wrap">
+                ${imperialEmblemSvg(36)}
+                <div>
+                  <h2>👑 太空领主 · 政治与战争</h2>
+                  <small class="v2-muted">CK3 × Victoria 3 × Stellaris 帝国宫廷风格</small>
+                </div>
+              </div>
+              <span class="v2-role-badge">${lobbyDraft.selectedRole === 'lord' ? '✓ 首选席位' : '点击选择'}</span>
+            </div>
+            <ul class="v2-role-bullets">
+              <li>✦ 程序化星图拓土、宣称与殖民</li>
+              <li>✦ CK 世袭贵族换代忠诚与流官反腐</li>
+              <li>✦ Vic3 5档税制、关税矩阵与四路配流</li>
+              <li>✦ 兵员守恒训练、护屏配员与军购招标</li>
+            </ul>
+          </div>
+
+          <div class="v2-role-card v2-role-card--corp ${lobbyDraft.selectedRole === 'corp' ? 'is-selected' : ''}" data-pick-role="corp">
+            <div class="v2-role-head">
+              <div class="v2-role-title-wrap">
+                ${corpEmblemSvg(36)}
+                <div>
+                  <h2>🏭 国家垄断公司 · 研发与工业</h2>
+                  <small class="v2-muted">精密星际工业 × 模拟经营终端风格</small>
+                </div>
+              </div>
+              <span class="v2-role-badge">${lobbyDraft.selectedRole === 'corp' ? '✓ 首选席位' : '点击选择'}</span>
+            </div>
+            <ul class="v2-role-bullets">
+              <li>⚙ 轨道船坞多批并建与 L1/L2 产线</li>
+              <li>📐 异步蓝图沙盒与自动化减员设计</li>
+              <li>📊 含税双市场比价采购与矿权竞标</li>
+              <li>💰 72h 军购匹配、贵族灰单与回扣博弈</li>
+            </ul>
+          </div>
+        </div>
+
+        ${createdRoomInfo ? `
+          <div class="v2-invite-bar">
+            <div>
+              <strong style="color:#f6dc9b">🎉 房间创建成功：${escapeHtml(createdRoomInfo.room_id)}</strong>
+              ${createdRoomInfo.map_report ? `
+                <div class="v2-map-metrics">
+                  <span class="v2-pill v2-pill-good">航道交叉：${createdRoomInfo.map_report.intersections ?? 0}</span>
+                  <span class="v2-pill v2-pill-gold">资源基尼：${(num(createdRoomInfo.map_report.gini_bp) / 100).toFixed(2)}%</span>
+                  <span class="v2-pill v2-pill-cyan">最大资源偏离：${(num(createdRoomInfo.map_report.max_per_res_spread_bp) / 100).toFixed(1)}%</span>
+                  <span class="v2-pill">战略咽喉：${createdRoomInfo.map_report.chokepoint_count ?? 0}</span>
+                  <span class="v2-pill">最小首都距：${createdRoomInfo.map_report.min_capital_hops ?? 5} 跳</span>
+                </div>
+              ` : ''}
+            </div>
+            <div class="v2-row">
+              <button type="button" class="v2-btn v2-btn-primary" data-enter-created="${lobbyDraft.selectedRole}">立即进入「${lobbyDraft.selectedRole === 'lord' ? '太空领主' : '国家垄断公司'}」</button>
+              <button type="button" class="v2-btn v2-btn-amber" data-open-other-created>↗ 在新标签页开启另一角色</button>
+              <button type="button" class="v2-btn v2-btn-sm" data-copy-invite>复制双人邀请链接</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <!-- Create Room & Active Room List -->
+        <div class="v2-lobby-grid">
+          <form class="v2-lobby-panel" data-form-create-room>
+            <h3><span>🌌 开设 V2 非对称联机房间</span><span class="v2-pill v2-pill-gold">纯整数确定性内核</span></h3>
+            <div class="v2-form-grid">
+              <div class="v2-field" style="grid-column:span 2">
+                <label>房间名称</label>
+                <input class="v2-input" name="name" value="${escapeHtml(lobbyDraft.name)}" required>
+              </div>
+              <div class="v2-field">
+                <label>太空领主国号</label>
+                <input class="v2-input" name="lord_name" value="${escapeHtml(lobbyDraft.lord_name)}" required>
+              </div>
+              <div class="v2-field">
+                <label>国家垄断公司名号</label>
+                <input class="v2-input" name="corp_name" value="${escapeHtml(lobbyDraft.corp_name)}" required>
+              </div>
+              <div class="v2-field" style="grid-column:span 2">
+                <label>程序化星图规模（自动校验可行帝国数 K_max）</label>
+                <div class="v2-seg" style="width:100%">
+                  ${SYSTEM_COUNTS.map((s) => `<button type="button" class="${lobbyDraft.system_count === s.n ? 'is-active' : ''}" data-sys-count="${s.n}">${s.label}</button>`).join('')}
+                </div>
+              </div>
+              <div class="v2-field">
+                <label>帝国总数 (含玩家，上限 ${maxK})</label>
+                <input class="v2-input v2-mono" name="empire_count" type="number" min="2" max="${maxK}" value="${lobbyDraft.empire_count}">
+              </div>
+              <div class="v2-field">
+                <label>星图种子 (Map Seed)</label>
+                <div class="v2-row" style="flex-wrap:nowrap">
+                  <input class="v2-input v2-mono" name="map_seed" value="${escapeHtml(lobbyDraft.map_seed)}" style="flex:1" required>
+                  <button type="button" class="v2-btn v2-btn-sm" data-rand-seed>🎲</button>
+                </div>
+              </div>
+              <div class="v2-field">
+                <label>共享时钟模式</label>
+                <select class="v2-select" name="clock_mode">
+                  <option value="coop_flexible" ${lobbyDraft.clock_mode === 'coop_flexible' ? 'selected' : ''}>熟人协作模式 (CoopFlexible · 自由暂停)</option>
+                  <option value="timed_lease" ${lobbyDraft.clock_mode === 'timed_lease' ? 'selected' : ''}>竞技租约模式 (TimedLease · 限时暂停)</option>
+                </select>
+              </div>
+              <div class="v2-field" style="justify-content:center">
+                <label>单人体验 / AI 搭档托管</label>
+                <div class="v2-row" style="font-size:12px">
+                  <label class="v2-row"><input type="checkbox" name="lord_is_ai" ${lobbyDraft.lord_is_ai ? 'checked' : ''}> 领主 AI</label>
+                  <label class="v2-row"><input type="checkbox" name="corp_is_ai" ${lobbyDraft.corp_is_ai ? 'checked' : ''}> 公司 AI</label>
+                </div>
+              </div>
+            </div>
+            <div class="v2-between" style="margin-top:16px;padding-top:12px;border-top:1px solid var(--v2-border)">
+              <small class="v2-muted">开局即带 0 交叉均衡星图、首都 + 2 颗已开垦边疆星，支持双标签页实时联机</small>
+              <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg" ${lobbyLoading ? 'disabled' : ''}>${lobbyLoading ? '生成均衡星图中...' : '🚀 创建房间并进入'}</button>
+            </div>
+          </form>
+
+          <div class="v2-lobby-panel">
+            <h3><span>🛰 在线房间列表 (${roomsList.length})</span><span class="v2-muted" style="font-size:11.5px">随时任选一方加入</span></h3>
+            <div class="v2-room-list">
+              ${roomsList.length === 0 ? '<div class="v2-empty">当前尚无活跃 V2 房间。请在左侧创建新局，或刷新列表。</div>' : roomsList.map((r) => `
+                <div class="v2-room-item">
+                  <div class="v2-room-item-head">
+                    <strong>${escapeHtml(r.name || r.room_id)}</strong>
+                    <span class="v2-pill v2-mono">第 ${num(r.day, 0)} 日 · ${escapeHtml(r.map_seed || '')}</span>
+                  </div>
+                  <div class="v2-muted" style="font-size:11.5px">
+                    房间号：<b class="v2-mono">${escapeHtml(r.room_id)}</b>
+                    ${r.lord_name ? ` · 👑 ${escapeHtml(r.lord_name)}` : ''}
+                    ${r.corp_name ? ` · 🏭 ${escapeHtml(r.corp_name)}` : ''}
+                  </div>
+                  <div class="v2-row">
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-join-room="${escapeHtml(r.room_id)}" data-join-role="lord">👑 以太空领主加入</button>
+                    <button type="button" class="v2-btn v2-btn-sm" data-join-room="${escapeHtml(r.room_id)}" data-join-role="corp">🏭 以垄断公司加入</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-copy-room="${escapeHtml(r.room_id)}">复制链接</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==================== LOBBY EVENT DELEGATION ====================
+  bodyEl.addEventListener('click', async (ev) => {
+    if (mode !== 'lobby') return;
+    const roleCard = ev.target.closest('[data-pick-role]');
+    if (roleCard) {
+      lobbyDraft.selectedRole = roleCard.dataset.pickRole;
+      renderLobby();
+      return;
+    }
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+
+    if (btn.dataset.returnClassic !== undefined) {
+      closeWs();
+      delete document.documentElement.dataset.role;
+      onReturnClassic?.();
+      return;
+    }
+    if (btn.dataset.refreshRooms !== undefined) {
+      refreshRooms();
+      return;
+    }
+    if (btn.dataset.sysCount) {
+      lobbyDraft.system_count = Number(btn.dataset.sysCount);
+      lobbyDraft.empire_count = Math.min(lobbyDraft.empire_count, maxEmpiresFor(lobbyDraft.system_count));
+      renderLobby();
+      return;
+    }
+    if (btn.dataset.randSeed !== undefined) {
+      lobbyDraft.map_seed = `star_v2_${Math.floor(10000 + Math.random() * 89999)}`;
+      renderLobby();
+      return;
+    }
+    if (btn.dataset.enterCreated && createdRoomInfo) {
+      const targetRole = btn.dataset.enterCreated;
+      const tok = targetRole === 'lord' ? createdRoomInfo.lord_token : createdRoomInfo.corp_token;
+      try {
+        await joinRoom(createdRoomInfo.room_id, targetRole, tok);
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+      return;
+    }
+    if (btn.dataset.openOtherCreated !== undefined && createdRoomInfo) {
+      openOtherRoleTab(createdRoomInfo.room_id, lobbyDraft.selectedRole);
+      return;
+    }
+    if (btn.dataset.copyInvite !== undefined && createdRoomInfo) {
+      const other = lobbyDraft.selectedRole === 'lord' ? 'corp' : 'lord';
+      const link = buildShareUrl(createdRoomInfo.room_id, other);
+      navigator.clipboard?.writeText(link).catch(() => {});
+      showToast(`已复制对方邀请链接 (${other === 'lord' ? '太空领主' : '垄断公司'})`, 'ok');
+      return;
+    }
+    if (btn.dataset.joinRoom) {
+      try {
+        await joinRoom(btn.dataset.joinRoom, btn.dataset.joinRole);
+      } catch (err) {
+        showToast(`加入房间失败: ${err.message}`, 'err');
+      }
+      return;
+    }
+    if (btn.dataset.copyRoom) {
+      const link = buildShareUrl(btn.dataset.copyRoom, 'corp');
+      navigator.clipboard?.writeText(link).catch(() => {});
+      showToast('已复制房间邀请链接到剪贴板', 'ok');
+    }
+  });
+
+  bodyEl.addEventListener('submit', async (ev) => {
+    if (mode !== 'lobby') return;
+    const form = ev.target;
+    if (!form.matches('[data-form-create-room]')) return;
+    ev.preventDefault();
+    const fd = new FormData(form);
+    lobbyDraft.name = String(fd.get('name') || lobbyDraft.name).trim();
+    lobbyDraft.lord_name = String(fd.get('lord_name') || lobbyDraft.lord_name).trim();
+    lobbyDraft.corp_name = String(fd.get('corp_name') || lobbyDraft.corp_name).trim();
+    lobbyDraft.map_seed = String(fd.get('map_seed') || lobbyDraft.map_seed).trim();
+    lobbyDraft.empire_count = Math.max(2, Math.min(maxEmpiresFor(lobbyDraft.system_count), Math.round(num(fd.get('empire_count'), 4))));
+    lobbyDraft.clock_mode = String(fd.get('clock_mode') || 'coop_flexible');
+    lobbyDraft.lord_is_ai = fd.get('lord_is_ai') === 'on';
+    lobbyDraft.corp_is_ai = fd.get('corp_is_ai') === 'on';
+
+    lobbyLoading = true;
+    renderLobby();
+    try {
+      const res = await postApi('room.create', {
+        name: lobbyDraft.name,
+        map_seed: lobbyDraft.map_seed,
+        system_count: lobbyDraft.system_count,
+        empire_count: lobbyDraft.empire_count,
+        lord_name: lobbyDraft.lord_name,
+        corp_name: lobbyDraft.corp_name,
+        lord_is_ai: lobbyDraft.lord_is_ai,
+        corp_is_ai: lobbyDraft.corp_is_ai,
+        clock_mode: lobbyDraft.clock_mode,
+      });
+      createdRoomInfo = res;
+      if (res.room_id && res.lord_token) saveToken(res.room_id, 'lord', res.lord_token);
+      if (res.room_id && res.corp_token) saveToken(res.room_id, 'corp', res.corp_token);
+      lobbyLoading = false;
+      showToast(`房间 ${res.room_id} 创建成功！即将进入「${lobbyDraft.selectedRole === 'lord' ? '太空领主' : '国家垄断公司'}」`, 'ok');
+      const tok = lobbyDraft.selectedRole === 'lord' ? res.lord_token : res.corp_token;
+      await joinRoom(res.room_id, lobbyDraft.selectedRole, tok);
+    } catch (err) {
+      lobbyLoading = false;
+      showToast(`创建房间失败: ${err.message}`, 'err', 5000);
+      renderLobby();
+    }
+  });
+
+  // ==================== KEYBOARD SHORTCUTS ====================
+  function onKeyDown(ev) {
+    if (destroyed || mode !== 'room') return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (ev.code === 'Space') {
+      ev.preventDefault();
+      sendClockVote(!currentClock.paused, currentClock.speed || 1);
+    } else if (ev.key === '1' || ev.key === '2' || ev.key === '3') {
+      sendClockVote(false, Number(ev.key));
+    } else if (ev.key === 'Escape' && chronicleOpen) {
+      chronicleOpen = false;
+      renderChronicleDrawer();
+    }
+  }
+  window.addEventListener('keydown', onKeyDown);
+
+  // ==================== BOOTSTRAP: AUTO-JOIN URL OR LOBBY ====================
+  const params = new URLSearchParams(window.location.search);
+  const urlRoom = params.get('v2room');
+  const urlRole = params.get('role');
+  if (urlRoom && (urlRole === 'lord' || urlRole === 'corp')) {
+    joinRoom(urlRoom, urlRole).catch((err) => {
+      showToast(`自动加入房间失败 (${err.message})，已返回双人大厅`, 'err', 5000);
+      openLobby();
+    });
+  } else {
+    renderLobby();
+    refreshRooms();
+  }
+
+  return {
+    openLobby,
+    joinRoom,
+    destroy() {
+      destroyed = true;
+      window.removeEventListener('keydown', onKeyDown);
+      closeWs();
+      if (roleUi) {
+        roleUi.destroy();
+        roleUi = null;
+      }
+      delete document.documentElement.dataset.role;
+      mountEl.innerHTML = '';
+    },
+  };
+}

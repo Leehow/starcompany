@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="css/app.css">
   <link rel="stylesheet" href="css/factory.css">
   <link rel="stylesheet" href="css/map.css">
+  <link rel="stylesheet" href="css/imperial.css">
 </head>
 <body>
   <!-- 统一单行游戏指挥 HUD（合并品牌、资源、群星时钟与快捷抽屉入口，最大化主视觉占屏比） -->
@@ -70,6 +71,9 @@
       </div>
 
       <div class="hud-tools">
+        <button type="button" class="hud-tool-btn primary" id="openV2ModeBtn" title="进入双人非对称战略模式（领主 CK×Vic3×群星 × 垄断公司）">
+          <span>👑 双人战略模式</span>
+        </button>
         <button type="button" class="hud-tool-btn" id="ledgerDrawerBtn" disabled title="财务账本、实时流水与岗位调度">
           <span data-icon="ledger" data-icon-size="15"></span>
           <span>账本</span>
@@ -157,6 +161,11 @@
             <span class="lobby-kicker">ORBITAL SHIPYARD &amp; INTERSTELLAR INDUSTRY</span>
             <h1>STARCOMPANY · 星际飞船公司</h1>
             <p id="baselineNote"></p>
+            <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
+              <button type="button" class="primary" id="lobbyEnterV2Btn" style="background:linear-gradient(135deg,#d4a84f,#b91c1c);border-color:#fbbf24;color:#fff;font-weight:700;padding:9px 18px">
+                👑 进入双人非对称模式：太空领主 × 国家垄断公司（CK × Vic3 × 群星）
+              </button>
+            </div>
           </div>
         </div>
 
@@ -824,6 +833,9 @@
   <!-- 新手教学关卡非遮挡高亮框与智能避让引导气泡 -->
   <div id="tutorialSpotlight" class="tutorial-spotlight" hidden aria-hidden="true"></div>
   <aside id="tutorialCoach" class="tutorial-coach" role="region" aria-label="新手教学引导" hidden></aside>
+
+  <!-- V2 非对称双人战略模式全屏挂载容器（太空领主政治大战略 × 国家垄断公司模拟经营） -->
+  <div id="v2AppMount" class="v2-app-root" hidden></div>
 
   <script type="module" src="js/app.js"></script>
 </body>

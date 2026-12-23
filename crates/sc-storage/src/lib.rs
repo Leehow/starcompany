@@ -1,6 +1,8 @@
 //! SQLite persistence layer (WAL mode) for saves, immutable manual checkpoints,
 //! full historical monthly ledgers, event logs, and traditional AI decision traces.
 
+pub mod v2;
+
 use std::fs;
 use std::path::Path;
 

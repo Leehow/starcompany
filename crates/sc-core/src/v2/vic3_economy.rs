@@ -1,0 +1,1721 @@
+//! Victoria 3-style Stratified Fiscal System, Import/Export Tariff Matrix,
+//! Dual Domestic/International Markets, 4-Way Planetary Resource Routing,
+//! and Corporate Tax / AMT / Profit-Share / War-Bond Settlement.
+//!
+//! Engineering invariants:
+//! - Pure integer fixed-point arithmetic (`Milli(i64)` / `i64` / `i128` / `bp`), zero `f64` in ledger/economy math.
+//! - Deterministic `BTreeMap` / `BTreeSet` iteration only (zero `HashMap`).
+//! - Zero `Uuid::new_v4()`, zero Lua calls.
+//! - Every single monetary transfer goes through `world.ledger.transfer` / `commit_batch` enforcing SFC I1–I4.
+
+use std::collections::BTreeMap;
+
+use rayon::prelude::*;
+
+use crate::hooks::CoreError;
+use crate::milli::Milli;
+use crate::v2::ledger::Posting;
+use crate::v2::types::{
+    AccountId, ColonizationStage, CorpMonthlyFiling, DiplomaticState, DualMarketState,
+    ExternalTxKind, ItemKey, LocationId, MarketBook, OwnerId, PlanetGovernance,
+    PlanetaryResourceRouting, PollTaxTier, ResourceTariffConfig, TariffPolicy, V2RulesConfig,
+    WorldV2, BASELINE_COLONY_POP,
+};
+
+/// Canonical 8 core commodities and their base unit prices in `Milli` (`1.000 == 1000`).
+pub const CORE_RESOURCES: &[(&str, i64)] = &[
+    ("minerals", 2_000),
+    ("energy", 1_800),
+    ("food", 1_500),
+    ("alloys", 5_500),
+    ("consumer_goods", 3_800),
+    ("composites", 6_000),
+    ("superconductors", 9_500),
+    ("armor_plate", 7_500),
+];
+
+/// Permitted Vic3 consumption-tax commodities.
+const CONSUMPTION_TAX_GOODS: &[&str] = &["consumer_goods", "food", "luxury_goods"];
+
+fn fmt_milli(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = (abs % 1000) / 10;
+    format!("{sign}{whole}.{frac:02}")
+}
+
+/// Pure-integer multiplication of two `Milli` values (`qty * price / 1000`, round half away from zero).
+pub fn mul_milli(a: Milli, b: Milli) -> Milli {
+    let prod = (a.raw() as i128) * (b.raw() as i128);
+    let rounded = if prod >= 0 {
+        (prod + 500) / 1_000
+    } else {
+        (prod - 500) / 1_000
+    };
+    Milli(rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+}
+
+pub fn default_base_price(res: &str) -> Milli {
+    for &(k, p) in CORE_RESOURCES {
+        if k == res {
+            return Milli(p);
+        }
+    }
+    Milli(3_000)
+}
+
+pub fn is_known_resource(res: &str) -> bool {
+    CORE_RESOURCES.iter().any(|&(k, _)| k == res)
+}
+
+pub fn poll_tax_index(tier: PollTaxTier) -> usize {
+    match tier {
+        PollTaxTier::VeryLow => 0,
+        PollTaxTier::Low => 1,
+        PollTaxTier::Medium => 2,
+        PollTaxTier::High => 3,
+        PollTaxTier::VeryHigh => 4,
+    }
+}
+
+pub fn poll_tax_rate_bp(cfg: &V2RulesConfig, tier: PollTaxTier) -> u16 {
+    cfg.poll_tax_rates_bp[poll_tax_index(tier)]
+}
+
+fn make_market_book() -> MarketBook {
+    let mut prices = BTreeMap::new();
+    let mut base_prices = BTreeMap::new();
+    let mut monthly_supply = BTreeMap::new();
+    let mut monthly_demand = BTreeMap::new();
+    for &(res, base_raw) in CORE_RESOURCES {
+        let key = res.to_string();
+        prices.insert(key.clone(), Milli(base_raw));
+        base_prices.insert(key.clone(), Milli(base_raw));
+        monthly_supply.insert(key.clone(), Milli::ZERO);
+        monthly_demand.insert(key, Milli::ZERO);
+    }
+    MarketBook {
+        prices,
+        base_prices,
+        monthly_supply,
+        monthly_demand,
+    }
+}
+
+/// Initialize the international sector market and each polity's domestic market book.
+pub fn init_markets(polity_ids: &[String]) -> DualMarketState {
+    let mut domestic = BTreeMap::new();
+    for pid in polity_ids {
+        domestic.insert(pid.clone(), make_market_book());
+    }
+    DualMarketState {
+        domestic,
+        international: make_market_book(),
+        price_history_index_bp: vec![10_000],
+        trade_gate_interventions: 0,
+    }
+}
+
+/// Map a `TariffPolicy` tier to its signed basis-point rate from `V2RulesConfig`.
+pub fn tariff_bp_for_policy(cfg: &V2RulesConfig, policy: TariffPolicy, is_import: bool) -> i32 {
+    let idx = match policy {
+        TariffPolicy::Encourage => 0,
+        TariffPolicy::Balanced => 1,
+        TariffPolicy::Protect => 2,
+    };
+    if is_import {
+        cfg.tariff_import_bp[idx]
+    } else {
+        cfg.tariff_export_bp[idx]
+    }
+}
+
+/// Compute pure-integer international Trade Gate shipping cost per unit for `polity_id`.
+fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
+    let per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(0);
+    let Some(polity) = world.polities.get(polity_id) else {
+        return Milli(per_hop * 2);
+    };
+    let cap_blockaded = world
+        .galaxy
+        .systems
+        .get(&polity.capital_system_id)
+        .map(|s| s.blockaded_days > 0 || s.occupied_by.is_some())
+        .unwrap_or(false);
+    if cap_blockaded {
+        return Milli(per_hop * 4);
+    }
+    let has_trade_pact = polity
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::TradePact));
+    let hops = if has_trade_pact { 1 } else { 2 };
+    Milli(per_hop * hops)
+}
+
+pub fn domestic_price(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
+    world
+        .markets
+        .domestic
+        .get(polity_id)
+        .and_then(|b| b.prices.get(res).copied())
+        .or_else(|| world.markets.international.prices.get(res).copied())
+        .unwrap_or_else(|| default_base_price(res))
+}
+
+pub fn international_price(world: &WorldV2, res: &str) -> Milli {
+    world
+        .markets
+        .international
+        .prices
+        .get(res)
+        .copied()
+        .unwrap_or_else(|| default_base_price(res))
+}
+
+/// Landed unit price when importing `res` from the International Market into `polity_id`:
+/// returns `(total_landed, tariff_signed, shipping)`.
+pub fn effective_import_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
+    let p_intl = international_price(world, res);
+    let import_bp = world
+        .polities
+        .get(polity_id)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .map(|t| t.import_bp)
+        .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
+    let tariff_signed = p_intl.mul_bp(import_bp as i64);
+    let shipping = intl_shipping_cost(world, polity_id);
+    let total = (p_intl + tariff_signed + shipping).max(Milli(100));
+    (total, tariff_signed, shipping)
+}
+
+/// Net unit proceeds when exporting `res` from `polity_id` to the International Market:
+/// returns `(net_proceeds, tariff_signed, shipping)`.
+/// Positive `tariff_signed` is an export tax deducted from seller; negative is an export rebate.
+pub fn effective_export_quote(world: &WorldV2, polity_id: &str, res: &str) -> (Milli, Milli, Milli) {
+    let p_intl = international_price(world, res);
+    let export_bp = world
+        .polities
+        .get(polity_id)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .map(|t| t.export_bp)
+        .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
+    let tariff_signed = p_intl.mul_bp(export_bp as i64);
+    let shipping = intl_shipping_cost(world, polity_id);
+    let net = (p_intl - tariff_signed - shipping).max(Milli(100));
+    (net, tariff_signed, shipping)
+}
+
+/// Idempotently recompute planet happiness, crime, and stability for `polity_id` from fiscal policy.
+fn refresh_polity_planet_mood(world: &mut WorldV2, polity_id: &str) {
+    let Some(polity) = world.polities.get(polity_id) else {
+        return;
+    };
+    let tier_idx = poll_tax_index(polity.fiscal.poll_tax_tier);
+    let tax_happy_delta = world.rules_cfg.poll_tax_happiness_bp[tier_idx];
+    let ctax_count = polity.fiscal.consumption_tax_goods.len() as i32;
+    let ctax_happy_delta = -250 * ctax_count;
+    let at_war = polity
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::War { .. }));
+    let war_delta = if at_war { -400 } else { 0 };
+
+    let planet_ids: Vec<String> = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|p| {
+            p.owner_polity.as_deref() == Some(polity_id)
+                && p.stage == ColonizationStage::Operational
+        })
+        .map(|p| p.id.clone())
+        .collect();
+
+    for pid in planet_ids {
+        let blockaded = world
+            .galaxy
+            .planets
+            .get(&pid)
+            .and_then(|p| world.galaxy.systems.get(&p.system_id))
+            .map(|s| s.blockaded_days > 0)
+            .unwrap_or(false);
+        let blockade_delta = if blockaded { -1_000 } else { 0 };
+        if let Some(pl) = world.galaxy.planets.get_mut(&pid) {
+            let infra_bonus = (((pl.infra_score_bp as i32) - 10_000) / 5).clamp(-500, 1_200);
+            let happy = (7_200 + tax_happy_delta + ctax_happy_delta + war_delta + blockade_delta + infra_bonus)
+                .clamp(1_500, 9_800);
+            let crime = ((7_500 - happy).max(0) / 3 + 350).clamp(100, 4_500);
+            let stability = (happy - crime / 2 + 600).clamp(2_000, 9_800);
+            pl.happiness_bp = happy;
+            pl.crime_bp = crime;
+            pl.stability_bp = stability;
+        }
+    }
+}
+
+/// Change a polity's Vic3 stratified poll/land tax tier.
+pub fn set_poll_tax_tier(
+    world: &mut WorldV2,
+    polity_id: &str,
+    tier: PollTaxTier,
+) -> Result<String, CoreError> {
+    let polity = world
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    polity.fiscal.poll_tax_tier = tier;
+    let rate_bp = poll_tax_rate_bp(&world.rules_cfg, tier);
+    refresh_polity_planet_mood(world, polity_id);
+    Ok(format!(
+        "已调整人头/土地税档位至 {:?}（税率 {}.{}%）",
+        tier,
+        rate_bp / 100,
+        (rate_bp % 100) / 10
+    ))
+}
+
+/// Enable or disable a 10% Vic3 targeted consumption tax on `consumer_goods`, `food`, or `luxury_goods`.
+pub fn toggle_consumption_tax(
+    world: &mut WorldV2,
+    polity_id: &str,
+    res: &str,
+    enabled: bool,
+) -> Result<String, CoreError> {
+    if !CONSUMPTION_TAX_GOODS.contains(&res) {
+        return Err(CoreError::InvalidAction(format!(
+            "不支持对 `{res}` 征收消费税（仅支持 consumer_goods / food / luxury_goods）"
+        )));
+    }
+    let polity = world
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    if enabled {
+        polity.fiscal.consumption_tax_goods.insert(res.to_string());
+    } else {
+        polity.fiscal.consumption_tax_goods.remove(res);
+    }
+    refresh_polity_planet_mood(world, polity_id);
+    Ok(format!(
+        "已{}对 `{res}` 加征 10% 精准消费税",
+        if enabled { "开启" } else { "取消" }
+    ))
+}
+
+/// Set import and export tariff policies for a specific commodity.
+pub fn set_resource_tariff(
+    world: &mut WorldV2,
+    polity_id: &str,
+    res: &str,
+    import_policy: TariffPolicy,
+    export_policy: TariffPolicy,
+) -> Result<String, CoreError> {
+    if !is_known_resource(res) && !world.markets.international.base_prices.contains_key(res) {
+        return Err(CoreError::InvalidAction(format!("未知关税商品: {res}")));
+    }
+    let import_bp = tariff_bp_for_policy(&world.rules_cfg, import_policy, true);
+    let export_bp = tariff_bp_for_policy(&world.rules_cfg, export_policy, false);
+    let polity = world
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    polity.fiscal.tariffs.insert(
+        res.to_string(),
+        ResourceTariffConfig {
+            import_policy,
+            export_policy,
+            import_bp,
+            export_bp,
+        },
+    );
+    Ok(format!(
+        "已更新 `{res}` 关税矩阵：进口 {:?} ({} bp) / 出口 {:?} ({} bp)",
+        import_policy, import_bp, export_policy, export_bp
+    ))
+}
+
+/// Configure the 3 state-operated output routing ratios for a planet (must sum to `10000 bp`,
+/// and `depot_system_id` must belong to `polity_id`).
+pub fn set_planet_routing(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    depot_system_id: String,
+    store_bp: u16,
+    sell_dom_bp: u16,
+    export_intl_bp: u16,
+) -> Result<String, CoreError> {
+    let total_bp = (store_bp as u32) + (sell_dom_bp as u32) + (export_intl_bp as u32);
+    if total_bp != 10_000 {
+        return Err(CoreError::InvalidAction(format!(
+            "星球资源流向三路配比之和必须等于 10000 bp，当前为 {total_bp} bp"
+        )));
+    }
+    let planet = world
+        .galaxy
+        .planets
+        .get(planet_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
+    if planet.owner_polity.as_deref() != Some(polity_id) {
+        return Err(CoreError::InvalidAction(format!(
+            "星球 {planet_id} 不属于政权 {polity_id}"
+        )));
+    }
+    if planet.stage != ColonizationStage::Operational {
+        return Err(CoreError::InvalidAction(format!(
+            "星球 {planet_id} 尚未建成运营，无法配置资源流向"
+        )));
+    }
+    let depot_sys = world
+        .galaxy
+        .systems
+        .get(&depot_system_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到仓库星系: {depot_system_id}")))?;
+    if depot_sys.owner_polity.as_deref() != Some(polity_id) || depot_sys.occupied_by.is_some() {
+        return Err(CoreError::InvalidAction(format!(
+            "目标储运星系 {depot_system_id} 不属于本国或正被敌占"
+        )));
+    }
+    let polity = world
+        .polities
+        .get_mut(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+    polity.fiscal.planet_routing.insert(
+        planet_id.to_string(),
+        PlanetaryResourceRouting {
+            depot_system_id: depot_system_id.clone(),
+            store_depot_bp: store_bp,
+            sell_domestic_bp: sell_dom_bp,
+            export_intl_bp,
+        },
+    );
+    Ok(format!(
+        "已设置星球 {planet_id} 资源流向：储运({depot_system_id}) {}% / 内销 {}% / 出口 {}%",
+        store_bp / 100,
+        sell_dom_bp / 100,
+        export_intl_bp / 100
+    ))
+}
+
+/// Execute a corporation commodity buy/sell trade on either `"domestic"` (0 tariff)
+/// or `"international"` (TradeGate + atomic `Corp <-> Polity` tariff/subsidy settlement).
+pub fn execute_corp_market_trade(
+    world: &mut WorldV2,
+    corp_id: &str,
+    market: &str,
+    side: &str,
+    res: &str,
+    qty: Milli,
+) -> Result<String, CoreError> {
+    if qty.raw() <= 0 {
+        return Err(CoreError::InvalidAction("交易数量必须大于 0".into()));
+    }
+    if market != "domestic" && market != "international" {
+        return Err(CoreError::InvalidAction(format!(
+            "无效市场类型: `{market}`（应为 domestic 或 international）"
+        )));
+    }
+    if side != "buy" && side != "sell" {
+        return Err(CoreError::InvalidAction(format!(
+            "无效交易方向: `{side}`（应为 buy 或 sell）"
+        )));
+    }
+    if !is_known_resource(res) && !world.markets.international.base_prices.contains_key(res) {
+        return Err(CoreError::InvalidAction(format!("未知商品: {res}")));
+    }
+
+    let (host_pid, hq_sys_id) = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        (corp.host_polity_id.clone(), corp.hq_system_id.clone())
+    };
+    let cap_sys_id = world
+        .polities
+        .get(&host_pid)
+        .map(|p| p.capital_system_id.clone())
+        .unwrap_or_else(|| hq_sys_id.clone());
+
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    let polity_acc = AccountId::Polity(host_pid.clone());
+    let hh_acc = AccountId::Households(host_pid.clone());
+    let corp_owner = OwnerId::Corp(corp_id.to_string());
+    let mkt_owner = OwnerId::Market(host_pid.clone());
+    let hq_loc = LocationId::System(hq_sys_id);
+    let cap_loc = LocationId::System(cap_sys_id);
+    let item = ItemKey::resource(res);
+
+    if market == "domestic" {
+        let price = domestic_price(world, &host_pid, res);
+        let gross = mul_milli(qty, price).max(Milli(1));
+
+        if side == "buy" {
+            world.ledger.transfer(
+                corp_acc,
+                hh_acc,
+                gross,
+                format!("国内市场采购 {res} x{}", fmt_milli(qty)),
+                None,
+            )?;
+            let mkt_avail = world.assets.total_owner_stock(&mkt_owner, res);
+            if mkt_avail.raw() > 0 {
+                let take = mkt_avail.min(qty);
+                let _ = world
+                    .assets
+                    .consume_any_location(&mkt_owner, &cap_loc, &item, take);
+            }
+            world
+                .assets
+                .add_stock(corp_owner, hq_loc, item, None, qty)?;
+            let book = world
+                .markets
+                .domestic
+                .entry(host_pid.clone())
+                .or_insert_with(make_market_book);
+            *book
+                .monthly_demand
+                .entry(res.to_string())
+                .or_insert(Milli::ZERO) += qty;
+            if let Some(corp) = world.corps.get_mut(corp_id) {
+                corp.monthly_cogs_acc += gross;
+            }
+            return Ok(format!(
+                "国内市场买入 {res} {} 单位（零关税），支付 {} 贸易额",
+                fmt_milli(qty),
+                fmt_milli(gross)
+            ));
+        } else {
+            // Sell to domestic market
+            let have = world.assets.total_owner_stock(&corp_owner, res);
+            if have.raw() < qty.raw() {
+                return Err(CoreError::InvalidAction(format!(
+                    "公司库存不足：{res} 仅有 {}，欲售 {}",
+                    fmt_milli(have),
+                    fmt_milli(qty)
+                )));
+            }
+            world.ledger.transfer(
+                hh_acc,
+                corp_acc,
+                gross,
+                format!("国内市场出售 {res} x{}", fmt_milli(qty)),
+                None,
+            )?;
+            world
+                .assets
+                .consume_any_location(&corp_owner, &hq_loc, &item, qty)?;
+            world
+                .assets
+                .add_stock(mkt_owner, cap_loc, item, None, qty)?;
+            let book = world
+                .markets
+                .domestic
+                .entry(host_pid.clone())
+                .or_insert_with(make_market_book);
+            *book
+                .monthly_supply
+                .entry(res.to_string())
+                .or_insert(Milli::ZERO) += qty;
+            if let Some(corp) = world.corps.get_mut(corp_id) {
+                corp.monthly_revenue_acc += gross;
+            }
+            return Ok(format!(
+                "国内市场售出 {res} {} 单位（零关税），实收 {} 贸易额",
+                fmt_milli(qty),
+                fmt_milli(gross)
+            ));
+        }
+    }
+
+    // International Market via External TradeGate + Atomic Tariff/Subsidy Settlement
+    let p_intl = international_price(world, res);
+    if side == "buy" {
+        let (_total_unit, tariff_unit_signed, shipping_unit) =
+            effective_import_quote(world, &host_pid, res);
+        let base_total = mul_milli(qty, p_intl);
+        let ship_total = mul_milli(qty, shipping_unit);
+        let external_leg = (base_total + ship_total).max(Milli(1));
+        let tariff_total = mul_milli(qty, tariff_unit_signed);
+
+        let mut postings = Vec::new();
+        let mut net_tariff_polity = Milli::ZERO;
+        if tariff_total.raw() < 0 {
+            // Import subsidy: Polity -> Corp (clamped to Polity treasury), placed BEFORE External payment!
+            let sub_want = Milli(-tariff_total.raw());
+            let sub_actual = sub_want.min(world.ledger.balance(&polity_acc));
+            if sub_actual.raw() > 0 {
+                postings.push(Posting {
+                    from: polity_acc.clone(),
+                    to: corp_acc.clone(),
+                    amount: sub_actual,
+                    reason: format!("进口补贴 {res} x{}", fmt_milli(qty)),
+                    external_kind: None,
+                });
+                net_tariff_polity = -sub_actual;
+            }
+            postings.push(Posting {
+                from: corp_acc.clone(),
+                to: AccountId::External,
+                amount: external_leg,
+                reason: format!("国际市场进口 {res} x{}", fmt_milli(qty)),
+                external_kind: Some(ExternalTxKind::TradeGate),
+            });
+        } else {
+            postings.push(Posting {
+                from: corp_acc.clone(),
+                to: AccountId::External,
+                amount: external_leg,
+                reason: format!("国际市场进口 {res} x{}", fmt_milli(qty)),
+                external_kind: Some(ExternalTxKind::TradeGate),
+            });
+            if tariff_total.raw() > 0 {
+                postings.push(Posting {
+                    from: corp_acc.clone(),
+                    to: polity_acc.clone(),
+                    amount: tariff_total,
+                    reason: format!("进口关税 {res} x{}", fmt_milli(qty)),
+                    external_kind: None,
+                });
+                net_tariff_polity = tariff_total;
+            }
+        }
+        world.ledger.commit_batch(postings)?;
+        world
+            .assets
+            .add_stock(corp_owner, hq_loc, item, None, qty)?;
+        *world
+            .markets
+            .international
+            .monthly_demand
+            .entry(res.to_string())
+            .or_insert(Milli::ZERO) += qty;
+        let net_corp_cost = (external_leg + net_tariff_polity).max(Milli::ZERO);
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            corp.monthly_cogs_acc += net_corp_cost;
+        }
+        if let Some(polity) = world.polities.get_mut(&host_pid) {
+            polity.last_monthly_tariff_revenue += net_tariff_polity;
+            if net_tariff_polity.raw() < 0 {
+                polity.last_monthly_expense += Milli(-net_tariff_polity.raw());
+            }
+        }
+        Ok(format!(
+            "国际市场进口 {res} {} 单位：货款+运费 {}，关税/补贴 {}，净支出 {}",
+            fmt_milli(qty),
+            fmt_milli(external_leg),
+            fmt_milli(net_tariff_polity),
+            fmt_milli(net_corp_cost)
+        ))
+    } else {
+        // Export to International Market
+        let have = world.assets.total_owner_stock(&corp_owner, res);
+        if have.raw() < qty.raw() {
+            return Err(CoreError::InvalidAction(format!(
+                "公司库存不足：{res} 仅有 {}，欲出口 {}",
+                fmt_milli(have),
+                fmt_milli(qty)
+            )));
+        }
+        let (_net_unit, tariff_unit_signed, shipping_unit) =
+            effective_export_quote(world, &host_pid, res);
+        let gross_intl = mul_milli(qty, p_intl);
+        let ship_total = mul_milli(qty, shipping_unit);
+        let external_proceeds = gross_intl.saturating_sub(ship_total).max(Milli(1));
+        let tariff_total = mul_milli(qty, tariff_unit_signed);
+
+        let mut postings = vec![Posting {
+            from: AccountId::External,
+            to: corp_acc.clone(),
+            amount: external_proceeds,
+            reason: format!("国际市场出口 {res} x{}", fmt_milli(qty)),
+            external_kind: Some(ExternalTxKind::TradeGate),
+        }];
+        let mut net_tariff_polity = Milli::ZERO;
+        if tariff_total.raw() > 0 {
+            let tax = tariff_total.min(external_proceeds);
+            if tax.raw() > 0 {
+                postings.push(Posting {
+                    from: corp_acc.clone(),
+                    to: polity_acc.clone(),
+                    amount: tax,
+                    reason: format!("出口关税 {res} x{}", fmt_milli(qty)),
+                    external_kind: None,
+                });
+                net_tariff_polity = tax;
+            }
+        } else if tariff_total.raw() < 0 {
+            let rebate_want = Milli(-tariff_total.raw());
+            let rebate_actual = rebate_want.min(world.ledger.balance(&polity_acc));
+            if rebate_actual.raw() > 0 {
+                postings.push(Posting {
+                    from: polity_acc.clone(),
+                    to: corp_acc.clone(),
+                    amount: rebate_actual,
+                    reason: format!("出口退税补贴 {res} x{}", fmt_milli(qty)),
+                    external_kind: None,
+                });
+                net_tariff_polity = -rebate_actual;
+            }
+        }
+        world.ledger.commit_batch(postings)?;
+        world
+            .assets
+            .consume_any_location(&corp_owner, &hq_loc, &item, qty)?;
+        *world
+            .markets
+            .international
+            .monthly_supply
+            .entry(res.to_string())
+            .or_insert(Milli::ZERO) += qty;
+        let net_corp_rev = (external_proceeds - net_tariff_polity).max(Milli::ZERO);
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            corp.monthly_revenue_acc += net_corp_rev;
+        }
+        if let Some(polity) = world.polities.get_mut(&host_pid) {
+            polity.last_monthly_tariff_revenue += net_tariff_polity;
+            if net_tariff_polity.raw() < 0 {
+                polity.last_monthly_expense += Milli(-net_tariff_polity.raw());
+            }
+        }
+        Ok(format!(
+            "国际市场出口 {res} {} 单位：毛外汇 {}，关税/退税 {}，净入账 {}",
+            fmt_milli(qty),
+            fmt_milli(external_proceeds),
+            fmt_milli(net_tariff_polity),
+            fmt_milli(net_corp_rev)
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DepositRoutingPlan {
+    deposit_id: String,
+    resource_id: String,
+    q: Milli,
+    q_store: Milli,
+    q_dom: Milli,
+    q_intl: Milli,
+}
+
+#[derive(Debug, Clone)]
+struct PlanetRoutingPlan {
+    planet_id: String,
+    planet_name: String,
+    polity_id: String,
+    cap_sys_id: String,
+    depot_system_id: String,
+    deposits: Vec<DepositRoutingPlan>,
+}
+
+/// Monthly settlement of state-operated planetary deposits and 3-way routing
+/// (Depot storage, Domestic market sale, International TradeGate export).
+///
+/// Parallelism: per-planet extraction & 3-way routing ratios are computed in parallel across
+/// CPU cores via `rayon::par_iter()` over an immutable snapshot of `world`, then all mutations
+/// (`remaining_reserve`, `AssetRegistry`, `DualMarketState`, `Ledger`) are committed strictly
+/// in deterministic sorted `(PlanetId, DepositId)` order to preserve bit-exact determinism & I1-I4.
+pub fn settle_planetary_routing_and_production(
+    world: &mut WorldV2,
+) -> Result<Vec<String>, CoreError> {
+    let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();
+
+    // Phase 1 (Adaptive Parallel Map, read-only): sequential for small planet sets to avoid
+    // Rayon barrier overhead; parallel across cores when planet count >= 96.
+    const PAR_PLANET_THRESHOLD: usize = 96;
+    let plan_planet = |planet_id: &String| {
+            let planet = world.galaxy.planets.get(planet_id)?;
+            if planet.stage != ColonizationStage::Operational {
+                return None;
+            }
+            let pid = planet.owner_polity.as_ref()?;
+            let polity = world.polities.get(pid)?;
+            let cap_sys_id = polity.capital_system_id.clone();
+
+            // Skip enemy-occupied or actively revolting planets for state extraction.
+            let (occupied, blockaded) = world
+                .galaxy
+                .systems
+                .get(&planet.system_id)
+                .map(|s| (s.occupied_by.is_some(), s.blockaded_days > 0))
+                .unwrap_or((false, false));
+            if occupied {
+                return None;
+            }
+            let in_revolt = world
+                .governance
+                .planets
+                .get(planet_id)
+                .map(|g| matches!(g.governance, PlanetGovernance::Revolt { .. }))
+                .unwrap_or(false);
+            if in_revolt {
+                return None;
+            }
+
+            let mut routing = polity
+                .fiscal
+                .planet_routing
+                .get(planet_id)
+                .cloned()
+                .unwrap_or_else(|| PlanetaryResourceRouting {
+                    depot_system_id: cap_sys_id.clone(),
+                    ..PlanetaryResourceRouting::default()
+                });
+            let depot_valid = !routing.depot_system_id.is_empty()
+                && world
+                    .galaxy
+                    .systems
+                    .get(&routing.depot_system_id)
+                    .map(|s| {
+                        s.owner_polity.as_deref() == Some(pid.as_str()) && s.occupied_by.is_none()
+                    })
+                    .unwrap_or(false);
+            if !depot_valid {
+                routing.depot_system_id = cap_sys_id.clone();
+            }
+
+            let mut eff_store_bp = routing.store_depot_bp as i64;
+            let eff_dom_bp = routing.sell_domestic_bp as i64;
+            let mut eff_intl_bp = routing.export_intl_bp as i64;
+            if blockaded {
+                // Blockaded planet cannot ship through the international Trade Gate; divert to depot.
+                eff_store_bp += eff_intl_bp;
+                eff_intl_bp = 0;
+            }
+
+            let stability_bp = planet.stability_bp.clamp(1_000, 10_000) as i128;
+            let infra_score_bp = planet.infra_score_bp.clamp(5_000, 25_000) as i128;
+            let blockade_bp: i128 = if blockaded { 5_000 } else { 10_000 };
+
+            let mut dep_ids = planet.deposits.clone();
+            dep_ids.sort();
+            let mut dep_plans = Vec::with_capacity(dep_ids.len());
+            for dep_id in dep_ids {
+                let Some(dep) = world.galaxy.deposits.get(&dep_id) else {
+                    continue;
+                };
+                if dep.concession_id.is_some() || dep.remaining_reserve.raw() <= 0 {
+                    continue;
+                }
+                // Q = min(remaining_reserve, base_capacity * infra_level * 7800/10000 * infra_score/10000 * stability/10000 * blockade/10000)
+                let state_cap_raw = ((dep.base_capacity.raw() as i128)
+                    * (dep.infra_level.max(1) as i128)
+                    * 7_800i128
+                    * infra_score_bp)
+                    / (10_000i128 * 10_000i128);
+                let eff_cap_raw =
+                    (state_cap_raw.max(0) * stability_bp * blockade_bp) / (10_000i128 * 10_000i128);
+                let q_raw = (dep.remaining_reserve.raw() as i128).min(eff_cap_raw);
+                let q = Milli(q_raw.clamp(0, dep.remaining_reserve.raw() as i128) as i64);
+                if q.raw() <= 0 {
+                    continue;
+                }
+                let q_store = q.mul_bp_floor(eff_store_bp);
+                let q_dom = q.mul_bp_floor(eff_dom_bp);
+                let q_intl = if eff_intl_bp > 0 {
+                    (q - q_store - q_dom).max(Milli::ZERO)
+                } else {
+                    Milli::ZERO
+                };
+                let q_store_final = q - q_dom - q_intl;
+                dep_plans.push(DepositRoutingPlan {
+                    deposit_id: dep_id,
+                    resource_id: dep.resource_id.clone(),
+                    q,
+                    q_store: q_store_final,
+                    q_dom,
+                    q_intl,
+                });
+            }
+
+            Some(PlanetRoutingPlan {
+                planet_id: planet.id.clone(),
+                planet_name: planet.name.clone(),
+                polity_id: pid.clone(),
+                cap_sys_id,
+                depot_system_id: routing.depot_system_id,
+                deposits: dep_plans,
+            })
+    };
+    let mut plans: Vec<PlanetRoutingPlan> = if planet_ids.len() >= PAR_PLANET_THRESHOLD {
+        planet_ids.par_iter().filter_map(plan_planet).collect()
+    } else {
+        planet_ids.iter().filter_map(plan_planet).collect()
+    };
+
+    // Enforce deterministic sorted PlanetId order explicitly before sequential commit.
+    plans.sort_by(|a, b| a.planet_id.cmp(&b.planet_id));
+
+    // Phase 2 (Deterministic Sequential Commit): apply reserve deductions, AssetRegistry & Ledger transfers.
+    let mut logs = Vec::with_capacity(plans.len());
+    for plan in plans {
+        for dp in plan.deposits {
+            if let Some(dep) = world.galaxy.deposits.get_mut(&dp.deposit_id) {
+                dep.remaining_reserve = (dep.remaining_reserve - dp.q).max(Milli::ZERO);
+            }
+            let item = ItemKey::resource(&dp.resource_id);
+
+            // 1. Store at strategic Depot
+            if dp.q_store.raw() > 0 {
+                world.assets.add_stock(
+                    OwnerId::Polity(plan.polity_id.clone()),
+                    LocationId::Depot(plan.depot_system_id.clone()),
+                    item.clone(),
+                    None,
+                    dp.q_store,
+                )?;
+            }
+
+            // 2. Sell into Domestic Market (Households -> Polity, clamped to Households balance)
+            if dp.q_dom.raw() > 0 {
+                world.assets.add_stock(
+                    OwnerId::Market(plan.polity_id.clone()),
+                    LocationId::System(plan.cap_sys_id.clone()),
+                    item,
+                    None,
+                    dp.q_dom,
+                )?;
+                let p_dom = domestic_price(world, &plan.polity_id, &dp.resource_id);
+                let book = world
+                    .markets
+                    .domestic
+                    .entry(plan.polity_id.clone())
+                    .or_insert_with(make_market_book);
+                *book
+                    .monthly_supply
+                    .entry(dp.resource_id.clone())
+                    .or_insert(Milli::ZERO) += dp.q_dom;
+
+                let val_dom = mul_milli(dp.q_dom, p_dom);
+                let hh_acc = AccountId::Households(plan.polity_id.clone());
+                let pay = val_dom.min(world.ledger.balance(&hh_acc));
+                if pay.raw() > 0 {
+                    world.ledger.transfer(
+                        hh_acc,
+                        AccountId::Polity(plan.polity_id.clone()),
+                        pay,
+                        format!("官营矿产国内销售 {}", dp.resource_id),
+                        None,
+                    )?;
+                }
+            }
+
+            // 3. Export via International Trade Gate (External -> Polity, ExternalTxKind::TradeGate)
+            if dp.q_intl.raw() > 0 {
+                let p_intl = international_price(world, &dp.resource_id);
+                let ship = intl_shipping_cost(world, &plan.polity_id);
+                let unit_net = (p_intl - ship).max(Milli(100));
+                let val_intl = mul_milli(dp.q_intl, unit_net);
+                *world
+                    .markets
+                    .international
+                    .monthly_supply
+                    .entry(dp.resource_id.clone())
+                    .or_insert(Milli::ZERO) += dp.q_intl;
+                if val_intl.raw() > 0 {
+                    world.ledger.transfer(
+                        AccountId::External,
+                        AccountId::Polity(plan.polity_id.clone()),
+                        val_intl,
+                        format!("官营矿产国际出口 {}", dp.resource_id),
+                        Some(ExternalTxKind::TradeGate),
+                    )?;
+                }
+            }
+        }
+        logs.push(format!("行星 {} 官营资源产出与三路储销已结算", plan.planet_name));
+    }
+
+    Ok(logs)
+}
+
+/// Clear a single `MarketBook` smoothly using supply/demand imbalance, applying Trade Gate
+/// floor/ceiling relief valves and outer bounds `[0.65x, 1.85x]` of base prices.
+fn clear_market_book(
+    book: &mut MarketBook,
+    floor_bp: u32,
+    ceil_bp: u32,
+    interventions: &mut u32,
+) {
+    let keys: Vec<String> = book.base_prices.keys().cloned().collect();
+    let depth = Milli::from_int(40).raw() as i128;
+
+    for res in keys {
+        let base = book
+            .base_prices
+            .get(&res)
+            .copied()
+            .unwrap_or_else(|| default_base_price(&res));
+        if base.raw() <= 0 {
+            continue;
+        }
+        let cur = book.prices.get(&res).copied().unwrap_or(base);
+        let sup = (book
+            .monthly_supply
+            .get(&res)
+            .copied()
+            .unwrap_or(Milli::ZERO)
+            .raw() as i128)
+            + depth;
+        let dem = (book
+            .monthly_demand
+            .get(&res)
+            .copied()
+            .unwrap_or(Milli::ZERO)
+            .raw() as i128)
+            + depth;
+
+        // ratio_bp = dem / sup in basis points, clamped [5000, 20000]
+        let ratio_bp = ((dem * 10_000) / sup.max(1)).clamp(5_000, 20_000) as i64;
+        let target = base.mul_bp(ratio_bp);
+        // Smooth 25% step toward target (75% inertia)
+        let mut next = cur.mul_bp(7_500) + target.mul_bp(2_500);
+
+        let floor_price = base.mul_bp(floor_bp as i64);
+        let ceil_price = base.mul_bp(ceil_bp as i64);
+        if next < floor_price {
+            *interventions = interventions.saturating_add(1);
+            next = Milli((next.raw() + floor_price.raw()) / 2);
+        } else if next > ceil_price {
+            *interventions = interventions.saturating_add(1);
+            next = Milli((next.raw() + ceil_price.raw()) / 2);
+        }
+
+        let hard_min = base.mul_bp(6_500);
+        let hard_max = base.mul_bp(18_500);
+        next = next.max(hard_min).min(hard_max);
+
+        book.prices.insert(res.clone(), next);
+        book.monthly_supply.insert(res.clone(), Milli::ZERO);
+        book.monthly_demand.insert(res, Milli::ZERO);
+    }
+}
+
+/// Monthly settlement of Imperial Charter changes, R&D subsidies, Vic3 consumption taxes,
+/// Domestic & International market clearing, Corporate tax/AMT/profit-share/wages/receivership,
+/// War Bond interest service, and shared defeat condition checks.
+pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut logs = Vec::new();
+    let now_day = world.clock.day;
+    let now_month = world.clock.month_index();
+
+    // 1. Apply pending charter tax rate change once 60-day notice matures.
+    if let Some((new_bp, eff_day)) = world.charter.pending_tax_bp {
+        if now_day >= eff_day {
+            world.charter.corp_tax_bp = new_bp;
+            world.charter.pending_tax_bp = None;
+            logs.push(format!(
+                "帝国宪章企业税率公示期满，正式调整为 {}.{}%",
+                new_bp / 100,
+                (new_bp % 100) / 10
+            ));
+        }
+    }
+
+    // 2. Pay monthly R&D subsidy (Polity -> Corp, clamped to treasury).
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    for cid in &corp_ids {
+        let Some(host_pid) = world.corps.get(cid).map(|c| c.host_polity_id.clone()) else {
+            continue;
+        };
+        let subsidy_want = world
+            .polities
+            .get(&host_pid)
+            .map(|p| p.fiscal.rd_monthly_subsidy)
+            .unwrap_or(Milli::ZERO);
+        if subsidy_want.raw() > 0 {
+            let pol_acc = AccountId::Polity(host_pid.clone());
+            let pay = subsidy_want.min(world.ledger.balance(&pol_acc));
+            if pay.raw() > 0 {
+                world.ledger.transfer(
+                    pol_acc,
+                    AccountId::Corp(cid.clone()),
+                    pay,
+                    "月度国家科研补贴",
+                    None,
+                )?;
+                if let Some(p) = world.polities.get_mut(&host_pid) {
+                    p.last_monthly_expense += pay;
+                }
+                logs.push(format!(
+                    "政权 {} 向公司 {} 拨付月度研发补贴 {}",
+                    host_pid,
+                    cid,
+                    fmt_milli(pay)
+                ));
+            }
+        }
+    }
+
+    // 3. Domestic population baseline demand, mood refresh & Vic3 targeted consumption taxes.
+    let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
+    for pid in &polity_ids {
+        refresh_polity_planet_mood(world, pid);
+        let pop_total: i64 = world
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| {
+                p.owner_polity.as_deref() == Some(pid.as_str())
+                    && p.stage == ColonizationStage::Operational
+            })
+            .map(|p| p.population.max(0))
+            .sum();
+
+        if pop_total > 0 {
+            // Baseline civilian consumption per BASELINE_COLONY_POP (2000 pop)
+            let demand_schedule: &[(&str, i64)] = &[
+                ("food", 18),
+                ("energy", 15),
+                ("consumer_goods", 12),
+                ("minerals", 10),
+            ];
+            let ctax_goods = world
+                .polities
+                .get(pid)
+                .map(|p| p.fiscal.consumption_tax_goods.clone())
+                .unwrap_or_default();
+
+            let mut total_ctax = Milli::ZERO;
+            for &(res, base_per_p0) in demand_schedule {
+                let qty = Milli(((pop_total as i128 * base_per_p0 as i128 * 1_000)
+                    / (BASELINE_COLONY_POP as i128)) as i64);
+                let price = domestic_price(world, pid, res);
+                let book = world
+                    .markets
+                    .domestic
+                    .entry(pid.clone())
+                    .or_insert_with(make_market_book);
+                *book
+                    .monthly_demand
+                    .entry(res.to_string())
+                    .or_insert(Milli::ZERO) += qty;
+                if ctax_goods.contains(res) {
+                    let cons_val = mul_milli(qty, price);
+                    total_ctax += cons_val.mul_bp_floor(1_000); // 10% consumption tax
+                }
+            }
+            if ctax_goods.contains("luxury_goods") {
+                let lux_qty = Milli(((pop_total as i128 * 6_000) / (BASELINE_COLONY_POP as i128)) as i64);
+                let lux_price = domestic_price(world, pid, "consumer_goods").mul_bp(15_000);
+                let cons_val = mul_milli(lux_qty, lux_price);
+                total_ctax += cons_val.mul_bp_floor(1_000);
+            }
+            if total_ctax.raw() > 0 {
+                let hh_acc = AccountId::Households(pid.clone());
+                let pay = total_ctax.min(world.ledger.balance(&hh_acc));
+                if pay.raw() > 0 {
+                    world.ledger.transfer(
+                        hh_acc,
+                        AccountId::Polity(pid.clone()),
+                        pay,
+                        "精准消费税(10%)",
+                        None,
+                    )?;
+                    if let Some(p) = world.polities.get_mut(pid) {
+                        p.last_monthly_tax_revenue += pay;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Clear Domestic and International market books smoothly with Trade Gate valves.
+    let floor_bp = world.rules_cfg.trade_gate_floor_bp;
+    let ceil_bp = world.rules_cfg.trade_gate_ceil_bp;
+    let mut interventions = world.markets.trade_gate_interventions;
+
+    // Seed balanced external sector activity into international book so thin months stay stable.
+    let intl_keys: Vec<String> = world.markets.international.base_prices.keys().cloned().collect();
+    for res in intl_keys {
+        *world
+            .markets
+            .international
+            .monthly_supply
+            .entry(res.clone())
+            .or_insert(Milli::ZERO) += Milli::from_int(80);
+        *world
+            .markets
+            .international
+            .monthly_demand
+            .entry(res)
+            .or_insert(Milli::ZERO) += Milli::from_int(80);
+    }
+
+    clear_market_book(
+        &mut world.markets.international,
+        floor_bp,
+        ceil_bp,
+        &mut interventions,
+    );
+    let dom_keys: Vec<String> = world.markets.domestic.keys().cloned().collect();
+    for pid in dom_keys {
+        if let Some(book) = world.markets.domestic.get_mut(&pid) {
+            clear_market_book(book, floor_bp, ceil_bp, &mut interventions);
+        }
+    }
+    world.markets.trade_gate_interventions = interventions;
+
+    // Record composite international price index in bp (10000 = 1.00x).
+    let mut ratio_sum: i128 = 0;
+    let mut ratio_cnt: i128 = 0;
+    for (res, &base) in &world.markets.international.base_prices {
+        if base.raw() > 0 {
+            let cur = world
+                .markets
+                .international
+                .prices
+                .get(res)
+                .copied()
+                .unwrap_or(base);
+            ratio_sum += (cur.raw() as i128 * 10_000) / (base.raw() as i128);
+            ratio_cnt += 1;
+        }
+    }
+    let idx_bp = if ratio_cnt > 0 {
+        (ratio_sum / ratio_cnt).clamp(1_000, 50_000) as u32
+    } else {
+        10_000
+    };
+    world.markets.price_history_index_bp.push(idx_bp);
+    if world.markets.price_history_index_bp.len() > 120 {
+        let drop = world.markets.price_history_index_bp.len() - 120;
+        world.markets.price_history_index_bp.drain(0..drop);
+    }
+
+    // 5. Settle Corporate Monthly Filings (Wages, 24m Capex Depreciation, 30% R&D Cap, AMT, Profit Share + C_safe).
+    let rd_cap_bp = world.rules_cfg.rd_deduction_cap_bp as i64;
+    let amt_bp = world.rules_cfg.amt_state_rev_bp as i64;
+    let charter_tax_bp = world.charter.corp_tax_bp as i64;
+    let profit_share_bp = world.charter.profit_share_bp as i64;
+
+    for cid in &corp_ids {
+        let (host_pid, revenue, state_rev, cogs, rd_cur, bays, rd_teams, prev_wages_payable) = {
+            let Some(c) = world.corps.get(cid) else {
+                continue;
+            };
+            (
+                c.host_polity_id.clone(),
+                c.monthly_revenue_acc,
+                c.monthly_state_rev_acc,
+                c.monthly_cogs_acc,
+                c.monthly_rd_acc,
+                c.shipyard_bays,
+                c.rd_team_capacity,
+                c.wages_payable,
+            )
+        };
+
+        let corp_acc = AccountId::Corp(cid.clone());
+        let hh_acc = AccountId::Households(host_pid.clone());
+        let pol_acc = AccountId::Polity(host_pid.clone());
+
+        // Fixed monthly payroll + facility overhead
+        let monthly_fixed_opex =
+            Milli::from_int((bays.max(1) as i64) * 180 + (rd_teams as i64) * 60 + 120);
+
+        // 5a. Wages paid to Households (shortfall accrues to wages_payable, triggers receivership at distress >= 3)
+        let total_wages_due = monthly_fixed_opex + prev_wages_payable;
+        let cash_before_wages = world.ledger.balance(&corp_acc);
+        let wages_paid = total_wages_due.min(cash_before_wages);
+        if wages_paid.raw() > 0 {
+            world.ledger.transfer(
+                corp_acc.clone(),
+                hh_acc,
+                wages_paid,
+                "公司月度薪资与船坞固定运维",
+                None,
+            )?;
+        }
+        let wage_shortfall = total_wages_due - wages_paid;
+
+        // 5b. Compute 24-month capex depreciation & effective tax rate (respecting tax_bp_at_award for state contracts)
+        let mut award_tax_sum: i128 = 0;
+        let mut award_tax_cnt: i128 = 0;
+        for pc in world.contracts.procurements.values() {
+            if pc.seller_is_player_corp && pc.seller_id == *cid {
+                award_tax_sum += pc.tax_bp_at_award as i128;
+                award_tax_cnt += 1;
+            }
+        }
+        let state_tax_bp = if award_tax_cnt > 0 {
+            (award_tax_sum / award_tax_cnt) as i64
+        } else {
+            charter_tax_bp
+        };
+
+        let (dep_this_month, rd_pool) = {
+            let c = world.corps.get_mut(cid).unwrap();
+            let mut dep = Milli::ZERO;
+            let mut next_caps = Vec::with_capacity(c.capex_depreciation.len());
+            for (rem, monthly_amt) in c.capex_depreciation.drain(..) {
+                if rem > 0 {
+                    dep += monthly_amt;
+                    if rem > 1 {
+                        next_caps.push((rem - 1, monthly_amt));
+                    }
+                }
+            }
+            c.capex_depreciation = next_caps;
+            let pool = rd_cur + c.rd_carryforward;
+            (dep, pool)
+        };
+
+        let gross_profit = revenue - cogs - monthly_fixed_opex - dep_this_month;
+        let (rd_deducted, next_rd_carry, taxable_profit) = if gross_profit.raw() > 0 {
+            let cap = gross_profit.mul_bp_floor(rd_cap_bp);
+            let ded = rd_pool.min(cap);
+            (ded, rd_pool - ded, (gross_profit - ded).max(Milli::ZERO))
+        } else {
+            (Milli::ZERO, rd_pool, Milli::ZERO)
+        };
+        let _ = rd_deducted;
+
+        // Effective weighted tax rate across state-contract revenue (tax_bp_at_award) and non-state revenue (charter.corp_tax_bp)
+        let eff_tax_bp = if revenue.raw() > 0 && state_rev.raw() > 0 {
+            let state_share_bp =
+                (((state_rev.raw() as i128) * 10_000) / (revenue.raw() as i128)).clamp(0, 10_000)
+                    as i64;
+            (state_tax_bp * state_share_bp + charter_tax_bp * (10_000 - state_share_bp)) / 10_000
+        } else {
+            charter_tax_bp
+        };
+
+        let income_tax = taxable_profit.mul_bp_floor(eff_tax_bp);
+        let amt_floor = state_rev.mul_bp_floor(amt_bp);
+        let tax_due = income_tax.max(amt_floor);
+
+        let cash_after_wages = world.ledger.balance(&corp_acc);
+        let tax_paid = tax_due.min(cash_after_wages);
+        if tax_paid.raw() > 0 {
+            world.ledger.transfer(
+                corp_acc.clone(),
+                pol_acc.clone(),
+                tax_paid,
+                "公司月度所得税/AMT",
+                None,
+            )?;
+            if let Some(p) = world.polities.get_mut(&host_pid) {
+                p.last_monthly_tax_revenue += tax_paid;
+            }
+        }
+
+        // 5c. State profit share with C_safe = 2 * monthly_fixed_opex working capital floor
+        let net_profit = (taxable_profit - tax_due).max(Milli::ZERO);
+        let div_this_month = net_profit.mul_bp_floor(profit_share_bp);
+        let prev_div_payable = world.corps.get(cid).map(|c| c.dividend_payable).unwrap_or(Milli::ZERO);
+        let total_div_due = div_this_month + prev_div_payable;
+
+        let c_safe = Milli(monthly_fixed_opex.raw().saturating_mul(2));
+        let cash_after_tax = world.ledger.balance(&corp_acc);
+        let div_room = (cash_after_tax - c_safe).max(Milli::ZERO);
+        let div_paid = total_div_due.min(div_room);
+        if div_paid.raw() > 0 {
+            world.ledger.transfer(
+                corp_acc.clone(),
+                pol_acc,
+                div_paid,
+                "帝国宪章国有利润分成",
+                None,
+            )?;
+            if let Some(p) = world.polities.get_mut(&host_pid) {
+                p.last_monthly_tax_revenue += div_paid;
+            }
+        }
+        let next_div_payable = total_div_due - div_paid;
+        let cash_closing = world.ledger.balance(&corp_acc);
+
+        if let Some(c) = world.corps.get_mut(cid) {
+            c.rd_carryforward = next_rd_carry;
+            c.wages_payable = wage_shortfall;
+            c.dividend_payable = next_div_payable;
+            c.cumulative_profit += net_profit;
+            if wage_shortfall.raw() > 0 {
+                c.distress_months += 1;
+                if c.distress_months >= 3 && !c.receivership_active {
+                    c.receivership_active = true;
+                    logs.push(format!(
+                        "警告：公司 {} 连续 {} 个月欠薪，触发破产托管重整 (Receivership)！",
+                        c.name, c.distress_months
+                    ));
+                }
+            } else {
+                c.distress_months = 0;
+            }
+            c.filings.push(CorpMonthlyFiling {
+                month: now_month,
+                revenue,
+                cogs,
+                wages_and_opex: monthly_fixed_opex,
+                rd_expense: rd_cur,
+                gross_profit,
+                tax_paid,
+                profit_share_paid: div_paid,
+                dividend_payable: next_div_payable,
+                cash_closing,
+            });
+            if c.filings.len() > 60 {
+                let drop = c.filings.len() - 60;
+                c.filings.drain(0..drop);
+            }
+            c.monthly_revenue_acc = Milli::ZERO;
+            c.monthly_state_rev_acc = Milli::ZERO;
+            c.monthly_cogs_acc = Milli::ZERO;
+            c.monthly_rd_acc = Milli::ZERO;
+        }
+    }
+
+    // 6. War bond monthly interest service (1%/month Polity -> External) & shared defeat conditions.
+    for pid in &polity_ids {
+        let (bonds_issued, cap_sys_id) = {
+            let Some(p) = world.polities.get_mut(pid) else {
+                continue;
+            };
+            let computed_cap = Milli(p.last_monthly_tax_revenue.raw().saturating_mul(12))
+                .max(Milli::from_int(5_000));
+            p.war_bond_cap = computed_cap;
+            (p.war_bonds_issued, p.capital_system_id.clone())
+        };
+
+        let pol_acc = AccountId::Polity(pid.clone());
+        let mut bond_default = false;
+        if bonds_issued.raw() > 0 {
+            let interest_due = bonds_issued.mul_bp(100).max(Milli(1)); // 1%/month = 100 bp
+            let treas = world.ledger.balance(&pol_acc);
+            let paid = interest_due.min(treas);
+            if paid.raw() > 0 {
+                world.ledger.transfer(
+                    pol_acc.clone(),
+                    AccountId::External,
+                    paid,
+                    "战争债券月度利息偿付(1%)",
+                    Some(ExternalTxKind::BondService),
+                )?;
+                if let Some(p) = world.polities.get_mut(pid) {
+                    p.last_monthly_expense += paid;
+                }
+            }
+            if paid.raw() < interest_due.raw() {
+                bond_default = true;
+            }
+        }
+
+        let cap_occupied = world
+            .galaxy
+            .systems
+            .get(&cap_sys_id)
+            .and_then(|s| s.occupied_by.as_ref())
+            .is_some();
+        let treas_after = world.ledger.balance(&pol_acc);
+
+        let mut defeat_msg: Option<String> = None;
+        if let Some(p) = world.polities.get_mut(pid) {
+            if cap_occupied {
+                p.capital_occupied_months += 1;
+            } else {
+                p.capital_occupied_months = 0;
+            }
+
+            let at_bond_cap = p.war_bonds_issued.raw() >= p.war_bond_cap.raw();
+            if treas_after.raw() == 0
+                && at_bond_cap
+                && (bond_default || p.last_monthly_expense.raw() > p.last_monthly_tax_revenue.raw())
+            {
+                p.insolvent_months += 1;
+            } else if treas_after.raw() > 0 || !at_bond_cap {
+                p.insolvent_months = 0;
+            }
+
+            if p.capital_occupied_months >= 6 {
+                p.defeated = true;
+                defeat_msg = Some(format!("政权 {} 首都沦陷满 6 个月，国家覆灭", p.name));
+            } else if p.insolvent_months >= 6 {
+                p.defeated = true;
+                defeat_msg = Some(format!(
+                    "政权 {} 触发主权债务破产（国库枯竭且战债触顶满 6 个月）",
+                    p.name
+                ));
+            }
+        }
+
+        if let Some(msg) = defeat_msg {
+            logs.push(msg.clone());
+            if pid == &world.player_polity_id && world.game_over_reason.is_none() {
+                world.game_over_reason = Some(msg);
+            }
+        }
+    }
+
+    Ok(logs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::galaxy_gen::generate_galaxy;
+    use crate::v2::ledger::{AssetRegistry, Ledger};
+    use crate::v2::types::{
+        ContractBook, ControllerKind, CorpState, GalaxySpec, GovernanceBook, IdAllocator,
+        ImperialCharter, PolityState, SimClock, Vic3FiscalPolicy, V2_SCHEMA_VERSION,
+    };
+    use std::collections::BTreeSet;
+
+    fn make_test_world() -> WorldV2 {
+        let mut ids = IdAllocator::new();
+        let spec = GalaxySpec {
+            map_seed: "vic3_unit_test".into(),
+            system_count: 30,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let (mut galaxy, caps) = generate_galaxy(&spec, &mut ids).unwrap();
+        let pid = "empire_0".to_string();
+        let cid = "corp_0".to_string();
+        let cap_sys = caps[0].clone();
+        let cap_planet = galaxy.systems[&cap_sys].planet_ids[0].clone();
+
+        if let Some(s) = galaxy.systems.get_mut(&cap_sys) {
+            s.owner_polity = Some(pid.clone());
+        }
+        if let Some(p) = galaxy.planets.get_mut(&cap_planet) {
+            p.owner_polity = Some(pid.clone());
+            p.stage = ColonizationStage::Operational;
+            p.population = 2_000;
+        }
+
+        let mut ledger = Ledger::new();
+        for (acc, amt) in [
+            (AccountId::Polity(pid.clone()), 50_000),
+            (AccountId::Corp(cid.clone()), 20_000),
+            (AccountId::Households(pid.clone()), 80_000),
+        ] {
+            ledger
+                .transfer(
+                    AccountId::External,
+                    acc,
+                    Milli::from_int(amt),
+                    "genesis",
+                    Some(ExternalTxKind::Genesis),
+                )
+                .unwrap();
+        }
+
+        let mut polities = BTreeMap::new();
+        polities.insert(
+            pid.clone(),
+            PolityState {
+                id: pid.clone(),
+                name: "天穹帝国".into(),
+                color: "#d4a84f".into(),
+                is_player_lord: true,
+                controller: ControllerKind::Human { session_id: None },
+                capital_system_id: cap_sys.clone(),
+                capital_planet_id: cap_planet,
+                war_bonds_issued: Milli::ZERO,
+                war_bond_cap: Milli::from_int(10_000),
+                fiscal: Vic3FiscalPolicy::default(),
+                diplomacy: BTreeMap::new(),
+                pop_pools: BTreeMap::new(),
+                fleets: BTreeMap::new(),
+                last_monthly_tax_revenue: Milli::from_int(1_000),
+                last_monthly_tariff_revenue: Milli::ZERO,
+                last_monthly_expense: Milli::ZERO,
+                capital_occupied_months: 0,
+                insolvent_months: 0,
+                defeated: false,
+            },
+        );
+
+        let mut corps = BTreeMap::new();
+        corps.insert(
+            cid.clone(),
+            CorpState {
+                id: cid.clone(),
+                name: "星铸重工".into(),
+                host_polity_id: pid.clone(),
+                hq_system_id: cap_sys,
+                controller: ControllerKind::Human { session_id: None },
+                shipyard_bays: 2,
+                labor_per_day_per_bay: 10,
+                rd_team_capacity: 2,
+                rd_projects: vec![],
+                unlocked_tags: BTreeSet::new(),
+                blueprints: BTreeMap::new(),
+                factory_jobs: vec![],
+                shipyard_jobs: vec![],
+                monthly_revenue_acc: Milli::ZERO,
+                monthly_state_rev_acc: Milli::ZERO,
+                monthly_cogs_acc: Milli::ZERO,
+                monthly_rd_acc: Milli::ZERO,
+                rd_carryforward: Milli::ZERO,
+                capex_depreciation: vec![],
+                dividend_payable: Milli::ZERO,
+                wages_payable: Milli::ZERO,
+                distress_months: 0,
+                receivership_active: false,
+                matching_suspended_until_month: 0,
+                filings: vec![],
+                total_deliveries: 0,
+                cumulative_profit: Milli::ZERO,
+            },
+        );
+
+        let markets = init_markets(&[pid.clone()]);
+        WorldV2 {
+            schema_version: V2_SCHEMA_VERSION,
+            room_id: "test_room".into(),
+            map_seed: "vic3_unit_test".into(),
+            rng_secret: "secret_seed".into(),
+            ids,
+            clock: SimClock {
+                day: 30,
+                start_year: 2200,
+            },
+            player_polity_id: pid,
+            player_corp_id: cid,
+            galaxy,
+            ledger,
+            assets: AssetRegistry::default(),
+            polities,
+            corps,
+            charter: ImperialCharter::default(),
+            governance: GovernanceBook::default(),
+            contracts: ContractBook::default(),
+            markets,
+            battles: vec![],
+            battle_reports: vec![],
+            logs: vec![],
+            rules_cfg: V2RulesConfig::default(),
+            last_applied_seq: 0,
+            game_over_reason: None,
+            daily_lua_calls: 0,
+            total_months_settled: 0,
+        }
+    }
+
+    #[test]
+    fn tariffs_subsidies_and_dual_market_preserve_sfc_invariants() {
+        let mut w = make_test_world();
+        // Protect minerals import (+30%), encourage alloys import (-10% subsidy)
+        set_resource_tariff(
+            &mut w,
+            "empire_0",
+            "minerals",
+            TariffPolicy::Protect,
+            TariffPolicy::Balanced,
+        )
+        .unwrap();
+        set_resource_tariff(
+            &mut w,
+            "empire_0",
+            "alloys",
+            TariffPolicy::Encourage,
+            TariffPolicy::Encourage,
+        )
+        .unwrap();
+
+        let (imp_min, tar_min, _ship) = effective_import_quote(&w, "empire_0", "minerals");
+        assert_eq!(tar_min, Milli(600)); // 30% of 2.000
+        assert!(imp_min.raw() > 2_600);
+
+        let (_imp_al, tar_al, _) = effective_import_quote(&w, "empire_0", "alloys");
+        assert_eq!(tar_al, Milli(-550)); // -10% of 5.500
+
+        let pol_before = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        execute_corp_market_trade(
+            &mut w,
+            "corp_0",
+            "international",
+            "buy",
+            "minerals",
+            Milli::from_int(100),
+        )
+        .unwrap();
+        let pol_after_tax = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        assert_eq!(pol_after_tax - pol_before, Milli::from_int(60)); // 100 * 0.60 tariff
+
+        // Import subsidized alloys: Polity pays Corp 55 trade subsidy atomically!
+        execute_corp_market_trade(
+            &mut w,
+            "corp_0",
+            "international",
+            "buy",
+            "alloys",
+            Milli::from_int(100),
+        )
+        .unwrap();
+        let pol_after_sub = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        assert_eq!(pol_after_tax - pol_after_sub, Milli::from_int(55));
+
+        // Domestic sell has 0 tariff
+        execute_corp_market_trade(
+            &mut w,
+            "corp_0",
+            "domestic",
+            "sell",
+            "minerals",
+            Milli::from_int(50),
+        )
+        .unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn planetary_routing_validation_and_settlement_works() {
+        let mut w = make_test_world();
+        let cap_sys = w.polities["empire_0"].capital_system_id.clone();
+        let cap_pl = w.polities["empire_0"].capital_planet_id.clone();
+        assert!(set_planet_routing(&mut w, "empire_0", &cap_pl, cap_sys.clone(), 5000, 4000, 500).is_err());
+        set_planet_routing(&mut w, "empire_0", &cap_pl, cap_sys.clone(), 3000, 5000, 2000).unwrap();
+
+        settle_planetary_routing_and_production(&mut w).unwrap();
+        let depot_min = w.assets.stock(
+            &OwnerId::Polity("empire_0".into()),
+            &LocationId::Depot(cap_sys),
+            &ItemKey::resource("minerals"),
+            None,
+        );
+        assert!(depot_min.raw() > 0);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn corp_rd_cap_amt_csafe_dividend_payable_and_receivership() {
+        let mut w = make_test_world();
+        // Huge R&D expense should NOT zero out taxes (capped at 30% + AMT 2% on state rev)
+        {
+            let c = w.corps.get_mut("corp_0").unwrap();
+            c.monthly_revenue_acc = Milli::from_int(5_000);
+            c.monthly_state_rev_acc = Milli::from_int(4_000);
+            c.monthly_cogs_acc = Milli::from_int(1_000);
+            c.monthly_rd_acc = Milli::from_int(5_000); // > 30% of gross profit
+        }
+        settle_monthly_markets_and_charter(&mut w).unwrap();
+        let c = &w.corps["corp_0"];
+        assert!(c.rd_carryforward.raw() > 0);
+        let filing = c.filings.last().unwrap();
+        assert!(filing.tax_paid.raw() >= Milli::from_int(80).raw()); // >= 2% AMT on 4000
+        assert!(filing.profit_share_paid.raw() > 0);
+
+        // Drain corp cash to 0 -> 3 months distress triggers receivership!
+        let rem = w.ledger.balance(&AccountId::Corp("corp_0".into()));
+        w.ledger
+            .transfer(
+                AccountId::Corp("corp_0".into()),
+                AccountId::Households("empire_0".into()),
+                rem,
+                "drain for distress test",
+                None,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            settle_monthly_markets_and_charter(&mut w).unwrap();
+        }
+        assert!(w.corps["corp_0"].receivership_active);
+        assert!(w.corps["corp_0"].wages_payable.raw() > 0);
+        w.ledger.verify_invariants().unwrap();
+    }
+}
