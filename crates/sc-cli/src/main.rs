@@ -89,7 +89,7 @@ enum Commands {
 
     /// Inspect current seat state (compact tactical summary or full SeatView JSON)
     State {
-        /// Section: summary | map | planets | court | fiscal | markets | fleets | contracts | corp | diplomacy | tutorial | logs | full
+        /// Section: summary | map | planets | court | fiscal | markets | fleets | contracts | corp | science | workshops | logistics | diplomacy | tutorial | logs | full
         #[arg(long, default_value = "summary")]
         section: String,
     },
@@ -152,7 +152,7 @@ enum Commands {
     /// Roll back current room to last verified monthly snapshot
     Rollback,
 
-    /// Pure-Rust blueprint engineering preview (identical to Blueprint Sandbox UI)
+    /// Pure-Rust blueprint engineering preview (identical to Blueprint Sandbox UI; supports modular slots & presets)
     BlueprintPreview {
         #[arg(long, default_value = "corvette")]
         hull: String,
@@ -162,10 +162,44 @@ enum Commands {
         armor: u8,
         #[arg(long, default_value_t = 1)]
         weapon: u8,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 0)]
         automation: u8,
         #[arg(long, default_value = "proc_standard")]
         process: String,
+        /// Optional JSON array of slot installs `[{"slot_id":"stern_1","component_id":"comp_1"},...]`
+        #[arg(long)]
+        slots: Option<String>,
+        /// Optional auto slot synthesis preset (`standard` | `heavy_armor` | `high_auto`)
+        #[arg(long)]
+        auto_preset: Option<String>,
+    },
+
+    /// Pure-Rust component prototype CAD preview (identical to Science Lab workbench, strict fitted-only model)
+    ComponentPreview {
+        #[arg(long, default_value = "thruster")]
+        category: String,
+        #[arg(long, default_value = "plasma_pinch")]
+        subtype: String,
+        #[arg(long, default_value = "superalloy")]
+        material: String,
+        #[arg(long, default_value = "proc_standard")]
+        process: String,
+        #[arg(long, default_value_t = 5800)]
+        intensity_bp: u16,
+        #[arg(long, default_value_t = 5800)]
+        tuning_bp: u16,
+    },
+
+    /// Pure-Rust live JIT ship build quote (`/api/v2/order.quote`, returns itemized live prices + binding `quote_hash`)
+    OrderQuote {
+        #[arg(long)]
+        blueprint: String,
+        #[arg(long, default_value = "auto_cheapest")]
+        channel: String,
+        #[arg(long)]
+        contract: Option<String>,
+        #[arg(long, default_value = "export")]
+        deployment: String,
     },
 
     /// Live WebSocket observer stream (prints real-time UI/clock changes without stealing human seat)
@@ -264,11 +298,24 @@ fn parse_typed_arg(raw: &str, field_ty: Option<&str>) -> Value {
             if trimmed.is_empty() {
                 return Value::Array(Vec::new());
             }
+            let numeric_items = ty.contains("u8")
+                || ty.contains("u16")
+                || ty.contains("u32")
+                || ty.contains("i32")
+                || ty.contains("i64");
             return Value::Array(
                 trimmed
                     .split(',')
-                    .map(|part| Value::String(part.trim().to_string()))
-                    .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|part| {
+                        if numeric_items {
+                            if let Ok(n) = part.parse::<i64>() {
+                                return json!(n);
+                            }
+                        }
+                        Value::String(part.to_string())
+                    })
                     .collect(),
             );
         }
@@ -936,21 +983,170 @@ async fn run() -> Result<(), String> {
             weapon,
             automation,
             process,
+            slots,
+            auto_preset,
         } => {
+            let auth_opt = sess
+                .resolve(
+                    cli.server.as_deref(),
+                    cli.room.as_deref(),
+                    cli.role.as_deref(),
+                    cli.token.as_deref(),
+                )
+                .ok();
+            let slots_val = match slots {
+                Some(raw) => Some(
+                    serde_json::from_str::<Value>(raw)
+                        .map_err(|e| format!("--slots JSON 解析失败: {e}"))?,
+                ),
+                None => None,
+            };
             let res = http::post_json(
                 &base_url,
                 "/api/v2/blueprint.preview",
                 &json!({
+                    "room_id": auth_opt.as_ref().map(|a| a.room_id.as_str()),
+                    "token": auth_opt.as_ref().map(|a| a.token.as_str()),
                     "hull_class": hull,
                     "thruster_tier": thruster,
                     "armor_tier": armor,
                     "weapon_tier": weapon,
                     "automation_tier": automation,
                     "process_id": process,
+                    "slots": slots_val,
+                    "auto_preset": auto_preset,
                 }),
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        }
+
+        Commands::ComponentPreview {
+            category,
+            subtype,
+            material,
+            process,
+            intensity_bp,
+            tuning_bp,
+        } => {
+            let auth_opt = sess
+                .resolve(
+                    cli.server.as_deref(),
+                    cli.room.as_deref(),
+                    cli.role.as_deref(),
+                    cli.token.as_deref(),
+                )
+                .ok();
+            let res = http::post_json(
+                &base_url,
+                "/api/v2/component.preview",
+                &json!({
+                    "room_id": auth_opt.as_ref().map(|a| a.room_id.as_str()),
+                    "token": auth_opt.as_ref().map(|a| a.token.as_str()),
+                    "category": category,
+                    "subtype": subtype,
+                    "material_family": material,
+                    "process_id": process,
+                    "intensity_bp": intensity_bp,
+                    "tuning_bp": tuning_bp,
+                }),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        }
+
+        Commands::OrderQuote {
+            blueprint,
+            channel,
+            contract,
+            deployment,
+        } => {
+            let auth = sess.resolve(
+                cli.server.as_deref(),
+                cli.room.as_deref(),
+                cli.role.as_deref(),
+                cli.token.as_deref(),
+            )?;
+            let res = http::post_json(
+                &auth.server,
+                "/api/v2/order.quote",
+                &json!({
+                    "room_id": auth.room_id,
+                    "token": auth.token,
+                    "blueprint_id": blueprint,
+                    "contract_id": contract,
+                    "deployment_mode": deployment,
+                    "channel": channel,
+                }),
+            )
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "=== JIT ORDER QUOTE: {} ({}) | scale={} | hash={} ===",
+                    res["blueprint_name"].as_str().unwrap_or(blueprint),
+                    res["hull_class"].as_str().unwrap_or("-"),
+                    res["yard_scale"].as_str().unwrap_or("-"),
+                    res["quote_hash"].as_str().unwrap_or("-"),
+                );
+                println!(
+                    "  valid={} affordable={} | cash_due={:.2} (materials={:.2} + workshop/oem={:.2}, net_tariff={:+.2}, concession_saved={:.2}) | avail={:.2}",
+                    res["valid"].as_bool().unwrap_or(false),
+                    res["affordable"].as_bool().unwrap_or(false),
+                    res["grand_total_cash_due"].as_f64().unwrap_or(0.0),
+                    res["materials_total"].as_f64().unwrap_or(0.0),
+                    res["components_oem_surcharge"].as_f64().unwrap_or(0.0),
+                    res["tariff_net_total"].as_f64().unwrap_or(0.0),
+                    res["concession_savings"].as_f64().unwrap_or(0.0),
+                    res["corp_cash_available"].as_f64().unwrap_or(0.0),
+                );
+                println!(
+                    "  schedule: workshop_wait={}d + assembly={}d = total {}d | bottleneck={} | series_idx={} learning={}bp",
+                    res["workshop_wait_days"].as_i64().unwrap_or(0),
+                    res["assembly_days"].as_i64().unwrap_or(0),
+                    res["estimated_build_days"].as_i64().unwrap_or(0),
+                    res["bottleneck_workshop_id"].as_str().unwrap_or("none"),
+                    res["series_index"].as_i64().unwrap_or(0),
+                    res["series_learning_bp"].as_i64().unwrap_or(10_000),
+                );
+                if let Some(errs) = res["errors"].as_array().filter(|a| !a.is_empty()) {
+                    for e in errs {
+                        println!("  [ERR] {}", e.as_str().unwrap_or("-"));
+                    }
+                }
+                if let Some(clines) = res["component_lines"].as_array() {
+                    println!("  Components ({}):", clines.len());
+                    for l in clines {
+                        println!(
+                            "    {:<20} shop={:<16} x{} src={:<23} surcharge={:.1} labor={}h wait={}d",
+                            l["component_id"].as_str().unwrap_or("-"),
+                            l["workshop_id"].as_str().unwrap_or("-"),
+                            l["quantity"].as_i64().unwrap_or(1),
+                            l["source_kind"].as_str().unwrap_or("-"),
+                            l["subtotal_surcharge"].as_f64().unwrap_or(0.0),
+                            l["workshop_labor_hours"].as_i64().unwrap_or(0),
+                            l["queue_wait_days"].as_i64().unwrap_or(0),
+                        );
+                    }
+                }
+                if let Some(mlines) = res["material_lines"].as_array() {
+                    println!("  Materials JIT ({}):", mlines.len());
+                    for l in mlines {
+                        println!(
+                            "    {:<16} req={:.1} credit={:.1} order={:.1} ch={:<13} unit={:.2} sub={:.2} ({})",
+                            l["resource_id"].as_str().unwrap_or("-"),
+                            l["required_qty"].as_f64().unwrap_or(0.0),
+                            l["concession_credit_qty"].as_f64().unwrap_or(0.0),
+                            l["order_qty"].as_f64().unwrap_or(0.0),
+                            l["channel"].as_str().unwrap_or("-"),
+                            l["unit_price"].as_f64().unwrap_or(0.0),
+                            l["subtotal"].as_f64().unwrap_or(0.0),
+                            l["note"].as_str().unwrap_or(""),
+                        );
+                    }
+                }
+            }
         }
 
         Commands::Watch { max_events } => {

@@ -476,6 +476,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     const commonDeps = {
       sendCmd,
       getView: () => currentView,
+      getRoomAuth: () => ({ roomId, token }),
       onOpenOtherRole: () => openOtherRoleTab(roomId, role),
     };
     roleUi = role === 'lord' ? createLordUi(roleMount, commonDeps) : createCorpV2Ui(roleMount, commonDeps);
@@ -578,10 +579,12 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       const openRfqs = tendersArr.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length;
       const activeAwards = procsArr.filter((p) => p.seller_is_player_corp && p.status === 'active').length;
       const divPay = num(corp.dividend_payable, 0);
+      const patents = num(corp.patent_count, 0);
       kpisHtml = `
         <div class="v2-kpi-chip"><span>公司现金</span><strong class="v2-cyan">${fmt(cash, 1)}</strong></div>
         <div class="v2-kpi-chip"><span>船坞泊位</span><strong>${jobs} / ${bays}</strong></div>
         <div class="v2-kpi-chip"><span>活跃军购单</span><strong class="v2-warn">${openRfqs + activeAwards} 项</strong></div>
+        <div class="v2-kpi-chip"><span>授权专利</span><strong class="v2-good">${patents} 项</strong></div>
         <div class="v2-kpi-chip"><span>应付分红</span><strong class="${divPay > 0 ? 'v2-danger' : 'v2-good'}">${fmt(divPay, 1)}</strong></div>
       `;
     }

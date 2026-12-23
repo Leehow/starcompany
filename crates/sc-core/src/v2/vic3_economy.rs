@@ -17,8 +17,9 @@ use crate::milli::Milli;
 use crate::v2::ledger::Posting;
 use crate::v2::types::{
     AccountId, ColonizationStage, CorpMonthlyFiling, DiplomaticState, DualMarketState,
-    ExternalTxKind, ItemKey, LocationId, MarketBook, OwnerId, PlanetGovernance,
-    PlanetaryResourceRouting, PollTaxTier, ResourceTariffConfig, TariffPolicy, V2RulesConfig,
+    EscrowSubAccount, ExternalTxKind, ItemKey, JitProcurementChannel, LocationId, MarketBook,
+    MaterialQuoteLineV2, OwnerId, PlanetGovernance, PlanetaryResourceRouting, PollTaxTier,
+    ProductionLineMode, ResourceTariffConfig, SmugglingLevel, TariffPolicy, V2RulesConfig,
     WorldV2, BASELINE_COLONY_POP,
 };
 
@@ -670,6 +671,550 @@ pub fn set_planet_routing(
     ))
 }
 
+/// Pure-Rust Just-In-Time (JIT) live price quote for a single required material line,
+/// sharing a deterministic decreasing `remaining_subsidy_budget` across lines in the same order!
+/// - B3: caps negative-tariff import subsidies against actual remaining Polity treasury balance
+///   and compares channels using the ACTUAL affordable subsidy (100% Quote-vs-Execution parity!).
+/// - B4/A3: hard `import_embargo = true` is ABSOLUTELY non-bypassable (even under `Aggressive` smuggling!).
+/// - Credits self-mined concession ore (or contract-liened reserve) in HQ at 0 cash cost.
+pub fn jit_quote_material_line_with_budget(
+    world: &WorldV2,
+    corp_id: &str,
+    res: &str,
+    need: Milli,
+    channel_pref: JitProcurementChannel,
+    lien_contract_id: Option<&str>,
+    remaining_subsidy_budget: &mut Milli,
+) -> MaterialQuoteLineV2 {
+    let (host_pid, hq_sys, smug_lvl) = match world.corps.get(corp_id) {
+        Some(c) => (c.host_polity_id.clone(), c.hq_system_id.clone(), c.smuggling_level),
+        None => {
+            return MaterialQuoteLineV2 {
+                resource_id: res.to_string(),
+                required_qty: need,
+                concession_credit_qty: Milli::ZERO,
+                order_qty: need,
+                channel: "blocked".to_string(),
+                unit_price: Milli::ZERO,
+                tariff_or_subsidy_total: Milli::ZERO,
+                subtotal: Milli::ZERO,
+                embargo_blocked: true,
+                note: "未知公司".to_string(),
+            };
+        }
+    };
+
+    let owner = OwnerId::Corp(corp_id.to_string());
+    let hq_loc = LocationId::System(hq_sys.clone());
+    let hq_blockaded = world
+        .galaxy
+        .systems
+        .get(&hq_sys)
+        .is_some_and(|s| s.blockaded_days > 0 || s.occupied_by.is_some());
+
+    // Self-mined ore / concession-refined reserve (or contract-liened reserve) at HQ credits 1:1 at 0 cash cost!
+    let mut credit = Milli::ZERO;
+    if let Some(cid) = lien_contract_id {
+        let cid_owned = cid.to_string();
+        let lien_have = world
+            .assets
+            .stock(&owner, &hq_loc, &ItemKey::resource(res), Some(&cid_owned));
+        credit += lien_have.min(need);
+    }
+    let rem_after_lien = (need - credit).max(Milli::ZERO);
+    let free_hq = world
+        .assets
+        .stock(&owner, &hq_loc, &ItemKey::resource(res), None);
+    let self_credit = free_hq.min(rem_after_lien);
+    credit += self_credit;
+    let order_qty = (need - credit).max(Milli::ZERO);
+
+    if order_qty.raw() <= 0 {
+        return MaterialQuoteLineV2 {
+            resource_id: res.to_string(),
+            required_qty: need,
+            concession_credit_qty: credit,
+            order_qty: Milli::ZERO,
+            channel: "concession_self".to_string(),
+            unit_price: Milli::ZERO,
+            tariff_or_subsidy_total: Milli::ZERO,
+            subtotal: Milli::ZERO,
+            embargo_blocked: false,
+            note: "矿权自产/总部直供全额抵扣".to_string(),
+        };
+    }
+
+    if hq_blockaded {
+        return MaterialQuoteLineV2 {
+            resource_id: res.to_string(),
+            required_qty: need,
+            concession_credit_qty: credit,
+            order_qty,
+            channel: "blocked".to_string(),
+            unit_price: domestic_price(world, &host_pid, res),
+            tariff_or_subsidy_total: Milli::ZERO,
+            subtotal: Milli::ZERO,
+            embargo_blocked: true,
+            note: "总部星系遭封锁，无法即时订货".to_string(),
+        };
+    }
+
+    let p_dom = domestic_price(world, &host_pid, res);
+    let dom_total = mul_milli(order_qty, p_dom).max(Milli(1));
+
+    let tariff_cfg = world
+        .polities
+        .get(&host_pid)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .cloned()
+        .unwrap_or_default();
+    // B4 / A3: Hard import embargo is ABSOLUTELY non-bypassable even under Aggressive smuggling!
+    let intl_embargoed = tariff_cfg.import_embargo;
+
+    let p_intl = international_price(world, res);
+    let (_raw_landed, raw_tariff_unit, ship_unit) = effective_import_quote(world, &host_pid, res);
+    let smug_keep_bp: i64 = match smug_lvl {
+        SmugglingLevel::None => 10_000,
+        SmugglingLevel::Discreet => 6_000,
+        SmugglingLevel::Aggressive => 2_500,
+    };
+    let intl_ext_total =
+        (mul_milli(order_qty, p_intl) + mul_milli(order_qty, ship_unit)).max(Milli(1));
+    let raw_tariff_total = mul_milli(order_qty, raw_tariff_unit);
+    let (intl_tariff_total, subsidy_used) = if raw_tariff_total.raw() > 0 {
+        (raw_tariff_total.mul_bp_floor(smug_keep_bp), Milli::ZERO)
+    } else if raw_tariff_total.raw() < 0 {
+        let sub_want = Milli(-raw_tariff_total.raw());
+        let actual_sub = sub_want.min((*remaining_subsidy_budget).max(Milli::ZERO));
+        (Milli(-actual_sub.raw()), actual_sub)
+    } else {
+        (Milli::ZERO, Milli::ZERO)
+    };
+    let intl_total = (intl_ext_total + intl_tariff_total).max(Milli(1));
+    let eff_intl_unit = if order_qty.raw() > 0 {
+        Milli(
+            (((intl_total.raw() as i128) * 1_000) / (order_qty.raw() as i128))
+                .clamp(1, i64::MAX as i128) as i64,
+        )
+    } else {
+        p_intl
+    };
+
+    let choose_intl = match channel_pref {
+        JitProcurementChannel::DomesticOnly => false,
+        JitProcurementChannel::InternationalOnly => !intl_embargoed,
+        JitProcurementChannel::AutoCheapest => !intl_embargoed && intl_total.raw() < dom_total.raw(),
+    };
+
+    if channel_pref == JitProcurementChannel::InternationalOnly && intl_embargoed {
+        return MaterialQuoteLineV2 {
+            resource_id: res.to_string(),
+            required_qty: need,
+            concession_credit_qty: credit,
+            order_qty,
+            channel: "blocked".to_string(),
+            unit_price: eff_intl_unit,
+            tariff_or_subsidy_total: Milli::ZERO,
+            subtotal: intl_total,
+            embargo_blocked: true,
+            note: format!("帝国海关已对{}实施硬进口禁运（不可绕过）", resource_zh(res)),
+        };
+    }
+
+    if choose_intl {
+        if subsidy_used.raw() > 0 {
+            *remaining_subsidy_budget = (*remaining_subsidy_budget - subsidy_used).max(Milli::ZERO);
+        }
+        let note = match channel_pref {
+            JitProcurementChannel::InternationalOnly => {
+                if intl_tariff_total.raw() < 0 {
+                    "国际含实额补贴即时订货"
+                } else if smug_lvl != SmugglingLevel::None && intl_tariff_total.raw() > 0 {
+                    "国际走私避税即时订货"
+                } else {
+                    "国际含税即时订货"
+                }
+            }
+            _ => {
+                if intl_tariff_total.raw() < 0 {
+                    "自动比价·国际补贴更低"
+                } else if smug_lvl != SmugglingLevel::None && intl_tariff_total.raw() > 0 {
+                    "自动比价·国际避税更低"
+                } else {
+                    "自动比价·国际含税更低"
+                }
+            }
+        };
+        MaterialQuoteLineV2 {
+            resource_id: res.to_string(),
+            required_qty: need,
+            concession_credit_qty: credit,
+            order_qty,
+            channel: "international".to_string(),
+            unit_price: eff_intl_unit,
+            tariff_or_subsidy_total: intl_tariff_total,
+            subtotal: intl_total,
+            embargo_blocked: false,
+            note: note.to_string(),
+        }
+    } else {
+        let note = match channel_pref {
+            JitProcurementChannel::DomesticOnly => "国内 0 税即时订货",
+            _ if intl_embargoed => "国际硬禁运·自动转国内 0 税订货",
+            _ => "自动比价·国内 0 税更低",
+        };
+        MaterialQuoteLineV2 {
+            resource_id: res.to_string(),
+            required_qty: need,
+            concession_credit_qty: credit,
+            order_qty,
+            channel: "domestic".to_string(),
+            unit_price: p_dom,
+            tariff_or_subsidy_total: Milli::ZERO,
+            subtotal: dom_total,
+            embargo_blocked: false,
+            note: note.to_string(),
+        }
+    }
+}
+
+/// Single-line wrapper using current Polity treasury balance.
+pub fn jit_quote_material_line(
+    world: &WorldV2,
+    corp_id: &str,
+    res: &str,
+    need: Milli,
+    channel_pref: JitProcurementChannel,
+    lien_contract_id: Option<&str>,
+) -> MaterialQuoteLineV2 {
+    let mut budget = world
+        .corps
+        .get(corp_id)
+        .map(|c| world.ledger.balance(&AccountId::Polity(c.host_polity_id.clone())))
+        .unwrap_or(Milli::ZERO);
+    jit_quote_material_line_with_budget(
+        world,
+        corp_id,
+        res,
+        need,
+        channel_pref,
+        lien_contract_id,
+        &mut budget,
+    )
+}
+
+/// Deterministic sorted batch JIT material quote sharing one decreasing Polity subsidy budget (B3).
+/// Returns `(lines, total_cash_due, net_tariff_total)`.
+pub fn jit_quote_materials_batch(
+    world: &WorldV2,
+    corp_id: &str,
+    demands: &BTreeMap<String, Milli>,
+    channel_pref: JitProcurementChannel,
+    lien_contract_id: Option<&str>,
+) -> Result<(Vec<MaterialQuoteLineV2>, Milli, Milli), CoreError> {
+    let host_pid = world
+        .corps
+        .get(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?
+        .host_polity_id
+        .clone();
+    let mut remaining_subsidy_budget = world.ledger.balance(&AccountId::Polity(host_pid));
+    let mut lines = Vec::new();
+    let mut total_cash_due = Milli::ZERO;
+    let mut net_tariff_total = Milli::ZERO;
+    for (res, &need) in demands {
+        if need.raw() <= 0 {
+            continue;
+        }
+        let line = jit_quote_material_line_with_budget(
+            world,
+            corp_id,
+            res,
+            need,
+            channel_pref,
+            lien_contract_id,
+            &mut remaining_subsidy_budget,
+        );
+        total_cash_due += line.subtotal;
+        net_tariff_total += line.tariff_or_subsidy_total;
+        lines.push(line);
+    }
+    Ok((lines, total_cash_due, net_tariff_total))
+}
+
+/// Atomically execute Just-In-Time (JIT) material procurement at live market prices upon build/test confirmation.
+/// - B2: Pre-validates ALL blocked channels, cash/escrow balances, and concession stock quantities BEFORE any state mutation (ZERO partial failure!).
+/// - B3: Uses `jit_quote_materials_batch` with shared decreasing subsidy budget so actual settlement matches quote to the exact milli!
+/// - Deposits ZERO hoarded stock into warehouses; settles every domestic/international/tariff/subsidy leg via `Ledger`.
+/// Returns `(total_cash_paid, net_tariff_to_polity, settled_lines)`.
+pub fn jit_procure_materials(
+    world: &mut WorldV2,
+    corp_id: &str,
+    demands: &BTreeMap<String, Milli>,
+    channel_pref: JitProcurementChannel,
+    escrow_contract_id: Option<&str>,
+    reason_prefix: &str,
+) -> Result<(Milli, Milli, Vec<MaterialQuoteLineV2>), CoreError> {
+    let (host_pid, hq_sys, smug_lvl) = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        (
+            corp.host_polity_id.clone(),
+            corp.hq_system_id.clone(),
+            corp.smuggling_level,
+        )
+    };
+
+    let (lines, total_cash_due, _) =
+        jit_quote_materials_batch(world, corp_id, demands, channel_pref, escrow_contract_id)?;
+
+    // 1. Pre-validate zero blocked lines
+    for line in &lines {
+        if line.channel == "blocked" {
+            return Err(CoreError::InvalidAction(format!(
+                "即时订货受阻（{}）：{}",
+                resource_zh(&line.resource_id),
+                line.note
+            )));
+        }
+    }
+
+    // 2. Pre-validate exact HQ concession/lien stock deductions BEFORE touching Ledger (B2)
+    let owner = OwnerId::Corp(corp_id.to_string());
+    let hq_loc = LocationId::System(hq_sys.clone());
+    let mut stock_removals: Vec<(String, Option<String>, Milli)> = Vec::new();
+    for line in &lines {
+        if line.concession_credit_qty.raw() > 0 {
+            let mut rem = line.concession_credit_qty;
+            if let Some(cid) = escrow_contract_id {
+                let cid_owned = cid.to_string();
+                let lhave = world
+                    .assets
+                    .stock(&owner, &hq_loc, &ItemKey::resource(&line.resource_id), Some(&cid_owned));
+                let take_l = lhave.min(rem);
+                if take_l.raw() > 0 {
+                    stock_removals.push((line.resource_id.clone(), Some(cid_owned), take_l));
+                    rem -= take_l;
+                }
+            }
+            if rem.raw() > 0 {
+                let fhave = world
+                    .assets
+                    .stock(&owner, &hq_loc, &ItemKey::resource(&line.resource_id), None);
+                if fhave < rem {
+                    return Err(CoreError::InvalidAction(format!(
+                        "即时抵扣预检失败：{} 自产矿余额不足",
+                        resource_zh(&line.resource_id)
+                    )));
+                }
+                stock_removals.push((line.resource_id.clone(), None, rem));
+            }
+        }
+    }
+
+    // 3. Pre-validate cash + optional residual Advance escrow balance
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    let hh_acc = AccountId::Households(host_pid.clone());
+    let pol_acc = AccountId::Polity(host_pid.clone());
+    let esc_adv_acc = escrow_contract_id.map(|cid| AccountId::Escrow {
+        contract_id: cid.to_string(),
+        sub: EscrowSubAccount::Advance,
+    });
+    let esc_bal = esc_adv_acc
+        .as_ref()
+        .map(|a| world.ledger.balance(a))
+        .unwrap_or(Milli::ZERO);
+    let corp_bal = world.ledger.balance(&corp_acc);
+    if (corp_bal + esc_bal).raw() < total_cash_due.raw() {
+        return Err(CoreError::InvalidAction(format!(
+            "即时订货资金不足：本次需实时支付 {}，账面可用 {}",
+            fmt_milli(total_cash_due),
+            fmt_milli(corp_bal + esc_bal)
+        )));
+    }
+
+    // 4. Build full atomic Ledger SettlementPlan
+    let mut postings: Vec<Posting> = Vec::new();
+    let mut esc_remaining = esc_bal;
+    let mut net_tariff_total = Milli::ZERO;
+    let mut total_paid = Milli::ZERO;
+    let mut heat_gain: u32 = 0;
+
+    for line in &lines {
+        if line.order_qty.raw() <= 0 {
+            continue;
+        }
+        if line.channel == "domestic" {
+            let mut rem = line.subtotal;
+            if let Some(ref eacc) = esc_adv_acc {
+                let from_esc = rem.min(esc_remaining);
+                if from_esc.raw() > 0 {
+                    postings.push(Posting {
+                        from: eacc.clone(),
+                        to: hh_acc.clone(),
+                        amount: from_esc,
+                        reason: format!(
+                            "{reason_prefix}·征用托管直采 {} x{}",
+                            line.resource_id,
+                            fmt_milli(line.order_qty)
+                        ),
+                        external_kind: None,
+                    });
+                    esc_remaining -= from_esc;
+                    rem -= from_esc;
+                }
+            }
+            if rem.raw() > 0 {
+                postings.push(Posting {
+                    from: corp_acc.clone(),
+                    to: hh_acc.clone(),
+                    amount: rem,
+                    reason: format!(
+                        "{reason_prefix}·国内即时订货 {} x{}",
+                        line.resource_id,
+                        fmt_milli(line.order_qty)
+                    ),
+                    external_kind: None,
+                });
+            }
+            total_paid += line.subtotal;
+        } else if line.channel == "international" {
+            let ext_leg = (line.subtotal - line.tariff_or_subsidy_total).max(Milli(1));
+            if line.tariff_or_subsidy_total.raw() < 0 {
+                let sub = Milli(-line.tariff_or_subsidy_total.raw());
+                if sub.raw() > 0 {
+                    postings.push(Posting {
+                        from: pol_acc.clone(),
+                        to: corp_acc.clone(),
+                        amount: sub,
+                        reason: format!(
+                            "{reason_prefix}·进口补贴 {} x{}",
+                            line.resource_id,
+                            fmt_milli(line.order_qty)
+                        ),
+                        external_kind: None,
+                    });
+                }
+                postings.push(Posting {
+                    from: corp_acc.clone(),
+                    to: AccountId::External,
+                    amount: ext_leg,
+                    reason: format!(
+                        "{reason_prefix}·国际即时订货 {} x{}",
+                        line.resource_id,
+                        fmt_milli(line.order_qty)
+                    ),
+                    external_kind: Some(ExternalTxKind::TradeGate),
+                });
+            } else {
+                postings.push(Posting {
+                    from: corp_acc.clone(),
+                    to: AccountId::External,
+                    amount: ext_leg,
+                    reason: format!(
+                        "{reason_prefix}·国际即时订货 {} x{}",
+                        line.resource_id,
+                        fmt_milli(line.order_qty)
+                    ),
+                    external_kind: Some(ExternalTxKind::TradeGate),
+                });
+                if line.tariff_or_subsidy_total.raw() > 0 {
+                    postings.push(Posting {
+                        from: corp_acc.clone(),
+                        to: pol_acc.clone(),
+                        amount: line.tariff_or_subsidy_total,
+                        reason: format!(
+                            "{reason_prefix}·进口关税 {} x{}",
+                            line.resource_id,
+                            fmt_milli(line.order_qty)
+                        ),
+                        external_kind: None,
+                    });
+                }
+            }
+            net_tariff_total += line.tariff_or_subsidy_total;
+            total_paid += line.subtotal;
+            if smug_lvl != SmugglingLevel::None {
+                let add = match smug_lvl {
+                    SmugglingLevel::None => 0,
+                    SmugglingLevel::Discreet => 450,
+                    SmugglingLevel::Aggressive => 1_100,
+                };
+                heat_gain = heat_gain.saturating_add(add);
+            }
+        }
+    }
+
+    // 5. Commit Ledger atomically FIRST (all inputs already pre-verified!)
+    if !postings.is_empty() {
+        world.ledger.commit_batch(postings)?;
+    }
+
+    // 6. Commit pre-verified concession stock removals & domestic/international demand telemetry
+    for (res_id, lien_opt, qty) in stock_removals {
+        world.assets.remove_stock(
+            &owner,
+            &hq_loc,
+            &ItemKey::resource(&res_id),
+            lien_opt.as_ref(),
+            qty,
+        )?;
+    }
+
+    let mkt_owner = OwnerId::Market(host_pid.clone());
+    let cap_sys = world
+        .polities
+        .get(&host_pid)
+        .map(|p| p.capital_system_id.clone())
+        .unwrap_or_else(|| hq_sys.clone());
+
+    for line in &lines {
+        if line.order_qty.raw() > 0 {
+            if line.channel == "domestic" {
+                if let Some(dm) = world.markets.domestic.get_mut(&host_pid) {
+                    *dm.monthly_demand.entry(line.resource_id.clone()).or_insert(Milli::ZERO) +=
+                        line.order_qty;
+                }
+                // Consume domestic listed market spot stock first; any elastic overflow settles via domestic civilian supplier pool (Households).
+                let mkt_have = world.assets.total_owner_stock(&mkt_owner, &line.resource_id);
+                let take_m = mkt_have.min(line.order_qty);
+                if take_m.raw() > 0 {
+                    let _ = world.assets.consume_any_location(
+                        &mkt_owner,
+                        &LocationId::System(cap_sys.clone()),
+                        &ItemKey::resource(&line.resource_id),
+                        take_m,
+                    );
+                }
+            } else if line.channel == "international" {
+                *world
+                    .markets
+                    .international
+                    .monthly_demand
+                    .entry(line.resource_id.clone())
+                    .or_insert(Milli::ZERO) += line.order_qty;
+            }
+        }
+    }
+
+    if let Some(polity) = world.polities.get_mut(&host_pid) {
+        polity.current_month_tariff_acc += net_tariff_total;
+        polity.last_monthly_tariff_revenue = polity.current_month_tariff_acc;
+        if net_tariff_total.raw() < 0 {
+            polity.last_monthly_expense += Milli(-net_tariff_total.raw());
+        }
+    }
+    if let Some(corp) = world.corps.get_mut(corp_id) {
+        if heat_gain > 0 {
+            corp.smuggling_heat_bp = (corp.smuggling_heat_bp + heat_gain).min(10_000);
+        }
+    }
+
+    Ok((total_paid, net_tariff_total, lines))
+}
+
 /// Execute a corporation commodity buy/sell trade on either `"domestic"` (0 tariff)
 /// or `"international"` (TradeGate + atomic `Corp <-> Polity` tariff/subsidy settlement).
 pub fn execute_corp_market_trade(
@@ -875,7 +1420,12 @@ pub fn execute_corp_market_trade(
         .unwrap_or_else(|| partner_pid.clone());
     let partner_pool_acc = AccountId::DomesticCorpPool(partner_pid.clone());
 
-    // Bilateral Interstellar Trade + Atomic Tariff/Subsidy Settlement + Embargo Check
+    // Bilateral Interstellar Trade + Atomic Tariff/Subsidy Settlement + Hard Embargo Check & Smuggling Posture
+    let smug_lvl = world
+        .corps
+        .get(corp_id)
+        .map(|c| c.smuggling_level)
+        .unwrap_or_default();
     let tariff_cfg = world
         .polities
         .get(&host_pid)
@@ -884,24 +1434,34 @@ pub fn execute_corp_market_trade(
         .unwrap_or_default();
     if side == "buy" && tariff_cfg.import_embargo {
         return Err(CoreError::InvalidAction(format!(
-            "帝国海关已对「{}」实施星际进口禁运，请转向国内市场采购",
+            "帝国海关已对「{}」实施硬进口禁运，不可绕过（请转向国内市场）",
             resource_zh(res)
         )));
     }
     if side == "sell" && tariff_cfg.export_embargo {
         return Err(CoreError::InvalidAction(format!(
-            "帝国海关已对「{}」实施战略出口禁令，仅限国内市场流通",
+            "帝国海关已对「{}」实施硬出口禁令，仅限国内市场流通",
             resource_zh(res)
         )));
     }
     let p_partner = domestic_price(world, &partner_pid, res);
+    let (smug_keep_bp, smug_heat_add): (i64, u32) = match smug_lvl {
+        crate::v2::types::SmugglingLevel::None => (10_000, 0),
+        crate::v2::types::SmugglingLevel::Discreet => (6_000, 800),
+        crate::v2::types::SmugglingLevel::Aggressive => (2_500, 1_800),
+    };
     if side == "buy" {
         let (_total_unit, tariff_unit_signed, shipping_unit) =
             partner_import_quote(world, &host_pid, &partner_pid, res);
         let base_total = mul_milli(qty, p_partner);
         let ship_total = mul_milli(qty, shipping_unit);
         let partner_leg = (base_total + ship_total).max(Milli(1));
-        let tariff_total = mul_milli(qty, tariff_unit_signed);
+        let raw_tariff_total = mul_milli(qty, tariff_unit_signed);
+        let tariff_total = if raw_tariff_total.raw() > 0 {
+            raw_tariff_total.mul_bp_floor(smug_keep_bp)
+        } else {
+            raw_tariff_total
+        };
 
         let mut postings = Vec::new();
         let mut net_tariff_polity = Milli::ZERO;
@@ -963,6 +1523,10 @@ pub fn execute_corp_market_trade(
         let net_corp_cost = (partner_leg + net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_cogs_acc += net_corp_cost;
+            corp.tutorial.workshop_or_trade_done = true;
+            if raw_tariff_total.raw() > 0 && smug_heat_add > 0 {
+                corp.smuggling_heat_bp = (corp.smuggling_heat_bp + smug_heat_add).min(10_000);
+            }
         }
         if let Some(polity) = world.polities.get_mut(&host_pid) {
             polity.current_month_tariff_acc += net_tariff_polity;
@@ -995,7 +1559,12 @@ pub fn execute_corp_market_trade(
         let gross_partner = mul_milli(qty, p_partner);
         let ship_total = mul_milli(qty, shipping_unit);
         let partner_proceeds = gross_partner.saturating_sub(ship_total).max(Milli(1));
-        let tariff_total = mul_milli(qty, tariff_unit_signed);
+        let raw_tariff_total = mul_milli(qty, tariff_unit_signed);
+        let tariff_total = if raw_tariff_total.raw() > 0 {
+            raw_tariff_total.mul_bp_floor(smug_keep_bp)
+        } else {
+            raw_tariff_total
+        };
 
         let partner_bal = world.ledger.balance(&partner_pool_acc);
         let from_partner = partner_proceeds.min(partner_bal);
@@ -1065,6 +1634,10 @@ pub fn execute_corp_market_trade(
         let net_corp_rev = (partner_proceeds - net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_revenue_acc += net_corp_rev;
+            corp.tutorial.workshop_or_trade_done = true;
+            if raw_tariff_total.raw() > 0 && smug_heat_add > 0 {
+                corp.smuggling_heat_bp = (corp.smuggling_heat_bp + smug_heat_add).min(10_000);
+            }
         }
         if let Some(polity) = world.polities.get_mut(&host_pid) {
             polity.current_month_tariff_acc += net_tariff_polity;
@@ -1615,19 +2188,52 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     let profit_share_bp = world.charter.profit_share_bp as i64;
 
     for cid in &corp_ids {
-        let (host_pid, revenue, state_rev, cogs, rd_cur, bays, rd_teams, prev_wages_payable) = {
+        let (
+            host_pid,
+            revenue,
+            state_rev,
+            cogs,
+            rd_cur,
+            rd_teams,
+            prev_wages_payable,
+            overtime,
+            yard_opex,
+            workshop_opex,
+        ) = {
             let Some(c) = world.corps.get(cid) else {
                 continue;
             };
+            let y_opex: i64 = if c.assembly_yards.is_empty() {
+                (c.shipyard_bays.max(1) as i64) * 110
+            } else {
+                c.assembly_yards
+                    .values()
+                    .map(|y| (y.berths as i64) * y.scale.monthly_opex_per_berth())
+                    .sum()
+            };
+            let w_opex: i64 = c
+                .workshops
+                .values()
+                .map(|w| {
+                    let extra = (w.level.saturating_sub(1)) as i64;
+                    match w.line_mode {
+                        ProductionLineMode::OemOutsource => 10,
+                        ProductionLineMode::FlexibleJobShop => 22 + extra * 24,
+                        ProductionLineMode::DedicatedFlowLine => 30 + extra * 28,
+                    }
+                })
+                .sum();
             (
                 c.host_polity_id.clone(),
                 c.monthly_revenue_acc,
                 c.monthly_state_rev_acc,
                 c.monthly_cogs_acc,
                 c.monthly_rd_acc,
-                c.shipyard_bays,
-                c.rd_team_capacity,
+                c.rd_projects.iter().map(|p| p.assigned_teams).sum::<u32>(),
                 c.wages_payable,
+                c.overtime_shift,
+                y_opex,
+                w_opex,
             )
         };
 
@@ -1635,9 +2241,15 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let hh_acc = AccountId::Households(host_pid.clone());
         let pol_acc = AccountId::Polity(host_pid.clone());
 
-        // Fixed monthly payroll + facility overhead
-        let monthly_fixed_opex =
-            Milli::from_int((bays.max(1) as i64) * 180 + (rd_teams as i64) * 60 + 120);
+        // A1 / M7: Re-anchored fixed monthly payroll across 3 Scaled Assembly Yards + 7 Mode-Aware Workshops.
+        // Day-0 (2S+1M yards = 325, 7xLv1 Flexible = 154, HQ = 50 -> 529/m; switching to OemOutsource cuts opex!).
+        let base_opex =
+            Milli::from_int(yard_opex + workshop_opex + (rd_teams as i64) * 60 + 50);
+        let monthly_fixed_opex = if overtime {
+            base_opex.mul_bp(14_500)
+        } else {
+            base_opex
+        };
 
         // 5a. Wages paid to Households (shortfall accrues to wages_payable, triggers receivership at distress >= 3)
         let total_wages_due = monthly_fixed_opex + prev_wages_payable;
@@ -1989,6 +2601,22 @@ mod tests {
                 filings: vec![],
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
+                science: Default::default(),
+                workshops: crate::v2::corp_industry::init_corp_workshops(),
+                workshop_tasks: Vec::new(),
+                assembly_yards: crate::v2::corp_industry::init_assembly_yards(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: vec![],
+                convoys: vec![],
+                auto_haul_concessions: true,
+                mining_assignments: BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 

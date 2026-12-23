@@ -77,26 +77,26 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         comp_q,
     ) = match spec.hull_class {
         HullClass::Corvette => (
-            950, 35_000, 45_000, 32_000, 180_000, 4_800, 1_800, 25u32, 120u32, 45, 25, 20, 15,
+            950, 35_000, 45_000, 32_000, 180_000, 4_800, 1_800, 18u32, 260u32, 45, 25, 20, 15,
         ),
         HullClass::Destroyer => (
-            1_750, 60_000, 85_000, 52_000, 340_000, 4_200, 1_400, 38u32, 220u32, 85, 45, 40, 30,
+            1_750, 60_000, 85_000, 52_000, 340_000, 4_200, 1_400, 52u32, 980u32, 85, 45, 40, 30,
         ),
         HullClass::Cruiser => (
-            3_200, 105_000, 160_000, 88_000, 680_000, 3_800, 1_100, 55u32, 400u32, 160, 80, 75, 55,
+            3_200, 105_000, 160_000, 88_000, 680_000, 3_800, 1_100, 95u32, 1_850u32, 160, 80, 75, 55,
         ),
         HullClass::Battleship => (
-            6_200, 185_000, 310_000, 140_000, 1_350_000, 3_200, 850, 80u32, 750u32, 310, 150, 145,
-            110,
+            6_200, 185_000, 310_000, 140_000, 1_350_000, 3_200, 850, 190u32, 3_400u32, 310, 150,
+            145, 110,
         ),
         HullClass::Mining => (
-            650, 20_000, 10_000, 8_000, 140_000, 4_000, 1_100, 20u32, 90u32, 30, 20, 10, 10,
+            650, 20_000, 10_000, 8_000, 140_000, 4_000, 1_100, 16u32, 240u32, 30, 20, 10, 10,
         ),
         HullClass::Freighter => (
-            750, 22_000, 12_000, 10_000, 160_000, 4_500, 1_200, 22u32, 100u32, 35, 25, 12, 15,
+            750, 22_000, 12_000, 10_000, 160_000, 4_500, 1_200, 18u32, 270u32, 35, 25, 12, 15,
         ),
         HullClass::Colony => (
-            1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 35u32, 200u32, 70, 50, 20, 35,
+            1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 64u32, 1_250u32, 70, 50, 20, 35,
         ),
     };
 
@@ -129,16 +129,23 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         .mul_bp(spec_mult_bp)
         .max((bom_val + labor_cost).mul_bp(12_000));
 
+    let diff_bp = world
+        .corps
+        .get(&world.player_corp_id)
+        .map(|c| c.science.npc_tech_diffusion_bp as i64)
+        .unwrap_or(0);
+    let diff_mult_bp = 10_000 + diff_bp;
+
     let specs = FrozenShipSpecs {
         hull_class: spec.hull_class,
         dry_mass_milli: (alloys_q + armor_q + comp_q) * 2_000,
         wet_mass_milli: (alloys_q + armor_q + comp_q + energy_q) * 2_500,
         accel_milli: base_accel,
         delta_v_milli: eff_dv,
-        armor_milli: eff_armor,
-        firepower_milli: eff_fire,
+        armor_milli: (eff_armor * diff_mult_bp) / 10_000,
+        firepower_milli: (eff_fire * diff_mult_bp) / 10_000,
         penetration_milli: base_pen.max(eff_fire / 2),
-        max_hp_milli: base_hp.max(eff_armor * 5),
+        max_hp_milli: (base_hp.max(eff_armor * 5) * diff_mult_bp) / 10_000,
         reliability_bp: 8_800,
         crew_nominal: nominal_crew,
         crew_min: nominal_crew.div_ceil(2),
@@ -147,6 +154,33 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         labor_hours,
         material_bom: bom,
         estimated_cost: bom_val + labor_cost,
+        max_structural_mass_milli: (alloys_q + armor_q + comp_q + energy_q) * 3_200,
+        power_gen_milli: 52_000,
+        power_draw_milli: 40_000,
+        heat_gen_milli: 32_000,
+        heat_diss_milli: 45_000,
+        cargo_cap_milli: 0,
+        mining_yield_bp: 0,
+        colony_speed_bp: 0,
+        screen_bonus_bp: 0,
+        weapon_doctrine: "railgun".into(),
+        part_bom: BTreeMap::new(),
+        valid: true,
+        validation_errors: Vec::new(),
+        kinetic_firepower_milli: (eff_fire * diff_mult_bp) / 10_000,
+        thermal_firepower_milli: 0,
+        missile_firepower_milli: 0,
+        pd_intercept_milli: 0,
+        kinetic_resist_bp: 1_200,
+        thermal_resist_bp: 500,
+        evasion_bp: 800,
+        ew_power_bp: 0,
+        ew_resist_bp: 1_200,
+        damage_control_bp: 0,
+        fleet_cmd_bp: 0,
+        burst_rounds: 0,
+        sustained_duty_bp: 10_000,
+        supply_save_bp: 0,
     };
 
     NpcShipyardQuote {
@@ -363,7 +397,13 @@ pub fn award_rfq(
     };
 
     let qty = tender.spec.quantity as i64;
-    let adv_unit = unit_price.mul_bp_floor(2_000);
+    // A4: Medium/Capital long-lead hulls receive 35% Advance / 30% Progress / 35% Retention for JIT working capital!
+    let adv_bp: i64 = if tender.spec.hull_class.yard_scale() == crate::v2::types::YardScale::Small {
+        2_000
+    } else {
+        3_500
+    };
+    let adv_unit = unit_price.mul_bp_floor(adv_bp);
     let prog_unit = unit_price.mul_bp_floor(3_000);
     let ret_unit = unit_price - adv_unit - prog_unit;
     let total_adv = Milli(
@@ -575,13 +615,19 @@ pub fn issue_requisition(
         ));
     }
 
-    // plan_feasible_build() check on player corp
+    // M2: Unified YardScale feasibility check (never trust legacy flat `shipyard_bays`!)
     let corp_id = world.player_corp_id.clone();
-    let (bays, chosen_bp_id, specs_for_cost) = {
+    let req_scale = tender.spec.hull_class.yard_scale();
+    let (scale_berths, chosen_bp_id, specs_for_cost) = {
         let corp = world
             .corps
             .get(&corp_id)
             .ok_or_else(|| CoreError::InvalidAction("找不到国家垄断公司".into()))?;
+        let berths = corp
+            .assembly_yards
+            .get(&req_scale)
+            .map(|y| y.berths)
+            .unwrap_or(0);
         let bp_opt = tender
             .corp_quote_blueprint_id
             .as_ref()
@@ -592,14 +638,15 @@ pub fn issue_requisition(
                     .find(|b| b.hull_class == tender.spec.hull_class)
             });
         match bp_opt {
-            Some(bp) => (corp.shipyard_bays, Some(bp.id.clone()), bp.specs.clone()),
-            None => (corp.shipyard_bays, None, tender.npc_anchor.specs.clone()),
+            Some(bp) => (berths, Some(bp.id.clone()), bp.specs.clone()),
+            None => (berths, None, tender.npc_anchor.specs.clone()),
         }
     };
-    if bays == 0 {
-        return Err(CoreError::InvalidAction(
-            "公司船坞无可用物理泊位 (shipyard_bays == 0)，请转用 NPC 应急军购".into(),
-        ));
+    if scale_berths == 0 {
+        return Err(CoreError::InvalidAction(format!(
+            "公司尚未建成「{}」（0 泊位），请转用 NPC 应急军购",
+            req_scale.label_zh()
+        )));
     }
 
     // 100% * (BOM + direct_labor_wages) pre-funded into Advance + 8% fee in Retention
@@ -1024,6 +1071,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                     fleet_id: None,
                     damage_remainder: 0,
                     age_months: 0,
+                    origin: None,
                 })?;
 
                 let payout = complete_lot_delivery(world, &cid, &lot.lot_id, ship_id.clone())?;
@@ -1510,10 +1558,19 @@ pub fn upgrade_concession_infra(
     if cur_lvl >= 3 {
         return Err(CoreError::InvalidAction("矿床设施已达最高等级 (Lv.3)".into()));
     }
-    let cost = if cur_lvl <= 1 {
+    let base_cost = if cur_lvl <= 1 {
         Milli::from_int(800)
     } else {
         Milli::from_int(1_600)
+    };
+    let is_vertical_titan = world
+        .corps
+        .get(corp_id)
+        .is_some_and(|c| c.doctrine == crate::v2::types::CorpDoctrine::VerticalTitan);
+    let cost = if is_vertical_titan {
+        base_cost.mul_bp(8_500)
+    } else {
+        base_cost
     };
 
     world.ledger.transfer(
@@ -1938,12 +1995,17 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             continue;
         }
 
-        // Monthly Extraction: Q = min(V_remain, eta_corp * base_cap * infra) * stability * security
-        let eta_corp_bp: i128 = match dep.infra_level {
+        // Monthly Extraction: Q = min(V_remain, (eta_corp + mining_ship_bonus) * base_cap * infra) * stability * security
+        let ship_rig_bonus_bp = if conc.holder_is_player_corp {
+            crate::v2::corp_logistics::concession_mining_ship_bonus_bp(world, &conc.holder_id, &cid)
+        } else {
+            0
+        };
+        let eta_corp_bp: i128 = (match dep.infra_level {
             0 | 1 => 10_000,
             2 => 11_800,
             _ => 13_500,
-        };
+        }) + ship_rig_bonus_bp;
         let cap_raw = ((dep.base_capacity.raw() as i128)
             * (dep.infra_level.max(1) as i128)
             * eta_corp_bp)
@@ -2399,6 +2461,12 @@ mod tests {
                 weapon_tier: 2,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: Vec::new(),
+                parent_blueprint_id: None,
+                block_number: 1,
+                prototype_tested: true,
+                maturity_bp: 0,
+                patent_id: None,
                 specs: FrozenShipSpecs {
                     hull_class: HullClass::Corvette,
                     dry_mass_milli: 120_000,
@@ -2417,6 +2485,33 @@ mod tests {
                     labor_hours: 110,
                     material_bom: bom,
                     estimated_cost: Milli::from_int(600),
+                    max_structural_mass_milli: 300_000,
+                    power_gen_milli: 50_000,
+                    power_draw_milli: 35_000,
+                    heat_gen_milli: 28_000,
+                    heat_diss_milli: 42_000,
+                    cargo_cap_milli: 0,
+                    mining_yield_bp: 0,
+                    colony_speed_bp: 0,
+                    screen_bonus_bp: 1_000,
+                    weapon_doctrine: "railgun".into(),
+                    part_bom: BTreeMap::new(),
+                    valid: true,
+                    validation_errors: Vec::new(),
+                    kinetic_firepower_milli: 50_000,
+                    thermal_firepower_milli: 0,
+                    missile_firepower_milli: 0,
+                    pd_intercept_milli: 0,
+                    kinetic_resist_bp: 1_200,
+                    thermal_resist_bp: 500,
+                    evasion_bp: 2_000,
+                    ew_power_bp: 0,
+                    ew_resist_bp: 1_200,
+                    damage_control_bp: 0,
+                    fleet_cmd_bp: 0,
+                    burst_rounds: 0,
+                    sustained_duty_bp: 10_000,
+                    supply_save_bp: 0,
                 },
                 built_count: 0,
                 created_day: 0,
@@ -2454,6 +2549,22 @@ mod tests {
                 filings: vec![],
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
+                science: Default::default(),
+                workshops: crate::v2::corp_industry::init_corp_workshops(),
+                workshop_tasks: Vec::new(),
+                assembly_yards: crate::v2::corp_industry::init_assembly_yards(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: vec![],
+                convoys: vec![],
+                auto_haul_concessions: true,
+                mining_assignments: BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 
@@ -2555,6 +2666,7 @@ mod tests {
                     fleet_id: None,
                     damage_remainder: 0,
                     age_months: 0,
+                    origin: None,
                 })
                 .unwrap();
             let payout = complete_lot_delivery(&mut w, &cid, &lot_id, sid.into()).unwrap();

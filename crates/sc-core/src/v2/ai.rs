@@ -6,7 +6,7 @@
 //!   followed by deterministic sorted merge -> 100% bit-exact regardless of CPU core count or thread schedule.
 //! - Strategic utility weights (`V2AiWeights`) are hot-reloadable from `scripts/ai/v2_ai.lua`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,7 @@ fn blueprint_matches_rfq(bp: &BlueprintV2, spec: &RfqSpec) -> bool {
 
 /// Choose the cheaper purchasing market (`"domestic"` vs `"international"`) and landed unit price
 /// for `corp`'s host polity, accounting for Vic3 import tariffs and shipping.
+#[allow(dead_code)]
 fn cheapest_buy_market(world: &WorldV2, polity_id: &str, resource_id: &str) -> (&'static str, Milli) {
     let base = world
         .markets
@@ -179,7 +180,7 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
         corp_id: corp.id.clone(),
     };
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-    let corp_owner = OwnerId::Corp(corp.id.clone());
+    let _corp_owner = OwnerId::Corp(corp.id.clone());
 
     // 1. Auto-quote on open 72h RFQs for our host polity!
     let mut saved_bp_for_hull: BTreeSet<HullClass> = BTreeSet::new();
@@ -262,99 +263,87 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                     weapon_tier: chosen.2,
                     automation_tier: chosen.3,
                     process_id: chosen.4.to_string(),
+                    slots: None,
                 },
             ));
         }
     }
 
-    // 2. Start builds for awarded procurement lots up to free shipyard bays!
-    let mut free_bays = corp
-        .shipyard_bays
-        .saturating_sub(corp.shipyard_jobs.len() as u32);
+    // 2. Start builds for awarded procurement lots using YardScale capacity & direct JIT ordering (ZERO MarketTrade buy hoarding!).
+    let mut free_by_scale: BTreeMap<crate::v2::types::YardScale, u32> = BTreeMap::new();
+    for scale in crate::v2::types::YardScale::ALL {
+        let berths = corp
+            .assembly_yards
+            .get(&scale)
+            .map(|y| y.berths)
+            .unwrap_or(0);
+        let busy = corp
+            .shipyard_jobs
+            .iter()
+            .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+            .count() as u32;
+        free_by_scale.insert(scale, berths.saturating_sub(busy));
+    }
     let mut budget_cash = corp_cash;
 
-    if free_bays > 0 {
-        for ctr in world.contracts.procurements.values() {
-            if free_bays == 0 {
+    for ctr in world.contracts.procurements.values() {
+        if !ctr.seller_is_player_corp
+            || ctr.seller_id != corp.id
+            || ctr.status != ProcurementStatus::Active
+        {
+            continue;
+        }
+        let scale = ctr.hull_class.yard_scale();
+        let avail = free_by_scale.get(&scale).copied().unwrap_or(0);
+        if avail == 0 {
+            continue;
+        }
+        let bp = ctr
+            .blueprint_id
+            .as_ref()
+            .and_then(|id| corp.blueprints.get(id))
+            .or_else(|| {
+                corp.blueprints
+                    .values()
+                    .find(|b| b.hull_class == ctr.hull_class && b.specs.valid)
+            });
+        let Some(bp) = bp else {
+            continue;
+        };
+
+        for lot in &ctr.lots {
+            let cur_avail = free_by_scale.get(&scale).copied().unwrap_or(0);
+            if cur_avail == 0 {
                 break;
             }
-            if !ctr.seller_is_player_corp
-                || ctr.seller_id != corp.id
-                || ctr.status != ProcurementStatus::Active
-            {
+            if lot.status != DeliveryLotStatus::Queued || lot.build_job_id.is_some() {
                 continue;
             }
-            let bp = ctr
-                .blueprint_id
-                .as_ref()
-                .and_then(|id| corp.blueprints.get(id))
-                .or_else(|| {
-                    corp.blueprints
-                        .values()
-                        .find(|b| b.hull_class == ctr.hull_class)
-                });
-            let Some(bp) = bp else {
-                continue;
-            };
-
-            for lot in &ctr.lots {
-                if free_bays == 0 {
-                    break;
-                }
-                if lot.status != DeliveryLotStatus::Queued || lot.build_job_id.is_some() {
-                    continue;
-                }
-                // Check BOM stock; buy any deficit first if affordable.
-                let mut missing: Vec<(String, Milli)> = Vec::new();
-                for (res_id, &need) in &bp.specs.material_bom {
-                    let have = world.assets.total_owner_stock(&corp_owner, res_id);
-                    if have < need {
-                        missing.push((res_id.clone(), need - have));
-                    }
-                }
-                if missing.is_empty() {
-                    cmds.push((
-                        seat.clone(),
-                        SeatCommand::StartShipBuild {
-                            blueprint_id: bp.id.clone(),
-                            contract_id: Some(ctr.id.clone()),
-                            lot_id: Some(lot.lot_id.clone()),
-                            house_deal_id: None,
-                        },
-                    ));
-                    free_bays -= 1;
-                } else {
-                    for (res_id, deficit) in missing {
-                        let (market, unit_price) =
-                            cheapest_buy_market(world, &corp.host_polity_id, &res_id);
-                        let est_total = Milli(
-                            ((deficit.raw() as i128 * unit_price.raw() as i128) / 1_000) as i64,
-                        );
-                        if budget_cash >= est_total && est_total.raw() > 0 {
-                            budget_cash -= est_total;
-                            cmds.push((
-                                seat.clone(),
-                                SeatCommand::MarketTrade {
-                                    market: market.to_string(),
-                                    side: "buy".to_string(),
-                                    resource_id: res_id,
-                                    quantity: deficit,
-                                },
-                            ));
-                        }
-                    }
-                    // Queue build right after buy commands (same daily batch executes sequentially).
-                    cmds.push((
-                        seat.clone(),
-                        SeatCommand::StartShipBuild {
-                            blueprint_id: bp.id.clone(),
-                            contract_id: Some(ctr.id.clone()),
-                            lot_id: Some(lot.lot_id.clone()),
-                            house_deal_id: None,
-                        },
-                    ));
-                    free_bays -= 1;
-                }
+            let quote = crate::v2::corp_industry::quote_ship_build_jit(
+                world,
+                &corp.id,
+                &bp.id,
+                Some(&ctr.id),
+                Some("contract"),
+                crate::v2::types::JitProcurementChannel::AutoCheapest,
+            );
+            if quote.valid && budget_cash >= quote.grand_total_cash_due {
+                budget_cash -= quote.grand_total_cash_due;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::StartShipBuild {
+                        blueprint_id: bp.id.clone(),
+                        contract_id: Some(ctr.id.clone()),
+                        lot_id: Some(lot.lot_id.clone()),
+                        house_deal_id: None,
+                        deployment_mode: Some("contract".into()),
+                        hull_custom_name: None,
+                        procurement_channel: Some(crate::v2::types::JitProcurementChannel::AutoCheapest),
+                        max_quote_total: Some(quote.grand_total_cash_due.mul_bp(10_500)),
+                        expected_quote_hash: None,
+                    },
+                ));
+                *free_by_scale.entry(scale).or_insert(0) = cur_avail.saturating_sub(1);
             }
         }
     }
@@ -693,7 +682,7 @@ fn plan_corp_month(
         corp_id: corp.id.clone(),
     };
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
-    let corp_owner = OwnerId::Corp(corp.id.clone());
+    let _corp_owner = OwnerId::Corp(corp.id.clone());
 
     // 1. Ensure baseline Corvette & Cruiser blueprints exist.
     let has_corvette = corp
@@ -711,6 +700,7 @@ fn plan_corp_month(
                 weapon_tier: 1,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: None,
             },
         ));
     }
@@ -729,8 +719,156 @@ fn plan_corp_month(
                 weapon_tier: 1,
                 automation_tier: 1,
                 process_id: "proc_standard".into(),
+                slots: None,
             },
         ));
+    }
+
+    // 1b. AI Physics/Materials Science & Component Prototype-Test-Patent Loop!
+    // STRICT NON-INTERFERENCE INVARIANT: AI reads ONLY public fitted estimates (`estimated_law_sweet_spot_bp`),
+    // NEVER hidden `true_*` constants!
+    if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
+        let target_sci = (corp_cash.mul_bp(350)).clamp(Milli::from_int(80), Milli::from_int(260));
+        if (corp.science.basic_monthly_budget - target_sci).raw().abs() >= 40_000 {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::ConfigureScienceBudgets {
+                    basic_monthly_budget: target_sci,
+                    materials_monthly_budget: target_sci,
+                    physics_weights_bp: [2_800, 2_600, 2_200, 2_400],
+                    materials_weights_bp: [2_600, 2_600, 2_600, 2_200],
+                },
+            ));
+        }
+
+        let any_testing = corp
+            .science
+            .components
+            .values()
+            .any(|d| matches!(d.stage, crate::v2::types::ComponentDevStage::BenchTesting { .. }));
+        if !any_testing {
+            if let Some(draft) = corp
+                .science
+                .components
+                .values()
+                .find(|d| !d.is_baseline_gen0 && d.stage == crate::v2::types::ComponentDevStage::Draft)
+            {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::RunComponentBenchTest {
+                        design_id: draft.id.clone(),
+                    },
+                ));
+            } else if let Some(iter_d) = corp.science.components.values().find(|d| {
+                !d.is_baseline_gen0
+                    && d.stage == crate::v2::types::ComponentDevStage::NeedsIteration
+            }) {
+                let law_dom = iter_d.category.governing_law();
+                let est_tune = corp
+                    .science
+                    .physics_laws
+                    .get(&law_dom)
+                    .map(crate::v2::corp_science::estimated_law_sweet_spot_bp)
+                    .unwrap_or(6_500) as u16;
+                let safe_int = corp
+                    .science
+                    .materials
+                    .get(&iter_d.material_family)
+                    .map(|m| {
+                        crate::v2::corp_science::estimated_safe_intensity_bp(
+                            m,
+                            &iter_d.process_id,
+                            false,
+                        )
+                    })
+                    .unwrap_or(5_800)
+                    .clamp(4_500, 8_800) as u16;
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::IterateComponentPrototype {
+                        design_id: iter_d.id.clone(),
+                        intensity_bp: safe_int,
+                        tuning_bp: est_tune,
+                        material_family: None,
+                        process_id: None,
+                    },
+                ));
+            } else {
+                let custom_cnt = corp
+                    .science
+                    .components
+                    .values()
+                    .filter(|d| !d.is_baseline_gen0)
+                    .count();
+                if custom_cnt < 4 {
+                    let (cname, cat, sub, mat) = match custom_cnt {
+                        0 => (
+                            "磁镜等离子推进器 Mk-II",
+                            crate::v2::types::ComponentCategory::Thruster,
+                            "plasma_pinch",
+                            crate::v2::types::MaterialFamily::Superalloy,
+                        ),
+                        1 => (
+                            "紧凑磁约束聚变堆 Mk-II",
+                            crate::v2::types::ComponentCategory::Reactor,
+                            "compact_fusion",
+                            crate::v2::types::MaterialFamily::Superconductor,
+                        ),
+                        2 => (
+                            "高超音速轨道穿甲炮 Mk-II",
+                            crate::v2::types::ComponentCategory::Weapon,
+                            "railgun",
+                            crate::v2::types::MaterialFamily::Superalloy,
+                        ),
+                        _ => (
+                            "量子神经减员舰桥 Mk-II",
+                            crate::v2::types::ComponentCategory::Control,
+                            "neural_auto_bridge",
+                            crate::v2::types::MaterialFamily::Superconductor,
+                        ),
+                    };
+                    let est_tune = corp
+                        .science
+                        .physics_laws
+                        .get(&cat.governing_law())
+                        .map(crate::v2::corp_science::estimated_law_sweet_spot_bp)
+                        .unwrap_or(6_200) as u16;
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::DesignComponentPrototype {
+                            name: cname.into(),
+                            category: cat,
+                            subtype: sub.into(),
+                            material_family: mat,
+                            process_id: "proc_standard".into(),
+                            intensity_bp: 5_800,
+                            tuning_bp: est_tune,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // File patent on any newly Certified custom component not yet patented!
+        if let Some(cert) = corp.science.components.values().find(|d| {
+            !d.is_baseline_gen0
+                && d.stage == crate::v2::types::ComponentDevStage::Certified
+                && d.patent_id.is_none()
+                && d.measured_specs
+                    .as_ref()
+                    .unwrap_or(&d.predicted_specs)
+                    .innovation_score_bp
+                    >= 10_600
+        }) {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::RegisterPatent {
+                    target_kind: "component".into(),
+                    target_id: cert.id.clone(),
+                    policy: crate::v2::types::PatentPolicy::OpenLicense,
+                },
+            ));
+        }
     }
 
     // 2. Allocate idle R&D teams to incomplete R&D projects.
@@ -768,12 +906,34 @@ fn plan_corp_month(
         }
     }
 
-    // 3. Expand shipyard bay when well-capitalized and bays are utilized.
-    if corp_cash.raw() >= weights.corp_expand_cash_milli
-        && corp.shipyard_bays < 5
+    // 3. Expand Size-Scaled Assembly Yards when well-capitalized (Small -> Medium -> Capital)!
+    let small_berths = corp
+        .assembly_yards
+        .get(&crate::v2::types::YardScale::Small)
+        .map(|y| y.berths)
+        .unwrap_or(0);
+    let cap_berths = corp
+        .assembly_yards
+        .get(&crate::v2::types::YardScale::Capital)
+        .map(|y| y.berths)
+        .unwrap_or(0);
+    if corp_cash.raw() >= weights.corp_expand_cash_milli + 600_000 && cap_berths == 0 {
+        cmds.push((
+            seat.clone(),
+            SeatCommand::ExpandAssemblyYard {
+                scale: crate::v2::types::YardScale::Capital,
+            },
+        ));
+    } else if corp_cash.raw() >= weights.corp_expand_cash_milli
+        && small_berths < 4
         && corp.shipyard_jobs.len() >= corp.shipyard_bays as usize
     {
-        cmds.push((seat.clone(), SeatCommand::ExpandShipyardBay));
+        cmds.push((
+            seat.clone(),
+            SeatCommand::ExpandAssemblyYard {
+                scale: crate::v2::types::YardScale::Small,
+            },
+        ));
     }
 
     // 4. Bid on open ConcessionAuctions if no dividend arrears and ample cash.
@@ -807,31 +967,39 @@ fn plan_corp_month(
         }
     }
 
-    // 5. Restock critical shipbuilding materials from the cheaper (domestic vs international) market.
-    let mut restock_budget = corp_cash
-        .saturating_sub(reserved_cash)
-        .mul_bp(weights.corp_restock_cash_bp as i64);
-    for (res_id, target_int) in [
-        ("alloys", 120i64),
-        ("armor_plate", 50),
-        ("composites", 50),
-        ("superconductors", 35),
-    ] {
-        let target = Milli::from_int(target_int);
-        let have = world.assets.total_owner_stock(&corp_owner, res_id);
-        if have < target && restock_budget.raw() > 50_000 {
-            let need = (target - have).min(Milli::from_int(40));
-            let (market, unit_price) = cheapest_buy_market(world, &corp.host_polity_id, res_id);
-            let cost = Milli(((need.raw() as i128 * unit_price.raw() as i128) / 1_000) as i64);
-            if cost.raw() > 0 && restock_budget >= cost {
-                restock_budget -= cost;
+    // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth and ample working capital!
+    let small_busy = corp
+        .shipyard_jobs
+        .iter()
+        .filter(|j| j.yard_scale == Some(crate::v2::types::YardScale::Small))
+        .count() as u32;
+    if small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200) {
+        if let Some(bp) = corp
+            .blueprints
+            .values()
+            .find(|b| b.hull_class == HullClass::Corvette && b.specs.valid)
+        {
+            let q = crate::v2::corp_industry::quote_ship_build_jit(
+                world,
+                &corp.id,
+                &bp.id,
+                None,
+                Some("export"),
+                crate::v2::types::JitProcurementChannel::AutoCheapest,
+            );
+            if q.valid && corp_cash.saturating_sub(reserved_cash) >= q.grand_total_cash_due + Milli::from_int(600) {
                 cmds.push((
                     seat.clone(),
-                    SeatCommand::MarketTrade {
-                        market: market.to_string(),
-                        side: "buy".to_string(),
-                        resource_id: res_id.to_string(),
-                        quantity: need,
+                    SeatCommand::StartShipBuild {
+                        blueprint_id: bp.id.clone(),
+                        contract_id: None,
+                        lot_id: None,
+                        house_deal_id: None,
+                        deployment_mode: Some("export".into()),
+                        hull_custom_name: None,
+                        procurement_channel: Some(crate::v2::types::JitProcurementChannel::AutoCheapest),
+                        max_quote_total: Some(q.grand_total_cash_due.mul_bp(10_500)),
+                        expected_quote_hash: None,
                     },
                 ));
             }
@@ -847,6 +1015,7 @@ fn plan_corp_month(
                 SeatCommand::RespondHouseDeal {
                     deal_id: deal.id.clone(),
                     accept,
+                    blueprint_id: None,
                 },
             ));
         }
@@ -1651,6 +1820,12 @@ mod tests {
                 weapon_tier: 1,
                 automation_tier: 0,
                 process_id: "proc_standard".into(),
+                slots: Vec::new(),
+                parent_blueprint_id: None,
+                block_number: 1,
+                prototype_tested: true,
+                maturity_bp: 0,
+                patent_id: None,
                 specs: specs.clone(),
                 built_count: 0,
                 created_day: 0,
@@ -1690,6 +1865,22 @@ mod tests {
                 filings: Vec::new(),
                 total_deliveries: 0,
                 cumulative_profit: Milli::ZERO,
+                science: Default::default(),
+                workshops: crate::v2::corp_industry::init_corp_workshops(),
+                workshop_tasks: Vec::new(),
+                assembly_yards: crate::v2::corp_industry::init_assembly_yards(),
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: Default::default(),
+                branches: Vec::new(),
+                convoys: Vec::new(),
+                auto_haul_concessions: true,
+                mining_assignments: std::collections::BTreeMap::new(),
+                smuggling_level: Default::default(),
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: Default::default(),
             },
         );
 

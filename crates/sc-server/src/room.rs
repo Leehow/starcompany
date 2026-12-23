@@ -498,6 +498,14 @@ pub enum RoomMsg {
         rules: V2RulesConfig,
         weights: V2AiWeights,
     },
+    QuoteShipBuild {
+        corp_id: String,
+        blueprint_id: String,
+        contract_id: Option<String>,
+        deployment_mode: Option<String>,
+        channel: sc_core::v2::types::JitProcurementChannel,
+        reply: oneshot::Sender<sc_core::v2::types::ShipBuildQuoteV2>,
+    },
     RollbackLastVerified {
         reason: String,
     },
@@ -514,6 +522,7 @@ struct RoomSharedSnapshot {
     lord_hash: String,
     corp_view: Value,
     corp_hash: String,
+    corp_state_for_preview: Option<sc_core::v2::types::CorpState>,
     clock: ClockStatePayload,
     game_over_reason: Option<String>,
 }
@@ -722,6 +731,7 @@ impl RoomManager {
             lord_hash,
             corp_view: corp_val,
             corp_hash,
+            corp_state_for_preview: world.corps.get(&world.player_corp_id).cloned(),
             clock: init_clock,
             game_over_reason: world.game_over_reason.clone(),
         }));
@@ -1190,6 +1200,52 @@ impl RoomManager {
         } else {
             Err("无效的席位访问令牌".to_string())
         }
+    }
+
+    /// Read-only access to the authenticated Corporation's live engineering state for CAD preview endpoints
+    /// (ONLY returns `Some(CorpState)` when `token` matches `corp_token`; callers strictly run `use_true = false`!).
+    pub fn get_corp_preview_state(
+        &self,
+        room_id: &str,
+        token: &str,
+    ) -> Option<sc_core::v2::types::CorpState> {
+        let handle = self.get_room_handle(room_id)?;
+        if !constant_time_eq(token, &handle.corp_token) {
+            return None;
+        }
+        let snap = handle.shared.read().ok()?;
+        snap.corp_state_for_preview.clone()
+    }
+
+    /// Authoritative Pure-Rust Live JIT Ship Build Quote computed directly inside `RoomActor`
+    /// (authenticated strictly to `corp_token`, zero stale-state drift, returns binding `quote_hash`).
+    pub async fn quote_ship_build_jit(
+        &self,
+        room_id: &str,
+        token: &str,
+        blueprint_id: String,
+        contract_id: Option<String>,
+        deployment_mode: Option<String>,
+        channel: sc_core::v2::types::JitProcurementChannel,
+    ) -> Result<sc_core::v2::types::ShipBuildQuoteV2, String> {
+        let handle = self
+            .get_room_handle(room_id)
+            .ok_or_else(|| format!("找不到房间: {room_id}"))?;
+        if !constant_time_eq(token, &handle.corp_token) {
+            return Err("仅限已鉴权的公司席位令牌查询造船实时核价单".to_string());
+        }
+        let corp_id = handle.corp_id.clone();
+        let (tx, rx) = oneshot::channel();
+        handle.send(RoomMsg::QuoteShipBuild {
+            corp_id,
+            blueprint_id,
+            contract_id,
+            deployment_mode,
+            channel,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间协程未响应实时核价请求".to_string())
     }
 
     /// Trigger manual rollback to last verified monthly snapshot (e.g. after fault freeze).
@@ -1941,6 +1997,7 @@ impl RoomActor {
             snap.lord_hash = lord_hash;
             snap.corp_view = corp_val;
             snap.corp_hash = corp_hash;
+            snap.corp_state_for_preview = self.world.corps.get(&self.world.player_corp_id).cloned();
             snap.clock = clock;
             snap.game_over_reason = self.world.game_over_reason.clone();
         }
@@ -2708,6 +2765,25 @@ impl RoomActor {
                 self.broadcast_seat_updates(Vec::new(), false);
             }
 
+            RoomMsg::QuoteShipBuild {
+                corp_id,
+                blueprint_id,
+                contract_id,
+                deployment_mode,
+                channel,
+                reply,
+            } => {
+                let q = sc_core::v2::corp_industry::quote_ship_build_jit(
+                    &self.world,
+                    &corp_id,
+                    &blueprint_id,
+                    contract_id.as_deref(),
+                    deployment_mode.as_deref(),
+                    channel,
+                );
+                let _ = reply.send(q);
+            }
+
             RoomMsg::RollbackLastVerified { reason } => {
                 let restored = self
                     .store
@@ -2976,6 +3052,7 @@ mod tests {
             lord_hash: lh,
             corp_view: cv,
             corp_hash: ch,
+            corp_state_for_preview: None,
             clock: init_clock,
             game_over_reason: None,
         }));

@@ -9,6 +9,9 @@
 
 pub mod ai;
 pub mod contracts;
+pub mod corp_industry;
+pub mod corp_logistics;
+pub mod corp_science;
 pub mod corporate_market;
 pub mod engine;
 pub mod galaxy_gen;

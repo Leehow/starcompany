@@ -216,38 +216,181 @@ async fn room_reload_lua(State(st): State<ServerState>) -> Response {
 
 #[derive(Debug, Deserialize)]
 struct BlueprintPreviewReq {
+    #[serde(default)]
+    room_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
     hull_class: sc_core::v2::types::HullClass,
-    #[serde(default = "default_tier_one")]
+    #[serde(default = "default_preview_tier")]
     thruster_tier: u8,
-    #[serde(default = "default_tier_one")]
+    #[serde(default = "default_preview_tier")]
     armor_tier: u8,
-    #[serde(default = "default_tier_one")]
+    #[serde(default = "default_preview_tier")]
     weapon_tier: u8,
     #[serde(default)]
     automation_tier: u8,
-    #[serde(default = "default_proc_std")]
+    #[serde(default = "default_preview_proc")]
     process_id: String,
+    #[serde(default)]
+    slots: Option<Vec<sc_core::v2::types::BlueprintSlotInstallV2>>,
+    #[serde(default)]
+    auto_preset: Option<String>,
 }
 
-fn default_tier_one() -> u8 {
+fn default_preview_tier() -> u8 {
     1
 }
 
-fn default_proc_std() -> String {
+fn default_preview_proc() -> String {
     "proc_standard".to_string()
 }
 
-/// Pure-Rust blueprint engineering preview — single source of truth so frontend JS does ZERO physics/cost calculation.
-async fn v2_blueprint_preview(Json(req): Json<BlueprintPreviewReq>) -> impl IntoResponse {
-    let specs = sc_core::v2::military::compute_frozen_blueprint_specs(
-        req.hull_class,
-        req.thruster_tier.clamp(1, 3),
-        req.armor_tier.clamp(1, 3),
-        req.weapon_tier.clamp(1, 3),
-        req.automation_tier.clamp(0, 3),
+/// Authoritative Pure-Rust V2 Blueprint CAD Preview (`ZERO` math in frontend JS!).
+/// Supports BOTH slot-topology custom component layouts (`slots: Some(...)` or `auto_preset`)
+/// and legacy tier parameters.
+async fn v2_blueprint_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<BlueprintPreviewReq>,
+) -> impl IntoResponse {
+    let corp_state = match (req.room_id.as_deref(), req.token.as_deref()) {
+        (Some(rid), Some(tok)) if !rid.is_empty() && !tok.is_empty() => {
+            st.rooms.get_corp_preview_state(rid, tok)
+        }
+        _ => None,
+    };
+
+    let layout = sc_core::v2::corp_industry::hull_slot_layout(req.hull_class);
+    let (used_slots, specs) = if let Some(preset) = req.auto_preset.as_deref() {
+        let role = match preset {
+            "heavy_armor" | "heavy_brawler" => "heavy_brawler",
+            "high_auto" | "automated_expedition" => "automated_expedition",
+            "stealth_raider" => "stealth_raider",
+            "laser_hunter" => "laser_hunter",
+            "mirror_escort" => "mirror_escort",
+            "missile_barrage" => "missile_barrage",
+            _ => "balanced",
+        };
+        let synth = sc_core::v2::corp_industry::synthesize_slots_for_role(
+            corp_state.as_ref(),
+            req.hull_class,
+            role,
+        );
+        let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs(
+            corp_state.as_ref(),
+            req.hull_class,
+            &synth,
+            &req.process_id,
+        );
+        (synth, s)
+    } else if let Some(ref custom_slots) = req.slots {
+        let s = sc_core::v2::corp_industry::evaluate_modular_blueprint_specs(
+            corp_state.as_ref(),
+            req.hull_class,
+            custom_slots,
+            &req.process_id,
+        );
+        (custom_slots.clone(), s)
+    } else {
+        let synth = sc_core::v2::corp_industry::synthesize_slots_for_hull(
+            corp_state.as_ref(),
+            req.hull_class,
+            req.automation_tier.clamp(0, 3),
+            req.armor_tier >= 2,
+        );
+        let s = sc_core::v2::military::compute_frozen_blueprint_specs(
+            req.hull_class,
+            req.thruster_tier.clamp(1, 3),
+            req.armor_tier.clamp(1, 3),
+            req.weapon_tier.clamp(1, 3),
+            req.automation_tier.clamp(0, 3),
+            &req.process_id,
+        );
+        (synth, s)
+    };
+
+    let mut out = serde_json::to_value(&specs).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("slots".to_string(), json!(used_slots));
+        obj.insert("hull_layout".to_string(), json!(layout));
+    }
+    Json(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct ComponentPreviewReq {
+    #[serde(default)]
+    room_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    category: sc_core::v2::types::ComponentCategory,
+    subtype: String,
+    material_family: sc_core::v2::types::MaterialFamily,
+    #[serde(default = "default_preview_proc")]
+    process_id: String,
+    intensity_bp: u16,
+    tuning_bp: u16,
+}
+
+/// Authoritative Pure-Rust Component Prototype CAD Preview (`use_true == false` strictly enforced!).
+async fn v2_component_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<ComponentPreviewReq>,
+) -> impl IntoResponse {
+    let corp_state = match (req.room_id.as_deref(), req.token.as_deref()) {
+        (Some(rid), Some(tok)) if !rid.is_empty() && !tok.is_empty() => {
+            st.rooms.get_corp_preview_state(rid, tok)
+        }
+        _ => None,
+    };
+    let resp = sc_core::v2::corp_science::preview_component_design(
+        corp_state.as_ref(),
+        req.category,
+        &req.subtype,
+        req.material_family,
         &req.process_id,
+        req.intensity_bp,
+        req.tuning_bp,
     );
-    Json(specs)
+    Json(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct OrderQuoteReq {
+    room_id: String,
+    token: String,
+    blueprint_id: String,
+    #[serde(default)]
+    contract_id: Option<String>,
+    #[serde(default)]
+    deployment_mode: Option<String>,
+    #[serde(default)]
+    channel: sc_core::v2::types::JitProcurementChannel,
+}
+
+/// Authoritative Pure-Rust Live JIT Ship Build Order Quote (`POST /api/v2/order.quote`, zero JS pricing!).
+async fn v2_order_quote(
+    State(st): State<ServerState>,
+    Json(req): Json<OrderQuoteReq>,
+) -> Response {
+    match st
+        .rooms
+        .quote_ship_build_jit(
+            &req.room_id,
+            &req.token,
+            req.blueprint_id,
+            req.contract_id,
+            req.deployment_mode,
+            req.channel,
+        )
+        .await
+    {
+        Ok(quote) => (StatusCode::OK, Json(quote)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "quote_failed", "message": msg } })),
+        )
+            .into_response(),
+    }
 }
 
 async fn room_rollback(
@@ -430,6 +573,8 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/room.reload_lua", post(room_reload_lua))
         .route("/api/room.rollback", post(room_rollback))
         .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
+        .route("/api/v2/component.preview", post(v2_component_preview))
+        .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))
         .with_state(state)

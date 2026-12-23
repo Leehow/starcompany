@@ -292,6 +292,49 @@ pub fn compute_frozen_blueprint_specs(
         labor_hours,
         material_bom,
         estimated_cost,
+        max_structural_mass_milli: (wet_mass_milli * 125) / 100,
+        power_gen_milli: 48_000 + t_thr * 12_000 + t_wpn * 10_000,
+        power_draw_milli: 34_000 + t_thr * 9_000 + t_wpn * 8_000 + t_auto * 6_000,
+        heat_gen_milli: 28_000 + t_thr * 8_000 + t_wpn * 7_000,
+        heat_diss_milli: 42_000 + t_arm * 6_000 + t_thr * 7_000,
+        cargo_cap_milli: if hull_class == HullClass::Freighter {
+            260_000
+        } else if hull_class == HullClass::Mining {
+            60_000
+        } else {
+            0
+        },
+        mining_yield_bp: if hull_class == HullClass::Mining { 2_000 } else { 0 },
+        colony_speed_bp: if hull_class == HullClass::Colony { 4_500 } else { 0 },
+        screen_bonus_bp: if hull_class.is_small_screen() { 1_200 } else { 0 },
+        weapon_doctrine: if combat_hull {
+            "railgun".to_string()
+        } else {
+            "civilian".to_string()
+        },
+        part_bom: BTreeMap::new(),
+        valid: true,
+        validation_errors: Vec::new(),
+        kinetic_firepower_milli: firepower_milli,
+        thermal_firepower_milli: 0,
+        missile_firepower_milli: 0,
+        pd_intercept_milli: if hull_class.is_small_screen() { 18_000 } else { 0 },
+        kinetic_resist_bp: (t_arm as u32) * 700,
+        thermal_resist_bp: 500,
+        evasion_bp: match hull_class {
+            HullClass::Corvette => 2_200,
+            HullClass::Destroyer => 1_300,
+            HullClass::Cruiser => 650,
+            HullClass::Battleship => 250,
+            _ => 400,
+        },
+        ew_power_bp: 0,
+        ew_resist_bp: if t_auto == 0 { 1_800 } else { 600 },
+        damage_control_bp: 0,
+        fleet_cmd_bp: 0,
+        burst_rounds: 0,
+        sustained_duty_bp: 10_000,
+        supply_save_bp: 0,
     }
 }
 
@@ -1147,8 +1190,16 @@ pub fn colonize_planet(
             last_admin_cost: Milli::ZERO,
         });
 
+    let colony_ship_note =
+        crate::v2::corp_logistics::try_consume_corp_colony_ship_for_lord(world, polity_id, planet_id)
+            .unwrap_or_default();
+    let months_note = match world.galaxy.planets.get(planet_id).map(|p| p.stage) {
+        Some(ColonizationStage::Colony { months_left }) => months_left,
+        _ => 12,
+    };
+
     Ok(format!(
-        "已在 {planet_name} 启动殖民建设（耗资 {PLANET_COLONIZE_COST_TRADE} 贸易额，12 个月后建成运营）"
+        "已在 {planet_name} 启动殖民建设（耗资 {PLANET_COLONIZE_COST_TRADE} 贸易额，{months_note} 个月后建成运营）{colony_ship_note}"
     ))
 }
 
@@ -1471,7 +1522,21 @@ struct CombatShipSnap {
     accel_milli: i64,
     armor_milli: i64,
     firepower_milli: i64,
+    kinetic_firepower_milli: i64,
+    thermal_firepower_milli: i64,
+    missile_firepower_milli: i64,
+    pd_intercept_milli: i64,
     penetration_milli: i64,
+    kinetic_resist_bp: u32,
+    thermal_resist_bp: u32,
+    evasion_bp: u32,
+    ew_power_bp: u32,
+    ew_resist_bp: u32,
+    damage_control_bp: u32,
+    fleet_cmd_bp: u32,
+    burst_rounds: u8,
+    sustained_duty_bp: u32,
+    automation_bp: u32,
     reliability_bp: u32,
     crew_assigned: u32,
     crew_nominal: u32,
@@ -1479,6 +1544,89 @@ struct CombatShipSnap {
     training_bp: u32,
     fuel_ratio_bp: u32,
     supply_ratio_bp: u32,
+}
+
+impl CombatShipSnap {
+    fn from_ship(ship: &crate::v2::types::ShipInstance, fleet_id: String, doctrine: FleetDoctrine) -> Self {
+        let s = &ship.specs;
+        let has_split =
+            s.kinetic_firepower_milli > 0 || s.thermal_firepower_milli > 0 || s.missile_firepower_milli > 0;
+        let (kin, thm, mis) = if has_split {
+            (
+                s.kinetic_firepower_milli,
+                s.thermal_firepower_milli,
+                s.missile_firepower_milli,
+            )
+        } else {
+            match s.weapon_doctrine.as_str() {
+                "laser" => (0, s.firepower_milli, 0),
+                "missile" => (0, 0, s.firepower_milli),
+                _ => (s.firepower_milli, 0, 0),
+            }
+        };
+        Self {
+            ship_id: ship.id.clone(),
+            fleet_id,
+            doctrine,
+            hull_class: s.hull_class,
+            command_size: s.hull_class.command_size(),
+            accel_milli: s.accel_milli,
+            armor_milli: s.armor_milli,
+            firepower_milli: s.firepower_milli,
+            kinetic_firepower_milli: kin,
+            thermal_firepower_milli: thm,
+            missile_firepower_milli: mis,
+            pd_intercept_milli: s.pd_intercept_milli,
+            penetration_milli: s.penetration_milli,
+            kinetic_resist_bp: s.kinetic_resist_bp,
+            thermal_resist_bp: s.thermal_resist_bp,
+            evasion_bp: s.evasion_bp,
+            ew_power_bp: s.ew_power_bp,
+            ew_resist_bp: s.ew_resist_bp,
+            damage_control_bp: s.damage_control_bp,
+            fleet_cmd_bp: s.fleet_cmd_bp,
+            burst_rounds: s.burst_rounds,
+            sustained_duty_bp: if s.sustained_duty_bp == 0 {
+                10_000
+            } else {
+                s.sustained_duty_bp
+            },
+            automation_bp: s.automation_bp,
+            reliability_bp: s.reliability_bp,
+            crew_assigned: ship.crew_assigned,
+            crew_nominal: s.crew_nominal,
+            crew_min: s.crew_min,
+            training_bp: ship.training_bp,
+            fuel_ratio_bp: ship.fuel_ratio_bp,
+            supply_ratio_bp: ship.supply_ratio_bp,
+        }
+    }
+}
+
+/// Shared pure-integer weapon readiness & duty-cycle output scale (in bp, `10000 = 1.00x`).
+/// Used identically by both fleet-vs-fleet combat and starbase siege (M4).
+fn compute_ship_readiness_bp(att: &CombatShipSnap, theater_phi_bp: i128, battle_round: u32) -> i128 {
+    let x_bp: i128 = if att.crew_nominal > 0 {
+        ((att.crew_assigned.min(att.crew_nominal) as i128) * 10_000) / (att.crew_nominal as i128)
+    } else {
+        10_000
+    };
+    let g_bp: i128 = (x_bp * x_bp) / 10_000;
+    let train_bp: i128 = (att.training_bp.clamp(7_000, 13_000)) as i128;
+    let sup_bp: i128 = (att.supply_ratio_bp.clamp(1_500, 10_000)) as i128;
+    let rel_eff_bp: i128 =
+        (7_000 + (3_000 * (att.reliability_bp as i128)) / 10_000).clamp(7_000, 10_000);
+    let duty_bp: i128 = if battle_round <= (att.burst_rounds as u32) {
+        10_000
+    } else {
+        (att.sustained_duty_bp.clamp(3_500, 10_000)) as i128
+    };
+
+    let stage1 = round_div_i128(g_bp * train_bp, 10_000);
+    let stage2 = round_div_i128(stage1 * sup_bp, 10_000);
+    let stage3 = round_div_i128(stage2 * theater_phi_bp, 10_000);
+    let stage4 = round_div_i128(stage3 * rel_eff_bp, 10_000);
+    round_div_i128(stage4 * duty_bp, 10_000)
 }
 
 /// Compute theater-level crowding `phi_bp` and screening flag across ALL ships of one faction in a system.
@@ -1537,7 +1685,11 @@ fn target_weight(attacker: &CombatShipSnap, target: &CombatShipSnap, target_scre
     w.max(10)
 }
 
-/// Evaluate one side's simultaneous volley against enemy snapshot.
+/// Evaluate one side's simultaneous multi-axis volley against enemy snapshot (100% pure signed `i128`).
+/// - Fleet Command Aura takes `max(fleet_cmd_bp)` (never unbounded additive stacking).
+/// - Fleet Point-Defense pool (`sum(pd_intercept_milli)`) intercepts incoming missile salvos ONCE per round.
+/// - Electronic Warfare (`max(ew_power_bp)`) jams enemy ships (`1.6x` amplified against highly automated low-crew ships!).
+/// - Kinetic (`railgun`), Thermal (`laser`), and Salvo (`missile`) channels each apply their own evasion tracking & shell resistances.
 /// Returns a deterministic map of `target_ship_id -> damage_in_submilli (Milli * 1000)`.
 fn compute_side_volley_submilli(
     attackers: &[CombatShipSnap],
@@ -1545,14 +1697,59 @@ fn compute_side_volley_submilli(
     attacker_phi_bp: i128,
     defender_screened: bool,
     attackers_are_offensive: bool,
+    battle_round: u32,
 ) -> BTreeMap<String, i128> {
     let mut dmg_map: BTreeMap<String, i128> = BTreeMap::new();
     if attackers.is_empty() || defenders.is_empty() {
         return dmg_map;
     }
 
+    // Fleet-level non-stacking command aura & enemy EW jamming ceiling
+    let att_cmd_aura_bp: i128 = attackers
+        .iter()
+        .filter(|s| s.crew_assigned >= s.crew_min)
+        .map(|s| s.fleet_cmd_bp as i128)
+        .max()
+        .unwrap_or(0)
+        .min(1_200);
+    let def_ew_attack_bp: i128 = defenders
+        .iter()
+        .filter(|s| s.crew_assigned >= s.crew_min)
+        .map(|s| s.ew_power_bp as i128)
+        .max()
+        .unwrap_or(0)
+        .min(2_400);
+
+    // Unified fleet-wide Point Defense interception pool spent ONCE against incoming missile volley!
+    let def_pd_pool: i128 = defenders
+        .iter()
+        .filter(|s| s.crew_assigned >= s.crew_min)
+        .map(|s| {
+            let rd = compute_ship_readiness_bp(s, 10_000, battle_round);
+            round_div_i128((s.pd_intercept_milli.max(0) as i128) * rd, 10_000)
+        })
+        .sum();
+    let total_incoming_missiles: i128 = attackers
+        .iter()
+        .filter(|s| {
+            s.crew_assigned >= s.crew_min && (!attackers_are_offensive || s.fuel_ratio_bp > 0)
+        })
+        .map(|s| {
+            let rd = compute_ship_readiness_bp(s, attacker_phi_bp, battle_round);
+            round_div_i128((s.missile_firepower_milli.max(0) as i128) * rd, 10_000)
+        })
+        .sum();
+    let missile_leak_bp: i128 = if total_incoming_missiles <= 0 {
+        10_000
+    } else {
+        round_div_i128(
+            (total_incoming_missiles - def_pd_pool).max(0) * 10_000,
+            total_incoming_missiles,
+        )
+        .clamp(1_000, 10_000)
+    };
+
     for att in attackers {
-        // 0 fuel blocks offensive engagement!
         if attackers_are_offensive && att.fuel_ratio_bp == 0 {
             continue;
         }
@@ -1560,31 +1757,29 @@ fn compute_side_volley_submilli(
             continue;
         }
 
-        // Crew efficiency g(x) = x^2 in bp (x clamped to [0, 1]).
-        let x_bp: i128 = if att.crew_nominal > 0 {
-            ((att.crew_assigned.min(att.crew_nominal) as i128) * 10_000) / (att.crew_nominal as i128)
-        } else {
-            10_000
-        };
-        let g_bp: i128 = (x_bp * x_bp) / 10_000;
-        let train_bp: i128 = (att.training_bp.clamp(7_000, 13_000)) as i128;
-        let sup_bp: i128 = (att.supply_ratio_bp.clamp(1_500, 10_000)) as i128;
-        let rel_eff_bp: i128 =
-            (7_000 + (3_000 * (att.reliability_bp as i128)) / 10_000).clamp(7_000, 10_000);
-
-        // Effective daily firepower scaled x1000 (sub-milli) via single i128 product + RoundDiv:
-        // Max product ~ 1.2e6 * 1e4 * 1.3e4 * 1e4 * 1e4 * 1e4 = 1.56e26 << i128::MAX (~1.7e38).
-        let f_num = (att.firepower_milli as i128)
-            * g_bp
-            * train_bp
-            * sup_bp
-            * attacker_phi_bp
-            * rel_eff_bp;
-        // Divide by 10_000^5 / 1_000 = 10^17 to preserve x1000 sub-milli precision for damage_remainder!
-        let f_sub = round_div_i128(f_num, 100_000_000_000_000_000);
-        if f_sub <= 0 {
+        let readiness_bp = compute_ship_readiness_bp(att, attacker_phi_bp, battle_round);
+        if readiness_bp <= 0 {
             continue;
         }
+
+        let kin_sub = round_div_i128((att.kinetic_firepower_milli.max(0) as i128) * readiness_bp * 1_000, 10_000);
+        let thm_sub = round_div_i128((att.thermal_firepower_milli.max(0) as i128) * readiness_bp * 1_000, 10_000);
+        let mis_sub = round_div_i128(
+            round_div_i128((att.missile_firepower_milli.max(0) as i128) * readiness_bp * 1_000, 10_000)
+                * missile_leak_bp,
+            10_000,
+        );
+        if kin_sub + thm_sub + mis_sub <= 0 {
+            continue;
+        }
+
+        // Net EW Jamming against this attacker (1.6x penalty on heavily automated low-crew bridges!)
+        let raw_ew_jam = (def_ew_attack_bp - (att.ew_resist_bp as i128)).max(0);
+        let net_ew_jam = if att.automation_bp >= 3_500 {
+            round_div_i128(raw_ew_jam * 16_000, 10_000)
+        } else {
+            raw_ew_jam
+        };
 
         let weights: Vec<i128> = defenders
             .iter()
@@ -1604,28 +1799,145 @@ fn compute_side_volley_submilli(
             };
             let screen_mult_bp: i128 = if unscreened_cap { 13_000 } else { 10_000 };
 
-            let hit_bp = round_div_i128(
+            let accel_hit_bp = round_div_i128(
                 (HIT_ACCEL_REF_MILLI + ai) * 10_000,
                 (2 * HIT_ACCEL_REF_MILLI + ai + aj_eff).max(1),
-            )
-            .clamp(2_000, 9_500);
-
+            );
+            let target_ev = (def.evasion_bp as i128).clamp(0, 6_500);
             let armor_j = def.armor_milli.max(0) as i128;
             let pen_den = (pen_i + armor_j).max(1);
+            let dc_mult_bp = (10_000 - (def.damage_control_bp.min(2_500) as i128)).clamp(7_500, 10_000);
 
-            // Single i128 product + single RoundDiv per attacker-target pair!
-            // Max product ~ 1.5e9 * 2e3 * 1e4 * 1.3e4 * 1.2e6 = ~4.7e26 << i128::MAX.
-            let pair_num = f_sub * w_ij * hit_bp * screen_mult_bp * pen_i;
-            let pair_den = w_sum * 10_000 * 10_000 * pen_den;
-            let dmg_sub = round_div_i128(pair_num, pair_den);
+            let mut total_pair_sub: i128 = 0;
 
-            if dmg_sub > 0 {
-                *dmg_map.entry(def.ship_id.clone()).or_insert(0) += dmg_sub;
+            // Channel 1: Kinetic (Railgun/PD) — high armor pen, full evasion tracking penalty, vs kinetic_resist_bp
+            if kin_sub > 0 {
+                let hit_kin = (accel_hit_bp + att_cmd_aura_bp - (target_ev * 85) / 100 - net_ew_jam)
+                    .clamp(1_400, 9_500);
+                let resist_mult = 10_000 - (def.kinetic_resist_bp.min(5_500) as i128);
+                let base_d = round_div_i128(kin_sub * w_ij * hit_kin, w_sum * 10_000);
+                let pen_d = round_div_i128(base_d * pen_i, pen_den);
+                let eff_d = round_div_i128(pen_d * resist_mult, 10_000);
+                total_pair_sub += eff_d;
+            }
+
+            // Channel 2: Thermal (Laser) — ignores 65% of target evasion (corvette killer!), countered by ablative_mirror thermal_resist_bp!
+            if thm_sub > 0 {
+                let hit_thm =
+                    (accel_hit_bp + 1_300 + att_cmd_aura_bp - (target_ev * 35) / 100 - net_ew_jam)
+                        .clamp(2_200, 9_600);
+                let resist_mult = 10_000 - (def.thermal_resist_bp.min(5_500) as i128);
+                let base_d = round_div_i128(thm_sub * w_ij * hit_thm, w_sum * 10_000);
+                let pen_d = round_div_i128(base_d * pen_i, pen_den);
+                let eff_d = round_div_i128(pen_d * resist_mult, 10_000);
+                total_pair_sub += eff_d;
+            }
+
+            // Channel 3: Salvo (Missile) — already filtered by fleet PD pool; ignores 50% evasion!
+            if mis_sub > 0 {
+                let hit_mis =
+                    (accel_hit_bp + 700 + att_cmd_aura_bp - (target_ev * 50) / 100 - net_ew_jam)
+                        .clamp(1_800, 9_500);
+                let base_d = round_div_i128(mis_sub * w_ij * hit_mis, w_sum * 10_000);
+                let pen_d = round_div_i128(base_d * pen_i, pen_den);
+                total_pair_sub += pen_d;
+            }
+
+            let final_dmg = round_div_i128(
+                round_div_i128(total_pair_sub * screen_mult_bp, 10_000) * dc_mult_bp,
+                10_000,
+            );
+            if final_dmg > 0 {
+                *dmg_map.entry(def.ship_id.clone()).or_insert(0) += final_dmg;
             }
         }
     }
 
     dmg_map
+}
+
+/// Pure-integer multi-round fleet duel evaluator running the EXACT authoritative `compute_side_volley_submilli` kernel!
+/// Used for reproducible anti-dominant-meta balance verification (returns `(side_a_remaining_hp_bp, side_b_remaining_hp_bp, rounds_fought)`).
+pub fn simulate_fleet_duel_score(
+    side_a: &[FrozenShipSpecs],
+    side_b: &[FrozenShipSpecs],
+    max_rounds: u32,
+) -> (i64, i64, u32) {
+    let make_side = |specs: &[FrozenShipSpecs], prefix: &str| -> Vec<(CombatShipSnap, i64, i64)> {
+        specs
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| {
+                let inst = crate::v2::types::ShipInstance {
+                    id: format!("{prefix}_{i}"),
+                    name: format!("{prefix}_{i}"),
+                    owner: OwnerId::Polity(prefix.to_string()),
+                    blueprint_id: "sim".into(),
+                    specs: sp.clone(),
+                    hp_milli: sp.max_hp_milli,
+                    crew_assigned: sp.crew_nominal,
+                    training_bp: 10_000,
+                    remaining_dv_milli: sp.delta_v_milli,
+                    fuel_ratio_bp: 10_000,
+                    supply_ratio_bp: 10_000,
+                    location: LocationId::System("sim".into()),
+                    fleet_id: None,
+                    damage_remainder: 0,
+                    age_months: 0,
+                    origin: None,
+                };
+                (
+                    CombatShipSnap::from_ship(&inst, format!("flt_{prefix}"), FleetDoctrine::BattleLine),
+                    sp.max_hp_milli,
+                    0i64,
+                )
+            })
+            .collect()
+    };
+
+    let mut a = make_side(side_a, "a");
+    let mut b = make_side(side_b, "b");
+    let a_max: i128 = side_a.iter().map(|s| s.max_hp_milli as i128).sum::<i128>().max(1);
+    let b_max: i128 = side_b.iter().map(|s| s.max_hp_milli as i128).sum::<i128>().max(1);
+    let mut rounds = 0u32;
+
+    for r in 1..=max_rounds.max(1) {
+        let a_snaps: Vec<CombatShipSnap> = a.iter().map(|x| x.0.clone()).collect();
+        let b_snaps: Vec<CombatShipSnap> = b.iter().map(|x| x.0.clone()).collect();
+        if a_snaps.is_empty() || b_snaps.is_empty() {
+            break;
+        }
+        rounds = r;
+        let (a_phi, a_scr) = compute_theater_modifiers(&a_snaps, 24);
+        let (b_phi, b_scr) = compute_theater_modifiers(&b_snaps, 24);
+        let dmg_b = compute_side_volley_submilli(&a_snaps, &b_snaps, a_phi, b_scr, true, r);
+        let dmg_a = compute_side_volley_submilli(&b_snaps, &a_snaps, b_phi, a_scr, false, r);
+
+        for (snap, hp, rem) in &mut a {
+            if let Some(&sub) = dmg_a.get(&snap.ship_id) {
+                let tot = (*rem as i128) + sub;
+                *hp = (*hp - (tot / 1_000) as i64).max(0);
+                *rem = (tot % 1_000) as i64;
+            }
+        }
+        for (snap, hp, rem) in &mut b {
+            if let Some(&sub) = dmg_b.get(&snap.ship_id) {
+                let tot = (*rem as i128) + sub;
+                *hp = (*hp - (tot / 1_000) as i64).max(0);
+                *rem = (tot % 1_000) as i64;
+            }
+        }
+        a.retain(|x| x.1 > 0);
+        b.retain(|x| x.1 > 0);
+    }
+
+    let a_rem: i128 = a.iter().map(|x| x.1 as i128).sum();
+    let b_rem: i128 = b.iter().map(|x| x.1 as i128).sum();
+    (
+        round_div_i128(a_rem * 10_000, a_max) as i64,
+        round_div_i128(b_rem * 10_000, b_max) as i64,
+        rounds,
+    )
 }
 
 /// Adjust bilateral war score by `delta_bp` (clamped to `[-10000, 10000]`).
@@ -2167,24 +2479,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             for sid in &fleet.ship_ids {
                 if let Some(ship) = world.assets.ships.get(sid) {
                     if ship.hp_milli > 0 {
-                        entry.push(CombatShipSnap {
-                            ship_id: ship.id.clone(),
-                            fleet_id: fleet.id.clone(),
-                            doctrine: fleet.doctrine,
-                            hull_class: ship.specs.hull_class,
-                            command_size: ship.specs.hull_class.command_size(),
-                            accel_milli: ship.specs.accel_milli,
-                            armor_milli: ship.specs.armor_milli,
-                            firepower_milli: ship.specs.firepower_milli,
-                            penetration_milli: ship.specs.penetration_milli,
-                            reliability_bp: ship.specs.reliability_bp,
-                            crew_assigned: ship.crew_assigned,
-                            crew_nominal: ship.specs.crew_nominal,
-                            crew_min: ship.specs.crew_min,
-                            training_bp: ship.training_bp,
-                            fuel_ratio_bp: ship.fuel_ratio_bp,
-                            supply_ratio_bp: ship.supply_ratio_bp,
-                        });
+                        entry.push(CombatShipSnap::from_ship(ship, fleet.id.clone(), fleet.doctrine));
                     }
                 }
             }
@@ -2197,6 +2492,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         sys_id: String,
         sys_name: String,
         engagement_width: u32,
+        next_round: u32,
         attacker_fac: CombatFaction,
         defender_fac: CombatFaction,
         att_snaps: Vec<CombatShipSnap>,
@@ -2309,11 +2605,19 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             }
         };
 
+        let next_round = world
+            .battles
+            .iter()
+            .find(|b| b.id == battle_id)
+            .map(|b| b.rounds + 1)
+            .unwrap_or(1);
+
         eval_tasks.push(BattleEvalTask {
             battle_id,
             sys_id: sys_id.clone(),
             sys_name,
             engagement_width,
+            next_round,
             attacker_fac,
             defender_fac,
             att_snaps,
@@ -2335,6 +2639,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             att_phi,
             def_screened,
             true,
+            task.next_round,
         );
         let dmg_to_att = compute_side_volley_submilli(
             &task.def_snaps,
@@ -2342,6 +2647,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             def_phi,
             att_screened,
             false,
+            task.next_round,
         );
         BattleEvalResult {
             battle_id: task.battle_id.clone(),
@@ -2738,24 +3044,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             && ship.fuel_ratio_bp > 0
                             && ship.crew_assigned >= ship.specs.crew_min
                         {
-                            snaps.push(CombatShipSnap {
-                                ship_id: ship.id.clone(),
-                                fleet_id: flt.id.clone(),
-                                doctrine: flt.doctrine,
-                                hull_class: ship.specs.hull_class,
-                                command_size: ship.specs.hull_class.command_size(),
-                                accel_milli: ship.specs.accel_milli,
-                                armor_milli: ship.specs.armor_milli,
-                                firepower_milli: ship.specs.firepower_milli,
-                                penetration_milli: ship.specs.penetration_milli,
-                                reliability_bp: ship.specs.reliability_bp,
-                                crew_assigned: ship.crew_assigned,
-                                crew_nominal: ship.specs.crew_nominal,
-                                crew_min: ship.specs.crew_min,
-                                training_bp: ship.training_bp,
-                                fuel_ratio_bp: ship.fuel_ratio_bp,
-                                supply_ratio_bp: ship.supply_ratio_bp,
-                            });
+                            snaps.push(CombatShipSnap::from_ship(ship, flt.id.clone(), flt.doctrine));
                         }
                     }
                 }
@@ -2785,21 +3074,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let (phi_bp, _) = compute_theater_modifiers(&att_snaps, width);
                 let mut total_sb_dmg: i64 = 0;
                 for att in &att_snaps {
-                    let x_bp: i128 = if att.crew_nominal > 0 {
-                        ((att.crew_assigned.min(att.crew_nominal) as i128) * 10_000)
-                            / (att.crew_nominal as i128)
-                    } else {
-                        10_000
-                    };
-                    let g_bp = (x_bp * x_bp) / 10_000;
-                    let train_bp = att.training_bp.clamp(7_000, 13_000) as i128;
-                    let sup_bp = att.supply_ratio_bp.clamp(1_500, 10_000) as i128;
-                    let rel_bp =
-                        (7_000 + (3_000 * att.reliability_bp as i128) / 10_000).clamp(7_000, 10_000);
-                    let f_milli = round_div_i128(
-                        (att.firepower_milli as i128) * g_bp * train_bp * sup_bp * phi_bp * rel_bp,
-                        100_000_000_000_000_000_000,
-                    );
+                    // M4: Share exact readiness + sustained_duty_bp kernel with fleet combat!
+                    let readiness_bp = compute_ship_readiness_bp(att, phi_bp, 3);
+                    let f_milli = round_div_i128((att.firepower_milli as i128) * readiness_bp, 10_000);
                     let pen_i = att.penetration_milli.max(1) as i128;
                     let sb_dmg = round_div_i128(
                         f_milli * STARBASE_HIT_BP * pen_i,
@@ -3118,6 +3395,7 @@ mod tests {
             fleet_id: Some(fleet_id.into()),
             damage_remainder: 0,
             age_months: 0,
+            origin: None,
         };
         world.assets.register_ship(ship).unwrap();
         let pol = world.polities.get_mut(polity).unwrap();
@@ -3235,7 +3513,21 @@ mod tests {
             accel_milli: 5_000,
             armor_milli: 100_000,
             firepower_milli: 200_000,
+            kinetic_firepower_milli: 200_000,
+            thermal_firepower_milli: 0,
+            missile_firepower_milli: 0,
+            pd_intercept_milli: 0,
             penetration_milli: 150_000,
+            kinetic_resist_bp: 0,
+            thermal_resist_bp: 0,
+            evasion_bp: 0,
+            ew_power_bp: 0,
+            ew_resist_bp: 1_000,
+            damage_control_bp: 0,
+            fleet_cmd_bp: 0,
+            burst_rounds: 0,
+            sustained_duty_bp: 10_000,
+            automation_bp: 0,
             reliability_bp: 9_200,
             crew_assigned: hull.base_crew_nominal(),
             crew_nominal: hull.base_crew_nominal(),
@@ -3258,8 +3550,8 @@ mod tests {
         // Verify unscreened capital takes strictly more damage than screened capital!
         let att = vec![snap("att", HullClass::Corvette)];
         let def_cap = vec![snap("cap", HullClass::Cruiser)];
-        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true);
-        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true);
+        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true, 1);
+        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true, 1);
         assert!(dmg_unscreened["cap"] > dmg_screened["cap"]);
 
         // Now run live battle in sys_1: strong emp_0 fleet defeats 1 emp_1 corvette and captures starbase!

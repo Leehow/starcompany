@@ -1,0 +1,38 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-23T18:32:55.018104+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/.worktrees/corp-v2/docs/design/corp-v23-workshops-jit/tri-party/01_draft_codex.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/.worktrees/corp-v2/crates/sc-core/src/v2/types.rs:L1430-L1715",
+        "/Users/haoli/leehow/code2/star/.worktrees/corp-v2/crates/sc-core/src/v2/corp_industry.rs:L90-L260",
+        "/Users/haoli/leehow/code2/star/.worktrees/corp-v2/crates/sc-core/src/v2/military.rs:L420-L620"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 110.71,
+      "output_bytes": 15646,
+      "stderr_tail": "随机订单状态转换零账本违规；重复确认零重复扣款；所有失效报价零副作用；中巨舰分别至少 90/360 天总装 |\n| Phase 2→3 | 多轴战斗、AI、完整 Web、视觉资产及平衡 | 至少六任务场景无共同最优配置；标准小舰第十一艘工时较首艘下降至少 20%；连续技术更新场景验证不同 Block 共存 |\n\n美术清单为 `web/assets/workshop_{propulsion,power,structures,habitat,electronics,thermal,ordnance}.jpg` 与 `yard_{slipway,drydock,megadock}.jpg`，共十幅独立工业场景。Web 设置科研、设计、生产、工程四个主入口，报价确认使用统一侧栏。\n\n最终门禁为 `cargo test --workspace` 全绿，120 月 AI 至少五个固定种子无死锁、负余额或隐藏字段泄露，运行时间较同机基线增加不超过 25%。`sc-cli` 与浏览器分别完成一次小舰批产、一次巨舰跨代改型、一次禁运重新报价，并核对订单、余额、规格和交付日完全一致。\n\n**首版成功标准是玩家愿意主动保留成熟的小舰生产线，同时期待下一艘旗舰采用刚刚完成认证的新技术。** 这两种相反的合理选择同时成立，才说明科研、设计与工业已经形成真正的策略闭环。\ntokens used\n29,694\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-23T18:38:31.628151+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/.worktrees/corp-v2/docs/design/corp-v23-workshops-jit/tri-party/05_review_codex.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 174.37,
+      "output_bytes": 13076,
+      "stderr_tail": "史命令。\n\n**验收路线完全缺失。** 建议设置三个不可跳过的阶段。\n\n- **Phase 1**　交易与迁移。覆盖补贴耗尽、封锁、重复确认、断点恢复、取消及征用违约，失败订单零业务副作用，每次命令和月结通过 I1–I4。\n- **Phase 2**　生产与合同。重写 `ai.rs:307、961` 的补仓决策及旧交易测试。90 天 E2E 必须断言目标巡洋舰和指定合同批次完成，保留 24 个月公开视图经营闭环及 120 个月稳定性测试，增加非零生产和履约断言。\n- **Phase 3**　战斗、血统与界面。完成多场景反支配回归、十张美术、schema 往返、`cargo test --workspace`、release 构建及同房间 CLI 操作与浏览器实时同步实机验收。\n\n## 五、最值得保护的核心设计 Top 3\n\n1. **开工冻结、下一舰改型。** 保留每艘舰的技术历史，使科研进步自然进入舰队。\n2. **七个专业车间与三级总装厂。** 让组件制造能力、整舰产能和资本投入形成真正不同的战略选择。\n3. **订单驱动的 JIT 与禁止自由囤货。** 保留领主关税、矿权、运输和战争封锁的经济影响，同时把公司的主要决策集中在工程设计与生产组织。\n\n**实施裁决：六项 BLOCKER 全部关闭，并补齐阶段验收契约后，方可批准核心实施。**\ntokens used\n67,646\n",
+      "attempts": 1
+    }
+  ]
+}
