@@ -11,6 +11,8 @@ use crate::economy;
 use crate::hooks::{CoreError, EffectCommand, EventCardDraft, ScriptHooks, SurveyTriggerCtx};
 use crate::milli::Milli;
 use crate::rng::DeterministicRng;
+use crate::ship_company;
+use crate::ship_design::{check_contract_acceptance, evaluate_blueprint};
 use crate::state::{
     Action, ActiveRdProject, AiDecision, BuildOrder, EconomyLedger, EventCard, EventHistoryEntry,
     EventsState, FleetState, HomeworldState, IndustryState, LegalAction, MarketQuote, PendingOrder,
@@ -32,6 +34,20 @@ pub fn new_game(
     rules: &GameRules,
     hooks: &dyn ScriptHooks,
     preset_id: &str,
+) -> Result<WorldState, CoreError> {
+    let default_pack = rules
+        .world_packs
+        .first()
+        .map(|w| w.id.as_str())
+        .unwrap_or("frontier_trade");
+    new_game_with_world_pack(rules, hooks, preset_id, default_pack)
+}
+
+pub fn new_game_with_world_pack(
+    rules: &GameRules,
+    hooks: &dyn ScriptHooks,
+    preset_id: &str,
+    world_pack_id: &str,
 ) -> Result<WorldState, CoreError> {
     let preset = rules
         .preset(preset_id)
@@ -67,6 +83,7 @@ pub fn new_game(
     let save_id = Uuid::new_v4().simple().to_string();
     let seed = Uuid::new_v4().simple().to_string();
     let start_date = WorldState::format_date(rules.defines.start_year, 0);
+    let ship_company = ship_company::initial_state(rules, world_pack_id, &start_date, &seed)?;
 
     let mut state = WorldState {
         save_id,
@@ -128,6 +145,7 @@ pub fn new_game(
             vars: BTreeMap::new(),
             instance_sequence: 0,
         },
+        ship_company,
         strategy: "balanced".into(),
         ai_profile: preset.default_ai_profile.clone(),
         tasks: Vec::new(),
@@ -719,6 +737,50 @@ fn apply_atomic(
             task.status = "cancelled".into();
             task.outcome = "已撤销".into();
         }
+        Action::SwitchWorldPack { world_pack_id } => {
+            ship_company::switch_world_pack(state, rules, world_pack_id)?;
+        }
+        Action::ProduceIndustrialGood { good_id, quantity } => {
+            ship_company::produce_industrial_good(state, rules, good_id, *quantity)?;
+            record_order(state, "manufacture", format!("加工工业品 {good_id} × {quantity}"), &before);
+        }
+        Action::ProduceShipPart {
+            part_id,
+            process_id,
+            quantity,
+        } => {
+            ship_company::produce_ship_part(state, rules, part_id, process_id, *quantity)?;
+            record_order(
+                state,
+                "manufacture",
+                format!("制造部件 {part_id}({process_id}) × {quantity}"),
+                &before,
+            );
+        }
+        Action::SaveBlueprint { blueprint } => {
+            ship_company::save_blueprint(state, rules, blueprint.clone())?;
+        }
+        Action::AcceptContract { contract_id } => {
+            ship_company::accept_contract(state, contract_id)?;
+        }
+        Action::StartShipyardBuild {
+            blueprint_id,
+            contract_id,
+            auto_procure,
+        } => {
+            ship_company::start_shipyard_build(
+                state,
+                rules,
+                blueprint_id,
+                contract_id.as_deref(),
+                *auto_procure,
+            )?;
+            record_order(state, "shipyard", format!("船坞排产 {blueprint_id}"), &before);
+        }
+        Action::RegisterPatent { process_id } => {
+            ship_company::register_patent(state, rules, process_id)?;
+            record_order(state, "patent", format!("登记工艺专利 {process_id}"), &before);
+        }
         Action::Advance { .. } => {
             return Err(CoreError::InvalidAction("Advance 应由主循环调度".into()));
         }
@@ -1059,6 +1121,9 @@ fn advance_single_month(
         }
     }
 
+    // 5.5. Ship company builds, contract deliveries, patents, NPC competitors & market clearing.
+    ship_company::advance_month(state, rules, hooks, notes)?;
+
     // 6. Lua monthly events & survey anomalies.
     let mut month_rng = DeterministicRng::from_label(&state.seed, &format!("month:{}", state.months_elapsed));
     let month_roll = month_rng.randrange(1000);
@@ -1395,6 +1460,122 @@ pub fn enumerate_legal_actions(state: &WorldState, rules: &GameRules) -> Vec<Leg
             label: "启动深空小行星调查队".into(),
             meta: json!({ "remaining": total_asteroids - state.survey.targets.len() }),
         });
+    }
+
+    // Ship-company legal actions: accept contracts solvable by current blueprints, start shipyard builds, file patents.
+    let bp_reports: Vec<_> = state
+        .ship_company
+        .blueprints
+        .iter()
+        .map(|bp| {
+            let rep = evaluate_blueprint(
+                rules,
+                bp,
+                Some(&state.rd.completed),
+                Some(&state.ship_company.market_prices),
+            );
+            (bp, rep)
+        })
+        .collect();
+
+    if state.ship_company.contracts_active.len() < 2 {
+        for ctr in &state.ship_company.contracts_available {
+            let compatible = bp_reports
+                .iter()
+                .any(|(_, rep)| check_contract_acceptance(rep, &ctr.requirements).passed);
+            if compatible {
+                list.push(LegalAction {
+                    action: Action::AcceptContract {
+                        contract_id: ctr.id.clone(),
+                    },
+                    category: "accept_contract".into(),
+                    label: format!("承接造船订单：{}（报酬 {:.0}）", ctr.title, ctr.reward_trade),
+                    meta: json!({
+                        "contract_id": ctr.id,
+                        "role": ctr.role,
+                        "reward_trade": ctr.reward_trade,
+                        "deadline": ctr.months_remaining,
+                    }),
+                });
+            }
+        }
+    }
+
+    if state.ship_company.shipyard_builds.len() < 2 {
+        for ctr in &state.ship_company.contracts_active {
+            if state
+                .ship_company
+                .shipyard_builds
+                .iter()
+                .any(|b| b.contract_id.as_deref() == Some(ctr.id.as_str()))
+            {
+                continue;
+            }
+            if let Some((bp, rep)) = bp_reports
+                .iter()
+                .filter(|(_, rep)| check_contract_acceptance(rep, &ctr.requirements).passed)
+                .min_by(|(_, a), (_, b)| {
+                    a.estimated_material_cost
+                        .partial_cmp(&b.estimated_material_cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                let trade_have = state
+                    .resources
+                    .get("trade")
+                    .map(|m| m.to_f64())
+                    .unwrap_or(0.0);
+                if trade_have >= rep.estimated_material_cost * 0.6 {
+                    list.push(LegalAction {
+                        action: Action::StartShipyardBuild {
+                            blueprint_id: bp.id.clone(),
+                            contract_id: Some(ctr.id.clone()),
+                            auto_procure: true,
+                        },
+                        category: "start_shipyard_build".into(),
+                        label: format!("船坞排产：{} → {}", bp.name, ctr.title),
+                        meta: json!({
+                            "blueprint_id": bp.id,
+                            "contract_id": ctr.id,
+                            "reward_trade": ctr.reward_trade,
+                            "estimated_cost": rep.estimated_material_cost,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    let trade_have = state
+        .resources
+        .get("trade")
+        .map(|m| m.to_f64())
+        .unwrap_or(0.0);
+    if trade_have >= 120.0 {
+        for proc in &rules.manufacturing.processes {
+            let unlocked = proc
+                .prerequisite_rd
+                .as_ref()
+                .is_none_or(|pre| state.rd.completed.contains(pre));
+            let already_patented = state
+                .ship_company
+                .patents
+                .iter()
+                .any(|p| p.process_id == proc.id);
+            if proc.patentable && unlocked && !already_patented {
+                list.push(LegalAction {
+                    action: Action::RegisterPatent {
+                        process_id: proc.id.clone(),
+                    },
+                    category: "register_patent".into(),
+                    label: format!("登记工艺专利：{}", proc.name),
+                    meta: json!({
+                        "process_id": proc.id,
+                        "royalty_per_month": proc.royalty_per_month,
+                    }),
+                });
+            }
+        }
     }
 
     list

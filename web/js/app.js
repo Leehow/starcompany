@@ -1,5 +1,6 @@
 import { rpc, runtimeMode } from './transport.js';
 import { mountStarMap } from './map.js';
+import { createShipCompanyController } from './ship_company.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -25,6 +26,7 @@ let aiLogs = [];
 let currentTab = 'lobby';
 let mapCtrl = null;
 let busy = false;
+let shipCtrl = null;
 
 function node(tag, text, cls) {
   const el = document.createElement(tag);
@@ -83,7 +85,7 @@ function selectTab(tab) {
   $('gameHeader').hidden = !inGame || tab === 'lobby';
   $('pendingEventBanner').hidden = !inGame || tab === 'lobby' || !(state?.events?.pending?.length);
 
-  for (const id of ['lobby', 'overview', 'rd', 'economy', 'industry', 'map', 'tasks', 'events']) {
+  for (const id of ['lobby', 'overview', 'contracts', 'design', 'manufacturing', 'rd', 'economy', 'industry', 'map', 'tasks', 'events']) {
     $(`view-${id}`).hidden = id !== tab;
   }
   document.querySelectorAll('[data-tab]').forEach((b) => {
@@ -104,7 +106,7 @@ function renderSystemBadges() {
   $('runtimeBadge').textContent = runtimeMode() === 'tauri' ? 'Tauri 2 桌面端' : 'Web 网页端';
   if (!sysInfo) return;
   $('scriptBadge').textContent = `Lua r${sysInfo.scripts.revision} (${sysInfo.scripts.loaded_files.length} 脚本)`;
-  $('baselineNote').textContent = `数据基底：${sysInfo.stellaris_baseline}（结构化 JSON 内置） · 研发体系：项目制 R&D · AI：传统确定性效用评分`;
+  $('baselineNote').textContent = `数据基底：${sysInfo.stellaris_baseline} · 四层星际工业 + 可解耦世界包 · 研发体系：项目制 R&D · 传统效用 AI`;
   $('luaFilesInfo').textContent = `已加载：${sysInfo.scripts.loaded_files.join('、')}`;
 }
 
@@ -114,6 +116,12 @@ function renderLobby() {
   select.replaceChildren(...rules.presets.map((p) => new Option(`${p.company_name}（${p.homeworld_name}）`, p.id)));
   if (rules.presets.some((p) => p.id === prev)) select.value = prev;
   updatePresetDesc();
+
+  const wpSel = $('worldPackSelect');
+  const prevWp = wpSel.value;
+  wpSel.replaceChildren(...rules.world_packs.map((w) => new Option(w.name, w.id)));
+  if (rules.world_packs.some((w) => w.id === prevWp)) wpSel.value = prevWp;
+  updateWorldPackDesc();
 
   const host = $('savesList');
   host.replaceChildren();
@@ -151,6 +159,12 @@ function updatePresetDesc() {
   $('presetDesc').textContent = `${p.tagline} 总部星球：${p.homeworld_name}（${p.planet_class}），初始研发团队 ${p.initial_team_capacity} 支，默认 AI 档案：${p.default_ai_profile}。`;
 }
 
+function updateWorldPackDesc() {
+  const w = rules.world_packs.find((x) => x.id === $('worldPackSelect').value);
+  if (!w) return;
+  $('worldPackDesc').textContent = `${w.tagline}（战争驱动 ${(w.war_intensity * 100).toFixed(0)}%）`;
+}
+
 function renderAll() {
   const inGame = Boolean(state);
   $('checkpointBtn').disabled = !inGame;
@@ -158,8 +172,9 @@ function renderAll() {
   $('aiIdleHint').hidden = inGame;
   if (!state) return;
 
+  const packName = rules?.world_packs?.find((w) => w.id === state.ship_company?.world_pack_id)?.name || state.ship_company?.world_pack_id || '';
   $('companyTitle').textContent = state.company_name;
-  $('companyMeta').textContent = `总部星球：${state.homeworld.name}（${state.homeworld.planet_class}）· 人口 ${state.homeworld.population} · 存档 ${state.save_id.slice(0, 8)}${
+  $('companyMeta').textContent = `世界包：${packName} · 总部星球：${state.homeworld.name}（${state.homeworld.planet_class}）· 人口 ${state.homeworld.population} · 存档 ${state.save_id.slice(0, 8)}${
     state.save_kind === 'manual' ? '（只读快照，下次操作将自动分支）' : ''
   }`;
   $('gameDate').textContent = state.date;
@@ -173,6 +188,7 @@ function renderAll() {
   renderIndustry();
   renderTasks();
   renderEventsTab();
+  shipCtrl?.renderAll();
   renderAiHistory();
   if (currentTab === 'map' && mapCtrl) mapCtrl.update(state);
 }
@@ -709,11 +725,12 @@ async function refreshSaves() {
 async function loadSave(saveId) {
   const res = await rpc('saves.load', { save_id: saveId });
   state = res.state;
+  shipCtrl?.resetDraft();
   const logRes = await rpc('ai.decisions', { save_id: state.save_id, limit: 15 });
   aiLogs = logRes.decisions || [];
   renderAiDecision(state.last_ai_decision);
   renderAll();
-  selectTab('overview');
+  selectTab('contracts');
   await loadLedgers();
 }
 
@@ -742,18 +759,23 @@ function bindEvents() {
   };
 
   $('presetSelect').onchange = updatePresetDesc;
+  $('worldPackSelect').onchange = updateWorldPackDesc;
   $('refreshSavesBtn').onclick = () => runBusy(refreshSaves);
 
   $('newGameBtn').onclick = () =>
     runBusy(async () => {
-      const res = await rpc('saves.new', { preset_id: $('presetSelect').value });
+      const res = await rpc('saves.new', {
+        preset_id: $('presetSelect').value,
+        world_pack_id: $('worldPackSelect').value,
+      });
       state = res.state;
+      shipCtrl?.resetDraft();
       aiLogs = [];
       ledgers = [];
       await refreshSaves();
       renderAiDecision(null);
       renderAll();
-      selectTab('overview');
+      selectTab('contracts');
       showBanner('info', `已创立「${state.company_name}」`);
     });
 
@@ -864,7 +886,15 @@ function bindEvents() {
 }
 
 async function boot() {
+  shipCtrl = createShipCompanyController({
+    getRules: () => rules,
+    getState: () => state,
+    doAct: act,
+    runBusy,
+    showBanner,
+  });
   bindEvents();
+  shipCtrl.bind();
   await runBusy(async () => {
     const [info, cat, saveRes] = await Promise.all([
       rpc('system.info'),

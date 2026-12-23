@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sc_core::{
-    apply_action, enumerate_legal_actions, new_game, preview_ai, refresh, Action, AiDecision,
-    CoreError, AI_PROFILES, STRATEGY_PROFILES,
+    apply_action, check_contract_acceptance, enumerate_legal_actions, evaluate_blueprint,
+    new_game_with_world_pack, preview_ai, refresh, Action, AiDecision, CoreError, ShipBlueprint,
+    AI_PROFILES, STRATEGY_PROFILES,
 };
 use sc_data::{DataError, GameRules};
 use sc_script::{LuaEngine, ScriptHostError};
@@ -87,6 +88,30 @@ struct SaveIdArg {
 #[derive(Debug, Deserialize)]
 struct NewSaveArg {
     preset_id: String,
+    #[serde(default)]
+    world_pack_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShipEvaluateArg {
+    save_id: Option<String>,
+    blueprint: ShipBlueprint,
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchmarkArg {
+    #[serde(default = "default_world_pack")]
+    world_pack_id: String,
+    #[serde(default = "default_benchmark_months")]
+    months: u32,
+}
+
+fn default_world_pack() -> String {
+    "frontier_trade".into()
+}
+
+fn default_benchmark_months() -> u32 {
+    120
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,11 +225,99 @@ impl AppService {
             }
             "saves.new" => {
                 let arg: NewSaveArg = parse_params(params)?;
+                let pack_id = arg.world_pack_id.as_deref().unwrap_or("frontier_trade");
                 let lua = self.lua.lock().unwrap();
-                let state = new_game(&self.rules, &*lua, &arg.preset_id)?;
+                let state = new_game_with_world_pack(&self.rules, &*lua, &arg.preset_id, pack_id)?;
                 let mut storage = self.storage.lock().unwrap();
                 storage.create_save(&state)?;
                 Ok(json!({ "state": state }))
+            }
+            "ship.evaluate" => {
+                let arg: ShipEvaluateArg = parse_params(params)?;
+                let (unlocked_rd, prices, contracts) = if let Some(ref sid) = arg.save_id {
+                    let storage = self.storage.lock().unwrap();
+                    let state = storage.load_save(sid)?;
+                    let mut ctrs = state.ship_company.contracts_available.clone();
+                    ctrs.extend(state.ship_company.contracts_active.clone());
+                    (
+                        Some(state.rd.completed),
+                        Some(state.ship_company.market_prices),
+                        ctrs,
+                    )
+                } else {
+                    (None, None, Vec::new())
+                };
+                let report = evaluate_blueprint(
+                    &self.rules,
+                    &arg.blueprint,
+                    unlocked_rd.as_deref(),
+                    prices.as_ref(),
+                );
+                let mut contract_checks = serde_json::Map::new();
+                for c in &contracts {
+                    let check = check_contract_acceptance(&report, &c.requirements);
+                    contract_checks.insert(c.id.clone(), serde_json::to_value(check).unwrap());
+                }
+                Ok(json!({
+                    "report": report,
+                    "contract_checks": contract_checks,
+                }))
+            }
+            "sim.headless_benchmark" => {
+                let arg: BenchmarkArg = parse_params(params)?;
+                if arg.months == 0 || arg.months > 240 {
+                    return Err(AppError::BadRequest("无头跑测月数须在 1~240 之间".into()));
+                }
+                let lua = self.lua.lock().unwrap();
+                let preset_id = self.rules.presets[0].id.clone();
+                let mut state = new_game_with_world_pack(
+                    &self.rules,
+                    &*lua,
+                    &preset_id,
+                    &arg.world_pack_id,
+                )?;
+                for _ in 0..arg.months {
+                    if !state.events.pending.is_empty() {
+                        let card = state.events.pending[0].clone();
+                        let opt = card.options[0].id.clone();
+                        state = apply_action(
+                            &state,
+                            &self.rules,
+                            &*lua,
+                            &Action::ResolveEvent {
+                                instance_id: card.instance_id,
+                                option_id: opt,
+                            },
+                        )?
+                        .state;
+                    }
+                    state = apply_action(
+                        &state,
+                        &self.rules,
+                        &*lua,
+                        &Action::Advance { months: 1 },
+                    )?
+                    .state;
+                }
+                let prices = &state.ship_company.market_history;
+                let min_idx = prices
+                    .iter()
+                    .map(|s| s.avg_price_index)
+                    .fold(f64::INFINITY, f64::min);
+                let max_idx = prices
+                    .iter()
+                    .map(|s| s.avg_price_index)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                Ok(json!({
+                    "world_pack_id": state.ship_company.world_pack_id,
+                    "months_simulated": state.months_elapsed,
+                    "final_date": state.date,
+                    "price_index_range": { "min": min_idx, "max": max_idx },
+                    "final_market_prices": state.ship_company.market_prices,
+                    "npc_companies": state.ship_company.npc_companies,
+                    "patents": state.ship_company.patents,
+                    "market_history_tail": prices.iter().rev().take(12).cloned().collect::<Vec<_>>(),
+                }))
             }
             "saves.load" => {
                 let arg: SaveIdArg = parse_params(params)?;

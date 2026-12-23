@@ -245,6 +245,35 @@ local function score_candidate(state, cand, profile, weights)
     return score, factors
   end
 
+  -- 8. 飞船公司闭环：接单、船坞排产与工艺专利注册
+  if cat == "start_shipyard_build" then
+    local reward = meta.reward_trade or 300
+    local cost = meta.estimated_cost or 150
+    local margin = reward - cost
+    score = add_factor(factors, score, 64.0 * weights.industry, "活跃订单立即排产交付变现")
+    if margin > 120 then
+      score = add_factor(factors, score, 22.0, string.format("预计毛利 %.0f 贸易信用", margin))
+    end
+    return score, factors
+  end
+
+  if cat == "accept_contract" then
+    local reward = meta.reward_trade or 300
+    score = add_factor(factors, score, 52.0 * weights.industry, string.format("承接可交付订单（报酬 %.0f）", reward))
+    if meta.role == "warship" and profile == "industrial" then
+      score = add_factor(factors, score, 16.0, "重工路线偏爱高溢价战船订单")
+    elseif meta.role == "transport" and profile == "balanced" then
+      score = add_factor(factors, score, 12.0, "均衡路线稳健承接货运订单")
+    end
+    return score, factors
+  end
+
+  if cat == "register_patent" then
+    local royalty = meta.royalty_per_month or 18
+    score = add_factor(factors, score, 58.0 * weights.rd_start, string.format("抢注工艺专利赚取 %.0f/月版税", royalty))
+    return score, factors
+  end
+
   return score, factors
 end
 

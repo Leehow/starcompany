@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value, VmState};
 use sc_core::{
-    AiDecision, CoreError, EventCard, EventCardDraft, EventResolution, LegalAction, ScriptHooks,
-    ScriptModifiers, SurveyTriggerCtx, WorldState,
+    AiDecision, CoreError, EventCard, EventCardDraft, EventResolution, LegalAction,
+    NpcMonthInstruction, ScriptHooks, ScriptModifiers, SurveyTriggerCtx, WorldMarketAdjustment,
+    WorldState,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -165,6 +166,8 @@ impl LuaRuntime {
             "on_month_tick",
             "resolve_event_choice",
             "choose_ai_action",
+            "simulate_npc_month",
+            "evaluate_world_market",
         ] {
             let _: Function = module.get(hook_name).map_err(|_| {
                 ScriptHostError::Lua(format!("scripts/main.lua 缺少必需导出函数 `{hook_name}`"))
@@ -346,6 +349,45 @@ impl ScriptHooks for LuaEngine {
                 "state": state,
                 "candidates": candidates,
                 "profile": profile,
+            }),
+        )
+    }
+
+    fn simulate_npc_month(
+        &self,
+        state: &WorldState,
+        rules: &sc_data::GameRules,
+    ) -> Result<Vec<NpcMonthInstruction>, CoreError> {
+        let pack = rules.world_pack(&state.ship_company.world_pack_id);
+        self.runtime.call_hook(
+            "simulate_npc_month",
+            serde_json::json!({
+                "date": state.date,
+                "months_elapsed": state.months_elapsed,
+                "world_pack": pack,
+                "npc_companies": state.ship_company.npc_companies,
+                "contracts_available": state.ship_company.contracts_available,
+                "patents": state.ship_company.patents,
+                "market_prices": state.ship_company.market_prices,
+            }),
+        )
+    }
+
+    fn evaluate_world_market(
+        &self,
+        state: &WorldState,
+        rules: &sc_data::GameRules,
+    ) -> Result<WorldMarketAdjustment, CoreError> {
+        let pack = rules.world_pack(&state.ship_company.world_pack_id);
+        self.runtime.call_hook(
+            "evaluate_world_market",
+            serde_json::json!({
+                "date": state.date,
+                "months_elapsed": state.months_elapsed,
+                "world_pack": pack,
+                "market_prices": state.ship_company.market_prices,
+                "open_contracts": state.ship_company.contracts_available.len(),
+                "active_builds": state.ship_company.shipyard_builds.len(),
             }),
         )
     }

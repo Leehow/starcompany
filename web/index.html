@@ -35,7 +35,12 @@
       <button type="button" data-tab="overview" disabled>公司总览</button>
       <button type="button" data-tab="map" disabled>星图拓扑</button>
 
-      <div class="rail-group">核心业务</div>
+      <div class="rail-group">飞船公司</div>
+      <button type="button" data-tab="contracts" disabled>订单与竞争</button>
+      <button type="button" data-tab="design" disabled>飞船设计院</button>
+      <button type="button" data-tab="manufacturing" disabled>四层制造与专利</button>
+
+      <div class="rail-group">基地与研发</div>
       <button type="button" data-tab="rd" disabled>项目制研发</button>
       <button type="button" data-tab="economy" disabled>经济与账本</button>
       <button type="button" data-tab="industry" disabled>基建与舰队</button>
@@ -60,6 +65,10 @@
               <select id="presetSelect"></select>
             </label>
             <p id="presetDesc"></p>
+            <label style="margin-top:8px">选择世界包（决定技术准入、资源稀缺度与飞船验收标准）
+              <select id="worldPackSelect"></select>
+            </label>
+            <p id="worldPackDesc"></p>
             <div class="controls" style="margin-top:10px">
               <button type="button" class="primary" id="newGameBtn">创立公司并开局</button>
             </div>
@@ -280,6 +289,136 @@
         <article class="card">
           <h2>已处理事件记录</h2>
           <div id="eventHistoryList"></div>
+        </article>
+      </section>
+
+      <!-- 订单大厅与星区竞争 -->
+      <section id="view-contracts" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>世界包规则与星区价格指数</h2>
+              <small id="activeWorldPackDesc"></small>
+            </div>
+            <div class="controls">
+              <select id="activeWorldPackSelect" aria-label="切换世界包"></select>
+              <button type="button" id="switchWorldPackBtn">切换世界包</button>
+            </div>
+          </div>
+          <div id="regionalPriceStrip" style="margin-top:8px"></div>
+        </article>
+
+        <article class="card">
+          <h2>船坞多阶段建造队列（备料 → 龙骨 → 动力热控 → 试航验收）</h2>
+          <div id="shipyardBuildsList"></div>
+        </article>
+
+        <div class="grid-2">
+          <article class="card">
+            <h2>已承接订单（指派蓝图入坞）</h2>
+            <div id="activeContractsList"></div>
+          </article>
+          <article class="card">
+            <h2>星区公开订单板（矿业 / 运输 / 军工）</h2>
+            <div id="openContractsList"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <h2>客户派系与政军关系</h2>
+          <div class="grid-3" id="factionsList"></div>
+        </article>
+
+        <article class="card">
+          <div class="row">
+            <h2>星区 NPC 竞争公司格局 &amp; 10 年稳态检验</h2>
+            <button type="button" class="primary" id="runBenchmarkBtn">一键无头跑 10 年 (120 月)</button>
+          </div>
+          <div class="table-wrap" style="margin-top:8px">
+            <table>
+              <thead><tr><th>竞争公司 (策略)</th><th>现金</th><th>净资产</th><th>累计交付 (矿/货/战)</th><th>专利 / 版税收入</th><th>最新动态</th></tr></thead>
+              <tbody id="npcCompetitorsBody"></tbody>
+            </table>
+          </div>
+          <h3>10 年无头跑测报告</h3>
+          <div id="benchmarkOutput"></div>
+        </article>
+      </section>
+
+      <!-- 模块化飞船设计院 -->
+      <section id="view-design" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>模块化飞船设计院</h2>
+              <small>空间分区（尾推 / 外壁散热与装甲 / 内舱 / 武器挂架）、能源、热控与质量航程强耦合校验。</small>
+            </div>
+            <div class="controls">
+              <button type="button" class="primary" id="saveBlueprintBtn">保存蓝图</button>
+              <button type="button" id="buildPrototypeBtn">原型机入坞试航</button>
+            </div>
+          </div>
+          <div class="controls" style="margin-top:10px">
+            <label>载入蓝图
+              <select id="designerBlueprintSelect"></select>
+            </label>
+            <label>船体骨架
+              <select id="designerHullSelect"></select>
+            </label>
+            <label>蓝图名称
+              <input id="designerNameInput" type="text" style="width:14rem" maxlength="60">
+            </label>
+          </div>
+        </article>
+        <div class="grid-2">
+          <article class="card">
+            <h2>结构槽位与制造工艺配置</h2>
+            <div id="designerSlots"></div>
+          </article>
+          <article class="card">
+            <h2>实时物理校验 &amp; 订单验收对照</h2>
+            <div id="designerEval"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 四层工业制造与专利授权 -->
+      <section id="view-manufacturing" hidden>
+        <article class="card">
+          <div class="row">
+            <div>
+              <h2>四层工业经济：基础原料 → 工业品 → 工艺零部件 → 飞船</h2>
+              <small>公司间核心差异来自中层制造工艺（质量 / 推力效率 / 产热 / 成本 / 可靠性），无需堆砌基础原料。</small>
+            </div>
+            <span class="badge" id="factoryLaborBadge"></span>
+          </div>
+        </article>
+        <div class="grid-2">
+          <article class="card">
+            <h2>Layer 1 · 中层工业品加工</h2>
+            <div id="layer1GoodsList"></div>
+          </article>
+          <article class="card">
+            <h2>Layer 2 · 工艺零部件排产与库存</h2>
+            <form id="mfgPartForm" class="controls">
+              <label>零部件
+                <select id="mfgPartSelect"></select>
+              </label>
+              <label>制造工艺配方
+                <select id="mfgProcessSelect"></select>
+              </label>
+              <label>数量
+                <input id="mfgPartQty" type="number" min="1" max="50" value="2">
+              </label>
+              <button type="submit" class="primary">排产入库</button>
+            </form>
+            <h3>当前零部件批次库存（部件@工艺）</h3>
+            <div id="layer2PartsInv"></div>
+          </article>
+        </div>
+        <article class="card">
+          <h2>工艺专利登记与对外授权版税</h2>
+          <div id="patentsPanel"></div>
         </article>
       </section>
     </section>

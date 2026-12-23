@@ -1,0 +1,160 @@
+{
+  "industrial_goods": [
+    {
+      "id": "composites",
+      "name": "轻量化复合材料",
+      "layer": 1,
+      "base_price": 6,
+      "inputs": { "minerals": 4, "energy": 2 },
+      "labor_hours": 4,
+      "description": "由基础矿物与高能烧结制成的中层结构材料，支撑轻量化船体与货舱。"
+    },
+    {
+      "id": "superconductors",
+      "name": "超导电磁材料",
+      "layer": 1,
+      "base_price": 10,
+      "inputs": { "minerals": 3, "alloys": 2, "energy": 4 },
+      "labor_hours": 6,
+      "description": "供反应堆、高比冲推进器与航电控制系统使用的精密中层材料。"
+    },
+    {
+      "id": "armor_plate",
+      "name": "复合装甲板",
+      "layer": 1,
+      "base_price": 9,
+      "inputs": { "alloys": 3, "minerals": 3, "energy": 2 },
+      "labor_hours": 5,
+      "description": "高抗穿透外层防护板，战争与高危星域商船均需消耗。"
+    }
+  ],
+  "processes": [
+    {
+      "id": "proc_standard",
+      "name": "标准工业铸造",
+      "tier": 1,
+      "prerequisite_rd": null,
+      "description": "成熟通用的批量铸造工艺，原料消耗低、工时短，但成品偏重且可靠性中等。",
+      "mass_mult": 1.0,
+      "performance_mult": 1.0,
+      "heat_mult": 1.0,
+      "cost_mult": 1.0,
+      "labor_mult": 1.0,
+      "reliability_bonus": 0.0,
+      "patentable": false,
+      "royalty_per_month": 0
+    },
+    {
+      "id": "proc_budget_cast",
+      "name": "廉价模压量产",
+      "tier": 1,
+      "prerequisite_rd": null,
+      "description": "面向民用走量市场的压成本工艺：材料与工时 -18%，但增重 +12%、散热负荷 +8%、可靠性略降。",
+      "mass_mult": 1.12,
+      "performance_mult": 0.94,
+      "heat_mult": 1.08,
+      "cost_mult": 0.82,
+      "labor_mult": 0.82,
+      "reliability_bonus": -5.0,
+      "patentable": false,
+      "royalty_per_month": 0
+    },
+    {
+      "id": "proc_precision_light",
+      "name": "精锻轻量化工艺",
+      "tier": 2,
+      "prerequisite_rd": "rd_lightweight_composites",
+      "description": "基于复合材料微晶精锻：零件质量 -18%、推力/效率 +12%、产热 -8%、可靠性 +8，但成本与工时略升。",
+      "mass_mult": 0.82,
+      "performance_mult": 1.12,
+      "heat_mult": 0.92,
+      "cost_mult": 1.18,
+      "labor_mult": 1.15,
+      "reliability_bonus": 8.0,
+      "patentable": true,
+      "royalty_per_month": 18
+    },
+    {
+      "id": "proc_mil_spec",
+      "name": "军规硬化与冗余工艺",
+      "tier": 2,
+      "prerequisite_rd": "rd_milspec_metallurgy",
+      "description": "高防护高推力军用制造规范：装甲与输出 +18%、可靠性 +12，但质量 +8%、成本 +25%。",
+      "mass_mult": 1.08,
+      "performance_mult": 1.18,
+      "heat_mult": 1.05,
+      "cost_mult": 1.25,
+      "labor_mult": 1.22,
+      "reliability_bonus": 12.0,
+      "patentable": true,
+      "royalty_per_month": 22
+    },
+    {
+      "id": "proc_cryo_thermal",
+      "name": "超导热控微蚀工艺",
+      "tier": 2,
+      "prerequisite_rd": "rd_cryo_thermal_loop",
+      "description": "专精反应堆与热控系统的微通道工艺：产热 -22%、性能 +10%、质量 -8%、可靠性 +6。",
+      "mass_mult": 0.92,
+      "performance_mult": 1.10,
+      "heat_mult": 0.78,
+      "cost_mult": 1.20,
+      "labor_mult": 1.18,
+      "reliability_bonus": 6.0,
+      "patentable": true,
+      "royalty_per_month": 20
+    }
+  ],
+  "factions": [
+    {
+      "id": "mining_guild",
+      "name": "星带矿业联盟",
+      "role": "mining",
+      "description": "掌控外环小行星带开采权的矿企联合体，长期采购耐用、大矿舱、成本可控的采矿作业船。",
+      "initial_reputation": 10
+    },
+    {
+      "id": "transit_consortium",
+      "name": "环宇航运商会",
+      "role": "transport",
+      "description": "经营跨星系物流干线的航运巨头，核心看重货舱容量、Delta-v 航程与出勤可靠性。",
+      "initial_reputation": 10
+    },
+    {
+      "id": "sector_navy",
+      "name": "星区防卫海军",
+      "role": "warship",
+      "description": "负责星区航道护航与战备威慑的政军机构，要求高加速、重装甲、火力充足且热冗余过硬的军规战船。",
+      "initial_reputation": 5
+    }
+  ],
+  "npc_companies": [
+    {
+      "id": "npc_iron_anvil",
+      "name": "铁砧平价船厂",
+      "strategy": "mass_budget",
+      "starting_cash": 650,
+      "shipyard_capacity": 120,
+      "preferred_process": "proc_budget_cast",
+      "tagline": "以低价模压量产横扫民用矿船与中短途货船订单。"
+    },
+    {
+      "id": "npc_aegis_works",
+      "name": "神盾重工防务",
+      "strategy": "heavy_defense",
+      "starting_cash": 780,
+      "shipyard_capacity": 135,
+      "preferred_process": "proc_mil_spec",
+      "tagline": "专注军规硬化工艺，紧盯海军战船与铁幕纪元高防护订单。"
+    },
+    {
+      "id": "npc_quasar_rd",
+      "name": "类星体前沿动力",
+      "strategy": "rd_patent",
+      "starting_cash": 700,
+      "shipyard_capacity": 110,
+      "preferred_process": "proc_precision_light",
+      "tagline": "重仓项目制研发与轻量化精锻，靠长航程高端船与专利授权构建复利。"
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+[
+  {
+    "id": "frontier_trade",
+    "name": "边境商路纪元",
+    "tagline": "星区开拓与商贸繁荣期：采矿与长途货运订单旺盛，民船装甲验收宽松，重点比拼航程、货舱与单位成本。",
+    "war_intensity": 0.25,
+    "tech_access_tier": 2,
+    "resource_scarcity": {
+      "energy": 1.0,
+      "minerals": 0.95,
+      "food": 1.0,
+      "consumer_goods": 1.0,
+      "alloys": 1.05,
+      "composites": 1.0,
+      "superconductors": 1.05,
+      "armor_plate": 0.95
+    },
+    "contract_weights": {
+      "mining": 40,
+      "transport": 42,
+      "warship": 18
+    },
+    "acceptance_modifiers": {
+      "mining": {
+        "min_armor_add": 0.0,
+        "min_accel_mult": 1.0,
+        "min_delta_v_mult": 1.0,
+        "min_reliability_add": 0.0,
+        "reward_mult": 1.05
+      },
+      "transport": {
+        "min_armor_add": 0.0,
+        "min_accel_mult": 1.0,
+        "min_delta_v_mult": 1.05,
+        "min_reliability_add": 0.0,
+        "reward_mult": 1.12
+      },
+      "warship": {
+        "min_armor_add": 0.0,
+        "min_accel_mult": 1.0,
+        "min_delta_v_mult": 1.0,
+        "min_reliability_add": 0.0,
+        "reward_mult": 0.95
+      }
+    }
+  },
+  {
+    "id": "iron_bastion",
+    "name": "铁幕军备纪元",
+    "tagline": "星区冷战与海盗频发期：军工战船订单高溢价、合金与装甲板稀缺；连普通货船和矿船也必须加厚装甲才能通过验收。",
+    "war_intensity": 0.85,
+    "tech_access_tier": 2,
+    "resource_scarcity": {
+      "energy": 1.05,
+      "minerals": 1.05,
+      "food": 1.0,
+      "consumer_goods": 1.05,
+      "alloys": 1.28,
+      "composites": 1.12,
+      "superconductors": 1.18,
+      "armor_plate": 1.32
+    },
+    "contract_weights": {
+      "mining": 24,
+      "transport": 28,
+      "warship": 48
+    },
+    "acceptance_modifiers": {
+      "mining": {
+        "min_armor_add": 18.0,
+        "min_accel_mult": 1.0,
+        "min_delta_v_mult": 0.92,
+        "min_reliability_add": 3.0,
+        "reward_mult": 1.15
+      },
+      "transport": {
+        "min_armor_add": 22.0,
+        "min_accel_mult": 0.95,
+        "min_delta_v_mult": 0.90,
+        "min_reliability_add": 4.0,
+        "reward_mult": 1.22
+      },
+      "warship": {
+        "min_armor_add": 14.0,
+        "min_accel_mult": 1.08,
+        "min_delta_v_mult": 1.0,
+        "min_reliability_add": 5.0,
+        "reward_mult": 1.38
+      }
+    }
+  }
+]

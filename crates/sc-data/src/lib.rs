@@ -202,6 +202,137 @@ pub struct CompanyPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptanceModifierDef {
+    pub min_armor_add: f64,
+    pub min_accel_mult: f64,
+    pub min_delta_v_mult: f64,
+    pub min_reliability_add: f64,
+    pub reward_mult: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldPackDef {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub war_intensity: f64,
+    pub tech_access_tier: u32,
+    pub resource_scarcity: BTreeMap<String, f64>,
+    pub contract_weights: BTreeMap<String, u32>,
+    pub acceptance_modifiers: BTreeMap<String, AcceptanceModifierDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndustrialGoodDef {
+    pub id: String,
+    pub name: String,
+    pub layer: u32,
+    pub base_price: f64,
+    pub inputs: BTreeMap<String, f64>,
+    pub labor_hours: u32,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessRecipeDef {
+    pub id: String,
+    pub name: String,
+    pub tier: u32,
+    pub prerequisite_rd: Option<String>,
+    pub description: String,
+    pub mass_mult: f64,
+    pub performance_mult: f64,
+    pub heat_mult: f64,
+    pub cost_mult: f64,
+    pub labor_mult: f64,
+    pub reliability_bonus: f64,
+    pub patentable: bool,
+    pub royalty_per_month: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactionDef {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub description: String,
+    pub initial_reputation: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NpcCompanyDef {
+    pub id: String,
+    pub name: String,
+    pub strategy: String,
+    pub starting_cash: f64,
+    pub shipyard_capacity: u32,
+    pub preferred_process: String,
+    pub tagline: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManufacturingCatalog {
+    pub industrial_goods: Vec<IndustrialGoodDef>,
+    pub processes: Vec<ProcessRecipeDef>,
+    pub factions: Vec<FactionDef>,
+    pub npc_companies: Vec<NpcCompanyDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HullSlotDef {
+    pub id: String,
+    pub zone: String,
+    pub pos: [i32; 2],
+    pub adjacent: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HullDef {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub base_mass: f64,
+    pub max_structural_mass: f64,
+    pub base_armor: f64,
+    pub base_reliability: f64,
+    pub base_cost_materials: BTreeMap<String, f64>,
+    pub build_labor: u32,
+    pub prerequisite_rd: Option<String>,
+    pub slots: Vec<HullSlotDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShipPartDef {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub allowed_zones: Vec<String>,
+    pub mass: f64,
+    pub thrust_kn: f64,
+    pub isp_sec: f64,
+    pub power_gen: f64,
+    pub power_draw: f64,
+    pub heat_gen: f64,
+    pub heat_dissipation: f64,
+    pub armor: f64,
+    pub cargo_capacity: f64,
+    pub fuel_capacity: f64,
+    pub mining_power: f64,
+    pub firepower: f64,
+    pub structural_bonus: f64,
+    pub reliability_delta: f64,
+    pub base_materials: BTreeMap<String, f64>,
+    pub labor_hours: u32,
+    pub prerequisite_rd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShipPartsCatalog {
+    pub hulls: Vec<HullDef>,
+    pub parts: Vec<ShipPartDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameRules {
     pub defines: Defines,
     pub resources: Vec<ResourceDef>,
@@ -212,6 +343,9 @@ pub struct GameRules {
     pub ships: Vec<ShipDef>,
     pub systems: Vec<SystemDef>,
     pub presets: Vec<CompanyPreset>,
+    pub world_packs: Vec<WorldPackDef>,
+    pub manufacturing: ManufacturingCatalog,
+    pub ship_parts: ShipPartsCatalog,
 }
 
 /// Optional read-only probe for an external `stellaris-headless` `assets.sqlite` snapshot.
@@ -250,6 +384,9 @@ impl GameRules {
             ships: read_json(dir, "ships.json")?,
             systems: read_json(dir, "systems.json")?,
             presets: read_json(dir, "presets.json")?,
+            world_packs: read_json(dir, "world_packs.json")?,
+            manufacturing: read_json(dir, "manufacturing.json")?,
+            ship_parts: read_json(dir, "ship_parts.json")?,
         };
         rules.validate()?;
         Ok(rules)
@@ -384,6 +521,96 @@ impl GameRules {
             }
         }
 
+        if self.world_packs.is_empty() {
+            return Err(DataError::Validation(
+                "world_packs.json 至少需要一个世界包".into(),
+            ));
+        }
+
+        // Validate 4-tier manufacturing goods, processes, and ship parts.
+        let mut all_materials: BTreeSet<&str> = resource_ids.clone();
+        for g in &self.manufacturing.industrial_goods {
+            all_materials.insert(g.id.as_str());
+            for inp in g.inputs.keys() {
+                if !resource_ids.contains(inp.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "工业品 {} 引用了未知基础资源 {}",
+                        g.id, inp
+                    )));
+                }
+            }
+        }
+
+        let mut proc_ids = BTreeSet::new();
+        for p in &self.manufacturing.processes {
+            proc_ids.insert(p.id.as_str());
+            if let Some(ref pre) = p.prerequisite_rd {
+                if !rd_ids.contains(pre.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "工艺 {} 引用了未知前置课题 {}",
+                        p.id, pre
+                    )));
+                }
+            }
+        }
+        for npc in &self.manufacturing.npc_companies {
+            if !proc_ids.contains(npc.preferred_process.as_str()) {
+                return Err(DataError::Validation(format!(
+                    "NPC 公司 {} 引用了未知工艺 {}",
+                    npc.id, npc.preferred_process
+                )));
+            }
+        }
+
+        for hull in &self.ship_parts.hulls {
+            if let Some(ref pre) = hull.prerequisite_rd {
+                if !rd_ids.contains(pre.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "船体 {} 引用了未知前置课题 {}",
+                        hull.id, pre
+                    )));
+                }
+            }
+            for mat in hull.base_cost_materials.keys() {
+                if !all_materials.contains(mat.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "船体 {} 引用了未知材料 {}",
+                        hull.id, mat
+                    )));
+                }
+            }
+            let slot_ids: BTreeSet<&str> = hull.slots.iter().map(|s| s.id.as_str()).collect();
+            for slot in &hull.slots {
+                for adj in &slot.adjacent {
+                    if !slot_ids.contains(adj.as_str()) {
+                        return Err(DataError::Validation(format!(
+                            "船体 {} 的槽位 {} 引用了未知邻接槽位 {}",
+                            hull.id, slot.id, adj
+                        )));
+                    }
+                }
+            }
+        }
+
+        for part in &self.ship_parts.parts {
+            if let Some(ref pre) = part.prerequisite_rd {
+                if !rd_ids.contains(pre.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "飞船部件 {} 引用了未知前置课题 {}",
+                        part.id, pre
+                    )));
+                }
+            }
+            for mat in part.base_materials.keys() {
+                if !all_materials.contains(mat.as_str()) {
+                    return Err(DataError::Validation(format!(
+                        "飞船部件 {} 引用了未知材料 {}",
+                        part.id, mat
+                    )));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -409,6 +636,29 @@ impl GameRules {
 
     pub fn system(&self, id: &str) -> Option<&SystemDef> {
         self.systems.iter().find(|s| s.id == id)
+    }
+
+    pub fn world_pack(&self, id: &str) -> Option<&WorldPackDef> {
+        self.world_packs.iter().find(|w| w.id == id)
+    }
+
+    pub fn industrial_good(&self, id: &str) -> Option<&IndustrialGoodDef> {
+        self.manufacturing
+            .industrial_goods
+            .iter()
+            .find(|g| g.id == id)
+    }
+
+    pub fn process(&self, id: &str) -> Option<&ProcessRecipeDef> {
+        self.manufacturing.processes.iter().find(|p| p.id == id)
+    }
+
+    pub fn hull(&self, id: &str) -> Option<&HullDef> {
+        self.ship_parts.hulls.iter().find(|h| h.id == id)
+    }
+
+    pub fn part(&self, id: &str) -> Option<&ShipPartDef> {
+        self.ship_parts.parts.iter().find(|p| p.id == id)
     }
 }
 
@@ -457,7 +707,12 @@ mod tests {
         assert_eq!(rules.resources.len(), 6);
         assert_eq!(rules.jobs.len(), 10);
         assert!(rules.buildings.len() >= 9);
-        assert!(rules.rd_projects.len() >= 10);
+        assert!(rules.rd_projects.len() >= 15);
         assert!(rules.presets.len() >= 3);
+        assert_eq!(rules.world_packs.len(), 2);
+        assert_eq!(rules.manufacturing.industrial_goods.len(), 3);
+        assert_eq!(rules.manufacturing.processes.len(), 5);
+        assert_eq!(rules.ship_parts.hulls.len(), 3);
+        assert!(rules.ship_parts.parts.len() >= 14);
     }
 }

@@ -77,6 +77,56 @@ pub struct EventResolution {
     pub commands: Vec<EffectCommand>,
 }
 
+/// Coarse-grained monthly instruction for one NPC ship company returned by Lua.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NpcMonthInstruction {
+    pub npc_id: String,
+    #[serde(default)]
+    pub accept_contract_id: Option<String>,
+    #[serde(default = "default_build_months")]
+    pub build_months: u32,
+    #[serde(default)]
+    pub material_cost: f64,
+    #[serde(default)]
+    pub material_demand: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub rd_spend: f64,
+    #[serde(default)]
+    pub unlock_and_patent_process: Option<String>,
+    #[serde(default)]
+    pub license_process: Option<String>,
+    #[serde(default)]
+    pub expand_shipyard: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_build_months() -> u32 {
+    2
+}
+
+/// Coarse-grained world-pack market adjustment computed once per month in Lua.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldMarketAdjustment {
+    #[serde(default = "default_one_f64")]
+    pub reward_mult: f64,
+    #[serde(default)]
+    pub price_pressure: BTreeMap<String, f64>,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+impl Default for WorldMarketAdjustment {
+    fn default() -> Self {
+        Self {
+            reward_mult: 1.0,
+            price_pressure: BTreeMap::new(),
+        }
+    }
+}
+
 pub trait ScriptHooks {
     fn compute_modifiers(&self, state: &WorldState) -> Result<ScriptModifiers, CoreError>;
 
@@ -100,6 +150,20 @@ pub trait ScriptHooks {
         candidates: &[LegalAction],
         profile: &str,
     ) -> Result<AiDecision, CoreError>;
+
+    /// Coarse-grained monthly batch tick for all NPC ship companies.
+    fn simulate_npc_month(
+        &self,
+        state: &WorldState,
+        rules: &sc_data::GameRules,
+    ) -> Result<Vec<NpcMonthInstruction>, CoreError>;
+
+    /// Coarse-grained monthly world-pack market & contract climate evaluation.
+    fn evaluate_world_market(
+        &self,
+        state: &WorldState,
+        rules: &sc_data::GameRules,
+    ) -> Result<WorldMarketAdjustment, CoreError>;
 }
 
 /// Pure-Rust fallback hooks used in isolated `sc-core` unit tests when no Lua VM is mounted.
@@ -167,5 +231,21 @@ impl ScriptHooks for DefaultHooks {
             reason: "默认规则下维持现有排程与生产。".into(),
             top_candidates: Vec::new(),
         })
+    }
+
+    fn simulate_npc_month(
+        &self,
+        _state: &WorldState,
+        _rules: &sc_data::GameRules,
+    ) -> Result<Vec<NpcMonthInstruction>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn evaluate_world_market(
+        &self,
+        _state: &WorldState,
+        _rules: &sc_data::GameRules,
+    ) -> Result<WorldMarketAdjustment, CoreError> {
+        Ok(WorldMarketAdjustment::default())
     }
 }

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::milli::Milli;
+use crate::ship_company::ShipCompanyState;
+use crate::ship_design::ShipBlueprint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -338,6 +340,33 @@ pub enum Action {
     CancelTask {
         task_id: String,
     },
+    SwitchWorldPack {
+        world_pack_id: String,
+    },
+    ProduceIndustrialGood {
+        good_id: String,
+        quantity: u32,
+    },
+    ProduceShipPart {
+        part_id: String,
+        process_id: String,
+        quantity: u32,
+    },
+    SaveBlueprint {
+        blueprint: ShipBlueprint,
+    },
+    AcceptContract {
+        contract_id: String,
+    },
+    StartShipyardBuild {
+        blueprint_id: String,
+        contract_id: Option<String>,
+        #[serde(default)]
+        auto_procure: bool,
+    },
+    RegisterPatent {
+        process_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +397,7 @@ pub struct WorldState {
     pub industry: IndustryState,
     pub survey: SurveyState,
     pub events: EventsState,
+    pub ship_company: ShipCompanyState,
     pub strategy: String,
     pub ai_profile: String,
     pub tasks: Vec<ScheduledTask>,
