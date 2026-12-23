@@ -622,10 +622,14 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
   function drawPolityLabels() {
     if (!data || overlay !== 'polity') return;
     const accum = new Map();
-    const starPts = [];
+    const obstacles = [];
     for (const sys of data.systemsMap.values()) {
       const [sx, sy] = worldToScreen(sys.x, sys.y);
-      starPts.push([sx, sy + 14]); // approximate star label center
+      // Star node circle obstacle box
+      obstacles.push({ x1: sx - 18, y1: sy - 18, x2: sx + 18, y2: sy + 18 });
+      // Star name label obstacle box (drawn below star node)
+      const nameW = Math.max(46, (sys.name?.length || 4) * 11);
+      obstacles.push({ x1: sx - nameW / 2 - 4, y1: sy + 8, x2: sx + nameW / 2 + 4, y2: sy + 28 });
       if (!sys.owner_polity) continue;
       const cur = accum.get(sys.owner_polity) || { sx: 0, sy: 0, n: 0 };
       cur.sx += sys.x;
@@ -638,38 +642,67 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     ctx.textBaseline = 'middle';
     const fontSize = Math.max(12, Math.min(18, Math.round(140 * cam.scale)));
     ctx.font = `700 ${fontSize}px ${role === 'lord' ? 'Georgia, serif' : 'ui-monospace, monospace'}`;
-    // Candidate screen-pixel offsets around polity centroid to avoid colliding with star labels
+
+    // 16 radial/cardinal screen-pixel candidate offsets for true AABB collision avoidance
     const candidates = [
-      [0, -34], [0, 38], [0, -54], [0, 58], [-58, -30], [58, -30], [-58, 34], [58, 34],
+      [0, -42], [0, 48], [0, -68], [0, 74],
+      [-74, -36], [74, -36], [-74, 42], [74, 42],
+      [-105, 0], [105, 0], [0, -96], [0, 102],
+      [-95, -68], [95, -68], [-95, 74], [95, 74],
     ];
+    const placedBoxes = [];
+
+    function overlapArea(a, b) {
+      const ox = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1));
+      const oy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
+      return ox * oy;
+    }
+
     for (const [pid, acc] of accum.entries()) {
       const polity = data.politiesMap.get(pid);
       const name = polity?.name || pid;
       const [baseX, baseY] = worldToScreen(acc.sx / acc.n, acc.sy / acc.n);
+      const tw = ctx.measureText(name).width;
+      const padX = 8;
+      const padY = Math.round(fontSize * 0.65);
+
       let bestX = baseX;
-      let bestY = baseY - 34;
-      let bestClearance = -1;
+      let bestY = baseY - 42;
+      let bestScore = Infinity;
+
       for (const [dx, dy] of candidates) {
-        const cx = baseX + dx;
-        const cy = baseY + dy;
-        let minDist2 = Infinity;
-        for (const [px, py] of starPts) {
-          const ex = (cx - px) * 0.55; // wider horizontal hitbox for text labels
-          const ey = cy - py;
-          const d2 = ex * ex + ey * ey;
-          if (d2 < minDist2) minDist2 = d2;
+        const cx = Math.max(tw / 2 + 12, Math.min(viewW - tw / 2 - 12, baseX + dx));
+        const cy = Math.max(padY + 12, Math.min(viewH - padY - 12, baseY + dy));
+        const box = { x1: cx - tw / 2 - padX, y1: cy - padY, x2: cx + tw / 2 + padX, y2: cy + padY };
+        let penalty = (dx * dx + dy * dy) * 0.015;
+        for (const ob of obstacles) {
+          penalty += overlapArea(box, ob) * 40;
         }
-        if (minDist2 > bestClearance) {
-          bestClearance = minDist2;
+        for (const pb of placedBoxes) {
+          penalty += overlapArea(box, pb) * 120;
+        }
+        if (penalty < bestScore) {
+          bestScore = penalty;
           bestX = cx;
           bestY = cy;
         }
       }
+
+      const finalBox = {
+        x1: bestX - tw / 2 - padX,
+        y1: bestY - padY,
+        x2: bestX + tw / 2 + padX,
+        y2: bestY + padY,
+      };
+      placedBoxes.push(finalBox);
+
       const col = data.polityColors.get(pid) || '#f2cf7e';
-      const tw = ctx.measureText(name).width;
-      ctx.fillStyle = 'rgba(8, 6, 15, 0.72)';
-      ctx.fillRect(bestX - tw / 2 - 6, bestY - fontSize * 0.62, tw + 12, fontSize * 1.24);
-      ctx.fillStyle = hexToRgba(col, 0.95);
+      ctx.fillStyle = 'rgba(8, 6, 15, 0.84)';
+      ctx.fillRect(finalBox.x1, finalBox.y1, finalBox.x2 - finalBox.x1, finalBox.y2 - finalBox.y1);
+      ctx.strokeStyle = hexToRgba(col, 0.55);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(finalBox.x1 + 0.5, finalBox.y1 + 0.5, finalBox.x2 - finalBox.x1 - 1, finalBox.y2 - finalBox.y1 - 1);
+      ctx.fillStyle = hexToRgba(col, 0.98);
       ctx.fillText(name, bestX, bestY);
     }
     ctx.restore();
@@ -911,9 +944,9 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     }
     drawTerritoryGlows();
     drawHyperlanes();
-    drawPolityLabels();
     drawSystems();
     drawFleetsAndBattles();
+    drawPolityLabels();
     ctx.restore();
   }
 

@@ -362,6 +362,14 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
             pushEvents([...initLogs].slice(-25));
           }
         }
+        if (Array.isArray(msg.events) && msg.events.length > 0) {
+          pushEvents(msg.events);
+          for (const evTxt of msg.events) {
+            if (typeof evTxt === 'string' && evTxt.startsWith('【月度事件】')) {
+              showToast(`📜 ${evTxt.slice(0, 72)}${evTxt.length > 72 ? '…' : ''}`, 'info', 5200);
+            }
+          }
+        }
         renderRoomUpdates();
         break;
       }

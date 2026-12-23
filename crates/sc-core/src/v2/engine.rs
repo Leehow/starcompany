@@ -1429,10 +1429,11 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
             target_day: Some(world.clock.day),
             cmd,
         };
+        // Guarded AI commands (e.g. insufficient cash or duplicate bid) may legitimately reject;
+        // log only under `SC_DEBUG_AI=1` to keep normal gameplay logs crisp.
         let rec = apply_command(world, &env);
-        if !rec.ok && cfg!(debug_assertions) {
-            // Keep AI rejection visibility during debug without polluting player logs.
-            let _ = &rec.message;
+        if !rec.ok && std::env::var_os("SC_DEBUG_AI").is_some() {
+            eprintln!("[ai-daily] rejected seq={seq}: {}", rec.message);
         }
     }
 

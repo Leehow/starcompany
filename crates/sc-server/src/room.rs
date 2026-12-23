@@ -305,6 +305,8 @@ pub enum ServerWsMsg {
         clock: ClockStatePayload,
         view: Value,
         view_hash: String,
+        #[serde(default)]
+        events: Vec<String>,
     },
     Patch {
         base_rev: u64,
@@ -511,16 +513,28 @@ impl RoomManager {
             .unwrap_or_default();
 
         for meta in metas {
-            let Ok(Some(world)) = store.load_latest_snapshot(&meta.room_id) else {
-                continue;
+            // Prefer exact live state ("走到哪存到哪") if invariant-clean; fall back to latest verified monthly snapshot.
+            let live_candidate = store
+                .load_live_state(&meta.room_id)
+                .ok()
+                .flatten()
+                .filter(|w| w.ledger.verify_invariants().is_ok());
+            let world = match live_candidate {
+                Some(w) => w,
+                None => match store.load_latest_snapshot(&meta.room_id) {
+                    Ok(Some(w)) => {
+                        if let Err(err) = w.ledger.verify_invariants() {
+                            eprintln!(
+                                "[room:{}] 跳过损坏快照的启动恢复: {err}",
+                                meta.room_id
+                            );
+                            continue;
+                        }
+                        w
+                    }
+                    _ => continue,
+                },
             };
-            if let Err(err) = world.ledger.verify_invariants() {
-                eprintln!(
-                    "[room:{}] 跳过损坏快照的启动恢复: {err}",
-                    meta.room_id
-                );
-                continue;
-            }
             let Ok(mut room_store) = open_store(&self.db_path) else {
                 continue;
             };
@@ -765,6 +779,9 @@ impl RoomManager {
         store
             .save_snapshot_atomic(&world, &room_name)
             .map_err(|e| format!("持久化初始快照失败: {e}"))?;
+        store
+            .save_live_state_atomic(&world, &room_name)
+            .map_err(|e| format!("持久化初始实时状态失败: {e}"))?;
         store
             .save_room_auth(
                 &room_id,
@@ -1577,6 +1594,7 @@ impl RoomActor {
             clock: self.clock_payload(),
             view: view_val,
             view_hash,
+            events: Vec::new(),
         }
     }
 
@@ -1620,6 +1638,7 @@ impl RoomActor {
                 clock: clock.clone(),
                 view: lord_val.clone(),
                 view_hash: lord_hash.clone(),
+                events: lord_events,
             })
         } else if !dirty_lord.is_empty() || !lord_events.is_empty() {
             match extract_dirty_sections(&lord_val, &dirty_lord) {
@@ -1648,6 +1667,7 @@ impl RoomActor {
                         clock: clock.clone(),
                         view: lord_val.clone(),
                         view_hash: lord_hash.clone(),
+                        events: lord_events,
                     })
                 }
             }
@@ -1666,6 +1686,7 @@ impl RoomActor {
                 clock: clock.clone(),
                 view: corp_val.clone(),
                 view_hash: corp_hash.clone(),
+                events: corp_events,
             })
         } else if !dirty_corp.is_empty() || !corp_events.is_empty() {
             match extract_dirty_sections(&corp_val, &dirty_corp) {
@@ -1694,6 +1715,7 @@ impl RoomActor {
                         clock: clock.clone(),
                         view: corp_val.clone(),
                         view_hash: corp_hash.clone(),
+                        events: corp_events,
                     })
                 }
             }
@@ -1723,6 +1745,19 @@ impl RoomActor {
         }
     }
 
+    /// Persist exact current live state ("走到哪存到哪") immediately after commands or ticks.
+    fn persist_live_state(&mut self) {
+        if let Err(err) = self
+            .store
+            .save_live_state_atomic(&self.world, &self.room_name)
+        {
+            eprintln!(
+                "[room:{}] failed to persist live state day={}: {err}",
+                self.room_id, self.world.clock.day
+            );
+        }
+    }
+
     fn apply_system_command(&mut self, cmd: SeatCommand) -> CommandReceipt {
         let seq = self.alloc_seq();
         let env = CommandEnvelope {
@@ -1740,6 +1775,9 @@ impl RoomActor {
                 "[room:{}] failed to persist Seat::System cmd_log seq={seq}: {err}",
                 self.room_id
             );
+        }
+        if receipt.ok {
+            self.persist_live_state();
         }
         receipt
     }
@@ -1780,21 +1818,27 @@ impl RoomActor {
         self.last_verified_world = self.world.clone();
         self.next_server_seq = self.next_server_seq.max(self.world.last_applied_seq + 1);
         self.last_saved_months_settled = self.world.total_months_settled;
+        self.persist_live_state();
 
         self.broadcast_error("FAULT_CONTAINMENT_ROLLBACK", alert);
         self.broadcast_seat_updates(Vec::new(), true);
     }
 
     /// Evaluate `scripts/events/v2_events.lua` strictly at monthly 1st boundaries (NEVER daily),
-    /// applying deterministic non-monetary market supply modifiers and returning dual-seat briefs.
+    /// applying deterministic non-monetary market price & next-month supply/demand shocks and
+    /// returning tailored dual-seat briefs.
     fn run_monthly_lua_events(
         &mut self,
         month: u32,
         lord_events: &mut Vec<String>,
         corp_events: &mut Vec<String>,
     ) {
-        let Ok(lua) = create_sandboxed_v2_lua() else {
-            return;
+        let lua = match create_sandboxed_v2_lua() {
+            Ok(vm) => vm,
+            Err(err) => {
+                eprintln!("[room:{}] 创建 V2 Lua 事件沙箱失败: {err}", self.room_id);
+                return;
+            }
         };
         let mut rng = DetRng::from_parts(&self.world.rng_secret, "v2_month_events", month as u64);
         let month_roll = rng.range_i64(0, 9_999) as u32;
@@ -1839,8 +1883,12 @@ impl RoomActor {
             corp_shipyard_bays,
         };
 
-        let Ok(evts) = evaluate_v2_month_events(&lua, &self.scripts_dir, &ctx) else {
-            return;
+        let evts = match evaluate_v2_month_events(&lua, &self.scripts_dir, &ctx) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[room:{}] 执行 v2_events.lua 月度事件失败: {err}", self.room_id);
+                return;
+            }
         };
         if evts.is_empty() {
             return;
@@ -1848,23 +1896,47 @@ impl RoomActor {
         let date = self.world.clock.format_date();
         let pid = self.world.player_polity_id.clone();
         for evt in evts {
-            // Apply bounded non-monetary market supply shock (preserves SFC I1-I4 strictly).
+            // Apply real non-monetary market shock AFTER `clear_market_book`:
+            // 1) Immediate bounded spot-price response (inverse to supply shock: +supply lowers price, -supply raises price).
+            // 2) Seed the newly cleared month's `monthly_supply` (or `monthly_demand` if negative) so next clearing also feels it.
             if evt.supply_bonus_bp != 0 && !evt.market_resource.is_empty() {
-                let factor_bp = (10_000i64 + evt.supply_bonus_bp as i64).clamp(5_000, 18_000);
-                if let Some(dom) = self.world.markets.domestic.get_mut(&pid) {
-                    if let Some(sup) = dom.monthly_supply.get_mut(&evt.market_resource) {
-                        *sup = sup.mul_bp(factor_bp);
+                let price_factor_bp =
+                    (10_000i64 - (evt.supply_bonus_bp as i64) / 2).clamp(8_000, 12_500);
+                let qty_shock =
+                    sc_core::milli::Milli::from_int(60).mul_bp((evt.supply_bonus_bp as i64).abs());
+                let apply_book_shock = |book: &mut sc_core::v2::types::MarketBook| {
+                    let base = book
+                        .base_prices
+                        .get(&evt.market_resource)
+                        .copied()
+                        .unwrap_or(sc_core::milli::Milli::from_int(2));
+                    let lo = base.mul_bp(6_500).max(sc_core::milli::Milli(100));
+                    let hi = base.mul_bp(18_500);
+                    let cur = book
+                        .prices
+                        .get(&evt.market_resource)
+                        .copied()
+                        .unwrap_or(base);
+                    let next = cur.mul_bp(price_factor_bp).max(lo).min(hi);
+                    book.prices.insert(evt.market_resource.clone(), next);
+                    if evt.supply_bonus_bp > 0 {
+                        let entry = book
+                            .monthly_supply
+                            .entry(evt.market_resource.clone())
+                            .or_insert(sc_core::milli::Milli::ZERO);
+                        *entry += qty_shock;
+                    } else {
+                        let entry = book
+                            .monthly_demand
+                            .entry(evt.market_resource.clone())
+                            .or_insert(sc_core::milli::Milli::ZERO);
+                        *entry += qty_shock;
                     }
+                };
+                if let Some(dom) = self.world.markets.domestic.get_mut(&pid) {
+                    apply_book_shock(dom);
                 }
-                if let Some(sup) = self
-                    .world
-                    .markets
-                    .international
-                    .monthly_supply
-                    .get_mut(&evt.market_resource)
-                {
-                    *sup = sup.mul_bp(factor_bp);
-                }
+                apply_book_shock(&mut self.world.markets.international);
             }
             let lord_msg = format!("【月度事件】{}：{}", evt.title, evt.lord_brief);
             let corp_msg = format!("【月度事件】{}：{}", evt.title, evt.corp_brief);
@@ -1987,6 +2059,7 @@ impl RoomActor {
             if let Ok(crossed_month) =
                 self.step_one_day_core(&mut lord_events, &mut corp_events)
             {
+                self.persist_live_state();
                 self.broadcast_seat_updates_split(lord_events, corp_events, crossed_month);
             }
             if !self.is_paused() {
@@ -2136,6 +2209,9 @@ impl RoomActor {
                         self.room_id
                     );
                 }
+                if receipt.ok {
+                    self.persist_live_state();
+                }
                 self.cache_receipt(key, receipt.clone());
 
                 self.send_to_session(&seat, &session_id, ServerWsMsg::CmdAck { receipt });
@@ -2256,6 +2332,7 @@ impl RoomActor {
                         }
                     }
                 }
+                self.persist_live_state();
                 self.broadcast_seat_updates_split(lord_events, corp_events, any_month_crossed);
             }
 
@@ -2263,6 +2340,7 @@ impl RoomActor {
                 let rev = rules.lua_revision;
                 update_rules_v2(&mut self.world, rules);
                 self.ai_weights = weights;
+                self.persist_live_state();
                 let msg = ServerWsMsg::LuaReloaded { revision: rev };
                 self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
@@ -2285,6 +2363,7 @@ impl RoomActor {
                 self.clock.lord_want_paused = true;
                 self.clock.corp_want_paused = true;
                 self.clock.next_day_tick = None;
+                self.persist_live_state();
                 self.broadcast_seat_updates(vec![format!("已回滚至最近验证快照 ({reason})")], true);
             }
 
@@ -2411,5 +2490,183 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[test]
+    fn room_manager_restores_exact_mid_month_day_and_commands_across_restart() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "sc_room_midmonth_{}.sqlite",
+            generate_secret_hex(8)
+        ));
+        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+
+        let created = {
+            let mgr = RoomManager::new(tmp_db.clone(), scripts_dir.clone());
+            let resp = mgr
+                .create_room(CreateRoomReq {
+                    name: "月中即时存盘测试房".into(),
+                    map_seed: Some("mid_month_seed_77".into()),
+                    system_count: 30,
+                    empire_count: 3,
+                    clock_mode: ClockMode::CoopFlexible,
+                    ..Default::default()
+                })
+                .unwrap();
+            let handle = mgr.get_room_handle(&resp.room_id).unwrap();
+            let lord_seat = handle.lord_seat();
+
+            // 1. Apply a mid-month Lord command (PollTax -> VeryHigh)
+            handle
+                .send(RoomMsg::SubmitCmd {
+                    session_id: "sess_test".into(),
+                    seat: lord_seat.clone(),
+                    nonce: 1,
+                    target_day: None,
+                    cmd: SeatCommand::SetPollTaxTier {
+                        tier: sc_core::v2::types::PollTaxTier::VeryHigh,
+                    },
+                })
+                .unwrap();
+
+            // 2. Step exactly 17 days (mid-month: NOT a month boundary!)
+            handle
+                .send(RoomMsg::StepDays {
+                    session_id: "sess_test".into(),
+                    seat: lord_seat,
+                    days: 17,
+                })
+                .unwrap();
+
+            // Wait for RoomActor thread to flush live state to SQLite.
+            for _ in 0..80 {
+                if let Ok(snap) = mgr.get_seat_snapshot(&resp.room_id, &resp.lord_token) {
+                    if snap.get("day").and_then(|v| v.as_u64()) == Some(17) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let pre = mgr
+                .get_seat_snapshot(&resp.room_id, &resp.lord_token)
+                .unwrap();
+            assert_eq!(pre["day"].as_u64(), Some(17));
+            assert_eq!(pre["view"]["fiscal"]["poll_tax_tier"], "very_high");
+            let _ = handle.send(RoomMsg::Shutdown);
+            std::thread::sleep(Duration::from_millis(40));
+            resp
+        };
+
+        // Restart RoomManager pointing at the same SQLite DB -> MUST recover exact Day 17 & PollTax!
+        {
+            let mgr2 = RoomManager::new(tmp_db.clone(), scripts_dir);
+            let post = mgr2
+                .get_seat_snapshot(&created.room_id, &created.lord_token)
+                .unwrap();
+            assert_eq!(post["day"].as_u64(), Some(17));
+            assert_eq!(post["view"]["fiscal"]["poll_tax_tier"], "very_high");
+            assert!(mgr2
+                .resolve_token(&created.room_id, &created.corp_token)
+                .is_some());
+        }
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[test]
+    fn monthly_lua_events_deliver_dual_briefs_and_shift_market_prices() {
+        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let spec = GalaxySpec {
+            map_seed: "lua_evt_test_seed".into(),
+            system_count: 30,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let (rules, weights) = load_v2_rules_helper(&scripts_dir).unwrap();
+        let world = new_world_v2(
+            "room_evt".into(),
+            &spec,
+            "中央帝国".into(),
+            "国家船厂".into(),
+            false,
+            false,
+            rules,
+        )
+        .unwrap();
+        let lord_seat = Seat::Lord {
+            polity_id: world.player_polity_id.clone(),
+        };
+        let corp_seat = Seat::Corp {
+            corp_id: world.player_corp_id.clone(),
+        };
+        let (init_lord, init_corp) = project_both_seats(&world, &lord_seat, &corp_seat);
+        let (lv, lh) = serialize_view_and_hash(&init_lord);
+        let (cv, ch) = serialize_view_and_hash(&init_corp);
+        let clock_ctrl = ClockController::new(ClockMode::CoopFlexible);
+        let init_clock = clock_ctrl.snapshot(false, false, None, false);
+        let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
+            day: 0,
+            date: world.clock.format_date(),
+            month_index: 0,
+            lord_rev: 1,
+            corp_rev: 1,
+            lord_view: lv,
+            lord_hash: lh,
+            corp_view: cv,
+            corp_hash: ch,
+            clock: init_clock,
+            game_over_reason: None,
+        }));
+        let store = V2Store::open_in_memory().unwrap();
+        let mut actor = RoomActor::new(
+            "room_evt".into(),
+            "Event Test".into(),
+            scripts_dir,
+            world,
+            store,
+            weights,
+            clock_ctrl,
+            lord_seat,
+            corp_seat,
+            init_lord,
+            init_corp,
+            shared,
+        );
+
+        let mut fired_dual = false;
+        let mut shifted_market = false;
+        let pid = actor.world.player_polity_id.clone();
+
+        for _month in 1..=36 {
+            for _day in 0..30 {
+                let mut l_ev = Vec::new();
+                let mut c_ev = Vec::new();
+                let before_prices = actor.world.markets.domestic[&pid].prices.clone();
+                let crossed = actor.step_one_day_core(&mut l_ev, &mut c_ev).unwrap();
+                if crossed {
+                    let l_evt = l_ev.iter().find(|s| s.contains("【月度事件】"));
+                    let c_evt = c_ev.iter().find(|s| s.contains("【月度事件】"));
+                    if let (Some(lm), Some(cm)) = (l_evt, c_evt) {
+                        assert_ne!(lm, cm, "Lord and Corp should receive role-specific briefs");
+                        fired_dual = true;
+                        let dom = &actor.world.markets.domestic[&pid];
+                        let any_seeded = dom.monthly_supply.values().any(|v| v.raw() > 0)
+                            || dom.monthly_demand.values().any(|v| v.raw() > 0)
+                            || dom.prices != before_prices;
+                        if any_seeded {
+                            shifted_market = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if fired_dual && shifted_market {
+                break;
+            }
+        }
+        assert!(fired_dual, "expected at least one v2_events.lua monthly event within 36 months");
+        assert!(shifted_market, "expected Lua monthly event to actually shift market prices or next-month supply/demand");
+        actor.world.ledger.verify_invariants().unwrap();
     }
 }

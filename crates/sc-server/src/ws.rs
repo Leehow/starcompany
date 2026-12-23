@@ -91,7 +91,7 @@ fn is_private_lan_host(host: &str) -> bool {
 ///   `127.0.0.1`, `[::1]`, or `tauri.localhost` (with optional valid numeric port).
 ///
 /// Rejects all cross-origin / lookalike hosts such as `http://localhost.evil.com`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn is_allowed_origin(origin: Option<&str>) -> bool {
     is_allowed_origin_with_policy(origin, &OriginPolicy::default())
 }

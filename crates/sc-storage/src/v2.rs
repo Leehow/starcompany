@@ -86,6 +86,14 @@ CREATE TABLE IF NOT EXISTS v2_snapshots (
 CREATE INDEX IF NOT EXISTS idx_v2_snapshots_room_month
     ON v2_snapshots(room_id, month_index DESC);
 
+CREATE TABLE IF NOT EXISTS v2_live_state (
+    room_id TEXT PRIMARY KEY,
+    day INTEGER NOT NULL,
+    last_applied_seq INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS v2_cmd_log (
     room_id TEXT NOT NULL,
     server_seq INTEGER NOT NULL,
@@ -261,6 +269,71 @@ impl V2Store {
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// Persist the exact current live world state ("走到哪存到哪") atomically without touching
+    /// the verified monthly checkpoint archive in `v2_snapshots` (which remains reserved for rollback).
+    pub fn save_live_state_atomic(
+        &mut self,
+        world: &WorldV2,
+        room_name: &str,
+    ) -> Result<(), StorageError> {
+        let ts = now_iso();
+        let state_json = serde_json::to_string(world)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO v2_rooms(room_id, name, map_seed, schema_version, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id) DO UPDATE SET
+                name = excluded.name,
+                map_seed = excluded.map_seed,
+                schema_version = excluded.schema_version,
+                updated_at = excluded.updated_at",
+            params![
+                world.room_id,
+                room_name,
+                world.map_seed,
+                i64::from(world.schema_version),
+                ts,
+                ts,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO v2_live_state(room_id, day, last_applied_seq, state_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(room_id) DO UPDATE SET
+                day = excluded.day,
+                last_applied_seq = excluded.last_applied_seq,
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at",
+            params![
+                world.room_id,
+                world.clock.day as i64,
+                world.last_applied_seq as i64,
+                state_json,
+                ts,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the latest exact live world state persisted for a room (day- and command-accurate).
+    pub fn load_live_state(&self, room_id: &str) -> Result<Option<WorldV2>, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM v2_live_state WHERE room_id = ?1",
+                params![room_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
     }
 
     /// Append a sequenced command envelope & receipt (including `Seat::System` wall-clock transitions)
@@ -691,6 +764,12 @@ mod tests {
             store
                 .save_room_auth("room_fc", "lord_tok_123", "corp_tok_456", "timed_lease")
                 .unwrap();
+
+            // Mid-month live save ("走到哪存到哪") must NOT overwrite the verified month-1 snapshot.
+            let mid_month = sample_world("room_fc", 47, 19);
+            store
+                .save_live_state_atomic(&mid_month, "Fault Test")
+                .unwrap();
         }
         {
             let reopened = V2Store::open(&tmp_path).unwrap();
@@ -700,6 +779,12 @@ mod tests {
             assert_eq!(restored[0].lord_token, "lord_tok_123");
             assert_eq!(restored[0].corp_token, "corp_tok_456");
             assert_eq!(restored[0].clock_mode, "timed_lease");
+
+            let live = reopened.load_live_state("room_fc").unwrap().unwrap();
+            assert_eq!(live.clock.day, 47);
+            assert_eq!(live.last_applied_seq, 19);
+            let verified_snap = reopened.load_latest_snapshot("room_fc").unwrap().unwrap();
+            assert_eq!(verified_snap.clock.day, 30);
         }
         let _ = fs::remove_file(&tmp_path);
         let _ = fs::remove_file(format!("{}-wal", tmp_path.display()));
