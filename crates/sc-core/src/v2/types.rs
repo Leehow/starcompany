@@ -309,6 +309,13 @@ pub struct MapGenReport {
     pub max_per_res_spread_bp: u32,
     pub chokepoint_count: u32,
     pub min_capital_hops: u32,
+    /// Milky-Way spiral galaxy topology parameters (used by pure-display Canvas nebula backdrop).
+    #[serde(default)]
+    pub spiral_arms: u8,
+    #[serde(default)]
+    pub spiral_base_angle_milli: i32,
+    #[serde(default)]
+    pub spiral_twist_milli: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +344,178 @@ pub struct ResourceDeposit {
     pub concession_id: Option<ContractId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanetDistrictKind {
+    City,
+    Mining,
+    Energy,
+    Agri,
+}
+
+impl PlanetDistrictKind {
+    pub const ALL: [Self; 4] = [Self::City, Self::Mining, Self::Energy, Self::Agri];
+
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::City => "城市穹顶",
+            Self::Mining => "深层矿区",
+            Self::Energy => "聚变电网",
+            Self::Agri => "生态农穹",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanetBuildingKind {
+    AlloyFoundry,
+    ConsumerPlant,
+    LuxuryAtelier,
+    HiTechFab,
+    GasHarvester,
+    AdminSpire,
+    ResearchAcademy,
+    PlanetaryFortress,
+}
+
+impl PlanetBuildingKind {
+    pub const ALL: [Self; 8] = [
+        Self::AlloyFoundry,
+        Self::ConsumerPlant,
+        Self::LuxuryAtelier,
+        Self::HiTechFab,
+        Self::GasHarvester,
+        Self::AdminSpire,
+        Self::ResearchAcademy,
+        Self::PlanetaryFortress,
+    ];
+
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::AlloyFoundry => "星舰合金铸造厂",
+            Self::ConsumerPlant => "轻工消费品厂",
+            Self::LuxuryAtelier => "贵族奢侈品工坊",
+            Self::HiTechFab => "复合超导精密厂",
+            Self::GasHarvester => "星云稀有气提炼塔",
+            Self::AdminSpire => "帝国行政官邸",
+            Self::ResearchAcademy => "行星科研学院",
+            Self::PlanetaryFortress => "行星堡垒军营",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanetDevFocus {
+    #[default]
+    Balanced,
+    Extraction,
+    Industry,
+    Civic,
+    Fortress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanetBuildTarget {
+    District { district: PlanetDistrictKind },
+    Building { building: PlanetBuildingKind },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanetBuildJob {
+    pub id: String,
+    pub target: PlanetBuildTarget,
+    pub months_left: u8,
+    pub total_months: u8,
+    pub cost_paid: Milli,
+    /// `"crown"` | `"noble:<name>"` | `"governor:<name>"`
+    pub funded_by: String,
+}
+
+/// Per-planet independent tax archive (Victoria 3 × CK3 local taxation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanetTaxPolicy {
+    /// When `true`, inherits the polity's default poll tax tier & consumption tax list.
+    #[serde(default = "default_true_flag")]
+    pub use_empire_default: bool,
+    #[serde(default = "default_medium_poll")]
+    pub poll_tax_tier: PollTaxTier,
+    /// Local industrial & commercial value-added tax rate in bp (500..=3500, default 1500 = 15%).
+    #[serde(default = "default_industry_tax_bp")]
+    pub industry_tax_bp: u16,
+    #[serde(default)]
+    pub consumption_tax_goods: BTreeSet<String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+fn default_medium_poll() -> PollTaxTier {
+    PollTaxTier::Medium
+}
+fn default_industry_tax_bp() -> u16 {
+    1_500
+}
+
+impl Default for PlanetTaxPolicy {
+    fn default() -> Self {
+        Self {
+            use_empire_default: true,
+            poll_tax_tier: PollTaxTier::Medium,
+            industry_tax_bp: 1_500,
+            consumption_tax_goods: BTreeSet::new(),
+        }
+    }
+}
+
+/// Monthly calculated planetary macroeconomic & employment telemetry (pure Rust).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanetEconomySnapshot {
+    pub jobs_total: i64,
+    pub labor_available: i64,
+    pub employment_bp: u32,
+    pub housing_cap: i64,
+    pub monthly_gdp: Milli,
+    pub net_food: Milli,
+    pub net_energy: Milli,
+    pub net_consumer: Milli,
+    pub pop_growth_delta: i64,
+    pub shortage_tags: Vec<String>,
+    pub production: BTreeMap<String, Milli>,
+    pub consumption: BTreeMap<String, Milli>,
+}
+
+/// Hardcore planetary farming / development state ("种田" districts, factories, queue & AI intent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanetDevelopment {
+    pub max_districts: u16,
+    pub districts: BTreeMap<PlanetDistrictKind, u16>,
+    pub buildings: Vec<PlanetBuildingKind>,
+    pub queue: Vec<PlanetBuildJob>,
+    #[serde(default)]
+    pub focus: PlanetDevFocus,
+    #[serde(default)]
+    pub last_ai_note: String,
+    #[serde(default)]
+    pub economy: PlanetEconomySnapshot,
+}
+
+impl Default for PlanetDevelopment {
+    fn default() -> Self {
+        Self {
+            max_districts: 12,
+            districts: BTreeMap::new(),
+            buildings: Vec::new(),
+            queue: Vec::new(),
+            focus: PlanetDevFocus::Balanced,
+            last_ai_note: String::new(),
+            economy: PlanetEconomySnapshot::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanetNode {
     pub id: PlanetId,
@@ -348,12 +527,16 @@ pub struct PlanetNode {
     pub owner_polity: Option<PolityId>,
     /// Pop units (1 pop = `PERSONS_PER_POP` = 10 residents).
     pub population: i64,
-    /// Planet infrastructure multiplier in bp (10000 = 1.0x, grows via Noble reinvestment or Lord build).
+    /// Planet infrastructure multiplier in bp (10000 = 1.0x, grows via Noble reinvestment or Academy).
     pub infra_score_bp: u32,
     pub stability_bp: i32,
     pub happiness_bp: i32,
     pub crime_bp: i32,
     pub deposits: Vec<DepositId>,
+    #[serde(default)]
+    pub dev: PlanetDevelopment,
+    #[serde(default)]
+    pub tax: PlanetTaxPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,9 +592,16 @@ pub enum TariffPolicy {
 pub struct ResourceTariffConfig {
     pub import_policy: TariffPolicy,
     pub export_policy: TariffPolicy,
-    /// Effective bp: e.g. -1000 (subsidy), +1000 (10%), +3000 (30%).
+    /// Fine-grained signed bp: e.g. -2000 (20% import subsidy) .. +5000 (50% protective tariff).
     pub import_bp: i32,
+    /// Fine-grained signed bp: e.g. -1500 (15% export rebate) .. +5000 (50% export restriction).
     pub export_bp: i32,
+    /// When `true`, blocks international import of this specific commodity.
+    #[serde(default)]
+    pub import_embargo: bool,
+    /// When `true`, blocks international export of this specific commodity.
+    #[serde(default)]
+    pub export_embargo: bool,
 }
 
 impl Default for ResourceTariffConfig {
@@ -421,6 +611,8 @@ impl Default for ResourceTariffConfig {
             export_policy: TariffPolicy::Balanced,
             import_bp: 1000,
             export_bp: 1000,
+            import_embargo: false,
+            export_embargo: false,
         }
     }
 }
@@ -461,8 +653,10 @@ impl Default for Vic3FiscalPolicy {
             "minerals",
             "energy",
             "food",
+            "rare_gas",
             "alloys",
             "consumer_goods",
+            "luxury_goods",
             "composites",
             "superconductors",
             "armor_plate",
@@ -1108,6 +1302,8 @@ pub struct PolityState {
     pub fleets: BTreeMap<FleetId, FleetV2>,
     pub last_monthly_tax_revenue: Milli,
     pub last_monthly_tariff_revenue: Milli,
+    #[serde(default)]
+    pub current_month_tariff_acc: Milli,
     pub last_monthly_expense: Milli,
     pub capital_occupied_months: u32,
     pub insolvent_months: u32,
@@ -1630,7 +1826,26 @@ pub struct V2RulesConfig {
     pub trade_gate_floor_bp: u32,    // 7000
     pub trade_gate_ceil_bp: u32,     // 16500
     pub shipping_cost_per_hop_milli: i64,
+    /// Base direct-rule domain cap (1 = only Capital is free of over-domain collapse; Admin Spire on Capital adds +1).
+    #[serde(default = "default_direct_domain_base")]
+    pub direct_domain_base_limit: u16,
+    /// Tax-efficiency penalty per excess direct-rule planet (bp, default 2000 = -20% each!).
+    #[serde(default = "default_over_domain_tax_pen")]
+    pub over_domain_tax_pen_bp: i32,
+    /// Administrative upkeep multiplier added per excess direct-rule planet (bp, default 8500 = +85% each!).
+    #[serde(default = "default_over_domain_admin_mult")]
+    pub over_domain_admin_mult_bp: i32,
     pub lua_revision: u64,
+}
+
+fn default_direct_domain_base() -> u16 {
+    1
+}
+fn default_over_domain_tax_pen() -> i32 {
+    2_000
+}
+fn default_over_domain_admin_mult() -> i32 {
+    8_500
 }
 
 impl Default for V2RulesConfig {
@@ -1652,6 +1867,9 @@ impl Default for V2RulesConfig {
             trade_gate_floor_bp: 7000,
             trade_gate_ceil_bp: 16500,
             shipping_cost_per_hop_milli: 120,
+            direct_domain_base_limit: 1,
+            over_domain_tax_pen_bp: 2_000,
+            over_domain_admin_mult_bp: 8_500,
             lua_revision: 1,
         }
     }
@@ -1670,6 +1888,43 @@ pub enum SeatCommand {
         import_policy: TariffPolicy,
         export_policy: TariffPolicy,
     },
+    SetCommodityTariffFine {
+        resource_id: String,
+        import_bp: i32,
+        export_bp: i32,
+        #[serde(default)]
+        import_embargo: bool,
+        #[serde(default)]
+        export_embargo: bool,
+    },
+    SetPlanetTax {
+        planet_id: PlanetId,
+        use_empire_default: bool,
+        poll_tax_tier: PollTaxTier,
+        industry_tax_bp: u16,
+        #[serde(default)]
+        consumption_tax_goods: BTreeSet<String>,
+    },
+    BuildPlanetDistrict {
+        planet_id: PlanetId,
+        district: PlanetDistrictKind,
+    },
+    BuildPlanetBuilding {
+        planet_id: PlanetId,
+        building: PlanetBuildingKind,
+    },
+    DemolishPlanetStructure {
+        planet_id: PlanetId,
+        target: PlanetBuildTarget,
+    },
+    SetPlanetDevFocus {
+        planet_id: PlanetId,
+        focus: PlanetDevFocus,
+    },
+    InvestPlanet {
+        planet_id: PlanetId,
+        amount: Milli,
+    },
     SetPlanetRouting {
         planet_id: PlanetId,
         depot_system_id: SystemId,
@@ -1686,8 +1941,19 @@ pub enum SeatCommand {
     PurgeGovernor { planet_id: PlanetId },
     AppeaseHouse { house_id: HouseId, gift: Milli },
     RevokeHouse { house_id: HouseId },
+    SurveySystem { system_id: SystemId },
     ClaimSystem { system_id: SystemId },
     ColonizePlanet { planet_id: PlanetId },
+    UpdateLordTutorial {
+        #[serde(default)]
+        active: Option<bool>,
+        #[serde(default)]
+        skipped: Option<bool>,
+        #[serde(default)]
+        mark_court_visited: bool,
+        #[serde(default)]
+        claim_reward: bool,
+    },
     PublishRfq { title: String, spec: RfqSpec },
     AwardRfq { contract_id: ContractId, to_corp: bool },
     IssueRequisition { contract_id: ContractId },
@@ -1881,6 +2147,13 @@ impl SeatCommand {
             SeatCommand::SetPollTaxTier { .. }
             | SeatCommand::ToggleConsumptionTax { .. }
             | SeatCommand::SetResourceTariff { .. }
+            | SeatCommand::SetCommodityTariffFine { .. }
+            | SeatCommand::SetPlanetTax { .. }
+            | SeatCommand::BuildPlanetDistrict { .. }
+            | SeatCommand::BuildPlanetBuilding { .. }
+            | SeatCommand::DemolishPlanetStructure { .. }
+            | SeatCommand::SetPlanetDevFocus { .. }
+            | SeatCommand::InvestPlanet { .. }
             | SeatCommand::SetPlanetRouting { .. }
             | SeatCommand::SetRdSubsidy { .. }
             | SeatCommand::SetCorpTaxRate { .. }
@@ -1891,8 +2164,10 @@ impl SeatCommand {
             | SeatCommand::PurgeGovernor { .. }
             | SeatCommand::AppeaseHouse { .. }
             | SeatCommand::RevokeHouse { .. }
+            | SeatCommand::SurveySystem { .. }
             | SeatCommand::ClaimSystem { .. }
             | SeatCommand::ColonizePlanet { .. }
+            | SeatCommand::UpdateLordTutorial { .. }
             | SeatCommand::PublishRfq { .. }
             | SeatCommand::AwardRfq { .. }
             | SeatCommand::IssueRequisition { .. }
@@ -1974,6 +2249,27 @@ fn default_process_std() -> String {
     "proc_standard".to_string()
 }
 
+// ============================= Lord Guided Tutorial =============================
+
+/// Authoritative Rust-persisted Space Lord guided tutorial progress (ZERO JS state math).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LordTutorialState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub reward_claimed: bool,
+    #[serde(default)]
+    pub fiscal_action_done: bool,
+    #[serde(default)]
+    pub draft_or_sortie_done: bool,
+    #[serde(default)]
+    pub court_action_done: bool,
+}
+
 // ============================= WorldV2 Root =============================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2004,4 +2300,6 @@ pub struct WorldV2 {
     pub game_over_reason: Option<String>,
     pub daily_lua_calls: u64,
     pub total_months_settled: u32,
+    #[serde(default)]
+    pub lord_tutorial: LordTutorialState,
 }

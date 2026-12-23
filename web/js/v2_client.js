@@ -8,6 +8,7 @@
 
 import { createLordUi } from './lord_ui.js';
 import { createCorpV2Ui } from './corp_v2_ui.js';
+import { morphHtml } from './dom_morph.js';
 
 const SYSTEM_COUNTS = [
   { n: 30, maxEmpires: 3, label: '30 星 · 迷你' },
@@ -107,11 +108,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   let destroyed = false;
   let mode = 'lobby'; // 'lobby' | 'room'
 
-  // Lobby state
+  // Lobby state (leave map_seed empty by default so backend generates a fresh random spiral galaxy every time!)
   const lobbyDraft = {
     selectedRole: 'lord',
     name: '星区双雄 · 帝国与巨企',
-    map_seed: `star_v2_${Math.floor(1000 + Math.random() * 8999)}`,
+    map_seed: '',
     system_count: 48,
     empire_count: 4,
     lord_name: '天枢星际帝国',
@@ -121,6 +122,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     clock_mode: 'coop_flexible',
   };
   let roomsList = [];
+  let lastRoomsJson = '';
   let createdRoomInfo = null;
   let lobbyLoading = false;
   let lobbyPollTimer = 0;
@@ -134,7 +136,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   let reconnectTimer = 0;
   let reconnectDelay = 1000;
   let localRev = 0;
-  let nonceSeq = 1;
+  // Monotonic epoch-based nonce seed so F5/reload never collides with server idempotency cache!
+  let nonceSeq = Date.now() * 100 + Math.floor(Math.random() * 100);
   let currentView = null;
   let currentClock = { paused: true, effective_speed: 1, speed: 1, day: 0 };
   let luaRevision = 1;
@@ -153,15 +156,31 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   const bodyEl = mountEl.querySelector('[data-v2-body]');
   const toastsEl = mountEl.querySelector('[data-v2-toasts]');
 
+  const recentToasts = new Map();
+
   function showToast(message, kind = 'info', durationMs = 3400) {
     if (destroyed || !toastsEl) return;
+    const key = `${kind}:${message}`;
+    const now = Date.now();
+    if (now - (recentToasts.get(key) || 0) < 2200) return;
+    recentToasts.set(key, now);
+    if (recentToasts.size > 24) {
+      for (const [k, ts] of recentToasts.entries()) {
+        if (now - ts > 6000) recentToasts.delete(k);
+      }
+    }
     const node = document.createElement('div');
     node.className = `v2-toast is-${kind}`;
     node.innerHTML = `<span>${escapeHtml(message)}</span><button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:2px 6px">✕</button>`;
-    node.querySelector('button').addEventListener('click', () => node.remove());
+    let tid = 0;
+    const dismiss = () => {
+      if (tid) clearTimeout(tid);
+      node.remove();
+    };
+    node.querySelector('button').addEventListener('click', dismiss);
     toastsEl.appendChild(node);
-    while (toastsEl.children.length > 5) toastsEl.firstChild.remove();
-    setTimeout(() => node.remove(), durationMs);
+    while (toastsEl.children.length > 4) toastsEl.firstChild.remove();
+    tid = setTimeout(dismiss, Math.min(6000, Math.max(1800, durationMs)));
   }
 
   function buildShareUrl(rid, targetRole) {
@@ -460,7 +479,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       const btn = ev.target.closest('button');
       if (!btn) return;
       if (btn.dataset.hudAction === 'toggle-play') {
-        sendClockVote(!currentClock.paused, currentClock.speed || 1);
+        const myWantPaused = role === 'lord'
+          ? Boolean(currentClock?.lord_want_paused ?? currentClock?.paused)
+          : Boolean(currentClock?.corp_want_paused ?? currentClock?.paused);
+        const nextPaused = currentClock?.paused ? !myWantPaused : true;
+        sendClockVote(nextPaused, currentClock.speed || 1);
       } else if (btn.dataset.hudSpeed) {
         sendClockVote(false, Number(btn.dataset.hudSpeed));
       } else if (btn.dataset.hudStep) {
@@ -482,6 +505,15 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       } else if (btn.dataset.hudAction === 'toggle-chronicle') {
         chronicleOpen = !chronicleOpen;
         renderChronicleDrawer();
+      } else if (btn.dataset.hudAction === 'toggle-lord-tutorial') {
+        const curActive = Boolean(currentView?.lord_tutorial?.active);
+        sendCmd({
+          type: 'update_lord_tutorial',
+          active: !curActive,
+          skipped: curActive,
+          mark_court_visited: false,
+          claim_reward: false,
+        });
       } else if (btn.dataset.hudAction === 'back-lobby') {
         openLobby();
       }
@@ -515,8 +547,12 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         ? v.military.fleets.filter((f) => !myPol.id || f.owner_polity === myPol.id).length
         : (myPol.fleets ? Object.keys(myPol.fleets).length : 0);
       const monthlyRev = num(v.fiscal?.last_monthly_tax_revenue ?? myPol.last_monthly_tax_revenue) + num(v.fiscal?.last_monthly_tariff_revenue ?? myPol.last_monthly_tariff_revenue);
+      const domUsed = num(myPol.direct_domain_used, 1);
+      const domLimit = num(myPol.direct_domain_limit, 1);
+      const overDom = num(myPol.over_domain, 0);
       kpisHtml = `
         <div class="v2-kpi-chip"><span>皇家国库</span><strong class="v2-gold">${fmt(treasury, 1)}</strong></div>
+        <div class="v2-kpi-chip" title="直辖超出上限将导致非首都星球税效暴跌与行政费飙升，请分封贵族或委派总督"><span>直辖领地</span><strong class="${overDom > 0 ? 'v2-danger' : 'v2-good'}">${overDom > 0 ? '⚠ ' : ''}${domUsed}/${domLimit}</strong></div>
         <div class="v2-kpi-chip"><span>实控疆域</span><strong>${mySysCount} 星系</strong></div>
         <div class="v2-kpi-chip"><span>月税 + 关税</span><strong class="v2-good">+${fmt(monthlyRev, 1)}</strong></div>
         <div class="v2-kpi-chip"><span>皇家舰队</span><strong>${myFleetsCount} 支</strong></div>
@@ -530,13 +566,17 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       const tendersArr = Array.isArray(v.contracts?.tenders)
         ? v.contracts.tenders
         : (v.contracts?.tenders ? Object.values(v.contracts.tenders) : []);
+      const procsArr = Array.isArray(v.contracts?.procurements)
+        ? v.contracts.procurements
+        : (v.contracts?.procurements ? Object.values(v.contracts.procurements) : []);
       const openRfqs = tendersArr.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length;
+      const activeAwards = procsArr.filter((p) => p.seller_is_player_corp && p.status === 'active').length;
       const divPay = num(corp.dividend_payable, 0);
       const patents = num(corp.patent_count, 0);
       kpisHtml = `
         <div class="v2-kpi-chip"><span>公司现金</span><strong class="v2-cyan">${fmt(cash, 1)}</strong></div>
         <div class="v2-kpi-chip"><span>船坞泊位</span><strong>${jobs} / ${bays}</strong></div>
-        <div class="v2-kpi-chip"><span>活跃军购单</span><strong class="v2-warn">${openRfqs} 项</strong></div>
+        <div class="v2-kpi-chip"><span>活跃军购单</span><strong class="v2-warn">${openRfqs + activeAwards} 项</strong></div>
         <div class="v2-kpi-chip"><span>授权专利</span><strong class="v2-good">${patents} 项</strong></div>
         <div class="v2-kpi-chip"><span>应付分红</span><strong class="${divPay > 0 ? 'v2-danger' : 'v2-good'}">${fmt(divPay, 1)}</strong></div>
       `;
@@ -544,15 +584,44 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
     const wsDotCls = wsState === 'open' ? 'is-open' : wsState === 'reconnecting' || wsState === 'connecting' ? 'is-warn' : 'is-err';
     const otherLabel = role === 'lord' ? '🏭 开公司页' : '👑 开领主页';
+    const partnerName = role === 'lord' ? '公司' : '领主';
     const partnerConnected = role === 'lord' ? Boolean(currentClock?.corp_connected) : Boolean(currentClock?.lord_connected);
     const partnerIsAi = role === 'lord' ? Boolean(currentClock?.corp_is_ai) : Boolean(currentClock?.lord_is_ai);
-    const partnerBadge = partnerConnected
-      ? '<span class="v2-pill v2-pill-good" style="padding:1px 6px;font-size:10px" data-partner-status="online">● 玩家2已在线</span>'
-      : partnerIsAi
-        ? '<span class="v2-pill v2-pill-warn" style="padding:1px 6px;font-size:10px" data-partner-status="ai">🤖 搭档AI托管</span>'
-        : '<span class="v2-pill" style="padding:1px 6px;font-size:10px" data-partner-status="waiting">○ 等待玩家2加入</span>';
+    const lordWantPaused = Boolean(currentClock?.lord_want_paused ?? paused);
+    const corpWantPaused = Boolean(currentClock?.corp_want_paused ?? paused);
+    const myWantPaused = role === 'lord' ? lordWantPaused : corpWantPaused;
+    const partnerWantPaused = role === 'lord' ? corpWantPaused : lordWantPaused;
+    const twoHumanMode = partnerConnected && !partnerIsAi && !aiEnabled;
 
-    hudEl.innerHTML = `
+    let playBtnLabel = paused ? '▶ 继续' : '⏸ 暂停';
+    let playBtnCls = paused ? 'v2-btn-primary' : '';
+    let playBtnTitle = '空格键 暂停/继续';
+    if (paused && twoHumanMode) {
+      if (!myWantPaused && partnerWantPaused) {
+        playBtnLabel = `⏳ 等${partnerName}就绪`;
+        playBtnCls = 'v2-btn-amber';
+        playBtnTitle = `你已就绪，等待${partnerName}点击继续（再点取消就绪）`;
+      } else if (myWantPaused && !partnerWantPaused) {
+        playBtnLabel = `⚡ ${partnerName}请求继续`;
+        playBtnCls = 'v2-btn-good';
+        playBtnTitle = `${partnerName}已点击继续，点击立即恢复时钟`;
+      }
+    }
+
+    const clockVotesHtml = twoHumanMode ? `
+      <div class="v2-clock-votes" title="双人协作时钟就绪态">
+        <span class="v2-vote-pip ${!lordWantPaused ? 'is-ready' : 'is-paused'}">👑${!lordWantPaused ? '✓' : '⏸'}</span>
+        <span class="v2-vote-pip ${!corpWantPaused ? 'is-ready' : 'is-paused'}">🏭${!corpWantPaused ? '✓' : '⏸'}</span>
+      </div>
+    ` : '';
+
+    const partnerBadge = partnerConnected
+      ? `<span class="v2-pill v2-pill-good" style="padding:1px 6px;font-size:10px" data-partner-status="online">● ${partnerName}已在线</span>`
+      : partnerIsAi
+        ? `<span class="v2-pill v2-pill-warn" style="padding:1px 6px;font-size:10px" data-partner-status="ai">🤖 ${partnerName}AI托管</span>`
+        : `<span class="v2-pill" style="padding:1px 6px;font-size:10px" data-partner-status="waiting">○ 等待${partnerName}加入</span>`;
+
+    morphHtml(hudEl, `
       <div class="v2-hud-identity">
         <div class="v2-emblem-badge">${role === 'lord' ? imperialEmblemSvg(24) : corpEmblemSvg(24)}</div>
         <div class="v2-hud-title-col">
@@ -574,7 +643,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
             <span class="v2-clock-date">${escapeHtml(dateText)}</span>
             <div class="v2-clock-track"><div class="v2-clock-fill" style="width:${(dateInfo.dayOfMonth / 30) * 100}%"></div></div>
           </div>
-          <button type="button" class="v2-btn v2-btn-sm ${paused ? 'v2-btn-primary' : ''}" data-hud-action="toggle-play" title="空格键 暂停/继续">${paused ? '▶ 继续' : '⏸ 暂停'}</button>
+          <button type="button" class="v2-btn v2-btn-sm ${playBtnCls}" data-hud-action="toggle-play" title="${escapeHtml(playBtnTitle)}">${playBtnLabel}</button>
+          ${clockVotesHtml}
           <div class="v2-seg">
             ${[1, 2, 3].map((sp) => `<button type="button" class="${!paused && speed === sp ? 'is-active' : ''}" data-hud-speed="${sp}">${sp}x</button>`).join('')}
           </div>
@@ -582,14 +652,15 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <button type="button" class="v2-btn v2-btn-sm" data-hud-step="30" title="单步推进 1 月 (30日)">+1月</button>
         </div>
 
-        <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI托管中' : '🤖 AI托管'}</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 热重载Lua</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给玩家2直接加入">🔗 邀请玩家2</button>
+        ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm ${currentView?.lord_tutorial?.active ? 'v2-btn-amber' : ''}" data-hud-action="toggle-lord-tutorial" title="开启/隐藏太空领主 6 步新手引导">📖 教学</button>` : ''}
+        <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI中' : '🤖 AI'}</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 邀请${partnerName}</button>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新浏览器标签页同局操控另一角色">${otherLabel}</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle">📜 编年 (${eventFeed.length})</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle" title="星区实时编年与事件流">📜 ${eventFeed.length}</button>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-hud-action="back-lobby">大厅</button>
       </div>
-    `;
+    `);
   }
 
   function renderGameOverBanner() {
@@ -632,12 +703,16 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-close-drawer>✕ 关闭</button>
         </div>
         <div class="v2-drawer-body">
-          ${logs.length === 0 ? '<div class="v2-empty">尚未记录星区事件。</div>' : logs.map((e) => `
+          ${logs.length === 0 ? '<div class="v2-empty">尚未记录星区事件。</div>' : logs.map((e) => {
+            const rawTxt = String(e.text || '');
+            const hasStamp = /^\d{4}\.\d{2}\.\d{2}\s*·/.test(rawTxt);
+            return `
             <div class="v2-log-item">
-              <div class="v2-mono v2-muted" style="font-size:10.5px">第 ${num(e.day)} 日</div>
-              <div>${escapeHtml(e.text)}</div>
+              ${hasStamp ? '' : `<div class="v2-mono v2-muted" style="font-size:10.5px">第 ${num(e.day)} 日</div>`}
+              <div>${escapeHtml(rawTxt)}</div>
             </div>
-          `).join('')}
+          `;
+          }).join('')}
         </div>
       </aside>
     `;
@@ -755,13 +830,17 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       roomsList = [];
     }
     if (mode !== 'lobby') return;
+    const nextJson = JSON.stringify(roomsList);
     if (partialOnly) {
+      if (nextJson === lastRoomsJson) return;
+      lastRoomsJson = nextJson;
       const listEl = bodyEl.querySelector('[data-v2-room-list]');
       const countEl = bodyEl.querySelector('[data-v2-room-count]');
-      if (listEl) listEl.innerHTML = renderRoomCardsHtml();
+      if (listEl) morphHtml(listEl, renderRoomCardsHtml());
       if (countEl) countEl.textContent = `(${roomsList.length})`;
       return;
     }
+    lastRoomsJson = nextJson;
     renderLobby();
   }
 
@@ -790,13 +869,17 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     bodyEl.innerHTML = `
       <div class="v2-lobby">
         <div class="v2-lobby-hero">
-          <img class="v2-lobby-hero-bg" src="assets/orbital_shipyard_hero.jpg" alt="StarCompany V2 非对称双人战略">
+          <div class="v2-lobby-hero-split" aria-hidden="true">
+            <img src="assets/lord_throne.jpg" alt="">
+            <img src="assets/orbital_shipyard_hero.jpg" alt="">
+          </div>
+          <div class="v2-lobby-hero-divider" aria-hidden="true"></div>
           <div class="v2-lobby-hero-scrim"></div>
           <div class="v2-lobby-hero-inner">
             <div>
               <div class="v2-lobby-kicker">STARCOMPANY V2 · ASYMMETRIC TWO-PLAYER GRAND STRATEGY × INDUSTRIAL TYCOON</div>
               <h1>帝国皇权 × 国家垄断巨企</h1>
-              <p>同一片纯整数程序化均衡星海，两套截然不同的沉浸玩法：一人执掌星图疆域、CK 贵族封臣、维多利亚 3 税关与皇家舰队，一人经营轨道船坞、蓝图设计院、含税供应链与矿权政商博弈。</p>
+              <p>同一片纯整数程序化均衡星海，两套截然不同的沉浸玩法：一人执掌星图疆域、星球种田、世袭分封、海关税制与皇家舰队，一人经营轨道船坞、蓝图设计院、含税供应链与矿权政商博弈。</p>
             </div>
             <div class="v2-row">
               ${typeof onReturnClassic === 'function' ? '<button type="button" class="v2-btn" data-return-classic>← 返回 Classic 单人模式</button>' : ''}
@@ -805,28 +888,45 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           </div>
         </div>
 
-        <!-- Role Comparison Picker -->
+        <!-- Space Lord Interactive Guided Tutorial Launch Strip -->
+        <div class="v2-lobby-tut-strip">
+          <div>
+            <div class="v2-row" style="gap:6px;margin-bottom:4px">
+              <span class="v2-wax-seal">👑 领主教学 · 6 步实战</span>
+              <span class="v2-pill v2-pill-cyan">自动配 AI 垄断公司搭档</span>
+            </div>
+            <strong class="v2-serif" style="font-size:17px;color:#f6e3b4">太空领主新手教学关：星海拓荒与御前治国</strong>
+            <p class="v2-muted" style="margin:4px 0 0;font-size:12.5px">从单一母星启程：拨开星海迷雾深空勘探 → 检视探明资源并殖民建城 → 星球种田与海关税制 → 军购招标 → 练兵出征 → 分封贵族与总督治国（毕业赠 +500 国库基金）。</p>
+          </div>
+          <button type="button" class="v2-btn v2-btn-primary v2-btn-lg" data-start-lord-tutorial ${lobbyLoading ? 'disabled' : ''}>👑 开启太空领主教学关</button>
+        </div>
+
+        <!-- Role Comparison Picker (Dual-Genre Key-Art Posters) -->
         <div class="v2-role-picker-grid">
           <div class="v2-role-card v2-role-card--lord ${lobbyDraft.selectedRole === 'lord' ? 'is-selected' : ''}" data-pick-role="lord">
+            <img class="v2-role-poster-bg" src="assets/lord_throne.jpg" alt="">
+            <div class="v2-role-poster-scrim" aria-hidden="true"></div>
             <div class="v2-role-head">
               <div class="v2-role-title-wrap">
                 ${imperialEmblemSvg(36)}
                 <div>
                   <h2>👑 太空领主 · 政治与战争</h2>
-                  <small class="v2-muted">CK3 × Victoria 3 × Stellaris 帝国宫廷风格</small>
+                  <small class="v2-muted">帝国宫廷 · 星海治国与军政大战略</small>
                 </div>
               </div>
               <span class="v2-role-badge">${lobbyDraft.selectedRole === 'lord' ? '✓ 首选席位' : '点击选择'}</span>
             </div>
             <ul class="v2-role-bullets">
               <li>✦ 程序化星图拓土、宣称与殖民</li>
-              <li>✦ CK 世袭贵族换代忠诚与流官反腐</li>
-              <li>✦ Vic3 5档税制、关税矩阵与四路配流</li>
+              <li>✦ 世袭贵族分封种田与流官总督反腐</li>
+              <li>✦ 单星独立税制、10商品关税与四路配流</li>
               <li>✦ 兵员守恒训练、护屏配员与军购招标</li>
             </ul>
           </div>
 
           <div class="v2-role-card v2-role-card--corp ${lobbyDraft.selectedRole === 'corp' ? 'is-selected' : ''}" data-pick-role="corp">
+            <img class="v2-role-poster-bg" src="assets/orbital_shipyard_hero.jpg" alt="">
+            <div class="v2-role-poster-scrim" aria-hidden="true"></div>
             <div class="v2-role-head">
               <div class="v2-role-title-wrap">
                 ${corpEmblemSvg(36)}
@@ -896,10 +996,10 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
                 <input class="v2-input v2-mono" name="empire_count" type="number" min="2" max="${maxK}" value="${lobbyDraft.empire_count}">
               </div>
               <div class="v2-field">
-                <label>星图种子 (Map Seed)</label>
+                <label>星图种子（留空每次自动随机生成银河与资源）</label>
                 <div class="v2-row" style="flex-wrap:nowrap">
-                  <input class="v2-input v2-mono" name="map_seed" value="${escapeHtml(lobbyDraft.map_seed)}" style="flex:1" required>
-                  <button type="button" class="v2-btn v2-btn-sm" data-rand-seed>🎲</button>
+                  <input class="v2-input v2-mono" name="map_seed" value="${escapeHtml(lobbyDraft.map_seed)}" placeholder="自动随机旋臂银河（可填自定义种子）" style="flex:1">
+                  <button type="button" class="v2-btn v2-btn-sm" data-rand-seed title="随机生成一个固定种子">🎲</button>
                 </div>
               </div>
               <div class="v2-field">
@@ -918,7 +1018,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
               </div>
             </div>
             <div class="v2-between" style="margin-top:16px;padding-top:12px;border-top:1px solid var(--v2-border)">
-              <small class="v2-muted">开局即带 0 交叉均衡星图、首都 + 2 颗已开垦边疆星，支持双标签页实时联机</small>
+              <small class="v2-muted">开局从 1 颗母星出发，自带战争迷雾、深空勘探与探明资源星图，支持双标签页实时联机</small>
               <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg" ${lobbyLoading ? 'disabled' : ''}>${lobbyLoading ? '生成均衡星图中...' : '🚀 创建房间并进入'}</button>
             </div>
           </form>
@@ -942,6 +1042,36 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     `;
   }
 
+  async function startLordTutorial() {
+    if (destroyed || lobbyLoading) return;
+    lobbyLoading = true;
+    if (mode === 'lobby') renderLobby();
+    try {
+      const res = await postApi('room.create', {
+        name: '👑 领主教学 · 星海拓荒',
+        // Omit map_seed so Rust backend rolls a fresh random spiral galaxy & resources every run!
+        system_count: 30,
+        empire_count: 3,
+        lord_name: '天枢星际帝国',
+        corp_name: '圣铸轨道垄断集团',
+        lord_is_ai: false,
+        corp_is_ai: true,
+        lord_tutorial: true,
+        clock_mode: 'coop_flexible',
+      });
+      createdRoomInfo = res;
+      if (res.room_id && res.lord_token) saveToken(res.room_id, 'lord', res.lord_token);
+      if (res.room_id && res.corp_token) saveToken(res.room_id, 'corp', res.corp_token);
+      lobbyLoading = false;
+      showToast('👑 欢迎进入「太空领主新手教学关」！先点击母星旁带 ? 的未知星系展开勘探吧。', 'ok', 4800);
+      await joinRoom(res.room_id, 'lord', res.lord_token);
+    } catch (err) {
+      lobbyLoading = false;
+      showToast(`启动领主教学关失败: ${err.message}`, 'err', 5000);
+      if (mode === 'lobby') renderLobby();
+    }
+  }
+
   // ==================== LOBBY EVENT DELEGATION ====================
   bodyEl.addEventListener('click', async (ev) => {
     if (mode !== 'lobby') return;
@@ -953,6 +1083,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     }
     const btn = ev.target.closest('button');
     if (!btn) return;
+
+    if (btn.dataset.startLordTutorial !== undefined) {
+      await startLordTutorial();
+      return;
+    }
 
     if (btn.dataset.returnClassic !== undefined) {
       closeWs();
@@ -1034,7 +1169,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     lobbyDraft.name = String(fd.get('name') || lobbyDraft.name).trim();
     lobbyDraft.lord_name = String(fd.get('lord_name') || lobbyDraft.lord_name).trim();
     lobbyDraft.corp_name = String(fd.get('corp_name') || lobbyDraft.corp_name).trim();
-    lobbyDraft.map_seed = String(fd.get('map_seed') || lobbyDraft.map_seed).trim();
+    const typedSeed = String(fd.get('map_seed') || '').trim();
+    lobbyDraft.map_seed = '';
     lobbyDraft.empire_count = Math.max(2, Math.min(maxEmpiresFor(lobbyDraft.system_count), Math.round(num(fd.get('empire_count'), 4))));
     lobbyDraft.clock_mode = String(fd.get('clock_mode') || 'coop_flexible');
     lobbyDraft.lord_is_ai = fd.get('lord_is_ai') === 'on';
@@ -1045,7 +1181,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     try {
       const res = await postApi('room.create', {
         name: lobbyDraft.name,
-        map_seed: lobbyDraft.map_seed,
+        map_seed: typedSeed || undefined,
         system_count: lobbyDraft.system_count,
         empire_count: lobbyDraft.empire_count,
         lord_name: lobbyDraft.lord_name,
@@ -1075,7 +1211,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (ev.code === 'Space') {
       ev.preventDefault();
-      sendClockVote(!currentClock.paused, currentClock.speed || 1);
+      const myWantPaused = role === 'lord'
+        ? Boolean(currentClock?.lord_want_paused ?? currentClock?.paused)
+        : Boolean(currentClock?.corp_want_paused ?? currentClock?.paused);
+      const nextPaused = currentClock?.paused ? !myWantPaused : true;
+      sendClockVote(nextPaused, currentClock.speed || 1);
     } else if (ev.key === '1' || ev.key === '2' || ev.key === '3') {
       sendClockVote(false, Number(ev.key));
     } else if (ev.key === 'Escape' && chronicleOpen) {
@@ -1103,6 +1243,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   return {
     openLobby,
     joinRoom,
+    startLordTutorial,
     destroy() {
       destroyed = true;
       stopLobbyPoll();

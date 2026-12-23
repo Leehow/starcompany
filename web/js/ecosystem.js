@@ -326,7 +326,7 @@ export function createEcosystemController({ getRules, getState, doAct, runBusy, 
       pills.append(el('span', st.label, `badge ${st.cls}`));
       const mapBtn = el('button', `🌌 ${sysName(rules, c.system_id)}`, 'eco-map-jump');
       mapBtn.type = 'button';
-      mapBtn.title = '在战锤星图上定位该公司所在星系';
+      mapBtn.title = '在星图上定位该公司所在星系';
       mapBtn.onclick = () => focusMapSystem?.(c.system_id);
       pills.append(mapBtn);
       head.append(titleBox, pills);

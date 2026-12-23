@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>StarCompany · 星际飞船工厂与轨道船坞</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1620'/%3E%3Cpath d='M6 16 L16 7 L26 16 L16 25 Z' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%2338bdf8'/%3E%3C/svg%3E">
-  <meta name="description" content="原创星际工业与飞船制造模拟：可视化轨道船坞、四层工业链、模块化飞船蓝图设计院、战锤星图与多策略公司生态。">
+  <meta name="description" content="原创星际工业与飞船制造模拟：可视化轨道船坞、四层工业链、模块化飞船蓝图设计院、星区战略星图与多策略公司生态。">
   <script>
     try {
       if (localStorage.getItem('starcompany.theme') === 'light') {
@@ -72,7 +72,7 @@
       </div>
 
       <div class="hud-tools">
-        <button type="button" class="hud-tool-btn primary" id="openV2ModeBtn" title="进入双人非对称战略模式（领主 CK×Vic3×群星 × 垄断公司）">
+        <button type="button" class="hud-tool-btn primary" id="openV2ModeBtn" title="进入双人非对称战略模式（太空领主 × 国家垄断公司）">
           <span>👑 双人战略模式</span>
         </button>
         <button type="button" class="hud-tool-btn" id="ledgerDrawerBtn" disabled title="财务账本、实时流水与岗位调度">
@@ -164,19 +164,30 @@
             <p id="baselineNote"></p>
             <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
               <button type="button" class="primary" id="lobbyEnterV2Btn" style="background:linear-gradient(135deg,#d4a84f,#b91c1c);border-color:#fbbf24;color:#fff;font-weight:700;padding:9px 18px">
-                👑 进入双人非对称模式：太空领主 × 国家垄断公司（CK × Vic3 × 群星）
+                👑 进入双人非对称模式：太空领主 × 国家垄断公司
               </button>
             </div>
           </div>
         </div>
 
-        <section class="lobby-tutorial-strip" aria-label="新手教学关卡入口">
-          <div class="lobby-tutorial-copy">
-            <span class="badge amber">新手推荐 · 5 步实战</span>
-            <h2>新手教学关卡：首舰启航</h2>
-            <p class="muted-note">边玩边学完整经营闭环：认识指挥台 → 接单 → 设计院 → 船坞造船与下水仪式 → 星图派遣舰队，毕业赠 +120 信用与 +30 工程研发点。</p>
+        <section class="lobby-tutorial-dual" aria-label="双角色新手教学关卡入口">
+          <div class="lobby-tutorial-strip">
+            <div class="lobby-tutorial-copy">
+              <span class="badge amber">垄断公司教学 · 5 步实战</span>
+              <h2>公司新手教学：首舰启航</h2>
+              <p class="muted-note">学习完整星际造船经营：认识指挥台 → 接单 → 设计院 → 船坞造船与下水仪式 → 星图派遣舰队，毕业赠 +120 信用与 +30 工程研发点。</p>
+            </div>
+            <button type="button" class="primary btn-lg lobby-tutorial-cta" id="newTutorialGameBtn">🚀 公司教学：首舰启航</button>
           </div>
-          <button type="button" class="primary btn-lg lobby-tutorial-cta" id="newTutorialGameBtn">🚀 新手教学：首舰启航</button>
+
+          <div class="lobby-tutorial-strip lobby-tutorial-strip--lord">
+            <div class="lobby-tutorial-copy">
+              <span class="badge" style="background:rgba(185,28,28,0.34);border:1px solid rgba(212,168,79,0.68);color:#fde68a">太空领主教学 · 6 步实战</span>
+              <h2 style="color:#f6dc9b">领主新手教学：星海拓荒与御前治国</h2>
+              <p class="muted-note">从 1 颗母星启程：拨开星海迷雾深空勘探 → 查看探明资源与拓荒殖民 → 星球种田与海关税制 → 军购招标 → 练兵出征 → 分封贵族与委派总督（配 AI 公司搭档，毕业赠 +500 国库）。</p>
+            </div>
+            <button type="button" class="primary btn-lg lobby-tutorial-cta" id="newLordTutorialBtn" style="background:linear-gradient(135deg,#d4a84f,#9a3412);border-color:#fde68a;color:#fff">👑 领主教学：星海拓荒</button>
+          </div>
         </section>
 
         <div class="lobby-grid">
@@ -641,7 +652,7 @@
             <div class="fold-body">
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th>资源</th><th>群星 ID</th><th>当前库存</th><th>下月预计净变</th><th>仓储上限</th></tr></thead>
+                  <thead><tr><th>资源</th><th>资源代号</th><th>当前库存</th><th>下月预计净变</th><th>仓储上限</th></tr></thead>
                   <tbody id="treasuryBody"></tbody>
                 </table>
               </div>

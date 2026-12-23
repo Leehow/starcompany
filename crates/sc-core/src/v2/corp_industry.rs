@@ -824,6 +824,18 @@ pub fn queue_workshop_job_v2(
                 None,
                 "民用消费品".to_string(),
             ),
+            "luxury_goods" => (
+                corp.hq_system_id.clone(),
+                "synthetics".to_string(),
+                vec![
+                    ("rare_gas".to_string(), Milli::from_int(1)),
+                    ("consumer_goods".to_string(), Milli::from_int(1)),
+                    ("energy".to_string(), Milli::from_int(1)),
+                ],
+                6u32,
+                None,
+                "贵族奢侈品".to_string(),
+            ),
             "superconductors" => (
                 corp.hq_system_id.clone(),
                 "cleanroom".to_string(),

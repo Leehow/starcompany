@@ -21,13 +21,14 @@ use crate::v2::types::{
 };
 
 const TRAINING_COST_PER_PERSON_TRADE: i64 = 2;
+const SYSTEM_SURVEY_COST_TRADE: i64 = 25;
 const SYSTEM_CLAIM_COST_TRADE: i64 = 150;
 const PLANET_COLONIZE_COST_TRADE: i64 = 350;
 const TRAINING_DURATION_DAYS: u32 = 60;
 const DEMOB_DURATION_DAYS: u32 = 30;
 const TRUCE_DURATION_MONTHS: u32 = 36;
 const SURVIVAL_WORKFORCE_FLOOR_BP: i64 = 2_500;
-const HOP_DELTA_V_COST_MILLI: i64 = 1_200;
+const HOP_DELTA_V_COST_MILLI: i64 = 550;
 const HIT_ACCEL_REF_MILLI: i128 = 5_000;
 const STARBASE_ARMOR_MILLI: i128 = 120_000;
 const STARBASE_HIT_BP: i128 = 8_500;
@@ -780,7 +781,14 @@ pub fn move_fleet(
         )
     };
 
+    let dest_is_friendly_port = world
+        .galaxy
+        .systems
+        .get(destination)
+        .is_some_and(|s| s.owner_polity.as_deref() == Some(polity_id) && s.occupied_by.is_none());
+
     let mut min_accel_milli = i64::MAX;
+    let mut emergency_limp_home = false;
     for sid in &ship_ids {
         let ship = world
             .assets
@@ -794,10 +802,14 @@ pub fn move_fleet(
             )));
         }
         if ship.fuel_ratio_bp == 0 {
-            return Err(CoreError::InvalidAction(format!(
-                "出航被阻止：舰船 {} 燃料耗尽（0%），无法跃迁",
-                ship.name
-            )));
+            if dest_is_friendly_port {
+                emergency_limp_home = true;
+            } else {
+                return Err(CoreError::InvalidAction(format!(
+                    "出航被阻止：舰船 {} 燃料耗尽（0%），无法向非本国星系跃迁（可先调回本国母港补给）",
+                    ship.name
+                )));
+            }
         }
         min_accel_milli = min_accel_milli.min(ship.specs.accel_milli);
     }
@@ -821,7 +833,12 @@ pub fn move_fleet(
     let path = find_system_route(world, &from_sys, destination, None)
         .ok_or_else(|| CoreError::InvalidAction("无法规划到达目标星系的超空间航线".into()))?;
     let hops = path.len().saturating_sub(1);
-    let first_hop_days = hop_travel_days(min_accel_milli);
+    let base_hop_days = hop_travel_days(min_accel_milli);
+    let first_hop_days = if emergency_limp_home {
+        base_hop_days * 2
+    } else {
+        base_hop_days
+    };
 
     let dest_name = world
         .galaxy
@@ -840,12 +857,128 @@ pub fn move_fleet(
     fleet.route = path[1..].to_vec();
     fleet.travel_days_left = first_hop_days;
 
+    if emergency_limp_home {
+        Ok(format!(
+            "{fleet_name} 启动备用燃料低速返航 {dest_name}（共 {hops} 跳，半速返港补给）"
+        ))
+    } else {
+        Ok(format!(
+            "{fleet_name} 启航前往 {dest_name}（共 {hops} 跳，首跳预计 {first_hop_days} 天）"
+        ))
+    }
+}
+
+fn resource_zh_name(res_id: &str) -> &str {
+    match res_id {
+        "minerals" => "基础矿物",
+        "energy" => "能源电池",
+        "food" => "战略粮食",
+        "alloys" => "星舰合金",
+        "consumer_goods" => "消费品",
+        "composites" => "复合材料",
+        "superconductors" => "超导元件",
+        "armor_plate" => "装甲板",
+        "rare_gas" => "稀有气体",
+        _ => res_id,
+    }
+}
+
+/// Dispatch a deep-space survey probe to explore an adjacent (1-hop from owned/surveyed space
+/// or fleet-occupied) star system, lifting its Fog of War and revealing all planets & deposits.
+pub fn survey_system(
+    world: &mut WorldV2,
+    polity_id: &str,
+    system_id: &str,
+) -> Result<String, CoreError> {
+    if !world.polities.contains_key(polity_id) {
+        return Err(CoreError::InvalidAction(format!("找不到政权: {polity_id}")));
+    }
+    let (sys_name, already_surveyed, neighbors, planet_ids, owner_opt) = {
+        let sys = world
+            .galaxy
+            .systems
+            .get(system_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星系: {system_id}")))?;
+        (
+            sys.name.clone(),
+            sys.surveyed_by.contains(polity_id) || sys.owner_polity.as_deref() == Some(polity_id),
+            sys.neighbors.clone(),
+            sys.planet_ids.clone(),
+            sys.owner_polity.clone(),
+        )
+    };
+    if already_surveyed {
+        return Ok(format!("{sys_name} 已完成深空勘探"));
+    }
+
+    let adjacent_known = neighbors.iter().any(|nbr| {
+        world.galaxy.systems.get(nbr).is_some_and(|ns| {
+            ns.owner_polity.as_deref() == Some(polity_id)
+                || ns.surveyed_by.contains(polity_id)
+        })
+    });
+    let fleet_present = world.polities[polity_id]
+        .fleets
+        .values()
+        .any(|f| f.system_id == system_id && !f.ship_ids.is_empty());
+
+    if !adjacent_known && !fleet_present {
+        return Err(CoreError::InvalidAction(
+            "深空勘探失败：目标星系超出探测航道范围，请先勘探相邻星系或派遣舰队前进".into(),
+        ));
+    }
+
+    let cost = Milli::from_int(SYSTEM_SURVEY_COST_TRADE);
+    world.ledger.transfer(
+        AccountId::Polity(polity_id.to_string()),
+        AccountId::Households(polity_id.to_string()),
+        cost,
+        format!("深空勘探探测器发射 ({sys_name})"),
+        None,
+    )?;
+
+    if let Some(sys) = world.galaxy.systems.get_mut(system_id) {
+        sys.surveyed_by.insert(polity_id.to_string());
+    }
+
+    // Build rich localized discovery summary (habitable worlds + top resources + First Contact!).
+    let mut hab_count = 0u32;
+    let mut res_totals: BTreeMap<String, Milli> = BTreeMap::new();
+    for pid in &planet_ids {
+        if let Some(pl) = world.galaxy.planets.get(pid) {
+            if pl.habitable {
+                hab_count += 1;
+            }
+            for did in &pl.deposits {
+                if let Some(dep) = world.galaxy.deposits.get(did) {
+                    *res_totals.entry(dep.resource_id.clone()).or_insert(Milli::ZERO) +=
+                        dep.base_capacity;
+                }
+            }
+        }
+    }
+    let res_text = if res_totals.is_empty() {
+        "无大型矿脉".to_string()
+    } else {
+        res_totals
+            .iter()
+            .map(|(k, v)| format!("{}{:.0}/月", resource_zh_name(k), v.to_f64()))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let contact_note = owner_opt
+        .as_deref()
+        .filter(|o| *o != polity_id)
+        .and_then(|o| world.polities.get(o))
+        .map(|p| format!(" · 首次接触外星政权「{}」！", p.name))
+        .unwrap_or_default();
+
     Ok(format!(
-        "{fleet_name} 启航前往 {dest_name}（共 {hops} 跳，首跳预计 {first_hop_days} 天）"
+        "🔭 探明 {sys_name}：{hab_count} 颗宜居星，资源 {res_text}{contact_note}"
     ))
 }
 
-/// Claim an unowned system adjacent to an owned system or occupied by a friendly fleet.
+/// Claim an unowned, surveyed system adjacent to an owned system or occupied by a friendly fleet.
 pub fn claim_system(
     world: &mut WorldV2,
     polity_id: &str,
@@ -854,7 +987,7 @@ pub fn claim_system(
     if !world.polities.contains_key(polity_id) {
         return Err(CoreError::InvalidAction(format!("找不到政权: {polity_id}")));
     }
-    let (sys_name, neighbors, planet_ids) = {
+    let (sys_name, neighbors, planet_ids, is_surveyed) = {
         let sys = world
             .galaxy
             .systems
@@ -870,18 +1003,26 @@ pub fn claim_system(
             sys.name.clone(),
             sys.neighbors.clone(),
             sys.planet_ids.clone(),
+            sys.surveyed_by.contains(polity_id),
         )
     };
+
+    let fleet_present = world.polities[polity_id]
+        .fleets
+        .values()
+        .any(|f| f.system_id == system_id && !f.ship_ids.is_empty());
+
+    if !is_surveyed && !fleet_present {
+        return Err(CoreError::InvalidAction(format!(
+            "请先派遣深空勘探队或舰队探明 {sys_name} 后再宣称主权"
+        )));
+    }
 
     let adjacent_owned = neighbors.iter().any(|nbr| {
         world.galaxy.systems.get(nbr).is_some_and(|ns| {
             ns.owner_polity.as_deref() == Some(polity_id) && ns.occupied_by.is_none()
         })
     });
-    let fleet_present = world.polities[polity_id]
-        .fleets
-        .values()
-        .any(|f| f.system_id == system_id && !f.ship_ids.is_empty());
 
     if !adjacent_owned && !fleet_present {
         return Err(CoreError::InvalidAction(format!(
@@ -1523,9 +1664,17 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let actual = completed_train.min(pool.training_persons);
                 pool.training_persons -= actual;
                 pool.naval_reserve_persons += actual;
-                events.push(format!(
-                    "[{pid}] 星球 {planet_id} {actual} 名新兵结业转入海军预备役"
-                ));
+                if pid == &world.player_polity_id {
+                    let pname = world
+                        .galaxy
+                        .planets
+                        .get(planet_id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or(planet_id.as_str());
+                    events.push(format!(
+                        "{pname} {actual} 名新兵结业转入皇家海军预备役"
+                    ));
+                }
             }
 
             let mut completed_demob = 0i64;
@@ -1540,9 +1689,17 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let actual = completed_demob.min(pool.demob_persons);
                 pool.demob_persons -= actual;
                 pool.civilian_persons += actual;
-                events.push(format!(
-                    "[{pid}] 星球 {planet_id} {actual} 名预备役完成复员回归民口"
-                ));
+                if pid == &world.player_polity_id {
+                    let pname = world
+                        .galaxy
+                        .planets
+                        .get(planet_id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or(planet_id.as_str());
+                    events.push(format!(
+                        "{pname} {actual} 名海军预备役完成复员回归民口"
+                    ));
+                }
             }
         }
     }
@@ -1596,7 +1753,44 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     .is_some_and(|s| s.fuel_ratio_bp == 0)
             });
             if any_zero_fuel {
-                continue;
+                let heading_home = world
+                    .polities
+                    .get(pid)
+                    .and_then(|p| p.fleets.get(&fid))
+                    .and_then(|f| f.route.last())
+                    .and_then(|dest| world.galaxy.systems.get(dest))
+                    .is_some_and(|s| {
+                        s.owner_polity.as_deref() == Some(pid.as_str()) && s.occupied_by.is_none()
+                    });
+                if !heading_home {
+                    // Halt offensive march cleanly instead of soft-locking at "in transit" forever.
+                    let fname = world
+                        .polities
+                        .get_mut(pid)
+                        .and_then(|p| p.fleets.get_mut(&fid))
+                        .map(|f| {
+                            f.route.clear();
+                            f.travel_days_left = 0;
+                            f.name.clone()
+                        })
+                        .unwrap_or_else(|| fid.clone());
+                    if pid == &world.player_polity_id {
+                        let sname = world
+                            .galaxy
+                            .systems
+                            .get(&cur_sys)
+                            .map(|s| s.name.as_str())
+                            .unwrap_or(cur_sys.as_str());
+                        events.push(format!(
+                            "{fname} 在 {sname} 燃料耗尽被迫停航，请调回本国母港补给"
+                        ));
+                    }
+                    continue;
+                }
+                // Emergency limp-home advances at half speed (every 2nd day).
+                if now_day % 2 != 0 {
+                    continue;
+                }
             }
 
             let arrived_sys: Option<String> = {
@@ -1704,7 +1898,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // -------------------------------------------------------------------------
     for pid in &polity_ids {
         let cap_sys = world.polities[pid].capital_system_id.clone();
-        let fleet_entries: Vec<(String, String, Option<String>, Vec<String>)> = world.polities[pid]
+        let fleet_entries: Vec<(String, String, Option<String>, Vec<String>, bool)> = world.polities
+            [pid]
             .fleets
             .values()
             .map(|f| {
@@ -1713,18 +1908,28 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     f.system_id.clone(),
                     f.owner_house.clone(),
                     f.ship_ids.clone(),
+                    f.travel_days_left > 0 || !f.route.is_empty(),
                 )
             })
             .collect();
 
-        for (_fid, sys_id, owner_house, ship_ids) in fleet_entries {
+        for (_fid, sys_id, owner_house, ship_ids, is_in_transit) in fleet_entries {
             let supply_owner = match owner_house {
                 Some(ref hid) => OwnerId::NobleHouse(hid.clone()),
                 None => OwnerId::Polity(pid.clone()),
             };
+            let payer_account = match owner_house {
+                Some(ref hid) => AccountId::NobleHouse(hid.clone()),
+                None => AccountId::Polity(pid.clone()),
+            };
             let has_supply_line = sys_id == cap_sys
                 || find_system_route(world, &sys_id, &cap_sys, Some(pid)).is_some();
             let in_friendly_sys = is_friendly_system(world, &sys_id, pid);
+            let is_blockaded = blockaded_systems.contains(&sys_id);
+            let in_combat = active_battle_systems.contains(&sys_id);
+            let idle_friendly_port =
+                in_friendly_sys && !is_blockaded && !is_in_transit && !in_combat;
+            let can_market_resupply = (in_friendly_sys || has_supply_line) && !is_blockaded;
 
             let mut supply_locs: Vec<LocationId> = Vec::new();
             if in_friendly_sys {
@@ -1742,6 +1947,68 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
             }
 
+            // Helper: draw free from strategic depots first, then auto-procure any remaining shortfall
+            // from the domestic market while in friendly unblockaded / connected space (100% SFC internal transfer).
+            let draw_or_procure = |world: &mut WorldV2,
+                                   res: &str,
+                                   need: Milli|
+             -> u32 {
+                if need.raw() <= 0 {
+                    return 10_000;
+                }
+                let (got_depot, _) = if supply_locs.is_empty() {
+                    (Milli::ZERO, 0)
+                } else {
+                    consume_from_locations(world, &supply_owner, &supply_locs, res, need)
+                };
+                let mut total_got = got_depot;
+                let shortfall = need - got_depot;
+                if shortfall.raw() > 0 && can_market_resupply {
+                    let unit_p = crate::v2::vic3_economy::domestic_price(world, pid, res);
+                    if unit_p.raw() > 0 {
+                        let avail_cash = world.ledger.balance(&payer_account);
+                        let full_cost = crate::v2::vic3_economy::mul_milli(shortfall, unit_p);
+                        let (buy_qty, buy_cost) = if avail_cash.raw() >= full_cost.raw() {
+                            (shortfall, full_cost)
+                        } else if avail_cash.raw() > 0 {
+                            let partial_raw = round_div_i128(
+                                avail_cash.raw() as i128 * 1_000,
+                                unit_p.raw() as i128,
+                            ) as i64;
+                            (Milli(partial_raw.clamp(0, shortfall.raw())), avail_cash)
+                        } else {
+                            (Milli::ZERO, Milli::ZERO)
+                        };
+                        if buy_cost.raw() > 0
+                            && world
+                                .ledger
+                                .transfer(
+                                    payer_account.clone(),
+                                    AccountId::Households(pid.clone()),
+                                    buy_cost,
+                                    format!("fleet_market_resupply:{res}"),
+                                    None,
+                                )
+                                .is_ok()
+                        {
+                            if let Some(dom) = world.markets.domestic.get_mut(pid) {
+                                *dom.monthly_demand
+                                    .entry(res.to_string())
+                                    .or_insert(Milli::ZERO) += buy_qty;
+                            }
+                            if let Some(p) = world.polities.get_mut(pid) {
+                                if owner_house.is_none() {
+                                    p.last_monthly_expense += buy_cost;
+                                }
+                            }
+                            total_got += buy_qty;
+                        }
+                    }
+                }
+                round_div_i128(total_got.raw() as i128 * 10_000, need.raw() as i128)
+                    .clamp(0, 10_000) as u32
+            };
+
             for sid in ship_ids {
                 let Some((sup_per_day, crew_assigned, rel_bp, max_hp, cur_hp, max_dv)) =
                     world.assets.ships.get(&sid).map(|s| {
@@ -1758,29 +2025,27 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     continue;
                 };
 
-                let energy_need = Milli((sup_per_day / 2).max(100));
-                let food_need = Milli((crew_assigned as i64) * 5);
+                // Station-keeping ships docked in friendly unblockaded port use standby fuel/supply rates;
+                // active transit, combat, or expedition fleets consume full operational logistics.
+                let energy_need = if idle_friendly_port {
+                    Milli((sup_per_day / 12).max(50))
+                } else {
+                    Milli((sup_per_day / 2).max(100))
+                };
+                let food_need = if idle_friendly_port {
+                    Milli((crew_assigned as i64) * 3)
+                } else {
+                    Milli((crew_assigned as i64) * 5)
+                };
                 let wear_bp = 10_000u32.saturating_sub(rel_bp) as i64;
                 let alloy_need = Milli(round_div_i128(
                     sup_per_day as i128 * wear_bp as i128,
-                    40_000,
+                    if idle_friendly_port { 80_000 } else { 40_000 },
                 ) as i64);
 
-                let (_, energy_ratio) = if supply_locs.is_empty() {
-                    (Milli::ZERO, 0)
-                } else {
-                    consume_from_locations(world, &supply_owner, &supply_locs, "energy", energy_need)
-                };
-                let (_, food_ratio) = if supply_locs.is_empty() {
-                    (Milli::ZERO, 0)
-                } else {
-                    consume_from_locations(world, &supply_owner, &supply_locs, "food", food_need)
-                };
-                let (_, alloy_ratio) = if supply_locs.is_empty() {
-                    (Milli::ZERO, 0)
-                } else {
-                    consume_from_locations(world, &supply_owner, &supply_locs, "alloys", alloy_need)
-                };
+                let energy_ratio = draw_or_procure(world, "energy", energy_need);
+                let food_ratio = draw_or_procure(world, "food", food_need);
+                let alloy_ratio = draw_or_procure(world, "alloys", alloy_need);
 
                 let target_sup = ((food_ratio as u64 * 6 + alloy_ratio as u64 * 4) / 10)
                     .clamp(1_500, 10_000) as u32;
@@ -2604,6 +2869,8 @@ mod tests {
             happiness_bp: 7_500,
             crime_bp: 300,
             deposits: Vec::new(),
+            dev: Default::default(),
+            tax: Default::default(),
         };
         let pl2 = PlanetNode {
             id: "pl_2".into(),
@@ -2619,6 +2886,8 @@ mod tests {
             happiness_bp: 7_200,
             crime_bp: 200,
             deposits: Vec::new(),
+            dev: Default::default(),
+            tax: Default::default(),
         };
         systems.get_mut("sys_0").unwrap().planet_ids.push("pl_0".into());
         systems.get_mut("sys_2").unwrap().planet_ids.push("pl_2".into());
@@ -2673,6 +2942,7 @@ mod tests {
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(500),
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(200),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -2699,6 +2969,7 @@ mod tests {
                 fleets: BTreeMap::new(),
                 last_monthly_tax_revenue: Milli::from_int(500),
                 last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
                 last_monthly_expense: Milli::from_int(200),
                 capital_occupied_months: 0,
                 insolvent_months: 0,
@@ -2753,6 +3024,9 @@ mod tests {
                     max_per_res_spread_bp: 0,
                     chokepoint_count: 1,
                     min_capital_hops: 1,
+                    spiral_arms: 4,
+                    spiral_base_angle_milli: 0,
+                    spiral_twist_milli: 2000,
                 },
             },
             ledger,
@@ -2771,6 +3045,7 @@ mod tests {
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
+            lord_tutorial: Default::default(),
         }
     }
 
@@ -2968,7 +3243,9 @@ mod tests {
     #[test]
     fn claim_colonize_and_diplomacy_truce_enforcement() {
         let mut w = make_test_world();
-        // emp_1 is adjacent to sys_2 -> claim and colonize pl_2!
+        // emp_1 is adjacent to sys_2 -> must survey before claiming!
+        assert!(claim_system(&mut w, "emp_1", "sys_2").is_err());
+        survey_system(&mut w, "emp_1", "sys_2").unwrap();
         claim_system(&mut w, "emp_1", "sys_2").unwrap();
         colonize_planet(&mut w, "emp_1", "pl_2").unwrap();
         w.ledger.verify_invariants().unwrap();
@@ -3015,6 +3292,51 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&w1).unwrap(),
             serde_json::to_string(&w2).unwrap()
+        );
+    }
+
+    #[test]
+    fn friendly_port_auto_resupply_keeps_docked_fleet_fueled_while_hostile_drains() {
+        let mut w = make_test_world();
+        // Clear strategic depots completely to prove domestic market auto-procurement rescues docked fleets
+        // while preserving strict SFC I1-I4 ledger invariants!
+        w.assets = AssetRegistry::default();
+        // Spawn 8 warships docked at friendly capital sys_0 (2 cruisers + 2 destroyers + 4 corvettes)
+        let mut docked_ids = Vec::new();
+        for _ in 0..2 {
+            docked_ids.push(spawn_ship(&mut w, "emp_0", "f_home", "sys_0", HullClass::Cruiser, 200, 10_000));
+        }
+        for _ in 0..2 {
+            docked_ids.push(spawn_ship(&mut w, "emp_0", "f_home", "sys_0", HullClass::Destroyer, 90, 10_000));
+        }
+        for _ in 0..4 {
+            docked_ids.push(spawn_ship(&mut w, "emp_0", "f_home", "sys_0", HullClass::Corvette, 40, 10_000));
+        }
+        // Also place a forward ship inside hostile enemy space (sys_1 owned by emp_1, at war, cut off from supply)
+        set_diplomacy(&mut w, "emp_0", "emp_1", "declare_war").unwrap();
+        // Make sys_1 disconnected from emp_0 supply network by clearing sys_0->sys_1 link temporarily
+        // or keeping sys_1 owned by hostile emp_1 (which breaks supply BFS since sys_1 is enemy-owned).
+        let stranded_id = spawn_ship(&mut w, "emp_0", "f_raid", "sys_1", HullClass::Corvette, 40, 10_000);
+
+        for m in 1..=6u64 {
+            w.clock.day = m * DAYS_PER_MONTH_V2;
+            let _ = step_military_day(&mut w);
+            w.ledger.verify_invariants().unwrap();
+        }
+
+        // All 8 friendly docked warships stay at 100% fuel & 100% supply and can sortie immediately!
+        for sid in &docked_ids {
+            let sh = &w.assets.ships[sid];
+            assert_eq!(sh.fuel_ratio_bp, 10_000, "docked ship {sid} lost fuel");
+            assert_eq!(sh.supply_ratio_bp, 10_000, "docked ship {sid} lost supply");
+        }
+        // Hostile cut-off raider genuinely drains fuel & supply!
+        let stranded = &w.assets.ships[&stranded_id];
+        assert!(
+            stranded.fuel_ratio_bp < 10_000 && stranded.supply_ratio_bp < 10_000,
+            "hostile out-of-supply ship should drain: fuel={} sup={}",
+            stranded.fuel_ratio_bp,
+            stranded.supply_ratio_bp
         );
     }
 }

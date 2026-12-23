@@ -92,7 +92,7 @@
   line-height: 1.5;
   background-color: var(--v2-bg);
   position: relative;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 :root[data-role="lord"] .v2-root {
@@ -249,8 +249,8 @@
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(90deg, rgba(13, 9, 20, 0.92) 0%, rgba(10, 12, 22, 0.65) 50%, rgba(6, 11, 18, 0.92) 100%),
-    linear-gradient(180deg, rgba(8, 9, 16, 0.15) 0%, rgba(8, 9, 16, 0.92) 100%);
+    linear-gradient(90deg, rgba(13, 9, 20, 0.82) 0%, rgba(10, 12, 22, 0.36) 48%, rgba(6, 11, 18, 0.72) 100%),
+    linear-gradient(180deg, rgba(8, 9, 16, 0.08) 0%, rgba(8, 9, 16, 0.86) 100%);
 }
 .v2-lobby-hero-inner {
   position: relative;
@@ -440,6 +440,7 @@
   font: inherit;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease;
 }
@@ -496,11 +497,12 @@
   top: 0;
   z-index: 60;
   min-height: 58px;
-  padding: 6px 14px;
+  padding: 6px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+  flex-wrap: wrap;
   backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--v2-border-strong);
 }
@@ -562,39 +564,44 @@
 .v2-hud-kpis {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-wrap: nowrap;
   justify-content: center;
 }
 .v2-kpi-chip {
   display: flex;
   flex-direction: column;
-  padding: 4px 10px;
+  padding: 3px 8px;
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.035);
   border: 1px solid var(--v2-border);
-  min-width: 82px;
+  min-width: 68px;
+  white-space: nowrap;
 }
-.v2-kpi-chip span { font-size: 10px; color: var(--v2-muted); line-height: 1.2; }
+.v2-kpi-chip span { font-size: 9.5px; color: var(--v2-muted); line-height: 1.2; }
 .v2-kpi-chip strong {
   font-family: var(--v2-mono);
-  font-size: 13px;
-  line-height: 1.3;
+  font-size: 12.5px;
+  line-height: 1.25;
   font-variant-numeric: tabular-nums;
 }
 
 .v2-hud-controls {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 4px;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+.v2-hud-controls .v2-btn-sm {
+  padding: 4px 7px;
+  font-size: 11px;
 }
 .v2-clock-cluster {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 5px;
+  padding: 3px 6px;
   border-radius: 9px;
   border: 1px solid var(--v2-border-strong);
   background: rgba(0, 0, 0, 0.32);
@@ -602,8 +609,8 @@
 .v2-clock-date-box {
   display: flex;
   flex-direction: column;
-  min-width: 96px;
-  padding-right: 4px;
+  min-width: 82px;
+  padding-right: 2px;
 }
 .v2-clock-date {
   font-family: var(--v2-mono);
@@ -1204,10 +1211,10 @@
 .v2-toast-stack {
   position: fixed;
   bottom: 18px;
-  right: 18px;
+  left: 96px;
   z-index: 100;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   gap: 8px;
   max-width: 390px;
   pointer-events: none;
@@ -1231,7 +1238,7 @@
 .v2-toast.is-info { border-left: 4px solid var(--v2-primary); }
 
 @keyframes v2ToastIn {
-  from { opacity: 0; transform: translateY(10px); }
+  from { opacity: 0; transform: translateY(-8px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
@@ -1290,4 +1297,972 @@
     height: 3px;
     border-radius: 4px 4px 0 0;
   }
+}
+
+
+/* ==================== SPACE LORD IMMERSIVE ARTWORK & GRAND STRATEGY CHROME (V2.2) ==================== */
+
+/* Panoramic Imperial Hall Hero Banners (using bespoke Nano Banana key art + left 42% obsidian scrim) */
+.v2-imp-hero {
+  position: relative;
+  border-radius: var(--v2-radius);
+  overflow: hidden;
+  min-height: clamp(134px, 18vh, 184px);
+  padding: 18px 22px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  border: 1px solid rgba(237, 203, 131, 0.44);
+  box-shadow:
+    inset 0 0 0 3px rgba(11, 9, 16, 0.85),
+    inset 0 0 0 4px rgba(149, 113, 60, 0.34),
+    0 14px 34px rgba(0, 0, 0, 0.58);
+  background: linear-gradient(135deg, #211624 0%, #0b0910 100%);
+}
+.v2-imp-hero-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 68% 46%;
+  filter: saturate(1.06) contrast(1.04);
+  pointer-events: none;
+}
+.v2-imp-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgba(11, 9, 16, 0.94) 0%, rgba(16, 11, 22, 0.80) 36%, rgba(16, 11, 22, 0.14) 72%, rgba(11, 9, 16, 0.42) 100%),
+    linear-gradient(180deg, rgba(11, 9, 16, 0.08) 0%, rgba(11, 9, 16, 0.64) 100%);
+  pointer-events: none;
+}
+.v2-imp-hero-copy {
+  position: relative;
+  z-index: 2;
+  max-width: 620px;
+}
+.v2-imp-hero-kicker {
+  font-family: var(--v2-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #edcb83;
+  margin-bottom: 4px;
+  opacity: 0.9;
+}
+.v2-imp-hero h2 {
+  font-family: var(--v2-serif);
+  font-size: 22px;
+  font-weight: 700;
+  color: #f6e3b4;
+  margin: 0 0 5px;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
+}
+.v2-imp-hero p {
+  margin: 0;
+  font-size: 13px;
+  color: #dfd3bf;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.85);
+}
+.v2-imp-hero-actions {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: rgba(11, 9, 16, 0.76);
+  border: 1px solid rgba(237, 203, 131, 0.34);
+  backdrop-filter: blur(8px);
+}
+
+/* Corner Filigree Ornaments (Top-level Imperial Halls only) */
+.v2-imp-corners {
+  position: absolute;
+  inset: 6px;
+  pointer-events: none;
+  z-index: 3;
+}
+.v2-imp-corner {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  color: rgba(237, 203, 131, 0.56);
+}
+.v2-imp-corner.is-tl { top: 0; left: 0; }
+.v2-imp-corner.is-tr { top: 0; right: 0; transform: scaleX(-1); }
+.v2-imp-corner.is-bl { bottom: 0; left: 0; transform: scaleY(-1); }
+.v2-imp-corner.is-br { bottom: 0; right: 0; transform: scale(-1, -1); }
+
+/* Star Map Dossier Top Cartography Strip */
+.v2-dossier-art {
+  position: relative;
+  height: 98px;
+  margin: -15px -17px 12px;
+  overflow: hidden;
+  border-radius: 7px 7px 0 0;
+  border-bottom: 1px solid rgba(237, 203, 131, 0.34);
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 10px 15px;
+}
+.v2-dossier-art img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 70% 48%;
+  pointer-events: none;
+}
+.v2-dossier-art-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, rgba(11, 9, 16, 0.94) 0%, rgba(16, 11, 22, 0.72) 52%, rgba(11, 9, 16, 0.35) 100%),
+              linear-gradient(180deg, transparent 0%, rgba(11, 9, 16, 0.85) 100%);
+  pointer-events: none;
+}
+.v2-dossier-art-content {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* CK3 Portrait Medallions & Dynasty Lineage Pips */
+.v2-portrait-medallion {
+  flex-shrink: 0;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.65));
+}
+.v2-dynasty-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+}
+.v2-dynasty-pip {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(237, 203, 131, 0.2);
+  border: 1px solid rgba(237, 203, 131, 0.45);
+}
+.v2-dynasty-pip.is-past { background: #95713c; border-color: #edcb83; }
+.v2-dynasty-pip.is-current { background: #edcb83; box-shadow: 0 0 6px #edcb83; }
+
+/* Planet Orb Row inside Cartography Dossier */
+.v2-planet-row-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.v2-planet-orb {
+  flex-shrink: 0;
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.6));
+}
+
+/* Victoria 3 Brass Strategic Depot Stock Gauge */
+.v2-depot-meter-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-depot-gauge {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: linear-gradient(180deg, rgba(24, 17, 34, 0.92), rgba(13, 9, 20, 0.96));
+  border: 1px solid rgba(149, 113, 60, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.v2-depot-gauge-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: #dfd3bf;
+}
+.v2-depot-gauge strong {
+  font-family: var(--v2-mono);
+  font-size: 16px;
+  color: #edcb83;
+}
+
+/* Admiralty Warship Silhouette Roster Card */
+.v2-ship-card {
+  padding: 11px 12px;
+  border-radius: 9px;
+  background: linear-gradient(160deg, rgba(24, 17, 35, 0.92), rgba(11, 9, 18, 0.96));
+  border: 1px solid rgba(212, 168, 79, 0.30);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.v2-ship-card.is-grounded {
+  border-color: rgba(239, 68, 68, 0.68);
+  box-shadow: inset 0 0 14px rgba(185, 28, 28, 0.16);
+}
+.v2-ship-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.v2-hull-sil {
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 6px rgba(212, 168, 79, 0.25));
+}
+
+/* Illuminated Imperial Charter Parchment Document */
+.v2-charter-scroll {
+  position: relative;
+  border-radius: 10px;
+  padding: 16px 18px;
+  background:
+    radial-gradient(ellipse at 12% 10%, rgba(152, 44, 50, 0.16), transparent 55%),
+    radial-gradient(ellipse at 88% 10%, rgba(56, 189, 248, 0.12), transparent 55%),
+    linear-gradient(180deg, rgba(38, 28, 42, 0.95) 0%, rgba(20, 14, 28, 0.98) 100%);
+  border: 1px solid rgba(237, 203, 131, 0.45);
+  box-shadow: inset 0 0 0 3px rgba(11, 9, 16, 0.8), inset 0 0 0 4px rgba(149, 113, 60, 0.3);
+}
+.v2-dual-seals {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.v2-corp-seal {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #075985 0%, #0c2b44 100%);
+  border: 1.5px solid #38bdf8;
+  color: #e0f2fe;
+  font-family: var(--v2-mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* Diplomatic Council Empire Gallery Cards */
+.v2-council-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 14px;
+}
+.v2-empire-card {
+  position: relative;
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: linear-gradient(160deg, rgba(28, 19, 40, 0.94), rgba(14, 10, 22, 0.98));
+  border: 1px solid rgba(212, 168, 79, 0.34);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.v2-empire-card.is-war {
+  border-color: rgba(239, 68, 68, 0.72);
+  box-shadow: 0 0 22px rgba(185, 28, 28, 0.22);
+}
+.v2-war-score-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  border: 1px solid rgba(212, 168, 79, 0.24);
+}
+.v2-war-score-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(241, 228, 203, 0.65);
+  z-index: 2;
+}
+.v2-war-score-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.v2-doom-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 13px;
+  border-radius: 9px;
+  background: rgba(11, 9, 16, 0.62);
+  border: 1px solid rgba(212, 168, 79, 0.26);
+}
+
+/* Split-Screen Role Poster Cards in V2 Lobby (Lord Throne Art vs Corp Shipyard Art) */
+.v2-role-poster-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 70% 42%;
+  opacity: 0.42;
+  transition: transform 0.35s ease, opacity 0.25s ease;
+  pointer-events: none;
+}
+.v2-role-card:hover .v2-role-poster-bg,
+.v2-role-card.is-selected .v2-role-poster-bg {
+  opacity: 0.56;
+  transform: scale(1.03);
+}
+.v2-role-poster-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.v2-role-card--lord .v2-role-poster-scrim {
+  background: linear-gradient(90deg, rgba(16, 10, 24, 0.94) 0%, rgba(16, 10, 24, 0.72) 56%, rgba(16, 10, 24, 0.38) 100%),
+              linear-gradient(180deg, rgba(16, 10, 24, 0.15) 0%, rgba(16, 10, 24, 0.88) 100%);
+}
+.v2-role-card--corp .v2-role-poster-scrim {
+  background: linear-gradient(90deg, rgba(6, 13, 22, 0.94) 0%, rgba(6, 13, 22, 0.72) 56%, rgba(6, 13, 22, 0.38) 100%),
+              linear-gradient(180deg, rgba(6, 13, 22, 0.15) 0%, rgba(6, 13, 22, 0.88) 100%);
+}
+.v2-role-card > .v2-role-head,
+.v2-role-card > .v2-role-bullets {
+  position: relative;
+  z-index: 2;
+}
+.v2-role-card {
+  min-height: 186px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+/* Lobby Dual-Genre Split Hero */
+.v2-lobby-hero-split {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  pointer-events: none;
+}
+.v2-lobby-hero-split img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: brightness(0.84) saturate(1.14);
+}
+.v2-lobby-hero-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background: linear-gradient(180deg, transparent, #edcb83, #38bdf8, transparent);
+  opacity: 0.72;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* Dual-Player Clock Ready Indicators in Top HUD */
+.v2-clock-votes {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-family: var(--v2-mono);
+}
+.v2-vote-pip {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--v2-border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--v2-muted);
+}
+.v2-vote-pip.is-ready {
+  border-color: rgba(52, 211, 153, 0.6);
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.v2-vote-pip.is-paused {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fcd34d;
+}
+
+@media (max-width: 1280px) {
+  .v2-hud { flex-wrap: wrap; }
+  .v2-hud-kpis, .v2-hud-controls { flex-wrap: wrap; }
+}
+@media (max-width: 1200px) {
+  .v2-depot-meter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ==================== DUAL TUTORIAL SHOWCASE & SPACE LORD GUIDED OVERLAY ==================== */
+.lobby-tutorial-dual {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.lobby-tutorial-dual .lobby-tutorial-strip {
+  margin-bottom: 0;
+  height: 100%;
+}
+.lobby-tutorial-strip--lord {
+  background:
+    radial-gradient(circle at 92% 18%, rgba(212, 168, 79, 0.22), transparent 52%),
+    linear-gradient(135deg, rgba(31, 18, 42, 0.94), rgba(16, 11, 24, 0.96)) !important;
+  border-color: rgba(212, 168, 79, 0.52) !important;
+}
+@media (max-width: 960px) {
+  .lobby-tutorial-dual { grid-template-columns: 1fr; }
+}
+
+.v2-lobby-tut-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  border-radius: 12px;
+  background:
+    radial-gradient(circle at 86% 20%, rgba(212, 168, 79, 0.22), transparent 55%),
+    linear-gradient(135deg, rgba(33, 20, 46, 0.94), rgba(15, 10, 23, 0.96));
+  border: 1px solid rgba(237, 203, 131, 0.5);
+  box-shadow: inset 0 0 0 2px rgba(11, 9, 16, 0.72), 0 10px 26px rgba(0, 0, 0, 0.45);
+}
+
+.v2-tut-spotlight {
+  position: fixed;
+  z-index: 92;
+  pointer-events: none;
+  border-radius: 10px;
+  border: 2px solid #f6dc9b;
+  box-shadow: 0 0 0 3px rgba(212, 168, 79, 0.26), 0 0 24px rgba(212, 168, 79, 0.55);
+  transition: opacity 0.14s ease;
+}
+
+.v2-tut-coach {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 95;
+  width: min(410px, calc(100vw - 32px));
+  padding: 15px 17px;
+  border-radius: 12px;
+  background:
+    radial-gradient(circle at 100% 0%, rgba(212, 168, 79, 0.16), transparent 55%),
+    linear-gradient(160deg, rgba(26, 17, 38, 0.97), rgba(12, 9, 19, 0.98));
+  border: 1.5px solid rgba(237, 203, 131, 0.62);
+  box-shadow:
+    inset 0 0 0 2px rgba(11, 9, 16, 0.8),
+    0 18px 44px rgba(0, 0, 0, 0.72),
+    0 0 28px rgba(212, 168, 79, 0.18);
+  color: #f4ead6;
+}
+.v2-tut-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.v2-tut-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 10px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(6, 5, 11, 0.68);
+  border: 1px solid rgba(212, 168, 79, 0.22);
+}
+.v2-tut-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #cbd5e1;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.v2-tut-step-row:hover {
+  background: rgba(212, 168, 79, 0.12);
+}
+.v2-tut-step-row.is-done {
+  color: #6ee7b7;
+}
+.v2-tut-step-row.is-now {
+  background: rgba(212, 168, 79, 0.18);
+  border-color: rgba(237, 203, 131, 0.45);
+  color: #fae2a8;
+  font-weight: 700;
+}
+
+/* ==================== SPACE LORD VISUAL-FIRST CHAMBER STAGES & COLLAPSIBLE DRAWERS ==================== */
+.v2-chamber-wrap {
+  max-width: 1220px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.v2-chamber-stage {
+  position: relative;
+  min-height: 295px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(237, 203, 131, 0.48);
+  box-shadow:
+    inset 0 0 0 2px rgba(10, 7, 16, 0.72),
+    0 18px 42px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 16px 20px;
+  background: #0c0814;
+}
+
+.v2-chamber-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 35%;
+  filter: brightness(0.92) contrast(1.06) saturate(1.08);
+  pointer-events: none;
+}
+
+.v2-chamber-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(10, 6, 17, 0.68) 0%, rgba(10, 6, 17, 0.10) 34%, rgba(10, 6, 17, 0.18) 58%, rgba(9, 6, 15, 0.90) 100%),
+    radial-gradient(ellipse at center, transparent 42%, rgba(7, 4, 13, 0.56) 100%);
+}
+
+.v2-chamber-top,
+.v2-chamber-bottom {
+  position: relative;
+  z-index: 2;
+}
+
+.v2-chamber-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.v2-chamber-title-block h2 {
+  margin: 2px 0 0;
+  font-family: var(--v2-serif);
+  font-size: 22px;
+  font-weight: 700;
+  color: #fae4b0;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.85);
+}
+
+.v2-chamber-kicker {
+  font-family: var(--v2-mono);
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(242, 207, 126, 0.85);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85);
+}
+
+.v2-chamber-kpis {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.v2-chamber-note {
+  position: relative;
+  z-index: 3;
+  margin-top: 8px;
+  padding: 9px 13px;
+  border-radius: 9px;
+  background: rgba(11, 7, 18, 0.88);
+  border: 1px solid rgba(237, 203, 131, 0.36);
+  backdrop-filter: blur(8px);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #dfd3bf;
+  max-width: 760px;
+}
+
+.v2-chamber-bottom {
+  margin-top: auto;
+  padding-top: 42px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.v2-stage-strip {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 9px;
+}
+
+.v2-stage-glass {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(11, 8, 19, 0.76);
+  border: 1px solid rgba(237, 203, 131, 0.34);
+  backdrop-filter: blur(10px);
+}
+
+/* Centered Visual Player-Choice Deck */
+.v2-choice-deck {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v2-choice-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--v2-serif);
+  font-size: 14px;
+  font-weight: 700;
+  color: #f3d796;
+  padding: 0 2px;
+}
+
+/* 5 Visual Tax Tier Emblem Tiles */
+.v2-tax-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-tax-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 14px 10px;
+  border-radius: 11px;
+  background: linear-gradient(160deg, rgba(24, 16, 36, 0.92), rgba(12, 9, 20, 0.95));
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  color: #e8dfc8;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  font: inherit;
+}
+.v2-tax-tile:hover {
+  transform: translateY(-2px);
+  border-color: rgba(246, 220, 155, 0.72);
+}
+.v2-tax-tile.is-active {
+  border-color: #f6dc9b;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(237, 203, 131, 0.26), transparent 65%),
+    linear-gradient(160deg, rgba(46, 29, 54, 0.96), rgba(19, 12, 28, 0.98));
+  box-shadow: 0 0 0 1px rgba(246, 220, 155, 0.45), 0 8px 22px rgba(212, 168, 79, 0.22);
+}
+.v2-tax-tile-icon { font-size: 20px; line-height: 1; }
+.v2-tax-tile-rate { font-family: var(--v2-mono); font-size: 20px; font-weight: 800; color: #fae2a8; }
+.v2-tax-tile-lbl { font-size: 12.5px; font-weight: 700; }
+
+/* Visual Hull Silhouette Selector Cards (Charter RFQ Studio) */
+.v2-hull-picker {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-hull-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 10px;
+  border-radius: 11px;
+  background: linear-gradient(160deg, rgba(22, 15, 34, 0.92), rgba(11, 8, 18, 0.96));
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  color: #e8dfc8;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  font: inherit;
+}
+.v2-hull-pick:hover {
+  transform: translateY(-2px);
+  border-color: rgba(246, 220, 155, 0.7);
+}
+.v2-hull-pick.is-active {
+  border-color: #f6dc9b;
+  background:
+    radial-gradient(circle at 50% 15%, rgba(237, 203, 131, 0.24), transparent 70%),
+    linear-gradient(160deg, rgba(44, 27, 52, 0.96), rgba(17, 11, 26, 0.98));
+  box-shadow: 0 0 0 1px rgba(246, 220, 155, 0.42), 0 8px 20px rgba(212, 168, 79, 0.2);
+}
+
+/* Visual Seal Toggle Cards (Consumption Tax / Governance Quick Cards) */
+.v2-seal-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-seal-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: linear-gradient(155deg, rgba(22, 15, 33, 0.9), rgba(12, 9, 19, 0.95));
+  border: 1px solid rgba(212, 168, 79, 0.26);
+  color: #e8dfc8;
+  cursor: pointer;
+  font: inherit;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+.v2-seal-tile:hover { transform: translateY(-1px); border-color: rgba(246, 220, 155, 0.65); }
+.v2-seal-tile.is-active {
+  border-color: #f6dc9b;
+  background: linear-gradient(155deg, rgba(54, 34, 46, 0.95), rgba(22, 12, 24, 0.98));
+  box-shadow: 0 0 16px rgba(212, 168, 79, 0.18);
+}
+
+/* Visual Fleet Bay Cards & Conscription Ribbon */
+.v2-conscript-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 10px;
+}
+.v2-conscript-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: linear-gradient(155deg, rgba(22, 15, 33, 0.92), rgba(11, 8, 18, 0.95));
+  border: 1px solid rgba(212, 168, 79, 0.32);
+}
+.v2-conscript-card.is-building {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.v2-fleet-hangar-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.v2-ship-visual-card {
+  padding: 12px;
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 88% 18%, rgba(212, 168, 79, 0.12), transparent 52%),
+    linear-gradient(165deg, rgba(21, 14, 32, 0.94), rgba(10, 7, 16, 0.97));
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v2-ship-visual-card.is-grounded {
+  border-color: rgba(239, 68, 68, 0.65);
+}
+
+.v2-mini-gauges {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+/* Collapsible Imperial Fold Drawers (<details class="v2-fold">) */
+.v2-fold {
+  border-radius: 11px;
+  background: rgba(14, 10, 22, 0.86);
+  border: 1px solid rgba(212, 168, 79, 0.26);
+  overflow: hidden;
+}
+.v2-fold[open] {
+  border-color: rgba(237, 203, 131, 0.44);
+}
+.v2-fold > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 11px 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  user-select: none;
+  background: rgba(212, 168, 79, 0.05);
+  transition: background 0.15s ease;
+}
+.v2-fold > summary::-webkit-details-marker { display: none; }
+.v2-fold > summary:hover {
+  background: rgba(212, 168, 79, 0.11);
+}
+.v2-fold-chevron {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #edcb83;
+  font-family: var(--v2-mono);
+}
+.v2-fold[open] .v2-fold-chevron::after { content: '▲ 收起'; }
+.v2-fold:not([open]) .v2-fold-chevron::after { content: '▼ 展开'; }
+.v2-fold-body {
+  padding: 13px 15px;
+  border-top: 1px solid rgba(212, 168, 79, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+@media (max-width: 960px) {
+  .v2-tax-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .v2-hull-picker { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .v2-seal-grid { grid-template-columns: 1fr; }
+}
+
+/* ==================== PLANETARY FARMING ("种田") & FINE TARIFF CONSOLE ==================== */
+.v2-planet-strip {
+  width: 100%;
+  display: flex;
+  gap: 9px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.v2-planet-tab-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 205px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: rgba(11, 8, 19, 0.78);
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  color: #e8dfc8;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+.v2-planet-tab-card:hover { border-color: rgba(246, 220, 155, 0.7); transform: translateY(-1px); }
+.v2-planet-tab-card.is-active {
+  border-color: #f6dc9b;
+  background: rgba(44, 28, 56, 0.92);
+  box-shadow: 0 0 0 1px rgba(246, 220, 155, 0.42), 0 6px 18px rgba(212, 168, 79, 0.2);
+}
+
+.v2-domain-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 15px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, rgba(127, 29, 29, 0.38), rgba(28, 12, 22, 0.92));
+  border: 1px solid rgba(248, 113, 113, 0.62);
+}
+
+.v2-district-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-district-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px;
+  border-radius: 11px;
+  background: linear-gradient(160deg, rgba(24, 16, 36, 0.92), rgba(11, 8, 18, 0.96));
+  border: 1px solid rgba(212, 168, 79, 0.30);
+}
+.v2-district-pips {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.v2-district-pip {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: #edcb83;
+  box-shadow: 0 0 6px rgba(237, 203, 131, 0.45);
+}
+
+.v2-bldg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 9px;
+}
+.v2-bldg-slot {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: linear-gradient(155deg, rgba(22, 15, 34, 0.94), rgba(11, 8, 18, 0.97));
+  border: 1px solid rgba(212, 168, 79, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.v2-bldg-slot.is-empty {
+  border-style: dashed;
+  border-color: rgba(212, 168, 79, 0.22);
+  background: rgba(11, 8, 18, 0.48);
+  align-items: center;
+  justify-content: center;
+  min-height: 76px;
+}
+
+.v2-tariff-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-tariff-card {
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: linear-gradient(160deg, rgba(22, 15, 34, 0.92), rgba(11, 8, 18, 0.96));
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v2-tariff-card.is-embargo {
+  border-color: rgba(248, 113, 113, 0.58);
+}
+
+@media (max-width: 1040px) {
+  .v2-district-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .v2-tariff-cards { grid-template-columns: 1fr; }
 }

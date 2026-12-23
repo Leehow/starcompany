@@ -610,6 +610,9 @@ mod tests {
                     max_per_res_spread_bp: 450,
                     chokepoint_count: 6,
                     min_capital_hops: 5,
+                    spiral_arms: 4,
+                    spiral_base_angle_milli: 0,
+                    spiral_twist_milli: 2000,
                 },
             },
             ledger: Ledger::new(),
@@ -628,6 +631,7 @@ mod tests {
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: (day / 30) as u32,
+            lord_tutorial: Default::default(),
         }
     }
 

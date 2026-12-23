@@ -16,6 +16,7 @@
  */
 
 import { createGalaxyV2Map } from './galaxy_v2_map.js';
+import { morphHtml, resetMorphCache } from './dom_morph.js';
 import { mountCorpDrydockScene } from './corp_v2_scene.js';
 import { createCorpTutorialOverlay } from './corp_tutorial.js';
 import {
@@ -47,10 +48,12 @@ const COMMODITY_META = [
   { id: 'minerals', name: '基础矿物', factory: false },
   { id: 'energy', name: '能源电池', factory: false },
   { id: 'food', name: '战略粮食', factory: false },
+  { id: 'rare_gas', name: '稀有气体', factory: false },
   { id: 'alloys', name: '星舰合金', factory: true, recipe: '2矿+1电 · 冶金车间' },
   { id: 'armor_plate', name: '舰用复合装甲板', factory: true, recipe: '2合金+1矿+1电 · 冶金车间' },
   { id: 'composites', name: '轻量化复合材料', factory: true, recipe: '2矿+1电 · 合成车间' },
   { id: 'consumer_goods', name: '民用消费品', factory: true, recipe: '1矿+1电 · 合成车间' },
+  { id: 'luxury_goods', name: '贵族奢侈品', factory: true, recipe: '1稀有气+1消费品+1电 · 合成车间' },
   { id: 'superconductors', name: '高温超导元件', factory: true, recipe: '1矿+1合金+2电 · 洁净室' },
 ];
 
@@ -492,13 +495,17 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       concessions: concAlerts,
     };
 
-    dockEl.innerHTML = CORP_TABS.map((t) => `
+    morphHtml(dockEl, CORP_TABS.map((t) => `
       <button type="button" class="v2-dock-btn ${activeTab === t.id ? 'is-active' : ''}" data-tab="${t.id}" title="${escapeHtml(t.title)}">
         ${corpDockIconSvg(t.icon)}
         <span>${t.label}</span>
         ${badges[t.id] > 0 ? `<span class="v2-dock-badge">${badges[t.id]}</span>` : ''}
       </button>
-    `).join('');
+    `).join(''));
+  }
+
+  function paintBody(html) {
+    morphHtml(bodyMountEl, html);
   }
 
   // ==================== TAB 1: SECTOR TRADE ROUTE & ORE STAR MAP ====================
@@ -649,7 +656,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       }
     }
 
-    bodyMountEl.innerHTML = `
+    paintBody(`
       <div class="v2-card" style="margin-top:10px">
         <div class="v2-between" style="flex-wrap:wrap;gap:10px">
           <div class="v2-row" style="gap:10px">
@@ -780,7 +787,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           </div>
         </div>
       </div>
-    `;
+    `);
   }
 
   // ==================== TAB 3: PHYSICS LAWS, MATERIALS, PROTOTYPE TEST STAND & PATENTS ====================
@@ -792,7 +799,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const customComps = ctx.componentsList.filter((c) => !c.is_baseline_gen0);
     const subMeta = currentProtoSub();
 
-    bodyMountEl.innerHTML = `
+    paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.science,
         kicker: 'FIRST-PRINCIPLES R&D // PHYSICS LAW REGRESSION × MATERIALS GENOME × TEST-STAND PROTOTYPING',
@@ -1022,7 +1029,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           </div>
         `}
       </div>
-    `;
+    `);
   }
 
   // ==================== TAB 4: MODULAR SLOT-BASED BLUEPRINT CAD ====================
@@ -1048,7 +1055,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const thmOk = specs ? num(specs.heat_diss_milli) >= num(specs.heat_gen_milli) : true;
     const masOk = specs ? num(specs.wet_mass_milli) <= num(specs.max_structural_mass_milli) : true;
 
-    bodyMountEl.innerHTML = `
+    paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.blueprints,
         kicker: 'MODULAR SPACECRAFT CAD // SLOT TOPOLOGY × POWER/THERMAL/MASS BALANCE × SERIES MATURITY',
@@ -1224,7 +1231,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           }).join('')}
         </div>
       </div>
-    `;
+    `);
   }
 
   // ==================== TAB 5: STATE RFQs, TRUE HOUSE SHIPYARD DEALS & NAVAL OVERHAULS ====================
@@ -1235,7 +1242,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const activeProcs = ctx.procurements.filter((p) => p.seller_is_player_corp);
     const armsAllowed = Boolean(ctx.charter?.arms_export);
 
-    bodyMountEl.innerHTML = `
+    paintBody(`
       <div class="v2-section-banner">
         <div>
           <h2>📋 国家军购投标、贵族实体造船单与战损舰队大修</h2>
@@ -1379,7 +1386,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           `}
         </div>
       </div>
-    `;
+    `);
   }
 
   // ==================== TAB 6: LOGISTICS FLEETS, MULTI-SYSTEM WAREHOUSES & TARIFF/SMUGGLING ====================
@@ -1388,7 +1395,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const smugHeat = num(ctx.corp.smuggling_heat_bp, 0);
     const activeConcs = ctx.concessions.filter((c) => c.holder_is_player_corp && c.status === 'active');
 
-    bodyMountEl.innerHTML = `
+    paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.logistics,
         kicker: 'INTERSTELLAR SUPPLY CHAIN // VIC3 TARIFF TERMINAL × OWN FREIGHTER CONVOYS × CUSTOMS SMUGGLING',
@@ -1506,9 +1513,12 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                 const pDom = num(mRow?.domestic_price, 0);
                 const intlBuy = num(mRow?.corp_landed_import_price, 0);
                 const intlSell = num(mRow?.corp_net_export_price, 0);
-                const tCfg = ctx.tariffs?.[c.id] || { import_bp: 0, export_bp: 0 };
-                const buyIntlCheaper = intlBuy > 0 && intlBuy < pDom;
-                const sellIntlBetter = intlSell > pDom;
+                const tCfg = ctx.tariffs?.[c.id] || { import_bp: 0, export_bp: 0, import_embargo: false, export_embargo: false };
+                const impEmbargo = Boolean(mRow?.import_embargo || tCfg.import_embargo);
+                const expEmbargo = Boolean(mRow?.export_embargo || tCfg.export_embargo);
+                const canSmuggleEmbargo = smug === 'aggressive';
+                const buyIntlCheaper = !impEmbargo && intlBuy > 0 && intlBuy < pDom;
+                const sellIntlBetter = !expEmbargo && intlSell > pDom;
                 const q = tradeQtys.get(c.id) ?? 40;
                 const hqHave = ctx.hqRawTotals.get(c.id) || 0;
                 return `
@@ -1517,20 +1527,22 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                     <td class="v2-mono">${fmt(hqHave, 1)}</td>
                     <td class="v2-mono"><strong>${fmt(pDom, 2)}</strong></td>
                     <td class="v2-mono">
-                      <span class="v2-muted">${num(tCfg.import_bp) >= 0 ? '+' : ''}${fmtBp(tCfg.import_bp)} → </span>
-                      <strong class="${buyIntlCheaper ? 'v2-good' : 'v2-warn'}">${fmt(intlBuy, 2)}</strong>
+                      ${impEmbargo
+                        ? `<span class="v2-pill v2-pill-danger">⛔ 进口禁运${canSmuggleEmbargo ? '·可强闯' : ''}</span>`
+                        : `<span class="v2-muted">${num(tCfg.import_bp) >= 0 ? '+' : ''}${fmtBp(tCfg.import_bp)} → </span><strong class="${buyIntlCheaper ? 'v2-good' : 'v2-warn'}">${fmt(intlBuy, 2)}</strong>`}
                     </td>
                     <td class="v2-mono">
-                      <span class="v2-muted">-${fmtBp(tCfg.export_bp)} → </span>
-                      <strong class="${sellIntlBetter ? 'v2-cyan' : 'v2-muted'}">${fmt(intlSell, 2)}</strong>
+                      ${expEmbargo
+                        ? `<span class="v2-pill v2-pill-danger">⛔ 出口禁令${canSmuggleEmbargo ? '·可强闯' : ''}</span>`
+                        : `<span class="v2-muted">-${fmtBp(tCfg.export_bp)} → </span><strong class="${sellIntlBetter ? 'v2-cyan' : 'v2-muted'}">${fmt(intlSell, 2)}</strong>`}
                     </td>
                     <td>
                       <div class="v2-row" style="flex-wrap:nowrap">
                         <input type="number" class="v2-input v2-mono" data-trade-qty="${c.id}" value="${q}" min="1" step="1" style="width:62px">
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-trade-res="${c.id}" data-market="domestic" data-side="buy">内买</button>
-                        <button type="button" class="v2-btn v2-btn-sm" data-trade-res="${c.id}" data-market="international" data-side="buy">进口</button>
+                        <button type="button" class="v2-btn v2-btn-sm" data-trade-res="${c.id}" data-market="international" data-side="buy" ${impEmbargo && !canSmuggleEmbargo ? 'disabled title="帝国海关进口禁运中（国内购买或切至黑市走私硬闯）"' : ''}>${impEmbargo && canSmuggleEmbargo ? '走私进' : '进口'}</button>
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-trade-res="${c.id}" data-market="domestic" data-side="sell">内卖</button>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-trade-res="${c.id}" data-market="international" data-side="sell">出口</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-trade-res="${c.id}" data-market="international" data-side="sell" ${expEmbargo && !canSmuggleEmbargo ? 'disabled title="帝国海关出口禁令中（国内出售或切至黑市走私硬闯）"' : ''}>${expEmbargo && canSmuggleEmbargo ? '走私出' : '出口'}</button>
                       </div>
                     </td>
                   </tr>
@@ -1540,7 +1552,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           </table>
         </div>
       </div>
-    `;
+    `);
   }
 
   // ==================== TAB 7: CONCESSIONS, INTRIGUE, DOCTRINES, BONDS & FILINGS ====================
@@ -1562,7 +1574,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const divPayable = num(ctx.corp.dividend_payable, 0);
     const wagesPayable = num(ctx.corp.wages_payable, 0);
 
-    bodyMountEl.innerHTML = `
+    paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.boardroom,
         kicker: 'CORPORATE GOVERNANCE // EXTRACTION CONCESSIONS × NOBLE LOBBYING × CORPORATE BONDS × TAX AUDIT',
@@ -1755,14 +1767,14 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           `}
         </div>
       </div>
-    `;
+    `);
   }
 
   function renderCurrentTab(force = false) {
     if (destroyed) return;
     const view = lastView || getView?.();
     if (!view) {
-      bodyMountEl.innerHTML = `<div class="v2-card"><div class="v2-empty">正在同步国家垄断公司精密工业遥测快照...</div></div>`;
+      paintBody(`<div class="v2-card"><div class="v2-empty">正在同步国家垄断公司精密工业遥测快照...</div></div>`);
       return;
     }
     const ctx = normalizeCorpView(view);
@@ -1774,6 +1786,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
     if (activeTab === 'starmap') {
       bodyMountEl.innerHTML = '';
+      resetMorphCache(bodyMountEl);
       ensureMapMounted(ctx);
       return;
     }
@@ -1798,6 +1811,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
   function setTab(tabId) {
     if (!CORP_TABS.some((t) => t.id === tabId)) return;
+    if (activeTab !== tabId) resetMorphCache(bodyMountEl);
     activeTab = tabId;
     if (activeTab === 'blueprints') requestBlueprintPreview();
     if (activeTab === 'science') requestComponentPreview();

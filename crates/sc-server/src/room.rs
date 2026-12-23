@@ -19,7 +19,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sc_core::v2::ai::V2AiWeights;
-use sc_core::v2::engine::{apply_command, new_world_v2, step_day_v2, update_rules_v2};
+use sc_core::v2::engine::{
+    apply_command, enable_lord_tutorial, new_world_v2, step_day_v2, update_rules_v2,
+};
 use sc_core::v2::projection::{diff_seat_views, project_both_seats, SeatView};
 use sc_core::v2::types::{
     fnv1a64, ClockMode, ColonizationStage, CommandEnvelope, CommandReceipt, ControllerKind, CorpId,
@@ -85,11 +87,11 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 fn speed_interval(speed: u8) -> Duration {
     match speed.clamp(MIN_SPEED, MAX_SPEED) {
-        1 => Duration::from_millis(1_000),
-        2 => Duration::from_millis(500),
-        3 => Duration::from_millis(333),
-        4 => Duration::from_millis(200),
-        _ => Duration::from_millis(100),
+        1 => Duration::from_millis(650),
+        2 => Duration::from_millis(300),
+        3 => Duration::from_millis(130),
+        4 => Duration::from_millis(75),
+        _ => Duration::from_millis(45),
     }
 }
 
@@ -199,6 +201,8 @@ pub struct CreateRoomReq {
     pub lord_is_ai: bool,
     #[serde(default)]
     pub corp_is_ai: bool,
+    #[serde(default)]
+    pub lord_tutorial: bool,
     #[serde(default = "default_clock_mode")]
     pub clock_mode: ClockMode,
 }
@@ -215,6 +219,7 @@ impl Default for CreateRoomReq {
             corp_name: default_corp_name(),
             lord_is_ai: false,
             corp_is_ai: false,
+            lord_tutorial: false,
             clock_mode: default_clock_mode(),
         }
     }
@@ -761,16 +766,22 @@ impl RoomManager {
             use_static_test_map: req.use_static_test_map,
         };
 
-        let world = new_world_v2(
+        let lord_is_ai = if req.lord_tutorial { false } else { req.lord_is_ai };
+        let corp_is_ai = if req.lord_tutorial { true } else { req.corp_is_ai };
+        let mut world = new_world_v2(
             room_id.clone(),
             &spec,
             lord_name,
             corp_name,
-            req.lord_is_ai,
-            req.corp_is_ai,
+            lord_is_ai,
+            corp_is_ai,
             rules_cfg,
         )
         .map_err(|e| format!("初始化 V2 世界失败: {e}"))?;
+
+        if req.lord_tutorial {
+            enable_lord_tutorial(&mut world);
+        }
 
         world
             .ledger
@@ -1425,6 +1436,7 @@ struct RoomActor {
     last_saved_months_settled: u32,
     nonce_receipts: HashMap<(Seat, u64), CommandReceipt>,
     nonce_order: VecDeque<(Seat, u64)>,
+    last_monthly_event_id: Option<String>,
     frozen_fault: Option<String>,
     shared: Arc<RwLock<RoomSharedSnapshot>>,
 }
@@ -1469,6 +1481,7 @@ impl RoomActor {
             last_saved_months_settled,
             nonce_receipts: HashMap::new(),
             nonce_order: VecDeque::new(),
+            last_monthly_event_id: None,
             frozen_fault: None,
             shared,
         }
@@ -1914,6 +1927,11 @@ impl RoomActor {
         let date = self.world.clock.format_date();
         let pid = self.world.player_polity_id.clone();
         for evt in evts {
+            // Prevent the exact same monthly narrative event from repeating back-to-back months.
+            if self.last_monthly_event_id.as_deref() == Some(evt.id.as_str()) {
+                continue;
+            }
+            self.last_monthly_event_id = Some(evt.id.clone());
             // Apply real non-monetary market shock AFTER `clear_market_book`:
             // 1) Immediate bounded spot-price response (inverse to supply shock: +supply lowers price, -supply raises price).
             // 2) Seed the newly cleared month's `monthly_supply` (or `monthly_demand` if negative) so next clearing also feels it.
@@ -1980,8 +1998,23 @@ impl RoomActor {
         let prev_month = self.world.clock.month_index();
         match step_day_v2(&mut self.world, &self.ai_weights) {
             Ok(events) => {
-                lord_events.extend(events.iter().cloned());
-                corp_events.extend(events);
+                let date_tag = self.world.clock.format_date();
+                for raw in events {
+                    let is_corp_only = raw.contains("[CORP_ONLY]");
+                    let is_lord_only = raw.contains("[LORD_ONLY]");
+                    let clean = raw
+                        .replace("[CORP_ONLY] ", "")
+                        .replace("[CORP_ONLY]", "")
+                        .replace("[LORD_ONLY] ", "")
+                        .replace("[LORD_ONLY]", "");
+                    let stamped = format!("{date_tag} · {clean}");
+                    if !is_corp_only {
+                        lord_events.push(stamped.clone());
+                    }
+                    if !is_lord_only {
+                        corp_events.push(stamped);
+                    }
+                }
                 let new_month = self.world.clock.month_index();
                 let crossed_month = new_month > prev_month
                     || self.world.total_months_settled > self.last_saved_months_settled;

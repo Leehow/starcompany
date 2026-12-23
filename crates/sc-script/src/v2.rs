@@ -278,6 +278,24 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         def.shipping_cost_per_hop_milli,
     )?
     .clamp(0, 50_000);
+    let direct_domain_base_limit = read_opt_i64(
+        tbl,
+        "direct_domain_base_limit",
+        def.direct_domain_base_limit as i64,
+    )?
+    .clamp(1, 6) as u16;
+    let over_domain_tax_pen_bp = read_opt_i64(
+        tbl,
+        "over_domain_tax_pen_bp",
+        def.over_domain_tax_pen_bp as i64,
+    )?
+    .clamp(500, 6_000) as i32;
+    let over_domain_admin_mult_bp = read_opt_i64(
+        tbl,
+        "over_domain_admin_mult_bp",
+        def.over_domain_admin_mult_bp as i64,
+    )?
+    .clamp(0, 30_000) as i32;
 
     Ok(V2RulesConfig {
         poll_tax_rates_bp,
@@ -296,6 +314,9 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         trade_gate_floor_bp,
         trade_gate_ceil_bp,
         shipping_cost_per_hop_milli,
+        direct_domain_base_limit,
+        over_domain_tax_pen_bp,
+        over_domain_admin_mult_bp,
         lua_revision: def.lua_revision,
     })
 }

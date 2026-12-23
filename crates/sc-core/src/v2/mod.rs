@@ -17,6 +17,8 @@ pub mod galaxy_gen;
 pub mod governance;
 pub mod ledger;
 pub mod military;
+pub mod planetary;
 pub mod projection;
+pub mod territory_geom;
 pub mod types;
 pub mod vic3_economy;
