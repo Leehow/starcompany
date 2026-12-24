@@ -2060,6 +2060,8 @@ mod tests {
         );
         assert!(r_col.ok, "{}", r_col.message);
 
+        // Stock this contract fixture's local exchange before ordering a cruiser.
+        stock_yard_test_market(&mut world);
         // Lord publishes RFQ -> Corp designs automated blueprint -> quotes -> Lord awards -> Corp builds -> delivers!
         let rfq_deadline = world.clock.day + 120;
         let r_rfq = apply_command(

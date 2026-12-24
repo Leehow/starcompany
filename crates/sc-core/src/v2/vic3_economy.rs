@@ -2742,6 +2742,11 @@ mod tests {
         let pol_after_tax = w.ledger.balance(&AccountId::Polity("empire_0".into()));
         assert_eq!(pol_after_tax - pol_before, Milli::from_int(60)); // 100 * 0.60 tariff
 
+        // The first shipment leaves only 20 free units. No debit before return.
+        let posted=w.ledger.tx_count;
+        assert!(execute_corp_market_trade(&mut w,"corp_0","international","buy","alloys",Milli::from_int(100)).is_err());
+        assert_eq!(w.ledger.tx_count,posted);
+        w.clock.day=super::super::mobilization::report(&w,"empire_0").freight_return_day.unwrap();
         // Import subsidized alloys: Polity pays Corp 55 trade subsidy atomically!
         execute_corp_market_trade(
             &mut w,
