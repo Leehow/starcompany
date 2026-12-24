@@ -3318,6 +3318,17 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         &ship_id,
                     )?;
                     notes.push(note);
+                // --- [phase2-voyager-nomads] ---
+                } else if escrow_key.starts_with("vdeal|") {
+                    let note = crate::v2::voyagers::complete_voyager_or_nomad_ship_delivery(
+                        world,
+                        &cid,
+                        &escrow_key,
+                        &ship_name,
+                        &bp,
+                        &ship_id,
+                    )?;
+                    notes.push(note);
                 } else {
                     let parts: Vec<&str> = escrow_key.split('|').collect();
                     let house_id = parts.get(2).copied().unwrap_or("");

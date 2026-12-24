@@ -41,6 +41,8 @@ pub mod projection;
 pub mod ship_blocks;
 // --- [prototype-pitch-ai] ---
 pub mod ship_pitch;
+// --- [phase2-voyager-nomads] ---
+pub mod voyagers;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

@@ -30,6 +30,11 @@ import {
   handlePitchUiSubmit,
   renderCorpPitchNegotiationHtml,
 } from './pitch_negotiation_ui.js';
+// --- [phase2-voyager-nomads] ---
+import {
+  handleVoyagerUiClick,
+  renderCorpVoyagerCommissionsHtml,
+} from './voyager_charter_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -1838,6 +1843,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       </div>
 
       ${renderCorpPitchNegotiationHtml(ctx.raw)}
+      ${renderCorpVoyagerCommissionsHtml(ctx.raw)}
 
       <!-- Open 72h RFQs -->
       <div class="v2-card">
@@ -2979,6 +2985,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [prototype-pitch-ai] ---
     if (handlePitchUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [phase2-voyager-nomads] ---
+    if (handleVoyagerUiClick(btn, stageEl, sendCmd)) {
       return;
     }
   });

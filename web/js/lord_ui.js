@@ -38,6 +38,11 @@ import {
   handlePitchUiClick,
   renderLordPitchNegotiationHtml,
 } from './pitch_negotiation_ui.js';
+// --- [phase2-voyager-nomads] ---
+import {
+  handleVoyagerUiClick,
+  renderLordVoyagerChartersHtml,
+} from './voyager_charter_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -2130,6 +2135,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           ` : ''}
         </div>
 
+        ${renderLordVoyagerChartersHtml(ctx.raw)}
+
         <!-- Collapsible Drawers: Candidate Pool & Full Planet Distance Ledger -->
         <details class="v2-fold" data-fold-key="court_candidates" ${openFoldKeys.has('court_candidates') ? 'open' : ''}>
           <summary>
@@ -3779,6 +3786,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     // --- [prototype-pitch-ai] ---
     if (handlePitchUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [phase2-voyager-nomads] ---
+    if (handleVoyagerUiClick(btn, stageEl, sendCmd)) {
       return;
     }
   });

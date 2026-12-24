@@ -572,9 +572,12 @@ pub struct ViewGovernance {
     pub tyranny_bp: Option<i32>,
     pub tyranny_months_left: Option<u32>,
     pub lord_tenure_ema_milli: Option<i64>,
-    /// Corp-only secret political-business interactions; empty for Lord.
+    /// Corp-only secret political-business interactions; empty for Corp.
     pub active_kickbacks: Vec<ViewKickbackDemand>,
     pub active_house_deals: Vec<ViewHouseDealOffer>,
+    // --- [phase2-voyager-nomads] ---
+    #[serde(default)]
+    pub voyager_book: crate::v2::voyagers::ViewVoyagerBook,
 }
 
 // ============================= Victoria 3 Fiscal & Tariffs =============================
@@ -2940,6 +2943,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         },
         active_kickbacks,
         active_house_deals,
+        // --- [phase2-voyager-nomads] ---
+        voyager_book: crate::v2::voyagers::project_voyager_book(world, seat),
     };
 
     // 4. Victoria 3 Fiscal & Tariffs View

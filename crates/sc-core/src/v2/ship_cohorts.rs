@@ -254,6 +254,95 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
             normalize_cohorts(entry);
         }
     }
+
+    // --- [phase2-voyager-nomads] ---
+    // 4. Reconcile any remaining unattributed `assigned_ship_persons` onto non-Polity ships
+    //    (Chartered Voyager Houses `OwnerId::NobleHouse` and Neutral `NomadGuild`s `OwnerId::NpcEco`).
+    let mut tracked_after: BTreeMap<PlanetId, i64> = BTreeMap::new();
+    for list in world.assets.ship_cohorts.values() {
+        for c in list {
+            *tracked_after.entry(c.origin_planet.clone()).or_insert(0) += c.persons;
+        }
+    }
+    let mut global_unattributed: BTreeMap<PlanetId, i64> = BTreeMap::new();
+    for pol in world.polities.values() {
+        for (pl_id, pool) in &pol.pop_pools {
+            let rem = pool
+                .assigned_ship_persons
+                .saturating_sub(tracked_after.get(pl_id).copied().unwrap_or(0));
+            if rem > 0 {
+                *global_unattributed.entry(pl_id.clone()).or_insert(0) += rem;
+            }
+        }
+    }
+    if !global_unattributed.is_empty() {
+        let non_polity_ships: Vec<(ShipId, Option<String>, i64)> = world
+            .assets
+            .ships
+            .values()
+            .filter_map(|s| {
+                if matches!(s.owner, OwnerId::Polity(_)) || s.crew_assigned == 0 {
+                    return None;
+                }
+                let tracked_nav = world
+                    .assets
+                    .ship_cohorts
+                    .get(&s.id)
+                    .map(|cs| naval_crew_persons(cs))
+                    .unwrap_or(0);
+                let gap = (s.crew_assigned as i64).saturating_sub(tracked_nav);
+                if gap <= 0 {
+                    return None;
+                }
+                let sys = match &s.location {
+                    LocationId::System(sys_id) | LocationId::Depot(sys_id) => Some(sys_id.clone()),
+                    LocationId::InTransit { from, .. } => Some(from.clone()),
+                    LocationId::TradeGate => None,
+                };
+                Some((s.id.clone(), sys, gap))
+            })
+            .collect();
+
+        for (sid, ship_sys, mut need) in non_polity_ships {
+            if need <= 0 || global_unattributed.values().all(|&v| v <= 0) {
+                break;
+            }
+            let mut ordered_planets: Vec<PlanetId> = Vec::new();
+            if let Some(ref sys_id) = ship_sys {
+                if let Some(sys) = world.galaxy.systems.get(sys_id) {
+                    for pl_id in &sys.planet_ids {
+                        if global_unattributed.contains_key(pl_id) {
+                            ordered_planets.push(pl_id.clone());
+                        }
+                    }
+                }
+            }
+            for pl_id in global_unattributed.keys() {
+                if !ordered_planets.contains(pl_id) {
+                    ordered_planets.push(pl_id.clone());
+                }
+            }
+            let entry = world.assets.ship_cohorts.entry(sid).or_default();
+            for pl_id in ordered_planets {
+                if need == 0 {
+                    break;
+                }
+                if let Some(avail) = global_unattributed.get_mut(&pl_id) {
+                    let take = (*avail).min(need);
+                    if take > 0 {
+                        *avail -= take;
+                        need -= take;
+                        entry.push(ShipOriginCohort {
+                            origin_planet: pl_id,
+                            role: ShipCohortRole::NavalCrew,
+                            persons: take,
+                        });
+                    }
+                }
+            }
+            normalize_cohorts(entry);
+        }
+    }
 }
 
 /// Embark `persons` of `role` from `polity_id`'s `origin_planet` `PlanetPopPool` onto `ship_id`.

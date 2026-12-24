@@ -378,6 +378,12 @@ pub fn migrate_noble_house(
             "找不到待迁移贵族家族: {house_id}"
         )));
     }
+    // --- [phase2-voyager-nomads] Mutual exclusivity with VoyageCharter ---
+    if crate::v2::voyagers::has_committed_voyage_charter(world, house_id) {
+        return Err(CoreError::InvalidAction(
+            "该氏族已获颁《星海行商皇状》，不可同时授予星球封地".into(),
+        ));
+    }
     if let Some(ref h) = existing_house {
         if h.polity_id != polity_id {
             return Err(CoreError::InvalidAction("不能迁移非本国贵族家族".into()));
@@ -1536,13 +1542,25 @@ pub fn enfeoff_noble(
             .exchange
             .families
             .iter()
+            // --- [phase2-voyager-nomads] ---
+            .filter(|(id, _)| !crate::v2::voyagers::has_committed_voyage_charter(world, id))
             .find(|(_, name)| *name == &house_name)
             .map(|(id, _)| id.clone())
-            .or_else(|| world.ledger.exchange.families.keys().next().cloned())
+            .or_else(|| {
+                world
+                    .ledger
+                    .exchange
+                    .families
+                    .keys()
+                    .find(|id| !crate::v2::voyagers::has_committed_voyage_charter(world, id))
+                    .cloned()
+            })
     } else {
         None
     };
     let house_id = legacy.clone().unwrap_or_else(|| world.ids.alloc("house"));
+    // --- [phase2-voyager-nomads] ---
+    crate::v2::voyagers::cancel_unapproved_voyage_petition_on_fief(world, &house_id);
     let charter_fee = compute_operational_fief_charter_fee(district_count, due_bp);
 
     // Validate Crown seed grant, operational fief charter fee, and migrating capital family freight
@@ -2237,6 +2255,12 @@ pub fn settle_system(
 
             let legacy_family: Option<(String, String)> = if polity_id == world.player_polity_id {
                 if let Some(hid) = req_hid {
+                    // --- [phase2-voyager-nomads] ---
+                    if crate::v2::voyagers::has_committed_voyage_charter(world, hid) {
+                        return Err(CoreError::InvalidAction(
+                            "该氏族已获颁《星海行商皇状》，与世袭星球封地严格互斥".into(),
+                        ));
+                    }
                     world
                         .ledger
                         .exchange
@@ -2249,6 +2273,7 @@ pub fn settle_system(
                         .exchange
                         .families
                         .iter()
+                        .filter(|(id, _)| !crate::v2::voyagers::has_committed_voyage_charter(world, id))
                         .find(|(_, n)| n.as_str() == hn)
                         .map(|(id, n)| (id.clone(), n.clone()))
                         .or_else(|| {
@@ -2257,7 +2282,7 @@ pub fn settle_system(
                                 .exchange
                                 .families
                                 .iter()
-                                .next()
+                                .find(|(id, _)| !crate::v2::voyagers::has_committed_voyage_charter(world, id))
                                 .map(|(id, n)| (id.clone(), n.clone()))
                         })
                 } else {
@@ -2266,7 +2291,7 @@ pub fn settle_system(
                         .exchange
                         .families
                         .iter()
-                        .next()
+                        .find(|(id, _)| !crate::v2::voyagers::has_committed_voyage_charter(world, id))
                         .map(|(id, n)| (id.clone(), n.clone()))
                 }
             } else {
@@ -2332,6 +2357,8 @@ pub fn settle_system(
             };
 
             if from_legacy {
+                // --- [phase2-voyager-nomads] ---
+                crate::v2::voyagers::cancel_unapproved_voyage_petition_on_fief(world, &resolved_hid);
                 world.ledger.exchange.families.remove(&resolved_hid);
                 world.ledger.dynasties.displaced.remove(&resolved_hid);
             } else {
