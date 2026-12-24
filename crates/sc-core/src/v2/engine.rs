@@ -516,6 +516,7 @@ pub fn new_world_v2(
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     for pid in &polity_ids { super::banking::init(&mut world, pid)?; }
     super::exchange::seed(&mut world)?;
+    world.ledger.sealed_supply = Some(world.ledger.cumulative_external_flow);
     world.ledger.verify_invariants()?;
     Ok(world)
 }
@@ -912,11 +913,11 @@ fn dispatch_command_inner(
             if *claim_reward {
                 if !world.lord_tutorial.reward_claimed {
                     world.ledger.transfer(
-                        AccountId::External,
+                        AccountId::DomesticCorpPool(polity_id.clone()),
                         AccountId::Polity(polity_id.clone()),
                         Milli::from_int(500),
                         "tutorial_lord_graduation_grant",
-                        Some(ExternalTxKind::Genesis),
+                        None,
                     )?;
                     world.lord_tutorial.reward_claimed = true;
                     world.lord_tutorial.completed = true;
@@ -1445,8 +1446,8 @@ fn dispatch_command_inner(
             if *claim_reward {
                 let already = world.corps[corp_id].tutorial.reward_claimed;
                 if !already {
-                    // Closed SFC reward transfer from Households angel venture pool (or Genesis if low)!
-                    let hh_acc = AccountId::Households(host_pid);
+                    // Closed SFC reward transfer from Households angel venture pool (or the local industry pool if low)!
+                    let hh_acc = AccountId::Households(host_pid.clone());
                     let bonus = Milli::from_int(500);
                     if world.ledger.balance(&hh_acc) >= bonus + Milli::from_int(500) {
                         world.ledger.transfer(
@@ -1458,11 +1459,11 @@ fn dispatch_command_inner(
                         )?;
                     } else {
                         world.ledger.transfer(
-                            AccountId::External,
+                            AccountId::DomesticCorpPool(host_pid),
                             AccountId::Corp(corp_id.clone()),
                             bonus,
-                            "tutorial_corp_graduation_genesis_grant",
-                            Some(ExternalTxKind::Genesis),
+                            "tutorial_corp_graduation_local_grant",
+                            None,
                         )?;
                     }
                     let c = world.corps.get_mut(corp_id).unwrap();
@@ -1739,6 +1740,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     }
     let mut notes = Vec::new();
 
+    world.ledger.sealed_supply.get_or_insert(world.ledger.cumulative_external_flow);
     // 1. Corp daily test-stand firing, 4-workshop manufacturing, drydock builds & physical logistics convoys!
     notes.extend(corp_science::step_science_bench_tests_day(world));
     notes.extend(corp_industry::step_corp_industry_day(world)?);
@@ -1781,6 +1783,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         // NOT multi-month cumulative sums!
         for pol in world.polities.values_mut() {
             pol.last_monthly_tax_revenue = Milli::ZERO;
+            pol.last_domestic_corp_tax = Milli::ZERO;
             pol.last_monthly_expense = Milli::ZERO;
             pol.last_monthly_tariff_revenue = pol.current_month_tariff_acc;
             pol.current_month_tariff_acc = Milli::ZERO;
@@ -1788,6 +1791,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(settle_colonies_and_rd_month(world));
         notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);
+        contracts::settle_local_yards(world)?;
         notes.extend(contracts::settle_concessions_month(world)?);
         notes.extend(corp_logistics::settle_corp_logistics_and_finance_month(world)?);
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
@@ -1819,6 +1823,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
             let _ = apply_command(world, &env);
         }
 
+        super::ledger::settle_direct_policy(world)?;
         world.ledger.flush_month_report(month)?;
         world.total_months_settled += 1;
     }
@@ -3490,6 +3495,16 @@ mod tests {
         )
         .unwrap();
 
+        // The export series needs real foreign customers and legal arms sales.
+        // No money is added. Keep ordinary markets, spending and fleet limits.
+        world.charter.arms_export=true;
+        let home=world.player_polity_id.clone();
+        for other in world.polities.keys().cloned().collect::<Vec<_>>() {
+            if other==home { continue; }
+            world.polities.get_mut(&home).unwrap().diplomacy.insert(other.clone(),DiplomaticState::TradePact);
+            world.polities.get_mut(&other).unwrap().diplomacy.insert(home.clone(),DiplomaticState::TradePact);
+        }
+        let mut last_export=0;
         let corp = Seat::Corp {
             corp_id: world.player_corp_id.clone(),
         };
@@ -3819,7 +3834,8 @@ mod tests {
                         }
                     }
                 }
-                if !launched {
+                if !launched && cash.raw() > 2_500_000 && world.clock.day >= last_export + 30 {
+                    last_export = world.clock.day;
                     let bp_pick = custom_bp_id
                         .clone()
                         .unwrap_or_else(|| "bp_corvette_mk1".to_string());
@@ -4030,10 +4046,12 @@ mod tests {
                 export_embargo: false,
             }).ok);
         }
+        world.polities.get_mut("empire_0").unwrap().diplomacy.insert("empire_1".into(), DiplomaticState::TradePact);
+        world.polities.get_mut("empire_1").unwrap().diplomacy.insert("empire_0".into(), DiplomaticState::TradePact);
         // Drain Polity treasury to just 15.00 so shared subsidy budget binds across multiple commodities!
         let pol_acc = AccountId::Polity(world.player_polity_id.clone());
         let drain_amt = world.ledger.balance(&pol_acc) - Milli::from_int(15);
-        world.ledger.transfer(pol_acc.clone(), AccountId::External, drain_amt, "test_drain", Some(ExternalTxKind::TradeGate)).unwrap();
+        world.ledger.transfer(pol_acc.clone(), AccountId::Households(world.player_polity_id.clone()), drain_amt, "test_drain", None).unwrap();
 
         let q_sub = corp_industry::quote_ship_build_jit(
             &world,
