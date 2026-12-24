@@ -89,9 +89,9 @@ pub fn new_world_v2(
         // Genesis pure-Credit treasury + households + domestic corporate working capital pool (SFC I1/I2 compliant!)
         // Sovereign opening reserves cover several procurements; recurring receipts still use the tax ledger.
         let start_treasury = if is_player {
-            Milli::from_int(26_000)
+            Milli::from_int(120_000)
         } else {
-            Milli::from_int(22_000)
+            Milli::from_int(108_000)
         };
         ledger.transfer(
             AccountId::External,

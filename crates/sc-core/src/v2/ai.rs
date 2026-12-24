@@ -58,7 +58,7 @@ impl Default for V2AiWeights {
             corp_restock_cash_bp: 2_500,
             corp_expand_cash_milli: 12_000_000,
             lord_ships_per_system_bp: 15_000,
-            lord_treasury_floor_milli: 4_000_000,
+            lord_treasury_floor_milli: 10_000_000,
             lord_enfeoff_min_hops: 2,
             lord_gov_min_hops: 3,
             lord_aggression_bp: 10_000,
@@ -1209,14 +1209,24 @@ fn plan_polity_month(
     let current_plus_pending = small_warships + cap_warships + pending_tender_ships + pending_proc_ships;
 
     if current_plus_pending < target_ships && pending_tender_ships == 0 && spendable >= Milli::from_int(700) {
-        let hull = if small_warships <= cap_warships * 2 {
+        let gap = target_ships - current_plus_pending;
+        // Commission a series only after a lead order, against actual fleet demand.
+        let series = gap >= 4 && spendable >= Milli::from_int(60_000)
+            && world.contracts.procurements.values().any(|pc| {
+                pc.buyer_polity == polity.id && pc.hull_class == HullClass::Cruiser
+            }) && !world.contracts.procurements.values().any(|pc| {
+                pc.buyer_polity == polity.id && pc.hull_class == HullClass::Cruiser
+                    && pc.lots.len() > 1 && pc.status == ProcurementStatus::Active
+            });
+        let hull = if series {
+            HullClass::Cruiser
+        } else if small_warships <= cap_warships * 2 {
             HullClass::Corvette
         } else if spendable >= Milli::from_int(2_000) {
             HullClass::Cruiser
         } else {
             HullClass::Destroyer
         };
-        let gap = target_ships - current_plus_pending;
         let baseline = compute_frozen_blueprint_specs(hull, 1, 1, 1, 0, "proc_standard");
         // The legacy corvette estimate omits much of the starter workshop cost.
         // Keep a public hull benchmark independent of a bidder's private costs.
@@ -1225,9 +1235,10 @@ fn plan_polity_month(
             HullClass::Cruiser => 80_000,
             _ => 13_500,
         };
-        let cap_price = baseline.estimated_cost.mul_bp(cap_bp);
-        // Group the fleet shortage into one funded order, with at most three hulls.
-        let qty = if hull == HullClass::Corvette {
+        let cap_price = if series { Milli::from_int(14_000) } else { baseline.estimated_cost.mul_bp(cap_bp) };
+        let qty = if series {
+            4
+        } else if hull == HullClass::Corvette {
             let affordable = spendable.raw() / cap_price.raw().max(1);
             (gap.min(3) as i64).min(affordable).max(1) as u32
         } else {
@@ -1252,7 +1263,7 @@ fn plan_polity_month(
                             baseline.delta_v_milli * 9 / 10
                         },
                         max_crew_nominal: baseline.crew_nominal,
-                        deadline_day: world.clock.day + if hull == HullClass::Cruiser { 120 } else { 90 },
+                        deadline_day: world.clock.day + if hull == HullClass::Cruiser { 120 * u64::from(qty) } else { 90 },
                         price_cap_per_ship: cap_price,
                     },
                 },
@@ -2072,6 +2083,13 @@ mod tests {
         }
 
         let weights = V2AiWeights::default();
+        // The fixture starts below the strategic reserve. Claim only once funded.
+        assert!(!plan_month_ai(&w, &weights).iter().any(|(_, c)|
+            matches!(c, SeatCommand::ClaimSystem { .. } | SeatCommand::PublishRfq { .. })));
+        w.ledger.transfer(
+            AccountId::External, AccountId::Polity("emp_0".into()),
+            Milli(weights.lord_treasury_floor_milli), "genesis", Some(ExternalTxKind::Genesis),
+        ).unwrap();
         let monthly1 = plan_month_ai(&w, &weights);
         let monthly2 = plan_month_ai(&w, &weights);
         assert_eq!(

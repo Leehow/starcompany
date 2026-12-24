@@ -137,10 +137,32 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
     let stress = a == sovereign
         && (b.arrears.contains_key(&sovereign)
             || p.war_bonds_issued > w.ledger.balance(&sovereign) + p.last_monthly_tax_revenue);
+    // Budget credit against tax receipts and funded, unreleased milestones.
+    // A tender or a paid deposit cannot support an extra loan.
+    let mut secured = Milli::ZERO;
     let limit = if a == sovereign {
-        equity + equity
+        let tax_cover = p.last_monthly_tax_revenue.mul_bp_floor(120_000);
+        (equity.mul_bp_floor(5_000) + tax_cover - p.war_bonds_issued).max(Milli::ZERO)
+            .min(equity + equity)
+    } else if let Seat::Corp { corp_id } = s {
+        let c = w.corps.get(corp_id)?;
+        if c.receivership_active || c.wages_payable > Milli::ZERO {
+            Milli::ZERO
+        } else {
+            for pc in w.contracts.procurements.values().filter(|pc| {
+                pc.seller_is_player_corp && pc.seller_id == *corp_id
+                    && pc.status == ProcurementStatus::Active && pc.deadline_day >= day
+            }) {
+                for sub in [EscrowSubAccount::Progress, EscrowSubAccount::Retention] {
+                    secured += w.ledger.balance(&AccountId::Escrow {
+                        contract_id: pc.id.clone(), sub,
+                    }).mul_bp_floor(2_500);
+                }
+            }
+            (equity.mul_bp_floor(2_500) + secured).min(equity)
+        }
     } else {
-        equity
+        Milli::ZERO
     };
     let available = if l.is_some() || b.arrears.contains_key(&a) {
         Milli::ZERO
@@ -158,7 +180,7 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
     let overdue = b.arrears.get(&a).copied().unwrap_or_default() + overdue_interest;
     Some(BankView {
         available,
-        annual_bp: if a == sovereign { 400 } else { 800 } + if stress { 400 } else { 0 },
+        annual_bp: if a == sovereign { 400 } else if secured > Milli::ZERO { 600 } else { 800 } + if stress { 400 } else { 0 },
         principal: l.map_or(Milli::ZERO, |x| x.principal),
         paid_interest: l.map_or(Milli::ZERO, |l| l.paid_interest),
         overdue,
@@ -500,6 +522,29 @@ fn resolve(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credit_requires_cash_and_excludes_distressed_yards() {
+        let mut w = crate::v2::engine::new_world_v2(
+            "credit".into(), &GalaxySpec::default(), "国库".into(), "船厂".into(),
+            false, false, V2RulesConfig::default(),
+        ).unwrap();
+        let id = w.player_corp_id.clone();
+        let seat = Seat::Corp { corp_id: id.clone() };
+        let v = view(&w, &seat).unwrap();
+        assert_eq!(v.available, Milli::from_int(3_000));
+        assert!(operate(&mut w, &seat, "borrow", v.available + Milli(1), 180).is_err());
+        let lord = Seat::Lord { polity_id: w.player_polity_id.clone() };
+        let initial = view(&w, &lord).unwrap();
+        operate(&mut w, &seat, "borrow", v.available, 180).unwrap();
+        assert_eq!(view(&w, &seat).unwrap().available, Milli::ZERO);
+        let bank = AccountId::Bank(w.player_polity_id.clone());
+        assert!(view(&w, &lord).unwrap().available <= w.ledger.balance(&bank) - initial.reserve);
+        operate(&mut w, &seat, "repay", Milli::ZERO, 0).unwrap();
+        w.corps.get_mut(&id).unwrap().receivership_active = true;
+        assert_eq!(view(&w, &seat).unwrap().available, Milli::ZERO);
+        w.ledger.verify_invariants().unwrap();
+    }
+
     #[test]
     fn overdue_interest_is_simple_and_collections_preserve_operating_cash() {
         let mut w = crate::v2::engine::new_world_v2(

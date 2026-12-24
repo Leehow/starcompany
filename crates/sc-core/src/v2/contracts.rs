@@ -129,10 +129,9 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         .mul_bp(spec_mult_bp)
         .max((bom_val + labor_cost).mul_bp(12_000));
 
-    // A single cruiser commissions a dedicated production line. Spread
-    // the non-recurring engineering charge across multi-ship orders.
+    // Line setup is shared. Each hull still carries integration and acceptance costs.
     if spec.hull_class == HullClass::Cruiser {
-        unit_price += Milli(9_000_000 / i64::from(spec.quantity.max(1)));
+        unit_price += Milli::from_int(6_000) + Milli(3_000_000 / i64::from(spec.quantity.max(1)));
     }
 
     let diff_bp = world
@@ -452,7 +451,7 @@ pub fn award_rfq(
             from: pol_acc.clone(),
             to: esc_adv.clone(),
             amount: total_adv,
-            reason: format!("军购 {contract_id} 备料托管(20%)"),
+            reason: format!("军购 {contract_id} 备料托管"),
             external_kind: None,
         });
     }
@@ -470,7 +469,7 @@ pub fn award_rfq(
             from: pol_acc,
             to: esc_ret,
             amount: total_ret,
-            reason: format!("军购 {contract_id} 验收尾款托管(50%)"),
+            reason: format!("军购 {contract_id} 验收尾款托管"),
             external_kind: None,
         });
     }
@@ -479,7 +478,7 @@ pub fn award_rfq(
             from: esc_adv.clone(),
             to: seller_acc,
             amount: total_adv,
-            reason: format!("军购 {contract_id} 立即放行备料款(20%)"),
+            reason: format!("军购 {contract_id} 立即放行备料款"),
             external_kind: None,
         });
     }

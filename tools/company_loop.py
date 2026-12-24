@@ -79,7 +79,7 @@ def batch(cli, command, state, months):
         raise RuntimeError("Net order proceeds did not fund the requested standby period")
 
 
-def simulate(args, work):
+def simulate(args, work, scenario=None):
     binary = Path(args.bin).resolve()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -127,6 +127,8 @@ def simulate(args, work):
                     'assigned_component_ids=["comp_gen0_thruster"]')
         if args.mode == "batch":
             return batch(cli, command, state, args.months)
+        if scenario is not None:
+            return scenario(cli, command, work)
         distressed = False
         military = 0
         print("month,cash,delivered,wages_due,receivership,military_delivered")
