@@ -200,12 +200,20 @@ pub fn schedule(
     }
     plan.security = security;
     plan.defense_credit = defense_credit;
-    w.ledger
+    let emergency_home_defense = defense_credit && homeland_threatened(w, id);
+    let policy = &mut w
+        .ledger
         .mobilization
         .entry(id.into())
         .or_default()
-        .policy
-        .pending = Some(plan);
+        .policy;
+    if emergency_home_defense {
+        // Emergency homeland defense credit authorization takes effect immediately when home
+        // territory is already under active attack/occupation/blockade; fiscal tax/tariff schedules
+        // remain queued for the next monthly boundary.
+        policy.active.defense_credit = true;
+    }
+    policy.pending = Some(plan);
     Ok("经济政策已排定，下月生效".into())
 }
 
@@ -503,6 +511,11 @@ pub(super) fn advance_support(w: &mut WorldV2) {
                 .filter(|sys| sys.owner_polity.as_deref() == Some(id.as_str()))
             {
                 let occupied = sys.occupied_by.as_ref() == Some(enemy);
+                let in_battle = w.battles.iter().any(|b| {
+                    b.system_id == sys.id
+                        && ((b.attacker_polity == id && &b.defender_polity == enemy)
+                            || (&b.attacker_polity == enemy && b.defender_polity == id))
+                });
                 let fleet = w.polities.get(enemy).is_some_and(|e| {
                     e.fleets.values().any(|f| {
                         f.system_id == sys.id
@@ -514,7 +527,7 @@ pub(super) fn advance_support(w: &mut WorldV2) {
                             })
                     })
                 });
-                if occupied || fleet {
+                if occupied || fleet || in_battle {
                     danger.insert(sys.id.clone());
                     if surprise && sys.id == p.capital_system_id {
                         shock = true
@@ -527,7 +540,11 @@ pub(super) fn advance_support(w: &mut WorldV2) {
         let mut shortage = 0i128;
         for pl in w.galaxy.planets.values().filter(|pl| {
             pl.owner_polity.as_deref() == Some(id.as_str())
-                && pl.stage == ColonizationStage::Operational
+                && matches!(
+                    pl.stage,
+                    ColonizationStage::Operational | ColonizationStage::Colony { .. }
+                )
+                && pl.population > 0
         }) {
             let weight = i128::from(pl.population.max(0))
                 + pl.dev
@@ -555,12 +572,23 @@ pub(super) fn advance_support(w: &mut WorldV2) {
             });
         s.offensive_weariness_bp = if offensive_goal_active { 400 } else { 0 };
 
+        // Populated homeland invasion rallies public defense backing (while empty unpopulated border
+        // rocks keep `exposed == 0` and pay zero support); local trade specialization tags only erode
+        // support during foreign wars when the homeland itself is safe.
+        let homeland_rally_bp = if exposed > 0 { 1_500 } else { 0 };
+        let shortage_drag_bp = if any_war && danger.is_empty() {
+            (shortage * 350 / total.max(1)) as i64
+        } else {
+            0
+        };
+
         let casualty_drag = s.recent_casualty_drag_bp.clamp(0, 3_500);
         let old = support_bp(w, &id);
         s.target_bp = (base(w, &id)
+            + homeland_rally_bp
             + (exposed * 5500 / total.max(1)) as i64
             + if capital { 3000 } else { 0 }
-            - (shortage * 350 / total.max(1)) as i64
+            - shortage_drag_bp
             - casualty_drag
             - s.offensive_weariness_bp)
             .clamp(0, 10000);
@@ -590,17 +618,61 @@ pub(super) fn advance_support(w: &mut WorldV2) {
     }
 }
 
-/// Real post-tax purchasing power index (pure integer Milli-baskets per 1000 pop).
-/// Unified ratio: `after_tax_wages / (population * effective_living_basket)` — avoids
-/// double-counting tax rates and nominal income loss.
-fn compute_real_pp(w: &WorldV2, polity_id: &str, pl: &PlanetNode, payroll_tax_bp: i64) -> i64 {
-    let gross_wages = if pl.dev.economy.household_wage_income.raw() > 0 {
-        pl.dev.economy.household_wage_income
+fn is_mobilized_posture(mode: &str, payroll_tax_bp: i64) -> bool {
+    mode != "peace" || payroll_tax_bp > 1_500
+}
+
+fn effective_fatigue_recovery_bp(
+    cur_fatigue_bp: i64,
+    war: bool,
+    local: bool,
+    mode: &str,
+    payroll_tax_bp: i64,
+    base_recovery_bp: i64,
+) -> i64 {
+    if !war && !local && !is_mobilized_posture(mode, payroll_tax_bp) {
+        base_recovery_bp.saturating_mul(2) + cur_fatigue_bp.max(0) / 10
     } else {
-        // Fallback for bootstrap or minimal fixtures before market clearing
-        let unit = pl.dev.local_wage_milli.raw().max(6_500);
-        Milli(((unit as i128 * pl.population.max(1) as i128) / 100).max(1) as i64)
+        base_recovery_bp
+    }
+}
+
+/// Real post-tax purchasing power index (pure integer Milli-baskets per 1000 pop).
+/// Unified ratio: `after_tax_wage_capacity / (population * effective_living_basket)` — avoids
+/// double-counting tax rates and nominal income loss, and avoids false peacetime collapses when
+/// healthy non-distressed firms pause a monthly shift with full output warehouses ("控产保本").
+fn compute_real_pp(w: &WorldV2, polity_id: &str, pl: &PlanetNode, payroll_tax_bp: i64) -> i64 {
+    let unit = if pl.dev.local_wage_milli.raw() > 0 {
+        pl.dev.local_wage_milli.raw()
+    } else {
+        6_500
     };
+    let firm_health_bp: i128 = if pl.dev.firms.is_empty() {
+        10_000
+    } else {
+        let mut tot_scale = 0i128;
+        let mut active_scale = 0i128;
+        for f in pl.dev.firms.values() {
+            let sc = f.installed_scale.raw().max(1) as i128;
+            tot_scale += sc;
+            if !f.suspended {
+                if f.distress_months >= 2 {
+                    active_scale += sc / 2;
+                } else {
+                    active_scale += sc;
+                }
+            }
+        }
+        if tot_scale > 0 {
+            ((active_scale * 10_000) / tot_scale).clamp(2_000, 10_000)
+        } else {
+            10_000
+        }
+    };
+    let gross_wages = Milli(
+        (((unit as i128 * pl.population.max(1) as i128 * firm_health_bp) / (100 * 10_000)).max(1))
+            as i64,
+    );
     let after_tax = gross_wages.mul_bp_floor((10_000 - payroll_tax_bp.clamp(0, 10_000)).max(0));
     let food = super::vic3_economy::domestic_price(w, polity_id, "food");
     let energy = super::vic3_economy::domestic_price(w, polity_id, "energy");
@@ -621,8 +693,8 @@ fn compute_planet_burden(
     baseline_real_pp: i64,
     monthly_casualties: i64,
     war: bool,
-    applied_month: u32,
-) -> (i64, i64, Vec<(String, i64)>) {
+    mode: &str,
+) -> (i64, i64, bool, Vec<(String, i64)>) {
     let s = &w.galaxy.systems[&p.system_id];
     let local = s.blockaded_days > 0 || s.occupied_by.as_deref().is_some_and(|owner| owner != id);
     let drafted = w.polities[id]
@@ -646,7 +718,8 @@ fn compute_planet_burden(
         / pop_persons as i128)
         .clamp(0, 4_000) as i64;
     let lack = p.dev.economy.shortage_tags.len().min(3) as i64;
-    let shortage_burden = if war || local || applied_month > 0 {
+    let mobilized = is_mobilized_posture(mode, payroll_tax_bp);
+    let shortage_burden = if war || local || mobilized {
         lack * w.rules_cfg.policy_fatigue_shortage_bp
     } else {
         0
@@ -673,7 +746,7 @@ fn compute_planet_burden(
     drivers.truncate(3);
 
     let base_burden = pp_burden + draft_burden + casualty_burden + shortage_burden + local_burden;
-    (base_burden, pp_loss_bp, drivers)
+    (base_burden, pp_loss_bp, local, drivers)
 }
 
 /// Pure-Rust preview of adopting `plan` next month (treasury net, corp profit, ship cost,
@@ -724,7 +797,7 @@ pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
         .diplomacy
         .values()
         .any(|d| matches!(d, DiplomaticState::War { .. }));
-    let applied_month = book_opt.map_or(0, |b| b.policy.applied_month);
+    let cur_mode = book_opt.map_or("peace", |b| b.policy.active.mode.as_str());
 
     for pl in w.galaxy.planets.values().filter(|pl| {
         pl.owner_polity.as_deref() == Some(id) && pl.stage == ColonizationStage::Operational
@@ -741,7 +814,7 @@ pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
         } else {
             compute_real_pp(w, id, pl, cur_payroll_bp.min(1_500))
         };
-        let (cur_b, _, _) = compute_planet_burden(
+        let (cur_b, _, local, _) = compute_planet_burden(
             w,
             id,
             pl,
@@ -749,27 +822,34 @@ pub fn preview_plan(w: &WorldV2, id: &str, plan: &Plan) -> PolicyPreview {
             baseline_pp,
             cur_p.monthly_casualties,
             war,
-            applied_month,
+            cur_mode,
         );
-        let (new_b, _, _) = compute_planet_burden(
+        let new_payroll_bp = i64::from(plan.rates[1]);
+        let (new_b, _, _, _) = compute_planet_burden(
             w,
             id,
             pl,
-            i64::from(plan.rates[1]),
+            new_payroll_bp,
             baseline_pp,
             cur_p.monthly_casualties,
             war,
-            applied_month.max(1),
+            &plan.mode,
         );
-        let amp = w.rules_cfg.policy_fatigue_war_amp_bp;
-        let rec = w.rules_cfg.policy_fatigue_recovery_bp;
-        let step = |b: i64| {
-            let amp = if war { b * amp / 10_000 } else { 0 };
-            let net = b + amp - rec;
+        let amp = w.rules_cfg.policy_fatigue_war_amp_bp.max(0);
+        let rec = w.rules_cfg.policy_fatigue_recovery_bp.max(1);
+        let step = |b: i64, mode: &str, tax_bp: i64| {
+            let amp = if war && b > 0 {
+                (b as i128 * amp as i128 / 10_000) as i64
+            } else {
+                0
+            };
+            let eff_rec =
+                effective_fatigue_recovery_bp(cur_p.fatigue_bp, war, local, mode, tax_bp, rec);
+            let net = b + amp - eff_rec;
             (cur_p.fatigue_bp + net).clamp(0, 10_000)
         };
-        let cur_next = step(cur_b);
-        let new_next = step(new_b);
+        let cur_next = step(cur_b, cur_mode, cur_payroll_bp);
+        let new_next = step(new_b, &plan.mode, new_payroll_bp);
         let delta = new_next - cur_next;
         if delta.abs() > max_fatigue_delta_bp.abs() {
             max_fatigue_delta_bp = delta;
@@ -948,7 +1028,7 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             let monthly_cas = std::mem::take(&mut v.monthly_casualties);
             v.last_monthly_casualties = monthly_cas;
 
-            let (burden, pp_loss_bp, drivers) = compute_planet_burden(
+            let (burden, pp_loss_bp, local, drivers) = compute_planet_burden(
                 w,
                 &id,
                 p,
@@ -956,14 +1036,14 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
                 v.baseline_real_pp,
                 monthly_cas,
                 war,
-                state.applied_month,
+                &state.active.mode,
             );
             // In peace with non-punitive payroll tax (<= 15%), adapt baseline living-standard
-            // expectations (30%/month EMA) so normal multi-year demographic/frontier transitions
-            // do not trigger false peacetime crises, while sudden inflation shocks or wartime
-            // tax/price squeezes still bite immediately!
+            // expectations (50%/month EMA) so normal multi-year demographic/frontier transitions
+            // and post-war stabilization do not lock in stale pre-war baselines, while sudden
+            // inflation shocks or wartime tax/price squeezes still bite immediately!
             if !war && tax <= 1_500 && cur_real_pp > 0 {
-                v.baseline_real_pp = ((v.baseline_real_pp as i128 * 70 + cur_real_pp as i128 * 30) / 100)
+                v.baseline_real_pp = ((v.baseline_real_pp as i128 * 50 + cur_real_pp as i128 * 50) / 100)
                     .max(1) as i64;
             }
             v.purchasing_power_loss_bp = pp_loss_bp;
@@ -971,14 +1051,22 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             v.support_bp = support;
 
             // Net monthly fatigue flow: burden (amplified in war) minus natural recovery.
-            // Thus minor peacetime friction (< recovery) stays calm, heavy wartime strain climbs,
-            // and relieving burden below recovery allows recovery even while still at war!
+            // Peacetime demobilization (!war && !local && peace posture) recovers faster than
+            // wartime lull recovery so post-war fatigue genuinely decays from wartime peaks.
             let amp = if war && burden > 0 {
                 (burden as i128 * war_amp_bp as i128 / 10_000) as i64
             } else {
                 0
             };
-            let net_delta = burden + amp - recovery_bp;
+            let eff_recovery_bp = effective_fatigue_recovery_bp(
+                v.fatigue_bp,
+                war,
+                local,
+                &state.active.mode,
+                tax,
+                recovery_bp,
+            );
+            let net_delta = burden + amp - eff_recovery_bp;
             if net_delta > 0 {
                 v.months = v.months.saturating_add(1);
                 v.fatigue_bp = (v.fatigue_bp + net_delta).min(10_000);
@@ -989,7 +1077,7 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             v.recovery_months_est = if v.fatigue_bp <= 0 {
                 0
             } else {
-                ((v.fatigue_bp + recovery_bp - 1) / recovery_bp) as u32
+                ((v.fatigue_bp + eff_recovery_bp - 1) / eff_recovery_bp) as u32
             };
             v.need = Milli((v.fatigue_bp - 1500).max(0) * p.population.max(0) / 1000);
             total += v.need;
@@ -1541,5 +1629,73 @@ mod tests {
             peak + 15,
             "oscillating one battlefield across two fronts must not farm war support"
         );
+    }
+
+    #[test]
+    fn peacetime_shortages_do_not_lock_in_war_fatigue_after_policy_schedule_and_post_war_recovers() {
+        let mut w = world();
+        let a = w.player_polity_id.clone();
+        let b = w.polities.keys().find(|id| **id != a).unwrap().clone();
+        let pid = w.polities[&a].capital_planet_id.clone();
+
+        // Simulate a specialized planet that imports food/energy/consumer_goods domestically (3 shortage tags).
+        w.galaxy.planets.get_mut(&pid).unwrap().dev.economy.shortage_tags = vec![
+            "缺粮".into(),
+            "缺电".into(),
+            "缺消费品".into(),
+        ];
+
+        // Schedule a peace policy with security > 0 (sets applied_month > 0).
+        schedule(&mut w, &a, "peace", None, Milli::from_int(25), false).unwrap();
+        for m in 1..=12u64 {
+            w.clock.day = m * DAYS_PER_MONTH_V2;
+            settle(&mut w).unwrap();
+        }
+        let p_peace = report(&w, &a).state.planets[&pid].clone();
+        assert_eq!(
+            p_peace.fatigue_bp, 0,
+            "routine peacetime specialization shortages under peace policy must not accumulate war fatigue"
+        );
+        assert_eq!(p_peace.stage, UnrestStage::Calm);
+
+        // Now enter real war + total mobilization ("war" policy) + casualties -> fatigue climbs sharply!
+        super::super::military::set_diplomacy(&mut w, &a, &b, "declare_war").unwrap();
+        let mut war_rates = presets()[2].rates;
+        war_rates[1] = 3_500;
+        schedule(&mut w, &a, "war", Some(war_rates), Milli::from_int(25), false).unwrap();
+        for m in 13..=22u64 {
+            w.clock.day = m * DAYS_PER_MONTH_V2;
+            record_casualties(&mut w, &a, &pid, 350);
+            settle(&mut w).unwrap();
+        }
+        let peak_fatigue = report(&w, &a).state.planets[&pid].fatigue_bp;
+        assert!(
+            peak_fatigue >= 8_500,
+            "active war + mobilization + casualties must build heavy war fatigue, got {peak_fatigue}"
+        );
+
+        // Sign peace and return to "peace" policy while keeping all 3 local trade shortage_tags intact!
+        super::super::military::set_diplomacy(&mut w, &a, &b, "offer_peace").unwrap();
+        schedule(&mut w, &a, "peace", None, Milli::from_int(25), false).unwrap();
+        // Force peak 10_000 right after peace to verify 12-month post-war recovery from max saturation.
+        w.ledger
+            .mobilization
+            .get_mut(&a)
+            .unwrap()
+            .policy
+            .planets
+            .get_mut(&pid)
+            .unwrap()
+            .fatigue_bp = 10_000;
+        for m in 23..=34u64 {
+            w.clock.day = m * DAYS_PER_MONTH_V2;
+            settle(&mut w).unwrap();
+        }
+        let recovered = report(&w, &a).state.planets[&pid].fatigue_bp;
+        assert!(
+            recovered < 3_500,
+            "12 months of post-war peace must decay 10,000 war fatigue below 3,500 even with 3 local shortage tags, got {recovered}"
+        );
+        w.ledger.verify_invariants().unwrap();
     }
 }

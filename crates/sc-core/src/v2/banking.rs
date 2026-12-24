@@ -242,10 +242,14 @@ pub fn defense_credit_status(w: &WorldV2, id: &str) -> (Milli, String) {
     let recurring = super::public_finance::recurring_expense(w, p);
     let net = p.last_monthly_tax_revenue.mul_bp_floor(8_000) - recurring.max(Milli::ZERO);
     let fiscal = net.max(Milli::ZERO).mul_bp_floor(60_000) - p.war_bonds_issued;
+    // Once war support strictly exceeds the 30% authorization gate (`mandate_bp > 0`), scale the
+    // half-equity emergency ceiling by actual public war support (`30.01%..100%` of `0.5 * equity`)
+    // so crossing 30% unlocks a usable defensive tranche rather than 0.1 Cr dust.
+    let support_scale_bp = super::policy::support_bp(w, id).clamp(0, 10_000);
     let mandate = credit
         .equity
         .mul_bp_floor(5_000)
-        .mul_bp_floor(mandate_bp);
+        .mul_bp_floor(support_scale_bp);
     let limit = credit.available.min(fiscal).min(mandate).max(Milli::ZERO);
     if limit <= Milli::ZERO {
         (
@@ -1134,6 +1138,138 @@ mod tests {
         assert_eq!(view(&w, &seat).unwrap().recovered, Milli(909500));
         assert_eq!(view(&w, &seat).unwrap().overdue, Milli::ZERO);
         assert_eq!(w.ledger.balance(&AccountId::External), initial_external);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn cash_constrained_invaded_polity_draws_defense_credit_strictly_under_30pct_and_7d_rules() {
+        let mut w = crate::v2::engine::new_world_v2(
+            "def_audit".into(),
+            &GalaxySpec {
+                map_seed: "def_credit_30_7d".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "守方".into(),
+            "船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let def_id = w.player_polity_id.clone();
+        let att_id = w.polities.keys().find(|id| **id != def_id).unwrap().clone();
+        let def_cap = w.polities[&def_id].capital_system_id.clone();
+        let def_acc = AccountId::Polity(def_id.clone());
+        let hh_acc = AccountId::Households(def_id.clone());
+
+        // Give defender solid recurring tax capacity, but drain liquid treasury to 900 Cr
+        // (below 1-Corvette purchase price ~1,200 Cr) so cash alone cannot fund the tender.
+        w.polities.get_mut(&def_id).unwrap().last_monthly_tax_revenue = Milli::from_int(1_200);
+        let cur_bal = w.ledger.balance(&def_acc);
+        w.ledger
+            .transfer(
+                def_acc.clone(),
+                hh_acc,
+                cur_bal - Milli::from_int(900),
+                "战前国库紧缩",
+                None,
+            )
+            .unwrap();
+
+        // 1. Declare war on Day 0, wait 10 days (PAST the 7-day surprise-attack window!), then occupy capital.
+        crate::v2::military::set_diplomacy(&mut w, &att_id, &def_id, "declare_war").unwrap();
+        w.clock.day = 10;
+        w.galaxy.systems.get_mut(&def_cap).unwrap().occupied_by = Some(att_id.clone());
+        crate::v2::policy::advance_support(&mut w);
+
+        // Immediately decree emergency "war" policy + defense_credit=true during active homeland invasion:
+        // authorization activates on the spot without waiting for month-end, BUT 30% war-support gate STILL holds!
+        crate::v2::policy::schedule(&mut w, &def_id, "war", None, Milli::ZERO, true).unwrap();
+        assert!(
+            crate::v2::policy::defense_credit(&w, &def_id),
+            "emergency defense_credit decree must activate immediately when homeland is already threatened"
+        );
+        let sup_after_7d = crate::v2::policy::support_bp(&w, &def_id);
+        assert!(
+            sup_after_7d < 3_000,
+            "outside 7-day surprise window, day-1 support must ramp by +15bp (<30%): got {sup_after_7d}"
+        );
+        let (lim_low_sup, reason_low_sup) = defense_credit_status(&w, &def_id);
+        assert_eq!(lim_low_sup, Milli::ZERO);
+        assert!(
+            reason_low_sup.contains("30%"),
+            "must strictly enforce 30% war-support threshold: got {reason_low_sup}"
+        );
+
+        // 2. Sustained homeland occupation ramps war support at +15bp/day legitimately past 30% (3,000 bp)
+        // -> defense_limit opens cleanly and cash-constrained defender draws exact shortfall via bank!
+        for _ in 0..95 {
+            w.clock.day += 1;
+            crate::v2::policy::advance_support(&mut w);
+        }
+        let sup_rallied = crate::v2::policy::support_bp(&w, &def_id);
+        assert!(
+            sup_rallied > 3_300,
+            "sustained homeland occupation must rally support past 30%: got {sup_rallied}"
+        );
+        let (limit, reason) = defense_credit_status(&w, &def_id);
+        assert!(
+            limit >= Milli::from_int(350),
+            "defense credit limit must open once support > 30%: limit={limit:?}, reason={reason}"
+        );
+
+        let baseline = crate::v2::military::compute_frozen_blueprint_specs(
+            HullClass::Corvette,
+            1,
+            1,
+            1,
+            0,
+            "proc_standard",
+        );
+        let spec = RfqSpec {
+            hull_class: HullClass::Corvette,
+            quantity: 1,
+            min_armor_milli: baseline.armor_milli * 9 / 10,
+            min_firepower_milli: baseline.firepower_milli * 9 / 10,
+            min_delta_v_milli: 1_100,
+            max_crew_nominal: baseline.crew_nominal,
+            deadline_day: w.clock.day + 120,
+            price_cap_per_ship: Milli::from_int(1_800),
+        };
+        let cid = crate::v2::contracts::publish_rfq(&mut w, &def_id, "卫国应急护卫舰".into(), spec).unwrap();
+        let price = Milli::from_int(1_200);
+        let corp_id = w.player_corp_id.clone();
+        crate::v2::contracts::submit_rfq_quote(
+            &mut w,
+            &corp_id,
+            &cid,
+            "bp_corvette_mk1",
+            price,
+        )
+        .unwrap();
+        let bank_before = w.ledger.balance(&AccountId::Bank(def_id.clone()));
+        crate::v2::contracts::award_rfq(&mut w, &def_id, &cid, true).unwrap();
+
+        let expected_gap = Milli::from_int(300); // 1,200 price - 900 treasury
+        let (drawn, draws) = defense_credit_stats(&w, &def_id);
+        assert_eq!(draws, 1);
+        assert_eq!(drawn, expected_gap);
+        assert_eq!(w.ledger.balance(&def_acc), Milli::ZERO);
+        assert_eq!(
+            w.ledger.balance(&AccountId::Bank(def_id.clone())),
+            bank_before - expected_gap
+        );
+        let bv = view(
+            &w,
+            &Seat::Lord {
+                polity_id: def_id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(bv.principal, expected_gap);
+        assert_eq!(bv.annual_bp, 0);
         w.ledger.verify_invariants().unwrap();
     }
 }

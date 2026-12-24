@@ -1683,6 +1683,41 @@ fn consume_from_locations(
     (taken_total, ratio)
 }
 
+const COMBAT_HULL_CREW_LETHALITY_BP: i128 = 5_500;
+
+/// Compute deterministic pure-integer crew casualties inflicted when a ship's hull drops from
+/// `prev_hp` to `next_hp` in a battle round:
+/// - When `next_hp <= 0`, all remaining `crew_assigned` perish (total casualties never exceed initial crew).
+/// - When `0 < next_hp < prev_hp`, uses telescoping cumulative hull-damage bands modulated by
+///   `damage_control_bp` so multi-round skirmishes and retreating fleets (`<35% HP`) incur real,
+///   truncation-free casualties without knocking ships below `crew_min` prematurely.
+fn compute_round_crew_casualties(
+    prev_hp: i64,
+    next_hp: i64,
+    max_hp: i64,
+    crew_nominal: u32,
+    crew_assigned: u32,
+    damage_control_bp: u32,
+) -> u32 {
+    if crew_assigned == 0 || next_hp >= prev_hp {
+        return 0;
+    }
+    if next_hp <= 0 {
+        return crew_assigned;
+    }
+    let max_h = max_hp.max(prev_hp).max(1) as i128;
+    let prev_clamped = prev_hp.clamp(0, max_h as i64) as i128;
+    let next_clamped = next_hp.clamp(0, prev_clamped as i64) as i128;
+    let dc_mult_bp = (10_000 - (damage_control_bp.min(2_500) as i128)).clamp(7_500, 10_000);
+    let ref_crew = (crew_nominal.max(crew_assigned) as i128).max(1);
+    let denom = max_h * 10_000 * 10_000;
+    let cum_at = |hp: i128| -> i128 {
+        ((max_h - hp) * ref_crew * COMBAT_HULL_CREW_LETHALITY_BP * dc_mult_bp) / denom
+    };
+    let delta = (cum_at(next_clamped) - cum_at(prev_clamped)).max(0) as u32;
+    delta.min(crew_assigned)
+}
+
 /// Permanently subtract battle casualties from a polity's `assigned_ship_persons`.
 fn record_ship_crew_casualties(world: &mut WorldV2, polity_id: &str, system_id: &str, crew_lost: i64) {
     if crew_lost <= 0 {
@@ -2936,23 +2971,35 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         let attacker_fac = &res.attacker_fac;
         let defender_fac = &res.defender_fac;
 
-        // Apply damage simultaneously and tally casualties.
-        let mut att_destroyed: Vec<(String, String, u32)> = Vec::new();
-        let mut def_destroyed: Vec<(String, String, u32)> = Vec::new();
+        // Apply damage simultaneously and tally both hull-damage and ship-destruction crew casualties.
+        let mut att_destroyed: Vec<(String, String)> = Vec::new();
+        let mut def_destroyed: Vec<(String, String)> = Vec::new();
+        let mut att_crew_loss_round: i64 = 0;
+        let mut def_crew_loss_round: i64 = 0;
 
         for snap in &res.att_snaps {
             if let Some(&dmg_sub) = res.dmg_to_att.get(&snap.ship_id) {
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
+                    let prev_hp = ship.hp_milli;
                     let total_sub = (ship.damage_remainder as i128) + dmg_sub;
                     let hp_loss = (total_sub / 1_000) as i64;
                     ship.damage_remainder = (total_sub % 1_000) as i64;
-                    ship.hp_milli = (ship.hp_milli - hp_loss).max(0);
-                    if ship.hp_milli == 0 {
-                        att_destroyed.push((
-                            snap.ship_id.clone(),
-                            snap.fleet_id.clone(),
-                            ship.crew_assigned,
-                        ));
+                    let next_hp = (prev_hp - hp_loss).max(0);
+                    ship.hp_milli = next_hp;
+                    let crew_killed = compute_round_crew_casualties(
+                        prev_hp,
+                        next_hp,
+                        ship.specs.max_hp_milli,
+                        ship.specs.crew_nominal,
+                        ship.crew_assigned,
+                        snap.damage_control_bp,
+                    );
+                    if crew_killed > 0 {
+                        ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
+                        att_crew_loss_round += crew_killed as i64;
+                    }
+                    if next_hp == 0 {
+                        att_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
                     }
                 }
             }
@@ -2960,44 +3007,59 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         for snap in &res.def_snaps {
             if let Some(&dmg_sub) = res.dmg_to_def.get(&snap.ship_id) {
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
+                    let prev_hp = ship.hp_milli;
                     let total_sub = (ship.damage_remainder as i128) + dmg_sub;
                     let hp_loss = (total_sub / 1_000) as i64;
                     ship.damage_remainder = (total_sub % 1_000) as i64;
-                    ship.hp_milli = (ship.hp_milli - hp_loss).max(0);
-                    if ship.hp_milli == 0 {
-                        def_destroyed.push((
-                            snap.ship_id.clone(),
-                            snap.fleet_id.clone(),
-                            ship.crew_assigned,
-                        ));
+                    let next_hp = (prev_hp - hp_loss).max(0);
+                    ship.hp_milli = next_hp;
+                    let crew_killed = compute_round_crew_casualties(
+                        prev_hp,
+                        next_hp,
+                        ship.specs.max_hp_milli,
+                        ship.specs.crew_nominal,
+                        ship.crew_assigned,
+                        snap.damage_control_bp,
+                    );
+                    if crew_killed > 0 {
+                        ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
+                        def_crew_loss_round += crew_killed as i64;
+                    }
+                    if next_hp == 0 {
+                        def_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
                     }
                 }
             }
         }
 
-        // Remove destroyed ships from fleets & AssetRegistry and subtract permanent crew casualties.
-        for (sid, fid, crew_lost) in &att_destroyed {
+        // Remove destroyed ships from fleets & AssetRegistry.
+        for (sid, fid) in &att_destroyed {
             if let Some(pol) = world.polities.get_mut(&attacker_fac.polity_id) {
                 if let Some(flt) = pol.fleets.get_mut(fid) {
                     flt.ship_ids.retain(|x| x != sid);
                 }
             }
             world.assets.ships.remove(sid);
-            record_ship_crew_casualties(world, &attacker_fac.polity_id, sys_id, *crew_lost as i64);
         }
-        for (sid, fid, crew_lost) in &def_destroyed {
+        for (sid, fid) in &def_destroyed {
             if let Some(pol) = world.polities.get_mut(&defender_fac.polity_id) {
                 if let Some(flt) = pol.fleets.get_mut(fid) {
                     flt.ship_ids.retain(|x| x != sid);
                 }
             }
             world.assets.ships.remove(sid);
-            record_ship_crew_casualties(world, &defender_fac.polity_id, sys_id, *crew_lost as i64);
+        }
+
+        // Permanently subtract round crew casualties from royal PlanetPopPool::assigned_ship_persons
+        // (rebel noble house private ships are not drawn from royal PlanetPopPool).
+        if att_crew_loss_round > 0 && attacker_fac.rebel_house.is_none() {
+            record_ship_crew_casualties(world, &attacker_fac.polity_id, sys_id, att_crew_loss_round);
+        }
+        if def_crew_loss_round > 0 && defender_fac.rebel_house.is_none() {
+            record_ship_crew_casualties(world, &defender_fac.polity_id, sys_id, def_crew_loss_round);
         }
 
         // Update active battle counters by exact `battle_id`.
-        let att_crew_loss_round: i64 = att_destroyed.iter().map(|(_, _, c)| *c as i64).sum();
-        let def_crew_loss_round: i64 = def_destroyed.iter().map(|(_, _, c)| *c as i64).sum();
         if let Some(bat) = world.battles.iter_mut().find(|b| b.id == res.battle_id) {
             bat.rounds += 1;
             bat.attacker_losses += att_destroyed.len() as u32;
@@ -4244,6 +4306,154 @@ mod tests {
         let (drawn, draws) = super::super::banking::defense_credit_stats(&w, &def_id);
         assert_eq!(draws, 1);
         assert_eq!(drawn, price - cash_now);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn retreating_damaged_ships_incur_conserved_crew_casualties_without_double_counting_on_destruction() {
+        let mut w = make_test_world();
+        // Add a capital planet & pop pool for emp_1 so both belligerents strictly track PlanetPopPool conservation.
+        let pl1 = PlanetNode {
+            id: "pl_1".into(),
+            system_id: "sys_1".into(),
+            name: "边关主星".into(),
+            planet_class: "continental".into(),
+            habitable: true,
+            stage: ColonizationStage::Operational,
+            owner_polity: Some("emp_1".into()),
+            population: 2_400,
+            infra_score_bp: 10_000,
+            stability_bp: 8_000,
+            happiness_bp: 7_500,
+            crime_bp: 300,
+            deposits: Vec::new(),
+            endowment: Default::default(),
+            surface: None,
+            dev: Default::default(),
+            tax: Default::default(),
+        };
+        w.galaxy.systems.get_mut("sys_1").unwrap().planet_ids.push("pl_1".into());
+        w.galaxy.planets.insert("pl_1".into(), pl1);
+        w.polities.get_mut("emp_1").unwrap().pop_pools.insert(
+            "pl_1".into(),
+            PlanetPopPool {
+                civilian_persons: 20_000,
+                naval_reserve_persons: 4_000,
+                ..Default::default()
+            },
+        );
+        w.polities
+            .get_mut("emp_0")
+            .unwrap()
+            .pop_pools
+            .get_mut("pl_0")
+            .unwrap()
+            .civilian_persons = 20_000;
+        w.polities
+            .get_mut("emp_0")
+            .unwrap()
+            .pop_pools
+            .get_mut("pl_0")
+            .unwrap()
+            .naval_reserve_persons = 4_000;
+
+        set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
+
+        // emp_0 fields 1 Cruiser (200 crew) in its home system sys_0 (actually give it sys_2 friendly retreat neighbor!).
+        w.galaxy.systems.get_mut("sys_2").unwrap().owner_polity = Some("emp_0".into());
+        w.galaxy.systems.get_mut("sys_0").unwrap().neighbors.push("sys_2".into());
+        w.galaxy.systems.get_mut("sys_2").unwrap().neighbors = vec!["sys_0".into()];
+
+        let def_cruiser = spawn_ship(&mut w, "emp_0", "flt_def", "sys_0", HullClass::Cruiser, 0, 10_000);
+        assign_ship_crew(&mut w, "emp_0", &def_cruiser, 200).unwrap();
+        let init_emp0_total = w.polities["emp_0"].pop_pools["pl_0"].total_persons();
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 200);
+
+        // emp_1 attacks sys_0 with 2 Cruisers so emp_0's single Cruiser drops <35% HP and retreats to sys_2!
+        let att_c1 = spawn_ship(&mut w, "emp_1", "flt_att", "sys_0", HullClass::Cruiser, 0, 10_000);
+        let att_c2 = spawn_ship(&mut w, "emp_1", "flt_att", "sys_0", HullClass::Cruiser, 0, 10_000);
+        assign_ship_crew(&mut w, "emp_1", &att_c1, 200).unwrap();
+        assign_ship_crew(&mut w, "emp_1", &att_c2, 200).unwrap();
+        let init_emp1_total = w.polities["emp_1"].pop_pools["pl_1"].total_persons();
+        assert_eq!(w.polities["emp_1"].pop_pools["pl_1"].assigned_ship_persons, 400);
+
+        for _ in 0..25 {
+            w.clock.day += 1;
+            step_military_day(&mut w);
+            if !w.battle_reports.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(w.battle_reports.len(), 1, "first battle must conclude upon defender retreat");
+        let rep1 = w.battle_reports[0].clone();
+        assert_eq!(rep1.defender_ships_lost, 0, "defender cruiser must retreat alive (<35% HP)");
+        assert!(
+            rep1.defender_crew_lost > 0 && rep1.attacker_crew_lost > 0,
+            "both retreating defender and damaged attacker must record non-zero combat crew casualties: {rep1:?}"
+        );
+
+        let surviving_crew = w.assets.ships[&def_cruiser].crew_assigned as i64;
+        assert!(surviving_crew > 0 && surviving_crew < 200);
+        assert_eq!(surviving_crew + rep1.defender_crew_lost, 200);
+        assert_eq!(
+            w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons,
+            surviving_crew,
+            "assigned_ship_persons must match surviving ship crew 1-for-1"
+        );
+        assert_eq!(
+            w.polities["emp_0"].pop_pools["pl_0"].total_persons(),
+            init_emp0_total - rep1.defender_crew_lost,
+            "total_persons must decrease by exact battle casualties"
+        );
+        let att_surviving_crew: i64 = [att_c1.as_str(), att_c2.as_str()]
+            .iter()
+            .map(|sid| w.assets.ships[*sid].crew_assigned as i64)
+            .sum();
+        assert_eq!(att_surviving_crew + rep1.attacker_crew_lost, 400);
+        assert_eq!(
+            w.polities["emp_1"].pop_pools["pl_1"].assigned_ship_persons,
+            att_surviving_crew
+        );
+        assert_eq!(
+            w.polities["emp_1"].pop_pools["pl_1"].total_persons(),
+            init_emp1_total - rep1.attacker_crew_lost
+        );
+
+        // Phase 2: Pursue the wounded cruiser into sys_2 with 0 fuel (cannot retreat!) and destroy it;
+        // verify total casualties across BOTH battles equal exact initial 200 crew (ZERO double counting!).
+        w.assets.ships.get_mut(&def_cruiser).unwrap().fuel_ratio_bp = 0;
+        w.assets.ships.get_mut(&def_cruiser).unwrap().remaining_dv_milli = 0;
+        move_fleet(&mut w, "emp_1", "flt_att", "sys_2").unwrap();
+        for _ in 0..30 {
+            w.clock.day += 1;
+            step_military_day(&mut w);
+            if w.battle_reports.len() >= 2 {
+                break;
+            }
+        }
+        assert_eq!(w.battle_reports.len(), 2, "second battle must destroy 0-fuel cruiser");
+        let rep2 = w.battle_reports[1].clone();
+        assert!(!w.assets.ships.contains_key(&def_cruiser));
+        let emp0_lost_b2 = if rep2.defender_polity == "emp_0" {
+            rep2.defender_crew_lost
+        } else {
+            rep2.attacker_crew_lost
+        };
+        assert_eq!(
+            rep1.defender_crew_lost + emp0_lost_b2,
+            200,
+            "sum of retreat casualties + final destruction casualties must equal exact 200 initial crew"
+        );
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 0);
+        assert_eq!(
+            w.polities["emp_0"].pop_pools["pl_0"].total_persons(),
+            init_emp0_total - 200
+        );
+        let pol_rep = super::super::policy::report(&w, "emp_0");
+        assert_eq!(
+            pol_rep.state.planets["pl_0"].cumulative_casualties, 200,
+            "policy casualty tracker must receive exact conserved 200 casualties"
+        );
         w.ledger.verify_invariants().unwrap();
     }
 }

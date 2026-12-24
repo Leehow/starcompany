@@ -715,6 +715,13 @@ fn main() {
         let (end_lim, end_reason) = banking::defense_credit_status(&w, id);
         let rep = policy::report(&w, id);
         let cas: i64 = rep.state.planets.values().map(|v| v.cumulative_casualties).sum();
+        let end_fat: i64 = rep
+            .state
+            .planets
+            .values()
+            .map(|v| v.fatigue_bp)
+            .max()
+            .unwrap_or(0);
         let bdef: i64 = rep
             .state
             .planets
@@ -729,7 +736,7 @@ fn main() {
         )
         .unwrap();
         eprintln!(
-            "  {id}: sys={}->{} ({:+}) cash={:.1}->{:.1}(min={:.1}) cum_tax={:.1} max_bonds={:.1} max_loan={:.1} overdue={:.1} def_credit(peak_lim={:.1} end_lim={:.1} drawn={:.1} x{} reason='{}') peak_sup={} max_fat={} unrest={} cas={} bdef={} sec={:.1}",
+            "  {id}: sys={}->{} ({:+}) cash={:.1}->{:.1}(min={:.1}) cum_tax={:.1} max_bonds={:.1} max_loan={:.1} overdue={:.1} def_credit(peak_lim={:.1} end_lim={:.1} drawn={:.1} x{} reason='{}') peak_sup={} fat(max={} end={}) unrest={} cas={} bdef={} sec={:.1}",
             aud.start_systems,
             end_sys,
             end_sys as i64 - aud.start_systems as i64,
@@ -751,6 +758,7 @@ fn main() {
             },
             aud.peak_support_bp,
             aud.max_fatigue_bp,
+            end_fat,
             aud.unrest_events,
             cas,
             bdef,
