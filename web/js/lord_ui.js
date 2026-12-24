@@ -33,6 +33,11 @@ import {
   warshipHullSvg,
 } from './lord_art.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
+// --- [prototype-pitch-ai] ---
+import {
+  handlePitchUiClick,
+  renderLordPitchNegotiationHtml,
+} from './pitch_negotiation_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -2798,6 +2803,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
             </div>
           </div>
         </details>
+        ${renderLordPitchNegotiationHtml(ctx.raw)}
         <!-- Center Visual Warship Procurement Picker -->
         <form class="v2-choice-deck" data-form-rfq>
           <div class="v2-choice-section-title"><span>⚓ 皇家海军定制招标 · 选定舰级</span></div>
@@ -3735,6 +3741,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     if (btn.dataset.charterResp) {
       sendCmd?.({ type: 'respond_charter_proposal', accept: btn.dataset.charterResp === 'true' });
+      return;
+    }
+    // --- [prototype-pitch-ai] ---
+    if (handlePitchUiClick(btn, stageEl, sendCmd)) {
+      return;
     }
   });
 

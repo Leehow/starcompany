@@ -24,6 +24,12 @@ import { createCorpTutorialOverlay } from './corp_tutorial.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
 // --- [lego-ship-architect] ---
 import { createCorpLegoDesigner } from './corp_lego_ui.js';
+// --- [prototype-pitch-ai] ---
+import {
+  handlePitchUiClick,
+  handlePitchUiSubmit,
+  renderCorpPitchNegotiationHtml,
+} from './pitch_negotiation_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -1831,6 +1837,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         <span class="v2-pill ${armsAllowed ? 'v2-pill-good' : 'v2-pill-danger'}">宪章贵族军售：${armsAllowed ? '合法允许' : '严禁 (违者增走私热度并受审计重罚)'}</span>
       </div>
 
+      ${renderCorpPitchNegotiationHtml(ctx.raw)}
+
       <!-- Open 72h RFQs -->
       <div class="v2-card">
         <div class="v2-card-title"><span>🎯 领主 72h 公开军购招标 (${openRfqs.length} 项)</span></div>
@@ -2967,6 +2975,11 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     if (btn.dataset.charterResp) {
       sendCmd?.({ type: 'respond_charter_proposal', accept: btn.dataset.charterResp === 'true' });
+      return;
+    }
+    // --- [prototype-pitch-ai] ---
+    if (handlePitchUiClick(btn, stageEl, sendCmd)) {
+      return;
     }
   });
 
@@ -2990,6 +3003,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
     if (form.dataset.formDemonstrator) {
       sendCmd?.({ type: 'build_demonstrator', blueprint_id: form.dataset.formDemonstrator });
+      return;
+    }
+    // --- [prototype-pitch-ai] ---
+    if (handlePitchUiSubmit(form, sendCmd)) {
       return;
     }
     if (form.dataset.formShowcase) {

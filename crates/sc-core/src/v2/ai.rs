@@ -463,6 +463,9 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
         }
     }
 
+    // --- [prototype-pitch-ai] Daily Corp negotiation reply ---
+    cmds.extend(super::ship_pitch::plan_corp_pitch_daily_commands(world, corp));
+
     cmds
 }
 
@@ -1166,6 +1169,9 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
         }
     }
 
+    // --- [prototype-pitch-ai] Non-cheating Admiralty AI pitch review & sea-trial calibration ---
+    cmds.extend(super::ship_pitch::plan_admiralty_daily_commands(world, polity));
+
     cmds
 }
 
@@ -1759,6 +1765,9 @@ fn plan_corp_month(
             }
         }
     }
+
+    // --- [prototype-pitch-ai] Monthly proactive next-gen blueprint pitch ---
+    cmds.extend(super::ship_pitch::plan_corp_pitch_monthly_commands(world, corp));
 
     cmds
 }

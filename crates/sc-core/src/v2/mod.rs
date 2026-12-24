@@ -37,6 +37,8 @@ pub mod planetary;
 pub mod projection;
 // --- [lego-ship-architect] ---
 pub mod ship_blocks;
+// --- [prototype-pitch-ai] ---
+pub mod ship_pitch;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;
