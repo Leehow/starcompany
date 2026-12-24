@@ -1,4 +1,4 @@
-"""Run after policy_lab.py. Independent shipping trials on measured capital routes.
+"""Run after the Rust policy_lab example. Independent shipping trials on measured capital routes.
 Usage: python3 tools/freighter_lab.py < routes.jsonl
 Each row is an alternative assignment of ONE ship, not simultaneous exports.
 Units: one cargo unit has one mass unit. Time is in game days.
