@@ -47,6 +47,12 @@ import {
   handleVoyagerUiClick,
   renderCorpVoyagerCommissionsHtml,
 } from './voyager_charter_ui.js';
+// --- [p3-blindbox-century] ---
+import {
+  countBlindBoxAlerts,
+  handleBlindBoxUiClick,
+  renderBlindBoxStarMapAlertsHtml,
+} from './blind_box_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -742,6 +748,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       (ctx.charter?.pending_proposal?.proposer?.kind === 'lord' ? 1 : 0);
 
     const badges = {
+      starmap: countBlindBoxAlerts(ctx.raw),
       shipyard: ctx.shipyardJobs.length + ctx.workshopTasks.length,
       science: protoAttention,
       orders: openOrders,
@@ -817,7 +824,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (!dosEl) return;
     const sys = ctx.systemsMap.get(selectedMapSystemId);
     if (!sys) {
-      dosEl.innerHTML = `<div class="v2-card"><div class="v2-empty">点击左侧星图任意恒星系，勘查矿脉储量、自采矿仓库、封锁态势与分厂选址。</div></div>`;
+      morphHtml(dosEl, `${renderBlindBoxStarMapAlertsHtml(ctx.raw)}<div class="v2-card"><div class="v2-empty">点击左侧星图任意恒星系，勘查矿脉储量、自采矿仓库、封锁态势与分厂选址。</div></div>`);
       return;
     }
 
@@ -828,7 +835,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const isHq = sys.id === ctx.corp.hq_system_id;
     const blockaded = num(sys.blockaded_days) > 0 || Boolean(sys.occupied_by);
 
-    dosEl.innerHTML = `
+    morphHtml(dosEl, `
+      ${renderBlindBoxStarMapAlertsHtml(ctx.raw)}
       <div class="v2-card">
         <div class="v2-between">
           <div>
@@ -887,7 +895,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           ${sysConvoys.length > 0 ? `<div class="v2-pill v2-pill-cyan">途经本星系在途船队：${sysConvoys.length} 支</div>` : ''}
         </div>
       </div>
-    `;
+    `);
   }
 
   // ==================== TAB 2: 3 SCALED ASSEMBLY YARDS, 7 COMPONENT WORKSHOPS & LIVE JIT QUOTE ====================
@@ -3013,6 +3021,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [phase2-voyager-nomads] ---
     if (handleVoyagerUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [p3-blindbox-century] ---
+    if (handleBlindBoxUiClick(btn, stageEl, sendCmd)) {
       return;
     }
   });

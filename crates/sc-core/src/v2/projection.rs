@@ -68,6 +68,9 @@ pub struct SeatView {
     // --- [phase2-patent-ecosystem] ---
     #[serde(default)]
     pub patent_ecosystem: crate::v2::patent_ecosystem::ViewPatentEcosystem,
+    // --- [p3-blindbox-century] ---
+    #[serde(default)]
+    pub blind_box: crate::v2::blind_box::ViewBlindBoxBook,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
@@ -1216,6 +1219,9 @@ pub struct ViewContracts {
     // --- [prototype-pitch-ai] ---
     #[serde(default)]
     pub pitch_book: ViewPitchBook,
+    // --- [p3-blindbox-century] ---
+    #[serde(default)]
+    pub blind_box_book: crate::v2::blind_box::ViewBlindBoxBook,
 }
 
 // --- [prototype-pitch-ai] Privacy-Projected Blueprint Pitch, Negotiation & Sea-Trial Calibration Views ---
@@ -4480,6 +4486,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         }
     };
 
+    // --- [p3-blindbox-century] ---
+    let blind_box_book = crate::v2::blind_box::project_blind_box_book(world, seat);
+
     let contracts = ViewContracts {
         tenders,
         procurements,
@@ -4487,6 +4496,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         concessions,
         survey_ship_orders,
         pitch_book,
+        blind_box_book: blind_box_book.clone(),
     };
 
     // 8. Military View
@@ -4851,6 +4861,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         survey_agency: survey_agency_view,
         // --- [phase2-patent-ecosystem] ---
         patent_ecosystem: crate::v2::patent_ecosystem::project_patent_ecosystem(world, seat),
+        // --- [p3-blindbox-century] ---
+        blind_box: blind_box_book,
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),

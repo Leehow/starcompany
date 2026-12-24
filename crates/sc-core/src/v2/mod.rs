@@ -47,6 +47,8 @@ pub mod space_city;
 pub mod patent_ecosystem;
 // --- [phase2-voyager-nomads] ---
 pub mod voyagers;
+// --- [p3-blindbox-century] ---
+pub mod blind_box;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

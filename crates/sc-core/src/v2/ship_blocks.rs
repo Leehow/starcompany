@@ -3327,16 +3327,25 @@ pub fn resolve_ship_macro_state(
         .find_map(|c| c.blueprints.get(&ship.blueprint_id))?;
     let mut layout = bp.block_layout.clone()?;
     if let Some(overrides) = world.assets.ship_fitouts.get(ship_id) {
-        for (&cell_id, &new_fo) in overrides {
-            for blk in &mut layout.blocks {
-                if blk
-                    .covered_cells(layout.chassis)
-                    .is_ok_and(|cov| cov.contains(&cell_id))
-                {
-                    blk.fitout = Some(new_fo);
+        if !overrides.is_empty() {
+            for (&cell_id, &new_fo) in overrides {
+                for blk in &mut layout.blocks {
+                    if blk
+                        .covered_cells(layout.chassis)
+                        .is_ok_and(|cov| cov.contains(&cell_id))
+                    {
+                        blk.fitout = Some(new_fo);
+                    }
                 }
             }
+            let corp = world.corps.get(&bp.owner_corp);
+            let eval = evaluate_macro_block_layout(corp, &layout);
+            return Some((layout, eval));
         }
+    }
+    // --- [p3-blindbox-century] Fast-path: reuse blueprint's precomputed `block_eval` when no per-ship fitout override exists ---
+    if let Some(ref cached_eval) = bp.block_eval {
+        return Some((layout, cached_eval.clone()));
     }
     let corp = world.corps.get(&bp.owner_corp);
     let eval = evaluate_macro_block_layout(corp, &layout);
@@ -3650,6 +3659,8 @@ pub fn refit_ship_interior_fitout(
         .assets
         .ship_block_evals
         .insert(ship_id.to_string(), next_eval);
+    // --- [p3-blindbox-century] Immediately re-sync onboard Space-City firms after in-port interior refit ---
+    crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
 
     Ok(format!(
         "在港快速重装修完成！「{ship_name}」未动毛坯骨架，仅耗 {}.{}% 成本（料 {} + 工 {}）将 {} 处舱段改装完毕：【{old_class}】→【{new_class}】",
