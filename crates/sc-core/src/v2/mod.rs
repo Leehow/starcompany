@@ -47,6 +47,8 @@ pub mod space_city;
 pub mod patent_ecosystem;
 // --- [phase2-voyager-nomads] ---
 pub mod voyagers;
+// --- [p3-boarding-cutaway] ---
+pub mod boarding_combat;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

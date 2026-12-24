@@ -36,6 +36,12 @@ import {
   handleSpaceCityUiSubmit,
   renderCorpSpaceCityInspectorHtml,
 } from './space_city_ui.js';
+// --- [p3-boarding-cutaway] ---
+import {
+  handleShipCutawayUiClick,
+  handleShipCutawayUiSubmit,
+  renderCorpShipCutawayTabsHtml,
+} from './ship_cutaway_tabs_ui.js';
 // --- [phase2-patent-ecosystem] ---
 import {
   handlePatentUiClick,
@@ -2169,6 +2175,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       </div>
 
       ${renderCorpSpaceCityInspectorHtml(ctx.raw)}
+      ${renderCorpShipCutawayTabsHtml(ctx.raw)}
 
       <!-- Read-Only Live 10-Commodity JIT Price Ticker + Self-Mined Ore Sell Only -->
       <div class="v2-card">
@@ -3007,6 +3014,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (handleSpaceCityUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
       return;
     }
+    // --- [p3-boarding-cutaway] ---
+    if (handleShipCutawayUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
+      return;
+    }
     // --- [phase2-patent-ecosystem] ---
     if (handlePatentUiClick(btn, stageEl, sendCmd)) {
       return;
@@ -3045,6 +3056,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [phase2-space-city] ---
     if (handleSpaceCityUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [p3-boarding-cutaway] ---
+    if (handleShipCutawayUiSubmit(form, sendCmd)) {
       return;
     }
     // --- [phase2-patent-ecosystem] ---

@@ -1881,6 +1881,37 @@ fn dispatch_command_inner(
             vendor_id.clone(),
             *embargo_foreign,
         ),
+        // --- [p3-boarding-cutaway] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::LaunchMarineBoardingAssault {
+                attacker_fleet_id,
+                target_ship_id,
+            },
+        ) => super::boarding_combat::launch_marine_boarding_assault(
+            world,
+            polity_id,
+            attacker_fleet_id,
+            target_ship_id,
+            true,
+        ),
+        (
+            _,
+            SeatCommand::ManageShipPrisoners {
+                ship_id,
+                action,
+                ransom_price,
+            },
+        ) => super::boarding_combat::manage_ship_prisoners(
+            world,
+            seat,
+            ship_id,
+            action,
+            *ransom_price,
+        ),
+        (_, SeatCommand::ReverseEngineerCapturedShip { ship_id }) => {
+            super::boarding_combat::reverse_engineer_captured_ship(world, seat, ship_id)
+        }
 
         // =================== System Commands ===================
         (
@@ -2072,6 +2103,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
 
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
     notes.extend(military::step_military_day(world));
+    // --- [p3-boarding-cutaway] ---
+    notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
     // --- [phase2-space-city] ---
     notes.extend(super::space_city::step_space_city_day(world)?);
     super::policy::advance_support(world);

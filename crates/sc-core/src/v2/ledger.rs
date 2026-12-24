@@ -323,6 +323,11 @@ pub struct AssetRegistry {
     // --- [phase2-space-city] ---
     #[serde(default)]
     pub space_cities: BTreeMap<ShipId, crate::v2::space_city::ShipSpaceCityState>,
+    // --- [p3-boarding-cutaway] ---
+    #[serde(default)]
+    pub active_boardings: BTreeMap<ShipId, crate::v2::boarding_combat::ShipBoardingCampaign>,
+    #[serde(default)]
+    pub ship_chronicles: BTreeMap<ShipId, Vec<String>>,
 }
 
 impl AssetRegistry {

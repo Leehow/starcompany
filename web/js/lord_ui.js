@@ -44,6 +44,12 @@ import {
   handleSpaceCityUiSubmit,
   renderLordSpaceCityInspectorHtml,
 } from './space_city_ui.js';
+// --- [p3-boarding-cutaway] ---
+import {
+  handleShipCutawayUiClick,
+  handleShipCutawayUiSubmit,
+  renderLordShipCutawayTabsHtml,
+} from './ship_cutaway_tabs_ui.js';
 // --- [phase2-voyager-nomads] ---
 import {
   handleVoyagerUiClick,
@@ -2682,6 +2688,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         </div>
 
         ${renderLordSpaceCityInspectorHtml(ctx.raw)}
+        ${renderLordShipCutawayTabsHtml(ctx.raw)}
 
         <!-- Collapsible Drawers: Population Conservation Ledger & Battle Chronicle -->
         <details class="v2-fold" data-fold-key="warroom_pop" ${openFoldKeys.has('warroom_pop') ? 'open' : ''}>
@@ -3800,6 +3807,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     if (handleSpaceCityUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
       return;
     }
+    // --- [p3-boarding-cutaway] ---
+    if (handleShipCutawayUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
+      return;
+    }
     // --- [phase2-voyager-nomads] ---
     if (handleVoyagerUiClick(btn, stageEl, sendCmd)) {
       return;
@@ -3821,6 +3832,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const form = ev.target;
     // --- [phase2-space-city] ---
     if (handleSpaceCityUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [p3-boarding-cutaway] ---
+    if (handleShipCutawayUiSubmit(form, sendCmd)) {
       return;
     }
     const fd = new FormData(form);

@@ -3668,6 +3668,20 @@ pub enum SeatCommand {
         #[serde(default)]
         blueprint_id: Option<BlueprintId>,
     },
+    // --- [p3-boarding-cutaway] Marine Corridor Boarding, Prisoners & Foreign Tech Reverse-Engineering ---
+    LaunchMarineBoardingAssault {
+        attacker_fleet_id: String,
+        target_ship_id: String,
+    },
+    ManageShipPrisoners {
+        ship_id: String,
+        action: String,
+        #[serde(default)]
+        ransom_price: Option<Milli>,
+    },
+    ReverseEngineerCapturedShip {
+        ship_id: String,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3741,7 +3755,9 @@ impl SeatCommand {
             // --- [prototype-pitch-ai] ---
             | SeatCommand::ReviewBlueprintPitch { .. }
             // --- [phase2-voyager-nomads] ---
-            | SeatCommand::ReviewVoyageCharter { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::ReviewVoyageCharter { .. }
+            // --- [p3-boarding-cutaway] ---
+            | SeatCommand::LaunchMarineBoardingAssault { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -3808,7 +3824,10 @@ impl SeatCommand {
             // --- [prototype-pitch-ai] ---
             | SeatCommand::SettleSeaTrialCalibration { .. }
             // --- [phase2-space-city] ---
-            | SeatCommand::ConfigureShipSpaceCity { .. } => {
+            | SeatCommand::ConfigureShipSpaceCity { .. }
+            // --- [p3-boarding-cutaway] ---
+            | SeatCommand::ManageShipPrisoners { .. }
+            | SeatCommand::ReverseEngineerCapturedShip { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3935,6 +3954,10 @@ impl SeatCommand {
             SeatCommand::AcceptVoyagerOrNomadCommission { .. } => {
                 "accept_voyager_or_nomad_commission"
             }
+            // --- [p3-boarding-cutaway] ---
+            SeatCommand::LaunchMarineBoardingAssault { .. } => "launch_marine_boarding_assault",
+            SeatCommand::ManageShipPrisoners { .. } => "manage_ship_prisoners",
+            SeatCommand::ReverseEngineerCapturedShip { .. } => "reverse_engineer_captured_ship",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4618,6 +4641,25 @@ impl SeatCommand {
                   f("blueprint_id", "string", false, "指定公司大型主力船壳 (Capital) 蓝图 ID（留空自动采用积木式远洋特许武装商船方舟构型）"),
               ],
               r#"{"type":"accept_voyager_or_nomad_commission","commission_id":"vcomm_1","blueprint_id":null}"#),
+            // --- [p3-boarding-cutaway] ---
+            c("launch_marine_boarding_assault", "lord", "military", "向同一交战星系外层防御受损（HP ≤ 70% 或近防/推进瘫痪）的敌方主力巨舰投送舰载陆战队破舱登舰，沿积木走廊逐格推进夺取舰桥与聚变核心整舰俘获",
+              vec![
+                  f("attacker_fleet_id", "string", true, "发起跳帮突击的本国舰队 ID"),
+                  f("target_ship_id", "string", true, "目标敌方受损舰船 ID"),
+              ],
+              r#"{"type":"launch_marine_boarding_assault","attacker_fleet_id":"fleet_0","target_ship_id":"ship_enemy_1"}"#),
+            c("manage_ship_prisoners", "shared", "military", "处置跳帮俘获战利舰上收容的战俘队列：repatriate 无偿遣返原籍星球平民池，或 ransom 由战俘母国国库实盘支付赎金后遣返",
+              vec![
+                  f("ship_id", "string", true, "收容战俘的本方战利舰 ID"),
+                  f("action", "enum(repatriate|ransom)", true, "处置方式 (repatriate=无偿遣返, ransom=赎金交割遣返)"),
+                  f("ransom_price", "number", false, "申请赎金总额 (信用币，留空按在押人数自动核定基准赎金，严格受对方国库真实余额约束)"),
+              ],
+              r#"{"type":"manage_ship_prisoners","ship_id":"ship_enemy_1","action":"ransom","ransom_price":180}"#),
+            c("reverse_engineer_captured_ship", "shared", "science", "对停靠在本国安全星港或船坞星系的跳帮战利舰执行非破坏性外国备件拆解与架构测绘（保留完整船壳），斩获对应专精科研前沿突破与物理/材料表征精度",
+              vec![
+                  f("ship_id", "string", true, "已停靠本国星港/船坞的外国战利舰 ID"),
+              ],
+              r#"{"type":"reverse_engineer_captured_ship","ship_id":"ship_enemy_1"}"#),
         ]
     }
 }
@@ -5191,6 +5233,19 @@ mod schema_tests {
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: "vcomm_1".into(),
                 blueprint_id: None,
+            },
+            // --- [p3-boarding-cutaway] ---
+            SeatCommand::LaunchMarineBoardingAssault {
+                attacker_fleet_id: "fleet_0".into(),
+                target_ship_id: "ship_enemy_1".into(),
+            },
+            SeatCommand::ManageShipPrisoners {
+                ship_id: "ship_enemy_1".into(),
+                action: "ransom".into(),
+                ransom_price: Some(Milli::from_int(180)),
+            },
+            SeatCommand::ReverseEngineerCapturedShip {
+                ship_id: "ship_enemy_1".into(),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()

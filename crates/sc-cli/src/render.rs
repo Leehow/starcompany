@@ -974,6 +974,80 @@ fn render_fleets(out: &mut String, view: &Value) {
             out.push_str(&format!("  Active Battles: {}\n", battles.len()));
         }
     }
+    // --- [p3-boarding-cutaway] ---
+    if let Some(targets) = view.pointer("/military/boarding_targets").and_then(Value::as_array) {
+        if !targets.is_empty() {
+            out.push_str(&format!(
+                "  [BOARDING ASSAULT TARGETS ({})] | launch_marine_boarding_assault attacker_fleet_id=<fid> target_ship_id=<sid>\n",
+                targets.len()
+            ));
+            for t in targets {
+                out.push_str(&format!(
+                    "    fleet={} ({}) -> target={} ({}, hp={}%, sys={}) marines={} shuttles={} reason={}\n",
+                    s(t, "/attacker_fleet_id"),
+                    s(t, "/attacker_fleet_name"),
+                    s(t, "/target_ship_id"),
+                    s(t, "/target_ship_name"),
+                    i(t, "/target_hp_pct"),
+                    s(t, "/system_name"),
+                    i(t, "/attacker_marines_available"),
+                    i(t, "/shuttle_hangar_count"),
+                    s(t, "/breach_reason_zh"),
+                ));
+            }
+        }
+    }
+    if let Some(boardings) = view.pointer("/military/active_boardings").and_then(Value::as_array) {
+        if !boardings.is_empty() {
+            out.push_str(&format!(
+                "  [ACTIVE CORRIDOR BOARDING CAMPAIGNS ({})]\n",
+                boardings.len()
+            ));
+            for bc in boardings {
+                out.push_str(&format!(
+                    "    {} target={} ({}) sys={} day+{} att_mar={} def=[mar:{},crew:{},civ:{}] cells={}/{} (contested={}) bridge_cap={} reactor_cap={} losses=[att:{},def_mil:{},civ:{}]\n",
+                    s(bc, "/campaign_id"),
+                    s(bc, "/target_ship_id"),
+                    s(bc, "/target_ship_name"),
+                    s(bc, "/system_name"),
+                    i(bc, "/days_elapsed"),
+                    i(bc, "/active_attacker_marines"),
+                    i(bc, "/active_defender_marines"),
+                    i(bc, "/active_defender_crew"),
+                    i(bc, "/active_defender_civilians"),
+                    i(bc, "/seized_cell_count"),
+                    i(bc, "/total_cells"),
+                    i(bc, "/contested_cell_count"),
+                    b(bc, "/bridge_captured"),
+                    b(bc, "/reactor_captured"),
+                    i(bc, "/attacker_casualties_total"),
+                    i(bc, "/defender_military_casualties_total"),
+                    i(bc, "/defender_civilian_casualties_total"),
+                ));
+            }
+        }
+    }
+    if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
+        for sh in ships {
+            if let Some(cut) = sh.get("cutaway_summary").filter(|v| v.is_object()) {
+                let pris = i(cut, "/prisoner_persons");
+                let can_re = b(cut, "/can_reverse_engineer");
+                let is_prize = b(cut, "/is_captured_foreign_prize");
+                if pris > 0 || is_prize {
+                    out.push_str(&format!(
+                        "  [CAPTURED PRIZE / PRISONERS] {} ({}) prisoners={} ransom_quote={:.1}Cr reverse_eng_ready={} | manage_ship_prisoners ship_id={} action=ransom|repatriate ; reverse_engineer_captured_ship ship_id={}\n",
+                        s(sh, "/id"),
+                        s(sh, "/name"),
+                        pris,
+                        f(cut, "/suggested_ransom_price"),
+                        can_re,
+                        s(sh, "/id"),
+                        s(sh, "/id"),
+                    ));
+                }
+            }
+        }
+    }
     // --- [phase2-space-city] ---
     if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
         let city_ships: Vec<&Value> = ships
@@ -1811,6 +1885,19 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                     b(sc, "/starport_bottlenecked"),
                     s(sh, "/id"),
                 ));
+            }
+            // --- [p3-boarding-cutaway] ---
+            if let Some(cut) = sh.get("cutaway_summary").filter(|v| v.is_object()) {
+                if b(cut, "/is_captured_foreign_prize") || i(cut, "/prisoner_persons") > 0 {
+                    out.push_str(&format!(
+                        "      [CUTAWAY PRIZE] keel={}% prisoners={} can_reverse_eng={} chronicles={} | reverse_engineer_captured_ship ship_id={}\n",
+                        i(cut, "/keel_integrity_pct"),
+                        i(cut, "/prisoner_persons"),
+                        b(cut, "/can_reverse_engineer"),
+                        sh.get("ship_chronicle").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                        s(sh, "/id"),
+                    ));
+                }
             }
         }
     }

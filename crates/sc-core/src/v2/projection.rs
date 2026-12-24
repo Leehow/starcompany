@@ -972,6 +972,13 @@ pub struct ViewCorpShip {
     // --- [phase2-space-city] ---
     #[serde(default)]
     pub space_city: Option<crate::v2::space_city::ViewShipSpaceCity>,
+    // --- [p3-boarding-cutaway] ---
+    #[serde(default)]
+    pub boarding_campaign: Option<crate::v2::boarding_combat::ViewBoardingCampaign>,
+    #[serde(default)]
+    pub ship_chronicle: Vec<String>,
+    #[serde(default)]
+    pub cutaway_summary: Option<crate::v2::boarding_combat::ViewShipCutawaySummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1371,6 +1378,13 @@ pub struct ViewShip {
     // --- [phase2-space-city] ---
     #[serde(default)]
     pub space_city: Option<crate::v2::space_city::ViewShipSpaceCity>,
+    // --- [p3-boarding-cutaway] ---
+    #[serde(default)]
+    pub boarding_campaign: Option<crate::v2::boarding_combat::ViewBoardingCampaign>,
+    #[serde(default)]
+    pub ship_chronicle: Vec<String>,
+    #[serde(default)]
+    pub cutaway_summary: Option<crate::v2::boarding_combat::ViewShipCutawaySummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1426,6 +1440,11 @@ pub struct ViewMilitary {
     pub ships: Vec<ViewShip>,
     pub active_battles: Vec<ViewBattle>,
     pub recent_reports: Vec<ViewBattleReport>,
+    // --- [p3-boarding-cutaway] ---
+    #[serde(default)]
+    pub active_boardings: Vec<crate::v2::boarding_combat::ViewBoardingCampaign>,
+    #[serde(default)]
+    pub boarding_targets: Vec<crate::v2::boarding_combat::ViewBoardingTargetOption>,
 }
 
 // ============================= Charter =============================
@@ -3888,6 +3907,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     space_city: crate::v2::space_city::project_ship_space_city_for_seat(
                         world, seat, &s.id,
                     ),
+                    // --- [p3-boarding-cutaway] ---
+                    boarding_campaign: crate::v2::boarding_combat::project_ship_boarding_campaign(
+                        world, &s.id,
+                    ),
+                    ship_chronicle: crate::v2::boarding_combat::project_ship_chronicle(
+                        world, &s.id,
+                    ),
+                    cutaway_summary: crate::v2::boarding_combat::project_ship_cutaway_summary(
+                        world, seat, &s.id,
+                    ),
                 })
                 .collect();
 
@@ -4634,6 +4663,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 space_city: crate::v2::space_city::project_ship_space_city_for_seat(
                     world, seat, &s.id,
                 ),
+                // --- [p3-boarding-cutaway] ---
+                boarding_campaign: crate::v2::boarding_combat::project_ship_boarding_campaign(
+                    world, &s.id,
+                ),
+                ship_chronicle: crate::v2::boarding_combat::project_ship_chronicle(world, &s.id),
+                cutaway_summary: crate::v2::boarding_combat::project_ship_cutaway_summary(
+                    world, seat, &s.id,
+                ),
             }
         })
         .collect();
@@ -4676,12 +4713,27 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         })
         .collect();
 
+    // --- [p3-boarding-cutaway] ---
+    let active_boardings = crate::v2::boarding_combat::project_visible_boarding_campaigns(
+        world,
+        viewer_polity_id,
+        is_system,
+    );
+    let boarding_targets = if is_lord || is_system {
+        crate::v2::boarding_combat::project_boarding_target_options(world, viewer_polity_id)
+    } else {
+        Vec::new()
+    };
+
     let military = ViewMilitary {
         pop_pools,
         fleets: fleets_view,
         ships: ships_view,
         active_battles,
         recent_reports,
+        // --- [p3-boarding-cutaway] ---
+        active_boardings,
+        boarding_targets,
     };
 
     // 9. Imperial Charter View
