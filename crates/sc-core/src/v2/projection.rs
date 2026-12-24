@@ -756,6 +756,10 @@ pub struct ViewBlueprint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewShipyardJob {
+    #[serde(default)]
+    pub materials_ordered: std::collections::BTreeMap<String,Milli>,
+    #[serde(default)]
+    pub materials_due: std::collections::BTreeMap<String,Milli>,
     pub id: String,
     pub blueprint_id: String,
     pub contract_id: Option<String>,
@@ -957,6 +961,12 @@ pub struct ViewCorpSummary {
     pub receivership_active: bool,
     pub matching_suspended_until_month: u32,
     pub total_deliveries: u32,
+    #[serde(default)]
+    pub unsold_hulls: Option<u32>,
+    #[serde(default)]
+    pub freighter_inquiry: bool,
+    #[serde(default)]
+    pub advance_purchases: Option<(u64,Milli)>,
     pub audit_cost_visible: bool,
     /// Financial internals visible to Corp, or to Lord only when `charter.audit_right == true`.
     pub cash: Option<Milli>,
@@ -3046,6 +3056,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .shipyard_jobs
             .iter()
             .map(|j| ViewShipyardJob {
+                materials_ordered: if can_see_corp_bom {j.materials_ordered.clone()} else {Default::default()},
+                materials_due: if can_see_corp_bom {j.materials_due.clone()} else {Default::default()},
                 id: j.id.clone(),
                 blueprint_id: j.blueprint_id.clone(),
                 contract_id: j.contract_id.clone(),
@@ -3470,6 +3482,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             receivership_active: c.receivership_active,
             matching_suspended_until_month: c.matching_suspended_until_month,
             total_deliveries: c.total_deliveries,
+            advance_purchases: can_see_corp_bom.then(||world.ledger.yard_batches.get(&c.id).copied().unwrap_or_default()),
+            freighter_inquiry: can_see_corp_bom && super::haulers::wants_freighter(world,&c.id),
+            unsold_hulls: can_see_corp_bom.then(|| world.ledger.offers.keys()
+                .filter(|id| world.assets.ships.get(*id)
+                    .is_some_and(|s| matches!(&s.owner, OwnerId::Corp(cid) if cid == &c.id)))
+                .count() as u32),
             audit_cost_visible: can_see_corp_bom,
             cash: if can_see_corp_bom {
                 Some(world.ledger.balance(&AccountId::Corp(c.id.clone())))
@@ -3553,6 +3571,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             receivership_active: false,
             matching_suspended_until_month: 0,
             total_deliveries: 0,
+            unsold_hulls: None,
+            advance_purchases: None,
+            freighter_inquiry: false,
             audit_cost_visible: can_see_corp_bom,
             cash: None,
             dividend_payable: None,
@@ -4280,6 +4301,8 @@ mod tests {
                 blueprints,
                 factory_jobs: Vec::new(),
                 shipyard_jobs: vec![ShipyardJobV2 {
+                    materials_ordered: Default::default(),
+                    materials_due: Default::default(),
                     id: "job_1".into(),
                     blueprint_id: "bp_1".into(),
                     contract_id: None,

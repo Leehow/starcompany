@@ -20,7 +20,7 @@ use crate::v2::types::{
     WorldV2, DAYS_PER_MONTH_V2, PERSONS_PER_POP,
 };
 
-const TRAINING_COST_PER_PERSON_TRADE: i64 = 2;
+pub(super) const TRAINING_COST_PER_PERSON_TRADE: i64 = 2;
 const SYSTEM_SURVEY_COST_TRADE: i64 = 25;
 const SYSTEM_CLAIM_COST_TRADE: i64 = 150;
 const PLANET_COLONIZE_COST_TRADE: i64 = 350;
@@ -2278,6 +2278,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             let idle_friendly_port =
                 in_friendly_sys && !is_blockaded && !is_in_transit && !in_combat;
             let can_market_resupply = (in_friendly_sys || has_supply_line) && !is_blockaded;
+            // A docked AI fleet may draw down stores but cannot spend the last
+            // emergency credits at market. Shortfalls still drain actual fuel
+            // and readiness. Transit, combat and human fleets are unaffected.
+            let protected_cash = if idle_friendly_port && owner_house.is_none()
+                && matches!(world.polities[pid].controller, super::types::ControllerKind::Ai { .. }) {
+                Milli(super::ai::V2AiWeights::default().lord_treasury_floor_milli)
+            } else {
+                Milli::ZERO
+            };
 
             let mut supply_locs: Vec<LocationId> = Vec::new();
             if in_friendly_sys {
@@ -2328,7 +2337,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let mut total_got = got_depot;
                 let shortfall = eff_need - got_depot;
                 if shortfall.raw() > 0 && can_market_resupply {
-                    let avail_cash = world.ledger.balance(&payer_account);
+                    let avail_cash = world.ledger.balance(&payer_account) - protected_cash;
                     if avail_cash.raw() > 0 {
                         if let Ok(fill) = crate::v2::corporate_market::execute_domestic_fill(
                             world,

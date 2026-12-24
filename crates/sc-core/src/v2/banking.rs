@@ -33,6 +33,8 @@ pub struct Bank {
     delinquency: BTreeMap<AccountId, Delinquency>,
     #[serde(default, with = "crate::v2::types::map_as_vec")]
     recovered: BTreeMap<AccountId, Milli>,
+    #[serde(default)]
+    firm_totals: FirmStats,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankView {
@@ -171,6 +173,261 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
         reserve,
     })
 }
+/// Cumulative cash flows, plus the current (performing + overdue) principal
+/// and outstanding arrears including simple interest. All amounts are in Milli.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FirmStats {
+    pub issued: Milli,
+    pub repaid: Milli,
+    pub interest_paid: Milli,
+    pub principal: Milli,
+    pub overdue: Milli,
+    pub loan_count: u64,
+    pub defaults: u64,
+}
+
+pub fn firm_stats(w: &WorldV2, id: &str) -> FirmStats {
+    let Some(b) = w.ledger.banks.get(id) else {
+        return FirmStats::default();
+    };
+    let mut totals = b.firm_totals.clone();
+    for (a, l) in &b.loans {
+        if matches!(a, AccountId::DomesticFirm(_)) {
+            totals.principal += l.principal;
+        }
+    }
+    for (a, debt) in &b.arrears {
+        if matches!(a, AccountId::DomesticFirm(_)) {
+            totals.overdue += *debt + extra(b, a, w.clock.day);
+            totals.principal += b.delinquency.get(a).map_or(Milli::ZERO, |d| d.principal);
+        }
+    }
+    totals
+}
+
+pub fn firm_debt(w: &WorldV2, fid: &str) -> Milli {
+    let a = AccountId::DomesticFirm(fid.into());
+    w.ledger.banks.values().fold(Milli::ZERO, |total, b| {
+        total
+            + b.loans.get(&a).map_or(Milli::ZERO, |l| due(l, w.clock.day))
+            + b.arrears.get(&a).copied().unwrap_or_default()
+            + extra(b, &a, w.clock.day)
+    })
+}
+
+fn firm<'a>(w: &'a WorldV2, fid: &str) -> Option<&'a DomesticFirm> {
+    w.galaxy
+        .planets
+        .values()
+        .flat_map(|pl| pl.dev.firms.values())
+        .find(|f| f.id == fid)
+}
+fn sync_firm_cash(w: &mut WorldV2, a: &AccountId) {
+    let AccountId::DomesticFirm(fid) = a else {
+        return;
+    };
+    if let Some(f) = w
+        .galaxy
+        .planets
+        .values_mut()
+        .flat_map(|pl| pl.dev.firms.values_mut())
+        .find(|f| f.id == *fid)
+    {
+        f.cash = w.ledger.balance(a);
+    }
+}
+fn working_cash(w: &WorldV2, fid: &str) -> Milli {
+    firm(w, fid).map_or(Milli::ZERO, |f| {
+        (f.last_input_cost + f.last_wage_cost).max(Milli::ZERO)
+    })
+}
+
+const FIRM_MONTHS: i64 = 12;
+fn firm_offer(w: &WorldV2, id: &str, fid: &str, expected: Milli) -> Option<(Milli, i64)> {
+    if expected <= Milli::ZERO || firm_debt(w, fid) > Milli::ZERO {
+        return None;
+    }
+    let f = w
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.owner_polity.as_deref() == Some(id) && pl.stage == ColonizationStage::Operational
+        })
+        .flat_map(|pl| pl.dev.firms.values())
+        .find(|f| f.id == fid)?;
+    if f.suspended
+        || f.distress_months > 0
+        || f.capital_stock <= Milli::ZERO
+        || f.last_revenue <= Milli::ZERO
+    {
+        return None;
+    }
+    let b = w.ledger.banks.get(id)?;
+    let cash = w.ledger.balance(&AccountId::Bank(id.to_owned()));
+    let deposits = Milli(b.deposits.values().map(|x| x.raw()).sum());
+    let active = Milli(b.loans.values().map(|l| l.principal.raw()).sum());
+    let equity = cash + active - deposits;
+    let reserve = Milli((deposits.raw() + 4) / 5);
+    let rate = 800 + 400 * i64::from(f.last_net_profit <= Milli::ZERO);
+    // The project forecast is capped by observed sales. Negative cash flow in
+    // the existing business must be covered before servicing any new debt.
+    let net = expected.min(f.last_revenue) + f.last_net_profit.min(Milli::ZERO);
+    if net.raw() <= 1 {
+        return None;
+    }
+    // Largest first instalment = principal / 12 + one month's interest.
+    // Keep one milli for two independently rounded-up components.
+    let service =
+        Milli(((net.raw() - 1) as i128 * 120_000 / (120_000 / FIRM_MONTHS + rate) as i128) as i64);
+    let available = (cash - reserve)
+        .min(equity.mul_bp_floor(30_000) - active)
+        .min(equity)
+        .min(f.capital_stock)
+        .min(service)
+        .max(Milli::ZERO);
+    Some((available, rate))
+}
+pub fn firm_credit(w: &WorldV2, id: &str, fid: &str, expected_recurring_income: Milli) -> Milli {
+    firm_offer(w, id, fid, expected_recurring_income).map_or(Milli::ZERO, |q| q.0)
+}
+/// Only a real transfer creates a loan. Applicants share the same capital,
+/// deposits, reserve and leverage ceiling as sovereign and shipyard borrowers.
+pub fn lend_firm(
+    w: &mut WorldV2,
+    id: &str,
+    fid: &str,
+    requested: Milli,
+    expected_recurring_income: Milli,
+) -> Result<Milli, CoreError> {
+    let Some((limit, bp)) = firm_offer(w, id, fid, expected_recurring_income) else {
+        return Ok(Milli::ZERO);
+    };
+    let amount = requested.min(limit);
+    if amount <= Milli::ZERO {
+        return Ok(Milli::ZERO);
+    }
+    let a = AccountId::DomesticFirm(fid.to_owned());
+    w.ledger.transfer(
+        AccountId::Bank(id.to_owned()),
+        a.clone(),
+        amount,
+        "供应商扩产贷款",
+        None,
+    )?;
+    let b = w.ledger.banks.get_mut(id).unwrap();
+    b.loans.insert(
+        a.clone(),
+        Loan {
+            principal: amount,
+            paid_interest: Milli::ZERO,
+            start: w.clock.day,
+            due: w.clock.day + FIRM_MONTHS as u64 * DAYS_PER_MONTH_V2,
+            bp,
+        },
+    );
+    b.firm_totals.issued += amount;
+    b.firm_totals.loan_count += 1;
+    sync_firm_cash(w, &a);
+    Ok(amount)
+}
+
+/// Reverse the undrawn part of an equipment purchase on origination day.
+/// An instalment also resets 'start', so check the full remaining term too.
+/// This is a cancellation, not principal repayment or another loan.
+pub fn return_unused_firm_credit(
+    w: &mut WorldV2,
+    id: &str,
+    fid: &str,
+    unused: Milli,
+) -> Result<(), CoreError> {
+    if unused == Milli::ZERO {
+        return Ok(());
+    }
+    let a = AccountId::DomesticFirm(fid.to_owned());
+    let invalid = || CoreError::InvalidAction("只能退回当日发放且尚未使用的企业贷款".into());
+    let b = w.ledger.banks.get(id).ok_or_else(invalid)?;
+    let loan = b.loans.get(&a).ok_or_else(invalid)?;
+    if unused < Milli::ZERO
+        || unused > loan.principal
+        || loan.start != w.clock.day
+        || loan.due.saturating_sub(w.clock.day) != FIRM_MONTHS as u64 * DAYS_PER_MONTH_V2
+        || b.firm_totals.issued < unused
+        || b.firm_totals.loan_count == 0
+    {
+        return Err(invalid());
+    }
+    let left = loan.principal - unused;
+    w.ledger.transfer(
+        a.clone(),
+        AccountId::Bank(id.to_owned()),
+        unused,
+        "退回未交付设备对应的扩产授信",
+        None,
+    )?;
+    let b = w.ledger.banks.get_mut(id).unwrap();
+    b.firm_totals.issued -= unused;
+    if left == Milli::ZERO {
+        b.loans.remove(&a);
+        b.firm_totals.loan_count -= 1;
+    } else {
+        b.loans.get_mut(&a).unwrap().principal = left;
+    }
+    sync_firm_cash(w, &a);
+    Ok(())
+}
+
+fn service_firm(w: &mut WorldV2, id: &str, a: &AccountId) -> Result<bool, CoreError> {
+    let AccountId::DomesticFirm(fid) = a else {
+        unreachable!()
+    };
+    let day = w.clock.day;
+    let l = &w.ledger.banks[id].loans[a];
+    let periods = (l.due.saturating_sub(day)).div_ceil(DAYS_PER_MONTH_V2) as i64 + 1;
+    let installment = Milli((l.principal.raw() + periods - 1) / periods);
+    let coupon = due(l, day) - l.principal;
+    let due_now = installment + coupon;
+    let paid = due_now.min((w.ledger.balance(a) - working_cash(w, fid)).max(Milli::ZERO));
+    let principal_paid = (paid - coupon).max(Milli::ZERO);
+    let remaining = l.principal - principal_paid;
+    let bp = l.bp;
+    w.ledger.transfer(
+        a.clone(),
+        AccountId::Bank(id.into()),
+        paid,
+        "供应商贷款月度还本付息",
+        None,
+    )?;
+    let b = w.ledger.banks.get_mut(id).unwrap();
+    b.firm_totals.repaid += principal_paid;
+    b.firm_totals.interest_paid += paid - principal_paid;
+    if paid < due_now {
+        // Accelerate the remaining claim and remove it from performing assets.
+        // Unpaid interest is carried separately and never capitalized.
+        b.loans.remove(a);
+        b.arrears
+            .insert(a.clone(), remaining + coupon - paid.min(coupon));
+        b.delinquency.insert(
+            a.clone(),
+            Delinquency {
+                principal: remaining,
+                since: day,
+                bp,
+                paid_since: Milli::ZERO,
+            },
+        );
+        b.firm_totals.defaults += 1;
+    } else if remaining == Milli::ZERO {
+        b.loans.remove(a);
+    } else {
+        let loan = b.loans.get_mut(a).unwrap();
+        loan.principal = remaining;
+        loan.start = day;
+    }
+    sync_firm_cash(w, a);
+    Ok(paid < due_now)
+}
+
 pub fn operate(
     w: &mut WorldV2,
     s: &Seat,
@@ -272,6 +529,7 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
                     let Some(c) = w.corps.get(cid) else { continue };
                     c.wages_payable + c.filings.last().map_or(Milli::ZERO, |f| f.wages_and_opex)
                 }
+                AccountId::DomesticFirm(fid) => working_cash(w, fid),
                 _ => continue,
             };
             let spare = (w.ledger.balance(&a) - floor).max(Milli::ZERO);
@@ -292,6 +550,12 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
             )?;
             let b = w.ledger.banks.get_mut(&id).unwrap();
             *b.recovered.entry(a.clone()).or_default() += paid;
+            if matches!(&a, AccountId::DomesticFirm(_)) {
+                let principal = b.delinquency.get(&a).map_or(Milli::ZERO, |d| d.principal);
+                let principal_paid = (principal - (total - paid)).max(Milli::ZERO);
+                b.firm_totals.repaid += principal_paid;
+                b.firm_totals.interest_paid += paid - principal_paid;
+            }
             if paid == total {
                 b.arrears.remove(&a);
                 b.delinquency.remove(&a);
@@ -311,6 +575,7 @@ pub fn recover_month(w: &mut WorldV2) -> Result<(), CoreError> {
                 let carried = remaining - extra(b, &a, day);
                 b.arrears.insert(a.clone(), carried);
             }
+            sync_firm_cash(w, &a);
             if was_insolvent {
                 release_claims(w, &id)?;
             }
@@ -341,6 +606,12 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
             })
             .collect();
         for (a, d, maturity) in matured {
+            if matches!(&a, AccountId::DomesticFirm(_)) {
+                if service_firm(w, &id, &a)? {
+                    notes.push(format!("{id} 供应商 {a:?} 贷款转入逾期，暂停新增授信"));
+                }
+                continue;
+            }
             let cash_paid = d.min(w.ledger.balance(&a));
             let b = w.ledger.banks.get_mut(&id).unwrap();
             // A debtor cannot hide funds in the same bank's deposit account.
@@ -500,6 +771,150 @@ fn resolve(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn supplier_fixture() -> (WorldV2, String, String) {
+        let mut w = crate::v2::engine::new_world_v2(
+            "capital_goods".into(),
+            &GalaxySpec {
+                map_seed: "credit".into(),
+                ..Default::default()
+            },
+            "领主".into(),
+            "企业".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let id = w.player_polity_id.clone();
+        let pl = w.polities[&id].capital_planet_id.clone();
+        crate::v2::corporate_market::ensure_planet_firms_funded(&mut w, &id, &pl, true, false)
+            .unwrap();
+        let f = w
+            .galaxy
+            .planets
+            .get_mut(&pl)
+            .unwrap()
+            .dev
+            .firms
+            .get_mut(&FirmSector::HeavyAlloy)
+            .unwrap();
+        f.last_revenue = Milli::from_int(100);
+        f.last_net_profit = Milli::from_int(20);
+        f.capital_stock = Milli::from_int(500);
+        f.last_wage_cost = Milli::from_int(5);
+        f.last_input_cost = Milli::from_int(5);
+        let fid = f.id.clone();
+        (w, id, fid)
+    }
+
+    #[test]
+    fn unused_supplier_credit_reverses_cash_and_volume_before_interest() {
+        let (mut w, id, fid) = supplier_fixture();
+        let bank = AccountId::Bank(id.clone());
+        let initial = w.ledger.balance(&bank);
+        let full = Milli::from_int(120);
+        let income = Milli::from_int(20);
+        lend_firm(&mut w, &id, &fid, full, income).unwrap();
+        return_unused_firm_credit(&mut w, &id, &fid, full).unwrap();
+        assert_eq!(firm_stats(&w, &id).loan_count, 0);
+        assert_eq!(firm_stats(&w, &id).issued, Milli::ZERO);
+        assert_eq!(w.ledger.balance(&bank), initial);
+        lend_firm(&mut w, &id, &fid, full, income).unwrap();
+        return_unused_firm_credit(&mut w, &id, &fid, Milli::from_int(60)).unwrap();
+        assert!(return_unused_firm_credit(&mut w, &id, &fid, full).is_err());
+        let stats = firm_stats(&w, &id);
+        assert_eq!(stats.loan_count, 1);
+        assert_eq!(stats.issued, Milli::from_int(60));
+        assert_eq!(stats.repaid, Milli::ZERO);
+        assert_eq!(w.ledger.balance(&bank), initial - stats.issued);
+        w.clock.day += 30;
+        settle(&mut w).unwrap();
+        assert_eq!(firm_stats(&w, &id).interest_paid, Milli(400));
+        assert!(return_unused_firm_credit(&mut w, &id, &fid, Milli(1)).is_err());
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn supplier_credit_is_funded_and_amortizes_without_money_creation() {
+        let (mut w, id, fid) = supplier_fixture();
+        let bank = AccountId::Bank(id.clone());
+        let acc = AccountId::DomesticFirm(fid.clone());
+        let external = w.ledger.cumulative_external_flow;
+        let cash = w.ledger.balance(&bank);
+        let opened = w.clock.day;
+        let income = Milli::from_int(20);
+        let amount = Milli::from_int(120);
+        assert_eq!(firm_credit(&w, &id, &fid, Milli::ZERO), Milli::ZERO);
+        assert!(firm_credit(&w, &id, &fid, Milli::from_int(1)) < amount);
+        assert_eq!(
+            lend_firm(&mut w, &id, &fid, amount, income).unwrap(),
+            amount
+        );
+        assert_eq!(w.ledger.balance(&bank), cash - amount);
+        assert_eq!(firm(&w, &fid).unwrap().cash, w.ledger.balance(&acc));
+        assert_eq!(
+            lend_firm(&mut w, &id, &fid, amount, income).unwrap(),
+            Milli::ZERO
+        );
+        for month in 1..=12 {
+            w.clock.day = opened + month * DAYS_PER_MONTH_V2;
+            settle(&mut w).unwrap();
+            settle(&mut w).unwrap();
+            let stats = firm_stats(&w, &id);
+            assert_eq!(stats.repaid, Milli::from_int(10 * month as i64));
+            assert_eq!(stats.repaid + stats.principal, stats.issued);
+            assert_eq!(stats.defaults, 0);
+            assert_eq!(firm(&w, &fid).unwrap().cash, w.ledger.balance(&acc));
+            assert_eq!(
+                w.ledger.balance(&bank),
+                cash - stats.principal + stats.interest_paid
+            );
+        }
+        assert_eq!(firm_debt(&w, &fid), Milli::ZERO);
+        assert_eq!(w.ledger.cumulative_external_flow, external);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn supplier_default_protects_working_cash_and_blocks_refinancing() {
+        let (mut w, id, fid) = supplier_fixture();
+        let acc = AccountId::DomesticFirm(fid.clone());
+        let hh = AccountId::Households(id.clone());
+        let income = Milli::from_int(20);
+        let amount = Milli::from_int(120);
+        let floor = working_cash(&w, &fid);
+        assert_eq!(
+            lend_firm(&mut w, &id, &fid, amount, income).unwrap(),
+            amount
+        );
+        let spent = w.ledger.balance(&acc) - floor;
+        w.ledger
+            .transfer(acc.clone(), hh.clone(), spent, "设备支出", None)
+            .unwrap();
+        w.clock.day += 30;
+        settle(&mut w).unwrap();
+        assert_eq!(firm_stats(&w, &id).defaults, 1);
+        assert_eq!(w.ledger.balance(&acc), floor);
+        assert_eq!(firm_credit(&w, &id, &fid, income), Milli::ZERO);
+        w.clock.day += 30;
+        assert_eq!(firm_stats(&w, &id).overdue, Milli(121_600));
+        w.ledger
+            .transfer(hh.clone(), acc.clone(), Milli(11_600), "订单回款", None)
+            .unwrap();
+        recover_month(&mut w).unwrap();
+        assert_eq!(firm_stats(&w, &id).principal, Milli::from_int(110));
+        w.ledger
+            .transfer(hh, acc.clone(), Milli::from_int(110), "订单回款", None)
+            .unwrap();
+        recover_month(&mut w).unwrap();
+        let stats = firm_stats(&w, &id);
+        assert_eq!(stats.repaid, stats.issued);
+        assert_eq!(stats.interest_paid, Milli(1_600));
+        assert_eq!(stats.overdue, Milli::ZERO);
+        assert_eq!(w.ledger.balance(&acc), floor);
+        w.ledger.verify_invariants().unwrap();
+    }
+
     #[test]
     fn overdue_interest_is_simple_and_collections_preserve_operating_cash() {
         let mut w = crate::v2::engine::new_world_v2(

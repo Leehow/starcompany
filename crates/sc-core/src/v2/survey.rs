@@ -4,7 +4,7 @@
 //! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `u128` / `i128` / `bp`), ZERO `f64`, ZERO Lua.
 //! - Deterministic `BTreeMap` / `BTreeSet` iteration only (ZERO `HashMap`).
 //! - All monetary flows strictly via `world.ledger` honoring SFC I1–I4
-//!   (`Polity -> SurveyAgency`, `SurveyAgency -> Corp` / `Escrow`, `SurveyAgency -> DomesticCorpPool`).
+//!   (`Polity -> SurveyAgency`, `SurveyAgency -> Corp`, `SurveyAgency -> DomesticCorpPool`).
 //! - All IDs via `world.ids.alloc(...)` (ZERO `Uuid::new_v4()`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::corp_industry;
-use crate::v2::ledger::Posting;
 use crate::v2::types::{
     AccountId, BlueprintV2, EmpireWonderKind, EscrowSubAccount, FrozenShipSpecs, HullClass,
     JitProcurementChannel, SurveyAgencyState, SurveyOrder, SurveyShip, SurveyShipOrderOffer,
@@ -660,9 +659,7 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
 
 /// Accept or decline a Survey Agency's new survey ship order offer.
 ///
-/// Mirrors `corp_industry::respond_house_deal_v2`: checks Small berth availability first, locks
-/// 25% advance (`SurveyAgency -> Corp`) + 75% retention (`SurveyAgency -> Escrow`), starts a real
-/// JIT shipyard build (`sdeal|<offer_id>|<polity_id>`), and cleanly rolls back & closes escrow on error (I4).
+/// Commit payment and the immediate shipyard build as a single transaction.
 pub fn respond_survey_ship_order(
     world: &mut WorldV2,
     corp_id: &str,
@@ -670,9 +667,7 @@ pub fn respond_survey_ship_order(
     accept: bool,
     blueprint_id: Option<&str>,
 ) -> Result<String, CoreError> {
-    let rng_secret = world.rng_secret.clone();
-    let host_polity_id = if let Some(c) = world.corps.get_mut(corp_id) {
-        corp_industry::migrate_corp_v23(c, &rng_secret);
+    let host_polity_id = if let Some(c) = world.corps.get(corp_id) {
         c.host_polity_id.clone()
     } else {
         return Err(CoreError::InvalidAction(format!("找不到公司: {corp_id}")));
@@ -707,6 +702,30 @@ pub fn respond_survey_ship_order(
         }
         return Ok(format!("已婉拒「{}」的探测船采购单", offer.agency_name));
     }
+
+    let agency_acc = AccountId::SurveyAgency(polity_id.clone());
+    if offer.reward_trade <= Milli::ZERO || world.ledger.balance(&agency_acc) < offer.reward_trade {
+        return Err(CoreError::InvalidAction(
+            "勘探公司余额不足以全额支付探测船订单".into(),
+        ));
+    }
+    // JIT startup can touch suppliers, inventories, employees, IDs and the
+    // shipyard. A failed build must roll all of them back, including the offer.
+    let mut staged = world.clone();
+    let result = start_survey_build(&mut staged, corp_id, polity_id, offer, blueprint_id)?;
+    *world = staged;
+    Ok(result)
+}
+
+fn start_survey_build(
+    world: &mut WorldV2,
+    corp_id: &str,
+    polity_id: String,
+    offer: SurveyShipOrderOffer,
+    blueprint_id: Option<&str>,
+) -> Result<String, CoreError> {
+    let rng_secret = world.rng_secret.clone();
+    corp_industry::migrate_corp_v23(world.corps.get_mut(corp_id).unwrap(), &rng_secret);
 
     // Select a valid blueprint matching `offer.hull_class` (or Corvette/Freighter/Mining), or synthesize one.
     let clean_bp_req = blueprint_id.map(str::trim).filter(|s| !s.is_empty());
@@ -811,7 +830,7 @@ pub fn respond_survey_ship_order(
         }
     };
 
-    // Check free assembly berth BEFORE locking SurveyAgency escrow!
+    // An accepted order must have a berth available immediately.
     let scale = chosen_hull.yard_scale();
     let (berths, busy) = world
         .corps
@@ -833,104 +852,79 @@ pub fn respond_survey_ship_order(
         )));
     }
 
-    let agency_acc = AccountId::SurveyAgency(polity_id.clone());
-    let pay = offer.reward_trade.min(world.ledger.balance(&agency_acc));
-    if pay.raw() <= 0 {
-        return Err(CoreError::InvalidAction(
-            "勘探公司账户余额不足，无法托管该笔探测船采购款".into(),
-        ));
-    }
-
-    let escrow_key = format!("sdeal|{}|{}", offer.id, polity_id);
-    let adv = pay.mul_bp_floor(2_500);
-    let ret = pay - adv;
-    let esc_ret = AccountId::Escrow {
-        contract_id: escrow_key.clone(),
-        sub: EscrowSubAccount::Retention,
-    };
-
-    let mut postings = Vec::new();
-    if adv.raw() > 0 {
-        postings.push(Posting {
-            from: agency_acc.clone(),
-            to: AccountId::Corp(corp_id.to_string()),
-            amount: adv,
-            reason: format!("{} 探测船订单 25% 备料定金", offer.agency_name),
-            external_kind: None,
-        });
-    }
-    if ret.raw() > 0 {
-        postings.push(Posting {
-            from: agency_acc.clone(),
-            to: esc_ret.clone(),
-            amount: ret,
-            reason: format!("{} 探测船订单 75% 交船托管款", offer.agency_name),
-            external_kind: None,
-        });
-    }
-    world.ledger.commit_batch(postings)?;
-
-    match corp_industry::start_ship_build_v2(
+    let key = format!("sdeal|{}|{}", offer.id, polity_id);
+    world.ledger.transfer(
+        AccountId::SurveyAgency(polity_id.clone()),
+        AccountId::Corp(corp_id.into()),
+        offer.reward_trade,
+        format!("{} 探测船成交全款", offer.agency_name),
+        None,
+    )?;
+    corp_industry::start_ship_build_v2(
         world,
         corp_id,
         &chosen_bp_id,
         None,
         None,
-        Some(&escrow_key),
+        Some(&key),
         Some("survey_ship"),
         None,
         Some(JitProcurementChannel::AutoCheapest),
         None,
         None,
-    ) {
-        Ok(_) => {
-            if let Some(corp) = world.corps.get_mut(corp_id) {
-                corp.monthly_revenue_acc += adv;
-            }
-            if let Some(agency) = world.survey_agencies.get_mut(&polity_id) {
-                agency.active_ship_offer = None;
-                agency.pending_shipyard_orders = agency.pending_shipyard_orders.saturating_add(1);
-            }
-            Ok(format!(
-                "已签约「{}」探测船采购单并入坞排产（收定金 {}，托管尾款 {} 待完工交船释放）",
-                offer.agency_name,
-                fmt_milli(adv),
-                fmt_milli(ret)
-            ))
-        }
-        Err(e) => {
-            let mut rb = Vec::new();
-            if adv.raw() > 0 {
-                rb.push(Posting {
-                    from: AccountId::Corp(corp_id.to_string()),
-                    to: agency_acc.clone(),
-                    amount: adv,
-                    reason: "探测船订单排产失败退回定金".into(),
-                    external_kind: None,
-                });
-            }
-            if ret.raw() > 0 {
-                rb.push(Posting {
-                    from: esc_ret.clone(),
-                    to: agency_acc,
-                    amount: ret,
-                    reason: "探测船订单排产失败退回托管".into(),
-                    external_kind: None,
-                });
-            }
-            let _ = world.ledger.commit_batch(rb);
-            if world.ledger.balances.contains_key(&esc_ret) {
-                let _ = world.ledger.close_account(&esc_ret);
-            }
-            Err(e)
-        }
-    }
+    )?;
+    world.corps.get_mut(corp_id).unwrap().monthly_revenue_acc += offer.reward_trade;
+    let agency = world.survey_agencies.get_mut(&polity_id).unwrap();
+    agency.active_ship_offer = None;
+    agency.pending_shipyard_orders = agency.pending_shipyard_orders.saturating_add(1);
+    Ok(format!(
+        "已签约「{}」探测船采购单并入坞排产，全款 {} 已到账",
+        offer.agency_name,
+        fmt_milli(offer.reward_trade)
+    ))
 }
 
-/// Finalize shipyard delivery of a Survey Agency vessel (`sdeal|<offer_id>|<polity_id>`):
-/// releases 75% retention escrow (closing it cleanly per I4), converts the newly built hull
-/// into a `SurveyShip` rated by real engineering specs (`10_500..=18_000 bp`), and removes the
-/// military ship instance from `world.assets.ships`.
+fn settle_legacy_order(world: &mut WorldV2, corp_id: &str, key: &str) -> Result<(), CoreError> {
+    let escrow = AccountId::Escrow {
+        contract_id: key.into(),
+        sub: EscrowSubAccount::Retention,
+    };
+    let balance = world.ledger.balance(&escrow);
+    if balance > Milli::ZERO {
+        world.ledger.transfer(
+            escrow.clone(),
+            AccountId::Corp(corp_id.into()),
+            balance,
+            format!("旧探测船订单 {key} 补付剩余托管款"),
+            None,
+        )?;
+        world.corps.get_mut(corp_id).unwrap().monthly_revenue_acc += balance;
+    }
+    world.ledger.close_account(&escrow)
+}
+
+/// Match legacy escrow to its actual builder by the persisted order key.
+/// A completed migration leaves no balance to pay on reload or delivery.
+pub fn settle_legacy_survey_orders(world: &mut WorldV2) -> Result<(), CoreError> {
+    let orders = world
+        .corps
+        .iter()
+        .flat_map(|(cid, c)| {
+            c.shipyard_jobs.iter().filter_map(move |job| {
+                job.house_deal_id
+                    .as_ref()
+                    .filter(|key| key.starts_with("sdeal|"))
+                    .map(|key| (cid.clone(), key.clone()))
+            })
+        })
+        .collect::<Vec<_>>();
+    for (cid, key) in orders {
+        settle_legacy_order(world, &cid, &key)?;
+    }
+    Ok(())
+}
+
+/// Convert the finished hull to an agency ship without charging the buyer again.
 pub fn complete_survey_ship_delivery(
     world: &mut WorldV2,
     corp_id: &str,
@@ -948,28 +942,20 @@ pub fn complete_survey_ship_delivery(
         .or_else(|| world.corps.get(corp_id).map(|c| c.host_polity_id.clone()))
         .unwrap_or_else(|| world.player_polity_id.clone());
 
-    let esc_ret = AccountId::Escrow {
-        contract_id: escrow_key.to_string(),
-        sub: EscrowSubAccount::Retention,
-    };
-    let ret_bal = world.ledger.balance(&esc_ret);
-    if ret_bal.raw() > 0 {
-        world.ledger.transfer(
-            esc_ret.clone(),
-            AccountId::Corp(corp_id.to_string()),
-            ret_bal,
-            format!("探测船交舰释放尾款 ({ship_name})"),
-            None,
-        )?;
+    if !escrow_key.starts_with("sdeal|")
+        || !world.corps.contains_key(corp_id)
+        || !world
+            .assets
+            .ships
+            .get(ship_id)
+            .is_some_and(|s| s.owner == crate::v2::types::OwnerId::Corp(corp_id.into()))
+    {
+        return Err(CoreError::InvalidAction(
+            "探测船不存在、已交付或不属于该船厂".into(),
+        ));
     }
-    if world.ledger.balances.contains_key(&esc_ret) {
-        world.ledger.close_account(&esc_ret)?;
-    }
-
-    if let Some(c) = world.corps.get_mut(corp_id) {
-        c.monthly_revenue_acc += ret_bal;
-        c.total_deliveries += 1;
-    }
+    settle_legacy_order(world, corp_id, escrow_key)?;
+    world.corps.get_mut(corp_id).unwrap().total_deliveries += 1;
 
     let capability_bp = compute_blueprint_survey_capability_bp(&bp.specs);
     world.assets.ships.remove(ship_id);
@@ -990,8 +976,7 @@ pub fn complete_survey_ship_delivery(
     };
 
     Ok(format!(
-        "总装厂完工交付新型深空测绘艇「{ship_name} (测绘型)」予「{agency_name}」（尾款 {} 到账，测绘性能 {}%）",
-        fmt_milli(ret_bal),
+        "总装厂完工交付新型深空测绘艇「{ship_name} (测绘型)」予「{agency_name}」（测绘性能 {}%）",
         capability_bp / 100
     ))
 }
@@ -1035,6 +1020,63 @@ mod tests {
                 cmd,
             },
         )
+    }
+
+    #[test]
+    fn survey_offer_requires_full_funds_and_reverts_failed_jit() {
+        let mut w = make_world();
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let buyer = AccountId::SurveyAgency(pid.clone());
+        let seller = AccountId::Corp(cid.clone());
+        let starting = w.ledger.balance(&buyer);
+        let price = starting + Milli::from_int(320);
+        w.survey_agencies.get_mut(&pid).unwrap().active_ship_offer = Some(SurveyShipOrderOffer {
+            id: "survey-test".into(),
+            polity_id: pid.clone(),
+            agency_name: "勘探公司".into(),
+            hull_class: HullClass::Survey,
+            min_capability_bp: 11000,
+            reward_trade: price,
+            expires_day: w.clock.day + 90,
+        });
+        let attempt = |w: &mut WorldV2| {
+            respond_survey_ship_order(w, &cid, "survey-test", true, Some("bp_survey_mk1"))
+        };
+        let cash = w.ledger.balance(&seller);
+        let revenue = w.corps[&cid].monthly_revenue_acc;
+        assert!(attempt(&mut w).is_err());
+        assert_eq!(w.ledger.balance(&buyer), starting);
+        assert_eq!(w.ledger.balance(&seller), cash);
+        w.ledger
+            .transfer(
+                AccountId::Polity(pid.clone()),
+                buyer.clone(),
+                price - starting,
+                "勘探经费",
+                None,
+            )
+            .unwrap();
+        // Force a JIT failure after the agency has offered and funded the full price.
+        w.corps
+            .get_mut(&cid)
+            .unwrap()
+            .blueprints
+            .get_mut("bp_survey_mk1")
+            .unwrap()
+            .specs
+            .material_bom
+            .insert("alloys".into(), Milli::from_int(1_000_000));
+        let tx = w.ledger.tx_count;
+        assert!(attempt(&mut w).is_err());
+        assert_eq!(w.ledger.tx_count, tx);
+        assert_eq!(w.ledger.balance(&buyer), price);
+        assert_eq!(w.ledger.balance(&seller), cash);
+        assert_eq!(w.corps[&cid].monthly_revenue_acc, revenue);
+        assert!(w.survey_agencies[&pid].active_ship_offer.is_some());
+        assert_eq!(w.survey_agencies[&pid].pending_shipyard_orders, 0);
+        assert!(w.corps[&cid].shipyard_jobs.is_empty());
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]
@@ -1152,6 +1194,17 @@ mod tests {
             .id
             .clone();
 
+        let price = world.survey_agencies[&pid]
+            .active_ship_offer
+            .as_ref()
+            .unwrap()
+            .reward_trade;
+        let revenue = world.corps[&cid].monthly_revenue_acc;
+        let key = format!("sdeal|{offer_id}|{pid}");
+        let escrow = AccountId::Escrow {
+            contract_id: key,
+            sub: EscrowSubAccount::Retention,
+        };
         // MegaCorp accepts the Survey Company's ship order!
         let r_accept = exec(
             &mut world,
@@ -1164,7 +1217,34 @@ mod tests {
         );
         assert!(r_accept.ok, "{}", r_accept.message);
         assert_eq!(world.survey_agencies[&pid].pending_shipyard_orders, 1);
+        assert_eq!(
+            world.ledger.balance(&AccountId::SurveyAgency(pid.clone())),
+            agency_cash - price
+        );
+        assert_eq!(world.corps[&cid].monthly_revenue_acc, revenue + price);
+        assert!(!world.ledger.balances.contains_key(&escrow));
         world.ledger.verify_invariants().unwrap();
+
+        // Reconstruct an old pending order and verify the exact outstanding
+        // balance is booked once, without touching the buyer or the build.
+        let mut legacy = world.clone();
+        let seller = AccountId::Corp(cid.clone());
+        let paid = legacy.ledger.balance(&seller);
+        let retained = price.mul_bp_floor(7500);
+        legacy
+            .ledger
+            .transfer(seller.clone(), escrow.clone(), retained, "旧存档托管", None)
+            .unwrap();
+        legacy.corps.get_mut(&cid).unwrap().monthly_revenue_acc -= retained;
+        settle_legacy_survey_orders(&mut legacy).unwrap();
+        let tx = legacy.ledger.tx_count;
+        settle_legacy_survey_orders(&mut legacy).unwrap();
+        assert_eq!(legacy.ledger.tx_count, tx);
+        assert_eq!(legacy.ledger.balance(&seller), paid);
+        assert_eq!(legacy.corps[&cid].monthly_revenue_acc, revenue + price);
+        assert!(!legacy.ledger.balances.contains_key(&escrow));
+        assert_eq!(legacy.survey_agencies[&pid].pending_shipyard_orders, 1);
+        legacy.ledger.verify_invariants().unwrap();
 
         // Step days until both surveys finish and the shipyard delivers the 2nd survey ship!
         for _ in 0..40 {

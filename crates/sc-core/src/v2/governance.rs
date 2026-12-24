@@ -17,7 +17,7 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::ledger::Posting;
 use crate::v2::types::{
-    fnv1a64, AccountId, ColonizationStage, ConcessionStatus, DetRng, ExternalTxKind, FleetDoctrine,
+    fnv1a64, AccountId, ColonizationStage, ConcessionStatus, DetRng, FleetDoctrine,
     FleetV2, FrozenShipSpecs, GovCandidate, Governor, HouseDealOffer, HouseStance, HullClass,
     ItemKey, KickbackDemand, LocationId, NobleHouse, OwnerId, PlanetGovRecord, PlanetGovernance,
     PlanetNode, PlanetPopPool, PlanetaryResourceRouting, ShipInstance, WorldV2,
@@ -1346,13 +1346,14 @@ pub fn settle_system(
             let cur_bal = world.ledger.balance(&house_acc);
             let min_charter = Milli::from_int(1_500);
             if !from_legacy && cur_bal < min_charter {
-                let seed_amt = min_charter - cur_bal;
+                let investors = AccountId::Households(polity_id.to_string());
+                let seed_amt = (min_charter - cur_bal).min(world.ledger.balance(&investors));
                 world.ledger.transfer(
-                    AccountId::External,
+                    investors,
                     house_acc.clone(),
                     seed_amt,
-                    format!("新册封贵族 {resolved_hname} 私产拓荒本金"),
-                    Some(ExternalTxKind::Genesis),
+                    format!("新册封贵族 {resolved_hname} 自居民资产分出拓荒本金"),
+                    None,
                 )?;
             }
 
@@ -2098,8 +2099,8 @@ pub fn respond_house_deal(
     };
 
     let house_acc = AccountId::NobleHouse(deal.house_id.clone());
-    let pay = deal.reward_trade.min(world.ledger.balance(&house_acc));
-    if pay.raw() <= 0 {
+    let pay = deal.reward_trade;
+    if pay <= Milli::ZERO || world.ledger.balance(&house_acc) < pay {
         return Err(CoreError::InvalidAction(
             "贵族金库余额不足，无法支付该笔订单款项".into(),
         ));
@@ -2301,6 +2302,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         p.last_domestic_corp_tax = Milli::ZERO;
         p.last_player_corp_tax = Milli::ZERO;
     }
+
+    super::public_finance::remit_yard_tax(world)?;
 
     // 1. Unified Tax Waterfall across operational planets in deterministic PlanetId order.
     let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();

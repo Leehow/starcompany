@@ -8,9 +8,14 @@
 //!   evaluated strictly at Monthly 1st boundaries (0 Lua crossings during daily ticks!).
 
 pub mod ai;
+pub mod buyers;
+pub mod haulers;
+pub mod public_finance;
 pub mod banking;
 pub mod catalog;
 pub mod mobilization;
+mod locked_supply;
+pub mod industrial_orders;
 pub mod contracts;
 pub mod corp_industry;
 pub mod corp_logistics;

@@ -1,4 +1,4 @@
-//! Procurement RFQ / Multi-Lot Escrow / Wartime Requisition, Corporate Receivership,
+//! Procurement RFQ / Prepaid Multi-Lot Delivery / Wartime Requisition, Corporate Receivership,
 //! Resource Extraction Concession Sealed Auctions & Lifecycle, and Bilateral Imperial Charter.
 //!
 //! Engineering invariants:
@@ -16,7 +16,7 @@ use crate::v2::ledger::Posting;
 use crate::v2::types::{
     fnv1a64, AccountId, CharterProposal, ColonizationStage, ConcessionAuction, ConcessionContract,
     ConcessionStatus, ContractId, DeliveryLot, DeliveryLotStatus, DetRng, DiplomaticState,
-    EscrowSubAccount, ExternalTxKind, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
+    EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
     LocationId, NpcShipyardQuote, OwnerId, PlanetGovernance, ProcurementContract,
     ProcurementStatus, RfqSpec, RfqStatus, RfqTender, Seat, ShipId, ShipInstance, WorldV2,
 };
@@ -361,8 +361,7 @@ pub fn submit_rfq_quote(
 
 /// Award an RFQ either to the player Corporation (`to_corp = true`) or the real executable
 /// NPC Shipyard anchor (`to_corp = false`).
-/// Locks full total price into `Advance (20%) / Progress (30%) / Retention (50%)` escrow sub-accounts,
-/// immediately releases `Advance` to seller, creates one `DeliveryLot` per ship, and locks `tax_bp_at_award`.
+/// Pay the seller once at award. Each ship remains a separate delivery obligation.
 pub fn award_rfq(
     world: &mut WorldV2,
     polity_id: &str,
@@ -430,89 +429,7 @@ pub fn award_rfq(
         )
     };
 
-    let qty = tender.spec.quantity as i64;
-    // A4: Medium/Capital long-lead hulls receive 35% Advance / 30% Progress / 35% Retention for JIT working capital!
-    let adv_bp: i64 = if tender.spec.hull_class.yard_scale() == crate::v2::types::YardScale::Small {
-        2_000
-    } else {
-        3_500
-    };
-    let adv_unit = unit_price.mul_bp_floor(adv_bp);
-    let prog_unit = unit_price.mul_bp_floor(3_000);
-    let ret_unit = unit_price - adv_unit - prog_unit;
-    let total_adv = Milli(
-        adv_unit
-            .raw()
-            .checked_mul(qty)
-            .ok_or_else(|| CoreError::InvalidAction("备料款金额溢出".into()))?,
-    );
-    let total_prog = Milli(
-        prog_unit
-            .raw()
-            .checked_mul(qty)
-            .ok_or_else(|| CoreError::InvalidAction("进度款金额溢出".into()))?,
-    );
-    let total_ret = Milli(
-        ret_unit
-            .raw()
-            .checked_mul(qty)
-            .ok_or_else(|| CoreError::InvalidAction("尾款金额溢出".into()))?,
-    );
-    let total_price = total_adv + total_prog + total_ret;
-
-    let pol_acc = AccountId::Polity(polity_id.to_string());
-    let esc_adv = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Advance,
-    };
-    let esc_prog = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Progress,
-    };
-    let esc_ret = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Retention,
-    };
-
-    let mut postings = Vec::new();
-    if total_adv.raw() > 0 {
-        postings.push(Posting {
-            from: pol_acc.clone(),
-            to: esc_adv.clone(),
-            amount: total_adv,
-            reason: format!("军购 {contract_id} 备料托管(20%)"),
-            external_kind: None,
-        });
-    }
-    if total_prog.raw() > 0 {
-        postings.push(Posting {
-            from: pol_acc.clone(),
-            to: esc_prog.clone(),
-            amount: total_prog,
-            reason: format!("军购 {contract_id} 进度托管(30%)"),
-            external_kind: None,
-        });
-    }
-    if total_ret.raw() > 0 {
-        postings.push(Posting {
-            from: pol_acc,
-            to: esc_ret,
-            amount: total_ret,
-            reason: format!("军购 {contract_id} 验收尾款托管(50%)"),
-            external_kind: None,
-        });
-    }
-    if total_adv.raw() > 0 {
-        postings.push(Posting {
-            from: esc_adv.clone(),
-            to: seller_acc,
-            amount: total_adv,
-            reason: format!("军购 {contract_id} 立即放行备料款(20%)"),
-            external_kind: None,
-        });
-    }
-    world.ledger.commit_batch(postings)?;
-    world.ledger.close_account(&esc_adv)?;
+    let total_price = pay_order(world, polity_id, contract_id, seller_acc, unit_price, tender.spec.quantity)?;
 
     let mut lots = Vec::with_capacity(tender.spec.quantity as usize);
     for _ in 0..tender.spec.quantity {
@@ -522,8 +439,8 @@ pub fn award_rfq(
             contract_id: contract_id.to_string(),
             unit_price,
             advance_released: true,
-            progress_released: false,
-            retention_released: false,
+            progress_released: true,
+            retention_released: true,
             build_job_id: None,
             delivered_ship_id: None,
             status: DeliveryLotStatus::Queued,
@@ -557,33 +474,25 @@ pub fn award_rfq(
         };
     }
     if to_corp {
-        if let Some(corp) = world.corps.get_mut(&seller_id) {
-            corp.monthly_revenue_acc += total_adv;
-            corp.monthly_state_rev_acc += total_adv;
-        }
         world.contracts.consecutive_failed_tenders = 0;
     } else if tender.corp_quote_unit_price.is_none()
         && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(11_000)
     {
         world.contracts.consecutive_failed_tenders += 1;
     }
-    if let Some(pol) = world.polities.get_mut(polity_id) {
-        pol.last_monthly_expense += total_price;
-    }
+
 
     Ok(format!(
-        "招标 {contract_id} 已授标给 {}：总价 {}（{} 艘，签约锁定税率 {} bp），已放行 20% 备料款 {}",
+        "招标 {contract_id} 已授标给 {}：已全额支付 {}（{} 艘，签约锁定税率 {} bp）",
         if to_corp { "玩家垄断公司" } else { "NPC通用船厂" },
         fmt_milli(total_price),
         tender.spec.quantity,
-        tax_bp_at_award,
-        fmt_milli(total_adv)
+        tax_bp_at_award
     ))
 }
 
 /// Issue a Wartime Requisition Order enforcing war + failed-tender/price-gouging + 180-day cooldown gates.
-/// Pre-funds `100% * (BOM + direct_labor_wages)` into `Advance` (immediately released so zero-cash Corp can build!)
-/// plus `+8%` processing fee locked in `Retention` escrow.
+/// Pay materials, direct labor and the processing fee in one transfer.
 pub fn issue_requisition(
     world: &mut WorldV2,
     polity_id: &str,
@@ -683,7 +592,7 @@ pub fn issue_requisition(
         )));
     }
 
-    // 100% * (BOM + direct_labor_wages) pre-funded into Advance + 8% fee in Retention
+    // Include the 8% processing fee in the one-time purchase price.
     let mut bom_cost = Milli::ZERO;
     for (res, &qty) in &specs_for_cost.material_bom {
         bom_cost += mul_milli(qty, market_price_for(world, polity_id, res));
@@ -693,49 +602,8 @@ pub fn issue_requisition(
     let fee_unit = direct_base_unit.mul_bp(800); // +8% processing fee
     let unit_price = direct_base_unit + fee_unit;
 
-    let qty = tender.spec.quantity as i64;
-    let total_adv = Milli(direct_base_unit.raw() * qty);
-    let total_ret = Milli(fee_unit.raw() * qty);
-    let total_price = total_adv + total_ret;
-
-    let pol_acc = AccountId::Polity(polity_id.to_string());
-    let corp_acc = AccountId::Corp(corp_id.clone());
-    let esc_adv = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Advance,
-    };
-    let esc_ret = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Retention,
-    };
-
-    let mut postings = vec![
-        Posting {
-            from: pol_acc.clone(),
-            to: esc_adv.clone(),
-            amount: total_adv,
-            reason: format!("战时征用令 {contract_id} 100% BOM+直工预付"),
-            external_kind: None,
-        },
-        Posting {
-            from: esc_adv.clone(),
-            to: corp_acc,
-            amount: total_adv,
-            reason: format!("战时征用令 {contract_id} 预付款即刻拨付公司"),
-            external_kind: None,
-        },
-    ];
-    if total_ret.raw() > 0 {
-        postings.push(Posting {
-            from: pol_acc,
-            to: esc_ret,
-            amount: total_ret,
-            reason: format!("战时征用令 {contract_id} +8% 加工费托管"),
-            external_kind: None,
-        });
-    }
-    world.ledger.commit_batch(postings)?;
-    world.ledger.close_account(&esc_adv)?;
+    let total_price = pay_order(world, polity_id, contract_id, AccountId::Corp(corp_id.clone()),
+        unit_price, tender.spec.quantity)?;
 
     let mut lots = Vec::with_capacity(tender.spec.quantity as usize);
     for _ in 0..tender.spec.quantity {
@@ -744,8 +612,8 @@ pub fn issue_requisition(
             contract_id: contract_id.to_string(),
             unit_price,
             advance_released: true,
-            progress_released: true, // No separate Progress leg in Requisition
-            retention_released: false,
+            progress_released: true,
+            retention_released: true,
             build_job_id: None,
             delivered_ship_id: None,
             status: DeliveryLotStatus::Queued,
@@ -776,274 +644,178 @@ pub fn issue_requisition(
         t.status = RfqStatus::AwardedToCorp;
     }
     world.contracts.last_requisition_day = Some(now_day);
-    if let Some(c) = world.corps.get_mut(&corp_id) {
-        c.monthly_revenue_acc += total_adv;
-        c.monthly_state_rev_acc += total_adv;
-    }
-    if let Some(p) = world.polities.get_mut(polity_id) {
-        p.last_monthly_expense += total_price;
-    }
-
     Ok(format!(
-        "战时征用令已生效 ({contract_id})：全额预付 BOM+直工 {}，托管 +8% 加工费 {}（冷却 180 天）",
-        fmt_milli(total_adv),
-        fmt_milli(total_ret)
+        "战时征用令已生效 ({contract_id})：已全额支付 {}，含 8% 加工费（冷却 180 天）",
+        fmt_milli(total_price)
     ))
 }
 
-/// Release the 30% `Progress` escrow milestone for a delivery lot upon reaching 50% keel assembly.
-pub fn release_lot_progress(
-    world: &mut WorldV2,
-    contract_id: &str,
-    lot_id: &str,
-) -> Result<(), CoreError> {
-    let (seller_is_corp, seller_id, is_req, unit_price, already_released) = {
-        let pc = world
-            .contracts
-            .procurements
-            .get(contract_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到军购合同: {contract_id}")))?;
-        if pc.status != ProcurementStatus::Active {
-            return Err(CoreError::InvalidAction("该军购合同已非进行中状态".into()));
+fn book_sale(w: &mut WorldV2, seller: &AccountId, paid: Milli) {
+    if let AccountId::Corp(cid) = seller {
+        if let Some(corp) = w.corps.get_mut(cid) {
+            corp.monthly_revenue_acc += paid;
+            corp.monthly_state_rev_acc += paid;
         }
-        let lot = pc
-            .lots
-            .iter()
-            .find(|l| l.lot_id == lot_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到交付批次: {lot_id}")))?;
-        (
-            pc.seller_is_player_corp,
-            pc.seller_id.clone(),
-            pc.is_requisition,
-            lot.unit_price,
-            lot.progress_released,
-        )
-    };
+    }
+}
 
-    if already_released || is_req {
-        if let Some(pc) = world.contracts.procurements.get_mut(contract_id) {
-            if let Some(lot) = pc.lots.iter_mut().find(|l| l.lot_id == lot_id) {
-                lot.progress_released = true;
-                if lot.status == DeliveryLotStatus::Queued {
-                    lot.status = DeliveryLotStatus::InProduction;
-                }
-            }
-        }
+fn pay_order(
+    w: &mut WorldV2,
+    id: &str,
+    cid: &str,
+    seller: AccountId,
+    unit: Milli,
+    qty: u32,
+) -> Result<Milli, CoreError> {
+    let total = Milli(
+        unit.raw()
+            .checked_mul(i64::from(qty))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| CoreError::InvalidAction("订单金额无效或溢出".into()))?,
+    );
+    w.ledger.transfer(
+        AccountId::Polity(id.into()),
+        seller.clone(),
+        total,
+        format!("军购 {cid} 成交全款"),
+        None,
+    )?;
+    book_sale(w, &seller, total);
+    w.polities.get_mut(id).unwrap().last_monthly_expense += total;
+    Ok(total)
+}
+
+fn paid(lot: &DeliveryLot) -> bool {
+    lot.advance_released && lot.progress_released && lot.retention_released
+}
+
+/// Legacy orders have already debited their buyers. Pay only the remaining
+/// escrow cash, never an inferred fraction of the original contract amount.
+fn migrate_order(w: &mut WorldV2, cid: &str) -> Result<(), CoreError> {
+    let pc = &w.contracts.procurements[cid];
+    if pc.status != ProcurementStatus::Active || pc.lots.iter().all(paid) {
         return Ok(());
     }
-
-    let esc_prog = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Progress,
-    };
-    let seller_acc = if seller_is_corp {
-        AccountId::Corp(seller_id.clone())
+    let seller = if pc.seller_is_player_corp {
+        AccountId::Corp(pc.seller_id.clone())
     } else {
-        AccountId::NpcEco(seller_id.clone())
+        AccountId::NpcEco(pc.seller_id.clone())
     };
-    let remaining_unreleased = world.contracts.procurements[contract_id]
-        .lots
-        .iter()
-        .filter(|l| !l.progress_released)
-        .count();
-    let esc_bal = world.ledger.balance(&esc_prog);
-    let pay = if remaining_unreleased <= 1 {
-        esc_bal
-    } else {
-        unit_price.mul_bp_floor(3_000).min(esc_bal)
-    };
-
-    if pay.raw() > 0 {
-        world.ledger.transfer(
-            esc_prog.clone(),
-            seller_acc,
-            pay,
-            format!("军购 {contract_id}/{lot_id} 龙骨50%进度款(30%)"),
-            None,
-        )?;
-    }
-
-    let mut all_prog_done = true;
-    if let Some(pc) = world.contracts.procurements.get_mut(contract_id) {
-        for lot in &mut pc.lots {
-            if lot.lot_id == lot_id {
-                lot.progress_released = true;
-                if lot.status == DeliveryLotStatus::Queued {
-                    lot.status = DeliveryLotStatus::InProduction;
-                }
-            }
-            if !lot.progress_released {
-                all_prog_done = false;
-            }
+    for sub in [
+        EscrowSubAccount::Advance,
+        EscrowSubAccount::Progress,
+        EscrowSubAccount::Retention,
+    ] {
+        let escrow = AccountId::Escrow {
+            contract_id: cid.into(),
+            sub,
+        };
+        let balance = w.ledger.balance(&escrow);
+        if balance > Milli::ZERO {
+            w.ledger.transfer(
+                escrow.clone(),
+                seller.clone(),
+                balance,
+                format!("旧军购 {cid} 补付剩余托管款"),
+                None,
+            )?;
+            book_sale(w, &seller, balance);
         }
+        w.ledger.close_account(&escrow)?;
     }
-    if seller_is_corp {
-        if let Some(c) = world.corps.get_mut(&seller_id) {
-            c.monthly_revenue_acc += pay;
-            c.monthly_state_rev_acc += pay;
-        }
+    for lot in &mut w.contracts.procurements.get_mut(cid).unwrap().lots {
+        lot.advance_released = true;
+        lot.progress_released = true;
+        lot.retention_released = true;
     }
-    if all_prog_done && world.ledger.balance(&esc_prog).raw() == 0 {
-        world.ledger.close_account(&esc_prog)?;
-    }
-
     Ok(())
 }
 
-/// Complete delivery of a finished ship against a contract lot:
-/// - Ensures any unreleased Progress escrow for this lot is released first.
-/// - Atomically transfers ship ownership to `OwnerId::Polity`.
-/// - Applies `0.2%/day` (`20 bp/day`) late penalty up to `20%` (`2000 bp`).
-/// - Releases `Retention` escrow to seller (and late penalty back to Polity).
-/// - Closes all completed escrow sub-accounts cleanly (strictly honoring I4).
+pub fn migrate_procurement_payments(w: &mut WorldV2) -> Result<(), CoreError> {
+    let ids = w
+        .contracts
+        .procurements
+        .iter()
+        .filter(|(_, pc)| pc.status == ProcurementStatus::Active && !pc.lots.iter().all(paid))
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in ids {
+        migrate_order(w, &id)?;
+    }
+    Ok(())
+}
+
+fn active_lot<'a>(w: &'a WorldV2, cid: &str, lot_id: &str) -> Result<&'a DeliveryLot, CoreError> {
+    let pc = w
+        .contracts
+        .procurements
+        .get(cid)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到军购合同: {cid}")))?;
+    if pc.status != ProcurementStatus::Active {
+        return Err(CoreError::InvalidAction("该军购合同已非进行中状态".into()));
+    }
+    pc.lots
+        .iter()
+        .find(|l| {
+            l.lot_id == lot_id
+                && matches!(
+                    l.status,
+                    DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction
+                )
+        })
+        .ok_or_else(|| CoreError::InvalidAction(format!("交付批次不存在或已结束: {lot_id}")))
+}
+
+/// Compatibility entry point. Construction progress never triggers another payment.
+pub fn release_lot_progress(w: &mut WorldV2, cid: &str, lot_id: &str) -> Result<(), CoreError> {
+    active_lot(w, cid, lot_id)?;
+    migrate_order(w, cid)?;
+    let pc = w.contracts.procurements.get_mut(cid).unwrap();
+    pc.lots
+        .iter_mut()
+        .find(|l| l.lot_id == lot_id)
+        .unwrap()
+        .status = DeliveryLotStatus::InProduction;
+    Ok(())
+}
+
+/// A paid lot remains open until the buyer actually receives the ship.
+/// The return value is cash released on delivery, always zero after migration.
 pub fn complete_lot_delivery(
-    world: &mut WorldV2,
-    contract_id: &str,
+    w: &mut WorldV2,
+    cid: &str,
     lot_id: &str,
     ship_id: ShipId,
 ) -> Result<Milli, CoreError> {
-    if !world.assets.ships.contains_key(&ship_id) {
-        return Err(CoreError::InvalidAction(format!(
-            "待交付舰船不存在: {ship_id}"
-        )));
-    }
-    let (
-        buyer_polity,
-        seller_is_corp,
-        seller_id,
-        deadline_day,
-        is_req,
-        unit_price,
-        progress_done,
-        remaining_ret_lots,
-    ) = {
-        let pc = world
-            .contracts
-            .procurements
-            .get(contract_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到军购合同: {contract_id}")))?;
-        if pc.status != ProcurementStatus::Active {
-            return Err(CoreError::InvalidAction("该军购合同已完结或违约".into()));
-        }
-        let lot = pc
-            .lots
-            .iter()
-            .find(|l| l.lot_id == lot_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到交付批次: {lot_id}")))?;
-        if lot.retention_released || lot.status == DeliveryLotStatus::Delivered {
-            return Err(CoreError::InvalidAction("该交付批次已完成交付".into()));
-        }
-        let rem = pc.lots.iter().filter(|l| !l.retention_released).count() as i64;
-        (
-            pc.buyer_polity.clone(),
-            pc.seller_is_player_corp,
-            pc.seller_id.clone(),
-            pc.deadline_day,
-            pc.is_requisition,
-            lot.unit_price,
-            lot.progress_released,
-            rem,
-        )
-    };
-
-    if !progress_done {
-        release_lot_progress(world, contract_id, lot_id)?;
-    }
-
-    let esc_ret = AccountId::Escrow {
-        contract_id: contract_id.to_string(),
-        sub: EscrowSubAccount::Retention,
-    };
-    let esc_bal = world.ledger.balance(&esc_ret);
-    let ret_amt = if remaining_ret_lots <= 1 {
-        esc_bal
-    } else if is_req {
-        Milli(esc_bal.raw() / remaining_ret_lots.max(1))
-    } else {
-        let expected = unit_price - unit_price.mul_bp_floor(2_000) - unit_price.mul_bp_floor(3_000);
-        expected.min(esc_bal)
-    };
-
-    // Late penalty: 0.2%/day (20 bp/day) capped at 20% (2000 bp)
-    let late_days = world.clock.day.saturating_sub(deadline_day);
-    let penalty_bp = (late_days.saturating_mul(20)).min(2_000) as i64;
-    let penalty = ret_amt.mul_bp_floor(penalty_bp);
-    let payout = ret_amt - penalty;
-
-    let seller_acc = if seller_is_corp {
-        AccountId::Corp(seller_id.clone())
-    } else {
-        AccountId::NpcEco(seller_id.clone())
-    };
-    let pol_acc = AccountId::Polity(buyer_polity.clone());
-
-    let mut postings = Vec::new();
-    if payout.raw() > 0 {
-        postings.push(Posting {
-            from: esc_ret.clone(),
-            to: seller_acc,
-            amount: payout,
-            reason: format!("军购 {contract_id}/{lot_id} 交舰尾款"),
-            external_kind: None,
-        });
-    }
-    if penalty.raw() > 0 {
-        postings.push(Posting {
-            from: esc_ret.clone(),
-            to: pol_acc,
-            amount: penalty,
-            reason: format!("军购 {contract_id}/{lot_id} 逾期违约金({late_days}天)"),
-            external_kind: None,
-        });
-    }
-    world.ledger.commit_batch(postings)?;
-    world
+    active_lot(w, cid, lot_id)?;
+    let ship = w
         .assets
-        .transfer_ship_owner(&ship_id, OwnerId::Polity(buyer_polity.clone()))?;
-
-    let mut all_delivered = true;
-    if let Some(pc) = world.contracts.procurements.get_mut(contract_id) {
-        for lot in &mut pc.lots {
-            if lot.lot_id == lot_id {
-                lot.retention_released = true;
-                lot.delivered_ship_id = Some(ship_id.clone());
-                lot.status = DeliveryLotStatus::Delivered;
-            }
-            if lot.status != DeliveryLotStatus::Delivered {
-                all_delivered = false;
-            }
-        }
-        if all_delivered {
-            pc.status = ProcurementStatus::Completed;
-        }
+        .ships
+        .get(&ship_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("待交付舰船不存在: {ship_id}")))?;
+    if matches!(ship.owner, OwnerId::Polity(_)) {
+        return Err(CoreError::InvalidAction("舰船已经交付".into()));
     }
-
-    if seller_is_corp {
-        if let Some(c) = world.corps.get_mut(&seller_id) {
-            c.monthly_revenue_acc += payout;
-            c.monthly_state_rev_acc += payout;
+    migrate_order(w, cid)?;
+    let pc = w.contracts.procurements.get_mut(cid).unwrap();
+    w.assets
+        .transfer_ship_owner(&ship_id, OwnerId::Polity(pc.buyer_polity.clone()))?;
+    let lot = pc.lots.iter_mut().find(|l| l.lot_id == lot_id).unwrap();
+    lot.delivered_ship_id = Some(ship_id);
+    lot.status = DeliveryLotStatus::Delivered;
+    if pc
+        .lots
+        .iter()
+        .all(|l| l.status == DeliveryLotStatus::Delivered)
+    {
+        pc.status = ProcurementStatus::Completed;
+    }
+    if pc.seller_is_player_corp {
+        if let Some(c) = w.corps.get_mut(&pc.seller_id) {
             c.total_deliveries += 1;
         }
     }
-
-    if all_delivered {
-        // Close all completed escrow sub-accounts cleanly (I4).
-        for sub in [
-            EscrowSubAccount::Advance,
-            EscrowSubAccount::Progress,
-            EscrowSubAccount::Retention,
-        ] {
-            let acc = AccountId::Escrow {
-                contract_id: contract_id.to_string(),
-                sub,
-            };
-            if world.ledger.balances.contains_key(&acc) {
-                world.ledger.close_account(&acc)?;
-            }
-        }
-    }
-
-    Ok(payout)
+    Ok(Milli::ZERO)
 }
 
 /// Deliver real ships for active NPC-awarded procurement contracts once each lot's
@@ -1068,14 +840,14 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
         let award_day = pc.deadline_day.saturating_sub(d_per_ship * total_lots);
 
         for (idx, lot) in pc.lots.iter().enumerate() {
-            if lot.status == DeliveryLotStatus::Delivered {
+            if !matches!(lot.status,DeliveryLotStatus::Queued|DeliveryLotStatus::InProduction) {
                 continue;
             }
             let lot_start = award_day + d_per_ship * (idx as u64);
             let lot_mid = lot_start + d_per_ship / 2;
             let lot_due = award_day + d_per_ship * ((idx as u64) + 1);
 
-            if !lot.progress_released && now_day >= lot_mid {
+            if lot.status == DeliveryLotStatus::Queued && now_day >= lot_mid {
                 release_lot_progress(world, &cid, &lot.lot_id)?;
             }
             if now_day >= lot_due {
@@ -1084,31 +856,64 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                     .get(&pc.buyer_polity)
                     .map(|p| p.capital_system_id.clone())
                     .unwrap_or_default();
-                let ship_id = world.ids.alloc("ship");
-                let specs = tender.npc_anchor.specs.clone();
-                let hp = specs.max_hp_milli;
-                let dv = specs.delta_v_milli;
+                // Spend only this lot's prepaid price, never a later lot's working capital.
+                let budget = lot.unit_price;
+                let physical = super::industrial_orders::physical(world,&pc);
+                let work = world.ledger.industry.get(&pc.buyer_polity)
+                    .and_then(|book| book.lots.get(&lot.lot_id));
+                let offer = if work.is_none() {
+                    super::buyers::stock_offer(world, &pc.buyer_polity, &tender.npc_anchor.specs, budget)
+                } else { None };
+                let prepaid = if physical && offer.is_none() {
+                    let Some(work) = work else { continue };
+                    if tender.npc_anchor.specs.material_bom.iter().any(|(r,qty)|
+                        work.stock.get(r).copied().unwrap_or_default() < *qty) { continue; }
+                    Some(work.paid)
+                } else { None };
+                let ship_id = if let Some((id, _)) = &offer {
+                    id.clone()
+                } else {
+                    let ship_id = world.ids.alloc("ship");
+                    let specs = tender.npc_anchor.specs.clone();
+                    let hp = specs.max_hp_milli;
+                    let dv = specs.delta_v_milli;
 
-                world.assets.register_ship(ShipInstance {
-                    id: ship_id.clone(),
-                    name: format!("{}交付舰-{}", tender.npc_anchor.npc_name, idx + 1),
-                    owner: OwnerId::NpcEco(pc.seller_id.clone()),
-                    blueprint_id: format!("npc_{:?}", specs.hull_class),
-                    specs,
-                    hp_milli: hp,
-                    crew_assigned: 0,
-                    training_bp: 10_000,
-                    remaining_dv_milli: dv,
-                    fuel_ratio_bp: 10_000,
-                    supply_ratio_bp: 10_000,
-                    location: LocationId::System(cap_sys.clone()),
-                    fleet_id: None,
-                    damage_remainder: 0,
-                    age_months: 0,
-                    origin: None,
-                })?;
+                    world.assets.register_ship(ShipInstance {
+                        id: ship_id.clone(),
+                        name: format!("{}交付舰-{}", tender.npc_anchor.npc_name, idx + 1),
+                        owner: OwnerId::NpcEco(pc.seller_id.clone()),
+                        blueprint_id: format!("npc_{:?}", specs.hull_class),
+                        specs,
+                        hp_milli: hp,
+                        crew_assigned: 0,
+                        training_bp: 10_000,
+                        remaining_dv_milli: dv,
+                        fuel_ratio_bp: 10_000,
+                        supply_ratio_bp: 10_000,
+                        location: LocationId::System(cap_sys.clone()),
+                        fleet_id: None,
+                        damage_remainder: 0,
+                        age_months: 0,
+                        origin: None,
+                    })?;
 
-                let payout = complete_lot_delivery(world, &cid, &lot.lot_id, ship_id.clone())?;
+                    ship_id
+                };
+                let supplier = offer.map(|(_, price)| (world.assets.ships[&ship_id].owner.clone(), price));
+                complete_lot_delivery(world, &cid, &lot.lot_id, ship_id.clone())?;
+
+                if supplier.is_some() {
+                    world.ledger.offers.remove(&ship_id);
+                    world.assets.ships.get_mut(&ship_id).unwrap().location = LocationId::System(cap_sys.clone());
+                }
+                super::public_finance::settle_yard(
+                    world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
+                )?;
+                if prepaid.is_some() {
+                    let book=world.ledger.industry.get_mut(&pc.buyer_polity).unwrap();
+                    book.lots.remove(&lot.lot_id);
+                    book.delivered+=1;
+                }
 
                 // Attach delivered ship to Lord's fleet at capital (creating home fleet if none exists).
                 let fleet_id_opt = world
@@ -1155,8 +960,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
 
                 if pc.buyer_polity == world.player_polity_id {
                     logs.push(format!(
-                        "NPC船厂完成合同 {cid} 交付舰船 {ship_id}，已编入皇家舰队（尾款 {}）",
-                        fmt_milli(payout)
+                        "NPC船厂完成合同 {cid} 交付舰船 {ship_id}，已编入皇家舰队"
                     ));
                 }
             }
@@ -1165,7 +969,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
     Ok(logs)
 }
 
-/// Liquidate all unencumbered corporate commodity stock at `discount_bp` via TradeGate
+/// Liquidate all unencumbered corporate commodity stock at `discount_bp` on the domestic market
 /// to raise real cash without breaking SFC I2/I3.
 fn liquidate_corp_excess_stock(
     world: &mut WorldV2,
@@ -1185,21 +989,17 @@ fn liquidate_corp_excess_stock(
     let mut total_proceeds = Milli::ZERO;
     for (loc, item, qty) in entries {
         let unit_p = market_price_for(world, polity_id, &item.item_id).mul_bp(discount_bp);
-        let proceeds = mul_milli(qty, unit_p).max(Milli(1));
-        world
-            .assets
-            .remove_stock(&corp_owner, &loc, &item, None, qty)?;
+        if unit_p.raw() <= 0 { continue; }
+        let buyer = AccountId::DomesticCorpPool(polity_id.to_owned());
+        let cash = world.ledger.balance(&buyer);
+        let units = Milli((qty.raw() as i128).min(cash.raw() as i128 * 1000 / unit_p.raw() as i128) as i64);
+        if units.raw() <= 0 { continue; }
+        let proceeds = mul_milli(units, unit_p).max(Milli(1));
+        world.assets.transfer_stock(&corp_owner, &loc, None, OwnerId::Market(polity_id.to_owned()),
+            loc.clone(), None, &item, units)?;
+        world.ledger.transfer(buyer, AccountId::Corp(corp_id.to_owned()), proceeds,
+            "破产托管：国内市场收购无抵押存货", None)?;
         total_proceeds += proceeds;
-    }
-
-    if total_proceeds.raw() > 0 {
-        world.ledger.transfer(
-            AccountId::External,
-            AccountId::Corp(corp_id.to_string()),
-            total_proceeds,
-            "破产托管变现冗余库存",
-            Some(ExternalTxKind::TradeGate),
-        )?;
     }
     Ok(total_proceeds)
 }
@@ -1207,7 +1007,7 @@ fn liquidate_corp_excess_stock(
 /// Resolve corporate bankruptcy receivership through one of three non-deadlocking branches:
 /// - Branch 1: Sovereign Bailout (`Polity -> Corp`) + `+800 bp` `profit_share_bp` (capped at `4500`).
 /// - Branch 2: Open Market (12m matching suspension) + liquidate excess stock for working capital.
-/// - Branch 3: Liquidate stock & idle shipyard bay via TradeGate to pay `wages_payable`. Unpaid claims remain in receivership.
+/// - Branch 3: Liquidate stock & idle shipyard bay on the domestic market to pay `wages_payable`. Unpaid claims remain in receivership.
 pub fn resolve_receivership(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1281,11 +1081,23 @@ pub fn resolve_receivership(
         2 | 3 => {
             let discount = if branch == 2 { 7_500 } else { 7_000 };
             let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, discount)?;
-            if branch == 3 && world.ledger.balance(&corp_acc) < wages_due && bays > 1 {
-                let proceeds = Milli::from_int(1_000);
-                world.ledger.transfer(AccountId::External, corp_acc.clone(), proceeds,
-                    "托管分支3：变卖闲置船坞泊位", Some(ExternalTxKind::TradeGate))?;
-                world.corps.get_mut(&corp_id).unwrap().shipyard_bays -= 1;
+            let proceeds = Milli::from_int(1_000);
+            let corp = &world.corps[&corp_id];
+            let small = crate::v2::types::YardScale::Small;
+            let spare = corp.assembly_yards.is_empty() ||
+                corp.assembly_yards.get(&small).is_some_and(|y| y.berths > 1);
+            if branch == 3 && world.ledger.balance(&corp_acc) < wages_due && bays > 1
+                && spare && corp.shipyard_jobs.is_empty() && world.ledger.balance(&pol_acc) >= proceeds {
+                world.ledger.transfer(pol_acc, corp_acc.clone(), proceeds,
+                    "托管分支3：国库收购闲置船坞泊位", None)?;
+                let corp = world.corps.get_mut(&corp_id).unwrap();
+                corp.shipyard_bays -= 1;
+                if let Some(yard) = corp.assembly_yards.get_mut(&small) { yard.berths -= 1; }
+                let polity = world.polities.get_mut(polity_id).unwrap();
+                polity.last_monthly_expense += proceeds;
+                world.assets.add_stock(OwnerId::Polity(polity_id.to_owned()),
+                    LocationId::System(polity.capital_system_id.clone()),
+                    crate::v2::types::ItemKey::resource("shipyard_bay"),None,Milli::from_int(1))?;
                 raised += proceeds;
             }
             let paid = wages_due.min(world.ledger.balance(&corp_acc));
@@ -2409,7 +2221,7 @@ mod tests {
                     acc,
                     Milli::from_int(amt),
                     "genesis",
-                    Some(ExternalTxKind::Genesis),
+                    Some(crate::v2::types::ExternalTxKind::Genesis),
                 )
                 .unwrap();
         }
@@ -2653,7 +2465,84 @@ mod tests {
     }
 
     #[test]
-    fn rfq_multi_lot_escrow_npc_delivery_and_late_penalty_preserve_i4() {
+    fn npc_medium_lots_settle_only_delivered_costs_and_buy_existing_ship_once() {
+        let (mut w, sys, _, _) = make_contract_world();
+        let spec = RfqSpec {
+            hull_class: HullClass::Cruiser,
+            quantity: 2,
+            min_armor_milli: 0,
+            min_firepower_milli: 0,
+            min_delta_v_milli: 0,
+            max_crew_nominal: 1000,
+            deadline_day: 900,
+            price_cap_per_ship: Milli::from_int(40_000),
+        };
+        let id = publish_rfq(&mut w, "empire_0", "两艘巡洋舰".into(), spec).unwrap();
+        let quote = w.contracts.tenders[&id].npc_anchor.clone();
+        w.clock.day += 4;
+        award_rfq(&mut w, "empire_0", &id, false).unwrap();
+        let yard = AccountId::NpcEco(quote.npc_id);
+        assert_eq!(w.ledger.balance(&yard),quote.unit_price + quote.unit_price);
+        let corp = AccountId::Corp("corp_0".into());
+        let suppliers = AccountId::DomesticCorpPool("empire_0".into());
+        let before = w.ledger.balance(&corp);
+        let external = w.ledger.balance(&AccountId::External);
+        let price = quote.unit_price.mul_bp_floor(9000);
+        let sid = "existing_cruiser".to_owned();
+        w.assets.register_ship(ShipInstance {
+            id: sid.clone(), name: sid.clone(), owner: OwnerId::Corp("corp_0".into()),
+            blueprint_id: "cruiser".into(), hp_milli: quote.specs.max_hp_milli,
+            crew_assigned: 0, training_bp: 10_000, remaining_dv_milli: quote.specs.delta_v_milli,
+            fuel_ratio_bp: 10_000, supply_ratio_bp: 10_000, location: LocationId::System(sys),
+            fleet_id: None, damage_remainder: 0, age_months: 0, origin: None, specs: quote.specs,
+        }).unwrap();
+        w.ledger.offers.insert(sid.clone(),price);
+        w.clock.day += quote.delivery_days_per_ship as u64;
+        settle_npc_procurement_deliveries(&mut w).unwrap();
+        assert_eq!(w.ledger.balance(&corp), before + price);
+        assert_eq!(w.assets.ships[&sid].owner, OwnerId::Polity("empire_0".into()));
+        assert!(!w.ledger.offers.contains_key(&sid));
+        assert_eq!(w.ledger.balance(&yard), quote.unit_price);
+        assert_eq!(w.ledger.balance(&suppliers), Milli::ZERO);
+        w.clock.day += quote.delivery_days_per_ship as u64;
+        settle_npc_procurement_deliveries(&mut w).unwrap();
+        settle_npc_procurement_deliveries(&mut w).unwrap();
+        assert_eq!(w.ledger.balance(&corp), before + price);
+        assert_eq!(w.ledger.balance(&yard), Milli::ZERO);
+        assert!(w.ledger.balance(&suppliers) > Milli::ZERO);
+        let treasury = AccountId::Polity("empire_0".into());
+        let cash = w.ledger.balance(&treasury);
+        let tax_before = w.polities["empire_0"].last_monthly_tax_revenue;
+        super::super::public_finance::remit_yard_tax(&mut w).unwrap();
+        let tax = w.polities["empire_0"].last_monthly_tax_revenue - tax_before;
+        assert!(tax > Milli::ZERO);
+        super::super::public_finance::remit_yard_tax(&mut w).unwrap();
+        assert_eq!(w.ledger.balance(&treasury), cash + tax);
+        assert_eq!(w.ledger.balance(&AccountId::External), external);
+        assert_eq!(w.contracts.procurements[&id].status, ProcurementStatus::Completed);
+    }
+
+    #[test]
+    fn liquidation_cannot_sell_more_than_domestic_buyers_can_pay_for() {
+        let (mut w, sys, _, _) = make_contract_world();
+        let loc = LocationId::System(sys);
+        let item = crate::v2::types::ItemKey::resource("minerals");
+        let pool = AccountId::DomesticCorpPool("empire_0".into());
+        let owner = OwnerId::Corp("corp_0".into());
+        w.assets.add_stock(owner.clone(),loc.clone(),item.clone(),None,Milli::from_int(100)).unwrap();
+        assert_eq!(liquidate_corp_excess_stock(&mut w,"corp_0","empire_0",7500).unwrap(),Milli::ZERO);
+        let price = market_price_for(&w,"empire_0","minerals").mul_bp(7500);
+        w.ledger.transfer(AccountId::Households("empire_0".into()),pool.clone(),price,"buyer capital",None).unwrap();
+        assert_eq!(liquidate_corp_excess_stock(&mut w,"corp_0","empire_0",7500).unwrap(),price);
+        assert_eq!(w.ledger.balance(&pool),Milli::ZERO);
+        let stocks = |owner: OwnerId| w.assets.stocks.iter().filter(|(k,_)|k.item==item && k.owner==owner)
+            .map(|(_,q)|q.raw()).sum::<i64>();
+        assert_eq!(stocks(owner), 99_000);
+        assert_eq!(stocks(OwnerId::Market("empire_0".into())), 1_000);
+    }
+
+    #[test]
+    fn rfq_prepaid_once_independent_of_delivery_timing() {
         let (mut w, cap_sys, _cap_pl, _dep_id) = make_contract_world();
         let spec = RfqSpec {
             hull_class: HullClass::Corvette,
@@ -2670,10 +2559,22 @@ mod tests {
         assert!(award_rfq(&mut w, "empire_0", &cid, false).is_err());
 
         submit_rfq_quote(&mut w, "corp_0", &cid, "bp_corv_1", Milli::from_int(1_000)).unwrap();
+        let buyer = AccountId::Polity("empire_0".into());
+        let seller = AccountId::Corp("corp_0".into());
+        let before_buyer = w.ledger.balance(&buyer);
+        let before_seller = w.ledger.balance(&seller);
+        let transactions = w.ledger.tx_count;
+        let total = Milli::from_int(2_000);
         award_rfq(&mut w, "empire_0", &cid, true).unwrap();
+        assert_eq!(w.ledger.tx_count, transactions+1);
+        assert_eq!(w.ledger.balance(&buyer),before_buyer-total);
+        assert_eq!(w.ledger.balance(&seller),before_seller+total);
+        assert_eq!(w.corps["corp_0"].monthly_state_rev_acc,total);
         assert_eq!(w.contracts.procurements[&cid].lots.len(), 2);
+        assert!(w.contracts.procurements[&cid].lots.iter().all(paid));
+        assert!(award_rfq(&mut w, "empire_0", &cid, true).is_err());
 
-        // Deliver lot 1 on time, lot 2 10 days late (2% retention penalty)
+        // On-time and late deliveries both transfer title only.
         let lot1 = w.contracts.procurements[&cid].lots[0].lot_id.clone();
         let lot2 = w.contracts.procurements[&cid].lots[1].lot_id.clone();
         release_lot_progress(&mut w, &cid, &lot1).unwrap();
@@ -2702,12 +2603,12 @@ mod tests {
                 })
                 .unwrap();
             let payout = complete_lot_delivery(&mut w, &cid, &lot_id, sid.into()).unwrap();
-            if day == 55 {
-                assert_eq!(payout, Milli::from_int(500));
-            } else {
-                // 10 days late * 0.2%/day = 2% penalty on 500 = 10 -> payout 490
-                assert_eq!(payout, Milli::from_int(490));
-            }
+            assert_eq!(payout,Milli::ZERO);
+            assert_eq!(w.ledger.balance(&buyer),before_buyer-total);
+            assert_eq!(w.ledger.balance(&seller),before_seller+total);
+            assert_eq!(w.ledger.tx_count, transactions+1);
+            assert_eq!(w.corps["corp_0"].monthly_revenue_acc,total);
+            assert!(complete_lot_delivery(&mut w,&cid,&lot_id,sid.into()).is_err());
             assert_eq!(w.assets.ships[sid].owner, OwnerId::Polity("empire_0".into()));
         }
         assert_eq!(
@@ -2737,6 +2638,80 @@ mod tests {
             w.contracts.procurements[&npc_cid].status,
             ProcurementStatus::Completed
         );
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn legacy_order_migration_only_pays_remaining_cash_once() {
+        let (mut w, _, _, _) = make_contract_world();
+        let buyer = AccountId::Polity("empire_0".into());
+        let seller = AccountId::Corp("corp_0".into());
+        let cid = publish_rfq(
+            &mut w,
+            "empire_0",
+            "旧存档军购".into(),
+            RfqSpec {
+                hull_class: HullClass::Corvette,
+                quantity: 2,
+                min_armor_milli: 35_000,
+                min_firepower_milli: 45_000,
+                min_delta_v_milli: 4_500,
+                max_crew_nominal: 40,
+                deadline_day: 60,
+                price_cap_per_ship: Milli::from_int(1_200),
+            },
+        )
+        .unwrap();
+        submit_rfq_quote(&mut w, "corp_0", &cid, "bp_corv_1", Milli::from_int(1_000)).unwrap();
+        award_rfq(&mut w, "empire_0", &cid, true).unwrap();
+        let treasury = w.ledger.balance(&buyer);
+        let proceeds = w.ledger.balance(&seller);
+        // Reconstruct a save with one delivered hull, one pending and a partially
+        // released progress payment. No recognition of prior-month sales here.
+        let order = w.contracts.procurements.get_mut(&cid).unwrap();
+        order.lots[0].status = DeliveryLotStatus::Delivered;
+        order.lots[1].progress_released = false;
+        order.lots[1].retention_released = false;
+        for (sub, value) in [
+            (EscrowSubAccount::Progress, 215),
+            (EscrowSubAccount::Retention, 500),
+        ] {
+            w.ledger
+                .transfer(
+                    seller.clone(),
+                    AccountId::Escrow {
+                        contract_id: cid.clone(),
+                        sub,
+                    },
+                    Milli::from_int(value),
+                    "旧存档未付金额",
+                    None,
+                )
+                .unwrap();
+        }
+        let corp = w.corps.get_mut("corp_0").unwrap();
+        corp.monthly_revenue_acc = Milli::ZERO;
+        corp.monthly_state_rev_acc = Milli::ZERO;
+        migrate_procurement_payments(&mut w).unwrap();
+        let tx = w.ledger.tx_count;
+        migrate_procurement_payments(&mut w).unwrap();
+        assert_eq!(w.ledger.tx_count, tx);
+        assert_eq!(w.ledger.balance(&buyer), treasury);
+        assert_eq!(w.ledger.balance(&seller), proceeds);
+        assert_eq!(w.corps["corp_0"].monthly_revenue_acc, Milli::from_int(715));
+        assert_eq!(
+            w.corps["corp_0"].monthly_state_rev_acc,
+            Milli::from_int(715)
+        );
+        let order = &w.contracts.procurements[&cid];
+        assert!(order.lots.iter().all(paid));
+        assert_eq!(order.lots[0].status, DeliveryLotStatus::Delivered);
+        assert_eq!(order.lots[1].status, DeliveryLotStatus::Queued);
+        assert!(!w
+            .ledger
+            .balances
+            .keys()
+            .any(|a| matches!(a,AccountId::Escrow{contract_id,..} if contract_id==&cid)));
         w.ledger.verify_invariants().unwrap();
     }
 
@@ -2774,8 +2749,11 @@ mod tests {
         .unwrap();
         w.clock.day = 15; // Past 72h window, Corp failed to quote -> fair failed tender!
         issue_requisition(&mut w, "empire_0", &cid).unwrap();
-        // Zero-cash Corp now has 100% BOM + direct labor pre-funded!
-        assert!(w.ledger.balance(&AccountId::Corp("corp_0".into())).raw() > 0);
+        // The entire processing fee and production cost reach the yard at once.
+        let order = &w.contracts.procurements[&cid];
+        assert!(order.lots.iter().all(paid));
+        assert_eq!(w.ledger.balance(&AccountId::Corp("corp_0".into())),order.total_price);
+        assert_eq!(w.corps["corp_0"].monthly_revenue_acc,order.total_price);
         // Second requisition immediately blocked by 180d cooldown!
         let cid2 = publish_rfq(
             &mut w,

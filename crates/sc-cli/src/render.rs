@@ -790,7 +790,7 @@ fn render_contracts(out: &mut String, view: &Value) {
         b(view, "/charter/arms_export"),
     ));
     if let Some(rfqs) = view.pointer("/contracts/tenders").and_then(Value::as_array) {
-        out.push_str(&format!("  Tenders/RFQs ({}):\n", rfqs.len()));
+        out.push_str(&format!("  Tenders/RFQs ({}) · 授标或征用时支付全款\n", rfqs.len()));
         for r in rfqs {
             out.push_str(&format!(
                 "    {} ({}) hull={} qty={} status={} deadline=d{}\n",
@@ -801,6 +801,24 @@ fn render_contracts(out: &mut String, view: &Value) {
                 s(r, "/status"),
                 i(r, "/spec/deadline_day"),
             ));
+        }
+    }
+    if let Some(contracts) = view.pointer("/contracts/procurements").and_then(Value::as_array) {
+        for contract in contracts {
+            out.push_str(&format!(
+                "  军购 {} buyer={} seller={} status={} total={:.3} deadline=d{}\n",
+                s(contract, "/id"), s(contract, "/buyer_polity"), s(contract, "/seller_id"),
+                s(contract, "/status"), f(contract, "/total_price"), i(contract, "/deadline_day"),
+            ));
+            for lot in contract["lots"].as_array().into_iter().flatten() {
+                let paid = b(lot, "/advance_released") && b(lot, "/progress_released")
+                    && b(lot, "/retention_released");
+                out.push_str(&format!(
+                    "    {} {} {} job={} ship={}\n", s(lot, "/lot_id"), s(lot, "/status"),
+                    if paid { "已付全款" } else { "待结清" },
+                    s(lot, "/build_job_id"), s(lot, "/delivered_ship_id"),
+                ));
+            }
         }
     }
     if let Some(aucs) = view.pointer("/contracts/auctions").and_then(Value::as_array) {
@@ -820,7 +838,7 @@ fn render_contracts(out: &mut String, view: &Value) {
     }
     if let Some(sv_ords) = view.pointer("/contracts/survey_ship_orders").and_then(Value::as_array) {
         if !sv_ords.is_empty() {
-            out.push_str(&format!("  Survey Ship Orders ({}):\n", sv_ords.len()));
+            out.push_str(&format!("  Survey Ship Orders ({}) · 接单收全款\n", sv_ords.len()));
             for so in sv_ords {
                 out.push_str(&format!(
                     "    {} agency={} hull={} min_cap={} reward={:.1} expires=d{}\n",
@@ -1036,7 +1054,10 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
         if !sjobs.is_empty() {
             out.push_str(&format!("  Active Assembly Yard Jobs ({}):\n", sjobs.len()));
             for j in sjobs {
+                let waiting = j["materials_due"].as_object()
+                    .is_some_and(|due| due.values().any(|qty| qty.as_f64().unwrap_or_default() > 0.0));
                 let stage_lbl = match i(j, "/stage_index") {
+                    _ if waiting => "已全款锁价 · 待料 · 齐料自动开工",
                     0 => "Stage0:车间备件",
                     1 => "Stage1:龙骨合拢",
                     2 => "Stage2:舾装联调",
@@ -1053,6 +1074,15 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
                     i(j, "/total_labor"),
                     j.get("hull_custom_name").and_then(Value::as_str).unwrap_or("-"),
                 ));
+                if waiting {
+                    if let Some(resources) = j["materials_ordered"].as_object() {
+                        for (res, ordered) in resources {
+                            let due = j["materials_due"].get(res.as_str())
+                                .and_then(Value::as_f64).unwrap_or_default();
+                            out.push_str(&format!("      {res} 预订={ordered} 缺口={due:.3}\n"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1178,7 +1208,7 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
     }
     if let Some(hdeals) = view.pointer("/governance/active_house_deals").and_then(Value::as_array) {
         if !hdeals.is_empty() {
-            out.push_str(&format!("  Noble House Deals ({}):\n", hdeals.len()));
+            out.push_str(&format!("  Noble House Deals ({}) · 接单收全款\n", hdeals.len()));
             for d in hdeals {
                 out.push_str(&format!(
                     "    {} house={} hull={} reward={:.1} contraband={}\n",
@@ -1208,6 +1238,15 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
 }
 
 fn render_corp(out: &mut String, view: &Value) {
+    if let Some(a) = view.pointer("/corp/advance_purchases").filter(|a|a.is_array()) {
+        out.push_str(&format!("累计预订原料 {} 笔，实付 {}\n",a[0],a[1]));
+    }
+    if view.pointer("/corp/freighter_inquiry").and_then(Value::as_bool) == Some(true) {
+        out.push_str("Carrier seeking a freighter (inquiry only)\n");
+    }
+    if let Some(n) = view.pointer("/corp/unsold_hulls").and_then(Value::as_u64) {
+        out.push_str(&format!("Finished hulls awaiting buyers: {n}\n"));
+    }
     render_corp_science(out, view);
     out.push('\n');
     render_corp_workshops(out, view);

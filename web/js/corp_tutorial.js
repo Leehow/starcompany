@@ -139,7 +139,7 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
         </div>
       ` : ''}
       <div class="v2-between" style="gap:8px">
-        <span class="v2-muted" style="font-size:11px">定律拟合→原型试车→产线设计→JIT核价造船</span>
+        <span class="v2-muted" style="font-size:11px">定律拟合→原型试车→产线设计→选舰建造，自动订料</span>
         <div class="v2-row" style="gap:6px">
           ${needJump ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>` : ''}
           ${tut.all_core_done && !tut.reward_claimed ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-ctut-claim>🏭 领取 +500 工业基金</button>' : ''}

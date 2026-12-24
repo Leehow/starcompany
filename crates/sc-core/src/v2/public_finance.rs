@@ -1,0 +1,193 @@
+//! Sovereign operating reserves and settlement of completed subcontract lots.
+use super::{
+    banking, mobilization,
+    types::*,
+    vic3_economy::{domestic_price, mul_milli},
+};
+use crate::{hooks::CoreError, milli::Milli};
+
+pub(super) fn settle_yard(
+    w: &mut WorldV2,
+    contract: &ProcurementContract,
+    specs: &FrozenShipSpecs,
+    proceeds: Milli,
+    supplier: Option<(OwnerId, Milli)>,
+    prepaid: Option<Milli>,
+) -> Result<(), CoreError> {
+    let id = &contract.buyer_polity;
+    let yard = AccountId::NpcEco(contract.seller_id.clone());
+    let households = AccountId::Households(id.clone());
+    let cost = if let Some((OwnerId::Corp(cid), price)) = supplier {
+        w.ledger.transfer(
+            yard.clone(),
+            AccountId::Corp(cid.clone()),
+            price,
+            "总包船厂采购现舰",
+            None,
+        )?;
+        let c = w.corps.get_mut(&cid).unwrap();
+        c.monthly_revenue_acc += price;
+        c.total_deliveries += 1;
+        price
+    } else if let Some(materials) = prepaid {
+        // The lot consumed paid stock. Its vendors were already credited.
+        let labor = Milli::from_int(specs.labor_hours as i64 * 2).min(proceeds-materials);
+        w.ledger.transfer(yard.clone(), households.clone(), labor, "长单总装与检验", None)?;
+        mobilization::withhold(w,id,labor)?;
+        labor+materials
+    } else {
+        // The generic yard represents an integrated local industry. Its frozen
+        // tender cost includes labour at two credits per hour and local inputs.
+        let cost = specs.estimated_cost.min(proceeds);
+        let wages = Milli::from_int(specs.labor_hours as i64 * 2).min(cost);
+        w.ledger.transfer(
+            yard.clone(),
+            AccountId::DomesticCorpPool(id.clone()),
+            cost - wages,
+            "总包船厂本地配套采购",
+            None,
+        )?;
+        w.ledger.transfer(
+            yard.clone(),
+            households.clone(),
+            wages,
+            "总包船厂装配人工",
+            None,
+        )?;
+        mobilization::withhold(w, id, wages)?;
+        cost
+    };
+    let profit = proceeds - cost;
+    let sector = FirmSector::HeavyAlloy;
+    let rate = w.polities[id]
+        .fiscal
+        .sector_tax_bp
+        .get(&sector)
+        .copied()
+        .unwrap_or_else(|| sector.default_tax_bp());
+    let tax = profit.mul_bp_floor(rate as i64);
+    w.ledger.transfer(
+        yard.clone(),
+        AccountId::NpcEco(format!("yard_profit_tax:{id}")),
+        tax,
+        "总包船厂已交付批次利润税",
+        None,
+    )?;
+    w.ledger
+        .transfer(yard, households, profit - tax, "总包船厂税后分红", None)?;
+    Ok(())
+}
+
+// The engine clears the monthly report before settlement. Keep tax payable
+// separately from advances so same-month deliveries are counted exactly once.
+pub(super) fn remit_yard_tax(w: &mut WorldV2) -> Result<(), CoreError> {
+    for (id, p) in &mut w.polities {
+        let payable = AccountId::NpcEco(format!("yard_profit_tax:{id}"));
+        let tax = w.ledger.balance(&payable);
+        if tax.raw() > 0 {
+            w.ledger.transfer(
+                payable,
+                AccountId::Polity(id.clone()),
+                tax,
+                "总包船厂按月汇缴利润税",
+                None,
+            )?;
+            p.last_monthly_tax_revenue += tax;
+            p.last_domestic_corp_tax += tax;
+        }
+    }
+    Ok(())
+}
+
+fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
+    let owner = OwnerId::Polity(p.id.clone());
+    let mut food = Milli::ZERO;
+    let mut energy = Milli::ZERO;
+    let mut alloys = Milli::ZERO;
+    for ship in w
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.owner == owner && s.fleet_id.is_some())
+    {
+        let specs = &ship.specs;
+        let supply = specs.supply_per_day_milli;
+        energy += Milli((supply / 12).max(50));
+        food += Milli(3 * specs.crew_nominal as i64);
+        alloys += Milli(
+            (supply * 10_000u32.saturating_sub(specs.reliability_bp) as i64 + 40_000) / 80_000,
+        );
+    }
+    let daily = mul_milli(food, domestic_price(w, &p.id, "food"))
+        + mul_milli(energy, domestic_price(w, &p.id, "energy"))
+        + mul_milli(alloys, domestic_price(w, &p.id, "alloys"));
+    Milli(daily.raw() * 30)
+}
+
+pub(super) fn monthly_savings(w: &WorldV2, p: &PolityState) -> Milli {
+    let admin = w
+        .governance
+        .planets
+        .values()
+        .filter(|r| {
+            w.galaxy
+                .planets
+                .get(&r.planet_id)
+                .is_some_and(|pl| pl.owner_polity.as_ref() == Some(&p.id))
+        })
+        .fold(Milli::ZERO, |total, r| total + r.last_admin_cost);
+    (p.last_monthly_tax_revenue
+        - admin
+        - monthly_upkeep(w, p)
+        - p.fiscal.rd_monthly_subsidy
+        - mobilization::report(w, &p.id).debt_service)
+        .max(Milli::ZERO)
+}
+
+pub(super) fn reserve(w: &WorldV2, p: &PolityState) -> Milli {
+    let b = mobilization::report(w, &p.id);
+    let payable = if b
+        .next_due_month
+        .is_some_and(|m| m <= w.clock.month_index() + 1)
+    {
+        b.next_principal.max(b.overdue)
+    } else {
+        b.overdue
+    };
+    payable + monthly_upkeep(w, p)
+}
+
+// Spread replenishment of the treasury over a quarter. A low household
+// liquidity margin reduces the levy, even during a military emergency.
+pub(super) fn payroll_plan(
+    w: &WorldV2,
+    p: &PolityState,
+    floor: Milli,
+    next_order: Milli,
+) -> Option<SeatCommand> {
+    let b = mobilization::report(w, &p.id);
+    let gross = w
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| pl.owner_polity.as_ref() == Some(&p.id))
+        .flat_map(|pl| pl.dev.firms.values())
+        .map(|f| f.last_wage_cost.raw())
+        .sum::<i64>();
+    if gross <= 0 {
+        return None;
+    }
+    let cash = w.ledger.balance(&AccountId::Polity(p.id.clone()));
+    let gap = (floor + next_order - cash).max(Milli::ZERO);
+    let target = monthly_upkeep(w, p) + Milli(gap.raw() / 3);
+    let ordinary = (p.last_monthly_tax_revenue - b.last_tax).max(Milli::ZERO);
+    let need = (target - ordinary)
+        .max(Milli::ZERO)
+        .min(banking::surplus(w, &p.id));
+    let tax_bp = (need.raw() as i128 * 10000 / gross as i128)
+        .min(FirmSector::HeavyAlloy.default_tax_bp() as i128) as u16;
+    (b.tax_bp != tax_bp).then_some(SeatCommand::SetPayrollPlan {
+        tax_bp,
+        monthly_offer: b.monthly_offer,
+    })
+}

@@ -36,7 +36,8 @@ def main():
             return json.loads(cli('--json','order-quote','--blueprint',bp),parse_float=Decimal)
         q=quote()
         print(q['can_stage'],q['batch_due'],q['grand_total_cash_due'])
-        assert q['can_stage'] and q['batch_due'] > 0
+        assert q['can_stage'] and q['batch_due'] == q['grand_total_cash_due'] > 0
+        assert '原料价格与用量' in cli('order-quote','--blueprint',bp)
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True,executable_path=os.getenv('SC_CHROMIUM'),args=['--no-sandbox','--disable-dev-shm-usage'])
@@ -49,18 +50,38 @@ def main():
             button=page.locator('[data-open-quote="bp_cruiser_mk1"]').first
             try:
                 button.click(force=True)
-                panel=page.locator('[data-confirm-jit-build]')
-                panel.wait_for()
-                print('offer',panel.inner_text())
-                assert f"本批支付 {q['batch_due']:.2f}" in panel.inner_text()
+                panel=page.locator('[data-jit-quote-panel]')
+                panel.locator('[data-blueprint-details]').wait_for()
+                assert '原料单价与用量' in panel.inner_text()
+                assert f"{q['grand_total_cash_due']:.3f}" in panel.inner_text()
+                assert not page.locator('[data-quote-channel], [data-confirm-jit-build]').count()
+                direct=page.locator(f'[data-build-ship="{bp}"][data-deploy]').first
+                assert direct.is_enabled()
                 v=state()['corp']
-                out=cli('cmd','start_ship_build','blueprint_id='+bp,'deployment_mode=export','expected_quote_hash='+q['quote_hash'])
+                build=('cmd','start_ship_build','blueprint_id='+bp,'deployment_mode=export')
+                out=cli(*build)
                 print(out[:140])
-                assert '已分批备料' in out
+                assert '已全款锁价' in out
                 after=state()['corp']
-                assert v['cash']-after['cash']==q['batch_due'] and not after['shipyard_jobs']
-                assert quote()['batch_due']==0
-                page.wait_for_function("document.body.innerText.includes('已分批备料')")
+                assert v['cash']-after['cash']==q['grand_total_cash_due']
+                jobs=[j for j in after['shipyard_jobs'] if j['blueprint_id']==bp]
+                assert len(jobs)==1
+                job=jobs[0]
+                due=job['materials_due']
+                assert any(value>0 for value in due.values())
+                assert all(0 <= value <= job['materials_ordered'][res] for res,value in due.items())
+                assert not job['completed_labor']
+                report=cli('state','--section','workshops')
+                assert '已全款锁价' in report and '缺口=' in report
+                waiting=page.locator(f'[data-waiting-job="{job["id"]}"]')
+                waiting.wait_for()
+                assert '还缺' in waiting.inner_text()
+                assert not page.locator(f'[data-cancel-build="{job["id"]}"]').count()
+                assert direct.is_disabled()
+                cli(*build,ok=False)
+                repeated=state()['corp']
+                assert repeated['cash']==after['cash']
+                assert repeated['shipyard_jobs']==after['shipyard_jobs']
                 print('CLI to browser live PASS')
             except:
                 print(page.locator('body').inner_text()[:1300])
@@ -68,9 +89,27 @@ def main():
             finally:
                 browser.close()
     with start():
-        assert quote()['batch_due']==0
-        assert state()['corp']['cash']==after['cash']
-    print('restart PASS')
+        resumed=state()['corp']
+        assert resumed['cash']==after['cash']
+        assert resumed['shipyard_jobs']==after['shipyard_jobs']
+        print('restart PASS')
+        # No retry or purchase command. Deliveries can only shrink the backlog.
+        for day in range(10,361,10):
+            cli('step','10','--pause')
+            current=state()['corp']
+            found=next((j for j in current['shipyard_jobs'] if j['id']==job['id']),None)
+            if found is None:
+                assert any(b['id']==bp and b['built_count']>0 for b in current['blueprints'])
+                break
+            assert all(0 <= value <= due.get(res,0) for res,value in found['materials_due'].items())
+            due=found['materials_due']
+            if any(due.values()):
+                assert not found['completed_labor']
+            elif found['completed_labor']>0:
+                break
+        else:
+            raise AssertionError(f"Automatic build did not progress within one year; due={due}")
+        print(f'automatic production PASS after {day} days')
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as td:
         tmp=pathlib.Path(td)

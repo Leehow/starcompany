@@ -159,6 +159,7 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
     }
 
     let mut book = CorpScienceBook {
+        royalties_this_month: Milli::ZERO,
         basic_monthly_budget: Milli::from_int(60),
         materials_monthly_budget: Milli::from_int(60),
         physics_laws,
@@ -2280,6 +2281,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         if let Some(c) = world.corps.get_mut(&cid) {
             if total_royalties.raw() > 0 {
                 c.monthly_revenue_acc += total_royalties;
+                c.science.royalties_this_month += total_royalties;
                 notes.push(format!(
                     "专利组合月度授权版税到账 {} 贸易额（开放授权 {} 项）",
                     fmt_milli(total_royalties),

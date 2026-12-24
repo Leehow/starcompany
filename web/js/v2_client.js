@@ -1048,7 +1048,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
               <li>🔬 基础/材料物理定律拟合、7 大类原型试车与专利授权</li>
               <li>🏭 7 大专精组件车间产线设计 × 3 级按体量总装厂</li>
               <li>📐 7 角色抗唯一最优解槽位 CAD · 小船量产 / 主力舰 Block 改型</li>
-              <li>📋 零囤货实时物价 JIT 核价造船、企业股权并购直供与矿权博弈</li>
+              <li>📋 造船自动订料、锁价后分批到货、企业股权并购直供与矿权博弈</li>
             </ul>
           </div>
         </div>

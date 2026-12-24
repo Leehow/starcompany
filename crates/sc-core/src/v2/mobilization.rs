@@ -23,6 +23,7 @@ pub struct Book {
     // Delivered volume, revenue and COGS since the last industrial settlement.
     pub(super) pending_sales: BTreeMap<String, (Milli, Milli, Milli)>,
     trips: BTreeMap<u64, Milli>,
+    pub(super) carrier: super::haulers::Carrier,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Lot {
@@ -43,6 +44,22 @@ pub struct Report {
     pub available: Milli,
     pub coupon_bp: i64,
     pub term: u32,
+    #[serde(default)]
+    pub upstream_credit: super::banking::FirmStats,
+    #[serde(default)]
+    pub procurement_batches: u64,
+    #[serde(default)]
+    pub procurement_spent: Milli,
+    #[serde(default)]
+    pub freight_purchased: u32,
+    #[serde(default)]
+    pub freight_player_purchased: u32,
+    #[serde(default)]
+    pub freight_cash: Milli,
+    #[serde(default)]
+    pub freight_revenue: Milli,
+    #[serde(default)]
+    pub freight_ordered: bool,
     pub freight_capacity: Milli,
     pub freight_free: Milli,
     pub freight_return_day: Option<u64>,
@@ -93,6 +110,14 @@ pub fn report(w: &WorldV2, id: &str) -> Report {
         available: limit(w, id),
         coupon_bp: w.rules_cfg.bond_coupon_bp,
         term: w.rules_cfg.bond_months,
+        upstream_credit: super::banking::firm_stats(w,id),
+        procurement_batches: w.ledger.industry.get(id).map_or(0,|b|b.batches),
+        procurement_spent: w.ledger.industry.get(id).map_or(Milli::ZERO,|b|b.spent),
+        freight_purchased: b.carrier.purchased,
+        freight_player_purchased: b.carrier.from_player,
+        freight_cash: w.ledger.balance(&super::haulers::account(id)),
+        freight_revenue: b.carrier.revenue,
+        freight_ordered: b.carrier.ordered(),
         freight_capacity: capacity(w, id),
         freight_free: free(w, id),
         freight_return_day: b.trips.keys().copied().find(|d| *d > w.clock.day),
@@ -159,6 +184,7 @@ pub fn withhold(w: &mut WorldV2, id: &str, gross: Milli) -> Result<Milli, CoreEr
     Ok(tax)
 }
 pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
+    super::haulers::settle(w, id)?;
     migrate(w, id);
     let basket = domestic_price(w, id, "food") + domestic_price(w, id, "consumer_goods");
     let a = AccountId::Polity(id.into());
@@ -218,7 +244,8 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
 // Divisible freight slots. Quantity is committed until the round trip ends.
 // Private company vessels remain dedicated to explicit warehouse convoys.
 pub fn capacity(w: &WorldV2, id: &str) -> Milli {
-    w.assets.ships.values().filter(|s|matches!(&s.owner,OwnerId::Polity(p)|OwnerId::Market(p) if p==id)
+    let hauler = super::haulers::owner(id);
+    w.assets.ships.values().filter(|s|(s.owner==hauler || matches!(&s.owner,OwnerId::Polity(p)|OwnerId::Market(p) if p==id))
  &&s.fleet_id.is_none()&&s.hp_milli>0&&s.specs.hull_class==HullClass::Freighter
  &&matches!(&s.location,LocationId::System(sys) if w.galaxy.systems.get(sys).is_some_and(|x|x.blockaded_days==0&&x.occupied_by.is_none())))
  .fold(Milli::from_int(w.rules_cfg.merchant_capacity),|a,s|a+Milli(s.specs.cargo_cap_milli.max(0)))
@@ -237,7 +264,10 @@ pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
     if qty.raw() <= 0 || days == 0 {
         return;
     }
-    let trips = &mut w.ledger.mobilization.entry(id.into()).or_default().trips;
+    let full = qty >= free(w, id);
+    let book = w.ledger.mobilization.entry(id.into()).or_default();
+    book.carrier.saturated |= full;
+    let trips = &mut book.trips;
     trips.retain(|day, _| *day > w.clock.day);
     *trips.entry(w.clock.day + days).or_default() += qty;
 }
@@ -380,12 +410,21 @@ pub fn plan(
         if left > *space {
             return Err("进口舱位不足，等待商船返航".into());
         }
+        let stock = w.assets.stock(
+            &OwnerId::Market(partner.clone()),
+            &LocationId::System(w.polities[&partner].capital_system_id.clone()),
+            &ItemKey::resource(res),
+            None,
+        );
+        if stock < left {
+            return Err("贸易伙伴首都现货不足".into());
+        }
         *space -= left;
         return Ok(vec![Load {
             planet: None,
             qty: left,
             days: hops as u64 * 8,
-            seller: AccountId::External,
+            seller: AccountId::DomesticCorpPool(partner),
         }]);
     }
     let mut remaining = *space;
@@ -409,16 +448,24 @@ pub(super) fn partial_batch(
     cid: &str,
     quote: &ShipBuildQuoteV2,
 ) -> BTreeMap<String, Milli> {
+    if !can_stage(quote) {
+        return BTreeMap::new();
+    }
+    domestic_batch(w, cid, &quote.material_lines)
+}
+
+pub(super) fn domestic_batch(
+    w: &WorldV2,
+    cid: &str,
+    lines: &[MaterialQuoteLineV2],
+) -> BTreeMap<String, Milli> {
     let mut batch = BTreeMap::new();
     let Some(c) = w.corps.get(cid) else {
         return batch;
     };
-    if !can_stage(quote) {
-        return batch;
-    }
     let id = &c.host_polity_id;
     let mut space = free(w, id);
-    for line in &quote.material_lines {
+    for line in lines {
         if line.order_qty <= Milli::ZERO
             || line.embargo_blocked
             || !matches!(line.channel.as_str(), "domestic" | "blocked")
@@ -865,7 +912,19 @@ mod tests {
             )
         };
         let cap = free(&w, &id);
+        let carrier = super::super::haulers::account(&id);
+        let supplier = AccountId::DomesticCorpPool(other.clone());
+        let inventory = |w: &WorldV2| w.assets.stock(
+            &OwnerId::Market(other.clone()), &LocationId::System(z.clone()),
+            &ItemKey::resource("minerals"), None,
+        );
+        let initial = inventory(&w);
+        let shipping = w.ledger.balance(&carrier);
+        let receipts = w.ledger.balance(&supplier);
         buy(&mut w).unwrap();
+        assert_eq!(inventory(&w), initial - Milli::from_int(1));
+        assert_eq!(w.ledger.balance(&carrier), shipping + quote(&w));
+        assert!(w.ledger.balance(&supplier) > receipts);
         assert_eq!(free(&w, &id), cap - Milli::from_int(1));
         w.galaxy.systems.get_mut(c).unwrap().blockaded_days = 10;
         assert!(open_market_partners(&w, &id).is_empty());

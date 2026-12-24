@@ -34,7 +34,7 @@ fn fmt_milli(m: Milli) -> String {
 
 /// Dispatch a physical inter-system commodity convoy from `from_sys` to `to_sys` along friendly un-blockaded hyperlanes:
 /// - Uses an idle corporate `Freighter` ship if available (**0 third-party freight cost**, faster transit based on ship accel!).
-/// - Falls back to chartered third-party transport paying real per-hop freight (`Corp -> Households`).
+/// - Falls back to chartered third-party transport paying real per-hop freight (`Corp -> carrier`).
 /// - Fails honestly if `from_sys` is blockaded/occupied or no friendly un-blockaded hyperlane path exists!
 pub fn dispatch_warehouse_haul(
     world: &mut WorldV2,
@@ -103,6 +103,7 @@ pub fn dispatch_warehouse_haul(
             s.owner == owner
                 && s.specs.hull_class == HullClass::Freighter
                 && !busy_ships.contains(&s.id)
+                && !world.ledger.offers.contains_key(&s.id)
                 && s.hp_milli > 0
         })
         .min_by(|a, b| a.id.cmp(&b.id))
@@ -130,7 +131,7 @@ pub fn dispatch_warehouse_haul(
             if quantity > super::mobilization::free(world,&host_pid) {
                 return Err(CoreError::InvalidAction("商业船队舱位不足，请减量或等待返航".into()));
             }
-            // Chartered third-party logistics carrier: pay per-hop shipping fee `Corp -> Households`
+            // Chartered third-party logistics carrier: pay per-hop shipping fee `Corp -> carrier`
             let mut per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(60);
             if doctrine == CorpDoctrine::FreeTrader {
                 per_hop = (per_hop * 75) / 100;
@@ -139,7 +140,7 @@ pub fn dispatch_warehouse_haul(
             let freight_fee = vic3_economy::mul_milli(quantity, unit_fee).max(Milli(100));
             world.ledger.transfer(
                 AccountId::Corp(corp_id.to_string()),
-                AccountId::Households(host_pid.clone()),
+                super::haulers::account(&host_pid),
                 freight_fee,
                 format!("第三方商业船队运费 ({from_sys}->{to_sys} {item_id})"),
                 None,
@@ -212,7 +213,7 @@ pub fn assign_mining_vessel(
             .ships
             .get(ship_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司舰船: {ship_id}")))?;
-        if sh.owner != owner || sh.specs.hull_class != HullClass::Mining {
+        if sh.owner != owner || sh.specs.hull_class != HullClass::Mining || world.ledger.offers.contains_key(ship_id) {
             return Err(CoreError::InvalidAction(
                 "仅公司自营的「深空采矿船 (Mining)」可派驻特许矿区".into(),
             ));
@@ -271,7 +272,7 @@ pub fn concession_mining_ship_bonus_bp(world: &WorldV2, corp_id: &str, concessio
     for (sid, cid) in &corp.mining_assignments {
         if cid == concession_id {
             if let Some(sh) = world.assets.ships.get(sid) {
-                if sh.owner == owner && sh.hp_milli > 0 && sh.specs.hull_class == HullClass::Mining
+                if sh.owner == owner && !world.ledger.offers.contains_key(sid) && sh.hp_milli > 0 && sh.specs.hull_class == HullClass::Mining
                 {
                     let rig = sh.specs.mining_yield_bp.max(2_000);
                     bonus = bonus.saturating_add(rig);
@@ -427,7 +428,7 @@ pub fn try_consume_corp_colony_ship_for_lord(
         .assets
         .ships
         .values()
-        .filter(|s| s.owner == corp_owner && s.specs.hull_class == HullClass::Colony)
+        .filter(|s| s.owner == corp_owner && !world.ledger.offers.contains_key(&s.id) && s.specs.hull_class == HullClass::Colony)
         .min_by(|a, b| a.id.cmp(&b.id))
         .map(|s| {
             (
@@ -824,7 +825,7 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     .assets
                     .ships
                     .values()
-                    .any(|s| s.owner == owner && s.specs.hull_class == HullClass::Freighter);
+                    .any(|s| s.owner == owner && !world.ledger.offers.contains_key(&s.id) && s.specs.hull_class == HullClass::Freighter);
 
                 for (from_sys, item_id, qty) in remote_batches.into_iter().take(2) {
                     if !has_freighter && cash_now < Milli::from_int(400) {

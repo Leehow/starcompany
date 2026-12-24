@@ -520,6 +520,7 @@ pub fn new_world_v2(
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     for pid in &polity_ids { super::banking::init(&mut world, pid)?; }
     super::exchange::seed(&mut world)?;
+    world.ledger.seal();
     world.ledger.verify_invariants()?;
     Ok(world)
 }
@@ -564,7 +565,20 @@ fn push_log(world: &mut WorldV2, msg: String) {
     }
 }
 
+/// Migrate before either an order command or the first production tick. The
+/// marker is persisted only after every legacy seller has received its balance.
+fn settle_legacy_orders(world: &mut WorldV2) -> Result<(), CoreError> {
+    if !world.ledger.orders_paid_upfront {
+        contracts::migrate_procurement_payments(world)?;
+        corp_industry::settle_legacy_house_orders(world)?;
+        survey::settle_legacy_survey_orders(world)?;
+        world.ledger.orders_paid_upfront = true;
+    }
+    Ok(())
+}
+
 pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandReceipt {
+    world.ledger.seal();
     let day = world.clock.day;
     if !env.cmd.allowed_for(&env.seat) {
         return CommandReceipt {
@@ -576,7 +590,8 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
         };
     }
 
-    let res = dispatch_command_inner(world, &env.seat, &env.cmd);
+    let res = settle_legacy_orders(world)
+        .and_then(|()| dispatch_command_inner(world, &env.seat, &env.cmd));
     world.last_applied_seq = world.last_applied_seq.max(env.server_seq);
     match res {
         Ok(msg) => {
@@ -966,11 +981,11 @@ fn dispatch_command_inner(
             if *claim_reward {
                 if !world.lord_tutorial.reward_claimed {
                     world.ledger.transfer(
-                        AccountId::External,
+                        AccountId::DomesticCorpPool(polity_id.clone()),
                         AccountId::Polity(polity_id.clone()),
                         Milli::from_int(500),
                         "tutorial_lord_graduation_grant",
-                        Some(ExternalTxKind::Genesis),
+                        None,
                     )?;
                     world.lord_tutorial.reward_claimed = true;
                     world.lord_tutorial.completed = true;
@@ -1499,8 +1514,8 @@ fn dispatch_command_inner(
             if *claim_reward {
                 let already = world.corps[corp_id].tutorial.reward_claimed;
                 if !already {
-                    // Closed SFC reward transfer from Households angel venture pool (or Genesis if low)!
-                    let hh_acc = AccountId::Households(host_pid);
+                    // Closed SFC reward transfer from household savings or the domestic enterprise fund.
+                    let hh_acc = AccountId::Households(host_pid.clone());
                     let bonus = Milli::from_int(500);
                     if world.ledger.balance(&hh_acc) >= bonus + Milli::from_int(500) {
                         world.ledger.transfer(
@@ -1512,11 +1527,11 @@ fn dispatch_command_inner(
                         )?;
                     } else {
                         world.ledger.transfer(
-                            AccountId::External,
+                            AccountId::DomesticCorpPool(host_pid),
                             AccountId::Corp(corp_id.clone()),
                             bonus,
-                            "tutorial_corp_graduation_genesis_grant",
-                            Some(ExternalTxKind::Genesis),
+                            "tutorial_corp_graduation_industry_grant",
+                            None,
                         )?;
                     }
                     let c = world.corps.get_mut(corp_id).unwrap();
@@ -1788,6 +1803,8 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
 
 /// Pure-Rust daily tick (STRICTLY 0 Lua calls!) + Monthly 1st macro settlement.
 pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<String>, CoreError> {
+    world.ledger.seal();
+    settle_legacy_orders(world)?;
     if world.game_over_reason.is_some() {
         return Ok(Vec::new());
     }
@@ -4198,7 +4215,7 @@ mod tests {
         // Drain Polity treasury to just 15.00 so shared subsidy budget binds across multiple commodities!
         let pol_acc = AccountId::Polity(world.player_polity_id.clone());
         let drain_amt = world.ledger.balance(&pol_acc) - Milli::from_int(15);
-        world.ledger.transfer(pol_acc.clone(), AccountId::External, drain_amt, "test_drain", Some(ExternalTxKind::TradeGate)).unwrap();
+        world.ledger.transfer(pol_acc.clone(), AccountId::Households(world.player_polity_id.clone()), drain_amt, "test_drain", None).unwrap();
 
         let q_sub = corp_industry::quote_ship_build_jit(
             &world,

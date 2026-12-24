@@ -2350,6 +2350,8 @@ pub struct PatentRecordV2 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpScienceBook {
+    #[serde(default)]
+    pub royalties_this_month: Milli,
     pub basic_monthly_budget: Milli,
     pub materials_monthly_budget: Milli,
     pub physics_laws: BTreeMap<PhysicsDomain, PhysicsLawState>,
@@ -2369,6 +2371,7 @@ pub struct CorpScienceBook {
 impl Default for CorpScienceBook {
     fn default() -> Self {
         Self {
+            royalties_this_month: Milli::ZERO,
             basic_monthly_budget: Milli::from_int(120),
             materials_monthly_budget: Milli::from_int(120),
             physics_laws: BTreeMap::new(),
@@ -2622,6 +2625,10 @@ fn default_workshop_id() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShipyardJobV2 {
+    #[serde(default)]
+    pub materials_ordered: std::collections::BTreeMap<String,Milli>,
+    #[serde(default)]
+    pub materials_due: std::collections::BTreeMap<String,Milli>,
     pub id: String,
     pub blueprint_id: BlueprintId,
     pub contract_id: Option<ContractId>,
@@ -3653,7 +3660,7 @@ impl SeatCommand {
                   f("to_corp", "bool", true, "true=授予垄断公司, false=外包 NPC 船厂"),
               ],
               r#"{"type":"award_rfq","contract_id":"rfq_1","to_corp":true}"#),
-            c("issue_requisition", "lord", "contracts", "战时紧急征用强制下达军工预付订单",
+            c("issue_requisition", "lord", "contracts", "战时紧急征用并全款支付军工订单",
               vec![f("contract_id", "string", true, "合同 ID")],
               r#"{"type":"issue_requisition","contract_id":"rfq_1"}"#),
             c("resolve_receivership", "lord", "contracts", "裁决垄断公司破产托管方案 (1=注资增股 2=开放变现 3=纯变现)",
@@ -3732,20 +3739,20 @@ impl SeatCommand {
                   f("unit_price", "number", true, "单舰报价"),
               ],
               r#"{"type":"submit_rfq_quote","contract_id":"rfq_1","blueprint_id":"bp_1","unit_price":680}"#),
-            c("start_ship_build", "corp", "shipyard", "按实时物价即时核价订货并入对应级别总装厂排产（支持 quote_hash 锁价防漂移，严禁囤货）",
+            c("start_ship_build", "corp", "shipyard", "建造舰船，自动订料并全款锁价，分批到货后自动开工",
               vec![
                   f("blueprint_id", "string", true, "蓝图 ID"),
                   f("contract_id", "string", false, "关联军购合同 ID"),
                   f("lot_id", "string", false, "关联交船批次 ID"),
                   f("house_deal_id", "string", false, "关联贵族直单 ID"),
-                  f("deployment_mode", "enum(export|corp_fleet|contract|house_deal)", false, "交付去向（export=外销变现, corp_fleet=编入公司自营船队）"),
+                  f("deployment_mode", "enum(export|corp_fleet|contract|house_deal)", false, "交付去向（export=完工挂牌，买方付款后才确认交付, corp_fleet=编入公司自营船队）"),
                   f("hull_custom_name", "string", false, "单舰专属舰名（尤其适合中巨型定制主力舰）"),
                   f("procurement_channel", "enum(auto_cheapest|domestic_only|international_only)", false, "即时订货渠道策略（默认 auto_cheapest）"),
                   f("max_quote_total", "number", false, "可选防滑点核价上限"),
                   f("expected_quote_hash", "string", false, "可选报价哈希（来自 /api/v2/order.quote 或 sc-cli order-quote，不一致则报 QuoteStale 零副作用拒绝）"),
               ],
               r#"{"type":"start_ship_build","blueprint_id":"bp_1","contract_id":null,"lot_id":null,"house_deal_id":null,"deployment_mode":"export","hull_custom_name":null,"procurement_channel":"auto_cheapest","max_quote_total":null,"expected_quote_hash":null}"#),
-            c("cancel_ship_build", "corp", "shipyard", "拆解取消在建自建订单（仅按 45% 已付材料残值折现，严禁返还实物材料入仓囤货）",
+            c("cancel_ship_build", "corp", "shipyard", "拆解已齐料的自建订单（仅按 45% 已付材料残值折现，严禁返还实物材料入仓囤货）",
               vec![f("job_id", "string", true, "在建船坞任务 ID")],
               r#"{"type":"cancel_ship_build","job_id":"job_1"}"#),
             c("clone_blueprint_block", "corp", "blueprints", "基于既有中/巨型舰蓝图一键派生下一代 Block II/III 改型并替换升级槽位部件",

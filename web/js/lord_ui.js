@@ -50,7 +50,7 @@ const LORD_TABS = [
   { id: 'treasury', label: '财政海关', title: '纯信用币帝国税政、8大行业税率与10种商品精细关税', icon: 'treasury' },
   { id: 'prices', label: '物价行情', title: '国内与国际 10 种全产业链物资实时价格、涨跌幅、供需与跨文明比价', icon: 'prices' },
   { id: 'warroom', label: '军务战区', title: '兵员守恒、舰队护屏配员与实时战报', icon: 'warroom' },
-  { id: 'charter', label: '宪章招标', title: '帝国宪章、战舰招标与托管裁决', icon: 'charter' },
+  { id: 'charter', label: '宪章招标', title: '帝国宪章、战舰招标与破产裁决', icon: 'charter' },
   { id: 'diplomacy', label: '列强外交', title: '星区列强外交、互开市场条约与共同国运监视', icon: 'diplomacy' },
 ];
 
@@ -2365,7 +2365,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           <div class="v2-fold-body">
             <div class="v2-between" style="flex-wrap:wrap;gap:10px">
               <div class="v2-card" style="flex-basis:100%" data-morph-key="household-finance">
-                <div class="v2-row"><strong>商业航运</strong> 可用舱位 ${fmt(mob.freight_free,2)} / ${fmt(mob.freight_capacity,2)} · 最近返航日 ${mob.freight_return_day ?? '—'}</div>
+                <div class="v2-row"><strong>商业航运</strong> 可用舱位 ${fmt(mob.freight_free,2)} / ${fmt(mob.freight_capacity,2)} · 总包厂原料预订 ${mob.procurement_batches ?? 0} 批（${fmt(mob.procurement_spent,2)}） · 上游贷款累计 ${fmt(mob.upstream_credit?.issued ?? 0,2)} · 未还本金 ${fmt(mob.upstream_credit?.principal ?? 0,2)} · 逾期本息 ${fmt(mob.upstream_credit?.overdue ?? 0,2)} · 运输公司余额 ${fmt(mob.freight_cash,2)} · 上月运费 ${fmt(mob.freight_revenue,2)} · 累计购船 ${mob.freight_purchased ?? 0}（本公司交付 ${mob.freight_player_purchased ?? 0}）${mob.freight_ordered ? ' · 新船在订' : ''} · 最近返航日 ${mob.freight_return_day ?? '—'}</div>
                 <div class="v2-muted">跨星系交易占用往返舱位。航道封锁时自动寻找可通行的替代路线，无路可走则停止交易。</div>
                 <form class="v2-row" data-form-payroll style="flex-wrap:wrap">
                   <label>工资税（基点） <input class="v2-input" type="number" min="0" max="10000" step="1" required name="tax_bp" value="${mob.tax_bp ?? 0}" style="width:90px"></label>
@@ -2752,7 +2752,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
         ${activeTenders.length > 0 ? `
           <div class="v2-choice-deck">
-            <div class="v2-choice-section-title"><span>📋 活跃军购竞标 (${activeTenders.length})</span></div>
+            <div class="v2-choice-section-title"><span>📋 活跃军购竞标 (${activeTenders.length}) · 授标或征用时一次付清全单，交付时不再付款</span></div>
             <div class="v2-col">
               ${activeTenders.map((t) => {
                 const corpPrice = t.corp_quote_unit_price;
@@ -2787,10 +2787,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     </div>
                     <div class="v2-between">
                       <div class="v2-row">
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-award="${escapeHtml(t.id)}" data-to-corp="true" ${corpPrice == null ? 'disabled' : ''}>授标公司</button>
-                        <button type="button" class="v2-btn v2-btn-sm" data-award="${escapeHtml(t.id)}" data-to-corp="false">授标 NPC</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-award="${escapeHtml(t.id)}" data-to-corp="true" ${corpPrice == null ? 'disabled' : ''}>授标公司并付全款</button>
+                        <button type="button" class="v2-btn v2-btn-sm" data-award="${escapeHtml(t.id)}" data-to-corp="false">授标 NPC 并付全款</button>
                       </div>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-requisition="${escapeHtml(t.id)}">⚔ 战时征用</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-requisition="${escapeHtml(t.id)}">⚔ 征用并付全款</button>
                     </div>
                   </div>
                 `;
@@ -2827,14 +2827,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         ${ctx.procurements.length > 0 ? `
           <details class="v2-fold" data-fold-key="charter_contracts" ${openFoldKeys.has('charter_contracts') ? 'open' : ''}>
             <summary>
-              <div class="v2-row"><strong>🚢 在建军购合同托管进度</strong><span class="v2-pill">${ctx.procurements.length} 份</span></div>
+              <div class="v2-row"><strong>🚢 军购合同与交付进度</strong><span class="v2-pill">${ctx.procurements.length} 份</span></div>
               <span class="v2-fold-chevron"></span>
             </summary>
             <div class="v2-fold-body">
               ${ctx.procurements.map((c) => `
                 <div class="v2-between" style="font-size:12px">
                   <span><b>${escapeHtml(HULL_META[c.hull_class]?.label.split(' ')[0] || c.hull_class)} × ${c.lots?.length || 0}</b> · ${c.seller_is_player_corp ? '特许公司' : 'NPC'}</span>
-                  <span class="v2-mono">总额 ${fmt(c.total_price)} · 交付 ${(c.lots || []).filter((l) => l.status === 'delivered').length}/${c.lots?.length || 0}</span>
+                  <span class="v2-mono">${c.lots?.length && c.lots.every((l) => l.advance_released && l.progress_released && l.retention_released) ? '已付全款' : '总额'} ${num(c.total_price).toFixed(3)} · 交付 ${(c.lots || []).filter((l) => l.status === 'delivered').length}/${c.lots?.length || 0}</span>
                 </div>
               `).join('')}
             </div>

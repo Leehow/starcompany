@@ -1,0 +1,169 @@
+//! Paid, lot-specific WIP for multi-month public yard orders.
+use super::{
+    corporate_market::{execute_domestic_fill, FillSummary},
+    types::*,
+    vic3_economy::{domestic_price, mul_milli},
+};
+use crate::{hooks::CoreError, milli::Milli};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Work {
+    pub paid: Milli,
+    pub stock: BTreeMap<String, Milli>,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Book {
+    pub lots: BTreeMap<String, Work>,
+    pub batches: u64,
+    pub spent: Milli,
+    pub delivered: u64,
+}
+pub(super) fn physical(w: &WorldV2, p: &ProcurementContract) -> bool {
+    !p.seller_is_player_corp
+        && p.status == ProcurementStatus::Active
+        && w.contracts
+            .tenders
+            .get(&p.id)
+            .is_some_and(|t| t.npc_anchor.delivery_days_per_ship as u64 > DAYS_PER_MONTH_V2)
+        && w.galaxy
+            .planets
+            .get(&w.polities[&p.buyer_polity].capital_planet_id)
+            .is_some_and(|pl| !pl.dev.firms.is_empty())
+}
+
+struct Plan {
+    lot: String,
+    account: AccountId,
+    months: i64,
+    cash: Milli,
+    missing: BTreeMap<String, Milli>,
+}
+
+fn plans(w: &WorldV2, id: &str) -> Vec<Plan> {
+    let mut result = Vec::new();
+    for p in w
+        .contracts
+        .procurements
+        .values()
+        .filter(|p| p.buyer_polity == id && physical(w, p))
+    {
+        let anchor = &w.contracts.tenders[&p.id].npc_anchor;
+        for (i, l) in p.lots.iter().enumerate() {
+            if !matches!(l.status, DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction) {
+                continue;
+            }
+            let due = p.deadline_day.saturating_sub(
+                (p.lots.len() - 1 - i) as u64 * anchor.delivery_days_per_ship as u64,
+            );
+            let months = due
+                .saturating_sub(w.clock.day)
+                .div_ceil(DAYS_PER_MONTH_V2)
+                .max(1) as i64;
+            let work = w
+                .ledger
+                .industry
+                .get(id)
+                .and_then(|b| b.lots.get(&l.lot_id))
+                .cloned()
+                .unwrap_or_default();
+            if work.stock.is_empty()
+                && super::buyers::stock_offer(w, id, &anchor.specs, l.unit_price).is_some()
+            {
+                continue;
+            }
+            let missing = anchor
+                .specs
+                .material_bom
+                .iter()
+                .filter_map(|(r, q)| {
+                    let n = *q - work.stock.get(r).copied().unwrap_or_default();
+                    (n > Milli::ZERO).then(|| (r.clone(), n))
+                })
+                .collect();
+            // The seller receives the full price at award. Materials already
+            // purchased for this lot may not consume its budget a second time.
+            let account = AccountId::NpcEco(p.seller_id.clone());
+            let cash = (l.unit_price - work.paid)
+                .max(Milli::ZERO)
+                .min(w.ledger.balance(&account));
+            result.push(Plan {
+                lot: l.lot_id.clone(),
+                account,
+                months,
+                cash,
+                missing,
+            });
+        }
+    }
+    result
+}
+
+pub(super) fn contract_demand(w: &WorldV2, id: &str) -> BTreeMap<String, (Milli, Milli)> {
+    let mut demand = BTreeMap::new();
+    for p in plans(w, id) {
+        if p.cash <= Milli::ZERO {
+            continue;
+        }
+        let total = p
+            .missing
+            .iter()
+            .map(|(r, q)| mul_milli(*q, domestic_price(w, id, r)).raw())
+            .sum::<i64>()
+            .max(1);
+        for (r, q) in p.missing {
+            let value = mul_milli(q, domestic_price(w, id, &r));
+            let share = Milli(
+                (value.raw() as i128 * p.cash.raw().min(total) as i128 / total as i128) as i64,
+            );
+            let pair = demand.entry(r).or_insert((Milli::ZERO, Milli::ZERO));
+            pair.0 += Milli(q.raw() / p.months);
+            pair.1 += share;
+        }
+    }
+    demand
+}
+
+pub(super) fn stage(
+    w: &mut WorldV2,
+    id: &str,
+    mut record: impl FnMut(&str, Milli, &FillSummary),
+) -> Result<(), CoreError> {
+    let dest = w.polities[id].capital_planet_id.clone();
+    for p in plans(w, id) {
+        let mut cash = p.cash;
+        let mut batch = Milli::ZERO;
+        for (r, q) in p.missing {
+            if cash <= Milli::ZERO {
+                break;
+            }
+            let request = Milli((q.raw() + p.months - 1) / p.months);
+            let fill = execute_domestic_fill(
+                w, id, &dest, &p.account, &r, request, cash, false, None, true,
+            )?;
+            record(&r, request, &fill);
+            if fill.qty_filled <= Milli::ZERO {
+                continue;
+            }
+            let lot = w
+                .ledger
+                .industry
+                .entry(id.into())
+                .or_default()
+                .lots
+                .entry(p.lot.clone())
+                .or_default();
+            *lot.stock.entry(r).or_default() += fill.qty_filled;
+            lot.paid += fill.total_spent;
+            cash -= fill.total_spent;
+            batch += fill.total_spent;
+        }
+        if batch > Milli::ZERO {
+            let book = w.ledger.industry.entry(id.into()).or_default();
+            book.batches += 1;
+            book.spent += batch;
+        }
+    }
+    Ok(())
+}

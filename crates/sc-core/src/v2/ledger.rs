@@ -41,6 +41,18 @@ pub struct ExternalFlowReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    /// Older saves held purchase funds in escrow until construction milestones.
+    #[serde(default)]
+    pub(super) orders_paid_upfront: bool,
+    #[serde(default)]
+    pub yard_batches: BTreeMap<String,(u64,Milli)>,
+    #[serde(default)]
+    pub industry: BTreeMap<String,super::industrial_orders::Book>,
+    #[serde(default)]
+    pub offers: BTreeMap<String, Milli>,
+    // Genesis is the only funding boundary. Old saves bind on first command/day.
+    #[serde(default)]
+    sealed_money: Option<Milli>,
     #[serde(default)]
     pub holdings:super::patrimony::Holdings,
     #[serde(default)]
@@ -78,6 +90,10 @@ impl Ledger {
         Self::default()
     }
 
+    pub(super) fn seal(&mut self) {
+        self.sealed_money.get_or_insert(self.cumulative_external_flow);
+    }
+
     pub fn balance(&self, acc: &AccountId) -> Milli {
         self.balances.get(acc).copied().unwrap_or(Milli::ZERO)
     }
@@ -102,6 +118,9 @@ impl Ledger {
         }
 
         let touches_external = matches!(from, AccountId::External) || matches!(to, AccountId::External);
+        if touches_external && self.sealed_money.is_some() {
+            return Err(CoreError::InvalidAction("开局结算完成，交易必须有内部付款方和收款方".into()));
+        }
         if touches_external && external_kind.is_none() {
             return Err(CoreError::InvalidAction(
                 "涉及 External 对冲户的交易必须声明白名单 ExternalTxKind".into(),
@@ -196,6 +215,9 @@ impl Ledger {
 
     /// Verify I1 (zero-sum), I2 (`M_internal == cumulative_external_flow`), and I3 (non-negative internals).
     pub fn verify_invariants(&self) -> Result<(), CoreError> {
+        if self.sealed_money.is_some_and(|initial| initial != self.cumulative_external_flow) {
+            return Err(CoreError::InvalidAction("内部货币总额已偏离开局余额".into()));
+        }
         let mut sum_all: i128 = 0;
         let mut sum_internal: i128 = 0;
         for (acc, &bal) in &self.balances {
@@ -556,6 +578,14 @@ mod tests {
         }
         ledger.verify_invariants().unwrap();
 
+        ledger.seal();
+        for kind in [ExternalTxKind::Genesis, ExternalTxKind::TradeGate, ExternalTxKind::WarBond, ExternalTxKind::BondService] {
+            for (from, to) in [(AccountId::External, accounts[0].clone()), (accounts[0].clone(), AccountId::External)] {
+                assert!(ledger.transfer(from, to, Milli(1), "closed", Some(kind.clone())).is_err());
+            }
+        }
+        assert_eq!(ledger.tx_count, 5);
+        ledger.verify_invariants().unwrap();
         // Reject unwhitelisted External transfer!
         assert!(ledger
             .transfer(AccountId::External, accounts[0].clone(), Milli::from_int(50), "bad", None)

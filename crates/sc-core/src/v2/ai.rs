@@ -203,25 +203,14 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                     world, &corp.id, &bp.id, None, Some("contract"),
                     JitProcurementChannel::AutoCheapest,
                 );
-                if !quote.valid || !quote.affordable || quote.hq_blockaded
-                    || quote.grand_total_cash_due > tender.spec.price_cap_per_ship {
-                    return false;
-                }
-                // Reserve one day each for award and start. Avoid relying on future
-                // restocks, advance payments or parallel access to a shared workshop.
-                let qty = tender.spec.quantity as i64;
-                let needed = quote.estimated_build_days as u64 * qty as u64 + 2;
-                if tender.spec.deadline_day.saturating_sub(world.clock.day) < needed
-                    || quote.grand_total_cash_due.raw() as i128 * qty as i128 > corp_cash.raw() as i128 {
-                    return false;
-                }
-                if qty == 1 {return true;}
-                let batch = quote.material_lines.iter().map(|l| {
-                    (l.resource_id.clone(), Milli(l.required_qty.raw().saturating_mul(qty)))
-                }).collect();
-                super::vic3_economy::jit_quote_materials_batch(
-                    world, &corp.id, &batch, JitProcurementChannel::AutoCheapest, None,
-                ).is_ok_and(|(lines, _, _)| lines.iter().all(|l|l.channel != "blocked"))
+                // The award funds the whole order. Allow time for material deliveries
+                // when the domestic contractor cannot deliver from current inventory.
+                let qty = tender.spec.quantity as u64;
+                let lead = if quote.can_stage { super::types::DAYS_PER_MONTH_V2 } else { 0 };
+                (quote.valid || quote.can_stage) && !quote.hq_blockaded
+                    && quote.grand_total_cash_due <= tender.spec.price_cap_per_ship
+                    && tender.spec.deadline_day.saturating_sub(world.clock.day)
+                        >= (quote.estimated_build_days as u64 + lead) * qty + 2
             })
             .min_by(|a, b| {
                 a.specs
@@ -311,70 +300,8 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
             .count() as u32;
         free_by_scale.insert(scale, berths.saturating_sub(busy));
     }
-    let mut budget_cash = corp_cash;
-
-    for ctr in world.contracts.procurements.values() {
-        if !ctr.seller_is_player_corp
-            || ctr.seller_id != corp.id
-            || ctr.status != ProcurementStatus::Active
-        {
-            continue;
-        }
-        let scale = ctr.hull_class.yard_scale();
-        let avail = free_by_scale.get(&scale).copied().unwrap_or(0);
-        if avail == 0 {
-            continue;
-        }
-        let bp = ctr
-            .blueprint_id
-            .as_ref()
-            .and_then(|id| corp.blueprints.get(id))
-            .or_else(|| {
-                corp.blueprints
-                    .values()
-                    .find(|b| b.hull_class == ctr.hull_class && b.specs.valid)
-            });
-        let Some(bp) = bp else {
-            continue;
-        };
-
-        for lot in &ctr.lots {
-            let cur_avail = free_by_scale.get(&scale).copied().unwrap_or(0);
-            if cur_avail == 0 {
-                break;
-            }
-            if lot.status != DeliveryLotStatus::Queued || lot.build_job_id.is_some() {
-                continue;
-            }
-            let quote = crate::v2::corp_industry::quote_ship_build_jit(
-                world,
-                &corp.id,
-                &bp.id,
-                Some(&ctr.id),
-                Some("contract"),
-                crate::v2::types::JitProcurementChannel::AutoCheapest,
-            );
-            if (quote.valid || quote.can_stage) && budget_cash >= quote.grand_total_cash_due {
-                budget_cash -= quote.grand_total_cash_due;
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::StartShipBuild {
-                        blueprint_id: bp.id.clone(),
-                        contract_id: Some(ctr.id.clone()),
-                        lot_id: Some(lot.lot_id.clone()),
-                        house_deal_id: None,
-                        deployment_mode: Some("contract".into()),
-                        hull_custom_name: None,
-                        procurement_channel: Some(crate::v2::types::JitProcurementChannel::AutoCheapest),
-                        max_quote_total: Some(quote.grand_total_cash_due.mul_bp(10_500)),
-                        expected_quote_hash: None,
-                    },
-                ));
-                *free_by_scale.entry(scale).or_insert(0) = cur_avail.saturating_sub(1);
-            }
-        }
-    }
-
+    // The yard schedules all signed contracts, regardless of who controls the seat.
+    let budget_cash = corp_cash;
     // 2b. Accept Survey Agency ship build offer if we have a free Small assembly berth!
     if let Some(offer) = world
         .survey_agencies
@@ -432,7 +359,9 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
 
     // A demonstration is not a binding quote. Neither bidder may bypass the
     // advertised ceiling, the mission range or the cash required for escrow.
-    let mut budget = world.ledger.balance(&AccountId::Polity(polity.id.clone())).raw() as i128;
+    let mut budget = (world.ledger.balance(&AccountId::Polity(polity.id.clone()))
+        - super::public_finance::reserve(world, polity)
+        - Milli(V2AiWeights::default().lord_treasury_floor_milli)).raw() as i128;
     for t in world.contracts.tenders.values() {
         if t.buyer_polity != polity.id || t.spec.deadline_day <= world.clock.day {
             continue;
@@ -506,7 +435,12 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
                 p.owner_polity.as_deref() == Some(polity.id.as_str())
                     && p.stage == ColonizationStage::Operational
             });
-            if owned && matches!(rec.governance, PlanetGovernance::Vacancy { .. }) {
+            let salary = sorted_cands[cand_idx].expected_salary;
+            let national_surplus = polity.last_monthly_tax_revenue - polity.last_monthly_expense;
+            let coverage = salary.raw() as i128 * 12;
+            if owned && matches!(rec.governance, PlanetGovernance::Vacancy { .. })
+                && (rec.last_tax_remitted >= salary || (national_surplus >= salary && budget >= coverage)) {
+                budget -= coverage;
                 cmds.push((
                     seat.clone(),
                     SeatCommand::AppointGovernor {
@@ -1078,11 +1012,16 @@ fn plan_corp_month(
     }
 
     // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth and ample working capital!
-    if small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200) {
+    let freight = super::haulers::wants_freighter(world, &corp.id);
+    let hull = if freight { HullClass::Freighter } else { HullClass::Corvette };
+    if !super::buyers::unsold(world, &corp.id, hull)
+        && !corp.shipyard_jobs.iter().any(|j| j.deployment_mode == "export" &&
+            corp.blueprints.get(&j.blueprint_id).is_some_and(|b|b.hull_class == hull))
+        && small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200) {
         if let Some(bp) = corp
             .blueprints
             .values()
-            .find(|b| b.hull_class == HullClass::Corvette && b.specs.valid)
+            .find(|b| b.hull_class == hull && b.specs.valid)
         {
             let q = crate::v2::corp_industry::quote_ship_build_jit(
                 world,
@@ -1094,7 +1033,7 @@ fn plan_corp_month(
             );
             // One export per idle small berth, up to the two starter berths per month.
             let ceiling = q.grand_total_cash_due.mul_bp(10_500);
-            for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
+            for _ in 0..small_berths.saturating_sub(small_busy).min(if freight {1} else {2}) {
                 if !(q.valid || q.can_stage) || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
                     break;
                 }
@@ -1308,7 +1247,8 @@ fn plan_polity_month(
         polity_id: polity.id.clone(),
     };
     let treasury = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-    let mut spendable = treasury.saturating_sub(Milli(weights.lord_treasury_floor_milli));
+    let floor = Milli(weights.lord_treasury_floor_milli) + super::public_finance::reserve(world,polity);
+    let mut spendable = (treasury - floor).max(Milli::ZERO);
     let is_rival = !polity.is_player_lord;
     let at_war = polity
         .diplomacy
@@ -1322,7 +1262,8 @@ fn plan_polity_month(
                 let seat_c = Seat::Corp { corp_id: world.player_corp_id.clone() };
                 let arrears = super::banking::view(world, &seat_c).map_or(Milli::ZERO, |v| v.overdue);
                 let need = (c.wages_payable + Milli::from_int(1_200)).max(Milli::from_int(1_500)) + arrears;
-                let branch = if treasury >= need && (c.wages_payable.raw() > 0 || arrears.raw() > 0) {
+                let branch = if spendable >= need && (c.wages_payable.raw() > 0 || arrears.raw() > 0) {
+                    spendable -= need;
                     1
                 } else {
                     2
@@ -1348,7 +1289,7 @@ fn plan_polity_month(
         .sum();
     let desired_buffer: i64 = if at_war { 160 } else { 80 };
     let crew_shortfall = (unfilled_crew + desired_buffer).saturating_sub(reserve_and_training);
-    if crew_shortfall > 0 && treasury >= Milli::from_int(200) {
+    if crew_shortfall > 0 && spendable >= Milli::from_int(200) {
         let reserved_bp: i64 = if polity.is_player_lord {
             world.charter.reserved_labor_bp as i64
         } else {
@@ -1397,6 +1338,9 @@ fn plan_polity_month(
             }
         }
         if let Some((pid, persons)) = best_draft {
+            let unit = super::military::TRAINING_COST_PER_PERSON_TRADE;
+            let persons = persons.min(spendable.raw() / (unit * 1_000));
+            spendable -= Milli::from_int(unit * persons);
             cmds.push((
                 seat.clone(),
                 SeatCommand::DraftAndTrainCrew {
@@ -1466,14 +1410,43 @@ fn plan_polity_month(
     }
     let current_plus_pending = small_warships + cap_warships + pending_tender_ships + pending_proc_ships;
 
-    if current_plus_pending < target_ships && pending_tender_ships == 0 {
-        if let Some(spec)=best_procurement(world,polity,spendable,target_ships-current_plus_pending){
-            spendable-=Milli(spec.price_cap_per_ship.raw()*spec.quantity as i64);
-            let mission = if reinforcement_hops(world,polity).is_some() { "紧急增援" }
-                else if at_war { "长期部署" } else { "本土巡防" };
-            cmds.push((seat.clone(),SeatCommand::PublishRfq{
-                title:format!("{} {mission} {:?} · 往返航程与服役成本评估",polity.name,spec.hull_class),spec
-            }));
+    // Price a complete batch for the fiscal plan. Actual awards still require
+    // full cash escrow and must fit the mission's route and delivery window.
+    let gap = target_ships.saturating_sub(current_plus_pending);
+    // Forecast one budget cycle from receipts less administration and fleet
+    // costs. Forecasts inform the choice of batch, never the escrow balance.
+    let savings = super::public_finance::monthly_savings(world, polity);
+    let months = world.rules_cfg.procurement_horizon_days.div_ceil(super::types::DAYS_PER_MONTH_V2 as u32);
+    // A bad month must not shrink the planning target to whatever single
+    // hull can be bought today. Keep a full formation in the forecast at
+    // today's viable unit price, even with zero current savings.
+    let formation = best_procurement(world, polity, spendable, gap)
+        .map_or(Milli::ZERO, |s| Milli(s.price_cap_per_ship.raw() * gap.min(3) as i64));
+    let forecast = formation.max(spendable + Milli(savings.raw().saturating_mul(months as i64)));
+    let preferred = best_procurement(world, polity, forecast, gap)
+        .or_else(|| best_procurement(world, polity, Milli(i64::MAX), 1.min(gap)));
+    let target_order = preferred.as_ref()
+        .map_or(Milli::ZERO, |s| Milli(s.price_cap_per_ship.raw() * s.quantity as i64));
+    if let Some(plan) = super::public_finance::payroll_plan(world,polity,floor,target_order) {
+        cmds.push((seat.clone(), plan));
+    }
+    if gap > 0 && pending_tender_ships == 0 {
+        let urgent = reinforcement_hops(world, polity).is_some();
+        if let Some(spec) = best_procurement(world, polity, spendable, gap) {
+            let total = Milli(spec.price_cap_per_ship.raw() * spec.quantity as i64);
+            // A smaller tranche of the preferred class, or a fully funded
+            // alternative batch, need not wait for the entire forecast.
+            let ready = preferred.as_ref().is_some_and(|plan|
+                spendable >= plan.price_cap_per_ship && (spec.hull_class != plan.hull_class || spec.quantity >= plan.quantity))
+                || spec.quantity as usize == gap.min(3);
+            if urgent || ready {
+                spendable -= total;
+                let mission = if urgent { "紧急增援" }
+                    else if at_war { "长期部署" } else { "本土巡防" };
+                cmds.push((seat.clone(),SeatCommand::PublishRfq{
+                    title:format!("{} {mission} {:?} · 往返航程与服役成本评估",polity.name,spec.hull_class),spec
+                }));
+            }
         }
     }
 
@@ -1570,8 +1543,21 @@ fn plan_polity_month(
         }
     }
 
+    let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &polity.id);
+    let owned_houses_count = world
+        .governance
+        .houses
+        .values()
+        .filter(|h| h.polity_id == polity.id)
+        .count();
+
     // 5. Colonize habitable unowned planets in owned systems.
-    if spendable >= Milli::from_int(350) {
+    let frontier = world.galaxy.planets.values().filter(|pl| pl.owner_polity.as_ref()==Some(&polity.id)
+        && pl.id != polity.capital_planet_id).count();
+    let available_governor = world.governance.candidates.iter().any(|c|
+        polity.last_monthly_tax_revenue > c.expected_salary + floor);
+    if spendable >= Milli::from_int(350)
+        && (frontier < 4 || available_governor) {
         let target_planet = world
             .galaxy
             .planets
@@ -1590,20 +1576,18 @@ fn plan_polity_month(
             })
             .map(|pl| pl.id.clone());
         if let Some(pid) = target_planet {
-            spendable = spendable.saturating_sub(Milli::from_int(350));
-            cmds.push((seat.clone(), SeatCommand::ColonizePlanet { planet_id: pid }));
+            let hops = super::military::find_system_route(world,&polity.capital_system_id,
+                &world.galaxy.planets[&pid].system_id,None)
+                .map_or(1,|path|path.len().saturating_sub(1) as u32);
+            let cost = Milli::from_int(350) + super::planetary::initial_colony_freight_cost(hops);
+            if spendable >= cost {
+                spendable -= cost;
+                cmds.push((seat.clone(), SeatCommand::ColonizePlanet { planet_id: pid }));
+            }
         }
     }
 
-    // 6. CK Governance: Obey brutal Domain Limit! Enfeoff or appoint governors on non-capital worlds.
-    let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &polity.id);
-    let owned_houses_count = world
-        .governance
-        .houses
-        .values()
-        .filter(|h| h.polity_id == polity.id)
-        .count();
-
+    // 6. Delegate frontier administration before committing recurring salaries.
     let mut enfeoffed_this_month = false;
     for (pid, rec) in &world.governance.planets {
         if *pid == polity.capital_planet_id {
@@ -1619,21 +1603,27 @@ fn plan_polity_month(
         }
         if matches!(rec.governance, PlanetGovernance::DirectRule) {
             let need_delegate = domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops;
+            // Start the local administration with up to one month's direct
+            // operating cost. Do not let a shortfall force a dearer governor.
+            // A grant is discretionary. When direct rule is running a deficit,
+            // an unfunded grant must not lock the state into paying that loss forever.
+            let grant = rec.last_admin_cost.max(Milli::from_int(1)).min(Milli::from_int(200))
+                .min(spendable.max(Milli::ZERO));
             if !enfeoffed_this_month
                 && need_delegate
                 && pl.population >= 200
                 && owned_houses_count < 4
-                && spendable >= Milli::from_int(250)
+                && (grant > Milli::ZERO || rec.last_admin_cost > rec.last_tax_remitted)
             {
                 enfeoffed_this_month = true;
-                spendable = spendable.saturating_sub(Milli::from_int(200));
+                spendable -= grant;
                 cmds.push((
                     seat.clone(),
                     SeatCommand::EnfeoffNoble {
                         planet_id: pid.clone(),
                         house_name: format!("{}领主府", pl.name),
                         due_bp: 4_000,
-                        seed_grant: Milli::from_int(200),
+                        seed_grant: grant,
                     },
                 ));
             } else if (domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_gov_min_hops)
@@ -1643,6 +1633,7 @@ fn plan_polity_month(
                     .governance
                     .candidates
                     .iter()
+                    .filter(|c| c.expected_salary <= rec.last_tax_remitted)
                     .max_by(|a, b| a.ability_bp.cmp(&b.ability_bp).then_with(|| b.id.cmp(&a.id)))
                 {
                     cmds.push((
@@ -1708,7 +1699,18 @@ fn plan_polity_month(
     }
 
     // 7. Victoria 3 Poll Tax & Tariff Matrix Tuning (only emit when desired policy changes!).
-    let desired_poll = if treasury < Milli(weights.lord_treasury_floor_milli / 2) {
+    let shortfall = (floor + target_order - treasury).max(Milli::ZERO);
+    let liquid = super::banking::surplus(world, &polity.id);
+    let need = shortfall.min(liquid);
+    let consumption = world.galaxy.planets.values()
+        .filter(|pl| pl.owner_polity.as_ref() == Some(&polity.id))
+        .map(|pl| pl.dev.economy.city_consumption_spend.raw()).sum::<i64>();
+    let surcharge = (need.raw() as i128 * 10_000 / (12 * consumption.max(1) as i128)).min(1500) as u16;
+    let city_rate = super::types::Vic3FiscalPolicy::default().city_consumption_tax_bp + surcharge;
+    if city_rate != polity.fiscal.city_consumption_tax_bp {
+        cmds.push((seat.clone(),SeatCommand::SetCityConsumptionTax {tax_bp:city_rate,planet_id:None}));
+    }
+    let desired_poll = if need > floor || treasury < Milli(weights.lord_treasury_floor_milli / 2) {
         PollTaxTier::High
     } else if treasury > Milli(weights.lord_treasury_floor_milli * 3) && !at_war {
         PollTaxTier::Low
@@ -2351,13 +2353,40 @@ mod tests {
     }
 
     #[test]
+    fn ai_keeps_operating_reserve_and_rejects_unfunded_governor() {
+        let mut w = make_ai_world();
+        let t = w.contracts.tenders.get_mut("rfq_1").unwrap();
+        t.created_day = w.clock.day - 4;
+        t.matching_deadline_day = w.clock.day - 1;
+        t.spec.deadline_day = w.clock.day + 90;
+        t.spec.price_cap_per_ship = Milli::from_int(1000);
+        t.npc_anchor.unit_price = Milli::from_int(1000);
+        let polity = w.polities.get_mut("emp_0").unwrap();
+        polity.last_monthly_expense = polity.last_monthly_tax_revenue;
+        let treasury = AccountId::Polity("emp_0".into());
+        let balance = w.ledger.balance(&treasury);
+        w.ledger.transfer(treasury, AccountId::Households("emp_0".into()),
+            balance - Milli::from_int(1100), "previous commitments", None).unwrap();
+        let commands = react_polity_daily(&w,&w.polities["emp_0"]);
+        assert!(!commands.iter().any(|(_, cmd)| matches!(cmd,
+            SeatCommand::AppointGovernor { .. } | SeatCommand::AwardRfq { .. })));
+    }
+
+    #[test]
     fn daily_and_monthly_parallel_ai_emit_valid_deterministic_commands() {
         let mut w = make_ai_world();
         // Set tender matching deadline to cover day 360.
         w.contracts.tenders.get_mut("rfq_1").unwrap().matching_deadline_day = w.clock.day + 3;
 
+        // Missing stock is compatible with an advance order only when there
+        // is time both for the delivery wave and for assembly.
+        let bids = |w: &WorldV2| react_daily(w).iter().any(|(_, c)|
+            matches!(c, SeatCommand::SubmitRfqQuote { .. }));
+        w.contracts.tenders.get_mut("rfq_1").unwrap().spec.deadline_day =
+            w.clock.day + crate::v2::types::DAYS_PER_MONTH_V2;
+        assert!(!bids(&w));
         w.contracts.tenders.get_mut("rfq_1").unwrap().spec.deadline_day = w.clock.day + 90;
-        assert!(!react_daily(&w).iter().any(|(_, c)|matches!(c, SeatCommand::SubmitRfqQuote { .. })));
+        assert!(bids(&w));
         for res in w.corps["corp_0"].blueprints["bp_corv"].specs.material_bom.keys() {
             use crate::v2::types::{ItemKey,LocationId};
             w.assets.add_stock(OwnerId::Market("emp_0".into()), LocationId::System("sys_0".into()),

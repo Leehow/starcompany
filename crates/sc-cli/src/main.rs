@@ -190,12 +190,10 @@ enum Commands {
         tuning_bp: u16,
     },
 
-    /// Pure-Rust live JIT ship build quote (`/api/v2/order.quote`, returns itemized live prices + binding `quote_hash`)
+    /// Read-only ship costs and raw material prices. Building automatically orders inputs.
     OrderQuote {
         #[arg(long)]
         blueprint: String,
-        #[arg(long, default_value = "auto_cheapest")]
-        channel: String,
         #[arg(long)]
         contract: Option<String>,
         #[arg(long, default_value = "export")]
@@ -1057,7 +1055,6 @@ async fn run() -> Result<(), String> {
 
         Commands::OrderQuote {
             blueprint,
-            channel,
             contract,
             deployment,
         } => {
@@ -1076,7 +1073,7 @@ async fn run() -> Result<(), String> {
                     "blueprint_id": blueprint,
                     "contract_id": contract,
                     "deployment_mode": deployment,
-                    "channel": channel,
+                    "channel": "auto_cheapest",
                 }),
             )
             .await?;
@@ -1084,17 +1081,20 @@ async fn run() -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
                 println!(
-                    "=== JIT ORDER QUOTE: {} ({}) | scale={} | hash={} ===",
+                    "=== 造船成本 {} ({}) | scale={} ===",
                     res["blueprint_name"].as_str().unwrap_or(blueprint),
                     res["hull_class"].as_str().unwrap_or("-"),
                     res["yard_scale"].as_str().unwrap_or("-"),
-                    res["quote_hash"].as_str().unwrap_or("-"),
                 );
                 println!(
-                    "  valid={} can_stage={} batch_due={:.3} affordable={} | cash_due={:.2} (materials={:.2} + workshop/oem={:.2}, net_tariff={:+.2}, concession_saved={:.2}) | avail={:.2}",
-                    res["valid"].as_bool().unwrap_or(false),
-                    res["can_stage"].as_bool().unwrap_or(false),
-                    res["batch_due"].as_f64().unwrap_or(0.0),
+                    "  {} affordable={} | 造船全款={:.3} (materials={:.3} + workshop/oem={:.3}, net_tariff={:+.3}, concession_saved={:.3}) | avail={:.3}",
+                    if res["can_stage"] == true {
+                        "可建造，自动锁价备料，分批到货，齐料开工"
+                    } else if res["valid"] == true {
+                        "可建造，自动采购"
+                    } else {
+                        "暂时无法建造"
+                    },
                     res["affordable"].as_bool().unwrap_or(false),
                     res["grand_total_cash_due"].as_f64().unwrap_or(0.0),
                     res["materials_total"].as_f64().unwrap_or(0.0),
@@ -1104,7 +1104,7 @@ async fn run() -> Result<(), String> {
                     res["corp_cash_available"].as_f64().unwrap_or(0.0),
                 );
                 println!(
-                    "  schedule: workshop_wait={}d + assembly={}d = total {}d | bottleneck={} | series_idx={} learning={}bp",
+                    "  齐料后工期 workshop_wait={}d + assembly={}d = total {}d | bottleneck={} | series_idx={} learning={}bp",
                     res["workshop_wait_days"].as_i64().unwrap_or(0),
                     res["assembly_days"].as_i64().unwrap_or(0),
                     res["estimated_build_days"].as_i64().unwrap_or(0),
@@ -1114,7 +1114,7 @@ async fn run() -> Result<(), String> {
                 );
                 if let Some(errs) = res["errors"].as_array().filter(|a| !a.is_empty()) {
                     for e in errs {
-                        println!("  [ERR] {}", e.as_str().unwrap_or("-"));
+                        println!("  [{}] {}", if res["can_stage"] == true { "待料" } else { "ERR" }, e.as_str().unwrap_or("-"));
                     }
                 }
                 if let Some(clines) = res["component_lines"].as_array() {
@@ -1133,15 +1133,14 @@ async fn run() -> Result<(), String> {
                     }
                 }
                 if let Some(mlines) = res["material_lines"].as_array() {
-                    println!("  Materials JIT ({}):", mlines.len());
+                    println!("  原料价格与用量 ({}):", mlines.len());
                     for l in mlines {
                         println!(
-                            "    {:<16} req={:.1} credit={:.1} order={:.1} ch={:<13} unit={:.2} sub={:.2} ({})",
+                            "    {:<16} req={:.3} credit={:.3} order={:.3} unit={:.3} sub={:.3} ({})",
                             l["resource_id"].as_str().unwrap_or("-"),
                             l["required_qty"].as_f64().unwrap_or(0.0),
                             l["concession_credit_qty"].as_f64().unwrap_or(0.0),
                             l["order_qty"].as_f64().unwrap_or(0.0),
-                            l["channel"].as_str().unwrap_or("-"),
                             l["unit_price"].as_f64().unwrap_or(0.0),
                             l["subtotal"].as_f64().unwrap_or(0.0),
                             l["note"].as_str().unwrap_or(""),
