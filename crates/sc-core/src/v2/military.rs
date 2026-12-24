@@ -2555,12 +2555,21 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             let idle_friendly_port =
                 in_friendly_sys && !is_blockaded && !is_in_transit && !in_combat;
             let can_market_resupply = (in_friendly_sys || has_supply_line) && !is_blockaded;
-            // A docked AI fleet may draw down stores but cannot spend the last
-            // emergency credits at market. Shortfalls still drain actual fuel
-            // and readiness. Transit, combat and human fleets are unaffected.
-            let protected_cash = if idle_friendly_port && owner_house.is_none()
-                && matches!(world.polities[pid].controller, super::types::ControllerKind::Ai { .. }) {
-                Milli(super::ai::V2AiWeights::default().lord_treasury_floor_milli)
+            // A docked AI fleet (or docked feudal Noble House home garrison) may draw down stores
+            // but cannot spend its civil-development / emergency floor at market while idle in friendly port.
+            // Shortfalls still drain actual fuel and readiness. Transit, combat and human fleets are unaffected.
+            // --- [gov-charter-dev] ---
+            let protected_cash = if idle_friendly_port {
+                if owner_house.is_some() {
+                    Milli::from_int(460)
+                } else if matches!(
+                    world.polities[pid].controller,
+                    super::types::ControllerKind::Ai { .. }
+                ) {
+                    Milli(super::ai::V2AiWeights::default().lord_treasury_floor_milli)
+                } else {
+                    Milli::ZERO
+                }
             } else {
                 Milli::ZERO
             };
@@ -2589,11 +2598,19 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 pid,
                 crate::v2::types::EmpireWonderKind::VictoryMonument,
             );
-            let resupply_planet_id = world
-                .polities
-                .get(pid)
-                .map(|p| p.capital_planet_id.clone())
-                .unwrap_or_default();
+            // --- [gov-charter-dev] ---
+            let resupply_planet_id = owner_house
+                .as_ref()
+                .and_then(|hid| world.governance.houses.get(hid))
+                .map(|h| h.planet_id.clone())
+                .filter(|pl_id| world.galaxy.planets.contains_key(pl_id))
+                .unwrap_or_else(|| {
+                    world
+                        .polities
+                        .get(pid)
+                        .map(|p| p.capital_planet_id.clone())
+                        .unwrap_or_default()
+                });
             let draw_or_procure = |world: &mut WorldV2,
                                    res: &str,
                                    need: Milli|

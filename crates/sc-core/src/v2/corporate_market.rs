@@ -1538,13 +1538,14 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     } else {
                         let cur = pl.dev.civic_projects.entry(cj.project).or_insert(0);
                         *cur = (*cur).max(cj.target_level);
+                        pl.infra_score_bp = (pl.infra_score_bp + 280).min(24_000);
                         completed_labels
                             .push(format!("{} Lv.{}", cj.project.zh_name(), cj.target_level));
                     }
                 }
                 pl.dev.civic_queue = next_civic;
 
-                // Keep legacy dev.queue advancing cleanly if any test queues districts/buildings
+                // Advance funded planetary district & specialized building construction queue
                 let mut next_q = Vec::new();
                 for mut job in pl.dev.queue.drain(..) {
                     if job.months_left > 1 {
@@ -1554,10 +1555,65 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         match job.target {
                             crate::v2::types::PlanetBuildTarget::District { district } => {
                                 *pl.dev.districts.entry(district).or_insert(0) += 1;
+                                pl.infra_score_bp = (pl.infra_score_bp + 160).min(24_000);
+                                let boost_sec = match district {
+                                    crate::v2::types::PlanetDistrictKind::Mining => {
+                                        pl.endowment.mineral_flow_cap += Milli::from_int(25);
+                                        Some(FirmSector::Mining)
+                                    }
+                                    crate::v2::types::PlanetDistrictKind::Energy => {
+                                        pl.endowment.energy_flow_cap += Milli::from_int(30);
+                                        Some(FirmSector::EnergyGrid)
+                                    }
+                                    crate::v2::types::PlanetDistrictKind::Agri => {
+                                        pl.endowment.agri_flow_cap += Milli::from_int(26);
+                                        Some(FirmSector::AgriFood)
+                                    }
+                                    crate::v2::types::PlanetDistrictKind::City => None,
+                                };
+                                if let Some(sec) = boost_sec {
+                                    if let Some(f) = pl.dev.firms.get_mut(&sec) {
+                                        let sp = continuous_sector_spec(sec);
+                                        f.installed_scale =
+                                            (f.installed_scale + Milli(350)).min(Milli::from_int(20));
+                                        f.capital_stock += Milli((sp.half_cap_per_scale * 350) / 1);
+                                        f.level = derived_display_level(f.installed_scale);
+                                    }
+                                }
                                 completed_labels.push(district.zh_name().to_string());
                             }
                             crate::v2::types::PlanetBuildTarget::Building { building } => {
                                 pl.dev.buildings.push(building);
+                                pl.infra_score_bp = (pl.infra_score_bp + 200).min(24_000);
+                                let boost_sec = match building {
+                                    crate::v2::types::PlanetBuildingKind::AlloyFoundry => {
+                                        Some(FirmSector::HeavyAlloy)
+                                    }
+                                    crate::v2::types::PlanetBuildingKind::ConsumerPlant => {
+                                        Some(FirmSector::LightConsumer)
+                                    }
+                                    crate::v2::types::PlanetBuildingKind::LuxuryAtelier => {
+                                        Some(FirmSector::LuxuryAtelier)
+                                    }
+                                    crate::v2::types::PlanetBuildingKind::HiTechFab => {
+                                        Some(FirmSector::HiTech)
+                                    }
+                                    crate::v2::types::PlanetBuildingKind::GasHarvester => {
+                                        pl.endowment.rare_gas_flow_cap += Milli::from_int(14);
+                                        Some(FirmSector::RareGas)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(sec) = boost_sec {
+                                    if let Some(f) = pl.dev.firms.get_mut(&sec) {
+                                        let sp = continuous_sector_spec(sec);
+                                        f.installed_scale =
+                                            (f.installed_scale + Milli(450)).min(Milli::from_int(20));
+                                        f.capital_stock += Milli(sp.half_cap_per_scale * 450);
+                                        f.efficiency_bp = (f.efficiency_bp + 250).min(24_000);
+                                        f.level = derived_display_level(f.installed_scale);
+                                    }
+                                }
                                 completed_labels.push(building.zh_name().to_string());
                             }
                         }
@@ -2827,9 +2883,20 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             shortage_tags.push("缺消费品".to_string());
         }
 
-        let housing_cap = (pl_snap.population * PERSONS_PER_POP)
-            .max(12_000)
-            + (pl_snap.dev.max_districts as i64) * 3_200;
+        let built_district_housing: i64 = pl_snap
+            .dev
+            .districts
+            .iter()
+            .map(|(&dk, &cnt)| {
+                (cnt as i64) * crate::v2::planetary::district_spec(dk).housing_persons
+            })
+            .sum();
+        let housing_cap = if built_district_housing > 0 {
+            built_district_housing + 8_000
+        } else {
+            (pl_snap.population * PERSONS_PER_POP).max(12_000)
+                + (pl_snap.dev.max_districts as i64) * 3_200
+        };
         let acad_lv = civic_project_level(&pl_snap.dev, ImperialProjectKind::ImperialAcademy) as u32;
         let infra_gain = if is_bootstrap { 0 } else { acad_lv * 120 };
 
@@ -2861,9 +2928,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         }
         let applied_pop_delta = if is_bootstrap { 0 } else { pop_delta };
 
-        let pull_score = (pl_snap.happiness_bp as i64)
+        let dev_scale_bp =
+            crate::v2::planetary::planet_governance_dev_scale_bp(world, &owner_polity, pid);
+        let raw_pull_score = ((pl_snap.happiness_bp as i64)
             + (housing_headroom / 20).clamp(0, 1_500)
-            - city_tax_bp * 2;
+            - city_tax_bp * 2)
+            .max(0);
+        let pull_score = mul_div_floor(raw_pull_score, dev_scale_bp, 10_000);
         if !is_bootstrap {
             polity_migration_pulls
                 .entry(owner_polity.clone())
@@ -3585,10 +3656,15 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                 let short = spec.outputs_per_scale.iter().any(|&(res, _)| {
                     super::mobilization::unmet(world, &pol_id, res) > Milli::ZERO
                 });
+                let dev_scale_bp =
+                    crate::v2::planetary::planet_governance_dev_scale_bp(world, &pol_id, pid);
                 let busy = f.last_utilization_bp >= 7_500 || (short && physical_use >= 7_500);
                 let grow_budget = if busy && margin > 0
                     && surplus.raw() > maint_budget.raw() + 80_000 {
-                    (surplus - maint_budget).mul_bp_floor(margin.min(3_500)).min(Milli::from_int(320))
+                    (surplus - maint_budget)
+                        .mul_bp_floor(margin.min(3_500))
+                        .min(Milli::from_int(320))
+                        .mul_bp_floor(dev_scale_bp)
                 } else {
                     Milli::ZERO
                 };
@@ -3598,7 +3674,8 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                 let expected = Milli(mul_div_floor(committed.receipts.raw(),
                     f.installed_scale.raw(), committed.installed)).mul_bp_floor(margin);
                 let target = Milli(mul_div_floor(extra_run, spec.half_cap_per_scale * 2, 1))
-                    .min(Milli::from_int(320));
+                    .min(Milli::from_int(320))
+                    .mul_bp_floor(dev_scale_bp);
                 let mut grow_budget = grow_budget;
                 let mut loan = Milli::ZERO;
                 if target > grow_budget && expected > Milli::ZERO {

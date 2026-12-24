@@ -146,6 +146,13 @@ pub struct ViewSystemSettleQuote {
     pub gov_max_eff_bp: u32,
     pub feudal_eff_bp: u32,
     pub noble_garrison_ships: u32,
+    // --- [gov-charter-dev] ---
+    #[serde(default)]
+    pub feudal_charter_fee_to_lord: Milli,
+    #[serde(default)]
+    pub feudal_noble_physical_cost: Milli,
+    #[serde(default)]
+    pub feudal_charter_fees_by_due_bp: BTreeMap<u16, Milli>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +294,17 @@ pub struct ViewPlanet {
     pub effective_sector_taxes_bp: BTreeMap<FirmSector, u16>,
     pub direct_rule_eff_bp: u32,
     pub direct_rule_admin_est: Milli,
+    // --- [gov-charter-dev] ---
+    #[serde(default)]
+    pub direct_rule_dev_eff_bp: u32,
+    #[serde(default)]
+    pub direct_rule_build_freight_bp: u32,
+    #[serde(default)]
+    pub direct_rule_approval_lag_months: u8,
+    #[serde(default)]
+    pub enfeoff_charter_fee_to_lord: Milli,
+    #[serde(default)]
+    pub enfeoff_charter_fees_by_due_bp: BTreeMap<u16, Milli>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1814,6 +1832,60 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     );
                     let show_planet_internals =
                         can_see_lord_private && pl.owner_polity.as_deref() == Some(viewer_polity_id);
+                    // --- [gov-charter-dev] ---
+                    let is_cap_planet = world
+                        .polities
+                        .get(owner_pid_str)
+                        .is_some_and(|pol| pol.capital_planet_id == pl.id);
+                    let eff_hops_for_dev = if is_cap_planet { 0 } else { p_hops };
+                    let p_direct_dev_eff = crate::v2::planetary::direct_rule_dev_efficiency_bp(
+                        eff_hops_for_dev,
+                        p_domain.over_domain as u32,
+                        p_domain.direct_limit as u32,
+                    ) as u32;
+                    let p_direct_freight_bp =
+                        crate::v2::planetary::direct_rule_build_freight_bp(eff_hops_for_dev) as u32;
+                    let p_direct_lag_months =
+                        crate::v2::planetary::direct_rule_remote_approval_lag_months(
+                            eff_hops_for_dev,
+                            p_domain.over_domain as u32,
+                            p_domain.direct_limit as u32,
+                        );
+                    let p_district_cnt: u32 =
+                        pl.dev.districts.values().map(|&c| u32::from(c)).sum();
+                    let can_preview_enfeoff = (show_planet_internals || is_system)
+                        && !is_cap_planet
+                        && pl.stage == ColonizationStage::Operational
+                        && gov_rec.map_or(true, |r| {
+                            matches!(
+                                r.governance,
+                                PlanetGovernance::DirectRule | PlanetGovernance::Vacancy { .. }
+                            )
+                        });
+                    let p_enfeoff_fee_default = if can_preview_enfeoff {
+                        crate::v2::governance::compute_operational_fief_charter_fee(
+                            p_district_cnt,
+                            crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP,
+                        )
+                    } else {
+                        Milli::ZERO
+                    };
+                    let p_enfeoff_fees_map: BTreeMap<u16, Milli> = if can_preview_enfeoff {
+                        (15u16..=70u16)
+                            .map(|pct| {
+                                let bp = pct * 100;
+                                (
+                                    bp,
+                                    crate::v2::governance::compute_operational_fief_charter_fee(
+                                        p_district_cnt,
+                                        bp,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    };
                     planets_view.push(ViewPlanet {
                         id: pl.id.clone(),
                         system_id: pl.system_id.clone(),
@@ -1910,6 +1982,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                             .collect(),
                         direct_rule_eff_bp: p_direct_eff,
                         direct_rule_admin_est: p_direct_admin,
+                        // --- [gov-charter-dev] ---
+                        direct_rule_dev_eff_bp: p_direct_dev_eff,
+                        direct_rule_build_freight_bp: p_direct_freight_bp,
+                        direct_rule_approval_lag_months: p_direct_lag_months,
+                        enfeoff_charter_fee_to_lord: p_enfeoff_fee_default,
+                        enfeoff_charter_fees_by_due_bp: p_enfeoff_fees_map,
                     });
                 }
             }
@@ -2030,6 +2108,23 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 ) as u32;
                 let feudal_eff_bp =
                     crate::v2::planetary::feudal_efficiency_bp(false, 0) as u32;
+                // --- [gov-charter-dev] ---
+                let feudal_charter_fee_to_lord =
+                    crate::v2::governance::compute_feudal_charter_fee(
+                        claim_cost,
+                        crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP,
+                    );
+                let feudal_noble_physical_cost = reclamation_cost + freight_cost;
+                let feudal_charter_fees_by_due_bp: BTreeMap<u16, Milli> = (15u16..=60u16)
+                    .step_by(5)
+                    .map(|pct| {
+                        let bp = pct * 100;
+                        (
+                            bp,
+                            crate::v2::governance::compute_feudal_charter_fee(claim_cost, bp),
+                        )
+                    })
+                    .collect();
                 ViewSystemSettleQuote {
                     can_settle,
                     target_planet_id: Some(tpl.id.clone()),
@@ -2045,6 +2140,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     gov_max_eff_bp,
                     feudal_eff_bp,
                     noble_garrison_ships: 4,
+                    feudal_charter_fee_to_lord,
+                    feudal_noble_physical_cost,
+                    feudal_charter_fees_by_due_bp,
                 }
             })
         } else {

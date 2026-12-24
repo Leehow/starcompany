@@ -624,6 +624,99 @@ pub fn direct_rule_admin_cost(
     Milli(final_raw.clamp(0, i64::MAX as i128) as i64)
 }
 
+/// Authoritative Direct-Rule development & administrative efficiency `E_bp` (`100..=10_000`):
+/// `floor(10_000 * 10_000 / (10_000 + 1_200 * d^2 + 15_000 * u / max(1, L)))`.
+/// At `d = 4, u = 0` => `3424 bp` (~34.2%).
+pub fn direct_rule_dev_efficiency_bp(hops: u32, over_domain: u32, domain_limit: u32) -> i64 {
+    let d = hops.min(16) as i128;
+    let u = over_domain as i128;
+    let l = domain_limit.max(1) as i128;
+    let denom = 10_000i128 + 1_200i128 * d * d + (15_000i128 * u) / l;
+    ((100_000_000i128 / denom.max(1)) as i64).clamp(100, 10_000)
+}
+
+/// Cross-hop central construction freight rate in basis points (`400 * d` bp = `4% * d`)
+/// charged on `DirectRule` central district/building/civic builds when `d > 0`.
+pub fn direct_rule_build_freight_bp(hops: u32) -> i64 {
+    if hops == 0 {
+        0
+    } else {
+        400i64 * (hops.min(12) as i64)
+    }
+}
+
+/// Remote bureaucratic approval lag in months added to central `DirectRule` construction (`d > 0`):
+/// `ceil(0.5 * d + 3 * u / max(1, L))`.
+pub fn direct_rule_remote_approval_lag_months(
+    hops: u32,
+    over_domain: u32,
+    domain_limit: u32,
+) -> u8 {
+    if hops == 0 {
+        return 0;
+    }
+    let l_raw = domain_limit.max(1) as u64;
+    let num = (hops as u64) * l_raw + 6 * (over_domain as u64);
+    num.div_ceil(2 * l_raw).min(36) as u8
+}
+
+/// Effective hop distance from `polity_id`'s capital for `planet_id` (`0` for the capital planet).
+pub fn planet_effective_hops_from_capital(
+    world: &WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+) -> u32 {
+    let Some(pol) = world.polities.get(polity_id) else {
+        return 0;
+    };
+    if pol.capital_planet_id == planet_id {
+        return 0;
+    }
+    if let Some(rec) = world.governance.planets.get(planet_id) {
+        return rec.effective_hops;
+    }
+    let Some(pl) = world.galaxy.planets.get(planet_id) else {
+        return 0;
+    };
+    if pl.system_id == pol.capital_system_id {
+        0
+    } else {
+        crate::v2::military::find_system_route(world, &pol.capital_system_id, &pl.system_id, None)
+            .map(|p| p.len().saturating_sub(1) as u32)
+            .unwrap_or(1)
+    }
+}
+
+/// Propensity multiplier (`2_500..=10_000 bp`) scaling local `DomesticFirm` expansion
+/// and civilian migration pull on `DirectRule` (and unstaffed `Vacancy`) worlds:
+/// `2_500 + (7_500 * E_bp) / 10_000` on `DirectRule`/`Vacancy`; `10_000` on `FeudalFief`/`AppointedGov`.
+pub fn planet_governance_dev_scale_bp(
+    world: &WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+) -> i64 {
+    let is_delegated = world.governance.planets.get(planet_id).is_some_and(|r| {
+        matches!(
+            r.governance,
+            PlanetGovernance::FeudalFief { .. } | PlanetGovernance::AppointedGov { .. }
+        )
+    });
+    if is_delegated {
+        return 10_000;
+    }
+    let hops = planet_effective_hops_from_capital(world, polity_id, planet_id);
+    let dom = compute_polity_domain_stats(world, polity_id);
+    if hops == 0 && dom.over_domain == 0 {
+        return 10_000;
+    }
+    let e_bp = direct_rule_dev_efficiency_bp(
+        hops,
+        dom.over_domain as u32,
+        dom.direct_limit as u32,
+    );
+    (2_500 + (7_500 * e_bp) / 10_000).clamp(2_500, 10_000)
+}
+
 /// Pure-Rust first-wave interstellar colony logistics & freight cost (scales with capital hops).
 pub fn initial_colony_freight_cost(hops: u32) -> Milli {
     Milli::from_int(80 + 70 * (hops.min(10) as i64))
@@ -848,7 +941,39 @@ fn queue_build_internal(
         }
     };
 
-    // Real SFC-conserving Ledger payment: payer -> Households(polity_id)
+    // Central DirectRule builds at `d > 0` incur real cross-hop freight (`400 * d` bp -> domestic carrier)
+    // and remote bureaucratic approval lag (`ceil(0.5 * d + 3 * u / L)` months).
+    let (freight_cost, lag_months, hops_used) = if matches!(payer, AccountId::Polity(_)) {
+        let hops = planet_effective_hops_from_capital(world, polity_id, planet_id);
+        if hops > 0 {
+            let dom = compute_polity_domain_stats(world, polity_id);
+            let f_cost = cost_milli.mul_bp_floor(direct_rule_build_freight_bp(hops));
+            let lag = direct_rule_remote_approval_lag_months(
+                hops,
+                dom.over_domain as u32,
+                dom.direct_limit as u32,
+            );
+            (f_cost, lag, hops)
+        } else {
+            (Milli::ZERO, 0, 0)
+        }
+    } else {
+        (Milli::ZERO, 0, 0)
+    };
+    let total_cost = cost_milli + freight_cost;
+    let total_months = months.saturating_add(lag_months);
+
+    let bal = world.ledger.balance(&payer);
+    if bal < total_cost {
+        return Err(CoreError::InvalidAction(format!(
+            "信用币余额不足：兴建「{label}」需 {}（含跨跳运费 {}），当前仅有 {}",
+            total_cost.raw() / 1000,
+            freight_cost.raw() / 1000,
+            bal.raw() / 1000
+        )));
+    }
+
+    // Real SFC-conserving Ledger payment: payer -> Households(polity_id) (+ cross-hop carrier freight)
     world.ledger.transfer(
         payer.clone(),
         AccountId::Households(polity_id.to_string()),
@@ -856,9 +981,18 @@ fn queue_build_internal(
         format!("行星建设 {p_name}：{label}"),
         None,
     )?;
+    if freight_cost.raw() > 0 {
+        world.ledger.transfer(
+            payer.clone(),
+            crate::v2::haulers::account(polity_id),
+            freight_cost,
+            format!("直辖跨跳工程调拨运费 {p_name}：{label} ({hops_used}跳)"),
+            None,
+        )?;
+    }
     if matches!(payer, AccountId::Polity(_)) {
         if let Some(p) = world.polities.get_mut(polity_id) {
-            p.last_monthly_expense += cost_milli;
+            p.last_monthly_expense += total_cost;
         }
     }
 
@@ -867,16 +1001,25 @@ fn queue_build_internal(
         pl.dev.queue.push(PlanetBuildJob {
             id: job_id,
             target,
-            months_left: months,
-            total_months: months,
-            cost_paid: cost_milli,
+            months_left: total_months,
+            total_months,
+            cost_paid: total_cost,
             funded_by,
         });
     }
 
+    let lag_note = if lag_months > 0 || freight_cost.raw() > 0 {
+        format!(
+            "，含跨跳运费 {}、远程审批延迟 +{} 月",
+            freight_cost.raw() / 1000,
+            lag_months
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "已在「{p_name}」动工兴建「{label}」（耗资 {}，预计 {months} 个月竣工）",
-        cost_milli.raw() / 1000
+        "已在「{p_name}」动工兴建「{label}」（耗资 {}{lag_note}，预计 {total_months} 个月竣工）",
+        total_cost.raw() / 1000
     ))
 }
 
@@ -1053,7 +1196,14 @@ pub fn invest_planet(
             ))
         }
         _ => {
-            // Direct-rule infrastructure boost
+            // Direct-rule infrastructure boost (effective public maintenance scaled by E_bp!)
+            let hops = planet_effective_hops_from_capital(world, polity_id, planet_id);
+            let dom = compute_polity_domain_stats(world, polity_id);
+            let e_bp = direct_rule_dev_efficiency_bp(
+                hops,
+                dom.over_domain as u32,
+                dom.direct_limit as u32,
+            );
             world.ledger.transfer(
                 AccountId::Polity(polity_id.to_string()),
                 AccountId::Households(polity_id.to_string()),
@@ -1062,15 +1212,18 @@ pub fn invest_planet(
                 None,
             )?;
             if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
-                let gain = ((amount.raw() / 1000) * 2).clamp(150, 1200) as u32;
+                let raw_gain = ((amount.raw() / 1000) * 2).clamp(150, 1200);
+                let gain = ((raw_gain * e_bp) / 10_000).max(25) as u32;
                 pl.infra_score_bp = (pl.infra_score_bp + gain).min(24_000);
             }
             if let Some(p) = world.polities.get_mut(polity_id) {
                 p.last_monthly_expense += amount;
             }
             Ok(format!(
-                "已向直辖星「{p_name}」投入基建经费 {}，基础设施评分显著提升",
-                amount.raw() / 1000
+                "已向直辖星「{p_name}」投入基建经费 {}（直辖行政效率 {}.{}%），基础设施评分提升",
+                amount.raw() / 1000,
+                e_bp / 100,
+                (e_bp % 100) / 10
             ))
         }
     }
@@ -1385,12 +1538,33 @@ fn queue_civic_project_internal(
         (pl.name.clone(), target_lv, cost)
     };
 
+    let (freight_cost, lag_months, hops_used) = if matches!(payer, AccountId::Polity(_)) {
+        let hops = planet_effective_hops_from_capital(world, polity_id, planet_id);
+        if hops > 0 {
+            let dom = compute_polity_domain_stats(world, polity_id);
+            let f_cost = cost_milli.mul_bp_floor(direct_rule_build_freight_bp(hops));
+            let lag = direct_rule_remote_approval_lag_months(
+                hops,
+                dom.over_domain as u32,
+                dom.direct_limit as u32,
+            );
+            (f_cost, lag, hops)
+        } else {
+            (Milli::ZERO, 0, 0)
+        }
+    } else {
+        (Milli::ZERO, 0, 0)
+    };
+    let total_cost = cost_milli + freight_cost;
+    let total_months = spec.build_months.saturating_add(lag_months);
+
     let bal = world.ledger.balance(&payer);
-    if bal.raw() < cost_milli.raw() {
+    if bal.raw() < total_cost.raw() {
         return Err(CoreError::InvalidAction(format!(
-            "信用币不足：修筑「{} Lv.{next_lv}」需 {}，当前仅有 {}",
+            "信用币不足：修筑「{} Lv.{next_lv}」需 {}（含跨跳运费 {}），当前仅有 {}",
             project.zh_name(),
-            cost_milli.raw() / 1000,
+            total_cost.raw() / 1000,
+            freight_cost.raw() / 1000,
             bal.raw() / 1000
         )));
     }
@@ -1456,9 +1630,21 @@ fn queue_civic_project_internal(
             }
         }
     }
+    if freight_cost.raw() > 0 {
+        world.ledger.transfer(
+            payer.clone(),
+            crate::v2::haulers::account(polity_id),
+            freight_cost,
+            format!(
+                "直辖跨跳公共基建调拨运费：{p_name}·{} Lv.{next_lv} ({hops_used}跳)",
+                project.zh_name()
+            ),
+            None,
+        )?;
+    }
     if matches!(payer, AccountId::Polity(_)) {
         if let Some(p) = world.polities.get_mut(polity_id) {
-            p.last_monthly_expense += cost_milli;
+            p.last_monthly_expense += total_cost;
         }
     }
     let job_id = world.ids.alloc("civic");
@@ -1467,18 +1653,26 @@ fn queue_civic_project_internal(
             id: job_id,
             project,
             target_level: next_lv,
-            months_left: spec.build_months,
-            total_months: spec.build_months,
-            cost_paid: cost_milli,
+            months_left: total_months,
+            total_months,
+            cost_paid: total_cost,
             funded_by,
         });
     }
 
+    let lag_note = if lag_months > 0 || freight_cost.raw() > 0 {
+        format!(
+            "，含跨跳运费 {}、远程审批延迟 +{} 月",
+            freight_cost.raw() / 1000,
+            lag_months
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "已出资 {} 信用币在「{p_name}」兴建「{} Lv.{next_lv}」（国内企业承建，预计 {} 个月竣工）",
-        cost_milli.raw() / 1000,
+        "已出资 {} 信用币在「{p_name}」兴建「{} Lv.{next_lv}」（国内企业承建{lag_note}，预计 {total_months} 个月竣工）",
+        total_cost.raw() / 1000,
         project.zh_name(),
-        spec.build_months
     ))
 }
 
@@ -1623,14 +1817,203 @@ pub fn settle_planetary_economy_month(world: &mut WorldV2) -> Result<Vec<String>
     crate::v2::corporate_market::settle_competitive_corporate_month(world)
 }
 
-// ============================= Autonomous Noble House AI & Governor AI =============================
+// ============================= Unified Local Autonomous DevelopmentPlanner =============================
 
-fn choose_noble_civic_project(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalPlannerOutcome {
+    pub maintenance_spent: Milli,
+    pub districts_queued: u32,
+    pub buildings_queued: u32,
+    pub civic_queued: u32,
+    pub firms_subsidized: u32,
+    pub governor_kickback_skimmed: Milli,
+    pub total_productive_spent: Milli,
+    pub action_logs: Vec<String>,
+}
+
+fn count_planned_or_built_district(dev: &PlanetDevelopment, kind: PlanetDistrictKind) -> i64 {
+    let built = dev.districts.get(&kind).copied().unwrap_or(0) as i64;
+    let queued = dev
+        .queue
+        .iter()
+        .filter(|j| j.target == PlanetBuildTarget::District { district: kind })
+        .count() as i64;
+    built + queued
+}
+
+fn has_planned_or_built_building(dev: &PlanetDevelopment, kind: PlanetBuildingKind) -> bool {
+    count_building(dev, kind) > 0
+        || dev
+            .queue
+            .iter()
+            .any(|j| j.target == PlanetBuildTarget::Building { building: kind })
+}
+
+fn choose_autonomous_district(
+    world: &WorldV2,
+    polity_id: &str,
     planet: &PlanetNode,
-    loyal: bool,
-    cash_milli: Milli,
-) -> Option<ImperialProjectKind> {
-    let cash = cash_milli.raw() / 1000;
+) -> PlanetDistrictKind {
+    let built_housing: i64 = PlanetDistrictKind::ALL
+        .iter()
+        .map(|&dk| {
+            count_planned_or_built_district(&planet.dev, dk) * district_spec(dk).housing_persons
+        })
+        .sum();
+    let pop_persons = planet.population.max(0) * crate::v2::types::PERSONS_PER_POP;
+    let city_cnt = count_planned_or_built_district(&planet.dev, PlanetDistrictKind::City);
+    let mining_cnt = count_planned_or_built_district(&planet.dev, PlanetDistrictKind::Mining);
+    let energy_cnt = count_planned_or_built_district(&planet.dev, PlanetDistrictKind::Energy);
+    let agri_cnt = count_planned_or_built_district(&planet.dev, PlanetDistrictKind::Agri);
+    let total_used = used_districts(&planet.dev) as i64;
+
+    // 1. Acute housing squeeze or building-slot unlock need
+    if pop_persons + 3_500 >= built_housing
+        || (total_used >= 6
+            && used_building_slots(&planet.dev) >= max_building_slots(&planet.dev)
+            && city_cnt < 6)
+    {
+        return PlanetDistrictKind::City;
+    }
+    // 2. Acute local energy / food deficit
+    if planet.dev.economy.net_energy.raw() < -2_000
+        || planet
+            .dev
+            .economy
+            .shortage_tags
+            .iter()
+            .any(|t| t.contains("电"))
+    {
+        return PlanetDistrictKind::Energy;
+    }
+    if planet.dev.economy.net_food.raw() < -2_000
+        || planet
+            .dev
+            .economy
+            .shortage_tags
+            .iter()
+            .any(|t| t.contains("粮"))
+    {
+        return PlanetDistrictKind::Agri;
+    }
+
+    // 3. Comparative advantage from deposits, surface yield grades, focus & market prices
+    let mut min_deps = 0i64;
+    let mut en_deps = 0i64;
+    let mut food_deps = 0i64;
+    for did in &planet.deposits {
+        if let Some(dep) = world.galaxy.deposits.get(did) {
+            match dep.resource_id.as_str() {
+                "minerals" => min_deps += 1,
+                "energy" => en_deps += 1,
+                "food" => food_deps += 1,
+                _ => {}
+            }
+        }
+    }
+    let price_prem = |res: &str| -> i64 {
+        let cur = vic3_economy::domestic_price(world, polity_id, res).raw();
+        let base = vic3_economy::default_base_price(res).raw().max(1);
+        (((cur - base) * 10_000) / base) / 2
+    };
+
+    let min_score = (planet.endowment.mineral_grade_bp as i64)
+        + min_deps * 450
+        + price_prem("minerals")
+        + if matches!(
+            planet.dev.focus,
+            PlanetDevFocus::Extraction | PlanetDevFocus::Industry
+        ) {
+            1_600
+        } else {
+            0
+        }
+        - mining_cnt * 900;
+    let en_score = (planet.endowment.energy_grade_bp as i64)
+        + en_deps * 450
+        + price_prem("energy")
+        + if planet.dev.focus == PlanetDevFocus::Extraction {
+            1_400
+        } else {
+            0
+        }
+        - energy_cnt * 900;
+    let agri_score = (planet.endowment.agri_grade_bp as i64)
+        + food_deps * 450
+        + price_prem("food")
+        + if planet.dev.focus == PlanetDevFocus::Civic {
+            1_200
+        } else {
+            0
+        }
+        - agri_cnt * 950;
+    let city_score = 10_100
+        + if pop_persons + 7_500 >= built_housing {
+            2_400
+        } else {
+            0
+        }
+        + if city_cnt * 4 < total_used { 1_500 } else { 0 }
+        + if matches!(
+            planet.dev.focus,
+            PlanetDevFocus::Civic | PlanetDevFocus::Industry
+        ) {
+            1_300
+        } else {
+            0
+        }
+        - city_cnt * 850;
+
+    let candidates = [
+        (min_score, PlanetDistrictKind::Mining),
+        (en_score, PlanetDistrictKind::Energy),
+        (agri_score, PlanetDistrictKind::Agri),
+        (city_score, PlanetDistrictKind::City),
+    ];
+    candidates
+        .into_iter()
+        .max_by_key(|(sc, _)| *sc)
+        .map(|(_, dk)| dk)
+        .unwrap_or(PlanetDistrictKind::City)
+}
+
+fn choose_autonomous_industrial_building(
+    world: &WorldV2,
+    planet: &PlanetNode,
+) -> Option<PlanetBuildingKind> {
+    if used_building_slots(&planet.dev) >= max_building_slots(&planet.dev) {
+        return None;
+    }
+    let has_gas_dep = planet.deposits.iter().any(|did| {
+        world
+            .galaxy
+            .deposits
+            .get(did)
+            .is_some_and(|d| d.resource_id == "rare_gas")
+    }) || planet.endowment.rare_gas_grade_bp >= 10_800;
+    if has_gas_dep && !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::GasHarvester) {
+        return Some(PlanetBuildingKind::GasHarvester);
+    }
+    if !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::AlloyFoundry) {
+        return Some(PlanetBuildingKind::AlloyFoundry);
+    }
+    if !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::ConsumerPlant) {
+        return Some(PlanetBuildingKind::ConsumerPlant);
+    }
+    if used_districts(&planet.dev) >= 8
+        && !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::HiTechFab)
+    {
+        return Some(PlanetBuildingKind::HiTechFab);
+    }
+    if used_districts(&planet.dev) >= 10
+        && !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::LuxuryAtelier)
+    {
+        return Some(PlanetBuildingKind::LuxuryAtelier);
+    }
+    None
+}
+
+fn choose_local_civic_project(planet: &PlanetNode, loyal: bool) -> Option<(ImperialProjectKind, Milli)> {
     let order: &[ImperialProjectKind] = if !loyal {
         &[
             ImperialProjectKind::PlanetaryFortress,
@@ -1639,51 +2022,360 @@ fn choose_noble_civic_project(
     } else {
         match planet.dev.focus {
             PlanetDevFocus::Industry => &[
-                ImperialProjectKind::PlanetaryLogisticsGrid,
                 ImperialProjectKind::OrbitalTradeHub,
+                ImperialProjectKind::PlanetaryLogisticsGrid,
                 ImperialProjectKind::ImperialAcademy,
+                ImperialProjectKind::AdminSpire,
             ],
             PlanetDevFocus::Civic => &[
-                ImperialProjectKind::ImperialAcademy,
                 ImperialProjectKind::OrbitalTradeHub,
+                ImperialProjectKind::ImperialAcademy,
                 ImperialProjectKind::PlanetaryLogisticsGrid,
+                ImperialProjectKind::AdminSpire,
             ],
             PlanetDevFocus::Fortress => &[
                 ImperialProjectKind::PlanetaryFortress,
+                ImperialProjectKind::OrbitalTradeHub,
                 ImperialProjectKind::PlanetaryLogisticsGrid,
             ],
             _ => &[
-                ImperialProjectKind::PlanetaryLogisticsGrid,
                 ImperialProjectKind::OrbitalTradeHub,
-                ImperialProjectKind::ImperialAcademy,
+                ImperialProjectKind::PlanetaryLogisticsGrid,
                 ImperialProjectKind::AdminSpire,
+                ImperialProjectKind::ImperialAcademy,
             ],
         }
     };
     for &proj in order {
         let sp = imperial_project_spec(proj);
         let cur = civic_project_level(&planet.dev, proj);
-        if cur < sp.max_level {
-            let mult_bp = 10_000i64 + (cur as i64) * 3_500;
-            let cost = (sp.cost_trade * mult_bp) / 10_000;
-            if cash >= cost + 120 {
-                return Some(proj);
-            }
+        let queued = planet
+            .dev
+            .civic_queue
+            .iter()
+            .filter(|j| j.project == proj)
+            .count() as u8;
+        let next_lv = cur.saturating_add(queued).saturating_add(1);
+        if next_lv <= sp.max_level {
+            let mult_bp = 10_000i64 + ((next_lv as i64 - 1) * 3_500);
+            let cost = Milli::from_int(sp.cost_trade).mul_bp(mult_bp);
+            return Some((proj, cost));
         }
     }
     None
 }
 
-/// Monthly Autonomous Vassal & Governor Fiscal AI:
-/// - Hereditary Noble Houses tune local corporate sector taxes, subsidize struggling local firms,
-///   and commission planetary civic infrastructure from `AccountId::NobleHouse`.
-/// - Appointed Governors either invest honestly in `AdminSpire`/`OrbitalTradeHub` with balanced corporate taxes
-///   OR hike local corporate/city taxes to 30%+ while skimming revenue into `AccountId::GovernorEstate`!
+/// Shared monthly autonomous `DevelopmentPlanner` used identically by BOTH `FeudalFief`
+/// (`AccountId::NobleHouse(hid)`) and `AppointedGov` (`AccountId::LocalAdmin(pid)`):
+/// 1. Keep working maintenance reserve & fund public infra repair if below baseline;
+/// 2. Autonomously expand planetary `districts` (`4/12` -> `max_districts`) + unlocked industrial buildings;
+/// 3. Queue civic / starport infrastructure (`OrbitalTradeHub`, `PlanetaryLogisticsGrid`, `AdminSpire`, etc.);
+/// 4. Subsidize bottleneck `DomesticFirm` expansion.
+///
+/// Zero double-multiplication by `local_retention_bp`: `local_retention_bp` naturally governs
+/// `LocalAdmin` cash inflow, while greedy governors skim an auditable procurement kickback into
+/// `AccountId::GovernorEstate(gov_id)` rather than freezing construction.
+pub fn run_local_development_planner(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    fund_account: AccountId,
+    ruler_label: &str,
+    loyal: bool,
+    kickback_gov: Option<(&str, i64)>,
+) -> Result<LocalPlannerOutcome, CoreError> {
+    let mut out = LocalPlannerOutcome::default();
+    let Some(pl0) = world.galaxy.planets.get(planet_id).cloned() else {
+        return Ok(out);
+    };
+    if pl0.stage != ColonizationStage::Operational
+        || pl0.owner_polity.as_deref() != Some(polity_id)
+    {
+        return Ok(out);
+    }
+    let is_cap = world
+        .polities
+        .get(polity_id)
+        .is_some_and(|p| p.capital_planet_id == planet_id);
+    crate::v2::corporate_market::ensure_planet_firms_funded(
+        world, polity_id, planet_id, is_cap, false,
+    )?;
+
+    let now_month = world.clock.month_index() as u64;
+    let shield_on = pl0.dev.industry_policy.anti_takeover_until_month > now_month;
+    let working_reserve = if !loyal {
+        Milli::from_int(260)
+    } else {
+        Milli::from_int(55)
+    } + if shield_on {
+        Milli::from_int(35)
+    } else {
+        Milli::ZERO
+    };
+
+    let kickback_for = |cost: Milli| -> (Milli, Milli) {
+        if let Some((_, kb_bp)) = kickback_gov {
+            if kb_bp > 0 {
+                let kb = cost.mul_bp_floor(kb_bp);
+                return (cost + kb, kb);
+            }
+        }
+        (cost, Milli::ZERO)
+    };
+    let settle_kickback =
+        |w: &mut WorldV2, acct: &AccountId, kb: Milli, out_ref: &mut LocalPlannerOutcome| -> Result<(), CoreError> {
+            if kb.raw() > 0 {
+                if let Some((gid, _)) = kickback_gov {
+                    let actual_kb = kb.min(w.ledger.balance(acct));
+                    if actual_kb.raw() > 0 {
+                        w.ledger.transfer(
+                            acct.clone(),
+                            AccountId::GovernorEstate(gid.to_string()),
+                            actual_kb,
+                            format!("总督工程发包暗扣 ({planet_id})"),
+                            None,
+                        )?;
+                        if let Some(g) = w.governance.governors.get_mut(gid) {
+                            g.last_month_skim += actual_kb;
+                            g.cumulative_skim += actual_kb;
+                        }
+                        out_ref.governor_kickback_skimmed += actual_kb;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    // Priority ①: Keep working maintenance reserve & fund public infra repair when below baseline (10_000 bp)
+    if pl0.infra_score_bp < 10_000 {
+        let avail = (world.ledger.balance(&fund_account) - working_reserve).max(Milli::ZERO);
+        if avail >= Milli::from_int(25) {
+            let maint = avail.min(Milli::from_int(40));
+            world.ledger.transfer(
+                fund_account.clone(),
+                AccountId::Households(polity_id.to_string()),
+                maint,
+                format!("地方公共设施维护 ({})", pl0.name),
+                None,
+            )?;
+            if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
+                let gain = ((maint.raw() / 500) as u32).max(20);
+                pl.infra_score_bp = (pl.infra_score_bp + gain).min(10_000);
+            }
+            out.maintenance_spent += maint;
+            out.total_productive_spent += maint;
+        }
+    }
+
+    // Priority ②: Autonomously expand planetary `districts` (`4/12` -> `max_districts`) + industrial buildings
+    loop {
+        let Some(pl_cur) = world.galaxy.planets.get(planet_id).cloned() else {
+            break;
+        };
+        if pl_cur.dev.queue.len() >= 2 {
+            break;
+        }
+        let u_dist = used_districts(&pl_cur.dev);
+        let want_building = (u_dist >= pl_cur.dev.max_districts
+            || (u_dist >= 7 && pl_cur.dev.buildings.len() * 3 + 5 <= u_dist as usize))
+            && choose_autonomous_industrial_building(world, &pl_cur).is_some();
+
+        if want_building {
+            let Some(bkind) = choose_autonomous_industrial_building(world, &pl_cur) else {
+                break;
+            };
+            let bcost = Milli::from_int(building_spec(bkind).cost_trade);
+            let (need_tot, kb) = kickback_for(bcost);
+            let avail = (world.ledger.balance(&fund_account) - working_reserve).max(Milli::ZERO);
+            if avail < need_tot {
+                break;
+            }
+            if queue_build_internal(
+                world,
+                polity_id,
+                planet_id,
+                PlanetBuildTarget::Building { building: bkind },
+                fund_account.clone(),
+                ruler_label.to_string(),
+            )
+            .is_ok()
+            {
+                settle_kickback(world, &fund_account, kb, &mut out)?;
+                out.buildings_queued += 1;
+                out.total_productive_spent += bcost;
+                out.action_logs.push(format!(
+                    "🏗 {ruler_label}自主扩建「{}」（{}）",
+                    bkind.zh_name(),
+                    pl_cur.name
+                ));
+                continue;
+            }
+            break;
+        }
+
+        if u_dist < pl_cur.dev.max_districts {
+            let dkind = choose_autonomous_district(world, polity_id, &pl_cur);
+            let dcost = Milli::from_int(district_spec(dkind).cost_trade);
+            let (need_tot, kb) = kickback_for(dcost);
+            let avail = (world.ledger.balance(&fund_account) - working_reserve).max(Milli::ZERO);
+            if avail < need_tot {
+                break;
+            }
+            if queue_build_internal(
+                world,
+                polity_id,
+                planet_id,
+                PlanetBuildTarget::District { district: dkind },
+                fund_account.clone(),
+                ruler_label.to_string(),
+            )
+            .is_ok()
+            {
+                settle_kickback(world, &fund_account, kb, &mut out)?;
+                out.districts_queued += 1;
+                out.total_productive_spent += dcost;
+                out.action_logs.push(format!(
+                    "🏙 {ruler_label}自主扩建城区「{}」({}/{} · {})",
+                    dkind.zh_name(),
+                    u_dist + 1,
+                    pl_cur.dev.max_districts,
+                    pl_cur.name
+                ));
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Strict Priority ② guard: while districts are still below `max_districts` and `queue` is empty,
+    // keep saving for the next district rather than draining the fund on lower-priority items!
+    let Some(pl_mid) = world.galaxy.planets.get(planet_id).cloned() else {
+        return Ok(out);
+    };
+    if used_districts(&pl_mid.dev) < pl_mid.dev.max_districts && pl_mid.dev.queue.is_empty() {
+        return Ok(out);
+    }
+
+    // Priority ③: Queue civic / starport infrastructure (`OrbitalTradeHub`, `PlanetaryLogisticsGrid`, `AdminSpire`, etc.)
+    if pl_mid.dev.civic_queue.is_empty() {
+        if let Some((proj, ccost)) = choose_local_civic_project(&pl_mid, loyal) {
+            let (need_tot, kb) = kickback_for(ccost);
+            let next_dist_buf = if used_districts(&pl_mid.dev) < pl_mid.dev.max_districts {
+                Milli::from_int(90)
+            } else {
+                Milli::ZERO
+            };
+            let avail = (world.ledger.balance(&fund_account) - working_reserve - next_dist_buf)
+                .max(Milli::ZERO);
+            if avail >= need_tot
+                && queue_civic_project_internal(
+                    world,
+                    polity_id,
+                    planet_id,
+                    proj,
+                    fund_account.clone(),
+                    ruler_label.to_string(),
+                )
+                .is_ok()
+            {
+                settle_kickback(world, &fund_account, kb, &mut out)?;
+                out.civic_queued += 1;
+                out.total_productive_spent += ccost;
+                out.action_logs.push(format!(
+                    "⚓ {ruler_label}出资兴建「{}」（{}）",
+                    proj.zh_name(),
+                    pl_mid.name
+                ));
+            }
+        }
+    }
+
+    // Priority ④: Subsidize bottleneck / struggling local `DomesticFirm` expansion
+    // (Strict Priority ③ guard: if `civic_queue` is empty and an unbuilt civic/starport project exists,
+    // reserve that project's cost first so 140 Cr subsidies never starve 280..380 Cr starport builds!)
+    if loyal {
+        let Some(pl_after) = world.galaxy.planets.get(planet_id).cloned() else {
+            return Ok(out);
+        };
+        let pending_civic_reserve = if pl_after.dev.civic_queue.is_empty() {
+            choose_local_civic_project(&pl_after, loyal)
+                .map(|(_, ccost)| kickback_for(ccost).0)
+                .unwrap_or(Milli::ZERO)
+        } else {
+            Milli::ZERO
+        };
+        let sub_amt = Milli::from_int(140);
+        let (need_tot, kb) = kickback_for(sub_amt);
+        let next_dist_buf = if used_districts(&pl_after.dev) < pl_after.dev.max_districts {
+            Milli::from_int(180)
+        } else {
+            Milli::from_int(60)
+        };
+        let avail = (world.ledger.balance(&fund_account)
+            - working_reserve
+            - next_dist_buf
+            - pending_civic_reserve)
+            .max(Milli::ZERO);
+        if avail >= need_tot {
+            let bottleneck = pl_after
+                .dev
+                .firms
+                .values()
+                .filter(|f| {
+                    f.subsidy_buff_months == 0
+                        && (f.distress_months >= 1
+                            || f.last_utilization_bp >= 8_000
+                            || f.last_net_profit.raw() < 25_000
+                            || f.level <= 1)
+                })
+                .min_by_key(|f| {
+                    let prio = if f.distress_months >= 1 {
+                        0
+                    } else if f.last_utilization_bp >= 8_000 {
+                        1
+                    } else {
+                        2
+                    };
+                    (prio, f.installed_scale.raw(), f.cash.raw())
+                })
+                .map(|f| (f.sector, f.name.clone()));
+            if let Some((sec, fname)) = bottleneck {
+                if subsidize_firm_from(
+                    world,
+                    polity_id,
+                    planet_id,
+                    sec,
+                    sub_amt,
+                    fund_account.clone(),
+                )
+                .is_ok()
+                {
+                    settle_kickback(world, &fund_account, kb, &mut out)?;
+                    out.firms_subsidized += 1;
+                    out.total_productive_spent += sub_amt;
+                    out.action_logs.push(format!(
+                        "🏭 {ruler_label}扶持瓶颈企业：注资 140 信用币助「{fname}」扩产（{}）",
+                        pl_after.name
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Monthly Autonomous Vassal & Governor Fiscal & Construction AI:
+/// - Both `FeudalFief` (`AccountId::NobleHouse`) and `AppointedGov` (`AccountId::LocalAdmin`)
+///   execute the exact same `run_local_development_planner` (expanding districts `4/12 -> 12/12+`,
+///   starports/civic projects, and firm subsidies from real local cash).
+/// - Greedy governors no longer halt all construction at high retention; instead they levy higher
+///   taxes and skim an auditable procurement kickback (`LocalAdmin -> GovernorEstate`) on each build!
 pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut logs = Vec::new();
     let now_month = world.clock.month_index();
 
-    // 1. Noble House Fiscal & Infrastructure AI (deterministic sorted HouseId order)
+    // 1. Noble House Fiscal & Autonomous DevelopmentPlanner AI (deterministic sorted HouseId order)
     let house_ids: Vec<String> = world.governance.houses.keys().cloned().collect();
     for hid in house_ids {
         let Some(house) = world.governance.houses.get(&hid).cloned() else {
@@ -1708,10 +2400,10 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             pl.tax.use_empire_default = false;
             pl.tax.city_consumption_tax_bp = if !loyal {
                 1_800
-            } else if cash.raw() > 500_000 {
-                800
+            } else if cash.raw() > 600_000 {
+                850
             } else {
-                1_100
+                1_050
             };
             pl.tax.poll_tax_tier = if !loyal {
                 PollTaxTier::High
@@ -1760,7 +2452,8 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             cur_barrier.min(400)
         };
         let next_pref = if want_protect { 2_500 } else { 1_000 };
-        let shield_on = (distressed_sec.is_some() || !loyal) && cash.raw() >= 180_000;
+        let truly_distressed = planet.dev.firms.values().any(|f| f.distress_months >= 2);
+        let shield_on = (truly_distressed || !loyal) && cash.raw() >= 1_200_000;
         let _ = crate::v2::corporate_market::set_local_industry_policy(
             world,
             &house.polity_id,
@@ -1772,83 +2465,38 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             true,
         );
 
-        // Priority 1: Loyal Noble subsidizes a struggling/low-cash key firm on its fief!
-        let mut acted = false;
-        if loyal && cash.raw() >= 300_000 {
-            let weak_sector = planet
-                .dev
-                .firms
-                .values()
-                .filter(|f| {
-                    f.subsidy_buff_months == 0
-                        && (f.last_net_profit.raw() < 30_000 || f.level <= 1)
-                })
-                .min_by_key(|f| (f.level, f.cash.raw()))
-                .map(|f| (f.sector, f.name.clone()));
-            if let Some((sec, fname)) = weak_sector {
-                if subsidize_firm_from(
-                    world,
-                    &house.polity_id,
-                    &house.planet_id,
-                    sec,
-                    Milli::from_int(180),
-                    house_acc.clone(),
-                )
-                .is_ok()
-                {
-                    let note = format!("🏰 {}减税护商：出资 180 信用币资助「{}」提效扩产", house.name, fname);
-                    if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
-                        pl.dev.last_ai_note = note.clone();
-                    }
-                    logs.push(format!("{note}（{}）", planet.name));
-                    acted = true;
-                }
-            }
-        }
-
-        // Priority 2: Build planetary civic infrastructure (or Fortress if defiant!)
-        if !acted && planet.dev.civic_queue.is_empty() {
-            if let Some(proj) = choose_noble_civic_project(&planet, loyal, cash) {
-                if queue_civic_project_internal(
-                    world,
-                    &house.polity_id,
-                    &house.planet_id,
-                    proj,
-                    house_acc,
-                    format!("贵族·{}", house.name),
-                )
-                .is_ok()
-                {
-                    let note = if loyal {
-                        format!("🏰 {}深耕封地：出资修筑「{}」优化营商税基", house.name, proj.zh_name())
-                    } else {
-                        format!("⚔ {}离心备战：私建「{}」并加征商税囤积军资", house.name, proj.zh_name())
-                    };
-                    if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
-                        pl.dev.last_ai_note = note.clone();
-                    }
-                    logs.push(format!("{note}（{}）", planet.name));
-                    acted = true;
-                }
-            }
-        }
-
-        if !acted {
+        let planner_res = run_local_development_planner(
+            world,
+            &house.polity_id,
+            &house.planet_id,
+            house_acc.clone(),
+            &format!("贵族·{}", house.name),
+            loyal,
+            None,
+        )?;
+        let rem_cash = world.ledger.balance(&house_acc);
+        if let Some(first_log) = planner_res.action_logs.first().cloned() {
             if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
-                pl.dev.last_ai_note = if loyal {
-                    format!(
-                        "🏰 {}轻税育商（封地金库 {} 信用），待机资助企业或兴修基建",
-                        house.name,
-                        cash.raw() / 1000
-                    )
-                } else {
-                    format!("⚠ {}心怀贰志，提高行业税率囤积军资", house.name)
-                };
+                pl.dev.last_ai_note = first_log;
             }
+            logs.extend(planner_res.action_logs);
+        } else if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
+            let u_d = used_districts(&pl.dev);
+            pl.dev.last_ai_note = if loyal {
+                format!(
+                    "🏰 {}深耕封地（城区 {}/{} · 金库 {} 信用），积蓄税租持续扩建中",
+                    house.name,
+                    u_d,
+                    pl.dev.max_districts,
+                    rem_cash.raw() / 1000
+                )
+            } else {
+                format!("⚠ {}心怀贰志，提高行业税率囤积军资", house.name)
+            };
         }
     }
 
-    // 2. Appointed Governor Fiscal AI (deterministic sorted CharId order)
+    // 2. Appointed Governor Fiscal & Autonomous DevelopmentPlanner AI (deterministic sorted CharId order)
     let gov_ids: Vec<String> = world.governance.governors.keys().cloned().collect();
     for gid in gov_ids {
         let Some(gov) = world.governance.governors.get(&gid).cloned() else {
@@ -1862,19 +2510,31 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
         }
         let rem_term = gov.term_end_month.saturating_sub(now_month);
         let gov_acc = AccountId::LocalAdmin(gov.planet_id.clone());
-        let est_cash = world.ledger.balance(&gov_acc);
+        let retention_bp = world
+            .governance
+            .planets
+            .get(&gov.planet_id)
+            .and_then(|r| match r.governance {
+                PlanetGovernance::AppointedGov {
+                    local_retention_bp, ..
+                } => Some(local_retention_bp),
+                _ => None,
+            })
+            .unwrap_or(3_500);
 
-        let is_greedy_or_lame_duck =
-            gov.greed_bp >= 1_450 || rem_term <= 6 || world.governance.lord_tenure_ema_milli < 10_000;
+        // Provincial inter-planet barrier authority scales with delegated fiscal autonomy (`local_retention_bp`)
+        // so a tightly-leashed 0%–10% retention governor cannot erect an 11% internal customs wall!
+        let max_autonomy_barrier = (((retention_bp as u32) * 1_200) / 6_500) as u16;
+        let is_greedy_or_lame_duck = gov.greed_bp >= 1_450
+            || (gov.greed_bp >= 1_150
+                && (rem_term <= 6 || world.governance.lord_tenure_ema_milli < 10_000));
 
-        if is_greedy_or_lame_duck {
-            // Greedy / short-horizon governor squeezes local companies & city consumption taxes,
-            // and imposes revenue-extracting inter-planet barriers without anti-takeover shield!
+        let kickback_bp = if is_greedy_or_lame_duck {
             let _ = crate::v2::corporate_market::set_local_industry_policy(
                 world,
                 &gov.polity_id,
                 &gov.planet_id,
-                1_200,
+                1_100u16.min(max_autonomy_barrier),
                 1_500,
                 false,
                 None,
@@ -1882,50 +2542,101 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             );
             if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
                 pl.tax.use_empire_default = false;
-                pl.tax.city_consumption_tax_bp = if gov.greed_bp >= 1_850 { 2_200 } else { 1_800 };
-                let harsh_corp = if gov.greed_bp >= 1_850 { 3_600 } else { 3_000 };
+                pl.tax.city_consumption_tax_bp = if gov.greed_bp >= 1_850 { 1_900 } else { 1_650 };
+                let harsh_corp = if gov.greed_bp >= 1_850 { 2_500 } else { 2_200 };
                 for sector in FirmSector::ALL {
                     pl.tax.sector_tax_overrides.insert(sector, harsh_corp);
                 }
-                pl.dev.last_ai_note = format!(
-                    "⚠ 总督 {} 重征企业税（{}%）且停滞基建，当地公司利润承压（可派御史审计）",
-                    gov.name,
-                    harsh_corp / 100
-                );
             }
-        } else if planet.dev.civic_queue.is_empty() {
-            // Able, secure-horizon governor builds AdminSpire / OrbitalTradeHub to maximize clean tax revenue!
-            let target_proj = if civic_project_level(&planet.dev, ImperialProjectKind::AdminSpire) == 0
-                && est_cash.raw() >= 420_000
-            {
-                Some(ImperialProjectKind::AdminSpire)
-            } else if civic_project_level(&planet.dev, ImperialProjectKind::OrbitalTradeHub) == 0
-                && est_cash.raw() >= 380_000
-            {
-                Some(ImperialProjectKind::OrbitalTradeHub)
+            (((gov.greed_bp as i64 - 900).max(0) * 9) / 2
+                + if rem_term <= 6 { 800 } else { 0 })
+            .clamp(2_200, 6_000)
+        } else {
+            let distressed_sec = planet
+                .dev
+                .firms
+                .values()
+                .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
+                .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
+                .map(|f| f.sector);
+            let clean_barrier = if distressed_sec.is_some() {
+                400u16.min(max_autonomy_barrier)
             } else {
-                None
+                0
             };
-            if let Some(proj) = target_proj {
-                if queue_civic_project_internal(
-                    world,
-                    &gov.polity_id,
-                    &gov.planet_id,
-                    proj,
-                    gov_acc,
-                    format!("总督·{}", gov.name),
-                )
-                .is_ok()
-                {
-                    let note = format!("📜 总督 {} 勤政兴建「{}」扩大辖区税源", gov.name, proj.zh_name());
-                    if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
-                        pl.dev.last_ai_note = note.clone();
-                    }
-                    logs.push(format!("{note}（{}）", planet.name));
+            let _ = crate::v2::corporate_market::set_local_industry_policy(
+                world,
+                &gov.polity_id,
+                &gov.planet_id,
+                clean_barrier,
+                1_000,
+                false,
+                distressed_sec,
+                true,
+            );
+            if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
+                pl.tax.use_empire_default = false;
+                pl.tax.city_consumption_tax_bp = 1_050;
+                pl.tax.poll_tax_tier = PollTaxTier::Medium;
+                for sector in FirmSector::ALL {
+                    let want_bp = match (pl.dev.focus, sector) {
+                        (PlanetDevFocus::Industry, FirmSector::HeavyAlloy | FirmSector::HiTech) => 950,
+                        (PlanetDevFocus::Extraction, FirmSector::Mining | FirmSector::EnergyGrid | FirmSector::RareGas) => 950,
+                        (PlanetDevFocus::Civic, FirmSector::LightConsumer | FirmSector::AgriFood) => 950,
+                        (_, FirmSector::LuxuryAtelier) => 1_900,
+                        _ => 1_300,
+                    };
+                    pl.tax.sector_tax_overrides.insert(sector, want_bp);
                 }
-            } else if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
-                pl.dev.last_ai_note = format!("📜 总督 {} 稳健征收城市消费税与企业税中", gov.name);
             }
+            0i64
+        };
+
+        let kb_arg = if kickback_bp > 0 {
+            Some((gid.as_str(), kickback_bp))
+        } else {
+            None
+        };
+        let planner_res = run_local_development_planner(
+            world,
+            &gov.polity_id,
+            &gov.planet_id,
+            gov_acc.clone(),
+            &format!("总督·{}", gov.name),
+            true,
+            kb_arg,
+        )?;
+        let rem_cash = world.ledger.balance(&gov_acc);
+        if let Some(first_log) = planner_res.action_logs.first().cloned() {
+            if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
+                pl.dev.last_ai_note = if kickback_bp > 0 {
+                    format!("{first_log}（⚠ 暗含工程发包回扣，可派御史审计）")
+                } else {
+                    first_log
+                };
+            }
+            logs.extend(planner_res.action_logs);
+        } else if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
+            let u_d = used_districts(&pl.dev);
+            pl.dev.last_ai_note = if is_greedy_or_lame_duck {
+                format!(
+                    "⚠ 总督 {} 重税敛财（留存 {}% · 公账 {} 信用 · 城区 {}/{}，可派御史审计）",
+                    gov.name,
+                    retention_bp / 100,
+                    rem_cash.raw() / 1000,
+                    u_d,
+                    pl.dev.max_districts
+                )
+            } else {
+                format!(
+                    "📜 总督 {} 勤政理政（留存 {}% · 公账 {} 信用 · 城区 {}/{}）",
+                    gov.name,
+                    retention_bp / 100,
+                    rem_cash.raw() / 1000,
+                    u_d,
+                    pl.dev.max_districts
+                )
+            };
         }
     }
 
@@ -2155,5 +2866,392 @@ mod tests {
         );
         assert!(!fief.dev.last_ai_note.is_empty());
         world.ledger.verify_invariants().expect("100% SFC accounting clean");
+    }
+
+    #[test]
+    fn direct_rule_4hop_efficiency_freight_and_remote_approval_lag() {
+        // 1. Exact pure-integer formula checks (`d = 4, u = 0 => 3424 bp`)
+        assert_eq!(direct_rule_dev_efficiency_bp(0, 0, 1), 10_000);
+        assert_eq!(direct_rule_dev_efficiency_bp(4, 0, 1), 3_424);
+        assert_eq!(direct_rule_remote_approval_lag_months(0, 0, 1), 0);
+        assert_eq!(direct_rule_remote_approval_lag_months(4, 0, 1), 2);
+        assert_eq!(direct_rule_remote_approval_lag_months(4, 1, 1), 5);
+        assert_eq!(direct_rule_build_freight_bp(4), 1_600);
+
+        let spec = GalaxySpec {
+            map_seed: "direct_rule_4hop_drag".into(),
+            system_count: 32,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_dr_drag".into(),
+            &spec,
+            "天枢帝国".into(),
+            "圣铸巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = world.player_polity_id.clone();
+        let cap_pid = world.polities[&pid].capital_planet_id.clone();
+        let ext0 = world.ledger.balance(&AccountId::External);
+
+        // Give Capital an AdminSpire so direct_limit == 2 and adding 1 frontier DirectRule planet keeps over_domain == 0!
+        world
+            .galaxy
+            .planets
+            .get_mut(&cap_pid)
+            .unwrap()
+            .dev
+            .civic_projects
+            .insert(ImperialProjectKind::AdminSpire, 1);
+
+        let far_pid = world
+            .galaxy
+            .planets
+            .values()
+            .find(|p| p.id != cap_pid && p.habitable && p.owner_polity.is_none())
+            .unwrap()
+            .id
+            .clone();
+        let far_sid = world.galaxy.planets[&far_pid].system_id.clone();
+        world.galaxy.systems.get_mut(&far_sid).unwrap().owner_polity = Some(pid.clone());
+        {
+            let pl = world.galaxy.planets.get_mut(&far_pid).unwrap();
+            pl.owner_polity = Some(pid.clone());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 1_000;
+            init_new_colony_development(pl);
+        }
+        crate::v2::corporate_market::ensure_planet_firms_funded(&mut world, &pid, &far_pid, false, false)
+            .unwrap();
+        world.governance.planets.insert(
+            far_pid.clone(),
+            crate::v2::types::PlanetGovRecord {
+                planet_id: far_pid.clone(),
+                governance: PlanetGovernance::DirectRule,
+                cached_hops: 4,
+                effective_hops: 4,
+                blockade_hysteresis_months: 0,
+                turnover_penalty_months: 0,
+                kickback_refused_months: 0,
+                last_tax_gross: Milli::ZERO,
+                last_tax_remitted: Milli::ZERO,
+                last_admin_cost: Milli::ZERO,
+            },
+        );
+        assert_eq!(compute_polity_domain_stats(&world, &pid).over_domain, 0);
+        assert_eq!(
+            planet_governance_dev_scale_bp(&world, &pid, &far_pid),
+            2_500 + (7_500 * 3_424) / 10_000
+        );
+
+        // Build Mining District (base 180 Cr, 2m) + OrbitalTradeHub Lv.1 (base 320 Cr, 2m) on 4-hop DirectRule planet:
+        // Must charge +16% cross-hop freight (`28.8 Cr` + `51.2 Cr` = `80.0 Cr` -> carrier) and +2m approval lag (`4m` total)!
+        let pol_before = world.ledger.balance(&AccountId::Polity(pid.clone()));
+        let carrier_acc = crate::v2::haulers::account(&pid);
+        let carrier_before = world.ledger.balance(&carrier_acc);
+
+        // 1) District build: 180 Cr base + 16% (28.8 Cr) cross-hop central freight = 208.8 Cr exact!
+        lord_build_district(&mut world, &pid, &far_pid, PlanetDistrictKind::Mining).unwrap();
+        assert_eq!(
+            world.ledger.balance(&carrier_acc) - carrier_before,
+            Milli(28_800),
+            "4-hop DirectRule district build must pay exact 16% (28.80 Cr) cross-hop freight to carrier"
+        );
+        assert_eq!(
+            pol_before - world.ledger.balance(&AccountId::Polity(pid.clone())),
+            Milli(208_800)
+        );
+
+        // 2) Civic project build: 320 Cr base + 16% (51.2 Cr) cross-hop central freight = 371.2 Cr exact
+        //    (plus contractor's domestic material shipping freight also credited to carrier_acc)!
+        let carrier_mid = world.ledger.balance(&carrier_acc);
+        build_imperial_project(&mut world, &pid, &far_pid, ImperialProjectKind::OrbitalTradeHub)
+            .unwrap();
+
+        let pol_spent = pol_before - world.ledger.balance(&AccountId::Polity(pid.clone()));
+        let civic_carrier_gained = world.ledger.balance(&carrier_acc) - carrier_mid;
+        // 208.8 Cr + 371.2 Cr = 580.0 Cr exact from Polity!
+        assert_eq!(pol_spent, Milli::from_int(580));
+        assert!(
+            civic_carrier_gained >= Milli(51_200),
+            "carrier must receive 51.20 Cr central freight + domestic material shipping freight, got {}",
+            civic_carrier_gained.raw()
+        );
+        let d_job = &world.galaxy.planets[&far_pid].dev.queue[0];
+        let c_job = &world.galaxy.planets[&far_pid].dev.civic_queue[0];
+        assert_eq!(d_job.total_months, 4, "2m base + 2m remote approval lag at 4 hops");
+        assert_eq!(c_job.total_months, 4, "2m base + 2m remote approval lag at 4 hops");
+        assert_eq!(world.ledger.balance(&AccountId::External), ext0);
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn comparative_120_month_feudal_vs_65pct_clean_gov_vs_5pct_gov_vs_4hop_direct_rule() {
+        // Construct a canonical peaceful base world with a 4-hop operational frontier colony starting at 4/14 districts.
+        let spec = GalaxySpec {
+            map_seed: "continuum_120m_bench".into(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let mut base_world = new_world_v2(
+            "room_continuum".into(),
+            &spec,
+            "天枢皇室".into(),
+            "轨道重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        // Disable rival AI war declarations during this controlled 120m internal governance comparison!
+        for pol in base_world.polities.values_mut() {
+            pol.controller = crate::v2::types::ControllerKind::Human { session_id: None };
+        }
+        let pid = base_world.player_polity_id.clone();
+        let cap_pid = base_world.polities[&pid].capital_planet_id.clone();
+        let cap_sid = base_world.polities[&pid].capital_system_id.clone();
+
+        // Pick a habitable planet at >= 4 BFS hops from capital (or enforce >= 4 hops by severing shortcuts).
+        let bfs = {
+            let mut dist = BTreeMap::new();
+            let mut q = std::collections::VecDeque::new();
+            dist.insert(cap_sid.clone(), 0u32);
+            q.push_back(cap_sid.clone());
+            while let Some(u) = q.pop_front() {
+                let d = dist[&u];
+                for nb in base_world.galaxy.systems[&u].neighbors.clone() {
+                    if !dist.contains_key(&nb) {
+                        dist.insert(nb.clone(), d + 1);
+                        q.push_back(nb);
+                    }
+                }
+            }
+            dist
+        };
+        let target_pid = base_world
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| p.id != cap_pid && p.habitable && p.owner_polity.is_none())
+            .max_by_key(|p| bfs.get(&p.system_id).copied().unwrap_or(0))
+            .unwrap()
+            .id
+            .clone();
+        let target_sid = base_world.galaxy.planets[&target_pid].system_id.clone();
+        assert!(
+            bfs.get(&target_sid).copied().unwrap_or(0) >= 4,
+            "expected >=4-hop frontier planet in 36-star galaxy"
+        );
+
+        base_world
+            .galaxy
+            .systems
+            .get_mut(&target_sid)
+            .unwrap()
+            .owner_polity = Some(pid.clone());
+        {
+            let pl = base_world.galaxy.planets.get_mut(&target_pid).unwrap();
+            pl.owner_polity = Some(pid.clone());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 1_100;
+            init_new_colony_development(pl);
+            pl.dev.max_districts = 14;
+        }
+        base_world.polities.get_mut(&pid).unwrap().pop_pools.insert(
+            target_pid.clone(),
+            crate::v2::types::PlanetPopPool {
+                civilian_persons: 1_100 * crate::v2::types::PERSONS_PER_POP,
+                ..Default::default()
+            },
+        );
+        crate::v2::corporate_market::ensure_planet_firms_funded(
+            &mut base_world,
+            &pid,
+            &target_pid,
+            false,
+            false,
+        )
+        .unwrap();
+        crate::v2::governance::refresh_capital_distances(&mut base_world);
+        assert_eq!(used_districts(&base_world.galaxy.planets[&target_pid].dev), 4);
+        assert!(base_world.governance.planets[&target_pid].effective_hops >= 4);
+
+        // Helper to insert a clean, capable governor (`greed_bp = 700, ability_bp = 11_200`) whenever needed.
+        let ensure_governor = |w: &mut WorldV2, retention_bp: u16, greedy: bool| {
+            let need_appoint = !matches!(
+                w.governance.planets[&target_pid].governance,
+                PlanetGovernance::AppointedGov { .. }
+            );
+            if need_appoint {
+                w.governance.candidates.insert(
+                    0,
+                    crate::v2::types::GovCandidate {
+                        id: format!("cand_clean_{}_{}", retention_bp, w.clock.month_index()),
+                        name: if greedy {
+                            "贪墨巡抚".into()
+                        } else {
+                            "清廉良臣".into()
+                        },
+                        ability_bp: 11_200,
+                        greed_bp: if greedy { 1_950 } else { 700 },
+                        trait_hint: if greedy {
+                            "野心勃勃".into()
+                        } else {
+                            "清廉守礼".into()
+                        },
+                        expected_salary: Milli::from_int(75),
+                    },
+                );
+                let cid = w.governance.candidates[0].id.clone();
+                crate::v2::governance::appoint_governor(w, &pid, &target_pid, &cid, Some(retention_bp))
+                    .unwrap();
+            }
+        };
+
+        // Branch 1: 4-hop DirectRule
+        let mut w_direct = base_world.clone();
+        // Branch 2: 5%-retention AppointedGov (starved autonomy)
+        let mut w_gov_5 = base_world.clone();
+        ensure_governor(&mut w_gov_5, 500, false);
+        // Branch 2b: 30%-retention AppointedGov (medium autonomy)
+        let mut w_gov_30 = base_world.clone();
+        ensure_governor(&mut w_gov_30, 3_000, false);
+        // Branch 3: 65%-retention clean, capable AppointedGov (high autonomy)
+        let mut w_gov_65 = base_world.clone();
+        ensure_governor(&mut w_gov_65, 6_500, false);
+        // Branch 4: FeudalFief (`due_bp = 3000`, migrating starter capital noble family paying real charter_fee + freight,
+        // investing remaining family principal + 70% retained taxes; court honors `honors_bp = 1200` keeps 4th-gen heir non-revolting!)
+        let mut w_feudal = base_world.clone();
+        let starter_fam_name = w_feudal
+            .ledger
+            .exchange
+            .families
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        crate::v2::governance::enfeoff_noble(
+            &mut w_feudal,
+            &pid,
+            &target_pid,
+            starter_fam_name,
+            3_000,
+            Milli::ZERO,
+        )
+        .unwrap();
+        for h in w_feudal.governance.houses.values_mut() {
+            h.honors_bp = 1_200;
+        }
+        // Branch 5: 65%-retention greedy AppointedGov (verifies construction does NOT halt + auditable kickbacks!)
+        let mut w_gov_greedy = base_world.clone();
+        ensure_governor(&mut w_gov_greedy, 6_500, true);
+
+        let weights = V2AiWeights::default();
+        let mut greedy_total_skim = Milli::ZERO;
+        for m in 0..120 {
+            for _ in 0..crate::v2::types::DAYS_PER_MONTH_V2 {
+                step_day_v2(&mut w_direct, &weights).unwrap();
+                step_day_v2(&mut w_gov_5, &weights).unwrap();
+                step_day_v2(&mut w_gov_30, &weights).unwrap();
+                step_day_v2(&mut w_gov_65, &weights).unwrap();
+                step_day_v2(&mut w_feudal, &weights).unwrap();
+                step_day_v2(&mut w_gov_greedy, &weights).unwrap();
+            }
+            // Re-appoint successor governor promptly when a sitting governor's term expires or dies
+            ensure_governor(&mut w_gov_5, 500, false);
+            ensure_governor(&mut w_gov_30, 3_000, false);
+            ensure_governor(&mut w_gov_65, 6_500, false);
+            if let PlanetGovernance::AppointedGov { ref gov_id, .. } =
+                w_gov_greedy.governance.planets[&target_pid].governance
+            {
+                if let Some(g) = w_gov_greedy.governance.governors.get(gov_id) {
+                    greedy_total_skim = greedy_total_skim.max(g.cumulative_skim);
+                }
+            }
+            ensure_governor(&mut w_gov_greedy, 6_500, true);
+            if m % 24 == 23 {
+                w_direct.ledger.verify_invariants().unwrap();
+                w_gov_5.ledger.verify_invariants().unwrap();
+                w_gov_30.ledger.verify_invariants().unwrap();
+                w_gov_65.ledger.verify_invariants().unwrap();
+                w_feudal.ledger.verify_invariants().unwrap();
+                w_gov_greedy.ledger.verify_invariants().unwrap();
+            }
+        }
+
+        let dev_score = |w: &WorldV2| -> (u16, u32, u32, u32, i64) {
+            let pl = &w.galaxy.planets[&target_pid];
+            let built_d: u16 = pl.dev.districts.values().copied().sum();
+            let bldgs = pl.dev.buildings.len() as u32;
+            let civics: u32 = pl.dev.civic_projects.values().map(|&v| u32::from(v)).sum();
+            let total_units = u32::from(built_d) + bldgs + civics;
+            (built_d, bldgs, civics, total_units, pl.dev.economy.monthly_gdp.raw())
+        };
+
+        let (d_direct, b_direct, c_direct, tot_direct, gdp_direct) = dev_score(&w_direct);
+        let (d_gov5, b_gov5, c_gov5, tot_gov5, gdp_gov5) = dev_score(&w_gov_5);
+        let (d_gov30, b_gov30, c_gov30, tot_gov30, gdp_gov30) = dev_score(&w_gov_30);
+        let (d_gov65, b_gov65, c_gov65, tot_gov65, gdp_gov65) = dev_score(&w_gov_65);
+        let (d_feudal, b_feudal, c_feudal, tot_feudal, gdp_feudal) = dev_score(&w_feudal);
+        let (d_greedy, _b_greedy, _c_greedy, tot_greedy, _gdp_greedy) = dev_score(&w_gov_greedy);
+
+        eprintln!(
+            "[120m Governance Continuum] Direct4Hop: dist={d_direct}/14 bldg={b_direct} civic={c_direct} tot={tot_direct} gdp={} | Gov5%: dist={d_gov5}/14 bldg={b_gov5} civic={c_gov5} tot={tot_gov5} gdp={} | Gov30%: dist={d_gov30}/14 bldg={b_gov30} civic={c_gov30} tot={tot_gov30} gdp={} | Gov65%(Clean): dist={d_gov65}/14 bldg={b_gov65} civic={c_gov65} tot={tot_gov65} gdp={} | Feudal(70%): dist={d_feudal}/14 bldg={b_feudal} civic={c_feudal} tot={tot_feudal} gdp={} | Gov65%(Greedy): dist={d_greedy}/14 tot={tot_greedy} max_skim={}",
+            gdp_direct / 1000,
+            gdp_gov5 / 1000,
+            gdp_gov30 / 1000,
+            gdp_gov65 / 1000,
+            gdp_feudal / 1000,
+            greedy_total_skim.raw() / 1000,
+        );
+
+        // 1. Both FeudalFief and 65%-retention clean AppointedGov expand districts well beyond 4/14!
+        assert!(
+            d_feudal >= 11,
+            "FeudalFief must autonomously expand districts well beyond 4 (got {d_feudal})"
+        );
+        assert!(
+            d_gov65 >= 10,
+            "65%-retention clean AppointedGov must autonomously expand districts well beyond 4 (got {d_gov65})"
+        );
+        // 2. Smooth Governance Continuum: Direct4Hop/Gov5% < Gov30% < Gov65%(Clean) (~80%-100% of FeudalFief)!
+        assert!(
+            d_gov5 < d_gov30 && d_gov30 <= d_gov65,
+            "Governor development must scale monotonically with local_retention_bp: 5%({d_gov5}) < 30%({d_gov30}) <= 65%({d_gov65})"
+        );
+        assert!(
+            u32::from(d_gov65) * 100 >= u32::from(d_feudal) * 80,
+            "65% clean governor districts ({d_gov65}) must reach >= 80% of FeudalFief districts ({d_feudal})"
+        );
+        assert!(
+            tot_gov65 * 100 >= tot_feudal * 80,
+            "65% clean governor total structures ({tot_gov65}) must reach >= 80% of FeudalFief ({tot_feudal})"
+        );
+        // 3. 5%-retention AppointedGov & 4-hop DirectRule lag far behind!
+        assert!(
+            d_gov5 + 4 <= d_gov65 && d_direct + 4 <= d_gov65,
+            "5%-retention governor ({d_gov5}) and 4-hop DirectRule ({d_direct}) must lag behind 65% governor ({d_gov65})"
+        );
+        // 4. Greedy 65% governor still builds (does not freeze construction!) while accruing auditable skim!
+        assert!(
+            d_greedy > 4,
+            "Greedy high-retention governor must still construct districts rather than halting completely (got {d_greedy})"
+        );
+        assert!(
+            greedy_total_skim > Milli::ZERO,
+            "Greedy governor must accrue auditable skim discoverable by Censorate audit"
+        );
+
+        w_direct.ledger.verify_invariants().unwrap();
+        w_gov_5.ledger.verify_invariants().unwrap();
+        w_gov_30.ledger.verify_invariants().unwrap();
+        w_gov_65.ledger.verify_invariants().unwrap();
+        w_feudal.ledger.verify_invariants().unwrap();
+        w_gov_greedy.ledger.verify_invariants().unwrap();
     }
 }

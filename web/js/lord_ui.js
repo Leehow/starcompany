@@ -842,7 +842,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const minE = num(q.gov_min_eff_bp, num(q.direct_eff_bp, 4500));
     const maxE = num(q.gov_max_eff_bp, num(q.feudal_eff_bp, 8600));
     const estGovEffPct = Math.round((minE + ((maxE - minE) * rBp) / 6500) / 100);
-    const duePct = Math.round(num(draft.due_bp, 3000) / 100);
+    const dueBp = Math.max(2000, Math.min(5000, Math.round(num(draft.due_bp, 3000))));
+    const duePct = Math.round(dueBp / 100);
+    const charterByDue = q.feudal_charter_fees_by_due_bp || {};
+    const curCharterFee = num(charterByDue[String(dueBp)] ?? q.feudal_charter_fee_to_lord, 0);
+    const noblePhysCost = num(q.feudal_noble_physical_cost, num(q.reclamation_cost, 0) + num(q.freight_cost, 0));
 
     const costBreakdown = `${num(q.claim_cost, 0) > 0 ? `宣称 ${fmt(q.claim_cost, 0)} + ` : ''}开垦 ${fmt(q.reclamation_cost, 0)} + 首批运费 ${fmt(q.freight_cost, 0)}`;
 
@@ -901,9 +905,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     } else {
       detailHtml = `
         <div class="v2-settle-detail">
-          <div class="v2-row" style="gap:5px">
-            <span class="v2-pill v2-pill-good v2-mono">👑 领主开销 ${fmt(q.feudal_lord_cost, 0)} Cr（必触发举家搬迁、变卖首都资产自付拓荒运费，首都星同步涌现新候补贵族）</span>
+          <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+            <span class="v2-pill v2-pill-good v2-mono" data-settle-charter-pill="${escapeHtml(sys.id)}">👑 皇室立收主权册封金 +${fmt(curCharterFee, 0)} 信用</span>
+            <span class="v2-pill v2-mono">贵族另自付开垦与移民运费 ${fmt(noblePhysCost, 0)} 信用</span>
           </div>
+          <div class="v2-muted" style="font-size:11px">贵族变卖首都家产举家迁封（未来年贡设得越低，当场献给国库的买断册封金越高），首都星同步涌现新候补贵族</div>
           <div class="v2-row" style="gap:5px">
             <span class="v2-pill v2-pill-gold v2-mono">税效 ${feudalEffPct}%（最高）</span>
             <span class="v2-pill v2-pill-purple v2-mono">🛡 自带 ${num(q.noble_garrison_ships, 0)} 舰私军防线</span>
@@ -922,12 +928,12 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           <div style="padding:6px 8px;border-radius:7px;background:rgba(168,85,247,0.10);border:1px solid rgba(168,85,247,0.30)">
             <div class="v2-between" style="font-size:11px;margin-bottom:3px">
               <span style="color:#e9d5ff">封地年贡比例（20%–50%，新封地默认 30%）</span>
-              <strong class="v2-mono v2-gold" data-settle-due-val="${escapeHtml(sys.id)}">${duePct}%</strong>
+              <strong class="v2-mono v2-gold" data-settle-due-val="${escapeHtml(sys.id)}">${duePct}% · 册封金 +${fmt(curCharterFee, 0)} 信用</strong>
             </div>
-            <input type="range" class="v2-range" min="2000" max="5000" step="500" value="${num(draft.due_bp, 3000)}" data-settle-due-slider="${escapeHtml(sys.id)}" aria-label="封地年贡比例">
+            <input type="range" class="v2-range" min="2000" max="5000" step="500" value="${dueBp}" data-settle-due-slider="${escapeHtml(sys.id)}" aria-label="封地年贡比例">
           </div>
-          <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-settle-submit="${escapeHtml(sys.id)}" data-settle-mode="feudal_fief">
-            🛡 颁诏分封开拓（领主 ${fmt(q.feudal_lord_cost, 0)} Cr）
+          <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-settle-submit="${escapeHtml(sys.id)}" data-settle-mode="feudal_fief" data-settle-feudal-btn="${escapeHtml(sys.id)}">
+            🛡 颁诏分封开拓（国库立收 +${fmt(curCharterFee, 0)} 信用）
           </button>
         </div>
       `;
@@ -952,7 +958,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           </button>
           <button type="button" class="v2-settle-card is-feudal ${draft.mode === 'feudal_fief' ? 'is-active' : ''}" data-settle-tab="feudal_fief" data-sys="${escapeHtml(sys.id)}">
             <span class="v2-settle-card-title">🛡 分封贵族</span>
-            <strong class="v2-mono v2-good">${fmt(q.feudal_lord_cost, 0)} Cr</strong>
+            <strong class="v2-mono v2-good" data-settle-feudal-card-fee="${escapeHtml(sys.id)}">+${fmt(curCharterFee, 0)} 信用</strong>
             <small class="v2-mono" style="color:#d8b4fe">${feudalEffPct}% · ${num(q.noble_garrison_ships, 0)}舰</small>
           </button>
         </div>
@@ -1457,11 +1463,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           ${expandedDelegate ? `
             <div class="v2-grid-2">
               <form class="v2-card v2-col" data-form-enfeoff="${escapeHtml(p.id)}" style="border-color:rgba(168,85,247,0.45)">
-                <strong style="color:#d8b4fe">🛡 册封世袭贵族（90% 税效 · 贵族 AI 自主护商减税）</strong>
+                <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                  <strong style="color:#d8b4fe">🛡 册封世袭贵族（92% 税效 · 自主扩城深耕）</strong>
+                  <span class="v2-pill v2-pill-good v2-mono" data-enfeoff-charter-preview="${escapeHtml(p.id)}">👑 国库立收册封金 +${fmt(p.enfeoff_charter_fee_to_lord, 0)} 信用</span>
+                </div>
                 <div class="v2-row">
                   <input class="v2-input" name="house_name" value="${escapeHtml(p.name)}氏族" style="flex:1" required>
-                  <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" value="30" style="width:66px" title="上贡(%)">
-                  <input class="v2-input v2-mono" name="seed_grant" type="number" min="0" max="10000" value="500" style="width:76px" title="启动金">
+                  <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" value="30" style="width:66px" data-enfeoff-due-input="${escapeHtml(p.id)}" title="上贡(%) · 越低则当场册封金越高">
+                  <input class="v2-input v2-mono" name="seed_grant" type="number" min="0" max="10000" value="0" style="width:76px" title="可选皇室启动赐金">
                   <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">颁布分封诏书</button>
                 </div>
               </form>
@@ -1947,10 +1956,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     </div>
                     ${expanded ? `
                       <div class="v2-col" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(212,168,79,0.22);gap:9px">
+                        <div class="v2-between" style="font-size:11px">
+                          <span class="v2-muted">主权让渡册封特许金（与上贡比例反向挂钩）</span>
+                          <span class="v2-pill v2-pill-good v2-mono" data-enfeoff-charter-preview="${escapeHtml(p.id)}">👑 国库立收 +${fmt(p.enfeoff_charter_fee_to_lord, 0)} 信用</span>
+                        </div>
                         <form class="v2-row" data-form-enfeoff="${escapeHtml(p.id)}">
                           <input class="v2-input" name="house_name" value="${escapeHtml(p.name)}氏族" style="flex:1;min-width:110px" required>
-                          <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" step="1" value="30" style="width:62px" title="上贡(%)">
-                          <input class="v2-input v2-mono" name="seed_grant" type="number" min="0" max="10000" step="any" value="500" style="width:72px" title="启动金">
+                          <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" step="1" value="30" style="width:62px" data-enfeoff-due-input="${escapeHtml(p.id)}" title="上贡(%)">
+                          <input class="v2-input v2-mono" name="seed_grant" type="number" min="0" max="10000" step="any" value="0" style="width:72px" title="可选启动赐金">
                           <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">🛡 册封贵族</button>
                         </form>
                         <form class="v2-row" data-form-appoint="${escapeHtml(p.id)}">
@@ -3155,11 +3168,32 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
     if (t.matches('[data-settle-due-slider]')) {
       const sysId = t.dataset.settleDueSlider;
-      const bp = Math.max(2000, Math.min(5000, Math.round(num(t.value, 3500))));
+      const bp = Math.max(2000, Math.min(5000, Math.round(num(t.value, 3000))));
       const d = settleDrafts.get(sysId);
       if (d) d.due_bp = bp;
+      const ctxNow = normalizeLordView(lastView || getView?.());
+      const q = ctxNow.systemsMap.get(sysId)?.settle_quote;
+      const fee = num(q?.feudal_charter_fees_by_due_bp?.[String(bp)] ?? q?.feudal_charter_fee_to_lord, 0);
       const valEl = stageEl.querySelector(`[data-settle-due-val="${CSS.escape(sysId)}"]`);
-      if (valEl) valEl.textContent = `${Math.round(bp / 100)}%`;
+      if (valEl) valEl.textContent = `${Math.round(bp / 100)}% · 册封金 +${fmt(fee, 0)} 信用`;
+      const pillEl = stageEl.querySelector(`[data-settle-charter-pill="${CSS.escape(sysId)}"]`);
+      if (pillEl) pillEl.textContent = `👑 皇室立收主权册封金 +${fmt(fee, 0)} 信用`;
+      const btnEl = stageEl.querySelector(`[data-settle-feudal-btn="${CSS.escape(sysId)}"]`);
+      if (btnEl) btnEl.textContent = `🛡 颁诏分封开拓（国库立收 +${fmt(fee, 0)} 信用）`;
+      const cardFeeEl = stageEl.querySelector(`[data-settle-feudal-card-fee="${CSS.escape(sysId)}"]`);
+      if (cardFeeEl) cardFeeEl.textContent = `+${fmt(fee, 0)} 信用`;
+      return;
+    }
+
+    if (t.matches('[data-enfeoff-due-input]')) {
+      const pid = t.dataset.enfeoffDueInput;
+      const pct = Math.max(15, Math.min(70, Math.round(num(t.value, 30))));
+      const ctxNow = normalizeLordView(lastView || getView?.());
+      const pl = ctxNow.planetsMap.get(pid);
+      const fee = num(pl?.enfeoff_charter_fees_by_due_bp?.[String(pct * 100)] ?? pl?.enfeoff_charter_fee_to_lord, 0);
+      stageEl.querySelectorAll(`[data-enfeoff-charter-preview="${CSS.escape(pid)}"]`).forEach((el) => {
+        el.textContent = `👑 国库立收 +${fmt(fee, 0)} 信用`;
+      });
       return;
     }
 
