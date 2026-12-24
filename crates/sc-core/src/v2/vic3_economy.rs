@@ -212,7 +212,7 @@ fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
         .filter_map(|id|trade_hops(world,polity_id,id)).min().unwrap_or(2);
     route_cost(world,polity_id,hops)
 }
-fn route_cost(world:&WorldV2, polity_id:&str, hops:u32)->Milli {
+pub(in crate::v2) fn route_cost(world:&WorldV2, polity_id:&str, hops:u32)->Milli {
     let per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(0);
     let Some(polity) = world.polities.get(polity_id) else {
         return Milli(per_hop * 2);
@@ -968,6 +968,7 @@ pub fn jit_procure_materials(
 
 pub(super) enum JitUse {
     Consume,
+    #[allow(dead_code)]
     Stage,
 }
 
@@ -2312,8 +2313,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         // Licensing a patent does not restart idle assembly lines.
         let standby = !overtime && revenue == world.corps[cid].science.royalties_this_month && cogs == Milli::ZERO
             && world.corps.get(cid).is_some_and(|c| {
-                !c.assembly_yards.is_empty() && c.shipyard_jobs.is_empty()
-                    && c.workshop_tasks.is_empty() && c.factory_jobs.is_empty()
+                !c.assembly_yards.is_empty()
+                    && c.factory_jobs.is_empty()
+                    && c.shipyard_jobs
+                        .iter()
+                        .all(|j| !j.materials_due.is_empty() && j.completed_labor == 0)
+                    && c.workshop_tasks.iter().all(|t| {
+                        c.shipyard_jobs
+                            .iter()
+                            .any(|j| j.id == t.ship_job_id && !j.materials_due.is_empty() && j.completed_labor == 0)
+                    })
             });
         let (plant, base_opex, monthly_fixed_opex) = fixed_operating_costs(&world.corps[cid], standby);
 
@@ -2371,13 +2380,39 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         };
 
         let gross_profit = revenue - cogs - monthly_fixed_opex - dep_this_month;
-        let (rd_deducted, next_rd_carry, taxable_profit) = if gross_profit.raw() > 0 {
+        let prev_loss = world
+            .ledger
+            .corp_loss_carryforward
+            .get(cid)
+            .copied()
+            .unwrap_or(Milli::ZERO);
+        let (rd_deducted, next_rd_carry, taxable_profit, next_loss_carry) = if gross_profit.raw() > 0 {
             let cap = gross_profit.mul_bp_floor(rd_cap_bp);
             let ded = rd_pool.min(cap);
-            (ded, rd_pool - ded, (gross_profit - ded).max(Milli::ZERO))
+            let after_rd = (gross_profit - ded).max(Milli::ZERO);
+            let nol_used = prev_loss.min(after_rd);
+            (
+                ded,
+                rd_pool - ded,
+                (after_rd - nol_used).max(Milli::ZERO),
+                prev_loss - nol_used,
+            )
         } else {
-            (Milli::ZERO, rd_pool, Milli::ZERO)
+            (
+                Milli::ZERO,
+                rd_pool,
+                Milli::ZERO,
+                prev_loss + Milli(-gross_profit.raw()),
+            )
         };
+        if next_loss_carry > Milli::ZERO {
+            world
+                .ledger
+                .corp_loss_carryforward
+                .insert(cid.clone(), next_loss_carry);
+        } else {
+            world.ledger.corp_loss_carryforward.remove(cid);
+        }
         let _ = rd_deducted;
 
         // Effective weighted tax rate across state-contract revenue (tax_bp_at_award) and non-state revenue (charter.corp_tax_bp)
@@ -2410,13 +2445,58 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
         }
 
-        // 5c. State profit share with C_safe = 2 * monthly_fixed_opex working capital floor
+        // 5c. State profit share with working-capital floor `C_safe`:
+        // - Always anchor to FULL active fixed operating cost (never shrink to standby `118.6`!)
+        //   plus 2 months of R&D budget so normal lulls between contracts never starve payroll.
+        // - Also reserve unearned BOM liability for any prepaid-but-unstarted `Queued` contract lots
+        //   so customer prepayments are never prematurely swept out as dividends before buying steel!
         let net_profit = (taxable_profit - tax_due).max(Milli::ZERO);
         let div_this_month = net_profit.mul_bp_floor(profit_share_bp);
         let prev_div_payable = world.corps.get(cid).map(|c| c.dividend_payable).unwrap_or(Milli::ZERO);
         let total_div_due = div_this_month + prev_div_payable;
 
-        let c_safe = Milli(monthly_fixed_opex.raw().saturating_mul(2));
+        let active_fixed = fixed_operating_costs(&world.corps[cid], false).2;
+        let sci_budget = world.corps[cid].science.basic_monthly_budget
+            + world.corps[cid].science.materials_monthly_budget;
+        let queued_prepaid_bom: Milli = world
+            .contracts
+            .procurements
+            .values()
+            .filter(|pc| {
+                pc.seller_is_player_corp
+                    && pc.seller_id == *cid
+                    && pc.status == crate::v2::types::ProcurementStatus::Active
+            })
+            .fold(Milli::ZERO, |acc, pc| {
+                let queued_lots = pc
+                    .lots
+                    .iter()
+                    .filter(|l| {
+                        l.status == crate::v2::types::DeliveryLotStatus::Queued
+                            && l.advance_released
+                            && l.build_job_id.is_none()
+                            && l.delivered_ship_id.is_none()
+                    })
+                    .count() as i64;
+                if queued_lots == 0 {
+                    return acc;
+                }
+                let unit_est = pc
+                    .blueprint_id
+                    .as_ref()
+                    .and_then(|bid| world.corps[cid].blueprints.get(bid))
+                    .map(|bp| bp.specs.estimated_cost)
+                    .unwrap_or_else(|| {
+                        pc.lots
+                            .first()
+                            .map(|l| l.unit_price.mul_bp_floor(7_500))
+                            .unwrap_or(Milli::ZERO)
+                    });
+                acc + Milli(unit_est.raw().saturating_mul(queued_lots))
+            });
+        let c_safe = Milli(active_fixed.raw().saturating_mul(3))
+            + Milli(sci_budget.raw().saturating_mul(2))
+            + queued_prepaid_bom;
         let cash_after_tax = world.ledger.balance(&corp_acc);
         let div_room = (cash_after_tax - c_safe).max(Milli::ZERO);
         let div_paid = total_div_due.min(div_room);

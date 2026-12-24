@@ -1093,7 +1093,11 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
                 ));
                 if waiting {
                     if j["spot_replacement"].as_bool() == Some(true) {
-                        out.push_str("      余料已退，国内现货自动补购中\n");
+                        out.push_str("      余料已退，自动补购中\n");
+                    }
+                    let stage_dl = i(j, "/staging_deadline_day");
+                    if stage_dl > 0 {
+                        out.push_str(&format!("      最迟备料日=第{stage_dl}天\n"));
                     }
                     if let Some(resources) = j["materials_ordered"].as_object() {
                         for (res, ordered) in resources {
@@ -1101,6 +1105,51 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
                                 .and_then(Value::as_f64).unwrap_or_default();
                             out.push_str(&format!("      {res} 预订={ordered} 缺口={due:.3}\n"));
                         }
+                    }
+                }
+                if let Some(pos) = j.get("material_orders").and_then(Value::as_array) {
+                    for po in pos {
+                        let po_id = s(po, "/id");
+                        let res = s(po, "/resource_id");
+                        let sup_key = s(po, "/supplier_key");
+                        let status = s(po, "/status");
+                        let orig_due = i(po, "/original_due_day");
+                        let eta = i(po, "/latest_eta_day");
+                        let recv = po["received_qty"].as_f64().unwrap_or_default();
+                        let transit = po["in_transit_qty"].as_f64().unwrap_or_default();
+                        let pend = po["pending_qty"].as_f64().unwrap_or_default();
+                        let canc = po["cancelled_qty"].as_f64().unwrap_or_default();
+                        let ref_paid = po["refund_cash_paid"].as_f64().unwrap_or_default();
+                        let rcvb = po["receivable_balance"].as_f64().unwrap_or_default();
+                        let repl_tag = if po["is_replacement"].as_bool() == Some(true) {
+                            " [补购]"
+                        } else {
+                            ""
+                        };
+                        let blk_tag = if po["route_temporarily_blocked"].as_bool() == Some(true) {
+                            " [航路暂阻·保留顺位]"
+                        } else {
+                            ""
+                        };
+                        out.push_str(&format!(
+                            "      PO {} {}{} sup={} status={}{} due=d{} eta=d{} recv={:.3} transit={:.3} pend={:.3} canc={:.3}",
+                            po_id, res, repl_tag, sup_key, status, blk_tag, orig_due, eta, recv, transit, pend, canc
+                        ));
+                        if ref_paid > 0.0 || rcvb > 0.0 {
+                            out.push_str(&format!(" refund={:.2} recv_bal={:.2}", ref_paid, rcvb));
+                        }
+                        out.push('\n');
+                    }
+                }
+                if let Some(gaps) = j.get("material_gaps").and_then(Value::as_array) {
+                    for g in gaps {
+                        let res = s(g, "/resource_id");
+                        let qty = g["gap_qty"].as_f64().unwrap_or_default();
+                        let est = g["estimated_cost"].as_f64().unwrap_or_default();
+                        let reason = s(g, "/reason");
+                        out.push_str(&format!(
+                            "      [缺口待补] {res} 缺={qty:.3} 预估={est:.2} 原因={reason}\n"
+                        ));
                     }
                 }
             }
@@ -1260,6 +1309,11 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
 fn render_corp(out: &mut String, view: &Value) {
     if let Some(a) = view.pointer("/corp/advance_purchases").filter(|a|a.is_array()) {
         out.push_str(&format!("累计预订原料 {} 笔，实付 {}\n",a[0],a[1]));
+    }
+    if let Some(rcvb) = view.pointer("/corp/total_material_receivables").and_then(Value::as_f64) {
+        if rcvb > 0.0 {
+            out.push_str(&format!("未结材料退单应收款: {rcvb:.2}\n"));
+        }
     }
     if view.pointer("/corp/freighter_inquiry").and_then(Value::as_bool) == Some(true) {
         out.push_str("Carrier prepaid in full · automatic build in progress\n");

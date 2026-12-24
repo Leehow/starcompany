@@ -15,7 +15,7 @@ pub mod banking;
 pub mod catalog;
 pub mod policy;
 pub mod mobilization;
-mod locked_supply;
+pub mod locked_supply;
 pub mod industrial_orders;
 pub mod contracts;
 pub mod corp_industry;

@@ -32,7 +32,8 @@ use crate::v2::types::{
     ColonizationStage, ComponentCategory, ComponentDevStage, ComponentSpecsV2, ComponentTestReport,
     ControllerKind, CorpDoctrine, DeliveryLotStatus, DiplomaticState, DomesticFirm,
     EmpireWonderKind, EmpiricalSamplePoint, FirmSector, FleetDoctrine, HouseStance, HullClass,
-    HullSlotDefV2, ImperialBuildJob, ImperialProjectKind, LocationId, LogisticsConvoyV2,
+    HullSlotDefV2, ImperialBuildJob, ImperialProjectKind, LocationId,
+    LogisticsConvoyV2, MaterialGapNotice, MaterialPurchaseOrder,
     MaterialFamily, OwnerId, PatentRecordV2, PhysicsDomain, PlanetBuildJob, PlanetBuildingKind,
     PlanetDevFocus, PlanetDistrictKind, PlanetEconomySnapshot, PlanetGovernance, PlanetTaxPolicy,
     PollTaxTier, ProcurementStatus, RfqStatus, Seat, ShipOriginV2, SmugglingLevel, TariffPolicy,
@@ -766,6 +767,12 @@ pub struct ViewShipyardJob {
     pub materials_ordered: std::collections::BTreeMap<String,Milli>,
     #[serde(default)]
     pub materials_due: std::collections::BTreeMap<String,Milli>,
+    #[serde(default)]
+    pub staging_deadline_day: u64,
+    #[serde(default)]
+    pub material_orders: Vec<MaterialPurchaseOrder>,
+    #[serde(default)]
+    pub material_gaps: Vec<MaterialGapNotice>,
     pub id: String,
     pub blueprint_id: String,
     pub contract_id: Option<String>,
@@ -973,6 +980,8 @@ pub struct ViewCorpSummary {
     pub freighter_inquiry: bool,
     #[serde(default)]
     pub advance_purchases: Option<(u64,Milli)>,
+    #[serde(default)]
+    pub total_material_receivables: Option<Milli>,
     pub audit_cost_visible: bool,
     /// Financial internals visible to Corp, or to Lord only when `charter.audit_right == true`.
     pub cash: Option<Milli>,
@@ -3065,36 +3074,63 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         let shipyard_jobs: Vec<ViewShipyardJob> = c
             .shipyard_jobs
             .iter()
-            .map(|j| ViewShipyardJob {
-                spot_replacement: can_see_corp_bom && j.spot_replacement,
-                materials_ordered: if can_see_corp_bom {j.materials_ordered.clone()} else {Default::default()},
-                materials_due: if can_see_corp_bom {j.materials_due.clone()} else {Default::default()},
-                id: j.id.clone(),
-                blueprint_id: j.blueprint_id.clone(),
-                contract_id: j.contract_id.clone(),
-                lot_id: j.lot_id.clone(),
-                house_deal_id: j.house_deal_id.clone(),
-                deployment_mode: j.deployment_mode.clone(),
-                yard_scale: j.yard_scale.unwrap_or_else(|| {
-                    c.blueprints
-                        .get(&j.blueprint_id)
-                        .map(|b| b.hull_class.yard_scale())
-                        .unwrap_or(YardScale::Small)
-                }),
-                hull_custom_name: j.hull_custom_name.clone(),
-                keel_laid_day: j.keel_laid_day,
-                frozen_origin: j.frozen_origin.clone(),
-                is_prototype_trial: j.is_prototype_trial,
-                l2_parts_prestocked: j.l2_parts_prestocked,
-                total_labor: j.total_labor,
-                completed_labor: j.completed_labor,
-                stage_index: j.stage_index,
-                system_id: j.system_id.clone(),
-                bom_cost_paid: if can_see_corp_bom {
-                    Some(j.bom_cost_paid)
+            .map(|j| {
+                let material_orders = if can_see_corp_bom {
+                    world
+                        .ledger
+                        .material_orders
+                        .values()
+                        .filter(|po| po.job_id == j.id)
+                        .cloned()
+                        .collect()
                 } else {
-                    None
-                },
+                    Vec::new()
+                };
+                let material_gaps = if can_see_corp_bom {
+                    world
+                        .ledger
+                        .material_gaps
+                        .values()
+                        .filter(|g| g.job_id == j.id)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                ViewShipyardJob {
+                    spot_replacement: can_see_corp_bom && j.spot_replacement,
+                    materials_ordered: if can_see_corp_bom {j.materials_ordered.clone()} else {Default::default()},
+                    materials_due: if can_see_corp_bom {j.materials_due.clone()} else {Default::default()},
+                    staging_deadline_day: if can_see_corp_bom { j.staging_deadline_day } else { 0 },
+                    material_orders,
+                    material_gaps,
+                    id: j.id.clone(),
+                    blueprint_id: j.blueprint_id.clone(),
+                    contract_id: j.contract_id.clone(),
+                    lot_id: j.lot_id.clone(),
+                    house_deal_id: j.house_deal_id.clone(),
+                    deployment_mode: j.deployment_mode.clone(),
+                    yard_scale: j.yard_scale.unwrap_or_else(|| {
+                        c.blueprints
+                            .get(&j.blueprint_id)
+                            .map(|b| b.hull_class.yard_scale())
+                            .unwrap_or(YardScale::Small)
+                    }),
+                    hull_custom_name: j.hull_custom_name.clone(),
+                    keel_laid_day: j.keel_laid_day,
+                    frozen_origin: j.frozen_origin.clone(),
+                    is_prototype_trial: j.is_prototype_trial,
+                    l2_parts_prestocked: j.l2_parts_prestocked,
+                    total_labor: j.total_labor,
+                    completed_labor: j.completed_labor,
+                    stage_index: j.stage_index,
+                    system_id: j.system_id.clone(),
+                    bom_cost_paid: if can_see_corp_bom {
+                        Some(j.bom_cost_paid)
+                    } else {
+                        None
+                    },
+                }
             })
             .collect();
 
@@ -3494,6 +3530,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             matching_suspended_until_month: c.matching_suspended_until_month,
             total_deliveries: c.total_deliveries,
             advance_purchases: can_see_corp_bom.then(||world.ledger.yard_batches.get(&c.id).copied().unwrap_or_default()),
+            total_material_receivables: can_see_corp_bom.then(|| {
+                world
+                    .ledger
+                    .material_orders
+                    .values()
+                    .filter(|po| po.corp_id == c.id)
+                    .fold(Milli::ZERO, |acc, po| acc + po.receivable_balance)
+            }),
             freighter_inquiry: can_see_corp_bom && world.ledger.mobilization.get(&c.host_polity_id).is_some_and(|b|b.carrier.prepaid_job.is_some()),
             unsold_hulls: can_see_corp_bom.then(|| world.ledger.offers.keys()
                 .filter(|id| world.assets.ships.get(*id)
@@ -3584,6 +3628,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             total_deliveries: 0,
             unsold_hulls: None,
             advance_purchases: None,
+            total_material_receivables: None,
             freighter_inquiry: false,
             audit_cost_visible: can_see_corp_bom,
             cash: None,
@@ -4317,6 +4362,10 @@ mod tests {
                     spot_replacement: false,
                     materials_ordered: Default::default(),
                     materials_due: Default::default(),
+                    procurement_channel: crate::v2::types::JitProcurementChannel::AutoCheapest,
+                    staging_deadline_day: 0,
+                    locked_unused_stock: Default::default(),
+                    failed_suppliers: Default::default(),
                     id: "job_1".into(),
                     blueprint_id: "bp_1".into(),
                     contract_id: None,

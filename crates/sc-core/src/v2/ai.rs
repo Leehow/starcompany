@@ -361,6 +361,7 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
     let mut budget = (world.ledger.balance(&AccountId::Polity(polity.id.clone()))
         - super::public_finance::reserve(world, polity)
         - Milli(V2AiWeights::default().lord_treasury_floor_milli)).raw() as i128;
+    let mut claimed_ready_ships: BTreeSet<String> = BTreeSet::new();
     for t in world.contracts.tenders.values() {
         if t.buyer_polity != polity.id || t.spec.deadline_day <= world.clock.day {
             continue;
@@ -384,40 +385,141 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             && npc.specs.delta_v_milli >= t.spec.min_delta_v_milli {
             mission_value(world, polity, &npc.specs, npc.unit_price, hops, npc_days.saturating_add(elapsed))
         } else { 0 };
+        let ready_hulls: Vec<String> = super::buyers::corp_ready_stock_for_rfq(
+            world,
+            &world.player_corp_id,
+            &polity.id,
+            &t.spec,
+        )
+        .into_iter()
+        .filter(|sid| !claimed_ready_ships.contains(sid))
+        .take(t.spec.quantity as usize)
+        .collect();
+        let build_qty = t.spec.quantity.saturating_sub(ready_hulls.len() as u32);
         let offer = t.corp_quote_unit_price.filter(|&price| affordable(price))
             .zip(t.corp_quote_blueprint_id.as_ref()
                 .and_then(|id| world.corps.get(&world.player_corp_id)?.blueprints.get(id)))
             .filter(|(_,bp)| blueprint_matches_rfq(bp,&t.spec))
-            .filter(|(_,bp)| {
-                // A bid is only useful if the advertised batch can be supplied
-                // before the last keel must be laid. Use gross market output as
-                // an optimistic bound without reserving anyone else's stock.
-                let Some(book) = world.markets.domestic.get(&polity.id) else { return true };
-                if !super::vic3_economy::open_market_partners(world, &polity.id).is_empty() {
-                    return true;
-                }
-                let q = super::corp_industry::quote_ship_build_jit(
-                    world, &world.player_corp_id, &bp.id, None, Some("contract"),
-                    super::types::JitProcurementChannel::DomesticOnly,
-                );
-                let cycles = remaining.saturating_sub(q.estimated_build_days) as i128
-                    / super::types::DAYS_PER_MONTH_V2 as i128;
-                q.material_lines.iter().all(|line| {
-                    let supply = book.last_monthly_supply.get(&line.resource_id)
-                        .copied().unwrap_or_default();
-                    let stock = super::mobilization::available(world, &polity.id, &line.resource_id);
-                    line.required_qty.raw() as i128 * qty <= line.concession_credit_qty.raw() as i128
-                        + stock.raw() as i128 + supply.raw() as i128 * cycles
-                })
-            })
             .and_then(|(price,bp)| {
-                let q = super::corp_industry::quote_with_advance(world, &world.player_corp_id,
-                    &bp.id, None, Some("contract"), super::types::JitProcurementChannel::DomesticOnly,price);
-                let days = (q.estimated_build_days + if q.can_stage { super::types::DAYS_PER_MONTH_V2 as u32 } else { 0 })
-                    .saturating_mul(t.spec.quantity);
-                if !(q.valid || q.can_stage) || days > remaining || q.hq_blockaded { return None; }
-                let score = mission_value(world,polity,&bp.specs,price,hops,days.saturating_add(elapsed));
-                Some((price,score))
+                if build_qty == 0 {
+                    // Entire contract can be delivered immediately from finished compliant stock!
+                    let score = mission_value(world, polity, &bp.specs, price, hops, elapsed.saturating_add(1));
+                    return Some((price, score));
+                }
+                let berths = world
+                    .corps
+                    .get(&world.player_corp_id)
+                    .and_then(|c| c.assembly_yards.get(&bp.hull_class.yard_scale()))
+                    .map(|y| y.berths)
+                    .unwrap_or(0);
+                if berths == 0 {
+                    return None;
+                }
+                let berth_wait_days = world
+                    .corps
+                    .get(&world.player_corp_id)
+                    .map(|c| {
+                        let scale = bp.hull_class.yard_scale();
+                        let wf = super::corp_industry::compute_corp_workforce_efficiency_bp(world, c);
+                        let daily = super::corp_industry::yard_effective_daily_labor(c, scale, wf).max(1);
+                        let mut busy_rem: Vec<u32> = c
+                            .shipyard_jobs
+                            .iter()
+                            .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+                            .map(|j| {
+                                let labor_rem = j.total_labor.saturating_sub(j.completed_labor).div_ceil(daily);
+                                let mat_wait = if j.materials_due.is_empty() {
+                                    0
+                                } else {
+                                    super::types::DAYS_PER_MONTH_V2 as u32
+                                };
+                                labor_rem.saturating_add(mat_wait)
+                            })
+                            .collect();
+                        if (busy_rem.len() as u32) < berths {
+                            0
+                        } else {
+                            busy_rem.sort_unstable();
+                            busy_rem.first().copied().unwrap_or(0)
+                        }
+                    })
+                    .unwrap_or(0);
+                let q = super::corp_industry::quote_with_advance(
+                    world,
+                    &world.player_corp_id,
+                    &bp.id,
+                    None,
+                    Some("contract"),
+                    super::types::JitProcurementChannel::DomesticOnly,
+                    Milli(price.raw().saturating_mul(t.spec.quantity as i64)),
+                );
+                if !(q.valid || q.can_stage) || q.hq_blockaded {
+                    return None;
+                }
+                let waves = build_qty.div_ceil(berths);
+                let build_days = berth_wait_days.saturating_add(q.estimated_build_days.saturating_mul(waves));
+                let mut staging_days = 0u32;
+                if super::vic3_economy::open_market_partners(world, &polity.id).is_empty() {
+                    if let Some(book) = world.markets.domestic.get(&polity.id) {
+                        // Account for materials already queued by earlier shipyard jobs so the
+                        // Admiralty does not overbook domestic smelters past the deadline.
+                        let mut existing_due: BTreeMap<String, i128> = BTreeMap::new();
+                        if let Some(corp) = world.corps.get(&world.player_corp_id) {
+                            for j in &corp.shipyard_jobs {
+                                for (r, q) in &j.materials_due {
+                                    *existing_due.entry(r.clone()).or_insert(0) += q.raw() as i128;
+                                }
+                            }
+                        }
+                        let avail_cycles = remaining.saturating_sub(build_days) as i128
+                            / super::types::DAYS_PER_MONTH_V2 as i128;
+                        let mut max_stage_months = 0u32;
+                        for line in &q.material_lines {
+                            // Evaluate against real multi-shift domestic production capacity (not idle past output!).
+                            let past_sup = book
+                                .last_monthly_supply
+                                .get(&line.resource_id)
+                                .copied()
+                                .unwrap_or_default();
+                            let cap_sup = super::corporate_market::domestic_monthly_capacity(
+                                world,
+                                &polity.id,
+                                &line.resource_id,
+                            );
+                            let monthly_sup = past_sup.max(cap_sup);
+                            let stock = super::mobilization::available(world, &polity.id, &line.resource_id);
+                            let prior_due = existing_due.get(&line.resource_id).copied().unwrap_or(0);
+                            let total_req = line.required_qty.raw() as i128 * build_qty as i128 + prior_due;
+                            let have_now = line.concession_credit_qty.raw() as i128 + stock.raw() as i128;
+                            if total_req > have_now + monthly_sup.raw() as i128 * avail_cycles {
+                                return None;
+                            }
+                            if total_req > have_now {
+                                let short = total_req - have_now;
+                                let m = if monthly_sup.raw() > 0 {
+                                    ((short + monthly_sup.raw() as i128 - 1) / monthly_sup.raw() as i128) as u32
+                                } else {
+                                    u32::MAX
+                                };
+                                max_stage_months = max_stage_months.max(m);
+                            }
+                        }
+                        if max_stage_months > 0 {
+                            staging_days = max_stage_months
+                                .saturating_mul(super::types::DAYS_PER_MONTH_V2 as u32);
+                        } else if q.can_stage {
+                            staging_days = super::types::DAYS_PER_MONTH_V2 as u32;
+                        }
+                    }
+                } else if q.can_stage {
+                    staging_days = super::types::DAYS_PER_MONTH_V2 as u32;
+                }
+                let days = build_days.saturating_add(staging_days);
+                if days > remaining {
+                    return None;
+                }
+                let score = mission_value(world, polity, &bp.specs, price, hops, days.saturating_add(elapsed));
+                Some((price, score))
             });
         // Use a preference in ranking only. No fictitious tax refund in the ledger.
         let strategic = matches!(t.spec.hull_class,HullClass::Cruiser | HullClass::Battleship);
@@ -429,6 +531,11 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             _ if alternative > 0 => (npc.unit_price, false),
             _ => continue,
         };
+        if to_corp {
+            for sid in ready_hulls {
+                claimed_ready_ships.insert(sid);
+            }
+        }
         budget -= price.raw() as i128 * qty;
         cmds.push((seat.clone(), SeatCommand::AwardRfq { contract_id: t.id.clone(), to_corp }));
     }
@@ -1112,17 +1219,49 @@ fn mission_hops(w: &WorldV2, p: &PolityState) -> Option<u32> {
         return Some(hops);
     }
     let war = p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. }));
-    let candidates = w.galaxy.systems.values().filter(|s| {
-        if war {
+    if war {
+        return w.galaxy.systems.values().filter(|s| {
             s.owner_polity.as_deref().is_some_and(|id|
                 matches!(p.diplomacy.get(id), Some(DiplomaticState::War { .. }))
                 && s.occupied_by.as_deref() != Some(&p.id))
-        } else {
-            s.owner_polity.as_deref() == Some(&p.id)
-        }
-    }).filter_map(|s| find_system_route(w, &p.capital_system_id, &s.id, None)
-        .map(|r| r.len().saturating_sub(1) as u32));
-    if war { candidates.min() } else { Some(candidates.max().unwrap_or(0).max(1)) }
+        }).filter_map(|s| find_system_route(w, &p.capital_system_id, &s.id, None)
+            .map(|r| r.len().saturating_sub(1) as u32)).min();
+    }
+    // Peacetime fleets refuel at any friendly operational planet (military.rs:2450),
+    // so patrol leg radius is measured from the nearest friendly operational base.
+    let bases: Vec<&str> = w
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.owner_polity.as_deref() == Some(p.id.as_str())
+                && pl.stage == ColonizationStage::Operational
+        })
+        .map(|pl| pl.system_id.as_str())
+        .collect();
+    let max_patrol = w
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| s.owner_polity.as_deref() == Some(&p.id))
+        .filter_map(|s| {
+            if bases.is_empty() {
+                find_system_route(w, &p.capital_system_id, &s.id, None)
+                    .map(|r| r.len().saturating_sub(1) as u32)
+            } else {
+                bases
+                    .iter()
+                    .filter_map(|b| {
+                        find_system_route(w, b, &s.id, None)
+                            .map(|r| r.len().saturating_sub(1) as u32)
+                    })
+                    .min()
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        .clamp(1, 4);
+    Some(max_patrol)
 }
 
 // Both tender planning and award use the same live threat assessment. The
@@ -1178,19 +1317,32 @@ fn mission_value(
     power * active as i128 / total.max(1)
 }
 
-fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Option<RfqSpec> {
+fn best_procurement_filtered(
+    w: &WorldV2,
+    p: &PolityState,
+    cash: Milli,
+    gap: usize,
+    screens_only: bool,
+) -> Option<RfqSpec> {
     use super::military::HOP_DELTA_V_COST_MILLI;
     if gap == 0 || cash.raw() <= 0 { return None; }
     let hops = mission_hops(w, p)?;
     let need = 2 * hops as i64 * HOP_DELTA_V_COST_MILLI;
+    let home = p.id == w.player_polity_id;
+    let isolated_home = home && super::vic3_economy::open_market_partners(w, &p.id).is_empty();
     let mut best = None;
     let mut highest = 0;
-    for hull in [
-        HullClass::Corvette,
-        HullClass::Destroyer,
-        HullClass::Cruiser,
-        HullClass::Battleship,
-    ] {
+    let candidates: &[HullClass] = if screens_only {
+        &[HullClass::Corvette, HullClass::Destroyer]
+    } else {
+        &[
+            HullClass::Corvette,
+            HullClass::Destroyer,
+            HullClass::Cruiser,
+            HullClass::Battleship,
+        ]
+    };
+    for &hull in candidates {
         let baseline = compute_frozen_blueprint_specs(hull, 1, 1, 1, 0, "proc_standard");
         let mut spec = RfqSpec {
             hull_class: hull,
@@ -1202,6 +1354,28 @@ fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Op
             deadline_day: 0,
             price_cap_per_ship: Milli::ZERO,
         };
+        // When diplomatically isolated, do not tender hulls that the sole domestic
+        // shipyard physically lacks drydock berths or a compliant blueprint to fulfill.
+        if isolated_home {
+            let Some(corp) = w.corps.get(&w.player_corp_id) else {
+                continue;
+            };
+            let berths = corp
+                .assembly_yards
+                .get(&hull.yard_scale())
+                .map(|y| y.berths)
+                .unwrap_or(0);
+            if berths == 0 {
+                continue;
+            }
+            let has_compliant_bp = corp
+                .blueprints
+                .values()
+                .any(|b| b.specs.valid && blueprint_matches_rfq(b, &spec));
+            if !has_compliant_bp {
+                continue;
+            }
+        }
         let quote = super::contracts::build_npc_anchor_quote(w, &p.id, &spec);
         if quote.unit_price > cash || quote.unit_price.raw() <= 0 {
             continue;
@@ -1222,20 +1396,41 @@ fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Op
         if score <= highest {
             continue;
         }
-        let home = p.id == w.player_polity_id;
         let urgent = reinforcement_hops(w,p).is_some();
         let local_limit = quote.unit_price.mul_bp(10_000 + i64::from(w.charter.corp_tax_bp) / 2);
         spec.price_cap_per_ship = if home && !urgent {
             local_limit.min(Milli(cash.raw() / i64::from(spec.quantity)))
         } else { quote.unit_price };
-        let buffer = if home && !urgent { super::types::DAYS_PER_MONTH_V2 * u64::from(spec.quantity) } else { 0 };
+        let mut buffer = if home && !urgent {
+            super::types::DAYS_PER_MONTH_V2 * u64::from(spec.quantity)
+        } else {
+            0
+        };
+        if isolated_home {
+            let mut stage_months = if urgent { 0u64 } else { 1u64 };
+            for (res, &req) in &quote.specs.material_bom {
+                let total_req = req.raw() as i128 * spec.quantity as i128;
+                let have = super::mobilization::available(w, &p.id, res).raw() as i128;
+                if total_req > have {
+                    let cap = super::corporate_market::domestic_monthly_capacity(w, &p.id, res)
+                        .raw() as i128;
+                    if cap > 0 {
+                        let m = ((total_req - have + cap - 1) / cap) as u64;
+                        let cap_m = if urgent { 2 } else { 4 };
+                        stage_months = stage_months.max(m.min(cap_m));
+                    }
+                }
+            }
+            buffer = buffer.max(stage_months * super::types::DAYS_PER_MONTH_V2);
+        }
         spec.deadline_day = w.clock.day + (days * spec.quantity + 4) as u64 + buffer;
         highest = score;
         best = Some(spec);
     }
     // Only public, demonstrated designs compete with the public yard benchmark.
     for d in w.ledger.demos.values().filter(|d|d.visible(w,&p.id) && (d.tested||d.demonstrated)
-        && is_warship(d.hull) && d.price<=cash && d.delta_v_milli>=need) {
+        && is_warship(d.hull) && (!screens_only || d.hull.is_small_screen())
+        && d.price<=cash && d.delta_v_milli>=need) {
         let mut s=compute_frozen_blueprint_specs(d.hull,1,1,1,0,"proc_standard");
         s.accel_milli=d.accel_milli;s.delta_v_milli=d.delta_v_milli;s.firepower_milli=d.firepower_milli;
         s.armor_milli=d.armor_milli;s.max_hp_milli=d.hp_milli;s.supply_per_day_milli=d.supply_milli;
@@ -1248,6 +1443,10 @@ fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Op
           deadline_day:w.clock.day+d.lead_days as u64+4,price_cap_per_ship:d.price});
     }
     best
+}
+
+fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Option<RfqSpec> {
+    best_procurement_filtered(w, p, cash, gap, false)
 }
 
 /// Evaluate monthly strategic decisions for one AI polity (AI Player Lord OR Rival AI Empire).
@@ -1398,7 +1597,8 @@ fn plan_polity_month(
                 && t.spec.deadline_day > world.clock.day
                 && matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted)
                 && (world.clock.day <= t.matching_deadline_day
-                    || t.corp_quote_unit_price.is_some_and(|q| q <= t.spec.price_cap_per_ship)
+                    || (t.corp_quote_unit_price.is_some_and(|q| q <= t.spec.price_cap_per_ship)
+                        && world.clock.day <= t.matching_deadline_day.saturating_add(3))
                     || (super::contracts::eligible_yard(world,t) && t.npc_anchor.unit_price <= t.spec.price_cap_per_ship
                         && t.npc_anchor.specs.delta_v_milli >= t.spec.min_delta_v_milli
                         && t.npc_anchor.delivery_days_per_ship as u64 * t.spec.quantity as u64
@@ -1437,11 +1637,20 @@ fn plan_polity_month(
     // A bad month must not shrink the planning target to whatever single
     // hull can be bought today. Keep a full formation in the forecast at
     // today's viable unit price, even with zero current savings.
-    let formation = best_procurement(world, polity, spendable, gap)
+    let need_screens = small_warships < (cap_warships.saturating_mul(3)).max(4);
+    let pick_plan = |cash_lim: Milli, g: usize| {
+        if need_screens {
+            best_procurement_filtered(world, polity, cash_lim, g, true)
+                .or_else(|| best_procurement(world, polity, cash_lim, g))
+        } else {
+            best_procurement(world, polity, cash_lim, g)
+        }
+    };
+    let formation = pick_plan(spendable, gap)
         .map_or(Milli::ZERO, |s| Milli(s.price_cap_per_ship.raw() * gap.min(3) as i64));
     let forecast = formation.max(spendable + Milli(savings.raw().saturating_mul(months as i64)));
-    let preferred = best_procurement(world, polity, forecast, gap)
-        .or_else(|| best_procurement(world, polity, Milli(i64::MAX), 1.min(gap)));
+    let preferred = pick_plan(forecast, gap)
+        .or_else(|| pick_plan(Milli(i64::MAX), 1.min(gap)));
     let target_order = preferred.as_ref()
         .map_or(Milli::ZERO, |s| Milli(s.price_cap_per_ship.raw() * s.quantity as i64));
     if let Some(plan) = super::public_finance::payroll_plan(world,polity,floor,target_order) {
@@ -1449,12 +1658,11 @@ fn plan_polity_month(
     }
     if gap > 0 && pending_tender_ships == 0 {
         let urgent = reinforcement_hops(world, polity).is_some();
-        if let Some(spec) = best_procurement(world, polity, spendable, gap) {
+        if let Some(spec) = pick_plan(spendable, gap) {
             let total = Milli(spec.price_cap_per_ship.raw() * spec.quantity as i64);
-            // A smaller tranche of the preferred class, or a fully funded
-            // alternative batch, need not wait for the entire forecast.
-            let ready = preferred.as_ref().is_some_and(|plan|
-                spendable >= plan.price_cap_per_ship && (spec.hull_class != plan.hull_class || spec.quantity >= plan.quantity))
+            // A smaller funded tranche of the preferred class, or a full alternative
+            // batch, proceeds without stalling for a multi-year forecast.
+            let ready = preferred.as_ref().is_some_and(|plan| spendable >= plan.price_cap_per_ship)
                 || spec.quantity as usize == gap.min(3);
             if urgent || ready {
                 spendable -= total;
@@ -1624,13 +1832,14 @@ fn plan_polity_month(
             // operating cost. Do not let a shortfall force a dearer governor.
             // A grant is discretionary. When direct rule is running a deficit,
             // an unfunded grant must not lock the state into paying that loss forever.
+            let deficit_direct = rec.last_admin_cost > rec.last_tax_remitted;
             let grant = rec.last_admin_cost.max(Milli::from_int(1)).min(Milli::from_int(200))
                 .min(spendable.max(Milli::ZERO));
             if !enfeoffed_this_month
                 && need_delegate
                 && pl.population >= 200
-                && owned_houses_count < 4
-                && (grant > Milli::ZERO || rec.last_admin_cost > rec.last_tax_remitted)
+                && (owned_houses_count < 4 || deficit_direct)
+                && (grant > Milli::ZERO || deficit_direct)
             {
                 enfeoffed_this_month = true;
                 spendable -= grant;

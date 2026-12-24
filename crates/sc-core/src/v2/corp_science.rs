@@ -2025,13 +2025,23 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             if c.science.physics_laws.is_empty() {
                 c.science = init_corp_science(&world.rng_secret);
             }
+            let basic_done = !c.science.physics_laws.is_empty()
+                && c.science
+                    .physics_laws
+                    .values()
+                    .all(|l| l.fit_precision_bp >= 10_000);
+            let mat_done = !c.science.materials.is_empty()
+                && c.science
+                    .materials
+                    .values()
+                    .all(|m| m.characterization_bp >= 10_000);
             (
                 c.host_polity_id.clone(),
                 c.hq_system_id.clone(),
                 c.doctrine,
                 c.dividend_payable.raw() > 0,
-                c.science.basic_monthly_budget,
-                c.science.materials_monthly_budget,
+                if basic_done { Milli::ZERO } else { c.science.basic_monthly_budget },
+                if mat_done { Milli::ZERO } else { c.science.materials_monthly_budget },
             )
         };
 
@@ -2040,11 +2050,21 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         let corp_owner = OwnerId::Corp(cid.clone());
         let hq_loc = LocationId::System(hq_sys);
 
-        // Keep at least 250 trade reserve for monthly wages before spending discretionary science budget.
+        // Keep today's active payroll PLUS 5 months of active operating runway (~1,390 Cr closing)
+        // before spending discretionary monthly R&D budgets so long order lulls never starve payroll.
+        let wage_reserve = world
+            .corps
+            .get(&cid)
+            .map(|c| {
+                let active_opex = crate::v2::vic3_economy::fixed_operating_costs(c, false).2;
+                (Milli(active_opex.raw().saturating_mul(6)) + c.wages_payable)
+                    .max(Milli::from_int(250))
+            })
+            .unwrap_or_else(|| Milli::from_int(250));
         let avail_for_sci = if dividend_blocked {
             Milli::ZERO
         } else {
-            (world.ledger.balance(&corp_acc) - Milli::from_int(250)).max(Milli::ZERO)
+            (world.ledger.balance(&corp_acc) - wage_reserve).max(Milli::ZERO)
         };
         let total_want = want_basic + want_mat;
         let (paid_basic, paid_mat) = if total_want.raw() <= 0 || avail_for_sci.raw() <= 0 {

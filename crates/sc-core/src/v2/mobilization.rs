@@ -446,6 +446,7 @@ pub fn plan(
 // Same sourcing order and shared freight pool as a full JIT settlement. The
 // returned demands include existing HQ credits because JIT deducts them first.
 // Only a positive incremental shipment may enter this batch.
+#[cfg(test)]
 pub(super) fn partial_batch(
     w: &WorldV2,
     cid: &str,
@@ -457,6 +458,7 @@ pub(super) fn partial_batch(
     domestic_batch(w, cid, &quote.material_lines)
 }
 
+#[cfg(test)]
 pub(super) fn domestic_batch(
     w: &WorldV2,
     cid: &str,

@@ -255,6 +255,69 @@ fn margin_bp(world: &WorldV2, id: &str, sector: FirmSector, wage: Milli, efficie
     mul_div_floor((revenue - costs).max(0), 10_000, revenue.max(1))
 }
 
+/// Real domestic monthly production capacity for `res` under funded multi-shift operation
+/// (bounded by installed scale, efficiency, capital saturation, and natural endowment).
+pub(in crate::v2) fn domestic_monthly_capacity(world: &WorldV2, id: &str, res: &str) -> Milli {
+    let Some(sector) = sector_for_commodity(res) else {
+        return Milli::ZERO;
+    };
+    let spec = continuous_sector_spec(sector);
+    let Some(&(_, per_scale)) = spec.outputs_per_scale.iter().find(|&&(r, _)| r == res) else {
+        return Milli::ZERO;
+    };
+    let mut total_raw = 0i64;
+    for pl in world.galaxy.planets.values() {
+        if pl.owner_polity.as_deref() != Some(id) || pl.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(f) = pl.dev.firms.get(&sector) else {
+            continue;
+        };
+        if f.suspended || f.installed_scale.raw() <= 0 {
+            continue;
+        }
+        let h_k = mul_div_floor(f.installed_scale.raw(), spec.half_cap_per_scale, 1).max(1_000);
+        let cap_bp = mul_div_floor(
+            20_000,
+            f.capital_stock.raw(),
+            (f.capital_stock.raw() + h_k).max(1),
+        )
+        .clamp(4_000, 20_000);
+        let eff_bp = (f.efficiency_bp as i64) + (f.learning_bonus_bp as i64);
+        let infra_bp = (pl.infra_score_bp as i64).clamp(8_000, 22_000);
+        let block_bp = if world
+            .galaxy
+            .systems
+            .get(&pl.system_id)
+            .is_some_and(|s| s.blockaded_days > 0 || s.occupied_by.is_some())
+        {
+            6_500
+        } else {
+            10_000
+        };
+        let mut eff_scale = f.installed_scale.raw();
+        eff_scale = mul_div_floor(eff_scale, cap_bp, 10_000);
+        eff_scale = mul_div_floor(eff_scale, eff_bp, 10_000);
+        eff_scale = mul_div_floor(eff_scale, infra_bp, 10_000);
+        eff_scale = mul_div_floor(eff_scale, block_bp, 10_000);
+        // Up to 3-shift funded operation (`MAX_SHIFT_BP`), capped by natural extraction flow if primary.
+        let three_shift = mul_div_floor(
+            mul_div_floor(eff_scale, MAX_SHIFT_BP, 10_000),
+            per_scale,
+            1,
+        );
+        let capped = match sector {
+            FirmSector::Mining => three_shift.min(pl.endowment.mineral_flow_cap.raw()),
+            FirmSector::RareGas => three_shift.min(pl.endowment.rare_gas_flow_cap.raw()),
+            FirmSector::EnergyGrid => three_shift.min(pl.endowment.energy_flow_cap.raw()),
+            FirmSector::AgriFood => three_shift.min(pl.endowment.agri_flow_cap.raw()),
+            _ => three_shift,
+        };
+        total_raw = total_raw.saturating_add(capped);
+    }
+    Milli(total_raw)
+}
+
 pub fn sector_for_commodity(res: &str) -> Option<FirmSector> {
     match res {
         "minerals" => Some(FirmSector::Mining),
@@ -1530,8 +1593,19 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
     // clear_market_book closes the previous month. Keep purchases posted
     // since then, including JIT sales, and add only outstanding demand.
     let mut open_shifts = BTreeMap::new();
+    let mut funded_shifts: BTreeMap<String, BTreeMap<FirmSector, i64>> = BTreeMap::new();
     if !is_bootstrap {
         for id in &polity_ids {
+            let fl: BTreeMap<FirmSector, i64> = forward_loads(world, id)
+                .into_iter()
+                .map(|(sec, load)| {
+                    (
+                        sec,
+                        mul_div_ceil(load.run, 10_000, load.installed.max(1)).min(MAX_SHIFT_BP),
+                    )
+                })
+                .collect();
+            funded_shifts.insert(id.clone(), fl);
             open_shifts.insert(id.clone(), include_unfilled_orders(world, id));
         }
     }
@@ -1655,6 +1729,8 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 }
 
                 // 1b. Demand-matched inventory shift (zero over-production wage bleed!)
+                // For multi-product sectors, do not let an unsold co-product (e.g. superconductors
+                // or armor_plate) hide an empty primary output (composites or alloys).
                 let inv_shift_bp = if is_bootstrap {
                     10_000
                 } else if profit_guarded_standby {
@@ -1668,7 +1744,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         // Standby recovery probe: test small 12% batch only if warehouse is nearly empty
                         mul_div_floor(nom_out, 1_200, 10_000)
                     };
-                    if cur_out_inv >= mul_div_floor(nom_out, 28_000, 10_000) {
+                    let base_shift = if cur_out_inv >= mul_div_floor(nom_out, 28_000, 10_000) {
                         0 // warehouse overflowing (>=2.8x full monthly output) -> pause cleanly with 0 wage bleed
                     } else if cur_out_inv >= mul_div_floor(ref_sales.max(nom_out / 5), 18_000, 10_000) {
                         // Profitable firm with ample inventory: smooth low-shift demand trickle (zero idle wage bleed!)
@@ -1678,7 +1754,49 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         let target_inv = mul_div_floor(ref_sales, 11_500, 10_000);
                         let want = (ref_sales + target_inv - cur_out_inv).clamp(0, nom_out);
                         mul_div_floor(want, 10_000, nom_out).clamp(0, 10_000)
+                    };
+                    let mut coproduct_shift = base_shift;
+                    if f.specialization_months > 0
+                        && spec.outputs_per_scale.len() > 1
+                        && cur_out_inv < mul_div_floor(nom_out, 45_000, 10_000)
+                    {
+                        let dom_book = world.markets.domestic.get(&owner_polity);
+                        for &(out_res, per_scale) in spec.outputs_per_scale {
+                            let p_nom = mul_div_floor(
+                                mul_div_floor(f.installed_scale.raw(), eff_mult_est_bp, 10_000),
+                                per_scale,
+                                1,
+                            )
+                            .max(1_000);
+                            let p_inv = f
+                                .output_inventory
+                                .get(out_res)
+                                .copied()
+                                .unwrap_or_default()
+                                .raw();
+                            let had_demand = dom_book.is_some_and(|dm| {
+                                dm.last_monthly_demand
+                                    .get(out_res)
+                                    .copied()
+                                    .unwrap_or_default()
+                                    .raw()
+                                    > 0
+                                    || dm
+                                        .monthly_demand
+                                        .get(out_res)
+                                        .copied()
+                                        .unwrap_or_default()
+                                        .raw()
+                                        > 0
+                            });
+                            if had_demand && p_inv < p_nom {
+                                let want_p = (p_nom - p_inv).clamp(0, p_nom);
+                                let sh = mul_div_floor(want_p, 10_000, p_nom).clamp(0, 10_000);
+                                coproduct_shift = coproduct_shift.max(sh);
+                            }
+                        }
                     }
+                    coproduct_shift
                 };
                 let inv_shift_bp = if !is_bootstrap && !profit_guarded_standby {
                     let margin = margin_bp(world, &owner_polity, sector, Milli(est_wage_per_100), eff_mult_est_bp);
@@ -2172,6 +2290,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
 
             super::haulers::stage(world, pol_id, &mut record_fill)?;
             super::industrial_orders::stage(world, pol_id, &mut record_fill)?;
+            super::corp_industry::stage_prepaid_phase3(world, pol_id, &mut record_fill)?;
 
             // Helper: charge household purchase + compute planetary city consumption tax
             let grand_exch = has_completed_wonder(world, pol_id, EmpireWonderKind::GrandExchange);
@@ -2397,7 +2516,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     // upstream firms see those orders in the same clearing.
                     let output_units: i64 = spec.outputs_per_scale.iter().map(|&(_, q)| q).sum();
                     let actual = firm_monthly_produced_sum.get(&b_fid).copied().unwrap_or_default();
-                    let run = mul_div_ceil(actual.raw(), 1, output_units);
+                    let funded_shift = funded_shifts
+                        .get(pol_id)
+                        .and_then(|s| s.get(&b_sec))
+                        .copied()
+                        .unwrap_or(0);
+                    let funded_run = mul_div_ceil(b_scale.raw(), funded_shift, 10_000);
+                    let run = mul_div_ceil(actual.raw(), 1, output_units).max(funded_run);
                     let target_buf = Milli(mul_div_floor(b_scale.raw() + run.max(b_scale.raw()), per_scale, 1));
                     let have = world
                         .galaxy
@@ -4067,6 +4192,8 @@ mod tests {
         };
         let mut w = make_world("firm_finance");
         let id = w.player_polity_id.clone();
+        // Exercise an AI country's own integrated yard (matching commit fa6462a2).
+        w.player_polity_id = "observer".into();
         let pid = w.polities[&id].capital_planet_id.clone();
         let sector = FirmSector::HeavyAlloy;
         let firm_id = firm_id_for(&pid, sector);

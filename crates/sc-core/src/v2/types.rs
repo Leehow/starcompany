@@ -2623,6 +2623,144 @@ fn default_workshop_id() -> String {
     "foundry".to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MaterialSupplierKind {
+    DomesticFirm {
+        planet_id: PlanetId,
+        firm_id: String,
+    },
+    DomesticMarket {
+        polity_id: PolityId,
+    },
+    ForeignPartner {
+        polity_id: PolityId,
+    },
+}
+
+impl MaterialSupplierKind {
+    pub fn key(&self) -> String {
+        match self {
+            MaterialSupplierKind::DomesticFirm { planet_id, firm_id } => {
+                format!("firm:{planet_id}:{firm_id}")
+            }
+            MaterialSupplierKind::DomesticMarket { polity_id } => {
+                format!("market:{polity_id}")
+            }
+            MaterialSupplierKind::ForeignPartner { polity_id } => {
+                format!("partner:{polity_id}")
+            }
+        }
+    }
+
+    pub fn label_zh(&self) -> String {
+        match self {
+            MaterialSupplierKind::DomesticFirm { firm_id, .. } => format!("国内企业 {firm_id}"),
+            MaterialSupplierKind::DomesticMarket { polity_id } => format!("国内现货市场 ({polity_id})"),
+            MaterialSupplierKind::ForeignPartner { polity_id } => format!("跨境贸易伙伴 ({polity_id})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitBatchStatus {
+    InTransit,
+    DelayedBlockade,
+    Delivered,
+    LostOrAborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialTransitBatch {
+    pub batch_id: String,
+    pub po_id: String,
+    pub job_id: String,
+    pub resource_id: String,
+    pub supplier: MaterialSupplierKind,
+    pub origin_system_id: SystemId,
+    pub dest_system_id: SystemId,
+    pub qty: Milli,
+    pub unit_price: Milli,
+    pub dispatched_day: u64,
+    pub original_eta_day: u64,
+    pub latest_eta_day: u64,
+    pub freight_reserved_days: u64,
+    pub status: TransitBatchStatus,
+    #[serde(default)]
+    pub settled_notice_id: Option<String>,
+    /// Where physical goods land if the linked shipyard job was already cancelled while in transit.
+    #[serde(default)]
+    pub fallback_owner: Option<OwnerId>,
+    #[serde(default)]
+    pub fallback_location: Option<LocationId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialOrderStatus {
+    Open,
+    OverduePriority,
+    PartiallyCancelled,
+    Cancelled,
+    Fulfilled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialPurchaseOrder {
+    pub id: String,
+    pub job_id: String,
+    pub corp_id: CorpId,
+    pub resource_id: String,
+    pub supplier: MaterialSupplierKind,
+    pub supplier_key: String,
+    #[serde(default)]
+    pub is_replacement: bool,
+    #[serde(default)]
+    pub parent_po_id: Option<String>,
+    pub order_day: u64,
+    /// Original promised due date derived from real supplier/transit lead time. NEVER reset on extension!
+    pub original_due_day: u64,
+    pub latest_eta_day: u64,
+    pub staging_deadline_day: u64,
+    pub unit_price: Milli,
+    pub prepaid_total: Milli,
+    pub prepaid_remaining: Milli,
+    pub ordered_qty: Milli,
+    pub received_qty: Milli,
+    pub in_transit_qty: Milli,
+    pub pending_qty: Milli,
+    pub cancelled_qty: Milli,
+    pub refunded_qty: Milli,
+    pub refund_cash_paid: Milli,
+    /// Explicit receivable balance when real prepaid account lacked sufficient cash for refund (ZERO money creation).
+    pub receivable_balance: Milli,
+    pub status: MaterialOrderStatus,
+    #[serde(default)]
+    pub route_temporarily_blocked: bool,
+    #[serde(default)]
+    pub cancel_reason: Option<String>,
+    #[serde(default)]
+    pub in_transit_batches: Vec<MaterialTransitBatch>,
+    #[serde(default)]
+    pub cancellation_processed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialGapNotice {
+    pub job_id: String,
+    pub resource_id: String,
+    pub gap_qty: Milli,
+    pub estimated_cost: Milli,
+    pub available_cash: Milli,
+    pub reason: String,
+    pub last_checked_day: u64,
+}
+
+fn default_channel_mode() -> JitProcurementChannel {
+    JitProcurementChannel::AutoCheapest
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShipyardJobV2 {
     // Original per-line subtotals, never repriced at refund time.
@@ -2634,6 +2772,16 @@ pub struct ShipyardJobV2 {
     pub materials_ordered: std::collections::BTreeMap<String,Milli>,
     #[serde(default)]
     pub materials_due: std::collections::BTreeMap<String,Milli>,
+    #[serde(default = "default_channel_mode")]
+    pub procurement_channel: JitProcurementChannel,
+    #[serde(default)]
+    pub staging_deadline_day: u64,
+    /// Locked stock already reserved for this job that has not yet offset `materials_due`.
+    #[serde(default)]
+    pub locked_unused_stock: BTreeMap<String, Milli>,
+    /// Per-resource canonical supplier keys that failed/halted and must be skipped until recovered.
+    #[serde(default)]
+    pub failed_suppliers: BTreeMap<String, Vec<String>>,
     pub id: String,
     pub blueprint_id: BlueprintId,
     pub contract_id: Option<ContractId>,
