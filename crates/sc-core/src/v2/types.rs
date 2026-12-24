@@ -1949,6 +1949,9 @@ pub struct ContractBook {
     pub concessions: BTreeMap<ContractId, ConcessionContract>,
     pub last_requisition_day: Option<u64>,
     pub consecutive_failed_tenders: u32,
+    // --- [prototype-pitch-ai] ---
+    #[serde(default)]
+    pub pitch_book: super::ship_pitch::PitchBook,
 }
 
 // ============================= Diplomacy, Polities & Corp =============================
@@ -3502,6 +3505,34 @@ pub enum SeatCommand {
         claim_reward: bool,
     },
 
+    // --- [prototype-pitch-ai] Active Blueprint Pitch, Max-3-Round Negotiation & Sea-Trial Calibration ---
+    PitchBlueprintToPolity {
+        blueprint_id: String,
+        target_polity_id: String,
+        ask_prototype_price: Milli,
+        pitch_kind: String,
+    },
+    ReviewBlueprintPitch {
+        pitch_id: String,
+        decision: String,
+        #[serde(default)]
+        counter_price: Option<Milli>,
+        #[serde(default)]
+        overrun_share_bp: Option<u16>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ReplyPitchCounterOffer {
+        pitch_id: String,
+        accept: bool,
+        #[serde(default)]
+        revised_ask_price: Option<Milli>,
+    },
+    SettleSeaTrialCalibration {
+        pitch_id: String,
+        action: String,
+    },
+
     // --- Shared Bilateral Charter ---
     ProposeCharter {
         corp_tax_bp: u16,
@@ -3570,7 +3601,9 @@ impl SeatCommand {
             | SeatCommand::SetWarGoal { .. }
             | SeatCommand::SetEconomicPolicy { .. }
             | SeatCommand::SetPayrollPlan { .. }
-            | SeatCommand::IssueWarBond { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::IssueWarBond { .. }
+            // --- [prototype-pitch-ai] ---
+            | SeatCommand::ReviewBlueprintPitch { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -3611,9 +3644,17 @@ impl SeatCommand {
             | SeatCommand::SetSmugglingPosture { .. }
             | SeatCommand::IssueCorpBond { .. }
             | SeatCommand::RepayCorpBond { .. }
-            | SeatCommand::UpdateCorpTutorial { .. } => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::UpdateCorpTutorial { .. }
+            // --- [prototype-pitch-ai] ---
+            | SeatCommand::PitchBlueprintToPolity { .. }
+            | SeatCommand::ReplyPitchCounterOffer { .. } => matches!(seat, Seat::Corp { .. }),
 
-            SeatCommand::AcceptOffer { .. } | SeatCommand::BankAction { .. } | SeatCommand::ProposeCharter { .. } | SeatCommand::RespondCharterProposal { .. } => {
+            SeatCommand::AcceptOffer { .. }
+            | SeatCommand::BankAction { .. }
+            | SeatCommand::ProposeCharter { .. }
+            | SeatCommand::RespondCharterProposal { .. }
+            // --- [prototype-pitch-ai] ---
+            | SeatCommand::SettleSeaTrialCalibration { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3716,6 +3757,11 @@ impl SeatCommand {
             SeatCommand::IssueCorpBond { .. } => "issue_corp_bond",
             SeatCommand::RepayCorpBond { .. } => "repay_corp_bond",
             SeatCommand::UpdateCorpTutorial { .. } => "update_corp_tutorial",
+            // --- [prototype-pitch-ai] ---
+            SeatCommand::PitchBlueprintToPolity { .. } => "pitch_blueprint_to_polity",
+            SeatCommand::ReviewBlueprintPitch { .. } => "review_blueprint_pitch",
+            SeatCommand::ReplyPitchCounterOffer { .. } => "reply_pitch_counter_offer",
+            SeatCommand::SettleSeaTrialCalibration { .. } => "settle_sea_trial_calibration",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4284,6 +4330,38 @@ impl SeatCommand {
             c("respond_charter_proposal", "shared", "charter", "批准或否决对方的《帝国特许宪章》修订案",
               vec![f("accept", "bool", true, "是否批准")],
               r#"{"type":"respond_charter_proposal","accept":true}"#),
+
+            // --- [prototype-pitch-ai] Active Blueprint Pitch, Max-3-Round Negotiation & Sea-Trial Calibration ---
+            c("pitch_blueprint_to_polity", "corp", "contracts", "向政权海军部主动推销新构型理论蓝图或现役舰队跨代改装方案（冻结预测指标与不确定度区间）",
+              vec![
+                  f("blueprint_id", "string", true, "拟推销的舰船蓝图 ID"),
+                  f("target_polity_id", "string", true, "目标买方政权 ID (本国或已签通商条约且宪章允外售的外国)"),
+                  f("ask_prototype_price", "number", true, "首艘原型机托管报价 (信用币)"),
+                  f("pitch_kind", "enum(new_hull_program|fleet_modernization_refit)", true, "立项类型（新船壳首舰立项 / 现役舰队跨代改装立项）"),
+              ],
+              r#"{"type":"pitch_blueprint_to_polity","blueprint_id":"bp_cruiser_mk1","target_polity_id":"empire_0","ask_prototype_price":3600,"pitch_kind":"new_hull_program"}"#),
+            c("review_blueprint_pitch", "lord", "contracts", "海军部评审船厂推销蓝图：批准1艘原型机托管立项、发起还价(最多3轮)或附理由驳回",
+              vec![
+                  f("pitch_id", "string", true, "推销提案 ID (见 state --section contracts)"),
+                  f("decision", "enum(approve_prototype|counter_offer|reject)", true, "评审裁决"),
+                  f("counter_price", "number", false, "海军部还价或核定托管金额 (counter_offer 必填)"),
+                  f("overrun_share_bp", "u16(0..10000)", false, "皇室分担实测造价超支比例基点 (默认 5000=50%)"),
+                  f("reason", "string", false, "可解释评审/还价/驳回说明"),
+              ],
+              r#"{"type":"review_blueprint_pitch","pitch_id":"pitch_1","decision":"counter_offer","counter_price":3200,"overrun_share_bp":5000,"reason":"要求共担首舰超支风险"}"#),
+            c("reply_pitch_counter_offer", "corp", "contracts", "船厂回复海军部原型机还价：接受签约入坞或提交修正报价（最多3轮硬上限防死循环）",
+              vec![
+                  f("pitch_id", "string", true, "推销提案 ID"),
+                  f("accept", "bool", true, "true=接受海军部还价并立项开工, false=拒绝或提交修正报价"),
+                  f("revised_ask_price", "number", false, "accept=false 时的船厂修正要价 (第3轮未接受则自动终止议价)"),
+              ],
+              r#"{"type":"reply_pitch_counter_offer","pitch_id":"pitch_1","accept":true,"revised_ask_price":null}"#),
+            c("settle_sea_trial_calibration", "shared", "contracts", "结算原型机海试实测校准结果：定型认证 Block I 开启列装/改装、接受实测调价、注资 Block IA 返坞整改或将红线船体改建为重商船",
+              vec![
+                  f("pitch_id", "string", true, "已完成海试的推销提案 ID"),
+                  f("action", "enum(certify_and_order_series|accept_adjusted_budget|fund_block_1a_rectification|convert_failed_hull_to_merchant)", true, "海试校准结算动作"),
+              ],
+              r#"{"type":"settle_sea_trial_calibration","pitch_id":"pitch_1","action":"certify_and_order_series"}"#),
         ]
     }
 }
@@ -4388,6 +4466,19 @@ pub struct WorldV2 {
     pub lord_tutorial: LordTutorialState,
     #[serde(default)]
     pub survey_agencies: BTreeMap<PolityId, SurveyAgencyState>,
+}
+
+// --- [prototype-pitch-ai] Convenience accessors on WorldV2 ---
+impl WorldV2 {
+    #[inline]
+    pub fn pitch_book(&self) -> &super::ship_pitch::PitchBook {
+        &self.contracts.pitch_book
+    }
+
+    #[inline]
+    pub fn pitch_book_mut(&mut self) -> &mut super::ship_pitch::PitchBook {
+        &mut self.contracts.pitch_book
+    }
 }
 
 #[cfg(test)]
@@ -4727,6 +4818,29 @@ mod schema_tests {
                 arms_export: false,
             },
             SeatCommand::RespondCharterProposal { accept: true },
+            // --- [prototype-pitch-ai] ---
+            SeatCommand::PitchBlueprintToPolity {
+                blueprint_id: "bp_cruiser_mk1".into(),
+                target_polity_id: "empire_0".into(),
+                ask_prototype_price: Milli::from_int(3_600),
+                pitch_kind: "new_hull_program".into(),
+            },
+            SeatCommand::ReviewBlueprintPitch {
+                pitch_id: "pitch_1".into(),
+                decision: "counter_offer".into(),
+                counter_price: Some(Milli::from_int(3_200)),
+                overrun_share_bp: Some(5_000),
+                reason: None,
+            },
+            SeatCommand::ReplyPitchCounterOffer {
+                pitch_id: "pitch_1".into(),
+                accept: true,
+                revised_ask_price: None,
+            },
+            SeatCommand::SettleSeaTrialCalibration {
+                pitch_id: "pitch_1".into(),
+                action: "certify_and_order_series".into(),
+            },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()
     }

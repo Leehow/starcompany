@@ -35,6 +35,8 @@ pub mod military;
 pub mod planet_surface;
 pub mod planetary;
 pub mod projection;
+// --- [prototype-pitch-ai] ---
+pub mod ship_pitch;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

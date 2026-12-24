@@ -1166,6 +1166,113 @@ pub struct ViewContracts {
     pub auctions: Vec<ViewConcessionAuction>,
     pub concessions: Vec<ViewConcession>,
     pub survey_ship_orders: Vec<ViewSurveyShipOrder>,
+    // --- [prototype-pitch-ai] ---
+    #[serde(default)]
+    pub pitch_book: ViewPitchBook,
+}
+
+// --- [prototype-pitch-ai] Privacy-Projected Blueprint Pitch, Negotiation & Sea-Trial Calibration Views ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ViewProgramBuildSchedule {
+    pub structural_sections: u8,
+    pub prototype_drydock_days: u32,
+    pub slow_tempo_new_build_days: u32,
+    pub modernization_refit_days: u32,
+    pub modernization_refit_cost_bp: u16,
+    pub monopoly_series_unit_price: Milli,
+    pub modernization_refit_unit_price: Milli,
+    /// Internal shipyard cost & slipway-day net profit hidden from Lord unless `charter.audit_right == true`!
+    pub estimated_direct_cost: Option<Milli>,
+    pub net_profit_per_slipway_day: Option<Milli>,
+    pub refit_net_profit_per_slipway_day: Option<Milli>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPitchProposal {
+    pub id: String,
+    pub corp_id: String,
+    pub target_polity_id: String,
+    pub blueprint_id: String,
+    pub blueprint_name: String,
+    pub hull_class: HullClass,
+    pub pitch_kind: String,
+    pub pitch_kind_label: String,
+    pub tech_family_key: String,
+    pub stage_kind: String,
+    pub stage_label: String,
+    pub negotiation_round: u8,
+    pub initial_ask_price: Milli,
+    pub current_ask_price: Milli,
+    pub lord_counter_price: Option<Milli>,
+    pub lord_counter_note: Option<String>,
+    pub agreed_prototype_price: Option<Milli>,
+    pub cost_overrun_share_bp: u16,
+    pub uncertainty_bp: i64,
+    pub predicted_firepower_milli: i64,
+    pub predicted_dv_milli: i64,
+    pub predicted_armor_milli: i64,
+    pub predicted_max_hp_milli: i64,
+    pub predicted_crew_nominal: u32,
+    pub estimated_cost: Option<Milli>,
+    pub schedule: ViewProgramBuildSchedule,
+    pub prototype_contract_id: Option<String>,
+    pub prototype_job_id: Option<String>,
+    pub prototype_progress_pct: Option<u32>,
+    pub prototype_ship_id: Option<String>,
+    /// Populated ONLY AFTER prototype sea trial completes (NEVER leaks hidden bias beforehand!).
+    pub measured_firepower_milli: Option<i64>,
+    pub measured_dv_milli: Option<i64>,
+    pub measured_armor_milli: Option<i64>,
+    pub measured_max_hp_milli: Option<i64>,
+    pub firepower_delta_bp: Option<i64>,
+    pub dv_delta_bp: Option<i64>,
+    pub armor_delta_bp: Option<i64>,
+    pub composite_perf_delta_bp: Option<i64>,
+    pub real_cost_delta_bp: Option<i64>,
+    pub sea_trial_outcome: Option<String>,
+    pub sea_trial_outcome_label: Option<String>,
+    pub adjusted_ceiling_price: Option<Milli>,
+    pub rect_cost: Option<Milli>,
+    pub credibility_before_bp: Option<i64>,
+    pub credibility_after_bp: Option<i64>,
+    pub follow_on_budget: Option<Milli>,
+    pub modernization_refit_slots: Option<u32>,
+    pub reject_reason: Option<String>,
+    pub merchant_converted: bool,
+    pub admiralty_notes: Vec<String>,
+    pub created_day: u64,
+    pub updated_day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewModernizationRefitJob {
+    pub id: String,
+    pub pitch_id: String,
+    pub polity_id: String,
+    pub ship_id: String,
+    pub ship_name: String,
+    pub hull_class: HullClass,
+    pub yard_scale: YardScale,
+    pub target_blueprint_id: String,
+    pub target_blueprint_name: String,
+    pub contract_price: Milli,
+    pub direct_cost_paid: Option<Milli>,
+    pub total_labor: u32,
+    pub completed_labor: u32,
+    pub progress_pct: u32,
+    pub started_day: u64,
+    pub estimated_days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ViewPitchBook {
+    pub corp_credibility_bp: i64,
+    pub calibrated_family_uncertainties_bp: BTreeMap<String, i64>,
+    pub proposals: Vec<ViewPitchProposal>,
+    pub active_refit_jobs: Vec<ViewModernizationRefitJob>,
+    /// Populated for Corp (or Lord with `charter.audit_right == true`).
+    pub slipway_economics: Vec<crate::v2::ship_pitch::SlipwayClassEconomics>,
 }
 
 // ============================= Military =============================
@@ -4038,12 +4145,182 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         Vec::new()
     };
 
+    // --- [prototype-pitch-ai] Privacy-filtered PitchBook projection (zero hidden bias leak before sea trial!) ---
+    let pitch_book = {
+        use crate::v2::ship_pitch::{compute_slipway_economics_comparison, PitchStage};
+        let pb = &world.contracts.pitch_book;
+        let cred_bp = pb.credibility_bp(&world.player_corp_id);
+        let proposals: Vec<ViewPitchProposal> = pb
+            .proposals
+            .values()
+            .filter(|p| {
+                is_system
+                    || can_see_corp_private && p.corp_id == world.player_corp_id
+                    || is_lord && p.target_polity_id == viewer_polity_id
+            })
+            .map(|p| {
+                let (lord_counter_price, lord_counter_note) = match &p.stage {
+                    PitchStage::CounterOffered {
+                        lord_offer_price,
+                        requested_note,
+                        ..
+                    } => (Some(*lord_offer_price), Some(requested_note.clone())),
+                    _ => (None, None),
+                };
+                let (follow_on_budget, modernization_refit_slots) = match &p.stage {
+                    PitchStage::CertifiedBlockI {
+                        follow_on_budget,
+                        modernization_refit_slots,
+                    } => (Some(*follow_on_budget), Some(*modernization_refit_slots)),
+                    _ => (None, None),
+                };
+                let reject_reason = match &p.stage {
+                    PitchStage::Rejected { reason } => Some(reason.clone()),
+                    _ => None,
+                };
+                let prototype_progress_pct = p.prototype_job_id.as_ref().and_then(|jid| {
+                    world
+                        .corps
+                        .get(&p.corp_id)
+                        .and_then(|c| c.shipyard_jobs.iter().find(|j| &j.id == jid))
+                        .map(|j| {
+                            ((j.completed_labor as u128 * 100) / (j.total_labor.max(1) as u128))
+                                as u32
+                        })
+                });
+                let rep = p.sea_trial_report.as_ref();
+                let (adj_ceil, r_cost) = match &p.stage {
+                    PitchStage::RectificationOffered {
+                        adjusted_ceiling_price,
+                        rect_cost,
+                    } => (Some(*adjusted_ceiling_price), Some(*rect_cost)),
+                    _ => (
+                        rep.map(|r| r.adjusted_ceiling_price),
+                        rep.map(|r| r.rect_cost),
+                    ),
+                };
+                ViewPitchProposal {
+                    id: p.id.clone(),
+                    corp_id: p.corp_id.clone(),
+                    target_polity_id: p.target_polity_id.clone(),
+                    blueprint_id: p.blueprint_id.clone(),
+                    blueprint_name: p.blueprint_name.clone(),
+                    hull_class: p.hull_class,
+                    pitch_kind: p.pitch_kind.as_str().to_string(),
+                    pitch_kind_label: p.pitch_kind.label_zh().to_string(),
+                    tech_family_key: p.tech_family_key.clone(),
+                    stage_kind: p.stage.kind_str().to_string(),
+                    stage_label: p.stage.label_zh().to_string(),
+                    negotiation_round: p.negotiation_round,
+                    initial_ask_price: p.initial_ask_price,
+                    current_ask_price: p.current_ask_price,
+                    lord_counter_price,
+                    lord_counter_note,
+                    agreed_prototype_price: p.agreed_prototype_price,
+                    cost_overrun_share_bp: p.cost_overrun_share_bp,
+                    uncertainty_bp: p.uncertainty_bp,
+                    predicted_firepower_milli: p.predicted_specs.firepower_milli,
+                    predicted_dv_milli: p.predicted_specs.delta_v_milli,
+                    predicted_armor_milli: p.predicted_specs.armor_milli,
+                    predicted_max_hp_milli: p.predicted_specs.max_hp_milli,
+                    predicted_crew_nominal: p.predicted_specs.crew_nominal,
+                    estimated_cost: can_see_corp_bom.then_some(p.predicted_specs.estimated_cost),
+                    schedule: ViewProgramBuildSchedule {
+                        structural_sections: p.schedule.structural_sections,
+                        prototype_drydock_days: p.schedule.prototype_drydock_days,
+                        slow_tempo_new_build_days: p.schedule.slow_tempo_new_build_days,
+                        modernization_refit_days: p.schedule.modernization_refit_days,
+                        modernization_refit_cost_bp: p.schedule.modernization_refit_cost_bp,
+                        monopoly_series_unit_price: p.schedule.monopoly_series_unit_price,
+                        modernization_refit_unit_price: p.schedule.modernization_refit_unit_price,
+                        estimated_direct_cost: can_see_corp_bom
+                            .then_some(p.schedule.estimated_direct_cost),
+                        net_profit_per_slipway_day: can_see_corp_bom
+                            .then_some(p.schedule.net_profit_per_slipway_day),
+                        refit_net_profit_per_slipway_day: can_see_corp_bom
+                            .then_some(p.schedule.refit_net_profit_per_slipway_day),
+                    },
+                    prototype_contract_id: p.prototype_contract_id.clone(),
+                    prototype_job_id: p.prototype_job_id.clone(),
+                    prototype_progress_pct,
+                    prototype_ship_id: p.prototype_ship_id.clone(),
+                    measured_firepower_milli: rep.map(|r| r.measured_specs.firepower_milli),
+                    measured_dv_milli: rep.map(|r| r.measured_specs.delta_v_milli),
+                    measured_armor_milli: rep.map(|r| r.measured_specs.armor_milli),
+                    measured_max_hp_milli: rep.map(|r| r.measured_specs.max_hp_milli),
+                    firepower_delta_bp: rep.map(|r| r.firepower_delta_bp),
+                    dv_delta_bp: rep.map(|r| r.dv_delta_bp),
+                    armor_delta_bp: rep.map(|r| r.armor_delta_bp),
+                    composite_perf_delta_bp: rep.map(|r| r.composite_perf_delta_bp),
+                    real_cost_delta_bp: rep.map(|r| r.real_cost_delta_bp),
+                    sea_trial_outcome: rep.map(|r| r.outcome.as_str().to_string()),
+                    sea_trial_outcome_label: rep.map(|r| r.outcome.label_zh().to_string()),
+                    adjusted_ceiling_price: adj_ceil,
+                    rect_cost: r_cost,
+                    credibility_before_bp: rep.map(|r| r.credibility_before_bp),
+                    credibility_after_bp: rep.map(|r| r.credibility_after_bp),
+                    follow_on_budget,
+                    modernization_refit_slots,
+                    reject_reason,
+                    merchant_converted: p.merchant_converted,
+                    admiralty_notes: p.admiralty_notes.clone(),
+                    created_day: p.created_day,
+                    updated_day: p.updated_day,
+                }
+            })
+            .collect();
+
+        let active_refit_jobs: Vec<ViewModernizationRefitJob> = pb
+            .refit_jobs
+            .values()
+            .filter(|r| {
+                is_system
+                    || can_see_corp_private && r.corp_id == world.player_corp_id
+                    || is_lord && r.polity_id == viewer_polity_id
+            })
+            .map(|r| ViewModernizationRefitJob {
+                id: r.id.clone(),
+                pitch_id: r.pitch_id.clone(),
+                polity_id: r.polity_id.clone(),
+                ship_id: r.ship_id.clone(),
+                ship_name: r.ship_name.clone(),
+                hull_class: r.hull_class,
+                yard_scale: r.yard_scale,
+                target_blueprint_id: r.target_blueprint_id.clone(),
+                target_blueprint_name: r.target_blueprint_name.clone(),
+                contract_price: r.contract_price,
+                direct_cost_paid: can_see_corp_bom.then_some(r.direct_cost_paid),
+                total_labor: r.total_labor,
+                completed_labor: r.completed_labor,
+                progress_pct: ((r.completed_labor as u128 * 100) / (r.total_labor.max(1) as u128))
+                    as u32,
+                started_day: r.started_day,
+                estimated_days: r.estimated_days,
+            })
+            .collect();
+
+        let slipway_economics = if can_see_corp_bom {
+            compute_slipway_economics_comparison(world, &world.player_corp_id, viewer_polity_id)
+        } else {
+            Vec::new()
+        };
+
+        ViewPitchBook {
+            corp_credibility_bp: cred_bp,
+            calibrated_family_uncertainties_bp: pb.calibrated_family_uncertainties_bp.clone(),
+            proposals,
+            active_refit_jobs,
+            slipway_economics,
+        }
+    };
+
     let contracts = ViewContracts {
         tenders,
         procurements,
         auctions,
         concessions,
         survey_ship_orders,
+        pitch_book,
     };
 
     // 8. Military View

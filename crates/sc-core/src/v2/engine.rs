@@ -1103,6 +1103,25 @@ fn dispatch_command_inner(
             super::mobilization::issue(world, polity_id, *amount)?;
             Ok(format!("居民认购战争债券 {:.1} 信用", amount.to_f64()))
         }
+        // --- [prototype-pitch-ai] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::ReviewBlueprintPitch {
+                pitch_id,
+                decision,
+                counter_price,
+                overrun_share_bp,
+                reason,
+            },
+        ) => super::ship_pitch::review_blueprint_pitch(
+            world,
+            polity_id,
+            pitch_id,
+            decision,
+            *counter_price,
+            *overrun_share_bp,
+            reason.clone(),
+        ),
 
         // =================== Corp Commands ===================
         (Seat::Corp {corp_id},SeatCommand::BuildDemonstrator{blueprint_id}) =>
@@ -1659,6 +1678,40 @@ fn dispatch_command_inner(
         (seat, SeatCommand::RespondCharterProposal { accept }) => {
             contracts::respond_charter_proposal(world, seat, *accept)
         }
+        // --- [prototype-pitch-ai] ---
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::PitchBlueprintToPolity {
+                blueprint_id,
+                target_polity_id,
+                ask_prototype_price,
+                pitch_kind,
+            },
+        ) => super::ship_pitch::pitch_blueprint_to_polity(
+            world,
+            corp_id,
+            blueprint_id,
+            target_polity_id,
+            *ask_prototype_price,
+            pitch_kind,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::ReplyPitchCounterOffer {
+                pitch_id,
+                accept,
+                revised_ask_price,
+            },
+        ) => super::ship_pitch::reply_pitch_counter_offer(
+            world,
+            corp_id,
+            pitch_id,
+            *accept,
+            *revised_ask_price,
+        ),
+        (seat, SeatCommand::SettleSeaTrialCalibration { pitch_id, action }) => {
+            super::ship_pitch::settle_sea_trial_calibration(world, seat, pitch_id, action)
+        }
 
         // =================== System Commands ===================
         (
@@ -1837,8 +1890,10 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     }
     let mut notes = Vec::new();
 
-    // 1. Corp daily test-stand firing, 4-workshop manufacturing, drydock builds & physical logistics convoys!
+    // 1. Corp daily test-stand firing, prototype sea-trial calibration, 4-workshop manufacturing, drydock builds & physical logistics convoys!
     notes.extend(corp_science::step_science_bench_tests_day(world));
+    // --- [prototype-pitch-ai] ---
+    notes.extend(super::ship_pitch::step_ship_pitch_day(world)?);
     notes.extend(corp_industry::step_corp_industry_day(world)?);
     notes.extend(corp_logistics::step_corp_logistics_day(world)?);
     super::catalog::refresh(world);
@@ -1911,6 +1966,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         super::banking::recover_month(world)?;
         super::dynasty::update(world)?;
         super::nobility::record(world);
+        // --- [prototype-pitch-ai] ---
+        notes.extend(super::ship_pitch::step_admiralty_modernization_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let monthly_cmds = ai::plan_month_ai(world, ai_weights);
         for (seat, cmd) in monthly_cmds {

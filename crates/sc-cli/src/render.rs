@@ -983,6 +983,97 @@ fn render_contracts(out: &mut String, view: &Value) {
             }
         }
     }
+    // --- [prototype-pitch-ai] Blueprint Pitch, Max-3-Round Negotiation & Sea-Trial Calibration ---
+    if let Some(pb) = view.pointer("/contracts/pitch_book").filter(|v| v.is_object()) {
+        let cred = i(pb, "/corp_credibility_bp");
+        let props = pb.get("proposals").and_then(Value::as_array);
+        let refits = pb.get("active_refit_jobs").and_then(Value::as_array);
+        out.push_str(&format!(
+            "  [BLUEPRINT PITCH & SEA-TRIAL CALIBRATION] corp_credibility={} | proposals={} | active_refits={}\n",
+            fmt_bp(cred),
+            props.map_or(0, Vec::len),
+            refits.map_or(0, Vec::len),
+        ));
+        if let Some(econs) = pb.get("slipway_economics").and_then(Value::as_array) {
+            if !econs.is_empty() {
+                let parts: Vec<String> = econs
+                    .iter()
+                    .map(|ec| {
+                        format!(
+                            "{}({:.1}Cr/d,{:.2}x,refit={:.1}Cr/d)",
+                            s(ec, "/yard_scale"),
+                            f(ec, "/net_profit_per_slipway_day"),
+                            (i(ec, "/margin_ratio_vs_small_bp") as f64) / 10_000.0,
+                            f(ec, "/refit_net_profit_per_slipway_day"),
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("    Slipway Net Profit/Day: {}\n", parts.join(" | ")));
+            }
+        }
+        if let Some(arr) = props {
+            for p in arr {
+                let pid = s(p, "/id");
+                let st = s(p, "/stage_kind");
+                let rnd = i(p, "/negotiation_round");
+                let unc = fmt_bp(i(p, "/uncertainty_bp"));
+                let pred = format!(
+                    "pred[fire={:.1} dv={} arm={:.1}]",
+                    f(p, "/predicted_firepower_milli") / 1000.0,
+                    i(p, "/predicted_dv_milli"),
+                    f(p, "/predicted_armor_milli") / 1000.0,
+                );
+                let meas = if p.get("measured_firepower_milli").is_some_and(|v| !v.is_null()) {
+                    format!(
+                        " -> meas[fire={:.1}({:+}) dv={}({:+}) arm={:.1}({:+}) cost_d={:+} out={}]",
+                        f(p, "/measured_firepower_milli") / 1000.0,
+                        fmt_bp(i(p, "/firepower_delta_bp")),
+                        i(p, "/measured_dv_milli"),
+                        fmt_bp(i(p, "/dv_delta_bp")),
+                        f(p, "/measured_armor_milli") / 1000.0,
+                        fmt_bp(i(p, "/armor_delta_bp")),
+                        fmt_bp(i(p, "/real_cost_delta_bp")),
+                        s(p, "/sea_trial_outcome"),
+                    )
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "    {pid} bp={}({}) kind={} target={} stage={st}(r{rnd}/3) ask={:.1} offer={:.1} agreed={:.1} unc=±{unc} | {pred}{meas}\n",
+                    s(p, "/blueprint_name"),
+                    s(p, "/blueprint_id"),
+                    s(p, "/pitch_kind"),
+                    s(p, "/target_polity_id"),
+                    f(p, "/current_ask_price"),
+                    f(p, "/lord_counter_price"),
+                    f(p, "/agreed_prototype_price"),
+                ));
+                if let Some(last_note) = p
+                    .get("admiralty_notes")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.last())
+                    .and_then(Value::as_str)
+                {
+                    out.push_str(&format!("      note: {last_note}\n"));
+                }
+            }
+        }
+        if let Some(rarr) = refits {
+            for r in rarr {
+                out.push_str(&format!(
+                    "    [REFIT] {} ship={}({}) -> {} price={:.1} progress={}% ({}/{} labor)\n",
+                    s(r, "/id"),
+                    s(r, "/ship_name"),
+                    s(r, "/ship_id"),
+                    s(r, "/target_blueprint_name"),
+                    f(r, "/contract_price"),
+                    i(r, "/progress_pct"),
+                    i(r, "/completed_labor"),
+                    i(r, "/total_labor"),
+                ));
+            }
+        }
+    }
 }
 
 fn comp_stage_str(stage: &Value) -> String {
