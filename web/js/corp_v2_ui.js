@@ -17,6 +17,7 @@
  */
 
 import { createGalaxyV2Map } from './galaxy_v2_map.js';
+import { governorSealSvg, nobleShieldLegendSvg } from './lord_art.js';
 import { morphHtml, resetMorphCache } from './dom_morph.js';
 import { mountCorpDrydockScene } from './corp_v2_scene.js';
 import { createCorpTutorialOverlay } from './corp_tutorial.js';
@@ -655,7 +656,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               </div>
               <button type="button" class="v2-btn v2-btn-sm" data-map-fit>⌖ 居中总览</button>
             </div>
-            <div class="v2-map-legend" data-corp-map-legend>${renderMapResourceLegendHtml()}</div>
+            <div class="v2-map-legend" data-corp-map-legend><span class="v2-res-legend-item" style="color:#f6dc9b">${nobleShieldLegendSvg(12)}<span>分封世家</span></span><span class="v2-res-legend-item" style="color:#bae6fd">${governorSealSvg(12)}<span>流官总督</span></span><span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}</div>
           </div>
           <div class="v2-col" data-corp-map-dossier></div>
         </div>

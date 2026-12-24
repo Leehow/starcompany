@@ -63,13 +63,13 @@ function sanitizeUid(raw) {
 // ============================= PALETTES =============================
 
 const SKIN_TONES = [
-  { id: 'alabaster', base: '#ecc7ae', light: '#fae0cc', shadow: '#bf9176', lip: '#b97468' },
-  { id: 'ivory',     base: '#e1b593', light: '#f4d1b4', shadow: '#b38260', lip: '#aa685b' },
-  { id: 'olive',     base: '#d4a179', light: '#e9bd98', shadow: '#a3714d', lip: '#9b5f51' },
-  { id: 'bronze',    base: '#c18a62', light: '#d8a47d', shadow: '#8f5e3c', lip: '#8a5245' },
-  { id: 'amber',     base: '#ab744f', light: '#c48d67', shadow: '#794a2d', lip: '#79453a' },
-  { id: 'chestnut',  base: '#8c5a3c', light: '#a77252', shadow: '#5f3822', lip: '#693c32' },
-  { id: 'espresso',  base: '#6b422c', light: '#87583e', shadow: '#452717', lip: '#563027' },
+  { id: 'alabaster', base: '#ecc7ae', light: '#fae0cc', shadow: '#bf9176', lip: '#b97468', line: '#63352e' },
+  { id: 'ivory',     base: '#e1b593', light: '#f4d1b4', shadow: '#b38260', lip: '#aa685b', line: '#5c312a' },
+  { id: 'olive',     base: '#d4a179', light: '#e9bd98', shadow: '#a3714d', lip: '#9b5f51', line: '#542c25' },
+  { id: 'bronze',    base: '#c18a62', light: '#d8a47d', shadow: '#8f5e3c', lip: '#8a5245', line: '#4b2620' },
+  { id: 'amber',     base: '#ab744f', light: '#c48d67', shadow: '#754629', lip: '#7a4538', line: '#3e1e18' },
+  { id: 'chestnut',  base: '#8c5a3c', light: '#a77252', shadow: '#58321d', lip: '#6c3c31', line: '#321611' },
+  { id: 'espresso',  base: '#6b422c', light: '#87583e', shadow: '#3e2112', lip: '#583127', line: '#26100b' },
 ];
 
 const HAIR_COLORS = [
@@ -371,7 +371,7 @@ function renderNose(noseStyle, skin) {
 
 function renderMouth(mouthStyle, skin, feminine) {
   const lip = skin.lip;
-  const lineCol = '#5c312b';
+  const lineCol = skin.line || '#5c312b';
   const chinShade = `<path d="M57.5 78.2 Q60 79.3 62.5 78.2" fill="none" stroke="${skin.shadow}" stroke-width="0.85" stroke-linecap="round" opacity="0.55"/>`;
   switch (mouthStyle) {
     case 'slight_smile':
@@ -500,8 +500,8 @@ function renderHairFront(style, hair) {
         <path d="M46 31 Q60 27 74 31" fill="none" stroke="${l}" stroke-width="1.7" stroke-linecap="round" opacity="0.48"/>`;
     case 'wavy_mane':
       return `
-        <path d="M36 58 C34 38 42 22 60 21 C78 22 86 38 84 58 C82 47 78 39 73 36 C66 39 62 35 60 33 C58 35 54 39 47 36 C42 39 38 47 36 58 Z" fill="${b}"/>
-        <path d="M43 32 Q52 25 60 27 Q68 25 77 32" fill="none" stroke="${l}" stroke-width="1.8" stroke-linecap="round" opacity="0.52"/>`;
+        <path d="M35 56 C33 38 41 21 60 20 C79 21 87 38 85 56 C82 47 79 39 74 35 L68 38 L61 32 L54 37 L46 34 C41 39 38 47 35 56 Z" fill="${b}"/>
+        <path d="M43 30 C50 24 58 24 64 27 C70 24 76 26 80 33" fill="none" stroke="${l}" stroke-width="1.9" stroke-linecap="round" opacity="0.54"/>`;
     case 'receding_elder':
       return `
         <path d="M37.5 54 C36.5 41 40 31 46 28 C44 35 45 40 48 41 C43 43 40 48 37.5 54 Z" fill="${b}"/>
@@ -573,9 +573,9 @@ function renderEyewear(style, accent) {
         <path d="M55.8 53.2 L64.2 53.2 M43.2 52.6 L39.5 52.2 M76.8 52.6 L80.5 52.2" fill="none" stroke="${accent}" stroke-width="1.15"/>`;
     case 'ocular_lens':
       return `
-        <path d="M42.8 51.4 L49.5 48.2 L56.2 51.4 L56.2 57.0 L49.5 60.2 L42.8 57.0 Z" fill="#22d3ee" fill-opacity="0.18" stroke="${accent}" stroke-width="1.3"/>
-        <circle cx="49.5" cy="54.2" r="2.8" fill="none" stroke="#38bdf8" stroke-width="0.85" opacity="0.85"/>
-        <path d="M42.8 53.6 L38.5 52.5" stroke="${accent}" stroke-width="1.3"/>`;
+        <path d="M43.0 51.6 L49.5 48.6 L56.0 51.6 L56.0 56.8 L49.5 59.8 L43.0 56.8 Z" fill="#22d3ee" fill-opacity="0.11" stroke="${accent}" stroke-width="1.3"/>
+        <circle cx="49.5" cy="54.2" r="3.4" fill="none" stroke="#38bdf8" stroke-width="0.75" opacity="0.82"/>
+        <path d="M43.0 53.6 L38.6 52.6" stroke="${accent}" stroke-width="1.3"/>`;
     case 'none':
     default:
       return '';
@@ -586,27 +586,33 @@ function renderHeadgear(style, accent, gem) {
   switch (style) {
     case 'coronet_spikes':
       return `
-        <path d="M40 31 L43 19 L51 26 L60 15 L69 26 L77 19 L80 31 Q60 28 40 31 Z" fill="${accent}" stroke="#593a0e" stroke-width="1.05" stroke-linejoin="round"/>
-        <circle cx="60" cy="25.2" r="2.1" fill="${gem}" stroke="#593a0e" stroke-width="0.6"/>
-        <circle cx="49" cy="27.2" r="1.3" fill="#fff5d6"/>
-        <circle cx="71" cy="27.2" r="1.3" fill="#fff5d6"/>`;
+        <path d="M40 33 L43 21 L51 28 L60 17 L69 28 L77 21 L80 33 Q60 30 40 33 Z" fill="${accent}" stroke="#593a0e" stroke-width="1.05" stroke-linejoin="round"/>
+        <circle cx="60" cy="27.2" r="2.1" fill="${gem}" stroke="#593a0e" stroke-width="0.6"/>
+        <circle cx="49" cy="29.0" r="1.3" fill="#fff5d6"/>
+        <circle cx="71" cy="29.0" r="1.3" fill="#fff5d6"/>`;
     case 'circlet_gem':
       return `
         <path d="M39.5 34.5 Q60 27.5 80.5 34.5 L79.2 37.5 Q60 31.2 40.8 37.5 Z" fill="${accent}" stroke="#54370c" stroke-width="0.85"/>
         <path d="M60 27.2 L63.2 32.0 L60 36.8 L56.8 32.0 Z" fill="${gem}" stroke="${accent}" stroke-width="0.9"/>`;
     case 'diadem_crest':
       return `
-        <path d="M41 32 Q60 22 79 32 L76 35 Q60 28 44 35 Z" fill="${accent}" stroke="#54370c" stroke-width="0.9"/>
-        <path d="M60 14 L63.5 24 L70 22 L64.5 29 L55.5 29 L50 22 L56.5 24 Z" fill="${accent}" stroke="#54370c" stroke-width="0.85"/>
-        <circle cx="60" cy="25.5" r="2.0" fill="${gem}"/>`;
+        <path d="M41 33.5 Q60 23.5 79 33.5 L76 36.5 Q60 29.5 44 36.5 Z" fill="${accent}" stroke="#54370c" stroke-width="0.9"/>
+        <path d="M60 16 L63.5 25.5 L70 23.5 L64.5 30.5 L55.5 30.5 L50 23.5 L56.5 25.5 Z" fill="${accent}" stroke="#54370c" stroke-width="0.85"/>
+        <circle cx="60" cy="27.0" r="2.0" fill="${gem}"/>`;
     case 'laurel_wreath':
       return `
         <g fill="${accent}" stroke="#54370c" stroke-width="0.55">
-          <path d="M39 41 C36 35 38 29 44 26 C42 32 42 37 44 41 Z"/>
-          <path d="M42 32 C42 26 47 22 53 21 C50 26 48 30 48 34 Z"/>
-          <path d="M81 41 C84 35 82 29 76 26 C78 32 78 37 76 41 Z"/>
-          <path d="M78 32 C78 26 73 22 67 21 C70 26 72 30 72 34 Z"/>
-          <circle cx="60" cy="23.5" r="2.3" fill="${gem}" stroke="${accent}" stroke-width="0.9"/>
+          <path d="M39.5 42.5 Q37.5 34.5 44 28.5 Q51.5 23.5 58 24.5" fill="none" stroke="${accent}" stroke-width="1.25" stroke-linecap="round"/>
+          <path d="M80.5 42.5 Q82.5 34.5 76 28.5 Q68.5 23.5 62 24.5" fill="none" stroke="${accent}" stroke-width="1.25" stroke-linecap="round"/>
+          <ellipse cx="39.8" cy="39.5" rx="2.0" ry="3.6" transform="rotate(-18 39.8 39.5)"/>
+          <ellipse cx="42.4" cy="33.4" rx="2.0" ry="3.8" transform="rotate(14 42.4 33.4)"/>
+          <ellipse cx="47.2" cy="28.0" rx="2.0" ry="3.9" transform="rotate(42 47.2 28.0)"/>
+          <ellipse cx="53.6" cy="24.8" rx="1.9" ry="3.7" transform="rotate(70 53.6 24.8)"/>
+          <ellipse cx="80.2" cy="39.5" rx="2.0" ry="3.6" transform="rotate(18 80.2 39.5)"/>
+          <ellipse cx="77.6" cy="33.4" rx="2.0" ry="3.8" transform="rotate(-14 77.6 33.4)"/>
+          <ellipse cx="72.8" cy="28.0" rx="2.0" ry="3.9" transform="rotate(-42 72.8 28.0)"/>
+          <ellipse cx="66.4" cy="24.8" rx="1.9" ry="3.7" transform="rotate(-70 66.4 24.8)"/>
+          <circle cx="60" cy="24.2" r="2.1" fill="${gem}" stroke="${accent}" stroke-width="0.9"/>
         </g>`;
     case 'governor_cap':
       return `
@@ -852,8 +858,8 @@ export function renderPortraitMedallionSvg(opts = {}) {
       <!-- Shoulders & Imperial Attire -->
       ${renderAttire(dna.attire, dna.cloak, ringCol, uid, dna.danger)}
       <!-- Neck & Jawline Cast Shadow -->
-      <path d="M51 77 L69 77 L71 94 Q60 99 49 94 Z" fill="${dna.skin.base}"/>
-      <path d="M51 79 Q60 89 69 79 L69 87 Q60 93 51 87 Z" fill="${dna.skin.shadow}" opacity="0.58"/>
+      <path d="M52 78 L68 78 L69.5 94 Q60 98 50.5 94 Z" fill="${dna.skin.base}"/>
+      <path d="M52 79.5 Q60 88.5 68 79.5 L68.5 87 Q60 92.5 51.5 87 Z" fill="${dna.skin.shadow}" opacity="0.56"/>
       <!-- Ears & Jewelry -->
       ${renderEars(dna.skin, dna.jewelry, ringCol, dna.gem)}
       <!-- Sculpted Face Silhouette & Chiaroscuro -->

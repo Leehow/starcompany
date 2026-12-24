@@ -22,7 +22,9 @@ import {
   doomDialSvg,
   empireBannerSvg,
   govModeLabel,
+  governorSealSvg,
   imperialCornerFiligreeSvg,
+  nobleShieldLegendSvg,
   planetClassLabel,
   planetOrbSvg,
   portraitMedallionSvg,
@@ -767,9 +769,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const repStr = rep
       ? `<span class="v2-mono">种子:${escapeHtml(rep.map_seed)} · 交叉:${rep.intersections ?? 0}</span>`
       : '';
+    const govLegendItems = `<span class="v2-res-legend-item" style="color:#f6dc9b">${nobleShieldLegendSvg(12)}<span>分封世家</span></span><span class="v2-res-legend-item" style="color:#bae6fd">${governorSealSvg(12)}<span>流官总督</span></span>`;
     const legends = {
-      polity: `<span>★ 首都</span><span style="color:#93c5fd">? 待勘探迷雾</span><span style="color:#34d399">● 可殖民宜居</span><span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}`,
-      governance: '<span style="color:#d4a84f">■ 中央直辖</span><span style="color:#a855f7">■ 世袭贵族</span><span style="color:#38bdf8">■ 流官总督</span><span style="color:#f59e0b">■ 官缺</span><span style="color:#ef4444">■ 叛乱</span>',
+      polity: `<span>★ 首都</span><span style="color:#93c5fd">? 待勘探</span><span style="color:#34d399">● 可殖民</span><span style="opacity:.35">|</span>${govLegendItems}<span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}`,
+      governance: `<span style="color:#d4a84f">■ 中央直辖(无标)</span>${govLegendItems}<span style="color:#f59e0b">■ 官缺</span><span style="color:#ef4444">■ 叛乱</span>`,
       distance: '<span style="color:#f4d382">首都 100%</span><span style="color:#f59e0b">d1 45%</span><span style="color:#fb923c">d2 22%</span><span style="color:#ef4444">d3 10% / d≥4 5%</span><span style="color:#fca5a5">超直辖再−20%/星</span>',
       war: '<span style="color:#fbbf24">◆ 战略咽喉</span><span style="color:#c084fc">◌ 富矿争夺带</span><span style="color:#ef4444">--- 交战前线 / 封锁</span><span>▲ 舰队与航线</span>',
     };

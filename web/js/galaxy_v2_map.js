@@ -14,7 +14,8 @@
  *          zoomBy(factor), setSelected(id), getOverlay(), destroy() }
  */
 
-import { govModeLabel, resLabel, starClassLabel } from './lord_art.js';
+import { govModeLabel, governorSealSvg, resLabel, starClassLabel } from './lord_art.js';
+import { drawHeraldryToCanvas, houseCrestSvg } from '../assets/planet/planet_heraldry.js';
 import {
   drawResourceIcon,
   getResourceSpec,
@@ -172,6 +173,88 @@ function hexToRgba(hex, alpha) {
   return hex;
 }
 
+const _houseCrestCanvasCache = new Map();
+
+/** Render and cache a 3x-oversampled heraldic shield sprite for fast 60fps Canvas stamping. */
+function getHouseCrestCanvas(houseId, highlighted = false) {
+  if (typeof document === 'undefined') return null;
+  const key = `${houseId}|${highlighted ? 1 : 0}`;
+  let off = _houseCrestCanvasCache.get(key);
+  if (off) return off;
+  if (_houseCrestCanvasCache.size > 160) _houseCrestCanvasCache.clear();
+  off = document.createElement('canvas');
+  off.width = 56;
+  off.height = 64;
+  const octx = off.getContext('2d');
+  if (octx) {
+    drawHeraldryToCanvas(octx, houseId, off.width, off.height, { hovered: highlighted });
+  }
+  _houseCrestCanvasCache.set(key, off);
+  return off;
+}
+
+/** Paint the crisp beveled octagonal Imperial Governor Seal centered at (cx, cy). */
+function drawGovernorSeal(ctx, cx, cy, size = 16.5, { danger = false, pulse = 0 } = {}) {
+  const half = size * 0.5;
+  const cut = half * 0.44;
+  const traceOct = (r, c) => {
+    ctx.beginPath();
+    ctx.moveTo(cx - r + c, cy - r);
+    ctx.lineTo(cx + r - c, cy - r);
+    ctx.lineTo(cx + r, cy - r + c);
+    ctx.lineTo(cx + r, cy + r - c);
+    ctx.lineTo(cx + r - c, cy + r);
+    ctx.lineTo(cx - r + c, cy + r);
+    ctx.lineTo(cx - r, cy + r - c);
+    ctx.lineTo(cx - r, cy - r + c);
+    ctx.closePath();
+  };
+
+  ctx.save();
+  // Soft dark halo so the seal reads crisply over bright borders or stars
+  ctx.fillStyle = 'rgba(4, 7, 16, 0.78)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, half + 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (danger) {
+    ctx.strokeStyle = `rgba(239, 68, 68, ${0.5 + 0.45 * pulse})`;
+    ctx.lineWidth = 1.9;
+    ctx.beginPath();
+    ctx.arc(cx, cy, half + 3.2 + pulse * 1.4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  traceOct(half, cut);
+  ctx.fillStyle = danger ? '#3a1219' : '#0f2d4a';
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = danger ? '#ef4444' : '#38bdf8';
+  ctx.stroke();
+
+  traceOct(half - 1.8, cut * 0.85);
+  ctx.lineWidth = 0.8;
+  ctx.strokeStyle = danger ? 'rgba(252, 165, 165, 0.82)' : 'rgba(240, 207, 133, 0.85)';
+  ctx.stroke();
+
+  // Crisp 5-point Imperial Administrative Star
+  const outerR = half * 0.56;
+  const innerR = outerR * 0.44;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? outerR : innerR;
+    const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+    const px = cx + rad * Math.cos(ang);
+    const py = cy + rad * Math.sin(ang);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = danger ? '#fecaca' : '#e0f2fe';
+  ctx.fill();
+  ctx.restore();
+}
+
 function traceRoundRect(ctx, x, y, w, h, r) {
   const rad = Math.min(r, w * 0.5, h * 0.5);
   ctx.beginPath();
@@ -228,6 +311,7 @@ function extractNormalized(view) {
   const politiesMap = toMap(view?.polities, 'id');
   const govPlanetsMap = toMap(view?.governance?.planets, 'planet_id');
   const govHousesMap = toMap(view?.governance?.houses, 'id');
+  const govGovernorsMap = toMap(view?.governance?.governors, 'id');
 
   let playerPolityId =
     view?.player_polity_id ||
@@ -313,6 +397,7 @@ function extractNormalized(view) {
     politiesMap,
     govPlanetsMap,
     govHousesMap,
+    govGovernorsMap,
     myPolity,
     playerPolityId,
     capitalSysId,
@@ -472,6 +557,65 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     return modes;
   }
 
+  /**
+   * Collect star-map governance badges for enfeoffed Noble Houses and Appointed Governors.
+   * Direct-rule (`direct_rule`) planets deliberately emit NO marker to keep core worlds clean.
+   */
+  function getSystemGovMarkers(sys) {
+    if (!data || !sys || !isExplored(sys)) return [];
+    const markers = [];
+    const seen = new Set();
+    for (const pid of sys.planet_ids || []) {
+      const rec = data.govPlanetsMap.get(pid);
+      const pl = data.planetsMap.get(pid);
+      const mode = rec ? (rec.mode || parseGovMode(rec.governance)) : pl?.governance_mode;
+      if (mode === 'feudal_fief' || mode === 'revolt') {
+        let houseId = rec?.house_id || null;
+        if (!houseId) {
+          for (const h of data.govHousesMap.values()) {
+            if (h.planet_id === pid) {
+              houseId = h.id;
+              break;
+            }
+          }
+        }
+        const key = `house:${houseId || pid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const house = houseId ? data.govHousesMap.get(houseId) : null;
+        const stance = String(house?.stance_label || '').toLowerCase();
+        markers.push({
+          kind: 'house',
+          houseId: houseId || pid,
+          house,
+          revolting: mode === 'revolt' || stance === 'revolting',
+          defiant: stance === 'defiant' || stance === 'ultimatum',
+        });
+      } else if (mode === 'appointed_gov') {
+        let govId = rec?.gov_id || null;
+        if (!govId) {
+          for (const g of data.govGovernorsMap.values()) {
+            if (g.planet_id === pid) {
+              govId = g.id;
+              break;
+            }
+          }
+        }
+        const key = `gov:${govId || pid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const gov = govId ? data.govGovernorsMap.get(govId) : null;
+        markers.push({
+          kind: 'governor',
+          govId: govId || pid,
+          gov,
+          danger: Number(gov?.proven_illicit || 0) >= 150,
+        });
+      }
+    }
+    return markers;
+  }
+
   function hitTest(sx, sy) {
     if (!data) return null;
     let best = null;
@@ -519,8 +663,21 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       const effPct = sys.direct_rule_eff_bp != null ? Math.round(sys.direct_rule_eff_bp / 100) : null;
       const planets = (sys.planet_ids || []).map((pid) => data.planetsMap.get(pid)).filter(Boolean);
       const govModes = getSystemGovModes(sys);
+      const govMarkers = getSystemGovMarkers(sys);
       const sysFleets = data.fleets.filter((f) => f.system_id === sys.id);
       const resList = sortResourcesForDisplay(sys.resource_summary);
+
+      const govBadgesHtml = govMarkers.length
+        ? `<div class="v2-row" style="margin-top:4px;gap:5px">${govMarkers.map((m) => {
+            if (m.kind === 'house') {
+              const title = m.house?.name || '世袭封地';
+              const head = m.house?.head_name ? ` · ${m.house.head_name}` : '';
+              return `<span class="v2-pill v2-res-pill" style="border-color:${m.revolting ? 'rgba(239,68,68,0.8)' : 'rgba(212,168,79,0.65)'};color:${m.revolting ? '#fecaca' : '#f6dc9b'}">${houseCrestSvg(m.houseId, { size: 13, instanceId: `tip-${m.houseId}` })}<span>${escapeHtml(title + head)}${m.revolting ? ' (叛乱)' : ''}</span></span>`;
+            }
+            const gName = m.gov?.name ? `总督 ${m.gov.name}` : '流官总督';
+            return `<span class="v2-pill v2-res-pill" style="border-color:${m.danger ? 'rgba(239,68,68,0.8)' : 'rgba(56,189,248,0.65)'};color:${m.danger ? '#fecaca' : '#bae6fd'}">${governorSealSvg(13, { danger: m.danger })}<span>${escapeHtml(gName)}</span></span>`;
+          }).join('')}</div>`
+        : '';
 
       const tags = [];
       if (sys.uncolonized_habitable_count > 0) {
@@ -549,6 +706,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
           <div>行星：${planets.length} 颗 (宜居 ${sys.habitable_planet_count ?? 0} 颗)${sys.owner_polity ? ` · 星堡 <span class="v2-mono">${Math.round((sys.starbase_hp ?? 0) / 1000)}/${Math.round((sys.starbase_max_hp ?? 0) / 1000)}</span>` : ''}</div>
           ${sysFleets.length ? `<div>在场舰队：<strong>${sysFleets.length} 支</strong> (${sysFleets.reduce((s, f) => s + (f.ship_ids?.length || 0), 0)} 艘)</div>` : ''}
         </div>
+        ${govBadgesHtml}
         ${resHtml}
         ${tags.length ? `<div class="v2-row" style="margin-top:6px;gap:4px">${tags.join('')}</div>` : ''}
       `;
@@ -1041,6 +1199,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       const ownerColor = sys.owner_polity ? data.polityColors.get(sys.owner_polity) || '#d4a84f' : '#64748b';
       const isCapital = sys.id === data.capitalSysId || Array.from(data.politiesMap.values()).some((p) => p.capital_system_id && p.capital_system_id === sys.id);
       const govModes = getSystemGovModes(sys);
+      const govMarkers = getSystemGovMarkers(sys);
       const dimmedHistorical = sys.visibility === 'surveyed';
 
       obstacles.push({ x1: sx - r - 9, y1: sy - r - 9, x2: sx + r + 9, y2: sy + r + 9 });
@@ -1130,8 +1289,8 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
 
       // Emerald Habitable Planet Orbit Indicator on uncolonized surveyed systems!
       if (sys.uncolonized_habitable_count > 0) {
-        const hx = sx - r - 6;
-        const hy = sy - r - 4;
+        const hx = govMarkers.length > 0 ? sx - r - 3 : sx - r - 6;
+        const hy = govMarkers.length > 0 ? sy - r - 8 : sy - r - 4;
         ctx.fillStyle = '#10b981';
         ctx.strokeStyle = '#d1fae5';
         ctx.lineWidth = 1.1;
@@ -1139,6 +1298,39 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
+      }
+
+      // Feudal House Crest / Appointed Governor Seal markers on left flank (Direct Rule stays unmarked)
+      if (govMarkers.length > 0) {
+        const isFocusStar = sys.id === selectedId || sys.id === hoveredId;
+        govMarkers.forEach((m, idx) => {
+          const mx = sx - r - 12 - idx * 17;
+          const my = sy - 1;
+          obstacles.push({ x1: mx - 10, y1: my - 11, x2: mx + 10, y2: my + 11 });
+          if (m.kind === 'house') {
+            if (m.revolting) {
+              ctx.strokeStyle = `rgba(239, 68, 68, ${0.52 + 0.45 * pulse})`;
+              ctx.lineWidth = 2.0;
+              ctx.beginPath();
+              ctx.arc(mx, my, 10.5 + pulse * 1.8, 0, Math.PI * 2);
+              ctx.stroke();
+            } else if (m.defiant) {
+              ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.arc(mx, my, 10.2, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+            const sprite = getHouseCrestCanvas(m.houseId, isFocusStar || m.defiant);
+            const drawW = 19;
+            const drawH = 21.7;
+            if (sprite) {
+              ctx.drawImage(sprite, mx - drawW / 2, my - drawH / 2, drawW, drawH);
+            }
+          } else if (m.kind === 'governor') {
+            drawGovernorSeal(ctx, mx, my, 16.5, { danger: m.danger, pulse });
+          }
+        });
       }
 
       if (isCapital) {

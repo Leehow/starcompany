@@ -138,6 +138,28 @@ export function portraitMedallionSvg(opts = {}) {
   return renderPortraitMedallionSvg(opts);
 }
 
+/** Crisp Imperial Governor Seal SVG (matches the star-map Canvas governor marker). */
+export function governorSealSvg(size = 14, { danger = false } = {}) {
+  const rim = danger ? '#ef4444' : '#38bdf8';
+  const inner = danger ? '#fca5a5' : '#f0cf85';
+  const fill = danger ? '#3a1219' : '#0f2d4a';
+  const star = danger ? '#fecaca' : '#e0f2fe';
+  return `<svg class="v2-res-ico" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">
+    <polygon points="8.2,2.2 15.8,2.2 21.8,8.2 21.8,15.8 15.8,21.8 8.2,21.8 2.2,15.8 2.2,8.2" fill="${fill}" stroke="${rim}" stroke-width="2"/>
+    <polygon points="9.2,4.4 14.8,4.4 19.6,9.2 19.6,14.8 14.8,19.6 9.2,19.6 4.4,14.8 4.4,9.2" fill="none" stroke="${inner}" stroke-width="1" opacity="0.85"/>
+    <polygon points="12,6.2 13.7,10.0 17.8,10.3 14.7,13.0 15.6,17.0 12,14.9 8.4,17.0 9.3,13.0 6.2,10.3 10.3,10.0" fill="${star}"/>
+  </svg>`;
+}
+
+/** Compact Noble House Heraldry Shield legend glyph (matches the star-map fief crests). */
+export function nobleShieldLegendSvg(size = 14) {
+  return `<svg class="v2-res-ico" viewBox="0 0 24 26" width="${size}" height="${Math.round(size * 1.08)}" aria-hidden="true">
+    <path d="M3.5 3.2 Q12 5.2 20.5 3.2 V13.2 Q20.5 20.8 12 24.4 Q3.5 20.8 3.5 13.2 Z" fill="#5b2166" stroke="#edcb83" stroke-width="2"/>
+    <path d="M12 4.4 V22.4 M5 12.6 H19" stroke="#edcb83" stroke-width="1.2" opacity="0.72"/>
+    <polygon points="12,7.6 15.4,12.6 12,17.6 8.6,12.6" fill="#f6dc9b"/>
+  </svg>`;
+}
+
 /** Shaded Planetary Biome Orb SVG for Star Map Dossier & Planetary Cards. */
 export function planetOrbSvg(planetClass = 'continental', id = 'pl', size = 38) {
   const h = stableHash(`${planetClass}:${id}`);
