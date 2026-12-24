@@ -798,6 +798,11 @@ pub struct ViewBlueprint {
     pub estimated_cost: Option<Milli>,
     pub material_bom: Option<BTreeMap<String, Milli>>,
     pub part_bom: Option<BTreeMap<String, u32>>,
+    // --- [lego-ship-architect] ---
+    #[serde(default)]
+    pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
+    #[serde(default)]
+    pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -930,6 +935,11 @@ pub struct ViewCorpShip {
     pub assigned_concession_id: Option<String>,
     pub in_convoy: bool,
     pub origin: Option<ShipOriginV2>,
+    // --- [lego-ship-architect] ---
+    #[serde(default)]
+    pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
+    #[serde(default)]
+    pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1206,6 +1216,11 @@ pub struct ViewShip {
     pub location_system_id: Option<String>,
     pub fleet_id: Option<String>,
     pub origin: Option<ShipOriginV2>,
+    // --- [lego-ship-architect] ---
+    #[serde(default)]
+    pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
+    #[serde(default)]
+    pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3283,6 +3298,17 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
+                // --- [lego-ship-architect] ---
+                block_layout: if can_see_corp_bom {
+                    bp.block_layout.clone()
+                } else {
+                    None
+                },
+                block_eval: if can_see_corp_bom {
+                    bp.block_eval.clone()
+                } else {
+                    None
+                },
             })
             .collect();
 
@@ -3618,6 +3644,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     assigned_concession_id: c.mining_assignments.get(&s.id).cloned(),
                     in_convoy: busy_convoy_ships.contains(&s.id),
                     origin: s.origin.clone(),
+                    // --- [lego-ship-architect] ---
+                    block_layout: crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id)
+                        .map(|(l, _)| l),
+                    block_eval: crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id)
+                        .map(|(_, e)| e),
                 })
                 .collect();
 
@@ -4169,6 +4200,17 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 location_system_id: loc_sys,
                 fleet_id: s.fleet_id.clone(),
                 origin: s.origin.clone(),
+                // --- [lego-ship-architect] ---
+                block_layout: if can_see_corp_bom {
+                    crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id).map(|(l, _)| l)
+                } else {
+                    None
+                },
+                block_eval: if can_see_corp_bom {
+                    crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id).map(|(_, e)| e)
+                } else {
+                    None
+                },
             }
         })
         .collect();
@@ -4553,6 +4595,9 @@ mod tests {
                 specs,
                 built_count: 1,
                 created_day: 0,
+                // --- [lego-ship-architect] ---
+                block_layout: None,
+                block_eval: None,
             },
         );
 

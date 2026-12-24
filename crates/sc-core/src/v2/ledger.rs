@@ -310,6 +310,13 @@ pub struct AssetRegistry {
     #[serde(default, with = "crate::v2::types::map_as_vec")]
     stock_costs: BTreeMap<StockKey, Milli>,
     pub ships: BTreeMap<ShipId, ShipInstance>,
+    // --- [lego-ship-architect] ---
+    #[serde(default)]
+    pub ship_fitouts: BTreeMap<ShipId, BTreeMap<u8, crate::v2::ship_blocks::FitOutKind>>,
+    #[serde(default)]
+    pub ship_block_layouts: BTreeMap<ShipId, crate::v2::ship_blocks::MacroBlockLayout>,
+    #[serde(default)]
+    pub ship_block_evals: BTreeMap<ShipId, crate::v2::ship_blocks::MacroBlockEvaluation>,
 }
 
 impl AssetRegistry {

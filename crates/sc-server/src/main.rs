@@ -178,6 +178,7 @@ async fn v2_schema() -> impl IntoResponse {
             "room_reload_lua": "POST /api/room.reload_lua",
             "room_rollback": "POST /api/room.rollback",
             "blueprint_preview": "POST /api/v2/blueprint.preview",
+            "ship_layout_preview": "POST /api/v2/ship_layout.preview",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
         "commands": sc_core::v2::types::SeatCommand::schema_catalog(),
@@ -350,6 +351,58 @@ async fn v2_component_preview(
         &req.process_id,
         req.intensity_bp,
         req.tuning_bp,
+    );
+    Json(resp)
+}
+
+// --- [lego-ship-architect] ---
+#[derive(Debug, Deserialize)]
+struct ShipLayoutPreviewReq {
+    #[serde(default)]
+    room_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    layout: Option<sc_core::v2::ship_blocks::MacroBlockLayout>,
+    #[serde(default)]
+    chassis: Option<sc_core::v2::ship_blocks::BlockChassisTier>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    apply_fix_index: Option<usize>,
+}
+
+/// Authoritative Pure-Rust LEGO Macro-Block Layout & 4-Constraint Preview (`POST /api/v2/ship_layout.preview`).
+async fn v2_ship_layout_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<ShipLayoutPreviewReq>,
+) -> impl IntoResponse {
+    let corp_state = match (req.room_id.as_deref(), req.token.as_deref()) {
+        (Some(rid), Some(tok)) if !rid.is_empty() && !tok.is_empty() => {
+            st.rooms.get_corp_preview_state(rid, tok)
+        }
+        _ => None,
+    };
+    let target_chassis = req
+        .chassis
+        .or_else(|| req.layout.as_ref().map(|l| l.chassis))
+        .unwrap_or(sc_core::v2::ship_blocks::BlockChassisTier::Capital);
+    let base_layout = if let Some(preset) = req.preset.as_deref() {
+        sc_core::v2::ship_blocks::synthesize_preset_layout(target_chassis, preset)
+    } else if let Some(mut custom) = req.layout {
+        if let Some(ch) = req.chassis {
+            if custom.chassis != ch {
+                custom = sc_core::v2::ship_blocks::synthesize_preset_layout(ch, "armed_merchantman");
+            }
+        }
+        custom
+    } else {
+        sc_core::v2::ship_blocks::synthesize_preset_layout(target_chassis, "armed_merchantman")
+    };
+    let resp = sc_core::v2::ship_blocks::preview_ship_macro_layout(
+        corp_state.as_ref(),
+        base_layout,
+        req.apply_fix_index,
     );
     Json(resp)
 }
@@ -574,6 +627,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/room.rollback", post(room_rollback))
         .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
         .route("/api/v2/component.preview", post(v2_component_preview))
+        .route("/api/v2/ship_layout.preview", post(v2_ship_layout_preview))
         .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))

@@ -823,6 +823,9 @@ fn start_survey_build(
                         specs,
                         built_count: 0,
                         created_day: world.clock.day,
+                        // --- [lego-ship-architect] ---
+                        block_layout: None,
+                        block_eval: None,
                     },
                 );
             }

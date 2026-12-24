@@ -22,6 +22,8 @@ import { morphHtml, resetMorphCache } from './dom_morph.js';
 import { mountCorpDrydockScene } from './corp_v2_scene.js';
 import { createCorpTutorialOverlay } from './corp_tutorial.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
+// --- [lego-ship-architect] ---
+import { createCorpLegoDesigner } from './corp_lego_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -522,6 +524,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     sendCmd,
     getActiveTab: () => activeTab,
     setTab: (t) => setTab(t),
+  });
+
+  // --- [lego-ship-architect] ---
+  const legoDesigner = createCorpLegoDesigner({
+    sendCmd,
+    getRoomAuth,
+    requestRender: () => {
+      if (activeTab === 'blueprints' && !isUserEditing()) renderCurrentTab(true);
+    },
   });
 
   function isUserEditing() {
@@ -1577,7 +1588,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
   // ==================== TAB 4: MODULAR 7-ROLE ANTI-META BLUEPRINT CAD & BLOCK LINEAGE ====================
   function renderBlueprintsTab(ctx) {
-    requestBlueprintPreview();
+    // --- [lego-ship-architect] ---
+    const isLegoMode = legoDesigner.getMode() === 'lego';
+    if (!isLegoMode) requestBlueprintPreview();
+    else legoDesigner.ensurePreview();
     const specs = bpPreviewSpecs;
     const layout = specs?.hull_layout || ctx.hullLayouts?.[bpDraft.hull_class] || [];
     const activeSlot = layout.find((s) => s.slot_id === bpDraft.selected_slot_id) || layout[0] || null;
@@ -1602,11 +1616,12 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.blueprints,
-        kicker: 'MODULAR SPACECRAFT CAD // NO DOMINANT META × 7 MISSION ROLES × BLOCK II/III LINEAGE',
-        title: '📐 模块化舰船蓝图设计院（无唯一最优解 · 使命权衡设计）',
-        desc: '七大类部件深度耦合：船壳、散热、反应堆、飞控与武备各司其职且相互克制。小船适合标准化定型配合专精流水线量产；中型与巨型主力舰建造耗时漫长，建议随科研迭代一键派生 Block II/III 改型！',
+        kicker: 'MACRO-BLOCK LEGO SHIPYARD // HULL-SHELL × INTERIOR FIT-OUT × 4-CONSTRAINT STRUCTURAL GRAPH',
+        title: '📐 积木造船与模块化舰船蓝图设计院（毛坯承力结构 × 后期室内快改）',
+        desc: '第一层焊承力毛坯大楼（大跨度巨舱 vs 多分隔蜂窝承重墙 vs 重装甲核心井），第二层随时进港快改室内装修用途；后台纯整数自引力/弯矩拓扑与 3 秒微缩场景自动为你的舰船冠名并给出三方买家估值！',
       })}
 
+      ${isLegoMode ? legoDesigner.renderLegoDesignerHtml(ctx) : `${legoDesigner.renderModeToggleBar()}
       <div class="v2-split-main">
         <!-- Left: Hull Picker, 7 Mission Role Presets, Interactive Slot Cross-Section -->
         <form class="v2-card" data-form-blueprint>
@@ -1748,7 +1763,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
             </div>
           ` : ''}
         </div>
-      </div>
+      </div>`}
 
       <!-- Saved Blueprint Library with Block II/III Lineage Cloner -->
       <div class="v2-card">
@@ -1764,10 +1779,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               <div class="v2-bay-card">
                 <div class="v2-between">
                   <strong style="color:#e0f2fe">${escapeHtml(bp.name)}</strong>
-                  <span class="v2-pill" style="border-color:${sm.accent};color:${sm.accent}">${escapeHtml(sm.short)} · Block ${num(bp.block_number, 1)}</span>
+                  <span class="v2-pill" style="border-color:${sm.accent};color:${sm.accent}">${escapeHtml(bp.block_eval?.dynamic_class_name || sm.short)} · Block ${num(bp.block_number, 1)}</span>
                 </div>
                 <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
-                  ${escapeHtml(HULL_META[bp.hull_class]?.short || bp.hull_class)} · 装甲 ${fmt(num(bp.armor_milli) / 1000, 1)} · 火力 ${fmt(num(bp.firepower_milli) / 1000, 1)} · Δv ${bp.delta_v_milli}<br>
+                  ${escapeHtml(HULL_META[bp.hull_class]?.short || bp.hull_class)}${bp.block_eval ? ` · 舰城承载 <b class="v2-good">${fmt(bp.block_eval.population_capacity_persons, 0)}人</b> · 峰值应力 ${fmtBp(bp.block_eval.structural?.max_edge_util_bp)}` : ''} · 装甲 ${fmt(num(bp.armor_milli) / 1000, 1)} · 火力 ${fmt(num(bp.firepower_milli) / 1000, 1)} · Δv ${bp.delta_v_milli}<br>
                   抗动/热 ${fmtBp(bp.kinetic_resist_bp)}/${fmtBp(bp.thermal_resist_bp)} · 闪避 ${fmtBp(bp.evasion_bp)} · 占空 ${fmtBp(bp.sustained_duty_bp ?? 10000)}<br>
                   已建 <b>${num(bp.built_count)}</b> 艘 · ${scale === 'small' ? (bp.prototype_tested ? `量产熟练度 <b class="v2-good">${fmtBp(bp.maturity_bp)}</b>` : '<b class="v2-warn">待首舰试航</b>') : '<b class="v2-purple">一舰一型·每艘独立基因</b>'}
                 </div>
@@ -2576,6 +2591,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   });
 
   stageEl.addEventListener('input', (ev) => {
+    // --- [lego-ship-architect] ---
+    if (legoDesigner.handleInput(ev)) return;
     const t = ev.target;
     if (t.dataset.bpField === 'name') {
       bpDraft.name = t.value;
@@ -2597,6 +2614,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   });
 
   stageEl.addEventListener('change', (ev) => {
+    // --- [lego-ship-architect] ---
+    if (legoDesigner.handleChange(ev)) return;
     const t = ev.target;
     if (t.dataset.wsModeSel) {
       wsDraftMode.set(t.dataset.wsModeSel, t.value);
@@ -2664,6 +2683,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   });
 
   stageEl.addEventListener('click', (ev) => {
+    // --- [lego-ship-architect] ---
+    if (legoDesigner.handleClick(ev)) return;
     const slotNode = ev.target.closest('[data-select-slot]');
     if (slotNode) {
       bpDraft.selected_slot_id = slotNode.getAttribute('data-select-slot');
@@ -2949,7 +2970,20 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
   });
 
+  // --- [lego-ship-architect] ---
+  stageEl.addEventListener('dragstart', (ev) => {
+    legoDesigner.handleDragStart(ev);
+  });
+  stageEl.addEventListener('dragover', (ev) => {
+    if (ev.target.closest('[data-lego-cell]')) ev.preventDefault();
+  });
+  stageEl.addEventListener('drop', (ev) => {
+    legoDesigner.handleDrop(ev);
+  });
+
   stageEl.addEventListener('submit', (ev) => {
+    // --- [lego-ship-architect] ---
+    if (legoDesigner.handleSubmit(ev)) return;
     ev.preventDefault();
     const form = ev.target;
     const fd = new FormData(form);

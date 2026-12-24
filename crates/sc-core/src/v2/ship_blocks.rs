@@ -1,0 +1,4185 @@
+//! Phase 1 Macro-Block `HullShell × FitOut` LEGO Ship Designer,
+//! 4-Constraint Pure-Integer `StructuralGraph` (`i128`), 3-Option Fix Advisor,
+//! Vacuum "Larger = Faster" Kinematics, Thermal/Power Adjacency,
+//! and 3-Scenario Micro-Simulation Customer Valuation.
+//!
+//! Strict engineering invariants:
+//! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `i64` / `i128` / `bp` / `isqrt`), ZERO `f64`.
+//! - Deterministic `BTreeMap` / `BTreeSet` only (ZERO `HashMap`).
+//! - Zero money creation; all in-port `FitOut` refits settle strictly via JIT procurement + `world.ledger`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hooks::CoreError;
+use crate::milli::{ln_milli_ratio, Milli};
+use crate::v2::corp_science::is_process_unlocked;
+use crate::v2::military::{hop_travel_days, HOP_DELTA_V_COST_MILLI};
+use crate::v2::types::{
+    AccountId, BlueprintSlotInstallV2, BlueprintV2, CorpState, FrozenShipSpecs, HullClass,
+    JitProcurementChannel, LocationId, MaterialFamily, OwnerId, WorldV2, YardScale,
+};
+use crate::v2::vic3_economy;
+
+#[inline]
+fn round_div_i128(num: i128, den: i128) -> i128 {
+    if den <= 0 {
+        return 0;
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+#[inline]
+fn isqrt_i128(x: i128) -> i128 {
+    if x <= 0 {
+        return 0;
+    }
+    (x as u128).isqrt() as i128
+}
+
+fn fmt_milli(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = (abs % 1000) / 10;
+    format!("{sign}{whole}.{frac:02}")
+}
+
+fn default_span_one() -> u8 {
+    1
+}
+
+fn default_process_std() -> String {
+    "proc_standard".to_string()
+}
+
+fn default_material_superalloy() -> MaterialFamily {
+    MaterialFamily::Superalloy
+}
+
+// ============================= 1. Universal Macro-Block Chassis =============================
+
+/// Universal macro-block chassis scale (eliminating rigid ship-role templates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockChassisTier {
+    /// `2 × 3` (Longitudinal × Port/Spine/Starboard) = `6` cells.
+    #[default]
+    Small,
+    /// `3 × 3` = `9` cells.
+    Medium,
+    /// `4 × 3` = `12` cells (carries `150k–500k` persons when fitted with habitat decks).
+    Capital,
+    /// `5 × 3 + DeepCore` = `16` cells, built across `6` serial megadock sections (`1.5M–5M+` persons).
+    Titan,
+}
+
+impl BlockChassisTier {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Capital, Self::Titan];
+
+    pub fn grid_rows(self) -> u8 {
+        match self {
+            Self::Small => 2,
+            Self::Medium => 3,
+            Self::Capital => 4,
+            Self::Titan => 5,
+        }
+    }
+
+    pub fn grid_cols(self) -> u8 {
+        3
+    }
+
+    pub fn has_deep_core(self) -> bool {
+        matches!(self, Self::Titan)
+    }
+
+    pub fn cell_count(self) -> u8 {
+        match self {
+            Self::Small => 6,
+            Self::Medium => 9,
+            Self::Capital => 12,
+            Self::Titan => 16,
+        }
+    }
+
+    pub fn megadock_sections(self) -> u8 {
+        match self {
+            Self::Small => 1,
+            Self::Medium => 2,
+            Self::Capital => 4,
+            Self::Titan => 6,
+        }
+    }
+
+    pub fn yard_scale(self) -> YardScale {
+        match self {
+            Self::Small => YardScale::Small,
+            Self::Medium => YardScale::Medium,
+            Self::Capital | Self::Titan => YardScale::Capital,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Small => "小型通用船壳 (2×3 · 6格)",
+            Self::Medium => "中型通用船壳 (3×3 · 9格)",
+            Self::Capital => "大型主力船壳 (4×3 · 12格)",
+            Self::Titan => "泰坦移动舰城船壳 (5×3+深核 · 16格)",
+        }
+    }
+
+    /// Structural & payload mass multiplier per macro-block cell (in integer units).
+    pub fn mass_scale(self) -> i128 {
+        match self {
+            Self::Small => 1,
+            Self::Medium => 5,
+            Self::Capital => 20,
+            Self::Titan => 120,
+        }
+    }
+
+    /// Characteristic cell center-to-center spacing in meters (`i128`).
+    pub fn cell_span_meters(self) -> i128 {
+        match self {
+            Self::Small => 40,
+            Self::Medium => 80,
+            Self::Capital => 150,
+            Self::Titan => 320,
+        }
+    }
+
+    /// Natural-person capacity per `1×1` `CivilianHabitatCity` cell:
+    /// - `Capital` (`12` cells): `95,000` persons/cell -> `2..5` cells = `190k–475k` persons!
+    /// - `Titan` (`16` cells): `780,000` persons/cell -> `2..6` cells = `1.56M–5.2M+` persons!
+    pub fn habitat_persons_per_cell(self) -> i64 {
+        match self {
+            Self::Small => 750,
+            Self::Medium => 11_000,
+            Self::Capital => 95_000,
+            Self::Titan => 780_000,
+        }
+    }
+
+    pub fn marine_persons_per_cell(self) -> i64 {
+        match self {
+            Self::Small => 120,
+            Self::Medium => 1_800,
+            Self::Capital => 18_000,
+            Self::Titan => 140_000,
+        }
+    }
+
+    pub fn base_watch_crew(self) -> u32 {
+        match self {
+            Self::Small => 36,
+            Self::Medium => 185,
+            Self::Capital => 460,
+            Self::Titan => 1_450,
+        }
+    }
+}
+
+/// Authoritative cell coordinate metadata projected to Web UI & CLI (zero JS geometry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroCellCoordDef {
+    pub cell_id: u8,
+    pub row: u8,
+    pub col: u8,
+    pub z_layer: i8,
+    pub label_zh: String,
+    pub is_deep_core: bool,
+    pub is_spine: bool,
+    pub is_bow_row: bool,
+    pub is_stern_row: bool,
+    pub is_exterior_perimeter: bool,
+}
+
+pub fn chassis_cell_catalog(chassis: BlockChassisTier) -> Vec<MacroCellCoordDef> {
+    let rows = chassis.grid_rows();
+    let mut out = Vec::with_capacity(chassis.cell_count() as usize);
+    for r in 0..rows {
+        for c in 0..3u8 {
+            let cid = r * 3 + c;
+            let col_lbl = match c {
+                0 => "左舷",
+                1 => "中轴",
+                _ => "右舷",
+            };
+            let row_lbl = if r == 0 {
+                "舰首".to_string()
+            } else if r + 1 == rows {
+                "舰尾".to_string()
+            } else {
+                format!("中段{}", r)
+            };
+            out.push(MacroCellCoordDef {
+                cell_id: cid,
+                row: r,
+                col: c,
+                z_layer: 0,
+                label_zh: format!("{row_lbl}·{col_lbl} (#{cid})"),
+                is_deep_core: false,
+                is_spine: c == 1,
+                is_bow_row: r == 0,
+                is_stern_row: r + 1 == rows,
+                is_exterior_perimeter: c == 0 || c == 2 || r == 0 || r + 1 == rows,
+            });
+        }
+    }
+    if chassis.has_deep_core() {
+        out.push(MacroCellCoordDef {
+            cell_id: 15,
+            row: 2,
+            col: 1,
+            z_layer: -1,
+            label_zh: "深层主龙骨核心井 (#15)".to_string(),
+            is_deep_core: true,
+            is_spine: true,
+            is_bow_row: false,
+            is_stern_row: false,
+            is_exterior_perimeter: false,
+        });
+    }
+    out
+}
+
+/// Undirected structural adjacency edges `(u, v)` (`u < v`) for a chassis tier.
+pub fn chassis_structural_edges(chassis: BlockChassisTier) -> Vec<(u8, u8)> {
+    let rows = chassis.grid_rows();
+    let mut edges = BTreeSet::new();
+    for r in 0..rows {
+        for c in 0..3u8 {
+            let u = r * 3 + c;
+            if c + 1 < 3 {
+                edges.insert((u, u + 1));
+            }
+            if r + 1 < rows {
+                edges.insert((u, u + 3));
+            }
+        }
+    }
+    if chassis.has_deep_core() {
+        // DeepCore (#15 at row=2, col=1, z=-1) braces the 5 central spine/midship cells:
+        // (1,1)=4, (2,0)=6, (2,1)=7, (2,2)=8, (3,1)=10.
+        for nb in [4u8, 6, 7, 8, 10] {
+            edges.insert((nb, 15));
+        }
+    }
+    edges.into_iter().collect()
+}
+
+// ============================= 2. Layer 1 (`HullShell`) × Layer 2 (`FitOut`) =============================
+
+/// Layer 1: Slow-build physical load-bearing structural bay (`HullShell`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HullShellKind {
+    /// High clear span & volume, low shear stiffness, instant whole-bay depressurization on breach, zero boarding cover.
+    OpenMegaBay,
+    /// Dense load-bearing bulkheads — acts as structural shear-wall stiffening the spine, auto-seals breaches, high boarding defense cover.
+    HoneycombCellDeck,
+    /// Heavy blast/radiation-shielded core well for reactors, capacitor banks, or central armored bridge.
+    ArmoredCitadelVault,
+    /// Must sit on outer perimeter facing vacuum: turrets, point-defense, radiator wings, sensors, boarding airlocks.
+    ExteriorApertureBay,
+    /// Aft row with unobstructed exhaust: propulsion engines.
+    SternNozzleBay,
+}
+
+impl HullShellKind {
+    pub const ALL: [Self; 5] = [
+        Self::OpenMegaBay,
+        Self::HoneycombCellDeck,
+        Self::ArmoredCitadelVault,
+        Self::ExteriorApertureBay,
+        Self::SternNozzleBay,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::OpenMegaBay => "大跨度通高巨舱",
+            Self::HoneycombCellDeck => "多分隔蜂窝承重舱",
+            Self::ArmoredCitadelVault => "重装甲核心井",
+            Self::ExteriorApertureBay => "外舷开口平台",
+            Self::SternNozzleBay => "尾部承推喷管井",
+        }
+    }
+
+    pub fn summary_zh(self) -> &'static str {
+        match self {
+            Self::OpenMegaBay => "无隔柱超大净空（装重工厂/大宗货架/商业街/机库）；抗剪刚度低、破口整舱失压、跳帮无掩体",
+            Self::HoneycombCellDeck => "密集承力隔墙与气密门（充当整舰钢筋承重墙！）；破口自动闭锁、巷战极易防守，不可塞巨型工业重机",
+            Self::ArmoredCitadelVault => "厚重防爆防辐射内井；安放聚变反应堆或中央装甲舰桥，阻断高能穿甲",
+            Self::ExteriorApertureBay => "贴外圈朝向真空；安装重炮、近防反导网、散热翼或观测舰桥",
+            Self::SternNozzleBay => "位于舰尾末排且尾流无遮挡；安装长磁喷管聚变火炬推进阵列",
+        }
+    }
+
+    /// Base structural frame dry mass per cell (before chassis `mass_scale`).
+    pub fn frame_mass_units(self) -> i128 {
+        match self {
+            Self::OpenMegaBay => 24,
+            Self::HoneycombCellDeck => 46,
+            Self::ArmoredCitadelVault => 68,
+            Self::ExteriorApertureBay => 36,
+            Self::SternNozzleBay => 42,
+        }
+    }
+
+    /// Intrinsic structural shear stiffness per cell.
+    pub fn shear_stiffness_units(self) -> i128 {
+        match self {
+            Self::OpenMegaBay => 44,
+            Self::HoneycombCellDeck => 210,
+            Self::ArmoredCitadelVault => 175,
+            Self::ExteriorApertureBay => 95,
+            Self::SternNozzleBay => 135,
+        }
+    }
+}
+
+/// Layer 2: Fast 5%–15% interior functional package (`FitOut`), swappable anytime in port without rebuilding `HullShell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitOutKind {
+    // --- Compatible with OpenMegaBay ---
+    BulkCargoRacks,
+    ShipboardArmsFactory,
+    StarCommercialPromenade,
+    AssaultShuttleHangar,
+    HeavyOreSolarRefinery,
+    // --- Compatible with HoneycombCellDeck ---
+    CivilianHabitatCity,
+    HeavyMarineBarracks,
+    FireControlSupercomputer,
+    FieldHospitalBioLab,
+    // --- Compatible with ArmoredCitadelVault / ExteriorApertureBay / SternNozzleBay ---
+    FusionReactorCore,
+    ArmoredCommandBridge,
+    HeavyTurretOrSpinalMount,
+    PointDefenseArray,
+    ThermalRadiatorWing,
+    MagneticTorchEngine,
+}
+
+impl FitOutKind {
+    pub const ALL: [Self; 15] = [
+        Self::BulkCargoRacks,
+        Self::ShipboardArmsFactory,
+        Self::StarCommercialPromenade,
+        Self::AssaultShuttleHangar,
+        Self::HeavyOreSolarRefinery,
+        Self::CivilianHabitatCity,
+        Self::HeavyMarineBarracks,
+        Self::FireControlSupercomputer,
+        Self::FieldHospitalBioLab,
+        Self::FusionReactorCore,
+        Self::ArmoredCommandBridge,
+        Self::HeavyTurretOrSpinalMount,
+        Self::PointDefenseArray,
+        Self::ThermalRadiatorWing,
+        Self::MagneticTorchEngine,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::BulkCargoRacks => "标准大宗货架/液货罐",
+            Self::ShipboardArmsFactory => "随舰武器与备件制造工厂",
+            Self::StarCommercialPromenade => "繁华星际商业街/免税市场",
+            Self::AssaultShuttleHangar => "突击登陆艇/无人机机库",
+            Self::HeavyOreSolarRefinery => "重型矿石精炼/日冕转换厂",
+            Self::CivilianHabitatCity => "平民居住社区/远洋移民舱",
+            Self::HeavyMarineBarracks => "重装陆战队兵营",
+            Self::FireControlSupercomputer => "超算火控与电子战中心",
+            Self::FieldHospitalBioLab => "战地医院与异星生物实验室",
+            Self::FusionReactorCore => "高功率聚变反应堆核心",
+            Self::ArmoredCommandBridge => "重装甲中央指挥舰桥",
+            Self::HeavyTurretOrSpinalMount => "重型主炮塔/中轴脊柱巨炮",
+            Self::PointDefenseArray => "近防反导与接舷防卫网",
+            Self::ThermalRadiatorWing => "微通道辐射散热翼阵",
+            Self::MagneticTorchEngine => "长磁喷管聚变火炬引擎",
+        }
+    }
+
+    pub fn compatible_shells(self) -> &'static [HullShellKind] {
+        match self {
+            Self::BulkCargoRacks
+            | Self::ShipboardArmsFactory
+            | Self::StarCommercialPromenade
+            | Self::AssaultShuttleHangar
+            | Self::HeavyOreSolarRefinery => &[HullShellKind::OpenMegaBay],
+
+            Self::CivilianHabitatCity
+            | Self::HeavyMarineBarracks
+            | Self::FireControlSupercomputer
+            | Self::FieldHospitalBioLab => &[HullShellKind::HoneycombCellDeck],
+
+            Self::FusionReactorCore => &[HullShellKind::ArmoredCitadelVault],
+            Self::ArmoredCommandBridge => &[
+                HullShellKind::ArmoredCitadelVault,
+                HullShellKind::ExteriorApertureBay,
+            ],
+            Self::HeavyTurretOrSpinalMount => &[
+                HullShellKind::ExteriorApertureBay,
+                HullShellKind::ArmoredCitadelVault,
+            ],
+            Self::PointDefenseArray | Self::ThermalRadiatorWing => {
+                &[HullShellKind::ExteriorApertureBay]
+            }
+            Self::MagneticTorchEngine => &[HullShellKind::SternNozzleBay],
+        }
+    }
+
+    pub fn is_compatible_with(self, shell: HullShellKind) -> bool {
+        self.compatible_shells().contains(&shell)
+    }
+
+    pub fn default_for_shell(shell: HullShellKind) -> Self {
+        match shell {
+            HullShellKind::OpenMegaBay => Self::BulkCargoRacks,
+            HullShellKind::HoneycombCellDeck => Self::CivilianHabitatCity,
+            HullShellKind::ArmoredCitadelVault => Self::FusionReactorCore,
+            HullShellKind::ExteriorApertureBay => Self::HeavyTurretOrSpinalMount,
+            HullShellKind::SternNozzleBay => Self::MagneticTorchEngine,
+        }
+    }
+
+    /// Equipment dry mass + full-load payload mass per cell (before chassis `mass_scale`).
+    pub fn equip_and_payload_mass_units(self) -> (i128, i128) {
+        match self {
+            Self::BulkCargoRacks => (20, 76),
+            Self::ShipboardArmsFactory => (128, 28),
+            Self::StarCommercialPromenade => (34, 18),
+            Self::AssaultShuttleHangar => (48, 22),
+            Self::HeavyOreSolarRefinery => (134, 26),
+            Self::CivilianHabitatCity => (32, 14),
+            Self::HeavyMarineBarracks => (42, 16),
+            Self::FireControlSupercomputer => (36, 6),
+            Self::FieldHospitalBioLab => (30, 10),
+            Self::FusionReactorCore => (66, 42),
+            Self::ArmoredCommandBridge => (38, 6),
+            Self::HeavyTurretOrSpinalMount => (62, 10),
+            Self::PointDefenseArray => (28, 6),
+            Self::ThermalRadiatorWing => (20, 4),
+            Self::MagneticTorchEngine => (54, 58),
+        }
+    }
+}
+
+/// Keel structural material tier (Option ③ in the 3-Option Structural Fix Advisor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeelMaterialTier {
+    #[default]
+    StandardSteel,
+    CarbonNanoKeel,
+    InertialGravityMesh,
+}
+
+impl KeelMaterialTier {
+    pub const ALL: [Self; 3] = [
+        Self::StandardSteel,
+        Self::CarbonNanoKeel,
+        Self::InertialGravityMesh,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::StandardSteel => "标准高强舰用钢龙骨",
+            Self::CarbonNanoKeel => "碳纳米复合承力龙骨",
+            Self::InertialGravityMesh => "惯性引力平衡承力网",
+        }
+    }
+
+    pub fn capacity_mult_bp(self) -> i128 {
+        match self {
+            Self::StandardSteel => 10_000,
+            Self::CarbonNanoKeel => 15_200,
+            Self::InertialGravityMesh => 19_800,
+        }
+    }
+
+    pub fn frame_mass_mult_bp(self) -> i128 {
+        match self {
+            Self::StandardSteel => 10_000,
+            Self::CarbonNanoKeel => 8_800,
+            Self::InertialGravityMesh => 9_100,
+        }
+    }
+
+    pub fn gravity_damping_bp(self) -> i128 {
+        match self {
+            Self::InertialGravityMesh => 6_500, // -35% self-gravity tidal shear
+            _ => 10_000,
+        }
+    }
+}
+
+/// Single `1×1` or multi-cell (`1×2`, `2×1`, `2×2`) macro-block installed on the chassis grid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroBlockPlacement {
+    pub anchor_cell: u8,
+    #[serde(default = "default_span_one")]
+    pub span_rows: u8,
+    #[serde(default = "default_span_one")]
+    pub span_cols: u8,
+    pub shell: HullShellKind,
+    #[serde(default)]
+    pub fitout: Option<FitOutKind>,
+}
+
+impl MacroBlockPlacement {
+    pub fn covered_cells(&self, chassis: BlockChassisTier) -> Result<Vec<u8>, String> {
+        let sr = self.span_rows.max(1);
+        let sc = self.span_cols.max(1);
+        if sr > 2 || sc > 2 {
+            return Err(format!(
+                "积木跨度 {}×{} 超出上限（仅支持 1×1, 1×2, 2×1, 2×2）",
+                sr, sc
+            ));
+        }
+        if chassis.has_deep_core() && self.anchor_cell == 15 {
+            if sr != 1 || sc != 1 {
+                return Err("泰坦深层核心井 (#15) 仅支持 1×1 独立舱段".into());
+            }
+            return Ok(vec![15]);
+        }
+        let rows = chassis.grid_rows();
+        let grid_cells = rows * 3;
+        if self.anchor_cell >= grid_cells {
+            return Err(format!(
+                "格子编号 #{} 超出 {:?} 底盘范围 (0..{})",
+                self.anchor_cell,
+                chassis,
+                chassis.cell_count()
+            ));
+        }
+        let r0 = self.anchor_cell / 3;
+        let c0 = self.anchor_cell % 3;
+        if r0 + sr > rows || c0 + sc > 3 {
+            return Err(format!(
+                "格子 #{} 处的 {}×{} 跨格积木越出船体边界",
+                self.anchor_cell, sr, sc
+            ));
+        }
+        let mut cells = Vec::with_capacity((sr * sc) as usize);
+        for dr in 0..sr {
+            for dc in 0..sc {
+                cells.push((r0 + dr) * 3 + (c0 + dc));
+            }
+        }
+        Ok(cells)
+    }
+}
+
+/// Complete two-layer `HullShell × FitOut` macro-block ship layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroBlockLayout {
+    #[serde(default)]
+    pub chassis: BlockChassisTier,
+    #[serde(default)]
+    pub blocks: Vec<MacroBlockPlacement>,
+    #[serde(default)]
+    pub reinforce_steel_girders: bool,
+    #[serde(default)]
+    pub keel_material: KeelMaterialTier,
+    #[serde(default = "default_material_superalloy")]
+    pub material_family: MaterialFamily,
+    #[serde(default = "default_process_std")]
+    pub process_id: String,
+    /// Optional explicit `HullClass` hint for Small/Medium multi-role mapping when compatible.
+    #[serde(default)]
+    pub preferred_hull_class: Option<HullClass>,
+}
+
+impl Default for MacroBlockLayout {
+    fn default() -> Self {
+        synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman")
+    }
+}
+
+// ============================= 3. StructuralGraph, Thermal Links & Valuation Types =============================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeStressBand {
+    /// `< 7000 bp`
+    Green,
+    /// `7000..9000 bp`
+    Yellow,
+    /// `9000..10000 bp`
+    Orange,
+    /// `> 10000 bp` — structural fracture risk blocking active launch!
+    RedCrack,
+}
+
+impl EdgeStressBand {
+    pub fn from_util_bp(util_bp: u32) -> Self {
+        if util_bp > 10_000 {
+            Self::RedCrack
+        } else if util_bp >= 9_000 {
+            Self::Orange
+        } else if util_bp >= 7_000 {
+            Self::Yellow
+        } else {
+            Self::Green
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralEdgeEval {
+    pub from_cell: u8,
+    pub to_cell: u8,
+    pub stiffness: i64,
+    pub load: i64,
+    pub capacity: i64,
+    pub util_bp: u32,
+    pub band: EdgeStressBand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuralFixKind {
+    FreeLayoutSwap,
+    ReinforceSteelGirders,
+    UpgradeKeelMaterial,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralFixSuggestion {
+    pub kind: StructuralFixKind,
+    pub title_zh: String,
+    pub detail_zh: String,
+    pub cost_tag_zh: String,
+    pub projected_max_util_bp: u32,
+    pub swap_from_cell: Option<u8>,
+    pub swap_to_cell: Option<u8>,
+    pub add_honeycomb_cell: Option<u8>,
+    pub set_reinforce_steel: Option<bool>,
+    pub set_keel_material: Option<KeelMaterialTier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralGraphEval {
+    pub edges: Vec<StructuralEdgeEval>,
+    pub max_edge_util_bp: u32,
+    pub worst_edge: Option<(u8, u8)>,
+    pub launch_safe: bool,
+    pub self_gravity_total_load: i64,
+    pub thrust_bending_total_load: i64,
+    pub fix_suggestions: Vec<StructuralFixSuggestion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjacencyLinkKind {
+    /// Reactor adjacent to weapon/engine: direct-feed fast charge (`+charge_bp`) + cook-off splash warning.
+    GoldenDirectFeed,
+    /// Reactor directly adjacent to `CivilianHabitatCity`: bulkhead heat discomfort (`-penalty_bp`).
+    HabitatHeatDiscomfort,
+    /// Reactor buffered by 1 intermediate bay before `CivilianHabitatCity`: waste-heat district heating (`+bonus_bp`).
+    WasteHeatDistrictHeating,
+    /// `ShipboardArmsFactory` adjacent to `BulkCargoRacks` / `HeavyOreSolarRefinery`: direct material conveyor.
+    IndustrialFeedLoop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThermalPowerLink {
+    pub from_cell: u8,
+    pub to_cell: u8,
+    pub kind: AdjacencyLinkKind,
+    pub effect_bp: i32,
+    pub cookoff_warning: bool,
+    pub note_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioSimReport {
+    pub scenario_id: String,
+    pub title_zh: String,
+    pub score_bp: u32,
+    pub survival_bp: u32,
+    pub payload_or_dps_metric: i64,
+    pub core_or_bridge_held: bool,
+    pub breached_cells: Vec<u8>,
+    pub depressurized_cells: Vec<u8>,
+    pub highlights: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuyerQuoteBreakdown {
+    pub buyer_id: String,
+    pub buyer_name_zh: String,
+    pub willingness_to_pay: Milli,
+    pub estimated_build_cost: Milli,
+    pub projected_margin_bp: i32,
+    pub rating_bp: u32,
+    pub verdict_zh: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerValuationQuotes {
+    pub navy_quote: BuyerQuoteBreakdown,
+    pub merchant_quote: BuyerQuoteBreakdown,
+    pub voyager_quote: BuyerQuoteBreakdown,
+}
+
+/// Complete authoritative pure-integer evaluation of a `MacroBlockLayout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroBlockEvaluation {
+    pub chassis: BlockChassisTier,
+    pub mapped_hull_class: HullClass,
+    pub yard_scale: YardScale,
+    pub megadock_sections: u8,
+    pub dynamic_class_name: String,
+    pub role_archetype: String,
+    pub empty_corridor_cells: Vec<u8>,
+    pub population_capacity_persons: i64,
+    pub civilian_capacity_persons: i64,
+    pub marine_capacity_persons: i64,
+    pub commercial_income_per_port_milli: i64,
+    pub underway_ammo_repair_bp: u32,
+    // Constraint 1: StructuralGraph
+    pub structural: StructuralGraphEval,
+    // Constraint 2: Vacuum Kinematics
+    pub cruise_speed_milli: i64,
+    pub accel_milli: i64,
+    pub loaded_accel_milli: i64,
+    pub delta_v_milli: i64,
+    pub exhaust_vel_milli: i64,
+    pub single_hop_days: u32,
+    pub max_full_load_hops: u32,
+    pub angular_agility_bp: u32,
+    pub trim_loss_bp: u32,
+    pub trim_note_zh: Option<String>,
+    // Constraint 3: Thermal & Power Adjacency
+    pub power_gen_milli: i64,
+    pub base_power_draw_milli: i64,
+    pub weapon_power_draw_milli: i64,
+    pub heat_diss_milli: i64,
+    pub base_heat_gen_milli: i64,
+    pub weapon_heat_gen_milli: i64,
+    pub duty_cycle_bp: u32,
+    pub cookoff_splash_cells: Vec<u8>,
+    pub adjacency_links: Vec<ThermalPowerLink>,
+    // Constraint 4: 3-Scenario Micro-Sims & Buyer Valuations
+    pub frontline_battle_sim: ScenarioSimReport,
+    pub pirate_boarding_sim: ScenarioSimReport,
+    pub leviathan_escape_sim: ScenarioSimReport,
+    pub customer_quotes: CustomerValuationQuotes,
+    pub synthesized_specs: FrozenShipSpecs,
+}
+
+// ============================= 4. Preset Layout Synthesizer =============================
+
+/// Synthesize canonical starting `MacroBlockLayout` templates in pure Rust (zero JS hardcoding).
+pub fn synthesize_preset_layout(chassis: BlockChassisTier, preset: &str) -> MacroBlockLayout {
+    let b = |anchor_cell: u8,
+             span_rows: u8,
+             span_cols: u8,
+             shell: HullShellKind,
+             fitout: FitOutKind| MacroBlockPlacement {
+        anchor_cell,
+        span_rows,
+        span_cols,
+        shell,
+        fitout: Some(fitout),
+    };
+
+    let blocks = match (chassis, preset) {
+        (BlockChassisTier::Small, "industrial_ark") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::HeavyOreSolarRefinery),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
+        (BlockChassisTier::Small, "armed_merchantman") => vec![
+            b(0, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
+        (BlockChassisTier::Small, _) => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(4, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(5, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
+
+        (BlockChassisTier::Medium, "armed_star_liner") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
+            b(5, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Medium, "armed_merchantman") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::StarCommercialPromenade),
+            b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Medium, _) => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+
+        (BlockChassisTier::Capital, "armed_star_liner") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(5, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
+            b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Capital, "assault_carrier") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
+            b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::AssaultShuttleHangar),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
+            b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Capital, "dreadnought") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 2, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(6, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Capital, "industrial_ark") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(3, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::ShipboardArmsFactory),
+            b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(7, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::HeavyOreSolarRefinery),
+            b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
+            b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Capital, _) => vec![
+            // Default Capital: Giant Ocean-Going Armed Merchantman ("armed_merchantman")
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(4, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::StarCommercialPromenade),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(8, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+
+        (BlockChassisTier::Titan, "dreadnought") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 2, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(9, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(11, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(13, 1, 2, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
+        (BlockChassisTier::Titan, _) => vec![
+            // Space-City Metropolis Titan ("space_city_titan"): 2x2 Eco-Dome + Commercial + Defense + Twin Torch
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 2, 2, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(5, 1, 1, HullShellKind::OpenMegaBay, FitOutKind::StarCommercialPromenade),
+            b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(9, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(10, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
+            b(11, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(13, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
+    };
+
+    MacroBlockLayout {
+        chassis,
+        blocks,
+        reinforce_steel_girders: false,
+        keel_material: if chassis == BlockChassisTier::Titan {
+            KeelMaterialTier::CarbonNanoKeel
+        } else {
+            KeelMaterialTier::StandardSteel
+        },
+        material_family: MaterialFamily::Superalloy,
+        process_id: "proc_standard".to_string(),
+        preferred_hull_class: None,
+    }
+}
+
+/// Apply one of the 3 Rust-generated `StructuralFixSuggestion` items to a `MacroBlockLayout`
+/// deterministically (used by `POST /api/v2/ship_layout.preview` so JS performs zero fix math).
+pub fn apply_structural_fix_suggestion(
+    layout: &MacroBlockLayout,
+    fix: &StructuralFixSuggestion,
+) -> MacroBlockLayout {
+    let mut next = layout.clone();
+    if let Some(reinf) = fix.set_reinforce_steel {
+        next.reinforce_steel_girders = reinf;
+    }
+    if let Some(mat) = fix.set_keel_material {
+        next.keel_material = mat;
+    }
+    if let (Some(src_c), Some(dst_c)) = (fix.swap_from_cell, fix.swap_to_cell) {
+        let src_idx = next
+            .blocks
+            .iter()
+            .position(|b| b.anchor_cell == src_c && b.span_rows == 1 && b.span_cols == 1);
+        let dst_idx = next
+            .blocks
+            .iter()
+            .position(|b| b.anchor_cell == dst_c && b.span_rows == 1 && b.span_cols == 1);
+        match (src_idx, dst_idx) {
+            (Some(si), Some(di)) => {
+                next.blocks[si].anchor_cell = dst_c;
+                next.blocks[di].anchor_cell = src_c;
+            }
+            (Some(si), None) => {
+                next.blocks[si].anchor_cell = dst_c;
+            }
+            _ => {}
+        }
+    } else if let Some(hc_cell) = fix.add_honeycomb_cell {
+        let occupied: BTreeSet<u8> = next
+            .blocks
+            .iter()
+            .flat_map(|b| b.covered_cells(next.chassis).unwrap_or_default())
+            .collect();
+        if !occupied.contains(&hc_cell) {
+            next.blocks.push(MacroBlockPlacement {
+                anchor_cell: hc_cell,
+                span_rows: 1,
+                span_cols: 1,
+                shell: HullShellKind::HoneycombCellDeck,
+                fitout: Some(FitOutKind::HeavyMarineBarracks),
+            });
+        } else if let Some(b) = next
+            .blocks
+            .iter_mut()
+            .find(|b| b.anchor_cell == hc_cell && b.span_rows == 1 && b.span_cols == 1)
+        {
+            b.shell = HullShellKind::HoneycombCellDeck;
+            if !b
+                .fitout
+                .is_some_and(|f| f.is_compatible_with(HullShellKind::HoneycombCellDeck))
+            {
+                b.fitout = Some(FitOutKind::HeavyMarineBarracks);
+            }
+        }
+    }
+    next
+}
+
+// ============================= 5. Core 4-Constraint Evaluator =============================
+
+#[derive(Debug, Clone)]
+struct CellResolved {
+    coord: MacroCellCoordDef,
+    block_idx: Option<usize>,
+    shell: Option<HullShellKind>,
+    fitout: Option<FitOutKind>,
+    span_cells: u8,
+    dry_mass_units: i128,
+    wet_mass_units: i128,
+    cantilever_equip_units: i128,
+    stiffness_units: i128,
+}
+
+pub fn is_multi_cell_span_unlocked(
+    corp: Option<&CorpState>,
+    chassis: BlockChassisTier,
+    span_rows: u8,
+    span_cols: u8,
+) -> bool {
+    let area = span_rows.max(1) * span_cols.max(1);
+    if area <= 1 {
+        return true;
+    }
+    if area == 4 && chassis == BlockChassisTier::Small {
+        return false;
+    }
+    let Some(c) = corp else {
+        return true;
+    };
+    let max_char = c
+        .science
+        .materials
+        .values()
+        .map(|m| m.characterization_bp)
+        .max()
+        .unwrap_or(3_800);
+    if area == 2 {
+        max_char >= 3_500 || c.unlocked_tags.contains("macro_span_2")
+    } else {
+        max_char >= 3_800 || c.unlocked_tags.contains("macro_span_4")
+    }
+}
+
+/// Evaluate the StructuralGraph (`Constraint 1`) on resolved cell grid without generating recursive fix suggestions.
+fn compute_structural_graph_raw(
+    chassis: BlockChassisTier,
+    cells: &[CellResolved],
+    edges_topo: &[(u8, u8)],
+    reinforce_steel_girders: bool,
+    keel_material: KeelMaterialTier,
+    raw_thrust_units: i128,
+) -> (Vec<StructuralEdgeEval>, u32, Option<(u8, u8)>, i64, i64) {
+    let n = cells.len();
+    let mass_scale = chassis.mass_scale();
+    let l_cell = chassis.cell_span_meters();
+    let d_min_sq = l_cell * l_cell;
+
+    // 1. Compute center of mass in 1000x grid coordinates
+    let mut total_m: i128 = 0;
+    let mut sum_mr: i128 = 0;
+    let mut sum_mc: i128 = 0;
+    for cell in cells {
+        let m = cell.wet_mass_units * mass_scale;
+        total_m += m;
+        sum_mr += m * (cell.coord.row as i128) * 1_000;
+        sum_mc += m * (cell.coord.col as i128) * 1_000;
+    }
+    let cm_r_milli = if total_m > 0 { sum_mr / total_m } else { 1_000 };
+    let _cm_c_milli = if total_m > 0 { sum_mc / total_m } else { 1_000 };
+
+    // 2. Pairwise Self-Gravity load G_i = sum_{j != i} K_grav * M_i * M_j / max(D_ij^2, D_min^2)
+    // Calibrated so million-ton Capital/Titan hulls experience meaningful self-gravity tidal stress.
+    let grav_damp_bp = keel_material.gravity_damping_bp();
+    let mut cell_grav_load = vec![0i128; n];
+    let mut total_grav_load: i128 = 0;
+    for i in 0..n {
+        let mi = cells[i].wet_mass_units * mass_scale;
+        for j in (i + 1)..n {
+            let mj = cells[j].wet_mass_units * mass_scale;
+            let dr = (cells[i].coord.row as i128) - (cells[j].coord.row as i128);
+            let dc = (cells[i].coord.col as i128) - (cells[j].coord.col as i128);
+            let dz = (cells[i].coord.z_layer as i128) - (cells[j].coord.z_layer as i128);
+            let grid_d2 = (dr * dr + dc * dc + dz * dz).max(1);
+            let phys_d2 = (grid_d2 * l_cell * l_cell).max(d_min_sq);
+            // K_grav scaled in integer units so self-gravity tidal stress grows smoothly toward Capital/Titan scale:
+            let g_raw = (mi * mj * 1_500) / phys_d2;
+            let g_ij = (g_raw * grav_damp_bp) / 10_000;
+            cell_grav_load[i] += g_ij;
+            cell_grav_load[j] += g_ij;
+            total_grav_load += g_ij;
+        }
+    }
+
+    // 3. Thrust inertial & cantilever bending shear load per cell:
+    // T_i = F_accel * M_i + cantilever wing moment for off-spine heavy machinery!
+    let accel_factor_bp = if total_m > 0 {
+        (10_000 + (raw_thrust_units * 8_500) / total_m).clamp(10_000, 22_000)
+    } else {
+        10_000
+    };
+    let mut cell_bending_load = vec![0i128; n];
+    let mut total_bending_load: i128 = 0;
+    for i in 0..n {
+        let mi = cells[i].wet_mass_units * mass_scale;
+        let equip_m = cells[i].cantilever_equip_units * mass_scale;
+        let arm_y = ((cells[i].coord.col as i128) - 1).abs(); // 1 on Port/Starboard, 0 on Spine
+        let arm_r_milli = ((cells[i].coord.row as i128) * 1_000 - cm_r_milli).abs();
+        let axial_inertial = (mi * 160 * accel_factor_bp) / 10_000;
+        // Heavy industrial machinery mounted off-spine (arm_y == 1) exerts high transverse bending torque!
+        let transverse_cantilever =
+            arm_y * ((mi * 65 + equip_m * 310) * (1_000 + arm_r_milli / 5)) / 1_000;
+        let b_load = axial_inertial + transverse_cantilever;
+        cell_bending_load[i] = b_load;
+        total_bending_load += b_load;
+    }
+
+    // Map each cell's orthogonal neighbors to detect HoneycombCellDeck shear-box bracing!
+    let mut adj_list: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(u, v) in edges_topo {
+        let ui = u as usize;
+        let vi = v as usize;
+        if ui < n && vi < n {
+            adj_list[ui].push(vi);
+            adj_list[vi].push(ui);
+        }
+    }
+
+    // 4. Compute per-edge stiffness K_e and yield capacity C_e
+    let girder_cap_bp: i128 = if reinforce_steel_girders { 15_500 } else { 10_000 };
+    let mat_cap_bp: i128 = keel_material.capacity_mult_bp();
+
+    let mut edge_stiffness = Vec::with_capacity(edges_topo.len());
+    let mut edge_capacity = Vec::with_capacity(edges_topo.len());
+    let mut incident_stiff_sum = vec![0i128; n];
+
+    for (e_idx, &(u, v)) in edges_topo.iter().enumerate() {
+        let ui = u as usize;
+        let vi = v as usize;
+        let su = cells[ui].stiffness_units;
+        let sv = cells[vi].stiffness_units;
+        let mut ke = (su + sv) / 2;
+
+        // Spine main keel longitudinal reinforcement
+        if cells[ui].coord.col == 1 && cells[vi].coord.col == 1 {
+            ke += 48;
+        }
+        // Direct HoneycombCellDeck bulkhead joint reinforcement
+        if cells[ui].shell == Some(HullShellKind::HoneycombCellDeck)
+            || cells[vi].shell == Some(HullShellKind::HoneycombCellDeck)
+        {
+            ke += 95;
+        } else {
+            // Shear-box bracing from an adjacent HoneycombCellDeck bordering u or v
+            let braced_by_honeycomb = adj_list[ui]
+                .iter()
+                .chain(adj_list[vi].iter())
+                .any(|&nb| cells[nb].shell == Some(HullShellKind::HoneycombCellDeck));
+            if braced_by_honeycomb {
+                ke += 84;
+            }
+        }
+        // OpenMegaBay outer wing shear weakness penalty when unbraced
+        let has_outer_open_bay = (cells[ui].shell == Some(HullShellKind::OpenMegaBay)
+            && cells[ui].coord.col != 1)
+            || (cells[vi].shell == Some(HullShellKind::OpenMegaBay) && cells[vi].coord.col != 1);
+        if has_outer_open_bay
+            && cells[ui].shell != Some(HullShellKind::HoneycombCellDeck)
+            && cells[vi].shell != Some(HullShellKind::HoneycombCellDeck)
+        {
+            ke = (ke - 8).max(48);
+        }
+
+        let base_cap = ke * mass_scale * 1_550;
+        let cap = (((base_cap * mat_cap_bp) / 10_000) * girder_cap_bp) / 10_000;
+
+        edge_stiffness.push(ke);
+        edge_capacity.push(cap.max(1));
+        incident_stiff_sum[ui] += ke;
+        incident_stiff_sum[vi] += ke;
+        let _ = e_idx;
+    }
+
+    // 5. Distribute cell loads strictly proportional to incident edge stiffness (zero double-counting!)
+    // plus direct wing-to-spine transverse cantilever shear on horizontal wing edges.
+    let mut edge_loads = vec![0i128; edges_topo.len()];
+    for (e_idx, &(u, v)) in edges_topo.iter().enumerate() {
+        let ui = u as usize;
+        let vi = v as usize;
+        let ke = edge_stiffness[e_idx];
+        let w_u = cell_grav_load[ui] + cell_bending_load[ui];
+        let w_v = cell_grav_load[vi] + cell_bending_load[vi];
+        let share_u = (w_u * ke) / incident_stiff_sum[ui].max(1);
+        let share_v = (w_v * ke) / incident_stiff_sum[vi].max(1);
+        let mut load_e = share_u + share_v;
+
+        // Horizontal transverse wing-to-spine joint carries primary cantilever shear of the outer cell
+        let is_horizontal =
+            cells[ui].coord.row == cells[vi].coord.row && !cells[ui].coord.is_deep_core && !cells[vi].coord.is_deep_core;
+        if is_horizontal {
+            let outer_idx = if cells[ui].coord.col != 1 {
+                Some(ui)
+            } else if cells[vi].coord.col != 1 {
+                Some(vi)
+            } else {
+                None
+            };
+            if let Some(oi) = outer_idx {
+                // Partition outer cantilever transfer across all stiffness paths of the outer cell
+                let outer_equip = cells[oi].cantilever_equip_units * mass_scale;
+                let direct_wing_shear =
+                    ((outer_equip * 260) * ke) / incident_stiff_sum[oi].max(1);
+                load_e += direct_wing_shear;
+            }
+        }
+        edge_loads[e_idx] = load_e;
+    }
+
+    let mut out_edges = Vec::with_capacity(edges_topo.len());
+    let mut max_util_bp: u32 = 0;
+    let mut worst_edge = None;
+
+    for (e_idx, &(u, v)) in edges_topo.iter().enumerate() {
+        let cap = edge_capacity[e_idx].max(1);
+        let load = edge_loads[e_idx];
+        let util_bp = ((load * 10_000) / cap).clamp(0, 99_999) as u32;
+        if util_bp > max_util_bp {
+            max_util_bp = util_bp;
+            worst_edge = Some((u, v));
+        }
+        out_edges.push(StructuralEdgeEval {
+            from_cell: u,
+            to_cell: v,
+            stiffness: edge_stiffness[e_idx] as i64,
+            load: load.clamp(0, i64::MAX as i128) as i64,
+            capacity: cap.clamp(1, i64::MAX as i128) as i64,
+            util_bp,
+            band: EdgeStressBand::from_util_bp(util_bp),
+        });
+    }
+
+    (
+        out_edges,
+        max_util_bp,
+        worst_edge,
+        total_grav_load.clamp(0, i64::MAX as i128) as i64,
+        total_bending_load.clamp(0, i64::MAX as i128) as i64,
+    )
+}
+
+fn resolve_cells_for_layout(
+    layout: &MacroBlockLayout,
+    coords: &[MacroCellCoordDef],
+    validation_errors: &mut Vec<String>,
+    corp: Option<&CorpState>,
+) -> Vec<CellResolved> {
+    let frame_mat_bp = layout.keel_material.frame_mass_mult_bp();
+    let girder_frame_bp: i128 = if layout.reinforce_steel_girders {
+        12_200 // +22% structural frame dry mass when reinforced with heavy steel girders
+    } else {
+        10_000
+    };
+    let proc_mass_bp: i128 = match layout.process_id.as_str() {
+        "proc_budget_cast" => 11_000,
+        "proc_precision_light" => 8_600,
+        "proc_mil_spec" => 10_400,
+        "proc_cryo_thermal" => 9_300,
+        _ => 10_000,
+    };
+
+    let mut resolved: Vec<CellResolved> = coords
+        .iter()
+        .cloned()
+        .map(|c| CellResolved {
+            coord: c,
+            block_idx: None,
+            shell: None,
+            fitout: None,
+            span_cells: 1,
+            dry_mass_units: 10,
+            wet_mass_units: 10,
+            cantilever_equip_units: 0,
+            stiffness_units: 38,
+        })
+        .collect();
+
+    for (b_idx, blk) in layout.blocks.iter().enumerate() {
+        let sr = blk.span_rows.max(1);
+        let sc = blk.span_cols.max(1);
+        if !is_multi_cell_span_unlocked(corp, layout.chassis, sr, sc) {
+            validation_errors.push(format!(
+                "格子 #{} 处的 {}×{} 跨格巨型积木尚未通过材料表征解锁",
+                blk.anchor_cell, sr, sc
+            ));
+        }
+        let covered = match blk.covered_cells(layout.chassis) {
+            Ok(v) => v,
+            Err(e) => {
+                validation_errors.push(e);
+                continue;
+            }
+        };
+
+        // Placement geometry rules for Layer 1 (`HullShell`) and Layer 2 (`FitOut`)
+        let any_exterior = covered
+            .iter()
+            .any(|&cid| coords[cid as usize].is_exterior_perimeter);
+        let any_bow = covered.iter().any(|&cid| coords[cid as usize].is_bow_row);
+        let all_spine = covered.iter().all(|&cid| coords[cid as usize].is_spine);
+        let reaches_stern = covered
+            .iter()
+            .any(|&cid| coords[cid as usize].is_stern_row && !coords[cid as usize].is_deep_core);
+
+        if blk.shell == HullShellKind::ExteriorApertureBay && !any_exterior {
+            validation_errors.push(format!(
+                "格子 #{} 的「外舷开口平台」被封闭在内舱，必须贴外圈朝向真空",
+                blk.anchor_cell
+            ));
+        }
+        if blk.shell == HullShellKind::SternNozzleBay && !reaches_stern {
+            validation_errors.push(format!(
+                "格子 #{} 的「尾部承推喷管井」必须位于舰尾末排且后方尾流无遮挡",
+                blk.anchor_cell
+            ));
+        }
+        if let Some(fo) = blk.fitout {
+            if !fo.is_compatible_with(blk.shell) {
+                validation_errors.push(format!(
+                    "格子 #{} 的内部装修「{}」与毛坯舱「{}」结构跨度/承重不兼容",
+                    blk.anchor_cell,
+                    fo.label_zh(),
+                    blk.shell.label_zh()
+                ));
+            }
+            if fo == FitOutKind::HeavyTurretOrSpinalMount
+                && blk.shell == HullShellKind::ArmoredCitadelVault
+                && !(sr >= 2 && all_spine && any_bow)
+            {
+                validation_errors.push(format!(
+                    "格子 #{} 在重装甲核心井内安装重炮仅限贯通舰首的中轴 2×1 脊柱巨炮，常规炮塔请装入外舷开口平台",
+                    blk.anchor_cell
+                ));
+            }
+            if fo == FitOutKind::AssaultShuttleHangar && !any_exterior {
+                validation_errors.push(format!(
+                    "格子 #{} 的「突击登陆艇机库」必须贴近外舷开口方可向真空投送登陆艇",
+                    blk.anchor_cell
+                ));
+            }
+        }
+
+        let raw_frame = blk.shell.frame_mass_units();
+        let adj_frame =
+            ((((raw_frame * frame_mat_bp) / 10_000) * girder_frame_bp) / 10_000 * proc_mass_bp)
+                / 10_000;
+        let (eq_dry, payload_m) = blk
+            .fitout
+            .map(FitOutKind::equip_and_payload_mass_units)
+            .unwrap_or((0, 0));
+        let span_area = covered.len() as u8;
+        // Multi-cell macro-blocks integrate internal framing (+12% stiffness)
+        let stiff_bonus = if span_area > 1 { 18 } else { 0 };
+
+        for &cid in &covered {
+            let slot = &mut resolved[cid as usize];
+            if slot.block_idx.is_some() {
+                validation_errors.push(format!("格子 #{} 存在多个跨格积木重叠冲突", cid));
+                continue;
+            }
+            slot.block_idx = Some(b_idx);
+            slot.shell = Some(blk.shell);
+            slot.fitout = blk.fitout;
+            slot.span_cells = span_area;
+            slot.dry_mass_units = (adj_frame + eq_dry).max(12);
+            slot.wet_mass_units = (adj_frame + eq_dry + payload_m).max(12);
+            slot.cantilever_equip_units = eq_dry;
+            slot.stiffness_units = blk.shell.shear_stiffness_units() + stiff_bonus;
+        }
+    }
+
+    resolved
+}
+
+/// Authoritative Pure-Integer 4-Constraint Evaluator (`evaluate_macro_block_layout`).
+pub fn evaluate_macro_block_layout(
+    corp: Option<&CorpState>,
+    layout: &MacroBlockLayout,
+) -> MacroBlockEvaluation {
+    let chassis = layout.chassis;
+    let coords = chassis_cell_catalog(chassis);
+    let edges_topo = chassis_structural_edges(chassis);
+    let mass_scale = chassis.mass_scale();
+
+    let mut validation_errors = Vec::new();
+    if let Some(c) = corp {
+        if !is_process_unlocked(&c.science, &c.unlocked_tags, &layout.process_id) {
+            validation_errors.push(format!(
+                "制造工艺 `{}` 尚未通过材料科学表征解锁",
+                layout.process_id
+            ));
+        }
+    }
+
+    let cells = resolve_cells_for_layout(layout, &coords, &mut validation_errors, corp);
+    let empty_corridor_cells: Vec<u8> = cells
+        .iter()
+        .filter(|c| c.block_idx.is_none())
+        .map(|c| c.coord.cell_id)
+        .collect();
+
+    // Count cell functional totals & multi-cell bonuses
+    let mut engine_cells: i128 = 0;
+    let mut reactor_cells: i128 = 0;
+    let mut bridge_cells: i128 = 0;
+    let mut radiator_cells: i128 = 0;
+    let mut heavy_gun_cells: i128 = 0;
+    let mut spinal_supergun_cells: i128 = 0;
+    let mut pd_cells: i128 = 0;
+    let mut cargo_cells: i128 = 0;
+    let mut factory_cells: i128 = 0;
+    let mut promenade_cells: i128 = 0;
+    let mut hangar_cells: i128 = 0;
+    let mut refinery_cells: i128 = 0;
+    let mut habitat_cells: i128 = 0;
+    let mut marine_cells: i128 = 0;
+    let mut firecontrol_cells: i128 = 0;
+    let mut hospital_cells: i128 = 0;
+    let mut honeycomb_shell_cells: i128 = 0;
+    let mut open_bay_shell_cells: i128 = 0;
+    let mut citadel_shell_cells: i128 = 0;
+
+    let mut port_engine_thrust_units: i128 = 0;
+    let mut spine_engine_thrust_units: i128 = 0;
+    let mut stbd_engine_thrust_units: i128 = 0;
+
+    let mut civilian_cap_persons: i64 = 0;
+    let mut marine_cap_persons: i64 = 0;
+
+    for cell in &cells {
+        match cell.shell {
+            Some(HullShellKind::HoneycombCellDeck) => honeycomb_shell_cells += 1,
+            Some(HullShellKind::OpenMegaBay) => open_bay_shell_cells += 1,
+            Some(HullShellKind::ArmoredCitadelVault) => citadel_shell_cells += 1,
+            _ => {}
+        }
+        let span_mult_bp: i128 = match cell.span_cells {
+            4 => 12_500, // 2x2 eco-dome / mega-block +25% efficiency
+            2 => 11_500, // 1x2 or 2x1 +15% efficiency
+            _ => 10_000,
+        };
+        if let Some(fo) = cell.fitout {
+            match fo {
+                FitOutKind::MagneticTorchEngine => {
+                    engine_cells += 1;
+                    let unit_t = (1_000 * span_mult_bp) / 10_000;
+                    match cell.coord.col {
+                        0 => port_engine_thrust_units += unit_t,
+                        1 => spine_engine_thrust_units += unit_t,
+                        _ => stbd_engine_thrust_units += unit_t,
+                    }
+                }
+                FitOutKind::FusionReactorCore => reactor_cells += 1,
+                FitOutKind::ArmoredCommandBridge => bridge_cells += 1,
+                FitOutKind::ThermalRadiatorWing => radiator_cells += 1,
+                FitOutKind::HeavyTurretOrSpinalMount => {
+                    heavy_gun_cells += 1;
+                    if cell.span_cells >= 2 && cell.coord.is_spine {
+                        spinal_supergun_cells += 1;
+                    }
+                }
+                FitOutKind::PointDefenseArray => pd_cells += 1,
+                FitOutKind::BulkCargoRacks => cargo_cells += 1,
+                FitOutKind::ShipboardArmsFactory => factory_cells += 1,
+                FitOutKind::StarCommercialPromenade => promenade_cells += 1,
+                FitOutKind::AssaultShuttleHangar => hangar_cells += 1,
+                FitOutKind::HeavyOreSolarRefinery => refinery_cells += 1,
+                FitOutKind::CivilianHabitatCity => {
+                    habitat_cells += 1;
+                    let p = ((chassis.habitat_persons_per_cell() as i128) * span_mult_bp) / 10_000;
+                    civilian_cap_persons += p as i64;
+                }
+                FitOutKind::HeavyMarineBarracks => {
+                    marine_cells += 1;
+                    let m = ((chassis.marine_persons_per_cell() as i128) * span_mult_bp) / 10_000;
+                    marine_cap_persons += m as i64;
+                }
+                FitOutKind::FireControlSupercomputer => firecontrol_cells += 1,
+                FitOutKind::FieldHospitalBioLab => hospital_cells += 1,
+            }
+        }
+    }
+
+    if engine_cells == 0 {
+        validation_errors.push("缺少推进动力：须在舰尾「尾部承推喷管井」安装至少 1 组磁喷管聚变火炬引擎".into());
+    }
+    if reactor_cells == 0 {
+        validation_errors.push("缺少主反应堆：须在「重装甲核心井」安装至少 1 座高功率聚变反应堆核心".into());
+    }
+    if bridge_cells == 0 {
+        validation_errors.push("缺少指挥舰桥：须安装至少 1 座「重装甲中央指挥舰桥」".into());
+    }
+
+    // ==================== Constraint 3: Thermal & Power Adjacency + Duty Cycle ====================
+    let mut adjacency_links = Vec::new();
+    let mut cookoff_set = BTreeSet::new();
+    let mut weapon_direct_feed_bonus_bp: i128 = 0;
+    let mut engine_direct_feed_bonus_bp: i128 = 0;
+    let mut habitat_heat_discomfort_bp: i128 = 0;
+    let mut habitat_heating_bonus_bp: i128 = 0;
+    let mut industrial_feed_bonus_bp: i128 = 0;
+
+    // Build cell neighbor lookup
+    let mut neighbors_of: Vec<Vec<u8>> = vec![Vec::new(); cells.len()];
+    for &(u, v) in &edges_topo {
+        neighbors_of[u as usize].push(v);
+        neighbors_of[v as usize].push(u);
+    }
+
+    let mut direct_hot_habitats = BTreeSet::new();
+    for &(u, v) in &edges_topo {
+        let cu = &cells[u as usize];
+        let cv = &cells[v as usize];
+        // Skip internal self-edges within the exact same multi-cell block
+        if cu.block_idx.is_some() && cu.block_idx == cv.block_idx {
+            continue;
+        }
+        let pair_check = [(u, cu.fitout, v, cv.fitout), (v, cv.fitout, u, cu.fitout)];
+        for (src_id, src_fo, dst_id, dst_fo) in pair_check {
+            if src_fo == Some(FitOutKind::FusionReactorCore) {
+                cookoff_set.insert(dst_id);
+                match dst_fo {
+                    Some(FitOutKind::HeavyTurretOrSpinalMount)
+                    | Some(FitOutKind::PointDefenseArray) => {
+                        weapon_direct_feed_bonus_bp = (weapon_direct_feed_bonus_bp + 1_200).min(3_600);
+                        adjacency_links.push(ThermalPowerLink {
+                            from_cell: src_id,
+                            to_cell: dst_id,
+                            kind: AdjacencyLinkKind::GoldenDirectFeed,
+                            effect_bp: 1_200,
+                            cookoff_warning: true,
+                            note_zh: format!(
+                                "反应堆 #{src_id} → 武备 #{dst_id} 金色直连快充 (+12% 充能火力；注意核心击穿殉爆波及圈)"
+                            ),
+                        });
+                    }
+                    Some(FitOutKind::MagneticTorchEngine) => {
+                        engine_direct_feed_bonus_bp = (engine_direct_feed_bonus_bp + 900).min(2_700);
+                        adjacency_links.push(ThermalPowerLink {
+                            from_cell: src_id,
+                            to_cell: dst_id,
+                            kind: AdjacencyLinkKind::GoldenDirectFeed,
+                            effect_bp: 900,
+                            cookoff_warning: true,
+                            note_zh: format!(
+                                "反应堆 #{src_id} → 火炬引擎 #{dst_id} 等离子直连导流 (+9% 推力转换率；注意殉爆波及圈)"
+                            ),
+                        });
+                    }
+                    Some(FitOutKind::CivilianHabitatCity) => {
+                        direct_hot_habitats.insert(dst_id);
+                        habitat_heat_discomfort_bp += 1_500;
+                        adjacency_links.push(ThermalPowerLink {
+                            from_cell: src_id,
+                            to_cell: dst_id,
+                            kind: AdjacencyLinkKind::HabitatHeatDiscomfort,
+                            effect_bp: -1_500,
+                            cookoff_warning: true,
+                            note_zh: format!(
+                                "反应堆 #{src_id} 紧贴居住舱 #{dst_id}：舱壁高温辐射降低宜居与客运估值 (-15%，建议中间隔一格医院/工坊/货舱转余热供暖)"
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Industrial conveyor loop (undirected once per edge)
+        let is_ind_pair = matches!(
+            (cu.fitout, cv.fitout),
+            (
+                Some(FitOutKind::ShipboardArmsFactory),
+                Some(FitOutKind::BulkCargoRacks | FitOutKind::HeavyOreSolarRefinery)
+            ) | (
+                Some(FitOutKind::BulkCargoRacks | FitOutKind::HeavyOreSolarRefinery),
+                Some(FitOutKind::ShipboardArmsFactory)
+            )
+        );
+        if is_ind_pair {
+            industrial_feed_bonus_bp = (industrial_feed_bonus_bp + 1_500).min(4_500);
+            adjacency_links.push(ThermalPowerLink {
+                from_cell: u,
+                to_cell: v,
+                kind: AdjacencyLinkKind::IndustrialFeedLoop,
+                effect_bp: 1_500,
+                cookoff_warning: false,
+                note_zh: format!(
+                    "工业舱 #{u} ↔ #{v} 矿石合金直供流水线 (+15% 航行弹药与损管备件自造率)"
+                ),
+            });
+        }
+    }
+
+    // Check buffered waste-heat district heating: Reactor -> Buffer (Hospital/Factory/Cargo/Radiator) -> Habitat (not directly touching any reactor!)
+    for hab_cell in &cells {
+        if hab_cell.fitout != Some(FitOutKind::CivilianHabitatCity)
+            || direct_hot_habitats.contains(&hab_cell.coord.cell_id)
+        {
+            continue;
+        }
+        let hid = hab_cell.coord.cell_id;
+        let mut buffered_from = None;
+        for &buf_id in &neighbors_of[hid as usize] {
+            let is_buffer = matches!(
+                cells[buf_id as usize].fitout,
+                Some(
+                    FitOutKind::FieldHospitalBioLab
+                        | FitOutKind::ShipboardArmsFactory
+                        | FitOutKind::BulkCargoRacks
+                        | FitOutKind::ThermalRadiatorWing
+                        | FitOutKind::StarCommercialPromenade
+                )
+            );
+            if is_buffer
+                && neighbors_of[buf_id as usize]
+                    .iter()
+                    .any(|& r_id| cells[r_id as usize].fitout == Some(FitOutKind::FusionReactorCore))
+            {
+                buffered_from = Some(buf_id);
+                break;
+            }
+        }
+        if let Some(buf_id) = buffered_from {
+            habitat_heating_bonus_bp = (habitat_heating_bonus_bp + 800).min(2_400);
+            adjacency_links.push(ThermalPowerLink {
+                from_cell: buf_id,
+                to_cell: hid,
+                kind: AdjacencyLinkKind::WasteHeatDistrictHeating,
+                effect_bp: 800,
+                cookoff_warning: false,
+                note_zh: format!(
+                    "缓冲舱 #{buf_id} 将反应堆余热导入居住社区 #{hid} (+8% 维生舒适度与补给节能)"
+                ),
+            });
+        }
+    }
+
+    // Power & Thermal Balance -> Honest Weapon Duty-Cycle Rotation (never blocks blueprint save!)
+    // Reactor power density rises nonlinearly on Capital/Titan vaults ("Larger = Faster" confinement scaling!)
+    let reactor_scale_density_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 12_200,
+        BlockChassisTier::Capital => 15_000,
+        BlockChassisTier::Titan => 18_500,
+    };
+    let power_unit_milli = (115_000 * mass_scale * reactor_scale_density_bp) / 10_000;
+    let power_gen_milli = (reactor_cells * power_unit_milli
+        + refinery_cells * (22_000 * mass_scale))
+        .clamp(0, i64::MAX as i128) as i64;
+
+    let base_power_draw_milli = ((8_000
+        + engine_cells * 20_000
+        + bridge_cells * 8_000
+        + firecontrol_cells * 22_000
+        + habitat_cells * 6_000
+        + promenade_cells * 8_000
+        + factory_cells * 24_000
+        + refinery_cells * 18_000
+        + hangar_cells * 10_000
+        + hospital_cells * 7_000
+        + marine_cells * 5_000
+        + radiator_cells * 3_000)
+        * mass_scale)
+        .clamp(1_000, i64::MAX as i128) as i64;
+
+    let weapon_power_draw_milli =
+        ((heavy_gun_cells * 42_000 + spinal_supergun_cells * 14_000 + pd_cells * 16_000)
+            * mass_scale)
+            .clamp(0, i64::MAX as i128) as i64;
+
+    let passive_hull_cooling = (32_000 + (cells.len() as i128) * 5_000) * mass_scale;
+    let radiator_unit_cooling = 122_000 * mass_scale;
+    let heat_diss_milli =
+        (passive_hull_cooling + radiator_cells * radiator_unit_cooling).clamp(1_000, i64::MAX as i128)
+            as i64;
+
+    let base_heat_gen_milli = ((6_000
+        + reactor_cells * 28_000
+        + engine_cells * 24_000
+        + firecontrol_cells * 26_000
+        + factory_cells * 20_000
+        + refinery_cells * 22_000
+        + habitat_cells * 5_000)
+        * mass_scale)
+        .clamp(1_000, i64::MAX as i128) as i64;
+
+    let weapon_heat_gen_milli =
+        ((heavy_gun_cells * 34_000 + spinal_supergun_cells * 10_000 + pd_cells * 13_000)
+            * mass_scale)
+            .clamp(0, i64::MAX as i128) as i64;
+
+    let power_duty_bp: u32 = if weapon_power_draw_milli == 0 {
+        if power_gen_milli >= base_power_draw_milli {
+            10_000
+        } else {
+            ((power_gen_milli.max(0) as i128 * 10_000) / (base_power_draw_milli.max(1) as i128))
+                .clamp(400, 10_000) as u32
+        }
+    } else if power_gen_milli <= base_power_draw_milli {
+        // Severe brownout: reactor cannot even cover base systems, weapons barely trickle-charge!
+        let base_cov =
+            (power_gen_milli.max(0) as i128 * 1_200) / (base_power_draw_milli.max(1) as i128);
+        base_cov.clamp(250, 1_200) as u32
+    } else {
+        let avail = (power_gen_milli - base_power_draw_milli) as i128;
+        ((avail * 10_000) / (weapon_power_draw_milli as i128)).clamp(400, 10_000) as u32
+    };
+
+    let thermal_duty_bp: u32 = if weapon_heat_gen_milli == 0 {
+        10_000
+    } else if heat_diss_milli <= base_heat_gen_milli {
+        let base_cov =
+            (heat_diss_milli.max(0) as i128 * 1_800) / (base_heat_gen_milli.max(1) as i128);
+        base_cov.clamp(350, 1_800) as u32
+    } else {
+        let avail = (heat_diss_milli - base_heat_gen_milli) as i128;
+        ((avail * 10_000) / (weapon_heat_gen_milli as i128)).clamp(500, 10_000) as u32
+    };
+
+    let duty_cycle_bp = power_duty_bp.min(thermal_duty_bp);
+
+    // ==================== Constraint 2: Vacuum "Larger = Faster" Kinematics ====================
+    let total_dry_units: i128 = cells.iter().map(|c| c.dry_mass_units).sum();
+    let total_payload_and_prop_units: i128 = cells
+        .iter()
+        .map(|c| (c.wet_mass_units - c.dry_mass_units).max(0))
+        .sum();
+
+    // Base propellant bunker reserve scales with hull & reactor/engine bays
+    let propellant_units =
+        (cells.len() as i128) * 16 + engine_cells * 58 + reactor_cells * 44;
+    let cargo_payload_units = (total_payload_and_prop_units - engine_cells * 58 - reactor_cells * 42).max(0);
+
+    // Convert abstract units -> milli-tons (`1 unit * mass_scale * 8_000` milli)
+    let dry_mass_milli = (total_dry_units * mass_scale * 8_000).clamp(25_000, i64::MAX as i128) as i64;
+    let propellant_milli = (propellant_units * mass_scale * 8_000).clamp(15_000, i64::MAX as i128) as i64;
+    let cargo_mass_milli = (cargo_payload_units * mass_scale * 8_000).clamp(0, i64::MAX as i128) as i64;
+    let wet_mass_milli = dry_mass_milli.saturating_add(propellant_milli);
+    let full_loaded_wet_milli = wet_mass_milli.saturating_add(cargo_mass_milli);
+
+    // Off-axis thrust auto-trim penalty when Port vs Starboard engine thrust is asymmetric!
+    let raw_engine_units =
+        port_engine_thrust_units + spine_engine_thrust_units + stbd_engine_thrust_units;
+    let asym_units = (port_engine_thrust_units - stbd_engine_thrust_units).abs();
+    let trim_loss_bp: u32 = if raw_engine_units <= 0 {
+        0
+    } else {
+        ((asym_units * 3_400) / raw_engine_units).clamp(0, 4_200) as u32
+    };
+    let trim_note_zh = if trim_loss_bp >= 400 {
+        Some(format!(
+            "偏心推力自动降推纠偏：左舷 ({port_engine_thrust_units}) 与右舷 ({stbd_engine_thrust_units}) 喷管推力不对称，矢量配平损失 -{}.{}% 直线推力",
+            trim_loss_bp / 100,
+            (trim_loss_bp % 100) / 10
+        ))
+    } else {
+        None
+    };
+
+    // Power-limited engine feed: engines cannot output full magnetic torch thrust without reactor power!
+    let engine_power_need = (engine_cells * 36_000 * mass_scale).max(1);
+    let engine_power_cov_bp =
+        ((power_gen_milli.max(0) as i128 * 10_000) / engine_power_need).clamp(1_500, 11_500);
+
+    // Exhaust velocity v_e grows dramatically with magnetic nozzle length on larger hulls ("Larger = Faster"!)
+    let base_ve_milli: i128 = match chassis {
+        BlockChassisTier::Small => 16_500,
+        BlockChassisTier::Medium => 22_000,
+        BlockChassisTier::Capital => 28_500,
+        BlockChassisTier::Titan => 36_000,
+    };
+    let exhaust_vel_milli =
+        ((base_ve_milli * (10_000 + engine_direct_feed_bonus_bp / 3)) / 10_000) as i64;
+
+    // Torch thrust per engine cell scales faster than hull mass on Capital/Titan when backed by fusion vaults
+    let nozzle_scale_bonus_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 12_800,
+        BlockChassisTier::Capital => 16_400,
+        BlockChassisTier::Titan => 21_500,
+    };
+    let raw_thrust_milli: i128 = if engine_cells == 0 {
+        0
+    } else {
+        let base_t = raw_engine_units * mass_scale * 3_150;
+        let pwr_scaled = (base_t * engine_power_cov_bp) / 10_000;
+        let size_scaled = (pwr_scaled * nozzle_scale_bonus_bp) / 10_000;
+        (size_scaled * (10_000 + engine_direct_feed_bonus_bp)) / 10_000
+    };
+    let eff_thrust_milli = (raw_thrust_milli * (10_000 - trim_loss_bp as i128)) / 10_000;
+
+    let accel_milli = if engine_cells == 0 {
+        0
+    } else {
+        ((eff_thrust_milli * 1_000) / (wet_mass_milli.max(1) as i128)).clamp(500, 18_000) as i64
+    };
+    let loaded_accel_milli = if engine_cells == 0 {
+        0
+    } else {
+        ((eff_thrust_milli * 1_000) / (full_loaded_wet_milli.max(1) as i128)).clamp(400, 18_000)
+            as i64
+    };
+
+    let ln_ratio_milli = if engine_cells == 0 {
+        0
+    } else {
+        ln_milli_ratio(wet_mass_milli as u64, dry_mass_milli.max(1) as u64)
+    };
+    let delta_v_milli =
+        (round_div_i128(exhaust_vel_milli as i128 * ln_ratio_milli as i128, 1_000) as i64).max(0);
+
+    // Interstellar straight-line cruise speed combines sustained acceleration + specific impulse Δv reach
+    let cruise_speed_milli = accel_milli + (delta_v_milli * 2) / 5;
+    let single_hop_days = if accel_milli <= 0 {
+        30
+    } else {
+        hop_travel_days(accel_milli)
+    };
+    let max_full_load_hops = (delta_v_milli.max(0) / HOP_DELTA_V_COST_MILLI) as u32;
+
+    // Angular agility alpha ~ tau / (m * R^2): small escorts turn & evade far faster than Capital/Titan!
+    let radius_gyration_sq: i128 = match chassis {
+        BlockChassisTier::Small => 1,
+        BlockChassisTier::Medium => 3,
+        BlockChassisTier::Capital => 9,
+        BlockChassisTier::Titan => 32,
+    };
+    let angular_agility_bp = if engine_cells == 0 {
+        0
+    } else {
+        (((accel_milli as i128) * 1_550) / (radius_gyration_sq * 1_000)).clamp(180, 9_800) as u32
+    };
+
+    // ==================== Constraint 1: StructuralGraph & 3-Option Fix Advisor ====================
+    let raw_thrust_graph_units = (raw_engine_units * mass_scale) / 1_000;
+    let (edges_eval, max_edge_util_bp, worst_edge, grav_load, bend_load) =
+        compute_structural_graph_raw(
+            chassis,
+            &cells,
+            &edges_topo,
+            layout.reinforce_steel_girders,
+            layout.keel_material,
+            raw_thrust_graph_units,
+        );
+    let launch_safe = max_edge_util_bp <= 10_000;
+    if !launch_safe {
+        if let Some((u, v)) = worst_edge {
+            validation_errors.push(format!(
+                "主龙骨承力边 (#{u}—#{v}) 剪切应力达 {}.{}% (>100% 红线裂纹)，请采纳三选一破局方案后再定型出航",
+                max_edge_util_bp / 100,
+                (max_edge_util_bp % 100) / 10
+            ));
+        }
+    }
+
+    let fix_suggestions = if max_edge_util_bp > 10_000 {
+        build_three_structural_fix_suggestions(layout, &cells, &edges_topo, raw_thrust_graph_units, corp)
+    } else {
+        Vec::new()
+    };
+
+    let structural = StructuralGraphEval {
+        edges: edges_eval,
+        max_edge_util_bp,
+        worst_edge,
+        launch_safe,
+        self_gravity_total_load: grav_load,
+        thrust_bending_total_load: bend_load,
+        fix_suggestions,
+    };
+
+    // ==================== Constraint 4: 3-Scenario Micro-Sims & Dynamic Valuation ====================
+    let total_watch_crew = {
+        let auto_cut_bp = (firecontrol_cells * 1_100).min(3_800) as u32;
+        let base_c = chassis.base_watch_crew() as i128;
+        ((base_c * (10_000 - auto_cut_bp as i128)) / 10_000).max(6) as u32
+    };
+    let population_capacity_persons =
+        civilian_cap_persons + marine_cap_persons + (total_watch_crew as i64);
+
+    // Aggregate raw combat, defense, cargo & industrial capabilities
+    let gun_fire_unit = 54_000 * mass_scale;
+    let pd_fire_unit = 20_000 * mass_scale;
+    let raw_peak_firepower = (heavy_gun_cells * gun_fire_unit
+        + spinal_supergun_cells * (26_000 * mass_scale)
+        + pd_cells * pd_fire_unit
+        + hangar_cells * (24_000 * mass_scale))
+        * (10_000 + weapon_direct_feed_bonus_bp)
+        / 10_000;
+    let sustained_firepower = (raw_peak_firepower * (duty_cycle_bp as i128)) / 10_000;
+
+    let armor_milli = ((22_000
+        + citadel_shell_cells * 26_000
+        + honeycomb_shell_cells * 14_000
+        + (cells.len() as i128 - empty_corridor_cells.len() as i128) * 6_500)
+        * mass_scale)
+        .clamp(10_000, i64::MAX as i128) as i64;
+    let max_hp_milli = ((140_000
+        + honeycomb_shell_cells * 95_000
+        + citadel_shell_cells * 115_000
+        + open_bay_shell_cells * 42_000
+        + (cells.len() as i128 - empty_corridor_cells.len() as i128) * 32_000)
+        * mass_scale)
+        .clamp(60_000, i64::MAX as i128) as i64;
+
+    let cargo_cap_milli = ((cargo_cells * 165_000
+        + promenade_cells * 35_000
+        + refinery_cells * 55_000
+        + factory_cells * 30_000)
+        * mass_scale)
+        .clamp(0, i64::MAX as i128) as i64;
+
+    let commercial_income_per_port_milli =
+        (promenade_cells * 85_000 * mass_scale).clamp(0, i64::MAX as i128) as i64;
+    let underway_ammo_repair_bp = ((factory_cells * 2_400 + refinery_cells * 900)
+        * (10_000 + industrial_feed_bonus_bp)
+        / 10_000)
+        .clamp(0, 12_000) as u32;
+
+    // Build Material BOM & Estimated Build Cost in Milli Credits
+    let (material_bom, labor_hours, estimated_cost) =
+        compute_layout_bom_and_cost(layout, &cells, mass_scale);
+
+    // Run 3 deterministic grid-topology micro-simulations!
+    let frontline_battle_sim = run_frontline_battle_micro_sim(
+        chassis,
+        &cells,
+        duty_cycle_bp,
+        sustained_firepower,
+        raw_peak_firepower,
+        pd_cells,
+        firecontrol_cells,
+        bridge_cells,
+        &cookoff_set,
+        launch_safe,
+    );
+    let pirate_boarding_sim = run_pirate_boarding_micro_sim(
+        chassis,
+        &cells,
+        &neighbors_of,
+        pd_cells,
+        hangar_cells,
+        marine_cells,
+        hospital_cells,
+        sustained_firepower,
+    );
+    let leviathan_escape_sim = run_leviathan_escape_micro_sim(
+        chassis,
+        loaded_accel_milli,
+        max_full_load_hops,
+        trim_loss_bp,
+        max_edge_util_bp,
+        heat_diss_milli,
+        base_heat_gen_milli,
+        hospital_cells,
+        pd_cells,
+    );
+
+    // Auto-classify StarCompany dynamic ship class title & role archetype from actual block makeup!
+    let (dynamic_class_name, role_archetype, mapped_hull_class) = classify_dynamic_ship_title(
+        layout,
+        population_capacity_persons,
+        cargo_cells,
+        promenade_cells,
+        habitat_cells,
+        hangar_cells,
+        marine_cells,
+        factory_cells,
+        refinery_cells,
+        heavy_gun_cells,
+        pd_cells,
+        &frontline_battle_sim,
+    );
+
+    // Compute 3 explainable customer valuation quotes from micro-sim performance (anti-gun-spam!)
+    let customer_quotes = compute_customer_valuation_quotes(
+        chassis,
+        &dynamic_class_name,
+        estimated_cost,
+        duty_cycle_bp,
+        heavy_gun_cells + pd_cells,
+        cargo_cap_milli,
+        population_capacity_persons,
+        commercial_income_per_port_milli,
+        underway_ammo_repair_bp,
+        habitat_heat_discomfort_bp,
+        habitat_heating_bonus_bp,
+        launch_safe,
+        &frontline_battle_sim,
+        &pirate_boarding_sim,
+        &leviathan_escape_sim,
+    );
+
+    // Synthesize authoritative `FrozenShipSpecs` so every downstream shipyard, fleet, combat,
+    // catalog, and Admiralty pitch system works seamlessly with LEGO blueprints!
+    let pen_milli = ((45_000
+        + heavy_gun_cells * 28_000
+        + spinal_supergun_cells * 48_000
+        + firecontrol_cells * 12_000)
+        * isqrt_i128(mass_scale * 100)
+        / 10)
+        .clamp(15_000, i64::MAX as i128) as i64;
+    let pd_intercept_milli =
+        (pd_cells * 42_000 * mass_scale + hangar_cells * 18_000 * mass_scale) as i64;
+    let kinetic_fp = ((sustained_firepower * 65) / 100).clamp(0, i64::MAX as i128) as i64;
+    let thermal_fp = ((sustained_firepower * 20) / 100).clamp(0, i64::MAX as i128) as i64;
+    let missile_fp = (sustained_firepower - kinetic_fp as i128 - thermal_fp as i128)
+        .clamp(0, i64::MAX as i128) as i64;
+
+    let over_stress_pen = (max_edge_util_bp.saturating_sub(8_500) / 5).min(2_500);
+    let brownout_rel_pen = if power_gen_milli < base_power_draw_milli {
+        900
+    } else {
+        0
+    };
+    let reliability_bp = (9_350u32
+        .saturating_sub(over_stress_pen)
+        .saturating_sub(brownout_rel_pen)
+        + (hospital_cells as u32 * 80).min(250))
+    .clamp(5_200, 9_920);
+
+    let supply_save_bp = ((habitat_heating_bonus_bp as u32 / 2)
+        + (underway_ammo_repair_bp / 4)
+        + (hospital_cells as u32 * 400))
+        .min(4_800);
+    let base_supply = (1_100 * mass_scale + (population_capacity_persons as i128) / 45)
+        .clamp(450, 450_000) as i64;
+    let supply_per_day_milli =
+        ((base_supply as i128 * (10_000 - supply_save_bp as i128)) / 10_000).max(300) as i64;
+
+    // Synthesize representative V2.3 component part_bom counts for workshop integration
+    let mut part_bom = BTreeMap::new();
+    if engine_cells > 0 {
+        part_bom.insert("comp_gen0_thruster".into(), (engine_cells as u32).max(1));
+    }
+    if reactor_cells > 0 {
+        part_bom.insert(
+            "comp_gen0_fusion_reactor".into(),
+            (reactor_cells as u32).max(1),
+        );
+    }
+    part_bom.insert(
+        if honeycomb_shell_cells >= open_bay_shell_cells {
+            "comp_gen0_shell_ceramic".into()
+        } else {
+            "comp_gen0_shell_nanoweave".into()
+        },
+        1,
+    );
+    if bridge_cells > 0 {
+        part_bom.insert("comp_gen0_avionics".into(), 1);
+    }
+    if radiator_cells > 0 {
+        part_bom.insert("comp_gen0_radiator".into(), radiator_cells as u32);
+    }
+    if heavy_gun_cells > 0 {
+        part_bom.insert("comp_gen0_railgun".into(), heavy_gun_cells as u32);
+    }
+    if pd_cells > 0 {
+        part_bom.insert("comp_gen0_pd".into(), pd_cells as u32);
+    }
+    if cargo_cells > 0 {
+        part_bom.insert("comp_gen0_cargo".into(), cargo_cells as u32);
+    }
+    if habitat_cells > 0 {
+        part_bom.insert("comp_gen0_crew_hab".into(), habitat_cells as u32);
+    }
+
+    let valid = validation_errors.is_empty();
+    let max_structural_mass_milli = if max_edge_util_bp == 0 {
+        wet_mass_milli * 2
+    } else {
+        ((wet_mass_milli as i128 * 10_000) / (max_edge_util_bp.max(1) as i128))
+            .clamp(wet_mass_milli as i128 / 2, i64::MAX as i128) as i64
+    };
+
+    let synthesized_specs = FrozenShipSpecs {
+        hull_class: mapped_hull_class,
+        dry_mass_milli,
+        wet_mass_milli,
+        accel_milli,
+        delta_v_milli,
+        armor_milli,
+        firepower_milli: sustained_firepower.clamp(0, i64::MAX as i128) as i64,
+        penetration_milli: pen_milli,
+        max_hp_milli,
+        reliability_bp,
+        crew_nominal: total_watch_crew,
+        crew_min: (total_watch_crew + 1) / 2,
+        automation_bp: ((firecontrol_cells * 1_100).min(3_800)) as u32,
+        supply_per_day_milli,
+        labor_hours,
+        material_bom,
+        estimated_cost,
+        max_structural_mass_milli,
+        power_gen_milli,
+        power_draw_milli: base_power_draw_milli.saturating_add(weapon_power_draw_milli),
+        heat_gen_milli: base_heat_gen_milli.saturating_add(weapon_heat_gen_milli),
+        heat_diss_milli,
+        cargo_cap_milli,
+        mining_yield_bp: (refinery_cells as u32 * 2_200).min(8_800),
+        colony_speed_bp: (habitat_cells as u32 * 2_400).min(9_600),
+        screen_bonus_bp: (pd_cells as u32 * 1_400).min(5_600),
+        weapon_doctrine: role_archetype.clone(),
+        part_bom,
+        valid,
+        validation_errors,
+        kinetic_firepower_milli: kinetic_fp,
+        thermal_firepower_milli: thermal_fp,
+        missile_firepower_milli: missile_fp,
+        pd_intercept_milli,
+        kinetic_resist_bp: (1_200 + citadel_shell_cells as u32 * 550 + honeycomb_shell_cells as u32 * 350)
+            .min(4_800),
+        thermal_resist_bp: (800 + radiator_cells as u32 * 550).min(4_500),
+        evasion_bp: (angular_agility_bp / 4).clamp(120, 2_800),
+        ew_power_bp: (firecontrol_cells as u32 * 1_650).min(4_500),
+        ew_resist_bp: (1_200 + bridge_cells as u32 * 600 + firecontrol_cells as u32 * 900).min(4_500),
+        damage_control_bp: (honeycomb_shell_cells as u32 * 450
+            + factory_cells as u32 * 700
+            + hospital_cells as u32 * 500)
+            .min(4_500),
+        fleet_cmd_bp: (bridge_cells as u32 * 450 + firecontrol_cells as u32 * 450).min(2_400),
+        burst_rounds: if reactor_cells >= 2 || duty_cycle_bp >= 9_500 {
+            2
+        } else {
+            1
+        },
+        sustained_duty_bp: duty_cycle_bp,
+        supply_save_bp,
+    };
+
+    MacroBlockEvaluation {
+        chassis,
+        mapped_hull_class,
+        yard_scale: chassis.yard_scale(),
+        megadock_sections: chassis.megadock_sections(),
+        dynamic_class_name,
+        role_archetype,
+        empty_corridor_cells,
+        population_capacity_persons,
+        civilian_capacity_persons: civilian_cap_persons,
+        marine_capacity_persons: marine_cap_persons,
+        commercial_income_per_port_milli,
+        underway_ammo_repair_bp,
+        structural,
+        cruise_speed_milli,
+        accel_milli,
+        loaded_accel_milli,
+        delta_v_milli,
+        exhaust_vel_milli,
+        single_hop_days,
+        max_full_load_hops,
+        angular_agility_bp,
+        trim_loss_bp,
+        trim_note_zh,
+        power_gen_milli,
+        base_power_draw_milli,
+        weapon_power_draw_milli,
+        heat_diss_milli,
+        base_heat_gen_milli,
+        weapon_heat_gen_milli,
+        duty_cycle_bp,
+        cookoff_splash_cells: cookoff_set.into_iter().collect(),
+        adjacency_links,
+        frontline_battle_sim,
+        pirate_boarding_sim,
+        leviathan_escape_sim,
+        customer_quotes,
+        synthesized_specs,
+    }
+}
+
+// ============================= 6. 3-Option Structural Fix Advisor =============================
+
+fn build_three_structural_fix_suggestions(
+    layout: &MacroBlockLayout,
+    cells: &[CellResolved],
+    edges_topo: &[(u8, u8)],
+    raw_thrust_units: i128,
+    corp: Option<&CorpState>,
+) -> Vec<StructuralFixSuggestion> {
+    let coords = chassis_cell_catalog(layout.chassis);
+    let mut dummy_errs = Vec::new();
+
+    // Find heaviest off-spine non-aperture/non-stern block (e.g. outer OpenMegaBay with heavy factory/refinery)
+    let heavy_outer_cell = cells
+        .iter()
+        .filter(|c| {
+            c.coord.col != 1
+                && c.span_cells == 1
+                && !matches!(
+                    c.shell,
+                    Some(HullShellKind::ExteriorApertureBay | HullShellKind::SternNozzleBay)
+                )
+        })
+        .max_by_key(|c| c.cantilever_equip_units * 2 + c.wet_mass_units)
+        .map(|c| c.coord.cell_id);
+
+    // Candidate Fix ①: Free spatial layout swap (move heavy outer bay onto Spine, OR place HoneycombCellDeck beside it)
+    let mut best_free_fix: Option<StructuralFixSuggestion> = None;
+
+    if let Some(src_c) = heavy_outer_cell {
+        // Try swapping with any compatible spine cell (col == 1, not stern nozzle, span == 1)
+        for cand in cells.iter().filter(|c| {
+            c.coord.col == 1
+                && !c.coord.is_stern_row
+                && c.span_cells == 1
+                && !matches!(
+                    c.shell,
+                    Some(HullShellKind::ExteriorApertureBay | HullShellKind::SternNozzleBay)
+                )
+        }) {
+            let dst_c = cand.coord.cell_id;
+            let trial_sug = StructuralFixSuggestion {
+                kind: StructuralFixKind::FreeLayoutSwap,
+                title_zh: format!("① 改空间摆法（免费）：将重载外舷舱 #{src_c} 挪回中轴龙骨 #{dst_c}"),
+                detail_zh: "消除外舷悬臂加速弯矩力臂，由中轴主龙骨直接承托重型工业载荷（0 额外造价、不降航速）".into(),
+                cost_tag_zh: "免费 · 0 增重".into(),
+                projected_max_util_bp: 0,
+                swap_from_cell: Some(src_c),
+                swap_to_cell: Some(dst_c),
+                add_honeycomb_cell: None,
+                set_reinforce_steel: None,
+                set_keel_material: None,
+            };
+            let trial_layout = apply_structural_fix_suggestion(layout, &trial_sug);
+            let mut trial_errs = Vec::new();
+            let trial_cells =
+                resolve_cells_for_layout(&trial_layout, &coords, &mut trial_errs, corp);
+            if trial_errs.is_empty() {
+                let (_, trial_util, _, _, _) = compute_structural_graph_raw(
+                    layout.chassis,
+                    &trial_cells,
+                    edges_topo,
+                    trial_layout.reinforce_steel_girders,
+                    trial_layout.keel_material,
+                    raw_thrust_units,
+                );
+                if best_free_fix
+                    .as_ref()
+                    .is_none_or(|b| trial_util < b.projected_max_util_bp)
+                {
+                    let mut accepted = trial_sug;
+                    accepted.projected_max_util_bp = trial_util;
+                    best_free_fix = Some(accepted);
+                }
+            }
+        }
+
+        // Also test placing a HoneycombCellDeck shear-wall adjacent to `src_c` (in an empty or non-essential cell)
+        for &(u, v) in edges_topo {
+            let nb = if u == src_c {
+                Some(v)
+            } else if v == src_c {
+                Some(u)
+            } else {
+                None
+            };
+            let Some(nb_c) = nb else { continue };
+            let nb_cell = &cells[nb_c as usize];
+            if nb_cell.span_cells != 1
+                || matches!(
+                    nb_cell.fitout,
+                    Some(
+                        FitOutKind::FusionReactorCore
+                            | FitOutKind::ArmoredCommandBridge
+                            | FitOutKind::MagneticTorchEngine
+                    )
+                )
+            {
+                continue;
+            }
+            let trial_sug = StructuralFixSuggestion {
+                kind: StructuralFixKind::FreeLayoutSwap,
+                title_zh: format!(
+                    "① 穿插蜂窝承重墙（免费）：在相邻格 #{nb_c} 布置多分隔蜂窝承重舱分担剪切弯矩"
+                ),
+                detail_zh: "利用蜂窝密集隔墙形成抗剪箱梁，为隔壁通高巨舱分流自引力与加速弯矩".into(),
+                cost_tag_zh: "免费改舱 · 提升巷战防御".into(),
+                projected_max_util_bp: 0,
+                swap_from_cell: None,
+                swap_to_cell: None,
+                add_honeycomb_cell: Some(nb_c),
+                set_reinforce_steel: None,
+                set_keel_material: None,
+            };
+            let trial_layout = apply_structural_fix_suggestion(layout, &trial_sug);
+            let mut trial_errs = Vec::new();
+            let trial_cells =
+                resolve_cells_for_layout(&trial_layout, &coords, &mut trial_errs, corp);
+            if trial_errs.is_empty() {
+                let (_, trial_util, _, _, _) = compute_structural_graph_raw(
+                    layout.chassis,
+                    &trial_cells,
+                    edges_topo,
+                    trial_layout.reinforce_steel_girders,
+                    trial_layout.keel_material,
+                    raw_thrust_units,
+                );
+                if best_free_fix
+                    .as_ref()
+                    .is_none_or(|b| trial_util < b.projected_max_util_bp)
+                {
+                    let mut accepted = trial_sug;
+                    accepted.projected_max_util_bp = trial_util;
+                    best_free_fix = Some(accepted);
+                }
+            }
+        }
+    }
+
+    let fix1 = best_free_fix.unwrap_or_else(|| {
+        let fallback_cell = cells
+            .iter()
+            .find(|c| c.block_idx.is_none())
+            .map(|c| c.coord.cell_id)
+            .unwrap_or(1);
+        let mut s = StructuralFixSuggestion {
+            kind: StructuralFixKind::FreeLayoutSwap,
+            title_zh: format!("① 穿插蜂窝承重舱（免费）：在 #{fallback_cell} 增设蜂窝承重隔墙"),
+            detail_zh: "将重型载荷靠近中轴并增设多分隔蜂窝承重墙分流剪切应力".into(),
+            cost_tag_zh: "免费 · 调整布局".into(),
+            projected_max_util_bp: 8_800,
+            swap_from_cell: None,
+            swap_to_cell: None,
+            add_honeycomb_cell: Some(fallback_cell),
+            set_reinforce_steel: None,
+            set_keel_material: None,
+        };
+        let tl = apply_structural_fix_suggestion(layout, &s);
+        let tc = resolve_cells_for_layout(&tl, &coords, &mut dummy_errs, corp);
+        let (_, u_bp, _, _, _) = compute_structural_graph_raw(
+            layout.chassis,
+            &tc,
+            edges_topo,
+            tl.reinforce_steel_girders,
+            tl.keel_material,
+            raw_thrust_units,
+        );
+        s.projected_max_util_bp = u_bp;
+        s
+    });
+
+    // Fix ②: Low-cost heavy traditional steel girders (`reinforce_steel_girders = true`)
+    let mut fix2 = StructuralFixSuggestion {
+        kind: StructuralFixKind::ReinforceSteelGirders,
+        title_zh: "② 加粗传统重型钢梁（低价但笨重）".into(),
+        detail_zh: "全舰龙骨焊装加厚箱型钢梁，承力极限 +48%，但结构干重增加 +22%，牺牲直线航速与比冲航程".into(),
+        cost_tag_zh: "低成本合金 · 干重 +22% / 降航速".into(),
+        projected_max_util_bp: 0,
+        swap_from_cell: None,
+        swap_to_cell: None,
+        add_honeycomb_cell: None,
+        set_reinforce_steel: Some(true),
+        set_keel_material: None,
+    };
+    {
+        let tl = apply_structural_fix_suggestion(layout, &fix2);
+        let mut te = Vec::new();
+        let tc = resolve_cells_for_layout(&tl, &coords, &mut te, corp);
+        let (_, u_bp, _, _, _) = compute_structural_graph_raw(
+            layout.chassis,
+            &tc,
+            edges_topo,
+            tl.reinforce_steel_girders,
+            tl.keel_material,
+            raw_thrust_units,
+        );
+        fix2.projected_max_util_bp = u_bp;
+    }
+
+    // Fix ③: Advanced Keel Material Tier (`CarbonNanoKeel` or `InertialGravityMesh`)
+    let target_mat = if layout.keel_material == KeelMaterialTier::StandardSteel {
+        KeelMaterialTier::CarbonNanoKeel
+    } else {
+        KeelMaterialTier::InertialGravityMesh
+    };
+    let mut fix3 = StructuralFixSuggestion {
+        kind: StructuralFixKind::UpgradeKeelMaterial,
+        title_zh: format!("③ 升级先进材料龙骨：「{}」（保完美构型）", target_mat.label_zh()),
+        detail_zh: "采用高比强度碳纳米/惯性引力平衡网龙骨，保留外舷巨舱构型的同时减轻空重并大幅提高抗剪上限".into(),
+        cost_tag_zh: "需特种复合材料/专利许可 · 保全速".into(),
+        projected_max_util_bp: 0,
+        swap_from_cell: None,
+        swap_to_cell: None,
+        add_honeycomb_cell: None,
+        set_reinforce_steel: None,
+        set_keel_material: Some(target_mat),
+    };
+    {
+        let tl = apply_structural_fix_suggestion(layout, &fix3);
+        let mut te = Vec::new();
+        let tc = resolve_cells_for_layout(&tl, &coords, &mut te, corp);
+        let (_, u_bp, _, _, _) = compute_structural_graph_raw(
+            layout.chassis,
+            &tc,
+            edges_topo,
+            tl.reinforce_steel_girders,
+            tl.keel_material,
+            raw_thrust_units,
+        );
+        if u_bp > 10_000 && target_mat != KeelMaterialTier::InertialGravityMesh {
+            fix3.set_keel_material = Some(KeelMaterialTier::InertialGravityMesh);
+            fix3.title_zh = format!(
+                "③ 升级顶阶材料龙骨：「{}」（保完美构型）",
+                KeelMaterialTier::InertialGravityMesh.label_zh()
+            );
+            let tl2 = apply_structural_fix_suggestion(layout, &fix3);
+            let tc2 = resolve_cells_for_layout(&tl2, &coords, &mut te, corp);
+            let (_, u_bp2, _, _, _) = compute_structural_graph_raw(
+                layout.chassis,
+                &tc2,
+                edges_topo,
+                tl2.reinforce_steel_girders,
+                tl2.keel_material,
+                raw_thrust_units,
+            );
+            fix3.projected_max_util_bp = u_bp2;
+        } else {
+            fix3.projected_max_util_bp = u_bp;
+        }
+    }
+
+    vec![fix1, fix2, fix3]
+}
+
+// ============================= 7. Three Grid-Topology Micro-Simulations =============================
+
+fn run_frontline_battle_micro_sim(
+    chassis: BlockChassisTier,
+    cells: &[CellResolved],
+    duty_cycle_bp: u32,
+    sustained_firepower: i128,
+    raw_peak_firepower: i128,
+    pd_cells: i128,
+    firecontrol_cells: i128,
+    bridge_cells: i128,
+    cookoff_set: &BTreeSet<u8>,
+    launch_safe: bool,
+) -> ScenarioSimReport {
+    let rows = chassis.grid_rows();
+    let mass_scale = chassis.mass_scale();
+    // Opponent salvos scale with chassis tier so every class is benchmarked against a peer battle-line threat
+    let salvo_energy_per_col: i128 = 195 * mass_scale;
+    let missile_salvo: i128 = (110 * mass_scale - pd_cells * 55 * mass_scale).max(0);
+
+    let mut breached = BTreeSet::new();
+    let mut depressurized = BTreeSet::new();
+    let mut core_intact = true;
+    let mut empty_penetrations = 0u32;
+
+    for col in 0..3u8 {
+        let mut rem = salvo_energy_per_col + missile_salvo / 3;
+        for row in 0..rows {
+            if rem <= 0 {
+                break;
+            }
+            let cid = row * 3 + col;
+            let cell = &cells[cid as usize];
+            let Some(shell) = cell.shell else {
+                // Empty skeleton corridor: shot penetrates straight through with zero attenuation!
+                if row == 0 {
+                    empty_penetrations += 1;
+                }
+                continue;
+            };
+            let stop_power: i128 = match shell {
+                HullShellKind::ArmoredCitadelVault => 170 * mass_scale,
+                HullShellKind::HoneycombCellDeck => 135 * mass_scale,
+                HullShellKind::ExteriorApertureBay => 95 * mass_scale,
+                HullShellKind::SternNozzleBay => 80 * mass_scale,
+                HullShellKind::OpenMegaBay => 52 * mass_scale,
+            };
+            if rem > stop_power {
+                breached.insert(cid);
+                if shell == HullShellKind::OpenMegaBay {
+                    depressurized.insert(cid);
+                }
+                if matches!(
+                    cell.fitout,
+                    Some(FitOutKind::FusionReactorCore | FitOutKind::ArmoredCommandBridge)
+                ) {
+                    core_intact = false;
+                }
+                rem -= stop_power;
+            } else {
+                rem = 0;
+            }
+        }
+    }
+
+    let lock_mult_bp: i128 = 9_200
+        + (bridge_cells.min(2) * 500)
+        + (firecontrol_cells.min(2) * 1_100);
+    // 6-round engagement: Round 1 fires peak burst (if powered >= 40%), Rounds 2..=6 fire at honest sustained duty_cycle_bp!
+    let round1_fp = if duty_cycle_bp >= 4_000 {
+        raw_peak_firepower
+    } else {
+        (raw_peak_firepower * (duty_cycle_bp as i128) * 13) / 100_000
+    };
+    let six_round_avg_fp = (round1_fp + sustained_firepower * 5) / 6;
+    let effective_dps = (six_round_avg_fp * lock_mult_bp) / 10_000;
+
+    let breach_pen = (breached.len() as u32) * 950 + (depressurized.len() as u32) * 650;
+    let core_pen = if core_intact { 0 } else { 2_800 };
+    let struct_pen = if launch_safe { 0 } else { 2_200 };
+    let survival_bp = 10_000u32
+        .saturating_sub(breach_pen + core_pen + struct_pen)
+        .clamp(800, 9_900);
+
+    let ref_peer_dps = (125_000 * mass_scale).max(1);
+    let dps_ratio_bp = ((effective_dps * 6_500) / ref_peer_dps).clamp(0, 8_500) as u32;
+    let score_bp = ((survival_bp * 45 + dps_ratio_bp * 55) / 100).clamp(400, 10_000);
+
+    let mut highlights = Vec::new();
+    if duty_cycle_bp < 7_500 && raw_peak_firepower > 0 {
+        highlights.push(format!(
+            "供能/排热不足：火炮轮流降频开火（持续占空比仅 {}.{}%），有效持续火力大幅缩水",
+            duty_cycle_bp / 100,
+            (duty_cycle_bp % 100) / 10
+        ));
+    } else if raw_peak_firepower > 0 {
+        highlights.push(format!(
+            "供电与热控充沛：6 回合主炮持续占空比 {}.{}%，有效火力 {} kMW",
+            duty_cycle_bp / 100,
+            (duty_cycle_bp % 100) / 10,
+            effective_dps / 1_000
+        ));
+    }
+    if empty_penetrations > 0 {
+        highlights.push(format!(
+            "舰首存在 {empty_penetrations} 处留空骨架走廊，敌方穿甲弹零阻挡直穿内层舱段！"
+        ));
+    }
+    if !cookoff_set.is_empty() && !core_intact {
+        highlights.push("核心井遭重创触发邻舱高能殉爆波及警告！".into());
+    } else if core_intact {
+        highlights.push("正面装甲与蜂窝隔舱成功遮挡中轴反应堆与中央舰桥。".into());
+    }
+
+    ScenarioSimReport {
+        scenario_id: "frontline_battle".into(),
+        title_zh: "正面主力交火".into(),
+        score_bp,
+        survival_bp,
+        payload_or_dps_metric: effective_dps.clamp(0, i64::MAX as i128) as i64,
+        core_or_bridge_held: core_intact,
+        breached_cells: breached.into_iter().collect(),
+        depressurized_cells: depressurized.into_iter().collect(),
+        highlights,
+    }
+}
+
+fn run_pirate_boarding_micro_sim(
+    chassis: BlockChassisTier,
+    cells: &[CellResolved],
+    neighbors_of: &[Vec<u8>],
+    pd_cells: i128,
+    hangar_cells: i128,
+    marine_cells: i128,
+    hospital_cells: i128,
+    sustained_firepower: i128,
+) -> ScenarioSimReport {
+    let rows = chassis.grid_rows();
+    let mass_scale = chassis.mass_scale();
+
+    // Raiders launch breaching pods against Port (col=0) and Starboard (col=2) midship flanks
+    let intercept_bp = ((pd_cells * 2_200 + hangar_cells * 1_800)
+        + (sustained_firepower / (90_000 * mass_scale).max(1)) * 700)
+        .clamp(0, 7_800);
+    let raiders_landed = (10_000 - intercept_bp).max(2_200); // basis-point boarding strength
+
+    let mut breached = Vec::new();
+    let mut depressurized = Vec::new();
+    let mut corridor_rush_penalty: i128 = 0;
+    let mut honeycomb_choke_defense: i128 = 0;
+    let mut civilian_exposed_loss: i128 = 0;
+
+    let mid_row = rows / 2;
+    for flank_col in [0u8, 2u8] {
+        let entry_cid = mid_row * 3 + flank_col;
+        let entry = &cells[entry_cid as usize];
+        breached.push(entry_cid);
+        match entry.shell {
+            None => {
+                // Unarmored empty corridor: raiders cross instantly toward Spine!
+                corridor_rush_penalty += 2_200;
+            }
+            Some(HullShellKind::OpenMegaBay) => {
+                // Whole mega-bay instantly depressurizes and offers zero boarding cover!
+                depressurized.push(entry_cid);
+                corridor_rush_penalty += 1_450;
+                if entry.fitout == Some(FitOutKind::StarCommercialPromenade) {
+                    civilian_exposed_loss += 1_800;
+                } else if entry.fitout == Some(FitOutKind::BulkCargoRacks) {
+                    civilian_exposed_loss += 750;
+                }
+                // Connected same-block cells in a multi-cell OpenMegaBay also depressurize!
+                for &nb in &neighbors_of[entry_cid as usize] {
+                    if cells[nb as usize].block_idx.is_some()
+                        && cells[nb as usize].block_idx == entry.block_idx
+                    {
+                        depressurized.push(nb);
+                    }
+                }
+            }
+            Some(HullShellKind::HoneycombCellDeck) => {
+                // Auto-seals breach + dense urban-combat cover!
+                honeycomb_choke_defense += 2_100;
+            }
+            Some(HullShellKind::ArmoredCitadelVault) => {
+                honeycomb_choke_defense += 2_400;
+            }
+            _ => {
+                honeycomb_choke_defense += 850;
+            }
+        }
+    }
+    depressurized.sort_unstable();
+    depressurized.dedup();
+
+    // Spine defense check around bridge & reactors
+    let spine_honeycomb = cells
+        .iter()
+        .filter(|c| c.coord.col == 1 && c.shell == Some(HullShellKind::HoneycombCellDeck))
+        .count() as i128;
+    let garrison_strength = 2_400
+        + marine_cells * 2_600
+        + honeycomb_choke_defense
+        + spine_honeycomb * 900
+        + hospital_cells * 900;
+    let effective_raider_push = (raiders_landed + corridor_rush_penalty).max(1_000);
+
+    let bridge_held = garrison_strength * 11 >= effective_raider_push * 8;
+    let boarding_repelled_bp =
+        ((garrison_strength * 8_500) / (effective_raider_push + 2_500)).clamp(1_000, 9_900) as u32;
+
+    let med_mitigation_bp: i128 = if hospital_cells > 0 { 5_500 } else { 10_000 };
+    let net_civ_loss = ((civilian_exposed_loss + (10_000 - boarding_repelled_bp as i128) / 2)
+        * med_mitigation_bp)
+        / 10_000;
+    let cargo_and_pax_survival_bp = (10_000 - net_civ_loss).clamp(1_200, 9_900) as u32;
+
+    let score_bp = ((boarding_repelled_bp * 50
+        + cargo_and_pax_survival_bp * 50
+        + if bridge_held { 600 } else { 0 })
+        / 100)
+        .clamp(500, 10_000);
+
+    let mut highlights = Vec::new();
+    if !depressurized.is_empty() {
+        highlights.push(format!(
+            "侧舷通高巨舱 {:?} 破口后整舱瞬间失压且缺乏掩体，跳帮敌军快速突入！",
+            depressurized
+        ));
+    } else {
+        highlights.push("外舷蜂窝隔舱/装甲平台破口自动闭锁，成功阻断失压蔓延。".into());
+    }
+    if marine_cells > 0 {
+        highlights.push(format!(
+            "舰上 {marine_cells} 座重装陆战队兵营依托气密闸门反击，跳帮击退率 {}.{}%",
+            boarding_repelled_bp / 100,
+            (boarding_repelled_bp % 100) / 10
+        ));
+    }
+    if hospital_cells > 0 {
+        highlights.push("战地医院及时救治失压与巷战伤员，乘员与货损大幅降低 -45%。".into());
+    }
+
+    ScenarioSimReport {
+        scenario_id: "pirate_boarding".into(),
+        title_zh: "海盗侧舷破舱跳帮".into(),
+        score_bp,
+        survival_bp: cargo_and_pax_survival_bp,
+        payload_or_dps_metric: boarding_repelled_bp as i64,
+        core_or_bridge_held: bridge_held,
+        breached_cells: breached,
+        depressurized_cells: depressurized,
+        highlights,
+    }
+}
+
+fn run_leviathan_escape_micro_sim(
+    _chassis: BlockChassisTier,
+    loaded_accel_milli: i64,
+    max_full_load_hops: u32,
+    trim_loss_bp: u32,
+    max_edge_util_bp: u32,
+    heat_diss_milli: i64,
+    base_heat_gen_milli: i64,
+    hospital_cells: i128,
+    pd_cells: i128,
+) -> ScenarioSimReport {
+    // Leviathan pursuit threshold: loaded acceleration >= 4,800 milli-g & >= 10 hops detour fuel
+    let speed_escape_bp = ((loaded_accel_milli as i128 * 7_500) / 6_200).clamp(600, 9_800);
+    let range_detour_bp = ((max_full_load_hops as i128 * 8_000) / 16).clamp(800, 9_800);
+    let trim_pen_bp = (trim_loss_bp as i128) * 3 / 4;
+
+    // Emergency over-burn tests keel shear margin!
+    let struct_shock_pen_bp: i128 = if max_edge_util_bp > 10_000 {
+        3_800
+    } else if max_edge_util_bp > 9_000 {
+        1_100
+    } else {
+        0
+    };
+
+    // High uncooled thermal plume attracts thermal-seeking Leviathan
+    let thermal_plume_pen_bp: i128 = if heat_diss_milli < base_heat_gen_milli {
+        1_600
+    } else {
+        0
+    };
+    let sensor_evade_bonus: i128 = hospital_cells * 450 + pd_cells * 350;
+
+    let raw_escape = (speed_escape_bp * 52 + range_detour_bp * 48) / 100 + sensor_evade_bonus
+        - trim_pen_bp
+        - struct_shock_pen_bp
+        - thermal_plume_pen_bp;
+    let payload_delivered_bp = raw_escape.clamp(800, 9_900) as u32;
+    let escaped_cleanly = payload_delivered_bp >= 6_200 && max_edge_util_bp <= 10_000;
+
+    let mut highlights = Vec::new();
+    highlights.push(format!(
+        "满载紧急加速 {}.{:02}g · 满仓可迂回 {} 跳，货物与居民安全交付率 {}.{}%",
+        loaded_accel_milli / 1_000,
+        (loaded_accel_milli.abs() % 1_000) / 10,
+        max_full_load_hops,
+        payload_delivered_bp / 100,
+        (payload_delivered_bp % 100) / 10
+    ));
+    if trim_loss_bp >= 400 {
+        highlights.push("偏心喷管导致紧急规避时发生横滚降推，拖慢脱离速度！".into());
+    }
+    if max_edge_util_bp > 10_000 {
+        highlights.push("主龙骨剪切超限：满载强行拉起过载时发生结构裂纹损伤！".into());
+    }
+
+    ScenarioSimReport {
+        scenario_id: "leviathan_escape".into(),
+        title_zh: "满载遭遇巨兽逃逸".into(),
+        score_bp: payload_delivered_bp,
+        survival_bp: payload_delivered_bp,
+        payload_or_dps_metric: loaded_accel_milli,
+        core_or_bridge_held: escaped_cleanly,
+        breached_cells: Vec::new(),
+        depressurized_cells: Vec::new(),
+        highlights,
+    }
+}
+
+// ============================= 8. Dynamic Classification & Buyer Quotes =============================
+
+#[allow(clippy::too_many_arguments)]
+fn classify_dynamic_ship_title(
+    layout: &MacroBlockLayout,
+    pop_cap: i64,
+    cargo_cells: i128,
+    promenade_cells: i128,
+    habitat_cells: i128,
+    hangar_cells: i128,
+    marine_cells: i128,
+    factory_cells: i128,
+    refinery_cells: i128,
+    heavy_gun_cells: i128,
+    pd_cells: i128,
+    frontline_sim: &ScenarioSimReport,
+) -> (String, String, HullClass) {
+    let armed = heavy_gun_cells + pd_cells > 0;
+    let trade_score = cargo_cells * 3 + promenade_cells * 3;
+    let liner_score = habitat_cells * 3;
+    let assault_score = hangar_cells * 4 + marine_cells * 3;
+    let ind_score = factory_cells * 4 + refinery_cells * 4;
+    let war_score = heavy_gun_cells * 4 + pd_cells * 2 + (frontline_sim.score_bp as i128) / 2_500;
+
+    match layout.chassis {
+        BlockChassisTier::Titan => {
+            if pop_cap >= 1_500_000 && liner_score >= heavy_gun_cells * 2 {
+                (
+                    "星海移动都会泰坦".into(),
+                    "space_city_titan".into(),
+                    HullClass::Battleship,
+                )
+            } else if ind_score >= 8 {
+                (
+                    "深空铸造工业泰坦".into(),
+                    "industrial_titan".into(),
+                    HullClass::Battleship,
+                )
+            } else if assault_score >= 10 {
+                (
+                    "星际远征跳帮母舰泰坦".into(),
+                    "assault_titan".into(),
+                    HullClass::Battleship,
+                )
+            } else {
+                (
+                    "天穹决战主力泰坦".into(),
+                    "dreadnought_titan".into(),
+                    HullClass::Battleship,
+                )
+            }
+        }
+        BlockChassisTier::Capital => {
+            if trade_score >= liner_score
+                && trade_score >= ind_score
+                && trade_score >= assault_score
+                && cargo_cells + promenade_cells >= 2
+            {
+                let title = if armed {
+                    "巨型远洋武装商船"
+                } else {
+                    "远洋巨型重货方舟"
+                };
+                (
+                    title.into(),
+                    "armed_merchantman".into(),
+                    HullClass::Battleship,
+                )
+            } else if liner_score > trade_score
+                && liner_score >= ind_score
+                && liner_score >= assault_score
+                && habitat_cells >= 2
+            {
+                let title = if armed {
+                    "装甲星际客轮"
+                } else {
+                    "星际远洋移民邮轮"
+                };
+                (
+                    title.into(),
+                    "armed_star_liner".into(),
+                    HullClass::Battleship,
+                )
+            } else if assault_score >= war_score && hangar_cells >= 1 && marine_cells >= 1 {
+                (
+                    "跳帮突击母舰".into(),
+                    "assault_carrier".into(),
+                    HullClass::Battleship,
+                )
+            } else if ind_score >= 4 {
+                let title = if factory_cells >= refinery_cells && hangar_cells > 0 {
+                    "远征军火突击母舰"
+                } else {
+                    "深空工业母舰"
+                };
+                (title.into(), "industrial_ark".into(), HullClass::Battleship)
+            } else {
+                (
+                    "主力决战巨舰".into(),
+                    "dreadnought".into(),
+                    HullClass::Battleship,
+                )
+            }
+        }
+        BlockChassisTier::Medium => {
+            if habitat_cells >= 2 && liner_score >= trade_score && heavy_gun_cells <= 1 {
+                let hc = layout.preferred_hull_class.unwrap_or(HullClass::Colony);
+                let title = if armed {
+                    "武装星际移民客轮"
+                } else {
+                    "边疆生态殖民方舟"
+                };
+                (title.into(), "armed_star_liner".into(), hc)
+            } else if trade_score >= 5 {
+                (
+                    "中型远洋武装商船".into(),
+                    "armed_merchantman".into(),
+                    HullClass::Cruiser,
+                )
+            } else if assault_score >= 6 {
+                (
+                    "两栖跳帮突击巡洋舰".into(),
+                    "assault_carrier".into(),
+                    HullClass::Cruiser,
+                )
+            } else if ind_score >= 4 {
+                (
+                    "随队军火支援母舰".into(),
+                    "industrial_ark".into(),
+                    HullClass::Cruiser,
+                )
+            } else {
+                (
+                    "重装主力巡洋舰".into(),
+                    "cruiser_combatant".into(),
+                    HullClass::Cruiser,
+                )
+            }
+        }
+        BlockChassisTier::Small => {
+            if refinery_cells >= 1 && heavy_gun_cells == 0 {
+                (
+                    "深空采掘精炼船".into(),
+                    "mining_vessel".into(),
+                    layout.preferred_hull_class.unwrap_or(HullClass::Mining),
+                )
+            } else if cargo_cells + promenade_cells >= 2 && heavy_gun_cells <= 1 {
+                let title = if armed {
+                    "轻型武装快运货船"
+                } else {
+                    "星际标准物流货船"
+                };
+                (
+                    title.into(),
+                    "armed_freighter".into(),
+                    layout.preferred_hull_class.unwrap_or(HullClass::Freighter),
+                )
+            } else if heavy_gun_cells == 0 && pd_cells <= 1 {
+                (
+                    "远航深空勘探艇".into(),
+                    "survey_cutter".into(),
+                    layout.preferred_hull_class.unwrap_or(HullClass::Survey),
+                )
+            } else if heavy_gun_cells >= 2 {
+                (
+                    "重火力突击驱逐舰".into(),
+                    "strike_destroyer".into(),
+                    layout.preferred_hull_class.unwrap_or(HullClass::Destroyer),
+                )
+            } else {
+                (
+                    "高速近防护航舰".into(),
+                    "escort_corvette".into(),
+                    layout.preferred_hull_class.unwrap_or(HullClass::Corvette),
+                )
+            }
+        }
+    }
+}
+
+fn compute_layout_bom_and_cost(
+    layout: &MacroBlockLayout,
+    cells: &[CellResolved],
+    mass_scale: i128,
+) -> (BTreeMap<String, Milli>, u32, Milli) {
+    let proc_cost_bp: i128 = match layout.process_id.as_str() {
+        "proc_budget_cast" => 8_600,
+        "proc_precision_light" => 11_500,
+        "proc_mil_spec" => 12_400,
+        "proc_cryo_thermal" => 11_900,
+        _ => 10_000,
+    };
+    let keel_mat_cost_bp: i128 = match layout.keel_material {
+        KeelMaterialTier::StandardSteel => 10_000,
+        KeelMaterialTier::CarbonNanoKeel => 11_800,
+        KeelMaterialTier::InertialGravityMesh => 13_500,
+    };
+    let girder_alloy_bp: i128 = if layout.reinforce_steel_girders {
+        12_000
+    } else {
+        10_000
+    };
+
+    let mut alloys_milli: i128 = 12_000 * mass_scale;
+    let mut armor_milli: i128 = 4_000 * mass_scale;
+    let mut composites_milli: i128 = 5_000 * mass_scale;
+    let mut sc_milli: i128 = 2_000 * mass_scale;
+    let mut energy_milli: i128 = 6_000 * mass_scale;
+    let mut consumer_milli: i128 = 0;
+    let mut labor_h: i128 = match layout.chassis {
+        BlockChassisTier::Small => 110,
+        BlockChassisTier::Medium => 720,
+        BlockChassisTier::Capital => 2_100,
+        BlockChassisTier::Titan => 14_500,
+    };
+
+    for cell in cells {
+        if let Some(sh) = cell.shell {
+            match sh {
+                HullShellKind::OpenMegaBay => {
+                    alloys_milli += 2_600 * mass_scale;
+                    composites_milli += 1_800 * mass_scale;
+                    labor_h += 14 * isqrt_i128(mass_scale * 4);
+                }
+                HullShellKind::HoneycombCellDeck => {
+                    alloys_milli += 3_600 * mass_scale;
+                    composites_milli += 2_600 * mass_scale;
+                    labor_h += 22 * isqrt_i128(mass_scale * 4);
+                }
+                HullShellKind::ArmoredCitadelVault => {
+                    alloys_milli += 4_200 * mass_scale;
+                    armor_milli += 4_800 * mass_scale;
+                    labor_h += 26 * isqrt_i128(mass_scale * 4);
+                }
+                HullShellKind::ExteriorApertureBay => {
+                    alloys_milli += 2_800 * mass_scale;
+                    armor_milli += 2_000 * mass_scale;
+                    labor_h += 16 * isqrt_i128(mass_scale * 4);
+                }
+                HullShellKind::SternNozzleBay => {
+                    alloys_milli += 3_400 * mass_scale;
+                    composites_milli += 2_200 * mass_scale;
+                    labor_h += 20 * isqrt_i128(mass_scale * 4);
+                }
+            }
+        }
+        if let Some(fo) = cell.fitout {
+            let (al, ar, co, sc, en, cg, lh) = fitout_bom_weights(fo);
+            alloys_milli += al * mass_scale;
+            armor_milli += ar * mass_scale;
+            composites_milli += co * mass_scale;
+            sc_milli += sc * mass_scale;
+            energy_milli += en * mass_scale;
+            consumer_milli += cg * mass_scale;
+            labor_h += lh * isqrt_i128(mass_scale * 4);
+        }
+    }
+
+    if matches!(
+        layout.keel_material,
+        KeelMaterialTier::CarbonNanoKeel | KeelMaterialTier::InertialGravityMesh
+    ) {
+        composites_milli = (composites_milli * 13_500) / 10_000;
+    }
+    if layout.keel_material == KeelMaterialTier::InertialGravityMesh {
+        sc_milli += 4_500 * mass_scale;
+    }
+    alloys_milli = (alloys_milli * girder_alloy_bp) / 10_000;
+
+    let scale_q = |raw: i128| -> Milli {
+        let v = (((raw * proc_cost_bp) / 10_000) * keel_mat_cost_bp) / 10_000;
+        Milli(v.clamp(1_000, i64::MAX as i128) as i64)
+    };
+
+    let mut bom = BTreeMap::new();
+    let al_q = scale_q(alloys_milli);
+    let ar_q = scale_q(armor_milli);
+    let co_q = scale_q(composites_milli);
+    let sc_q = scale_q(sc_milli);
+    let en_q = scale_q(energy_milli);
+    bom.insert("alloys".into(), al_q);
+    bom.insert("armor_plate".into(), ar_q);
+    bom.insert("composites".into(), co_q);
+    bom.insert("superconductors".into(), sc_q);
+    bom.insert("energy".into(), en_q);
+    if consumer_milli > 0 {
+        bom.insert("consumer_goods".into(), scale_q(consumer_milli));
+    }
+
+    let final_labor = ((labor_h * proc_cost_bp) / 10_000).clamp(60, 500_000) as u32;
+    let cg_raw = bom
+        .get("consumer_goods")
+        .map(|m| m.raw() as i128)
+        .unwrap_or(0);
+    let bom_cost_raw: i128 = (al_q.raw() as i128) * 5
+        + (ar_q.raw() as i128) * 8
+        + (co_q.raw() as i128) * 7
+        + (sc_q.raw() as i128) * 14
+        + (en_q.raw() as i128) * 2
+        + cg_raw * 4;
+    let labor_cost_raw: i128 = (final_labor as i128) * 300;
+    let estimated_cost = Milli((bom_cost_raw + labor_cost_raw).clamp(50_000, i64::MAX as i128) as i64);
+
+    (bom, final_labor, estimated_cost)
+}
+
+/// Per-cell Layer 2 `FitOut` BOM weights `(alloys, armor, composites, superconductors, energy, consumer_goods, labor)`.
+/// Notice these represent only the ~10%–18% interior outfit portion (while hull frame + bay shell carry the slow structure).
+pub fn fitout_bom_weights(fo: FitOutKind) -> (i128, i128, i128, i128, i128, i128, i128) {
+    match fo {
+        FitOutKind::BulkCargoRacks => (900, 0, 1_400, 0, 200, 0, 3),
+        FitOutKind::ShipboardArmsFactory => (2_800, 400, 1_600, 1_800, 1_200, 0, 8),
+        FitOutKind::StarCommercialPromenade => (800, 0, 1_800, 400, 600, 2_400, 6),
+        FitOutKind::AssaultShuttleHangar => (2_200, 800, 1_800, 900, 800, 0, 7),
+        FitOutKind::HeavyOreSolarRefinery => (2_600, 400, 1_500, 1_600, 1_000, 0, 8),
+        FitOutKind::CivilianHabitatCity => (700, 0, 1_900, 300, 700, 2_200, 5),
+        FitOutKind::HeavyMarineBarracks => (1_600, 1_400, 1_000, 400, 500, 600, 6),
+        FitOutKind::FireControlSupercomputer => (800, 200, 1_500, 3_200, 1_200, 0, 9),
+        FitOutKind::FieldHospitalBioLab => (900, 0, 1_800, 1_100, 800, 1_600, 7),
+        FitOutKind::FusionReactorCore => (3_200, 1_200, 1_400, 3_600, 2_800, 0, 11),
+        FitOutKind::ArmoredCommandBridge => (1_800, 1_800, 1_400, 2_200, 800, 0, 8),
+        FitOutKind::HeavyTurretOrSpinalMount => (3_400, 1_600, 1_200, 2_400, 1_000, 0, 9),
+        FitOutKind::PointDefenseArray => (1_800, 600, 1_000, 1_400, 600, 0, 6),
+        FitOutKind::ThermalRadiatorWing => (1_200, 0, 2_400, 1_100, 400, 0, 5),
+        FitOutKind::MagneticTorchEngine => (3_000, 600, 2_000, 3_200, 2_200, 0, 10),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_customer_valuation_quotes(
+    chassis: BlockChassisTier,
+    dynamic_class_name: &str,
+    estimated_cost: Milli,
+    duty_cycle_bp: u32,
+    total_weapon_cells: i128,
+    cargo_cap_milli: i64,
+    population_capacity_persons: i64,
+    commercial_income_milli: i64,
+    underway_ammo_repair_bp: u32,
+    habitat_heat_discomfort_bp: i128,
+    habitat_heating_bonus_bp: i128,
+    launch_safe: bool,
+    frontline: &ScenarioSimReport,
+    boarding: &ScenarioSimReport,
+    escape: &ScenarioSimReport,
+) -> CustomerValuationQuotes {
+    let mass_scale = chassis.mass_scale();
+    // Monopoly shipyard premium scales naturally with chassis tier (Medium/Capital/Titan enjoy monopoly drydock power!)
+    let monopoly_tier_mult_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_600,
+        BlockChassisTier::Medium => 12_800,
+        BlockChassisTier::Capital => 15_200,
+        BlockChassisTier::Titan => 17_500,
+    };
+    let unsafe_mult_bp: i128 = if launch_safe { 10_000 } else { 4_500 };
+
+    // Anti-exploit brownout / unpowered gun penalty:
+    // Buyers inspect real 6-round sustained duty cycle and penalize dead-weight unpowered guns!
+    let unpowered_gun_waste_pen_bp: i128 = if total_weapon_cells > 0 && duty_cycle_bp < 7_000 {
+        ((7_000 - duty_cycle_bp as i128) * 65) / 100
+    } else {
+        0
+    };
+
+    let build_cost_raw = estimated_cost.raw().max(1_000) as i128;
+
+    // 1. Admiralty / Imperial Navy Valuation (`navy_quote`)
+    let navy_perf_bp = ((frontline.score_bp as i128) * 58
+        + (boarding.score_bp as i128) * 24
+        + (escape.score_bp as i128) * 18)
+        / 100
+        + (underway_ammo_repair_bp as i128) / 5
+        - unpowered_gun_waste_pen_bp;
+    let navy_rating_bp = navy_perf_bp.clamp(500, 14_500) as u32;
+    // Value is anchored to independent physical capability benchmark (NOT proportional to bloated gun BOM cost!)
+    let navy_cap_anchor_raw = (360_000 * mass_scale * monopoly_tier_mult_bp) / 10_000;
+    let navy_wtp_raw = (((navy_cap_anchor_raw * (navy_rating_bp as i128)) / 6_200)
+        * unsafe_mult_bp)
+        / 10_000;
+    let navy_wtp = Milli(navy_wtp_raw.clamp(10_000, i64::MAX as i128) as i64);
+    let navy_margin_bp = (((navy_wtp.raw() as i128 - build_cost_raw) * 10_000) / build_cost_raw)
+        .clamp(-9_500, 35_000) as i32;
+    let mut navy_reasons = Vec::new();
+    navy_reasons.push(format!(
+        "正面主力交火评分 {}.{}% · 侧舷反跳帮评分 {}.{}%",
+        frontline.score_bp / 100,
+        (frontline.score_bp % 100) / 10,
+        boarding.score_bp / 100,
+        (boarding.score_bp % 100) / 10
+    ));
+    if unpowered_gun_waste_pen_bp > 0 {
+        navy_reasons.push(format!(
+            "扣减虚高无电火炮溢价 (-{}.{}%)：持续供电/散热占空比仅 {}.{}%",
+            unpowered_gun_waste_pen_bp / 100,
+            (unpowered_gun_waste_pen_bp % 100) / 10,
+            duty_cycle_bp / 100,
+            (duty_cycle_bp % 100) / 10
+        ));
+    }
+    if underway_ammo_repair_bp > 0 {
+        navy_reasons.push(format!(
+            "随舰兵工自造弹药备件增益 +{}.{}%",
+            underway_ammo_repair_bp / 100,
+            (underway_ammo_repair_bp % 100) / 10
+        ));
+    }
+
+    // 2. Interstellar Merchant Consortium Valuation (`merchant_quote`)
+    let cargo_score_bp = ((cargo_cap_milli as i128 * 3_200) / (280_000 * mass_scale).max(1)
+        + (commercial_income_milli as i128 * 2_400) / (150_000 * mass_scale).max(1))
+    .clamp(0, 7_200);
+    let merch_perf_bp = (cargo_score_bp * 50
+        + (escape.score_bp as i128) * 28
+        + (boarding.score_bp as i128) * 22)
+        / 100
+        - unpowered_gun_waste_pen_bp / 2
+        - habitat_heat_discomfort_bp / 3;
+    let merch_rating_bp = merch_perf_bp.clamp(400, 14_500) as u32;
+    let merch_anchor_raw = (340_000 * mass_scale * monopoly_tier_mult_bp) / 10_000;
+    let merch_wtp_raw = (((merch_anchor_raw * (merch_rating_bp as i128)) / 5_800)
+        * unsafe_mult_bp)
+        / 10_000;
+    let merch_wtp = Milli(merch_wtp_raw.clamp(10_000, i64::MAX as i128) as i64);
+    let merch_margin_bp = (((merch_wtp.raw() as i128 - build_cost_raw) * 10_000) / build_cost_raw)
+        .clamp(-9_500, 35_000) as i32;
+    let mut merch_reasons = Vec::new();
+    merch_reasons.push(format!(
+        "有效远洋货舱 {} 吨 · 巨兽逃逸货物保全率 {}.{}%",
+        cargo_cap_milli / 1_000,
+        escape.survival_bp / 100,
+        (escape.survival_bp % 100) / 10
+    ));
+    if commercial_income_milli > 0 {
+        merch_reasons.push(format!(
+            "星际商业街靠港创收 +{} Cr/港次",
+            commercial_income_milli / 1_000
+        ));
+    }
+    if unpowered_gun_waste_pen_bp > 0 {
+        merch_reasons.push("无效无电炮塔挤占货舱净空并拖累满载逃逸航速，商团大幅压价".into());
+    }
+
+    // 3. Chartered Merchant-Noble & Colony Voyager Guild Valuation (`voyager_quote`)
+    let pop_ref = (chassis.habitat_persons_per_cell() * 3).max(1) as i128;
+    let pax_score_bp =
+        ((population_capacity_persons as i128 * 5_600) / pop_ref).clamp(0, 7_600);
+    let voy_perf_bp = (pax_score_bp * 42
+        + (boarding.score_bp as i128) * 30
+        + (escape.score_bp as i128) * 28)
+        / 100
+        + habitat_heating_bonus_bp / 2
+        - habitat_heat_discomfort_bp
+        - unpowered_gun_waste_pen_bp / 2;
+    let voy_rating_bp = voy_perf_bp.clamp(400, 14_500) as u32;
+    let voy_anchor_raw = (355_000 * mass_scale * monopoly_tier_mult_bp) / 10_000;
+    let voy_wtp_raw =
+        (((voy_anchor_raw * (voy_rating_bp as i128)) / 5_800) * unsafe_mult_bp) / 10_000;
+    let voy_wtp = Milli(voy_wtp_raw.clamp(10_000, i64::MAX as i128) as i64);
+    let voy_margin_bp = (((voy_wtp.raw() as i128 - build_cost_raw) * 10_000) / build_cost_raw)
+        .clamp(-9_500, 35_000) as i32;
+    let mut voy_reasons = Vec::new();
+    voy_reasons.push(format!(
+        "可承载舰城总人口 {} 人 · 跳帮与失压乘员存活率 {}.{}%",
+        population_capacity_persons,
+        boarding.survival_bp / 100,
+        (boarding.survival_bp % 100) / 10
+    ));
+    if habitat_heat_discomfort_bp > 0 {
+        voy_reasons.push("反应堆紧贴居住社区引发高温不适，世家与移民团扣减宜居溢价".into());
+    } else if habitat_heating_bonus_bp > 0 {
+        voy_reasons.push("缓冲舱余热供暖提升深空宜居度，获远洋客运溢价".into());
+    }
+
+    CustomerValuationQuotes {
+        navy_quote: BuyerQuoteBreakdown {
+            buyer_id: "imperial_admiralty".into(),
+            buyer_name_zh: "帝国海军部".into(),
+            willingness_to_pay: navy_wtp,
+            estimated_build_cost: estimated_cost,
+            projected_margin_bp: navy_margin_bp,
+            rating_bp: navy_rating_bp,
+            verdict_zh: format!("定名评估：「{dynamic_class_name}」舰队作战价值"),
+            reasons: navy_reasons,
+        },
+        merchant_quote: BuyerQuoteBreakdown {
+            buyer_id: "merchant_consortium".into(),
+            buyer_name_zh: "星际远洋贸易财团".into(),
+            willingness_to_pay: merch_wtp,
+            estimated_build_cost: estimated_cost,
+            projected_margin_bp: merch_margin_bp,
+            rating_bp: merch_rating_bp,
+            verdict_zh: format!("定名评估：「{dynamic_class_name}」干线货运与商业价值"),
+            reasons: merch_reasons,
+        },
+        voyager_quote: BuyerQuoteBreakdown {
+            buyer_id: "chartered_voyager_houses".into(),
+            buyer_name_zh: "行商世家与远洋移民船团".into(),
+            willingness_to_pay: voy_wtp,
+            estimated_build_cost: estimated_cost,
+            projected_margin_bp: voy_margin_bp,
+            rating_bp: voy_rating_bp,
+            verdict_zh: format!("定名评估：「{dynamic_class_name}」移动舰城与武装远航价值"),
+            reasons: voy_reasons,
+        },
+    }
+}
+
+// ============================= 9. Authoritative Commands & Live Ship FitOut Resolution =============================
+
+/// Resolve the live `MacroBlockLayout` and `MacroBlockEvaluation` for an existing `ShipInstance`
+/// (combining `AssetRegistry::ship_block_layouts` / blueprint `block_layout` + `AssetRegistry::ship_fitouts`).
+pub fn resolve_ship_macro_state(
+    world: &WorldV2,
+    ship_id: &str,
+) -> Option<(MacroBlockLayout, MacroBlockEvaluation)> {
+    if let (Some(l), Some(ev)) = (
+        world.assets.ship_block_layouts.get(ship_id),
+        world.assets.ship_block_evals.get(ship_id),
+    ) {
+        return Some((l.clone(), ev.clone()));
+    }
+    let ship = world.assets.ships.get(ship_id)?;
+    let bp = world
+        .corps
+        .values()
+        .find_map(|c| c.blueprints.get(&ship.blueprint_id))?;
+    let mut layout = bp.block_layout.clone()?;
+    if let Some(overrides) = world.assets.ship_fitouts.get(ship_id) {
+        for (&cell_id, &new_fo) in overrides {
+            for blk in &mut layout.blocks {
+                if blk
+                    .covered_cells(layout.chassis)
+                    .is_ok_and(|cov| cov.contains(&cell_id))
+                {
+                    blk.fitout = Some(new_fo);
+                }
+            }
+        }
+    }
+    let corp = world.corps.get(&bp.owner_corp);
+    let eval = evaluate_macro_block_layout(corp, &layout);
+    Some((layout, eval))
+}
+
+/// Authoritative handler for `SeatCommand::DesignMacroBlockBlueprint`.
+/// Creates or updates a `BlueprintV2` from a `MacroBlockLayout`, populating `BlueprintV2.specs`
+/// 100% from `evaluate_macro_block_layout`!
+pub fn design_macro_block_blueprint(
+    world: &mut WorldV2,
+    corp_id: &str,
+    name: String,
+    layout: MacroBlockLayout,
+    blueprint_id: Option<String>,
+) -> Result<String, CoreError> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(CoreError::InvalidAction("积木舰船蓝图名称不能为空".into()));
+    }
+
+    let eval = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        evaluate_macro_block_layout(Some(corp), &layout)
+    };
+
+    if !eval.synthesized_specs.valid {
+        return Err(CoreError::InvalidAction(format!(
+            "积木蓝图硬物理校验未通过：{}",
+            eval.synthesized_specs.validation_errors.join("；")
+        )));
+    }
+
+    let synth_slots: Vec<BlueprintSlotInstallV2> = crate::v2::corp_industry::synthesize_slots_for_role(
+        world.corps.get(corp_id),
+        eval.mapped_hull_class,
+        "balanced",
+    );
+
+    let target_bp_id = if let Some(existing_id) = blueprint_id {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let existing = corp
+            .blueprints
+            .get(&existing_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到待更新的蓝图: {existing_id}")))?;
+        if existing.built_count > 0 {
+            return Err(CoreError::InvalidAction(
+                "该蓝图已有建成服役舰船，不可覆盖篡改原图纸；请新建或派生新 Block 改型".into(),
+            ));
+        }
+        existing_id
+    } else {
+        world.ids.alloc("bp")
+    };
+
+    let now_day = world.clock.day;
+    let dyn_title = eval.dynamic_class_name.clone();
+    let max_util = eval.structural.max_edge_util_bp;
+    let pop_cap = eval.population_capacity_persons;
+    let hull_class = eval.mapped_hull_class;
+    let specs = eval.synthesized_specs.clone();
+
+    let bp = BlueprintV2 {
+        id: target_bp_id.clone(),
+        owner_corp: corp_id.to_string(),
+        name: clean_name.chars().take(36).collect(),
+        hull_class,
+        thruster_tier: 2,
+        armor_tier: 2,
+        weapon_tier: 2,
+        automation_tier: (specs.automation_bp / 1_200).min(3) as u8,
+        process_id: layout.process_id.clone(),
+        slots: synth_slots,
+        parent_blueprint_id: None,
+        block_number: 1,
+        prototype_tested: false,
+        maturity_bp: 0,
+        patent_id: None,
+        specs,
+        built_count: 0,
+        created_day: now_day,
+        block_layout: Some(layout),
+        block_eval: Some(eval),
+    };
+
+    let corp = world.corps.get_mut(corp_id).unwrap();
+    corp.tutorial.blueprint_saved = true;
+    corp.blueprints.insert(target_bp_id.clone(), bp);
+
+    Ok(format!(
+        "定型积木蓝图「{clean_name}」({target_bp_id} · 自动冠名【{dyn_title}】· 龙骨峰值应力 {}.{}% · 承载人口 {pop_cap})",
+        max_util / 100,
+        (max_util % 100) / 10
+    ))
+}
+
+/// Authoritative handler for `SeatCommand::RefitShipInteriorFitOut`.
+/// Swaps Layer 2 `FitOutKind` packages on an existing docked ship WITHOUT rebuilding Layer 1 `HullShell`,
+/// costing only 5%–15% of hull build cost/time and strictly conserving SFC ledger invariants!
+pub fn refit_ship_interior_fitout(
+    world: &mut WorldV2,
+    corp_id: &str,
+    ship_id: &str,
+    cell_fitouts: &BTreeMap<u8, FitOutKind>,
+) -> Result<String, CoreError> {
+    if cell_fitouts.is_empty() {
+        return Err(CoreError::InvalidAction("请至少指定 1 个要更换内部装修用途的舱格".into()));
+    }
+    let host_pid = world
+        .corps
+        .get(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?
+        .host_polity_id
+        .clone();
+
+    let (ship_name, ship_owner, ship_sys) = {
+        let sh = world
+            .assets
+            .ships
+            .get(ship_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到在港舰船: {ship_id}")))?;
+        let allowed_owner = sh.owner == OwnerId::Corp(corp_id.to_string())
+            || sh.owner == OwnerId::Polity(host_pid.clone());
+        if !allowed_owner {
+            return Err(CoreError::InvalidAction(
+                "仅可为本公司自营舰船或本国停泊舰船执行港口内部重装修".into(),
+            ));
+        }
+        let sys_id = match &sh.location {
+            LocationId::System(s) | LocationId::Depot(s) => s.clone(),
+            _ => {
+                return Err(CoreError::InvalidAction(
+                    "舰船正在深空航行途中，必须停泊未封锁星港方可更换内部装修".into(),
+                ))
+            }
+        };
+        (sh.name.clone(), sh.owner.clone(), sys_id)
+    };
+
+    let sys_blocked = world
+        .galaxy
+        .systems
+        .get(&ship_sys)
+        .is_some_and(|s| s.blockaded_days > 0 || s.occupied_by.is_some());
+    if sys_blocked {
+        return Err(CoreError::InvalidAction(
+            "舰船停泊星系正遭受交战封锁，无法执行港口内部重装修".into(),
+        ));
+    }
+
+    let (base_layout, prev_eval) = resolve_ship_macro_state(world, ship_id).ok_or_else(|| {
+        CoreError::InvalidAction(format!(
+            "舰船「{ship_name}」不是采用积木毛坯×装修架构建造的舰体，无法执行模块化室内重装修"
+        ))
+    })?;
+
+    let mut next_layout = base_layout.clone();
+    let mut changed_blocks = BTreeSet::new();
+
+    for (&cell_id, &new_fo) in cell_fitouts {
+        let Some((b_idx, blk)) = next_layout
+            .blocks
+            .iter_mut()
+            .enumerate()
+            .find(|(_, b)| {
+                b.covered_cells(base_layout.chassis)
+                    .is_ok_and(|cov| cov.contains(&cell_id))
+            })
+        else {
+            return Err(CoreError::InvalidAction(format!(
+                "舱格 #{cell_id} 为无毛坯骨架走廊，不可在不焊毛坯舱的情况下直接安装内部装修"
+            )));
+        };
+        if !new_fo.is_compatible_with(blk.shell) {
+            return Err(CoreError::InvalidAction(format!(
+                "舱格 #{cell_id} 的现有毛坯「{}」无法兼容内部装修「{}」（不拆毛坯不可跨结构强装）",
+                blk.shell.label_zh(),
+                new_fo.label_zh()
+            )));
+        }
+        if blk.fitout != Some(new_fo) {
+            blk.fitout = Some(new_fo);
+            changed_blocks.insert(b_idx);
+        }
+    }
+
+    if changed_blocks.is_empty() {
+        return Err(CoreError::InvalidAction("所选舱格已是目标内部装修用途，无需改装".into()));
+    }
+
+    let next_eval = {
+        let corp = world.corps.get(corp_id);
+        evaluate_macro_block_layout(corp, &next_layout)
+    };
+    if !next_eval.synthesized_specs.valid {
+        return Err(CoreError::InvalidAction(format!(
+            "重装修后物理/龙骨应力校验未通过：{}",
+            next_eval.synthesized_specs.validation_errors.join("；")
+        )));
+    }
+
+    // Fast 5%–15% interior refit cost & JIT material demand (proportional to changed blocks!)
+    let total_blocks = next_layout.blocks.len().max(1) as i64;
+    let changed_cnt = changed_blocks.len() as i64;
+    // Refit ratio strictly bounded inside 5%..=15% (500..=1500 bp) of full hull cost & time!
+    let refit_ratio_bp = (450 + (changed_cnt * 1_050) / total_blocks).clamp(500, 1_500);
+
+    let mut refit_demands: BTreeMap<String, Milli> = BTreeMap::new();
+    for (res, &full_qty) in &next_eval.synthesized_specs.material_bom {
+        let q = full_qty.mul_bp_floor(refit_ratio_bp).max(Milli(500));
+        refit_demands.insert(res.clone(), q);
+    }
+
+    let (_, est_jit_mat_cost, _) = vic3_economy::jit_quote_materials_batch(
+        world,
+        corp_id,
+        &refit_demands,
+        JitProcurementChannel::AutoCheapest,
+        None,
+    )?;
+    let labor_wage_fee = next_eval
+        .synthesized_specs
+        .estimated_cost
+        .mul_bp_floor(refit_ratio_bp / 3)
+        .max(Milli::from_int(15));
+    let total_corp_outlay_est = est_jit_mat_cost + labor_wage_fee;
+
+    // Pre-check balances BEFORE any ledger transfer or JIT procurement!
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    if ship_owner == OwnerId::Polity(host_pid.clone()) {
+        // Imperial requisition/naval interior refit: Crown pays Corp a +28% turnkey refit fee first
+        let crown_fee = total_corp_outlay_est.mul_bp(12_800);
+        let pol_acc = AccountId::Polity(host_pid.clone());
+        if world.ledger.balance(&pol_acc) < crown_fee {
+            return Err(CoreError::InvalidAction(format!(
+                "帝国国库余额不足以支付港口内部快改费 {}",
+                fmt_milli(crown_fee)
+            )));
+        }
+        world.ledger.transfer(
+            pol_acc,
+            corp_acc.clone(),
+            crown_fee,
+            format!("舰船港口内部重装修合同款 ({ship_name})"),
+            None,
+        )?;
+        if let Some(c) = world.corps.get_mut(corp_id) {
+            c.monthly_revenue_acc += crown_fee;
+            c.monthly_state_rev_acc += crown_fee;
+        }
+    } else if world.ledger.balance(&corp_acc) < total_corp_outlay_est {
+        return Err(CoreError::InvalidAction(format!(
+            "公司现金不足以支付内部重装修物料与技工费 {}（当前余额 {}）",
+            fmt_milli(total_corp_outlay_est),
+            fmt_milli(world.ledger.balance(&corp_acc))
+        )));
+    }
+
+    // 1. Procure fast fit-out materials JIT
+    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
+        world,
+        corp_id,
+        &refit_demands,
+        JitProcurementChannel::AutoCheapest,
+        None,
+        &format!("港口内部快改 {ship_id}"),
+    )?;
+    // 2. Pay dockyard interior fit-out technicians (`Corp -> Households`)
+    world.ledger.transfer(
+        corp_acc,
+        AccountId::Households(host_pid),
+        labor_wage_fee,
+        format!("舰船港口内部重装修技工薪资 ({ship_name})"),
+        None,
+    )?;
+    if let Some(c) = world.corps.get_mut(corp_id) {
+        c.monthly_cogs_acc += mat_paid + labor_wage_fee;
+    }
+
+    // 3. Commit updated FitOut map, MacroBlockLayout, MacroBlockEvaluation, and live ShipInstance specs!
+    let overrides_entry = world
+        .assets
+        .ship_fitouts
+        .entry(ship_id.to_string())
+        .or_default();
+    for (&cid, &fo) in cell_fitouts {
+        overrides_entry.insert(cid, fo);
+    }
+
+    let old_class = prev_eval.dynamic_class_name;
+    let new_class = next_eval.dynamic_class_name.clone();
+    let new_specs = next_eval.synthesized_specs.clone();
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        let hp_ratio_bp =
+            ((sh.hp_milli as i128 * 10_000) / (sh.specs.max_hp_milli.max(1) as i128)).clamp(1_000, 10_000);
+        sh.specs = new_specs;
+        sh.hp_milli = ((sh.specs.max_hp_milli as i128 * hp_ratio_bp) / 10_000) as i64;
+        sh.remaining_dv_milli = sh.remaining_dv_milli.min(sh.specs.delta_v_milli);
+    }
+    world
+        .assets
+        .ship_block_layouts
+        .insert(ship_id.to_string(), next_layout);
+    world
+        .assets
+        .ship_block_evals
+        .insert(ship_id.to_string(), next_eval);
+
+    Ok(format!(
+        "在港快速重装修完成！「{ship_name}」未动毛坯骨架，仅耗 {}.{}% 成本（料 {} + 工 {}）将 {} 处舱段改装完毕：【{old_class}】→【{new_class}】",
+        refit_ratio_bp / 100,
+        (refit_ratio_bp % 100) / 10,
+        fmt_milli(mat_paid),
+        fmt_milli(labor_wage_fee),
+        changed_cnt
+    ))
+}
+
+// ============================= 10. Live Preview Catalog Payload for Web UI =============================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellCatalogView {
+    pub kind: HullShellKind,
+    pub label_zh: String,
+    pub summary_zh: String,
+    pub stiffness: i64,
+    pub default_fitout: FitOutKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitOutCatalogView {
+    pub kind: FitOutKind,
+    pub label_zh: String,
+    pub compatible_shells: Vec<HullShellKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShipLayoutPreviewResponse {
+    pub layout: MacroBlockLayout,
+    pub evaluation: MacroBlockEvaluation,
+    pub cell_catalog: Vec<MacroCellCoordDef>,
+    pub shell_catalog: Vec<ShellCatalogView>,
+    pub fitout_catalog: Vec<FitOutCatalogView>,
+}
+
+pub fn preview_ship_macro_layout(
+    corp: Option<&CorpState>,
+    layout: MacroBlockLayout,
+    apply_fix_index: Option<usize>,
+) -> ShipLayoutPreviewResponse {
+    let working_layout = if let Some(fix_idx) = apply_fix_index {
+        let initial_eval = evaluate_macro_block_layout(corp, &layout);
+        if let Some(sug) = initial_eval.structural.fix_suggestions.get(fix_idx) {
+            apply_structural_fix_suggestion(&layout, sug)
+        } else {
+            layout
+        }
+    } else {
+        layout
+    };
+    let evaluation = evaluate_macro_block_layout(corp, &working_layout);
+    let cell_catalog = chassis_cell_catalog(working_layout.chassis);
+    let shell_catalog = HullShellKind::ALL
+        .iter()
+        .map(|&s| ShellCatalogView {
+            kind: s,
+            label_zh: s.label_zh().to_string(),
+            summary_zh: s.summary_zh().to_string(),
+            stiffness: s.shear_stiffness_units() as i64,
+            default_fitout: FitOutKind::default_for_shell(s),
+        })
+        .collect();
+    let fitout_catalog = FitOutKind::ALL
+        .iter()
+        .map(|&f| FitOutCatalogView {
+            kind: f,
+            label_zh: f.label_zh().to_string(),
+            compatible_shells: f.compatible_shells().to_vec(),
+        })
+        .collect();
+    ShipLayoutPreviewResponse {
+        layout: working_layout,
+        evaluation,
+        cell_catalog,
+        shell_catalog,
+        fitout_catalog,
+    }
+}
+
+// ============================= 11. Unit Tests =============================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::{apply_command, new_world_v2};
+    use crate::v2::types::{CommandEnvelope, GalaxySpec, Seat, SeatCommand, V2RulesConfig};
+
+    #[test]
+    fn capital_chassis_auto_classifies_armed_merchant_vs_liner_and_refits_in_port_without_rebuilding_shell() {
+        let mut world = new_world_v2(
+            "lego_cap_test".into(),
+            &GalaxySpec {
+                map_seed: "lego_seed_1".into(),
+                empire_count: 2,
+                ..Default::default()
+            },
+            "星穹皇室".into(),
+            "天工造船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let cid = world.player_corp_id.clone();
+
+        // 1. Same Capital (4x3 = 12 cells) chassis configured with OpenMegaBay(BulkCargoRacks + Promenade) + defense guns:
+        let merchant_layout = synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman");
+        let merchant_eval = evaluate_macro_block_layout(world.corps.get(&cid), &merchant_layout);
+        assert!(
+            merchant_eval.synthesized_specs.valid,
+            "merchant layout must be valid: {:?}",
+            merchant_eval.synthesized_specs.validation_errors
+        );
+        assert_eq!(merchant_eval.role_archetype, "armed_merchantman");
+        assert_eq!(merchant_eval.dynamic_class_name, "巨型远洋武装商船");
+
+        // 2. Same Capital (4x3 = 12 cells) chassis configured with HoneycombCellDeck(CivilianHabitatCity) + defense guns:
+        let liner_layout = synthesize_preset_layout(BlockChassisTier::Capital, "armed_star_liner");
+        let liner_eval = evaluate_macro_block_layout(world.corps.get(&cid), &liner_layout);
+        assert!(
+            liner_eval.synthesized_specs.valid,
+            "liner layout must be valid: {:?}",
+            liner_eval.synthesized_specs.validation_errors
+        );
+        assert_eq!(liner_eval.role_archetype, "armed_star_liner");
+        assert_eq!(liner_eval.dynamic_class_name, "装甲星际客轮");
+        assert!(
+            (150_000..=500_000).contains(&liner_eval.population_capacity_persons),
+            "Capital liner should carry 150k..500k persons, got {}",
+            liner_eval.population_capacity_persons
+        );
+        // Merchant scores higher on merchant_quote; Liner scores higher on voyager_quote AND stiffer spine!
+        assert!(
+            merchant_eval.customer_quotes.merchant_quote.willingness_to_pay
+                > liner_eval.customer_quotes.merchant_quote.willingness_to_pay
+        );
+        assert!(
+            liner_eval.customer_quotes.voyager_quote.willingness_to_pay
+                > merchant_eval.customer_quotes.voyager_quote.willingness_to_pay
+        );
+        assert!(
+            liner_eval.structural.max_edge_util_bp < merchant_eval.structural.max_edge_util_bp,
+            "HoneycombCellDeck shear-walls must yield lower edge shear utilization than OpenMegaBay!"
+        );
+
+        // 3. Save merchant blueprint via DesignMacroBlockBlueprint, register a docked ship, and swap FitOut in port:
+        //    StarCommercialPromenade (#5) + BulkCargoRacks (#3) -> AssaultShuttleHangar (#3) + ShipboardArmsFactory (#4) + ShipboardArmsFactory (#5)
+        let room_id = world.room_id.clone();
+        let save_rec = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: room_id.clone(),
+                server_seq: 1,
+                seat: Seat::Corp {
+                    corp_id: cid.clone(),
+                },
+                nonce: 1,
+                target_day: None,
+                cmd: SeatCommand::DesignMacroBlockBlueprint {
+                    name: "远洋天商号".into(),
+                    layout: merchant_layout.clone(),
+                    blueprint_id: None,
+                },
+            },
+        );
+        assert!(save_rec.ok, "DesignMacroBlockBlueprint failed: {}", save_rec.message);
+        let bp_id = world.corps[&cid]
+            .blueprints
+            .values()
+            .find(|b| b.name == "远洋天商号")
+            .unwrap()
+            .id
+            .clone();
+        let bp = world.corps[&cid].blueprints[&bp_id].clone();
+        let hq_sys = world.corps[&cid].hq_system_id.clone();
+
+        let ship_id = "shp_lego_merch_1".to_string();
+        world
+            .assets
+            .register_ship(crate::v2::types::ShipInstance {
+                id: ship_id.clone(),
+                name: "天商一号".into(),
+                owner: OwnerId::Corp(cid.clone()),
+                blueprint_id: bp_id.clone(),
+                hp_milli: bp.specs.max_hp_milli,
+                remaining_dv_milli: bp.specs.delta_v_milli,
+                specs: bp.specs.clone(),
+                crew_assigned: bp.specs.crew_nominal,
+                training_bp: 10_000,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(hq_sys),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+
+        let shells_before: Vec<(u8, HullShellKind)> = merchant_layout
+            .blocks
+            .iter()
+            .map(|b| (b.anchor_cell, b.shell))
+            .collect();
+        let cash_before = world.ledger.balance(&AccountId::Corp(cid.clone()));
+
+        // War breaks out! Convert promenade (#5) & cargo bays (#4, #3) -> ShipboardArmsFactory + AssaultShuttleHangar
+        // Note: #4 is on Spine (col=1) so heavy factory sits safely on Spine; #3 & #5 are exterior OpenMegaBays for shuttle hangars!
+        let mut refit_map = BTreeMap::new();
+        refit_map.insert(3u8, FitOutKind::AssaultShuttleHangar);
+        refit_map.insert(4u8, FitOutKind::ShipboardArmsFactory);
+        refit_map.insert(5u8, FitOutKind::AssaultShuttleHangar);
+
+        let refit_rec = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id,
+                server_seq: 2,
+                seat: Seat::Corp {
+                    corp_id: cid.clone(),
+                },
+                nonce: 2,
+                target_day: None,
+                cmd: SeatCommand::RefitShipInteriorFitOut {
+                    ship_id: ship_id.clone(),
+                    cell_fitouts: refit_map,
+                },
+            },
+        );
+        assert!(refit_rec.ok, "RefitShipInteriorFitOut failed: {}", refit_rec.message);
+        world.ledger.verify_invariants().unwrap();
+
+        let cash_spent = cash_before - world.ledger.balance(&AccountId::Corp(cid.clone()));
+        assert!(
+            cash_spent > Milli::ZERO && cash_spent < bp.specs.estimated_cost.mul_bp(3_000),
+            "Fast interior FitOut refit must cost a small fraction of full hull build: spent={}, full_est={}",
+            cash_spent.raw(),
+            bp.specs.estimated_cost.raw()
+        );
+
+        let (after_layout, after_eval) = resolve_ship_macro_state(&world, &ship_id).unwrap();
+        let shells_after: Vec<(u8, HullShellKind)> = after_layout
+            .blocks
+            .iter()
+            .map(|b| (b.anchor_cell, b.shell))
+            .collect();
+        assert_eq!(
+            shells_before, shells_after,
+            "HullShell layer MUST NOT be rebuilt during an in-port FitOut refit!"
+        );
+        assert!(after_eval.underway_ammo_repair_bp > 0);
+        assert_eq!(after_eval.commercial_income_per_port_milli, 0);
+        assert_ne!(after_eval.dynamic_class_name, "巨型远洋武装商船");
+    }
+
+    #[test]
+    fn outer_open_megabay_heavy_factory_triggers_shear_crack_and_all_three_fixes_resolve_it() {
+        // Place heavy industrial factories (`ShipboardArmsFactory` & `HeavyOreSolarRefinery`) on outer Port/Starboard `OpenMegaBay`s
+        let mut cracked_layout = synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman");
+        for blk in &mut cracked_layout.blocks {
+            if blk.anchor_cell == 3 {
+                // Outer Port (row=1, col=0) OpenMegaBay -> heavy arms factory!
+                blk.shell = HullShellKind::OpenMegaBay;
+                blk.fitout = Some(FitOutKind::ShipboardArmsFactory);
+            }
+            if blk.anchor_cell == 5 {
+                // Outer Starboard (row=1, col=2) OpenMegaBay -> heavy ore refinery!
+                blk.shell = HullShellKind::OpenMegaBay;
+                blk.fitout = Some(FitOutKind::HeavyOreSolarRefinery);
+            }
+            if blk.anchor_cell == 7 {
+                // Remove spine honeycomb so outer wings are unbraced!
+                blk.shell = HullShellKind::OpenMegaBay;
+                blk.fitout = Some(FitOutKind::BulkCargoRacks);
+            }
+        }
+
+        let eval = evaluate_macro_block_layout(None, &cracked_layout);
+        assert!(
+            eval.structural.max_edge_util_bp > 10_000,
+            "Outer OpenMegaBay heavy factories must trigger >10000 bp shear crack, got {} bp",
+            eval.structural.max_edge_util_bp
+        );
+        assert!(!eval.structural.launch_safe);
+        assert!(!eval.synthesized_specs.valid);
+        assert_eq!(
+            eval.structural.fix_suggestions.len(),
+            3,
+            "Must emit all 3 actionable StructuralFixSuggestion options"
+        );
+
+        // Verify Option ① (Free Layout Swap / Honeycomb Bracing), Option ② (Reinforce Steel), Option ③ (Advanced Material)
+        // Note: With BOTH wings overloaded (#3 and #5), let's test single outer factory crack too + all 3 fixes!
+        let mut single_wing_crack = cracked_layout.clone();
+        for blk in &mut single_wing_crack.blocks {
+            if blk.anchor_cell == 5 {
+                blk.fitout = Some(FitOutKind::BulkCargoRacks);
+            }
+        }
+        let sw_eval = evaluate_macro_block_layout(None, &single_wing_crack);
+        assert!(
+            sw_eval.structural.max_edge_util_bp > 10_000,
+            "Single outer heavy factory on unbraced OpenMegaBay must exceed 10000 bp, got {} bp",
+            sw_eval.structural.max_edge_util_bp
+        );
+        assert_eq!(sw_eval.structural.fix_suggestions.len(), 3);
+
+        for (idx, sug) in sw_eval.structural.fix_suggestions.iter().enumerate() {
+            let fixed_layout = apply_structural_fix_suggestion(&single_wing_crack, sug);
+            let fixed_eval = evaluate_macro_block_layout(None, &fixed_layout);
+            assert!(
+                fixed_eval.structural.max_edge_util_bp <= 10_000,
+                "Fix option #{} ({:?}: {}) must resolve max_edge_util_bp <= 10000, got {} bp",
+                idx + 1,
+                sug.kind,
+                sug.title_zh,
+                fixed_eval.structural.max_edge_util_bp
+            );
+            assert!(fixed_eval.structural.launch_safe);
+            assert!(
+                fixed_eval.synthesized_specs.valid,
+                "Fix option #{} must produce launch-valid specs: {:?}",
+                idx + 1,
+                fixed_eval.synthesized_specs.validation_errors
+            );
+        }
+
+        // Also verify Option ② adds dry mass & lowers acceleration compared to Option ③ advanced material!
+        let fix2_eval = evaluate_macro_block_layout(
+            None,
+            &apply_structural_fix_suggestion(&single_wing_crack, &sw_eval.structural.fix_suggestions[1]),
+        );
+        let fix3_eval = evaluate_macro_block_layout(
+            None,
+            &apply_structural_fix_suggestion(&single_wing_crack, &sw_eval.structural.fix_suggestions[2]),
+        );
+        assert!(fix2_eval.synthesized_specs.dry_mass_milli > fix3_eval.synthesized_specs.dry_mass_milli);
+        assert!(fix2_eval.cruise_speed_milli < fix3_eval.cruise_speed_milli);
+    }
+
+    #[test]
+    fn unpowered_gun_spam_scores_lower_than_balanced_and_larger_hulls_cruise_faster_with_lower_agility() {
+        // 1. Compare balanced Capital dreadnought vs unpowered 8-gun spam Capital hull
+        let balanced = synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought");
+        let balanced_eval = evaluate_macro_block_layout(None, &balanced);
+        assert!(balanced_eval.synthesized_specs.valid);
+        assert!(balanced_eval.duty_cycle_bp >= 8_500);
+
+        let b = |anchor_cell: u8, shell: HullShellKind, fitout: FitOutKind| MacroBlockPlacement {
+            anchor_cell,
+            span_rows: 1,
+            span_cols: 1,
+            shell,
+            fitout: Some(fitout),
+        };
+        let gun_spam = MacroBlockLayout {
+            chassis: BlockChassisTier::Capital,
+            blocks: vec![
+                // 8 heavy turrets around perimeter, ZERO radiators, only 1 starved reactor!
+                b(0, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(2, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(3, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(4, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+                b(5, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(6, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(7, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+                b(8, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(9, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+                b(10, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+                b(11, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            ],
+            reinforce_steel_girders: false,
+            keel_material: KeelMaterialTier::StandardSteel,
+            material_family: MaterialFamily::Superalloy,
+            process_id: "proc_standard".into(),
+            preferred_hull_class: None,
+        };
+        let spam_eval = evaluate_macro_block_layout(None, &gun_spam);
+        // Note: Power deficit NEVER blocks blueprint save (duty_cycle_bp rotates honestly instead!)
+        assert!(
+            spam_eval.synthesized_specs.valid,
+            "Power deficit must degrade duty_cycle_bp instead of blocking save: {:?}",
+            spam_eval.synthesized_specs.validation_errors
+        );
+        assert!(
+            spam_eval.duty_cycle_bp < 3_000,
+            "9 uncooled/underpowered heavy guns on 1 reactor must tank duty_cycle_bp, got {}",
+            spam_eval.duty_cycle_bp
+        );
+        assert!(
+            spam_eval.trim_loss_bp == 0 || spam_eval.frontline_battle_sim.score_bp < balanced_eval.frontline_battle_sim.score_bp
+        );
+        assert!(
+            spam_eval.customer_quotes.navy_quote.willingness_to_pay
+                < balanced_eval.customer_quotes.navy_quote.willingness_to_pay,
+            "Admiralty valuation must reject unpowered gun spam ({:?} vs {:?})",
+            spam_eval.customer_quotes.navy_quote.willingness_to_pay,
+            balanced_eval.customer_quotes.navy_quote.willingness_to_pay
+        );
+        let spam_best_quote = spam_eval
+            .customer_quotes
+            .navy_quote
+            .willingness_to_pay
+            .max(spam_eval.customer_quotes.merchant_quote.willingness_to_pay)
+            .max(spam_eval.customer_quotes.voyager_quote.willingness_to_pay);
+        let bal_best_quote = balanced_eval
+            .customer_quotes
+            .navy_quote
+            .willingness_to_pay
+            .max(balanced_eval.customer_quotes.merchant_quote.willingness_to_pay)
+            .max(balanced_eval.customer_quotes.voyager_quote.willingness_to_pay);
+        assert!(spam_best_quote < bal_best_quote);
+
+        // 2. Vacuum "Larger = Faster" Kinematics: Small Escort vs Capital vs Titan Torch Metropolis
+        let small_escort = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Small, "escort"),
+        );
+        let titan_city = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Titan, "space_city_titan"),
+        );
+        let titan_war = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Titan, "dreadnought"),
+        );
+        assert!(small_escort.synthesized_specs.valid);
+        assert!(
+            titan_city.synthesized_specs.valid,
+            "Titan city valid: {:?}",
+            titan_city.synthesized_specs.validation_errors
+        );
+        assert!(
+            titan_city.population_capacity_persons >= 1_500_000,
+            "Titan space city must carry >= 1.5M persons, got {}",
+            titan_city.population_capacity_persons
+        );
+
+        // Capital & Titan achieve higher straight-line cruise speed & delta_v than Small escort,
+        // while Small escort retains much higher angular agility!
+        assert!(
+            balanced_eval.cruise_speed_milli > small_escort.cruise_speed_milli
+                && balanced_eval.delta_v_milli > small_escort.delta_v_milli,
+            "Capital torch ship must beat Small escort in straight-line cruise ({} vs {}) and delta_v ({} vs {})",
+            balanced_eval.cruise_speed_milli,
+            small_escort.cruise_speed_milli,
+            balanced_eval.delta_v_milli,
+            small_escort.delta_v_milli
+        );
+        assert!(
+            titan_war.cruise_speed_milli > balanced_eval.cruise_speed_milli
+                && titan_war.delta_v_milli > balanced_eval.delta_v_milli,
+            "Titan torch ship must beat Capital in straight-line cruise ({} vs {}) and delta_v ({} vs {})",
+            titan_war.cruise_speed_milli,
+            balanced_eval.cruise_speed_milli,
+            titan_war.delta_v_milli,
+            balanced_eval.delta_v_milli
+        );
+        assert!(
+            small_escort.angular_agility_bp > balanced_eval.angular_agility_bp
+                && balanced_eval.angular_agility_bp > titan_war.angular_agility_bp,
+            "Angular agility must decrease with moment of inertia m*R^2: small={} > cap={} > titan={}",
+            small_escort.angular_agility_bp,
+            balanced_eval.angular_agility_bp,
+            titan_war.angular_agility_bp
+        );
+    }
+
+    #[test]
+    fn thermal_adjacency_trim_penalty_multicell_and_empty_corridor_penetration() {
+        // 1. Off-axis asymmetric nozzle penalty (`trim_loss_bp`)
+        let mut asym = synthesize_preset_layout(BlockChassisTier::Medium, "armed_star_liner");
+        // Remove Starboard stern nozzle (#8), leaving only Port stern nozzle (#6)!
+        asym.blocks.retain(|b| b.anchor_cell != 8);
+        let asym_eval = evaluate_macro_block_layout(None, &asym);
+        assert!(
+            asym_eval.trim_loss_bp >= 2_500 && asym_eval.trim_note_zh.is_some(),
+            "Asymmetric port-only stern nozzle must incur trim_loss_bp, got {}",
+            asym_eval.trim_loss_bp
+        );
+
+        // 2. Direct Reactor -> Habitat heat discomfort vs buffered waste-heat district heating
+        let mut hot_liner = synthesize_preset_layout(BlockChassisTier::Medium, "armed_star_liner");
+        // In armed_star_liner: #7 is FusionReactorCore, #4 is FieldHospitalBioLab (buffer!), #3 & #5 are CivilianHabitatCity.
+        let buffered_eval = evaluate_macro_block_layout(None, &hot_liner);
+        assert!(
+            buffered_eval
+                .adjacency_links
+                .iter()
+                .any(|l| l.kind == AdjacencyLinkKind::WasteHeatDistrictHeating),
+            "Hospital buffer between Reactor #7 and Habitat #3/#5 must trigger WasteHeatDistrictHeating"
+        );
+        // Replace #4 buffer with CivilianHabitatCity directly touching Reactor #7!
+        if let Some(b4) = hot_liner.blocks.iter_mut().find(|b| b.anchor_cell == 4) {
+            b4.fitout = Some(FitOutKind::CivilianHabitatCity);
+        }
+        let hot_eval = evaluate_macro_block_layout(None, &hot_liner);
+        assert!(
+            hot_eval
+                .adjacency_links
+                .iter()
+                .any(|l| l.kind == AdjacencyLinkKind::HabitatHeatDiscomfort && l.cookoff_warning),
+            "Reactor directly adjacent to CivilianHabitatCity must emit HabitatHeatDiscomfort + cookoff warning"
+        );
+
+        // 3. Placement rule enforcement: ExteriorApertureBay in enclosed core (#4 on Medium 3x3) must fail validation
+        let mut bad_aperture = synthesize_preset_layout(BlockChassisTier::Medium, "armed_star_liner");
+        if let Some(b4) = bad_aperture.blocks.iter_mut().find(|b| b.anchor_cell == 4) {
+            b4.shell = HullShellKind::ExteriorApertureBay;
+            b4.fitout = Some(FitOutKind::PointDefenseArray);
+        }
+        let bad_eval = evaluate_macro_block_layout(None, &bad_aperture);
+        assert!(!bad_eval.synthesized_specs.valid);
+
+        // 4. Empty bow corridor allows shots to penetrate straight into interior spine!
+        let mut open_bow = synthesize_preset_layout(BlockChassisTier::Medium, "armed_star_liner");
+        open_bow.blocks.retain(|b| b.anchor_cell != 1); // Leave bow-spine #1 as empty corridor!
+        let open_bow_eval = evaluate_macro_block_layout(None, &open_bow);
+        assert!(open_bow_eval.empty_corridor_cells.contains(&1));
+        assert!(
+            open_bow_eval
+                .frontline_battle_sim
+                .highlights
+                .iter()
+                .any(|h| h.contains("留空骨架走廊")),
+            "Empty bow cell must trigger unattenuated skeleton-corridor penetration highlight"
+        );
+    }
+}

@@ -2370,6 +2370,9 @@ mod tests {
                 },
                 built_count: 0,
                 created_day: 0,
+                // --- [lego-ship-architect] ---
+                block_layout: None,
+                block_eval: None,
             },
         );
 

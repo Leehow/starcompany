@@ -1293,6 +1293,22 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
                 i(bp, "/built_count"),
                 f(bp, "/estimated_cost"),
             ));
+            // --- [lego-ship-architect] ---
+            if let Some(ev) = bp.get("block_eval").filter(|v| v.is_object()) {
+                out.push_str(&format!(
+                    "      [LEGO {} · {}] pop={} stress_max={} hop={}d/{}hops agility={} quotes=[navy:{:.0} merch:{:.0} voy:{:.0}]\n",
+                    s(ev, "/chassis"),
+                    s(ev, "/dynamic_class_name"),
+                    i(ev, "/population_capacity_persons"),
+                    fmt_bp(i(ev, "/structural/max_edge_util_bp")),
+                    i(ev, "/single_hop_days"),
+                    i(ev, "/max_full_load_hops"),
+                    fmt_bp(i(ev, "/angular_agility_bp")),
+                    f(ev, "/customer_quotes/navy_quote/willingness_to_pay"),
+                    f(ev, "/customer_quotes/merchant_quote/willingness_to_pay"),
+                    f(ev, "/customer_quotes/voyager_quote/willingness_to_pay"),
+                ));
+            }
         }
     }
 }
@@ -1337,6 +1353,18 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                 sh.get("assigned_concession_id").and_then(Value::as_str).unwrap_or("-"),
                 orig_tag,
             ));
+            // --- [lego-ship-architect] ---
+            if let Some(ev) = sh.get("block_eval").filter(|v| v.is_object()) {
+                out.push_str(&format!(
+                    "      [LEGO {} · {}] pop={} ammo_rep={} comm_port={:.0} | refit_ship_interior_fit_out ship_id={} cell_fitouts={{...}}\n",
+                    s(ev, "/chassis"),
+                    s(ev, "/dynamic_class_name"),
+                    i(ev, "/population_capacity_persons"),
+                    fmt_bp(i(ev, "/underway_ammo_repair_bp")),
+                    f(ev, "/commercial_income_per_port_milli") / 1000.0,
+                    s(sh, "/id"),
+                ));
+            }
         }
     }
     if let Some(convoys) = corp.get("convoys").and_then(Value::as_array) {

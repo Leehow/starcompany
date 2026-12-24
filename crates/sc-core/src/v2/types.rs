@@ -1517,7 +1517,7 @@ pub struct HullSlotDefV2 {
 }
 
 /// Pure-integer engineering stats frozen at `SaveBlueprint` (zero `f64` in combat/procurement!).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenShipSpecs {
     pub hull_class: HullClass,
     pub dry_mass_milli: i64,
@@ -1678,6 +1678,11 @@ pub struct BlueprintV2 {
     pub specs: FrozenShipSpecs,
     pub built_count: u32,
     pub created_day: u64,
+    // --- [lego-ship-architect] ---
+    #[serde(default)]
+    pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
+    #[serde(default)]
+    pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3501,6 +3506,17 @@ pub enum SeatCommand {
         #[serde(default)]
         claim_reward: bool,
     },
+    // --- [lego-ship-architect] ---
+    DesignMacroBlockBlueprint {
+        name: String,
+        layout: crate::v2::ship_blocks::MacroBlockLayout,
+        #[serde(default)]
+        blueprint_id: Option<BlueprintId>,
+    },
+    RefitShipInteriorFitOut {
+        ship_id: String,
+        cell_fitouts: BTreeMap<u8, crate::v2::ship_blocks::FitOutKind>,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3611,7 +3627,10 @@ impl SeatCommand {
             | SeatCommand::SetSmugglingPosture { .. }
             | SeatCommand::IssueCorpBond { .. }
             | SeatCommand::RepayCorpBond { .. }
-            | SeatCommand::UpdateCorpTutorial { .. } => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::UpdateCorpTutorial { .. }
+            // --- [lego-ship-architect] ---
+            | SeatCommand::DesignMacroBlockBlueprint { .. }
+            | SeatCommand::RefitShipInteriorFitOut { .. } => matches!(seat, Seat::Corp { .. }),
 
             SeatCommand::AcceptOffer { .. } | SeatCommand::BankAction { .. } | SeatCommand::ProposeCharter { .. } | SeatCommand::RespondCharterProposal { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
@@ -3716,6 +3735,9 @@ impl SeatCommand {
             SeatCommand::IssueCorpBond { .. } => "issue_corp_bond",
             SeatCommand::RepayCorpBond { .. } => "repay_corp_bond",
             SeatCommand::UpdateCorpTutorial { .. } => "update_corp_tutorial",
+            // --- [lego-ship-architect] ---
+            SeatCommand::DesignMacroBlockBlueprint { .. } => "design_macro_block_blueprint",
+            SeatCommand::RefitShipInteriorFitOut { .. } => "refit_ship_interior_fit_out",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4268,6 +4290,20 @@ impl SeatCommand {
                   f("claim_reward", "bool", false, "领取 +400 毕业奖励"),
               ],
               r#"{"type":"update_corp_tutorial","active":false,"skipped":true,"claim_reward":false}"#),
+            // --- [lego-ship-architect] ---
+            c("design_macro_block_blueprint", "corp", "blueprints", "按积木「毛坯承力结构层 HullShell × 后期内部装修层 FitOut」设计或更新通用舰船蓝图（6/9/12/16 格立体剖面 + 四重物理承力校验 + 3 秒微缩场景自动冠名估价）",
+              vec![
+                  f("name", "string", true, "蓝图型号名称"),
+                  f("layout", "object(MacroBlockLayout)", true, "双层大积木布局（含 chassis=small|medium|capital|titan, blocks, reinforce_steel_girders, keel_material, material_family, process_id）"),
+                  f("blueprint_id", "string", false, "可选更新已有未量产蓝图 ID（留空则新建蓝图）"),
+              ],
+              r#"{"type":"design_macro_block_blueprint","name":"远洋天商号","layout":{"chassis":"small","blocks":[{"anchor_cell":0,"span_rows":1,"span_cols":1,"shell":"open_mega_bay","fitout":"bulk_cargo_racks"},{"anchor_cell":1,"span_rows":1,"span_cols":1,"shell":"armored_citadel_vault","fitout":"armored_command_bridge"},{"anchor_cell":2,"span_rows":1,"span_cols":1,"shell":"exterior_aperture_bay","fitout":"point_defense_array"},{"anchor_cell":3,"span_rows":1,"span_cols":1,"shell":"exterior_aperture_bay","fitout":"thermal_radiator_wing"},{"anchor_cell":4,"span_rows":1,"span_cols":1,"shell":"stern_nozzle_bay","fitout":"magnetic_torch_engine"},{"anchor_cell":5,"span_rows":1,"span_cols":1,"shell":"armored_citadel_vault","fitout":"fusion_reactor_core"}],"reinforce_steel_girders":false,"keel_material":"standard_steel","material_family":"superalloy","process_id":"proc_standard"},"blueprint_id":null}"#),
+            c("refit_ship_interior_fit_out", "corp", "shipyard", "对在港积木架构舰船执行快速内部重装修（不拆毛坯骨架，仅耗 5%–15% 造价与工时即可将商业街改军火工厂+突击艇机库）",
+              vec![
+                  f("ship_id", "string", true, "停泊星港的积木舰船 ID"),
+                  f("cell_fitouts", "map<u8,FitOutKind>", true, "舱格编号 -> 新内部装修用途包映射"),
+              ],
+              r#"{"type":"refit_ship_interior_fit_out","ship_id":"shp_1","cell_fitouts":{"3":"assault_shuttle_hangar","4":"shipboard_arms_factory"}}"#),
 
             // --- Shared Bilateral Charter ---
             c("accept_offer","shared","fiscal","确认证券大厅方案",vec![f("quote","string",true,"fiscal.exchange.choices 中的报价编号")],r#"{"type":"accept_offer","quote":"q001"}"#),
@@ -4718,6 +4754,22 @@ mod schema_tests {
                 active: Some(false),
                 skipped: Some(true),
                 claim_reward: false,
+            },
+            // --- [lego-ship-architect] ---
+            SeatCommand::DesignMacroBlockBlueprint {
+                name: "远洋天商号".into(),
+                layout: crate::v2::ship_blocks::synthesize_preset_layout(
+                    crate::v2::ship_blocks::BlockChassisTier::Small,
+                    "armed_merchantman",
+                ),
+                blueprint_id: None,
+            },
+            SeatCommand::RefitShipInteriorFitOut {
+                ship_id: "shp_1".into(),
+                cell_fitouts: BTreeMap::from([(
+                    3u8,
+                    crate::v2::ship_blocks::FitOutKind::AssaultShuttleHangar,
+                )]),
             },
             SeatCommand::ProposeCharter {
                 corp_tax_bp: 2000,

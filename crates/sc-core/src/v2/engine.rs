@@ -350,6 +350,9 @@ pub fn new_world_v2(
                 specs,
                 built_count: 0,
                 created_day: 0,
+                // --- [lego-ship-architect] ---
+                block_layout: None,
+                block_eval: None,
             },
         );
     }
@@ -1202,6 +1205,9 @@ fn dispatch_command_inner(
                 specs,
                 built_count: 0,
                 created_day: world.clock.day,
+                // --- [lego-ship-architect] ---
+                block_layout: None,
+                block_eval: None,
             };
             let corp = world
                 .corps
@@ -1517,6 +1523,33 @@ fn dispatch_command_inner(
         (Seat::Corp { corp_id }, SeatCommand::RepayCorpBond { amount }) => {
             corp_logistics::repay_corp_bond(world, corp_id, *amount)
         }
+        // --- [lego-ship-architect] ---
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::DesignMacroBlockBlueprint {
+                name,
+                layout,
+                blueprint_id,
+            },
+        ) => crate::v2::ship_blocks::design_macro_block_blueprint(
+            world,
+            corp_id,
+            name.clone(),
+            layout.clone(),
+            blueprint_id.clone(),
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::RefitShipInteriorFitOut {
+                ship_id,
+                cell_fitouts,
+            },
+        ) => crate::v2::ship_blocks::refit_ship_interior_fitout(
+            world,
+            corp_id,
+            ship_id,
+            cell_fitouts,
+        ),
         (
             Seat::Corp { corp_id },
             SeatCommand::UpdateCorpTutorial {

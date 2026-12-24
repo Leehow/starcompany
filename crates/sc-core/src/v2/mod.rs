@@ -35,6 +35,8 @@ pub mod military;
 pub mod planet_surface;
 pub mod planetary;
 pub mod projection;
+// --- [lego-ship-architect] ---
+pub mod ship_blocks;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

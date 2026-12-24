@@ -278,6 +278,9 @@ pub fn migrate_corp_v23(corp: &mut CorpState, rng_secret: &str) {
                 specs,
                 built_count: 0,
                 created_day: 0,
+                // --- [lego-ship-architect] ---
+                block_layout: None,
+                block_eval: None,
             });
     }
 }
@@ -1664,6 +1667,9 @@ pub fn clone_blueprint_block(
             specs,
             built_count: 0,
             created_day: now_day,
+            // --- [lego-ship-architect] ---
+            block_layout: src_bp.block_layout.clone(),
+            block_eval: src_bp.block_eval.clone(),
         },
     );
 
@@ -2584,6 +2590,9 @@ fn accept_house_order(
                         specs,
                         built_count: 0,
                         created_day: world.clock.day,
+                        // --- [lego-ship-architect] ---
+                        block_layout: None,
+                        block_eval: None,
                     },
                 );
             }
