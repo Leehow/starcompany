@@ -320,7 +320,7 @@ pub fn maybe_emit_survey_ship_offer(
             id: offer_id,
             polity_id: polity_id.to_string(),
             agency_name: agency_name.clone(),
-            hull_class: HullClass::Corvette,
+            hull_class: HullClass::Survey,
             min_capability_bp: 11_000,
             reward_trade,
             expires_day,
@@ -725,7 +725,7 @@ pub fn respond_survey_ship_order(
         if bp.hull_class != offer.hull_class
             && !matches!(
                 bp.hull_class,
-                HullClass::Corvette | HullClass::Freighter | HullClass::Mining
+                HullClass::Survey | HullClass::Corvette | HullClass::Freighter | HullClass::Mining
             )
         {
             return Err(CoreError::InvalidAction(format!(
@@ -751,7 +751,10 @@ pub fn respond_survey_ship_order(
                         .filter(|b| {
                             matches!(
                                 b.hull_class,
-                                HullClass::Corvette | HullClass::Freighter | HullClass::Mining
+                                HullClass::Survey
+                                    | HullClass::Corvette
+                                    | HullClass::Freighter
+                                    | HullClass::Mining
                             ) && b.specs.valid
                         })
                         .min_by(|a, b| {
@@ -767,17 +770,16 @@ pub fn respond_survey_ship_order(
         if let Some(found_bp) = existing {
             found_bp
         } else {
-            let slots = corp_industry::synthesize_slots_for_hull(
+            let slots = corp_industry::synthesize_slots_for_role(
                 world.corps.get(corp_id),
-                offer.hull_class,
-                0,
-                false,
+                HullClass::Survey,
+                "survey_scout",
             );
             let specs = corp_industry::evaluate_modular_blueprint_specs(
                 world.corps.get(corp_id),
-                offer.hull_class,
+                HullClass::Survey,
                 &slots,
-                "proc_standard",
+                "proc_budget_cast",
             );
             let bid = world.ids.alloc("bp");
             if let Some(c) = world.corps.get_mut(corp_id) {
@@ -786,13 +788,13 @@ pub fn respond_survey_ship_order(
                     BlueprintV2 {
                         id: bid.clone(),
                         owner_corp: corp_id.to_string(),
-                        name: format!("深空测绘定制 {:?} 标准型", offer.hull_class),
-                        hull_class: offer.hull_class,
+                        name: "微光级深空探测艇".to_string(),
+                        hull_class: HullClass::Survey,
                         thruster_tier: 1,
                         armor_tier: 1,
-                        weapon_tier: 1,
+                        weapon_tier: 0,
                         automation_tier: 0,
-                        process_id: "proc_standard".to_string(),
+                        process_id: "proc_budget_cast".to_string(),
                         slots,
                         parent_blueprint_id: None,
                         block_number: 1,
@@ -805,7 +807,7 @@ pub fn respond_survey_ship_order(
                     },
                 );
             }
-            (bid, offer.hull_class)
+            (bid, HullClass::Survey)
         }
     };
 
@@ -1052,6 +1054,29 @@ mod tests {
         let init_agency = &world.survey_agencies[&pid];
         assert_eq!(init_agency.ships.len(), 1);
         assert_eq!(init_agency.crew_skill_bp, 10_000);
+
+        // Corp boots with a low-cost starter Survey Scout blueprint (`bp_survey_mk1`)
+        // that is physics-valid, strictly cheaper than min Survey Agency offer (320 Cr), and >= 110% capability!
+        let starter_survey_bp = world.corps[&cid]
+            .blueprints
+            .get("bp_survey_mk1")
+            .expect("starter corp must have bp_survey_mk1 cheap survey boat blueprint");
+        assert_eq!(starter_survey_bp.hull_class, HullClass::Survey);
+        assert!(
+            starter_survey_bp.specs.valid,
+            "bp_survey_mk1 must pass all physics checks: {:?}",
+            starter_survey_bp.specs.validation_errors
+        );
+        assert!(
+            starter_survey_bp.specs.estimated_cost < Milli::from_int(SURVEY_SHIP_MIN_PRICE_TRADE),
+            "bp_survey_mk1 estimated_cost ({:?}) must be below min offer ({SURVEY_SHIP_MIN_PRICE_TRADE} Cr) so Corp turns a profit!",
+            starter_survey_bp.specs.estimated_cost
+        );
+        let starter_cap = compute_blueprint_survey_capability_bp(&starter_survey_bp.specs);
+        assert!(
+            starter_cap >= 11_000,
+            "bp_survey_mk1 capability ({starter_cap} bp) must meet min_capability_bp (11000)"
+        );
 
         let cap_sys = world.polities[&pid].capital_system_id.clone();
         let frontier_neighbors: Vec<String> = world.galaxy.systems[&cap_sys]

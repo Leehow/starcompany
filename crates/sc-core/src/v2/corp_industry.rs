@@ -240,6 +240,43 @@ pub fn migrate_corp_v23(corp: &mut CorpState, rng_secret: &str) {
         }
     }
     sync_legacy_shipyard_bays(corp);
+
+    // Ensure every Corp (including restored rooms) carries the starter low-cost Survey Scout blueprint!
+    if !corp
+        .blueprints
+        .values()
+        .any(|b| b.hull_class == HullClass::Survey && b.specs.valid)
+    {
+        let slots = synthesize_slots_for_role(Some(corp), HullClass::Survey, "survey_scout");
+        let specs = evaluate_modular_blueprint_specs(
+            Some(corp),
+            HullClass::Survey,
+            &slots,
+            "proc_budget_cast",
+        );
+        corp.blueprints
+            .entry("bp_survey_mk1".to_string())
+            .or_insert_with(|| BlueprintV2 {
+                id: "bp_survey_mk1".to_string(),
+                owner_corp: corp.id.clone(),
+                name: "微光级深空探测艇".to_string(),
+                hull_class: HullClass::Survey,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 0,
+                automation_tier: 0,
+                process_id: "proc_budget_cast".to_string(),
+                slots,
+                parent_blueprint_id: None,
+                block_number: 1,
+                prototype_tested: true,
+                maturity_bp: 1_000,
+                patent_id: None,
+                specs,
+                built_count: 0,
+                created_day: 0,
+            });
+    }
 }
 
 /// Authoritative 2D modular slot topology for all 7 V2 hull classes (`hull_shell / stern / internal / exterior / hardpoint`).
@@ -336,6 +373,14 @@ pub fn hull_slot_layout(hull_class: HullClass) -> Vec<HullSlotDefV2> {
             s("ext_1", "exterior", "左舷维生散热翼", 142, 34),
             s("ext_2", "exterior", "右舷辐射防护甲", 142, 118),
         ],
+        HullClass::Survey => vec![
+            s("shell_1", "hull_shell", "轻量化深空测绘壳", 148, 28),
+            s("stern_1", "stern", "远航轻型推进尾舱", 56, 75),
+            s("core_1", "internal", "紧凑型供能反应堆", 118, 75),
+            s("bridge_1", "internal", "深空测绘传感舰桥", 214, 75),
+            s("util_1", "internal", "增程燃料/探测舱", 162, 100),
+            s("ext_1", "exterior", "外壁热控散热翼", 154, 48),
+        ],
     }
 }
 
@@ -355,6 +400,7 @@ fn hull_frame_constants(hull_class: HullClass) -> (i64, i64, i64, i64, i64, u32,
         HullClass::Mining => (180_000, 740_000, 135_000, 180_000, 18_000, 230, 11_500),
         HullClass::Freighter => (250_000, 1_260_000, 210_000, 220_000, 20_000, 260, 13_500),
         HullClass::Colony => (520_000, 1_980_000, 410_000, 390_000, 28_000, 1_120, 22_000),
+        HullClass::Survey => (48_000, 360_000, 72_000, 90_000, 10_000, 110, 5_000),
     }
 }
 
@@ -453,6 +499,15 @@ pub fn synthesize_slots_for_role(
                 "railgun", "comp_gen0_railgun",
                 "crew_habitat", "comp_gen0_crew_hab",
             ),
+            "survey_scout" => (
+                "nanoweave_frame", "comp_gen0_shell_nanoweave",
+                "ion_cruiser", "comp_gen0_ion_thruster",
+                "fission_pile", "comp_gen0_reactor",
+                "droplet_fin", "comp_gen0_radiator",
+                "manual_cic", "comp_gen0_avionics",
+                "point_defense", "comp_gen0_pd",
+                "fuel_bunker", "comp_gen0_fuel",
+            ),
             _ => (
                 "composite_ceramic", "comp_gen0_shell_ceramic",
                 "plasma_pinch", "comp_gen0_thruster",
@@ -488,7 +543,9 @@ pub fn synthesize_slots_for_role(
     for slot in layout {
         let comp_id = match slot.zone.as_str() {
             "hull_shell" => {
-                if matches!(hull_class, HullClass::Freighter | HullClass::Mining) && role == "balanced" {
+                if matches!(hull_class, HullClass::Freighter | HullClass::Mining | HullClass::Survey)
+                    && role == "balanced"
+                {
                     pick_certified_subtype(sci, ComponentCategory::HullShell, "nanoweave_frame", "comp_gen0_shell_nanoweave")
                 } else {
                     shell_id.clone()
@@ -673,6 +730,7 @@ pub fn evaluate_modular_blueprint_specs(
     let mut doctrine_counts: BTreeMap<String, u32> = BTreeMap::new();
 
     let slot_scale_bp: i64 = match hull_class {
+        HullClass::Survey => 5_500,
         HullClass::Corvette | HullClass::Mining => 10_000,
         HullClass::Freighter => 12_000,
         HullClass::Destroyer | HullClass::Colony => 15_000,
@@ -917,6 +975,7 @@ pub fn evaluate_modular_blueprint_specs(
     // Evasion derives from hull size agility + real acceleration + shell/radiator signature modifiers
     let hull_base_evasion: i32 = match hull_class {
         HullClass::Corvette => 2_200,
+        HullClass::Survey => 1_800,
         HullClass::Destroyer => 1_300,
         HullClass::Cruiser => 650,
         HullClass::Battleship => 250,

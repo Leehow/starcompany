@@ -321,6 +321,7 @@ pub fn new_world_v2(
         ("bp_colony_mk1", "启明级殖民工程船", HullClass::Colony, "balanced", 0, "proc_standard"),
         ("bp_freighter_mk1", "星河级重载物流货船", HullClass::Freighter, "balanced", 0, "proc_standard"),
         ("bp_mining_mk1", "深掘级激光采矿船", HullClass::Mining, "balanced", 0, "proc_standard"),
+        ("bp_survey_mk1", "微光级深空探测艇", HullClass::Survey, "survey_scout", 0, "proc_budget_cast"),
     ] {
         let slots = corp_industry::synthesize_slots_for_role(None, hc, role);
         let specs = corp_industry::evaluate_modular_blueprint_specs(None, hc, &slots, proc_id);

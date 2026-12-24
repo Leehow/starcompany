@@ -98,6 +98,9 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         HullClass::Colony => (
             1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 64u32, 1_250u32, 70, 50, 20, 35,
         ),
+        HullClass::Survey => (
+            340, 10_000, 6_000, 6_000, 90_000, 6_500, 2_000, 8u32, 160u32, 14, 10, 4, 8,
+        ),
     };
 
     let eff_armor = base_armor.max(spec.min_armor_milli);

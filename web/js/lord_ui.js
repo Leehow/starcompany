@@ -153,6 +153,7 @@ const HULL_META = {
   mining: { label: '采矿船 (Mining)', cmd: 1, screen: false, cap: false },
   freighter: { label: '货船 (Freighter)', cmd: 1, screen: false, cap: false },
   colony: { label: '殖民船 (Colony)', cmd: 1, screen: false, cap: false },
+  survey: { label: '探测艇 (Survey)', cmd: 1, screen: false, cap: false },
 };
 
 const DOCTRINE_LABELS = {

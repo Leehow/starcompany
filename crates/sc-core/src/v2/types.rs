@@ -1373,6 +1373,7 @@ pub enum HullClass {
     Mining,
     Freighter,
     Colony,
+    Survey,
 }
 
 impl HullClass {
@@ -1382,7 +1383,7 @@ impl HullClass {
             HullClass::Destroyer => 2,
             HullClass::Cruiser => 4,
             HullClass::Battleship => 8,
-            HullClass::Mining | HullClass::Freighter | HullClass::Colony => 1,
+            HullClass::Mining | HullClass::Freighter | HullClass::Colony | HullClass::Survey => 1,
         }
     }
 
@@ -1402,6 +1403,7 @@ impl HullClass {
             HullClass::Battleship => 450,
             HullClass::Mining | HullClass::Freighter => 20,
             HullClass::Colony => 50,
+            HullClass::Survey => 8,
         }
     }
 
@@ -1424,7 +1426,9 @@ impl YardScale {
 
     pub fn for_hull(hull: HullClass) -> Self {
         match hull {
-            HullClass::Corvette | HullClass::Mining | HullClass::Freighter => YardScale::Small,
+            HullClass::Corvette | HullClass::Mining | HullClass::Freighter | HullClass::Survey => {
+                YardScale::Small
+            }
             HullClass::Destroyer | HullClass::Colony | HullClass::Cruiser => YardScale::Medium,
             HullClass::Battleship => YardScale::Capital,
         }

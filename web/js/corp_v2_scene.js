@@ -34,6 +34,7 @@ const HULL_PATHS = {
   mining: 'M -70,-16 L -20,-22 L 52,-20 L 74,-11 L 74,11 L 52,20 L -20,22 L -70,16 L -60,0 Z',
   freighter: 'M -82,-18 L -30,-24 L 60,-23 L 84,-11 L 84,11 L 60,23 L -30,24 L -82,18 L -70,0 Z',
   colony: 'M -84,-17 L -32,-27 L 54,-25 L 88,-7 L 96,0 L 88,7 L 54,25 L -32,27 L -84,17 L -72,0 Z',
+  survey: 'M -64,-10 L -28,-17 L 34,-14 L 74,-5 L 86,0 L 74,5 L 34,14 L -28,17 L -64,10 L -54,0 Z',
 };
 
 export function mountCorpDrydockScene(hostEl, { onUpgradeWorkshop } = {}) {

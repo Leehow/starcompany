@@ -191,6 +191,7 @@ export const HULL_META = {
   mining: { label: '采矿船 Mining', short: '采矿船', role: '特许矿区驻采增产', scale: 'small' },
   freighter: { label: '货船 Freighter', short: '货船', role: '跨星系实体物流', scale: 'small' },
   colony: { label: '殖民船 Colony', short: '殖民船', role: '皇家拓荒建城提速', scale: 'medium' },
+  survey: { label: '探测艇 Survey', short: '探测艇', role: '廉价高速深空测绘', scale: 'small' },
 };
 
 export const PROCESS_META = [
@@ -371,6 +372,7 @@ export function renderInteractiveHullCadSvg({
     mining: 'M 36,44 L 118,34 L 236,38 L 274,54 L 274,96 L 236,112 L 118,116 L 36,106 L 50,75 Z',
     freighter: 'M 28,40 L 102,30 L 252,32 L 288,54 L 288,96 L 252,118 L 102,120 L 28,110 L 42,75 Z',
     colony: 'M 26,44 L 96,24 L 232,26 L 294,58 L 304,75 L 294,92 L 232,124 L 96,126 L 26,106 L 40,75 Z',
+    survey: 'M 42,58 L 96,42 L 210,48 L 284,68 L 306,75 L 284,82 L 210,102 L 96,108 L 42,92 L 56,75 Z',
   };
   const zoneColors = {
     stern: '#f59e0b',

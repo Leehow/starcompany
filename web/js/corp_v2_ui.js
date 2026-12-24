@@ -1815,17 +1815,24 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           <div class="v2-card-title"><span>🔭 星海勘探公司 · 新探测船采购单 (${ctx.surveyShipOrders.length} 份 · 25%定金入坞)</span></div>
           <div class="v2-col">
             ${ctx.surveyShipOrders.map((o) => {
-              const exactBps = ctx.blueprints.filter((b) => b.hull_class === o.hull_class);
-              const validSmallBps = exactBps.length > 0
-                ? exactBps
-                : ctx.blueprints.filter((b) => (b.yard_scale || HULL_META[b.hull_class]?.scale) === 'small');
+              const smallCandidates = ctx.blueprints
+                .filter((b) => (b.yard_scale || HULL_META[b.hull_class]?.scale) === 'small' && b.valid !== false)
+                .sort((a, b) => {
+                  const aExact = a.hull_class === o.hull_class ? 0 : 1;
+                  const bExact = b.hull_class === o.hull_class ? 0 : 1;
+                  if (aExact !== bExact) return aExact - bExact;
+                  return num(a.estimated_cost, 999999) - num(b.estimated_cost, 999999);
+                });
+              const validSmallBps = smallCandidates;
               const savedBpId = surveyOrderBpDrafts.get(o.id);
               const selectedBpId = validSmallBps.some((b) => b.id === savedBpId) ? savedBpId : (validSmallBps[0]?.id || '');
               const daysLeft = Math.max(0, num(o.expires_day, ctx.day) - ctx.day);
               const minCapText = `${(num(o.min_capability_bp, 10000) / 10000).toFixed(2)}x`;
-              const hullText = o.hull_class === 'corvette'
-                ? 'Corvette 小型探测艇'
-                : `${hullLabel(o.hull_class)} · 小型探测艇`;
+              const hullText = o.hull_class === 'survey'
+                ? 'Survey 廉价探测艇'
+                : o.hull_class === 'corvette'
+                  ? 'Corvette 小型探测艇'
+                  : `${hullLabel(o.hull_class)} · 小型探测艇`;
               return `
                 <div class="v2-bay-card" style="border-color:rgba(56,189,248,0.38)">
                   <div class="v2-between">

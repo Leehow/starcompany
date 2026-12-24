@@ -3295,6 +3295,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 ("mining", HullClass::Mining),
                 ("freighter", HullClass::Freighter),
                 ("colony", HullClass::Colony),
+                ("survey", HullClass::Survey),
             ] {
                 hull_layouts.insert(k.to_string(), hull_slot_layout(hc));
             }
