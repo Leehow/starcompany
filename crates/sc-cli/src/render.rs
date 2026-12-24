@@ -784,6 +784,42 @@ fn render_court(out: &mut String, view: &Value) {
             ));
         }
     }
+    // --- [phase2-voyager-nomads] Chartered Voyager Houses & Imperial Voyage Charters ---
+    if let Some(vb) = view.pointer("/governance/voyager_book").filter(|v| v.is_object()) {
+        let charters = vb.get("charters").and_then(Value::as_array);
+        let cands = vb.get("eligible_candidates").and_then(Value::as_array);
+        out.push_str(&format!(
+            "  [特许远洋行商世家 / 星海行商皇状] capital_ark_unlocked={} berths={}/{} est_ark={:.1} Cr | charters={} eligible={}\n",
+            b(vb, "/capital_ark_unlocked"),
+            i(vb, "/capital_berths_free"),
+            i(vb, "/capital_berths_total"),
+            f(vb, "/estimated_capital_ark_price"),
+            charters.map_or(0, Vec::len),
+            cands.map_or(0, Vec::len),
+        ));
+        if let Some(arr) = charters {
+            for ch in arr {
+                out.push_str(&format!(
+                    "    {} ({}) stage={}({}) due={} fee_paid={:.1} flagship={}({}p) sys={}->{}({}d) trib_paid={:.1} loss_carry={:.1} note=\"{}\"\n",
+                    s(ch, "/house_id"),
+                    s(ch, "/house_name"),
+                    s(ch, "/stage_kind"),
+                    s(ch, "/stage_label"),
+                    fmt_bp(i(ch, "/voyage_due_bp")),
+                    f(ch, "/charter_fee_paid"),
+                    s(ch, "/flagship_name"),
+                    i(ch, "/embarked_persons"),
+                    s(ch, "/current_system_name"),
+                    s(ch, "/dest_system_name"),
+                    i(ch, "/travel_days_left"),
+                    f(ch, "/cumulative_tribute_paid"),
+                    f(ch, "/loss_carry"),
+                    s(ch, "/last_status_note"),
+                ));
+            }
+        }
+        out.push_str("    cmd: review_voyage_charter house_id=<id> approve=<true|false> voyage_due_bp=<1500..5500>\n");
+    }
 }
 
 fn render_markets(out: &mut String, view: &Value) {
@@ -1172,6 +1208,55 @@ fn render_contracts(out: &mut String, view: &Value) {
                     i(r, "/progress_pct"),
                     i(r, "/completed_labor"),
                     i(r, "/total_labor"),
+                ));
+            }
+        }
+    }
+    // --- [phase2-voyager-nomads] Voyager & Nomad Capital Ark Commissions ---
+    if let Some(vb) = view.pointer("/governance/voyager_book").filter(|v| v.is_object()) {
+        let comms = vb.get("open_commissions").and_then(Value::as_array);
+        let nomads = vb.get("nomad_guilds").and_then(Value::as_array);
+        out.push_str(&format!(
+            "  [远洋特许巨轮与星海自由游商船团] open_commissions={} | nomad_guilds={} | capital_berths_free={}/{}\n",
+            comms.map_or(0, Vec::len),
+            nomads.map_or(0, Vec::len),
+            i(vb, "/capital_berths_free"),
+            i(vb, "/capital_berths_total"),
+        ));
+        if let Some(carr) = comms {
+            for c in carr {
+                out.push_str(&format!(
+                    "    [COMMISSION] {} ({}) client={} price={:.1} (75% adv={:.1} + 25% ret={:.1}) scale={} left={}d\n",
+                    s(c, "/commission_id"),
+                    s(c, "/title_zh"),
+                    s(c, "/client_name"),
+                    f(c, "/offered_price"),
+                    f(c, "/advance_tranche"),
+                    f(c, "/delivery_retention"),
+                    s(c, "/yard_scale"),
+                    i(c, "/days_left"),
+                ));
+            }
+            if !carr.is_empty() {
+                out.push_str("    cmd: accept_voyager_or_nomad_commission commission_id=<id> [blueprint_id=<bp_id>]\n");
+            }
+        }
+        if let Some(narr) = nomads {
+            for g in narr {
+                out.push_str(&format!(
+                    "    [NOMAD] {} ({}) cash={:.1}/{:.0}({}%) ships={}({}p) sys={}->{}({}d) profit={:.1} dues={:.1}\n",
+                    s(g, "/guild_id"),
+                    s(g, "/name"),
+                    f(g, "/cash"),
+                    f(g, "/commission_threshold"),
+                    i(g, "/threshold_progress_pct"),
+                    i(g, "/ship_count"),
+                    i(g, "/embarked_persons"),
+                    s(g, "/current_system_name"),
+                    s(g, "/dest_system_name"),
+                    i(g, "/travel_days_left"),
+                    f(g, "/cumulative_arbitrage_profit"),
+                    f(g, "/cumulative_tariffs_and_dues_paid"),
                 ));
             }
         }

@@ -45,6 +45,8 @@ pub mod ship_pitch;
 pub mod space_city;
 // --- [phase2-patent-ecosystem] ---
 pub mod patent_ecosystem;
+// --- [phase2-voyager-nomads] ---
+pub mod voyagers;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

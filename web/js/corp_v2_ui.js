@@ -42,6 +42,11 @@ import {
   handlePatentUiSubmit,
   renderPatentExchangeHtml,
 } from './patent_exchange_ui.js';
+// --- [phase2-voyager-nomads] ---
+import {
+  handleVoyagerUiClick,
+  renderCorpVoyagerCommissionsHtml,
+} from './voyager_charter_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -1852,6 +1857,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       </div>
 
       ${renderCorpPitchNegotiationHtml(ctx.raw)}
+      ${renderCorpVoyagerCommissionsHtml(ctx.raw)}
 
       <!-- Open 72h RFQs -->
       <div class="v2-card">
@@ -3003,6 +3009,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [phase2-patent-ecosystem] ---
     if (handlePatentUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [phase2-voyager-nomads] ---
+    if (handleVoyagerUiClick(btn, stageEl, sendCmd)) {
       return;
     }
   });

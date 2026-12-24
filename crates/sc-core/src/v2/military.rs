@@ -1776,6 +1776,17 @@ fn record_ship_crew_casualties(world: &mut WorldV2, polity_id: &str, system_id: 
         .map(|s| s.planet_ids.clone())
         .unwrap_or_default();
 
+    // --- [phase2-voyager-nomads] ---
+    // Never subtract untracked fallback casualties from `assigned_ship_persons` actively backed by `ship_cohorts`!
+    let mut cohort_tracked_by_planet: BTreeMap<String, i64> = BTreeMap::new();
+    for cs in world.assets.ship_cohorts.values() {
+        for c in cs {
+            *cohort_tracked_by_planet
+                .entry(c.origin_planet.clone())
+                .or_insert(0) += c.persons;
+        }
+    }
+
     let Some(pol) = world.polities.get_mut(polity_id) else {
         return;
     };
@@ -1803,7 +1814,9 @@ fn record_ship_crew_casualties(world: &mut WorldV2, polity_id: &str, system_id: 
             break;
         }
         if let Some(pool) = pol.pop_pools.get_mut(&pid) {
-            let take = pool.assigned_ship_persons.min(rem);
+            let tracked = cohort_tracked_by_planet.get(&pid).copied().unwrap_or(0);
+            let untracked_avail = pool.assigned_ship_persons.saturating_sub(tracked);
+            let take = untracked_avail.min(rem);
             if take > 0 {
                 pool.assigned_ship_persons -= take;
                 rem -= take;
@@ -3073,7 +3086,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     } else if crew_killed > 0 {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         att_crew_loss_round += crew_killed as i64;
-                        att_untracked_crew_loss += crew_killed as i64;
+                        if matches!(ship.owner, OwnerId::Polity(_)) {
+                            att_untracked_crew_loss += crew_killed as i64;
+                        }
                     }
                     if next_hp == 0 {
                         att_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
@@ -3127,7 +3142,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     } else if crew_killed > 0 {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         def_crew_loss_round += crew_killed as i64;
-                        def_untracked_crew_loss += crew_killed as i64;
+                        if matches!(ship.owner, OwnerId::Polity(_)) {
+                            def_untracked_crew_loss += crew_killed as i64;
+                        }
                     }
                     if next_hp == 0 {
                         def_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));

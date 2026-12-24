@@ -525,6 +525,8 @@ pub fn new_world_v2(
     super::exchange::seed(&mut world)?;
     // --- [phase2-patent-ecosystem] ---
     crate::v2::patent_ecosystem::init_patent_ecosystem_genesis(&mut world)?;
+    // --- [phase2-voyager-nomads] ---
+    crate::v2::voyagers::seed_nomad_guilds_at_genesis(&mut world)?;
     // --- [phase0-clock-ledger] ---
     crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(&mut world);
     crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
@@ -634,7 +636,9 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
                         | SeatCommand::SetGovernorRetention { .. }
                         | SeatCommand::AuditPlanet { .. }
                         | SeatCommand::BuildPlanetDistrict { .. }
-                        | SeatCommand::BuildPlanetBuilding { .. } => {
+                        | SeatCommand::BuildPlanetBuilding { .. }
+                        // --- [phase2-voyager-nomads] ---
+                        | SeatCommand::ReviewVoyageCharter { .. } => {
                             world.lord_tutorial.court_action_done = true;
                         }
                         _ => {}
@@ -1131,6 +1135,33 @@ fn dispatch_command_inner(
             *counter_price,
             *overrun_share_bp,
             reason.clone(),
+        ),
+        // --- [phase2-voyager-nomads] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::ReviewVoyageCharter {
+                house_id,
+                approve,
+                voyage_due_bp,
+            },
+        ) => super::voyagers::review_voyage_charter(
+            world,
+            polity_id,
+            house_id,
+            *approve,
+            *voyage_due_bp,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::AcceptVoyagerOrNomadCommission {
+                commission_id,
+                blueprint_id,
+            },
+        ) => super::voyagers::accept_voyager_or_nomad_commission(
+            world,
+            corp_id,
+            commission_id,
+            blueprint_id.as_deref(),
         ),
 
         // =================== Corp Commands ===================
@@ -2047,6 +2078,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
 
     // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
     notes.extend(survey::tick_survey_agencies_day(world)?);
+    // --- [phase2-voyager-nomads] ---
+    notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
     let daily_ai_cmds = ai::react_daily(world);
@@ -2118,6 +2151,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(super::space_city::settle_space_city_month(world)?);
         // --- [phase2-patent-ecosystem] ---
         notes.extend(crate::v2::patent_ecosystem::settle_patent_ecosystem_month(world)?);
+        // --- [phase2-voyager-nomads] ---
+        notes.extend(super::voyagers::settle_voyagers_and_nomads_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let monthly_cmds = ai::plan_month_ai(world, ai_weights);
         for (seat, cmd) in monthly_cmds {

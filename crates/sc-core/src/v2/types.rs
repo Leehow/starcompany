@@ -1361,6 +1361,9 @@ pub struct GovernanceBook {
     pub last_revolt_month: Option<u32>,
     pub active_kickbacks: Vec<KickbackDemand>,
     pub active_house_deals: Vec<HouseDealOffer>,
+    // --- [phase2-voyager-nomads] ---
+    #[serde(default)]
+    pub voyager_book: crate::v2::voyagers::VoyagerBook,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -3654,6 +3657,17 @@ pub enum SeatCommand {
         vendor_id: String,
         embargo_foreign: bool,
     },
+    // --- [phase2-voyager-nomads] Chartered Voyager Houses & Neutral Nomad Guilds ---
+    ReviewVoyageCharter {
+        house_id: HouseId,
+        approve: bool,
+        voyage_due_bp: u16,
+    },
+    AcceptVoyagerOrNomadCommission {
+        commission_id: String,
+        #[serde(default)]
+        blueprint_id: Option<BlueprintId>,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3725,7 +3739,9 @@ impl SeatCommand {
             | SeatCommand::SetPayrollPlan { .. }
             | SeatCommand::IssueWarBond { .. }
             // --- [prototype-pitch-ai] ---
-            | SeatCommand::ReviewBlueprintPitch { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::ReviewBlueprintPitch { .. }
+            // --- [phase2-voyager-nomads] ---
+            | SeatCommand::ReviewVoyageCharter { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -3781,7 +3797,9 @@ impl SeatCommand {
             | SeatCommand::PublishPatentListing { .. }
             | SeatCommand::LicenseVendorPatent { .. }
             | SeatCommand::AcquireVendorEquity { .. }
-            | SeatCommand::ToggleVendorExportEmbargo { .. } => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::ToggleVendorExportEmbargo { .. }
+            // --- [phase2-voyager-nomads] ---
+            | SeatCommand::AcceptVoyagerOrNomadCommission { .. } => matches!(seat, Seat::Corp { .. }),
 
             SeatCommand::AcceptOffer { .. }
             | SeatCommand::BankAction { .. }
@@ -3912,6 +3930,11 @@ impl SeatCommand {
             SeatCommand::LicenseVendorPatent { .. } => "license_vendor_patent",
             SeatCommand::AcquireVendorEquity { .. } => "acquire_vendor_equity",
             SeatCommand::ToggleVendorExportEmbargo { .. } => "toggle_vendor_export_embargo",
+            // --- [phase2-voyager-nomads] ---
+            SeatCommand::ReviewVoyageCharter { .. } => "review_voyage_charter",
+            SeatCommand::AcceptVoyagerOrNomadCommission { .. } => {
+                "accept_voyager_or_nomad_commission"
+            }
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4581,6 +4604,20 @@ impl SeatCommand {
                   f("embargo_foreign", "bool", true, "true=对外国禁运封锁该物理流派, false=恢复跨国商业供货"),
               ],
               r#"{"type":"toggle_vendor_export_embargo","vendor_id":"tianshu_lattice","embargo_foreign":true}"#),
+            // --- [phase2-voyager-nomads] ---
+            c("review_voyage_charter", "lord", "court", "审批未受封首都世家的《星海行商皇状》请愿：核定未来远洋净利贡税率 (1500..=5500 bp)，核准后世家向皇室实缴反向挂钩的一次性星海皇状特许金并渐进变卖首都资产订造远洋特许巨轮",
+              vec![
+                  f("house_id", "string", true, "请愿或适格首都氏族 ID (见 state --section court)"),
+                  f("approve", "bool", true, "true=核准颁授皇状并收特许金, false=驳回请愿留驻首都"),
+                  f("voyage_due_bp", "u16(1500..5500)", true, "核定未来已实现净利皇室贡税率基点 (越低则当场缴纳的一次性星海皇状特许金越高)"),
+              ],
+              r#"{"type":"review_voyage_charter","house_id":"estate_empire_0_0","approve":true,"voyage_due_bp":2500}"#),
+            c("accept_voyager_or_nomad_commission", "corp", "contracts", "承接特许远洋行商世家或星海自由游商船团悬赏的「远洋特许巨轮」高毛利定制大单（75% 首付入账备料排产 + 25% 完工交舰托管尾款结清）",
+              vec![
+                  f("commission_id", "string", true, "远洋巨轮/游商定制悬赏单 ID (见 state --section contracts)"),
+                  f("blueprint_id", "string", false, "指定公司大型主力船壳 (Capital) 蓝图 ID（留空自动采用积木式远洋特许武装商船方舟构型）"),
+              ],
+              r#"{"type":"accept_voyager_or_nomad_commission","commission_id":"vcomm_1","blueprint_id":null}"#),
         ]
     }
 }
@@ -5144,6 +5181,16 @@ mod schema_tests {
             SeatCommand::ToggleVendorExportEmbargo {
                 vendor_id: "tianshu_lattice".into(),
                 embargo_foreign: true,
+            },
+            // --- [phase2-voyager-nomads] ---
+            SeatCommand::ReviewVoyageCharter {
+                house_id: "estate_empire_0_0".into(),
+                approve: true,
+                voyage_due_bp: 2_500,
+            },
+            SeatCommand::AcceptVoyagerOrNomadCommission {
+                commission_id: "vcomm_1".into(),
+                blueprint_id: None,
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()
