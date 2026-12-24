@@ -2332,6 +2332,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
 
         let rent=match world.governance.planets.get(&planet_id).map(|r|r.governance.clone()){
             Some(PlanetGovernance::FeudalFief{house_id,..})=>super::land::collect(world,&planet_id,&pid,&house_id)?,
+            Some(PlanetGovernance::AppointedGov{..})=>super::land::collect_to(world,&planet_id,&pid,AccountId::LocalAdmin(planet_id.clone()))?,
             _=>Milli::ZERO,
         };
         // Read post-rent operating profit and tax liabilities.
@@ -2555,7 +2556,13 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     .map(|h| (h.loyalty_bp, h.stance))
                     .unwrap_or((9_000, HouseStance::Loyal));
 
-                let stat_due = rent.mul_bp_floor(due_bp as i64);
+                let head_tax = poll.mul_bp_floor(eta).min((world.ledger.balance(&hh_acc)-city_col).max(Milli::ZERO));
+                if head_tax > Milli::ZERO {
+                    postings.push(Posting { from: hh_acc.clone(), to: local_acc.clone(), amount: head_tax,
+                        reason: format!("封地 {} 人口税", planet.name), external_kind: None });
+                }
+                let taxes = collected + head_tax;
+                let stat_due = (rent+taxes).mul_bp_floor(i64::from(due_bp));
                 let withhold_bp = if matches!(
                     stance,
                     HouseStance::Defiant | HouseStance::Ultimatum { .. } | HouseStance::Revolting
@@ -2567,25 +2574,24 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     0
                 };
                 let withheld = stat_due.mul_bp_floor(withhold_bp);
-                let tribute=stat_due-withheld;
-                let remitted=collected+tribute;
-                let r_house=rent-tribute;
-                if tribute.raw()>0{
-                    postings.push(Posting{from:AccountId::NobleHouse(house_id.clone()),to:pol_acc.clone(),amount:tribute,reason:format!("封地 {} 租金贡赋",planet.name),external_kind:None});
+                let remitted = stat_due - withheld;
+                let share = |part: Milli| Milli((i128::from(remitted.raw()) * i128::from(part.raw()) / i128::from((rent+taxes).raw().max(1))) as i64);
+                // Parcel holders share net rent only, never a share of tax receipts.
+                let tribute = share(rent);
+                let r_house = taxes + rent - remitted;
+                let house = AccountId::NobleHouse(house_id.clone());
+                if taxes > Milli::ZERO {
+                    postings.push(Posting { from: local_acc.clone(), to: house.clone(), amount: taxes,
+                        reason: format!("封地 {} 地方税入账", planet.name), external_kind: None });
                 }
-
-                if collected.raw() > 0 {
-                    postings.push(Posting {
-                        from: local_acc.clone(),
-                        to: pol_acc.clone(),
-                        amount: collected,
-                        reason: format!("封地 {} 上缴企业税与消费税", planet.name),
-                        external_kind: None,
-                    });
+                if remitted > Milli::ZERO {
+                    postings.push(Posting { from: house, to: pol_acc.clone(), amount: remitted,
+                        reason: format!("封地 {} 税租合并解缴", planet.name), external_kind: None });
                 }
                 if !postings.is_empty() {
                     world.ledger.commit_batch(postings)?;
                 }
+                world.ledger.poll.insert(planet_id.clone(),share(head_tax));
                 world.ledger.tribute.insert(planet_id.clone(),tribute);
                 for (sec, fid, paid) in actual_firm_taxes {
                     let bal = world.ledger.balance(&AccountId::DomesticFirm(fid));
@@ -2607,13 +2613,13 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     h.tax_arrears += withheld;
                 }
                 if let Some(rec) = world.governance.planets.get_mut(&planet_id) {
-                    rec.last_tax_gross = t_p;
+                    rec.last_tax_gross = t_p + poll + rent;
                     rec.last_tax_remitted = remitted;
                     rec.last_admin_cost = Milli::ZERO;
                 }
                 if let Some(p) = world.polities.get_mut(&pid) {
-                    p.last_city_consumption_tax += city_col;
-                    p.last_domestic_corp_tax += corp_col;
+                    p.last_city_consumption_tax += share(city_col);
+                    p.last_domestic_corp_tax += share(corp_col);
                     p.last_monthly_tax_revenue += remitted;
                 }
             }
@@ -2686,7 +2692,12 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         corp_col += fallback_corp;
                     }
                 }
-                let collected = city_col + corp_col;
+                let head_tax = poll.mul_bp_floor(eta).min((world.ledger.balance(&hh_acc)-city_col).max(Milli::ZERO));
+                if head_tax > Milli::ZERO {
+                    postings.push(Posting { from: hh_acc.clone(), to: local_acc.clone(), amount: head_tax,
+                        reason: format!("总督区 {} 人口税",planet.name), external_kind: None });
+                }
+                let collected = city_col + corp_col + rent + head_tax;
 
                 let s_bp = world
                     .governance
@@ -2708,15 +2719,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 let remitted = remittable - skim;
 
                 if collected.raw() > 0 {
-                    if local_retained.raw() > 0 {
-                        postings.push(Posting {
-                            from: local_acc.clone(),
-                            to: hh_acc.clone(),
-                            amount: local_retained,
-                            reason: format!("总督区 {} 地方财政留存再投入", planet.name),
-                            external_kind: None,
-                        });
-                    }
+                    // The retained balance stays in LocalAdmin across appointments.
                     if skim.raw() > 0 {
                         postings.push(Posting {
                             from: local_acc.clone(),
@@ -2736,6 +2739,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         });
                     }
                     world.ledger.commit_batch(postings)?;
+                    let share = |part: Milli| Milli((i128::from(remitted.raw()) * i128::from(part.raw()) / i128::from(collected.raw())) as i64);
+                    world.ledger.poll.insert(planet_id.clone(),share(head_tax));
                     if local_retained.raw() > 0 && ret_bp > 0 {
                         let infra_bonus = ((ret_bp * 35) / (MAX_GOV_RETENTION_BP as i64)) as u32;
                         if infra_bonus > 0 {
@@ -2765,7 +2770,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                             Milli::ZERO
                         };
                         p.last_city_consumption_tax += city_share;
-                        p.last_domestic_corp_tax += remitted - city_share;
+                        p.last_domestic_corp_tax += share(corp_col);
                     }
                 }
 
@@ -2806,7 +2811,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     gov.cumulative_skim += skim;
                 }
                 if let Some(rec) = world.governance.planets.get_mut(&planet_id) {
-                    rec.last_tax_gross = t_p;
+                    rec.last_tax_gross = t_p + poll + rent;
                     rec.last_tax_remitted = remitted;
                     rec.last_admin_cost = admin_paid + sal_paid;
                 }
@@ -2865,8 +2870,9 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
             }
         }
-        // Separate imperial levy on occupied population, after local collections.
+        // Delegated districts already split the population levy with rent and taxes.
         let poll_eff = match &rec_snapshot.governance {
+            PlanetGovernance::AppointedGov { .. } | PlanetGovernance::FeudalFief { .. } => continue,
             PlanetGovernance::Revolt { .. } => 0,
             PlanetGovernance::Vacancy { .. } => 4_000,
             PlanetGovernance::DirectRule => crate::v2::planetary::direct_rule_efficiency_bp(
@@ -2876,30 +2882,6 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 turnover_pen,
                 &world.rules_cfg,
             ),
-            PlanetGovernance::AppointedGov {
-                gov_id,
-                local_retention_bp,
-                ..
-            } => {
-                let ability_bp = world
-                    .governance
-                    .governors
-                    .get(gov_id)
-                    .map(|g| g.ability_bp)
-                    .unwrap_or(10_000);
-                let gov_eff = crate::v2::planetary::governor_efficiency_bp(
-                    rec_snapshot.effective_hops,
-                    *local_retention_bp,
-                    ability_bp,
-                    has_admin_spire,
-                    domain_stats.over_domain,
-                    turnover_pen,
-                    &world.rules_cfg,
-                );
-                let ret = (*local_retention_bp).min(MAX_GOV_RETENTION_BP) as i64;
-                (gov_eff * (10_000 - ret)) / 10_000
-            }
-            PlanetGovernance::FeudalFief { .. } => 10_000,
         };
         let levy=poll.mul_bp_floor(poll_eff).min(world.ledger.balance(&hh_acc));
         if levy.raw()>0{
@@ -3526,7 +3508,7 @@ mod tests {
     }
 
     #[test]
-    fn feudal_rent_and_imperial_taxes_are_distinct(){
+    fn feudal_taxes_and_rent_share_one_quota(){
         let (mut w,_,id,_)=make_gov_test_world();
         enfeoff_noble(&mut w,"empire_0",&id,"封地".into(),2500,Milli::ZERO).unwrap();
         w.clock.day=30;
@@ -3536,11 +3518,15 @@ mod tests {
         let t=w.ledger.tribute[&id];
         assert_eq!(rent.urban,Milli::from_int(32));
         assert_eq!(t,Milli::from_int(8));
-        assert_eq!(h.last_monthly_retention,Milli::from_int(24));
+        assert!(h.last_monthly_retention>Milli::from_int(24));
         assert_eq!(w.ledger.balance(&AccountId::NobleHouse(h.id.clone())),h.last_monthly_retention);
         assert!(w.ledger.poll[&id].raw()>0);
         let e=&w.galaxy.planets[&id].dev.economy;
-        assert_eq!(w.governance.planets[&id].last_tax_remitted,e.city_consumption_tax+e.corporate_tax_total+w.ledger.poll[&id]+t);
+        let paid=w.governance.planets[&id].last_tax_remitted;
+        let total=paid+h.last_monthly_retention;
+        assert_eq!(paid,total.mul_bp_floor(2500));
+        assert!(total>=rent.urban+rent.farm+e.city_consumption_tax+e.corporate_tax_total);
+        assert_eq!(w.ledger.balance(&AccountId::LocalAdmin(id.clone())),Milli::ZERO);
         w.ledger.verify_invariants().unwrap();
     }
 
@@ -3727,6 +3713,8 @@ mod tests {
         w.clock.day = 30;
         settle_governance_month(&mut w).unwrap();
         assert!(w.galaxy.planets[&h2_pl].infra_score_bp > infra_before);
+        assert!(w.ledger.balance(&AccountId::LocalAdmin(h2_pl.clone()))>Milli::ZERO);
+        assert!(crate::v2::planetary::assert_lord_may_manage_planet(&w,"empire_0",&h2_pl).is_err());
         w.ledger.verify_invariants().unwrap();
     }
 

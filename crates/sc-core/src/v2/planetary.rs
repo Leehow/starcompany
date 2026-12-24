@@ -677,10 +677,10 @@ pub fn assert_lord_may_manage_planet(
     if let Some(rec) = world.governance.planets.get(planet_id) {
         if matches!(
             rec.governance,
-            PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. }
+            PlanetGovernance::AppointedGov { .. } | PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. }
         ) {
             return Err(CoreError::InvalidAction(
-                "该星球已分封给世袭贵族自治，帝国不可干预贵族产业与税政；唯有军事攻克方能收回直辖"
+                "当地经营权已交由地方管理，恢复直辖后才能直接调整产业和税政"
                     .into(),
             ));
         }
@@ -998,7 +998,10 @@ pub fn invest_planet(
     if amount.raw() < 50_000 {
         return Err(CoreError::InvalidAction("拨款投资至少为 50 贸易额".into()));
     }
-    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
+    if !world.governance.planets.get(planet_id).is_some_and(|r| matches!(r.governance,PlanetGovernance::AppointedGov{..})
+        && world.galaxy.planets.get(planet_id).is_some_and(|pl|pl.owner_polity.as_deref()==Some(polity_id))) {
+        assert_lord_may_manage_planet(world, polity_id, planet_id)?;
+    }
     let p_name = world
         .galaxy
         .planets
@@ -1033,10 +1036,10 @@ pub fn invest_planet(
                 amount.raw() / 1000
             ))
         }
-        PlanetGovernance::AppointedGov { gov_id, .. } => {
+        PlanetGovernance::AppointedGov { .. } => {
             world.ledger.transfer(
                 AccountId::Polity(polity_id.to_string()),
-                AccountId::GovernorEstate(gov_id),
+                AccountId::LocalAdmin(planet_id.to_string()),
                 amount,
                 format!("皇室拨付总督建城经费 ({p_name})"),
                 None,
@@ -1045,7 +1048,7 @@ pub fn invest_planet(
                 p.last_monthly_expense += amount;
             }
             Ok(format!(
-                "已向「{p_name}」总督划拨建城经费 {}（清廉总督将用于扩建，贪腐总督可能中饱私囊！）",
+                "已向「{p_name}」总督划拨建城经费 {}（已存入辖区公账）",
                 amount.raw() / 1000
             ))
         }
@@ -1858,7 +1861,7 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             continue;
         }
         let rem_term = gov.term_end_month.saturating_sub(now_month);
-        let gov_acc = AccountId::GovernorEstate(gid.clone());
+        let gov_acc = AccountId::LocalAdmin(gov.planet_id.clone());
         let est_cash = world.ledger.balance(&gov_acc);
 
         let is_greedy_or_lame_duck =

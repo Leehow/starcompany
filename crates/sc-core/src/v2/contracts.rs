@@ -1893,7 +1893,7 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             let pol_acc = AccountId::Polity(conc.polity_id.clone());
             let mut polity_cut = royalty_paid;
 
-            if let Some(PlanetGovernance::AppointedGov { gov_id, .. }) =
+            if let Some(PlanetGovernance::AppointedGov { gov_id, local_retention_bp, .. }) =
                 gov_rec.as_ref().map(|r| &r.governance)
             {
                 let eff_hops = gov_rec.as_ref().map(|r| r.effective_hops).unwrap_or(2);
@@ -1918,8 +1918,9 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                             .clamp(600, 4_200)
                     })
                     .unwrap_or(1_200);
-                let gov_cut = royalty_paid.mul_bp_floor(s_bp);
-                polity_cut = royalty_paid - gov_cut;
+                let net = royalty_paid - royalty_paid.mul_bp_floor(i64::from(*local_retention_bp));
+                let gov_cut = net.mul_bp_floor(s_bp);
+                polity_cut = net - gov_cut;
 
                 let mut postings = vec![Posting {
                     from: holder_acc.clone(),
@@ -1950,6 +1951,14 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                 if let Some(g) = world.governance.governors.get_mut(gov_id) {
                     g.cumulative_skim += gov_cut;
                 }
+            } else if let Some(PlanetGovernance::FeudalFief {house_id,due_bp}) = gov_rec.as_ref().map(|r|&r.governance) {
+                polity_cut=royalty_paid.mul_bp_floor(i64::from(*due_bp));
+                let house=AccountId::NobleHouse(house_id.clone());
+                let mut postings=vec![Posting{from:holder_acc.clone(),to:house.clone(),amount:royalty_paid,reason:format!("矿权 {cid} 封地收入"),external_kind:None}];
+                if polity_cut>Milli::ZERO {
+                    postings.push(Posting{from:house,to:pol_acc,amount:polity_cut,reason:format!("矿权 {cid} 封地贡赋"),external_kind:None});
+                }
+                world.ledger.commit_batch(postings)?;
             } else {
                 world.ledger.commit_batch(vec![
                     Posting {

@@ -21,6 +21,10 @@ pub fn collect(
     pid: &str,
     house_id: &str,
 ) -> Result<Milli, CoreError> {
+    collect_to(world, planet_id, pid, AccountId::NobleHouse(house_id.to_owned()))
+}
+
+pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner: AccountId) -> Result<Milli, CoreError> {
     let month = world.clock.month_index();
     let old = world
         .ledger
@@ -62,7 +66,7 @@ pub fn collect(
         .min(banking::surplus(world, pid) - e.city_consumption_tax)
         .max(Milli::ZERO);
     let agri = districts(PlanetDistrictKind::Agri);
-    let owner = AccountId::NobleHouse(house_id.to_owned());
+
     let mut tx = vec![];
     if urban.raw() > 0 {
         tx.push(Posting {

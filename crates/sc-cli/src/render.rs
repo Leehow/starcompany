@@ -601,6 +601,10 @@ fn render_court(out: &mut String, view: &Value) {
             let pid = s(g, "/planet_id");
             let pgov = gov_planets
                 .and_then(|arr| arr.iter().find(|pg| s(pg, "/planet_id") == pid));
+            if let Some(pg) = pgov {
+                out.push_str(&format!("    local treasury={:.3} rent and taxes remitted={:.3}\n",
+                    f(pg, "/local_treasury"), f(pg, "/last_tax_remitted")));
+            }
             let ret_str = pgov
                 .and_then(|pg| pg.get("local_retention_bp").and_then(Value::as_i64))
                 .map(fmt_bp)

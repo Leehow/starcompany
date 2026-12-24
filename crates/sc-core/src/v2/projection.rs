@@ -484,6 +484,8 @@ pub struct ViewHouseDealOffer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPlanetGov {
+    #[serde(default)]
+    pub local_treasury: Option<Milli>,
     pub planet_id: String,
     pub mode: String,
     pub house_id: Option<String>,
@@ -2271,6 +2273,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             _ => (None, None, None, None, None, None, None, None),
         };
         gov_planets.push(ViewPlanetGov {
+            local_treasury: (can_see_lord_private && matches!(rec.governance, PlanetGovernance::AppointedGov { .. })).then(||world.ledger.balance(&AccountId::LocalAdmin(rec.planet_id.clone()))),
             planet_id: rec.planet_id.clone(),
             mode: gov_mode_str(&rec.governance).to_string(),
             house_id,

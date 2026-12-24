@@ -56,9 +56,9 @@ pub fn roll(w: &WorldV2) -> Vec<Row> {
         let royalty = book.royalties.get(id).copied().unwrap_or_default();
         let parcel_income = dynasty::parcel_income(w, id);
         let monthly_income =
-            rent.urban + rent.farm - tribute + dividend + royalty + business + parcel_income;
+            fief.map_or(Milli::ZERO, |h|h.last_monthly_retention) + dividend + royalty + business + parcel_income;
         let mut detail = if fief.is_some() {
-            format!("地方治理 · 属地企业 {} 家 · 按实收地租缴纳贡赋", firm_count)
+            format!("地方治理 · 属地企业 {} 家 · 按实收税租缴纳贡赋", firm_count)
         } else {
             "未获属地经营权 · 可进行被动投资".to_owned()
         };
