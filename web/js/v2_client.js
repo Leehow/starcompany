@@ -9,6 +9,7 @@
 import { createLordUi } from './lord_ui.js';
 import { createCorpV2Ui } from './corp_v2_ui.js';
 import { createNobleRoll } from './noble_roll.js';
+import { createPlanetView } from './planet_view.js';
 import { morphHtml } from './dom_morph.js';
 
 const SYSTEM_COUNTS = [
@@ -108,6 +109,7 @@ async function postApi(method, body = {}) {
 export function initV2App(mountEl, { onReturnClassic } = {}) {
   let destroyed = false;
   const nobleRoll=createNobleRoll();
+  const planetView = createPlanetView();
   let mode = 'lobby'; // 'lobby' | 'room'
 
   // Lobby state (leave map_seed empty by default so backend generates a fresh random spiral galaxy every time!)
@@ -503,6 +505,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         updateHud();
       } else if (btn.dataset.hudAction === 'nobles') {
         nobleRoll.open(currentView);
+      } else if (btn.dataset.hudAction === 'planet-view') {
+        planetView.open(currentView);
       } else if (btn.dataset.hudAction === 'exchange') {
         openHall();
       } else if (btn.dataset.hudAction === 'bank') {
@@ -605,6 +609,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
   function updateHud() {
     nobleRoll.update(currentView);
+    planetView.update(currentView);
     drawHall();
     const hudEl = bodyEl.querySelector('[data-v2-hud]');
     if (!hudEl || mode !== 'room') return;
@@ -737,7 +742,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
         ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm ${currentView?.lord_tutorial?.active ? 'v2-btn-amber' : ''}" data-hud-action="toggle-lord-tutorial" title="开启/隐藏太空领主 6 步新手引导">📖 教学</button>` : ''}
         <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI中' : '🤖 AI'}</button>
-        ${role==='lord'?'<button type="button" class="v2-btn v2-btn-sm" data-hud-action="nobles">家族名册</button>':''}
+        ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm" data-hud-action="nobles">家族名册</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="planet-view">星球视图</button>` : ''}
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="exchange">证券大厅</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="bank">国家银行</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua</button>
@@ -820,6 +826,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
   // ==================== ROOM JOIN FLOW ====================
   async function joinRoom(targetRoomId, targetRole, providedToken = null) {
+    planetView.close();
     const cleanRole = targetRole === 'corp' ? 'corp' : 'lord';
     let tok = providedToken || null;
     if (!tok) {
@@ -938,6 +945,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       roleUi = null;
     }
     nobleRoll.close();
+    planetView.close();
     hallDialog?.close();
     mode = 'lobby';
     roomId = null;
@@ -1296,6 +1304,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
   // ==================== KEYBOARD SHORTCUTS ====================
   function onKeyDown(ev) {
     if (destroyed || mode !== 'room') return;
+    if (document.querySelector('dialog[open]')) return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (ev.code === 'Space') {
@@ -1335,6 +1344,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     startLordTutorial,
     destroy() {
       nobleRoll.close();
+      planetView.close();
       hallDialog?.close();
       destroyed = true;
       stopLobbyPoll();

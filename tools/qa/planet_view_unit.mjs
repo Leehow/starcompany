@@ -1,0 +1,738 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  PLANET_CLASS_ZH,
+  GOV_MODE_ZH,
+  planetClassLabel,
+  govModeLabel,
+  biomeGroupForClass,
+  parseStage,
+  hashSeed,
+  seededPrng,
+  fmtMoney,
+  fmtPopPersons,
+  fmtPopUnits,
+  fmtBp,
+  houseCrestColor,
+  houseCrestSvg,
+  DEMO_SCENARIOS,
+  extractPlanetContext,
+  getCapitalDistricts,
+  resolveDistrictDetail,
+} from '../../web/assets/planet/planet_model.js';
+
+function makeMockView({
+  seat = { kind: 'lord', polity_id: 'empire_0' },
+  mapSeed = 'test827aa7',
+  day = 15,
+  date = '2200-01-16',
+  nobles = null,
+  capitalDistricts = undefined,
+} = {}) {
+  const defaultNobles = [
+    {
+      id: 'estate_empire_0_0',
+      name: '苍栎家族',
+      rank: '公爵',
+      generation: 3,
+      planet: '苍狼星港主星',
+      net_worth: 5240.5,
+      cash: 2100.25,
+      // Backend already subtracted tribute (45): 180 + 60 - 45 + 35 + 20 + 50 + 12.5 = 312.5
+      monthly_income: 312.5,
+      urban: 180,
+      farm: 60,
+      tribute: 45,
+      dividend: 35,
+      royalty: 20,
+      business: 50,
+      parcel_income: 12.5,
+      firm_count: 4,
+      land_value: 3140.25,
+      shares: 240,
+      history: [280, 295.5, 312.5],
+      detail: '地方治理 · 属地企业 4 家 · 按实收地租缴纳贡赋',
+    },
+    {
+      id: 'estate_empire_0_1',
+      name: '长庚家族',
+      rank: '侯爵',
+      generation: 2,
+      planet: null,
+      net_worth: 3680,
+      cash: 1500,
+      monthly_income: 148,
+      urban: 90,
+      farm: 30,
+      tribute: 22,
+      dividend: 18,
+      royalty: 10,
+      business: 22,
+      parcel_income: 0,
+      firm_count: 2,
+      land_value: 2180,
+      shares: 110,
+      history: [120, 134, 148],
+      detail: '未获属地经营权 · 可进行被动投资',
+    },
+  ];
+
+  const capPlanet = {
+    id: 'pl_1',
+    system_id: 'sys_0',
+    name: '苍狼星港主星',
+    planet_class: 'continental',
+    habitable: true,
+    stage: 'operational',
+    owner_polity: 'empire_0',
+    population: 2420,
+    infra_score_bp: 11200,
+    stability_bp: 8450,
+    happiness_bp: 7900,
+    crime_bp: 420,
+    governance_mode: 'direct_rule',
+    direct_rule_eff_bp: 10000,
+    firms: [{ id: 'firm_1' }, { id: 'firm_2' }],
+    economy: {
+      monthly_gdp: 12840.5,
+      city_consumption_tax: 620.2,
+      corporate_tax_total: 890.8,
+      employment_bp: 9350,
+    },
+  };
+  if (capitalDistricts !== undefined) {
+    capPlanet.capital_districts = capitalDistricts;
+  }
+
+  return {
+    schema_version: 2,
+    room_id: 'room_alpha',
+    map_seed: mapSeed,
+    seat,
+    day,
+    date,
+    polities: [
+      {
+        id: 'empire_0',
+        name: '苍狼星域帝国',
+        is_player_lord: true,
+        capital_system_id: 'sys_0',
+        capital_planet_id: 'pl_1',
+      },
+      {
+        id: 'rival_1',
+        name: '红曜联邦',
+        is_player_lord: false,
+        capital_system_id: 'sys_9',
+        capital_planet_id: 'pl_99',
+      },
+    ],
+    galaxy: {
+      systems: [
+        {
+          id: 'sys_0',
+          name: '苍狼主星系',
+          planets: [
+            {
+              id: 'pl_3',
+              system_id: 'sys_0',
+              name: '寒霜前哨',
+              planet_class: 'arid',
+              habitable: true,
+              stage: { colony: { months_left: 4 } },
+              owner_polity: 'empire_0',
+              population: 320,
+              infra_score_bp: 10000,
+              stability_bp: 6800,
+              happiness_bp: 6500,
+              crime_bp: 700,
+              governance_mode: 'appointed_gov',
+              direct_rule_eff_bp: 9200,
+              firms: [],
+              economy: {
+                monthly_gdp: 640,
+                city_consumption_tax: 30,
+                corporate_tax_total: 12,
+                employment_bp: 7100,
+              },
+            },
+            capPlanet,
+          ],
+        },
+        {
+          id: 'sys_1',
+          name: '碧海星系',
+          planets: [
+            {
+              id: 'pl_2',
+              system_id: 'sys_1',
+              name: '碧澜殖民星',
+              planet_class: 'ocean',
+              habitable: true,
+              stage: 'operational',
+              owner_polity: 'empire_0',
+              population: 1250,
+              infra_score_bp: 10400,
+              stability_bp: 7600,
+              happiness_bp: 7400,
+              crime_bp: 510,
+              governance_mode: 'feudal_fief',
+              direct_rule_eff_bp: 8400,
+              firms: [{ id: 'firm_3' }],
+              economy: {
+                monthly_gdp: 4210,
+                city_consumption_tax: 210,
+                corporate_tax_total: 315,
+                employment_bp: 8820,
+              },
+            },
+            {
+              id: 'pl_unowned',
+              system_id: 'sys_1',
+              name: '无主矿星',
+              planet_class: 'barren',
+              habitable: false,
+              stage: 'unexplored',
+              owner_polity: null,
+              population: 0,
+            },
+            {
+              id: 'pl_99',
+              system_id: 'sys_1',
+              name: '红曜边星',
+              planet_class: 'continental',
+              habitable: true,
+              stage: 'operational',
+              owner_polity: 'rival_1',
+              population: 5000,
+            },
+          ],
+        },
+      ],
+    },
+    governance: {
+      planets: [
+        {
+          planet_id: 'pl_1',
+          mode: 'direct_rule',
+          house_id: null,
+          gov_id: null,
+          due_bp: null,
+          cached_hops: 0,
+          effective_hops: 0,
+          last_tax_gross: 1511,
+          last_tax_remitted: 1511,
+          last_admin_cost: 95,
+        },
+        {
+          planet_id: 'pl_2',
+          mode: 'feudal_fief',
+          house_id: 'house_fief_2',
+          gov_id: null,
+          due_bp: 2500,
+          cached_hops: 2,
+          effective_hops: 2,
+          last_tax_gross: 525,
+          last_tax_remitted: 131.25,
+          last_admin_cost: 18,
+        },
+        {
+          planet_id: 'pl_3',
+          mode: 'appointed_gov',
+          house_id: null,
+          gov_id: 'gov_7',
+          due_bp: null,
+          cached_hops: 1,
+          effective_hops: 1,
+          last_tax_gross: 42,
+          last_tax_remitted: 38.6,
+          last_admin_cost: 11,
+        },
+      ],
+      houses: [
+        {
+          id: 'house_fief_2',
+          polity_id: 'empire_0',
+          name: '澜沧伯爵府',
+          crest_color: '#2c948d',
+          planet_id: 'pl_2',
+          head_name: '林澜沧',
+          generation: 2,
+          stance_label: 'loyal',
+        },
+      ],
+      governors: [
+        {
+          id: 'gov_7',
+          polity_id: 'empire_0',
+          name: '沈清远',
+          planet_id: 'pl_3',
+          appointed_month: 1,
+          term_end_month: 37,
+          ability_bp: 8200,
+          loyalty_bp: 7900,
+        },
+      ],
+    },
+    fiscal: {
+      exchange: {
+        nobles: nobles ?? defaultNobles,
+      },
+    },
+  };
+}
+
+test('localization labels, biome groups, and colonization stage parser', () => {
+  assert.equal(PLANET_CLASS_ZH.continental, '大陆宜居星');
+  assert.equal(GOV_MODE_ZH.feudal_fief, '世袭贵族');
+  assert.equal(planetClassLabel('ocean'), '海洋宜居星');
+  assert.equal(planetClassLabel('custom_world'), 'custom_world');
+  assert.equal(planetClassLabel(''), '类地行星');
+  assert.equal(govModeLabel('direct_rule'), '中央直辖');
+  assert.equal(govModeLabel(null), '未设治理');
+
+  assert.equal(biomeGroupForClass('continental'), 'continental');
+  assert.equal(biomeGroupForClass('tropical'), 'continental');
+  assert.equal(biomeGroupForClass('gaia'), 'continental');
+  assert.equal(biomeGroupForClass('ocean'), 'ocean');
+  assert.equal(biomeGroupForClass('arid'), 'arid');
+  assert.equal(biomeGroupForClass('desert'), 'arid');
+  assert.equal(biomeGroupForClass('savanna'), 'arid');
+  assert.equal(biomeGroupForClass('barren'), 'default');
+  assert.equal(biomeGroupForClass('unknown_xyz'), 'default');
+  assert.equal(biomeGroupForClass(null), 'default');
+
+  assert.deepEqual(parseStage(null), { kind: 'unexplored', label: '未勘探', monthsLeft: 0 });
+  assert.deepEqual(parseStage('operational'), { kind: 'operational', label: '已建城运作', monthsLeft: 0 });
+  assert.deepEqual(parseStage('claimed'), { kind: 'claimed', label: '已宣称 · 待殖民', monthsLeft: 0 });
+  assert.deepEqual(parseStage({ colony: { months_left: 4 } }), {
+    kind: 'colony',
+    label: '殖民建设中 (剩 4 月)',
+    monthsLeft: 4,
+  });
+});
+
+test('POP*10 person formatting, POP units, money, and basis-point formatters', () => {
+  // Exact lord_ui.js parity: population * 10
+  assert.equal(fmtPopPersons(0), '0');
+  assert.equal(fmtPopPersons(500), '5000');
+  assert.equal(fmtPopPersons(999), '9990');
+  assert.equal(fmtPopPersons(1000), '10.0k');
+  assert.equal(fmtPopPersons(2420), '24.2k');
+  assert.equal(fmtPopPersons(150000), '1.50M');
+
+  assert.equal(fmtPopUnits(0), '0 POP');
+  assert.equal(fmtPopUnits(2420), '2,420 POP');
+  assert.equal(fmtPopUnits(123456), '123,456 POP');
+
+  assert.equal(fmtMoney(null), '—');
+  assert.equal(fmtMoney(undefined), '—');
+  assert.equal(fmtMoney(Number.NaN), '—');
+  assert.equal(fmtMoney(0), '0');
+  assert.equal(fmtMoney(-0), '0');
+  assert.equal(fmtMoney(1234.5678), '1,234.568');
+  assert.equal(fmtMoney(-45.5), '-45.5');
+
+  assert.equal(fmtBp(0), '0.0%');
+  assert.equal(fmtBp(8450), '84.5%');
+  assert.equal(fmtBp(-150), '-1.5%');
+  assert.equal(fmtBp(null), '—');
+  assert.equal(fmtBp(undefined), '—');
+});
+
+test('deterministic FNV-1a hashSeed, Mulberry32 seededPrng, and house heraldry', () => {
+  // Standard FNV-1a 32-bit vectors
+  assert.equal(hashSeed(''), 2166136261);
+  assert.equal(hashSeed('foobar'), 0xbf9cf968);
+  assert.equal(hashSeed('test827aa7:pl_1:continental'), hashSeed('test827aa7:pl_1:continental'));
+  assert.notEqual(hashSeed('test827aa7:pl_1:continental'), hashSeed('test827aa7:pl_2:ocean'));
+
+  const rngA = seededPrng('test827aa7:pl_1:continental');
+  const rngB = seededPrng('test827aa7:pl_1:continental');
+  const rngC = seededPrng('other_seed:pl_1:continental');
+
+  const seqA = Array.from({ length: 1000 }, () => rngA());
+  const seqB = Array.from({ length: 1000 }, () => rngB());
+  const seqC = Array.from({ length: 32 }, () => rngC());
+
+  assert.deepEqual(seqA, seqB);
+  assert.notDeepEqual(seqA.slice(0, 32), seqC);
+  for (const v of seqA) {
+    assert.ok(v >= 0 && v < 1, `PRNG sample out of [0,1): ${v}`);
+  }
+
+  const c0 = houseCrestColor('estate_empire_0_0');
+  const c1 = houseCrestColor('estate_empire_0_1');
+  const cRising = houseCrestColor('demo_house_rising');
+  assert.match(c0, /^#[0-9a-f]{6}$/i);
+  assert.equal(c0, houseCrestColor('estate_empire_0_0'));
+  assert.equal(new Set([c0, c1, cRising]).size, 3, 'primary houses must have distinct colors');
+
+  const svg = houseCrestSvg('estate_empire_0_0');
+  assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'));
+  assert.ok(svg.includes(c0));
+  assert.equal(svg, houseCrestSvg('estate_empire_0_0'));
+});
+
+test('waiting states return ready: false cleanly', () => {
+  for (const bad of [null, undefined, {}, { seat: { kind: 'lord' } }, { seat: 'lord', polities: [] }]) {
+    const ctx = extractPlanetContext(bad);
+    assert.equal(ctx.ready, false);
+    assert.deepEqual(ctx.planets, []);
+    assert.deepEqual(ctx.nobles, []);
+    assert.equal(ctx.noblesById.size, 0);
+  }
+
+  // Polity exists without is_player_lord -> ready: false
+  const noPlayerLord = makeMockView();
+  noPlayerLord.polities = noPlayerLord.polities.filter((p) => !p.is_player_lord);
+  const ctxNoLord = extractPlanetContext(noPlayerLord);
+  assert.equal(ctxNoLord.isLordSeat, true);
+  assert.equal(ctxNoLord.ready, false);
+  assert.equal(ctxNoLord.myPolity, null);
+});
+
+test('corp seat guard blocks planet and noble extraction for both object and string seat shapes', () => {
+  for (const corpSeat of [{ kind: 'corp', corp_id: 'corp_0' }, 'corp']) {
+    const ctx = extractPlanetContext(makeMockView({ seat: corpSeat }));
+    assert.equal(ctx.isLordSeat, false);
+    assert.equal(ctx.ready, false);
+    assert.equal(ctx.myPolity, null);
+    assert.equal(ctx.capitalPlanetId, null);
+    assert.deepEqual(ctx.planets, []);
+    assert.deepEqual(ctx.nobles, []);
+    assert.equal(ctx.noblesById.size, 0);
+  }
+});
+
+test('extractPlanetContext sorts own planets, supports string lord seat, and resolves whole-planet governance', () => {
+  const ctx = extractPlanetContext(makeMockView({ seat: 'lord' }));
+  assert.equal(ctx.ready, true);
+  assert.equal(ctx.isLordSeat, true);
+  assert.equal(ctx.mapSeed, 'test827aa7');
+  assert.equal(ctx.capitalPlanetId, 'pl_1');
+  assert.equal(ctx.hasRealDistrictData, false);
+
+  // Only own planets (excludes pl_unowned and rival pl_99)
+  // Order: capital pl_1 -> operational pl_2 -> colony pl_3
+  assert.deepEqual(ctx.planets.map((p) => p.id), ['pl_1', 'pl_2', 'pl_3']);
+
+  const [cap, fief, col] = ctx.planets;
+  assert.equal(cap.isCapital, true);
+  assert.equal(cap.populationFormatted, '24.2k');
+  assert.equal(cap.populationUnitsFormatted, '2,420 POP');
+  assert.equal(cap.governance.mode, 'direct_rule');
+  assert.equal(cap.governance.house, null);
+  assert.equal(cap.governance.governor, null);
+  assert.equal(cap.economy.monthly_gdp, 12840.5);
+  assert.equal(cap.firmCount, 2);
+
+  assert.equal(fief.isCapital, false);
+  assert.equal(fief.governance.mode, 'feudal_fief');
+  assert.equal(fief.governance.house?.id, 'house_fief_2');
+  assert.equal(fief.governance.house?.name, '澜沧伯爵府');
+  assert.equal(fief.governance.due_bp, 2500);
+  assert.equal(fief.governance.last_tax_remitted, 131.25);
+
+  assert.equal(col.isCapital, false);
+  assert.equal(col.stage.kind, 'colony');
+  assert.equal(col.governance.mode, 'appointed_gov');
+  assert.equal(col.governance.governor?.id, 'gov_7');
+  assert.equal(col.governance.governor?.name, '沈清远');
+});
+
+test('capital vs non-capital district gating and real empty state when demoMode is false', () => {
+  const ctx = extractPlanetContext(makeMockView());
+  const [cap, nonCap] = ctx.planets;
+
+  // Non-capital is ALWAYS disabled even if demoMode: true
+  const nonCapOff = getCapitalDistricts({ planet: nonCap, context: ctx, demoMode: false });
+  const nonCapOn = getCapitalDistricts({ planet: nonCap, context: ctx, demoMode: true, demoScenarioId: 'baseline' });
+  for (const res of [nonCapOff, nonCapOn]) {
+    assert.equal(res.mode, 'disabled');
+    assert.deepEqual(res.districts, []);
+    assert.deepEqual(res.legend, []);
+    assert.equal(res.scenario, null);
+    assert.equal(res.note, '非首都星球仅显示整体治理与公开信息，不展示家族分区图层。');
+  }
+
+  // Capital with demoMode: false -> real empty state
+  const capEmpty = getCapitalDistricts({ planet: cap, context: ctx, demoMode: false });
+  assert.equal(capEmpty.mode, 'empty');
+  assert.deepEqual(capEmpty.districts, []);
+  assert.deepEqual(capEmpty.legend, []);
+  assert.equal(capEmpty.note, '暂无地块数据');
+
+  // Capital with future backend capital_districts when demoMode: false -> real mode
+  const viewWithReal = makeMockView({
+    capitalDistricts: [
+      { id: 'real_01', name: '御前核心区', kind: 'noble', house_id: 'estate_empire_0_0' },
+      { id: 'real_02', name: '市民坊', kind: 'smallholder' },
+    ],
+  });
+  const ctxReal = extractPlanetContext(viewWithReal);
+  assert.equal(ctxReal.hasRealDistrictData, true);
+  const capReal = getCapitalDistricts({ planet: ctxReal.planets[0], context: ctxReal, demoMode: false });
+  assert.equal(capReal.mode, 'real');
+  assert.equal(capReal.districts.length, 2);
+  assert.equal(capReal.districts[0].isDemo, false);
+  assert.equal(capReal.districts[0].displayOwner, '苍栎家族');
+  assert.equal(capReal.districts[1].houseId, null);
+});
+
+test('all 3 demo scenarios: fixed spherical geometry, shrinking house, variable smallholder, rising house', () => {
+  assert.deepEqual(
+    DEMO_SCENARIOS.map((s) => s.id),
+    ['baseline', 'shrink_smallholder', 'new_house'],
+  );
+
+  const ctx = extractPlanetContext(makeMockView());
+  const cap = ctx.planets[0];
+
+  const base = getCapitalDistricts({ planet: cap, context: ctx, demoMode: true, demoScenarioId: 'baseline' });
+  const shrink = getCapitalDistricts({ planet: cap, context: ctx, demoMode: true, demoScenarioId: 'shrink_smallholder' });
+  const rising = getCapitalDistricts({ planet: cap, context: ctx, demoMode: true, demoScenarioId: 'new_house' });
+
+  for (const res of [base, shrink, rising]) {
+    assert.equal(res.mode, 'demo');
+    assert.equal(res.districts.length, 12);
+    assert.equal(res.note, '本地分区演示（非真实存档地块权属，不会写回存档）');
+    assert.deepEqual(
+      res.districts.map((d) => d.id),
+      Array.from({ length: 12 }, (_, i) => `cap_d${String(i + 1).padStart(2, '0')}`),
+    );
+    const legendTotal = res.legend.reduce((acc, item) => acc + item.districtCount, 0);
+    assert.equal(legendTotal, 12);
+    for (const d of res.districts) {
+      assert.equal(d.isDemo, true);
+      assert.equal(d.demoTag, '分区演示');
+      assert.ok(d.seedLat >= -Math.PI / 2 && d.seedLat <= Math.PI / 2);
+      assert.ok(d.seedLon >= -Math.PI && d.seedLon <= Math.PI);
+    }
+  }
+
+  // Coordinates are fixed Fibonacci-sphere seeds (identical across scenarios & wealth changes)
+  const coordsBase = base.districts.map((d) => [d.seedLat, d.seedLon]);
+  assert.deepEqual(shrink.districts.map((d) => [d.seedLat, d.seedLon]), coordsBase);
+  assert.deepEqual(rising.districts.map((d) => [d.seedLat, d.seedLon]), coordsBase);
+
+  const richerView = makeMockView();
+  richerView.fiscal.exchange.nobles[0].net_worth = 9999999;
+  const ctxRich = extractPlanetContext(richerView);
+  const baseRich = getCapitalDistricts({ planet: ctxRich.planets[0], context: ctxRich, demoMode: true, demoScenarioId: 'baseline' });
+  assert.deepEqual(baseRich.districts.map((d) => [d.seedLat, d.seedLon]), coordsBase);
+
+  const countBy = (res, pred) => res.districts.filter(pred).length;
+
+  // Baseline: n0=5, n1=4, smallholder=2, unassigned=1
+  const n0Id = 'estate_empire_0_0';
+  const n1Id = 'estate_empire_0_1';
+  assert.equal(countBy(base, (d) => d.houseId === n0Id), 5);
+  assert.equal(countBy(base, (d) => d.houseId === n1Id), 4);
+  assert.equal(countBy(base, (d) => d.kind === 'smallholder'), 2);
+  assert.equal(countBy(base, (d) => d.kind === 'unassigned'), 1);
+
+  // Shrink scenario: n0 shrinks 5 -> 2, smallholder expands 2 -> 5
+  assert.equal(countBy(shrink, (d) => d.houseId === n0Id), 2);
+  assert.equal(countBy(shrink, (d) => d.kind === 'smallholder'), 5);
+  assert.equal(countBy(shrink, (d) => d.kind === 'unassigned'), 1);
+
+  // New house scenario with 2 real nobles: introduces demo_house_rising ('星澜新贵家族') with 3 districts
+  const risingDistricts = rising.districts.filter((d) => d.houseId === 'demo_house_rising');
+  assert.equal(risingDistricts.length, 3);
+  assert.equal(risingDistricts[0].displayOwner, '星澜新贵家族');
+  assert.equal(risingDistricts[0].houseIsDemoSample, true);
+  assert.equal(countBy(rising, (d) => d.houseId === n0Id), 3);
+  assert.equal(countBy(rising, (d) => d.houseId === n1Id), 2);
+  assert.equal(countBy(rising, (d) => d.kind === 'smallholder'), 3);
+
+  // New house scenario with >=3 real nobles: binds rising slot to real context.nobles[2]
+  const view3 = makeMockView();
+  view3.fiscal.exchange.nobles.push({
+    id: 'estate_empire_0_2',
+    name: '玄衡家族',
+    rank: '子爵',
+    generation: 1,
+    planet: null,
+    net_worth: 2900,
+    cash: 900,
+    monthly_income: 110,
+    urban: 60,
+    farm: 20,
+    tribute: 10,
+    dividend: 15,
+    royalty: 5,
+    business: 20,
+    parcel_income: 0,
+    firm_count: 1,
+    land_value: 2000,
+    shares: 50,
+    history: [100, 110],
+    detail: '新受册封家族',
+  });
+  const ctx3 = extractPlanetContext(view3);
+  const rising3 = getCapitalDistricts({ planet: ctx3.planets[0], context: ctx3, demoMode: true, demoScenarioId: 'new_house' });
+  const liveRising = rising3.districts.filter((d) => d.houseId === 'estate_empire_0_2');
+  assert.equal(liveRising.length, 3);
+  assert.equal(liveRising[0].displayOwner, '玄衡家族');
+  assert.equal(liveRising[0].houseIsDemoSample, false);
+
+  // Unknown scenario falls back safely to baseline
+  const fallbackRes = getCapitalDistricts({ planet: cap, context: ctx, demoMode: true, demoScenarioId: 'nonexistent' });
+  assert.equal(fallbackRes.scenario.id, 'baseline');
+});
+
+test('neutral districts NEVER fabricate a noble house and carry hatch/dots styling', () => {
+  const ctx = extractPlanetContext(makeMockView());
+  const demo = getCapitalDistricts({ planet: ctx.planets[0], context: ctx, demoMode: true, demoScenarioId: 'baseline' });
+
+  const sh = demo.districts.find((d) => d.kind === 'smallholder');
+  const un = demo.districts.find((d) => d.kind === 'unassigned');
+  assert.ok(sh && un);
+
+  assert.equal(sh.houseId, null);
+  assert.equal(sh.displayOwner, '小业主区域');
+  assert.equal(sh.color, '#7c8b95');
+  assert.equal(sh.pattern, 'hatch');
+
+  assert.equal(un.houseId, null);
+  assert.equal(un.displayOwner, '未归属区域');
+  assert.equal(un.color, '#4e5c66');
+  assert.equal(un.pattern, 'dots');
+
+  const shDetail = resolveDistrictDetail(sh, ctx);
+  assert.equal(shDetail.kind, 'smallholder');
+  assert.equal(shDetail.house, null);
+  assert.equal(shDetail.ownerLabel, '小业主区域');
+  assert.ok(shDetail.description.length > 0);
+
+  const unDetail = resolveDistrictDetail(un, ctx);
+  assert.equal(unDetail.kind, 'unassigned');
+  assert.equal(unDetail.house, null);
+  assert.equal(unDetail.ownerLabel, '未归属区域');
+  assert.ok(unDetail.description.length > 0);
+});
+
+test('noble lookup matches strictly by id (never planet name), preserves backend monthly_income without double-subtracting tribute, and labels 全家族月收入', () => {
+  // Two houses sharing the exact same planet display name, plus sentinel monthly_income
+  const view = makeMockView({
+    nobles: [
+      {
+        id: 'noble_id_A',
+        name: '甲氏公爵府',
+        rank: '公爵',
+        generation: 4,
+        planet: '苍狼星港主星',
+        net_worth: 9100,
+        cash: 3200,
+        // Intentionally distinct sentinel (e.g. backend rounded/adjusted) to prove ZERO recomputation
+        monthly_income: 400.75,
+        urban: 250,
+        farm: 100,
+        tribute: 80,
+        dividend: 40,
+        royalty: 30,
+        business: 50,
+        parcel_income: 10.75,
+        firm_count: 5,
+        land_value: 5900,
+        shares: 300,
+        history: [350, 380, 400.75],
+        detail: '甲氏家族详情',
+      },
+      {
+        id: 'noble_id_B',
+        name: '乙氏侯爵府',
+        rank: '侯爵',
+        generation: 2,
+        planet: '苍狼星港主星', // Same display planet name as noble_id_A!
+        net_worth: 4400,
+        cash: 1100,
+        monthly_income: 185,
+        urban: 120,
+        farm: 40,
+        tribute: 35,
+        dividend: 20,
+        royalty: 10,
+        business: 25,
+        parcel_income: 5,
+        firm_count: 2,
+        land_value: 3300,
+        shares: 90,
+        history: [170, 185],
+        detail: '乙氏家族详情',
+      },
+    ],
+  });
+
+  const ctx = extractPlanetContext(view);
+  const demo = getCapitalDistricts({ planet: ctx.planets[0], context: ctx, demoMode: true, demoScenarioId: 'baseline' });
+  const distA = demo.districts.find((d) => d.houseId === 'noble_id_A');
+  const distB = demo.districts.find((d) => d.houseId === 'noble_id_B');
+  assert.ok(distA && distB);
+
+  const detA = resolveDistrictDetail(distA, ctx);
+  const detB = resolveDistrictDetail(distB, ctx);
+
+  assert.equal(detA.kind, 'noble');
+  assert.equal(detA.isLiveNoble, true);
+  assert.equal(detA.houseIsDemoSample, false);
+  assert.equal(detA.incomeScopeLabel, '全家族月收入');
+  assert.equal(detA.house.id, 'noble_id_A');
+  assert.equal(detA.house.name, '甲氏公爵府');
+  // Backend monthly_income preserved verbatim (NOT 400.75 - 80 = 320.75!)
+  assert.equal(detA.house.monthly_income, 400.75);
+
+  assert.equal(detB.house.id, 'noble_id_B');
+  assert.equal(detB.house.name, '乙氏侯爵府');
+  assert.equal(detB.house.monthly_income, 185);
+
+  // All 7 required income breakdown items, with tribute flagged as expense
+  assert.deepEqual(
+    detA.incomeItems.map((it) => [it.key, it.label, it.value, it.isExpense]),
+    [
+      ['urban', '城市租金', 250, false],
+      ['farm', '农租', 100, false],
+      ['tribute', '贡赋 · 支出', 80, true],
+      ['dividend', '股息', 40, false],
+      ['royalty', '税收权收益', 30, false],
+      ['business', '属地企业收益', 50, false],
+      ['parcel_income', '地块净分账', 10.75, false],
+    ],
+  );
+
+  // Verify live 30-day refresh updates detail while keeping district & house color stable
+  const viewMonthLater = makeMockView({
+    day: 45,
+    date: '2200-02-16',
+    nobles: [
+      {
+        ...view.fiscal.exchange.nobles[0],
+        net_worth: 9520,
+        monthly_income: 432.5,
+        history: [350, 380, 400.75, 432.5],
+      },
+      view.fiscal.exchange.nobles[1],
+    ],
+  });
+  const ctxLater = extractPlanetContext(viewMonthLater);
+  const demoLater = getCapitalDistricts({ planet: ctxLater.planets[0], context: ctxLater, demoMode: true, demoScenarioId: 'baseline' });
+  const distALater = demoLater.districts.find((d) => d.id === distA.id);
+  const detALater = resolveDistrictDetail(distALater, ctxLater);
+
+  assert.equal(distALater.color, distA.color);
+  assert.equal(detALater.house.net_worth, 9520);
+  assert.equal(detALater.house.monthly_income, 432.5);
+  assert.deepEqual(detALater.house.history, [350, 380, 400.75, 432.5]);
+
+  // Verify demo sample house in new_house scenario gets explicit demo incomeScopeLabel
+  const demoRising = getCapitalDistricts({ planet: ctx.planets[0], context: ctx, demoMode: true, demoScenarioId: 'new_house' });
+  const risingDist = demoRising.districts.find((d) => d.houseId === 'demo_house_rising');
+  const risingDet = resolveDistrictDetail(risingDist, ctx);
+  assert.equal(risingDet.isLiveNoble, false);
+  assert.equal(risingDet.houseIsDemoSample, true);
+  assert.equal(risingDet.incomeScopeLabel, '全家族月收入（演示样例）');
+  assert.equal(risingDet.house.name, '星澜新贵家族');
+  assert.equal(risingDet.incomeItems.length, 7);
+});
