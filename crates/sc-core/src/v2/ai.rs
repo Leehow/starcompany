@@ -192,38 +192,158 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
         {
             continue;
         }
-        // Find lowest-cost matching blueprint deterministically (BTreeMap order).
+        // Find lowest-cost matching blueprint deterministically (BTreeMap order), accounting for
+        // real drydock berth backlog (active jobs + queued contract lots + pending CorpQuoted tenders)
+        // and live JIT material cost so AI Corp neither over-commits berths into default nor quotes at a loss.
+        let scale = tender.spec.hull_class.yard_scale();
+        let berths = corp
+            .assembly_yards
+            .get(&scale)
+            .map(|y| y.berths)
+            .unwrap_or(0) as u64;
+        let ready_hulls = super::buyers::corp_ready_stock_for_rfq(
+            world,
+            &corp.id,
+            &tender.buyer_polity,
+            &tender.spec,
+        )
+        .len() as u64;
+        let need_build_qty = (tender.spec.quantity as u64).saturating_sub(ready_hulls);
+        if need_build_qty > 0 && berths == 0 {
+            continue;
+        }
+        let wf = super::corp_industry::compute_corp_workforce_efficiency_bp(world, corp);
+        let yard_daily =
+            super::corp_industry::yard_effective_daily_labor(corp, scale, wf).max(1) as u64;
+        let active_job_days_sum: u64 = corp
+            .shipyard_jobs
+            .iter()
+            .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+            .map(|j| {
+                let labor_rem =
+                    (j.total_labor.saturating_sub(j.completed_labor) as u64).div_ceil(yard_daily);
+                let mat_wait = if j.materials_due.is_empty() {
+                    0
+                } else {
+                    super::types::DAYS_PER_MONTH_V2
+                };
+                labor_rem + mat_wait
+            })
+            .sum();
+        let queued_lot_days_sum: u64 = world
+            .contracts
+            .procurements
+            .values()
+            .filter(|pc| {
+                pc.seller_is_player_corp
+                    && pc.seller_id == corp.id
+                    && pc.status == super::types::ProcurementStatus::Active
+                    && pc.hull_class.yard_scale() == scale
+            })
+            .map(|pc| {
+                let per_lot_days = pc
+                    .blueprint_id
+                    .as_ref()
+                    .and_then(|bid| corp.blueprints.get(bid))
+                    .map(|b| ((b.specs.labor_hours as u64).div_ceil(yard_daily) + 16).max(24))
+                    .unwrap_or(30);
+                let unstarted = pc
+                    .lots
+                    .iter()
+                    .filter(|l| {
+                        l.status == super::types::DeliveryLotStatus::Queued
+                            && l.build_job_id.is_none()
+                            && l.delivered_ship_id.is_none()
+                    })
+                    .count() as u64;
+                unstarted * per_lot_days
+            })
+            .sum();
+        let pending_quoted_days_sum: u64 = world
+            .contracts
+            .tenders
+            .values()
+            .filter(|t2| {
+                t2.id != tender.id
+                    && t2.status == RfqStatus::CorpQuoted
+                    && t2.spec.hull_class.yard_scale() == scale
+            })
+            .map(|t2| {
+                let per_d = t2
+                    .corp_quote_blueprint_id
+                    .as_ref()
+                    .and_then(|bid| corp.blueprints.get(bid))
+                    .map(|b| ((b.specs.labor_hours as u64).div_ceil(yard_daily) + 16).max(24))
+                    .unwrap_or(30);
+                (t2.spec.quantity as u64) * per_d
+            })
+            .sum();
+        let prior_berth_days = if berths > 0 {
+            (active_job_days_sum + queued_lot_days_sum + pending_quoted_days_sum).div_ceil(berths)
+        } else {
+            0
+        };
+        let has_staged_contract_backlog = corp
+            .shipyard_jobs
+            .iter()
+            .any(|j| j.contract_id.is_some() && !j.materials_due.is_empty());
+
         let matching_bp = corp
             .blueprints
             .values()
             .filter(|bp| blueprint_matches_rfq(bp, &tender.spec))
-            .filter(|bp| {
+            .filter_map(|bp| {
                 let quote = super::corp_industry::quote_with_advance(
-                    world, &corp.id, &bp.id, None, Some("contract"),
-                    super::types::JitProcurementChannel::DomesticOnly,tender.spec.price_cap_per_ship,
+                    world,
+                    &corp.id,
+                    &bp.id,
+                    None,
+                    Some("contract"),
+                    super::types::JitProcurementChannel::DomesticOnly,
+                    tender.spec.price_cap_per_ship,
                 );
-                // The award funds the whole order. Allow time for material deliveries
-                // when the domestic contractor cannot deliver from current inventory.
-                let qty = tender.spec.quantity as u64;
-                let lead = if quote.can_stage { super::types::DAYS_PER_MONTH_V2 } else { 0 };
-                (quote.valid || quote.can_stage) && !quote.hq_blockaded
+                if need_build_qty > 0 && quote.can_stage && has_staged_contract_backlog {
+                    return None;
+                }
+                // The award funds the whole order. Allow time for existing berth backlog plus
+                // per-hull material delivery waves when domestic inventory must be staged.
+                let lead = if quote.can_stage {
+                    super::types::DAYS_PER_MONTH_V2
+                } else {
+                    0
+                };
+                let req_days = if need_build_qty == 0 {
+                    2
+                } else {
+                    prior_berth_days
+                        + (quote.estimated_build_days as u64 + lead) * need_build_qty
+                        + 2
+                };
+                if (quote.valid || quote.can_stage)
+                    && !quote.hq_blockaded
                     && quote.grand_total_cash_due <= tender.spec.price_cap_per_ship
-                    && tender.spec.deadline_day.saturating_sub(world.clock.day)
-                        >= (quote.estimated_build_days as u64 + lead) * qty + 2
+                    && tender.spec.deadline_day.saturating_sub(world.clock.day) >= req_days
+                {
+                    Some((bp, quote.grand_total_cash_due))
+                } else {
+                    None
+                }
             })
-            .min_by(|a, b| {
+            .min_by(|(a, a_due), (b, b_due)| {
                 a.specs
                     .estimated_cost
-                    .cmp(&b.specs.estimated_cost)
+                    .max(*a_due)
+                    .cmp(&b.specs.estimated_cost.max(*b_due))
                     .then_with(|| a.id.cmp(&b.id))
             });
 
-        if let Some(bp) = matching_bp {
-            let cost_floor = bp.specs.estimated_cost.mul_bp(11_800);
+        if let Some((bp, live_due)) = matching_bp {
+            let cost_floor = bp.specs.estimated_cost.max(live_due).mul_bp(11_800);
+            let min_no_loss = live_due.mul_bp(10_800);
             let competitive = tender.npc_anchor.unit_price.mul_bp(9_800);
             let desired = cost_floor.max(competitive);
             let unit_price = desired.min(tender.spec.price_cap_per_ship);
-            if unit_price.raw() > 0 {
+            if unit_price.raw() > 0 && unit_price >= min_no_loss {
                 cmds.push((
                     seat.clone(),
                     SeatCommand::SubmitRfqQuote {
@@ -359,7 +479,27 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
     // A demonstration is not a binding quote. Neither bidder may bypass the
     // advertised ceiling, the mission range or the cash required for escrow.
     let treasury_bal = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
-    let homeland_urgent = reinforcement_hops(world, polity).is_some();
+    let homeland_urgent = super::policy::homeland_threatened(world, &polity.id)
+        || reinforcement_hops(world, polity).is_some();
+    if homeland_urgent {
+        let pol_report = super::policy::report(world, &polity.id);
+        let cur_plan = pol_report
+            .state
+            .pending
+            .as_ref()
+            .unwrap_or(&pol_report.state.active);
+        if !cur_plan.defense_credit || cur_plan.mode != "war" {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::SetEconomicPolicy {
+                    mode: "war".into(),
+                    rates: None,
+                    security: cur_plan.security,
+                    defense_credit: true,
+                },
+            ));
+        }
+    }
     let defense_credit_avail = if homeland_urgent && super::policy::defense_credit(world, &polity.id) {
         super::banking::defense_limit(world, &polity.id)
     } else {
@@ -755,6 +895,59 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             }
         }
     }
+    let urgent_target_set: BTreeSet<String> =
+        urgent_defend_targets.iter().map(|(_, s)| s.clone()).collect();
+    let offense_target_set: BTreeSet<String> =
+        offense_targets.iter().map(|(_, s)| s.clone()).collect();
+
+    let is_friendly_port = |sid: &str| -> bool {
+        world.galaxy.systems.get(sid).is_some_and(|s| {
+            s.owner_polity.as_deref() == Some(polity.id.as_str())
+                && s.occupied_by.is_none()
+                && s.blockaded_days == 0
+        })
+    };
+
+    // Detect enemy fleets approaching within <= 3 hops of owned territory so we hold at least
+    // one homeland defense fleet ready to intercept rather than launching a mutual base-race.
+    let near_threat_guard_sys: Option<String> = if urgent_defend_targets.is_empty()
+        && !enemy_fleet_systems.is_empty()
+    {
+        world
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| {
+                s.owner_polity.as_deref() == Some(polity.id.as_str())
+                    && s.occupied_by.is_none()
+            })
+            .filter_map(|s| {
+                let min_ehops = enemy_fleet_systems
+                    .iter()
+                    .filter_map(|es| {
+                        find_system_route(world, &s.id, es, None)
+                            .map(|p| p.len().saturating_sub(1))
+                    })
+                    .min()?;
+                if min_ehops <= 3 {
+                    let pop_prio = if s.id == polity.capital_system_id
+                        || system_has_operational_planet(&s.id)
+                    {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    Some((min_ehops, pop_prio, s.id.clone()))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)))
+            .map(|(_, _, sid)| sid)
+    } else {
+        None
+    };
+
     let war_targets: Vec<(u8, String)> = if !urgent_defend_targets.is_empty() {
         urgent_defend_targets
     } else if !offense_targets.is_empty() {
@@ -768,18 +961,28 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
         border_reclaim_targets
     };
 
+    let mut guard_assigned = near_threat_guard_sys.as_ref().is_some_and(|gs| {
+        polity.fleets.values().any(|f| {
+            f.owner_house.is_none()
+                && !f.ship_ids.is_empty()
+                && ((f.route.is_empty() && &f.system_id == gs) || f.route.last() == Some(gs))
+        })
+    });
+
     for fleet in polity.fleets.values() {
         if fleet.owner_house.is_some()
             || fleet.ship_ids.is_empty()
-            || !fleet.route.is_empty()
             || in_battle_sys.contains(&fleet.system_id)
         {
             continue;
         }
-        // Verify crew readiness separately from fuel so 0-fuel stranded fleets can legally limp home!
+        // Verify crew readiness & fuel/delta-v envelopes across all ships in the fleet.
         let mut crew_ok = true;
         let mut any_zero_fuel = false;
         let mut low_fuel_or_hp = false;
+        let mut min_rem_dv = i64::MAX;
+        let mut min_max_dv = i64::MAX;
+        let mut min_fuel_bp = 10_000u32;
         for sid in &fleet.ship_ids {
             let Some(ship) = world.assets.ships.get(sid) else {
                 crew_ok = false;
@@ -789,28 +992,43 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
                 crew_ok = false;
                 break;
             }
+            min_rem_dv = min_rem_dv.min(ship.remaining_dv_milli.max(0));
+            min_max_dv = min_max_dv.min(ship.specs.delta_v_milli.max(0));
+            min_fuel_bp = min_fuel_bp.min(ship.fuel_ratio_bp);
             if ship.fuel_ratio_bp == 0 {
                 any_zero_fuel = true;
                 low_fuel_or_hp = true;
-            } else if ship.fuel_ratio_bp < 2_500 || ship.hp_milli * 100 < ship.specs.max_hp_milli * 45 {
+            } else if ship.fuel_ratio_bp < 3_000 || ship.hp_milli * 100 < ship.specs.max_hp_milli * 45 {
                 low_fuel_or_hp = true;
             }
         }
         if !crew_ok {
             continue;
         }
+        if min_rem_dv == i64::MAX {
+            min_rem_dv = 0;
+            min_max_dv = 0;
+        }
 
-        if low_fuel_or_hp && fleet.system_id != polity.capital_system_id {
-            // Prefer nearest friendly unblockaded port (or capital) so stranded fleets resupply cleanly.
+        // Allow redirecting in-transit fleets ONLY when low on fuel/HP (not already heading to port)
+        // or when an urgent homeland defense emergency needs interception!
+        if !fleet.route.is_empty() {
+            let cur_dest = fleet.route.last().map(String::as_str).unwrap_or("");
+            let need_abort_fuel = low_fuel_or_hp && !is_friendly_port(cur_dest);
+            let need_urgent_recall =
+                !urgent_target_set.is_empty() && !urgent_target_set.contains(cur_dest);
+            if !need_abort_fuel && !need_urgent_recall {
+                continue;
+            }
+        }
+
+        if low_fuel_or_hp && !is_friendly_port(&fleet.system_id) {
+            // Prefer nearest friendly unblockaded port (or capital) so low-fuel fleets resupply before stranding.
             let recall_dest = world
                 .galaxy
                 .systems
                 .values()
-                .filter(|s| {
-                    s.owner_polity.as_deref() == Some(polity.id.as_str())
-                        && s.occupied_by.is_none()
-                        && s.blockaded_days == 0
-                })
+                .filter(|s| is_friendly_port(&s.id))
                 .filter_map(|s| {
                     find_system_route(world, &fleet.system_id, &s.id, None)
                         .map(|p| (p.len(), s.id.clone()))
@@ -818,7 +1036,7 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
                 .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
                 .map(|(_, id)| id)
                 .unwrap_or_else(|| polity.capital_system_id.clone());
-            if recall_dest != fleet.system_id {
+            if recall_dest != fleet.system_id && fleet.route.last() != Some(&recall_dest) {
                 cmds.push((
                     seat.clone(),
                     SeatCommand::MoveFleet {
@@ -829,29 +1047,121 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             }
             continue;
         }
-        if any_zero_fuel {
+        if any_zero_fuel || low_fuel_or_hp {
+            // Stay docked in friendly port to finish refueling/repairs.
             continue;
         }
 
+        // Hold/position at least one homeland guard fleet when an enemy fleet is within <= 3 hops!
+        if !guard_assigned {
+            if let Some(ref guard_sys) = near_threat_guard_sys {
+                guard_assigned = true;
+                if &fleet.system_id != guard_sys && fleet.route.last() != Some(guard_sys) {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::MoveFleet {
+                            fleet_id: fleet.id.clone(),
+                            destination: guard_sys.clone(),
+                        },
+                    ));
+                }
+                continue;
+            }
+        }
+
         if !war_targets.is_empty() {
-            // Pick highest-priority tier first, then nearest hyperlane hop count (deterministic tie-break).
-            let best_target = war_targets
-                .iter()
-                .filter(|(_, t)| *t != fleet.system_id)
-                .filter_map(|(tier, t)| {
-                    find_system_route(world, &fleet.system_id, t, None)
-                        .map(|p| (*tier, p.len(), t.clone()))
-                })
-                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)))
-                .map(|(_, _, t)| t);
-            if let Some(dest) = best_target {
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::MoveFleet {
-                        fleet_id: fleet.id.clone(),
-                        destination: dest,
-                    },
-                ));
+            let hop_dv = super::military::HOP_DELTA_V_COST_MILLI.max(1);
+            let mut best_direct: Option<(u8, usize, String)> = None;
+            let mut best_staging: Option<(u8, usize, String)> = None;
+
+            for (tier, t) in &war_targets {
+                if t == &fleet.system_id {
+                    continue;
+                }
+                let Some(path) = find_system_route(world, &fleet.system_id, t, None) else {
+                    continue;
+                };
+                let total_hops = path.len().saturating_sub(1);
+                if !offense_target_set.contains(t) {
+                    // Homeland defense / liberation target: ensure current remaining dv covers one-way hops
+                    // (or stage via intermediate friendly port along the route if needed).
+                    let one_way_dv = (total_hops as i64) * hop_dv;
+                    if min_rem_dv >= one_way_dv {
+                        let cand = (*tier, path.len(), t.clone());
+                        if best_direct.as_ref().is_none_or(|b| cand < *b) {
+                            best_direct = Some(cand);
+                        }
+                    } else if let Some(fi) = (1..path.len())
+                        .rev()
+                        .find(|&i| is_friendly_port(&path[i]) && (i as i64) * hop_dv <= min_rem_dv)
+                    {
+                        let cand = (*tier, path.len(), path[fi].clone());
+                        if best_staging.as_ref().is_none_or(|b| cand < *b) {
+                            best_staging = Some(cand);
+                        }
+                    }
+                    continue;
+                }
+
+                // Offensive target in enemy space: check round-trip delta-v reach beyond the last
+                // friendly unblockaded port so fleets NEVER launch 11-hop 0bp-fuel suicide marches!
+                let last_friendly_idx = (0..path.len()).rev().find(|&i| is_friendly_port(&path[i]));
+                let beyond_friendly_hops = match last_friendly_idx {
+                    Some(fi) => total_hops.saturating_sub(fi),
+                    None => {
+                        let ret_hops = world
+                            .galaxy
+                            .systems
+                            .values()
+                            .filter(|s| is_friendly_port(&s.id))
+                            .filter_map(|s| {
+                                find_system_route(world, t, &s.id, None)
+                                    .map(|p| p.len().saturating_sub(1))
+                            })
+                            .min()
+                            .unwrap_or(total_hops);
+                        total_hops.saturating_add(ret_hops) / 2 + 1
+                    }
+                };
+                let round_trip_from_port_dv = (2 * (beyond_friendly_hops as i64) + 2) * hop_dv;
+                if round_trip_from_port_dv <= min_max_dv {
+                    let needed_now_dv =
+                        ((total_hops + beyond_friendly_hops) as i64 + 2) * hop_dv;
+                    if min_rem_dv >= needed_now_dv && min_fuel_bp >= 7_000 {
+                        let cand = (*tier, path.len(), t.clone());
+                        if best_direct.as_ref().is_none_or(|b| cand < *b) {
+                            best_direct = Some(cand);
+                        }
+                    } else if let Some(fi) = last_friendly_idx {
+                        if fi > 0 && min_rem_dv >= ((fi as i64) + 1) * hop_dv {
+                            let cand = (*tier, path.len(), path[fi].clone());
+                            if best_staging.as_ref().is_none_or(|b| cand < *b) {
+                                best_staging = Some(cand);
+                            }
+                        }
+                    }
+                } else if let Some(fi) = last_friendly_idx {
+                    // Enemy target is beyond round-trip fuel reach: stage forward to our border port
+                    // at full supply rather than stranding in deep neutral/enemy space at 0bp fuel!
+                    if fi > 0 && min_rem_dv >= ((fi as i64) + 1) * hop_dv {
+                        let cand = (*tier + 2, path.len(), path[fi].clone());
+                        if best_staging.as_ref().is_none_or(|b| cand < *b) {
+                            best_staging = Some(cand);
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, _, dest)) = best_direct.or(best_staging) {
+                if dest != fleet.system_id && fleet.route.last() != Some(&dest) {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::MoveFleet {
+                            fleet_id: fleet.id.clone(),
+                            destination: dest,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -990,19 +1300,45 @@ fn plan_corp_month(
     // 1b. AI Physics/Materials Science & Component Prototype-Test-Patent Loop!
     // STRICT NON-INTERFERENCE INVARIANT: AI reads ONLY public fitted estimates (`estimated_law_sweet_spot_bp`),
     // NEVER hidden `true_*` constants!
-    if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
-        let target_sci = (corp_cash.mul_bp(100)).clamp(Milli::from_int(30), Milli::from_int(90));
-        if (corp.science.basic_monthly_budget - target_sci).raw().abs() >= 40_000 {
-            cmds.push((
-                seat.clone(),
-                SeatCommand::ConfigureScienceBudgets {
-                    basic_monthly_budget: target_sci,
-                    materials_monthly_budget: target_sci,
-                    physics_weights_bp: [2_800, 2_600, 2_200, 2_400],
-                    materials_weights_bp: [2_600, 2_600, 2_600, 2_200],
-                },
-            ));
+    let custom_components: Vec<&crate::v2::types::ComponentDesignV2> = corp
+        .science
+        .components
+        .values()
+        .filter(|d| !d.is_baseline_gen0)
+        .collect();
+    let all_custom_certified = custom_components.len() >= 4
+        && custom_components
+            .iter()
+            .all(|d| d.stage == crate::v2::types::ComponentDevStage::Certified);
+    let desired_sci = if corp.dividend_payable.raw() > 0 || corp_cash < Milli::from_int(1_600) {
+        Milli::ZERO
+    } else if all_custom_certified {
+        if corp_cash >= Milli::from_int(9_000) {
+            Milli::from_int(15)
+        } else {
+            Milli::ZERO
         }
+    } else {
+        (corp_cash.mul_bp(100)).clamp(Milli::from_int(30), Milli::from_int(90))
+    };
+    let need_zero_reset = desired_sci == Milli::ZERO
+        && (corp.science.basic_monthly_budget > Milli::ZERO
+            || corp.science.materials_monthly_budget > Milli::ZERO);
+    if need_zero_reset
+        || (corp.science.basic_monthly_budget - desired_sci).raw().abs() >= 30_000
+    {
+        cmds.push((
+            seat.clone(),
+            SeatCommand::ConfigureScienceBudgets {
+                basic_monthly_budget: desired_sci,
+                materials_monthly_budget: desired_sci,
+                physics_weights_bp: [2_800, 2_600, 2_200, 2_400],
+                materials_weights_bp: [2_600, 2_600, 2_600, 2_200],
+            },
+        ));
+    }
+
+    if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
 
         let any_testing = corp
             .science
@@ -1230,7 +1566,7 @@ fn plan_corp_month(
         }
     }
 
-    // 4b. Accept Survey Agency ship order offer if a Small assembly berth is free before filling berths with exports.
+    // 4b. Accept Survey Agency ship order offer if a Small assembly berth is free AND offer covers live JIT cost.
     let mut small_busy = corp
         .shipyard_jobs
         .iter()
@@ -1245,25 +1581,74 @@ fn plan_corp_month(
             if world.clock.day <= offer.expires_day
                 && offer.hull_class.yard_scale() == crate::v2::types::YardScale::Small
             {
+                let est_due = if let Some(bp) = corp
+                    .blueprints
+                    .values()
+                    .filter(|b| b.hull_class == offer.hull_class && b.specs.valid)
+                    .min_by(|a, b| a.specs.estimated_cost.cmp(&b.specs.estimated_cost))
+                {
+                    let qa = super::corp_industry::quote_with_advance(
+                        world,
+                        &corp.id,
+                        &bp.id,
+                        None,
+                        Some("survey_ship"),
+                        super::types::JitProcurementChannel::AutoCheapest,
+                        offer.reward_trade,
+                    );
+                    let qd = super::corp_industry::quote_with_advance(
+                        world,
+                        &corp.id,
+                        &bp.id,
+                        None,
+                        Some("survey_ship"),
+                        super::types::JitProcurementChannel::DomesticOnly,
+                        offer.reward_trade,
+                    );
+                    qa.grand_total_cash_due.max(qd.grand_total_cash_due)
+                } else {
+                    let sp = compute_frozen_blueprint_specs(
+                        offer.hull_class,
+                        1,
+                        1,
+                        1,
+                        0,
+                        "proc_standard",
+                    );
+                    let (_, mat_tot, _) = super::vic3_economy::jit_quote_materials_batch(
+                        world,
+                        &corp.id,
+                        &sp.material_bom,
+                        super::types::JitProcurementChannel::AutoCheapest,
+                        None,
+                    )
+                    .unwrap_or_default();
+                    mat_tot.max(sp.estimated_cost)
+                };
+                let accept_survey =
+                    est_due > Milli::ZERO && offer.reward_trade >= est_due.mul_bp(10_500);
                 cmds.push((
                     seat.clone(),
                     SeatCommand::RespondSurveyShipOrder {
                         offer_id: offer.id.clone(),
-                        accept: true,
+                        accept: accept_survey,
                         blueprint_id: None,
                     },
                 ));
-                small_busy += 1;
+                if accept_survey {
+                    small_busy += 1;
+                }
             }
         }
     }
 
-    // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth and ample working capital!
+    // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth, ample working capital,
+    //    and a positive resale margin (`buyers::ask >= 1.12x grand_total_cash_due`)!
     let hull = HullClass::Corvette;
     if !super::buyers::unsold(world, &corp.id, hull)
         && !corp.shipyard_jobs.iter().any(|j| j.deployment_mode == "export" &&
             corp.blueprints.get(&j.blueprint_id).is_some_and(|b|b.hull_class == hull))
-        && small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200) {
+        && small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(2_200) {
         if let Some(bp) = corp
             .blueprints
             .values()
@@ -1277,12 +1662,14 @@ fn plan_corp_month(
                 Some("export"),
                 crate::v2::types::JitProcurementChannel::AutoCheapest,
             );
-            // One export per idle small berth, up to the two starter berths per month.
+            let ask = super::buyers::ask(world, &corp.id, &bp.specs);
+            let profitable_export =
+                q.grand_total_cash_due > Milli::ZERO && ask >= q.grand_total_cash_due.mul_bp(11_200);
             let ceiling = q.grand_total_cash_due.mul_bp(10_500);
-            for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
-                if !(q.valid || q.can_stage) || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
-                    break;
-                }
+            if profitable_export
+                && (q.valid || q.can_stage)
+                && corp_cash.saturating_sub(reserved_cash) >= ceiling + Milli::from_int(1_800)
+            {
                 reserved_cash += ceiling;
                 cmds.push((
                     seat.clone(),
@@ -1294,7 +1681,7 @@ fn plan_corp_month(
                         deployment_mode: Some("export".into()),
                         hull_custom_name: None,
                         procurement_channel: Some(crate::v2::types::JitProcurementChannel::AutoCheapest),
-                        max_quote_total: Some(q.grand_total_cash_due.mul_bp(10_500)),
+                        max_quote_total: Some(ceiling),
                         expected_quote_hash: None,
                     },
                 ));
@@ -1302,10 +1689,56 @@ fn plan_corp_month(
         }
     }
 
-    // 6. Accept legal commercial Noble House deals (and arms deals only when charter permits).
+    // 6. Accept legal commercial Noble House deals ONLY when `reward_trade` covers live JIT build cost!
     if corp.id == world.player_corp_id {
         for deal in &world.governance.active_house_deals {
-            let accept = !deal.is_arms_contraband || world.charter.arms_export;
+            let legal = !deal.is_arms_contraband || world.charter.arms_export;
+            let est_due = if let Some(bp) = corp
+                .blueprints
+                .values()
+                .filter(|b| b.hull_class == deal.hull_class && b.specs.valid)
+                .min_by(|a, b| a.specs.estimated_cost.cmp(&b.specs.estimated_cost))
+            {
+                let qa = super::corp_industry::quote_with_advance(
+                    world,
+                    &corp.id,
+                    &bp.id,
+                    None,
+                    Some("house_deal"),
+                    super::types::JitProcurementChannel::AutoCheapest,
+                    deal.reward_trade,
+                );
+                let qd = super::corp_industry::quote_with_advance(
+                    world,
+                    &corp.id,
+                    &bp.id,
+                    None,
+                    Some("house_deal"),
+                    super::types::JitProcurementChannel::DomesticOnly,
+                    deal.reward_trade,
+                );
+                qa.grand_total_cash_due.max(qd.grand_total_cash_due)
+            } else {
+                let sp = compute_frozen_blueprint_specs(
+                    deal.hull_class,
+                    1,
+                    1,
+                    1,
+                    0,
+                    "proc_standard",
+                );
+                let (_, mat_tot, _) = super::vic3_economy::jit_quote_materials_batch(
+                    world,
+                    &corp.id,
+                    &sp.material_bom,
+                    super::types::JitProcurementChannel::AutoCheapest,
+                    None,
+                )
+                .unwrap_or_default();
+                mat_tot.max(sp.estimated_cost)
+            };
+            let profitable = est_due > Milli::ZERO && deal.reward_trade >= est_due.mul_bp(10_800);
+            let accept = legal && profitable;
             cmds.push((
                 seat.clone(),
                 SeatCommand::RespondHouseDeal {
@@ -1914,7 +2347,7 @@ fn plan_polity_month(
     }
 
     // 4b. Claim an adjacent SURVEYED neutral system (prioritize contested frontier / chokepoints / habitable planets).
-    if spendable >= Milli::from_int(200) {
+    let claimed_sys_this_month: Option<String> = if spendable >= Milli::from_int(200) {
         let mut best_claim: Option<(i64, String)> = None;
         for sys in world.galaxy.systems.values() {
             if sys.owner_polity.is_some() || !sys.surveyed_by.contains(&polity.id) {
@@ -1954,11 +2387,16 @@ fn plan_polity_month(
                 best_claim = Some((score, sys.id.clone()));
             }
         }
+        let mut claimed_sys_this_month: Option<String> = None;
         if let Some((_, sid)) = best_claim {
             spendable = spendable.saturating_sub(Milli::from_int(150));
+            claimed_sys_this_month = Some(sid.clone());
             cmds.push((seat.clone(), SeatCommand::ClaimSystem { system_id: sid }));
         }
-    }
+        claimed_sys_this_month
+    } else {
+        None
+    };
 
     let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &polity.id);
     let owned_houses_count = world
@@ -1968,13 +2406,138 @@ fn plan_polity_month(
         .filter(|h| h.polity_id == polity.id)
         .count();
 
-    // 5. Colonize habitable unowned planets in owned systems.
-    let frontier = world.galaxy.planets.values().filter(|pl| pl.owner_polity.as_ref()==Some(&polity.id)
-        && pl.id != polity.capital_planet_id).count();
-    let available_governor = world.governance.candidates.iter().any(|c|
-        polity.last_monthly_tax_revenue > c.expected_salary + floor);
-    if spendable >= Milli::from_int(350)
-        && (frontier < 4 || available_governor) {
+    // 5. Frontier Settlement:
+    //    (a) When direct-rule domain capacity is full and an unlanded capital family can afford
+    //        full claim + reclamation + settler freight, charter a feudal fief (`SettleSystem`)
+    //        at 0 Cr treasury cost!
+    //    (b) Otherwise colonize habitable unowned planets in owned systems (`ColonizePlanet`),
+    //        comparing monthly tax/net flow against `expected_salary` and treasury stock (`spendable`)
+    //        against `floor + cost`.
+    let in_progress_colonies = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.owner_polity.as_ref() == Some(&polity.id)
+                && matches!(pl.stage, ColonizationStage::Colony { .. })
+        })
+        .count();
+    let mut settled_planet_this_month = false;
+    if polity.id == world.player_polity_id
+        && domain_stats.direct_used >= domain_stats.direct_limit
+        && owned_houses_count < 4
+        && in_progress_colonies < 2
+        && !world.ledger.exchange.families.is_empty()
+    {
+        let mut fief_candidates: Vec<(u8, u32, String, String, bool)> = Vec::new();
+        for pl in world.galaxy.planets.values() {
+            if !pl.habitable
+                || pl.owner_polity.is_some()
+                || !matches!(
+                    pl.stage,
+                    ColonizationStage::Claimed | ColonizationStage::Unexplored
+                )
+            {
+                continue;
+            }
+            let Some(sys) = world.galaxy.systems.get(&pl.system_id) else {
+                continue;
+            };
+            let is_owned = sys.owner_polity.as_deref() == Some(polity.id.as_str())
+                && sys.occupied_by.is_none();
+            let is_adj_surveyed_neutral = sys.owner_polity.is_none()
+                && claimed_sys_this_month.as_deref() != Some(sys.id.as_str())
+                && sys.surveyed_by.contains(&polity.id)
+                && sys.neighbors.iter().any(|nbr| {
+                    world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                        ns.owner_polity.as_deref() == Some(polity.id.as_str())
+                            && ns.occupied_by.is_none()
+                    })
+                });
+            if !is_owned && !is_adj_surveyed_neutral {
+                continue;
+            }
+            let hops = super::military::find_system_route(
+                world,
+                &polity.capital_system_id,
+                &sys.id,
+                None,
+            )
+            .map_or(1, |path| path.len().saturating_sub(1) as u32);
+            let prio = if is_owned { 0u8 } else { 1u8 };
+            fief_candidates.push((prio, hops, pl.id.clone(), sys.id.clone(), is_owned));
+        }
+        fief_candidates.sort();
+
+        for (_, hops, pid, sys_id, is_owned) in fief_candidates {
+            let claim_cost = if is_owned {
+                Milli::ZERO
+            } else {
+                Milli::from_int(150)
+            };
+            let required_startup = claim_cost
+                + Milli::from_int(super::types::PLANET_RECLAMATION_COST_TRADE)
+                + super::planetary::initial_colony_freight_cost(hops);
+            let best_family = world
+                .ledger
+                .exchange
+                .families
+                .keys()
+                .filter_map(|fid| {
+                    let bal = world.ledger.balance(&AccountId::NobleHouse(fid.clone()));
+                    if bal >= required_startup {
+                        Some((bal, fid.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            if let Some((_, fid)) = best_family {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SettleSystem {
+                        system_id: sys_id,
+                        mode: "feudal_fief".into(),
+                        planet_id: Some(pid),
+                        candidate_id: None,
+                        local_retention_bp: None,
+                        house_id: Some(fid),
+                        house_name: None,
+                        due_bp: Some(super::governance::DEFAULT_NEW_FIEF_DUE_BP),
+                    },
+                ));
+                settled_planet_this_month = true;
+                break;
+            }
+        }
+    }
+
+    let frontier = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.owner_polity.as_ref() == Some(&polity.id) && pl.id != polity.capital_planet_id
+        })
+        .count();
+    let has_vacant_operational = world.governance.planets.iter().any(|(pid, rec)| {
+        matches!(rec.governance, PlanetGovernance::Vacancy { .. })
+            && world.galaxy.planets.get(pid).is_some_and(|p| {
+                p.owner_polity.as_ref() == Some(&polity.id)
+                    && p.stage == ColonizationStage::Operational
+            })
+    });
+    let net_monthly_flow = super::public_finance::monthly_savings(world, polity);
+    let available_governor = world.governance.candidates.iter().any(|c| {
+        polity.last_monthly_tax_revenue > c.expected_salary && net_monthly_flow > c.expected_salary
+    });
+    let governance_digested = frontier < 4
+        || (domain_stats.over_domain == 0 && !has_vacant_operational && in_progress_colonies < 2);
+    if !settled_planet_this_month
+        && spendable >= Milli::from_int(350)
+        && governance_digested
+        && (frontier < 4 || available_governor)
+    {
         let target_planet = world
             .galaxy
             .planets
@@ -1997,7 +2560,12 @@ fn plan_polity_month(
                 &world.galaxy.planets[&pid].system_id,None)
                 .map_or(1,|path|path.len().saturating_sub(1) as u32);
             let cost = Milli::from_int(350) + super::planetary::initial_colony_freight_cost(hops);
-            if spendable >= cost {
+            let extra_buffer = if frontier >= 4 {
+                Milli::from_int(600)
+            } else {
+                Milli::ZERO
+            };
+            if spendable >= cost + extra_buffer {
                 spendable -= cost;
                 cmds.push((seat.clone(), SeatCommand::ColonizePlanet { planet_id: pid }));
             }
@@ -2184,10 +2752,17 @@ fn plan_polity_month(
     }
 
     // 7b. National Economic Policy, Security Budget & Defensive Procurement Credit activation.
+    let homeland_threatened = super::policy::homeland_threatened(world, &polity.id)
+        || reinforcement_hops(world, polity).is_some();
+    let pol_report = super::policy::report(world, &polity.id);
+    let max_fatigue = pol_report
+        .state
+        .planets
+        .values()
+        .map(|p| p.fatigue_bp)
+        .max()
+        .unwrap_or(0);
     {
-        let homeland_threatened = super::policy::homeland_threatened(world, &polity.id)
-            || reinforcement_hops(world, polity).is_some();
-        let pol_report = super::policy::report(world, &polity.id);
         let cur_plan = pol_report
             .state
             .pending
@@ -2206,13 +2781,6 @@ fn plan_polity_month(
             .planets
             .values()
             .fold(Milli::ZERO, |acc, p| acc + p.need);
-        let max_fatigue = pol_report
-            .state
-            .planets
-            .values()
-            .map(|p| p.fatigue_bp)
-            .max()
-            .unwrap_or(0);
         let desired_security = if max_fatigue >= 2_000 && total_sec_need > Milli::ZERO {
             total_sec_need
                 .min(polity.last_monthly_tax_revenue.mul_bp_floor(2_500))
@@ -2245,6 +2813,7 @@ fn plan_polity_month(
     // 8. Diplomacy & War Decisions (with Year-1 grace period and strength/opportunism checks).
     let now_month = world.clock.month_index();
     let own_power = polity_warship_power(world, &polity.id);
+    let war_support_bp = super::policy::support_bp(world, &polity.id);
     let aggr_bp = if is_rival {
         weights.rival_aggression_bp
     } else {
@@ -2264,7 +2833,62 @@ fn plan_polity_month(
 
         match dip {
             DiplomaticState::War { war_score_bp } => {
-                if war_score_bp >= 4_500 || (war_score_bp <= -4_500 && own_power < 150_000) {
+                // Defender counter-offensive war goal upgrade (`DefeatInvader` -> `Annex` / `Vassalize` once)
+                let war_key = super::types::canonical_war_key(&polity.id, other_id);
+                if let Some(war) = world.ledger.wars.get(&war_key) {
+                    if war.defender == polity.id
+                        && !war.defender_goal_switched
+                        && war.defender_goal == super::types::WarGoal::DefeatInvader
+                        && war_support_bp >= 4_500
+                        && super::policy::is_defender_homeland_safe(world, war)
+                        && (war.defender_counter_offensive
+                            || super::policy::defender_in_enemy_territory(world, war))
+                    {
+                        let mut occupied_enemy_total = 0usize;
+                        let mut occupied_enemy_non_cap = 0usize;
+                        for sys in world.galaxy.systems.values() {
+                            if sys.owner_polity.as_deref() == Some(other_id.as_str())
+                                && sys.occupied_by.as_deref() == Some(polity.id.as_str())
+                            {
+                                occupied_enemy_total += 1;
+                                if sys.id != other_pol.capital_system_id {
+                                    occupied_enemy_non_cap += 1;
+                                }
+                            }
+                        }
+                        let enemy_power = polity_warship_power(world, other_id);
+                        let clear_superiority = own_power >= 120_000
+                            && (own_power as i128) * 10_000
+                                >= (enemy_power.max(1) as i128) * 13_500;
+                        if occupied_enemy_total > 0 && clear_superiority {
+                            let goal = if occupied_enemy_non_cap > 0 && war_support_bp >= 5_500 {
+                                super::types::WarGoal::Annex
+                            } else {
+                                super::types::WarGoal::Vassalize
+                            };
+                            cmds.push((
+                                seat.clone(),
+                                SeatCommand::SetWarGoal {
+                                    target_polity: other_id.clone(),
+                                    goal,
+                                },
+                            ));
+                        }
+                    }
+                }
+
+                let pair_homeland_secure = !homeland_threatened
+                    && !world.galaxy.systems.values().any(|s| {
+                        s.owner_polity.as_deref() == Some(polity.id.as_str())
+                            && s.occupied_by.as_deref() == Some(other_id.as_str())
+                    });
+                let war_stalemated = war_score_bp.abs() <= 2_500;
+                let fatigue_peace =
+                    max_fatigue >= 8_500 && (pair_homeland_secure || war_stalemated);
+                if war_score_bp >= 4_500
+                    || (war_score_bp <= -4_500 && own_power < 150_000)
+                    || fatigue_peace
+                {
                     cmds.push((
                         seat.clone(),
                         SeatCommand::SetDiplomacy {
@@ -2914,5 +3538,360 @@ mod tests {
         for (seat, cmd) in &monthly1 {
             assert!(cmd.allowed_for(seat));
         }
+    }
+
+    #[test]
+    fn day1_emergency_enables_defense_credit_and_prevents_11_hop_zero_fuel_march() {
+        let mut w = make_ai_world();
+        // Extend map into an 11-hop chain: sys_0 (emp_0) - sys_1 (emp_0 border) - sys_2..sys_10 (neutral) - sys_11 (emp_1 cap)
+        w.galaxy.systems.get_mut("sys_1").unwrap().owner_polity = Some("emp_0".into());
+        w.galaxy.systems.get_mut("sys_1").unwrap().neighbors = vec!["sys_0".into(), "sys_2".into()];
+        for i in 2..=11usize {
+            let mut nbrs = vec![format!("sys_{}", i - 1)];
+            if i < 11 {
+                nbrs.push(format!("sys_{}", i + 1));
+            }
+            w.galaxy.systems.insert(
+                format!("sys_{i}"),
+                SystemNode {
+                    id: format!("sys_{i}"),
+                    name: format!("星系{i}"),
+                    x: (1000 + i * 500) as i32,
+                    y: 1000,
+                    star_class: "G".into(),
+                    neighbors: nbrs,
+                    owner_polity: if i == 11 { Some("emp_1".into()) } else { None },
+                    occupied_by: None,
+                    starbase_hp: 1_000_000,
+                    starbase_max_hp: 1_000_000,
+                    is_chokepoint: false,
+                    is_contested_frontier: false,
+                    engagement_width: 16,
+                    blockaded_days: 0,
+                    planet_ids: if i == 11 { vec!["pl_11".into()] } else { Vec::new() },
+                    surveyed_by: BTreeSet::new(),
+                },
+            );
+        }
+        let mut rival_cap = w.galaxy.planets["pl_0"].clone();
+        rival_cap.id = "pl_11".into();
+        rival_cap.system_id = "sys_11".into();
+        rival_cap.owner_polity = Some("emp_1".into());
+        w.galaxy.planets.insert("pl_11".into(), rival_cap);
+
+        let mut rival = w.polities["emp_0"].clone();
+        rival.id = "emp_1".into();
+        rival.name = "远境帝国".into();
+        rival.is_player_lord = false;
+        rival.capital_system_id = "sys_11".into();
+        rival.capital_planet_id = "pl_11".into();
+        w.polities.insert("emp_1".into(), rival);
+
+        // Give emp_0 a crewed Corvette fleet at sys_0 (11 hops from sys_11, max dv ~12 one-way hops -> cannot round-trip 10 neutral hops!).
+        let specs = w.corps["corp_0"].blueprints["bp_corv"].specs.clone();
+        w.assets
+            .register_ship(crate::v2::types::ShipInstance {
+                id: "sh_home_1".into(),
+                name: "天枢一号".into(),
+                owner: OwnerId::Polity("emp_0".into()),
+                blueprint_id: "bp_corv".into(),
+                specs: specs.clone(),
+                hp_milli: specs.max_hp_milli,
+                crew_assigned: specs.crew_nominal,
+                training_bp: 10_000,
+                remaining_dv_milli: specs.delta_v_milli,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: crate::v2::types::LocationId::System("sys_0".into()),
+                fleet_id: Some("flt_home".into()),
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+        w.polities.get_mut("emp_0").unwrap().fleets.insert(
+            "flt_home".into(),
+            crate::v2::types::FleetV2 {
+                id: "flt_home".into(),
+                name: "主力舰队".into(),
+                owner_polity: "emp_0".into(),
+                owner_house: None,
+                system_id: "sys_0".into(),
+                route: Vec::new(),
+                travel_days_left: 0,
+                ship_ids: vec!["sh_home_1".to_string()],
+                doctrine: crate::v2::types::FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 2_500,
+            },
+        );
+
+        // Rival declares war from 11 hops away (homeland not yet raided): fleet must stage to border port sys_1
+        // and MUST NOT launch an 11-hop 0bp-fuel suicide march to sys_11!
+        crate::v2::military::set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
+        let cmds_distant = react_polity_daily(&w, &w.polities["emp_0"]);
+        assert!(
+            !cmds_distant.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::MoveFleet { destination, .. } if destination == "sys_11"
+            )),
+            "Fleet must NOT launch an 11-hop out-of-range suicide march to enemy capital: {cmds_distant:?}"
+        );
+        assert!(
+            cmds_distant.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::MoveFleet { destination, .. } if destination == "sys_1"
+            )),
+            "Fleet should stage forward to reachable friendly border port sys_1: {cmds_distant:?}"
+        );
+
+        // Day-1 surprise raid hits owned border sys_1 (`blockaded_days = 1` / `homeland_threatened`):
+        // AI must immediately schedule `mode: "war", defense_credit: true` on that day without waiting for month end!
+        w.galaxy.systems.get_mut("sys_1").unwrap().blockaded_days = 1;
+        let cmds_raid = react_polity_daily(&w, &w.polities["emp_0"]);
+        assert!(
+            cmds_raid.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::SetEconomicPolicy {
+                    mode,
+                    defense_credit: true,
+                    ..
+                } if mode == "war"
+            )),
+            "Day-1 homeland threat must immediately schedule war economic policy + defense_credit: {cmds_raid:?}"
+        );
+    }
+
+    #[test]
+    fn defender_counter_offensive_switches_war_goal_and_high_fatigue_offers_peace() {
+        let mut w = make_ai_world();
+        w.galaxy.systems.get_mut("sys_1").unwrap().owner_polity = Some("emp_1".into());
+        w.galaxy.systems.get_mut("sys_1").unwrap().neighbors = vec!["sys_0".into(), "sys_2".into()];
+        w.galaxy.systems.insert(
+            "sys_2".into(),
+            SystemNode {
+                id: "sys_2".into(),
+                name: "敌都".into(),
+                x: 3000,
+                y: 1000,
+                star_class: "G".into(),
+                neighbors: vec!["sys_1".into()],
+                owner_polity: Some("emp_1".into()),
+                occupied_by: None,
+                starbase_hp: 1_000_000,
+                starbase_max_hp: 1_000_000,
+                is_chokepoint: false,
+                is_contested_frontier: false,
+                engagement_width: 16,
+                blockaded_days: 0,
+                planet_ids: vec!["pl_1".into()],
+                surveyed_by: BTreeSet::from(["emp_0".to_string()]),
+            },
+        );
+        w.galaxy.systems.get_mut("sys_1").unwrap().planet_ids.clear();
+        w.galaxy.planets.get_mut("pl_1").unwrap().system_id = "sys_2".into();
+        w.galaxy.planets.get_mut("pl_1").unwrap().owner_polity = Some("emp_1".into());
+        w.galaxy.planets.get_mut("pl_1").unwrap().stage = ColonizationStage::Operational;
+
+        let mut rival = w.polities["emp_0"].clone();
+        rival.id = "emp_1".into();
+        rival.is_player_lord = false;
+        rival.capital_system_id = "sys_2".into();
+        rival.capital_planet_id = "pl_1".into();
+        w.polities.insert("emp_1".into(), rival);
+
+        // emp_1 attacks emp_0, then emp_0 clears homeland, occupies enemy non-capital sys_1 with strong fleet & high support!
+        crate::v2::military::set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
+        w.clock.day += 15; // past 7-day surprise window so homeland is safe
+        w.galaxy.systems.get_mut("sys_1").unwrap().occupied_by = Some("emp_0".into());
+
+        let cruiser_specs =
+            compute_frozen_blueprint_specs(HullClass::Cruiser, 2, 2, 2, 0, "proc_standard");
+        w.assets
+            .register_ship(crate::v2::types::ShipInstance {
+                id: "sh_cr_1".into(),
+                name: "天枢巡洋舰".into(),
+                owner: OwnerId::Polity("emp_0".into()),
+                blueprint_id: "bp_corv".into(),
+                specs: cruiser_specs.clone(),
+                hp_milli: cruiser_specs.max_hp_milli,
+                crew_assigned: cruiser_specs.crew_nominal,
+                training_bp: 10_000,
+                remaining_dv_milli: cruiser_specs.delta_v_milli,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: crate::v2::types::LocationId::System("sys_1".into()),
+                fleet_id: Some("flt_counter".into()),
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+        w.polities.get_mut("emp_0").unwrap().fleets.insert(
+            "flt_counter".into(),
+            crate::v2::types::FleetV2 {
+                id: "flt_counter".into(),
+                name: "反攻舰队".into(),
+                owner_polity: "emp_0".into(),
+                owner_house: None,
+                system_id: "sys_1".into(),
+                route: Vec::new(),
+                travel_days_left: 0,
+                ship_ids: vec!["sh_cr_1".to_string()],
+                doctrine: crate::v2::types::FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 2_500,
+            },
+        );
+        w.ledger
+            .mobilization
+            .entry("emp_0".into())
+            .or_default()
+            .policy
+            .sentiment
+            .current = Some(6_500);
+
+        let weights = V2AiWeights::default();
+        let cmds = plan_polity_month(&w, &w.polities["emp_0"], &weights);
+        assert!(
+            cmds.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::SetWarGoal {
+                    target_polity,
+                    goal: crate::v2::types::WarGoal::Annex,
+                } if target_polity == "emp_1"
+            )),
+            "Victorious counter-offensive defender must upgrade war goal to Annex: {cmds:?}"
+        );
+        crate::v2::military::set_war_goal(
+            &mut w,
+            "emp_0",
+            "emp_1",
+            crate::v2::types::WarGoal::Annex,
+        )
+        .unwrap();
+
+        // Inject extreme war fatigue (>= 8,500 bp): AI must offer peace and never re-emit SetWarGoal!
+        w.ledger
+            .mobilization
+            .entry("emp_0".into())
+            .or_default()
+            .policy
+            .planets
+            .entry("pl_0".into())
+            .or_default()
+            .fatigue_bp = 8_700;
+        let cmds2 = plan_polity_month(&w, &w.polities["emp_0"], &weights);
+        assert!(
+            !cmds2
+                .iter()
+                .any(|(_, c)| matches!(c, SeatCommand::SetWarGoal { .. })),
+            "Must not re-emit SetWarGoal after switching once"
+        );
+        assert!(
+            cmds2.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::SetDiplomacy { target_polity, action }
+                    if target_polity == "emp_1" && action == "offer_peace"
+            )),
+            "Extreme war fatigue (>=8500bp) with secure homeland must offer peace: {cmds2:?}"
+        );
+    }
+
+    #[test]
+    fn colonization_unstalls_past_four_planets_and_settles_funded_capital_fiefs() {
+        let mut w = make_ai_world();
+        // Give emp_0 direct_used == direct_limit (pl_0 under DirectRule) plus 4 already-owned frontier planets,
+        // and monthly tax < 800 Cr floor (420 Cr/mo vs 800 Cr stock floor, which previously froze colonization!).
+        w.governance.planets.get_mut("pl_0").unwrap().governance = PlanetGovernance::DirectRule;
+        w.polities.get_mut("emp_0").unwrap().last_monthly_tax_revenue = Milli::from_int(420);
+        w.polities.get_mut("emp_0").unwrap().last_monthly_expense = Milli::from_int(120);
+        for k in 2..=5 {
+            let mut fp = w.galaxy.planets["pl_0"].clone();
+            fp.id = format!("pl_owned_{k}");
+            fp.owner_polity = Some("emp_0".into());
+            fp.stage = ColonizationStage::Operational;
+            let mut gov_rec = w.governance.planets["pl_0"].clone();
+            gov_rec.planet_id = fp.id.clone();
+            gov_rec.governance = PlanetGovernance::AppointedGov {
+                gov_id: format!("gov_test_{k}"),
+                salary: Milli::from_int(30),
+                local_retention_bp: 5_000,
+            };
+            w.governance.planets.insert(fp.id.clone(), gov_rec);
+            w.galaxy.planets.insert(fp.id.clone(), fp);
+        }
+        // Make sys_1 owned with uncolonized habitable pl_1, and add a second uncolonized habitable pl_6 in sys_0.
+        w.galaxy.systems.get_mut("sys_1").unwrap().owner_polity = Some("emp_0".into());
+        w.galaxy.planets.get_mut("pl_1").unwrap().stage = ColonizationStage::Claimed;
+        let mut pl6 = w.galaxy.planets["pl_1"].clone();
+        pl6.id = "pl_6".into();
+        pl6.system_id = "sys_0".into();
+        w.galaxy.systems.get_mut("sys_0").unwrap().planet_ids.push("pl_6".into());
+        w.galaxy.planets.insert("pl_6".into(), pl6);
+
+        // Fund an unlanded capital family in `exchange.families` and give Polity ample treasury above 3-ship RFQ + floor.
+        w.ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Polity("emp_0".into()),
+                Milli::from_int(2_000),
+                "seed_treasury",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        w.ledger
+            .exchange
+            .families
+            .insert("family_test_1".into(), "星澜世家".into());
+        w.ledger
+            .transfer(
+                AccountId::External,
+                AccountId::NobleHouse("family_test_1".into()),
+                Milli::from_int(1_200),
+                "seed_family",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+
+        let weights = V2AiWeights::default();
+        let cmds = plan_polity_month(&w, &w.polities["emp_0"], &weights);
+        let fief_cmd = cmds
+            .iter()
+            .find(|(_, c)| {
+                matches!(
+                    c,
+                    SeatCommand::SettleSystem { mode, house_id: Some(hid), .. }
+                        if mode == "feudal_fief" && hid == "family_test_1"
+                )
+            })
+            .cloned();
+        assert!(
+            fief_cmd.is_some(),
+            "Full direct domain + funded unlanded capital family must emit SettleSystem(feudal_fief): {cmds:?}"
+        );
+        let (seat, cmd) = fief_cmd.unwrap();
+        let room_id = w.room_id.clone();
+        let res = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id,
+                server_seq: 1,
+                seat,
+                nonce: 1,
+                target_day: None,
+                cmd,
+            },
+        );
+        assert!(res.ok, "SettleSystem(feudal_fief) must execute cleanly: {}", res.message);
+
+        // With no remaining unlanded capital families, next month must still colonize pl_1 via ColonizePlanet
+        // even though monthly tax (420 Cr) < treasury floor (800 Cr)!
+        let cmds2 = plan_polity_month(&w, &w.polities["emp_0"], &weights);
+        assert!(
+            cmds2.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::ColonizePlanet { planet_id } if planet_id == "pl_1"
+            )),
+            "Flow-vs-flow governor check must allow ColonizePlanet past 4 frontier worlds: {cmds2:?}"
+        );
     }
 }

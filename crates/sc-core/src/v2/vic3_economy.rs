@@ -2495,8 +2495,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     });
                 acc + Milli(unit_est.raw().saturating_mul(queued_lots))
             });
-        let c_safe = Milli(active_fixed.raw().saturating_mul(3))
-            + Milli(sci_budget.raw().saturating_mul(2))
+        let min_keel_bom = world.corps[cid]
+            .blueprints
+            .values()
+            .filter(|bp| bp.specs.valid && bp.specs.estimated_cost > Milli::ZERO)
+            .map(|bp| bp.specs.estimated_cost)
+            .min()
+            .unwrap_or(Milli::ZERO);
+        let c_safe = Milli(active_fixed.raw().saturating_mul(6))
+            + Milli(sci_budget.raw().saturating_mul(4))
+            + min_keel_bom
             + queued_prepaid_bom;
         let cash_after_tax = world.ledger.balance(&corp_acc);
         let div_room = (cash_after_tax - c_safe).max(Milli::ZERO);

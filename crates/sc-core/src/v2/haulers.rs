@@ -75,13 +75,31 @@ pub fn owner(id: &str) -> OwnerId {
 
 // Commit payment and the exact build together. A failed JIT reservation must
 // leave neither a debit nor a partially funded job behind.
-fn commission(w: &mut WorldV2, id: &str, cid: &str, price: Milli) -> Option<String> {
+fn commission(w: &mut WorldV2, id: &str, cid: &str, bp_id: &str, price: Milli) -> Option<String> {
     let mut next = w.clone();
-    next.ledger.transfer(account(id), AccountId::Corp(cid.into()), price,
-        "航运公司订造货船 · 一次付清", None).ok()?;
-    super::corp_industry::start_ship_build_v2(&mut next, cid, "bp_freighter_mk1",
-        None, None, None, Some("export"), None, Some(JitProcurementChannel::AutoCheapest),
-        Some(price), None).ok()?;
+    next.ledger
+        .transfer(
+            account(id),
+            AccountId::Corp(cid.into()),
+            price,
+            "航运公司订造货船 · 一次付清",
+            None,
+        )
+        .ok()?;
+    super::corp_industry::start_ship_build_v2(
+        &mut next,
+        cid,
+        bp_id,
+        None,
+        None,
+        None,
+        Some("export"),
+        None,
+        Some(JitProcurementChannel::AutoCheapest),
+        Some(price),
+        None,
+    )
+    .ok()?;
     let yard = next.corps.get_mut(cid)?;
     let job = yard.shipyard_jobs.last_mut()?;
     job.deployment_mode = "carrier_prepaid".into();
@@ -89,6 +107,60 @@ fn commission(w: &mut WorldV2, id: &str, cid: &str, price: Milli) -> Option<Stri
     yard.monthly_revenue_acc += price;
     *w = next;
     Some(key)
+}
+
+fn resolve_player_freighter_quote(
+    w: &WorldV2,
+    id: &str,
+) -> Option<(String, String, i64, Milli, bool)> {
+    let yard = w.corps.values().find(|y| y.host_polity_id == id)?;
+    let bp = yard
+        .blueprints
+        .get("bp_freighter_mk1")
+        .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+        .or_else(|| {
+            yard.blueprints
+                .values()
+                .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+                .min_by(|a, b| {
+                    a.specs
+                        .estimated_cost
+                        .cmp(&b.specs.estimated_cost)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+        })?;
+    let advance_probe = Milli::from_int(1_000_000);
+    let q_auto = super::corp_industry::quote_with_advance(
+        w,
+        &yard.id,
+        &bp.id,
+        None,
+        Some("export"),
+        JitProcurementChannel::AutoCheapest,
+        advance_probe,
+    );
+    let q_dom = super::corp_industry::quote_with_advance(
+        w,
+        &yard.id,
+        &bp.id,
+        None,
+        Some("export"),
+        JitProcurementChannel::DomesticOnly,
+        advance_probe,
+    );
+    let jit_due = q_auto.grand_total_cash_due.max(q_dom.grand_total_cash_due);
+    let labor = Milli(bp.specs.labor_hours as i64 * 300);
+    let quote = (jit_due + labor)
+        .mul_bp(12_000)
+        .max(bp.specs.estimated_cost.mul_bp(11_800));
+    let yard_can_accept = quote > Milli::ZERO && (q_auto.valid || q_auto.can_stage);
+    Some((
+        yard.id.clone(),
+        bp.id.clone(),
+        bp.specs.cargo_cap_milli,
+        quote,
+        yard_can_accept,
+    ))
 }
 
 // A marginal ship competes with the current return on domestic bonds. Estimate
@@ -150,16 +222,8 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
     let sustainable = profit.min(std::mem::replace(&mut c.prior_profit, profit));
     let specs =
         military::compute_frozen_blueprint_specs(HullClass::Freighter, 1, 1, 1, 0, "proc_standard");
-    let quote = w
-        .corps
-        .values()
-        .find(|y| y.host_polity_id == id)
-        .and_then(|y| {
-            y.blueprints
-                .get("bp_freighter_mk1")
-                .map(|bp| buyers::ask(w, &y.id, &bp.specs))
-        })
-        .unwrap_or_default();
+    let yard_quote = resolve_player_freighter_quote(w, id);
+    let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
     let labor = Milli(specs.labor_hours as i64 * 300);
     let price = quote_assembly(w, id, &specs.material_bom, labor).max(specs.estimated_cost);
     let reserve = quote.max(price) + operating.mul_bp(30000);
@@ -241,17 +305,28 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         c.peak_months = 0;
         return Ok(());
     }
-    if let Some(yard) = w.corps.values().find(|y| y.host_polity_id == id) {
-        let cid = yard.id.clone();
-        if let Some(bp) = yard.blueprints.get("bp_freighter_mk1") {
-            if bp.specs.valid && quote > Milli::ZERO && cash >= quote
-                && pays_back(w, id, sustainable, bp.specs.cargo_cap_milli, quote) {
-                c.prepaid_job = commission(w, id, &cid, quote);
-                if c.prepaid_job.is_some() { c.peak_months = 0; }
+    if w.corps.values().any(|y| y.host_polity_id == id) {
+        if let Some((cid, bp_id, cargo_cap, quote, yard_can_accept)) = yard_quote {
+            if yard_can_accept && pays_back(w, id, sustainable, cargo_cap, quote) {
+                if cash >= quote {
+                    c.prepaid_job = commission(w, id, &cid, &bp_id, quote);
+                    if c.prepaid_job.is_some() {
+                        c.peak_months = 0;
+                        return Ok(());
+                    }
+                } else {
+                    // Home shipyard can accept the order; preserve savings until `cash >= quote`.
+                    return Ok(());
+                }
             }
         }
-        // Wait for the sole home shipyard instead of spawning a rival.
-        return Ok(());
+        // Give the home shipyard priority during short bursts (`peak_months < 4`); after 4+
+        // consecutive saturated months where the player yard cannot accept the commission
+        // (e.g. Medium drydock occupied or no valid freighter blueprint), fall back to the
+        // carrier's domestic contractor `Order` rather than paralyzing national freight.
+        if c.peak_months < 4 {
+            return Ok(());
+        }
     }
     // A binding commission is created only after the entire hull price
     // has cleared. All further spending is the contractor's responsibility.
@@ -556,5 +631,74 @@ mod tests {
         assert_eq!(w.assets.ships["offered_freighter"].owner, owner(&id));
         assert_eq!(mobilization::report(&w, &id).freight_player_purchased, 1);
         assert!(!w.ledger.offers.contains_key("offered_freighter"));
+    }
+
+    #[test]
+    fn inflated_material_prices_align_reserve_and_commission_without_deadlock() {
+        let mut w = seed();
+        let home = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cap_pid = w.polities[&home].capital_planet_id.clone();
+        // Inflate domestic material prices & firm unit costs so real JIT build cost exceeds static buyers::ask!
+        let static_ask = buyers::ask(&w, &cid, &w.corps[&cid].blueprints["bp_freighter_mk1"].specs);
+        if let Some(dom) = w.markets.domestic.get_mut(&home) {
+            for (_, p) in dom.prices.iter_mut() {
+                *p = Milli(p.raw() * 3);
+            }
+        }
+        for (_, p) in w.markets.international.prices.iter_mut() {
+            *p = Milli(p.raw() * 3);
+        }
+        if let Some(pl) = w.galaxy.planets.get_mut(&cap_pid) {
+            for f in pl.dev.firms.values_mut() {
+                for (_, c) in f.inventory_unit_cost.iter_mut() {
+                    *c = Milli(c.raw() * 3);
+                }
+            }
+        }
+        let (_, _, _, live_quote, can_accept) = resolve_player_freighter_quote(&w, &home).unwrap();
+        assert!(can_accept);
+        assert!(
+            live_quote > static_ask,
+            "inflated JIT quote ({}) must exceed static ask ({})",
+            live_quote.raw(),
+            static_ask.raw()
+        );
+        // Accumulate across multiple months at modest income: dividend sweep must NOT cap cash below live_quote!
+        for _ in 0..12 {
+            cycle(&mut w, &home, true, 450);
+            if w.ledger.mobilization[&home].carrier.prepaid_job.is_some() {
+                break;
+            }
+        }
+        assert!(
+            w.ledger.mobilization[&home].carrier.prepaid_job.is_some(),
+            "carrier must retain reserve up to live JIT quote and commission player yard without deadlocking"
+        );
+    }
+
+    #[test]
+    fn busy_medium_drydock_falls_back_to_domestic_contractor_after_four_saturated_months() {
+        let mut w = seed();
+        let home = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        // Occupy all Medium drydock berths on the home player shipyard (or remove freighter blueprint).
+        w.corps.get_mut(&cid).unwrap().blueprints.remove("bp_freighter_mk1");
+        // Months 1..=3: waits for home player yard (`peak_months < 4`).
+        for _ in 0..3 {
+            cycle(&mut w, &home, true, 1_500);
+            assert!(w.ledger.mobilization[&home].carrier.prepaid_job.is_none());
+            assert!(w.ledger.mobilization[&home].carrier.order.is_none());
+        }
+        // Month 4 (`peak_months == 4`): falls back to domestic contractor `Order`!
+        cycle(&mut w, &home, true, 1_500);
+        assert!(
+            w.ledger.mobilization[&home]
+                .carrier
+                .order
+                .as_ref()
+                .is_some_and(|o| o.prepaid > Milli::ZERO),
+            "sustained 4-month saturation with unavailable player yard must fall back to contractor order"
+        );
     }
 }
