@@ -240,6 +240,43 @@ pub fn migrate_corp_v23(corp: &mut CorpState, rng_secret: &str) {
         }
     }
     sync_legacy_shipyard_bays(corp);
+
+    // Ensure every Corp (including restored rooms) carries the starter low-cost Survey Scout blueprint!
+    if !corp
+        .blueprints
+        .values()
+        .any(|b| b.hull_class == HullClass::Survey && b.specs.valid)
+    {
+        let slots = synthesize_slots_for_role(Some(corp), HullClass::Survey, "survey_scout");
+        let specs = evaluate_modular_blueprint_specs(
+            Some(corp),
+            HullClass::Survey,
+            &slots,
+            "proc_budget_cast",
+        );
+        corp.blueprints
+            .entry("bp_survey_mk1".to_string())
+            .or_insert_with(|| BlueprintV2 {
+                id: "bp_survey_mk1".to_string(),
+                owner_corp: corp.id.clone(),
+                name: "微光级深空探测艇".to_string(),
+                hull_class: HullClass::Survey,
+                thruster_tier: 1,
+                armor_tier: 1,
+                weapon_tier: 0,
+                automation_tier: 0,
+                process_id: "proc_budget_cast".to_string(),
+                slots,
+                parent_blueprint_id: None,
+                block_number: 1,
+                prototype_tested: true,
+                maturity_bp: 1_000,
+                patent_id: None,
+                specs,
+                built_count: 0,
+                created_day: 0,
+            });
+    }
 }
 
 /// Authoritative 2D modular slot topology for all 7 V2 hull classes (`hull_shell / stern / internal / exterior / hardpoint`).
@@ -336,6 +373,14 @@ pub fn hull_slot_layout(hull_class: HullClass) -> Vec<HullSlotDefV2> {
             s("ext_1", "exterior", "左舷维生散热翼", 142, 34),
             s("ext_2", "exterior", "右舷辐射防护甲", 142, 118),
         ],
+        HullClass::Survey => vec![
+            s("shell_1", "hull_shell", "轻量化深空测绘壳", 148, 28),
+            s("stern_1", "stern", "远航轻型推进尾舱", 56, 75),
+            s("core_1", "internal", "紧凑型供能反应堆", 118, 75),
+            s("bridge_1", "internal", "深空测绘传感舰桥", 214, 75),
+            s("util_1", "internal", "增程燃料/探测舱", 162, 100),
+            s("ext_1", "exterior", "外壁热控散热翼", 154, 48),
+        ],
     }
 }
 
@@ -355,6 +400,7 @@ fn hull_frame_constants(hull_class: HullClass) -> (i64, i64, i64, i64, i64, u32,
         HullClass::Mining => (180_000, 740_000, 135_000, 180_000, 18_000, 230, 11_500),
         HullClass::Freighter => (250_000, 1_260_000, 210_000, 220_000, 20_000, 260, 13_500),
         HullClass::Colony => (520_000, 1_980_000, 410_000, 390_000, 28_000, 1_120, 22_000),
+        HullClass::Survey => (48_000, 360_000, 72_000, 90_000, 10_000, 110, 5_000),
     }
 }
 
@@ -453,6 +499,15 @@ pub fn synthesize_slots_for_role(
                 "railgun", "comp_gen0_railgun",
                 "crew_habitat", "comp_gen0_crew_hab",
             ),
+            "survey_scout" => (
+                "nanoweave_frame", "comp_gen0_shell_nanoweave",
+                "ion_cruiser", "comp_gen0_ion_thruster",
+                "fission_pile", "comp_gen0_reactor",
+                "droplet_fin", "comp_gen0_radiator",
+                "manual_cic", "comp_gen0_avionics",
+                "point_defense", "comp_gen0_pd",
+                "fuel_bunker", "comp_gen0_fuel",
+            ),
             _ => (
                 "composite_ceramic", "comp_gen0_shell_ceramic",
                 "plasma_pinch", "comp_gen0_thruster",
@@ -488,7 +543,9 @@ pub fn synthesize_slots_for_role(
     for slot in layout {
         let comp_id = match slot.zone.as_str() {
             "hull_shell" => {
-                if matches!(hull_class, HullClass::Freighter | HullClass::Mining) && role == "balanced" {
+                if matches!(hull_class, HullClass::Freighter | HullClass::Mining | HullClass::Survey)
+                    && role == "balanced"
+                {
                     pick_certified_subtype(sci, ComponentCategory::HullShell, "nanoweave_frame", "comp_gen0_shell_nanoweave")
                 } else {
                     shell_id.clone()
@@ -673,6 +730,7 @@ pub fn evaluate_modular_blueprint_specs(
     let mut doctrine_counts: BTreeMap<String, u32> = BTreeMap::new();
 
     let slot_scale_bp: i64 = match hull_class {
+        HullClass::Survey => 5_500,
         HullClass::Corvette | HullClass::Mining => 10_000,
         HullClass::Freighter => 12_000,
         HullClass::Destroyer | HullClass::Colony => 15_000,
@@ -917,6 +975,7 @@ pub fn evaluate_modular_blueprint_specs(
     // Evasion derives from hull size agility + real acceleration + shell/radiator signature modifiers
     let hull_base_evasion: i32 = match hull_class {
         HullClass::Corvette => 2_200,
+        HullClass::Survey => 1_800,
         HullClass::Destroyer => 1_300,
         HullClass::Cruiser => 650,
         HullClass::Battleship => 250,
@@ -2154,7 +2213,11 @@ pub fn start_ship_build_v2(
     let mode = if contract_id.is_some() {
         "contract".to_string()
     } else if house_deal_id.is_some() {
-        "house_deal".to_string()
+        if deployment_mode == Some("survey_ship") {
+            "survey_ship".to_string()
+        } else {
+            "house_deal".to_string()
+        }
     } else {
         match deployment_mode {
             Some("corp_fleet") => "corp_fleet".to_string(),
@@ -2779,99 +2842,111 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     fmt_milli(payout)
                 ));
             } else if let Some(escrow_key) = job.house_deal_id {
-                let parts: Vec<&str> = escrow_key.split('|').collect();
-                let house_id = parts.get(2).copied().unwrap_or("");
-                let planet_id = parts.get(3).copied().unwrap_or("");
-                let is_arms = parts.get(4).copied() == Some("arms");
-
-                let esc_ret = AccountId::Escrow {
-                    contract_id: escrow_key.clone(),
-                    sub: EscrowSubAccount::Retention,
-                };
-                let ret_bal = world.ledger.balance(&esc_ret);
-                if ret_bal.raw() > 0 {
-                    world.ledger.transfer(
-                        esc_ret.clone(),
-                        AccountId::Corp(cid.clone()),
-                        ret_bal,
-                        format!("贵族造船单交舰释放尾款 ({ship_name})"),
-                        None,
+                if escrow_key.starts_with("sdeal|") {
+                    let note = crate::v2::survey::complete_survey_ship_delivery(
+                        world,
+                        &cid,
+                        &escrow_key,
+                        &ship_name,
+                        &bp,
+                        &ship_id,
                     )?;
-                }
-                if world.ledger.balances.contains_key(&esc_ret) {
-                    world.ledger.close_account(&esc_ret)?;
-                }
-
-                if let Some(c) = world.corps.get_mut(&cid) {
-                    c.monthly_revenue_acc += ret_bal;
-                    c.total_deliveries += 1;
-                }
-
-                let planet_sys = world
-                    .galaxy
-                    .planets
-                    .get(planet_id)
-                    .map(|p| p.system_id.clone())
-                    .unwrap_or_else(|| cap_sys.clone());
-
-                if (is_arms || is_warship(bp.hull_class))
-                    && world.governance.houses.contains_key(house_id)
-                {
-                    let house_name = world.governance.houses[house_id].name.clone();
-                    let house_pol = world.governance.houses[house_id].polity_id.clone();
-                    let fid = if let Some(existing_fid) =
-                        world.governance.houses[house_id].fleet_id.clone()
-                    {
-                        existing_fid
-                    } else {
-                        let new_fid = world.ids.alloc("flt");
-                        if let Some(pol) = world.polities.get_mut(&house_pol) {
-                            pol.fleets.insert(
-                                new_fid.clone(),
-                                FleetV2 {
-                                    id: new_fid.clone(),
-                                    name: format!("{house_name}私军护航队"),
-                                    owner_polity: house_pol.clone(),
-                                    owner_house: Some(house_id.to_string()),
-                                    system_id: planet_sys.clone(),
-                                    route: Vec::new(),
-                                    travel_days_left: 0,
-                                    ship_ids: Vec::new(),
-                                    doctrine: FleetDoctrine::RaiderScreen,
-                                    retreat_threshold_bp: 3_000,
-                                },
-                            );
-                        }
-                        if let Some(h) = world.governance.houses.get_mut(house_id) {
-                            h.fleet_id = Some(new_fid.clone());
-                        }
-                        new_fid
-                    };
-                    if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
-                        sh.owner = OwnerId::NobleHouse(house_id.to_string());
-                        sh.crew_assigned = sh.specs.crew_nominal;
-                        sh.location = LocationId::System(planet_sys);
-                        sh.fleet_id = Some(fid.clone());
-                    }
-                    if let Some(pol) = world.polities.get_mut(&house_pol) {
-                        if let Some(fl) = pol.fleets.get_mut(&fid) {
-                            fl.ship_ids.push(ship_id.clone());
-                        }
-                    }
-                    notes.push(format!(
-                        "总装厂完工交付贵族私军舰「{ship_name}」予 {}（尾款 {} 到账）",
-                        house_name,
-                        fmt_milli(ret_bal)
-                    ));
+                    notes.push(note);
                 } else {
-                    world.assets.ships.remove(&ship_id);
-                    if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
-                        pl.infra_score_bp = (pl.infra_score_bp + 550).min(22_000);
+                    let parts: Vec<&str> = escrow_key.split('|').collect();
+                    let house_id = parts.get(2).copied().unwrap_or("");
+                    let planet_id = parts.get(3).copied().unwrap_or("");
+                    let is_arms = parts.get(4).copied() == Some("arms");
+
+                    let esc_ret = AccountId::Escrow {
+                        contract_id: escrow_key.clone(),
+                        sub: EscrowSubAccount::Retention,
+                    };
+                    let ret_bal = world.ledger.balance(&esc_ret);
+                    if ret_bal.raw() > 0 {
+                        world.ledger.transfer(
+                            esc_ret.clone(),
+                            AccountId::Corp(cid.clone()),
+                            ret_bal,
+                            format!("贵族造船单交舰释放尾款 ({ship_name})"),
+                            None,
+                        )?;
                     }
-                    notes.push(format!(
-                        "总装厂完工交付贵族民用基建船「{ship_name}」（尾款 {} 到账，封地基建提升）",
-                        fmt_milli(ret_bal)
-                    ));
+                    if world.ledger.balances.contains_key(&esc_ret) {
+                        world.ledger.close_account(&esc_ret)?;
+                    }
+
+                    if let Some(c) = world.corps.get_mut(&cid) {
+                        c.monthly_revenue_acc += ret_bal;
+                        c.total_deliveries += 1;
+                    }
+
+                    let planet_sys = world
+                        .galaxy
+                        .planets
+                        .get(planet_id)
+                        .map(|p| p.system_id.clone())
+                        .unwrap_or_else(|| cap_sys.clone());
+
+                    if (is_arms || is_warship(bp.hull_class))
+                        && world.governance.houses.contains_key(house_id)
+                    {
+                        let house_name = world.governance.houses[house_id].name.clone();
+                        let house_pol = world.governance.houses[house_id].polity_id.clone();
+                        let fid = if let Some(existing_fid) =
+                            world.governance.houses[house_id].fleet_id.clone()
+                        {
+                            existing_fid
+                        } else {
+                            let new_fid = world.ids.alloc("flt");
+                            if let Some(pol) = world.polities.get_mut(&house_pol) {
+                                pol.fleets.insert(
+                                    new_fid.clone(),
+                                    FleetV2 {
+                                        id: new_fid.clone(),
+                                        name: format!("{house_name}私军护航队"),
+                                        owner_polity: house_pol.clone(),
+                                        owner_house: Some(house_id.to_string()),
+                                        system_id: planet_sys.clone(),
+                                        route: Vec::new(),
+                                        travel_days_left: 0,
+                                        ship_ids: Vec::new(),
+                                        doctrine: FleetDoctrine::RaiderScreen,
+                                        retreat_threshold_bp: 3_000,
+                                    },
+                                );
+                            }
+                            if let Some(h) = world.governance.houses.get_mut(house_id) {
+                                h.fleet_id = Some(new_fid.clone());
+                            }
+                            new_fid
+                        };
+                        if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
+                            sh.owner = OwnerId::NobleHouse(house_id.to_string());
+                            sh.crew_assigned = sh.specs.crew_nominal;
+                            sh.location = LocationId::System(planet_sys);
+                            sh.fleet_id = Some(fid.clone());
+                        }
+                        if let Some(pol) = world.polities.get_mut(&house_pol) {
+                            if let Some(fl) = pol.fleets.get_mut(&fid) {
+                                fl.ship_ids.push(ship_id.clone());
+                            }
+                        }
+                        notes.push(format!(
+                            "总装厂完工交付贵族私军舰「{ship_name}」予 {}（尾款 {} 到账）",
+                            house_name,
+                            fmt_milli(ret_bal)
+                        ));
+                    } else {
+                        world.assets.ships.remove(&ship_id);
+                        if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
+                            pl.infra_score_bp = (pl.infra_score_bp + 550).min(22_000);
+                        }
+                        notes.push(format!(
+                            "总装厂完工交付贵族民用基建船「{ship_name}」（尾款 {} 到账，封地基建提升）",
+                            fmt_milli(ret_bal)
+                        ));
+                    }
                 }
             } else if job.deployment_mode == "corp_fleet"
                 && matches!(

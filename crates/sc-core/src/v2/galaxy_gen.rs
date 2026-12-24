@@ -775,8 +775,15 @@ fn try_generate_once(
             .iter()
             .filter_map(|id| deposits.get(id))
             .collect();
-        let endowment =
+        let surface = crate::v2::planet_surface::generate_planet_surface(
+            &spec.map_seed,
+            &pid,
+            p_class,
+            habitable,
+        );
+        let mut endowment =
             crate::v2::corporate_market::build_planet_endowment(p_class, &dep_refs, false);
+        crate::v2::corporate_market::apply_surface_endowment_mods(&mut endowment, &surface);
         planets.insert(
             pid.clone(),
             PlanetNode {
@@ -794,6 +801,7 @@ fn try_generate_once(
                 crime_bp: 500,
                 deposits: dep_ids,
                 endowment,
+                surface: Some(surface),
                 dev: crate::v2::types::PlanetDevelopment {
                     max_districts,
                     ..Default::default()

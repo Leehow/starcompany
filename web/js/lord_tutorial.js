@@ -38,7 +38,7 @@ function pickTarget(selectors) {
 
 const STEP_SELECTORS = {
   survey_frontier: ['[data-cmd="survey_system"]', '[data-lord-map-canvas]', '[data-lord-dock] [data-tab="map"]'],
-  claim_and_colonize: ['[data-cmd="colonize_planet"]', '[data-cmd="claim_system"]', '[data-lord-map-canvas]', '[data-lord-dock] [data-tab="map"]'],
+  claim_and_colonize: ['[data-settle-submit]', '[data-cmd="colonize_planet"]', '[data-cmd="claim_system"]', '[data-lord-map-canvas]', '[data-lord-dock] [data-tab="map"]'],
   fiscal_and_concession: ['[data-sector-tax]', '[data-city-tax]', '[data-subsidize-firm]', '[data-lord-dock] [data-tab="treasury"]'],
   charter_and_rfq: ['[data-form-rfq] button[type="submit"]', '[data-lord-dock] [data-tab="charter"]'],
   warroom_sortie: ['[data-form-draft][data-draft-ready="1"] button[type="submit"]', '[data-action="move-fleet-inline"]', '[data-lord-dock] [data-tab="warroom"]'],

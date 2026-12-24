@@ -14,6 +14,7 @@ use crate::v2::galaxy_gen::generate_galaxy;
 use crate::v2::governance;
 use crate::v2::ledger::{AssetRegistry, Ledger};
 use crate::v2::military;
+use crate::v2::survey;
 use crate::v2::types::{
     AccountId, BlueprintV2, ColonizationStage, CommandEnvelope, CommandReceipt, ContractBook,
     ControllerKind, CorpRdProject, CorpState, DetRng, DiplomaticState, ExternalTxKind,
@@ -321,6 +322,7 @@ pub fn new_world_v2(
         ("bp_colony_mk1", "启明级殖民工程船", HullClass::Colony, "balanced", 0, "proc_standard"),
         ("bp_freighter_mk1", "星河级重载物流货船", HullClass::Freighter, "balanced", 0, "proc_standard"),
         ("bp_mining_mk1", "深掘级激光采矿船", HullClass::Mining, "balanced", 0, "proc_standard"),
+        ("bp_survey_mk1", "微光级深空探测艇", HullClass::Survey, "survey_scout", 0, "proc_budget_cast"),
     ] {
         let slots = corp_industry::synthesize_slots_for_role(None, hc, role);
         let specs = corp_industry::evaluate_modular_blueprint_specs(None, hc, &slots, proc_id);
@@ -468,6 +470,7 @@ pub fn new_world_v2(
         charter: ImperialCharter::default(),
         governance: GovernanceBook::default(),
         contracts: ContractBook::default(),
+        survey_agencies: BTreeMap::new(),
         markets,
         battles: Vec::new(),
         battle_reports: Vec::new(),
@@ -508,6 +511,7 @@ pub fn new_world_v2(
     }
     for pid in &polity_ids {
         governance::init_polity_governance(&mut world, pid);
+        survey::ensure_survey_agency(&mut world, pid);
     }
     governance::refresh_capital_distances(&mut world);
     // Differentiate AI civilizations' capital endowments, starter firm scales & Day-0 comparative prices!
@@ -603,6 +607,7 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
                         }
                         SeatCommand::EnfeoffNoble { .. }
                         | SeatCommand::AppointGovernor { .. }
+                        | SeatCommand::SetGovernorRetention { .. }
                         | SeatCommand::AuditPlanet { .. }
                         | SeatCommand::BuildPlanetDistrict { .. }
                         | SeatCommand::BuildPlanetBuilding { .. } => {
@@ -860,8 +865,22 @@ fn dispatch_command_inner(
             SeatCommand::AppointGovernor {
                 planet_id,
                 candidate_id,
+                local_retention_bp,
             },
-        ) => governance::appoint_governor(world, polity_id, planet_id, candidate_id),
+        ) => governance::appoint_governor(
+            world,
+            polity_id,
+            planet_id,
+            candidate_id,
+            *local_retention_bp,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetGovernorRetention {
+                planet_id,
+                local_retention_bp,
+            },
+        ) => governance::set_governor_retention(world, polity_id, planet_id, *local_retention_bp),
         (Seat::Lord { polity_id }, SeatCommand::DismissGovernor { planet_id }) => {
             governance::dismiss_governor(world, polity_id, planet_id)
         }
@@ -877,9 +896,44 @@ fn dispatch_command_inner(
         (Seat::Lord { polity_id }, SeatCommand::RevokeHouse { house_id }) => {
             governance::revoke_house(world, polity_id, house_id)
         }
-        (Seat::Lord { polity_id }, SeatCommand::SurveySystem { system_id }) => {
-            military::survey_system(world, polity_id, system_id)
-        }
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SurveySystem {
+                system_id,
+                budget_tier,
+                extra_funding,
+            },
+        ) => survey::order_survey_expedition(
+            world,
+            polity_id,
+            system_id,
+            budget_tier.as_deref(),
+            *extra_funding,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SettleSystem {
+                system_id,
+                mode,
+                planet_id,
+                candidate_id,
+                local_retention_bp,
+                house_id,
+                house_name,
+                due_bp,
+            },
+        ) => governance::settle_system(
+            world,
+            polity_id,
+            system_id,
+            mode,
+            planet_id.as_deref(),
+            candidate_id.as_deref(),
+            *local_retention_bp,
+            house_id.as_deref(),
+            house_name.as_deref(),
+            *due_bp,
+        ),
         (Seat::Lord { polity_id }, SeatCommand::ClaimSystem { system_id }) => {
             military::claim_system(world, polity_id, system_id)
         }
@@ -1251,6 +1305,20 @@ fn dispatch_command_inner(
             world,
             corp_id,
             deal_id,
+            *accept,
+            blueprint_id.as_deref(),
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::RespondSurveyShipOrder {
+                offer_id,
+                accept,
+                blueprint_id,
+            },
+        ) => survey::respond_survey_ship_order(
+            world,
+            corp_id,
+            offer_id,
             *accept,
             blueprint_id.as_deref(),
         ),
@@ -1752,6 +1820,9 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
     notes.extend(military::step_military_day(world));
 
+    // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
+    notes.extend(survey::tick_survey_agencies_day(world)?);
+
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
     let daily_ai_cmds = ai::react_daily(world);
     for (seat, cmd) in daily_ai_cmds {
@@ -1956,10 +2027,28 @@ mod tests {
                 target_day: None,
                 cmd: SeatCommand::SurveySystem {
                     system_id: target_sys_id.clone(),
+                    budget_tier: Some("royal_rush".into()),
+                    extra_funding: None,
                 },
             },
         );
         assert!(r_surv.ok, "{}", r_surv.message);
+        let survey_weights = V2AiWeights::default();
+        for _ in 0..20 {
+            if world.galaxy.systems[&target_sys_id]
+                .surveyed_by
+                .contains(&world.player_polity_id)
+            {
+                break;
+            }
+            step_day_v2(&mut world, &survey_weights).unwrap();
+        }
+        assert!(
+            world.galaxy.systems[&target_sys_id]
+                .surveyed_by
+                .contains(&world.player_polity_id),
+            "royal_rush survey expedition should finish within 20 days"
+        );
         let r_claim = apply_command(
             &mut world,
             &CommandEnvelope {
@@ -3117,9 +3206,26 @@ mod tests {
                 lord.clone(),
                 SeatCommand::SurveySystem {
                     system_id: remote_sys.clone(),
+                    budget_tier: Some("royal_rush".into()),
+                    extra_funding: None,
                 }
             )
             .ok
+        );
+        for _ in 0..20 {
+            if world.galaxy.systems[&remote_sys]
+                .surveyed_by
+                .contains(&world.player_polity_id)
+            {
+                break;
+            }
+            step_day_v2(&mut world, &weights).unwrap();
+        }
+        assert!(
+            world.galaxy.systems[&remote_sys]
+                .surveyed_by
+                .contains(&world.player_polity_id),
+            "survey expedition should complete within 20 days"
         );
         assert!(
             exec(

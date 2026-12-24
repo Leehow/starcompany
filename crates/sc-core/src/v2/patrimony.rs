@@ -313,6 +313,7 @@ mod tests {
         w.governance.planets.get_mut(&pl).unwrap().governance = PlanetGovernance::AppointedGov {
             gov_id: "gov".into(),
             salary: Milli::ZERO,
+            local_retention_bp: 3_500,
         };
         invest(&mut w).unwrap();
         assert!(w.ledger.holdings.by_firm.is_empty());

@@ -299,6 +299,30 @@ pub fn build_planet_endowment(
     }
 }
 
+/// Apply authoritative climate-terrain yield modifiers from `PlanetSurfaceProfile`
+/// onto a planet's continuous resource grades (pure integer, idempotent at genesis).
+pub fn apply_surface_endowment_mods(
+    endowment: &mut PlanetResourceEndowment,
+    surface: &crate::v2::planet_surface::PlanetSurfaceProfile,
+) {
+    endowment.agri_grade_bp =
+        (mul_div_floor(i64::from(endowment.agri_grade_bp), i64::from(surface.agri_yield_bp), 10_000)
+            as u32)
+            .clamp(6_500, 16_000);
+    endowment.mineral_grade_bp = (mul_div_floor(
+        i64::from(endowment.mineral_grade_bp),
+        i64::from(surface.mineral_yield_bp),
+        10_000,
+    ) as u32)
+        .clamp(6_500, 16_000);
+    endowment.energy_grade_bp = (mul_div_floor(
+        i64::from(endowment.energy_grade_bp),
+        i64::from(surface.energy_yield_bp),
+        10_000,
+    ) as u32)
+        .clamp(6_500, 16_000);
+}
+
 fn empire_archetype_idx(polity_id: &str) -> usize {
     polity_id
         .strip_prefix("empire_")
@@ -572,8 +596,11 @@ pub fn ensure_planet_firms_funded(
             .iter()
             .filter_map(|id| world.galaxy.deposits.get(id))
             .collect();
-        let endow = build_planet_endowment(&planet_class, &dep_refs, is_capital);
+        let mut endow = build_planet_endowment(&planet_class, &dep_refs, is_capital);
         if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
+            if let Some(surface) = pl.surface.as_ref() {
+                apply_surface_endowment_mods(&mut endow, surface);
+            }
             pl.endowment = endow;
         }
     }
@@ -3471,13 +3498,7 @@ pub fn set_local_industry_policy(
     allow_vassal_override: bool,
 ) -> Result<String, CoreError> {
     if !allow_vassal_override {
-        if let Some(rec) = world.governance.planets.get(planet_id) {
-            if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-                return Err(CoreError::InvalidAction(
-                    "该星为世袭贵族封地，地方产业保护政策由封臣贵族自主制定".into(),
-                ));
-            }
-        }
+        crate::v2::planetary::assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     }
     let clean_barrier = import_barrier_bp.clamp(0, 1_500);
     let clean_pref = local_preference_bp.clamp(0, 4_500);

@@ -37,6 +37,7 @@ use crate::v2::types::{
     PlanetDevFocus, PlanetDistrictKind, PlanetEconomySnapshot, PlanetGovernance, PlanetTaxPolicy,
     PollTaxTier, ProcurementStatus, RfqStatus, Seat, ShipOriginV2, SmugglingLevel, TariffPolicy,
     WonderProgress, WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
+    MAX_GOV_RETENTION_BP, PERSONS_PER_POP, PLANET_RECLAMATION_COST_TRADE,
 };
 
 // ============================= Root SeatView =============================
@@ -61,9 +62,88 @@ pub struct SeatView {
     pub contracts: ViewContracts,
     pub military: ViewMilitary,
     pub charter: ViewCharter,
+    pub survey_agency: Option<ViewSurveyAgency>,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
+}
+
+// ============================= Survey Agency & Settlement Quotes =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSurveyShip {
+    pub id: String,
+    pub name: String,
+    pub capability_bp: u32,
+    pub origin: String,
+    pub assigned_system_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSurveyOrder {
+    pub id: String,
+    pub system_id: String,
+    pub system_name: String,
+    pub tier: String,
+    pub fee_paid: Milli,
+    pub funding_mult_bp: u32,
+    pub progress_bp: u32,
+    pub daily_rate_bp: u32,
+    pub eta_days: u32,
+    pub assigned_ship_id: Option<String>,
+    pub assigned_ship_name: Option<String>,
+    pub queued: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSurveyShipOrder {
+    pub id: String,
+    pub polity_id: String,
+    pub agency_name: String,
+    pub hull_class: HullClass,
+    pub min_capability_bp: u32,
+    pub reward_trade: Milli,
+    pub expires_day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSurveyTierQuote {
+    pub tier: String,
+    pub label: String,
+    pub fee: Milli,
+    pub funding_mult_bp: u32,
+    pub est_days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSurveyAgency {
+    pub name: String,
+    pub cash: Milli,
+    pub crew_skill_bp: u32,
+    pub completed_surveys: u32,
+    pub ships: Vec<ViewSurveyShip>,
+    pub orders: Vec<ViewSurveyOrder>,
+    pub active_ship_offer: Option<ViewSurveyShipOrder>,
+    pub pending_shipyard_orders: u32,
+    pub tier_quotes: Vec<ViewSurveyTierQuote>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSystemSettleQuote {
+    pub can_settle: bool,
+    pub target_planet_id: Option<String>,
+    pub target_planet_name: Option<String>,
+    pub claim_cost: Milli,
+    pub reclamation_cost: Milli,
+    pub freight_cost: Milli,
+    pub direct_total_cost: Milli,
+    pub gov_total_cost: Milli,
+    pub feudal_lord_cost: Milli,
+    pub direct_eff_bp: u32,
+    pub gov_min_eff_bp: u32,
+    pub gov_max_eff_bp: u32,
+    pub feudal_eff_bp: u32,
+    pub noble_garrison_ships: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +259,8 @@ pub struct ViewPlanet {
     pub deposits: Vec<ViewDeposit>,
     // --- Continuous Natural Endowment, Local Industrial Protection & Independent Firms (pure Rust!) ---
     pub endowment: crate::v2::types::PlanetResourceEndowment,
+    #[serde(default)]
+    pub surface: Option<crate::v2::planet_surface::PlanetSurfaceProfile>,
     pub industry_policy: crate::v2::types::LocalIndustryPolicy,
     pub local_wage_milli: Milli,
     pub anti_takeover_active: bool,
@@ -245,10 +327,17 @@ pub struct ViewSystem {
     /// `"sensor"` (adjacent unknown frontier, surveyable) | `"unexplored"` (deep fog).
     pub visibility: String,
     pub can_survey: bool,
+    pub survey_order: Option<ViewSurveyOrder>,
+    pub settle_quote: Option<ViewSystemSettleQuote>,
     pub habitable_planet_count: u8,
     pub uncolonized_habitable_count: u8,
     /// Pure-Rust aggregated resource summary for explored systems (empty under fog!).
     pub resource_summary: Vec<ViewSystemResource>,
+    /// Pure-Rust imperial statecraft telemetry per explored system (strictly fog- & role-gated).
+    pub monthly_tax: Option<Milli>,
+    pub total_population_persons: i64,
+    pub military_persons: Option<i64>,
+    pub stationed_ship_count: u32,
     /// Pure-Rust BFS hops from viewer's capital & exact direct-rule tax efficiency (bp).
     pub capital_hops: Option<u32>,
     pub direct_rule_eff_bp: Option<u32>,
@@ -294,6 +383,8 @@ pub struct ViewPolitySummary {
     pub operational_planet_count: u32,
     pub total_population: i64,
     pub warship_count: u32,
+    /// Only populated for the polity's own Lord seat or System; hidden from Corp and rivals.
+    pub total_military_persons: Option<i64>,
     pub direct_domain_used: u16,
     pub direct_domain_limit: u16,
     pub over_domain: u16,
@@ -398,6 +489,13 @@ pub struct ViewPlanetGov {
     pub house_id: Option<String>,
     pub due_bp: Option<u16>,
     pub gov_id: Option<String>,
+    pub local_retention_bp: Option<u16>,
+    pub gov_eff_bp: Option<u32>,
+    pub gov_min_eff_bp: Option<u32>,
+    pub gov_max_eff_bp: Option<u32>,
+    pub gov_capital_take_bp: Option<u32>,
+    pub feudal_eff_bp: u32,
+    pub feudal_locked: bool,
     pub cached_hops: u32,
     pub effective_hops: u32,
     /// Lord-only fiscal telemetry per planet; None for Corp.
@@ -991,6 +1089,7 @@ pub struct ViewContracts {
     pub procurements: Vec<ViewProcurement>,
     pub auctions: Vec<ViewConcessionAuction>,
     pub concessions: Vec<ViewConcession>,
+    pub survey_ship_orders: Vec<ViewSurveyShipOrder>,
 }
 
 // ============================= Military =============================
@@ -1252,6 +1351,134 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         }
     }
 
+    // Precompute visible stationed ship counts per system using the exact same fog rules as `fleets_view`.
+    let mut visible_ships_by_sys: BTreeMap<String, u32> = BTreeMap::new();
+    for pol in world.polities.values() {
+        for flt in pol.fleets.values() {
+            if flt.ship_ids.is_empty() {
+                continue;
+            }
+            if !is_system
+                && flt.owner_polity != viewer_polity_id
+                && !active_sensor_sys.contains(&flt.system_id)
+            {
+                continue;
+            }
+            *visible_ships_by_sys
+                .entry(flt.system_id.clone())
+                .or_insert(0) += flt.ship_ids.len() as u32;
+        }
+    }
+
+    // Precompute viewer polity's active survey orders & tier quotes in pure Rust.
+    let viewer_tier_quotes: Vec<ViewSurveyTierQuote> =
+        crate::v2::survey::compute_survey_tier_quotes(world, viewer_polity_id)
+            .into_iter()
+            .map(|(tier, label, fee, funding_mult_bp, est_days)| ViewSurveyTierQuote {
+                tier,
+                label,
+                fee,
+                funding_mult_bp,
+                est_days,
+            })
+            .collect();
+    let mut viewer_survey_orders_by_sys: BTreeMap<String, ViewSurveyOrder> = BTreeMap::new();
+    let mut survey_agency_view: Option<ViewSurveyAgency> = None;
+    if let Some(ag) = world.survey_agencies.get(viewer_polity_id) {
+        let mut view_orders = Vec::with_capacity(ag.orders.len());
+        for ord in &ag.orders {
+            let sys_is_known = is_system
+                || surveyed_sys.contains(&ord.system_id)
+                || active_sensor_sys.contains(&ord.system_id);
+            let sname = world
+                .galaxy
+                .systems
+                .get(&ord.system_id)
+                .map(|s| {
+                    if sys_is_known {
+                        s.name.clone()
+                    } else {
+                        format!("未探明星域 · {}", s.id.trim_start_matches("sys_"))
+                    }
+                })
+                .unwrap_or_else(|| ord.system_id.clone());
+            let daily_rate_bp = crate::v2::survey::compute_order_daily_rate_bp(ag, ord);
+            let rem_bp = 10_000u32.saturating_sub(ord.progress_bp);
+            let eta_days = rem_bp.div_ceil(daily_rate_bp.max(1));
+            let assigned_ship_name = ord.assigned_ship_id.as_deref().and_then(|sid| {
+                ag.ships
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.name.clone())
+            });
+            let vo = ViewSurveyOrder {
+                id: ord.id.clone(),
+                system_id: ord.system_id.clone(),
+                system_name: sname,
+                tier: ord.tier.clone(),
+                fee_paid: ord.fee_paid,
+                funding_mult_bp: ord.funding_mult_bp,
+                progress_bp: ord.progress_bp,
+                daily_rate_bp,
+                eta_days,
+                assigned_ship_id: ord.assigned_ship_id.clone(),
+                assigned_ship_name,
+                queued: ord.assigned_ship_id.is_none(),
+            };
+            viewer_survey_orders_by_sys.insert(ord.system_id.clone(), vo.clone());
+            view_orders.push(vo);
+        }
+        if can_see_lord_private {
+            let ships_v: Vec<ViewSurveyShip> = ag
+                .ships
+                .iter()
+                .map(|sh| ViewSurveyShip {
+                    id: sh.id.clone(),
+                    name: sh.name.clone(),
+                    capability_bp: sh.capability_bp,
+                    origin: sh.origin.clone(),
+                    assigned_system_id: sh.assigned_system_id.clone(),
+                })
+                .collect();
+            let active_ship_offer = ag.active_ship_offer.as_ref().map(|o| ViewSurveyShipOrder {
+                id: o.id.clone(),
+                polity_id: o.polity_id.clone(),
+                agency_name: o.agency_name.clone(),
+                hull_class: o.hull_class,
+                min_capability_bp: o.min_capability_bp,
+                reward_trade: o.reward_trade,
+                expires_day: o.expires_day,
+            });
+            survey_agency_view = Some(ViewSurveyAgency {
+                name: ag.name.clone(),
+                cash: world
+                    .ledger
+                    .balance(&AccountId::SurveyAgency(viewer_polity_id.to_string())),
+                crew_skill_bp: ag.crew_skill_bp,
+                completed_surveys: ag.completed_surveys,
+                ships: ships_v,
+                orders: view_orders,
+                active_ship_offer,
+                pending_shipyard_orders: ag.pending_shipyard_orders,
+                tier_quotes: viewer_tier_quotes.clone(),
+            });
+        }
+    } else if can_see_lord_private {
+        survey_agency_view = Some(ViewSurveyAgency {
+            name: "星海深空勘探公司".to_string(),
+            cash: world
+                .ledger
+                .balance(&AccountId::SurveyAgency(viewer_polity_id.to_string())),
+            crew_skill_bp: 10_000,
+            completed_surveys: 0,
+            ships: Vec::new(),
+            orders: Vec::new(),
+            active_ship_offer: None,
+            pending_shipyard_orders: 0,
+            tier_quotes: viewer_tier_quotes.clone(),
+        });
+    }
+
     let mut systems_view = Vec::with_capacity(world.galaxy.systems.len());
     for sys in world.galaxy.systems.values() {
         let is_surveyed = is_system || surveyed_sys.contains(&sys.id);
@@ -1282,11 +1509,18 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         let mut hab_count = 0u8;
         let mut uncol_hab_count = 0u8;
         let mut res_acc: BTreeMap<String, (Milli, u32, bool)> = BTreeMap::new();
+        let mut sys_tax_acc = Milli::ZERO;
+        let mut has_own_op_planet = false;
+        let mut sys_pop_persons = 0i64;
+        let mut sys_mil_persons = 0i64;
+        let mut has_own_mil_pool = false;
 
         if is_surveyed {
             planets_view.reserve(sys.planet_ids.len());
             for pid in &sys.planet_ids {
                 if let Some(pl) = world.galaxy.planets.get(pid) {
+                    sys_pop_persons = sys_pop_persons
+                        .saturating_add(pl.population.max(0).saturating_mul(PERSONS_PER_POP));
                     if pl.habitable {
                         hab_count = hab_count.saturating_add(1);
                         if pl.owner_polity.is_none()
@@ -1299,6 +1533,34 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         }
                     }
                     let gov_rec = world.governance.planets.get(pid);
+                    if can_see_lord_private
+                        && (is_system || pl.owner_polity.as_deref() == Some(viewer_polity_id))
+                    {
+                        if pl.stage == ColonizationStage::Operational {
+                            has_own_op_planet = true;
+                            let planet_tax = if let Some(rec) = gov_rec.filter(|r| {
+                                r.last_tax_remitted.raw() > 0 || r.last_tax_gross.raw() > 0
+                            }) {
+                                rec.last_tax_remitted
+                            } else {
+                                pl.dev.economy.city_consumption_tax
+                                    + pl.dev.economy.corporate_tax_total
+                            };
+                            sys_tax_acc += planet_tax;
+                        }
+                        if let Some(owner_pid) = pl.owner_polity.as_deref() {
+                            if let Some(pool) =
+                                world.polities.get(owner_pid).and_then(|p| p.pop_pools.get(pid))
+                            {
+                                has_own_mil_pool = true;
+                                sys_mil_persons = sys_mil_persons.saturating_add(
+                                    pool.naval_reserve_persons
+                                        + pool.assigned_ship_persons
+                                        + pool.training_persons,
+                                );
+                            }
+                        }
+                    }
                     let mut deposits_view = Vec::with_capacity(pl.deposits.len());
                     for did in &pl.deposits {
                         if let Some(dep) = world.galaxy.deposits.get(did) {
@@ -1370,6 +1632,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         cached_hops: gov_rec.map(|r| r.cached_hops),
                         deposits: deposits_view,
                         endowment: pl.endowment.clone(),
+                        surface: Some(pl.surface.clone().unwrap_or_else(|| {
+                            crate::v2::planet_surface::generate_planet_surface(
+                                &world.galaxy.report.map_seed,
+                                &pl.id,
+                                &pl.planet_class,
+                                pl.habitable,
+                            )
+                        })),
                         industry_policy: pl.dev.industry_policy.clone(),
                         local_wage_milli: pl.dev.local_wage_milli,
                         anti_takeover_active: pl.dev.industry_policy.anti_takeover_until_month
@@ -1490,6 +1760,96 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             "未知深空".to_string()
         };
 
+        let has_active_survey_order = viewer_survey_orders_by_sys.contains_key(&sys.id);
+        let sys_survey_order = if can_see_lord_private {
+            viewer_survey_orders_by_sys.get(&sys.id).cloned()
+        } else {
+            None
+        };
+
+        let settle_quote = if can_see_lord_private
+            && is_surveyed
+            && (sys.owner_polity.is_none()
+                || (sys.owner_polity.as_deref() == Some(viewer_polity_id)
+                    && sys.occupied_by.is_none()))
+        {
+            let target_pl = sys.planet_ids.iter().find_map(|pid| {
+                world.galaxy.planets.get(pid).filter(|pl| {
+                    pl.habitable
+                        && pl.owner_polity.is_none()
+                        && matches!(
+                            pl.stage,
+                            ColonizationStage::Unexplored | ColonizationStage::Claimed
+                        )
+                })
+            });
+            target_pl.map(|tpl| {
+                let is_owned_sys = sys.owner_polity.as_deref() == Some(viewer_polity_id);
+                let adjacent_owned = sys.neighbors.iter().any(|nbr| {
+                    world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                        ns.owner_polity.as_deref() == Some(viewer_polity_id)
+                            && ns.occupied_by.is_none()
+                    })
+                });
+                let fleet_here = fleet_sys.contains(&sys.id);
+                let can_settle = is_owned_sys || adjacent_owned || fleet_here;
+                let h = cap_hops.unwrap_or(1);
+                let claim_cost = if is_owned_sys {
+                    Milli::ZERO
+                } else {
+                    Milli::from_int(150)
+                };
+                let reclamation_cost = Milli::from_int(PLANET_RECLAMATION_COST_TRADE);
+                let freight_cost = crate::v2::planetary::initial_colony_freight_cost(h);
+                let direct_total_cost = claim_cost + reclamation_cost + freight_cost;
+                let direct_eff_bp = crate::v2::planetary::direct_rule_efficiency_bp(
+                    h,
+                    false,
+                    viewer_domain.over_domain,
+                    0,
+                    &world.rules_cfg,
+                ) as u32;
+                let gov_min_eff_bp = crate::v2::planetary::governor_efficiency_bp(
+                    h,
+                    0,
+                    10_000,
+                    false,
+                    viewer_domain.over_domain,
+                    0,
+                    &world.rules_cfg,
+                ) as u32;
+                let gov_max_eff_bp = crate::v2::planetary::governor_efficiency_bp(
+                    h,
+                    MAX_GOV_RETENTION_BP,
+                    10_000,
+                    false,
+                    viewer_domain.over_domain,
+                    0,
+                    &world.rules_cfg,
+                ) as u32;
+                let feudal_eff_bp =
+                    crate::v2::planetary::feudal_efficiency_bp(false, 0) as u32;
+                ViewSystemSettleQuote {
+                    can_settle,
+                    target_planet_id: Some(tpl.id.clone()),
+                    target_planet_name: Some(tpl.name.clone()),
+                    claim_cost,
+                    reclamation_cost,
+                    freight_cost,
+                    direct_total_cost,
+                    gov_total_cost: direct_total_cost,
+                    feudal_lord_cost: Milli::ZERO,
+                    direct_eff_bp,
+                    gov_min_eff_bp,
+                    gov_max_eff_bp,
+                    feudal_eff_bp,
+                    noble_garrison_ships: 4,
+                }
+            })
+        } else {
+            None
+        };
+
         systems_view.push(ViewSystem {
             id: sys.id.clone(),
             name: visible_name,
@@ -1522,10 +1882,28 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             engagement_width: if is_surveyed { sys.engagement_width } else { 0 },
             blockaded_days: if reveal_owner { sys.blockaded_days } else { 0 },
             visibility: visibility.to_string(),
-            can_survey: !is_surveyed && in_frontier,
+            can_survey: !is_surveyed && in_frontier && !has_active_survey_order,
+            survey_order: sys_survey_order,
+            settle_quote,
             habitable_planet_count: hab_count,
             uncolonized_habitable_count: uncol_hab_count,
             resource_summary,
+            monthly_tax: if has_own_op_planet {
+                Some(sys_tax_acc)
+            } else {
+                None
+            },
+            total_population_persons: sys_pop_persons,
+            military_persons: if has_own_mil_pool {
+                Some(sys_mil_persons)
+            } else {
+                None
+            },
+            stationed_ship_count: if is_surveyed || in_active_sensor {
+                visible_ships_by_sys.get(&sys.id).copied().unwrap_or(0)
+            } else {
+                0
+            },
             capital_hops: cap_hops,
             direct_rule_eff_bp: eff_bp,
             cell_poly,
@@ -1635,15 +2013,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             }
         })
         .collect();
-    let survey_cost = if crate::v2::planetary::has_completed_wonder(
-        world,
-        viewer_polity_id,
-        EmpireWonderKind::AstralBeacon,
-    ) {
-        Milli::from_int(15)
-    } else {
-        Milli::from_int(25)
-    };
+    let survey_cost = viewer_tier_quotes
+        .first()
+        .map(|q| q.fee)
+        .unwrap_or_else(|| Milli::from_int(40));
     let galaxy = ViewGalaxy {
         system_count: world.galaxy.report.system_count,
         empire_count: world.galaxy.report.empire_count,
@@ -1713,6 +2086,21 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         } else {
             None
         };
+        let total_military_persons =
+            if can_see_lord_private && (is_system || pol.id == viewer_polity_id) {
+                Some(
+                    pol.pop_pools
+                        .values()
+                        .map(|pool| {
+                            pool.naval_reserve_persons
+                                + pool.assigned_ship_persons
+                                + pool.training_persons
+                        })
+                        .sum(),
+                )
+            } else {
+                None
+            };
         let is_contacted = is_system || contacted_polities.contains(&pol.id);
         let d_stats = crate::v2::planetary::compute_polity_domain_stats(world, &pol.id);
         polities_view.push(ViewPolitySummary {
@@ -1739,6 +2127,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             },
             total_population: if is_contacted { total_population } else { 0 },
             warship_count: if is_contacted { warship_count } else { 0 },
+            total_military_persons,
             direct_domain_used: if is_contacted { d_stats.direct_used } else { 0 },
             direct_domain_limit: if is_contacted { d_stats.direct_limit } else { 1 },
             over_domain: if is_contacted { d_stats.over_domain } else { 0 },
@@ -1754,13 +2143,108 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     // 3. CK Governance View (strictly redacting hidden traits/lifespans/un-audited skims!)
     let mut gov_planets = Vec::with_capacity(world.governance.planets.len());
     for rec in world.governance.planets.values() {
-        let (house_id, due_bp, gov_id) = match &rec.governance {
-            PlanetGovernance::FeudalFief { house_id, due_bp } => {
-                (Some(house_id.clone()), Some(*due_bp), None)
+        let pl_opt = world.galaxy.planets.get(&rec.planet_id);
+        let owner_pid = pl_opt
+            .and_then(|p| p.owner_polity.as_deref())
+            .unwrap_or(viewer_polity_id);
+        let has_admin_spire = pl_opt.is_some_and(|p| {
+            crate::v2::planetary::civic_project_level(&p.dev, ImperialProjectKind::AdminSpire) > 0
+        });
+        let turnover_pen = if rec.turnover_penalty_months > 0 {
+            1_000i64
+        } else {
+            0i64
+        };
+        let p_domain = crate::v2::planetary::compute_polity_domain_stats(world, owner_pid);
+        let feudal_eff_bp =
+            crate::v2::planetary::feudal_efficiency_bp(has_admin_spire, turnover_pen) as u32;
+        let feudal_locked = matches!(
+            rec.governance,
+            PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. }
+        );
+
+        let (
+            house_id,
+            due_bp,
+            gov_id,
+            local_retention_bp,
+            gov_eff_bp,
+            gov_min_eff_bp,
+            gov_max_eff_bp,
+            gov_capital_take_bp,
+        ) = match &rec.governance {
+            PlanetGovernance::FeudalFief { house_id, due_bp } => (
+                Some(house_id.clone()),
+                Some(*due_bp),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            PlanetGovernance::AppointedGov {
+                gov_id,
+                local_retention_bp,
+                ..
+            } => {
+                let ret = (*local_retention_bp).min(MAX_GOV_RETENTION_BP);
+                let ability_bp = world
+                    .governance
+                    .governors
+                    .get(gov_id)
+                    .map(|g| g.ability_bp)
+                    .unwrap_or(10_000);
+                let cur_eff = crate::v2::planetary::governor_efficiency_bp(
+                    rec.effective_hops,
+                    ret,
+                    ability_bp,
+                    has_admin_spire,
+                    p_domain.over_domain,
+                    turnover_pen,
+                    &world.rules_cfg,
+                );
+                let min_eff = crate::v2::planetary::governor_efficiency_bp(
+                    rec.effective_hops,
+                    0,
+                    ability_bp,
+                    has_admin_spire,
+                    p_domain.over_domain,
+                    turnover_pen,
+                    &world.rules_cfg,
+                );
+                let max_eff = crate::v2::planetary::governor_efficiency_bp(
+                    rec.effective_hops,
+                    MAX_GOV_RETENTION_BP,
+                    ability_bp,
+                    has_admin_spire,
+                    p_domain.over_domain,
+                    turnover_pen,
+                    &world.rules_cfg,
+                );
+                let cap_take = (cur_eff * (10_000 - ret as i64)) / 10_000;
+                (
+                    None,
+                    None,
+                    Some(gov_id.clone()),
+                    Some(ret),
+                    Some(cur_eff as u32),
+                    Some(min_eff as u32),
+                    Some(max_eff as u32),
+                    Some(cap_take as u32),
+                )
             }
-            PlanetGovernance::AppointedGov { gov_id, .. } => (None, None, Some(gov_id.clone())),
-            PlanetGovernance::Revolt { house_id, .. } => (Some(house_id.clone()), None, None),
-            _ => (None, None, None),
+            PlanetGovernance::Revolt { house_id, .. } => (
+                Some(house_id.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            _ => (None, None, None, None, None, None, None, None),
         };
         gov_planets.push(ViewPlanetGov {
             planet_id: rec.planet_id.clone(),
@@ -1768,6 +2252,13 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             house_id,
             due_bp,
             gov_id,
+            local_retention_bp,
+            gov_eff_bp,
+            gov_min_eff_bp,
+            gov_max_eff_bp,
+            gov_capital_take_bp,
+            feudal_eff_bp,
+            feudal_locked,
             cached_hops: rec.cached_hops,
             effective_hops: rec.effective_hops,
             last_tax_gross: if can_see_lord_private {
@@ -2804,6 +3295,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 ("mining", HullClass::Mining),
                 ("freighter", HullClass::Freighter),
                 ("colony", HullClass::Colony),
+                ("survey", HullClass::Survey),
             ] {
                 hull_layouts.insert(k.to_string(), hull_slot_layout(hc));
             }
@@ -3211,11 +3703,33 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         })
         .collect();
 
+    let survey_ship_orders: Vec<ViewSurveyShipOrder> = if can_see_corp_private {
+        world
+            .survey_agencies
+            .get(viewer_polity_id)
+            .and_then(|ag| ag.active_ship_offer.as_ref())
+            .map(|o| {
+                vec![ViewSurveyShipOrder {
+                    id: o.id.clone(),
+                    polity_id: o.polity_id.clone(),
+                    agency_name: o.agency_name.clone(),
+                    hull_class: o.hull_class,
+                    min_capability_bp: o.min_capability_bp,
+                    reward_trade: o.reward_trade,
+                    expires_day: o.expires_day,
+                }]
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let contracts = ViewContracts {
         tenders,
         procurements,
         auctions,
         concessions,
+        survey_ship_orders,
     };
 
     // 8. Military View
@@ -3555,6 +4069,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         contracts,
         military,
         charter,
+        survey_agency: survey_agency_view,
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),
@@ -3615,6 +4130,9 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     }
     if prev.charter != next.charter {
         dirty.push("charter".to_string());
+    }
+    if prev.survey_agency != next.survey_agency {
+        dirty.push("survey_agency".to_string());
     }
     if prev.lord_tutorial != next.lord_tutorial {
         dirty.push("lord_tutorial".to_string());
@@ -3848,6 +4366,7 @@ mod tests {
                 governance: PlanetGovernance::AppointedGov {
                     gov_id: "gov_1".into(),
                     salary: Milli::from_int(25),
+                    local_retention_bp: 3_500,
                 },
                 cached_hops: 2,
                 effective_hops: 2,
@@ -3915,6 +4434,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: 5,
             lord_tutorial: Default::default(),
+            survey_agencies: Default::default(),
         }
     }
 
@@ -4081,10 +4601,36 @@ mod tests {
                 target_day: None,
                 cmd: SeatCommand::SurveySystem {
                     system_id: sensor_star.clone(),
+                    budget_tier: Some("royal_rush".into()),
+                    extra_funding: None,
                 },
             },
         );
         assert!(r_surv.ok, "{}", r_surv.message);
+        let v_ord = project_seat_view(&w, &lord_seat);
+        let ordered_sys = v_ord
+            .galaxy
+            .systems
+            .iter()
+            .find(|s| s.id == sensor_star)
+            .unwrap();
+        assert!(
+            ordered_sys.survey_order.is_some(),
+            "ordered system must expose active survey_order immediately"
+        );
+        assert!(!ordered_sys.can_survey);
+
+        // Step days until the royal_rush survey expedition completes (~6-7 days).
+        let weights = crate::v2::ai::V2AiWeights::default();
+        for _ in 0..14 {
+            crate::v2::engine::step_day_v2(&mut w, &weights).unwrap();
+            if w.galaxy.systems[&sensor_star]
+                .surveyed_by
+                .contains(&w.player_polity_id)
+            {
+                break;
+            }
+        }
         let v1 = project_seat_view(&w, &lord_seat);
         let revealed = v1.galaxy.systems.iter().find(|s| s.id == sensor_star).unwrap();
         assert_eq!(revealed.visibility, "visible");

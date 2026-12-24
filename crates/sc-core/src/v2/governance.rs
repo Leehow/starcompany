@@ -17,10 +17,11 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::ledger::Posting;
 use crate::v2::types::{
-    fnv1a64, AccountId, ColonizationStage, ConcessionStatus, DetRng, FleetDoctrine, FleetV2,
-    FrozenShipSpecs, GovCandidate, Governor, HouseDealOffer, HouseStance, HullClass, ItemKey,
-    KickbackDemand, LocationId, NobleHouse, OwnerId, PlanetGovRecord, PlanetGovernance,
-    ShipInstance, WorldV2, BASELINE_COLONY_POP,
+    fnv1a64, AccountId, ColonizationStage, ConcessionStatus, DetRng, ExternalTxKind, FleetDoctrine,
+    FleetV2, FrozenShipSpecs, GovCandidate, Governor, HouseDealOffer, HouseStance, HullClass,
+    ItemKey, KickbackDemand, LocationId, NobleHouse, OwnerId, PlanetGovRecord, PlanetGovernance,
+    PlanetNode, PlanetPopPool, PlanetaryResourceRouting, ShipInstance, WorldV2,
+    BASELINE_COLONY_POP, MAX_GOV_RETENTION_BP, PERSONS_PER_POP, PLANET_RECLAMATION_COST_TRADE,
 };
 
 const GOV_SURNAMES: &[&str] = &[
@@ -368,7 +369,11 @@ pub fn init_polity_governance(world: &mut WorldV2, polity_id: &str) {
                 },
             );
             if let Some(rec) = world.governance.planets.get_mut(&planet_id) {
-                rec.governance = PlanetGovernance::AppointedGov { gov_id, salary };
+                rec.governance = PlanetGovernance::AppointedGov {
+                    gov_id,
+                    salary,
+                    local_retention_bp: 3_500,
+                };
             }
         } else if let Some(rec) = world.governance.planets.get_mut(&planet_id) {
             rec.governance = PlanetGovernance::DirectRule;
@@ -428,8 +433,245 @@ fn update_tenure_ema(world: &mut WorldV2, actual_months: u32) {
     world.governance.lord_tenure_ema_milli = (old * 3 + sample_milli) / 4;
 }
 
+fn build_noble_guard_ship_specs(hull_class: HullClass) -> FrozenShipSpecs {
+    match hull_class {
+        HullClass::Destroyer => FrozenShipSpecs {
+            hull_class: HullClass::Destroyer,
+            dry_mass_milli: 460_000,
+            wet_mass_milli: 780_000,
+            accel_milli: 4_500,
+            delta_v_milli: 5_200,
+            armor_milli: 72_000,
+            firepower_milli: 88_000,
+            penetration_milli: 48_000,
+            max_hp_milli: 360_000,
+            reliability_bp: 9_400,
+            crew_nominal: 90,
+            crew_min: 45,
+            automation_bp: 0,
+            supply_per_day_milli: 1_800,
+            labor_hours: 480,
+            material_bom: BTreeMap::new(),
+            estimated_cost: Milli::from_int(720),
+            max_structural_mass_milli: 950_000,
+            power_gen_milli: 82_000,
+            power_draw_milli: 64_000,
+            heat_gen_milli: 48_000,
+            heat_diss_milli: 72_000,
+            cargo_cap_milli: 0,
+            mining_yield_bp: 0,
+            colony_speed_bp: 0,
+            screen_bonus_bp: 1_400,
+            weapon_doctrine: "railgun".into(),
+            part_bom: BTreeMap::new(),
+            valid: true,
+            validation_errors: Vec::new(),
+            kinetic_firepower_milli: 58_000,
+            thermal_firepower_milli: 30_000,
+            missile_firepower_milli: 0,
+            pd_intercept_milli: 24_000,
+            kinetic_resist_bp: 1_800,
+            thermal_resist_bp: 1_200,
+            evasion_bp: 1_200,
+            ew_power_bp: 0,
+            ew_resist_bp: 1_400,
+            damage_control_bp: 800,
+            fleet_cmd_bp: 0,
+            burst_rounds: 0,
+            sustained_duty_bp: 10_000,
+            supply_save_bp: 0,
+        },
+        _ => FrozenShipSpecs {
+            hull_class: HullClass::Corvette,
+            dry_mass_milli: 200_000,
+            wet_mass_milli: 350_000,
+            accel_milli: 6_200,
+            delta_v_milli: 5_400,
+            armor_milli: 44_000,
+            firepower_milli: 54_000,
+            penetration_milli: 34_000,
+            max_hp_milli: 210_000,
+            reliability_bp: 9_400,
+            crew_nominal: 40,
+            crew_min: 20,
+            automation_bp: 0,
+            supply_per_day_milli: 900,
+            labor_hours: 220,
+            material_bom: BTreeMap::new(),
+            estimated_cost: Milli::from_int(380),
+            max_structural_mass_milli: 450_000,
+            power_gen_milli: 56_000,
+            power_draw_milli: 42_000,
+            heat_gen_milli: 32_000,
+            heat_diss_milli: 50_000,
+            cargo_cap_milli: 0,
+            mining_yield_bp: 0,
+            colony_speed_bp: 0,
+            screen_bonus_bp: 1_600,
+            weapon_doctrine: "railgun".into(),
+            part_bom: BTreeMap::new(),
+            valid: true,
+            validation_errors: Vec::new(),
+            kinetic_firepower_milli: 38_000,
+            thermal_firepower_milli: 16_000,
+            missile_firepower_milli: 0,
+            pd_intercept_milli: 22_000,
+            kinetic_resist_bp: 1_400,
+            thermal_resist_bp: 900,
+            evasion_bp: 2_300,
+            ew_power_bp: 0,
+            ew_resist_bp: 1_400,
+            damage_control_bp: 500,
+            fleet_cmd_bp: 0,
+            burst_rounds: 0,
+            sustained_duty_bp: 10_000,
+            supply_save_bp: 0,
+        },
+    }
+}
+
+/// Ensure a landed hereditary Noble House deploys a formidable Noble Marcher Defense Fleet
+/// (2 Heavy Marcher Destroyers + 2 Noble Guard Corvettes = 4 warships) and fortifies its
+/// fief system's starbase (`2.4M HP`) so neither early/mid-game royal fleets nor enemy raiders
+/// can cheaply seize a noble planet.
+pub fn ensure_house_defense_fleet(world: &mut WorldV2, house_id: &str) -> Result<u32, CoreError> {
+    let (polity_id, house_name, planet_id, existing_fleet_id) = {
+        let h = world
+            .governance
+            .houses
+            .get(house_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到贵族家族: {house_id}")))?;
+        (
+            h.polity_id.clone(),
+            h.name.clone(),
+            h.planet_id.clone(),
+            h.fleet_id.clone(),
+        )
+    };
+    let planet_sys_id = world
+        .galaxy
+        .planets
+        .get(&planet_id)
+        .map(|p| p.system_id.clone())
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到封地星球: {planet_id}")))?;
+
+    // Always fortify the fief system's starbase to 2x baseline (2.4M HP).
+    if let Some(sys) = world.galaxy.systems.get_mut(&planet_sys_id) {
+        sys.starbase_max_hp = sys.starbase_max_hp.max(2_400_000);
+        sys.starbase_hp = sys.starbase_max_hp;
+    }
+
+    let house_owner = OwnerId::NobleHouse(house_id.to_string());
+    let mut existing_total = 0u32;
+    let mut existing_dd = 0u32;
+    let mut existing_corv = 0u32;
+    for s in world.assets.ships.values() {
+        if s.owner == house_owner {
+            existing_total += 1;
+            match s.specs.hull_class {
+                HullClass::Destroyer => existing_dd += 1,
+                HullClass::Corvette => existing_corv += 1,
+                _ => {}
+            }
+        }
+    }
+    if existing_total >= 4 {
+        return Ok(0);
+    }
+
+    let fleet_id = {
+        let valid_existing = existing_fleet_id.filter(|fid| {
+            world
+                .polities
+                .get(&polity_id)
+                .is_some_and(|pol| pol.fleets.contains_key(fid))
+        });
+        if let Some(fid) = valid_existing {
+            fid
+        } else {
+            let fid = world.ids.alloc("flt");
+            if let Some(pol) = world.polities.get_mut(&polity_id) {
+                pol.fleets.insert(
+                    fid.clone(),
+                    FleetV2 {
+                        id: fid.clone(),
+                        name: format!("{house_name}·边疆领主近卫舰队"),
+                        owner_polity: polity_id.clone(),
+                        owner_house: Some(house_id.to_string()),
+                        system_id: planet_sys_id.clone(),
+                        route: Vec::new(),
+                        travel_days_left: 0,
+                        ship_ids: Vec::new(),
+                        doctrine: FleetDoctrine::BattleLine,
+                        retreat_threshold_bp: 2_000,
+                    },
+                );
+            }
+            if let Some(h) = world.governance.houses.get_mut(house_id) {
+                h.fleet_id = Some(fid.clone());
+            }
+            fid
+        }
+    };
+
+    let need_dd = 2u32.saturating_sub(existing_dd);
+    let need_corv = 2u32.saturating_sub(existing_corv);
+    let mut to_spawn: Vec<(HullClass, String)> = Vec::new();
+    for i in 0..need_dd {
+        to_spawn.push((
+            HullClass::Destroyer,
+            format!("{house_name}·重型边疆驱逐舰{}", existing_dd + i + 1),
+        ));
+    }
+    for i in 0..need_corv {
+        to_spawn.push((
+            HullClass::Corvette,
+            format!("{house_name}·贵族近卫护卫舰{}", existing_corv + i + 1),
+        ));
+    }
+    // Never exceed 4 total ships on top-up if the house already has other custom vessels
+    let cap_new = 4u32.saturating_sub(existing_total) as usize;
+    to_spawn.truncate(cap_new);
+
+    let mut spawned = 0u32;
+    for (hull, sname) in to_spawn {
+        let specs = build_noble_guard_ship_specs(hull);
+        let ship_id = world.ids.alloc("shp");
+        let hp = specs.max_hp_milli;
+        let dv = specs.delta_v_milli;
+        let crew = specs.crew_nominal;
+        world.assets.register_ship(ShipInstance {
+            id: ship_id.clone(),
+            name: sname,
+            owner: house_owner.clone(),
+            blueprint_id: format!("noble_marcher_{hull:?}").to_lowercase(),
+            specs,
+            hp_milli: hp,
+            crew_assigned: crew,
+            training_bp: 10_500,
+            remaining_dv_milli: dv,
+            fuel_ratio_bp: 10_000,
+            supply_ratio_bp: 10_000,
+            location: LocationId::System(planet_sys_id.clone()),
+            fleet_id: Some(fleet_id.clone()),
+            damage_remainder: 0,
+            age_months: 0,
+            origin: None,
+        })?;
+        if let Some(pol) = world.polities.get_mut(&polity_id) {
+            if let Some(flt) = pol.fleets.get_mut(&fleet_id) {
+                flt.ship_ids.push(ship_id);
+            }
+        }
+        spawned += 1;
+    }
+
+    Ok(spawned)
+}
+
 /// Enfeoff an operational non-capital planet to a new hereditary `NobleHouse`.
-/// Transfers `seed_grant` (`Polity -> NobleHouse`) and schedules deterministic 24-36m handover.
+/// Transfers `seed_grant` (`Polity -> NobleHouse`), schedules deterministic 24-36m handover,
+/// and deploys the Noble House's Marcher Defense Fleet + fortified starbase.
 pub fn enfeoff_noble(
     world: &mut WorldV2,
     polity_id: &str,
@@ -557,41 +799,52 @@ pub fn enfeoff_noble(
         due_bp,
     };
 
+    let spawned_ships = ensure_house_defense_fleet(world, &house_id)?;
+
     Ok(format!(
-        "已将星球 {planet_id} 分封给 {house_name} ({house_id})，贡税率 {}%，赐金 {}",
+        "已将星球 {planet_id} 分封给 {house_name} ({house_id})，贡税率 {}%，赐金 {}（贵族携 {spawned_ships} 艘私军主力舰进驻并强化星堡防线）",
         due_bp / 100,
         fmt_milli(seed_grant)
     ))
 }
 
-/// Appoint a candidate from the court pool as bureaucratic Governor of `planet_id`.
+/// Appoint a candidate from the court pool as bureaucratic Governor of `planet_id`
+/// (supports both Operational worlds and in-progress Colonies for seamless `SettleSystem`).
 pub fn appoint_governor(
     world: &mut WorldV2,
     polity_id: &str,
     planet_id: &str,
     candidate_id: &str,
+    local_retention_bp: Option<u16>,
 ) -> Result<String, CoreError> {
-    let cap_pl = world
-        .polities
-        .get(polity_id)
-        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?
-        .capital_planet_id
-        .clone();
+    let (cap_pl, cap_sys) = {
+        let pol = world
+            .polities
+            .get(polity_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+        (pol.capital_planet_id.clone(), pol.capital_system_id.clone())
+    };
     if planet_id == cap_pl {
         return Err(CoreError::InvalidAction("首都星由中央直辖，不可委任总督".into()));
     }
-    let planet = world
-        .galaxy
-        .planets
-        .get(planet_id)
-        .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
-    if planet.owner_polity.as_deref() != Some(polity_id)
-        || planet.stage != ColonizationStage::Operational
-    {
-        return Err(CoreError::InvalidAction(
-            "仅可向己方已建成运营的星球委任总督".into(),
-        ));
-    }
+    let (pl_sys_id, pl_name) = {
+        let planet = world
+            .galaxy
+            .planets
+            .get(planet_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
+        if planet.owner_polity.as_deref() != Some(polity_id)
+            || !matches!(
+                planet.stage,
+                ColonizationStage::Operational | ColonizationStage::Colony { .. }
+            )
+        {
+            return Err(CoreError::InvalidAction(
+                "仅可向己方已建城或殖民中的星球委任总督".into(),
+            ));
+        }
+        (planet.system_id.clone(), planet.name.clone())
+    };
 
     if let Some(rec) = world.governance.planets.get(planet_id) {
         match &rec.governance {
@@ -624,6 +877,12 @@ pub fn appoint_governor(
     let loyalty_bp = rng.range_i64(8_800, 9_400) as i32;
     let gov_name = cand.name.clone();
     let salary = cand.expected_salary;
+    let retention = local_retention_bp
+        .unwrap_or(3_500)
+        .min(MAX_GOV_RETENTION_BP);
+    let hops = crate::v2::military::find_system_route(world, &cap_sys, &pl_sys_id, None)
+        .map(|p| p.len().saturating_sub(1) as u32)
+        .unwrap_or(1);
 
     world.governance.governors.insert(
         gov_id.clone(),
@@ -652,8 +911,8 @@ pub fn appoint_governor(
         .or_insert_with(|| PlanetGovRecord {
             planet_id: planet_id.to_string(),
             governance: PlanetGovernance::DirectRule,
-            cached_hops: 1,
-            effective_hops: 1,
+            cached_hops: hops,
+            effective_hops: hops,
             blockade_hysteresis_months: 0,
             turnover_penalty_months: 0,
             kickback_refused_months: 0,
@@ -664,12 +923,558 @@ pub fn appoint_governor(
     rec.governance = PlanetGovernance::AppointedGov {
         gov_id: gov_id.clone(),
         salary,
+        local_retention_bp: retention,
     };
 
     Ok(format!(
-        "已委任 {gov_name} ({gov_id}) 出任星球 {planet_id} 总督，任期 {term_len} 个月，月俸 {}",
-        fmt_milli(salary)
+        "已委任 {gov_name} ({gov_id}) 出任「{pl_name}」总督，任期 {term_len} 月，月俸 {}，地方留存 {}.{}%",
+        fmt_milli(salary),
+        retention / 100,
+        (retention % 100) / 10
     ))
+}
+
+/// Adjust an Appointed Governor's local fiscal retention (`0..=MAX_GOV_RETENTION_BP`),
+/// directly trading off local autonomy/efficiency against capital remittance share.
+pub fn set_governor_retention(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    local_retention_bp: u16,
+) -> Result<String, CoreError> {
+    let (p_name, has_admin_spire) = {
+        let pl = world
+            .galaxy
+            .planets
+            .get(planet_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
+        if pl.owner_polity.as_deref() != Some(polity_id) {
+            return Err(CoreError::InvalidAction("只能调节本国总督辖区的税收留存".into()));
+        }
+        let spire = crate::v2::planetary::civic_project_level(
+            &pl.dev,
+            crate::v2::types::ImperialProjectKind::AdminSpire,
+        ) > 0;
+        (pl.name.clone(), spire)
+    };
+
+    let clamped = local_retention_bp.min(MAX_GOV_RETENTION_BP);
+    let (gov_id, eff_hops, turnover_pen) = {
+        let rec = world
+            .governance
+            .planets
+            .get_mut(planet_id)
+            .ok_or_else(|| CoreError::InvalidAction("该星球尚未建立治理档案".into()))?;
+        match &mut rec.governance {
+            PlanetGovernance::AppointedGov {
+                gov_id,
+                local_retention_bp: slot,
+                ..
+            } => {
+                *slot = clamped;
+                let tp = if rec.turnover_penalty_months > 0 {
+                    1_000i64
+                } else {
+                    0i64
+                };
+                (gov_id.clone(), rec.effective_hops, tp)
+            }
+            _ => {
+                return Err(CoreError::InvalidAction(
+                    "仅可对流官总督治下的星球调节地方税收留存比例".into(),
+                ));
+            }
+        }
+    };
+
+    let ability_bp = world
+        .governance
+        .governors
+        .get(&gov_id)
+        .map(|g| g.ability_bp)
+        .unwrap_or(10_000);
+    let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, polity_id);
+    let gov_eff_bp = crate::v2::planetary::governor_efficiency_bp(
+        eff_hops,
+        clamped,
+        ability_bp,
+        has_admin_spire,
+        domain_stats.over_domain,
+        turnover_pen,
+        &world.rules_cfg,
+    );
+    let capital_share_bp = (gov_eff_bp * (10_000 - clamped as i64)) / 10_000;
+
+    Ok(format!(
+        "已将「{p_name}」总督地方留存调为 {}.{}%（上缴首都 {}.{}%）：征管效率 {}.{}%，解缴首都净税率 {}.{}%",
+        clamped / 100,
+        (clamped % 100) / 10,
+        (10_000 - clamped) / 100,
+        ((10_000 - clamped) % 100) / 10,
+        gov_eff_bp / 100,
+        (gov_eff_bp % 100) / 10,
+        capital_share_bp / 100,
+        (capital_share_bp % 100) / 10,
+    ))
+}
+
+fn is_uncolonized_habitable(pl: &PlanetNode) -> bool {
+    pl.habitable
+        && pl.owner_polity.is_none()
+        && matches!(
+            pl.stage,
+            ColonizationStage::Unexplored | ColonizationStage::Claimed
+        )
+}
+
+/// Unified post-survey Star System Settlement command (`direct_rule` | `appointed_gov` | `feudal_fief`):
+/// - `direct_rule`: Lord pays claim (150 if unowned) + reclamation (350) + first-wave freight -> 12m Colony under DirectRule.
+/// - `appointed_gov`: Lord pays full claim + reclamation + freight -> 12m Colony with candidate immediately appointed.
+/// - `feudal_fief`: Lord pays 0 Cr! Noble House self-funds 350 Cr expedition -> 6m Colony, FeudalFief,
+///   and deploys 4 heavy Noble Marcher warships + 2.4M HP fortified starbase.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_system(
+    world: &mut WorldV2,
+    polity_id: &str,
+    system_id: &str,
+    mode: &str,
+    planet_id: Option<&str>,
+    candidate_id: Option<&str>,
+    local_retention_bp: Option<u16>,
+    house_id: Option<&str>,
+    house_name: Option<&str>,
+    due_bp: Option<u16>,
+) -> Result<String, CoreError> {
+    let capital_sys = world
+        .polities
+        .get(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?
+        .capital_system_id
+        .clone();
+
+    let (sys_name, is_owned, neighbors, sys_planet_ids) = {
+        let sys = world
+            .galaxy
+            .systems
+            .get(system_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星系: {system_id}")))?;
+        if let Some(ref own) = sys.owner_polity {
+            if own != polity_id {
+                return Err(CoreError::InvalidAction(format!(
+                    "星系 {} 已归属其他政权，无法直接开拓",
+                    sys.name
+                )));
+            }
+            if sys.occupied_by.is_some() {
+                return Err(CoreError::InvalidAction(format!(
+                    "星系 {} 正被敌军占领，无法开拓",
+                    sys.name
+                )));
+            }
+        }
+        let owned = sys.owner_polity.as_deref() == Some(polity_id);
+        let surveyed = owned || sys.surveyed_by.contains(polity_id);
+        if !surveyed {
+            return Err(CoreError::InvalidAction(format!(
+                "请先派遣星海勘探队探明 {} 后再决定开拓体制",
+                sys.name
+            )));
+        }
+        (
+            sys.name.clone(),
+            owned,
+            sys.neighbors.clone(),
+            sys.planet_ids.clone(),
+        )
+    };
+
+    if !is_owned {
+        let fleet_present = world.polities[polity_id]
+            .fleets
+            .values()
+            .any(|f| f.system_id == system_id && !f.ship_ids.is_empty());
+        let adjacent_owned = neighbors.iter().any(|nbr| {
+            world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                ns.owner_polity.as_deref() == Some(polity_id) && ns.occupied_by.is_none()
+            })
+        });
+        if !adjacent_owned && !fleet_present {
+            return Err(CoreError::InvalidAction(format!(
+                "开拓 {sys_name} 失败：必须与本国领土相邻或派遣友方舰队进驻"
+            )));
+        }
+    }
+
+    // Resolve target habitable uncolonized planet in `system_id`.
+    let target_pid = if let Some(req_pid) = planet_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let pl = world
+            .galaxy
+            .planets
+            .get(req_pid)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {req_pid}")))?;
+        if pl.system_id != system_id {
+            return Err(CoreError::InvalidAction(format!(
+                "星球 {} 不属于星系 {sys_name}",
+                pl.name
+            )));
+        }
+        if !is_uncolonized_habitable(pl) {
+            return Err(CoreError::InvalidAction(format!(
+                "星球 {} 非未殖民宜居星，无法开拓",
+                pl.name
+            )));
+        }
+        req_pid.to_string()
+    } else {
+        sys_planet_ids
+            .iter()
+            .find(|pid| {
+                world
+                    .galaxy
+                    .planets
+                    .get(*pid)
+                    .is_some_and(is_uncolonized_habitable)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::InvalidAction(format!(
+                    "星系 {sys_name} 没有可供开拓的未殖民宜居星球"
+                ))
+            })?
+    };
+    let target_pname = world.galaxy.planets[&target_pid].name.clone();
+
+    let hops = crate::v2::military::find_system_route(world, &capital_sys, system_id, None)
+        .map(|p| p.len().saturating_sub(1) as u32)
+        .unwrap_or(1);
+    let claim_cost = if is_owned {
+        Milli::ZERO
+    } else {
+        Milli::from_int(150)
+    };
+    let reclamation_cost = Milli::from_int(PLANET_RECLAMATION_COST_TRADE);
+    let freight_cost = crate::v2::planetary::initial_colony_freight_cost(hops);
+
+    match mode {
+        "direct_rule" | "appointed_gov" => {
+            // Validate candidate BEFORE deducting any treasury cash!
+            let validated_cand = if mode == "appointed_gov" {
+                let cid = candidate_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "委派总督开拓必须指定总督候选人 (candidate_id)".into(),
+                        )
+                    })?;
+                if !world.governance.candidates.iter().any(|c| c.id == cid) {
+                    return Err(CoreError::InvalidAction(format!(
+                        "候选总督不存在: {cid}"
+                    )));
+                }
+                Some(cid.to_string())
+            } else {
+                None
+            };
+
+            let total_cost = claim_cost + reclamation_cost + freight_cost;
+            world.ledger.transfer(
+                AccountId::Polity(polity_id.to_string()),
+                AccountId::Households(polity_id.to_string()),
+                total_cost,
+                format!("星系开拓 ({sys_name}·{target_pname}, {mode})"),
+                None,
+            )?;
+            if let Some(pol) = world.polities.get_mut(polity_id) {
+                pol.last_monthly_expense += total_cost;
+            }
+
+            if !is_owned {
+                if let Some(sys) = world.galaxy.systems.get_mut(system_id) {
+                    sys.owner_polity = Some(polity_id.to_string());
+                    sys.occupied_by = None;
+                    sys.starbase_hp = sys.starbase_max_hp;
+                    sys.surveyed_by.insert(polity_id.to_string());
+                }
+                for pid in &sys_planet_ids {
+                    if let Some(pl) = world.galaxy.planets.get_mut(pid) {
+                        if pl.stage == ColonizationStage::Unexplored {
+                            pl.stage = ColonizationStage::Claimed;
+                        }
+                    }
+                }
+            }
+
+            if let Some(pl) = world.galaxy.planets.get_mut(&target_pid) {
+                pl.owner_polity = Some(polity_id.to_string());
+                pl.stage = ColonizationStage::Colony { months_left: 12 };
+                pl.population = pl.population.max(200);
+            }
+            let init_persons = world.galaxy.planets[&target_pid].population * PERSONS_PER_POP;
+            if let Some(pol) = world.polities.get_mut(polity_id) {
+                pol.pop_pools
+                    .entry(target_pid.clone())
+                    .or_insert_with(|| PlanetPopPool {
+                        civilian_persons: init_persons,
+                        ..Default::default()
+                    });
+                pol.fiscal
+                    .planet_routing
+                    .entry(target_pid.clone())
+                    .or_insert_with(|| PlanetaryResourceRouting {
+                        depot_system_id: capital_sys.clone(),
+                        store_depot_bp: 0,
+                        sell_domestic_bp: 10_000,
+                        export_intl_bp: 0,
+                    });
+            }
+            world.governance.planets.insert(
+                target_pid.clone(),
+                PlanetGovRecord {
+                    planet_id: target_pid.clone(),
+                    governance: PlanetGovernance::DirectRule,
+                    cached_hops: hops,
+                    effective_hops: hops,
+                    blockade_hysteresis_months: 0,
+                    turnover_penalty_months: 0,
+                    kickback_refused_months: 0,
+                    last_tax_gross: Milli::ZERO,
+                    last_tax_remitted: Milli::ZERO,
+                    last_admin_cost: Milli::ZERO,
+                },
+            );
+
+            let colony_ship_note =
+                crate::v2::corp_logistics::try_consume_corp_colony_ship_for_lord(
+                    world,
+                    polity_id,
+                    &target_pid,
+                )
+                .unwrap_or_default();
+            let months_note = match world.galaxy.planets.get(&target_pid).map(|p| p.stage) {
+                Some(ColonizationStage::Colony { months_left }) => months_left,
+                _ => 12,
+            };
+
+            if let Some(cid) = validated_cand {
+                let gov_msg = appoint_governor(
+                    world,
+                    polity_id,
+                    &target_pid,
+                    &cid,
+                    local_retention_bp,
+                )?;
+                Ok(format!(
+                    "已以「委派总督」模式开拓 {sys_name}·{target_pname}（宣称 {} + 开垦 {} + 运费 {} = {} 信用，预计 {months_note} 月建城）{colony_ship_note}；{gov_msg}",
+                    claim_cost.raw() / 1000,
+                    reclamation_cost.raw() / 1000,
+                    freight_cost.raw() / 1000,
+                    total_cost.raw() / 1000
+                ))
+            } else {
+                Ok(format!(
+                    "已以「中央直辖」模式开拓 {sys_name}·{target_pname}（宣称 {} + 开垦 {} + 运费 {} = {} 信用，预计 {months_note} 月建城）{colony_ship_note}",
+                    claim_cost.raw() / 1000,
+                    reclamation_cost.raw() / 1000,
+                    freight_cost.raw() / 1000,
+                    total_cost.raw() / 1000
+                ))
+            }
+        }
+        "feudal_fief" => {
+            // Lord pays 0 Cr! Resolve unlanded Noble House or charter a new Noble House.
+            let due = due_bp.unwrap_or(3_500).clamp(1_500, 6_000);
+            let req_hid = house_id.map(str::trim).filter(|s| !s.is_empty());
+            let req_hname = house_name.map(str::trim).filter(|s| !s.is_empty());
+
+            let legacy_family: Option<(String, String)> = if polity_id == world.player_polity_id {
+                if let Some(hid) = req_hid {
+                    world
+                        .ledger
+                        .exchange
+                        .families
+                        .get(hid)
+                        .map(|n| (hid.to_string(), n.clone()))
+                } else if let Some(hn) = req_hname {
+                    world
+                        .ledger
+                        .exchange
+                        .families
+                        .iter()
+                        .find(|(_, n)| n.as_str() == hn)
+                        .map(|(id, n)| (id.clone(), n.clone()))
+                        .or_else(|| {
+                            world
+                                .ledger
+                                .exchange
+                                .families
+                                .iter()
+                                .next()
+                                .map(|(id, n)| (id.clone(), n.clone()))
+                        })
+                } else {
+                    world
+                        .ledger
+                        .exchange
+                        .families
+                        .iter()
+                        .next()
+                        .map(|(id, n)| (id.clone(), n.clone()))
+                }
+            } else {
+                None
+            };
+
+            let (resolved_hid, resolved_hname, from_legacy) = match legacy_family {
+                Some((id, fam_name)) => {
+                    let display = req_hname.map(str::to_string).unwrap_or(fam_name);
+                    (id, display, true)
+                }
+                None => {
+                    let id = world.ids.alloc("house");
+                    let display = req_hname.map(str::to_string).unwrap_or_else(|| {
+                        format!("{}边疆伯爵氏族", sys_name.trim_end_matches("星系"))
+                    });
+                    (id, display, false)
+                }
+            };
+
+            if from_legacy {
+                world.ledger.exchange.families.remove(&resolved_hid);
+            }
+
+            let house_acc = AccountId::NobleHouse(resolved_hid.clone());
+            let cur_bal = world.ledger.balance(&house_acc);
+            let min_charter = Milli::from_int(1_500);
+            if !from_legacy && cur_bal < min_charter {
+                let seed_amt = min_charter - cur_bal;
+                world.ledger.transfer(
+                    AccountId::External,
+                    house_acc.clone(),
+                    seed_amt,
+                    format!("新册封贵族 {resolved_hname} 私产拓荒本金"),
+                    Some(ExternalTxKind::Genesis),
+                )?;
+            }
+
+            // Noble House self-funds its 350 Cr expedition/settlement expenditure (`NobleHouse -> Households`).
+            let noble_exp = Milli::from_int(PLANET_RECLAMATION_COST_TRADE)
+                .min(world.ledger.balance(&house_acc));
+            if noble_exp.raw() > 0 {
+                world.ledger.transfer(
+                    house_acc,
+                    AccountId::Households(polity_id.to_string()),
+                    noble_exp,
+                    format!("贵族 {resolved_hname} 自费拓荒建城 ({target_pname})"),
+                    None,
+                )?;
+            }
+
+            if !is_owned {
+                if let Some(sys) = world.galaxy.systems.get_mut(system_id) {
+                    sys.owner_polity = Some(polity_id.to_string());
+                    sys.occupied_by = None;
+                    sys.starbase_hp = sys.starbase_max_hp;
+                    sys.surveyed_by.insert(polity_id.to_string());
+                }
+                for pid in &sys_planet_ids {
+                    if let Some(pl) = world.galaxy.planets.get_mut(pid) {
+                        if pl.stage == ColonizationStage::Unexplored {
+                            pl.stage = ColonizationStage::Claimed;
+                        }
+                    }
+                }
+            }
+
+            // Nobles bring prepared retainers & gear -> 6-month rapid colonization!
+            if let Some(pl) = world.galaxy.planets.get_mut(&target_pid) {
+                pl.owner_polity = Some(polity_id.to_string());
+                pl.stage = ColonizationStage::Colony { months_left: 6 };
+                pl.population = pl.population.max(200);
+            }
+            let init_persons = world.galaxy.planets[&target_pid].population * PERSONS_PER_POP;
+            if let Some(pol) = world.polities.get_mut(polity_id) {
+                pol.pop_pools
+                    .entry(target_pid.clone())
+                    .or_insert_with(|| PlanetPopPool {
+                        civilian_persons: init_persons,
+                        ..Default::default()
+                    });
+                pol.fiscal
+                    .planet_routing
+                    .entry(target_pid.clone())
+                    .or_insert_with(|| PlanetaryResourceRouting {
+                        depot_system_id: capital_sys,
+                        store_depot_bp: 0,
+                        sell_domestic_bp: 10_000,
+                        export_intl_bp: 0,
+                    });
+            }
+
+            let now_month = world.clock.month_index();
+            let min_m = world.rules_cfg.noble_handover_min_months.max(12);
+            let max_m = world.rules_cfg.noble_handover_max_months.max(min_m);
+            let mut rng = DetRng::from_parts(
+                &world.rng_secret,
+                "noble_handover",
+                fnv1a64(resolved_hid.as_bytes()),
+            );
+            let interval = rng.range_u64(min_m as u64, max_m as u64) as u32;
+            let color = CREST_COLORS[(rng.next_u64() as usize) % CREST_COLORS.len()].to_string();
+            let head_name = format!("初代家督·{}", resolved_hname.trim());
+
+            world.governance.houses.insert(
+                resolved_hid.clone(),
+                NobleHouse {
+                    id: resolved_hid.clone(),
+                    polity_id: polity_id.to_string(),
+                    name: resolved_hname.clone(),
+                    crest_color: color,
+                    planet_id: target_pid.clone(),
+                    head_name,
+                    generation: 0,
+                    handovers_completed: 0,
+                    next_handover_month: now_month + interval,
+                    loyalty_bp: 9_200,
+                    stance: HouseStance::Loyal,
+                    defiant_months: 0,
+                    appease_count: 0,
+                    honors_bp: 0,
+                    tax_arrears: Milli::ZERO,
+                    last_monthly_retention: Milli::ZERO,
+                    fleet_id: None,
+                },
+            );
+            world.governance.planets.insert(
+                target_pid.clone(),
+                PlanetGovRecord {
+                    planet_id: target_pid.clone(),
+                    governance: PlanetGovernance::FeudalFief {
+                        house_id: resolved_hid.clone(),
+                        due_bp: due,
+                    },
+                    cached_hops: hops,
+                    effective_hops: hops,
+                    blockade_hysteresis_months: 0,
+                    turnover_penalty_months: 0,
+                    kickback_refused_months: 0,
+                    last_tax_gross: Milli::ZERO,
+                    last_tax_remitted: Milli::ZERO,
+                    last_admin_cost: Milli::ZERO,
+                },
+            );
+
+            let spawned = ensure_house_defense_fleet(world, &resolved_hid)?;
+            Ok(format!(
+                "已将 {sys_name}·{target_pname} 分封给「{resolved_hname}」({resolved_hid}) 自费拓荒（皇室耗资 0 信用，贵族自筹 {} 信用 6 月建城，贡税率 {}%，携 {spawned} 艘私军舰队并筑造双倍要塞星堡；封地完全自治不可干预）",
+                noble_exp.raw() / 1000,
+                due / 100
+            ))
+        }
+        other => Err(CoreError::InvalidAction(format!(
+            "未知开拓治理体制 `{other}`（仅支持 direct_rule / appointed_gov / feudal_fief）"
+        ))),
+    }
 }
 
 /// Dismiss a sitting Governor: updates `lord_tenure_ema_milli`, settles private estate
@@ -974,10 +1779,12 @@ pub fn appease_house(
 }
 
 /// Revoke a Noble House's fief:
+/// - NEVER allows free peaceful confiscation of a hereditary Noble House!
 /// - Applies `-1500 bp` tyranny across all other houses for 36 months.
-/// - If target house `loyalty_bp < 6000`, immediately triggers `Ultimatum` (3m countdown) instead of instant takeover!
-/// - Otherwise liquidates the house cleanly (`50% Polity / 50% Households`), transfers ships/stocks to Polity,
-///   enforces I4 `close_account`, and returns planet to `DirectRule`.
+/// - If target house `loyalty_bp < 6000`, triggers `Ultimatum` (3m countdown).
+/// - If target house `loyalty_bp >= 6000`, the noble house immediately refuses confiscation and
+///   mobilizes its private Marcher Defense Fleet (`HouseStance::Revolting`, `PlanetGovernance::Revolt`);
+///   the Lord must send royal fleets to conquer the planet by force (`conquer_revolting_house`).
 pub fn revoke_house(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1026,7 +1833,43 @@ pub fn revoke_house(
         ));
     }
 
-    // Peaceful revocation: 50% Polity / 50% Households + close_account (I4).
+    // Never allow free peaceful confiscation: house immediately raises armed resistance!
+    if let Some(h) = world.governance.houses.get_mut(house_id) {
+        h.loyalty_bp = 500;
+        h.stance = HouseStance::Revolting;
+    }
+    world.governance.last_revolt_month = Some(now_month);
+    if let Some(rec) = world.governance.planets.get_mut(&h_planet) {
+        rec.governance = PlanetGovernance::Revolt {
+            house_id: house_id.to_string(),
+            since_month: now_month,
+        };
+    }
+    let _ = ensure_house_defense_fleet(world, house_id)?;
+
+    Ok(format!(
+        "削藩激变（全贵族暴政 -1500 bp 持续 36 月）：{h_name} 严词拒绝交出世袭封地，已动员私军舰队并依托要塞星堡武装拒命！领主必须派遣皇家舰队强行攻克方能收回直辖！"
+    ))
+}
+
+/// Militarily conquer & liquidate a defeated revolting Noble House after royal fleets wipe out
+/// its defense fleet and break its starbase (`military::step_military_day` Phase 5).
+/// Enforces strict 50%/50% liquidation, I4 `close_account`, asset transfer, and DirectRule restoration.
+pub fn conquer_revolting_house(world: &mut WorldV2, house_id: &str) -> Result<String, CoreError> {
+    let (polity_id, h_name, h_planet) = {
+        let h = world
+            .governance
+            .houses
+            .get(house_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到叛乱家族: {house_id}")))?;
+        (h.polity_id.clone(), h.name.clone(), h.planet_id.clone())
+    };
+    let planet_sys_id = world
+        .galaxy
+        .planets
+        .get(&h_planet)
+        .map(|p| p.system_id.clone());
+
     let house_acc = AccountId::NobleHouse(house_id.to_string());
     let bal = world.ledger.balance(&house_acc);
     let to_polity = bal.mul_bp_floor(5_000);
@@ -1035,27 +1878,29 @@ pub fn revoke_house(
     if to_polity.raw() > 0 {
         postings.push(Posting {
             from: house_acc.clone(),
-            to: AccountId::Polity(polity_id.to_string()),
+            to: AccountId::Polity(polity_id.clone()),
             amount: to_polity,
-            reason: format!("和平削藩 {h_name} 封地充公(50%)"),
+            reason: format!("军事平叛 {h_name} 封地充公(50%)"),
             external_kind: None,
         });
     }
     if to_hh.raw() > 0 {
         postings.push(Posting {
             from: house_acc.clone(),
-            to: AccountId::Households(polity_id.to_string()),
+            to: AccountId::Households(polity_id.clone()),
             amount: to_hh,
-            reason: format!("和平削藩 {h_name} 遣散安置(50%)"),
+            reason: format!("军事平叛 {h_name} 战后抚恤安置(50%)"),
             external_kind: None,
         });
     }
-    world.ledger.commit_batch(postings)?;
+    if !postings.is_empty() {
+        world.ledger.commit_batch(postings)?;
+    }
     world.ledger.close_account(&house_acc)?;
 
-    // Transfer any noble-owned ships and stocks to Polity cleanly.
+    // Transfer any surviving noble-owned ships and unencumbered stocks to Polity cleanly.
     let house_owner = OwnerId::NobleHouse(house_id.to_string());
-    let pol_owner = OwnerId::Polity(polity_id.to_string());
+    let pol_owner = OwnerId::Polity(polity_id.clone());
     let ship_ids: Vec<String> = world
         .assets
         .ships
@@ -1086,7 +1931,7 @@ pub fn revoke_house(
         )?;
     }
 
-    if let Some(pol) = world.polities.get_mut(polity_id) {
+    if let Some(pol) = world.polities.get_mut(&polity_id) {
         for fl in pol.fleets.values_mut() {
             if fl.owner_house.as_deref() == Some(house_id) {
                 fl.owner_house = None;
@@ -1094,7 +1939,7 @@ pub fn revoke_house(
         }
     }
 
-    super::exchange::retire(world,house_id);
+    super::exchange::retire(world, house_id);
     world.governance.houses.remove(house_id);
     world
         .governance
@@ -1105,9 +1950,17 @@ pub fn revoke_house(
         rec.governance = PlanetGovernance::DirectRule;
         rec.turnover_penalty_months = 6;
     }
+    if let Some(sys_id) = planet_sys_id {
+        if let Some(sys) = world.galaxy.systems.get_mut(&sys_id) {
+            sys.starbase_max_hp = 1_200_000;
+            sys.starbase_hp = 600_000;
+            sys.occupied_by = None;
+            sys.blockaded_days = 0;
+        }
+    }
 
     Ok(format!(
-        "已和平收回 {h_name} 封地（收缴国库 {}、安置民间 {}；其余贵族承受 -1500 bp 暴政惩罚 36 月）",
+        "皇家舰队攻克叛乱贵族 {h_name} 领地，收回星球 {h_planet} 归于中央直辖（收缴国库 {}、安置民间 {}）",
         fmt_milli(to_polity),
         fmt_milli(to_hh)
     ))
@@ -1647,8 +2500,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
             }
             PlanetGovernance::FeudalFief { house_id, due_bp } => {
-                // Feudal Fiefs enjoy high local collection efficiency (90% + 5% with AdminSpire, ZERO distance collapse!)
-                let eta = (9_000 + if has_admin_spire { 500 } else { 0 } - turnover_pen).clamp(2_000, 9_600);
+                // Feudal Fiefs enjoy the highest local collection efficiency (92% base, 97% with AdminSpire, ZERO distance collapse!)
+                let eta = crate::v2::planetary::feudal_efficiency_bp(has_admin_spire, turnover_pen);
                 let city_col = city_tax_base
                     .mul_bp_floor(eta)
                     .min(world.ledger.balance(&hh_acc));
@@ -1765,16 +2618,29 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     p.last_monthly_tax_revenue += remitted;
                 }
             }
-            PlanetGovernance::AppointedGov { gov_id, salary } => {
-                // Governor jurisdiction avoids direct-rule collapse (82%..95% scaled by ability & AdminSpire)
-                let ability_bonus = world
+            PlanetGovernance::AppointedGov {
+                gov_id,
+                salary,
+                local_retention_bp,
+            } => {
+                // Governor efficiency scales strictly with local fiscal retention:
+                // 0% retained -> collapses to DirectRule; 65% retained -> approaches FeudalFief (just ~4% lower).
+                let ability_bp = world
                     .governance
                     .governors
                     .get(&gov_id)
-                    .map(|g| ((g.ability_bp as i64) - 10_000) / 4)
-                    .unwrap_or(0);
-                let eta_base = (9_400 - 220 * d + ability_bonus + if has_admin_spire { 500 } else { 0 }).clamp(7_000, 9_700);
-                let eta = (eta_base - turnover_pen).max(4_500);
+                    .map(|g| g.ability_bp)
+                    .unwrap_or(10_000);
+                let ret_bp = local_retention_bp.min(MAX_GOV_RETENTION_BP) as i64;
+                let eta = crate::v2::planetary::governor_efficiency_bp(
+                    rec_snapshot.effective_hops,
+                    local_retention_bp,
+                    ability_bp,
+                    has_admin_spire,
+                    domain_stats.over_domain,
+                    turnover_pen,
+                    &world.rules_cfg,
+                );
                 let city_col = city_tax_base
                     .mul_bp_floor(eta)
                     .min(world.ledger.balance(&hh_acc));
@@ -1837,10 +2703,21 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         )
                     })
                     .unwrap_or(1_200);
-                let skim = collected.mul_bp_floor(s_bp);
-                let remitted = collected - skim;
+                let local_retained = collected.mul_bp_floor(ret_bp);
+                let remittable = collected - local_retained;
+                let skim = remittable.mul_bp_floor(s_bp);
+                let remitted = remittable - skim;
 
                 if collected.raw() > 0 {
+                    if local_retained.raw() > 0 {
+                        postings.push(Posting {
+                            from: local_acc.clone(),
+                            to: hh_acc.clone(),
+                            amount: local_retained,
+                            reason: format!("总督区 {} 地方财政留存再投入", planet.name),
+                            external_kind: None,
+                        });
+                    }
                     if skim.raw() > 0 {
                         postings.push(Posting {
                             from: local_acc.clone(),
@@ -1860,6 +2737,14 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         });
                     }
                     world.ledger.commit_batch(postings)?;
+                    if local_retained.raw() > 0 && ret_bp > 0 {
+                        let infra_bonus = ((ret_bp * 35) / (MAX_GOV_RETENTION_BP as i64)) as u32;
+                        if infra_bonus > 0 {
+                            if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
+                                pl.infra_score_bp = (pl.infra_score_bp + infra_bonus).min(24_000);
+                            }
+                        }
+                    }
                     for (sec, fid, paid) in actual_firm_taxes {
                         let bal = world.ledger.balance(&AccountId::DomesticFirm(fid));
                         if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
@@ -1983,11 +2868,40 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             }
         }
         // Separate imperial levy on occupied population, after local collections.
-        let poll_eff=match rec_snapshot.governance{
-            PlanetGovernance::Revolt{..}=>0,
-            PlanetGovernance::Vacancy{..}=>4000,
-            PlanetGovernance::DirectRule=>crate::v2::planetary::direct_rule_efficiency_bp(rec_snapshot.effective_hops,has_admin_spire,domain_stats.over_domain,turnover_pen,&world.rules_cfg),
-            _=>10000,
+        let poll_eff = match &rec_snapshot.governance {
+            PlanetGovernance::Revolt { .. } => 0,
+            PlanetGovernance::Vacancy { .. } => 4_000,
+            PlanetGovernance::DirectRule => crate::v2::planetary::direct_rule_efficiency_bp(
+                rec_snapshot.effective_hops,
+                has_admin_spire,
+                domain_stats.over_domain,
+                turnover_pen,
+                &world.rules_cfg,
+            ),
+            PlanetGovernance::AppointedGov {
+                gov_id,
+                local_retention_bp,
+                ..
+            } => {
+                let ability_bp = world
+                    .governance
+                    .governors
+                    .get(gov_id)
+                    .map(|g| g.ability_bp)
+                    .unwrap_or(10_000);
+                let gov_eff = crate::v2::planetary::governor_efficiency_bp(
+                    rec_snapshot.effective_hops,
+                    *local_retention_bp,
+                    ability_bp,
+                    has_admin_spire,
+                    domain_stats.over_domain,
+                    turnover_pen,
+                    &world.rules_cfg,
+                );
+                let ret = (*local_retention_bp).min(MAX_GOV_RETENTION_BP) as i64;
+                (gov_eff * (10_000 - ret)) / 10_000
+            }
+            PlanetGovernance::FeudalFief { .. } => 10_000,
         };
         let levy=poll.mul_bp_floor(poll_eff).min(world.ledger.balance(&hh_acc));
         if levy.raw()>0{
@@ -2269,6 +3183,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         }
 
         // 3d. Escalation Ladder + Anti-Cascade Guardrails (18m cooldown, max ceil(houses/4), L >= 5000 exits Ultimatum)
+        let mut newly_revolted = false;
         match house.stance {
             HouseStance::Revolting => {}
             HouseStance::Ultimatum { deadline_month } => {
@@ -2297,6 +3212,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         .count();
                     if cooldown_ok && active_revolts < max_concurrent_revolts {
                         house.stance = HouseStance::Revolting;
+                        newly_revolted = true;
                         world.governance.last_revolt_month = Some(now_month);
                         if let Some(rec) = world.governance.planets.get_mut(&house.planet_id) {
                             rec.governance = PlanetGovernance::Revolt {
@@ -2338,7 +3254,10 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             }
         }
 
-        world.governance.houses.insert(house_id, house);
+        world.governance.houses.insert(house_id.clone(), house);
+        if newly_revolted {
+            let _ = ensure_house_defense_fleet(world, &house_id);
+        }
     }
 
     // 4. Decay turnover penalty months (kickback_refused_months is consumed & decremented in contracts::settle_concessions_month).
@@ -2575,6 +3494,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
+            survey_agencies: Default::default(),
         };
         init_polity_governance(&mut world, &pid);
         (world, cap_pl, h1_pl, h2_pl)
@@ -2688,7 +3608,7 @@ mod tests {
 
         // Appoint new candidate & dismiss -> EMA drops & account closes cleanly!
         let cand_id = w.governance.candidates[0].id.clone();
-        appoint_governor(&mut w, "empire_0", &h2_pl, &cand_id).unwrap();
+        appoint_governor(&mut w, "empire_0", &h2_pl, &cand_id, None).unwrap();
         let ema_before = w.governance.lord_tenure_ema_milli;
         dismiss_governor(&mut w, "empire_0", &h2_pl).unwrap();
         assert!(w.governance.lord_tenure_ema_milli < ema_before);
@@ -2771,6 +3691,336 @@ mod tests {
             .ships
             .values()
             .any(|s| s.owner == OwnerId::NobleHouse(house_id.clone())));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn governor_retention_efficiency_endpoints_and_settlement() {
+        let (mut w, _cap_pl, _h1_pl, h2_pl) = make_gov_test_world();
+        let rules = &w.rules_cfg;
+        let d_eff = crate::v2::planetary::direct_rule_efficiency_bp(2, false, 0, 0, rules);
+        let f_eff = crate::v2::planetary::feudal_efficiency_bp(false, 0);
+        let g_min = crate::v2::planetary::governor_efficiency_bp(2, 0, 10_000, false, 0, 0, rules);
+        let g_max = crate::v2::planetary::governor_efficiency_bp(
+            2,
+            MAX_GOV_RETENTION_BP,
+            10_000,
+            false,
+            0,
+            0,
+            rules,
+        );
+        assert_eq!(g_min, d_eff, "0% local retention must collapse to direct-rule efficiency");
+        assert!(g_max < f_eff, "max governor efficiency must stay strictly below feudal efficiency");
+        assert!(g_max > g_min);
+        // Hop 0 edge case must never panic
+        let _ = crate::v2::planetary::governor_efficiency_bp(0, 3_500, 10_000, false, 0, 0, rules);
+
+        // Adjust retention -> clamp at MAX_GOV_RETENTION_BP -> settle month -> SFC clean + infra bonus
+        set_governor_retention(&mut w, "empire_0", &h2_pl, 9_999).unwrap();
+        match w.governance.planets[&h2_pl].governance {
+            PlanetGovernance::AppointedGov {
+                local_retention_bp, ..
+            } => assert_eq!(local_retention_bp, MAX_GOV_RETENTION_BP),
+            _ => panic!("expected AppointedGov"),
+        }
+        let infra_before = w.galaxy.planets[&h2_pl].infra_score_bp;
+        w.clock.day = 30;
+        settle_governance_month(&mut w).unwrap();
+        assert!(w.galaxy.planets[&h2_pl].infra_score_bp > infra_before);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn settle_system_three_modes_noble_autonomy_lock_and_armed_reconquest() {
+        let (mut w, _cap_pl, h1_pl, _h2_pl) = make_gov_test_world();
+        let cap_sys = w.polities["empire_0"].capital_system_id.clone();
+
+        // Find 3 neutral systems with habitable planets adjacent to owned systems (make them adjacent to cap_sys)
+        let mut neutral_systems: Vec<String> = w
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| {
+                s.owner_polity.is_none()
+                    && s.planet_ids
+                        .iter()
+                        .any(|pid| w.galaxy.planets[pid].habitable)
+            })
+            .map(|s| s.id.clone())
+            .take(3)
+            .collect();
+        assert_eq!(neutral_systems.len(), 3);
+        for sid in &neutral_systems {
+            if !w.galaxy.systems[&cap_sys].neighbors.contains(sid) {
+                w.galaxy.systems.get_mut(&cap_sys).unwrap().neighbors.push(sid.clone());
+            }
+            if !w.galaxy.systems[sid].neighbors.contains(&cap_sys) {
+                w.galaxy.systems.get_mut(sid).unwrap().neighbors.push(cap_sys.clone());
+            }
+            w.galaxy.systems.get_mut(sid).unwrap().surveyed_by.insert("empire_0".into());
+        }
+        let sys_direct = neutral_systems.remove(0);
+        let sys_gov = neutral_systems.remove(0);
+        let sys_feudal = neutral_systems.remove(0);
+
+        // 1. Direct Rule settlement charges claim(150) + reclamation(350) + freight(150 at hop 1) = 650 Cr
+        let bal_before_direct = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        settle_system(
+            &mut w,
+            "empire_0",
+            &sys_direct,
+            "direct_rule",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let bal_after_direct = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        assert_eq!(bal_before_direct - bal_after_direct, Milli::from_int(650));
+
+        // 2. Appointed Gov rejects invalid candidate with ZERO cash deducted, then succeeds with valid candidate
+        let bal_before_bad = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        assert!(settle_system(
+            &mut w,
+            "empire_0",
+            &sys_gov,
+            "appointed_gov",
+            None,
+            Some("nonexistent_cand"),
+            Some(4_500),
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            w.ledger.balance(&AccountId::Polity("empire_0".into())),
+            bal_before_bad
+        );
+        let cand_id = w.governance.candidates[0].id.clone();
+        settle_system(
+            &mut w,
+            "empire_0",
+            &sys_gov,
+            "appointed_gov",
+            None,
+            Some(&cand_id),
+            Some(4_500),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let gov_pl = w.galaxy.systems[&sys_gov]
+            .planet_ids
+            .iter()
+            .find(|pid| w.galaxy.planets[*pid].owner_polity.as_deref() == Some("empire_0"))
+            .unwrap()
+            .clone();
+        assert!(matches!(
+            w.governance.planets[&gov_pl].governance,
+            PlanetGovernance::AppointedGov {
+                local_retention_bp: 4_500,
+                ..
+            }
+        ));
+
+        // 3. Feudal Fief costs Lord 0 Cr, settles in 6m, spawns 4 heavy Noble guard ships + 2.4M starbase!
+        let bal_before_feudal = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        settle_system(
+            &mut w,
+            "empire_0",
+            &sys_feudal,
+            "feudal_fief",
+            None,
+            None,
+            None,
+            None,
+            Some("铁穹伯爵府"),
+            Some(3_500),
+        )
+        .unwrap();
+        assert_eq!(
+            w.ledger.balance(&AccountId::Polity("empire_0".into())),
+            bal_before_feudal,
+            "Feudal Fief settlement must cost Lord 0 Cr"
+        );
+        assert_eq!(w.galaxy.systems[&sys_feudal].starbase_max_hp, 2_400_000);
+        assert_eq!(w.galaxy.systems[&sys_feudal].starbase_hp, 2_400_000);
+        let feudal_pl = w.galaxy.systems[&sys_feudal]
+            .planet_ids
+            .iter()
+            .find(|pid| w.galaxy.planets[*pid].owner_polity.as_deref() == Some("empire_0"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            w.galaxy.planets[&feudal_pl].stage,
+            ColonizationStage::Colony { months_left: 6 }
+        );
+        let house_id = match &w.governance.planets[&feudal_pl].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            other => panic!("expected FeudalFief, got {other:?}"),
+        };
+        let house_ships: Vec<_> = w
+            .assets
+            .ships
+            .values()
+            .filter(|s| s.owner == OwnerId::NobleHouse(house_id.clone()))
+            .collect();
+        assert_eq!(house_ships.len(), 4);
+
+        // 4. Sovereign non-interference blocks ALL Lord mutators on FeudalFief (even once Operational)
+        enfeoff_noble(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            "龙脊公爵府".into(),
+            3_500,
+            Milli::from_int(600),
+        )
+        .unwrap();
+        assert!(crate::v2::planetary::set_planet_tax(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            false,
+            crate::v2::types::PollTaxTier::Low,
+            1_500,
+            Default::default()
+        )
+        .is_err());
+        assert!(crate::v2::planetary::set_planet_dev_focus(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            crate::v2::types::PlanetDevFocus::Industry
+        )
+        .is_err());
+        assert!(crate::v2::planetary::invest_planet(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            Milli::from_int(200)
+        )
+        .is_err());
+        assert!(crate::v2::planetary::subsidize_firm(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            crate::v2::types::FirmSector::Mining,
+            Milli::from_int(100)
+        )
+        .is_err());
+        assert!(crate::v2::planetary::build_imperial_project(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            crate::v2::types::ImperialProjectKind::AdminSpire
+        )
+        .is_err());
+        assert!(crate::v2::corporate_market::set_local_industry_policy(
+            &mut w,
+            "empire_0",
+            &h1_pl,
+            500,
+            1_000,
+            true,
+            None,
+            false
+        )
+        .is_err());
+        assert!(crate::v2::military::draft_and_train_crew(&mut w, "empire_0", &h1_pl, 50).is_err());
+
+        // 5. Revoking a loyal house NEVER confiscates peacefully -> triggers immediate armed revolt;
+        //    overwhelming royal fleet defeats rebels + sieges 2.4M starbase -> militarily reclaims DirectRule!
+        let h1_hid = match &w.governance.planets[&h1_pl].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            _ => panic!("expected FeudalFief on h1_pl"),
+        };
+        revoke_house(&mut w, "empire_0", &h1_hid).unwrap();
+        assert_eq!(w.governance.houses[&h1_hid].stance, HouseStance::Revolting);
+        assert!(matches!(
+            w.governance.planets[&h1_pl].governance,
+            PlanetGovernance::Revolt { .. }
+        ));
+
+        let h1_sys = w.galaxy.planets[&h1_pl].system_id.clone();
+        let royal_flt = w.ids.alloc("flt");
+        let mut royal_ships = Vec::new();
+        for i in 0..6 {
+            let specs = crate::v2::military::compute_frozen_blueprint_specs(
+                HullClass::Battleship,
+                3,
+                3,
+                3,
+                0,
+                "proc_mil_spec",
+            );
+            let sid = w.ids.alloc("shp");
+            let hp = specs.max_hp_milli;
+            let dv = specs.delta_v_milli;
+            let crew = specs.crew_nominal;
+            w.assets
+                .register_ship(ShipInstance {
+                    id: sid.clone(),
+                    name: format!("皇家主力舰{i}"),
+                    owner: OwnerId::Polity("empire_0".into()),
+                    blueprint_id: "bp_royal".into(),
+                    specs,
+                    hp_milli: hp,
+                    crew_assigned: crew,
+                    training_bp: 11_000,
+                    remaining_dv_milli: dv,
+                    fuel_ratio_bp: 10_000,
+                    supply_ratio_bp: 10_000,
+                    location: LocationId::System(h1_sys.clone()),
+                    fleet_id: Some(royal_flt.clone()),
+                    damage_remainder: 0,
+                    age_months: 0,
+                    origin: None,
+                })
+                .unwrap();
+            royal_ships.push(sid);
+        }
+        w.polities.get_mut("empire_0").unwrap().fleets.insert(
+            royal_flt.clone(),
+            FleetV2 {
+                id: royal_flt,
+                name: "皇室平叛主力舰队".into(),
+                owner_polity: "empire_0".into(),
+                owner_house: None,
+                system_id: h1_sys.clone(),
+                route: Vec::new(),
+                travel_days_left: 0,
+                ship_ids: royal_ships,
+                doctrine: FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 2_000,
+            },
+        );
+
+        for _ in 0..80 {
+            w.clock.day += 1;
+            crate::v2::military::step_military_day(&mut w);
+            if matches!(
+                w.governance.planets[&h1_pl].governance,
+                PlanetGovernance::DirectRule
+            ) {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                w.governance.planets[&h1_pl].governance,
+                PlanetGovernance::DirectRule
+            ),
+            "royal fleet must militarily conquer revolting noble and restore DirectRule"
+        );
+        assert!(!w.governance.houses.contains_key(&h1_hid));
+        assert_eq!(w.galaxy.systems[&h1_sys].starbase_max_hp, 1_200_000);
         w.ledger.verify_invariants().unwrap();
     }
 }

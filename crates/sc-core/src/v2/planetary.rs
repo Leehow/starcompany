@@ -17,6 +17,7 @@ use crate::v2::types::{
     ImperialBuildJob, ImperialProjectKind, PlanetBuildJob, PlanetBuildTarget, PlanetBuildingKind,
     PlanetDevFocus, PlanetDevelopment, PlanetDistrictKind, PlanetGovernance, PlanetNode,
     PollTaxTier, V2RulesConfig, WonderProgress, WorldV2, BASELINE_COLONY_POP,
+    MAX_GOV_RETENTION_BP,
 };
 use crate::v2::vic3_economy;
 
@@ -623,6 +624,70 @@ pub fn direct_rule_admin_cost(
     Milli(final_raw.clamp(0, i64::MAX as i128) as i64)
 }
 
+/// Pure-Rust first-wave interstellar colony logistics & freight cost (scales with capital hops).
+pub fn initial_colony_freight_cost(hops: u32) -> Milli {
+    Milli::from_int(80 + 70 * (hops.min(10) as i64))
+}
+
+/// Authoritative Feudal Fief local tax collection efficiency (bp, 2000..=9700):
+/// Hereditary noble local governance achieves the highest tax efficiency (92% base, 97% with AdminSpire).
+pub fn feudal_efficiency_bp(has_admin_spire: bool, turnover_pen_bp: i64) -> i64 {
+    (9_200 + if has_admin_spire { 500 } else { 0 } - turnover_pen_bp).clamp(2_000, 9_700)
+}
+
+/// Authoritative Appointed Governor efficiency (bp), interpolating strictly between Direct Rule
+/// (`local_retention_bp == 0`, 100% extracted to capital -> collapses to Direct-Rule efficiency)
+/// and slightly below Feudal Fief (`local_retention_bp == MAX_GOV_RETENTION_BP == 6500` -> ~88%, ~4% below Feudal).
+pub fn governor_efficiency_bp(
+    hops: u32,
+    local_retention_bp: u16,
+    ability_bp: u16,
+    has_admin_spire: bool,
+    over_domain: u16,
+    turnover_pen_bp: i64,
+    rules: &V2RulesConfig,
+) -> i64 {
+    let direct_eff =
+        direct_rule_efficiency_bp(hops, has_admin_spire, over_domain, turnover_pen_bp, rules);
+    let feudal_eff = feudal_efficiency_bp(has_admin_spire, turnover_pen_bp);
+    let ability_adj = ((ability_bp as i64) - 10_000) / 8;
+    let cap_eff = (feudal_eff - 200).max(direct_eff);
+    let max_gov_eff = (feudal_eff - 400 + ability_adj).clamp(direct_eff, cap_eff);
+    let ret = (local_retention_bp.min(MAX_GOV_RETENTION_BP)) as i64;
+    let t_bp = (ret * 10_000) / (MAX_GOV_RETENTION_BP as i64);
+    direct_eff + ((max_gov_eff - direct_eff) * t_bp) / 10_000
+}
+
+/// Enforce sovereign non-interference on hereditary Feudal Fiefs & revolting worlds:
+/// Once enfeoffed to a Noble House, the Crown cannot interfere in local industry, taxes, civic projects,
+/// or conscription; only military reconquest returns the planet to Direct Rule.
+pub fn assert_lord_may_manage_planet(
+    world: &WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+) -> Result<(), CoreError> {
+    let pl = world
+        .galaxy
+        .planets
+        .get(planet_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
+    if pl.owner_polity.as_deref() != Some(polity_id) {
+        return Err(CoreError::InvalidAction("只能管理本国所属星球".into()));
+    }
+    if let Some(rec) = world.governance.planets.get(planet_id) {
+        if matches!(
+            rec.governance,
+            PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. }
+        ) {
+            return Err(CoreError::InvalidAction(
+                "该星球已分封给世袭贵族自治，帝国不可干预贵族产业与税政；唯有军事攻克方能收回直辖"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ============================= Per-Planet Independent Taxation =============================
 
 /// Resolve effective tax rates for a specific planet (inheriting empire defaults if enabled).
@@ -669,31 +734,18 @@ pub fn set_planet_tax(
             )));
         }
     }
-    let (p_name, is_noble_fief) = {
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
+    let p_name = {
         let pl = world
             .galaxy
             .planets
             .get(planet_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
-        if pl.owner_polity.as_deref() != Some(polity_id) {
-            return Err(CoreError::InvalidAction("只能调整本国星球的税率".into()));
-        }
         if pl.stage != ColonizationStage::Operational {
             return Err(CoreError::InvalidAction("殖民尚未建成，暂不可单独设税".into()));
         }
-        let is_fief = world
-            .governance
-            .planets
-            .get(planet_id)
-            .map(|r| matches!(r.governance, PlanetGovernance::FeudalFief { .. }))
-            .unwrap_or(false);
-        (pl.name.clone(), is_fief)
+        pl.name.clone()
     };
-    if is_noble_fief {
-        return Err(CoreError::InvalidAction(format!(
-            "「{p_name}」为世袭贵族封地，领内民税由封臣自主制定（领主仅征收上贡比例）"
-        )));
-    }
     let clean_ind = industry_tax_bp.clamp(500, 3_500);
     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
         pl.tax.use_empire_default = use_empire_default;
@@ -835,13 +887,7 @@ pub fn lord_build_district(
     planet_id: &str,
     district: PlanetDistrictKind,
 ) -> Result<String, CoreError> {
-    if let Some(rec) = world.governance.planets.get(planet_id) {
-        if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-            return Err(CoreError::InvalidAction(
-                "该星为世袭贵族封地，由贵族自主兴建；领主可通过「拨款投资」与「设定发展导向」引导其种田".into(),
-            ));
-        }
-    }
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     queue_build_internal(
         world,
         polity_id,
@@ -859,13 +905,7 @@ pub fn lord_build_building(
     planet_id: &str,
     building: PlanetBuildingKind,
 ) -> Result<String, CoreError> {
-    if let Some(rec) = world.governance.planets.get(planet_id) {
-        if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-            return Err(CoreError::InvalidAction(
-                "该星为世袭贵族封地，由贵族自主兴建；领主可通过「拨款投资」与「设定发展导向」引导其种田".into(),
-            ));
-        }
-    }
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     queue_build_internal(
         world,
         polity_id,
@@ -883,11 +923,7 @@ pub fn lord_demolish_structure(
     planet_id: &str,
     target: PlanetBuildTarget,
 ) -> Result<String, CoreError> {
-    if let Some(rec) = world.governance.planets.get(planet_id) {
-        if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-            return Err(CoreError::InvalidAction("无权直接拆除贵族封地设施".into()));
-        }
-    }
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     let pl = world
         .galaxy
         .planets
@@ -928,21 +964,19 @@ pub fn lord_demolish_structure(
     }
 }
 
-/// Set planetary development focus guiding Noble AI / Governor AI priorities.
+/// Set planetary development focus guiding Governor AI priorities (blocked on autonomous Feudal Fiefs).
 pub fn set_planet_dev_focus(
     world: &mut WorldV2,
     polity_id: &str,
     planet_id: &str,
     focus: PlanetDevFocus,
 ) -> Result<String, CoreError> {
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     let pl = world
         .galaxy
         .planets
         .get_mut(planet_id)
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
-    if pl.owner_polity.as_deref() != Some(polity_id) {
-        return Err(CoreError::InvalidAction("只能设置本国星球的发展导向".into()));
-    }
     pl.dev.focus = focus;
     let label = match focus {
         PlanetDevFocus::Balanced => "均衡发展",
@@ -954,7 +988,7 @@ pub fn set_planet_dev_focus(
     Ok(format!("已向「{}」下达发展诏令：{}", pl.name, label))
 }
 
-/// Crown capital investment into a vassal or governor planet's development treasury (`Polity -> NobleHouse / GovernorEstate`).
+/// Crown capital investment into a direct-rule or governor planet's development treasury.
 pub fn invest_planet(
     world: &mut WorldV2,
     polity_id: &str,
@@ -964,17 +998,14 @@ pub fn invest_planet(
     if amount.raw() < 50_000 {
         return Err(CoreError::InvalidAction("拨款投资至少为 50 贸易额".into()));
     }
-    let p_name = {
-        let pl = world
-            .galaxy
-            .planets
-            .get(planet_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
-        if pl.owner_polity.as_deref() != Some(polity_id) {
-            return Err(CoreError::InvalidAction("只能向本国星球拨款投资".into()));
-        }
-        pl.name.clone()
-    };
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
+    let p_name = world
+        .galaxy
+        .planets
+        .get(planet_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?
+        .name
+        .clone();
     let gov = world
         .governance
         .planets
@@ -1091,21 +1122,12 @@ pub fn set_sector_tax(
 ) -> Result<String, CoreError> {
     let clamped = tax_bp.clamp(0, 4_500);
     if let Some(pid) = planet_id {
-        if let Some(rec) = world.governance.planets.get(pid) {
-            if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-                return Err(CoreError::InvalidAction(
-                    "该星为世袭贵族封地，行业税率由封臣自主裁定".into(),
-                ));
-            }
-        }
+        assert_lord_may_manage_planet(world, polity_id, pid)?;
         let pl = world
             .galaxy
             .planets
             .get_mut(pid)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {pid}")))?;
-        if pl.owner_polity.as_deref() != Some(polity_id) {
-            return Err(CoreError::InvalidAction("只能调整本国星球行业税率".into()));
-        }
         pl.tax.use_empire_default = false;
         pl.tax.sector_tax_overrides.insert(sector, clamped);
         if let Some(firm) = pl.dev.firms.get_mut(&sector) {
@@ -1149,21 +1171,12 @@ pub fn set_city_consumption_tax(
 ) -> Result<String, CoreError> {
     let clamped = tax_bp.clamp(0, 2_500);
     if let Some(pid) = planet_id {
-        if let Some(rec) = world.governance.planets.get(pid) {
-            if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-                return Err(CoreError::InvalidAction(
-                    "该星为世袭贵族封地，城市消费税由封臣自主裁定".into(),
-                ));
-            }
-        }
+        assert_lord_may_manage_planet(world, polity_id, pid)?;
         let pl = world
             .galaxy
             .planets
             .get_mut(pid)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {pid}")))?;
-        if pl.owner_polity.as_deref() != Some(polity_id) {
-            return Err(CoreError::InvalidAction("只能调整本国星球消费税".into()));
-        }
         pl.tax.use_empire_default = false;
         pl.tax.city_consumption_tax_bp = clamped;
         let p_name = pl.name.clone();
@@ -1195,6 +1208,7 @@ pub fn subsidize_firm(
     sector: FirmSector,
     amount: Milli,
 ) -> Result<String, CoreError> {
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     subsidize_firm_from(
         world,
         polity_id,
@@ -1472,6 +1486,7 @@ pub fn build_imperial_project(
     planet_id: &str,
     project: ImperialProjectKind,
 ) -> Result<String, CoreError> {
+    assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     queue_civic_project_internal(
         world,
         polity_id,

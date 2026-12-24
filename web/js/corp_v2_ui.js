@@ -17,10 +17,16 @@
  */
 
 import { createGalaxyV2Map } from './galaxy_v2_map.js';
+import { governorSealSvg, nobleShieldLegendSvg } from './lord_art.js';
 import { morphHtml, resetMorphCache } from './dom_morph.js';
 import { mountCorpDrydockScene } from './corp_v2_scene.js';
 import { createCorpTutorialOverlay } from './corp_tutorial.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
+import {
+  getResourceSpec,
+  renderMapResourceLegendHtml,
+  resourceIconSvg,
+} from './resource_icons.js';
 import {
   CATEGORY_ZH,
   COMPONENT_SUBTYPES,
@@ -327,6 +333,7 @@ function normalizeCorpView(view) {
     procurements: toList(contracts.procurements),
     auctions: toList(contracts.auctions),
     concessions: toList(contracts.concessions),
+    surveyShipOrders: toList(contracts.survey_ship_orders),
     houses: toList(gov.houses).filter((h) => !hostPolityId || h.polity_id === hostPolityId),
     kickbacks: toList(gov.active_kickbacks),
     houseDeals: toList(gov.active_house_deals),
@@ -406,6 +413,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   let pricesCategoryFilter = 'all';
   let selectedExportPartner = '';
   const sellQtys = new Map();
+  const surveyOrderBpDrafts = new Map();
   let charterDraft = null;
 
   rootEl.innerHTML = `
@@ -603,6 +611,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const openOrders =
       ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length +
       ctx.houseDeals.length +
+      ctx.surveyShipOrders.length +
       ctx.damagedNavalShips.length;
     const protoAttention = ctx.componentsList.filter(
       (c) => !c.is_baseline_gen0 && (c.stage?.state === 'needs_iteration' || c.stage === 'needs_iteration'),
@@ -650,6 +659,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               </div>
               <button type="button" class="v2-btn v2-btn-sm" data-map-fit>⌖ 居中总览</button>
             </div>
+            <div class="v2-map-legend" data-corp-map-legend><span class="v2-res-legend-item" style="color:#f6dc9b">${nobleShieldLegendSvg(12)}<span>分封世家</span></span><span class="v2-res-legend-item" style="color:#bae6fd">${governorSealSvg(12)}<span>流官总督</span></span><span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}</div>
           </div>
           <div class="v2-col" data-corp-map-dossier></div>
         </div>
@@ -657,8 +667,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       const canvas = mapMountEl.querySelector('[data-corp-map-canvas]');
       corpMap = createGalaxyV2Map(canvas, {
         role: 'corp',
-        onSelectSystem: (sysId) => {
-          selectedMapSystemId = sysId || '';
+        onSelectSystem: (sys) => {
+          selectedMapSystemId = (typeof sys === 'string' ? sys : sys?.id) || '';
           if (lastView) renderMapDossier(normalizeCorpView(lastView));
         },
       });
@@ -734,12 +744,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   <span class="v2-pill">${escapeHtml(GOV_MODE_ZH[pl.governance_mode] || pl.governance_mode || '未建制')}</span>
                 </div>
                 <div class="v2-muted" style="font-size:11px">人口 ${fmt(num(pl.population) * 10)} 人 · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
-                ${(pl.deposits || []).map((d) => `
+                ${(pl.deposits || []).map((d) => {
+                  const st = getResourceSpec(d.resource_id);
+                  return `
                   <div class="v2-between" style="font-size:11.5px;padding-top:4px;border-top:1px dashed rgba(148,163,184,0.16)">
-                    <span>⛏ ${escapeHtml(resLabel(d.resource_id))} (品位 ${(num(d.richness_bp) / 10000).toFixed(1)}x · Lv.${d.infra_level})</span>
+                    <span class="v2-res-legend-item" style="color:${st.textColor}">${resourceIconSvg(d.resource_id, 12)}<span>${escapeHtml(resLabel(d.resource_id))} (品位 ${(num(d.richness_bp) / 10000).toFixed(1)}x · Lv.${d.infra_level})</span></span>
                     <span class="v2-mono">${d.concession_id ? '<b class="v2-good">已特许</b>' : `月潜 ${fmt(d.base_capacity, 0)}`}</span>
                   </div>
-                `).join('')}
+                `;
+                }).join('')}
                 ${ownedByHost ? `
                   <div class="v2-row" style="margin-top:6px;gap:5px">
                     ${hasRefinery ? '<span class="v2-pill v2-pill-good">✓ 已有区域精炼厂</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-build-branch="${escapeHtml(pl.id)}" data-branch-kind="regional_refinery">＋建区域精炼厂 (650)</button>`}
@@ -1796,6 +1809,58 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         `}
       </div>
 
+      ${ctx.surveyShipOrders.length > 0 ? `
+        <!-- Survey Agency Exploration Corvette Procurement Orders -->
+        <div class="v2-card" style="border-color:rgba(56,189,248,0.45)">
+          <div class="v2-card-title"><span>🔭 星海勘探公司 · 新探测船采购单 (${ctx.surveyShipOrders.length} 份 · 25%定金入坞)</span></div>
+          <div class="v2-col">
+            ${ctx.surveyShipOrders.map((o) => {
+              const smallCandidates = ctx.blueprints
+                .filter((b) => (b.yard_scale || HULL_META[b.hull_class]?.scale) === 'small' && b.valid !== false)
+                .sort((a, b) => {
+                  const aExact = a.hull_class === o.hull_class ? 0 : 1;
+                  const bExact = b.hull_class === o.hull_class ? 0 : 1;
+                  if (aExact !== bExact) return aExact - bExact;
+                  return num(a.estimated_cost, 999999) - num(b.estimated_cost, 999999);
+                });
+              const validSmallBps = smallCandidates;
+              const savedBpId = surveyOrderBpDrafts.get(o.id);
+              const selectedBpId = validSmallBps.some((b) => b.id === savedBpId) ? savedBpId : (validSmallBps[0]?.id || '');
+              const daysLeft = Math.max(0, num(o.expires_day, ctx.day) - ctx.day);
+              const minCapText = `${(num(o.min_capability_bp, 10000) / 10000).toFixed(2)}x`;
+              const hullText = o.hull_class === 'survey'
+                ? 'Survey 廉价探测艇'
+                : o.hull_class === 'corvette'
+                  ? 'Corvette 小型探测艇'
+                  : `${hullLabel(o.hull_class)} · 小型探测艇`;
+              return `
+                <div class="v2-bay-card" style="border-color:rgba(56,189,248,0.38)">
+                  <div class="v2-between">
+                    <div>
+                      <strong style="color:#7dd3fc">🔭 ${escapeHtml(o.agency_name || '星海勘探公司')}</strong>
+                      <span class="v2-pill v2-pill-cyan" style="margin-left:6px">${escapeHtml(hullText)}</span>
+                    </div>
+                    <span class="v2-pill ${daysLeft <= 10 ? 'v2-pill-danger' : 'v2-pill-warn'} v2-mono">截止第 ${num(o.expires_day, 0)} 日 (剩 ${daysLeft} 日)</span>
+                  </div>
+                  <div class="v2-mono" style="font-size:12px;color:#cbd5e1">
+                    最低勘探性能：<b class="v2-cyan">${minCapText}</b> (${fmtBp(o.min_capability_bp)}) · 采购报价 <b class="v2-good">${fmt(o.reward_trade, 1)} Cr</b> · 接单即付 25% 定金占小型船坞入坞制造
+                  </div>
+                  <div class="v2-row" style="justify-content:space-between;margin-top:4px">
+                    <select class="v2-select" data-survey-order-bp="${escapeHtml(o.id)}" style="flex:1">
+                      ${validSmallBps.length === 0
+                        ? '<option value="">自动匹配标准探测艇蓝图</option>'
+                        : validSmallBps.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === selectedBpId ? 'selected' : ''}>${escapeHtml(b.name)} (${escapeHtml(HULL_META[b.hull_class]?.short || b.hull_class)} · 成本~${fmt(b.estimated_cost, 0)})</option>`).join('')}
+                    </select>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-survey-ship-order="${escapeHtml(o.id)}" data-accept="false">婉拒</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-survey-ship-order="${escapeHtml(o.id)}" data-accept="true">✓ 接单建造 (25%定金入坞)</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      ` : ''}
+
       <div class="v2-grid-2">
         <!-- Noble House True Shipyard Orders -->
         <div class="v2-card">
@@ -2504,6 +2569,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     } else if (t.dataset.exportPartner !== undefined) {
       selectedExportPartner = t.value || '';
       renderCurrentTab(true);
+    } else if (t.dataset.surveyOrderBp) {
+      surveyOrderBpDrafts.set(t.dataset.surveyOrderBp, t.value || '');
     } else if (t.dataset.assignMiner) {
       sendCmd?.({
         type: 'assign_mining_vessel',
@@ -2708,6 +2775,19 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       cloneTargetBpId = '';
       cloneDraftName = '';
       renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.surveyShipOrder) {
+      const oid = btn.dataset.surveyShipOrder;
+      const sel = stageEl.querySelector(`[data-survey-order-bp="${CSS.escape(oid)}"]`);
+      const accept = btn.dataset.accept === 'true';
+      sendCmd?.({
+        type: 'respond_survey_ship_order',
+        offer_id: oid,
+        accept,
+        blueprint_id: accept ? (sel?.value || surveyOrderBpDrafts.get(oid) || null) : null,
+      });
+      surveyOrderBpDrafts.delete(oid);
       return;
     }
     if (btn.dataset.houseDeal) {

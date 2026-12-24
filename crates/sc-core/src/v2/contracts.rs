@@ -121,6 +121,9 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         HullClass::Colony => (
             1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 64u32, 1_250u32, 70, 50, 20, 35,
         ),
+        HullClass::Survey => (
+            340, 10_000, 6_000, 6_000, 90_000, 6_500, 2_000, 8u32, 160u32, 14, 10, 4, 8,
+        ),
     };
 
     let eff_armor = base_armor.max(spec.min_armor_milli);
@@ -1200,8 +1203,8 @@ fn liquidate_corp_excess_stock(
 
 /// Resolve corporate bankruptcy receivership through one of three non-deadlocking branches:
 /// - Branch 1: Sovereign Bailout (`Polity -> Corp`) + `+800 bp` `profit_share_bp` (capped at `4500`).
-/// - Branch 2: Open Market (12m matching suspension) + liquidate excess stock for working capital + waive arrears.
-/// - Branch 3: Liquidate stock & idle shipyard bay via local industry to pay `wages_payable` + discharge remainder.
+/// - Branch 2: Open Market (12m matching suspension) + liquidate excess stock for working capital.
+/// - Branch 3: Liquidate stock & idle shipyard bay via local industry to pay `wages_payable`. Unpaid claims remain in receivership.
 pub fn resolve_receivership(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1272,74 +1275,40 @@ pub fn resolve_receivership(
                 world.charter.profit_share_bp
             ))
         }
-        2 => {
-            let raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, 7_500)?;
-            let pay_wages = wages_due.min(world.ledger.balance(&corp_acc));
-            if pay_wages.raw() > 0 {
-                world.ledger.transfer(
-                    corp_acc,
-                    hh_acc,
-                    pay_wages,
-                    "托管分支2：变现库存清偿欠薪",
-                    None,
-                )?;
+        2 | 3 => {
+            let discount = if branch == 2 { 7_500 } else { 7_000 };
+            let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, discount)?;
+            if branch == 3 && world.ledger.balance(&corp_acc) < wages_due && bays > 1
+                && world.ledger.balance(&AccountId::DomesticCorpPool(polity_id.into())) >= Milli::from_int(1_000) {
+                let proceeds = Milli::from_int(1_000);
+                world.ledger.transfer(AccountId::DomesticCorpPool(polity_id.into()), corp_acc.clone(), proceeds,
+                    "托管分支3：变卖闲置船坞泊位", None)?;
+                world.corps.get_mut(&corp_id).unwrap().shipyard_bays -= 1;
+                raised += proceeds;
             }
-            let now_month = world.clock.month_index();
-            if let Some(c) = world.corps.get_mut(&corp_id) {
-                c.matching_suspended_until_month = now_month + 12;
-                c.dividend_payable = Milli::ZERO;
-                c.wages_payable = Milli::ZERO;
+            let paid = wages_due.min(world.ledger.balance(&corp_acc));
+            if paid.raw() > 0 {
+                world.ledger.transfer(corp_acc, hh_acc, paid, "托管变现清偿欠薪", None)?;
+            }
+            let remaining = wages_due - paid;
+            let seat = Seat::Corp { corp_id: corp_id.clone() };
+            let overdue = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
+            let month = world.clock.month_index();
+            let c = world.corps.get_mut(&corp_id).unwrap();
+            c.wages_payable = remaining;
+            c.receivership_active = remaining.raw() > 0 || overdue.raw() > 0;
+            if remaining == Milli::ZERO {
                 c.distress_months = 0;
-                c.receivership_active = false;
             }
-            Ok(format!(
-                "托管分支 2 完成：暂停 12 个月优先匹配权、变现库存回笼现金 {}、豁免欠税与历史挂账",
-                fmt_milli(raised)
-            ))
-        }
-        3 => {
-            let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, 7_000)?;
-            let mut sold_bay = false;
-            if world.ledger.balance(&corp_acc).raw() < wages_due.raw() && bays > 1 && world.ledger.balance(&AccountId::DomesticCorpPool(polity_id.into())) >= Milli::from_int(1000) {
-                let bay_proceeds = Milli::from_int(1_000);
-                world.ledger.transfer(
-                    AccountId::DomesticCorpPool(polity_id.into()),
-                    corp_acc.clone(),
-                    bay_proceeds,
-                    "托管分支3：变卖闲置船坞泊位",
-                    None,
-                )?;
-                if let Some(c) = world.corps.get_mut(&corp_id) {
-                    c.shipyard_bays = c.shipyard_bays.saturating_sub(1).max(1);
-                }
-                raised += bay_proceeds;
-                sold_bay = true;
+            if branch == 2 && (raised.raw() > 0 || !c.receivership_active) {
+                c.matching_suspended_until_month = c.matching_suspended_until_month.max(month + 12);
             }
-            let pay_wages = wages_due.min(world.ledger.balance(&corp_acc));
-            if pay_wages.raw() > 0 {
-                world.ledger.transfer(
-                    corp_acc,
-                    hh_acc,
-                    pay_wages,
-                    "托管分支3：清算资产清偿欠薪",
-                    None,
-                )?;
+            if branch == 3 && remaining.raw() > 0 && raised.raw() > 0 && c.rd_team_capacity > 1 {
+                c.rd_team_capacity -= 1;
             }
-            let unpaid_rem = wages_due - pay_wages;
-            if let Some(c) = world.corps.get_mut(&corp_id) {
-                if unpaid_rem.raw() > 0 && c.rd_team_capacity > 1 {
-                    c.rd_team_capacity = c.rd_team_capacity.saturating_sub(1).max(1);
-                }
-                c.wages_payable = Milli::ZERO;
-                c.distress_months = 0;
-                c.receivership_active = false;
-            }
-            Ok(format!(
-                "托管分支 3 完成：变现资产 {}（{}），实发欠薪 {}，企业降档恢复正常运转",
-                fmt_milli(raised),
-                if sold_bay { "含出让1座船坞泊位" } else { "仅变现库存" },
-                fmt_milli(pay_wages)
-            ))
+            let status = if c.receivership_active { "继续托管" } else { "解除托管" };
+            Ok(format!("托管分支 {branch}：变现 {}，实付工资 {}，欠薪 {}，逾期贷款 {}，{status}",
+                fmt_milli(raised), fmt_milli(paid), fmt_milli(remaining), fmt_milli(overdue)))
         }
         _ => Err(CoreError::InvalidAction(
             "无效破产托管分支（仅支持 1=注资换分成 / 2=开放市场变现豁免 / 3=清算资产发薪）".into(),
@@ -2624,6 +2593,7 @@ mod tests {
             charter: ImperialCharter::default(),
             governance,
             contracts: ContractBook::default(),
+            survey_agencies: BTreeMap::new(),
             markets: DualMarketState::default(),
             battles: vec![],
             battle_reports: vec![],
@@ -2864,6 +2834,33 @@ mod tests {
         assert_eq!(w.charter.corp_tax_bp, 2_200);
         assert_eq!(w.charter.profit_share_bp, 1_800);
         assert!(w.charter.arms_export);
+    }
+
+    #[test]
+    fn unpaid_claims_survive_liquidation_and_retry() {
+        for branch in [2, 3] {
+            let (mut w, ..) = make_contract_world();
+            w.assets.stocks.retain(|k, _| k.owner != OwnerId::Corp("corp_0".into()));
+            let a = AccountId::Corp("corp_0".into());
+            let h = AccountId::Households("empire_0".into());
+            let cash = w.ledger.balance(&a);
+            let before = w.ledger.balance(&h);
+            let c = w.corps.get_mut("corp_0").unwrap();
+            c.shipyard_bays = 1;
+            c.receivership_active = true;
+            c.wages_payable = cash + Milli::from_int(100);
+            for _ in 0..2 {
+                resolve_receivership(&mut w, "empire_0", branch).unwrap();
+                assert!(w.corps["corp_0"].receivership_active);
+                assert_eq!(w.corps["corp_0"].wages_payable, Milli::from_int(100));
+                assert_eq!(w.ledger.balance(&h), before + cash);
+            }
+            w.ledger.transfer(AccountId::Polity("empire_0".into()), a, Milli::from_int(100), "补款", None).unwrap();
+            resolve_receivership(&mut w, "empire_0", branch).unwrap();
+            assert!(!w.corps["corp_0"].receivership_active);
+            assert_eq!(w.ledger.balance(&h), before + cash + Milli::from_int(100));
+            w.ledger.verify_invariants().unwrap();
+        }
     }
 
     #[test]
