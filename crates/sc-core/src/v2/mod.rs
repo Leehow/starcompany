@@ -41,6 +41,8 @@ pub mod projection;
 pub mod ship_blocks;
 // --- [prototype-pitch-ai] ---
 pub mod ship_pitch;
+// --- [phase2-space-city] ---
+pub mod space_city;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

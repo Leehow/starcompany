@@ -30,6 +30,12 @@ import {
   handlePitchUiSubmit,
   renderCorpPitchNegotiationHtml,
 } from './pitch_negotiation_ui.js';
+// --- [phase2-space-city] ---
+import {
+  handleSpaceCityUiClick,
+  handleSpaceCityUiSubmit,
+  renderCorpSpaceCityInspectorHtml,
+} from './space_city_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -2148,6 +2154,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         </div>
       </div>
 
+      ${renderCorpSpaceCityInspectorHtml(ctx.raw)}
+
       <!-- Read-Only Live 10-Commodity JIT Price Ticker + Self-Mined Ore Sell Only -->
       <div class="v2-card">
         <div class="v2-card-title" style="flex-wrap:wrap;gap:8px">
@@ -2981,6 +2989,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (handlePitchUiClick(btn, stageEl, sendCmd)) {
       return;
     }
+    // --- [phase2-space-city] ---
+    if (handleSpaceCityUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
+      return;
+    }
   });
 
   // --- [lego-ship-architect] ---
@@ -3007,6 +3019,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [prototype-pitch-ai] ---
     if (handlePitchUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [phase2-space-city] ---
+    if (handleSpaceCityUiSubmit(form, sendCmd)) {
       return;
     }
     if (form.dataset.formShowcase) {

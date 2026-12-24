@@ -963,6 +963,9 @@ pub struct ViewCorpShip {
     pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
     #[serde(default)]
     pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
+    // --- [phase2-space-city] ---
+    #[serde(default)]
+    pub space_city: Option<crate::v2::space_city::ViewShipSpaceCity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1359,6 +1362,9 @@ pub struct ViewShip {
     // --- [phase0-clock-ledger] ---
     #[serde(default)]
     pub cohorts: Vec<crate::v2::types::ShipOriginCohort>,
+    // --- [phase2-space-city] ---
+    #[serde(default)]
+    pub space_city: Option<crate::v2::space_city::ViewShipSpaceCity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3870,6 +3876,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         .map(|(l, _)| l),
                     block_eval: crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id)
                         .map(|(_, e)| e),
+                    // --- [phase2-space-city] ---
+                    space_city: crate::v2::space_city::project_ship_space_city_for_seat(
+                        world, seat, &s.id,
+                    ),
                 })
                 .collect();
 
@@ -4612,6 +4622,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     .get(&s.id)
                     .cloned()
                     .unwrap_or_default(),
+                // --- [phase2-space-city] ---
+                space_city: crate::v2::space_city::project_ship_space_city_for_seat(
+                    world, seat, &s.id,
+                ),
             }
         })
         .collect();

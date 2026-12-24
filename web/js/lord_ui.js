@@ -38,6 +38,12 @@ import {
   handlePitchUiClick,
   renderLordPitchNegotiationHtml,
 } from './pitch_negotiation_ui.js';
+// --- [phase2-space-city] ---
+import {
+  handleSpaceCityUiClick,
+  handleSpaceCityUiSubmit,
+  renderLordSpaceCityInspectorHtml,
+} from './space_city_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -2668,6 +2674,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           }).join('')}
         </div>
 
+        ${renderLordSpaceCityInspectorHtml(ctx.raw)}
+
         <!-- Collapsible Drawers: Population Conservation Ledger & Battle Chronicle -->
         <details class="v2-fold" data-fold-key="warroom_pop" ${openFoldKeys.has('warroom_pop') ? 'open' : ''}>
           <summary>
@@ -3781,6 +3789,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     if (handlePitchUiClick(btn, stageEl, sendCmd)) {
       return;
     }
+    // --- [phase2-space-city] ---
+    if (handleSpaceCityUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
+      return;
+    }
   });
 
   stageEl.addEventListener('click', ev => {
@@ -3796,6 +3808,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
   stageEl.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const form = ev.target;
+    // --- [phase2-space-city] ---
+    if (handleSpaceCityUiSubmit(form, sendCmd)) {
+      return;
+    }
     const fd = new FormData(form);
 
     if (form.dataset.formEnfeoff) {

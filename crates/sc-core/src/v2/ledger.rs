@@ -320,6 +320,9 @@ pub struct AssetRegistry {
     // --- [phase0-clock-ledger] ---
     #[serde(default)]
     pub ship_cohorts: BTreeMap<ShipId, Vec<crate::v2::ship_cohorts::ShipOriginCohort>>,
+    // --- [phase2-space-city] ---
+    #[serde(default)]
+    pub space_cities: BTreeMap<ShipId, crate::v2::space_city::ShipSpaceCityState>,
 }
 
 impl AssetRegistry {

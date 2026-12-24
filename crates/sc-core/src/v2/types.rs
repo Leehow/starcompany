@@ -3620,6 +3620,14 @@ pub enum SeatCommand {
         action: String,
     },
 
+    // --- [phase2-space-city] Million-Person Space-City Economy & PortCall Resupply Charter ---
+    ConfigureShipSpaceCity {
+        ship_id: String,
+        resupply_policy: String,
+        promenade_rent_bp: u16,
+        onboard_factory_mode: String,
+    },
+
     // --- Shared Bilateral Charter ---
     ProposeCharter {
         corp_tax_bp: u16,
@@ -3747,7 +3755,9 @@ impl SeatCommand {
             | SeatCommand::ProposeCharter { .. }
             | SeatCommand::RespondCharterProposal { .. }
             // --- [prototype-pitch-ai] ---
-            | SeatCommand::SettleSeaTrialCalibration { .. } => {
+            | SeatCommand::SettleSeaTrialCalibration { .. }
+            // --- [phase2-space-city] ---
+            | SeatCommand::ConfigureShipSpaceCity { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3861,6 +3871,8 @@ impl SeatCommand {
             SeatCommand::ReviewBlueprintPitch { .. } => "review_blueprint_pitch",
             SeatCommand::ReplyPitchCounterOffer { .. } => "reply_pitch_counter_offer",
             SeatCommand::SettleSeaTrialCalibration { .. } => "settle_sea_trial_calibration",
+            // --- [phase2-space-city] ---
+            SeatCommand::ConfigureShipSpaceCity { .. } => "configure_ship_space_city",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4487,6 +4499,15 @@ impl SeatCommand {
                   f("action", "enum(certify_and_order_series|accept_adjusted_budget|fund_block_1a_rectification|convert_failed_hull_to_merchant)", true, "海试校准结算动作"),
               ],
               r#"{"type":"settle_sea_trial_calibration","pitch_id":"pitch_1","action":"certify_and_order_series"}"#),
+            // --- [phase2-space-city] ---
+            c("configure_ship_space_city", "shared", "military", "配置舰船太空移动舰城运行宪章：过境星港付费补给策略、星际商业街舱位租金与消费税率、以及深空随舰工坊生产模式（领主可配本国皇家舰船，公司可配自营船队）",
+              vec![
+                  f("ship_id", "string", true, "目标舰船 ID"),
+                  f("resupply_policy", "enum(standard|expedition_max|minimal|hold_purchase|emergency_cargo_draw)", true, "过境星港补给策略（standard=30日满仓, expedition_max=60日+工坊原矿, minimal=15日轻载, hold_purchase=暂停外购, emergency_cargo_draw=危急时准许动用商业货仓）"),
+                  f("promenade_rent_bp", "u16(0..5000)", true, "舰内商业街舱位租金与消费税基点 (1800=18%)"),
+                  f("onboard_factory_mode", "enum(auto|overdrive|conservation|standby)", true, "随舰军械与精炼工坊运行模式"),
+              ],
+              r#"{"type":"configure_ship_space_city","ship_id":"shp_1","resupply_policy":"standard","promenade_rent_bp":1800,"onboard_factory_mode":"auto"}"#),
         ]
     }
 }
@@ -5020,6 +5041,13 @@ mod schema_tests {
             SeatCommand::SettleSeaTrialCalibration {
                 pitch_id: "pitch_1".into(),
                 action: "certify_and_order_series".into(),
+            },
+            // --- [phase2-space-city] ---
+            SeatCommand::ConfigureShipSpaceCity {
+                ship_id: "shp_1".into(),
+                resupply_policy: "standard".into(),
+                promenade_rent_bp: 1_800,
+                onboard_factory_mode: "auto".into(),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()

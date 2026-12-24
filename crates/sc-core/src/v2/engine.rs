@@ -526,6 +526,8 @@ pub fn new_world_v2(
     // --- [phase0-clock-ledger] ---
     crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(&mut world);
     crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
+    // --- [phase2-space-city] ---
+    crate::v2::space_city::reconcile_space_cities(&mut world);
     world.ledger.seal();
     world.ledger.verify_invariants()?;
     Ok(world)
@@ -1764,6 +1766,23 @@ fn dispatch_command_inner(
         (seat, SeatCommand::SettleSeaTrialCalibration { pitch_id, action }) => {
             super::ship_pitch::settle_sea_trial_calibration(world, seat, pitch_id, action)
         }
+        // --- [phase2-space-city] ---
+        (
+            seat,
+            SeatCommand::ConfigureShipSpaceCity {
+                ship_id,
+                resupply_policy,
+                promenade_rent_bp,
+                onboard_factory_mode,
+            },
+        ) => super::space_city::configure_ship_space_city(
+            world,
+            seat,
+            ship_id,
+            resupply_policy,
+            *promenade_rent_bp,
+            onboard_factory_mode,
+        ),
 
         // =================== System Commands ===================
         (
@@ -1955,6 +1974,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
 
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
     notes.extend(military::step_military_day(world));
+    // --- [phase2-space-city] ---
+    notes.extend(super::space_city::step_space_city_day(world)?);
     super::policy::advance_support(world);
 
     // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
@@ -2026,6 +2047,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         super::nobility::record(world);
         // --- [prototype-pitch-ai] ---
         notes.extend(super::ship_pitch::step_admiralty_modernization_month(world)?);
+        // --- [phase2-space-city] ---
+        notes.extend(super::space_city::settle_space_city_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let monthly_cmds = ai::plan_month_ai(world, ai_weights);
         for (seat, cmd) in monthly_cmds {

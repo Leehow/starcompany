@@ -938,6 +938,59 @@ fn render_fleets(out: &mut String, view: &Value) {
             out.push_str(&format!("  Active Battles: {}\n", battles.len()));
         }
     }
+    // --- [phase2-space-city] ---
+    if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
+        let city_ships: Vec<&Value> = ships
+            .iter()
+            .filter(|sh| sh.get("space_city").is_some_and(Value::is_object))
+            .collect();
+        if !city_ships.is_empty() {
+            out.push_str(&format!(
+                "  [SPACE-CITY ECOLOGY & PORT-CALL RESUPPLY ({} hulls)] | configure_ship_space_city ship_id=<id> resupply_policy=standard|expedition_max|minimal|hold_purchase|emergency_cargo_draw promenade_rent_bp=<0..5000> onboard_factory_mode=auto|overdrive|conservation|standby\n",
+                city_ships.len()
+            ));
+            for sh in city_ships {
+                if let Some(sc) = sh.get("space_city").filter(|v| v.is_object()) {
+                    let pc_tag = match sc.get("last_port_call_planet_name").and_then(Value::as_str) {
+                        Some(pnm) => format!(
+                            "last_port={pnm}(spent={:.1}Cr,dues={:.1}Cr{}{}{})",
+                            f(sc, "/last_port_call_spent"),
+                            f(sc, "/last_port_call_harbour_dues"),
+                            if b(sc, "/starport_bottlenecked") { ",BERTH_CAP" } else { "" },
+                            if b(sc, "/subsistence_floor_hit") { ",SUBSISTENCE_FLOOR" } else { "" },
+                            if b(sc, "/cash_constrained") { ",CASH_LOW" } else { "" },
+                        ),
+                        None => "last_port=none".to_string(),
+                    };
+                    out.push_str(&format!(
+                        "    {} ({}) pop={} [crew={} mar={} civ={} pax={} pris={}] sup_left={}d morale={} hold=[food:{:.1} cg:{:.1} prop:{:.1} spares:{:.1} ord:{:.1} | cargo:{:.1}] prom_inc={:.1}Cr/m spares_out={:.1}t/m pol={}/{}bp/{} | {}\n",
+                        s(sh, "/id"),
+                        s(sh, "/name"),
+                        i(sc, "/total_persons"),
+                        i(sc, "/role_breakdown/naval_crew"),
+                        i(sc, "/role_breakdown/marine"),
+                        i(sc, "/role_breakdown/civilian"),
+                        i(sc, "/role_breakdown/passenger"),
+                        i(sc, "/role_breakdown/prisoner"),
+                        i(sc, "/supply_days_left"),
+                        fmt_bp(i(sc, "/morale_bp")),
+                        f(sc, "/supply_hold/food_days_milli"),
+                        f(sc, "/supply_hold/consumer_goods_milli"),
+                        f(sc, "/supply_hold/propellant_milli"),
+                        f(sc, "/supply_hold/repair_spares_milli"),
+                        f(sc, "/supply_hold/ordnance_milli"),
+                        f(sc, "/trade_cargo_loaded_milli"),
+                        f(sc, "/promenade_monthly_income"),
+                        f(sc, "/factory_spares_output"),
+                        s(sc, "/resupply_policy"),
+                        i(sc, "/promenade_rent_bp"),
+                        s(sc, "/onboard_factory_mode"),
+                        pc_tag,
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn render_contracts(out: &mut String, view: &Value) {
@@ -1530,6 +1583,22 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                     i(ev, "/population_capacity_persons"),
                     fmt_bp(i(ev, "/underway_ammo_repair_bp")),
                     f(ev, "/commercial_income_per_port_milli") / 1000.0,
+                    s(sh, "/id"),
+                ));
+            }
+            // --- [phase2-space-city] ---
+            if let Some(sc) = sh.get("space_city").filter(|v| v.is_object()) {
+                out.push_str(&format!(
+                    "      [SPACE-CITY] pop={} sup_left={}d hold_food={:.1} cargo={:.1} prom_inc={:.1}Cr/m spares_out={:.1}t/m last_port={}({:.1}Cr,cap_hit={}) | configure_ship_space_city ship_id={}\n",
+                    i(sc, "/total_persons"),
+                    i(sc, "/supply_days_left"),
+                    f(sc, "/supply_hold/food_days_milli"),
+                    f(sc, "/trade_cargo_loaded_milli"),
+                    f(sc, "/promenade_monthly_income"),
+                    f(sc, "/factory_spares_output"),
+                    sc.get("last_port_call_planet_name").and_then(Value::as_str).unwrap_or("-"),
+                    f(sc, "/last_port_call_spent"),
+                    b(sc, "/starport_bottlenecked"),
                     s(sh, "/id"),
                 ));
             }
