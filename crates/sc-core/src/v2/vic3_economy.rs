@@ -181,6 +181,34 @@ pub fn tariff_bp_for_policy(cfg: &V2RulesConfig, policy: TariffPolicy, is_import
 /// Return deterministic sorted list of civilizations that currently have an active
 /// mutual Open-Market treaty (`DiplomaticState::TradePact`) with `polity_id`.
 /// Empty at game start (`2200.01.01`) — interstellar trade stays locked until First Contact + Treaty!
+/// National markets clear at their capital ports. Transit must be safe for both parties.
+pub fn bilateral_hops(world: &WorldV2, host: &str, partner: &str) -> Option<u32> {
+    use std::collections::{BTreeSet, VecDeque};
+    let start = world.polities.get(host)?.capital_system_id.as_str();
+    let end = world.polities.get(partner)?.capital_system_id.as_str();
+    if start == end { return Some(0); }
+    let passable = |id: &str| {
+        world.galaxy.systems.get(id).is_some_and(|node| {
+            node.blockaded_days == 0 && node.occupied_by.is_none()
+                && !node.owner_polity.as_deref().is_some_and(|owner| {
+                    [host, partner].iter().any(|party| *party != owner
+                        && super::military::polities_at_war(world, party, owner))
+                })
+        })
+    };
+    if !passable(start) || !passable(end) { return None; }
+    let mut seen = BTreeSet::from([start]);
+    let mut queue = VecDeque::from([(start, 0u32)]);
+    while let Some((id, hops)) = queue.pop_front() {
+        for next in &world.galaxy.systems.get(id)?.neighbors {
+            if !seen.insert(next.as_str()) || !passable(next) { continue; }
+            if next == end { return Some(hops + 1); }
+            queue.push_back((next.as_str(), hops + 1));
+        }
+    }
+    None
+}
+
 pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
     let Some(pol) = world.polities.get(polity_id) else {
         return Vec::new();
@@ -190,6 +218,7 @@ pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
         .filter_map(|(other, state)| {
             if matches!(state, DiplomaticState::TradePact)
                 && world.polities.get(other).is_some_and(|p| !p.defeated)
+                && bilateral_hops(world, polity_id, other).is_some()
             {
                 Some(other.clone())
             } else {
@@ -202,6 +231,12 @@ pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
 /// Compute pure-integer interstellar shipping cost per unit for `polity_id`
 /// (discounted -15%/lv by Capital `OrbitalTradeHub` civic infrastructure).
 fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
+    let hops = open_market_partners(world, polity_id).iter()
+        .filter_map(|p| bilateral_hops(world, polity_id, p)).min().unwrap_or(2);
+    shipping_for_hops(world, polity_id, hops)
+}
+
+fn shipping_for_hops(world: &WorldV2, polity_id: &str, hops: u32) -> Milli {
     let per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(0);
     let Some(polity) = world.polities.get(polity_id) else {
         return Milli(per_hop * 2);
@@ -227,12 +262,7 @@ fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
         })
         .unwrap_or(0);
     let discount_bp = (10_000 - hub_lv * 1_500).clamp(5_500, 10_000);
-    let hops = if !open_market_partners(world, polity_id).is_empty() {
-        1
-    } else {
-        2
-    };
-    Milli(per_hop * hops).mul_bp(discount_bp)
+    Milli(per_hop.saturating_mul(i64::from(hops))).mul_bp(discount_bp)
 }
 
 pub fn domestic_price(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
@@ -270,7 +300,10 @@ pub fn partner_import_quote(
         .map(|t| t.import_bp)
         .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
     let tariff_signed = p_partner.mul_bp(import_bp as i64);
-    let shipping = intl_shipping_cost(world, host_pid);
+    let Some(hops) = bilateral_hops(world, host_pid, partner_pid) else {
+        return (Milli(i64::MAX), Milli::ZERO, Milli::ZERO);
+    };
+    let shipping = shipping_for_hops(world, host_pid, hops);
     let total = (p_partner + tariff_signed + shipping).max(Milli(100));
     (total, tariff_signed, shipping)
 }
@@ -290,7 +323,10 @@ pub fn partner_export_quote(
         .map(|t| t.export_bp)
         .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
     let tariff_signed = p_partner.mul_bp(export_bp as i64);
-    let shipping = intl_shipping_cost(world, host_pid);
+    let Some(hops) = bilateral_hops(world, host_pid, partner_pid) else {
+        return (Milli::ZERO, Milli::ZERO, Milli::ZERO);
+    };
+    let shipping = shipping_for_hops(world, host_pid, hops);
     let net = (p_partner - tariff_signed - shipping).max(Milli(100));
     (net, tariff_signed, shipping)
 }
@@ -1396,7 +1432,7 @@ pub fn execute_corp_market_trade(
     let partner_pid = if let Some(req_p) = explicit_partner {
         if !partners.contains(&req_p) {
             return Err(CoreError::InvalidAction(format!(
-                "尚未与文明 {req_p} 签署互开市场条约，禁止跨国交易"
+                "与文明 {req_p} 缺少互开市场条约或可用航线"
             )));
         }
         req_p
@@ -1481,7 +1517,7 @@ pub fn execute_corp_market_trade(
             postings.push(Posting {
                 from: corp_acc.clone(),
                 to: partner_pool_acc.clone(),
-                amount: partner_leg,
+                amount: partner_leg - ship_total,
                 reason: format!("从「{partner_name}」星际进口 {} x{}", resource_zh(res), fmt_milli(qty)),
                 external_kind: None,
             });
@@ -1489,7 +1525,7 @@ pub fn execute_corp_market_trade(
             postings.push(Posting {
                 from: corp_acc.clone(),
                 to: partner_pool_acc.clone(),
-                amount: partner_leg,
+                amount: partner_leg - ship_total,
                 reason: format!("从「{partner_name}」星际进口 {} x{}", resource_zh(res), fmt_milli(qty)),
                 external_kind: None,
             });
@@ -1503,6 +1539,15 @@ pub fn execute_corp_market_trade(
                 });
                 net_tariff_polity = tariff_total;
             }
+        }
+        if ship_total.raw() > 0 {
+            postings.push(Posting {
+                from: corp_acc.clone(),
+                to: AccountId::Households(partner_pid.clone()),
+                amount: ship_total,
+                reason: format!("freight:{partner_pid}->{host_pid}:{res}"),
+                external_kind: None,
+            });
         }
         world.ledger.commit_batch(postings)?;
         world
@@ -1566,26 +1611,23 @@ pub fn execute_corp_market_trade(
             raw_tariff_total
         };
 
-        let partner_bal = world.ledger.balance(&partner_pool_acc);
-        let from_partner = partner_proceeds.min(partner_bal);
-        let bridge_rem = partner_proceeds - from_partner;
-        let mut postings = Vec::new();
-        if from_partner.raw() > 0 {
+        if gross_partner <= ship_total || world.ledger.balance(&partner_pool_acc) < gross_partner {
+            return Err(CoreError::InvalidAction("出口运费过高或贸易伙伴资金不足".into()));
+        }
+        let mut postings = vec![Posting {
+            from: partner_pool_acc.clone(),
+            to: corp_acc.clone(),
+            amount: partner_proceeds,
+            reason: format!("向「{partner_name}」星际出口 {} x{}", resource_zh(res), fmt_milli(qty)),
+            external_kind: None,
+        }];
+        if ship_total.raw() > 0 {
             postings.push(Posting {
                 from: partner_pool_acc.clone(),
-                to: corp_acc.clone(),
-                amount: from_partner,
-                reason: format!("向「{partner_name}」星际出口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                to: AccountId::Households(host_pid.clone()),
+                amount: ship_total,
+                reason: format!("freight:{host_pid}->{partner_pid}:{res}"),
                 external_kind: None,
-            });
-        }
-        if bridge_rem.raw() > 0 {
-            postings.push(Posting {
-                from: AccountId::External,
-                to: corp_acc.clone(),
-                amount: bridge_rem,
-                reason: format!("跨星区清算桥接出口 {} x{}", resource_zh(res), fmt_milli(qty)),
-                external_kind: Some(ExternalTxKind::TradeGate),
             });
         }
         let mut net_tariff_polity = Milli::ZERO;
