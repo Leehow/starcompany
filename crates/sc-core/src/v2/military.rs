@@ -146,7 +146,20 @@ pub fn compute_frozen_blueprint_specs(
     let arm_scale_bp = if combat_hull { size_bp } else { size_bp / 3 };
     let wpn_scale_bp = if combat_hull { size_bp } else { size_bp / 5 };
 
-    let thruster_mass = round_div_i128((24_000 * t_thr) as i128 * size_bp as i128, 10_000) as i64;
+    // Standard warships fit an engine bank to the actual stern bays. Per-bay
+    // capacity grows sublinearly with hull volume; all bays together cannot
+    // exceed the mass budget. Extra engine space also costs mass and materials.
+    let engine_space_bp = if combat_hull {
+        let bays = super::corp_industry::hull_slot_layout(hull_class)
+            .iter()
+            .filter(|slot| slot.zone == "stern")
+            .count() as i64;
+        size_bp.min(bays * (size_bp * 10_000).isqrt())
+    } else {
+        size_bp
+    };
+    let thruster_mass =
+        round_div_i128((24_000 * t_thr) as i128 * engine_space_bp as i128, 10_000) as i64;
     let armor_mass = round_div_i128((22_000 * t_arm) as i128 * arm_scale_bp as i128, 10_000) as i64;
     let weapon_mass = round_div_i128((18_000 * t_wpn) as i128 * wpn_scale_bp as i128, 10_000) as i64;
     let auto_mass = round_div_i128((9_000 * t_auto) as i128 * size_bp as i128, 10_000) as i64;
@@ -174,7 +187,12 @@ pub fn compute_frozen_blueprint_specs(
         2 => 13_200,
         _ => 16_800,
     };
-    let eff_thrust = round_div_i128(base_thrust as i128 * thrust_tier_bp as i128, 10_000);
+    let installed_thrust = if combat_hull {
+        round_div_i128(3_900_000 * engine_space_bp as i128, 10_000)
+    } else {
+        base_thrust as i128
+    };
+    let eff_thrust = round_div_i128(installed_thrust * thrust_tier_bp as i128, 10_000);
     let accel_milli =
         (round_div_i128(eff_thrust * 1_000, wet_mass_milli as i128) as i64).clamp(1_200, 16_000);
 
@@ -245,7 +263,10 @@ pub fn compute_frozen_blueprint_specs(
     let armor_plate_raw =
         round_div_i128((6_000 * t_arm) as i128 * arm_scale_bp as i128, 10_000) as i64;
     let composites_raw =
-        round_div_i128((5_000 * t_thr + 3_000 * t_wpn) as i128 * size_bp as i128, 10_000) as i64;
+        round_div_i128(
+            5_000 * (t_thr * engine_space_bp) as i128 + 3_000 * (t_wpn * size_bp) as i128,
+            10_000,
+        ) as i64;
     // Superconductors rise steeply with automation_tier!
     let superconductors_raw = round_div_i128(
         (2_000 + 5_500 * t_auto + 1_500 * (t_thr - 1)) as i128 * size_bp as i128,
@@ -3502,6 +3523,20 @@ mod tests {
         assert!(light.accel_milli > budget.accel_milli);
         assert!(mil.reliability_bp > budget.reliability_bp);
         assert!(budget.estimated_cost < std_c0.estimated_cost);
+    }
+
+    #[test]
+    fn shared_drive_loses_range_and_acceleration_under_armor_load() {
+        for hull in [HullClass::Corvette, HullClass::Destroyer, HullClass::Cruiser, HullClass::Battleship] {
+            let light = compute_frozen_blueprint_specs(hull, 1, 1, 1, 0, "proc_standard");
+            let heavy = compute_frozen_blueprint_specs(hull, 1, 3, 1, 0, "proc_standard");
+            let upgraded = compute_frozen_blueprint_specs(hull, 3, 3, 1, 0, "proc_standard");
+            assert!(heavy.wet_mass_milli > light.wet_mass_milli);
+            assert!(heavy.accel_milli < light.accel_milli);
+            assert!(heavy.delta_v_milli < light.delta_v_milli);
+            assert!(upgraded.accel_milli > heavy.accel_milli);
+            assert!(upgraded.delta_v_milli > heavy.delta_v_milli);
+        }
     }
 
     #[test]

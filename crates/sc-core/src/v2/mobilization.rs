@@ -19,6 +19,7 @@ pub struct Book {
     lots: Vec<Lot>,
     basket: Milli,
     inflation_bp: i64,
+    requests: BTreeMap<String, Request>,
     trips: BTreeMap<u64, Milli>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,6 +240,106 @@ pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
     *trips.entry(w.clock.day + days).or_default() += qty;
 }
 
+// A supplier keeps its own finished goods until a complete shipment clears.
+// One rolling request per yard design. Daily retries refresh, never multiply it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Request {
+    expires: u64,
+    quantities: BTreeMap<String, Milli>,
+}
+
+fn available(w: &WorldV2, id: &str, res: &str) -> Milli {
+    let cap = &w.polities[id].capital_system_id;
+    let market = w.assets.stock(
+        &OwnerId::Market(id.into()),
+        &LocationId::System(cap.clone()),
+        &ItemKey::resource(res),
+        None,
+    );
+    let Some(sector) = super::corporate_market::sector_for_commodity(res) else {
+        return market;
+    };
+    w.galaxy
+        .planets
+        .values()
+        .filter(|p| {
+            p.owner_polity.as_deref() == Some(id) && p.stage == ColonizationStage::Operational
+        })
+        .filter_map(|p| p.dev.firms.get(&sector)?.output_inventory.get(res))
+        .fold(market, |a, b| a + *b)
+}
+
+fn requested(w: &WorldV2, id: &str, res: &str) -> Milli {
+    w.ledger
+        .mobilization
+        .get(id)
+        .into_iter()
+        .flat_map(|b| b.requests.values())
+        .filter(|r| r.expires > w.clock.day)
+        .filter_map(|r| r.quantities.get(res))
+        .fold(Milli::ZERO, |a, b| a + *b)
+}
+
+pub(super) fn unmet(w: &WorldV2, id: &str, res: &str) -> Milli {
+    let target = requested(w, id, res);
+    if target <= Milli::ZERO {
+        return Milli::ZERO;
+    }
+    (target - available(w, id, res)).max(Milli::ZERO)
+}
+
+pub(super) fn exportable(w: &WorldV2, id: &str, res: &str) -> Milli {
+    let target = requested(w, id, res);
+    if target <= Milli::ZERO {
+        return Milli(i64::MAX);
+    }
+    (available(w, id, res) - target).max(Milli::ZERO)
+}
+
+pub(super) fn request(w: &mut WorldV2, cid: &str, bp: &str, quote: &ShipBuildQuoteV2) {
+    let Some(c) = w.corps.get(cid) else { return };
+    let id = c.host_polity_id.clone();
+    if quote.channel_mode == JitProcurementChannel::InternationalOnly || !quote.affordable {
+        return;
+    }
+    let blocked = quote
+        .material_lines
+        .iter()
+        .filter(|l| l.channel == "blocked")
+        .count();
+    if blocked == 0 || blocked != quote.errors.len() {
+        return;
+    }
+    let quantities: BTreeMap<_, _> = quote
+        .material_lines
+        .iter()
+        .filter(|l| {
+            l.channel == "blocked"
+                && !l.embargo_blocked
+                && l.order_qty > available(w, &id, &l.resource_id)
+        })
+        .map(|l| (l.resource_id.clone(), l.order_qty))
+        .collect();
+    if quantities.is_empty() {
+        return;
+    }
+    let book = w.ledger.mobilization.entry(id).or_default();
+    book.requests.retain(|_, r| r.expires > w.clock.day);
+    book.requests.insert(
+        format!("{cid}/{bp}"),
+        Request {
+            expires: w.clock.day + 2 * DAYS_PER_MONTH_V2,
+            quantities,
+        },
+    );
+}
+pub(super) fn filled(w: &mut WorldV2, cid: &str, bp: &str) {
+    let id = &w.corps[cid].host_polity_id;
+    if let Some(book) = w.ledger.mobilization.get_mut(id) {
+        book.requests.remove(&format!("{cid}/{bp}"));
+    }
+}
+
 pub struct Load {
     pub planet: Option<String>,
     pub qty: Milli,
@@ -369,6 +470,56 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn staged_supply_counts_only_missing_stock_once_and_expires() {
+        let mut w = world();
+        let cid = w.player_corp_id.clone();
+        let id = w.player_polity_id.clone();
+        let bp = "bp_corvette_mk1";
+        let mut q = super::super::corp_industry::quote_ship_build_jit(
+            &w,
+            &cid,
+            bp,
+            None,
+            None,
+            JitProcurementChannel::DomesticOnly,
+        );
+        let have = available(&w, &id, "alloys");
+        q.material_lines.retain(|l| l.resource_id == "alloys");
+        let l = &mut q.material_lines[0];
+        l.channel = "blocked".into();
+        l.order_qty = have + Milli::from_int(8);
+        q.errors = vec!["short".into()];
+        let posted = w.ledger.tx_count;
+        q.affordable = false;
+        request(&mut w, &cid, bp, &q);
+        assert_eq!(unmet(&w, &id, "alloys"), Milli::ZERO);
+        q.affordable = true;
+        for _ in 0..3 {
+            request(&mut w, &cid, bp, &q);
+        }
+        assert_eq!(unmet(&w, &id, "alloys"), Milli::from_int(8));
+        assert_eq!(exportable(&w, &id, "alloys"), Milli::ZERO);
+        assert_eq!(w.ledger.tx_count, posted);
+        assert_eq!(available(&w, &id, "alloys"), have);
+        let cap = w.polities[&id].capital_system_id.clone();
+        w.assets
+            .add_stock(
+                OwnerId::Market(id.clone()),
+                LocationId::System(cap),
+                ItemKey::resource("alloys"),
+                None,
+                Milli::from_int(3),
+            )
+            .unwrap();
+        assert_eq!(unmet(&w, &id, "alloys"), Milli::from_int(5));
+        w.clock.day += 2 * DAYS_PER_MONTH_V2;
+        assert_eq!(unmet(&w, &id, "alloys"), Milli::ZERO);
+        request(&mut w, &cid, bp, &q);
+        filled(&mut w, &cid, bp);
+        assert_eq!(requested(&w, &id, "alloys"), Milli::ZERO);
+    }
+
     #[test]
     fn local_jit_needs_no_freight_even_when_every_slot_is_busy() {
         let mut w = world();

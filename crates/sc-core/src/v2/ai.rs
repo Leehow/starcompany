@@ -449,17 +449,18 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
         let remaining = (t.spec.deadline_day-world.clock.day).min(u32::MAX as u64) as u32;
         let hops = (t.spec.min_delta_v_milli.max(0) / (2 * super::military::HOP_DELTA_V_COST_MILLI))
             .min(u32::MAX as i64) as u32;
+        let elapsed = world.clock.day.saturating_sub(t.created_day).min(u32::MAX as u64) as u32;
         let npc = &t.npc_anchor;
         let npc_days = npc.delivery_days_per_ship.saturating_mul(t.spec.quantity);
         let alternative = if affordable(npc.unit_price) && npc_days <= remaining
             && npc.specs.delta_v_milli >= t.spec.min_delta_v_milli {
-            mission_value(world, polity, &npc.specs, npc.unit_price, hops, npc_days)
+            mission_value(world, polity, &npc.specs, npc.unit_price, hops, npc_days.saturating_add(elapsed))
         } else { 0 };
         let offer = t.corp_quote_unit_price.filter(|&price| affordable(price))
             .zip(t.corp_quote_blueprint_id.as_ref()
                 .and_then(|id| world.corps.get(&world.player_corp_id)?.blueprints.get(id)))
             .filter(|(_,bp)| blueprint_matches_rfq(bp,&t.spec))
-            .map(|(price,bp)| (price,mission_value(world,polity,&bp.specs,price,hops,remaining)));
+            .map(|(price,bp)| (price,mission_value(world,polity,&bp.specs,price,hops,remaining.saturating_add(elapsed))));
         let (price, to_corp) = match offer {
             Some((price, score)) if score > 0 && score >= alternative => (price, true),
             _ if alternative > 0 => (npc.unit_price, false),
@@ -1122,36 +1123,49 @@ fn plan_corp_month(
     cmds
 }
 
-// Procurement uses the same hop fuel and travel-time functions as fleet movement.
-// Choose the closest hostile theatre; in peace cover the most distant home port.
+// Prioritise threatened home systems over an offensive objective. A declaration
+// alone is not evidence of an emergency at home.
+fn reinforcement_hops(w: &WorldV2, p: &PolityState) -> Option<u32> {
+    w.galaxy.systems.values()
+        .filter(|s| s.owner_polity.as_deref() == Some(&p.id)
+            && (s.blockaded_days > 0 || s.occupied_by.is_some()
+                || w.battles.iter().any(|b| b.system_id == s.id)))
+        .filter_map(|s| find_system_route(w, &p.capital_system_id, &s.id, None)
+            .map(|route| route.len().saturating_sub(1) as u32))
+        .min()
+}
+
 fn mission_hops(w: &WorldV2, p: &PolityState) -> Option<u32> {
-    let war = p
-        .diplomacy
-        .values()
-        .any(|d| matches!(d, DiplomaticState::War { .. }));
-    let candidates = w
-        .galaxy
-        .systems
-        .values()
-        .filter(|s| {
-            let owner = s.owner_polity.as_deref();
-            if war {
-                owner.is_some_and(|id| {
-                    matches!(p.diplomacy.get(id), Some(DiplomaticState::War { .. }))
-                }) || (owner == Some(&p.id) && s.occupied_by.is_some())
-            } else {
-                owner == Some(&p.id)
-            }
-        })
-        .filter_map(|s| {
-            find_system_route(w, &p.capital_system_id, &s.id, None)
-                .map(|r| r.len().saturating_sub(1) as u32)
-        });
-    if war {
-        candidates.min()
-    } else {
-        Some(candidates.max().unwrap_or(0).max(1))
+    if let Some(hops) = reinforcement_hops(w,p) {
+        return Some(hops);
     }
+    let war = p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. }));
+    let candidates = w.galaxy.systems.values().filter(|s| {
+        if war {
+            s.owner_polity.as_deref().is_some_and(|id|
+                matches!(p.diplomacy.get(id), Some(DiplomaticState::War { .. }))
+                && s.occupied_by.as_deref() != Some(&p.id))
+        } else {
+            s.owner_polity.as_deref() == Some(&p.id)
+        }
+    }).filter_map(|s| find_system_route(w, &p.capital_system_id, &s.id, None)
+        .map(|r| r.len().saturating_sub(1) as u32));
+    if war { candidates.min() } else { Some(candidates.max().unwrap_or(0).max(1)) }
+}
+
+// Both tender planning and award use the same live threat assessment. The
+// route is fixed by the RFQ's return-fuel requirement. One deployment cycle
+// includes one monthly resupply interval per outbound and return leg.
+fn mission_window(w: &WorldV2, p: &PolityState, hops: u32) -> u32 {
+    let base = w.rules_cfg.procurement_horizon_days;
+    if reinforcement_hops(w,p).is_some() {
+        return base.div_ceil(2);
+    }
+    if p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. })) {
+        let resupply = hops.saturating_mul(2 * crate::v2::types::DAYS_PER_MONTH_V2 as u32);
+        return base.saturating_add(resupply);
+    }
+    base
 }
 
 fn mission_value(
@@ -1170,7 +1184,7 @@ fn mission_value(
     if s.delta_v_milli < 2 * hops as i64 * HOP_DELTA_V_COST_MILLI || price.raw() <= 0 || !s.valid {
         return 0;
     }
-    let window = w.rules_cfg.procurement_horizon_days;
+    let window = mission_window(w, p, hops);
     let active = window.saturating_sub(build_days).saturating_sub(travel.saturating_mul(2));
     if active == 0 {
         return 0;
@@ -1221,11 +1235,7 @@ fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Op
             continue;
         }
         let days = quote.delivery_days_per_ship;
-        let score = mission_value(w, p, &quote.specs, quote.unit_price, hops, days + 4);
-        if score <= highest {
-            continue;
-        }
-        let available_days = w.rules_cfg.procurement_horizon_days.saturating_sub(
+        let available_days = mission_window(w, p, hops).saturating_sub(
             4 + 2 * hops * super::military::hop_travel_days(quote.specs.accel_milli),
         );
         let affordable = cash.raw() / quote.unit_price.raw();
@@ -1234,6 +1244,10 @@ fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Op
                 .min(affordable as usize)
                 .min((available_days.saturating_sub(1) / days.max(1)) as usize) as u32;
         if spec.quantity == 0 {
+            continue;
+        }
+        let score = mission_value(w, p, &quote.specs, quote.unit_price, hops, days * spec.quantity + 4);
+        if score <= highest {
             continue;
         }
         spec.price_cap_per_ship = quote.unit_price;
@@ -1433,8 +1447,10 @@ fn plan_polity_month(
     if current_plus_pending < target_ships && pending_tender_ships == 0 {
         if let Some(spec)=best_procurement(world,polity,spendable,target_ships-current_plus_pending){
             spendable-=Milli(spec.price_cap_per_ship.raw()*spec.quantity as i64);
+            let mission = if reinforcement_hops(world,polity).is_some() { "紧急增援" }
+                else if at_war { "长期部署" } else { "本土巡防" };
             cmds.push((seat.clone(),SeatCommand::PublishRfq{
-                title:format!("{} 舰队采购 {:?} · 往返航程与服役成本评估",polity.name,spec.hull_class),spec
+                title:format!("{} {mission} {:?} · 往返航程与服役成本评估",polity.name,spec.hull_class),spec
             }));
         }
     }
@@ -2240,6 +2256,30 @@ mod tests {
     }
 
     #[test]
+    fn deployment_horizon_responds_to_distance_and_local_emergencies() {
+        let mut w = make_ai_world();
+        let home = "emp_0";
+        let base = w.rules_cfg.procurement_horizon_days;
+        assert_eq!(mission_window(&w, &w.polities[home], 1), base);
+        w.polities.get_mut(home).unwrap().diplomacy.insert(
+            "enemy".into(), DiplomaticState::War { war_score_bp: 0 });
+        w.galaxy.systems.get_mut("sys_1").unwrap().owner_polity = Some("enemy".into());
+        assert_eq!(mission_hops(&w, &w.polities[home]), Some(1));
+        let near = mission_window(&w, &w.polities[home], 1);
+        assert!(near > base && mission_window(&w, &w.polities[home], 5) > near);
+        let s = &w.contracts.tenders["rfq_1"].npc_anchor.specs;
+        let price = Milli::from_int(1000);
+        assert!(mission_value(&w, &w.polities[home], s, price, 1, base / 2) > 0);
+        w.galaxy.systems.get_mut("sys_0").unwrap().blockaded_days = 1;
+        assert_eq!(mission_hops(&w, &w.polities[home]), Some(0));
+        assert!(mission_window(&w, &w.polities[home], 0) < base);
+        assert_eq!(mission_value(&w, &w.polities[home], s, price, 1, base / 2), 0);
+        assert!(mission_value(&w, &w.polities[home], s, price, 1, 10) > 0);
+        w.galaxy.systems.get_mut("sys_0").unwrap().blockaded_days = 0;
+        assert_eq!(mission_window(&w, &w.polities[home], 1), near);
+    }
+
+    #[test]
     fn mission_checks_round_trip_speed_and_price_for_the_same_hull() {
         let w = make_ai_world();
         let p = &w.polities["emp_0"];
@@ -2278,6 +2318,8 @@ mod tests {
         let awards = |w: &WorldV2| react_polity_daily(w, &w.polities["emp_0"])
             .iter().any(|(_,cmd)|matches!(cmd,SeatCommand::AwardRfq{..}));
         let t = w.contracts.tenders.get_mut("rfq_1").unwrap();
+        t.created_day = w.clock.day - 4;
+        t.matching_deadline_day = w.clock.day - 1;
         t.spec.deadline_day = w.clock.day + 90;
         t.spec.price_cap_per_ship = Milli::from_int(1000);
         t.npc_anchor.unit_price = Milli::from_int(1001);

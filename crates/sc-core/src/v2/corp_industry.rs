@@ -2073,6 +2073,9 @@ pub fn start_ship_build_v2(
         }
     }
     if !quote.valid {
+        if max_quote_total.is_none_or(|cap|quote.grand_total_cash_due<=cap) {
+            super::mobilization::request(world,corp_id,blueprint_id,&quote);
+        }
         return Err(CoreError::InvalidAction(format!(
             "无法开造「{}」：{}",
             quote.blueprint_name,
@@ -2129,6 +2132,7 @@ pub fn start_ship_build_v2(
         )?;
     }
 
+    super::mobilization::filled(world,corp_id,blueprint_id);
     let total_paid = mat_paid + quote.components_oem_surcharge;
     let job_id = world.ids.alloc("sjob");
     let now_day = world.clock.day;

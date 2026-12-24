@@ -121,6 +121,71 @@ pub fn continuous_sector_spec(sector: FirmSector) -> ContinuousSectorSpec {
     }
 }
 
+// Calculate the additional monthly scale implied by unfilled orders. Process
+// finished products before inputs; one joint run covers both co-products.
+fn yard_work(mut unmet: impl FnMut(&str) -> Milli) -> BTreeMap<FirmSector, i64> {
+    use FirmSector::*;
+    let mut inputs = BTreeMap::<&str, i64>::new();
+    let mut work = BTreeMap::new();
+    for sector in [
+        LuxuryAtelier, LightConsumer, HiTech, HeavyAlloy, RareGas, AgriFood, Mining, EnergyGrid,
+    ] {
+        let spec = continuous_sector_spec(sector);
+        let mut scale = 0;
+        for &(res, qty) in spec.outputs_per_scale {
+            let need = unmet(res).raw().saturating_add(inputs.get(res).copied().unwrap_or(0));
+            scale = scale.max(mul_div_ceil(need, 1, qty));
+        }
+        if scale > 0 {
+            work.insert(sector, scale);
+            for &(res, qty) in spec.inputs_per_scale {
+                let entry = inputs.entry(res).or_default();
+                *entry = entry.saturating_add(scale.saturating_mul(qty));
+            }
+        }
+    }
+    work
+}
+
+// Share each national shortage proportionally among the installed lines.
+// This is a planning signal only. No sales, inventory or cash are created.
+fn yard_pressure_bp(world: &WorldV2) -> BTreeMap<String, BTreeMap<FirmSector, i64>> {
+    let mut capacity = BTreeMap::<String, BTreeMap<FirmSector, i64>>::new();
+    for p in world.galaxy.planets.values() {
+        if p.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(id) = &p.owner_polity else { continue };
+        let lines = capacity.entry(id.clone()).or_default();
+        for (&sector, f) in &p.dev.firms {
+            let scale = lines.entry(sector).or_default();
+            *scale = scale.saturating_add(f.installed_scale.raw());
+        }
+    }
+    for (id, lines) in &mut capacity {
+        let work = yard_work(|res| super::mobilization::unmet(world, id, res));
+        for (sector, scale) in lines {
+            let need = work.get(sector).copied().unwrap_or(0);
+            *scale = mul_div_ceil(need, 10_000, *scale).min(10_000);
+        }
+    }
+    capacity
+}
+
+#[test]
+fn yard_orders_share_joint_output_and_propagate_to_mines_and_power() {
+    assert!(yard_work(|_| Milli::ZERO).is_empty());
+    let work = yard_work(|res| match res {
+        "alloys" => Milli::from_int(10),
+        "armor_plate" => Milli::from_int(2),
+        _ => Milli::ZERO,
+    });
+    assert_eq!(work[&FirmSector::HeavyAlloy], 1_000);
+    assert_eq!(work[&FirmSector::Mining], 500);
+    assert_eq!(work[&FirmSector::EnergyGrid], 250);
+    assert_eq!(work.len(), 3);
+}
+
 pub fn sector_for_commodity(res: &str) -> Option<FirmSector> {
     match res {
         "minerals" => Some(FirmSector::Mining),
@@ -1382,6 +1447,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         }
     }
 
+    let yard_pressure = yard_pressure_bp(world);
     // Track per-planet labor, wages, production, consumption & household spending
     let mut planet_wages_total: BTreeMap<String, Milli> = BTreeMap::new();
     let mut planet_jobs_total: BTreeMap<String, i64> = BTreeMap::new();
@@ -1525,6 +1591,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         let want = (ref_sales + target_inv - cur_out_inv).clamp(0, nom_out);
                         mul_div_floor(want, 10_000, nom_out).clamp(0, 10_000)
                     }
+                };
+                let pressure = yard_pressure.get(&owner_polity)
+                    .and_then(|lines| lines.get(&sector)).copied().unwrap_or(0);
+                let inv_shift_bp = if profit_guarded_standby {
+                    inv_shift_bp
+                } else {
+                    (inv_shift_bp + pressure).min(10_000)
                 };
                 // 1c. Pre-existing `input_inventory` availability cap
                 let mut input_shift_bp = 10_000i64;
@@ -2735,6 +2808,7 @@ fn settle_open_market_bilateral_spillover(
                     continue;
                 }
 
+                let exportable = super::mobilization::exportable(world, &partner_pol, res);
                 // Pick partner's largest surplus firm for this commodity
                 let seller_opt = world
                     .galaxy
@@ -2747,7 +2821,7 @@ fn settle_open_market_bilateral_spillover(
                     .filter_map(|p| {
                         let f = p.dev.firms.get(&sector)?;
                         let avail = f.output_inventory.get(res).copied().unwrap_or(Milli::ZERO);
-                        let surplus = avail - f.last_capacity_output.mul_bp_floor(8_000);
+                        let surplus = (avail - f.last_capacity_output.mul_bp_floor(8_000)).min(exportable);
                         if surplus.raw() >= 2_000 {
                             Some((p.id.clone(), f.id.clone(), surplus))
                         } else {
@@ -2996,6 +3070,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
     }
 
     // 4. Material-Funded Maintenance CapEx + Expansion / Efficiency CapEx (closes M2 & Major-A2!)
+    let yard_pressure = yard_pressure_bp(world);
     for pid in &planet_ids {
         let Some((pol_id, firms_snap, endow, emp_bp)) = world.galaxy.planets.get(pid).and_then(|p| {
             if p.stage == ColonizationStage::Operational {
@@ -3028,9 +3103,17 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                 let surplus = cash - keep_floor;
                 // (a) Maintenance CapEx: offset monthly 1.5% depreciation first (prevents healthy mid-util firms shrinking!)
                 let maint_budget = f.last_depreciation.mul_bp_floor(12_000).min(surplus);
-                // (b) Growth / Tech CapEx when utilization >= 75% and strong cash cushion
-                let grow_budget = if f.last_utilization_bp >= 7_500 && surplus.raw() > maint_budget.raw() + 80_000 {
-                    (surplus - maint_budget).mul_bp_floor(3_500).min(Milli::from_int(320))
+                // Staffed, profitable firms may invest against still-unfilled yard orders.
+                let pressure = if f.labor_employed > 0 {
+                    yard_pressure.get(&pol_id).and_then(|lines| lines.get(&sector))
+                        .copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let projected_bp = f.last_utilization_bp as i64 + pressure;
+                let grow_budget = if projected_bp >= 7_500 && surplus.raw() > maint_budget.raw() + 80_000 {
+                    let ceiling = Milli(mul_div_floor(320_000, 10_000 + pressure, 10_000));
+                    (surplus - maint_budget).mul_bp_floor(3_500).min(ceiling)
                 } else {
                     Milli::ZERO
                 };
@@ -3041,7 +3124,9 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                     let n_mats = spec.capex_materials_per_100cr.len().max(1) as i64;
                     let per_mat_b = Milli(want_budget.raw() / n_mats);
                     for &(mat_res, qty_per_100) in spec.capex_materials_per_100cr {
-                        let req_q = Milli(mul_div_floor(want_budget.raw(), qty_per_100, 100_000).max(1_000));
+                        // The recipe quotes units per 100 Cr. Both the budget and
+                        // physical order use milli units, so their scales cancel.
+                        let req_q = Milli(mul_div_ceil(want_budget.raw(), qty_per_100, 100).max(1_000));
                         let fill = execute_domestic_fill(
                             world,
                             &pol_id,
@@ -3092,7 +3177,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                                 // Expand both equipment capital stock and installed scale!
                                 cap_gain += extra_part;
                                 scale_gain = Milli(
-                                    mul_div_floor(extra_part.raw(), 1_000, (spec.half_cap_per_scale * 2).max(100))
+                                    mul_div_floor(extra_part.raw(), 1, (spec.half_cap_per_scale * 2).max(100))
                                         .clamp(0, 600),
                                 );
                             }

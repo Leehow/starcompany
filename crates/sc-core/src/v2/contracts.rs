@@ -105,13 +105,30 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
 
     let eff_armor = base_armor.max(spec.min_armor_milli);
     let eff_fire = base_fire.max(spec.min_firepower_milli);
-    // A range requirement cannot invent propulsion. Quote the cheapest feasible engine.
-    let upgrade=if spec.min_delta_v_milli>base_dv && super::military::is_warship(spec.hull_class){
-        (1..=3).map(|tier|super::military::compute_frozen_blueprint_specs(spec.hull_class,tier,1,1,0,"proc_standard"))
-            .find(|s|s.delta_v_milli>=spec.min_delta_v_milli)
-    }else{None};
-    let eff_dv=upgrade.as_ref().map_or(base_dv,|s|s.delta_v_milli);
-    let base_accel=upgrade.as_ref().map_or(base_accel,|s|s.accel_milli);
+    // Use the same standard-engine catalog as player blueprints, even for
+    // short missions. An impossible RFQ keeps the best real range and fails
+    // the existing eligibility check instead of inventing a bespoke drive.
+    let drive = if super::military::is_warship(spec.hull_class) {
+        let standard = |engine, armor, weapon| {
+            super::military::compute_frozen_blueprint_specs(
+                spec.hull_class, engine, armor, weapon, 0, "proc_standard",
+            )
+        };
+        let armor = (1..=3).find(|&t| standard(1, t, 1).armor_milli >= eff_armor).unwrap_or(3);
+        let weapon = (1..=3).find(|&t| standard(1, 1, t).firepower_milli >= eff_fire).unwrap_or(3);
+        let mut selected = standard(1, armor, weapon);
+        for tier in 2..=3 {
+            if selected.delta_v_milli >= spec.min_delta_v_milli {
+                break;
+            }
+            selected = standard(tier, armor, weapon);
+        }
+        Some(selected)
+    } else {
+        None
+    };
+    let eff_dv = drive.as_ref().map_or(base_dv, |s| s.delta_v_milli);
+    let base_accel = drive.as_ref().map_or(base_accel, |s| s.accel_milli);
     let nominal_crew = if spec.max_crew_nominal > 0 {
         spec.hull_class.base_crew_nominal().min(spec.max_crew_nominal).max(10)
     } else {
@@ -129,7 +146,7 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
     bom.insert("armor_plate".into(), Milli::from_int(armor_q).mul_bp(armor_ratio_bp));
     bom.insert("composites".into(), Milli::from_int(comp_q));
 
-    if let Some(engine)=&upgrade {
+    if let Some(engine) = &drive {
         for (r,q) in &engine.material_bom{
             let current=bom.entry(r.clone()).or_default(); *current=(*current).max(*q);
         }
@@ -152,8 +169,8 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
 
     let specs = FrozenShipSpecs {
         hull_class: spec.hull_class,
-        dry_mass_milli: (alloys_q + armor_q + comp_q) * 2_000,
-        wet_mass_milli: (alloys_q + armor_q + comp_q + energy_q) * 2_500,
+        dry_mass_milli: drive.as_ref().map_or((alloys_q + armor_q + comp_q) * 2_000, |s| s.dry_mass_milli),
+        wet_mass_milli: drive.as_ref().map_or((alloys_q + armor_q + comp_q + energy_q) * 2_500, |s| s.wet_mass_milli),
         accel_milli: base_accel,
         delta_v_milli: eff_dv,
         armor_milli: (eff_armor * diff_mult_bp) / 10_000,
@@ -168,7 +185,7 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
         labor_hours,
         material_bom: bom,
         estimated_cost: bom_val + labor_cost,
-        max_structural_mass_milli: (alloys_q + armor_q + comp_q + energy_q) * 3_200,
+        max_structural_mass_milli: drive.as_ref().map_or((alloys_q + armor_q + comp_q + energy_q) * 3_200, |s| s.max_structural_mass_milli),
         power_gen_milli: 52_000,
         power_draw_milli: 40_000,
         heat_gen_milli: 32_000,
@@ -2604,6 +2621,35 @@ mod tests {
             lord_tutorial: Default::default(),
         };
         (world, cap_sys, cap_pl, dep_id)
+    }
+
+    #[test]
+    fn npc_uses_real_drive_tiers_and_cannot_quote_unbounded_range() {
+        let (w, _, _, _) = make_contract_world();
+        for hull in [HullClass::Corvette, HullClass::Destroyer, HullClass::Cruiser, HullClass::Battleship] {
+            let mut spec = RfqSpec {
+                hull_class: hull,
+                quantity: 1,
+                min_armor_milli: 0,
+                min_firepower_milli: 0,
+                min_delta_v_milli: 0,
+                max_crew_nominal: 0,
+                deadline_day: 300,
+                price_cap_per_ship: Milli::from_int(99_000),
+            };
+            for tier in 1..=3 {
+                let actual = super::super::military::compute_frozen_blueprint_specs(
+                    hull, tier, 1, 1, 0, "proc_standard",
+                );
+                let npc = build_npc_anchor_quote(&w, "empire_0", &spec).specs;
+                assert_eq!(npc.dry_mass_milli, actual.dry_mass_milli);
+                assert_eq!(npc.wet_mass_milli, actual.wet_mass_milli);
+                assert_eq!(npc.delta_v_milli, actual.delta_v_milli);
+                assert_eq!(npc.accel_milli, actual.accel_milli);
+                spec.min_delta_v_milli = actual.delta_v_milli + 1;
+            }
+            assert!(build_npc_anchor_quote(&w, "empire_0", &spec).specs.delta_v_milli < spec.min_delta_v_milli);
+        }
     }
 
     #[test]
