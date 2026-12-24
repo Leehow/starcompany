@@ -2322,8 +2322,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     // Docked fleets can wait for stores. Do not spend the
                     // sovereign emergency reserve on routine spot purchases.
                     let balance = world.ledger.balance(&payer_account);
-                    let avail_cash = if idle_friendly_port && owner_house.is_none() {
-                        (balance - Milli::from_int(1_200)).max(Milli::ZERO)
+                    let avail_cash = if owner_house.is_none() {
+                        let reserve = if idle_friendly_port { 5_000 } else { 2_500 };
+                        (balance - Milli::from_int(reserve)).max(Milli::ZERO)
                     } else {
                         balance
                     };
