@@ -52,7 +52,9 @@ def run(seed, months, policy=decide, binary=BIN):
                     or result["treasury"] != state["treasury"] + expected
                     or result["services"] != sum(services.values())):
                 raise RuntimeError(f"settlement mismatch at month {month}")
-            yield dict(**result, firms=len(state["firms"]), families=len(state["families"]),
+            audit = state["audit"]
+            audit["countries"]["empire_0"]["treasury"] = result["treasury"]
+            yield dict(**result, audit=audit, firms=len(state["firms"]), families=len(state["families"]),
                        core_supply_change=state["supply"] - state["initial"])
 
 
