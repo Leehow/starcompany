@@ -502,6 +502,10 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       } else if (btn.dataset.hudAction === 'reload-lua') {
         sendReloadLua();
         showToast('已请求热重载 Lua 规则与 AI 脚本...', 'info', 2200);
+      } else if (btn.dataset.hudAction === 'rollback') {
+        apiPost('/api/room.rollback', { room_id: roomId, token })
+          .then((res) => showToast(res?.message || '已回滚至最近已验证月度快照', 'ok', 3200))
+          .catch((err) => showToast(`回滚失败：${err?.message || err}`, 'err', 4200));
       } else if (btn.dataset.hudAction === 'open-other') {
         openOtherRoleTab(roomId, role);
       } else if (btn.dataset.hudAction === 'copy-invite') {
@@ -662,6 +666,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm ${currentView?.lord_tutorial?.active ? 'v2-btn-amber' : ''}" data-hud-action="toggle-lord-tutorial" title="开启/隐藏太空领主 6 步新手引导">📖 教学</button>` : ''}
         <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI中' : '🤖 AI'}</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="rollback" title="回滚当前房间至最近已验证月度快照 (对应 CLI rollback)">⏪ 回滚</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 邀请${partnerName}</button>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新浏览器标签页同局操控另一角色">${otherLabel}</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle" title="星区实时编年与事件流">📜 ${eventFeed.length}</button>
@@ -884,9 +889,9 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <div class="v2-lobby-hero-scrim"></div>
           <div class="v2-lobby-hero-inner">
             <div>
-              <div class="v2-lobby-kicker">STARCOMPANY V2 · ASYMMETRIC TWO-PLAYER GRAND STRATEGY × INDUSTRIAL TYCOON</div>
+              <div class="v2-lobby-kicker">STARCOMPANY V2.3 · ASYMMETRIC TWO-PLAYER GRAND STRATEGY × HARDCORE SHIPBUILDING</div>
               <h1>帝国皇权 × 国家垄断巨企</h1>
-              <p>同一片纯整数程序化均衡星海，两套截然不同的沉浸玩法：一人执掌星图疆域、星球种田、世袭分封、海关税制与皇家舰队，一人经营轨道船坞、蓝图设计院、含税供应链与矿权政商博弈。</p>
+              <p>同一片纯整数程序化均衡星海，两套截然不同的沉浸玩法：一人执掌星图拓荒、国内独立企业集群、互开市场外交、世袭分封与皇家舰队；一人深耕物理与材料定律拟合、七大组件车间产线、三级总装厂与零囤货实时核价造船。</p>
             </div>
             <div class="v2-row">
               ${typeof onReturnClassic === 'function' ? '<button type="button" class="v2-btn" data-return-classic>← 返回 Classic 单人模式</button>' : ''}
@@ -924,10 +929,10 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
               <span class="v2-role-badge">${lobbyDraft.selectedRole === 'lord' ? '✓ 首选席位' : '点击选择'}</span>
             </div>
             <ul class="v2-role-bullets">
-              <li>✦ 程序化星图拓土、宣称与殖民</li>
-              <li>✦ 世袭贵族分封种田与流官总督反腐</li>
-              <li>✦ 单星独立税制、10商品关税与四路配流</li>
-              <li>✦ 兵员守恒训练、护屏配员与军购招标</li>
+              <li>✦ 程序化螺旋星图勘探、殖民建城与帝国奇观</li>
+              <li>✦ 8 大行业国内独立企业竞争、行业税与反收购保护</li>
+              <li>✦ 世袭贵族分封、流官审计与星际互开市场外交</li>
+              <li>✦ 兵员守恒训练、实时物价总署与 72h 军购招标</li>
             </ul>
           </div>
 
@@ -945,10 +950,10 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
               <span class="v2-role-badge">${lobbyDraft.selectedRole === 'corp' ? '✓ 首选席位' : '点击选择'}</span>
             </div>
             <ul class="v2-role-bullets">
-              <li>⚙ 轨道船坞多批并建与 L1/L2 产线</li>
-              <li>📐 异步蓝图沙盒与自动化减员设计</li>
-              <li>📊 含税双市场比价采购与矿权竞标</li>
-              <li>💰 72h 军购匹配、贵族灰单与回扣博弈</li>
+              <li>🔬 基础/材料物理定律拟合、7 大类原型试车与专利授权</li>
+              <li>🏭 7 大专精组件车间产线设计 × 3 级按体量总装厂</li>
+              <li>📐 7 角色抗唯一最优解槽位 CAD · 小船量产 / 主力舰 Block 改型</li>
+              <li>📋 零囤货实时物价 JIT 核价造船、企业股权并购直供与矿权博弈</li>
             </ul>
           </div>
         </div>

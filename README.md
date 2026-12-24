@@ -1,45 +1,104 @@
-# StarCompany
+# StarCompany · 星海皇权 × 轨道垄断巨企
 
-基于 **Rust 基底 + Lua 5.4 高频热重载脚本 + SQLite + 原生 HTML/CSS/JS（同时支持 Tauri 2 桌面端与 Web 网页端）** 构建的星际公司策略模拟底座。
+基于 **纯整数确定性多核 Rust 内核（`rayon`）+ Lua 5.4 热重载规则脚本 + SQLite 实时持久化 + 零构建原生 HTML/CSS/JS（支持 Web 与 Tauri 2 桌面端）+ 无头 CLI（`sc-cli`）** 构建的双人非对称星际大战略 × 硬核造船工业模拟引擎。
 
-## 核心设计特点
+> **核心特色**：同一片确定性生成的螺旋星海，两套完全不同的沉浸式核心玩法——**太空领主**执掌疆域拓荒、行星国内产业、封臣政治与星海战争，**国家垄断公司**深耕基础物理/材料科研、原型机台架试车、7 大组件车间产线设计与按实时物价零囤货 JIT 造船。支持双人实时 WebSocket 联机、单人配 AI 搭档，以及通过无头 `sc-cli` 与打开的浏览器零刷新实时协同操控。
 
-1. **《群星》4.6.1 基础层兼容**
-   - `data/` 目录内置结构化 JSON 规则（资源、星球类别、10 类岗位、建筑、舰船、星系与 Defines 常量），保留 `stellaris_id` 与原版 `source` 映射；`sc-data` 预留只读探测外部 `assets.sqlite` 快照的接口。
-   - `sc-core` 采用千分位定点数 `Milli(i64)` 执行月结经济，彻底杜绝浮点误差。
-2. **重构后的项目制研发（Enterprise R&D）**
-   - 摒弃原版抽卡科技，改以公司课题制立项（`data/rd_projects.json`）：按课题分配 1~3 支并行研发团队，按月消耗贸易信用与消费品预算，多团队并行效率曲线由 `scripts/rules/economy.lua` 动态控制。
-3. **传统确定性游戏 AI（无 LLM）**
-   - 采用「Rust 合法候选动作枚举 + Lua `ai_weight` 效用评分（`scripts/ai/utility_ai.lua`）」两阶段架构，支持 4 种经营性格档案（`balanced` / `industrial` / `rd_rush` / `security_first`），所有候选动作得分拆解实时可视化并写入 SQLite。
-4. **飞船公司系统与世界观解耦（M1）**
-   - **《群星》式按天连续时间流动 + 每月 1 日宏观结算**：固定每月 30 天（每年 360 天，`YYYY.MM.DD`），顶部时间栏支持「暂停 / 1x / 2x / 3x / 极速」档位切换、空格键（`Space`）一键暂停/继续、`1~4` 快捷键调速，以及飞船完工/关键事件自动暂停；纯 Rust 零 Lua 的每日 tick（`AdvanceDays`）实时推进加工机队列（`factory_queue`）、船坞 4 阶段工时与订单交期倒计时，每月 1 日统一执行资源产出、维护费、市场出清、研发点数、SQLite 月结账本与粗粒度 Lua NPC 经济结算，确保 10 年无头压测性能与稳态不受影响。
-   - **可视化轨道厂房与船坞游戏界面**（`web/js/factory_scene.js` + `web/js/ship_renderer.js`）：2 泊位轨道干船坞（天车滑动、焊接机械臂与实时焊花粒子、4 阶段按日成型船体与底边进度条）、4 台可点击排产的 L1/L2 加工机（内置实时加工进度条与传送带流转）、可视化船体剖面蓝图设计院，以及完工下水交付验收仪式弹窗与成品船坞展厅。
-   - **战锤 40K ×《群星》风格星区星图主界面（Star Map）**（`data/systems.json` + `data/star_polities.json` + `web/js/map.js`）：20 个多光谱恒星系与对称亚空间稳定航道，配哥特黄铜星历星盘与横贯西疆的「亚空间风暴裂隙」；基于 Voronoi 裁剪生成 7 大势力的平滑疆域边界、双层内发光国界与自定义矢量军徽（己方行商浪人特许铸造区、星带矿业联盟·机械铸造团、环宇航运商会·导航者行会、星区防卫海军·战区舰队、艾达星灵方舟舰队、混沌钢铁战帮八芒星、碎颅兽人劫掠团），清晰标注己方总部/轨道船坞（`home`）、各派系核心主星与 3 家 NPC 竞争船厂驻地，支持拖拽缩放、图层筛选与星图内直接派遣舰队。
-   - **世界包解耦**（`data/world_packs.json` + `scripts/rules/world_pack.lua`）：内置「边境商路纪元 (`frontier_trade`)」与「铁幕军备纪元 (`iron_bastion`)」，可在开局或局内切换；不同世界包独立控制资源稀缺度、12 类差异化订单原型（急单/重甲/远洋/武装商船/走量/高功率）权重以及飞船验收门槛。
-   - **硬工程约束的模块化飞船设计**（`crates/sc-core/src/ship_design.rs` + `data/ship_parts.json`）：按槽位区域（`stern` / `exterior` / `internal` / `hardpoint`）与邻接拓扑校验，强制平衡发电/功耗、产热/外壁散热、结构承重、满载加速度与齐奥尔科夫斯基 Delta-v 航程，并在蓝图图面上红框高亮违规槽位。
-   - **四层工业经济、全透明对账与早期实用专利**（`data/manufacturing.json` + `crates/sc-core/src/ship_company.rs`）：以群星基础资源为 L0 底座，经 L1 工业品 → L2 工艺差异化零部件 → L3 四阶段船坞造船（`备料排产 → 龙骨总装 → 动力热控集成 → 试航验收`）；入坞前/后完整展示 `总料值 = 库存抵扣 + 现金补采` 明细，交付回款与专利版税精确到小数点后两位并直接对账入月结账本（`EconomyLedger`）；开局即提供 3 项实用工艺专利与双向技术授权玩法。
-   - **全产业链多类型公司生态与「自造 vs 外购」供应链博弈**（`crates/sc-core/src/ecosystem.rs` + `web/js/ecosystem.js`）：每月 1 日依据星区价格、战争烈度与赛道拥挤度自动演化 8 大分工类型 NPC 公司（上游`采矿/能源`、中游`材料加工/核心部件制造/飞船设计工作室`、下游`总装代工船坞/区域综合船厂/星际航运物流`），自动诞生、扩产、转型或破产退市，并实时分布于战锤 40K 星图对应星系（附星图分布标记与星系情报联动）；玩家可在「🏢 产业生态与供应链」面板自由切换 5 大经营战略（全产业链纵向一体化 / 高端蓝图设计工作室 / 特种部件专精 / 纯总装快单船坞 / 上游资源霸主）与 4 层自造/外购策略，直接向星区公司采购原料、工业品、L2 预制部件、购入成品验证蓝图或外包船坞总装工时，也可向星区下游外销库存或对外签署蓝图授权收取长期月版税；全生态受控于 `5~16` 家有界人口带，10 年无头压测价格稳态收敛无发散。
-   - **五层消费端、独立国库财政与半开放货币体系**（`crates/sc-core/src/consumption.rs` + `web/js/macro_economy.js`）：严格分离「贸易信用 (`trade`)」唯一结算币与「能量 (`energy`)」独立可交易基础工业资源；全星区 6 大非玩家帝国/派系拥有各自独立的财政金库、税收、3–12 个月财政储备、封顶战争债券与独立战时挤出效应；落地五层真实终极消费端（星球人口基建 / 帝国军工战损 / 1A 商业船队船龄与工艺可靠度维修-拆船换新飞轮 / 12–36 月星区重大工程 / `<0.70x` 托底与 `>1.65x` 应急投放的跨星区贸易门双向泄压阀）；采用 2A 半开放货币稳态与 3A 订单溯源（75–85% 纯 Rust 日级 `DemandLedger` 物理缺口溯源单 + 15–25% 突发特单），支持「💰 消费端与星区财政」实时看板与星系直供卖电/卖料成交。
-   - **纯 NPC 无头 10 年经济仿真**：`scripts/ai/npc_companies.lua` 驱动 3 家主力竞争船厂与动态全产业链公司共同参与区域市场出清；支持一键运行 120 个月无头压测（`sim.headless_benchmark`），前端带实时计时加载反馈、120 月价格稳态曲线图、生态兴衰及五层消费端 10 年稳态汇总报告。详见 [docs/SHIP_COMPANY_DESIGN.md](docs/SHIP_COMPANY_DESIGN.md)。
-5. **Lua 沙盒与热重载**
-   - `sc-script` 使用 `mlua` 静态内嵌 Lua 5.4，禁用 `os`/`io`/`debug` 并限制单次指令预算；Rust ↔ Lua 保持按月/订单/事件粗粒度交互（不逐帧逐零件跨语言调用，每日 tick 零 Lua 跨界）；修改 `scripts/*.lua` 后点击界面「热重载 Lua」即可原子生效，语法错误自动回滚保留旧 VM。
-6. **双端共用前端与单一应用服务**
-   - `web/` 为零构建原生 HTML/CSS/ES Modules，通过 `web/js/transport.js` 自动识别 Tauri 2 IPC 或 Web HTTP，共享同一套 `sc-app` RPC 服务。
+---
 
-## 快速运行
+## 一、V2.3 双人非对称模式核心玩法
 
-### 1. 运行单元测试、集成测试与 10 年无头压测
+### 1. 太空领主（Space Lord · 政治、国内产业与星海战争）
+- **螺旋星海勘探与战争迷雾**：单星开局、深空探测器勘探、星系宣称、行星殖民建城与有界 Voronoi 疆域渲染。
+- **硬核国内闭环企业经济与地方保护**：
+  - 每颗运营星球孕育 **8 大行业独立行星企业**（矿业、电网、农产、采气、重工冶金、精密高科、轻工民生、奢华精品），基于真实产能、成本与库存自由竞争出清，所有交易通过 `DomesticCorpPool` / `DomesticFirm` 账本闭环核算（严格守恒 `I1–I4`）。
+  - 领主可分行业调整税率与城市消费税、定向资助国内企业或国家垄断公司、修筑行星公共基建与**帝国星际奇观**，并制定单星地方保护政策（输入壁垒、本地配额、6 个月反恶意收购保护令）。
+- **外交星际互开市场条约门 & 共享实时物价行情板**：
+  - 开局默认纯国内产业闭环，仅在星图初接触其他文明并签署「互开市场条约（`open_market`）」后，才开启双边跨文明贸易与含税比价矩阵；领主与公司共享 10 种全产业链物资实时行情看板（环比涨跌、12 月走势折线、供需平衡与最低厂价）。
+- **世袭分封与流官治国**：直辖领地限额约束下的世袭贵族分封（动态忠诚度与领地再投资）与流官总督任免、滞后 1 月财务审计与反腐查抄。
+- **兵员守恒与军购博弈**：人口兵员严格守恒征募/复员，72 小时公开军购招标（RFQ）与多批次托管付款，双边协商《帝国特许宪章》（税率、利润分成、查账审计权、贵族军售许可）。
+
+### 2. 国家垄断公司 V2.3（Chartered MegaCorp · 科研、产线与硬核造船）
+- **第一性原理科研（告别走格子科技树）**：
+  - 按月投入**基础科学**与**材料科学**经费，拟合 4 大宇宙物理定律与 4 大材料本构曲线（含真实置信误差带，隐藏宇宙真值严格零泄密）。
+  - 针对 **7 大类 30 种工程子构型**立项部件原型机，JIT 订购试件上高能试车台点火实测，依据台架诊断残差迭代调谐（Rev.N）直至定型（Certified），定型后冻结版本快照并可申请**开放授权（收版税）**或**独占保密**技术专利。
+- **弱化采购 · 严格零囤货实时核价下单（JIT）**：
+  - 全面禁止手动买料囤货（`MarketTrade(buy)` 与旧版仓库囤料队列已被内核硬拒绝，仅保留清仓变现自采矿功能）。
+  - 造船、试车、工装改造与战损大修均在确认瞬间由 Rust 权威端点 `POST /api/v2/order.quote`（CLI 对应 `sc-cli order-quote`）按当前实时市场价、特许矿自采抵扣、共享递减补贴池与不可绕过的硬进口禁运逐项核价并生成 `quote_hash`；提交 `StartShipBuild` 时校验 `expected_quote_hash` 锁价防漂移，取消自建订单仅按 45% 已付材料残值折现，绝不退料囤货。
+- **7 大专属组件车间 × 3 级按体量区分最终总装厂（附 10 张专属实景美术）**：
+  - **7 大组件车间** 1:1 对应 7 类部件（推进引擎 / 能源反应堆 / 船壳装甲 / 功能舱室 / 飞控航电 / 热控散热 / 重型武备），均具真实有限日产能与 FIFO 按单排队队列，可在三种产线模式间权衡切换：
+    - `DedicatedFlowLine`（专精流水线）：锁定本类已定型 SKU（上限 `Lv×2`），享受 0% 附加费、-30% 组件工时与 -10% 材料消耗，换线需 `120` 信用 + `15` 日换模期——最适合小船标准化量产。
+    - `FlexibleJobShop`（柔性定制工坊）：零换模承接本类任意定型部件（+8% 装夹、-10% 工时）——最适合中/巨型主力舰一舰一型迭代。
+    - `OemOutsource`（外部 OEM 协作）：大幅压缩车间固定运维、标准件直采绕开车间排队（+26% 溢价），自研独门件仍保持手工小批。
+  - **3 级最终总装厂**按船体尺度隔离泊位与工期：
+    - **小型滑道**（护卫舰/采矿船/货船，8–15 日/艘）：享有最高 -25% 同型量产学习曲线。
+    - **中型干船坞**（驱逐舰/巡洋舰/殖民船，42–95 日/艘）与 **巨构总装坞**（战列舰，165–195 日/艘）：0% 整舰量产折扣，下龙骨即冻结不可变单舰基因 `ShipOriginV2`（序列号、部件版本快照、建造周期），支持自定义舰名与 `CloneBlueprintBlock` 一键派生 `Block II/III` 谱系。
+- **无唯一最优解的 7 角色正交对抗**：
+  - 槽位级硬物理总装（强制 `hull_shell` 船壳、发电/功耗、散热/产热、湿重/承重平衡），覆盖 7 大任务角色（均衡、隐身吸热爆发突袭、脉冲激光猎手、镜面近防护航、陶钢重甲损管、饱和导弹齐射、自动减员远征）与纯整数战斗克制矩阵。
+- **上游矿权、国内企业股权并购与政商博弈**：竞拍外环矿权、组建自营货/采/殖商船队、参股或控股国内独立行业企业享月度分红与 40% 优先直供、应对总督回扣、游说贵族与发行企业扩产债。
+
+---
+
+## 二、统一权威接口与无头 CLI（`sc-cli`）
+
+Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCommand`、`SeatView`、`RoomActor` 与持久化总线：你在 `sc-cli` 中执行的每条命令、推进天数、产线切换或核价下单都会实时通过 WebSocket 同步到已打开的浏览器界面，无需刷新。
+
+常用 `sc-cli` 指令：
 ```bash
-cargo test --workspace -- --nocapture
+# 查看所有合法指令、字段与 JSON 示例（单一权威 Schema）
+./target/release/sc-cli schema --seat corp
+
+# 创建房间并直接以公司席位进入（领主由 AI 托管）
+./target/release/sc-cli room create --role corp --lord-ai --name "工业实测局"
+
+# 查看七大组件车间、三级总装厂与蓝图状态
+./target/release/sc-cli state --section workshops
+
+# 实时物价核价（返回逐项物料/车间排队与 quote_hash）
+./target/release/sc-cli order-quote --blueprint bp_corvette_mk1
+
+# 配置推进车间为专精流水线并锁定指定部件 SKU
+./target/release/sc-cli cmd configure_production_line \
+  workshop_id=propulsion_shop line_mode=dedicated_flow_line \
+  specialized_process=proc_standard 'assigned_component_ids=["comp_gen0_thruster"]'
+
+# 协同附着到已打开的浏览器房间（不踢掉网页玩家）或只读观测
+./target/release/sc-cli room attach <room_id> --role corp
+./target/release/sc-cli watch
 ```
 
-### 2. 启动网页端控制台
+---
+
+## 三、架构与工程不变量
+
+- **纯整数确定性内核**：`crates/sc-core` 全程使用定点数 `Milli(i64)` / `i128` / 基点 `bp` 与有序 `BTreeMap` / `BTreeSet`（零 `f64`、零 `HashMap`），`world.ledger.verify_invariants()` 保障账本严格守恒（`I1–I4`）。
+- **零前端玩法逻辑**：所有物理验算（`/api/v2/component.preview`、`/api/v2/blueprint.preview`）、实时 JIT 核价（`/api/v2/order.quote`）、经济出清、星图 Voronoi 几何与新手教学判定 100% 由 Rust 计算，前端仅做无闪烁 `morphHtml` 视图渲染。
+- **Rust 高频日跳 + Lua 5.4 月结热重载**：每日 tick 零 Lua 跨界；经济/AI 权重与月度叙事事件保留在 `scripts/rules/*.lua` 与 `scripts/events/*.lua`，支持运行期原子热重载。
+- **保留 Classic 单人兼容模式**：原有单人四层工业链、世界包解耦与 10 年无头压测底座完整保留，可在网页大厅一键切换。
+
+### 设计文档索引
+- 工程与 Agent 协作契约：[AGENTS.md](AGENTS.md)
+- 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT × 抗唯一最优解）终稿设计：[docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md](docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md)
+- 领主侧硬核国内企业经济与星际互开市场终稿设计：[docs/design/hardcore-firm-economy/tri-party/06_final_design.md](docs/design/hardcore-firm-economy/tri-party/06_final_design.md)
+- Classic 单人飞船公司系统设计归档：[docs/SHIP_COMPANY_DESIGN.md](docs/SHIP_COMPANY_DESIGN.md)
+
+---
+
+## 四、快速运行与验证
+
+### 1. 运行全工作区测试（含 120 月稳态、24 月零作弊闭环与 SFC 账本守恒）
 ```bash
-cargo run -p sc-server -- --port 8765
+cargo test --workspace
+```
+
+### 2. 编译并启动网页端服务器与无头 CLI
+```bash
+cargo build --release -p sc-server -p sc-cli
+./target/release/sc-server --port 8765
 # 浏览器打开 http://127.0.0.1:8765/
 ```
 
-### 3. 运行 Tauri 2 桌面端（需本机安装 Tauri 2 系统依赖与 `tauri-cli`）
+### 3. 启动 Tauri 2 桌面端（需本机安装 Tauri 2 系统依赖与 `tauri-cli`）
 ```bash
 cd src-tauri
 cargo tauri dev
