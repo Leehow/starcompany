@@ -481,13 +481,40 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
                 let mut staging_days = 0u32;
                 if super::vic3_economy::open_market_partners(world, &polity.id).is_empty() {
                     if let Some(book) = world.markets.domestic.get(&polity.id) {
-                        // Account for materials already queued by earlier shipyard jobs so the
-                        // Admiralty does not overbook domestic smelters past the deadline.
+                        // Account for materials already queued by earlier shipyard jobs AND queued
+                        // active contract lots so the Admiralty does not overbook domestic smelters.
                         let mut existing_due: BTreeMap<String, i128> = BTreeMap::new();
                         if let Some(corp) = world.corps.get(&world.player_corp_id) {
                             for j in &corp.shipyard_jobs {
                                 for (r, q) in &j.materials_due {
                                     *existing_due.entry(r.clone()).or_insert(0) += q.raw() as i128;
+                                }
+                            }
+                            for pc in world.contracts.procurements.values() {
+                                if pc.seller_is_player_corp
+                                    && pc.seller_id == corp.id
+                                    && pc.status == ProcurementStatus::Active
+                                {
+                                    let q_lots = pc
+                                        .lots
+                                        .iter()
+                                        .filter(|l| {
+                                            l.status == DeliveryLotStatus::Queued
+                                                && l.build_job_id.is_none()
+                                        })
+                                        .count() as i128;
+                                    if q_lots > 0 {
+                                        if let Some(bp_ref) = pc
+                                            .blueprint_id
+                                            .as_ref()
+                                            .and_then(|id| corp.blueprints.get(id))
+                                        {
+                                            for (r, q) in &bp_ref.specs.material_bom {
+                                                *existing_due.entry(r.clone()).or_insert(0) +=
+                                                    q.raw() as i128 * q_lots;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1443,6 +1470,75 @@ fn best_procurement_filtered(
             HullClass::Battleship,
         ]
     };
+    let mut existing_due: BTreeMap<String, i128> = BTreeMap::new();
+    if isolated_home {
+        if let Some(corp) = w.corps.get(&w.player_corp_id) {
+            for j in &corp.shipyard_jobs {
+                for (r, q) in &j.materials_due {
+                    *existing_due.entry(r.clone()).or_insert(0) += q.raw() as i128;
+                }
+            }
+            for pc in w.contracts.procurements.values() {
+                if pc.seller_is_player_corp
+                    && pc.seller_id == corp.id
+                    && pc.status == ProcurementStatus::Active
+                {
+                    let q_lots = pc
+                        .lots
+                        .iter()
+                        .filter(|l| {
+                            l.status == DeliveryLotStatus::Queued && l.build_job_id.is_none()
+                        })
+                        .count() as i128;
+                    if q_lots > 0 {
+                        if let Some(bp_ref) = pc
+                            .blueprint_id
+                            .as_ref()
+                            .and_then(|id| corp.blueprints.get(id))
+                        {
+                            for (r, q) in &bp_ref.specs.material_bom {
+                                *existing_due.entry(r.clone()).or_insert(0) +=
+                                    q.raw() as i128 * q_lots;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let urgent = reinforcement_hops(w, p).is_some();
+    let compute_home_buffer = |qty: u32, bom: &BTreeMap<String, Milli>| -> u64 {
+        let mut buffer = if home {
+            if urgent {
+                // Relaxed urgent wartime staging grace: allow 1 month per hull (up to 2 months)
+                // so wartime smelter clearing & berth waves do not cause artificial defaults.
+                super::types::DAYS_PER_MONTH_V2 * u64::from(qty).min(2)
+            } else {
+                super::types::DAYS_PER_MONTH_V2 * u64::from(qty)
+            }
+        } else {
+            0
+        };
+        if isolated_home {
+            let mut stage_months = 1u64;
+            for (res, &req) in bom {
+                let prior_due = existing_due.get(res).copied().unwrap_or(0);
+                let total_req = req.raw() as i128 * qty as i128 + prior_due;
+                let have = super::mobilization::available(w, &p.id, res).raw() as i128;
+                if total_req > have {
+                    let cap = super::corporate_market::domestic_monthly_capacity(w, &p.id, res)
+                        .raw() as i128;
+                    if cap > 0 {
+                        let m = ((total_req - have + cap - 1) / cap) as u64
+                            + if urgent { 1 } else { 0 };
+                        stage_months = stage_months.max(m.min(4));
+                    }
+                }
+            }
+            buffer = buffer.max(stage_months * super::types::DAYS_PER_MONTH_V2);
+        }
+        buffer
+    };
     for &hull in candidates {
         let baseline = compute_frozen_blueprint_specs(hull, 1, 1, 1, 0, "proc_standard");
         let mut spec = RfqSpec {
@@ -1497,33 +1593,11 @@ fn best_procurement_filtered(
         if score <= highest {
             continue;
         }
-        let urgent = reinforcement_hops(w,p).is_some();
         let local_limit = quote.unit_price.mul_bp(10_000 + i64::from(w.charter.corp_tax_bp) / 2);
         spec.price_cap_per_ship = if home && !urgent {
             local_limit.min(Milli(cash.raw() / i64::from(spec.quantity)))
         } else { quote.unit_price };
-        let mut buffer = if home && !urgent {
-            super::types::DAYS_PER_MONTH_V2 * u64::from(spec.quantity)
-        } else {
-            0
-        };
-        if isolated_home {
-            let mut stage_months = if urgent { 0u64 } else { 1u64 };
-            for (res, &req) in &quote.specs.material_bom {
-                let total_req = req.raw() as i128 * spec.quantity as i128;
-                let have = super::mobilization::available(w, &p.id, res).raw() as i128;
-                if total_req > have {
-                    let cap = super::corporate_market::domestic_monthly_capacity(w, &p.id, res)
-                        .raw() as i128;
-                    if cap > 0 {
-                        let m = ((total_req - have + cap - 1) / cap) as u64;
-                        let cap_m = if urgent { 2 } else { 4 };
-                        stage_months = stage_months.max(m.min(cap_m));
-                    }
-                }
-            }
-            buffer = buffer.max(stage_months * super::types::DAYS_PER_MONTH_V2);
-        }
+        let buffer = compute_home_buffer(spec.quantity, &quote.specs.material_bom);
         spec.deadline_day = w.clock.day + (days * spec.quantity + 4) as u64 + buffer;
         highest = score;
         best = Some(spec);
@@ -1539,9 +1613,16 @@ fn best_procurement_filtered(
         let score=mission_value(w,p,&s,d.price,hops,d.lead_days+4);
         if score<=highest {continue}
         highest=score;
+        let demo_bom = w
+            .corps
+            .get(&w.player_corp_id)
+            .and_then(|c| c.blueprints.get(&d.blueprint_id))
+            .map(|bp| &bp.specs.material_bom)
+            .unwrap_or(&s.material_bom);
+        let buffer = compute_home_buffer(1, demo_bom);
         best=Some(RfqSpec{hull_class:d.hull,quantity:1,min_armor_milli:d.armor_milli,
           min_firepower_milli:d.firepower_milli,min_delta_v_milli:need,max_crew_nominal:d.crew,
-          deadline_day:w.clock.day+d.lead_days as u64+4,price_cap_per_ship:d.price});
+          deadline_day:w.clock.day+d.lead_days as u64+4+buffer,price_cap_per_ship:d.price});
     }
     best
 }

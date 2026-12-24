@@ -902,7 +902,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       detailHtml = `
         <div class="v2-settle-detail">
           <div class="v2-row" style="gap:5px">
-            <span class="v2-pill v2-pill-good v2-mono">👑 领主开销 ${fmt(q.feudal_lord_cost, 0)} Cr（贵族自付宣称+开垦+首批运费，首都世家先向真实买方变现）</span>
+            <span class="v2-pill v2-pill-good v2-mono">👑 领主开销 ${fmt(q.feudal_lord_cost, 0)} Cr（必触发举家搬迁、变卖首都资产自付拓荒运费，首都星同步涌现新候补贵族）</span>
           </div>
           <div class="v2-row" style="gap:5px">
             <span class="v2-pill v2-pill-gold v2-mono">税效 ${feudalEffPct}%（最高）</span>

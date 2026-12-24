@@ -123,7 +123,7 @@ fn apply_capital_asset_liquidation(
     let (shares_sold, shares_remaining, shares_proceeds) =
         super::exchange::apply_sell_family_shares(world, polity_id, seller_id, &plan.share_fills)?;
     let (parcels_sold_bp, parcels_proceeds) =
-        super::dynasty::apply_sell_family_parcels(world, seller_id, &plan.parcel_fills)?;
+        super::dynasty::apply_sell_family_parcels(world, polity_id, seller_id, &plan.parcel_fills)?;
     let (tax_right_sold, tax_right_proceeds) = super::exchange::apply_sell_family_tax_right(
         world,
         polity_id,
@@ -1612,6 +1612,11 @@ pub fn enfeoff_noble(
         world.ledger.exchange.families.remove(&house_id);
         world.ledger.dynasties.displaced.remove(&house_id);
     }
+    let spawned_candidate = if polity_id == world.player_polity_id {
+        super::dynasty::spawn_capital_candidate_noble(world, polity_id)?
+    } else {
+        None
+    };
     world.governance.houses.insert(
         house_id.clone(),
         NobleHouse {
@@ -1677,8 +1682,14 @@ pub fn enfeoff_noble(
         format!("携 {spawned_ships} 艘私军主力舰进驻")
     };
 
+    let cand_note = if let Some((_, ref cname, cseed)) = spawned_candidate {
+        format!("；首都星新涌现候补贵族「{cname}」(起家资本 {})", fmt_milli(cseed))
+    } else {
+        String::new()
+    };
+
     Ok(format!(
-        "已将星球 {planet_id} 分封给 {house_name} ({house_id})，贡税率 {}%，赐金 {}{liq_note}{freight_note}（贵族{fleet_note}并强化星堡防线）",
+        "已将星球 {planet_id} 分封给 {house_name} ({house_id})，贡税率 {}%，赐金 {}{liq_note}{freight_note}（贵族举家搬迁、{fleet_note}并强化星堡防线）{cand_note}",
         due_bp / 100,
         fmt_milli(seed_grant)
     ))
@@ -2276,7 +2287,6 @@ pub fn settle_system(
                     )?;
                 }
             }
-
             // Noble House MUST pay FULL claim + reclamation + initial settler freight (`NobleHouse -> Households`)!
             world.ledger.transfer(
                 house_acc,
@@ -2287,6 +2297,15 @@ pub fn settle_system(
                 ),
                 None,
             )?;
+
+            // Whenever a noble receives its first planet in the player polity, a new candidate
+            // noble family immediately emerges on the capital planet from real household surplus
+            // (settled after startup payment so circulating colonization/freight cash is reflected).
+            let spawned_candidate = if polity_id == world.player_polity_id {
+                super::dynasty::spawn_capital_candidate_noble(world, polity_id)?
+            } else {
+                None
+            };
 
             settle_and_close_local_admin(
                 world,
@@ -2403,8 +2422,13 @@ pub fn settle_system(
             } else {
                 format!("携 {spawned} 艘私军舰队")
             };
+            let cand_note = if let Some((_, ref cname, cseed)) = spawned_candidate {
+                format!("；首都星新涌现候补贵族「{cname}」(起家资本 {})", fmt_milli(cseed))
+            } else {
+                String::new()
+            };
             Ok(format!(
-                "已将 {sys_name}·{target_pname} 分封给「{resolved_hname}」({resolved_hid}) 自费拓荒（皇室耗资 0 信用，贵族足额自付宣称 {} + 开垦 {} + 首批运费 {} = {} 信用{liq_note}，6 月建城，贡税率 {}%，{fleet_note}并筑造双倍要塞星堡；封地完全自治不可干预）",
+                "已将 {sys_name}·{target_pname} 分封给「{resolved_hname}」({resolved_hid}) 举家搬迁自费拓荒（皇室耗资 0 信用，贵族变卖首都资产并足额自付宣称 {} + 开垦 {} + 首批运费 {} = {} 信用{liq_note}，6 月建城，贡税率 {}%，{fleet_note}并筑造双倍要塞星堡；封地完全自治不可干预）{cand_note}",
                 claim_cost.raw() / 1000,
                 reclamation_cost.raw() / 1000,
                 freight_cost.raw() / 1000,
@@ -5343,13 +5367,29 @@ mod tests {
         assert_eq!(expected_startup, Milli::from_int(650));
         let hh_cash_after = w.ledger.balance(&AccountId::Households(pid.clone()));
         let seller_cash_after = w.ledger.balance(&AccountId::NobleHouse(seller_id.clone()));
+        // A brand-new candidate noble family MUST immediately emerge on the capital planet to replace the departing family!
+        let new_cand_id = w
+            .ledger
+            .exchange
+            .families
+            .keys()
+            .find(|id| *id != &buyer_fam_id && *id != &seller_id)
+            .cloned()
+            .expect("granting a noble its first planet must simultaneously spawn a new candidate noble on the capital planet");
+        let new_cand_cash = w.ledger.balance(&AccountId::NobleHouse(new_cand_id.clone()));
+        assert!(
+            new_cand_cash >= Milli::from_int(1_000),
+            "newly spawned capital candidate noble should receive real surplus capital: {}",
+            new_cand_cash.to_f64()
+        );
         assert_eq!(
             (seller_cash_after - seller_cash_before)
                 + (buyer_cash_after - buyer_cash_before)
                 + (legacy_house_cash_after - legacy_house_cash_before)
+                + new_cand_cash
                 + (hh_cash_after - hh_cash_before),
             Milli::ZERO,
-            "all cash flows across seller, real buyers, and households must be strictly zero-sum"
+            "all cash flows across seller, real buyers, new capital candidate noble, and households must be strictly zero-sum"
         );
         assert!(buyer_spent.raw() > 0);
 
@@ -5458,11 +5498,21 @@ mod tests {
             "relocation must snapshot influence rather than cliff-dropping on Day 0"
         );
         assert!(
-            w.ledger.exchange.families.is_empty(),
-            "all starter capital families migrated out, creating space for new capital nobility"
+            !w.ledger.exchange.families.contains_key(&legacy_fam)
+                && !w.ledger.exchange.families.contains_key(&migrating_fam),
+            "both enfeoffed starter families must have relocated out of the capital court"
         );
+        assert_eq!(
+            w.ledger.exchange.families.len(),
+            2,
+            "granting each noble its first planet must simultaneously spawn a fresh candidate noble on the capital planet"
+        );
+        let new_fam_id = w.ledger.exchange.families.keys().next().unwrap().clone();
+        let new_fam_init_inf = super::super::dynasty::influence_bp(&w, &new_fam_id);
+        assert!(w.ledger.balance(&AccountId::NobleHouse(new_fam_id.clone())) >= Milli::from_int(1_000));
+        assert!(new_fam_init_inf > 0);
 
-        // Advance 24 months: influence of distant house decays gradually, AND new emerging nobility rises in capital!
+        // Advance 24 months: influence of distant house decays gradually, AND new emerging candidate noble grows in capital!
         let mut samples = vec![immediately_after];
         for m in 1..=24u32 {
             w.clock.day = u64::from(m) * 30;
@@ -5477,12 +5527,9 @@ mod tests {
             "far-from-capital influence must decay gradually over months: {samples:?}"
         );
         assert!(
-            !w.ledger.exchange.families.is_empty(),
-            "new emerging capital nobility must rise legitimately to replenish capital court"
+            super::super::dynasty::influence_bp(&w, &new_fam_id) >= new_fam_init_inf,
+            "new capital candidate noble influence should grow or hold organically"
         );
-        let new_fam_id = w.ledger.exchange.families.keys().next().unwrap().clone();
-        assert!(w.ledger.balance(&AccountId::NobleHouse(new_fam_id.clone())) >= Milli::from_int(1_000));
-        assert!(super::super::dynasty::influence_bp(&w, &new_fam_id) > 0);
         // Existing legacy tribute agreement (2500bp) must remain completely intact!
         assert_eq!(
             w.governance.planets[&near_pl].governance,
@@ -6381,6 +6428,210 @@ mod tests {
             .filter(|s| s.owner == OwnerId::NobleHouse(fam_id.clone()))
             .all(|s| s.location == LocationId::System(sys_b.clone())));
         assert!(hh_before != w.ledger.balance(&AccountId::Households(pid)));
+        assert_eq!(w.ledger.balance(&AccountId::External), ext0);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn first_planet_grant_always_relocates_liquidates_via_public_fallback_and_spawns_capital_candidate() {
+        let mut w = crate::v2::engine::new_world_v2(
+            "first_planet_mig".into(),
+            &GalaxySpec {
+                map_seed: "test827aa7".into(),
+                system_count: 30,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "星穹帝国".into(),
+            "轨道船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let cap_pl = w.polities[&pid].capital_planet_id.clone();
+        let ext0 = w.ledger.balance(&AccountId::External);
+
+        // Prepare one existing fief (`fief_pl`) so the migrating capital family can hold a parcel on it,
+        // and drain all other noble families so ONLY domestic Households public surplus can buy the parcel!
+        let mut fams: Vec<String> = w.ledger.exchange.families.keys().cloned().collect();
+        fams.sort();
+        let mover_id = fams[0].clone();
+        let other_fam_id = fams[1].clone();
+
+        let extra: Vec<(String, String)> = w
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| p.id != cap_pl && p.habitable && p.owner_polity.is_none())
+            .map(|p| (p.system_id.clone(), p.id.clone()))
+            .take(3)
+            .collect();
+        let (fief_sys, fief_pl) = extra[0].clone();
+        let (col_sys, _col_pl) = extra[1].clone();
+        let (op_sys, op_pl) = extra[2].clone();
+
+        for (sid, plid) in [(&fief_sys, &fief_pl), (&op_sys, &op_pl)] {
+            w.galaxy.systems.get_mut(sid).unwrap().owner_polity = Some(pid.clone());
+            let pl = w.galaxy.planets.get_mut(plid).unwrap();
+            pl.owner_polity = Some(pid.clone());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 900;
+            crate::v2::planetary::init_new_colony_development(pl);
+        }
+        // Connect col_sys to cap_sys and survey it so settle_system can colonize it.
+        if !w.galaxy.systems[&cap_sys].neighbors.contains(&col_sys) {
+            w.galaxy.systems.get_mut(&cap_sys).unwrap().neighbors.push(col_sys.clone());
+            w.galaxy.systems.get_mut(&col_sys).unwrap().neighbors.push(cap_sys.clone());
+        }
+        w.galaxy.systems.get_mut(&col_sys).unwrap().surveyed_by.insert(pid.clone());
+
+        // Set up an existing landlord on fief_pl with 0 spare cash, give mover_id a 2000bp parcel on fief_pl,
+        // and drain other_fam_id to 0 cash so parcel liquidation MUST route through real Households surplus.
+        let old_house = w.ids.alloc("house");
+        w.governance.houses.insert(
+            old_house.clone(),
+            NobleHouse {
+                id: old_house.clone(),
+                polity_id: pid.clone(),
+                name: "守成旧族".into(),
+                crest_color: "#0f766e".into(),
+                planet_id: fief_pl.clone(),
+                head_name: "初代家督·守成旧族".into(),
+                generation: 0,
+                handovers_completed: 0,
+                next_handover_month: 30,
+                loyalty_bp: 9_200,
+                stance: HouseStance::Loyal,
+                defiant_months: 0,
+                appease_count: 0,
+                honors_bp: 0,
+                tax_arrears: Milli::ZERO,
+                last_monthly_retention: Milli::ZERO,
+                fleet_id: None,
+            },
+        );
+        w.governance.planets.insert(
+            fief_pl.clone(),
+            PlanetGovRecord {
+                planet_id: fief_pl.clone(),
+                governance: PlanetGovernance::FeudalFief {
+                    house_id: old_house.clone(),
+                    due_bp: 3_000,
+                },
+                cached_hops: 1,
+                effective_hops: 1,
+                blockade_hysteresis_months: 0,
+                turnover_penalty_months: 0,
+                kickback_refused_months: 0,
+                last_tax_gross: Milli::ZERO,
+                last_tax_remitted: Milli::ZERO,
+                last_admin_cost: Milli::ZERO,
+            },
+        );
+        w.ledger.land.insert(
+            fief_pl.clone(),
+            super::super::land::Rent {
+                urban: Milli::from_int(50),
+                farm: Milli::from_int(10),
+                value: Milli::from_int(2_000),
+                month: Some(0),
+            },
+        );
+        super::super::dynasty::buy_parcel(&mut w, &fief_pl, &mover_id, 2_000).unwrap();
+        let other_bal = w.ledger.balance(&AccountId::NobleHouse(other_fam_id.clone()));
+        if other_bal.raw() > 0 {
+            w.ledger
+                .transfer(
+                    AccountId::NobleHouse(other_fam_id.clone()),
+                    AccountId::Households(pid.clone()),
+                    other_bal,
+                    "drain_other_fam",
+                    None,
+                )
+                .unwrap();
+        }
+        let old_bal = w.ledger.balance(&AccountId::NobleHouse(old_house.clone()));
+        if old_bal.raw() > 0 {
+            w.ledger
+                .transfer(
+                    AccountId::NobleHouse(old_house.clone()),
+                    AccountId::Households(pid.clone()),
+                    old_bal,
+                    "drain_old_house",
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 1. Granting first planet via settle_system("feudal_fief") liquidates mover_id's parcel via public Households
+        //    AND immediately spawns a brand-new candidate noble on the capital planet!
+        let fams_before: BTreeSet<String> = w.ledger.exchange.families.keys().cloned().collect();
+        let msg1 = settle_system(
+            &mut w,
+            &pid,
+            &col_sys,
+            "feudal_fief",
+            None,
+            None,
+            None,
+            Some(&mover_id),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(msg1.contains("举家搬迁") && msg1.contains("新涌现候补贵族"), "{msg1}");
+        assert!(!w.ledger.exchange.families.contains_key(&mover_id));
+        assert_eq!(
+            w.ledger
+                .dynasties
+                .parcels
+                .get(&fief_pl)
+                .and_then(|m| m.get(&mover_id))
+                .copied()
+                .unwrap_or(0),
+            0,
+            "mover_id's parcel must be liquidated via public fallback buyer"
+        );
+        assert_eq!(
+            w.ledger
+                .dynasties
+                .parcels
+                .get(&fief_pl)
+                .and_then(|m| m.get("public"))
+                .copied()
+                .unwrap_or(0),
+            2_000
+        );
+        let spawned1: Vec<String> = w
+            .ledger
+            .exchange
+            .families
+            .keys()
+            .filter(|id| !fams_before.contains(*id))
+            .cloned()
+            .collect();
+        assert_eq!(spawned1.len(), 1, "exactly one new capital candidate noble must spawn");
+        assert!(w.ledger.balance(&AccountId::NobleHouse(spawned1[0].clone())) >= Milli::from_int(1_000));
+
+        // 2. Granting first operational planet via enfeoff_noble ALSO relocates family + immediately spawns another capital candidate noble!
+        let fams_before2: BTreeSet<String> = w.ledger.exchange.families.keys().cloned().collect();
+        let cand_name = w.ledger.exchange.families[&spawned1[0]].clone();
+        let msg2 = enfeoff_noble(&mut w, &pid, &op_pl, cand_name, 3_000, Milli::from_int(500)).unwrap();
+        assert!(msg2.contains("举家搬迁") && msg2.contains("新涌现候补贵族"), "{msg2}");
+        assert!(!w.ledger.exchange.families.contains_key(&spawned1[0]));
+        assert_eq!(w.governance.houses[&spawned1[0]].planet_id, op_pl);
+        let spawned2: Vec<String> = w
+            .ledger
+            .exchange
+            .families
+            .keys()
+            .filter(|id| !fams_before2.contains(*id))
+            .cloned()
+            .collect();
+        assert_eq!(spawned2.len(), 1, "enfeoff_noble must also spawn a fresh capital candidate noble");
         assert_eq!(w.ledger.balance(&AccountId::External), ext0);
         w.ledger.verify_invariants().unwrap();
     }

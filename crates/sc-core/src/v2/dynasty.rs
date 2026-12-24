@@ -297,6 +297,24 @@ pub(crate) fn plan_sell_family_parcels(
             fills.push((planet.clone(), bid, max_bp, price, is_landlord));
             rem -= max_bp;
         }
+        // Fallback real domestic public buyer (`Households` within `banking::surplus`)
+        // so migrating families can liquidate remaining capital/origin parcels for colonization
+        // without fabricating cash.
+        if rem > 0 {
+            let hh_acc = AccountId::Households(polity_id.to_string());
+            let prior = spent.get(&hh_acc).copied().unwrap_or(Milli::ZERO);
+            let avail = (banking::surplus(w, polity_id) - prior).max(Milli::ZERO);
+            let max_bp = ((i128::from(avail.raw()) * 10_000) / i128::from(land_val.raw()))
+                .min(i128::from(rem)) as u16;
+            if max_bp > 0 {
+                let price = land_val.mul_bp_floor(i64::from(max_bp));
+                if price.raw() > 0 && price <= avail {
+                    *spent.entry(hh_acc).or_default() += price;
+                    fills.push((planet.clone(), "public".to_string(), max_bp, price, false));
+                    rem -= max_bp;
+                }
+            }
+        }
         remaining_bp += u32::from(rem);
     }
 
@@ -305,6 +323,7 @@ pub(crate) fn plan_sell_family_parcels(
 
 pub(crate) fn apply_sell_family_parcels(
     w: &mut WorldV2,
+    polity_id: &str,
     seller_id: &str,
     fills: &[(String, String, u16, Milli, bool)],
 ) -> Result<(u32, Milli), CoreError> {
@@ -319,8 +338,13 @@ pub(crate) fn apply_sell_family_parcels(
         if *bp == 0 || price.raw() <= 0 {
             continue;
         }
+        let from_acc = if buyer == "public" {
+            AccountId::Households(polity_id.to_string())
+        } else {
+            AccountId::NobleHouse(buyer.clone())
+        };
         postings.push(Posting {
-            from: AccountId::NobleHouse(buyer.clone()),
+            from: from_acc,
             to: seller_acc.clone(),
             amount: *price,
             reason: format!("迁徙家族出售封地地块 ({planet})"),
@@ -350,6 +374,94 @@ pub(crate) fn apply_sell_family_parcels(
     }
     w.ledger.dynasties.parcels.retain(|_, h| !h.is_empty());
     Ok((sold_bp, proceeds))
+}
+
+const CANDIDATE_NOBLE_NAMES: &[&str] = &[
+    "玄松家族",
+    "清衡家族",
+    "赤枫家族",
+    "霜华家族",
+    "北溟家族",
+    "丹丘家族",
+    "玉衡家族",
+    "青梧家族",
+    "南山家族",
+    "景阳家族",
+    "兰亭家族",
+    "星澜家族",
+    "望舒家族",
+    "紫微家族",
+    "墨渊家族",
+    "临川家族",
+];
+
+/// Immediately emerge a new unlanded candidate noble family on the capital planet whenever
+/// a noble leaves the capital to receive its first fief/colony. Strictly funded from real
+/// `Households` surplus (zero money creation, preserving household living reserve).
+pub(crate) fn spawn_capital_candidate_noble(
+    w: &mut WorldV2,
+    polity_id: &str,
+) -> Result<Option<(String, String, Milli)>, CoreError> {
+    if polity_id != w.player_polity_id {
+        return Ok(None);
+    }
+    if w.ledger.exchange.families.len() >= MAX_CAPITAL_FAMILIES {
+        return Ok(None);
+    }
+    let used_names: BTreeSet<&str> = w
+        .ledger
+        .exchange
+        .families
+        .values()
+        .map(String::as_str)
+        .chain(
+            w.governance
+                .houses
+                .values()
+                .filter(|h| h.polity_id == polity_id)
+                .map(|h| h.name.as_str()),
+        )
+        .collect();
+    let seq_idx = w.ledger.exchange.families.len()
+        + w.governance
+            .houses
+            .values()
+            .filter(|h| h.polity_id == polity_id)
+            .count()
+        + 1;
+    let name = CANDIDATE_NOBLE_NAMES
+        .iter()
+        .copied()
+        .find(|n| !used_names.contains(*n))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("首都新晋家族·{seq_idx}"));
+
+    let surplus = banking::surplus(w, polity_id);
+    let seed = if surplus >= Milli::from_int(1_000) {
+        surplus
+            .mul_bp_floor(1_000)
+            .max(Milli::from_int(1_500))
+            .min(surplus)
+            .min(Milli::from_int(2_500))
+    } else {
+        surplus.min(Milli::from_int(1_000))
+    };
+
+    let id = w.ids.alloc("family");
+    if seed.raw() > 0 {
+        w.ledger.transfer(
+            AccountId::Households(polity_id.to_string()),
+            AccountId::NobleHouse(id.clone()),
+            seed,
+            format!("首都新晋候补贵族「{name}」自居民盈余分账立户"),
+            None,
+        )?;
+    }
+    w.ledger.exchange.families.insert(id.clone(), name.clone());
+    let target = target_influence_bp(w, &id);
+    let init_inf = (target / 2).clamp(800, target.max(800));
+    w.ledger.dynasties.influence_bp.insert(id.clone(), init_inf);
+    Ok(Some((id, name, seed)))
 }
 pub fn rank(w: &WorldV2, id: &str) -> String {
     if !family(w, id) {
