@@ -481,16 +481,19 @@ fn render_map(out: &mut String, view: &Value) {
                     )
                 })
                 .unwrap_or_default();
+            // --- [gov-charter-dev] ---
             let settle_str = sy
                 .get("settle_quote")
                 .filter(|v| !v.is_null() && b(v, "/can_settle"))
                 .map(|sq| {
                     format!(
-                        " settle=[direct={:.0}Cr({}) gov={}..{} feudal=0Cr({})]",
+                        " settle=[direct={:.0}Cr({}) gov={}..{} feudal_charter=+{:.0}Cr(phys={:.0}Cr,{})]",
                         f(sq, "/direct_total_cost"),
                         fmt_bp(i(sq, "/direct_eff_bp")),
                         fmt_bp(i(sq, "/gov_min_eff_bp")),
                         fmt_bp(i(sq, "/gov_max_eff_bp")),
+                        f(sq, "/feudal_charter_fee_to_lord"),
+                        f(sq, "/feudal_noble_physical_cost"),
                         fmt_bp(i(sq, "/feudal_eff_bp")),
                     )
                 })
@@ -546,8 +549,34 @@ fn render_planets(out: &mut String, view: &Value) {
                     .collect()
             })
             .unwrap_or_default();
+        // --- [gov-charter-dev] ---
+        let charter_preview_str = {
+            let enf_fee = f(p, "/enfeoff_charter_fee_to_lord");
+            if enf_fee > 0.0 {
+                format!(" enfeoff_charter=+{enf_fee:.0}Cr")
+            } else {
+                String::new()
+            }
+        };
+        let dr_dev_str = if s(p, "/governance_mode") == "direct_rule" {
+            let dev_eff = i(p, "/direct_rule_dev_eff_bp");
+            let lag_m = i(p, "/direct_rule_approval_lag_months");
+            let fr_bp = i(p, "/direct_rule_build_freight_bp");
+            if dev_eff > 0 && (lag_m > 0 || fr_bp > 0 || dev_eff < 10_000) {
+                format!(
+                    " dev_eff={} build_freight=+{} lag=+{}m",
+                    fmt_bp(dev_eff),
+                    fmt_bp(fr_bp),
+                    lag_m
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  {} ({}) sys={} stage={} gov={} manageable={}{} eff={} admin_est={:.1}Cr | wage={:.1}Cr/100w\n    endowment: min_rem={:.0}/{:.0}(g={}) gas_rem={:.0}/{:.0}(g={}) en_cap={:.0} food_cap={:.0}\n    local_policy: barrier={} pref={} anti_takeover={} focus_rebate={}\n    city_tax_rate={} spend={:.1}Cr -> city_tax={:.1}Cr/m | corp_tax_total={:.1}Cr/m | gdp={:.1}Cr/m | pop={} stability={}\n    civic=[{}] civic_queue={} ai_note=\"{}\"\n",
+            "  {} ({}) sys={} stage={} gov={} manageable={}{}{} eff={}{} admin_est={:.1}Cr | wage={:.1}Cr/100w\n    endowment: min_rem={:.0}/{:.0}(g={}) gas_rem={:.0}/{:.0}(g={}) en_cap={:.0} food_cap={:.0}\n    local_policy: barrier={} pref={} anti_takeover={} focus_rebate={}\n    city_tax_rate={} spend={:.1}Cr -> city_tax={:.1}Cr/m | corp_tax_total={:.1}Cr/m | gdp={:.1}Cr/m | pop={} stability={}\n    civic=[{}] civic_queue={} ai_note=\"{}\"\n",
             s(p, "/id"),
             s(p, "/name"),
             s(p, "/system_id"),
@@ -555,7 +584,9 @@ fn render_planets(out: &mut String, view: &Value) {
             s(p, "/governance_mode"),
             if can_manage { "yes" } else { "no(delegated)" },
             local_tr_str,
+            charter_preview_str,
             fmt_bp(i(p, "/direct_rule_eff_bp")),
+            dr_dev_str,
             f(p, "/direct_rule_admin_est"),
             f(p, "/local_wage_milli"),
             (f(p, "/endowment/mineral_recoverable") - f(p, "/endowment/mineral_extracted")).max(0.0),

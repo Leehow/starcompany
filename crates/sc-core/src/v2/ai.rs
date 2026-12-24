@@ -2484,8 +2484,11 @@ fn plan_polity_month(
             } else {
                 Milli::from_int(150)
             };
-            let required_startup = claim_cost
-                + Milli::from_int(super::types::PLANET_RECLAMATION_COST_TRADE)
+            // --- [gov-charter-dev] ---
+            let required_startup = super::governance::compute_feudal_charter_fee(
+                claim_cost,
+                super::governance::DEFAULT_NEW_FIEF_DUE_BP,
+            ) + Milli::from_int(super::types::PLANET_RECLAMATION_COST_TRADE)
                 + super::planetary::initial_colony_freight_cost(hops);
             let best_family = world
                 .ledger

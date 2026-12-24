@@ -3897,7 +3897,8 @@ impl SeatCommand {
                   f("extra_funding", "number", false, "额外追加探索经费 (提升速度)"),
               ],
               r#"{"type":"survey_system","system_id":"sys_1","budget_tier":"expedited","extra_funding":40}"#),
-            c("settle_system", "lord", "map", "探索完毕后决定星系开拓体制：直辖 / 委派总督 / 分封贵族（领主0支出，贵族自付宣称+开垦+首批运费并自带私军，直辖与总督由国库出资且可改制）",
+            // --- [gov-charter-dev] ---
+            c("settle_system", "lord", "map", "探索完毕后决定星系开拓体制：直辖 / 委派总督 / 分封贵族（贵族向领主国库实缴与贡税率反向挂钩的主权让渡册封金并另付开垦+首批运费、自带私军，直辖与总督由国库出资且可改制）",
               vec![
                   f("system_id", "string", true, "已探明星系 ID"),
                   f("mode", "enum(direct_rule|appointed_gov|feudal_fief)", true, "开拓治理体制"),
@@ -4012,7 +4013,8 @@ impl SeatCommand {
               r#"{"type":"set_planet_routing","planet_id":"pl_0","depot_system_id":"sys_0","store_depot_bp":2000,"sell_domestic_bp":6000,"export_intl_bp":2000}"#),
 
             // --- Lord: Court, Enfeoffment & Governors ---
-            c("enfeoff_noble", "lord", "court", "将非首都星球分封给世袭贵族（92%税效+贵族AI自主种田，首都家族迁封自动按真实买方变现首都资产并实付运费）",
+            // --- [gov-charter-dev] ---
+            c("enfeoff_noble", "lord", "court", "将非首都星球分封给世袭贵族（贵族按已建城区规模与贡税率向国库实缴主权让渡册封金，92%税效+统一DevelopmentPlanner自主扩区，首都家族迁封自动变现首都资产并实付运费）",
               vec![
                   f("planet_id", "string", true, "目标星球 ID"),
                   f("house_name", "string", true, "新册封贵族氏族名"),

@@ -38,6 +38,26 @@ const CREST_COLORS: &[&str] = &[
 /// tax + rent + concession splitting. Existing/legacy fiefs retain their original `due_bp`.
 pub const DEFAULT_NEW_FIEF_DUE_BP: u16 = 3_000;
 
+/// Upfront sovereign charter / investiture fee paid `AccountId::NobleHouse -> AccountId::Polity`
+/// when colonizing a frontier planet under `settle_system(..., "feudal_fief", ...)`.
+/// Inversely coupled to `due_bp`: lower ongoing tribute = higher immediate sovereignty buy-out!
+/// At default `3000 bp` + `150 Cr` claim = `550 Cr` to Crown (`Polity`).
+pub fn compute_feudal_charter_fee(claim_cost: Milli, due_bp: u16) -> Milli {
+    claim_cost
+        + Milli::from_int(400).mul_bp_floor(
+            ((6_500i64 - (due_bp as i64)).clamp(0, 5_000) * 10_000 / 3_500) as i64,
+        )
+}
+
+/// Upfront sovereign charter / investiture fee paid `AccountId::NobleHouse -> AccountId::Polity`
+/// when handing an already-operational planet to a hereditary `NobleHouse` (`enfeoff_noble`).
+/// `base = 300 + 45 * district_count` Cr scaled by `(7_000 - due_bp) / 4_000`.
+pub fn compute_operational_fief_charter_fee(district_count: u32, due_bp: u16) -> Milli {
+    let base = Milli::from_int(300 + 45 * i64::from(district_count));
+    let scale_bp = ((7_000i64 - i64::from(due_bp)).clamp(0, 5_500) * 10_000) / 4_000;
+    base.mul_bp_floor(scale_bp)
+}
+
 /// Summary of real-buyer capital-side asset liquidation performed when a family migrates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssetLiquidationReport {
@@ -1461,7 +1481,7 @@ pub fn enfeoff_noble(
     if planet_id == cap_pl {
         return Err(CoreError::InvalidAction("帝国首都星不可分封给世袭贵族".into()));
     }
-    let planet_sys_id = {
+    let (planet_sys_id, district_count) = {
         let planet = world
             .galaxy
             .planets
@@ -1474,7 +1494,8 @@ pub fn enfeoff_noble(
                 "仅可将已建成运营的己方星球分封给贵族".into(),
             ));
         }
-        planet.system_id.clone()
+        let d_cnt: u32 = planet.dev.districts.values().map(|&c| u32::from(c)).sum();
+        (planet.system_id.clone(), d_cnt)
     };
 
     if let Some(rec) = world.governance.planets.get(planet_id) {
@@ -1522,8 +1543,10 @@ pub fn enfeoff_noble(
         None
     };
     let house_id = legacy.clone().unwrap_or_else(|| world.ids.alloc("house"));
+    let charter_fee = compute_operational_fief_charter_fee(district_count, due_bp);
 
-    // Validate Crown seed grant and migrating capital family freight atomically BEFORE any state mutation!
+    // Validate Crown seed grant, operational fief charter fee, and migrating capital family freight
+    // atomically BEFORE any state mutation!
     if seed_grant.raw() > 0 {
         let pol_bal = world.ledger.balance(&AccountId::Polity(polity_id.to_string()));
         if pol_bal < seed_grant {
@@ -1540,20 +1563,30 @@ pub fn enfeoff_noble(
     } else {
         Milli::ZERO
     };
+    let required_noble_outflow = charter_fee + migration_freight;
     let liq_plan = if legacy.is_some() {
         let plan = plan_capital_asset_liquidation(world, polity_id, &house_id, planet_id);
         let cur_bal = world.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
-        if cur_bal + seed_grant + plan.total_proceeds < migration_freight {
+        if cur_bal + seed_grant + plan.total_proceeds < required_noble_outflow {
             return Err(CoreError::InvalidAction(format!(
-                "首都家族变现资产({})与资金({})及赐金({})仍不足以支付首批迁徙运费({})",
+                "首都家族变现资产({})与资金({})及赐金({})仍不足以缴清主权册封金({})与首批迁徙运费({})",
                 fmt_milli(plan.total_proceeds),
                 fmt_milli(cur_bal),
                 fmt_milli(seed_grant),
+                fmt_milli(charter_fee),
                 fmt_milli(migration_freight)
             )));
         }
         Some(plan)
     } else {
+        let cur_bal = world.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
+        let hh_bal = world.ledger.balance(&AccountId::Households(polity_id.to_string()));
+        if cur_bal + hh_bal < charter_fee {
+            return Err(CoreError::InvalidAction(format!(
+                "民间世家资产不足以为新册封贵族「{house_name}」筹足主权让渡册封金({})",
+                fmt_milli(charter_fee)
+            )));
+        }
         None
     };
 
@@ -1563,6 +1596,19 @@ pub fn enfeoff_noble(
     let liq_report = if let Some(ref plan) = liq_plan {
         apply_capital_asset_liquidation(world, polity_id, &house_id, plan)?
     } else {
+        if charter_fee.raw() > 0 {
+            let cur_bal = world.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
+            let need_gentry = (charter_fee - cur_bal).max(Milli::ZERO);
+            if need_gentry.raw() > 0 {
+                world.ledger.transfer(
+                    AccountId::Households(polity_id.to_string()),
+                    AccountId::NobleHouse(house_id.clone()),
+                    need_gentry,
+                    format!("新册封贵族 {house_name} 自地方世家分出受封买断本金"),
+                    None,
+                )?;
+            }
+        }
         AssetLiquidationReport::default()
     };
 
@@ -1584,6 +1630,18 @@ pub fn enfeoff_noble(
         )?;
         if let Some(p) = world.polities.get_mut(polity_id) {
             p.last_monthly_expense += seed_grant;
+        }
+    }
+    if charter_fee.raw() > 0 {
+        world.ledger.transfer(
+            AccountId::NobleHouse(house_id.clone()),
+            AccountId::Polity(polity_id.to_string()),
+            charter_fee,
+            format!("贵族 {house_name} 受封主权让渡册封金 ({planet_id}, 贡税率{}%)", due_bp / 100),
+            None,
+        )?;
+        if let Some(p) = world.polities.get_mut(polity_id) {
+            p.last_monthly_tax_revenue += charter_fee;
         }
     }
     if migration_freight.raw() > 0 {
@@ -1689,8 +1747,9 @@ pub fn enfeoff_noble(
     };
 
     Ok(format!(
-        "已将星球 {planet_id} 分封给 {house_name} ({house_id})，贡税率 {}%，赐金 {}{liq_note}{freight_note}（贵族举家搬迁、{fleet_note}并强化星堡防线）{cand_note}",
+        "已将星球 {planet_id} 分封给 {house_name} ({house_id})，贡税率 {}%，国库立收册封金 +{}，赐金 {}{liq_note}{freight_note}（贵族举家搬迁、{fleet_note}并强化星堡防线）{cand_note}",
         due_bp / 100,
+        fmt_milli(charter_fee),
         fmt_milli(seed_grant)
     ))
 }
@@ -2228,32 +2287,35 @@ pub fn settle_system(
                 }
             };
 
-            let required_startup = claim_cost + reclamation_cost + freight_cost;
+            let charter_fee = compute_feudal_charter_fee(claim_cost, due);
+            let physical_cost = reclamation_cost + freight_cost;
+            let required_startup = charter_fee + physical_cost;
             let house_acc = AccountId::NobleHouse(resolved_hid.clone());
             let cur_bal = world.ledger.balance(&house_acc);
 
-            // Validate full startup & settler freight affordability atomically BEFORE any mutation!
+            // Validate full sovereign charter fee + physical reclamation & settler freight atomically BEFORE any mutation!
             let liq_plan = if from_legacy {
                 let plan =
                     plan_capital_asset_liquidation(world, polity_id, &resolved_hid, &target_pid);
                 if cur_bal + plan.total_proceeds < required_startup {
                     return Err(CoreError::InvalidAction(format!(
-                        "贵族家族「{resolved_hname}」现有资金({})加真实买方变现所得({})仍不足以足额支付开拓与首批移民运费({})",
+                        "贵族家族「{resolved_hname}」现有资金({})加真实买方变现所得({})仍不足以足额支付主权册封金({})与实体开垦运费({})",
                         fmt_milli(cur_bal),
                         fmt_milli(plan.total_proceeds),
-                        fmt_milli(required_startup)
+                        fmt_milli(charter_fee),
+                        fmt_milli(physical_cost)
                     )));
                 }
                 Some(plan)
             } else {
-                let min_charter = Milli::from_int(1_500).max(required_startup);
+                let min_charter = Milli::from_int(1_500).max(required_startup + Milli::from_int(350));
                 let hh_bal = world
                     .ledger
                     .balance(&AccountId::Households(polity_id.to_string()));
                 let max_seed = (min_charter - cur_bal).max(Milli::ZERO).min(hh_bal);
                 if cur_bal + max_seed < required_startup {
                     return Err(CoreError::InvalidAction(format!(
-                        "民间资本不足以为新册封贵族「{resolved_hname}」筹足开拓与首批移民运费({})",
+                        "民间资本不足以为新册封贵族「{resolved_hname}」筹足主权册封金与开拓移民运费({})",
                         fmt_milli(required_startup)
                     )));
                 }
@@ -2273,7 +2335,7 @@ pub fn settle_system(
                 world.ledger.exchange.families.remove(&resolved_hid);
                 world.ledger.dynasties.displaced.remove(&resolved_hid);
             } else {
-                let min_charter = Milli::from_int(1_500).max(required_startup);
+                let min_charter = Milli::from_int(1_500).max(required_startup + Milli::from_int(350));
                 let cur_after = world.ledger.balance(&house_acc);
                 if cur_after < min_charter {
                     let investors = AccountId::Households(polity_id.to_string());
@@ -2287,16 +2349,34 @@ pub fn settle_system(
                     )?;
                 }
             }
-            // Noble House MUST pay FULL claim + reclamation + initial settler freight (`NobleHouse -> Households`)!
-            world.ledger.transfer(
-                house_acc,
-                AccountId::Households(polity_id.to_string()),
-                required_startup,
-                format!(
-                    "贵族 {resolved_hname} 足额自付开拓与首批移民运费 ({target_pname}, {hops}跳)"
-                ),
-                None,
-            )?;
+            // 1. Sovereign Rights Charter / Investiture Fee (`NobleHouse -> Polity`, inversely coupled to `due_bp`)!
+            if charter_fee.raw() > 0 {
+                world.ledger.transfer(
+                    house_acc.clone(),
+                    AccountId::Polity(polity_id.to_string()),
+                    charter_fee,
+                    format!(
+                        "贵族 {resolved_hname} 边疆册封主权让渡特许金 ({target_pname}, 贡税率{}%)",
+                        due / 100
+                    ),
+                    None,
+                )?;
+                if let Some(pol) = world.polities.get_mut(polity_id) {
+                    pol.last_monthly_tax_revenue += charter_fee;
+                }
+            }
+            // 2. Physical reclamation + initial settler freight (`NobleHouse -> Households`)!
+            if physical_cost.raw() > 0 {
+                world.ledger.transfer(
+                    house_acc,
+                    AccountId::Households(polity_id.to_string()),
+                    physical_cost,
+                    format!(
+                        "贵族 {resolved_hname} 足额自付实体开垦与首批移民运费 ({target_pname}, {hops}跳)"
+                    ),
+                    None,
+                )?;
+            }
 
             // Whenever a noble receives its first planet in the player polity, a new candidate
             // noble family immediately emerges on the capital planet from real household surplus
@@ -2428,11 +2508,11 @@ pub fn settle_system(
                 String::new()
             };
             Ok(format!(
-                "已将 {sys_name}·{target_pname} 分封给「{resolved_hname}」({resolved_hid}) 举家搬迁自费拓荒（皇室耗资 0 信用，贵族变卖首都资产并足额自付宣称 {} + 开垦 {} + 首批运费 {} = {} 信用{liq_note}，6 月建城，贡税率 {}%，{fleet_note}并筑造双倍要塞星堡；封地完全自治不可干预）{cand_note}",
-                claim_cost.raw() / 1000,
+                "已将 {sys_name}·{target_pname} 分封给「{resolved_hname}」({resolved_hid}) 举家搬迁自费拓荒（皇室立收主权册封金 +{} 信用，贵族变卖首都资产并另行实付开垦 {} + 首批运费 {} = {} 信用{liq_note}，6 月建城，贡税率 {}%，{fleet_note}并筑造双倍要塞星堡；封地完全自治不可干预）{cand_note}",
+                fmt_milli(charter_fee),
                 reclamation_cost.raw() / 1000,
                 freight_cost.raw() / 1000,
-                required_startup.raw() / 1000,
+                physical_cost.raw() / 1000,
                 due / 100
             ))
         }
@@ -3366,6 +3446,9 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         match rec_snapshot.governance.clone() {
             PlanetGovernance::DirectRule => {
                 // Brutal Domain Limit + steep off-capital tax collapse forcing players to enfeoff/appoint!
+                // Close distant DirectRule tax-haven loophole: firms & households pay FULL statutory due;
+                // Crown receives `eta` share (`-> Polity`) while `(1 - eta)` remote collection friction
+                // leaks back into local `Households` (never leaving untaxed windfall cash in `DomesticFirm`!).
                 let eta = crate::v2::planetary::direct_rule_efficiency_bp(
                     rec_snapshot.effective_hops,
                     has_admin_spire,
@@ -3373,10 +3456,10 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     turnover_pen,
                     &world.rules_cfg,
                 );
-                let city_col = city_tax_base
-                    .mul_bp_floor(eta)
-                    .min(world.ledger.balance(&hh_acc));
+                let city_due = city_tax_base.min(world.ledger.balance(&hh_acc));
+                let city_col = city_due.mul_bp_floor(eta);
                 let mut corp_col = Milli::ZERO;
+                let mut corp_full_paid = Milli::ZERO;
                 let mut tax_postings = Vec::new();
                 if city_col.raw() > 0 {
                     tax_postings.push(Posting {
@@ -3391,23 +3474,35 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 if !firm_tax_dues.is_empty() {
                     for (sec, fid, due) in &firm_tax_dues {
                         let facc = AccountId::DomesticFirm(fid.clone());
-                        let paid = due.mul_bp_floor(eta).min(world.ledger.balance(&facc));
-                        if paid.raw() > 0 {
+                        let full_paid = (*due).min(world.ledger.balance(&facc));
+                        let to_polity = full_paid.mul_bp_floor(eta);
+                        let friction_to_hh = full_paid - to_polity;
+                        if to_polity.raw() > 0 {
                             tax_postings.push(Posting {
-                                from: facc,
+                                from: facc.clone(),
                                 to: pol_acc.clone(),
-                                amount: paid,
+                                amount: to_polity,
                                 reason: format!("直辖星 {} 企业税 ({fid})", planet.name),
                                 external_kind: None,
                             });
-                            corp_col += paid;
+                            corp_col += to_polity;
                         }
-                        actual_firm_taxes.push((*sec, fid.clone(), paid));
+                        if friction_to_hh.raw() > 0 {
+                            tax_postings.push(Posting {
+                                from: facc,
+                                to: hh_acc.clone(),
+                                amount: friction_to_hh,
+                                reason: format!("直辖星 {} 远端征管摩擦损耗 ({fid})", planet.name),
+                                external_kind: None,
+                            });
+                        }
+                        corp_full_paid += full_paid;
+                        actual_firm_taxes.push((*sec, fid.clone(), full_paid));
                     }
                 } else {
-                    let fallback_corp = corp_tax_base
-                        .mul_bp_floor(eta)
-                        .min(world.ledger.balance(&corp_pool_acc));
+                    let full_corp = corp_tax_base.min(world.ledger.balance(&corp_pool_acc));
+                    let fallback_corp = full_corp.mul_bp_floor(eta);
+                    let friction_to_hh = full_corp - fallback_corp;
                     if fallback_corp.raw() > 0 {
                         tax_postings.push(Posting {
                             from: corp_pool_acc.clone(),
@@ -3418,6 +3513,16 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         });
                         corp_col += fallback_corp;
                     }
+                    if friction_to_hh.raw() > 0 {
+                        tax_postings.push(Posting {
+                            from: corp_pool_acc.clone(),
+                            to: hh_acc.clone(),
+                            amount: friction_to_hh,
+                            reason: format!("直辖星 {} 行业公司税远端征管损耗", planet.name),
+                            external_kind: None,
+                        });
+                    }
+                    corp_full_paid += full_corp;
                 }
                 let collected = city_col + corp_col;
                 let admin_cost = crate::v2::planetary::direct_rule_admin_cost(
@@ -3442,8 +3547,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     }
                 }
                 if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
-                    pl.dev.economy.corporate_tax_total = corp_col;
-                    pl.dev.economy.city_consumption_tax = city_col;
+                    pl.dev.economy.corporate_tax_total = corp_full_paid;
+                    pl.dev.economy.city_consumption_tax = city_due;
                 }
                 let admin_paid = admin_cost.min(world.ledger.balance(&pol_acc));
                 if admin_paid.raw() > 0 {
@@ -3466,7 +3571,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 }
 
                 if let Some(rec) = world.governance.planets.get_mut(&planet_id) {
-                    rec.last_tax_gross = t_p;
+                    rec.last_tax_gross = city_due + corp_full_paid;
                     rec.last_tax_remitted = collected;
                     rec.last_admin_cost = admin_paid;
                 }
@@ -3719,14 +3824,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     world.ledger.commit_batch(postings)?;
                     let share = |part: Milli| Milli((i128::from(remitted.raw()) * i128::from(part.raw()) / i128::from(collected.raw())) as i64);
                     world.ledger.poll.insert(planet_id.clone(),share(head_tax));
-                    if local_retained.raw() > 0 && ret_bp > 0 {
-                        let infra_bonus = ((ret_bp * 35) / (MAX_GOV_RETENTION_BP as i64)) as u32;
-                        if infra_bonus > 0 {
-                            if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
-                                pl.infra_score_bp = (pl.infra_score_bp + infra_bonus).min(24_000);
-                            }
-                        }
-                    }
+                    let _ = local_retained;
                     for (sec, fid, paid) in actual_firm_taxes {
                         let bal = world.ledger.balance(&AccountId::DomesticFirm(fid));
                         if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
@@ -4059,7 +4157,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let drift = round_toward(l_target - house.loyalty_bp, 12);
         house.loyalty_bp = (house.loyalty_bp + drift).clamp(500, 9_500);
 
-        // 3c. Real reinvestment: I = min(floor(0.25 * max(B - K_res, 0)), 2 * R_house)
+        // 3c. Noble House commercial/arms orders (planetary construction & funded maintenance now run
+        //     exclusively through `planetary::run_local_development_planner` — zero free passive +400 bp gifts!).
         let house_acc = AccountId::NobleHouse(house_id.clone());
         let b_house = world.ledger.balance(&house_acc);
         let k_res = Milli(house.last_monthly_retention.raw().saturating_mul(3));
@@ -4075,27 +4174,15 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 .any(|d| d.house_id == house_id);
 
             if house.loyalty_bp >= 4_500 {
-                // Spend real funds into Households & boost planet infra_score_bp!
-                world.ledger.transfer(
-                    house_acc.clone(),
-                    AccountId::Households(house.polity_id.clone()),
-                    invest,
-                    format!("贵族 {} 封地长期基建再投资", house.name),
-                    None,
-                )?;
-                let boost = ((invest.raw() / 2_000).clamp(40, 400)) as u32;
-                if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
-                    pl.infra_score_bp = (pl.infra_score_bp + boost).min(20_000);
-                }
                 if !has_open_deal
                     && house.polity_id == world.player_polity_id
                     && now_month % 4 == 0
                 {
                     let deal_id = world.ids.alloc("hdeal");
-                    let offer_amt = (b_house - invest)
+                    let offer_amt = b_house
                         .mul_bp_floor(3_500)
                         .max(Milli::from_int(200))
-                        .min(world.ledger.balance(&house_acc));
+                        .min(b_house);
                     if offer_amt.raw() >= Milli::from_int(150).raw() {
                         world.governance.active_house_deals.push(HouseDealOffer {
                             id: deal_id,
@@ -4538,15 +4625,23 @@ mod tests {
         let house_id = w.governance.houses.keys().next().unwrap().clone();
         let init_infra = w.galaxy.planets[&h1_pl].infra_score_bp;
 
-        // Simulate 120 months -> >= 3 handovers & real infra growth!
+        // Simulate 120 months -> >= 3 handovers & real funded district/infra growth via DevelopmentPlanner!
+        crate::v2::planetary::init_new_colony_development(w.galaxy.planets.get_mut(&h1_pl).unwrap());
+        let init_districts = crate::v2::planetary::used_districts(&w.galaxy.planets[&h1_pl].dev);
         for m in 1..=120u32 {
             w.clock.day = (m as u64) * 30;
+            crate::v2::planetary::settle_planetary_economy_month(&mut w).unwrap();
             settle_governance_month(&mut w).unwrap();
+            crate::v2::planetary::run_vassal_and_governor_planet_ai(&mut w).unwrap();
             w.ledger.verify_invariants().unwrap();
         }
         let h = &w.governance.houses[&house_id];
         assert!(h.handovers_completed >= 3, "expected >=3 handovers, got {}", h.handovers_completed);
         assert!(w.galaxy.planets[&h1_pl].infra_score_bp > init_infra);
+        assert!(
+            crate::v2::planetary::used_districts(&w.galaxy.planets[&h1_pl].dev) > init_districts,
+            "Noble House must expand districts via real funded spending, not passive gifts"
+        );
 
         // Low-loyalty revoke triggers Ultimatum instead of instant takeover!
         w.governance.houses.get_mut(&house_id).unwrap().loyalty_bp = 4_500;
@@ -4694,7 +4789,7 @@ mod tests {
         // Hop 0 edge case must never panic
         let _ = crate::v2::planetary::governor_efficiency_bp(0, 3_500, 10_000, false, 0, 0, rules);
 
-        // Adjust retention -> clamp at MAX_GOV_RETENTION_BP -> settle month -> SFC clean + infra bonus
+        // Adjust retention -> clamp at MAX_GOV_RETENTION_BP -> settle month -> SFC clean, ZERO free passive infra gift!
         set_governor_retention(&mut w, "empire_0", &h2_pl, 9_999).unwrap();
         match w.governance.planets[&h2_pl].governance {
             PlanetGovernance::AppointedGov {
@@ -4705,7 +4800,10 @@ mod tests {
         let infra_before = w.galaxy.planets[&h2_pl].infra_score_bp;
         w.clock.day = 30;
         settle_governance_month(&mut w).unwrap();
-        assert!(w.galaxy.planets[&h2_pl].infra_score_bp > infra_before);
+        assert_eq!(
+            w.galaxy.planets[&h2_pl].infra_score_bp, infra_before,
+            "tax retention alone must NEVER grant free unfunded passive infra_score_bp"
+        );
         assert!(w.ledger.balance(&AccountId::LocalAdmin(h2_pl.clone()))>Milli::ZERO);
         assert!(crate::v2::planetary::assert_lord_may_manage_planet(&w,"empire_0",&h2_pl).is_err());
         w.ledger.verify_invariants().unwrap();
@@ -4809,8 +4907,10 @@ mod tests {
             }
         ));
 
-        // 3. Feudal Fief costs Lord 0 Cr, settles in 6m, spawns 4 heavy Noble guard ships + 2.4M starbase!
+        // 3. Feudal Fief pays immediate sovereign charter fee (NobleHouse -> Polity, inversely linked to due_bp),
+        //    settles in 6m, and spawns 4 heavy Noble guard ships + 2.4M starbase!
         let bal_before_feudal = w.ledger.balance(&AccountId::Polity("empire_0".into()));
+        let expected_feudal_charter = compute_feudal_charter_fee(Milli::from_int(150), 3_500);
         settle_system(
             &mut w,
             "empire_0",
@@ -4825,9 +4925,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            w.ledger.balance(&AccountId::Polity("empire_0".into())),
-            bal_before_feudal,
-            "Feudal Fief settlement must cost Lord 0 Cr"
+            w.ledger.balance(&AccountId::Polity("empire_0".into())) - bal_before_feudal,
+            expected_feudal_charter,
+            "Feudal Fief settlement must transfer exact sovereign charter fee to Crown Polity"
         );
         assert_eq!(w.galaxy.systems[&sys_feudal].starbase_max_hp, 2_400_000);
         assert_eq!(w.galaxy.systems[&sys_feudal].starbase_hp, 2_400_000);
@@ -5318,8 +5418,12 @@ mod tests {
             }
         );
 
-        // 2. Real buyers paid real cash; share count conserved; Lord paid 0 Cr; full startup (150+350+150=650) paid!
-        assert_eq!(w.ledger.balance(&AccountId::Polity(pid.clone())), lord_cash_before);
+        // 2. Real buyers paid real cash; share count conserved; Lord received exact +550 Cr sovereign charter fee!
+        let expected_charter =
+            compute_feudal_charter_fee(Milli::from_int(150), DEFAULT_NEW_FIEF_DUE_BP);
+        assert_eq!(expected_charter, Milli::from_int(550));
+        let lord_cash_after = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        assert_eq!(lord_cash_after - lord_cash_before, expected_charter);
         assert_eq!(w.ledger.balance(&AccountId::External), ext0);
         let buyer_cash_after = w
             .ledger
@@ -5356,15 +5460,14 @@ mod tests {
                 .unwrap_or(0),
             1_500
         );
-        // Verify exact startup + freight flow conservation:
-        // Net household change = +650 (full claim+reclamation+freight) - any public share purchase.
+        // Verify exact charter_fee (-> Polity) + physical reclamation & freight (-> Households) zero-sum conservation:
         let buyer_spent = buyer_cash_before - buyer_cash_after;
         let legacy_house_cash_after = w
             .ledger
             .balance(&AccountId::NobleHouse(legacy_house.clone()));
-        let expected_startup = Milli::from_int(150 + PLANET_RECLAMATION_COST_TRADE)
+        let expected_physical = Milli::from_int(PLANET_RECLAMATION_COST_TRADE)
             + crate::v2::planetary::initial_colony_freight_cost(1);
-        assert_eq!(expected_startup, Milli::from_int(650));
+        assert_eq!(expected_physical, Milli::from_int(500));
         let hh_cash_after = w.ledger.balance(&AccountId::Households(pid.clone()));
         let seller_cash_after = w.ledger.balance(&AccountId::NobleHouse(seller_id.clone()));
         // A brand-new candidate noble family MUST immediately emerge on the capital planet to replace the departing family!
@@ -5387,9 +5490,10 @@ mod tests {
                 + (buyer_cash_after - buyer_cash_before)
                 + (legacy_house_cash_after - legacy_house_cash_before)
                 + new_cand_cash
+                + (lord_cash_after - lord_cash_before)
                 + (hh_cash_after - hh_cash_before),
             Milli::ZERO,
-            "all cash flows across seller, real buyers, new capital candidate noble, and households must be strictly zero-sum"
+            "all cash flows across seller, real buyers, new capital candidate noble, Crown treasury, and households must be strictly zero-sum"
         );
         assert!(buyer_spent.raw() > 0);
 
@@ -5702,12 +5806,19 @@ mod tests {
             "Polity balance delta must equal swept LocalAdmin + monthly taxes - monthly admin expenses"
         );
 
-        // 5. Governor -> Vacancy -> FeudalFief (enfeoff_noble) sweeps LocalAdmin -> Polity cleanly!
+        // 5. Governor -> Vacancy -> FeudalFief (enfeoff_noble) sweeps LocalAdmin -> Polity AND collects operational charter fee!
         let cand3 = w.governance.candidates[0].id.clone();
         appoint_governor(&mut w, pid, &h2_pl, &cand3, Some(3_500)).unwrap();
         crate::v2::planetary::invest_planet(&mut w, pid, &h2_pl, Milli::from_int(250)).unwrap();
         dismiss_governor(&mut w, pid, &h2_pl).unwrap();
         let pol_before_enf = w.ledger.balance(&AccountId::Polity(pid.into()));
+        let h2_d_cnt: u32 = w.galaxy.planets[&h2_pl]
+            .dev
+            .districts
+            .values()
+            .map(|&c| u32::from(c))
+            .sum();
+        let expected_enf_fee = compute_operational_fief_charter_fee(h2_d_cnt, 3_000);
         enfeoff_noble(&mut w, pid, &h2_pl, "北境侯爵".into(), 3_000, Milli::ZERO).unwrap();
         assert_eq!(
             w.ledger.balance(&AccountId::LocalAdmin(h2_pl.clone())),
@@ -5715,7 +5826,7 @@ mod tests {
         );
         assert_eq!(
             w.ledger.balance(&AccountId::Polity(pid.into())) - pol_before_enf,
-            Milli::from_int(250)
+            Milli::from_int(250) + expected_enf_fee
         );
         let fief_hid = match &w.governance.planets[&h2_pl].governance {
             PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
@@ -6632,6 +6743,317 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(spawned2.len(), 1, "enfeoff_noble must also spawn a fresh capital candidate noble");
+        assert_eq!(w.ledger.balance(&AccountId::External), ext0);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn noble_charter_fee_inversely_linked_to_due_bp_for_colonization_and_enfeoffment() {
+        let mut w = crate::v2::engine::new_world_v2(
+            "charter_fee_inv".into(),
+            &GalaxySpec {
+                map_seed: "test827aa7".into(),
+                system_count: 32,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "天枢皇朝".into(),
+            "轨道造船局".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let cap_pl = w.polities[&pid].capital_planet_id.clone();
+        let ext0 = w.ledger.balance(&AccountId::External);
+
+        // 1. Exact inverse coupling formulas: lower ongoing tribute -> strictly higher upfront charter fee!
+        let f_col_20 = compute_feudal_charter_fee(Milli::from_int(150), 2_000);
+        let f_col_30 = compute_feudal_charter_fee(Milli::from_int(150), 3_000);
+        let f_col_50 = compute_feudal_charter_fee(Milli::from_int(150), 5_000);
+        assert_eq!(f_col_30, Milli::from_int(550));
+        assert!(f_col_20 > f_col_30 && f_col_30 > f_col_50);
+
+        let f_op_4d_20 = compute_operational_fief_charter_fee(4, 2_000);
+        let f_op_4d_30 = compute_operational_fief_charter_fee(4, 3_000);
+        let f_op_4d_50 = compute_operational_fief_charter_fee(4, 5_000);
+        let f_op_10d_30 = compute_operational_fief_charter_fee(10, 3_000);
+        assert_eq!(f_op_4d_30, Milli::from_int(480));
+        assert_eq!(f_op_4d_20, Milli::from_int(600));
+        assert_eq!(f_op_4d_50, Milli::from_int(240));
+        assert_eq!(f_op_10d_30, Milli::from_int(750));
+        assert!(f_op_4d_20 > f_op_4d_30 && f_op_4d_30 > f_op_4d_50 && f_op_10d_30 > f_op_4d_30);
+
+        // 2. Compare two frontier colonization grants (`due_bp = 2000` vs `due_bp = 5000`) on identical 1-hop frontier star
+        let frontier_sys = w
+            .galaxy
+            .systems
+            .values()
+            .find(|s| {
+                s.owner_polity.is_none()
+                    && s.planet_ids.iter().any(|p| w.galaxy.planets[p].habitable)
+            })
+            .unwrap()
+            .id
+            .clone();
+        if !w.galaxy.systems[&cap_sys].neighbors.contains(&frontier_sys) {
+            w.galaxy
+                .systems
+                .get_mut(&cap_sys)
+                .unwrap()
+                .neighbors
+                .push(frontier_sys.clone());
+            w.galaxy
+                .systems
+                .get_mut(&frontier_sys)
+                .unwrap()
+                .neighbors
+                .push(cap_sys.clone());
+        }
+        w.galaxy
+            .systems
+            .get_mut(&frontier_sys)
+            .unwrap()
+            .surveyed_by
+            .insert(pid.clone());
+
+        // Check SeatView settle_quote projection exposes exact charter fee & physical cost!
+        let lord_seat = crate::v2::types::Seat::Lord {
+            polity_id: pid.clone(),
+        };
+        let view0 = crate::v2::projection::project_seat_view(&w, &lord_seat);
+        let sq = view0
+            .galaxy
+            .systems
+            .iter()
+            .find(|s| s.id == frontier_sys)
+            .and_then(|s| s.settle_quote.as_ref())
+            .expect("settle_quote must exist on surveyed adjacent system");
+        assert_eq!(sq.feudal_charter_fee_to_lord, Milli::from_int(550));
+        assert_eq!(
+            sq.feudal_noble_physical_cost,
+            Milli::from_int(PLANET_RECLAMATION_COST_TRADE)
+                + crate::v2::planetary::initial_colony_freight_cost(1)
+        );
+        assert_eq!(sq.feudal_charter_fees_by_due_bp.get(&2_000), Some(&f_col_20));
+        assert_eq!(sq.feudal_charter_fees_by_due_bp.get(&5_000), Some(&f_col_50));
+
+        let mut w_low_due = w.clone();
+        let fam0 = w.ledger.exchange.families.keys().next().unwrap().clone();
+        let pol_before = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        let rev_before = w.polities[&pid].last_monthly_tax_revenue;
+        settle_system(
+            &mut w_low_due,
+            &pid,
+            &frontier_sys,
+            "feudal_fief",
+            None,
+            None,
+            None,
+            Some(&fam0),
+            None,
+            Some(2_000),
+        )
+        .unwrap();
+        let gain_20 = w_low_due.ledger.balance(&AccountId::Polity(pid.clone())) - pol_before;
+        assert_eq!(gain_20, f_col_20);
+        assert_eq!(
+            w_low_due.polities[&pid].last_monthly_tax_revenue - rev_before,
+            f_col_20
+        );
+        w_low_due.ledger.verify_invariants().unwrap();
+
+        let mut w_high_due = w.clone();
+        settle_system(
+            &mut w_high_due,
+            &pid,
+            &frontier_sys,
+            "feudal_fief",
+            None,
+            None,
+            None,
+            Some(&fam0),
+            None,
+            Some(5_000),
+        )
+        .unwrap();
+        let gain_50 = w_high_due.ledger.balance(&AccountId::Polity(pid.clone())) - pol_before;
+        assert_eq!(gain_50, f_col_50);
+        assert!(gain_20 > gain_50);
+        w_high_due.ledger.verify_invariants().unwrap();
+
+        // 3. Operational planet `enfeoff_noble`: verify ViewPlanet preview, atomic rejection on broke family, and exact Polity revenue!
+        let op_pl = w
+            .galaxy
+            .planets
+            .values()
+            .find(|p| p.id != cap_pl && p.habitable && p.owner_polity.is_none())
+            .unwrap()
+            .id
+            .clone();
+        let op_sys = w.galaxy.planets[&op_pl].system_id.clone();
+        w.galaxy.systems.get_mut(&op_sys).unwrap().owner_polity = Some(pid.clone());
+        {
+            let pl = w.galaxy.planets.get_mut(&op_pl).unwrap();
+            pl.owner_polity = Some(pid.clone());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 1_000;
+            crate::v2::planetary::init_new_colony_development(pl);
+        }
+        w.galaxy.systems.get_mut(&op_sys).unwrap().surveyed_by.insert(pid.clone());
+        refresh_capital_distances(&mut w);
+
+        let view_op = crate::v2::projection::project_seat_view(&w, &lord_seat);
+        let vp = view_op
+            .galaxy
+            .systems
+            .iter()
+            .flat_map(|s| s.planets.iter())
+            .find(|p| p.id == op_pl)
+            .expect("operational planet visible");
+        assert_eq!(vp.enfeoff_charter_fee_to_lord, Milli::from_int(480));
+
+        // Broke family atomic rejection test
+        {
+            let mut broke = w.clone();
+            let fam_name = broke.ledger.exchange.families[&fam0].clone();
+            let bal = broke.ledger.balance(&AccountId::NobleHouse(fam0.clone()));
+            broke
+                .ledger
+                .transfer(
+                    AccountId::NobleHouse(fam0.clone()),
+                    AccountId::Households(pid.clone()),
+                    bal,
+                    "drain_fam",
+                    None,
+                )
+                .unwrap();
+            let snap = broke.ledger.balances.clone();
+            assert!(enfeoff_noble(&mut broke, &pid, &op_pl, fam_name, 2_000, Milli::ZERO).is_err());
+            assert_eq!(broke.ledger.balances, snap, "failed enfeoff_noble must mutate zero balances");
+        }
+
+        let fam_name = w.ledger.exchange.families[&fam0].clone();
+        let fams_pre: BTreeSet<String> = w.ledger.exchange.families.keys().cloned().collect();
+        let pol_pre_enf = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        let rev_pre_enf = w.polities[&pid].last_monthly_tax_revenue;
+        enfeoff_noble(&mut w, &pid, &op_pl, fam_name, 2_000, Milli::ZERO).unwrap();
+        assert_eq!(
+            w.ledger.balance(&AccountId::Polity(pid.clone())) - pol_pre_enf,
+            Milli::from_int(600)
+        );
+        assert_eq!(
+            w.polities[&pid].last_monthly_tax_revenue - rev_pre_enf,
+            Milli::from_int(600)
+        );
+        let new_cands: Vec<_> = w
+            .ledger
+            .exchange
+            .families
+            .keys()
+            .filter(|k| !fams_pre.contains(*k))
+            .collect();
+        assert_eq!(new_cands.len(), 1, "capital candidate noble must emerge on operational enfeoffment");
+        assert_eq!(w.ledger.balance(&AccountId::External), ext0);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn direct_rule_4hop_eliminates_corporate_tax_haven_and_routes_friction_to_households() {
+        let (mut w, cap_pl, _h1_pl, _h2_pl) = make_gov_test_world();
+        let pid = "empire_0";
+        let ext0 = w.ledger.balance(&AccountId::External);
+        let cap_sys = w.polities[pid].capital_system_id.clone();
+
+        // Pick a genuine 4-hop habitable planet from BFS distances!
+        let dists = bfs_hop_distances(&w, &cap_sys, false);
+        let far_pl = w
+            .galaxy
+            .planets
+            .values()
+            .find(|p| p.habitable && p.owner_polity.is_none() && dists.get(&p.system_id).copied().unwrap_or(0) >= 4)
+            .map(|p| p.id.clone())
+            .expect("30-star galaxy must contain a >=4-hop habitable planet");
+        let far_sys = w.galaxy.planets[&far_pl].system_id.clone();
+        w.galaxy.systems.get_mut(&far_sys).unwrap().owner_polity = Some(pid.into());
+        {
+            let pl = w.galaxy.planets.get_mut(&far_pl).unwrap();
+            pl.owner_polity = Some(pid.into());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 1_200;
+        }
+        refresh_capital_distances(&mut w);
+
+        // Configure far_pl as a >=4-hop DirectRule planet with real funded firms earning taxable gross profit!
+        crate::v2::planetary::init_capital_development(w.galaxy.planets.get_mut(&cap_pl).unwrap());
+        crate::v2::planetary::init_new_colony_development(w.galaxy.planets.get_mut(&far_pl).unwrap());
+        crate::v2::corporate_market::ensure_planet_firms_funded(&mut w, pid, &cap_pl, true, false)
+            .unwrap();
+        crate::v2::corporate_market::ensure_planet_firms_funded(&mut w, pid, &far_pl, false, false)
+            .unwrap();
+
+        w.governance.planets.get_mut(&far_pl).unwrap().governance = PlanetGovernance::DirectRule;
+
+        // Seed Mining firm on 4-hop DirectRule planet with 200 Cr gross profit & 30 Cr statutory tax due.
+        let min_fid = crate::v2::corporate_market::firm_id_for(&far_pl, crate::v2::types::FirmSector::Mining);
+        let min_acc = AccountId::DomesticFirm(min_fid.clone());
+        w.ledger
+            .transfer(
+                AccountId::Households(pid.into()),
+                min_acc.clone(),
+                Milli::from_int(300),
+                "seed_firm_profit_cash",
+                None,
+            )
+            .unwrap();
+        for f in w.galaxy.planets.get_mut(&far_pl).unwrap().dev.firms.values_mut() {
+            f.last_gross_profit = Milli::ZERO;
+            f.last_tax_paid = Milli::ZERO;
+            f.last_net_profit = Milli::ZERO;
+        }
+        {
+            let pl = w.galaxy.planets.get_mut(&far_pl).unwrap();
+            pl.dev.economy.city_consumption_tax = Milli::ZERO;
+            pl.dev.economy.corporate_tax_total = Milli::from_int(30);
+            let fm = pl
+                .dev
+                .firms
+                .get_mut(&crate::v2::types::FirmSector::Mining)
+                .unwrap();
+            fm.last_gross_profit = Milli::from_int(200);
+            fm.last_tax_paid = Milli::from_int(30);
+            fm.last_net_profit = Milli::from_int(170);
+        }
+
+        let firm_cash_before = w.ledger.balance(&min_acc);
+        w.clock.day = 30;
+        settle_governance_month(&mut w).unwrap();
+        assert!(
+            w.governance.planets[&far_pl].effective_hops >= 4,
+            "far_pl must be >=4 hops from capital"
+        );
+
+        // Statutory tax due = 30 Cr. At >=4 hops + over_domain, DirectRule eta == 400 bp (4.0%)!
+        // Firm MUST pay FULL 30.00 Cr (zero tax-haven windfall!), with 1.20 Cr (4%) to Polity and 28.80 Cr (96%) friction to Households!
+        let firm_cash_after = w.ledger.balance(&min_acc);
+        assert_eq!(
+            firm_cash_before - firm_cash_after,
+            Milli::from_int(30),
+            "DirectRule 4-hop firm must pay 100% of statutory tax due (no distant tax haven!)"
+        );
+        assert_eq!(
+            w.governance.planets[&far_pl].last_tax_gross,
+            Milli::from_int(30)
+        );
+        assert_eq!(
+            w.governance.planets[&far_pl].last_tax_remitted,
+            Milli::from_int(30).mul_bp_floor(400)
+        );
+        let fm_after = &w.galaxy.planets[&far_pl].dev.firms[&crate::v2::types::FirmSector::Mining];
+        assert_eq!(fm_after.last_tax_paid, Milli::from_int(30));
+        assert_eq!(fm_after.last_net_profit, Milli::from_int(170));
         assert_eq!(w.ledger.balance(&AccountId::External), ext0);
         w.ledger.verify_invariants().unwrap();
     }
