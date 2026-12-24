@@ -2273,10 +2273,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         ${receivershipActive ? `
           <div class="v2-dilemma-card" style="border-color:#ef4444">
             <div class="v2-between"><strong style="color:#fecaca">🚨 特许公司触发破产托管 · 请御前裁决</strong><span class="v2-wax-seal">紧急</span></div>
+            <p>未付工资 ${fmt(ctx.corpSummary?.wages_payable ?? 0)} · 变现所得优先支付欠薪。仍有欠薪或逾期贷款时继续托管。</p>
             <div class="v2-grid-3">
-              <button type="button" class="v2-btn v2-btn-primary" data-receivership="1">① 国库注资 + 分成+8%</button>
-              <button type="button" class="v2-btn v2-btn-amber" data-receivership="2">② 变现冗余 + 免欠税</button>
-              <button type="button" class="v2-btn v2-btn-danger" data-receivership="3">③ 仅清算缩编</button>
+              <button type="button" class="v2-btn v2-btn-primary" data-receivership="1">① 国库注资 · 分成提高 8 个百分点（上限 45%）</button>
+              <button type="button" class="v2-btn v2-btn-amber" data-receivership="2">② 变卖库存 · 暂停优先匹配</button>
+              <button type="button" class="v2-btn v2-btn-danger" data-receivership="3">③ 清算库存 · 必要时出售泊位</button>
             </div>
           </div>
         ` : ''}
