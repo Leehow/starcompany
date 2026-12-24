@@ -3878,9 +3878,33 @@ mod tests {
         settle_competitive_corporate_month(&mut short).unwrap();
         let normal = &control.markets.domestic[&id];
         let scarce = &short.markets.domestic[&id];
-        assert_eq!(scarce.last_monthly_demand["alloys"] - normal.last_monthly_demand["alloys"], Milli::from_int(100));
+        assert_eq!(scarce.monthly_demand["alloys"] - normal.monthly_demand["alloys"], Milli::from_int(100));
         assert!(scarce.prices["alloys"] > normal.prices["alloys"]);
         short.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn profitable_busy_supplier_expands_only_when_replacement_costs_are_covered() {
+        let original = make_world("price_shortage");
+        let id = original.player_polity_id.clone();
+        let pid = original.polities[&id].capital_planet_id.clone();
+        let growth = |price| {
+            let mut w = original.clone();
+            w.clock.day = 30;
+            let planet = w.galaxy.planets.get_mut(&pid).unwrap();
+            planet.dev.economy.employment_bp = 9_500;
+            let f = planet.dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap();
+            f.last_net_profit = Milli::from_int(50);
+            f.last_utilization_bp = 9_500;
+            f.last_depreciation = Milli::ZERO;
+            let before = f.installed_scale;
+            w.markets.domestic.get_mut(&id).unwrap().prices.insert("alloys".into(), Milli(price));
+            settle_post_tax_dividends_capex_and_ma(&mut w).unwrap();
+            w.ledger.verify_invariants().unwrap();
+            w.galaxy.planets[&pid].dev.firms[&FirmSector::HeavyAlloy].installed_scale - before
+        };
+        assert_eq!(growth(5_160), Milli::ZERO);
+        assert!(growth(5_707) > Milli::ZERO);
     }
 
     #[test]
