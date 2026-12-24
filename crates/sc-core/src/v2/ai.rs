@@ -1065,7 +1065,10 @@ fn plan_polity_month(
     if polity.is_player_lord {
         if let Some(c) = world.corps.get(&world.player_corp_id) {
             if c.receivership_active {
-                let branch = if treasury >= Milli::from_int(1_500) {
+                let seat_c = Seat::Corp { corp_id: world.player_corp_id.clone() };
+                let arrears = super::banking::view(world, &seat_c).map_or(Milli::ZERO, |v| v.overdue);
+                let need = (c.wages_payable + Milli::from_int(1_200)).max(Milli::from_int(1_500)) + arrears;
+                let branch = if treasury >= need && (c.wages_payable.raw() > 0 || arrears.raw() > 0) {
                     1
                 } else {
                     2
