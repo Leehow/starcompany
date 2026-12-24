@@ -1,12 +1,14 @@
 use std::fs;
-use std::path::Path;
 
 use sc_app::{AppConfig, AppService};
 use serde_json::json;
 use tempfile::TempDir;
 
 fn repo_root() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .join("../..")
 }
 
 #[test]

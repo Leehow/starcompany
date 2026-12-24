@@ -847,7 +847,10 @@ mod tests {
 
     #[test]
     fn loads_and_validates_repo_data() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let dir = manifest_dir.join("../../data");
         let rules = GameRules::load_from_dir(&dir).expect("repo data should load cleanly");
         assert_eq!(rules.resources.len(), 6);
         assert_eq!(rules.jobs.len(), 10);

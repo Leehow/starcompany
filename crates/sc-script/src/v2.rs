@@ -583,7 +583,10 @@ mod tests {
     use std::path::PathBuf;
 
     fn workspace_scripts_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts")
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+            .join("../../scripts")
     }
 
     #[test]

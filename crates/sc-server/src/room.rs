@@ -2883,13 +2883,20 @@ mod tests {
         assert!(!constant_time_eq("abc", "abcd"));
     }
 
+    fn test_scripts_dir() -> PathBuf {
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+            .join("../../scripts")
+    }
+
     #[test]
     fn room_manager_restores_persisted_rooms_and_tokens_across_restart() {
         let tmp_db = std::env::temp_dir().join(format!(
             "sc_room_restore_{}.sqlite",
             generate_secret_hex(8)
         ));
-        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let scripts_dir = test_scripts_dir();
 
         let created = {
             let mgr = RoomManager::new(tmp_db.clone(), scripts_dir.clone());
@@ -2935,7 +2942,7 @@ mod tests {
             "sc_room_midmonth_{}.sqlite",
             generate_secret_hex(8)
         ));
-        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let scripts_dir = test_scripts_dir();
 
         let created = {
             let mgr = RoomManager::new(tmp_db.clone(), scripts_dir.clone());
@@ -3013,7 +3020,7 @@ mod tests {
 
     #[test]
     fn monthly_lua_events_deliver_dual_briefs_and_shift_market_prices() {
-        let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let scripts_dir = test_scripts_dir();
         let spec = GalaxySpec {
             map_seed: "lua_evt_test_seed".into(),
             system_count: 30,
@@ -3114,8 +3121,7 @@ mod tests {
             "sc_sync_cli_test_{}.sqlite",
             generate_secret_hex(6)
         ));
-        let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts");
+        let scripts_dir = test_scripts_dir();
         let mgr = RoomManager::new(db_path.clone(), scripts_dir);
         let created = mgr
             .create_room(CreateRoomReq {

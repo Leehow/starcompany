@@ -43,14 +43,15 @@ pub use state::{
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use sc_data::GameRules;
 
     use super::*;
 
     fn load_rules() -> GameRules {
-        GameRules::load_from_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")).unwrap()
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        GameRules::load_from_dir(manifest_dir.join("../../data")).unwrap()
     }
 
     #[test]
