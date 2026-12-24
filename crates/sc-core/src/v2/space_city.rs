@@ -1500,11 +1500,17 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     let ample_5d = cur_food.raw() >= needs_chk.food_milli.raw().saturating_mul(5);
                     match owner_acc {
                         Some(AccountId::NobleHouse(ref hid)) => {
+                            let bal = world.ledger.balance(&AccountId::NobleHouse(hid.clone()));
                             let is_fief_garrison = world.governance.houses.contains_key(hid);
-                            is_fief_garrison
-                                && ample_5d
-                                && world.ledger.balance(&AccountId::NobleHouse(hid.clone()))
-                                    <= Milli::from_int(520)
+                            let is_voyager =
+                                world.governance.voyager_book.charters.contains_key(hid);
+                            (is_fief_garrison && ample_5d && bal <= Milli::from_int(520))
+                                || (is_voyager && ample_5d && bal <= Milli::from_int(3_800))
+                        }
+                        Some(AccountId::NpcEco(ref nid)) if nid.starts_with("nomad:") => {
+                            ample_5d
+                                && world.ledger.balance(&AccountId::NpcEco(nid.clone()))
+                                    <= Milli::from_int(8_800)
                         }
                         Some(AccountId::Polity(ref pid)) => {
                             let is_ai = world.polities.get(pid).is_some_and(|p| {
