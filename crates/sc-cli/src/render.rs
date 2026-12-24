@@ -149,12 +149,87 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
     if let Some(p) = view.pointer("/fiscal/policy").filter(|p| p.is_object()) {
         if let Some(sentiment) = p.get("sentiment").filter(|v| v.is_object()) {
             out.push_str(&format!(
-                "War support {} | today {:+} bp | target {} | defense credit {} Cr | Support affects bond demand, tolerance of wartime hardship and defense credit limits.\n",
-                fmt_bp(i(p, "/support_bp")), i(sentiment, "/change_bp"),
-                fmt_bp(i(sentiment, "/target_bp")), p["defense_limit"]
+                "War support {} | today {:+} bp | target {} | homeland_threatened={} | defense_limit={} Cr (drawn={} Cr x{}, reason={})\n",
+                fmt_bp(i(p, "/support_bp")),
+                i(sentiment, "/change_bp"),
+                fmt_bp(i(sentiment, "/target_bp")),
+                b(p, "/homeland_threatened"),
+                p["defense_limit"],
+                p.get("defense_credit_drawn").unwrap_or(&Value::from(0)),
+                i(p, "/defense_credit_draws"),
+                s(p, "/defense_credit_reason"),
             ));
         }
-        out.push_str(&format!("Economic policy {p} | set_economic_policy mode=peace|mobilization|war security=<credits> defense_credit=false\n"));
+        if let Some(previews) = p.get("previews").and_then(Value::as_array) {
+            let parts: Vec<String> = previews
+                .iter()
+                .map(|pv| {
+                    format!(
+                        "{}(net={:+.1}Cr,corp={:+.1}Cr,ship={:+}bp,life={:+}bp,fat={:+}bp)",
+                        s(pv, "/mode"),
+                        f(pv, "/treasury_net_delta"),
+                        f(pv, "/corp_profit_delta"),
+                        i(pv, "/ship_cost_delta_bp"),
+                        i(pv, "/living_price_delta_bp"),
+                        i(pv, "/projected_max_fatigue_delta_bp"),
+                    )
+                })
+                .collect();
+            out.push_str(&format!("Policy previews: {}\n", parts.join(" | ")));
+        }
+        if let Some(planets) = p.get("planets").and_then(Value::as_object) {
+            for (pid, pr) in planets {
+                let drivers: Vec<String> = pr
+                    .get("top_drivers")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|d| {
+                                let arr2 = d.as_array()?;
+                                Some(format!("{}:{}bp", arr2.first()?.as_str()?, arr2.get(1)?.as_i64()?))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  planet_fatigue {pid}: fat={}bp stage={} risk={}bp pp_loss={}bp cas={}/{} birth_trend={} rec={}m sec={:.1}/{:.1}Cr drivers=[{}]\n",
+                    i(pr, "/fatigue_bp"),
+                    s(pr, "/stage"),
+                    i(pr, "/risk_bp"),
+                    i(pr, "/purchasing_power_loss_bp"),
+                    i(pr, "/last_monthly_casualties"),
+                    i(pr, "/cumulative_casualties"),
+                    fmt_bp(i(pr, "/birth_trend_bp")),
+                    i(pr, "/recovery_months_est"),
+                    f(pr, "/paid"),
+                    f(pr, "/need"),
+                    drivers.join(","),
+                ));
+            }
+        }
+        out.push_str(&format!("Economic policy mode={} applied_month={} custom={} | set_economic_policy mode=peace|mobilization|war security=<credits> defense_credit=false\n",
+            s(p, "/active/mode"), i(p, "/applied_month"), b(p, "/custom")));
+    }
+    if let Some(wars) = view.pointer("/fiscal/active_wars").and_then(Value::as_array) {
+        for w in wars {
+            let hint = if b(w, "/can_switch_goal") {
+                format!(" | set_war_goal target_polity={} goal=annex|vassalize", s(w, "/other_polity"))
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "[WAR] vs {} | initiator={} start_day={} | my_goal={} enemy_goal={} | home_safe={} counter_off={} occ_own={} occ_enemy={}{hint}\n",
+                s(w, "/other_polity"),
+                s(w, "/initiator"),
+                i(w, "/start_day"),
+                s(w, "/my_goal"),
+                s(w, "/enemy_goal"),
+                b(w, "/defender_homeland_safe"),
+                b(w, "/defender_counter_offensive"),
+                i(w, "/occupied_own_systems"),
+                i(w, "/occupied_enemy_systems"),
+            ));
+        }
     }
     if let Some(m) = view.pointer("/fiscal/mobilization").filter(|m|m.is_object()) {
         out.push_str(&format!("Freight & household finance {m} | set_payroll_plan tax_bp={} monthly_offer={} | issue_war_bond amount=<credits>\n",m["tax_bp"],m["monthly_offer"]));
@@ -1315,13 +1390,26 @@ fn render_corp(out: &mut String, view: &Value) {
 
 fn render_diplomacy(out: &mut String, view: &Value) {
     out.push_str("[DIPLOMACY]\n");
+    if let Some(v) = view.pointer("/fiscal/vassal_of").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [VASSAL STATUS] overlord={} tribute={} until_month={}\n",
+            s(v, "/overlord"),
+            fmt_bp(i(v, "/tribute_bp")),
+            i(v, "/until_month"),
+        ));
+    }
     if let Some(pols) = view.get("polities").and_then(Value::as_array) {
         for p in pols {
             if b(p, "/is_player_lord") {
                 continue;
             }
+            let vassal_tag = p
+                .get("vassal_of")
+                .filter(|v| v.is_object())
+                .map(|v| format!(" vassal_of={}({})", s(v, "/overlord"), fmt_bp(i(v, "/tribute_bp"))))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  {} ({}) contacted={} systems={} warships={} relation={}\n",
+                "  {} ({}) contacted={} systems={} warships={} relation={}{vassal_tag}\n",
                 s(p, "/id"),
                 s(p, "/name"),
                 b(p, "/is_contacted"),
@@ -1331,6 +1419,29 @@ fn render_diplomacy(out: &mut String, view: &Value) {
                     .map(Value::to_string)
                     .unwrap_or_else(|| "-".into()),
             ));
+            if let Some(w) = p.get("active_war").filter(|v| v.is_object()) {
+                out.push_str(&format!(
+                    "    war: initiator={} start_day={} my_goal={} enemy_goal={} home_safe={} counter_off={} occ_own={} occ_enemy={} can_switch={}",
+                    s(w, "/initiator"),
+                    i(w, "/start_day"),
+                    s(w, "/my_goal"),
+                    s(w, "/enemy_goal"),
+                    b(w, "/defender_homeland_safe"),
+                    b(w, "/defender_counter_offensive"),
+                    i(w, "/occupied_own_systems"),
+                    i(w, "/occupied_enemy_systems"),
+                    b(w, "/can_switch_goal"),
+                ));
+                if b(w, "/can_switch_goal") {
+                    out.push_str(&format!(
+                        " | cmd: set_war_goal target_polity={} goal=annex|vassalize",
+                        s(p, "/id")
+                    ));
+                } else if let Some(reason) = w.get("switch_block_reason").and_then(Value::as_str) {
+                    out.push_str(&format!(" ({reason})"));
+                }
+                out.push('\n');
+            }
         }
     }
 }

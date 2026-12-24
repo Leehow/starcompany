@@ -55,4 +55,32 @@ return {
   trade_gate_ceil_bp = 16500,
   -- 国际市场/跨星区单跳物流运费（Milli，120 = 0.120 贸易额/单位）
   shipping_cost_per_hop_milli = 120,
+
+  -- ==================== 经济政策、星球战争疲劳与战争目标 ====================
+  -- 实际税后购买力下降转月度疲劳权重（bp，2800 = 购买力腰斩约 +1400 bp/月）
+  policy_fatigue_pp_weight_bp = 2800,
+  -- 民生短缺每类标签月度疲劳增量（bp）
+  policy_fatigue_shortage_bp = 125,
+  -- 战斗伤亡占总人口比例转月度疲劳权重（bp）
+  policy_fatigue_casualty_weight_bp = 12000,
+  -- 战争状态下对已有负担的放大倍率（bp，2500 = +25%）
+  policy_fatigue_war_amp_bp = 2500,
+  -- 压力缓解后每月的疲劳自然消退值（bp）
+  policy_fatigue_recovery_bp = 300,
+  -- 触发骚乱风险的星球疲劳阈值（bp）
+  policy_unrest_threshold_bp = 4500,
+  -- 骚乱/罢工/破坏/叛乱事件后的冷却月数
+  policy_unrest_cooldown_months = 3,
+  -- 出生队列进入劳动力的年龄滞后月数
+  policy_birth_workforce_lag_months = 18,
+  -- 满疲劳（10000 bp）时的最大生育率下降比例（bp，8000 = -80%）
+  policy_fatigue_birth_penalty_bp = 8000,
+  -- 战争支持度普通日变化上限（上升 / 下降，bp/日）
+  war_support_daily_gain_cap_bp = 15,
+  war_support_daily_decay_cap_bp = 10,
+  -- 战斗伤亡对战争支持度目标值的拖累权重（bp）
+  war_support_casualty_drag_bp = 4000,
+  -- 反攻阶段防守方改设战争目标的即时支持度冲击（bp）
+  war_goal_switch_annex_shock_bp = 1800,
+  war_goal_switch_vassalize_shock_bp = 1200,
 }

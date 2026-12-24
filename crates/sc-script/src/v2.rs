@@ -297,6 +297,91 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
     )?
     .clamp(0, 30_000) as i32;
 
+    let policy_fatigue_pp_weight_bp = read_opt_i64(
+        tbl,
+        "policy_fatigue_pp_weight_bp",
+        def.policy_fatigue_pp_weight_bp,
+    )?
+    .clamp(0, 10_000);
+    let policy_fatigue_shortage_bp = read_opt_i64(
+        tbl,
+        "policy_fatigue_shortage_bp",
+        def.policy_fatigue_shortage_bp,
+    )?
+    .clamp(0, 2_000);
+    let policy_fatigue_casualty_weight_bp = read_opt_i64(
+        tbl,
+        "policy_fatigue_casualty_weight_bp",
+        def.policy_fatigue_casualty_weight_bp,
+    )?
+    .clamp(0, 50_000);
+    let policy_fatigue_war_amp_bp = read_opt_i64(
+        tbl,
+        "policy_fatigue_war_amp_bp",
+        def.policy_fatigue_war_amp_bp,
+    )?
+    .clamp(0, 10_000);
+    let policy_fatigue_recovery_bp = read_opt_i64(
+        tbl,
+        "policy_fatigue_recovery_bp",
+        def.policy_fatigue_recovery_bp,
+    )?
+    .clamp(10, 3_000);
+    let policy_unrest_threshold_bp = read_opt_i64(
+        tbl,
+        "policy_unrest_threshold_bp",
+        def.policy_unrest_threshold_bp,
+    )?
+    .clamp(500, 9_500);
+    let policy_unrest_cooldown_months = read_opt_i64(
+        tbl,
+        "policy_unrest_cooldown_months",
+        def.policy_unrest_cooldown_months as i64,
+    )?
+    .clamp(1, 24) as u32;
+    let policy_birth_workforce_lag_months = read_opt_i64(
+        tbl,
+        "policy_birth_workforce_lag_months",
+        def.policy_birth_workforce_lag_months as i64,
+    )?
+    .clamp(1, 120) as u32;
+    let policy_fatigue_birth_penalty_bp = read_opt_i64(
+        tbl,
+        "policy_fatigue_birth_penalty_bp",
+        def.policy_fatigue_birth_penalty_bp,
+    )?
+    .clamp(0, 10_000);
+    let war_support_daily_gain_cap_bp = read_opt_i64(
+        tbl,
+        "war_support_daily_gain_cap_bp",
+        def.war_support_daily_gain_cap_bp,
+    )?
+    .clamp(1, 200);
+    let war_support_daily_decay_cap_bp = read_opt_i64(
+        tbl,
+        "war_support_daily_decay_cap_bp",
+        def.war_support_daily_decay_cap_bp,
+    )?
+    .clamp(1, 200);
+    let war_support_casualty_drag_bp = read_opt_i64(
+        tbl,
+        "war_support_casualty_drag_bp",
+        def.war_support_casualty_drag_bp,
+    )?
+    .clamp(0, 30_000);
+    let war_goal_switch_annex_shock_bp = read_opt_i64(
+        tbl,
+        "war_goal_switch_annex_shock_bp",
+        def.war_goal_switch_annex_shock_bp,
+    )?
+    .clamp(0, 6_000);
+    let war_goal_switch_vassalize_shock_bp = read_opt_i64(
+        tbl,
+        "war_goal_switch_vassalize_shock_bp",
+        def.war_goal_switch_vassalize_shock_bp,
+    )?
+    .clamp(0, 6_000);
+
     Ok(V2RulesConfig {
         procurement_horizon_days: read_opt_i64(tbl,"procurement_horizon_days",def.procurement_horizon_days as i64)?.clamp(1,3600) as u32,
         merchant_capacity: read_opt_i64(tbl, "merchant_capacity", def.merchant_capacity)?.clamp(0,1000000),
@@ -322,6 +407,20 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         direct_domain_base_limit,
         over_domain_tax_pen_bp,
         over_domain_admin_mult_bp,
+        policy_fatigue_pp_weight_bp,
+        policy_fatigue_shortage_bp,
+        policy_fatigue_casualty_weight_bp,
+        policy_fatigue_war_amp_bp,
+        policy_fatigue_recovery_bp,
+        policy_unrest_threshold_bp,
+        policy_unrest_cooldown_months,
+        policy_birth_workforce_lag_months,
+        policy_fatigue_birth_penalty_bp,
+        war_support_daily_gain_cap_bp,
+        war_support_daily_decay_cap_bp,
+        war_support_casualty_drag_bp,
+        war_goal_switch_annex_shock_bp,
+        war_goal_switch_vassalize_shock_bp,
         lua_revision: def.lua_revision,
     })
 }
@@ -497,6 +596,9 @@ mod tests {
         assert_eq!(rules.tariff_export_bp, [-500, 1000, 3000]);
         assert_eq!(rules.gov_olson_h0, 18);
         assert_eq!(rules.max_monthly_draft_bp, 150);
+        assert_eq!(rules.policy_fatigue_pp_weight_bp, 2800);
+        assert_eq!(rules.policy_birth_workforce_lag_months, 18);
+        assert_eq!(rules.war_goal_switch_annex_shock_bp, 1800);
         assert_eq!(ai.corp_rfq_markup_bp, 12_200);
         assert_eq!(ai.war_strength_ratio_bp, 13_500);
 
@@ -552,12 +654,14 @@ mod tests {
         // Hot-edit on disk and reload on the same VM!
         fs::write(
             base.join("rules/v2_rules.lua"),
-            "return { max_monthly_draft_bp = 120, gov_olson_h0 = 24 }",
+            "return { max_monthly_draft_bp = 120, gov_olson_h0 = 24, policy_birth_workforce_lag_months = 24, war_goal_switch_annex_shock_bp = 2100 }",
         )
         .unwrap();
         let (r2, _) = load_v2_rules(&lua, &base).unwrap();
         assert_eq!(r2.max_monthly_draft_bp, 120);
         assert_eq!(r2.gov_olson_h0, 24);
+        assert_eq!(r2.policy_birth_workforce_lag_months, 24);
+        assert_eq!(r2.war_goal_switch_annex_shock_bp, 2100);
 
         let _ = fs::remove_dir_all(&base);
     }

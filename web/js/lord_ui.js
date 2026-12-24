@@ -2390,8 +2390,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           const p = fiscal.policy;
           if (!p?.presets?.length) return '';
           const labels = {peace:'和平', mobilization:'动员', war:'战争'};
+          const stageLabels = {calm:'平稳', warning:'骚乱预警', strike:'大罢工', sabotage:'蓄意破坏', rebellion:'武装叛乱'};
           const fields = ['行业利润税（特许船厂另计）','工资税','原料关税','合金关税','民用品关税','零件关税','民船关税','军舰关税'];
           const draft = p.pending || p.active;
+          const previews = Array.isArray(p.previews) ? p.previews : [];
           return `<details class="v2-fold" data-fold-key="economic_policy" ${openFoldKeys.has('economic_policy')?'open':''}>
             <summary><strong>国家经济政策 · ${p.applied_month ? labels[p.active.mode] + (p.custom?' · 自定义':'') : '沿用原税制'}</strong>
             ${p.pending?'下月生效 · '+labels[p.pending.mode]:''}</summary>
@@ -2400,9 +2402,20 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               <strong>战争支持度 ${fmtBp(p.support_bp)}</strong>
               ${p.sentiment ? `<span class="v2-pill">今日 ${p.sentiment.change_bp > 0 ? '+' : ''}${num(p.sentiment.change_bp, 0)} 基点</span>
               <span>当前目标 ${fmtBp(p.sentiment.target_bp)}</span>` : ''}
-              <span>卫国无息额度 ${fmt(p.defense_limit,2)} Cr</span>
+              <span class="v2-pill ${p.homeland_threatened ? 'v2-pill-danger' : ''}">${p.homeland_threatened ? '本土遇袭/被占' : '本土安全'}</span>
+              <span>卫国无息额度 ${fmt(p.defense_limit,2)} Cr（累计已用 ${fmt(p.defense_credit_drawn,2)} Cr / ${num(p.defense_credit_draws,0)} 次）</span>
             </div>
+            ${p.defense_credit_reason ? `<div class="v2-muted">卫国授信核验：${escapeHtml(p.defense_credit_reason)}</div>` : ''}
             <div class="v2-muted">支持度影响居民认购战债的意愿、民众对战时负担的容忍度和银行的卫国授信额度。100 基点为 1 个百分点。</div>
+            ${previews.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:8px 0">
+              ${previews.map(pv => `<div class="v2-card" style="padding:8px;font-size:12px">
+                <strong>${labels[pv.mode] || escapeHtml(pv.mode)}档预测（下月）</strong>
+                <div>国库净收支 ${fmt(pv.projected_treasury_net,1)} Cr（${num(pv.treasury_net_delta,0)>=0?'+':''}${fmt(pv.treasury_net_delta,1)}）</div>
+                <div>企业税后利 ${fmt(pv.projected_corp_profit,1)} Cr（${num(pv.corp_profit_delta,0)>=0?'+':''}${fmt(pv.corp_profit_delta,1)}）</div>
+                <div>造船料价 ${num(pv.ship_cost_delta_bp,0)>=0?'+':''}${num(pv.ship_cost_delta_bp,0)} bp · 民生物价 ${num(pv.living_price_delta_bp,0)>=0?'+':''}${num(pv.living_price_delta_bp,0)} bp</div>
+                <div>最大疲劳变化 ${num(pv.projected_max_fatigue_delta_bp,0)>=0?'+':''}${num(pv.projected_max_fatigue_delta_bp,0)} bp · 治安需求 ${fmt(pv.projected_security_need,1)} Cr</div>
+              </div>`).join('')}
+            </div>` : ''}
             <form data-economic-policy>
               <div class="v2-row">${p.presets.map(x=>`<button type="button" class="v2-btn v2-btn-sm" data-preview-plan="${escapeHtml(x.mode)}" data-bps="${x.rates.join(',')}">预览${labels[x.mode]}</button>`).join('')}</div>
               <input type="hidden" name="mode" value="${escapeHtml(draft.mode)}">
@@ -2413,7 +2426,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               <label><input name="credit" type="checkbox" ${draft.defense_credit?'checked':''}>允许银行在本土遇袭时补足军购差额，360 天后偿还本金</label>
               <button class="v2-btn v2-btn-primary" type="submit">确认下月执行</button>
             </form>
-            ${Object.entries(p.planets||{}).map(([id,x])=>`<p>${escapeHtml(ctx.ownedPlanets.find(a=>a.id===id)?.name||id)} · 疲劳 ${x.fatigue_bp} · 支持 ${x.support_bp} · 骚乱风险 ${x.risk_bp}（基点） · 治安实付 / 需求 ${fmt(x.paid,2)} / ${fmt(x.need,2)} Cr ${x.unrest?'发生骚乱':''}</p>`).join('')}
+            ${Object.entries(p.planets||{}).map(([id,x])=>{
+              const drivers = Array.isArray(x.top_drivers) ? x.top_drivers.map(([k,v])=>`${escapeHtml(k)}+${num(v,0)}bp`).join('、') : '';
+              return `<p>${escapeHtml(ctx.ownedPlanets.find(a=>a.id===id)?.name||id)} · 状态 <strong>${stageLabels[x.stage]||escapeHtml(x.stage||'calm')}</strong> · 疲劳 ${num(x.fatigue_bp,0)}bp · 购买力损失 ${fmtBp(x.purchasing_power_loss_bp)} · 伤亡 ${num(x.last_monthly_casualties,0)}/${num(x.cumulative_casualties,0)} · 生育趋势 ${fmtBp(x.birth_trend_bp ?? 10000)} · 风险 ${num(x.risk_bp,0)}bp · 治安 ${fmt(x.paid,2)}/${fmt(x.need,2)} Cr · 预计恢复 ${num(x.recovery_months_est,0)}月 ${drivers?`（主因：${drivers}）`:''} ${x.last_incident?`· <b>${escapeHtml(x.last_incident)}</b>`:''}</p>`;
+            }).join('')}
             </div></details>`;
         })()}
         <details class="v2-fold" data-fold-key="treasury_bonds" ${openFoldKeys.has('treasury_bonds') ? 'open' : ''}>
@@ -2974,6 +2990,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 const sysCount = num(p.owned_system_count, 0);
                 const shipCount = num(p.warship_count, 0);
                 const dip = parseDiplomacy(p.diplomacy_with_player ?? ctx.myPolity?.diplomacy?.[p.id]);
+                const war = p.active_war || null;
+                const goalLabel = (g) => ({ defeat_invader: '击退入侵', annex: '领土兼并', vassalize: '附庸化' }[g] || g || '击退入侵');
                 const wsPct = Math.max(-100, Math.min(100, Math.round(dip.warScoreBp / 100)));
                 const wsWidth = Math.abs(wsPct) / 2;
                 const wsLeft = wsPct >= 0 ? 50 : 50 - wsWidth;
@@ -2989,6 +3007,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                         <div class="v2-row" style="margin-top:7px;font-size:12px">
                           <span class="v2-pill">🌌 ${sysCount} 星系</span>
                           <span class="v2-pill">⚓ ~${shipCount} 舰</span>
+                          ${p.vassal_of ? `<span class="v2-pill v2-pill-gold">👑 附庸于 ${escapeHtml(p.vassal_of.overlord)}（${fmtBp(p.vassal_of.tribute_bp)}）</span>` : ''}
                         </div>
                       </div>
                     </div>
@@ -3003,11 +3022,21 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                           <div class="v2-war-score-mid"></div>
                           <div class="v2-war-score-fill" style="left:${wsLeft}%;width:${wsWidth}%;background:${wsPct >= 0 ? '#34d399' : '#ef4444'}"></div>
                         </div>
+                        ${war ? `
+                          <div class="v2-row" style="margin-top:6px;font-size:11.5px;flex-wrap:wrap">
+                            <span class="v2-pill">发起方 ${escapeHtml(war.initiator)}</span>
+                            <span class="v2-pill v2-pill-gold">我方目标：${goalLabel(war.my_goal)}</span>
+                            <span class="v2-pill">敌方目标：${goalLabel(war.enemy_goal)}</span>
+                            <span class="v2-pill">${war.defender_counter_offensive ? '反攻阶段' : (war.defender_homeland_safe ? '本土安全' : '本土受袭')}</span>
+                          </div>
+                          ${war.switch_block_reason ? `<div class="v2-muted" style="font-size:11px;margin-top:3px">${escapeHtml(war.switch_block_reason)}</div>` : ''}
+                        ` : ''}
                       </div>
                     ` : ''}
-                    <div class="v2-row" style="padding-top:8px;border-top:1px solid rgba(212,168,79,0.2)">
+                    <div class="v2-row" style="padding-top:8px;border-top:1px solid rgba(212,168,79,0.2);flex-wrap:wrap">
                       ${dip.key !== 'war' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-diplomacy="declare_war" data-target="${escapeHtml(p.id)}">⚔ 宣战</button>` : ''}
                       ${dip.key === 'war' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-diplomacy="offer_peace" data-target="${escapeHtml(p.id)}">🕊 议和</button>` : ''}
+                      ${dip.key === 'war' && war?.can_switch_goal ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-war-goal="annex" data-target="${escapeHtml(p.id)}">🚩 改设兼并（一次性）</button><button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-war-goal="vassalize" data-target="${escapeHtml(p.id)}">👑 改设附庸（一次性）</button>` : ''}
                       ${dip.key === 'peace' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-diplomacy="open_market" data-target="${escapeHtml(p.id)}">🤝 互开市场条约</button>` : ''}
                       ${dip.key === 'trade_pact' && !p.defeated ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-diplomacy="close_market" data-target="${escapeHtml(p.id)}">🔒 关闭星际市场</button>` : ''}
                     </div>
@@ -3585,6 +3614,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     if (btn.dataset.diplomacy) {
       sendCmd?.({ type: 'set_diplomacy', target_polity: btn.dataset.target, action: btn.dataset.diplomacy });
+      return;
+    }
+    if (btn.dataset.warGoal) {
+      sendCmd?.({ type: 'set_war_goal', target_polity: btn.dataset.target, goal: btn.dataset.warGoal });
       return;
     }
     if (btn.dataset.toggleGovForm) {

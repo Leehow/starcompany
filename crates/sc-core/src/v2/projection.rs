@@ -36,8 +36,9 @@ use crate::v2::types::{
     MaterialFamily, OwnerId, PatentRecordV2, PhysicsDomain, PlanetBuildJob, PlanetBuildingKind,
     PlanetDevFocus, PlanetDistrictKind, PlanetEconomySnapshot, PlanetGovernance, PlanetTaxPolicy,
     PollTaxTier, ProcurementStatus, RfqStatus, Seat, ShipOriginV2, SmugglingLevel, TariffPolicy,
-    WonderProgress, WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
-    MAX_GOV_RETENTION_BP, PERSONS_PER_POP, PLANET_RECLAMATION_COST_TRADE,
+    VassalAgreement, WarGoal, WonderProgress, WorkshopLineState, WorkshopOrderTaskV2, WorldV2,
+    YardScale, canonical_war_key, MAX_GOV_RETENTION_BP, PERSONS_PER_POP,
+    PLANET_RECLAMATION_COST_TRADE,
 };
 
 // ============================= Root SeatView =============================
@@ -371,6 +372,26 @@ pub struct ViewGalaxy {
 // ============================= Polities =============================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewWarSummary {
+    pub other_polity: String,
+    pub initiator: String,
+    pub defender: String,
+    pub start_day: u64,
+    pub my_goal: WarGoal,
+    pub enemy_goal: WarGoal,
+    pub my_goal_switched: bool,
+    pub defender_homeland_invaded: bool,
+    pub defender_homeland_safe: bool,
+    pub defender_counter_offensive: bool,
+    pub can_switch_goal: bool,
+    pub switch_block_reason: Option<String>,
+    pub original_own_systems: u32,
+    pub original_enemy_systems: u32,
+    pub occupied_own_systems: u32,
+    pub occupied_enemy_systems: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPolitySummary {
     pub id: String,
     pub name: String,
@@ -389,6 +410,10 @@ pub struct ViewPolitySummary {
     pub direct_domain_limit: u16,
     pub over_domain: u16,
     pub diplomacy_with_player: Option<DiplomaticState>,
+    #[serde(default)]
+    pub active_war: Option<ViewWarSummary>,
+    #[serde(default)]
+    pub vassal_of: Option<VassalAgreement>,
     pub is_contacted: bool,
     pub defeated: bool,
     pub capital_occupied_months: u32,
@@ -589,6 +614,10 @@ pub struct ViewFiscal {
     pub domestic_corp_pool_balance: Option<Milli>,
     #[serde(default)]
     pub policy: Option<super::policy::Report>,
+    #[serde(default)]
+    pub active_wars: Vec<ViewWarSummary>,
+    #[serde(default)]
+    pub vassal_of: Option<VassalAgreement>,
     #[serde(default)]
     pub mobilization: Option<super::mobilization::Report>,
     pub war_bonds_issued: Option<Milli>,
@@ -1287,6 +1316,131 @@ fn format_location(loc: &LocationId) -> String {
         LocationId::InTransit { from, to } => format!("transit:{from}->{to}"),
         LocationId::TradeGate => "trade_gate".to_string(),
     }
+}
+
+fn build_war_summary(world: &WorldV2, viewer_polity_id: &str, other_id: &str) -> Option<ViewWarSummary> {
+    let at_war = world
+        .polities
+        .get(viewer_polity_id)
+        .and_then(|p| p.diplomacy.get(other_id))
+        .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
+    if !at_war {
+        return None;
+    }
+    let key = canonical_war_key(viewer_polity_id, other_id);
+    let war = world.ledger.wars.get(&key);
+    let (
+        initiator,
+        defender,
+        start_day,
+        my_goal,
+        enemy_goal,
+        my_goal_switched,
+        defender_homeland_invaded,
+        defender_homeland_safe,
+        defender_counter_offensive,
+        original_own_systems,
+        original_enemy_systems,
+    ) = if let Some(w) = war {
+        let is_defender = viewer_polity_id == w.defender;
+        let home_safe = super::policy::is_defender_homeland_safe(world, w);
+        let counter_off = w.defender_counter_offensive
+            || (home_safe && super::policy::defender_in_enemy_territory(world, w));
+        let orig_own = w
+            .original_borders
+            .values()
+            .filter(|own| own.as_str() == viewer_polity_id)
+            .count() as u32;
+        let orig_enemy = w
+            .original_borders
+            .values()
+            .filter(|own| own.as_str() == other_id)
+            .count() as u32;
+        (
+            w.initiator.clone(),
+            w.defender.clone(),
+            w.start_day,
+            if is_defender { w.defender_goal } else { w.initiator_goal },
+            if is_defender { w.initiator_goal } else { w.defender_goal },
+            if is_defender {
+                w.defender_goal_switched
+            } else {
+                w.initiator_goal_switched
+            },
+            w.defender_homeland_invaded,
+            home_safe,
+            counter_off,
+            orig_own,
+            orig_enemy,
+        )
+    } else {
+        (
+            other_id.to_string(),
+            viewer_polity_id.to_string(),
+            0,
+            WarGoal::DefeatInvader,
+            WarGoal::Annex,
+            false,
+            false,
+            true,
+            false,
+            0,
+            0,
+        )
+    };
+
+    let occupied_own_systems = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| {
+            s.owner_polity.as_deref() == Some(viewer_polity_id)
+                && s.occupied_by.as_deref() == Some(other_id)
+        })
+        .count() as u32;
+    let occupied_enemy_systems = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| {
+            s.owner_polity.as_deref() == Some(other_id)
+                && s.occupied_by.as_deref() == Some(viewer_polity_id)
+        })
+        .count() as u32;
+
+    let is_defender = viewer_polity_id == defender;
+    let (can_switch_goal, switch_block_reason) = if my_goal_switched {
+        (false, Some("本场战争已调整过战争目标（限一次）".into()))
+    } else if is_defender {
+        if !defender_homeland_safe {
+            (false, Some("须先收复并确保本土安全后才可反攻改设目标".into()))
+        } else if !defender_counter_offensive {
+            (false, Some("须将主力舰队推进敌境进入反攻阶段后才可改设目标".into()))
+        } else {
+            (true, None)
+        }
+    } else {
+        (true, None)
+    };
+
+    Some(ViewWarSummary {
+        other_polity: other_id.to_string(),
+        initiator,
+        defender,
+        start_day,
+        my_goal,
+        enemy_goal,
+        my_goal_switched,
+        defender_homeland_invaded,
+        defender_homeland_safe,
+        defender_counter_offensive,
+        can_switch_goal,
+        switch_block_reason,
+        original_own_systems,
+        original_enemy_systems,
+        occupied_own_systems,
+        occupied_enemy_systems,
+    })
 }
 
 /// Project an authoritative `WorldV2` into a zero-leakage, frontend-ready `SeatView` for `seat`.
@@ -2141,6 +2295,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             };
         let is_contacted = is_system || contacted_polities.contains(&pol.id);
         let d_stats = crate::v2::planetary::compute_polity_domain_stats(world, &pol.id);
+        let active_war = if is_contacted && pol.id != viewer_polity_id && can_see_lord_private {
+            build_war_summary(world, viewer_polity_id, &pol.id)
+        } else {
+            None
+        };
+        let vassal_of = if is_contacted {
+            world.ledger.vassals.get(&pol.id).cloned()
+        } else {
+            None
+        };
         polities_view.push(ViewPolitySummary {
             id: pol.id.clone(),
             name: pol.name.clone(),
@@ -2170,6 +2334,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             direct_domain_limit: if is_contacted { d_stats.direct_limit } else { 1 },
             over_domain: if is_contacted { d_stats.over_domain } else { 0 },
             diplomacy_with_player: dip_with_player,
+            active_war,
+            vassal_of,
             is_contacted,
             defeated: pol.defeated,
             capital_occupied_months: pol.capital_occupied_months,
@@ -2611,6 +2777,21 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             None
         },
         policy: can_see_lord_private.then(|| super::policy::report(world, viewer_polity_id)),
+        active_wars: if can_see_lord_private {
+            world
+                .polities
+                .keys()
+                .filter(|pid| pid.as_str() != viewer_polity_id)
+                .filter_map(|pid| build_war_summary(world, viewer_polity_id, pid))
+                .collect()
+        } else {
+            Vec::new()
+        },
+        vassal_of: if can_see_lord_private {
+            world.ledger.vassals.get(viewer_polity_id).cloned()
+        } else {
+            None
+        },
         mobilization: can_see_lord_private.then(|| super::mobilization::report(world,viewer_polity_id)),
         war_bonds_issued: if can_see_lord_private {
             host_polity.map(|p| p.war_bonds_issued)

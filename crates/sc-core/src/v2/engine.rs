@@ -1085,6 +1085,9 @@ fn dispatch_command_inner(
         (Seat::Lord { polity_id }, SeatCommand::SetDiplomacy { target_polity, action }) => {
             military::set_diplomacy(world, polity_id, target_polity, action)
         }
+        (Seat::Lord { polity_id }, SeatCommand::SetWarGoal { target_polity, goal }) => {
+            military::set_war_goal(world, polity_id, target_polity, *goal)
+        }
         (Seat::Lord { polity_id }, SeatCommand::SetEconomicPolicy { mode, rates, security, defense_credit }) =>
             super::policy::schedule(world, polity_id, mode, *rates, *security, *defense_credit),
         (Seat::Lord { polity_id }, SeatCommand::SetPayrollPlan { tax_bp, monthly_offer }) => {
@@ -1689,6 +1692,7 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
     let mut notes = Vec::new();
     // 1. Advance colony construction countdowns
     let mut completed_colonies: Vec<(String, String, String)> = Vec::new();
+    let mut operational_planets: Vec<(String, String, i64)> = Vec::new();
     for pl in world.galaxy.planets.values_mut() {
         if let ColonizationStage::Colony { months_left } = pl.stage {
             if months_left <= 1 {
@@ -1703,19 +1707,22 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
                 };
             }
         } else if matches!(pl.stage, ColonizationStage::Operational) {
-            // Natural pop growth scaled by happiness/stability (~0.4%/month)
-            let growth = ((pl.population * 4) / 1000).max(2);
-            let fatigue = pl.owner_polity.as_ref().and_then(|id| world.ledger.mobilization.get(id))
-                .and_then(|b| b.policy.planets.get(&pl.id)).map_or(0, |v| v.fatigue_bp);
-            let growth = growth - growth * fatigue / 12_500;
-            pl.population = (pl.population + growth).min(12_000);
             if let Some(ref pid) = pl.owner_polity {
-                if let Some(pol) = world.polities.get_mut(pid) {
-                    if let Some(pool) = pol.pop_pools.get_mut(&pl.id) {
-                        pool.civilian_persons += growth * PERSONS_PER_POP;
-                        pool.monthly_drafted_persons = 0;
-                    }
-                }
+                operational_planets.push((pid.clone(), pl.id.clone(), pl.population));
+            }
+        }
+    }
+    for (pid, pl_id, cur_pop) in operational_planets {
+        // Natural birth cohorts age through `policy_birth_workforce_lag_months` before hitting workforce.
+        let (actual_births, maturing_workforce) =
+            super::policy::advance_planet_demographics(world, &pid, &pl_id, cur_pop);
+        if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
+            pl.population = (pl.population + actual_births).min(12_000);
+        }
+        if let Some(pol) = world.polities.get_mut(&pid) {
+            if let Some(pool) = pol.pop_pools.get_mut(&pl_id) {
+                pool.civilian_persons += maturing_workforce * PERSONS_PER_POP;
+                pool.monthly_drafted_persons = 0;
             }
         }
     }
@@ -1881,13 +1888,16 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
             pol.last_monthly_tariff_revenue = pol.current_month_tariff_acc;
             pol.current_month_tariff_acc = Milli::ZERO;
         }
-        notes.extend(super::policy::settle(world)?);
-        notes.extend(settle_colonies_and_rd_month(world));
+        super::policy::apply_pending(world);
         notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);
         notes.extend(contracts::settle_concessions_month(world)?);
         notes.extend(corp_logistics::settle_corp_logistics_and_finance_month(world)?);
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
+        // Settle planet war fatigue & unrest AFTER real planetary wages/prices clear this month,
+        // and BEFORE demographic birth cohorts read updated fatigue!
+        notes.extend(super::policy::settle(world)?);
+        notes.extend(settle_colonies_and_rd_month(world));
         notes.extend(governance::settle_governance_month(world)?);
         world.ledger.exchange.royalties.clear();
         world.ledger.exchange.dividends.clear();
