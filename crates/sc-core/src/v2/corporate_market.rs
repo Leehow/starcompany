@@ -688,7 +688,7 @@ pub fn ensure_planet_firms_funded(
         let already = world.ledger.balance(&firm_acc);
         let need = seed_cash - already;
         if need.raw() > 0 {
-            if from_genesis {
+            if from_genesis && world.ledger.sealed_supply.is_none() {
                 world.ledger.transfer(
                     AccountId::External,
                     firm_acc.clone(),
@@ -4051,11 +4051,11 @@ mod tests {
         world
             .ledger
             .transfer(
-                AccountId::External,
+                AccountId::Polity(world.player_polity_id.clone()),
                 AccountId::Corp(corp_id.clone()),
                 Milli::from_int(8_000),
                 "test_corp_equity_funds",
-                Some(ExternalTxKind::Genesis),
+                None,
             )
             .unwrap();
 
@@ -4134,11 +4134,11 @@ mod tests {
             world
                 .ledger
                 .transfer(
-                    AccountId::External,
+                    AccountId::Polity(world.player_polity_id.clone()),
                     AccountId::DomesticFirm(cap_alloy_fid),
                     Milli::from_int(3_000),
                     "test_leader_warchest",
-                    Some(ExternalTxKind::Genesis),
+                    None,
                 )
                 .unwrap();
             let cf = world
