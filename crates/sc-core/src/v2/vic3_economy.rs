@@ -17,7 +17,7 @@ use crate::milli::Milli;
 use crate::v2::ledger::Posting;
 use crate::v2::types::{
     AccountId, ColonizationStage, CorpMonthlyFiling, DiplomaticState, DualMarketState,
-    EscrowSubAccount, ExternalTxKind, ItemKey, JitProcurementChannel, LocationId, MarketBook,
+    EscrowSubAccount, ItemKey, JitProcurementChannel, LocationId, MarketBook,
     MaterialQuoteLineV2, OwnerId, PlanetGovernance, PlanetaryResourceRouting, PollTaxTier,
     ProductionLineMode, ResourceTariffConfig, SmugglingLevel, TariffPolicy, V2RulesConfig,
     WorldV2, BASELINE_COLONY_POP,
@@ -713,6 +713,12 @@ pub fn set_planet_routing(
 ///   and compares channels using the ACTUAL affordable subsidy (100% Quote-vs-Execution parity!).
 /// - B4/A3: hard `import_embargo = true` is ABSOLUTELY non-bypassable (even under `Aggressive` smuggling!).
 /// - Credits self-mined concession ore (or contract-liened reserve) in HQ at 0 cash cost.
+fn jit_supplier(world: &WorldV2, host: &str, res: &str) -> Option<String> {
+    open_market_partners(world,host).into_iter()
+        .filter(|p| !world.polities[p].fiscal.tariffs.get(res).is_some_and(|t| t.export_embargo))
+        .min_by_key(|p| partner_import_quote(world,host,p,res).0.raw())
+}
+
 pub fn jit_quote_material_line_with_budget(
     world: &WorldV2,
     corp_id: &str,
@@ -805,10 +811,11 @@ pub fn jit_quote_material_line_with_budget(
         .cloned()
         .unwrap_or_default();
     // B4 / A3: Hard import embargo is ABSOLUTELY non-bypassable even under Aggressive smuggling!
-    let intl_embargoed = tariff_cfg.import_embargo;
+    let supplier = jit_supplier(world, &host_pid, res);
+    let intl_embargoed = tariff_cfg.import_embargo || supplier.is_none();
 
-    let p_intl = international_price(world, res);
-    let (_raw_landed, raw_tariff_unit, ship_unit) = effective_import_quote(world, &host_pid, res);
+    let p_intl = supplier.as_ref().map(|p| domestic_price(world,p,res)).unwrap_or_else(|| international_price(world,res));
+    let (_, raw_tariff_unit, ship_unit) = supplier.as_ref().map(|p| partner_import_quote(world,&host_pid,p,res)).unwrap_or((p_intl,Milli::ZERO,Milli::ZERO));
     let smug_keep_bp: i64 = match smug_lvl {
         SmugglingLevel::None => 10_000,
         SmugglingLevel::Discreet => 6_000,
@@ -853,7 +860,7 @@ pub fn jit_quote_material_line_with_budget(
             tariff_or_subsidy_total: Milli::ZERO,
             subtotal: intl_total,
             embargo_blocked: true,
-            note: format!("帝国海关已对{}实施硬进口禁运（不可绕过）", resource_zh(res)),
+            note: format!("{} 禁运或无可达供应商", resource_zh(res)),
         };
     }
 
@@ -896,7 +903,7 @@ pub fn jit_quote_material_line_with_budget(
     } else {
         let note = match channel_pref {
             JitProcurementChannel::DomesticOnly => "国内 0 税即时订货",
-            _ if intl_embargoed => "国际硬禁运·自动转国内 0 税订货",
+            _ if intl_embargoed => "进口不可用·转国内订货",
             _ => "自动比价·国内 0 税更低",
         };
         MaterialQuoteLineV2 {
@@ -1117,6 +1124,8 @@ pub fn jit_procure_materials(
             }
             total_paid += line.subtotal;
         } else if line.channel == "international" {
+            let seller = jit_supplier(world,&host_pid,&line.resource_id)
+                .ok_or_else(|| CoreError::InvalidAction("找不到可达供应商".into()))?;
             let ext_leg = (line.subtotal - line.tariff_or_subsidy_total).max(Milli(1));
             if line.tariff_or_subsidy_total.raw() < 0 {
                 let sub = Milli(-line.tariff_or_subsidy_total.raw());
@@ -1135,26 +1144,26 @@ pub fn jit_procure_materials(
                 }
                 postings.push(Posting {
                     from: corp_acc.clone(),
-                    to: AccountId::External,
+                    to: AccountId::Households(seller.clone()),
                     amount: ext_leg,
                     reason: format!(
                         "{reason_prefix}·国际即时订货 {} x{}",
                         line.resource_id,
                         fmt_milli(line.order_qty)
                     ),
-                    external_kind: Some(ExternalTxKind::TradeGate),
+                    external_kind: None,
                 });
             } else {
                 postings.push(Posting {
                     from: corp_acc.clone(),
-                    to: AccountId::External,
+                    to: AccountId::Households(seller.clone()),
                     amount: ext_leg,
                     reason: format!(
                         "{reason_prefix}·国际即时订货 {} x{}",
                         line.resource_id,
                         fmt_milli(line.order_qty)
                     ),
-                    external_kind: Some(ExternalTxKind::TradeGate),
+                    external_kind: None,
                 });
                 if line.tariff_or_subsidy_total.raw() > 0 {
                     postings.push(Posting {
@@ -1922,26 +1931,38 @@ pub fn settle_planetary_routing_and_production(
                 }
             }
 
-            // 3. Export via International Trade Gate (External -> Polity, ExternalTxKind::TradeGate)
+            // Sell only into funded demand. Retain unsold exports in the origin depot.
             if dp.q_intl.raw() > 0 {
-                let p_intl = international_price(world, &dp.resource_id);
-                let ship = intl_shipping_cost(world, &plan.polity_id);
-                let unit_net = (p_intl - ship).max(Milli(100));
-                let val_intl = mul_milli(dp.q_intl, unit_net);
-                *world
-                    .markets
-                    .international
-                    .monthly_supply
-                    .entry(dp.resource_id.clone())
-                    .or_insert(Milli::ZERO) += dp.q_intl;
-                if val_intl.raw() > 0 {
-                    world.ledger.transfer(
-                        AccountId::External,
-                        AccountId::Polity(plan.polity_id.clone()),
-                        val_intl,
-                        format!("官营矿产国际出口 {}", dp.resource_id),
-                        Some(ExternalTxKind::TradeGate),
-                    )?;
+                let seller = &plan.polity_id;
+                let price = domestic_price(world,seller,&dp.resource_id);
+                let mut unsold = dp.q_intl;
+                let mut buyers = open_market_partners(world,seller);
+                buyers.sort_by_key(|id| bilateral_hops(world,seller,id));
+                for buyer in buyers {
+                    if world.polities[&buyer].fiscal.tariffs.get(&dp.resource_id).is_some_and(|t|t.import_embargo) { continue; }
+                    let (landed, tariff, ship) = partner_import_quote(world,&buyer,seller,&dp.resource_id);
+                    if landed >= domestic_price(world,&buyer,&dp.resource_id) || tariff.raw() < 0 { continue; }
+                    let book = &world.markets.domestic[&buyer];
+                    let shortage = book.monthly_demand.get(&dp.resource_id).copied().unwrap_or_default()
+                        - book.monthly_supply.get(&dp.resource_id).copied().unwrap_or_default();
+                    let qty = unsold.min(shortage);
+                    if qty.raw() <= 0 { continue; }
+                    let payer = AccountId::Households(buyer.clone());
+                    let cost = mul_milli(qty,price);
+                    let freight = mul_milli(qty,ship);
+                    let tax = mul_milli(qty,tariff);
+                    if cost.raw() <= 0 || cost+freight+tax > world.ledger.balance(&payer).mul_bp_floor(400) { continue; }
+                    for (to,value) in [(AccountId::Polity(seller.clone()),cost),(AccountId::Households(seller.clone()),freight),(AccountId::Polity(buyer.clone()),tax)] {
+                        world.ledger.transfer(payer.clone(),to,value,"两国矿产贸易结算",None)?;
+                    }
+                    *world.markets.domestic.get_mut(&buyer).unwrap().monthly_supply.entry(dp.resource_id.clone()).or_default() += qty;
+                    world.polities.get_mut(&buyer).unwrap().current_month_tariff_acc += tax;
+                    world.assets.add_stock(OwnerId::Market(buyer.clone()),LocationId::System(world.polities[&buyer].capital_system_id.clone()),ItemKey::resource(&dp.resource_id),None,qty)?;
+                    unsold -= qty;
+                    if unsold == Milli::ZERO { break; }
+                }
+                if unsold.raw() > 0 {
+                    world.assets.add_stock(OwnerId::Polity(seller.clone()),LocationId::Depot(plan.depot_system_id.clone()),ItemKey::resource(&dp.resource_id),None,unsold)?;
                 }
             }
         }
@@ -2579,7 +2600,7 @@ mod tests {
                     acc,
                     Milli::from_int(amt),
                     "genesis",
-                    Some(ExternalTxKind::Genesis),
+                    Some(crate::v2::types::ExternalTxKind::Genesis),
                 )
                 .unwrap();
         }
@@ -2734,6 +2755,8 @@ mod tests {
         // Add a second discovered civilization `empire_1` and sign bilateral `open_market` treaty!
         let p1 = "empire_1".to_string();
         let mut pol1 = w.polities["empire_0"].clone();
+        // This fixture needs a distinct port to exercise a nonzero freight leg.
+        pol1.capital_system_id = w.galaxy.systems[&pol1.capital_system_id].neighbors[0].clone();
         pol1.id = p1.clone();
         pol1.name = "邻邦星盟".into();
         pol1.is_player_lord = false;
@@ -2753,7 +2776,7 @@ mod tests {
                 AccountId::DomesticCorpPool(p1.clone()),
                 Milli::from_int(8_000),
                 "genesis_partner_pool",
-                Some(ExternalTxKind::Genesis),
+                Some(crate::v2::types::ExternalTxKind::Genesis),
             )
             .unwrap();
         assert_eq!(open_market_partners(&w, "empire_0"), vec!["empire_1".to_string()]);
