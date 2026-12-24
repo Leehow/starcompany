@@ -242,7 +242,7 @@ pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
     *trips.entry(w.clock.day + days).or_default() += qty;
 }
 
-// A supplier keeps its own finished goods until a complete shipment clears.
+// Paid batches move to the yard. Only the outstanding balance signals unmet demand.
 // One rolling request per yard design. Daily retries refresh, never multiply it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Request {
@@ -250,7 +250,7 @@ struct Request {
     quantities: BTreeMap<String, Milli>,
 }
 
-fn available(w: &WorldV2, id: &str, res: &str) -> Milli {
+pub(super) fn available(w: &WorldV2, id: &str, res: &str) -> Milli {
     let cap = &w.polities[id].capital_system_id;
     let market = w.assets.stock(
         &OwnerId::Market(id.into()),
@@ -298,18 +298,24 @@ pub(super) fn exportable(w: &WorldV2, id: &str, res: &str) -> Milli {
     (available(w, id, res) - target).max(Milli::ZERO)
 }
 
-pub(super) fn request(w: &mut WorldV2, cid: &str, bp: &str, quote: &ShipBuildQuoteV2) {
-    let Some(c) = w.corps.get(cid) else { return };
-    let id = c.host_polity_id.clone();
-    if quote.channel_mode == JitProcurementChannel::InternationalOnly || !quote.affordable {
-        return;
-    }
+pub(super) fn can_stage(quote: &ShipBuildQuoteV2) -> bool {
     let blocked = quote
         .material_lines
         .iter()
-        .filter(|l| l.channel == "blocked")
+        .filter(|l| l.channel == "blocked" && !l.embargo_blocked)
         .count();
-    if blocked == 0 || blocked != quote.errors.len() {
+    blocked > 0
+        && blocked == quote.errors.len()
+        && quote.channel_mode != JitProcurementChannel::InternationalOnly
+        && quote.affordable
+        && !quote.hq_blockaded
+}
+
+pub(super) fn request(w: &mut WorldV2, cid: &str, bp: &str, quote: &ShipBuildQuoteV2) {
+    let Some(c) = w.corps.get(cid) else { return };
+    let id = c.host_polity_id.clone();
+    if !can_stage(quote) {
+        filled(w, cid, bp);
         return;
     }
     let quantities: BTreeMap<_, _> = quote
@@ -323,6 +329,7 @@ pub(super) fn request(w: &mut WorldV2, cid: &str, bp: &str, quote: &ShipBuildQuo
         .map(|l| (l.resource_id.clone(), l.order_qty))
         .collect();
     if quantities.is_empty() {
+        filled(w, cid, bp);
         return;
     }
     let book = w.ledger.mobilization.entry(id).or_default();
@@ -356,11 +363,8 @@ pub fn plan(
     line: &MaterialQuoteLineV2,
     space: &mut Milli,
 ) -> Result<Vec<Load>, String> {
-    use super::{
-        corporate_market::{sector_for_commodity, system_hop_distance},
-        vic3_economy::*,
-    };
-    let mut left = line.order_qty;
+    use super::{corporate_market::system_hop_distance, vic3_economy::*};
+    let left = line.order_qty;
     if left.raw() <= 0 || line.channel == "blocked" {
         return Ok(vec![]);
     }
@@ -384,6 +388,71 @@ pub fn plan(
             seller: AccountId::External,
         }]);
     }
+    let mut remaining = *space;
+    let (manifest, missing) = domestic_loads(w, id, hq, res, left, &mut remaining)?;
+    if missing > Milli::ZERO {
+        return Err(format!(
+            "{}可达库存或舱位不足，缺 {} 毫单位",
+            resource_zh(res),
+            missing.raw()
+        ));
+    }
+    *space = remaining;
+    Ok(manifest)
+}
+
+// Same sourcing order and shared freight pool as a full JIT settlement. The
+// returned demands include existing HQ credits because JIT deducts them first.
+// Only a positive incremental shipment may enter this batch.
+pub(super) fn partial_batch(
+    w: &WorldV2,
+    cid: &str,
+    quote: &ShipBuildQuoteV2,
+) -> BTreeMap<String, Milli> {
+    let mut batch = BTreeMap::new();
+    let Some(c) = w.corps.get(cid) else {
+        return batch;
+    };
+    if !can_stage(quote) {
+        return batch;
+    }
+    let id = &c.host_polity_id;
+    let mut space = free(w, id);
+    for line in &quote.material_lines {
+        if line.order_qty <= Milli::ZERO
+            || line.embargo_blocked
+            || !matches!(line.channel.as_str(), "domestic" | "blocked")
+        {
+            continue;
+        }
+        let Ok((_, missing)) = domestic_loads(
+            w,
+            id,
+            &c.hq_system_id,
+            &line.resource_id,
+            line.order_qty,
+            &mut space,
+        ) else {
+            continue;
+        };
+        let added = line.order_qty - missing;
+        if added > Milli::ZERO {
+            batch.insert(line.resource_id.clone(), line.concession_credit_qty + added);
+        }
+    }
+    batch
+}
+
+fn domestic_loads(
+    w: &WorldV2,
+    id: &str,
+    hq: &str,
+    res: &str,
+    mut left: Milli,
+    space: &mut Milli,
+) -> Result<(Vec<Load>, Milli), String> {
+    use super::corporate_market::{sector_for_commodity, system_hop_distance};
+    let cap = &w.polities[id].capital_system_id;
     let sector = sector_for_commodity(res).ok_or("未知原料")?;
     let mut sources = vec![];
     let stock = w.assets.stock(
@@ -433,14 +502,10 @@ pub fn plan(
             left -= qty;
         }
         if left.raw() == 0 {
-            return Ok(manifest);
+            break;
         }
     }
-    Err(format!(
-        "{}可达库存或舱位不足，缺 {} 毫单位",
-        resource_zh(res),
-        left.raw()
-    ))
+    Ok((manifest, left))
 }
 
 pub fn extend_trip(w: &mut WorldV2, id: &str, qty: Milli, until: u64, delay: u64) {
@@ -520,6 +585,96 @@ mod tests {
         request(&mut w, &cid, bp, &q);
         filled(&mut w, &cid, bp);
         assert_eq!(requested(&w, &id, "alloys"), Milli::ZERO);
+    }
+
+    #[test]
+    fn partial_supply_reuses_hq_credit_and_respects_one_shared_freight_budget() {
+        let mut w = world();
+        let cid = w.player_corp_id.clone();
+        let id = w.player_polity_id.clone();
+        let cap = w.polities[&id].capital_system_id.clone();
+        let dest = w
+            .galaxy
+            .systems
+            .values()
+            .find(|s| s.owner_polity.is_none())
+            .unwrap()
+            .id
+            .clone();
+        w.galaxy
+            .systems
+            .get_mut(&cap)
+            .unwrap()
+            .neighbors
+            .push(dest.clone());
+        w.galaxy
+            .systems
+            .get_mut(&dest)
+            .unwrap()
+            .neighbors
+            .push(cap.clone());
+        w.corps.get_mut(&cid).unwrap().hq_system_id = dest.clone();
+        let credit = Milli(700);
+        w.assets
+            .add_stock(
+                OwnerId::Corp(cid.clone()),
+                LocationId::System(dest.clone()),
+                ItemKey::resource("energy"),
+                None,
+                credit,
+            )
+            .unwrap();
+        let room = Milli(1500);
+        let taken = free(&w, &id) - room;
+        reserve(&mut w, &id, taken, 8);
+        let mut q = super::super::corp_industry::quote_ship_build_jit(
+            &w,
+            &cid,
+            "bp_corvette_mk1",
+            None,
+            None,
+            JitProcurementChannel::DomesticOnly,
+        );
+        let demands = BTreeMap::from([
+            ("energy".into(), credit + Milli(1000)),
+            ("minerals".into(), Milli(1000)),
+        ]);
+        q.material_lines = jit_quote_materials_batch(
+            &w,
+            &cid,
+            &demands,
+            JitProcurementChannel::DomesticOnly,
+            None,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(q.material_lines[1].channel, "blocked");
+        q.errors = vec!["short".into()];
+        q.affordable = true;
+        let before = w.ledger.tx_count;
+        let batch = partial_batch(&w, &cid, &q);
+        assert_eq!(batch["energy"], credit + Milli(1000));
+        assert_eq!(batch["minerals"], Milli(500));
+        assert_eq!(partial_batch(&w, &cid, &q), batch);
+        assert_eq!(free(&w, &id), room);
+        assert_eq!(w.ledger.tx_count, before);
+        w.galaxy.systems.get_mut(&cap).unwrap().blockaded_days = 1;
+        assert!(partial_batch(&w, &cid, &q).is_empty());
+        w.galaxy.systems.get_mut(&cap).unwrap().blockaded_days = 0;
+        let (_, _, lines) = jit_procure_materials(
+            &mut w,
+            &cid,
+            &batch,
+            JitProcurementChannel::DomesticOnly,
+            None,
+            "备货",
+        )
+        .unwrap();
+        assert_eq!(lines[0].order_qty, Milli(1000));
+        assert_eq!(lines[1].order_qty, Milli(500));
+        assert_eq!(free(&w, &id), Milli::ZERO);
+        assert!(partial_batch(&w, &cid, &q).is_empty());
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]

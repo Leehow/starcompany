@@ -960,6 +960,28 @@ pub fn jit_procure_materials(
     escrow_contract_id: Option<&str>,
     reason_prefix: &str,
 ) -> Result<(Milli, Milli, Vec<MaterialQuoteLineV2>), CoreError> {
+    let (paid, tariff, lines, _) = settle_jit(
+        world, corp_id, demands, channel_pref, escrow_contract_id, reason_prefix, JitUse::Consume,
+    )?;
+    Ok((paid, tariff, lines))
+}
+
+pub(super) enum JitUse {
+    Consume,
+    Stage,
+}
+
+/// The fourth result is historical cost released from existing HQ inventory.
+/// It is a valuation only and is never paid or charged to monthly COGS twice.
+pub(super) fn settle_jit(
+    world: &mut WorldV2,
+    corp_id: &str,
+    demands: &BTreeMap<String, Milli>,
+    channel_pref: JitProcurementChannel,
+    escrow_contract_id: Option<&str>,
+    reason_prefix: &str,
+    usage: JitUse,
+) -> Result<(Milli, Milli, Vec<MaterialQuoteLineV2>, Milli), CoreError> {
     let (host_pid, hq_sys, smug_lvl) = {
         let corp = world
             .corps
@@ -1144,14 +1166,26 @@ pub fn jit_procure_materials(
     }
 
     // 6. Commit pre-verified concession stock removals & domestic/international demand telemetry
-    for (res_id, lien_opt, qty) in stock_removals {
-        world.assets.remove_stock(
-            &owner,
-            &hq_loc,
-            &ItemKey::resource(&res_id),
-            lien_opt.as_ref(),
-            qty,
-        )?;
+    let mut used_cost = Milli::ZERO;
+    match usage {
+        JitUse::Consume => {
+            for (res_id, lien_opt, qty) in stock_removals {
+                used_cost += world.assets.take_costed_stock(
+                    &owner, &hq_loc, &ItemKey::resource(&res_id), lien_opt.as_ref(), qty,
+                )?;
+            }
+        }
+        JitUse::Stage => {
+            // Existing credits stay untouched. Only actual new deliveries enter stock.
+            for line in &lines {
+                if line.order_qty > Milli::ZERO {
+                    world.assets.add_costed_stock(
+                        owner.clone(), hq_loc.clone(), ItemKey::resource(&line.resource_id),
+                        escrow_contract_id.map(str::to_owned), line.order_qty, line.subtotal,
+                    )?;
+                }
+            }
+        }
     }
 
     let mkt_owner = OwnerId::Market(host_pid.clone());
@@ -1216,7 +1250,7 @@ pub fn jit_procure_materials(
         }
     }
 
-    Ok((total_paid, net_tariff_total, lines))
+    Ok((total_paid, net_tariff_total, lines, used_cost))
 }
 
 /// Execute a corporation commodity buy/sell trade on either `"domestic"` (0 tariff)
@@ -1310,7 +1344,7 @@ pub fn execute_corp_market_trade(
             }
             world
                 .assets
-                .add_stock(corp_owner, hq_loc, item, None, fill.qty_filled)?;
+                .add_costed_stock(corp_owner, hq_loc, item, None, fill.qty_filled, fill.total_spent)?;
             let book = world
                 .markets
                 .domestic
@@ -1511,9 +1545,10 @@ pub fn execute_corp_market_trade(
             }
         }
         world.ledger.commit_batch(postings)?;
+        let net_corp_cost = (partner_leg + net_tariff_polity).max(Milli::ZERO);
         world
             .assets
-            .add_stock(corp_owner, hq_loc, item, None, qty)?;
+            .add_costed_stock(corp_owner, hq_loc, item, None, qty, net_corp_cost)?;
         if let Some(p_book) = world.markets.domestic.get_mut(&partner_pid) {
             *p_book
                 .monthly_demand
@@ -1526,7 +1561,6 @@ pub fn execute_corp_market_trade(
             .monthly_demand
             .entry(res.to_string())
             .or_insert(Milli::ZERO) += qty;
-        let net_corp_cost = (partner_leg + net_tariff_polity).max(Milli::ZERO);
         if let Some(corp) = world.corps.get_mut(corp_id) {
             corp.monthly_cogs_acc += net_corp_cost;
             corp.tutorial.workshop_or_trade_done = true;

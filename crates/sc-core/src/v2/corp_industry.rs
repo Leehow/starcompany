@@ -1691,6 +1691,8 @@ pub fn quote_ship_build_jit(
         channel_mode: channel_pref,
         quote_hash: String::new(),
         valid: false,
+        can_stage: false,
+        batch_due: Milli::ZERO,
         errors: vec![msg],
         is_prototype_trial: false,
         series_index: 0,
@@ -1993,8 +1995,10 @@ pub fn quote_ship_build_jit(
     }
     let quote_hash = format!("q{:016x}", fnv1a64(sig.as_bytes()));
 
-    ShipBuildQuoteV2 {
+    let mut quote = ShipBuildQuoteV2 {
         blueprint_id: bp.id.clone(),
+        can_stage: false,
+        batch_due: Milli::ZERO,
         blueprint_name: bp.name.clone(),
         hull_class: bp.hull_class,
         yard_scale: scale,
@@ -2023,7 +2027,59 @@ pub fn quote_ship_build_jit(
         corp_cash_available,
         affordable,
         hq_blockaded,
+    };
+    quote.can_stage = super::mobilization::can_stage(&quote)
+        && !matches!(deployment_mode, Some("house_deal" | "survey_ship"));
+    if quote.can_stage {
+        let batch = super::mobilization::partial_batch(world, corp_id, &quote);
+        if !batch.is_empty() {
+            if let Ok((lines, due, _)) = vic3_economy::jit_quote_materials_batch(
+                world, corp_id, &batch, JitProcurementChannel::DomesticOnly, contract_id,
+            ) {
+                if due <= quote.materials_total && lines.iter().all(|l| l.channel != "blocked") {
+                    quote.batch_due = due;
+                    // A different physical allocation invalidates confirmation even when
+                    // the price of the whole hull has not changed.
+                    for line in lines {
+                        sig.push_str(&format!("|B:{}:{}:{}", line.resource_id,
+                            line.order_qty.raw(), line.subtotal.raw()));
+                    }
+                    quote.quote_hash = format!("q{:016x}", fnv1a64(sig.as_bytes()));
+                }
+            }
+        }
     }
+    quote
+}
+
+/// Buy at most the missing BOM for one hull. Reuse the JIT clearing path so
+/// sellers, inventories, advance escrow, freight and demand are settled once.
+fn stage_ship_materials(
+    world: &mut WorldV2,
+    corp_id: &str,
+    contract_id: Option<&str>,
+    quote: &ShipBuildQuoteV2,
+) -> Result<Option<String>, CoreError> {
+    if quote.batch_due <= Milli::ZERO {
+        return Ok(None);
+    }
+    let batch = super::mobilization::partial_batch(world, corp_id, quote);
+    if batch.is_empty() {
+        return Ok(None);
+    }
+    let pref = JitProcurementChannel::DomesticOnly;
+    let (paid, _, _, _) = vic3_economy::settle_jit(
+        world, corp_id, &batch, pref, contract_id, "船厂分批备料", vic3_economy::JitUse::Stage,
+    )?;
+    world.corps.get_mut(corp_id).unwrap().monthly_cogs_acc += paid;
+    let remaining = quote_ship_build_jit(
+        world, corp_id, &quote.blueprint_id, contract_id, Some(&quote.deployment_mode), quote.channel_mode,
+    );
+    super::mobilization::request(world, corp_id, &quote.blueprint_id, &remaining);
+    Ok(Some(format!(
+        "「{}」已分批备料，实付 {}，尚未开工。再次下单时将抵扣已入库物资。",
+        quote.blueprint_name, fmt_milli(paid)
+    )))
 }
 
 /// Authoritative JIT Ship Build Execution (`QuotePlan -> Commit`, B1/B2/B5/M1):
@@ -2072,9 +2128,32 @@ pub fn start_ship_build_v2(
             )));
         }
     }
+    if let Some(id) = contract_id {
+        let queued = world.contracts.procurements.get(id).is_some_and(|pc| {
+            pc.status == ProcurementStatus::Active
+                && pc.seller_id == corp_id
+                && pc.hull_class == quote.hull_class
+                && pc.blueprint_id.as_deref().is_none_or(|bid| bid == blueprint_id)
+                && pc.lots.iter().any(|lot| {
+                    lot_id.is_none_or(|lid| lid == lot.lot_id)
+                        && lot.status == DeliveryLotStatus::Queued
+                        && lot.build_job_id.is_none()
+                })
+        });
+        if !queued {
+            return Err(CoreError::InvalidAction("合同或待生产批次不匹配".into()));
+        }
+    }
     if !quote.valid {
-        if max_quote_total.is_none_or(|cap|quote.grand_total_cash_due<=cap) {
-            super::mobilization::request(world,corp_id,blueprint_id,&quote);
+        // House and survey offers commit their own escrows only on actual launch.
+        if house_deal_id.is_none()
+            && max_quote_total.is_none_or(|cap| quote.grand_total_cash_due <= cap)
+            && quote.can_stage
+        {
+            if let Some(receipt) = stage_ship_materials(world, corp_id, contract_id, &quote)? {
+                return Ok(receipt);
+            }
+            super::mobilization::request(world, corp_id, blueprint_id, &quote);
         }
         return Err(CoreError::InvalidAction(format!(
             "无法开造「{}」：{}",
@@ -2112,13 +2191,14 @@ pub fn start_ship_build_v2(
     }
 
     // 1. Atomically procure JIT materials (zero hoarding, verified pre-checks, exact subsidy cap!)
-    let (mat_paid, _tariff_net, _) = vic3_economy::jit_procure_materials(
+    let (mat_paid, _tariff_net, _, stock_basis) = vic3_economy::settle_jit(
         world,
         corp_id,
         &adjusted_demands,
         channel_pref,
         contract_id,
         &format!("即时造船订货 {}", bp.name),
+        vic3_economy::JitUse::Consume,
     )?;
 
     // 2. Settle OEM / flexible-line setup surcharge (`Corp -> Households`)
@@ -2259,7 +2339,8 @@ pub fn start_ship_build_v2(
             total_labor: quote.effective_labor_hours,
             completed_labor: 0,
             stage_index: 0,
-            bom_cost_paid: total_paid,
+            // Export, cancellation and forfeiture all use the full historic cost.
+            bom_cost_paid: total_paid + stock_basis,
             system_id: hq_sys,
         });
     }
@@ -2312,6 +2393,7 @@ pub fn cancel_ship_build(
     }
 
     if let Some(corp) = world.corps.get_mut(corp_id) {
+        corp.monthly_revenue_acc += salvage_cash;
         corp.shipyard_jobs.retain(|j| j.id != job_id);
         corp.workshop_tasks.retain(|t| t.ship_job_id != job_id);
     }
@@ -2976,15 +3058,28 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 } else {
                     12_200
                 };
-                let labor_val = Milli((job.total_labor as i64) * 380);
-                let cost_basis = bp.specs.estimated_cost.max(job.bom_cost_paid + labor_val);
+                // Value finished exports at the local cost of replacing an
+                // equivalent vessel. Overspending on inputs cannot raise the bid.
+                let replacement = contracts::build_npc_anchor_quote(world, &host_polity,
+                    &crate::v2::types::RfqSpec {
+                        hull_class: bp.hull_class,
+                        quantity: 1,
+                        min_armor_milli: bp.specs.armor_milli,
+                        min_firepower_milli: bp.specs.firepower_milli,
+                        min_delta_v_milli: bp.specs.delta_v_milli,
+                        max_crew_nominal: bp.specs.crew_nominal,
+                        deadline_day: now_day,
+                        price_cap_per_ship: Milli::ZERO,
+                    });
                 let quality_bonus_bp: i64 = if bp.prototype_tested {
                     ((bp.specs.reliability_bp as i64 - 8_800).max(0) / 3).min(400)
                         + (bp.maturity_bp as i64 / 40).min(250)
                 } else {
                     0
                 };
-                let sale_val = cost_basis.mul_bp(margin_bp + quality_bonus_bp);
+                // The NPC quote already includes the standard 20% markup.
+                let sale_val = Milli((replacement.unit_price.raw() as i128
+                    * (margin_bp + quality_bonus_bp) as i128 / 12_000) as i64);
                 let _ = world.ledger.transfer(
                     AccountId::External,
                     AccountId::Corp(cid.clone()),
@@ -3007,4 +3102,82 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
 
     notes.extend(enforce_overdue_contract_defaults_day(world)?);
     Ok(notes)
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+    use crate::v2::types::{GalaxySpec, ItemKey, V2RulesConfig};
+
+    #[test]
+    fn partial_ship_order_accumulates_once_then_consumes_stock_on_launch() {
+        let mut w = crate::v2::engine::new_world_v2(
+            "staging".into(),
+            &GalaxySpec { map_seed: "convoy".into(), empire_count: 2, ..Default::default() },
+            "财政测试".into(),
+            "造船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        ).unwrap();
+        let cid = w.player_corp_id.clone();
+        let id = w.player_polity_id.clone();
+        let loc = LocationId::System(w.corps[&cid].hq_system_id.clone());
+        let market = OwnerId::Market(id.clone());
+        let corp = OwnerId::Corp(cid.clone());
+        let cash = AccountId::Corp(cid.clone());
+        let item = ItemKey::resource("alloys");
+        let bp = "bp_corvette_mk1";
+        let pref = JitProcurementChannel::DomesticOnly;
+        let quote = |w: &WorldV2| quote_ship_build_jit(w, &cid, bp, None, None, pref);
+        let buy = |w: &mut WorldV2, cap| {
+            start_ship_build_v2(w, &cid, bp, None, None, None, None, None, Some(pref), cap, None)
+        };
+        let cogs = w.corps[&cid].monthly_cogs_acc;
+        let original = quote(&w);
+        assert!(original.valid, "{:?}", original.errors);
+        let need = original.material_lines.iter().find(|l| l.resource_id == "alloys").unwrap().order_qty;
+        let available = w.assets.stock(&market, &loc, &item, None);
+        let first = need.mul_bp_floor(5_000);
+        let withheld = available - first;
+        w.assets.remove_stock(&market, &loc, &item, None, withheld).unwrap();
+        for planet in w.galaxy.planets.values_mut() {
+            for firm in planet.dev.firms.values_mut() {
+                firm.output_inventory.remove("alloys");
+            }
+        }
+        let first_quote = quote(&w);
+        assert!(first_quote.can_stage);
+        assert!(first_quote.batch_due > Milli::ZERO);
+        let mut changed = w.clone();
+        changed.assets.remove_stock(&market, &loc, &item, None, Milli(1)).unwrap();
+        assert_ne!(quote(&changed).quote_hash, first_quote.quote_hash);
+        let before = w.ledger.balance(&cash);
+        assert!(buy(&mut w, Some(Milli::ZERO)).is_err());
+        assert_eq!(w.ledger.balance(&cash), before);
+        assert!(buy(&mut w, None).unwrap().contains("已分批备料"));
+        assert!(w.corps[&cid].shipyard_jobs.is_empty());
+        assert_eq!(w.assets.stock(&corp, &loc, &item, None), first);
+        let paid = before - w.ledger.balance(&cash);
+        assert_eq!(paid, first_quote.batch_due);
+        assert_eq!(quote(&w).batch_due, Milli::ZERO);
+        let tx = w.ledger.tx_count;
+        let _ = buy(&mut w, None);
+        assert_eq!(w.ledger.tx_count, tx);
+        assert_eq!(w.assets.stock(&corp, &loc, &item, None), first);
+        w.assets.add_stock(market, loc.clone(), item.clone(), None, withheld).unwrap();
+        let remaining = quote(&w);
+        assert!(remaining.valid);
+        buy(&mut w, None).unwrap();
+        assert_eq!(w.corps[&cid].shipyard_jobs.len(), 1);
+        assert_eq!(w.assets.stock(&corp, &loc, &item, None), Milli::ZERO);
+        let total = paid + remaining.grand_total_cash_due;
+        assert_eq!(before - w.ledger.balance(&cash), total);
+        assert_eq!(w.corps[&cid].monthly_cogs_acc - cogs, total);
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].bom_cost_paid, total);
+        let job_id = w.corps[&cid].shipyard_jobs[0].id.clone();
+        cancel_ship_build(&mut w, &cid, &job_id).unwrap();
+        assert_eq!(w.ledger.balance(&cash), before - total + total.mul_bp_floor(4_500));
+        w.ledger.verify_invariants().unwrap();
+    }
 }

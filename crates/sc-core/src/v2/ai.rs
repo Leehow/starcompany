@@ -354,7 +354,7 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                 Some("contract"),
                 crate::v2::types::JitProcurementChannel::AutoCheapest,
             );
-            if quote.valid && budget_cash >= quote.grand_total_cash_due {
+            if (quote.valid || quote.can_stage) && budget_cash >= quote.grand_total_cash_due {
                 budget_cash -= quote.grand_total_cash_due;
                 cmds.push((
                     seat.clone(),
@@ -460,6 +460,28 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             .zip(t.corp_quote_blueprint_id.as_ref()
                 .and_then(|id| world.corps.get(&world.player_corp_id)?.blueprints.get(id)))
             .filter(|(_,bp)| blueprint_matches_rfq(bp,&t.spec))
+            .filter(|(_,bp)| {
+                // A bid is only useful if the advertised batch can be supplied
+                // before the last keel must be laid. Use gross market output as
+                // an optimistic bound without reserving anyone else's stock.
+                let Some(book) = world.markets.domestic.get(&polity.id) else { return true };
+                if !super::vic3_economy::open_market_partners(world, &polity.id).is_empty() {
+                    return true;
+                }
+                let q = super::corp_industry::quote_ship_build_jit(
+                    world, &world.player_corp_id, &bp.id, None, Some("contract"),
+                    super::types::JitProcurementChannel::DomesticOnly,
+                );
+                let cycles = remaining.saturating_sub(q.estimated_build_days) as i128
+                    / super::types::DAYS_PER_MONTH_V2 as i128;
+                q.material_lines.iter().all(|line| {
+                    let supply = book.last_monthly_supply.get(&line.resource_id)
+                        .copied().unwrap_or_default();
+                    let stock = super::mobilization::available(world, &polity.id, &line.resource_id);
+                    line.required_qty.raw() as i128 * qty <= line.concession_credit_qty.raw() as i128
+                        + stock.raw() as i128 + supply.raw() as i128 * cycles
+                })
+            })
             .map(|(price,bp)| (price,mission_value(world,polity,&bp.specs,price,hops,remaining.saturating_add(elapsed))));
         let (price, to_corp) = match offer {
             Some((price, score)) if score > 0 && score >= alternative => (price, true),
@@ -1073,7 +1095,7 @@ fn plan_corp_month(
             // One export per idle small berth, up to the two starter berths per month.
             let ceiling = q.grand_total_cash_due.mul_bp(10_500);
             for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
-                if !q.valid || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
+                if !(q.valid || q.can_stage) || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
                     break;
                 }
                 reserved_cash += ceiling;

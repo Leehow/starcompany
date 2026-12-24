@@ -273,6 +273,10 @@ pub struct StockKey {
 pub struct AssetRegistry {
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub stocks: BTreeMap<StockKey, Milli>,
+    // Historical acquisition cost by owner, location, commodity and pledge.
+    // This is a valuation memo: cash and monthly purchases were booked on receipt.
+    #[serde(default, with = "crate::v2::types::map_as_vec")]
+    stock_costs: BTreeMap<StockKey, Milli>,
     pub ships: BTreeMap<ShipId, ShipInstance>,
 }
 
@@ -305,13 +309,28 @@ impl AssetRegistry {
         lien: Option<ContractId>,
         qty: Milli,
     ) -> Result<(), CoreError> {
-        if qty.raw() < 0 {
-            return Err(CoreError::InvalidAction("库存增量不能为负".into()));
+        self.add_costed_stock(owner, location, item, lien, qty, Milli::ZERO)
+    }
+
+    pub(super) fn add_costed_stock(
+        &mut self,
+        owner: OwnerId,
+        location: LocationId,
+        item: ItemKey,
+        lien: Option<ContractId>,
+        qty: Milli,
+        cost: Milli,
+    ) -> Result<(), CoreError> {
+        if qty.raw() < 0 || cost < Milli::ZERO || (qty == Milli::ZERO && cost != Milli::ZERO) {
+            return Err(CoreError::InvalidAction("库存增量或成本无效".into()));
         }
         if qty.raw() == 0 {
             return Ok(());
         }
         let key = StockKey { owner, location, item, lien };
+        if cost > Milli::ZERO {
+            *self.stock_costs.entry(key.clone()).or_default() += cost;
+        }
         let entry = self.stocks.entry(key).or_insert(Milli::ZERO);
         *entry += qty;
         Ok(())
@@ -325,11 +344,22 @@ impl AssetRegistry {
         lien: Option<&ContractId>,
         qty: Milli,
     ) -> Result<(), CoreError> {
+        self.take_costed_stock(owner, location, item, lien, qty).map(|_| ())
+    }
+
+    pub(super) fn take_costed_stock(
+        &mut self,
+        owner: &OwnerId,
+        location: &LocationId,
+        item: &ItemKey,
+        lien: Option<&ContractId>,
+        qty: Milli,
+    ) -> Result<Milli, CoreError> {
         if qty.raw() < 0 {
             return Err(CoreError::InvalidAction("库存扣减量不能为负".into()));
         }
         if qty.raw() == 0 {
-            return Ok(());
+            return Ok(Milli::ZERO);
         }
         let key = StockKey {
             owner: owner.clone(),
@@ -347,13 +377,23 @@ impl AssetRegistry {
                 qty.to_f64()
             )));
         }
+        // Moving average; the last withdrawal absorbs any rounding remainder.
+        let basis = self.stock_costs.get(&key).copied().unwrap_or_default();
+        let consumed = Milli((basis.raw() as i128 * qty.raw() as i128 / cur.raw() as i128) as i64);
+        if consumed > Milli::ZERO {
+            if consumed == basis {
+                self.stock_costs.remove(&key);
+            } else {
+                self.stock_costs.insert(key.clone(), basis - consumed);
+            }
+        }
         let next = cur - qty;
         if next.raw() == 0 {
             self.stocks.remove(&key);
         } else {
             self.stocks.insert(key, next);
         }
-        Ok(())
+        Ok(consumed)
     }
 
     /// Consume `qty` across any unencumbered locations owned by `owner` (preferring `preferred_loc` first).
@@ -414,8 +454,8 @@ impl AssetRegistry {
         item: &ItemKey,
         qty: Milli,
     ) -> Result<(), CoreError> {
-        self.remove_stock(from_owner, from_loc, item, from_lien, qty)?;
-        self.add_stock(to_owner, to_loc, item.clone(), to_lien, qty)
+        let cost = self.take_costed_stock(from_owner, from_loc, item, from_lien, qty)?;
+        self.add_costed_stock(to_owner, to_loc, item.clone(), to_lien, qty, cost)
     }
 
     /// Release all liened materials of `contract_id` to `recipient` upon default liquidation.
@@ -434,6 +474,7 @@ impl AssetRegistry {
         let count = keys.len() as u32;
         for (k, qty) in keys {
             self.stocks.remove(&k);
+            self.stock_costs.remove(&k);
             let _ = self.add_stock(new_owner.clone(), target_loc.clone(), k.item, None, qty);
         }
         count
@@ -461,6 +502,30 @@ impl AssetRegistry {
 mod tests {
     use super::*;
     use crate::v2::types::{DetRng, EscrowSubAccount};
+
+    #[test]
+    fn stock_basis_survives_save_and_tracks_pledges_and_other_withdrawals() {
+        let mut a = AssetRegistry::default();
+        let corp = OwnerId::Corp("yard".into());
+        let hq = LocationId::System("hq".into());
+        let item = ItemKey::resource("alloys");
+        let id = "contract".to_owned();
+        for cost in [Milli(100), Milli(201)] {
+            a.add_costed_stock(corp.clone(), hq.clone(), item.clone(), None, Milli(1500), cost).unwrap();
+        }
+        a.add_costed_stock(corp.clone(), hq.clone(), item.clone(), Some(id.clone()), Milli(1000), Milli(9)).unwrap();
+        let mut snapshot = serde_json::to_value(&a).unwrap();
+        let mut a: AssetRegistry = serde_json::from_value(snapshot.clone()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("stock_costs");
+        let legacy: AssetRegistry = serde_json::from_value(snapshot).unwrap();
+        assert!(legacy.stock_costs.is_empty());
+        a.consume_any_location(&corp, &hq, &item, Milli(1000)).unwrap();
+        a.transfer_stock(&corp, &hq, None, corp.clone(), hq.clone(), Some(id.clone()), &item, Milli(1000)).unwrap();
+        assert_eq!(a.take_costed_stock(&corp, &hq, &item, None, Milli(1000)).unwrap(), Milli(101));
+        assert_eq!(a.take_costed_stock(&corp, &hq, &item, Some(&id), Milli(1000)).unwrap(), Milli(54));
+        assert_eq!(a.liquidate_lien(&id, OwnerId::Polity("crown".into()), hq), 1);
+        assert!(a.stock_costs.is_empty());
+    }
 
     #[test]
     fn ledger_100k_random_transactions_preserve_sfc_invariants() {

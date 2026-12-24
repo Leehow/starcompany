@@ -3578,6 +3578,16 @@ mod tests {
     ///   bidding/delivering real AI Lord RFQs, and collecting patent royalties).
     #[test]
     fn zero_cheat_24_month_public_seatview_company_closure() {
+        run_company_closure(24);
+    }
+
+    #[test]
+    #[ignore = "long-running ten-year replay of the same public-seat strategy"]
+    fn company_closure_120_months() {
+        run_company_closure(120);
+    }
+
+    fn run_company_closure(months: u64) {
         use crate::v2::projection::project_seat_view;
         use crate::v2::types::{
             BlueprintSlotInstallV2, ComponentCategory, ComponentDevStage, MaterialFamily,
@@ -3632,6 +3642,7 @@ mod tests {
         let mut rfq_quotes_sent = 0u32;
         let mut l2_jobs_queued = 0u32;
         let mut ships_started = 0u32;
+        let mut batches = 0u32;
 
         // Day 0: Configure science budgets (moderate sustainable pace) & design a custom Thruster prototype
         let r0 = send(
@@ -3660,7 +3671,7 @@ mod tests {
         assert!(r1.ok, "Day 0 prototype design failed: {}", r1.message);
 
         let weights = V2AiWeights::default();
-        for day in 0..(24 * DAYS_PER_MONTH_V2) {
+        for day in 0..(months * DAYS_PER_MONTH_V2) {
             let v = project_seat_view(&world, &corp);
             let cash = v.corp.cash.unwrap_or(Milli::ZERO);
             if cash.raw() < min_cash_raw {
@@ -3922,7 +3933,11 @@ mod tests {
                                     },
                                 );
                                 if r_b.ok {
-                                    ships_started += 1;
+                                    if project_seat_view(&world, &corp).corp.shipyard_jobs.len() > v.corp.shipyard_jobs.len() {
+                                        ships_started += 1;
+                                    } else {
+                                        batches += 1;
+                                    }
                                     launched = true;
                                     break;
                                 }
@@ -3949,7 +3964,11 @@ mod tests {
                         },
                     );
                     if r_b.ok {
-                        ships_started += 1;
+                        if project_seat_view(&world, &corp).corp.shipyard_jobs.len() > v.corp.shipyard_jobs.len() {
+                            ships_started += 1;
+                        } else {
+                            batches += 1;
+                        }
                     }
                 }
             }
@@ -3979,6 +3998,21 @@ mod tests {
             }
 
             step_day_v2(&mut world, &weights).unwrap();
+            world.ledger.verify_invariants().unwrap();
+            if (day + 1) % DAYS_PER_MONTH_V2 == 0 {
+                let id = &world.player_polity_id;
+                let scale = |sector| world.galaxy.planets.values()
+                    .filter(|p| p.owner_polity.as_ref() == Some(id))
+                    .filter_map(|p| p.dev.firms.get(&sector))
+                    .map(|f| f.installed_scale.raw()).sum::<i64>();
+                let yard = &world.corps[&world.player_corp_id];
+                eprintln!("supply,{},{},{},{},{},{},{},{},{}",
+                    (day+1)/DAYS_PER_MONTH_V2, batches, yard.total_deliveries,
+                    world.ledger.balance(&AccountId::Corp(yard.id.clone())).raw(),
+                    world.ledger.balance(&AccountId::Polity(id.clone())).raw(),
+                    scale(crate::v2::types::FirmSector::HeavyAlloy), scale(crate::v2::types::FirmSector::HiTech),
+                    world.ledger.cumulative_external_flow.raw(), yard.receivership_active);
+            }
 
             if (day + 1) % (6 * DAYS_PER_MONTH_V2) == 0 {
                 let vf = project_seat_view(&world, &corp);
@@ -3995,7 +4029,7 @@ mod tests {
                     .map(|p| p.total_royalties_earned.raw())
                     .sum();
                 eprintln!(
-                    "[24m Zero-Cheat Closure M{:02}] cash={:.1} deliv={} patents={} royalties={:.1} mag_fit={:.1}% wages_due={:.1} distress={}",
+                    "[{months}m Zero-Cheat Closure M{:02}] cash={:.1} deliv={} patents={} royalties={:.1} mag_fit={:.1}% wages_due={:.1} distress={}",
                     (day + 1) / DAYS_PER_MONTH_V2,
                     vf.corp.cash.unwrap_or(Milli::ZERO).to_f64(),
                     vf.corp.total_deliveries,
@@ -4008,6 +4042,7 @@ mod tests {
             }
         }
 
+        assert_eq!(world.total_months_settled as u64, months);
         let v_end = project_seat_view(&world, &corp);
         let sci_end = v_end.corp.science.as_ref().unwrap();
         let royalties_total: i64 = sci_end
@@ -4020,7 +4055,7 @@ mod tests {
             .and_then(|id| v_end.corp.blueprints.iter().find(|b| &b.id == id));
 
         eprintln!(
-            "[24m SUMMARY] end_cash={:.1} min_cash={:.1} deliveries={} ships_started={} l2_jobs={} bench_tests={} rfq_quotes={} comp_pat={} plat_pat={} royalties={:.1} custom_bp_built={} maturity_bp={} ever_wages_unpaid={} ever_distressed={}",
+            "[{months}m SUMMARY] end_cash={:.1} min_cash={:.1} deliveries={} ships_started={} l2_jobs={} bench_tests={} rfq_quotes={} comp_pat={} plat_pat={} royalties={:.1} custom_bp_built={} maturity_bp={} ever_wages_unpaid={} ever_distressed={}",
             v_end.corp.cash.unwrap_or(Milli::ZERO).to_f64(),
             Milli(min_cash_raw).to_f64(),
             v_end.corp.total_deliveries,

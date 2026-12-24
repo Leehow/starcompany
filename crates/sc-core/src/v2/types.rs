@@ -2477,6 +2477,11 @@ pub struct MaterialQuoteLineV2 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShipBuildQuoteV2 {
+    /// The only obstacles are material shortages. A zero-cost batch only signals demand.
+    #[serde(default)]
+    pub can_stage: bool,
+    #[serde(default)]
+    pub batch_due: Milli,
     pub blueprint_id: String,
     pub blueprint_name: String,
     pub hull_class: HullClass,

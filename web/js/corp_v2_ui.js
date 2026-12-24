@@ -885,9 +885,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               <small class="v2-muted">车间 ${q.workshop_wait_days}d + 总装 ${q.assembly_days}d${q.bottleneck_workshop_id ? ` · 瓶颈:${escapeHtml(WORKSHOP_META_MAP.get(q.bottleneck_workshop_id)?.short || q.bottleneck_workshop_id)}` : ''}</small>
             </div>
             <div class="v2-stat-box">
-              <span>实时订货现金总计</span>
+              <span>${q.can_stage ? '剩余物料及加工总估价' : '实时订货现金总计'}</span>
               <strong class="${q.affordable ? 'v2-good' : 'v2-danger'}">${fmt(q.grand_total_cash_due, 2)}</strong>
-              <small class="v2-muted">物料 ${fmt(q.materials_total, 1)} + 加工/OEM ${fmt(q.components_oem_surcharge, 1)}${num(q.concession_savings) > 0 ? ` · 自矿省 ${fmt(q.concession_savings, 1)}` : ''}</small>
+              <small class="v2-muted">物料 ${fmt(q.materials_total, 1)} + 加工/OEM ${fmt(q.components_oem_surcharge, 1)}${num(q.concession_savings) > 0 ? ` · 库存抵 ${fmt(q.concession_savings, 1)}` : ''}</small>
             </div>
             <div class="v2-stat-box">
               <span>账户现金 / 锁价哈希</span>
@@ -929,7 +929,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   <div class="v2-between" style="gap:6px;padding-bottom:4px;border-bottom:1px dashed rgba(148,163,184,0.14)">
                     <div>
                       <strong>${escapeHtml(resLabel(ml.resource_id))}</strong>
-                      <span class="v2-mono v2-muted"> 需 ${fmt(ml.required_qty, 1)}${num(ml.concession_credit_qty) > 0 ? ` (自矿抵 ${fmt(ml.concession_credit_qty, 1)})` : ''}</span>
+                      <span class="v2-mono v2-muted"> 需 ${fmt(ml.required_qty, 1)}${num(ml.concession_credit_qty) > 0 ? ` (库存抵 ${fmt(ml.concession_credit_qty, 1)})` : ''}</span>
                       <div class="v2-muted" style="font-size:10.5px">${ml.embargo_blocked ? '<span class="v2-danger">⛔ 硬禁运阻断</span>' : escapeHtml(ml.note || ml.channel)}</div>
                     </div>
                     <div class="v2-mono" style="text-align:right;font-size:11px">
@@ -947,8 +947,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               确认后立即按当前实时物价下单订货并锁价检验 (<span class="v2-mono">quote_hash</span>)；若价格漂移将零副作用拒绝。
             </span>
             <button type="button" class="v2-btn v2-btn-primary v2-btn-lg" data-confirm-jit-build
-              ${!q.valid || !q.affordable ? 'disabled' : ''}>
-              ✅ 确认实时价 ${fmt(q.grand_total_cash_due, 1)} 并下单开造
+              ${!(q.valid || q.can_stage) || !q.affordable ? 'disabled' : ''}>
+              ${q.can_stage ? (num(q.batch_due) > 0 ? `本批支付 ${fmt(q.batch_due, 2)} · 仅备料` : '登记缺料需求 · 暂不扣款') : `确认实时价 ${fmt(q.grand_total_cash_due, 1)} 并下单开造`}
             </button>
           </div>
         ` : ''}
@@ -2732,7 +2732,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       return;
     }
     if (btn.dataset.confirmJitBuild !== undefined) {
-      if (!liveQuote || !liveQuote.valid) return;
+      if (!liveQuote || !(liveQuote.valid || liveQuote.can_stage)) return;
       const customName = String(quoteIntent.hull_custom_name || '').trim();
       sendCmd?.({
         type: 'start_ship_build',

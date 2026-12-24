@@ -1091,8 +1091,10 @@ async fn run() -> Result<(), String> {
                     res["quote_hash"].as_str().unwrap_or("-"),
                 );
                 println!(
-                    "  valid={} affordable={} | cash_due={:.2} (materials={:.2} + workshop/oem={:.2}, net_tariff={:+.2}, concession_saved={:.2}) | avail={:.2}",
+                    "  valid={} can_stage={} batch_due={:.3} affordable={} | cash_due={:.2} (materials={:.2} + workshop/oem={:.2}, net_tariff={:+.2}, concession_saved={:.2}) | avail={:.2}",
                     res["valid"].as_bool().unwrap_or(false),
+                    res["can_stage"].as_bool().unwrap_or(false),
+                    res["batch_due"].as_f64().unwrap_or(0.0),
                     res["affordable"].as_bool().unwrap_or(false),
                     res["grand_total_cash_due"].as_f64().unwrap_or(0.0),
                     res["materials_total"].as_f64().unwrap_or(0.0),
