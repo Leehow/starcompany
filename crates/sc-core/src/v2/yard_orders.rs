@@ -17,6 +17,29 @@ fn free_cash(w: &WorldV2, c: &CorpState) -> Milli {
     (w.ledger.balance(&AccountId::Corp(c.id.clone())) - protected).max(Milli::ZERO)
 }
 
+/// Working cash available for already-prepaid military contracts: keeps 1 full month of
+/// active fixed operating costs + science budgets (which settle before payroll on Day 30)
+/// + any accrued wages payable so payroll is never endangered, without double-counting opex.
+fn committed_cash(w: &WorldV2, c: &CorpState) -> Milli {
+    let fixed = market::fixed_operating_costs(c, false).2;
+    let protected = fixed
+        + c.wages_payable
+        + c.science.basic_monthly_budget
+        + c.science.materials_monthly_budget;
+    (w.ledger.balance(&AccountId::Corp(c.id.clone())) - protected).max(Milli::ZERO)
+}
+
+fn replacement_cash_budget(w: &WorldV2, c: &CorpState, job: &ShipyardJobV2) -> Milli {
+    let is_committed = job.contract_id.is_some()
+        || job.deployment_mode == "carrier_prepaid"
+        || job.house_deal_id.is_some();
+    if is_committed {
+        committed_cash(w, c)
+    } else {
+        free_cash(w, c)
+    }
+}
+
 struct Order {
     id: String,
     blueprint: String,
@@ -91,20 +114,28 @@ pub(in crate::v2) fn contract_demand(
         .ledger
         .balance(&AccountId::DomesticCorpPool(polity.into()));
     for c in w.corps.values().filter(|c| c.host_polity_id == polity) {
-        let mut cash = free_cash(w, c);
+        let mut cash = committed_cash(w, c);
         // Waiting jobs have already paid for their outstanding physical
-        // requirements. Never charge their value against free cash again.
+        // requirements. Never charge their value against free cash again,
+        // and exclude quantities already in transit or locked unused.
         for job in &c.shipyard_jobs {
             let bill = locked_supply::account(&job.id);
             if job.spot_replacement {
+                let mut repl_cash = replacement_cash_budget(w, c, job);
                 for (res, &qty) in &job.materials_due {
+                    let locked_unused = job.locked_unused_stock.get(res).copied().unwrap_or_default();
+                    let (in_transit, _) = locked_supply::po_coverage(w, &job.id, res);
+                    let eff_qty = (qty - locked_unused - in_transit).max(Milli::ZERO);
+                    if eff_qty <= Milli::ZERO {
+                        continue;
+                    }
                     let value =
-                        market::mul_milli(qty, market::domestic_price(w, polity, res)).min(cash);
-                    cash -= value;
+                        market::mul_milli(eff_qty, market::domestic_price(w, polity, res)).min(repl_cash);
+                    repl_cash -= value;
                     let row = totals
                         .entry(res.clone())
                         .or_insert((Milli::ZERO, Milli::ZERO));
-                    row.0 += qty;
+                    row.0 += eff_qty;
                     row.1 += value;
                 }
                 continue;
@@ -114,10 +145,13 @@ pub(in crate::v2) fn contract_demand(
             }
             let mut funded = w.ledger.balance(&bill);
             for (res, &qty) in &job.materials_due {
-                if qty <= Milli::ZERO {
+                let locked_unused = job.locked_unused_stock.get(res).copied().unwrap_or_default();
+                let (in_transit, _) = locked_supply::po_coverage(w, &job.id, res);
+                let eff_qty = (qty - locked_unused - in_transit).max(Milli::ZERO);
+                if eff_qty <= Milli::ZERO {
                     continue;
                 }
-                let cost = market::mul_milli(qty, market::domestic_price(w, polity, res));
+                let cost = market::mul_milli(eff_qty, market::domestic_price(w, polity, res));
                 let prepaid = cost.min(funded);
                 funded -= prepaid;
                 let support = (cost - prepaid).min(pool);
@@ -125,7 +159,7 @@ pub(in crate::v2) fn contract_demand(
                 let entry = totals
                     .entry(res.clone())
                     .or_insert((Milli::ZERO, Milli::ZERO));
-                entry.0 += qty;
+                entry.0 += eff_qty;
                 entry.1 += prepaid + support;
             }
         }
@@ -161,123 +195,190 @@ pub(in crate::v2) fn contract_demand(
     totals
 }
 
-// The domestic market settles purchases immediately. materials_due contains
-// only unpurchased inputs. Legacy saves have no frozen prices, so retain
-// their original fixed-price contract instead of inventing a refund amount.
-fn release_unfilled(
+/// Phase-3 monthly clearing hook: fulfill prepaid shipyard material purchase orders
+/// (overdue priority first!) right after Phase 2 firms produce, BEFORE LuxuryAtelier / CapEx
+/// sweep `composites`/`alloys` stock to zero. Records fills directly into Phase 3 VWAP & firm sales.
+pub(in crate::v2) fn stage_prepaid_phase3(
     w: &mut WorldV2,
-    cid: &str,
-    i: usize,
-    notes: &mut Vec<String>,
+    polity_id: &str,
+    mut record: impl FnMut(&str, Milli, &crate::v2::corporate_market::FillSummary),
 ) -> Result<(), CoreError> {
-    let c = &w.corps[cid];
-    let j = &c.shipyard_jobs[i];
-    if j.spot_replacement || j.materials_prepaid.is_empty() {
-        return Ok(());
-    }
-    let mut refund = Milli::ZERO;
-    for (res, qty) in &j.materials_due {
-        let (Some(total), Some(cost)) =
-            (j.materials_ordered.get(res), j.materials_prepaid.get(res))
-        else {
-            return Ok(());
-        };
-        if total.raw() <= 0 || qty > total {
-            return Ok(());
-        }
-        refund += Milli(
-            (i128::from(cost.raw()) * i128::from(qty.raw()) / i128::from(total.raw())) as i64,
-        );
-    }
-    let id = j.id.clone();
-    let bill = locked_supply::account(&id);
-    let pool = AccountId::DomesticCorpPool(c.host_polity_id.clone());
-    let paid = w.ledger.balance(&bill).min(refund);
-    // Never create money to honour a price guarantee. If the contractor
-    // cannot fund the refund, the original obligation stays in force.
-    if !w.ledger.balances.contains_key(&bill) || w.ledger.balance(&pool) < refund - paid {
-        return Ok(());
-    }
-    for (src, amt) in [(bill, paid), (pool, refund - paid)] {
-        if amt > Milli::ZERO {
-            w.ledger.transfer(
-                src,
-                AccountId::Corp(cid.into()),
-                amt,
-                format!("工单 {id} 未采购余料退款"),
-                None,
-            )?;
+    let corp_ids: Vec<String> = w
+        .corps
+        .values()
+        .filter(|c| c.host_polity_id == polity_id)
+        .map(|c| c.id.clone())
+        .collect();
+    for cid in &corp_ids {
+        let waiting_jobs: Vec<String> = w.corps[cid]
+            .shipyard_jobs
+            .iter()
+            .filter(|j| !j.materials_due.is_empty())
+            .map(|j| j.id.clone())
+            .collect();
+        for job_id in waiting_jobs {
+            locked_supply::ensure_purchase_orders_for_job(w, cid, &job_id);
         }
     }
-    locked_supply::finish(w, cid, &id)?;
-    let c = w.corps.get_mut(cid).unwrap();
-    c.monthly_cogs_acc -= refund;
-    c.shipyard_jobs[i].bom_cost_paid -= refund;
-    c.shipyard_jobs[i].spot_replacement = true;
-    notes.push(format!(
-        "工单 {id} 未采购余料已退款 {:.3}，自动转现货补购",
-        refund.to_f64()
-    ));
+    let mut notes = Vec::new();
+    locked_supply::deliver_priority_queue(w, polity_id, None, true, &mut record, &mut notes)?;
+    for cid in &corp_ids {
+        locked_supply::auto_replace_missing_materials(
+            w,
+            cid,
+            replacement_cash_budget,
+            true,
+            &mut record,
+            &mut notes,
+        )?;
+        let job_ids: Vec<String> = w.corps[cid]
+            .shipyard_jobs
+            .iter()
+            .map(|j| j.id.clone())
+            .collect();
+        for job_id in job_ids {
+            locked_supply::maybe_close_job_bill(w, cid, &job_id)?;
+        }
+    }
     Ok(())
 }
 
 pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Result<(), CoreError> {
-    // Each delivery is consumed by its own job, never by free warehouse
-    // stock. Progress is committed before requesting the next material.
-    let mut waiting: Vec<_> = w.corps[cid]
+    let host_polity = w.corps[cid].host_polity_id.clone();
+
+    // 1. Ensure every waiting job (including legacy saves) has separated MaterialPurchaseOrders.
+    let waiting_jobs: Vec<String> = w.corps[cid]
         .shipyard_jobs
         .iter()
-        .enumerate()
-        .filter(|(_, j)| !j.materials_due.is_empty())
-        .map(|(i, j)| (i, j.id.clone(), j.materials_due.clone()))
+        .filter(|j| !j.materials_due.is_empty())
+        .map(|j| j.id.clone())
         .collect();
-    // Original order date survives retries and save/load. An unavailable
-    // material never stops other orders from accessing unrelated inventory.
-    waiting.sort_by_key(|(i, id, _)| (w.corps[cid].shipyard_jobs[*i].keel_laid_day, id.clone()));
-    for (i, job_id, due) in waiting {
-        let age = w
-            .clock
-            .day
-            .saturating_sub(w.corps[cid].shipyard_jobs[i].keel_laid_day);
-        if age >= 2 * DAYS_PER_MONTH_V2 {
-            release_unfilled(w, cid, i, notes)?;
-        }
-        let spot = w.corps[cid].shipyard_jobs[i].spot_replacement;
-        for (res, qty) in due {
-            let got = if spot {
-                let cash = free_cash(w, &w.corps[cid]);
-                let buyer = AccountId::Corp(cid.into());
-                let before = w.ledger.balance(&buyer);
-                let got = locked_supply::fill(w, cid, None, &res, qty, cash)?;
-                let cost = before - w.ledger.balance(&buyer);
-                let c = w.corps.get_mut(cid).unwrap();
-                c.monthly_cogs_acc += cost;
-                c.shipyard_jobs[i].bom_cost_paid += cost;
-                if got > Milli::ZERO {
-                    notes.push(format!(
-                        "工单 {job_id} 现货补购 {res} {:.3}，支出 {:.3}",
-                        got.to_f64(),
-                        cost.to_f64()
-                    ));
-                }
-                got
-            } else {
-                locked_supply::deliver(w, cid, &job_id, &res, qty)?
-            };
-            let outstanding = &mut w.corps.get_mut(cid).unwrap().shipyard_jobs[i].materials_due;
-            if got >= qty {
-                outstanding.remove(&res);
-            } else if got > Milli::ZERO {
-                outstanding.insert(res, qty - got);
-            }
-        }
-        if w.corps[cid].shipyard_jobs[i].materials_due.is_empty() {
-            if !spot {
-                locked_supply::finish(w, cid, &job_id)?;
-            }
+    for job_id in &waiting_jobs {
+        locked_supply::ensure_purchase_orders_for_job(w, cid, job_id);
+    }
+
+    // 2. Step independent in-transit batches (handles arrivals and temporary blockade delays).
+    locked_supply::step_in_transit_batches(w, Some(cid), notes)?;
+
+    // 3. Settle any unpaid refund receivables when real prepaid accounts hold surplus cash.
+    locked_supply::settle_receivables(w, cid, notes)?;
+
+    // 4. Overdue-first deterministic priority queue delivery per (supplier, resource).
+    let mut noop_record = |_: &str, _: Milli, _: &crate::v2::corporate_market::FillSummary| {};
+    locked_supply::deliver_priority_queue(
+        w,
+        &host_polity,
+        Some(cid),
+        false,
+        &mut noop_record,
+        notes,
+    )?;
+
+    // 5. Partial cancellation & original-unit-price refund (or receivable) for halted/severed/expired POs.
+    locked_supply::evaluate_po_cancellations(w, cid, notes)?;
+
+    // 6. Idempotent domestic + cross-border auto-replacement strictly for uncovered gaps.
+    locked_supply::auto_replace_missing_materials(
+        w,
+        cid,
+        replacement_cash_budget,
+        false,
+        &mut noop_record,
+        notes,
+    )?;
+
+    // 7. Close prepaid bill accounts cleanly once no active original POs or receivables remain,
+    // and emit completion notices for newly stocked jobs.
+    for job_id in &waiting_jobs {
+        locked_supply::maybe_close_job_bill(w, cid, job_id)?;
+        if w.corps[cid]
+            .shipyard_jobs
+            .iter()
+            .any(|j| j.id == *job_id && j.materials_due.is_empty())
+        {
             notes.push(format!("工单 {job_id} 的材料已全部到齐"));
-        } else if age == DAYS_PER_MONTH_V2 && !spot {
-            notes.push(format!("工单 {job_id} 余料延期，优先供货"));
+        }
+    }
+
+    // Deliver any already-completed, compliant ready-stock hulls owned by `cid` directly
+    // into queued lots of active Corp procurement contracts before laying fresh keels!
+    let active_contracts: Vec<(String, String, HullClass, Vec<String>)> = w
+        .contracts
+        .procurements
+        .values()
+        .filter(|p| {
+            p.seller_is_player_corp
+                && p.seller_id == cid
+                && p.status == ProcurementStatus::Active
+        })
+        .map(|p| {
+            let queued_lots = p
+                .lots
+                .iter()
+                .filter(|l| {
+                    l.status == DeliveryLotStatus::Queued
+                        && l.build_job_id.is_none()
+                        && l.delivered_ship_id.is_none()
+                        && l.advance_released
+                })
+                .map(|l| l.lot_id.clone())
+                .collect();
+            (p.id.clone(), p.buyer_polity.clone(), p.hull_class, queued_lots)
+        })
+        .filter(|(_, _, _, lots): &(_, _, _, Vec<String>)| !lots.is_empty())
+        .collect();
+    for (ctr_id, buyer_polity, hull_class, queued_lots) in active_contracts {
+        let tender_spec = w.contracts.tenders.get(&ctr_id).map(|t| t.spec.clone());
+        for lot_id in queued_lots {
+            let ready_ship_id = if let Some(ref spec) = tender_spec {
+                crate::v2::buyers::corp_ready_stock_for_rfq(w, cid, &buyer_polity, spec)
+                    .into_iter()
+                    .next()
+            } else {
+                let cap_sys = w
+                    .polities
+                    .get(&buyer_polity)
+                    .map(|p| p.capital_system_id.clone())
+                    .unwrap_or_default();
+                w.ledger
+                    .offers
+                    .keys()
+                    .find(|sid| {
+                        w.assets.ships.get(*sid).is_some_and(|sh| {
+                            sh.owner == OwnerId::Corp(cid.to_string())
+                                && sh.hp_milli > 0
+                                && sh.fleet_id.is_none()
+                                && sh.specs.hull_class == hull_class
+                                && crate::v2::buyers::reachable(w, cid, sh, &buyer_polity, &cap_sys)
+                        })
+                    })
+                    .cloned()
+            };
+            let Some(ship_id) = ready_ship_id else {
+                break;
+            };
+            crate::v2::contracts::complete_lot_delivery(w, &ctr_id, &lot_id, ship_id.clone())?;
+            w.ledger.offers.remove(&ship_id);
+            let ship_name = w
+                .assets
+                .ships
+                .get(&ship_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| ship_id.clone());
+            if let Some(pol) = w.polities.get_mut(&buyer_polity) {
+                if let Some(s) = w.assets.ships.get_mut(&ship_id) {
+                    s.location = LocationId::System(pol.capital_system_id.clone());
+                }
+                if let Some(flt) = pol.fleets.values_mut().find(|f| f.owner_house.is_none()) {
+                    flt.ship_ids.push(ship_id.clone());
+                    if let Some(s) = w.assets.ships.get_mut(&ship_id) {
+                        s.fleet_id = Some(flt.id.clone());
+                    }
+                }
+            }
+            notes.push(format!(
+                "现舰「{ship_name}」直接验收交付军购合同 {ctr_id}（批次 {lot_id}），订单已付清"
+            ));
         }
     }
 
@@ -285,10 +386,10 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
     for order in backlog(w, &w.corps[cid]) {
         for lot in &order.lots {
             // Requote after each keel, since each consumes real stock, cash
-            // and a berth. The reserve is never offered to the supplier.
+            // and a berth. Payroll + fixed opex reserve is never offered to the supplier.
             let quote =
                 quote_ship_build_jit(w, cid, &order.blueprint, Some(&order.id), None, DOMESTIC);
-            let limit = free_cash(w, &w.corps[cid]);
+            let limit = committed_cash(w, &w.corps[cid]);
             if !(quote.valid || quote.can_stage) || quote.grand_total_cash_due > limit {
                 break;
             }

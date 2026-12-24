@@ -112,17 +112,45 @@ function waitingBlueprint(jobs, id) {
   return jobs.some((j) => !j.contract_id && !j.house_deal_id && j.blueprint_id === id && awaitingMaterials(j));
 }
 
+const PO_STATUS_ZH = {
+  open: '履约中',
+  overdue_priority: '延期优先',
+  partially_cancelled: '部分退单',
+  cancelled: '已撤销',
+  fulfilled: '已齐料',
+};
+
 function materialStatus(job) {
-  if (!awaitingMaterials(job)) return '';
+  const pos = toList(job?.material_orders);
+  const gaps = toList(job?.material_gaps);
+  if (!awaitingMaterials(job) && !pos.length && !gaps.length) return '';
   const rows = Object.entries(job.materials_ordered || {}).map(([res, qty]) => `
     <div class="v2-between" style="gap:6px">
       <span>${escapeHtml(resLabel(res))}</span>
       <span class="v2-mono">预订 ${num(qty).toFixed(3)} · ${num(job.materials_due?.[res]) > 0
         ? `还缺 ${num(job.materials_due[res]).toFixed(3)}` : '已到齐'}</span>
     </div>`);
+  const poRows = pos.map((po) => {
+    const st = PO_STATUS_ZH[po.status] || String(po.status || '');
+    const tags = [
+      po.is_replacement ? '补购' : '',
+      po.route_temporarily_blocked ? '航路暂阻·保留顺位' : '',
+    ].filter(Boolean).join(' · ');
+    const rcvb = num(po.receivable_balance) > 0 ? ` · 应收 ${num(po.receivable_balance).toFixed(1)}` : '';
+    return `<div class="v2-between" style="gap:6px;opacity:.92">
+      <span>${escapeHtml(resLabel(po.resource_id))} · ${escapeHtml(st)}${tags ? ` (${escapeHtml(tags)})` : ''}</span>
+      <span class="v2-mono">收 ${num(po.received_qty).toFixed(2)} / 途 ${num(po.in_transit_qty).toFixed(2)} / 待 ${num(po.pending_qty).toFixed(2)} · 约d${po.original_due_day}→d${po.latest_eta_day}${rcvb}</span>
+    </div>`;
+  });
+  const gapRows = gaps.map((g) => `
+    <div style="color:var(--warn,#eab308)">
+      缺口 ${escapeHtml(resLabel(g.resource_id))} ${num(g.gap_qty).toFixed(3)}（约 ${num(g.estimated_cost).toFixed(1)} 信用）：${escapeHtml(g.reason || '')}
+    </div>`);
   return `<div class="v2-col" style="font-size:11px;gap:3px" data-waiting-job="${escapeHtml(job.id)}">
     ${rows.join('')}
-    <span class="v2-muted">${job.spot_replacement ? '余料已退款，按可用资金从国内现货市场自动补购。' : '供应商分批送达，延期单优先供货。逾期退单后自动补购余料。'}</span>
+    ${poRows.join('')}
+    ${gapRows.join('')}
+    <span class="v2-muted">${job.spot_replacement ? '未发余料已按原单价退回（不足记应收），按渠道与现金约束自动补购。' : '供应商分批送达，逾期未交余量进入优先供货队列；无法履约时撤销未发并自动补购。'}</span>
   </div>`;
 }
 

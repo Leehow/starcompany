@@ -1,13 +1,27 @@
 //! A materials contractor bears the price risk after a fixed-price sale.
-//! One paid bill funds one account. The caller owns the delivery schedule
-//! and credits the warehouse only for the quantity returned here.
-use super::{corporate_market, military, types::*};
+//! One paid bill funds one account. Separate `MaterialPurchaseOrder` rows track
+//! per-supplier/resource/batch obligations, overdue priority queues, independent
+//! in-transit batches, partial cancellation/refunds with explicit receivables,
+//! and idempotent domestic + cross-border auto-replacement.
+use super::{
+    corporate_market, haulers, ledger::Posting, military, mobilization, types::*,
+    vic3_economy as market,
+};
 use crate::{hooks::CoreError, milli::Milli};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::v2) enum RouteState {
+    Open { hops: u32 },
+    TemporarilyBlocked,
+    PermanentlySevered,
+}
 
 pub(super) fn account(order: &str) -> AccountId {
     AccountId::NpcEco(format!("materials_contract:{order}"))
 }
 
+#[cfg(test)]
 pub(super) fn deliver(
     w: &mut WorldV2,
     cid: &str,
@@ -23,6 +37,7 @@ pub(super) fn deliver(
 
 // A cancelled contractor cannot draw on the yard or the buffer pool.
 // Replacement orders pay reachable sellers directly for actual spot fills.
+#[cfg(test)]
 pub(super) fn fill(
     w: &mut WorldV2,
     cid: &str,
@@ -158,6 +173,9 @@ pub(super) fn finish(w: &mut WorldV2, cid: &str, order: &str) -> Result<(), Core
         .ok_or_else(|| CoreError::InvalidAction("采购企业不存在".into()))?
         .host_polity_id;
     let bill = account(order);
+    if !w.ledger.balances.contains_key(&bill) {
+        return Ok(());
+    }
     let profit = w.ledger.balance(&bill);
     let sector = FirmSector::HeavyAlloy;
     let rate = w.polities[id]
@@ -183,6 +201,2368 @@ pub(super) fn finish(w: &mut WorldV2, cid: &str, order: &str) -> Result<(), Core
         None,
     )?;
     w.ledger.close_account(&bill)
+}
+
+// ==================== Separated Material Purchase Orders & Supply Closure ====================
+
+fn div_floor_milli(num: Milli, den: Milli) -> Milli {
+    if den.raw() <= 0 || num.raw() <= 0 {
+        return Milli::ZERO;
+    }
+    Milli(((i128::from(num.raw()) * 1_000) / i128::from(den.raw())).min(i64::MAX as i128) as i64)
+}
+
+fn prorate_prepaid(prepaid_total: Milli, qty: Milli, ordered_qty: Milli, unit_price: Milli) -> Milli {
+    if qty.raw() <= 0 {
+        return Milli::ZERO;
+    }
+    if ordered_qty.raw() > 0 && prepaid_total.raw() > 0 {
+        Milli(((i128::from(prepaid_total.raw()) * i128::from(qty.raw()))
+            / i128::from(ordered_qty.raw())) as i64)
+    } else {
+        market::mul_milli(qty, unit_price)
+    }
+}
+
+/// Classify a system-to-system corridor into Open (with shortest active hops, automatically
+/// rerouting around blockaded nodes if a detour exists), TemporarilyBlocked (structural route
+/// still exists once temporary blockade/hostile fleet clears), or PermanentlySevered.
+pub(in crate::v2) fn route_state(
+    w: &WorldV2,
+    polity_id: &str,
+    from_sys: &str,
+    to_sys: &str,
+) -> RouteState {
+    if from_sys == to_sys {
+        let Some(sys) = w.galaxy.systems.get(from_sys) else {
+            return RouteState::PermanentlySevered;
+        };
+        if sys.occupied_by.is_some() {
+            return RouteState::PermanentlySevered;
+        }
+        if sys.blockaded_days > 0 || military::hostile_fleet_systems_for(w, polity_id).contains(from_sys) {
+            return RouteState::TemporarilyBlocked;
+        }
+        return RouteState::Open { hops: 0 };
+    }
+    if let Some(hops) = corporate_market::system_hop_distance(w, polity_id, from_sys, to_sys) {
+        return RouteState::Open { hops };
+    }
+    // Check structural connectivity ignoring temporary blockades and hostile fleets.
+    let structurally_passable = |id: &str| {
+        w.galaxy.systems.get(id).is_some_and(|s| {
+            s.occupied_by.is_none()
+                && s.owner_polity.as_deref().is_none_or(|owner| {
+                    owner == polity_id
+                        || (!military::polities_at_war(w, polity_id, owner)
+                            && w.polities.get(polity_id).is_some_and(|p| {
+                                matches!(p.diplomacy.get(owner), Some(DiplomaticState::TradePact))
+                            }))
+                })
+        })
+    };
+    if !structurally_passable(from_sys) || !structurally_passable(to_sys) {
+        return RouteState::PermanentlySevered;
+    }
+    let mut visited = BTreeSet::new();
+    let mut q = VecDeque::new();
+    visited.insert(from_sys.to_string());
+    q.push_back(from_sys.to_string());
+    while let Some(cur) = q.pop_front() {
+        let Some(sn) = w.galaxy.systems.get(&cur) else {
+            continue;
+        };
+        for nb in &sn.neighbors {
+            if nb == to_sys {
+                return RouteState::TemporarilyBlocked;
+            }
+            if !visited.contains(nb) && structurally_passable(nb) {
+                visited.insert(nb.clone());
+                q.push_back(nb.clone());
+            }
+        }
+    }
+    RouteState::PermanentlySevered
+}
+
+fn supplier_origin_system(w: &WorldV2, supplier: &MaterialSupplierKind) -> Option<String> {
+    match supplier {
+        MaterialSupplierKind::DomesticFirm { planet_id, .. } => {
+            w.galaxy.planets.get(planet_id).map(|p| p.system_id.clone())
+        }
+        MaterialSupplierKind::DomesticMarket { polity_id }
+        | MaterialSupplierKind::ForeignPartner { polity_id } => {
+            w.polities.get(polity_id).map(|p| p.capital_system_id.clone())
+        }
+    }
+}
+
+fn supplier_route_state(
+    w: &WorldV2,
+    host_polity: &str,
+    hq_sys: &str,
+    supplier: &MaterialSupplierKind,
+    res: &str,
+) -> (RouteState, Option<&'static str>) {
+    match supplier {
+        MaterialSupplierKind::DomesticFirm { planet_id, firm_id } => {
+            let Some(pl) = w.galaxy.planets.get(planet_id) else {
+                return (RouteState::PermanentlySevered, Some("供应商所在星球已失效"));
+            };
+            if pl.owner_polity.as_deref() != Some(host_polity)
+                || pl.stage != ColonizationStage::Operational
+            {
+                return (RouteState::PermanentlySevered, Some("供应商所在星球失守或停摆"));
+            }
+            let Some(sector) = corporate_market::sector_for_commodity(res) else {
+                return (RouteState::PermanentlySevered, Some("无对应生产行业"));
+            };
+            let Some(firm) = pl.dev.firms.get(&sector).filter(|f| f.id == *firm_id) else {
+                return (RouteState::PermanentlySevered, Some("原供应商企业已不存在"));
+            };
+            if firm.suspended {
+                return (RouteState::PermanentlySevered, Some("原供应商已停产"));
+            }
+            let st = route_state(w, host_polity, &pl.system_id, hq_sys);
+            let reason = matches!(st, RouteState::PermanentlySevered).then_some("国内航路永久中断");
+            (st, reason)
+        }
+        MaterialSupplierKind::DomesticMarket { polity_id } => {
+            if polity_id != host_polity {
+                return (RouteState::PermanentlySevered, Some("所属国内市场不匹配"));
+            }
+            let Some(cap) = w.polities.get(polity_id).map(|p| p.capital_system_id.as_str()) else {
+                return (RouteState::PermanentlySevered, Some("国内市场不存在"));
+            };
+            let st = route_state(w, host_polity, cap, hq_sys);
+            let reason = matches!(st, RouteState::PermanentlySevered).then_some("国内首都航路永久中断");
+            (st, reason)
+        }
+        MaterialSupplierKind::ForeignPartner { polity_id: partner } => {
+            let Some(p_pol) = w.polities.get(partner) else {
+                return (RouteState::PermanentlySevered, Some("跨境伙伴已不存在"));
+            };
+            if p_pol.defeated || military::polities_at_war(w, host_polity, partner) {
+                return (RouteState::PermanentlySevered, Some("与跨境伙伴交战或对方已灭亡"));
+            }
+            let has_pact = w.polities.get(host_polity).is_some_and(|h| {
+                matches!(h.diplomacy.get(partner), Some(DiplomaticState::TradePact))
+            });
+            if !has_pact {
+                return (RouteState::PermanentlySevered, Some("跨境贸易协定已终止"));
+            }
+            let embargoed = w
+                .polities
+                .get(host_polity)
+                .and_then(|p| p.fiscal.tariffs.get(res))
+                .is_some_and(|t| t.import_embargo);
+            if embargoed {
+                return (RouteState::PermanentlySevered, Some("本国已实施硬进口禁运"));
+            }
+            let Some(host_cap) = w.polities.get(host_polity).map(|p| p.capital_system_id.as_str()) else {
+                return (RouteState::PermanentlySevered, Some("本国首都失效"));
+            };
+            let leg1 = route_state(w, host_polity, &p_pol.capital_system_id, host_cap);
+            let leg2 = route_state(w, host_polity, host_cap, hq_sys);
+            match (leg1, leg2) {
+                (RouteState::Open { hops: h1 }, RouteState::Open { hops: h2 }) => {
+                    (RouteState::Open { hops: h1.max(1) + h2 }, None)
+                }
+                (RouteState::PermanentlySevered, _) | (_, RouteState::PermanentlySevered) => {
+                    (RouteState::PermanentlySevered, Some("跨境航路永久中断"))
+                }
+                _ => (RouteState::TemporarilyBlocked, None),
+            }
+        }
+    }
+}
+
+fn choose_primary_domestic_supplier(
+    w: &WorldV2,
+    host_polity: &str,
+    hq_sys: &str,
+    res: &str,
+) -> (MaterialSupplierKind, u32) {
+    if let Some(sector) = corporate_market::sector_for_commodity(res) {
+        let mut candidates: Vec<(u32, i64, String, String)> = Vec::new();
+        for pl in w.galaxy.planets.values() {
+            if pl.owner_polity.as_deref() != Some(host_polity)
+                || pl.stage != ColonizationStage::Operational
+            {
+                continue;
+            }
+            let Some(f) = pl.dev.firms.get(&sector) else {
+                continue;
+            };
+            if f.suspended {
+                continue;
+            }
+            let hops = match route_state(w, host_polity, &pl.system_id, hq_sys) {
+                RouteState::Open { hops } => hops,
+                RouteState::TemporarilyBlocked => 1,
+                RouteState::PermanentlySevered => continue,
+            };
+            let inv = f.output_inventory.get(res).copied().unwrap_or_default().raw();
+            candidates.push((hops, -inv, pl.id.clone(), f.id.clone()));
+        }
+        candidates.sort();
+        if let Some((hops, _, planet_id, firm_id)) = candidates.into_iter().next() {
+            return (MaterialSupplierKind::DomesticFirm { planet_id, firm_id }, hops);
+        }
+    }
+    let hops = w
+        .polities
+        .get(host_polity)
+        .and_then(|p| match route_state(w, host_polity, &p.capital_system_id, hq_sys) {
+            RouteState::Open { hops } => Some(hops),
+            _ => None,
+        })
+        .unwrap_or(0);
+    (
+        MaterialSupplierKind::DomesticMarket {
+            polity_id: host_polity.to_string(),
+        },
+        hops,
+    )
+}
+
+/// Create separated `MaterialPurchaseOrder` rows linked to `job_id` when locking a staged build.
+pub(in crate::v2) fn create_purchase_orders_for_job(
+    w: &mut WorldV2,
+    cid: &str,
+    job_id: &str,
+    staging_deadline_day: u64,
+    q: &ShipBuildQuoteV2,
+) {
+    let Some(corp) = w.corps.get(cid) else {
+        return;
+    };
+    let host_polity = corp.host_polity_id.clone();
+    let hq_sys = corp.hq_system_id.clone();
+    let now_day = w.clock.day;
+
+    for line in &q.material_lines {
+        if line.order_qty <= Milli::ZERO {
+            continue;
+        }
+        let (supplier, hops) =
+            choose_primary_domestic_supplier(w, &host_polity, &hq_sys, &line.resource_id);
+        let supplier_key = supplier.key();
+        let lead_days = DAYS_PER_MONTH_V2 + u64::from(hops) * 8;
+        let original_due_day = now_day + lead_days;
+        let unit_price = if line.order_qty.raw() > 0 && line.subtotal.raw() > 0 {
+            div_floor_milli(line.subtotal, line.order_qty).max(Milli(1))
+        } else {
+            line.unit_price.max(Milli(1))
+        };
+        let po_id = w.ids.alloc("mpo");
+        w.ledger.material_orders.insert(
+            po_id.clone(),
+            MaterialPurchaseOrder {
+                id: po_id,
+                job_id: job_id.to_string(),
+                corp_id: cid.to_string(),
+                resource_id: line.resource_id.clone(),
+                supplier,
+                supplier_key,
+                is_replacement: false,
+                parent_po_id: None,
+                order_day: now_day,
+                original_due_day,
+                latest_eta_day: original_due_day,
+                staging_deadline_day: staging_deadline_day.max(now_day + 1),
+                unit_price,
+                prepaid_total: line.subtotal,
+                prepaid_remaining: line.subtotal,
+                ordered_qty: line.order_qty,
+                received_qty: Milli::ZERO,
+                in_transit_qty: Milli::ZERO,
+                pending_qty: line.order_qty,
+                cancelled_qty: Milli::ZERO,
+                refunded_qty: Milli::ZERO,
+                refund_cash_paid: Milli::ZERO,
+                receivable_balance: Milli::ZERO,
+                status: MaterialOrderStatus::Open,
+                route_temporarily_blocked: false,
+                cancel_reason: None,
+                in_transit_batches: Vec::new(),
+                cancellation_processed: false,
+            },
+        );
+    }
+}
+
+/// Lazy migration for legacy saves that have `ShipyardJobV2.materials_due` without PO records.
+pub(in crate::v2) fn ensure_purchase_orders_for_job(w: &mut WorldV2, cid: &str, job_id: &str) {
+    let Some(corp) = w.corps.get(cid) else {
+        return;
+    };
+    let Some(job) = corp.shipyard_jobs.iter().find(|j| j.id == job_id).cloned() else {
+        return;
+    };
+    if job.materials_due.is_empty() || job.spot_replacement {
+        return;
+    }
+    let host_polity = corp.host_polity_id.clone();
+    let hq_sys = corp.hq_system_id.clone();
+    let staging_deadline_day = if job.staging_deadline_day > 0 {
+        job.staging_deadline_day
+    } else {
+        job.keel_laid_day + 2 * DAYS_PER_MONTH_V2
+    };
+    let existing_res: BTreeSet<String> = w
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| po.job_id == job_id)
+        .map(|po| po.resource_id.clone())
+        .collect();
+    for (res, &due_qty) in &job.materials_due {
+        if due_qty <= Milli::ZERO || existing_res.contains(res) {
+            continue;
+        }
+        let ordered_qty = job
+            .materials_ordered
+            .get(res)
+            .copied()
+            .unwrap_or(due_qty)
+            .max(due_qty);
+        let received_qty = (ordered_qty - due_qty).max(Milli::ZERO);
+        let prepaid_total = job.materials_prepaid.get(res).copied().unwrap_or_else(|| {
+            market::mul_milli(ordered_qty, market::domestic_price(w, &host_polity, res))
+        });
+        let unit_price = if ordered_qty.raw() > 0 && prepaid_total.raw() > 0 {
+            div_floor_milli(prepaid_total, ordered_qty).max(Milli(1))
+        } else {
+            market::domestic_price(w, &host_polity, res).max(Milli(1))
+        };
+        let prepaid_remaining = prorate_prepaid(prepaid_total, due_qty, ordered_qty, unit_price);
+        let (supplier, hops) = choose_primary_domestic_supplier(w, &host_polity, &hq_sys, res);
+        let supplier_key = supplier.key();
+        let original_due_day = job.keel_laid_day + DAYS_PER_MONTH_V2 + u64::from(hops) * 8;
+        let po_id = w.ids.alloc("mpo");
+        w.ledger.material_orders.insert(
+            po_id.clone(),
+            MaterialPurchaseOrder {
+                id: po_id,
+                job_id: job_id.to_string(),
+                corp_id: cid.to_string(),
+                resource_id: res.clone(),
+                supplier,
+                supplier_key,
+                is_replacement: false,
+                parent_po_id: None,
+                order_day: job.keel_laid_day,
+                original_due_day,
+                latest_eta_day: original_due_day.max(w.clock.day),
+                staging_deadline_day,
+                unit_price,
+                prepaid_total,
+                prepaid_remaining,
+                ordered_qty,
+                received_qty,
+                in_transit_qty: Milli::ZERO,
+                pending_qty: due_qty,
+                cancelled_qty: Milli::ZERO,
+                refunded_qty: Milli::ZERO,
+                refund_cash_paid: Milli::ZERO,
+                receivable_balance: Milli::ZERO,
+                status: if w.clock.day >= original_due_day {
+                    MaterialOrderStatus::OverduePriority
+                } else {
+                    MaterialOrderStatus::Open
+                },
+                route_temporarily_blocked: false,
+                cancel_reason: None,
+                in_transit_batches: Vec::new(),
+                cancellation_processed: false,
+            },
+        );
+    }
+}
+
+/// Apply received physical quantity strictly to the linked job's `materials_due` (or fallback
+/// warehouse stock if the job was already cancelled while the batch was in transit).
+fn credit_received_to_job(
+    w: &mut WorldV2,
+    cid: &str,
+    job_id: &str,
+    res: &str,
+    qty: Milli,
+    unit_price: Milli,
+    fallback_owner: Option<OwnerId>,
+    fallback_loc: Option<LocationId>,
+) -> Result<(), CoreError> {
+    if qty <= Milli::ZERO {
+        return Ok(());
+    }
+    if let Some(corp) = w.corps.get_mut(cid) {
+        if let Some(job) = corp.shipyard_jobs.iter_mut().find(|j| j.id == job_id) {
+            if let Some(due) = job.materials_due.get_mut(res) {
+                if qty >= *due {
+                    let excess = qty - *due;
+                    job.materials_due.remove(res);
+                    if excess > Milli::ZERO {
+                        let hq = LocationId::System(corp.hq_system_id.clone());
+                        w.assets.add_costed_stock(
+                            OwnerId::Corp(cid.to_string()),
+                            hq,
+                            ItemKey::resource(res),
+                            None,
+                            excess,
+                            market::mul_milli(excess, unit_price),
+                        )?;
+                    }
+                } else {
+                    *due -= qty;
+                }
+            }
+            return Ok(());
+        }
+    }
+    // Job already cancelled/removed while goods were in transit: conserve physical goods in warehouse!
+    let owner = fallback_owner.unwrap_or_else(|| OwnerId::Corp(cid.to_string()));
+    let loc = fallback_loc.unwrap_or_else(|| {
+        let sys = w
+            .corps
+            .get(cid)
+            .map(|c| c.hq_system_id.clone())
+            .unwrap_or_default();
+        LocationId::System(sys)
+    });
+    if !matches!(&loc, LocationId::System(s) if s.is_empty()) {
+        w.assets.add_costed_stock(
+            owner,
+            loc,
+            ItemKey::resource(res),
+            None,
+            qty,
+            market::mul_milli(qty, unit_price),
+        )?;
+    }
+    Ok(())
+}
+
+fn refresh_po_status(po: &mut MaterialPurchaseOrder, now_day: u64) {
+    if po.pending_qty <= Milli::ZERO && po.in_transit_qty <= Milli::ZERO {
+        if po.cancelled_qty <= Milli::ZERO {
+            po.status = MaterialOrderStatus::Fulfilled;
+        } else if po.received_qty > Milli::ZERO {
+            po.status = MaterialOrderStatus::PartiallyCancelled;
+        } else {
+            po.status = MaterialOrderStatus::Cancelled;
+        }
+    } else if po.cancellation_processed {
+        po.status = if po.received_qty > Milli::ZERO || po.in_transit_qty > Milli::ZERO {
+            MaterialOrderStatus::PartiallyCancelled
+        } else {
+            MaterialOrderStatus::Cancelled
+        };
+    } else if po.pending_qty > Milli::ZERO && now_day >= po.original_due_day {
+        po.status = MaterialOrderStatus::OverduePriority;
+    } else {
+        po.status = MaterialOrderStatus::Open;
+    }
+}
+
+/// Idempotent delivery confirmation for a specific in-transit batch.
+/// Late duplicate arrival notices return `Ok(Milli::ZERO)` with zero mutation!
+pub fn confirm_transit_batch_delivered(
+    w: &mut WorldV2,
+    po_id: &str,
+    batch_id: &str,
+    notice_id: Option<&str>,
+) -> Result<Milli, CoreError> {
+    let Some(po) = w.ledger.material_orders.get_mut(po_id) else {
+        return Ok(Milli::ZERO);
+    };
+    let Some(batch) = po
+        .in_transit_batches
+        .iter_mut()
+        .find(|b| b.batch_id == batch_id)
+    else {
+        return Ok(Milli::ZERO);
+    };
+    if matches!(
+        batch.status,
+        TransitBatchStatus::Delivered | TransitBatchStatus::LostOrAborted
+    ) {
+        return Ok(Milli::ZERO);
+    }
+    let qty = batch.qty;
+    let unit_price = batch.unit_price;
+    let cid = po.corp_id.clone();
+    let job_id = po.job_id.clone();
+    let res = po.resource_id.clone();
+    let fb_owner = batch.fallback_owner.clone();
+    let fb_loc = batch.fallback_location.clone();
+
+    batch.status = TransitBatchStatus::Delivered;
+    batch.settled_notice_id = notice_id.map(str::to_owned);
+    po.in_transit_qty = (po.in_transit_qty - qty).max(Milli::ZERO);
+    po.received_qty += qty;
+    let now_day = w.clock.day;
+    refresh_po_status(po, now_day);
+
+    credit_received_to_job(w, &cid, &job_id, &res, qty, unit_price, fb_owner, fb_loc)?;
+    Ok(qty)
+}
+
+/// Idempotent loss/abort confirmation for a specific in-transit batch.
+/// Releases `in_transit_qty` so auto-replacement can cover the newly exposed gap.
+pub fn confirm_transit_batch_lost(
+    w: &mut WorldV2,
+    po_id: &str,
+    batch_id: &str,
+    notice_id: Option<&str>,
+    reason: &str,
+) -> Result<Milli, CoreError> {
+    let Some(po) = w.ledger.material_orders.get_mut(po_id) else {
+        return Ok(Milli::ZERO);
+    };
+    let Some(batch) = po
+        .in_transit_batches
+        .iter_mut()
+        .find(|b| b.batch_id == batch_id)
+    else {
+        return Ok(Milli::ZERO);
+    };
+    if matches!(
+        batch.status,
+        TransitBatchStatus::Delivered | TransitBatchStatus::LostOrAborted
+    ) {
+        return Ok(Milli::ZERO);
+    }
+    let qty = batch.qty;
+    batch.status = TransitBatchStatus::LostOrAborted;
+    batch.settled_notice_id = notice_id.map(str::to_owned);
+    po.in_transit_qty = (po.in_transit_qty - qty).max(Milli::ZERO);
+    po.cancelled_qty += qty;
+    if po.cancel_reason.is_none() {
+        po.cancel_reason = Some(reason.to_string());
+    }
+    let now_day = w.clock.day;
+    refresh_po_status(po, now_day);
+    Ok(qty)
+}
+
+/// Step all active in-transit batches for `cid_filter` (or all corps if `None`).
+pub(in crate::v2) fn step_in_transit_batches(
+    w: &mut WorldV2,
+    cid_filter: Option<&str>,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let now_day = w.clock.day;
+    let targets: Vec<(String, String, String, String, String)> = w
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| cid_filter.is_none_or(|c| po.corp_id == c))
+        .flat_map(|po| {
+            po.in_transit_batches
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b.status,
+                        TransitBatchStatus::InTransit | TransitBatchStatus::DelayedBlockade
+                    )
+                })
+                .map(move |b| {
+                    (
+                        po.id.clone(),
+                        b.batch_id.clone(),
+                        po.corp_id.clone(),
+                        b.origin_system_id.clone(),
+                        b.dest_system_id.clone(),
+                    )
+                })
+        })
+        .collect();
+
+    for (po_id, batch_id, cid, origin_sys, dest_sys) in targets {
+        let host_polity = w
+            .corps
+            .get(&cid)
+            .map(|c| c.host_polity_id.clone())
+            .unwrap_or_default();
+        let st = if host_polity.is_empty() {
+            RouteState::PermanentlySevered
+        } else {
+            route_state(w, &host_polity, &origin_sys, &dest_sys)
+        };
+        let should_deliver = {
+            let Some(po) = w.ledger.material_orders.get_mut(&po_id) else {
+                continue;
+            };
+            let Some(batch) = po
+                .in_transit_batches
+                .iter_mut()
+                .find(|b| b.batch_id == batch_id)
+            else {
+                continue;
+            };
+            match st {
+                RouteState::Open { .. } => {
+                    batch.status = TransitBatchStatus::InTransit;
+                    now_day >= batch.latest_eta_day
+                }
+                RouteState::TemporarilyBlocked => {
+                    batch.status = TransitBatchStatus::DelayedBlockade;
+                    batch.latest_eta_day = batch.latest_eta_day.max(now_day + 1);
+                    false
+                }
+                RouteState::PermanentlySevered => {
+                    // Keep in-transit tracking until explicitly confirmed lost or aborted
+                    // (or destination occupied prevents arrival).
+                    batch.status = TransitBatchStatus::DelayedBlockade;
+                    batch.latest_eta_day = batch.latest_eta_day.max(now_day + 1);
+                    false
+                }
+            }
+        };
+        if should_deliver {
+            let qty = confirm_transit_batch_delivered(w, &po_id, &batch_id, Some("auto_arrival"))?;
+            if qty > Milli::ZERO {
+                if let Some(po) = w.ledger.material_orders.get(&po_id) {
+                    notes.push(format!(
+                        "在途批次 {} 到港：工单 {} 签收 {} {:.3}",
+                        batch_id,
+                        po.job_id,
+                        po.resource_id,
+                        qty.to_f64()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fill a single DomesticFirm supplier directly for a PO, updating inventory, cash,
+/// freight, and sales telemetry (daily `pending_sales` vs Phase 3 direct `record`).
+#[allow(clippy::too_many_arguments)]
+fn fill_from_domestic_firm(
+    w: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    firm_id: &str,
+    res: &str,
+    req_qty: Milli,
+    hops: u32,
+    payers: &[(AccountId, bool)],
+    in_phase3: bool,
+    record: &mut dyn FnMut(&str, Milli, &corporate_market::FillSummary),
+) -> Result<(Milli, Milli), CoreError> {
+    if req_qty <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+    let Some(sector) = corporate_market::sector_for_commodity(res) else {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    };
+    let (have, unit_cost, markup_bp, suspended) = match w
+        .galaxy
+        .planets
+        .get(planet_id)
+        .and_then(|p| p.dev.firms.get(&sector))
+        .filter(|f| f.id == firm_id)
+    {
+        Some(f) => (
+            f.output_inventory.get(res).copied().unwrap_or_default(),
+            f.inventory_unit_cost
+                .get(res)
+                .copied()
+                .unwrap_or_else(|| market::domestic_price(w, polity_id, res)),
+            f.markup_bp,
+            f.suspended,
+        ),
+        None => return Ok((Milli::ZERO, Milli::ZERO)),
+    };
+    if suspended || have <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+    let mut cap_qty = req_qty.min(have);
+    if hops > 0 {
+        cap_qty = cap_qty.min(mobilization::free(w, polity_id));
+    }
+    if cap_qty <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+
+    let dom_p = market::domestic_price(w, polity_id, res).max(Milli(1));
+    let goods_unit = unit_cost.mul_bp(10_000 + i64::from(markup_bp)).max(Milli(1)).min(dom_p.mul_bp(13_500));
+    let freight_unit = if hops > 0 {
+        market::route_cost(w, polity_id, hops)
+    } else {
+        Milli::ZERO
+    };
+    let landed_unit = (goods_unit + freight_unit).max(Milli(1));
+
+    let mut total_filled = Milli::ZERO;
+    let mut total_spent = Milli::ZERO;
+    let mut bill_spent = Milli::ZERO;
+    let seller_acc = AccountId::DomesticFirm(firm_id.to_string());
+    let hauler_acc = haulers::account(polity_id);
+
+    for (idx, (payer, _allow_buf)) in payers.iter().enumerate() {
+        let rem = cap_qty - total_filled;
+        if rem <= Milli::ZERO {
+            break;
+        }
+        let budget = w.ledger.balance(payer);
+        if budget <= Milli::ZERO {
+            continue;
+        }
+        let max_q = div_floor_milli(budget, landed_unit).min(rem);
+        if max_q <= Milli::ZERO {
+            continue;
+        }
+        let goods_amt = market::mul_milli(max_q, goods_unit);
+        let freight_amt = market::mul_milli(max_q, freight_unit);
+        let mut postings = Vec::new();
+        if goods_amt > Milli::ZERO {
+            postings.push(Posting {
+                from: payer.clone(),
+                to: seller_acc.clone(),
+                amount: goods_amt,
+                reason: format!("预付原料采购货款 {res}"),
+                external_kind: None,
+            });
+        }
+        if freight_amt > Milli::ZERO {
+            postings.push(Posting {
+                from: payer.clone(),
+                to: hauler_acc.clone(),
+                amount: freight_amt,
+                reason: format!("预付原料采购运费 {res}"),
+                external_kind: None,
+            });
+        }
+        if !postings.is_empty() {
+            w.ledger.commit_batch(postings)?;
+        }
+        total_filled += max_q;
+        total_spent += goods_amt + freight_amt;
+        if idx == 0 {
+            bill_spent += goods_amt + freight_amt;
+        }
+    }
+
+    if total_filled <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+
+    let cogs = market::mul_milli(total_filled, unit_cost);
+    let goods_rev = market::mul_milli(total_filled, goods_unit);
+    if let Some(firm) = w
+        .galaxy
+        .planets
+        .get_mut(planet_id)
+        .and_then(|p| p.dev.firms.get_mut(&sector))
+    {
+        let left = (firm.output_inventory.get(res).copied().unwrap_or_default() - total_filled)
+            .max(Milli::ZERO);
+        if left > Milli::ZERO {
+            firm.output_inventory.insert(res.to_string(), left);
+        } else {
+            firm.output_inventory.remove(res);
+        }
+        firm.cash = w.ledger.balance(&seller_acc);
+        if in_phase3 {
+            firm.last_sales_volume += total_filled;
+            firm.last_revenue += goods_rev;
+            firm.last_input_cost += cogs;
+        } else {
+            let sale = w
+                .ledger
+                .mobilization
+                .entry(polity_id.to_string())
+                .or_default()
+                .pending_sales
+                .entry(firm.id.clone())
+                .or_default();
+            sale.0 += total_filled;
+            sale.1 += goods_rev;
+            sale.2 += cogs;
+        }
+    }
+
+    if in_phase3 {
+        let fill_summary = corporate_market::FillSummary {
+            qty_filled: total_filled,
+            total_spent,
+            barrier_paid: Milli::ZERO,
+            weighted_unit_price: goods_unit,
+        };
+        record(res, req_qty, &fill_summary);
+    } else if let Some(m) = w.markets.domestic.get_mut(polity_id) {
+        *m.monthly_demand.entry(res.to_string()).or_default() += total_filled;
+    }
+    Ok((total_filled, bill_spent))
+}
+
+/// Fill from domestic capital `OwnerId::Market(polity_id)` directly.
+#[allow(clippy::too_many_arguments)]
+fn fill_from_domestic_market(
+    w: &mut WorldV2,
+    polity_id: &str,
+    res: &str,
+    req_qty: Milli,
+    hops: u32,
+    payers: &[(AccountId, bool)],
+    in_phase3: bool,
+    record: &mut dyn FnMut(&str, Milli, &corporate_market::FillSummary),
+) -> Result<(Milli, Milli), CoreError> {
+    if req_qty <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+    let Some(cap_sys) = w.polities.get(polity_id).map(|p| p.capital_system_id.clone()) else {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    };
+    let mkt_owner = OwnerId::Market(polity_id.to_string());
+    let cap_loc = LocationId::System(cap_sys);
+    let key = ItemKey::resource(res);
+    let have = w.assets.stock(&mkt_owner, &cap_loc, &key, None);
+    if have <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+    let mut cap_qty = req_qty.min(have);
+    if hops > 0 {
+        cap_qty = cap_qty.min(mobilization::free(w, polity_id));
+    }
+    if cap_qty <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+
+    let goods_unit = market::domestic_price(w, polity_id, res).max(Milli(1));
+    let freight_unit = if hops > 0 {
+        market::route_cost(w, polity_id, hops)
+    } else {
+        Milli::ZERO
+    };
+    let landed_unit = (goods_unit + freight_unit).max(Milli(1));
+    let hh_acc = AccountId::Households(polity_id.to_string());
+    let hauler_acc = haulers::account(polity_id);
+
+    let mut total_filled = Milli::ZERO;
+    let mut total_spent = Milli::ZERO;
+    let mut bill_spent = Milli::ZERO;
+
+    for (idx, (payer, allow_buf)) in payers.iter().enumerate() {
+        if !*allow_buf && idx > 0 {
+            // DomesticCorpPool may still subsidise market inventory if bill ran low.
+        }
+        let rem = cap_qty - total_filled;
+        if rem <= Milli::ZERO {
+            break;
+        }
+        let budget = w.ledger.balance(payer);
+        if budget <= Milli::ZERO {
+            continue;
+        }
+        let max_q = div_floor_milli(budget, landed_unit).min(rem);
+        if max_q <= Milli::ZERO {
+            continue;
+        }
+        let goods_amt = market::mul_milli(max_q, goods_unit);
+        let freight_amt = market::mul_milli(max_q, freight_unit);
+        let mut postings = Vec::new();
+        if goods_amt > Milli::ZERO {
+            postings.push(Posting {
+                from: payer.clone(),
+                to: hh_acc.clone(),
+                amount: goods_amt,
+                reason: format!("预付原料国内现货货款 {res}"),
+                external_kind: None,
+            });
+        }
+        if freight_amt > Milli::ZERO {
+            postings.push(Posting {
+                from: payer.clone(),
+                to: hauler_acc.clone(),
+                amount: freight_amt,
+                reason: format!("预付原料国内现货运费 {res}"),
+                external_kind: None,
+            });
+        }
+        if !postings.is_empty() {
+            w.ledger.commit_batch(postings)?;
+        }
+        total_filled += max_q;
+        total_spent += goods_amt + freight_amt;
+        if idx == 0 {
+            bill_spent += goods_amt + freight_amt;
+        }
+    }
+
+    if total_filled <= Milli::ZERO {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+    w.assets
+        .remove_stock(&mkt_owner, &cap_loc, &key, None, total_filled)?;
+    if in_phase3 {
+        let fill_summary = corporate_market::FillSummary {
+            qty_filled: total_filled,
+            total_spent,
+            barrier_paid: Milli::ZERO,
+            weighted_unit_price: goods_unit,
+        };
+        record(res, req_qty, &fill_summary);
+    } else if let Some(m) = w.markets.domestic.get_mut(polity_id) {
+        *m.monthly_demand.entry(res.to_string()).or_default() += total_filled;
+    }
+    Ok((total_filled, bill_spent))
+}
+
+/// Deterministic overdue-first priority queue delivery for all open/overdue POs in `polity_id`.
+/// - Overdue deliverable remainders (`original_due_day <= now_day`) are served BEFORE new orders,
+///   sorted strictly by `(overdue_tier, original_due_day, order_day, po_id)`.
+/// - Temporarily blocked routes retain their exact queue rank without blocking deliverable orders.
+/// - Partial deliveries leave the remaining `pending_qty` at its original rank.
+pub(in crate::v2) fn deliver_priority_queue(
+    w: &mut WorldV2,
+    polity_id: &str,
+    cid_filter: Option<&str>,
+    in_phase3: bool,
+    record: &mut dyn FnMut(&str, Milli, &corporate_market::FillSummary),
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let now_day = w.clock.day;
+
+    // 1. Collect active POs linked to live shipyard jobs in this polity.
+    let active_ids: Vec<String> = w
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| {
+            po.pending_qty > Milli::ZERO
+                && !po.cancellation_processed
+                && cid_filter.is_none_or(|c| po.corp_id == c)
+                && w.corps.get(&po.corp_id).is_some_and(|c| {
+                    c.host_polity_id == polity_id
+                        && c.shipyard_jobs.iter().any(|j| j.id == po.job_id)
+                })
+        })
+        .map(|po| po.id.clone())
+        .collect();
+
+    // Update overdue status & latest ETA without ever resetting `original_due_day`.
+    for po_id in &active_ids {
+        let Some(po) = w.ledger.material_orders.get_mut(po_id) else {
+            continue;
+        };
+        if now_day >= po.original_due_day {
+            if po.status != MaterialOrderStatus::OverduePriority {
+                po.status = MaterialOrderStatus::OverduePriority;
+                notes.push(format!(
+                    "采购单 {}（工单 {} · {}）余料延期，进入优先供货队列（原定第 {} 天）",
+                    po.id, po.job_id, po.resource_id, po.original_due_day
+                ));
+            }
+            // Extend latest ETA while preserving original_due_day and NEVER extending ship deadline.
+            if po.latest_eta_day < now_day {
+                let next_eta = (now_day + DAYS_PER_MONTH_V2).min(po.staging_deadline_day);
+                po.latest_eta_day = po.latest_eta_day.max(next_eta);
+            }
+        }
+    }
+
+    // 2. Group by (supplier_key, resource_id) and sort strictly by (overdue, original_due_day, order_day, id).
+    let mut groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for po_id in &active_ids {
+        if let Some(po) = w.ledger.material_orders.get(po_id) {
+            groups
+                .entry((po.supplier_key.clone(), po.resource_id.clone()))
+                .or_default()
+                .push(po_id.clone());
+        }
+    }
+
+    for ((_, res), mut po_ids) in groups {
+        po_ids.sort_by(|a, b| {
+            let pa = &w.ledger.material_orders[a];
+            let pb = &w.ledger.material_orders[b];
+            let ka = (
+                if pa.original_due_day <= now_day { 0u8 } else { 1u8 },
+                pa.original_due_day,
+                pa.order_day,
+                &pa.id,
+            );
+            let kb = (
+                if pb.original_due_day <= now_day { 0u8 } else { 1u8 },
+                pb.original_due_day,
+                pb.order_day,
+                &pb.id,
+            );
+            ka.cmp(&kb)
+        });
+
+        for po_id in po_ids {
+            let (cid, job_id, supplier, pending, is_replacement, unit_price) = {
+                let Some(po) = w.ledger.material_orders.get(&po_id) else {
+                    continue;
+                };
+                if po.pending_qty <= Milli::ZERO || po.cancellation_processed {
+                    continue;
+                }
+                (
+                    po.corp_id.clone(),
+                    po.job_id.clone(),
+                    po.supplier.clone(),
+                    po.pending_qty,
+                    po.is_replacement,
+                    po.unit_price,
+                )
+            };
+            let hq_sys = w.corps[&cid].hq_system_id.clone();
+            let (st, _) = supplier_route_state(w, polity_id, &hq_sys, &supplier, &res);
+            match st {
+                RouteState::TemporarilyBlocked => {
+                    // Retain exact queue rank; do NOT block subsequent deliverable orders!
+                    if let Some(po) = w.ledger.material_orders.get_mut(&po_id) {
+                        po.route_temporarily_blocked = true;
+                        po.latest_eta_day = po.latest_eta_day.max(now_day + 1);
+                    }
+                    continue;
+                }
+                RouteState::PermanentlySevered => {
+                    continue;
+                }
+                RouteState::Open { hops } => {
+                    if let Some(po) = w.ledger.material_orders.get_mut(&po_id) {
+                        po.route_temporarily_blocked = false;
+                    }
+                    let bill = account(&job_id);
+                    if !is_replacement && !w.ledger.balances.contains_key(&bill) {
+                        continue;
+                    }
+                    let payers = if is_replacement {
+                        vec![(AccountId::Corp(cid.clone()), true)]
+                    } else {
+                        vec![
+                            (bill, true),
+                            (AccountId::DomesticCorpPool(polity_id.to_string()), false),
+                        ]
+                    };
+                    let (got, bill_spent) = match &supplier {
+                        MaterialSupplierKind::DomesticFirm { planet_id, firm_id } => {
+                            fill_from_domestic_firm(
+                                w, polity_id, planet_id, firm_id, &res, pending, hops, &payers,
+                                in_phase3, record,
+                            )?
+                        }
+                        MaterialSupplierKind::DomesticMarket { polity_id: mp } => {
+                            fill_from_domestic_market(
+                                w, mp, &res, pending, hops, &payers, in_phase3, record,
+                            )?
+                        }
+                        MaterialSupplierKind::ForeignPartner { .. } => (Milli::ZERO, Milli::ZERO),
+                    };
+                    if got > Milli::ZERO {
+                        apply_po_shipment(
+                            w, &po_id, &cid, &job_id, &res, &supplier, &hq_sys, got, bill_spent,
+                            unit_price, hops,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pass 2 (Domestic market pool fallback for original locked-price POs whose assigned
+    // domestic firm is operational & unblocked, sorted globally in strict overdue-first order!).
+    let mut market_fallback_ids: Vec<String> = active_ids
+        .into_iter()
+        .filter(|id| {
+            w.ledger.material_orders.get(id).is_some_and(|po| {
+                !po.is_replacement
+                    && !po.cancellation_processed
+                    && po.pending_qty > Milli::ZERO
+                    && !po.route_temporarily_blocked
+                    && matches!(po.supplier, MaterialSupplierKind::DomesticFirm { .. })
+            })
+        })
+        .collect();
+    market_fallback_ids.sort_by(|a, b| {
+        let pa = &w.ledger.material_orders[a];
+        let pb = &w.ledger.material_orders[b];
+        let ka = (
+            if pa.original_due_day <= now_day { 0u8 } else { 1u8 },
+            pa.original_due_day,
+            pa.order_day,
+            &pa.id,
+        );
+        let kb = (
+            if pb.original_due_day <= now_day { 0u8 } else { 1u8 },
+            pb.original_due_day,
+            pb.order_day,
+            &pb.id,
+        );
+        ka.cmp(&kb)
+    });
+
+    for po_id in market_fallback_ids {
+        let (cid, job_id, res, supplier, pending, unit_price) = {
+            let Some(po) = w.ledger.material_orders.get(&po_id) else {
+                continue;
+            };
+            if po.pending_qty <= Milli::ZERO || po.cancellation_processed {
+                continue;
+            }
+            (
+                po.corp_id.clone(),
+                po.job_id.clone(),
+                po.resource_id.clone(),
+                po.supplier.clone(),
+                po.pending_qty,
+                po.unit_price,
+            )
+        };
+        let hq_sys = w.corps[&cid].hq_system_id.clone();
+        // Only use domestic pool/multi-planet backup if the assigned firm itself is healthy (NOT halted/severed!)
+        let (st, _) = supplier_route_state(w, polity_id, &hq_sys, &supplier, &res);
+        if !matches!(st, RouteState::Open { .. }) {
+            continue;
+        }
+        let bill = account(&job_id);
+        if !w.ledger.balances.contains_key(&bill) {
+            continue;
+        }
+        let payers = vec![
+            (bill, true),
+            (AccountId::DomesticCorpPool(polity_id.to_string()), false),
+        ];
+        let mut remaining = pending;
+        // 3a. Capital domestic market pool
+        if let Some(cap_sys) = w.polities.get(polity_id).map(|p| p.capital_system_id.clone()) {
+            if let RouteState::Open { hops } = route_state(w, polity_id, &cap_sys, &hq_sys) {
+                let (got, bill_spent) = fill_from_domestic_market(
+                    w, polity_id, &res, remaining, hops, &payers, in_phase3, record,
+                )?;
+                if got > Milli::ZERO {
+                    let mkt_supplier = MaterialSupplierKind::DomesticMarket {
+                        polity_id: polity_id.to_string(),
+                    };
+                    apply_po_shipment(
+                        w,
+                        &po_id,
+                        &cid,
+                        &job_id,
+                        &res,
+                        &mkt_supplier,
+                        &hq_sys,
+                        got,
+                        bill_spent,
+                        unit_price,
+                        hops,
+                    )?;
+                    remaining = (remaining - got).max(Milli::ZERO);
+                }
+            }
+        }
+        // 3b. Other operational domestic firms in the same polity (nearest hops first)
+        if remaining > Milli::ZERO {
+            if let Some(sector) = corporate_market::sector_for_commodity(&res) {
+                let mut alt_firms: Vec<(u32, String, String)> = w
+                    .galaxy
+                    .planets
+                    .values()
+                    .filter(|p| {
+                        p.owner_polity.as_deref() == Some(polity_id)
+                            && p.stage == ColonizationStage::Operational
+                    })
+                    .filter_map(|p| {
+                        let f = p.dev.firms.get(&sector)?;
+                        if f.suspended
+                            || f.output_inventory.get(&res).copied().unwrap_or_default()
+                                <= Milli::ZERO
+                        {
+                            return None;
+                        }
+                        let k = MaterialSupplierKind::DomesticFirm {
+                            planet_id: p.id.clone(),
+                            firm_id: f.id.clone(),
+                        }
+                        .key();
+                        if k == supplier.key() {
+                            return None;
+                        }
+                        let RouteState::Open { hops } =
+                            route_state(w, polity_id, &p.system_id, &hq_sys)
+                        else {
+                            return None;
+                        };
+                        Some((hops, p.id.clone(), f.id.clone()))
+                    })
+                    .collect();
+                alt_firms.sort();
+                for (hops, pid, fid) in alt_firms {
+                    if remaining <= Milli::ZERO {
+                        break;
+                    }
+                    let (got, bill_spent) = fill_from_domestic_firm(
+                        w, polity_id, &pid, &fid, &res, remaining, hops, &payers, in_phase3, record,
+                    )?;
+                    if got > Milli::ZERO {
+                        let alt_sup = MaterialSupplierKind::DomesticFirm {
+                            planet_id: pid,
+                            firm_id: fid,
+                        };
+                        apply_po_shipment(
+                            w,
+                            &po_id,
+                            &cid,
+                            &job_id,
+                            &res,
+                            &alt_sup,
+                            &hq_sys,
+                            got,
+                            bill_spent,
+                            unit_price,
+                            hops,
+                        )?;
+                        remaining = (remaining - got).max(Milli::ZERO);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_po_shipment(
+    w: &mut WorldV2,
+    po_id: &str,
+    cid: &str,
+    job_id: &str,
+    res: &str,
+    supplier: &MaterialSupplierKind,
+    hq_sys: &str,
+    qty: Milli,
+    bill_spent: Milli,
+    unit_price: Milli,
+    hops: u32,
+) -> Result<(), CoreError> {
+    let now_day = w.clock.day;
+    let host_polity = w.corps[cid].host_polity_id.clone();
+    if hops == 0 {
+        if let Some(po) = w.ledger.material_orders.get_mut(po_id) {
+            po.pending_qty = (po.pending_qty - qty).max(Milli::ZERO);
+            po.received_qty += qty;
+            po.prepaid_remaining = (po.prepaid_remaining - bill_spent).max(Milli::ZERO);
+            refresh_po_status(po, now_day);
+        }
+        credit_received_to_job(w, cid, job_id, res, qty, unit_price, None, None)?;
+    } else {
+        let days = u64::from(hops) * 8;
+        mobilization::reserve(w, &host_polity, qty, days);
+        let origin_sys = supplier_origin_system(w, supplier).unwrap_or_else(|| hq_sys.to_string());
+        let batch_id = w.ids.alloc("mtb");
+        if let Some(po) = w.ledger.material_orders.get_mut(po_id) {
+            po.pending_qty = (po.pending_qty - qty).max(Milli::ZERO);
+            po.in_transit_qty += qty;
+            po.prepaid_remaining = (po.prepaid_remaining - bill_spent).max(Milli::ZERO);
+            po.in_transit_batches.push(MaterialTransitBatch {
+                batch_id,
+                po_id: po_id.to_string(),
+                job_id: job_id.to_string(),
+                resource_id: res.to_string(),
+                supplier: supplier.clone(),
+                origin_system_id: origin_sys,
+                dest_system_id: hq_sys.to_string(),
+                qty,
+                unit_price,
+                dispatched_day: now_day,
+                original_eta_day: now_day + days,
+                latest_eta_day: now_day + days,
+                freight_reserved_days: days,
+                status: TransitBatchStatus::InTransit,
+                settled_notice_id: None,
+                fallback_owner: None,
+                fallback_location: None,
+            });
+            refresh_po_status(po, now_day);
+        }
+    }
+    Ok(())
+}
+
+/// Cancel ONLY the undeliverable `pending_qty` of a PO and refund at original unit price
+/// from the real prepaid account (recording explicit `receivable_balance` if insufficient —
+/// ZERO money creation!). Strictly idempotent!
+pub(in crate::v2) fn cancel_po_pending_and_refund(
+    w: &mut WorldV2,
+    po_id: &str,
+    refund_to: AccountId,
+    reason: &str,
+    notes: &mut Vec<String>,
+) -> Result<(Milli, Milli, Milli), CoreError> {
+    let (cid, job_id, res, supplier_key, cancel_qty, refund_due, is_replacement) = {
+        let Some(po) = w.ledger.material_orders.get(po_id) else {
+            return Ok((Milli::ZERO, Milli::ZERO, Milli::ZERO));
+        };
+        if po.cancellation_processed || po.pending_qty <= Milli::ZERO {
+            return Ok((Milli::ZERO, Milli::ZERO, Milli::ZERO));
+        }
+        let qty = po.pending_qty;
+        let due = prorate_prepaid(po.prepaid_total, qty, po.ordered_qty, po.unit_price);
+        (
+            po.corp_id.clone(),
+            po.job_id.clone(),
+            po.resource_id.clone(),
+            po.supplier_key.clone(),
+            qty,
+            due,
+            po.is_replacement,
+        )
+    };
+
+    let bill = account(&job_id);
+    let paid_cash = if !is_replacement && w.ledger.balances.contains_key(&bill) {
+        let avail = w.ledger.balance(&bill).min(refund_due);
+        if avail > Milli::ZERO {
+            w.ledger.transfer(
+                bill,
+                refund_to.clone(),
+                avail,
+                format!("原料单 {po_id}（工单 {job_id}）未发余量退款 ({reason})"),
+                None,
+            )?;
+        }
+        avail
+    } else {
+        Milli::ZERO
+    };
+    let unpaid_receivable = (refund_due - paid_cash).max(Milli::ZERO);
+
+    let now_day = w.clock.day;
+    if let Some(po) = w.ledger.material_orders.get_mut(po_id) {
+        po.pending_qty = Milli::ZERO;
+        po.cancelled_qty += cancel_qty;
+        po.refunded_qty += cancel_qty;
+        po.refund_cash_paid += paid_cash;
+        po.receivable_balance += unpaid_receivable;
+        po.prepaid_remaining = (po.prepaid_remaining - refund_due).max(Milli::ZERO);
+        po.cancellation_processed = true;
+        po.cancel_reason = Some(reason.to_string());
+        refresh_po_status(po, now_day);
+    }
+
+    if let Some(corp) = w.corps.get_mut(&cid) {
+        if refund_to == AccountId::Corp(cid.clone()) && paid_cash > Milli::ZERO {
+            corp.monthly_cogs_acc -= paid_cash;
+        }
+        if let Some(job) = corp.shipyard_jobs.iter_mut().find(|j| j.id == job_id) {
+            if refund_to == AccountId::Corp(cid.clone()) && paid_cash > Milli::ZERO {
+                job.bom_cost_paid -= paid_cash;
+            }
+            job.spot_replacement = true;
+            let list = job.failed_suppliers.entry(res.clone()).or_default();
+            if !list.contains(&supplier_key) {
+                list.push(supplier_key);
+            }
+        }
+    }
+
+    if unpaid_receivable > Milli::ZERO {
+        notes.push(format!(
+            "原料单 {po_id} 撤销未发 {res} {:.3}（{}）：实退现金 {:.3}，预付账户不足部分记应收 {:.3}",
+            cancel_qty.to_f64(),
+            reason,
+            paid_cash.to_f64(),
+            unpaid_receivable.to_f64()
+        ));
+    } else {
+        notes.push(format!(
+            "原料单 {po_id} 撤销未发 {res} {:.3}（{}）：按原单价退回 {:.3}，转自动补购",
+            cancel_qty.to_f64(),
+            reason,
+            paid_cash.to_f64()
+        ));
+    }
+    Ok((cancel_qty, paid_cash, unpaid_receivable))
+}
+
+/// Evaluate all open/overdue POs for `cid`: trigger partial cancellation & refund ONLY when
+/// supplier halted, route permanently severed, ETA > staging_deadline_day, or now_day >= staging_deadline_day.
+pub(in crate::v2) fn evaluate_po_cancellations(
+    w: &mut WorldV2,
+    cid: &str,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let Some(corp) = w.corps.get(cid) else {
+        return Ok(());
+    };
+    let host_polity = corp.host_polity_id.clone();
+    let hq_sys = corp.hq_system_id.clone();
+    let live_jobs: BTreeSet<String> = corp.shipyard_jobs.iter().map(|j| j.id.clone()).collect();
+    let now_day = w.clock.day;
+
+    let candidates: Vec<(String, Option<String>)> = w
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| {
+            po.corp_id == cid
+                && po.pending_qty > Milli::ZERO
+                && !po.cancellation_processed
+                && live_jobs.contains(&po.job_id)
+        })
+        .map(|po| {
+            let (st, sev_reason) =
+                supplier_route_state(w, &host_polity, &hq_sys, &po.supplier, &po.resource_id);
+            let reason = if matches!(st, RouteState::PermanentlySevered) {
+                Some(sev_reason.unwrap_or("供应商停产或航路永久中断").to_string())
+            } else if now_day >= po.staging_deadline_day {
+                Some(format!("已达最迟备料日（第 {} 天）仍未交齐", po.staging_deadline_day))
+            } else if po.latest_eta_day > po.staging_deadline_day {
+                Some(format!(
+                    "预计到货日（第 {} 天）晚于最迟备料日（第 {} 天）",
+                    po.latest_eta_day, po.staging_deadline_day
+                ))
+            } else {
+                None
+            };
+            (po.id.clone(), reason)
+        })
+        .collect();
+
+    let corp_acc = AccountId::Corp(cid.to_string());
+    for (po_id, reason) in candidates {
+        if let Some(reason) = reason {
+            cancel_po_pending_and_refund(w, &po_id, corp_acc.clone(), &reason, notes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Settle any unpaid `receivable_balance` on POs for `cid` when the real prepaid account
+/// holds surplus cash above remaining active original PO obligations (ZERO money creation!).
+pub(in crate::v2) fn settle_receivables(
+    w: &mut WorldV2,
+    cid: &str,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let recv_ids: Vec<(String, String)> = w
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| po.corp_id == cid && po.receivable_balance > Milli::ZERO)
+        .map(|po| (po.id.clone(), po.job_id.clone()))
+        .collect();
+    if recv_ids.is_empty() {
+        return Ok(());
+    }
+    let corp_acc = AccountId::Corp(cid.to_string());
+    for (po_id, job_id) in recv_ids {
+        let bill = account(&job_id);
+        let bill_bal = w.ledger.balance(&bill);
+        if bill_bal <= Milli::ZERO {
+            continue;
+        }
+        // Keep enough in `bill` to cover any still-active original POs sharing this job.
+        let reserved_for_active: Milli = w
+            .ledger
+            .material_orders
+            .values()
+            .filter(|po| {
+                po.job_id == job_id
+                    && !po.is_replacement
+                    && !po.cancellation_processed
+                    && po.pending_qty > Milli::ZERO
+            })
+            .fold(Milli::ZERO, |acc, po| {
+                acc + prorate_prepaid(po.prepaid_total, po.pending_qty, po.ordered_qty, po.unit_price)
+            });
+        let surplus = (bill_bal - reserved_for_active).max(Milli::ZERO);
+        if surplus <= Milli::ZERO {
+            continue;
+        }
+        let want = w.ledger.material_orders[&po_id].receivable_balance;
+        let pay = want.min(surplus);
+        if pay <= Milli::ZERO {
+            continue;
+        }
+        w.ledger.transfer(
+            bill,
+            corp_acc.clone(),
+            pay,
+            format!("原料单 {po_id} 应收退款清偿"),
+            None,
+        )?;
+        if let Some(po) = w.ledger.material_orders.get_mut(&po_id) {
+            po.receivable_balance -= pay;
+            po.refund_cash_paid += pay;
+        }
+        if let Some(corp) = w.corps.get_mut(cid) {
+            corp.monthly_cogs_acc -= pay;
+            if let Some(job) = corp.shipyard_jobs.iter_mut().find(|j| j.id == job_id) {
+                job.bom_cost_paid -= pay;
+            }
+        }
+        notes.push(format!("原料单 {po_id} 回收应收退款 {:.3}", pay.to_f64()));
+    }
+    Ok(())
+}
+
+/// Sum active `(in_transit_qty, valid_pending_qty)` across all POs for `(job_id, res)`.
+pub(in crate::v2) fn po_coverage(w: &WorldV2, job_id: &str, res: &str) -> (Milli, Milli) {
+    let mut in_transit = Milli::ZERO;
+    let mut valid_pending = Milli::ZERO;
+    for po in w.ledger.material_orders.values() {
+        if po.job_id == job_id && po.resource_id == res {
+            in_transit += po.in_transit_qty;
+            if !po.cancellation_processed {
+                valid_pending += po.pending_qty;
+            }
+        }
+    }
+    (in_transit, valid_pending)
+}
+
+/// Exact auto-replacement quantity formula:
+/// `repl_qty = max(0, job_remaining_need - locked_unused_stock - in_transit - valid_pending)`.
+pub fn compute_replacement_qty(w: &WorldV2, job: &ShipyardJobV2, res: &str) -> Milli {
+    let remaining_need = job.materials_due.get(res).copied().unwrap_or(Milli::ZERO);
+    let locked_unused = job.locked_unused_stock.get(res).copied().unwrap_or(Milli::ZERO);
+    let (in_transit, valid_pending) = po_coverage(w, &job.id, res);
+    (remaining_need - locked_unused - in_transit - valid_pending).max(Milli::ZERO)
+}
+
+fn is_supplier_recovered(
+    w: &WorldV2,
+    host_polity: &str,
+    hq_sys: &str,
+    supplier: &MaterialSupplierKind,
+    res: &str,
+) -> bool {
+    let (st, _) = supplier_route_state(w, host_polity, hq_sys, supplier, res);
+    if !matches!(st, RouteState::Open { .. }) {
+        return false;
+    }
+    match supplier {
+        MaterialSupplierKind::DomesticFirm { planet_id, firm_id } => {
+            let Some(sector) = corporate_market::sector_for_commodity(res) else {
+                return false;
+            };
+            w.galaxy
+                .planets
+                .get(planet_id)
+                .and_then(|p| p.dev.firms.get(&sector))
+                .is_some_and(|f| {
+                    f.id == *firm_id
+                        && !f.suspended
+                        && f.output_inventory.get(res).copied().unwrap_or_default() > Milli::ZERO
+                })
+        }
+        MaterialSupplierKind::DomesticMarket { polity_id } => w
+            .polities
+            .get(polity_id)
+            .is_some_and(|p| {
+                w.assets.stock(
+                    &OwnerId::Market(polity_id.clone()),
+                    &LocationId::System(p.capital_system_id.clone()),
+                    &ItemKey::resource(res),
+                    None,
+                ) > Milli::ZERO
+            }),
+        MaterialSupplierKind::ForeignPartner { polity_id: partner } => w
+            .polities
+            .get(partner)
+            .is_some_and(|p| {
+                let stock = w.assets.stock(
+                    &OwnerId::Market(partner.clone()),
+                    &LocationId::System(p.capital_system_id.clone()),
+                    &ItemKey::resource(res),
+                    None,
+                );
+                stock.min(mobilization::exportable(w, partner, res)) > Milli::ZERO
+            }),
+    }
+}
+
+#[derive(Clone)]
+struct ReplacementCandidate {
+    supplier: MaterialSupplierKind,
+    supplier_key: String,
+    origin_sys: String,
+    hops: u32,
+    transit_days: u64,
+    eta_day: u64,
+    on_time: bool,
+    available_qty: Milli,
+    goods_unit: Milli,
+    freight_unit: Milli,
+    tariff_unit: Milli, // signed (positive = import duty, negative = subsidy)
+    landed_unit: Milli,
+}
+
+fn discover_replacement_candidates(
+    w: &WorldV2,
+    cid: &str,
+    job: &ShipyardJobV2,
+    res: &str,
+    staging_deadline_day: u64,
+    freight_free: Milli,
+    subsidy_budget: Milli,
+    need_qty: Milli,
+) -> (Vec<ReplacementCandidate>, Option<&'static str>) {
+    let corp = &w.corps[cid];
+    let host_polity = &corp.host_polity_id;
+    let hq_sys = &corp.hq_system_id;
+    let now_day = w.clock.day;
+    let failed_keys: BTreeSet<&str> = job
+        .failed_suppliers
+        .get(res)
+        .into_iter()
+        .flat_map(|v| v.iter().map(String::as_str))
+        .collect();
+    let mut skipped_failed = false;
+    let mut freight_limited = false;
+    let mut cands = Vec::new();
+
+    // 1. Domestic candidates (allowed unless InternationalOnly)
+    if job.procurement_channel != JitProcurementChannel::InternationalOnly {
+        if let Some(sector) = corporate_market::sector_for_commodity(res) {
+            let dom_p = market::domestic_price(w, host_polity, res).max(Milli(1));
+            for pl in w.galaxy.planets.values() {
+                if pl.owner_polity.as_deref() != Some(host_polity.as_str())
+                    || pl.stage != ColonizationStage::Operational
+                {
+                    continue;
+                }
+                let Some(f) = pl.dev.firms.get(&sector) else {
+                    continue;
+                };
+                let supplier = MaterialSupplierKind::DomesticFirm {
+                    planet_id: pl.id.clone(),
+                    firm_id: f.id.clone(),
+                };
+                let key = supplier.key();
+                if failed_keys.contains(key.as_str())
+                    && !is_supplier_recovered(w, host_polity, hq_sys, &supplier, res)
+                {
+                    skipped_failed = true;
+                    continue;
+                }
+                if f.suspended {
+                    continue;
+                }
+                let have = f.output_inventory.get(res).copied().unwrap_or_default();
+                if have <= Milli::ZERO {
+                    continue;
+                }
+                let RouteState::Open { hops } =
+                    route_state(w, host_polity, &pl.system_id, hq_sys)
+                else {
+                    continue;
+                };
+                let avail = if hops > 0 {
+                    if freight_free <= Milli::ZERO {
+                        freight_limited = true;
+                        continue;
+                    }
+                    have.min(freight_free)
+                } else {
+                    have
+                };
+                let unit_cost = f
+                    .inventory_unit_cost
+                    .get(res)
+                    .copied()
+                    .unwrap_or(dom_p);
+                let goods_unit = unit_cost
+                    .mul_bp(10_000 + i64::from(f.markup_bp))
+                    .max(Milli(1))
+                    .min(dom_p.mul_bp(13_500));
+                let freight_unit = if hops > 0 {
+                    market::route_cost(w, host_polity, hops)
+                } else {
+                    Milli::ZERO
+                };
+                let transit_days = u64::from(hops) * 8;
+                let eta_day = now_day + transit_days;
+                cands.push(ReplacementCandidate {
+                    supplier,
+                    supplier_key: key,
+                    origin_sys: pl.system_id.clone(),
+                    hops,
+                    transit_days,
+                    eta_day,
+                    on_time: eta_day <= staging_deadline_day,
+                    available_qty: avail,
+                    goods_unit,
+                    freight_unit,
+                    tariff_unit: Milli::ZERO,
+                    landed_unit: (goods_unit + freight_unit).max(Milli(1)),
+                });
+            }
+        }
+        // Domestic capital market stock
+        if let Some(cap_sys) = w.polities.get(host_polity).map(|p| p.capital_system_id.clone()) {
+            let supplier = MaterialSupplierKind::DomesticMarket {
+                polity_id: host_polity.clone(),
+            };
+            let key = supplier.key();
+            let skip = failed_keys.contains(key.as_str())
+                && !is_supplier_recovered(w, host_polity, hq_sys, &supplier, res);
+            if skip {
+                skipped_failed = true;
+            } else {
+                let have = w.assets.stock(
+                    &OwnerId::Market(host_polity.clone()),
+                    &LocationId::System(cap_sys.clone()),
+                    &ItemKey::resource(res),
+                    None,
+                );
+                if have > Milli::ZERO {
+                    if let RouteState::Open { hops } =
+                        route_state(w, host_polity, &cap_sys, hq_sys)
+                    {
+                        let avail = if hops > 0 {
+                            if freight_free <= Milli::ZERO {
+                                freight_limited = true;
+                                Milli::ZERO
+                            } else {
+                                have.min(freight_free)
+                            }
+                        } else {
+                            have
+                        };
+                        if avail > Milli::ZERO {
+                            let goods_unit = market::domestic_price(w, host_polity, res).max(Milli(1));
+                            let freight_unit = if hops > 0 {
+                                market::route_cost(w, host_polity, hops)
+                            } else {
+                                Milli::ZERO
+                            };
+                            let transit_days = u64::from(hops) * 8;
+                            let eta_day = now_day + transit_days;
+                            cands.push(ReplacementCandidate {
+                                supplier,
+                                supplier_key: key,
+                                origin_sys: cap_sys,
+                                hops,
+                                transit_days,
+                                eta_day,
+                                on_time: eta_day <= staging_deadline_day,
+                                available_qty: avail,
+                                goods_unit,
+                                freight_unit,
+                                tariff_unit: Milli::ZERO,
+                                landed_unit: (goods_unit + freight_unit).max(Milli(1)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cross-border candidates (allowed unless DomesticOnly or import_embargo)
+    let embargoed = w
+        .polities
+        .get(host_polity)
+        .and_then(|p| p.fiscal.tariffs.get(res))
+        .is_some_and(|t| t.import_embargo);
+    if job.procurement_channel != JitProcurementChannel::DomesticOnly && !embargoed {
+        let host_cap = w
+            .polities
+            .get(host_polity)
+            .map(|p| p.capital_system_id.clone())
+            .unwrap_or_default();
+        let smug_keep_bp: i64 = match corp.smuggling_level {
+            SmugglingLevel::None => 10_000,
+            SmugglingLevel::Discreet => 6_000,
+            SmugglingLevel::Aggressive => 2_500,
+        };
+        for partner in market::open_market_partners(w, host_polity) {
+            let supplier = MaterialSupplierKind::ForeignPartner {
+                polity_id: partner.clone(),
+            };
+            let key = supplier.key();
+            if failed_keys.contains(key.as_str())
+                && !is_supplier_recovered(w, host_polity, hq_sys, &supplier, res)
+            {
+                skipped_failed = true;
+                continue;
+            }
+            let Some(p_cap) = w.polities.get(&partner).map(|p| p.capital_system_id.clone()) else {
+                continue;
+            };
+            let Some(h1) = market::trade_hops(w, host_polity, &partner) else {
+                continue;
+            };
+            let RouteState::Open { hops: h2 } = route_state(w, host_polity, &host_cap, hq_sys) else {
+                continue;
+            };
+            let total_hops = h1 + h2;
+            let raw_stock = w.assets.stock(
+                &OwnerId::Market(partner.clone()),
+                &LocationId::System(p_cap.clone()),
+                &ItemKey::resource(res),
+                None,
+            );
+            let exportable = raw_stock.min(mobilization::exportable(w, &partner, res));
+            if exportable <= Milli::ZERO {
+                continue;
+            }
+            if freight_free <= Milli::ZERO {
+                freight_limited = true;
+                continue;
+            }
+            let avail = exportable.min(freight_free);
+            let (base_landed, raw_tariff_unit, ship_intl_unit) =
+                market::partner_import_quote(w, host_polity, &partner, res);
+            let goods_unit = (base_landed - ship_intl_unit - raw_tariff_unit).max(Milli(1));
+            let local_hop_ship = if h2 > 0 {
+                market::route_cost(w, host_polity, h2)
+            } else {
+                Milli::ZERO
+            };
+            let freight_unit = ship_intl_unit + local_hop_ship;
+            let eff_tariff_unit = if raw_tariff_unit.raw() > 0 {
+                raw_tariff_unit.mul_bp_floor(smug_keep_bp)
+            } else if raw_tariff_unit.raw() < 0 && need_qty.raw() > 0 {
+                let want_sub = market::mul_milli(need_qty.min(avail), Milli(-raw_tariff_unit.raw()));
+                let actual_sub = want_sub.min(subsidy_budget);
+                Milli(-div_floor_milli(actual_sub, need_qty.min(avail)).raw())
+            } else {
+                Milli::ZERO
+            };
+            let landed_unit = (goods_unit + freight_unit + eff_tariff_unit).max(Milli(1));
+            let transit_days = u64::from(total_hops) * 8;
+            let eta_day = now_day + transit_days;
+            cands.push(ReplacementCandidate {
+                supplier,
+                supplier_key: key,
+                origin_sys: p_cap,
+                hops: total_hops,
+                transit_days,
+                eta_day,
+                on_time: eta_day <= staging_deadline_day,
+                available_qty: avail,
+                goods_unit,
+                freight_unit,
+                tariff_unit: eff_tariff_unit,
+                landed_unit,
+            });
+        }
+    }
+
+    // Rank strictly: on-time first, then lowest landed cost, then earliest ETA, then supplier_key.
+    cands.sort_by(|a, b| {
+        b.on_time
+            .cmp(&a.on_time)
+            .then(a.landed_unit.cmp(&b.landed_unit))
+            .then(a.eta_day.cmp(&b.eta_day))
+            .then(a.supplier_key.cmp(&b.supplier_key))
+    });
+
+    let empty_hint = if !cands.is_empty() {
+        None
+    } else if job.procurement_channel == JitProcurementChannel::InternationalOnly && embargoed {
+        Some("国际进口受硬禁运限制且渠道锁定为仅国际")
+    } else if job.procurement_channel == JitProcurementChannel::InternationalOnly
+        && market::open_market_partners(w, host_polity).is_empty()
+    {
+        Some("渠道锁定为仅国际且无可通航贸易伙伴")
+    } else if freight_limited {
+        Some("公共货运舱位不足，等待商船返航后自动重试")
+    } else if skipped_failed {
+        Some("原供应商尚未恢复且无其他可用替代渠道")
+    } else if job.procurement_channel == JitProcurementChannel::DomesticOnly {
+        Some("渠道锁定为仅国内且国内无可用现货")
+    } else {
+        Some("当前无满足渠道/贸易/航路约束的可用现货")
+    };
+    (cands, empty_hint)
+}
+
+/// Auto-replace ONLY the uncovered gap (`repl_qty = max(0, due - locked_unused - in_transit - valid_pending)`)
+/// using real cash (ZERO auto-borrowing!), full prepayment on replacement, domestic + cross-border
+/// candidate splitting, and explicit `MaterialGapNotice` diagnostics when blocked.
+pub(in crate::v2) fn auto_replace_missing_materials(
+    w: &mut WorldV2,
+    cid: &str,
+    cash_available_fn: impl Fn(&WorldV2, &CorpState, &ShipyardJobV2) -> Milli,
+    in_phase3: bool,
+    record: &mut dyn FnMut(&str, Milli, &corporate_market::FillSummary),
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let job_ids: Vec<String> = w
+        .corps
+        .get(cid)
+        .map(|c| {
+            let mut list: Vec<(u64, String)> = c
+                .shipyard_jobs
+                .iter()
+                .filter(|j| !j.materials_due.is_empty())
+                .map(|j| (j.keel_laid_day, j.id.clone()))
+                .collect();
+            list.sort();
+            list.into_iter().map(|(_, id)| id).collect()
+        })
+        .unwrap_or_default();
+
+    for job_id in job_ids {
+        let Some(job) = w
+            .corps
+            .get(cid)
+            .and_then(|c| c.shipyard_jobs.iter().find(|j| j.id == job_id))
+            .cloned()
+        else {
+            continue;
+        };
+        let host_polity = w.corps[cid].host_polity_id.clone();
+        let hq_sys = w.corps[cid].hq_system_id.clone();
+        let staging_deadline_day = if job.staging_deadline_day > 0 {
+            job.staging_deadline_day
+        } else {
+            job.keel_laid_day + 2 * DAYS_PER_MONTH_V2
+        };
+        let resources: Vec<String> = job.materials_due.keys().cloned().collect();
+
+        for res in resources {
+            // Check if all remaining need is already covered by locked_unused_stock (no pending/transit left).
+            let need = job.materials_due.get(&res).copied().unwrap_or(Milli::ZERO);
+            let locked_unused = job.locked_unused_stock.get(&res).copied().unwrap_or(Milli::ZERO);
+            let (in_transit, valid_pending) = po_coverage(w, &job_id, &res);
+            if need > Milli::ZERO && in_transit <= Milli::ZERO && valid_pending <= Milli::ZERO && locked_unused >= need {
+                if let Some(j_mut) = w
+                    .corps
+                    .get_mut(cid)
+                    .and_then(|c| c.shipyard_jobs.iter_mut().find(|j| j.id == job_id))
+                {
+                    j_mut.materials_due.remove(&res);
+                    let rem_locked = locked_unused - need;
+                    if rem_locked > Milli::ZERO {
+                        j_mut.locked_unused_stock.insert(res.clone(), rem_locked);
+                    } else {
+                        j_mut.locked_unused_stock.remove(&res);
+                    }
+                }
+                w.ledger.material_gaps.remove(&format!("{job_id}:{res}"));
+                continue;
+            }
+
+            let mut repl_qty = compute_replacement_qty(w, &job, &res);
+            let gap_key = format!("{job_id}:{res}");
+            if repl_qty <= Milli::ZERO {
+                w.ledger.material_gaps.remove(&gap_key);
+                continue;
+            }
+
+            // HQ blockaded/occupied prevents replacement deliveries to HQ right now.
+            if !matches!(route_state(w, &host_polity, &hq_sys, &hq_sys), RouteState::Open { .. }) {
+                let est = market::mul_milli(repl_qty, market::domestic_price(w, &host_polity, &res));
+                let avail_cash = cash_available_fn(w, &w.corps[cid], &job);
+                w.ledger.material_gaps.insert(
+                    gap_key,
+                    MaterialGapNotice {
+                        job_id: job_id.clone(),
+                        resource_id: res.clone(),
+                        gap_qty: repl_qty,
+                        estimated_cost: est,
+                        available_cash: avail_cash,
+                        reason: "总部星系遭封锁或占领，暂无法接收补购原料".into(),
+                        last_checked_day: w.clock.day,
+                    },
+                );
+                continue;
+            }
+
+            let parent_po_id = w
+                .ledger
+                .material_orders
+                .values()
+                .filter(|po| {
+                    po.job_id == job_id
+                        && po.resource_id == res
+                        && po.cancellation_processed
+                })
+                .map(|po| po.id.clone())
+                .next();
+
+            let mut freight_free = mobilization::free(w, &host_polity);
+            let mut subsidy_budget = w.ledger.balance(&AccountId::Polity(host_polity.clone()));
+            let (cands, empty_hint) = discover_replacement_candidates(
+                w,
+                cid,
+                &job,
+                &res,
+                staging_deadline_day,
+                freight_free,
+                subsidy_budget,
+                repl_qty,
+            );
+
+            let mut budget_limited = false;
+            let mut min_unit_seen: Option<Milli> = None;
+            let corp_acc = AccountId::Corp(cid.to_string());
+            let pol_acc = AccountId::Polity(host_polity.clone());
+            let hauler_acc = haulers::account(&host_polity);
+
+            for cand in cands {
+                if repl_qty <= Milli::ZERO {
+                    break;
+                }
+                min_unit_seen = Some(min_unit_seen.map_or(cand.landed_unit, |m| m.min(cand.landed_unit)));
+                let current_job = w
+                    .corps
+                    .get(cid)
+                    .and_then(|c| c.shipyard_jobs.iter().find(|j| j.id == job_id))
+                    .cloned()
+                    .unwrap_or_else(|| job.clone());
+                let avail_cash = cash_available_fn(w, &w.corps[cid], &current_job);
+                let max_aff = div_floor_milli(avail_cash, cand.landed_unit);
+                if max_aff <= Milli::ZERO {
+                    budget_limited = true;
+                    continue;
+                }
+                let mut take = repl_qty.min(cand.available_qty).min(max_aff);
+                if cand.hops > 0 {
+                    take = take.min(freight_free);
+                }
+                if take <= Milli::ZERO {
+                    continue;
+                }
+
+                // Execute real full-prepayment purchase & physical stock deduction!
+                let mut spent_cash = Milli::ZERO;
+                let mut actually_bought = Milli::ZERO;
+                match &cand.supplier {
+                    MaterialSupplierKind::DomesticFirm { planet_id, firm_id } => {
+                        let before = w.ledger.balance(&corp_acc);
+                        let (got, _) = fill_from_domestic_firm(
+                            w,
+                            &host_polity,
+                            planet_id,
+                            firm_id,
+                            &res,
+                            take,
+                            cand.hops,
+                            &[(corp_acc.clone(), true)],
+                            in_phase3,
+                            record,
+                        )?;
+                        spent_cash = before - w.ledger.balance(&corp_acc);
+                        actually_bought = got;
+                    }
+                    MaterialSupplierKind::DomesticMarket { polity_id: mp } => {
+                        let before = w.ledger.balance(&corp_acc);
+                        let (got, _) = fill_from_domestic_market(
+                            w,
+                            mp,
+                            &res,
+                            take,
+                            cand.hops,
+                            &[(corp_acc.clone(), true)],
+                            in_phase3,
+                            record,
+                        )?;
+                        spent_cash = before - w.ledger.balance(&corp_acc);
+                        actually_bought = got;
+                    }
+                    MaterialSupplierKind::ForeignPartner { polity_id: partner } => {
+                        let goods_amt = market::mul_milli(take, cand.goods_unit);
+                        let freight_amt = market::mul_milli(take, cand.freight_unit);
+                        let raw_tariff = market::mul_milli(take, cand.tariff_unit);
+                        let mut postings = Vec::new();
+                        if goods_amt > Milli::ZERO {
+                            postings.push(Posting {
+                                from: corp_acc.clone(),
+                                to: AccountId::DomesticCorpPool(partner.clone()),
+                                amount: goods_amt,
+                                reason: format!("跨境补购货款 {res} ({partner})"),
+                                external_kind: None,
+                            });
+                        }
+                        if freight_amt > Milli::ZERO {
+                            postings.push(Posting {
+                                from: corp_acc.clone(),
+                                to: hauler_acc.clone(),
+                                amount: freight_amt,
+                                reason: format!("跨境补购运费 {res} ({partner})"),
+                                external_kind: None,
+                            });
+                        }
+                        let mut net_tariff = Milli::ZERO;
+                        if raw_tariff.raw() > 0 {
+                            postings.push(Posting {
+                                from: corp_acc.clone(),
+                                to: pol_acc.clone(),
+                                amount: raw_tariff,
+                                reason: format!("跨境补购进口关税 {res}"),
+                                external_kind: None,
+                            });
+                            net_tariff = raw_tariff;
+                        } else if raw_tariff.raw() < 0 {
+                            let sub = Milli(-raw_tariff.raw()).min(subsidy_budget);
+                            if sub > Milli::ZERO {
+                                postings.push(Posting {
+                                    from: pol_acc.clone(),
+                                    to: corp_acc.clone(),
+                                    amount: sub,
+                                    reason: format!("跨境补购进口补贴 {res}"),
+                                    external_kind: None,
+                                });
+                                subsidy_budget -= sub;
+                                net_tariff = Milli(-sub.raw());
+                            }
+                        }
+                        let total_out = (goods_amt + freight_amt + net_tariff).max(Milli::ZERO);
+                        if total_out <= avail_cash {
+                            let before = w.ledger.balance(&corp_acc);
+                            w.ledger.commit_batch(postings)?;
+                            spent_cash = before - w.ledger.balance(&corp_acc);
+                            let p_cap = w.polities[partner].capital_system_id.clone();
+                            w.assets.remove_stock(
+                                &OwnerId::Market(partner.clone()),
+                                &LocationId::System(p_cap),
+                                &ItemKey::resource(&res),
+                                None,
+                                take,
+                            )?;
+                            if let Some(dm) = w.markets.domestic.get_mut(&host_polity) {
+                                *dm.monthly_demand.entry(res.clone()).or_default() += take;
+                            }
+                            actually_bought = take;
+                        } else {
+                            budget_limited = true;
+                        }
+                    }
+                }
+
+                if actually_bought <= Milli::ZERO {
+                    continue;
+                }
+                if cand.hops > 0 {
+                    freight_free = (freight_free - actually_bought).max(Milli::ZERO);
+                }
+
+                let eff_unit = if actually_bought.raw() > 0 && spent_cash.raw() > 0 {
+                    div_floor_milli(spent_cash, actually_bought).max(Milli(1))
+                } else {
+                    cand.landed_unit
+                };
+                let now_day = w.clock.day;
+                let po_id = w.ids.alloc("mpo");
+                let mut new_po = MaterialPurchaseOrder {
+                    id: po_id.clone(),
+                    job_id: job_id.clone(),
+                    corp_id: cid.to_string(),
+                    resource_id: res.clone(),
+                    supplier: cand.supplier.clone(),
+                    supplier_key: cand.supplier_key.clone(),
+                    is_replacement: true,
+                    parent_po_id: parent_po_id.clone(),
+                    order_day: now_day,
+                    original_due_day: cand.eta_day,
+                    latest_eta_day: cand.eta_day,
+                    staging_deadline_day,
+                    unit_price: eff_unit,
+                    prepaid_total: spent_cash,
+                    prepaid_remaining: Milli::ZERO,
+                    ordered_qty: actually_bought,
+                    received_qty: Milli::ZERO,
+                    in_transit_qty: Milli::ZERO,
+                    pending_qty: Milli::ZERO,
+                    cancelled_qty: Milli::ZERO,
+                    refunded_qty: Milli::ZERO,
+                    refund_cash_paid: Milli::ZERO,
+                    receivable_balance: Milli::ZERO,
+                    status: MaterialOrderStatus::Open,
+                    route_temporarily_blocked: false,
+                    cancel_reason: None,
+                    in_transit_batches: Vec::new(),
+                    cancellation_processed: false,
+                };
+                if cand.hops == 0 {
+                    new_po.received_qty = actually_bought;
+                    new_po.status = MaterialOrderStatus::Fulfilled;
+                    w.ledger.material_orders.insert(po_id.clone(), new_po);
+                    credit_received_to_job(
+                        w, cid, &job_id, &res, actually_bought, eff_unit, None, None,
+                    )?;
+                } else {
+                    mobilization::reserve(w, &host_polity, actually_bought, cand.transit_days);
+                    let batch_id = w.ids.alloc("mtb");
+                    new_po.in_transit_qty = actually_bought;
+                    new_po.in_transit_batches.push(MaterialTransitBatch {
+                        batch_id,
+                        po_id: po_id.clone(),
+                        job_id: job_id.clone(),
+                        resource_id: res.clone(),
+                        supplier: cand.supplier.clone(),
+                        origin_system_id: cand.origin_sys.clone(),
+                        dest_system_id: hq_sys.clone(),
+                        qty: actually_bought,
+                        unit_price: eff_unit,
+                        dispatched_day: now_day,
+                        original_eta_day: cand.eta_day,
+                        latest_eta_day: cand.eta_day,
+                        freight_reserved_days: cand.transit_days,
+                        status: TransitBatchStatus::InTransit,
+                        settled_notice_id: None,
+                        fallback_owner: None,
+                        fallback_location: None,
+                    });
+                    w.ledger.material_orders.insert(po_id.clone(), new_po);
+                }
+
+                if let Some(c) = w.corps.get_mut(cid) {
+                    c.monthly_cogs_acc += spent_cash;
+                    if let Some(j_mut) = c.shipyard_jobs.iter_mut().find(|j| j.id == job_id) {
+                        j_mut.bom_cost_paid += spent_cash;
+                        // If a previously failed supplier has recovered and delivered, clear it from failed list.
+                        if let Some(list) = j_mut.failed_suppliers.get_mut(&res) {
+                            list.retain(|k| k != &cand.supplier_key);
+                        }
+                    }
+                }
+                notes.push(format!(
+                    "工单 {job_id} 自动补购 {res} {:.3}（{} · 实付 {:.3}{}）",
+                    actually_bought.to_f64(),
+                    cand.supplier.label_zh(),
+                    spent_cash.to_f64(),
+                    if cand.hops > 0 {
+                        format!(" · 在途 {}d", cand.transit_days)
+                    } else {
+                        " · 即时到货".to_string()
+                    }
+                ));
+                repl_qty = (repl_qty - actually_bought).max(Milli::ZERO);
+            }
+
+            if repl_qty > Milli::ZERO {
+                let ref_unit = min_unit_seen
+                    .unwrap_or_else(|| market::domestic_price(w, &host_polity, &res).max(Milli(1)));
+                let est = market::mul_milli(repl_qty, ref_unit);
+                let avail_cash = cash_available_fn(w, &w.corps[cid], &job);
+                let reason = if budget_limited {
+                    "可用现金不足（禁止自动借款），待资金回流后自动重试"
+                } else {
+                    empty_hint.unwrap_or("可用现货或运力不足，待条件恢复后自动重试")
+                };
+                w.ledger.material_gaps.insert(
+                    gap_key,
+                    MaterialGapNotice {
+                        job_id: job_id.clone(),
+                        resource_id: res.clone(),
+                        gap_qty: repl_qty,
+                        estimated_cost: est,
+                        available_cash: avail_cash,
+                        reason: reason.to_string(),
+                        last_checked_day: w.clock.day,
+                    },
+                );
+            } else {
+                w.ledger.material_gaps.remove(&gap_key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns true if the job still has active non-cancelled original locked-price POs pending delivery.
+pub(in crate::v2) fn job_has_active_locked_pos(w: &WorldV2, job_id: &str) -> bool {
+    w.ledger.material_orders.values().any(|po| {
+        po.job_id == job_id
+            && !po.is_replacement
+            && !po.cancellation_processed
+            && po.pending_qty > Milli::ZERO
+    })
+}
+
+/// Settle and close the job's original prepaid bill account when no active original POs or
+/// unpaid receivables remain on `job_id`.
+pub(in crate::v2) fn maybe_close_job_bill(
+    w: &mut WorldV2,
+    cid: &str,
+    job_id: &str,
+) -> Result<(), CoreError> {
+    let bill = account(job_id);
+    if !w.ledger.balances.contains_key(&bill) {
+        return Ok(());
+    }
+    let still_open = w.ledger.material_orders.values().any(|po| {
+        po.job_id == job_id
+            && !po.is_replacement
+            && (po.pending_qty > Milli::ZERO || po.receivable_balance > Milli::ZERO)
+    });
+    if still_open {
+        return Ok(());
+    }
+    finish(w, cid, job_id)
+}
+
+/// Cleanly cancel all linked POs & gaps when a shipyard job is cancelled or defaulted:
+/// - Pending portions are cancelled & refunded from real prepaid account to `refund_to`
+///   (with explicit `receivable_balance` if insufficient — ZERO money creation).
+/// - Already in-transit batches remain tracked and deliver physical goods to `fallback_owner`/`fallback_loc`.
+/// - Gaps are cleared and no future auto-replacement will ever run for `job_id`.
+pub(in crate::v2) fn cancel_job_orders(
+    w: &mut WorldV2,
+    cid: &str,
+    job_id: &str,
+    refund_to: AccountId,
+    fallback_owner: OwnerId,
+    fallback_loc: LocationId,
+    reason: &str,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let po_ids: Vec<String> = w
+        .ledger
+        .material_orders
+        .values()
+        .filter(|po| po.job_id == job_id)
+        .map(|po| po.id.clone())
+        .collect();
+    for po_id in &po_ids {
+        cancel_po_pending_and_refund(w, po_id, refund_to.clone(), reason, notes)?;
+        if let Some(po) = w.ledger.material_orders.get_mut(po_id) {
+            for b in &mut po.in_transit_batches {
+                if matches!(
+                    b.status,
+                    TransitBatchStatus::InTransit | TransitBatchStatus::DelayedBlockade
+                ) {
+                    b.fallback_owner = Some(fallback_owner.clone());
+                    b.fallback_location = Some(fallback_loc.clone());
+                }
+            }
+        }
+    }
+    w.ledger
+        .material_gaps
+        .retain(|_, g| g.job_id != job_id);
+
+    // If any unallocated balance still sits in the job's prepaid account (e.g. legacy job without POs),
+    // refund it cleanly to `refund_to` and close the bill if no receivables remain.
+    let bill = account(job_id);
+    if w.ledger.balances.contains_key(&bill) {
+        let rem = w.ledger.balance(&bill);
+        if rem > Milli::ZERO {
+            w.ledger.transfer(
+                bill.clone(),
+                refund_to,
+                rem,
+                format!("工单 {job_id} 取消退回剩余材料预付款"),
+                None,
+            )?;
+        }
+        let has_recv = w
+            .ledger
+            .material_orders
+            .values()
+            .any(|po| po.job_id == job_id && po.receivable_balance > Milli::ZERO);
+        if !has_recv {
+            w.ledger.close_account(&bill)?;
+        }
+    }
+    let _ = cid;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -249,6 +2629,1046 @@ mod tests {
         finish(&mut w, &cid, "b").unwrap();
         assert_eq!(w.ledger.balance(&account("b")), Milli::ZERO);
         assert_eq!(w.ledger.balance(&corp), cash);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    fn test_world(seed: &str) -> WorldV2 {
+        super::super::engine::new_world_v2(
+            format!("po_{seed}"),
+            &GalaxySpec {
+                map_seed: seed.into(),
+                system_count: 30,
+                empire_count: 3,
+                use_static_test_map: false,
+            },
+            "领主".into(),
+            "船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn push_waiting_job(
+        w: &mut WorldV2,
+        cid: &str,
+        job_id: &str,
+        res: &str,
+        ordered: Milli,
+        due: Milli,
+        prepaid: Milli,
+        channel: JitProcurementChannel,
+        staging_deadline_day: u64,
+    ) {
+        let sys = w.corps[cid].hq_system_id.clone();
+        w.corps.get_mut(cid).unwrap().shipyard_jobs.push(ShipyardJobV2 {
+            materials_prepaid: BTreeMap::from([(res.to_string(), prepaid)]),
+            spot_replacement: false,
+            materials_ordered: BTreeMap::from([(res.to_string(), ordered)]),
+            materials_due: BTreeMap::from([(res.to_string(), due)]),
+            procurement_channel: channel,
+            staging_deadline_day,
+            locked_unused_stock: BTreeMap::new(),
+            failed_suppliers: BTreeMap::new(),
+            id: job_id.to_string(),
+            blueprint_id: "bp_corvette_mk1".into(),
+            contract_id: None,
+            lot_id: None,
+            house_deal_id: None,
+            deployment_mode: "export".into(),
+            yard_scale: Some(YardScale::Small),
+            hull_custom_name: None,
+            keel_laid_day: w.clock.day,
+            frozen_origin: None,
+            is_prototype_trial: false,
+            l2_parts_prestocked: 0,
+            total_labor: 240,
+            completed_labor: 0,
+            stage_index: 0,
+            bom_cost_paid: prepaid,
+            system_id: sys,
+        });
+    }
+
+    fn zero_domestic_stock(w: &mut WorldV2, polity_id: &str, res: &str) {
+        let cap = w.polities[polity_id].capital_system_id.clone();
+        let mkt = OwnerId::Market(polity_id.to_string());
+        let loc = LocationId::System(cap);
+        let key = ItemKey::resource(res);
+        let have = w.assets.stock(&mkt, &loc, &key, None);
+        if have > Milli::ZERO {
+            w.assets.remove_stock(&mkt, &loc, &key, None, have).unwrap();
+        }
+        for pl in w.galaxy.planets.values_mut() {
+            if pl.owner_polity.as_deref() == Some(polity_id) {
+                for f in pl.dev.firms.values_mut() {
+                    f.output_inventory.remove(res);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_100_ordered_60_received_15_in_transit_25_undeliverable_reload_idempotent() {
+        let mut w = test_world("case_100_60_15_25");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let corp_acc = AccountId::Corp(cid.clone());
+        let cap_pid = w.polities[&pid].capital_planet_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let res = "alloys";
+        let unit_price = Milli::from_int(10);
+        let ordered = Milli::from_int(100);
+        let received = Milli::from_int(60);
+        let in_transit = Milli::from_int(15);
+        let pending = Milli::from_int(25);
+        let due = in_transit + pending; // 40 remaining unreceived
+        let prepaid_total = Milli::from_int(1_000);
+        let remaining_bill = Milli::from_int(250); // exact prepaid remainder for 25 pending
+
+        zero_domestic_stock(&mut w, &pid, res);
+        w.markets
+            .domestic
+            .get_mut(&pid)
+            .unwrap()
+            .prices
+            .insert(res.into(), unit_price);
+
+        let f1_id = w.galaxy.planets[&cap_pid].dev.firms[&FirmSector::HeavyAlloy]
+            .id
+            .clone();
+        let job_id = "sjob_exact_case".to_string();
+        let bill = account(&job_id);
+        w.ledger
+            .transfer(corp_acc.clone(), bill.clone(), remaining_bill, "prepaid_rem", None)
+            .unwrap();
+        let stage_dl = w.clock.day + 60;
+        push_waiting_job(
+            &mut w,
+            &cid,
+            &job_id,
+            res,
+            ordered,
+            due,
+            prepaid_total,
+            JitProcurementChannel::DomesticOnly,
+            stage_dl,
+        );
+        let po_id = "mpo_orig".to_string();
+        let batch_id = "mtb_15".to_string();
+        let supplier = MaterialSupplierKind::DomesticFirm {
+            planet_id: cap_pid.clone(),
+            firm_id: f1_id.clone(),
+        };
+        let remote_sys = w
+            .galaxy
+            .systems
+            .get(&cap_sys)
+            .unwrap()
+            .neighbors
+            .first()
+            .cloned()
+            .unwrap();
+        w.galaxy.systems.get_mut(&remote_sys).unwrap().owner_polity = Some(pid.clone());
+        w.ledger.material_orders.insert(
+            po_id.clone(),
+            MaterialPurchaseOrder {
+                id: po_id.clone(),
+                job_id: job_id.clone(),
+                corp_id: cid.clone(),
+                resource_id: res.into(),
+                supplier: supplier.clone(),
+                supplier_key: supplier.key(),
+                is_replacement: false,
+                parent_po_id: None,
+                order_day: w.clock.day,
+                original_due_day: w.clock.day + 30,
+                latest_eta_day: w.clock.day + 30,
+                staging_deadline_day: w.clock.day + 60,
+                unit_price,
+                prepaid_total,
+                prepaid_remaining: remaining_bill,
+                ordered_qty: ordered,
+                received_qty: received,
+                in_transit_qty: in_transit,
+                pending_qty: pending,
+                cancelled_qty: Milli::ZERO,
+                refunded_qty: Milli::ZERO,
+                refund_cash_paid: Milli::ZERO,
+                receivable_balance: Milli::ZERO,
+                status: MaterialOrderStatus::Open,
+                route_temporarily_blocked: false,
+                cancel_reason: None,
+                in_transit_batches: vec![MaterialTransitBatch {
+                    batch_id: batch_id.clone(),
+                    po_id: po_id.clone(),
+                    job_id: job_id.clone(),
+                    resource_id: res.into(),
+                    supplier: supplier.clone(),
+                    origin_system_id: remote_sys,
+                    dest_system_id: cap_sys.clone(),
+                    qty: in_transit,
+                    unit_price,
+                    dispatched_day: w.clock.day,
+                    original_eta_day: w.clock.day + 8,
+                    latest_eta_day: w.clock.day + 8,
+                    freight_reserved_days: 8,
+                    status: TransitBatchStatus::InTransit,
+                    settled_notice_id: None,
+                    fallback_owner: None,
+                    fallback_location: None,
+                }],
+                cancellation_processed: false,
+            },
+        );
+
+        // Supplier F1 halts; domestic capital market has 100 alloys available for replacement.
+        w.galaxy
+            .planets
+            .get_mut(&cap_pid)
+            .unwrap()
+            .dev
+            .firms
+            .get_mut(&FirmSector::HeavyAlloy)
+            .unwrap()
+            .suspended = true;
+        let mkt = OwnerId::Market(pid.clone());
+        let cap_loc = LocationId::System(cap_sys.clone());
+        w.assets
+            .add_stock(mkt.clone(), cap_loc.clone(), ItemKey::resource(res), None, Milli::from_int(100))
+            .unwrap();
+
+        let cash_before = w.ledger.balance(&corp_acc);
+        let money_before = w.ledger.cumulative_external_flow;
+        let mut notes = Vec::new();
+        evaluate_po_cancellations(&mut w, &cid, &mut notes).unwrap();
+        let po = &w.ledger.material_orders[&po_id];
+        assert_eq!(po.status, MaterialOrderStatus::PartiallyCancelled);
+        assert_eq!(po.received_qty, received);
+        assert_eq!(po.in_transit_qty, in_transit);
+        assert_eq!(po.pending_qty, Milli::ZERO);
+        assert_eq!(po.cancelled_qty, pending);
+        assert_eq!(po.refunded_qty, pending);
+        assert_eq!(po.refund_cash_paid, remaining_bill);
+        assert_eq!(po.receivable_balance, Milli::ZERO);
+        assert_eq!(w.ledger.balance(&corp_acc), cash_before + remaining_bill);
+
+        // Replacement qty MUST be exact 25 (= 40 remaining - 15 in transit)!
+        let job_ref = w.corps[&cid].shipyard_jobs.iter().find(|j| j.id == job_id).unwrap();
+        assert_eq!(compute_replacement_qty(&w, job_ref, res), pending);
+
+        let mut noop = |_: &str, _: Milli, _: &corporate_market::FillSummary| {};
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+
+        // Only 25 bought from market (75 remain); 15 still due awaiting the in-transit batch!
+        assert_eq!(
+            w.assets.stock(&mkt, &cap_loc, &ItemKey::resource(res), None),
+            Milli::from_int(75)
+        );
+        let job_after = w.corps[&cid].shipyard_jobs.iter().find(|j| j.id == job_id).unwrap();
+        assert_eq!(job_after.materials_due[res], in_transit);
+        assert_eq!(compute_replacement_qty(&w, job_after, res), Milli::ZERO);
+        let repl_pos: Vec<_> = w
+            .ledger
+            .material_orders
+            .values()
+            .filter(|p| p.is_replacement)
+            .collect();
+        assert_eq!(repl_pos.len(), 1);
+        assert_eq!(repl_pos[0].ordered_qty, pending);
+        assert_eq!(repl_pos[0].parent_po_id.as_deref(), Some(po_id.as_str()));
+
+        let cash_after_repl = w.ledger.balance(&corp_acc);
+        let tx_after_repl = w.ledger.tx_count;
+
+        // Full WorldV2 serialize/deserialize reload + repeated retries must be 100% idempotent!
+        let bytes = serde_json::to_vec(&w).unwrap();
+        let mut reloaded: WorldV2 = serde_json::from_slice(&bytes).unwrap();
+        for _ in 0..3 {
+            evaluate_po_cancellations(&mut reloaded, &cid, &mut notes).unwrap();
+            auto_replace_missing_materials(
+                &mut reloaded,
+                &cid,
+                |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+                false,
+                &mut noop,
+                &mut notes,
+            )
+            .unwrap();
+        }
+        assert_eq!(reloaded.ledger.balance(&corp_acc), cash_after_repl);
+        assert_eq!(reloaded.ledger.tx_count, tx_after_repl);
+        assert_eq!(
+            reloaded.assets.stock(&mkt, &cap_loc, &ItemKey::resource(res), None),
+            Milli::from_int(75)
+        );
+        assert_eq!(
+            reloaded.ledger.material_orders.values().filter(|p| p.is_replacement).count(),
+            1
+        );
+
+        // Advance 8 days so the 15 in-transit batch arrives -> job finishes staging!
+        reloaded.clock.day += 8;
+        step_in_transit_batches(&mut reloaded, Some(&cid), &mut notes).unwrap();
+        let po_end = &reloaded.ledger.material_orders[&po_id];
+        assert_eq!(po_end.received_qty, received + in_transit);
+        assert_eq!(po_end.in_transit_qty, Milli::ZERO);
+        let job_end = reloaded.corps[&cid].shipyard_jobs.iter().find(|j| j.id == job_id).unwrap();
+        assert!(job_end.materials_due.is_empty());
+        assert_eq!(reloaded.ledger.cumulative_external_flow, money_before);
+        reloaded.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn overdue_priority_queue_preserves_rank_and_never_resets_due_or_ship_deadline() {
+        let mut w = test_world("overdue_prio");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let corp_acc = AccountId::Corp(cid.clone());
+        let cap_pid = w.polities[&pid].capital_planet_id.clone();
+        let res = "alloys";
+        zero_domestic_stock(&mut w, &pid, res);
+        let f_id = w.galaxy.planets[&cap_pid].dev.firms[&FirmSector::HeavyAlloy]
+            .id
+            .clone();
+        let supplier = MaterialSupplierKind::DomesticFirm {
+            planet_id: cap_pid.clone(),
+            firm_id: f_id.clone(),
+        };
+        let p_unit = Milli::from_int(6);
+        w.markets.domestic.get_mut(&pid).unwrap().prices.insert(res.into(), p_unit);
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().inventory_unit_cost.insert(res.into(), Milli::from_int(5));
+
+        // Create 3 jobs & POs on the SAME supplier:
+        // PO_A: order_day=1, original_due=31 (overdue earliest)
+        // PO_B: order_day=5, original_due=31 (overdue second)
+        // PO_C: order_day=35, original_due=65 (new order!)
+        let ship_dl = 120u64;
+        w.contracts.procurements.insert(
+            "ctr_a".into(),
+            ProcurementContract {
+                id: "ctr_a".into(),
+                buyer_polity: pid.clone(),
+                seller_is_player_corp: true,
+                seller_id: cid.clone(),
+                blueprint_id: Some("bp_corvette_mk1".into()),
+                hull_class: HullClass::Corvette,
+                total_price: Milli::from_int(1000),
+                tax_bp_at_award: 0,
+                deadline_day: ship_dl,
+                is_requisition: false,
+                lots: vec![],
+                status: ProcurementStatus::Active,
+            },
+        );
+        for (jid, poid, oday, dday) in [
+            ("job_a", "mpo_a", 1u64, 31u64),
+            ("job_b", "mpo_b", 5u64, 31u64),
+            ("job_c", "mpo_c", 35u64, 65u64),
+        ] {
+            let qty = Milli::from_int(10);
+            let pre = Milli::from_int(100);
+            w.ledger.transfer(corp_acc.clone(), account(jid), pre, "pre", None).unwrap();
+            push_waiting_job(&mut w, &cid, jid, res, qty, qty, pre, JitProcurementChannel::DomesticOnly, 100);
+            if jid == "job_a" {
+                w.corps.get_mut(&cid).unwrap().shipyard_jobs.last_mut().unwrap().contract_id = Some("ctr_a".into());
+            }
+            w.ledger.material_orders.insert(
+                poid.into(),
+                MaterialPurchaseOrder {
+                    id: poid.into(),
+                    job_id: jid.into(),
+                    corp_id: cid.clone(),
+                    resource_id: res.into(),
+                    supplier: supplier.clone(),
+                    supplier_key: supplier.key(),
+                    is_replacement: false,
+                    parent_po_id: None,
+                    order_day: oday,
+                    original_due_day: dday,
+                    latest_eta_day: dday,
+                    staging_deadline_day: 100,
+                    unit_price: p_unit,
+                    prepaid_total: pre,
+                    prepaid_remaining: pre,
+                    ordered_qty: qty,
+                    received_qty: Milli::ZERO,
+                    in_transit_qty: Milli::ZERO,
+                    pending_qty: qty,
+                    cancelled_qty: Milli::ZERO,
+                    refunded_qty: Milli::ZERO,
+                    refund_cash_paid: Milli::ZERO,
+                    receivable_balance: Milli::ZERO,
+                    status: MaterialOrderStatus::Open,
+                    route_temporarily_blocked: false,
+                    cancel_reason: None,
+                    in_transit_batches: vec![],
+                    cancellation_processed: false,
+                },
+            );
+        }
+
+        w.clock.day = 40;
+        let corp_cash_day40 = w.ledger.balance(&corp_acc);
+        let mut notes = Vec::new();
+        let mut noop = |_: &str, _: Milli, _: &corporate_market::FillSummary| {};
+
+        // Supply batch #1: only 6 units -> MUST go 100% to PO_A (partial delivery)!
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().output_inventory.insert(res.into(), Milli::from_int(6));
+        deliver_priority_queue(&mut w, &pid, Some(&cid), false, &mut noop, &mut notes).unwrap();
+        assert_eq!(w.ledger.material_orders["mpo_a"].received_qty, Milli::from_int(6));
+        assert_eq!(w.ledger.material_orders["mpo_a"].pending_qty, Milli::from_int(4));
+        assert_eq!(w.ledger.material_orders["mpo_a"].original_due_day, 31); // NEVER reset!
+        assert_eq!(w.ledger.material_orders["mpo_a"].status, MaterialOrderStatus::OverduePriority);
+        assert_eq!(w.ledger.material_orders["mpo_b"].received_qty, Milli::ZERO);
+        assert_eq!(w.ledger.material_orders["mpo_c"].received_qty, Milli::ZERO);
+        assert_eq!(w.contracts.procurements["ctr_a"].deadline_day, ship_dl); // Ship deadline NEVER extended!
+        assert_eq!(w.ledger.balance(&corp_acc), corp_cash_day40); // ZERO double charge!
+
+        // Supply batch #2: 8 units -> PO_A remainder (4) FIRST (retained rank!), then PO_B (4), PO_C STILL 0!
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().output_inventory.insert(res.into(), Milli::from_int(8));
+        deliver_priority_queue(&mut w, &pid, Some(&cid), false, &mut noop, &mut notes).unwrap();
+        assert_eq!(w.ledger.material_orders["mpo_a"].received_qty, Milli::from_int(10));
+        assert_eq!(w.ledger.material_orders["mpo_a"].status, MaterialOrderStatus::Fulfilled);
+        assert_eq!(w.ledger.material_orders["mpo_b"].received_qty, Milli::from_int(4));
+        assert_eq!(w.ledger.material_orders["mpo_c"].received_qty, Milli::ZERO);
+
+        // Supply batch #3: 10 units -> PO_B remainder (6) FIRST, then new order PO_C gets remaining (4)!
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().output_inventory.insert(res.into(), Milli::from_int(10));
+        deliver_priority_queue(&mut w, &pid, Some(&cid), false, &mut noop, &mut notes).unwrap();
+        assert_eq!(w.ledger.material_orders["mpo_b"].received_qty, Milli::from_int(10));
+        assert_eq!(w.ledger.material_orders["mpo_c"].received_qty, Milli::from_int(4));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn blockade_retains_rank_without_blocking_other_orders_and_reroutes_around_detour() {
+        let mut w = test_world("blockade_reroute");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let cap_pid = w.polities[&pid].capital_planet_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let res = "alloys";
+        zero_domestic_stock(&mut w, &pid, res);
+
+        // Build explicit diamond graph: cap_sys -> mid_a -> dest_sys AND cap_sys -> mid_b -> dest_sys.
+        let mut other_sys: Vec<String> = w
+            .galaxy
+            .systems
+            .keys()
+            .filter(|s| **s != cap_sys)
+            .take(3)
+            .cloned()
+            .collect();
+        let mid_a = other_sys.remove(0);
+        let mid_b = other_sys.remove(0);
+        let dest_sys = other_sys.remove(0);
+        for s in [&mid_a, &mid_b, &dest_sys] {
+            w.galaxy.systems.get_mut(s).unwrap().owner_polity = Some(pid.clone());
+            w.galaxy.systems.get_mut(s).unwrap().neighbors.clear();
+        }
+        w.galaxy.systems.get_mut(&cap_sys).unwrap().neighbors = vec![mid_a.clone(), mid_b.clone()];
+        w.galaxy.systems.get_mut(&mid_a).unwrap().neighbors = vec![cap_sys.clone(), dest_sys.clone()];
+        w.galaxy.systems.get_mut(&mid_b).unwrap().neighbors = vec![cap_sys.clone(), dest_sys.clone()];
+        w.galaxy.systems.get_mut(&dest_sys).unwrap().neighbors = vec![mid_a.clone(), mid_b.clone()];
+
+        // Blockading mid_a still routes cleanly via mid_b (detour reroute!)
+        w.galaxy.systems.get_mut(&mid_a).unwrap().blockaded_days = 10;
+        assert_eq!(route_state(&w, &pid, &cap_sys, &dest_sys), RouteState::Open { hops: 2 });
+        // Blockading BOTH mid_a and mid_b is TemporarilyBlocked (NOT PermanentlySevered!)
+        w.galaxy.systems.get_mut(&mid_b).unwrap().blockaded_days = 10;
+        assert_eq!(route_state(&w, &pid, &cap_sys, &dest_sys), RouteState::TemporarilyBlocked);
+        // Occupying BOTH mid_a and mid_b is PermanentlySevered!
+        w.galaxy.systems.get_mut(&mid_a).unwrap().occupied_by = Some("empire_1".into());
+        w.galaxy.systems.get_mut(&mid_b).unwrap().occupied_by = Some("empire_1".into());
+        assert_eq!(route_state(&w, &pid, &cap_sys, &dest_sys), RouteState::PermanentlySevered);
+
+        // Reset mid_b open, mid_a open; add a second Corp stationed at dest_sys whose HQ is temporarily blockaded.
+        w.galaxy.systems.get_mut(&mid_a).unwrap().occupied_by = None;
+        w.galaxy.systems.get_mut(&mid_b).unwrap().occupied_by = None;
+        w.galaxy.systems.get_mut(&mid_a).unwrap().blockaded_days = 0;
+        w.galaxy.systems.get_mut(&mid_b).unwrap().blockaded_days = 0;
+        w.galaxy.systems.get_mut(&dest_sys).unwrap().blockaded_days = 5;
+
+        let mut corp2 = w.corps[&cid].clone();
+        corp2.id = "corp_remote".into();
+        corp2.hq_system_id = dest_sys.clone();
+        corp2.shipyard_jobs.clear();
+        w.corps.insert("corp_remote".into(), corp2);
+        let corp_acc1 = AccountId::Corp(cid.clone());
+        let corp_acc2 = AccountId::Corp("corp_remote".into());
+        w.ledger.transfer(corp_acc1.clone(), corp_acc2.clone(), Milli::from_int(500), "seed", None).unwrap();
+
+        let f_id = w.galaxy.planets[&cap_pid].dev.firms[&FirmSector::HeavyAlloy].id.clone();
+        let supplier = MaterialSupplierKind::DomesticFirm { planet_id: cap_pid.clone(), firm_id: f_id };
+        let qty = Milli::from_int(5);
+        let pre = Milli::from_int(100);
+        w.ledger.transfer(corp_acc2, account("job_blk"), pre, "pre_blk", None).unwrap();
+        w.ledger.transfer(corp_acc1, account("job_open"), pre, "pre_open", None).unwrap();
+        push_waiting_job(&mut w, "corp_remote", "job_blk", res, qty, qty, pre, JitProcurementChannel::DomesticOnly, 100);
+        push_waiting_job(&mut w, &cid, "job_open", res, qty, qty, pre, JitProcurementChannel::DomesticOnly, 100);
+        for (poid, jid, c, due_day) in [("mpo_blk", "job_blk", "corp_remote", 20u64), ("mpo_open", "job_open", cid.as_str(), 35u64)] {
+            w.ledger.material_orders.insert(
+                poid.into(),
+                MaterialPurchaseOrder {
+                    id: poid.into(),
+                    job_id: jid.into(),
+                    corp_id: c.into(),
+                    resource_id: res.into(),
+                    supplier: supplier.clone(),
+                    supplier_key: supplier.key(),
+                    is_replacement: false,
+                    parent_po_id: None,
+                    order_day: 1,
+                    original_due_day: due_day,
+                    latest_eta_day: due_day,
+                    staging_deadline_day: 100,
+                    unit_price: Milli::from_int(6),
+                    prepaid_total: pre,
+                    prepaid_remaining: pre,
+                    ordered_qty: qty,
+                    received_qty: Milli::ZERO,
+                    in_transit_qty: Milli::ZERO,
+                    pending_qty: qty,
+                    cancelled_qty: Milli::ZERO,
+                    refunded_qty: Milli::ZERO,
+                    refund_cash_paid: Milli::ZERO,
+                    receivable_balance: Milli::ZERO,
+                    status: MaterialOrderStatus::OverduePriority,
+                    route_temporarily_blocked: false,
+                    cancel_reason: None,
+                    in_transit_batches: vec![],
+                    cancellation_processed: false,
+                },
+            );
+        }
+
+        w.clock.day = 40;
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().output_inventory.insert(res.into(), qty);
+        let mut notes = Vec::new();
+        let mut noop = |_: &str, _: Milli, _: &corporate_market::FillSummary| {};
+        deliver_priority_queue(&mut w, &pid, None, false, &mut noop, &mut notes).unwrap();
+        // mpo_blk is temporarily blocked (retains rank 20, NOT cancelled), MUST NOT block mpo_open!
+        assert!(w.ledger.material_orders["mpo_blk"].route_temporarily_blocked);
+        assert_eq!(w.ledger.material_orders["mpo_blk"].original_due_day, 20);
+        assert!(!w.ledger.material_orders["mpo_blk"].cancellation_processed);
+        assert_eq!(w.ledger.material_orders["mpo_open"].received_qty, qty);
+
+        // Once blockade lifts, mpo_blk dispatches immediately as a real 2-hop in-transit batch!
+        w.galaxy.systems.get_mut(&dest_sys).unwrap().blockaded_days = 0;
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().output_inventory.insert(res.into(), qty);
+        deliver_priority_queue(&mut w, &pid, None, false, &mut noop, &mut notes).unwrap();
+        assert!(!w.ledger.material_orders["mpo_blk"].route_temporarily_blocked);
+        assert_eq!(w.ledger.material_orders["mpo_blk"].in_transit_qty, qty);
+        assert_eq!(w.ledger.material_orders["mpo_blk"].in_transit_batches.len(), 1);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn insufficient_refund_records_explicit_receivable_without_money_creation_and_recovers() {
+        let mut w = test_world("insufficient_refund");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let corp_acc = AccountId::Corp(cid.clone());
+        let cap_pid = w.polities[&pid].capital_planet_id.clone();
+        let res = "alloys";
+        let f_id = w.galaxy.planets[&cap_pid].dev.firms[&FirmSector::HeavyAlloy].id.clone();
+        let supplier = MaterialSupplierKind::DomesticFirm { planet_id: cap_pid.clone(), firm_id: f_id };
+        let job_id = "job_short_refund";
+        let bill = account(job_id);
+        // Prepaid total was 1000 for 100 units (250 due on 25 pending), but real prepaid account only has 80 left!
+        w.ledger.transfer(corp_acc.clone(), bill.clone(), Milli::from_int(80), "short_bill", None).unwrap();
+        push_waiting_job(&mut w, &cid, job_id, res, Milli::from_int(100), Milli::from_int(25), Milli::from_int(1_000), JitProcurementChannel::DomesticOnly, 60);
+        w.ledger.material_orders.insert(
+            "mpo_short".into(),
+            MaterialPurchaseOrder {
+                id: "mpo_short".into(),
+                job_id: job_id.into(),
+                corp_id: cid.clone(),
+                resource_id: res.into(),
+                supplier: supplier.clone(),
+                supplier_key: supplier.key(),
+                is_replacement: false,
+                parent_po_id: None,
+                order_day: 1,
+                original_due_day: 31,
+                latest_eta_day: 31,
+                staging_deadline_day: 60,
+                unit_price: Milli::from_int(10),
+                prepaid_total: Milli::from_int(1_000),
+                prepaid_remaining: Milli::from_int(250),
+                ordered_qty: Milli::from_int(100),
+                received_qty: Milli::from_int(75),
+                in_transit_qty: Milli::ZERO,
+                pending_qty: Milli::from_int(25),
+                cancelled_qty: Milli::ZERO,
+                refunded_qty: Milli::ZERO,
+                refund_cash_paid: Milli::ZERO,
+                receivable_balance: Milli::ZERO,
+                status: MaterialOrderStatus::Open,
+                route_temporarily_blocked: false,
+                cancel_reason: None,
+                in_transit_batches: vec![],
+                cancellation_processed: false,
+            },
+        );
+        w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap().suspended = true;
+
+        let money_before = w.ledger.cumulative_external_flow;
+        let cash_before = w.ledger.balance(&corp_acc);
+        let mut notes = Vec::new();
+        evaluate_po_cancellations(&mut w, &cid, &mut notes).unwrap();
+        let po = &w.ledger.material_orders["mpo_short"];
+        assert_eq!(po.refund_cash_paid, Milli::from_int(80));
+        assert_eq!(po.receivable_balance, Milli::from_int(170));
+        assert_eq!(w.ledger.balance(&corp_acc), cash_before + Milli::from_int(80));
+        assert_eq!(w.ledger.cumulative_external_flow, money_before);
+
+        // Reload & retry: zero double payout!
+        let mut w2: WorldV2 = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+        evaluate_po_cancellations(&mut w2, &cid, &mut notes).unwrap();
+        assert_eq!(w2.ledger.balance(&corp_acc), cash_before + Milli::from_int(80));
+        assert_eq!(w2.ledger.material_orders["mpo_short"].receivable_balance, Milli::from_int(170));
+
+        // Contractor account receives real funds from DomesticCorpPool -> receivable settles cleanly!
+        w2.ledger
+            .transfer(AccountId::DomesticCorpPool(pid), bill, Milli::from_int(200), "contractor_topup", None)
+            .unwrap();
+        settle_receivables(&mut w2, &cid, &mut notes).unwrap();
+        assert_eq!(w2.ledger.material_orders["mpo_short"].receivable_balance, Milli::ZERO);
+        assert_eq!(w2.ledger.material_orders["mpo_short"].refund_cash_paid, Milli::from_int(250));
+        assert_eq!(w2.ledger.balance(&corp_acc), cash_before + Milli::from_int(250));
+        assert_eq!(w2.ledger.cumulative_external_flow, money_before);
+        w2.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn no_alternative_channel_embargo_and_budget_cap_never_borrow_and_auto_retry() {
+        let mut w = test_world("no_channel_budget");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let partner = w.polities.keys().find(|p| **p != pid).unwrap().clone();
+        let res = "alloys";
+        zero_domestic_stock(&mut w, &pid, res);
+
+        // Open TradePact with foreign partner who has plenty of alloys.
+        let p_cap = w.polities[&partner].capital_system_id.clone();
+        let h_cap = w.polities[&pid].capital_system_id.clone();
+        w.galaxy.systems.get_mut(&h_cap).unwrap().neighbors.push(p_cap.clone());
+        w.galaxy.systems.get_mut(&p_cap).unwrap().neighbors.push(h_cap.clone());
+        w.polities.get_mut(&pid).unwrap().diplomacy.insert(partner.clone(), DiplomaticState::TradePact);
+        w.polities.get_mut(&partner).unwrap().diplomacy.insert(pid.clone(), DiplomaticState::TradePact);
+        w.assets
+            .add_stock(OwnerId::Market(partner.clone()), LocationId::System(p_cap.clone()), ItemKey::resource(res), None, Milli::from_int(50))
+            .unwrap();
+
+        // DomesticOnly job MUST NOT buy from foreign partner, MUST NOT borrow, and MUST record gap!
+        push_waiting_job(&mut w, &cid, "job_dom", res, Milli::from_int(10), Milli::from_int(10), Milli::from_int(60), JitProcurementChannel::DomesticOnly, 60);
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs.last_mut().unwrap().spot_replacement = true;
+        let mut notes = Vec::new();
+        let mut noop = |_: &str, _: Milli, _: &corporate_market::FillSummary| {};
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].materials_due[res], Milli::from_int(10));
+        assert!(w.ledger.material_gaps.contains_key("job_dom:alloys"));
+        assert!(w.ledger.material_gaps["job_dom:alloys"].reason.contains("国内"));
+        let debt = super::super::banking::view(&w, &Seat::Corp { corp_id: cid.clone() })
+            .map_or(Milli::ZERO, |v| v.principal);
+        assert_eq!(debt, Milli::ZERO);
+
+        // Now restrict cash to 0 while domestic stock returns -> budget cap blocks with zero auto-borrowing!
+        w.assets
+            .add_stock(OwnerId::Market(pid.clone()), LocationId::System(h_cap.clone()), ItemKey::resource(res), None, Milli::from_int(20))
+            .unwrap();
+        auto_replace_missing_materials(&mut w, &cid, |_, _, _| Milli::ZERO, false, &mut noop, &mut notes).unwrap();
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].materials_due[res], Milli::from_int(10));
+        assert!(w.ledger.material_gaps["job_dom:alloys"].reason.contains("现金不足"));
+        let debt2 = super::super::banking::view(&w, &Seat::Corp { corp_id: cid.clone() })
+            .map_or(Milli::ZERO, |v| v.principal);
+        assert_eq!(debt2, Milli::ZERO);
+
+        // Once cash is available, auto-retry immediately fills the gap and clears MaterialGapNotice!
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+        assert!(w.corps[&cid].shipyard_jobs[0].materials_due.is_empty());
+        assert!(!w.ledger.material_gaps.contains_key("job_dom:alloys"));
+
+        // InternationalOnly + hard import embargo -> blocked & gap recorded!
+        w.polities.get_mut(&pid).unwrap().fiscal.tariffs.insert(
+            res.into(),
+            ResourceTariffConfig { import_embargo: true, ..Default::default() },
+        );
+        push_waiting_job(&mut w, &cid, "job_intl_emb", res, Milli::from_int(5), Milli::from_int(5), Milli::from_int(30), JitProcurementChannel::InternationalOnly, 60);
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs.last_mut().unwrap().spot_replacement = true;
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+        assert!(w.ledger.material_gaps.contains_key("job_intl_emb:alloys"));
+        assert!(w.ledger.material_gaps["job_intl_emb:alloys"].reason.contains("禁运"));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn late_duplicate_transit_arrival_and_loss_notices_are_idempotent() {
+        let mut w = test_world("dup_notice");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let res = "alloys";
+        push_waiting_job(&mut w, &cid, "job_dup", res, Milli::from_int(20), Milli::from_int(20), Milli::from_int(200), JitProcurementChannel::DomesticOnly, 60);
+        let sup = MaterialSupplierKind::DomesticMarket { polity_id: pid.clone() };
+        w.ledger.material_orders.insert(
+            "mpo_dup".into(),
+            MaterialPurchaseOrder {
+                id: "mpo_dup".into(),
+                job_id: "job_dup".into(),
+                corp_id: cid.clone(),
+                resource_id: res.into(),
+                supplier: sup.clone(),
+                supplier_key: sup.key(),
+                is_replacement: false,
+                parent_po_id: None,
+                order_day: 1,
+                original_due_day: 10,
+                latest_eta_day: 10,
+                staging_deadline_day: 60,
+                unit_price: Milli::from_int(10),
+                prepaid_total: Milli::from_int(200),
+                prepaid_remaining: Milli::ZERO,
+                ordered_qty: Milli::from_int(20),
+                received_qty: Milli::ZERO,
+                in_transit_qty: Milli::from_int(20),
+                pending_qty: Milli::ZERO,
+                cancelled_qty: Milli::ZERO,
+                refunded_qty: Milli::ZERO,
+                refund_cash_paid: Milli::ZERO,
+                receivable_balance: Milli::ZERO,
+                status: MaterialOrderStatus::Open,
+                route_temporarily_blocked: false,
+                cancel_reason: None,
+                in_transit_batches: vec![
+                    MaterialTransitBatch {
+                        batch_id: "b1".into(),
+                        po_id: "mpo_dup".into(),
+                        job_id: "job_dup".into(),
+                        resource_id: res.into(),
+                        supplier: sup.clone(),
+                        origin_system_id: cap_sys.clone(),
+                        dest_system_id: cap_sys.clone(),
+                        qty: Milli::from_int(12),
+                        unit_price: Milli::from_int(10),
+                        dispatched_day: 1,
+                        original_eta_day: 9,
+                        latest_eta_day: 9,
+                        freight_reserved_days: 8,
+                        status: TransitBatchStatus::InTransit,
+                        settled_notice_id: None,
+                        fallback_owner: None,
+                        fallback_location: None,
+                    },
+                    MaterialTransitBatch {
+                        batch_id: "b2".into(),
+                        po_id: "mpo_dup".into(),
+                        job_id: "job_dup".into(),
+                        resource_id: res.into(),
+                        supplier: sup,
+                        origin_system_id: cap_sys.clone(),
+                        dest_system_id: cap_sys,
+                        qty: Milli::from_int(8),
+                        unit_price: Milli::from_int(10),
+                        dispatched_day: 1,
+                        original_eta_day: 9,
+                        latest_eta_day: 9,
+                        freight_reserved_days: 8,
+                        status: TransitBatchStatus::InTransit,
+                        settled_notice_id: None,
+                        fallback_owner: None,
+                        fallback_location: None,
+                    },
+                ],
+                cancellation_processed: false,
+            },
+        );
+
+        assert_eq!(confirm_transit_batch_delivered(&mut w, "mpo_dup", "b1", Some("n1")).unwrap(), Milli::from_int(12));
+        // Duplicate late arrival notice AND late loss notice on b1 are 100% no-ops!
+        assert_eq!(confirm_transit_batch_delivered(&mut w, "mpo_dup", "b1", Some("n1_late")).unwrap(), Milli::ZERO);
+        assert_eq!(confirm_transit_batch_lost(&mut w, "mpo_dup", "b1", Some("n1_lost"), "late").unwrap(), Milli::ZERO);
+        assert_eq!(w.ledger.material_orders["mpo_dup"].received_qty, Milli::from_int(12));
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].materials_due[res], Milli::from_int(8));
+
+        // Confirm b2 lost -> releases in_transit_qty so compute_replacement_qty exposes exact 8!
+        assert_eq!(confirm_transit_batch_lost(&mut w, "mpo_dup", "b2", Some("n2_lost"), "raided").unwrap(), Milli::from_int(8));
+        assert_eq!(confirm_transit_batch_lost(&mut w, "mpo_dup", "b2", Some("n2_dup"), "raided").unwrap(), Milli::ZERO);
+        assert_eq!(confirm_transit_batch_delivered(&mut w, "mpo_dup", "b2", Some("n2_late")).unwrap(), Milli::ZERO);
+        assert_eq!(w.ledger.material_orders["mpo_dup"].in_transit_qty, Milli::ZERO);
+        assert_eq!(compute_replacement_qty(&w, &w.corps[&cid].shipyard_jobs[0], res), Milli::from_int(8));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn job_cancellation_refunds_pending_conserves_in_transit_and_stops_replacement() {
+        let mut w = test_world("job_cancel");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let corp_acc = AccountId::Corp(cid.clone());
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let res = "alloys";
+        let job_id = "job_cancel_me";
+        let bill = account(job_id);
+        w.ledger.transfer(corp_acc.clone(), bill.clone(), Milli::from_int(100), "pre", None).unwrap();
+        push_waiting_job(&mut w, &cid, job_id, res, Milli::from_int(20), Milli::from_int(20), Milli::from_int(200), JitProcurementChannel::DomesticOnly, 60);
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs[0].spot_replacement = true;
+        let sup = MaterialSupplierKind::DomesticMarket { polity_id: pid.clone() };
+        w.ledger.material_orders.insert(
+            "mpo_c".into(),
+            MaterialPurchaseOrder {
+                id: "mpo_c".into(),
+                job_id: job_id.into(),
+                corp_id: cid.clone(),
+                resource_id: res.into(),
+                supplier: sup.clone(),
+                supplier_key: sup.key(),
+                is_replacement: false,
+                parent_po_id: None,
+                order_day: 1,
+                original_due_day: 31,
+                latest_eta_day: 31,
+                staging_deadline_day: 60,
+                unit_price: Milli::from_int(10),
+                prepaid_total: Milli::from_int(200),
+                prepaid_remaining: Milli::from_int(100),
+                ordered_qty: Milli::from_int(20),
+                received_qty: Milli::ZERO,
+                in_transit_qty: Milli::from_int(10),
+                pending_qty: Milli::from_int(10),
+                cancelled_qty: Milli::ZERO,
+                refunded_qty: Milli::ZERO,
+                refund_cash_paid: Milli::ZERO,
+                receivable_balance: Milli::ZERO,
+                status: MaterialOrderStatus::Open,
+                route_temporarily_blocked: false,
+                cancel_reason: None,
+                in_transit_batches: vec![MaterialTransitBatch {
+                    batch_id: "b_keep".into(),
+                    po_id: "mpo_c".into(),
+                    job_id: job_id.into(),
+                    resource_id: res.into(),
+                    supplier: sup,
+                    origin_system_id: cap_sys.clone(),
+                    dest_system_id: cap_sys.clone(),
+                    qty: Milli::from_int(10),
+                    unit_price: Milli::from_int(10),
+                    dispatched_day: 1,
+                    original_eta_day: 9,
+                    latest_eta_day: 9,
+                    freight_reserved_days: 8,
+                    status: TransitBatchStatus::InTransit,
+                    settled_notice_id: None,
+                    fallback_owner: None,
+                    fallback_location: None,
+                }],
+                cancellation_processed: false,
+            },
+        );
+        w.ledger.material_gaps.insert(
+            format!("{job_id}:{res}"),
+            MaterialGapNotice {
+                job_id: job_id.into(),
+                resource_id: res.into(),
+                gap_qty: Milli::from_int(10),
+                estimated_cost: Milli::from_int(100),
+                available_cash: Milli::from_int(50),
+                reason: "test".into(),
+                last_checked_day: 1,
+            },
+        );
+
+        let cash_before = w.ledger.balance(&corp_acc);
+        super::super::corp_industry::cancel_ship_build(&mut w, &cid, job_id).unwrap();
+        assert!(w.corps[&cid].shipyard_jobs.is_empty());
+        assert!(!w.ledger.material_gaps.contains_key(&format!("{job_id}:{res}")));
+        assert_eq!(w.ledger.material_orders["mpo_c"].pending_qty, Milli::ZERO);
+        assert_eq!(w.ledger.material_orders["mpo_c"].refund_cash_paid, Milli::from_int(100));
+        assert!(w.ledger.balance(&corp_acc) >= cash_before + Milli::from_int(100));
+
+        // Subsequent auto-replacement does nothing for cancelled job!
+        let cash_post = w.ledger.balance(&corp_acc);
+        let mut notes = Vec::new();
+        let mut noop = |_: &str, _: Milli, _: &corporate_market::FillSummary| {};
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(w.ledger.balance(&corp_acc), cash_post);
+
+        // When the already in-transit batch arrives, physical goods land in Corp HQ stock!
+        let hq_loc = LocationId::System(cap_sys);
+        let stock_before = w.assets.stock(&OwnerId::Corp(cid.clone()), &hq_loc, &ItemKey::resource(res), None);
+        w.clock.day += 10;
+        step_in_transit_batches(&mut w, Some(&cid), &mut notes).unwrap();
+        assert_eq!(
+            w.assets.stock(&OwnerId::Corp(cid), &hq_loc, &ItemKey::resource(res), None),
+            stock_before + Milli::from_int(10)
+        );
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn cross_border_replacement_splits_suppliers_skips_unrecovered_failed_and_respects_locked_unused() {
+        let mut w = test_world("cross_border_split");
+        let cid = w.player_corp_id.clone();
+        let pid = w.player_polity_id.clone();
+        let partner = w.polities.keys().find(|p| **p != pid).unwrap().clone();
+        let cap_pid = w.polities[&pid].capital_planet_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+        let p_cap = w.polities[&partner].capital_system_id.clone();
+        let res = "alloys";
+        zero_domestic_stock(&mut w, &pid, res);
+
+        // Connect host capital directly to partner capital (1 hop) with TradePact + 10% import tariff.
+        // Price domestic lower than partner so candidate ranking chooses domestic first (10 units)
+        // and splits the remaining 15 units onto the cross-border partner!
+        w.markets.domestic.get_mut(&pid).unwrap().prices.insert(res.into(), Milli::from_int(5));
+        w.markets.domestic.get_mut(&partner).unwrap().prices.insert(res.into(), Milli::from_int(8));
+        w.galaxy.systems.get_mut(&cap_sys).unwrap().neighbors.push(p_cap.clone());
+        w.galaxy.systems.get_mut(&p_cap).unwrap().neighbors.push(cap_sys.clone());
+        w.polities.get_mut(&pid).unwrap().diplomacy.insert(partner.clone(), DiplomaticState::TradePact);
+        w.polities.get_mut(&partner).unwrap().diplomacy.insert(pid.clone(), DiplomaticState::TradePact);
+        w.polities.get_mut(&pid).unwrap().fiscal.tariffs.insert(
+            res.into(),
+            ResourceTariffConfig { import_bp: 1_000, import_embargo: false, ..Default::default() },
+        );
+
+        // Domestic F1 halted (even if it had leftover inventory, suspended == true -> skipped!)
+        let f1_id = w.galaxy.planets[&cap_pid].dev.firms[&FirmSector::HeavyAlloy].id.clone();
+        {
+            let f1 = w.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::HeavyAlloy).unwrap();
+            f1.suspended = true;
+            f1.output_inventory.insert(res.into(), Milli::from_int(50));
+        }
+        let f1_key = MaterialSupplierKind::DomesticFirm { planet_id: cap_pid.clone(), firm_id: f1_id }.key();
+
+        // Domestic capital market has only 10 units; Foreign Partner has 50 units!
+        zero_domestic_stock(&mut w, &partner, res);
+        w.assets
+            .add_stock(OwnerId::Market(pid.clone()), LocationId::System(cap_sys.clone()), ItemKey::resource(res), None, Milli::from_int(10))
+            .unwrap();
+        w.assets
+            .add_stock(OwnerId::Market(partner.clone()), LocationId::System(p_cap.clone()), ItemKey::resource(res), None, Milli::from_int(50))
+            .unwrap();
+
+        // Job needs 35 remaining, has 10 locked_unused_stock -> exact repl_qty = 25 (splits: 10 domestic + 15 cross-border!).
+        let stage_dl_xb = w.clock.day + 60;
+        push_waiting_job(&mut w, &cid, "job_xb", res, Milli::from_int(35), Milli::from_int(35), Milli::from_int(350), JitProcurementChannel::AutoCheapest, stage_dl_xb);
+        {
+            let j = w.corps.get_mut(&cid).unwrap().shipyard_jobs.last_mut().unwrap();
+            j.spot_replacement = true;
+            j.locked_unused_stock.insert(res.into(), Milli::from_int(10));
+            j.failed_suppliers.insert(res.into(), vec![f1_key.clone()]);
+        }
+        assert_eq!(compute_replacement_qty(&w, &w.corps[&cid].shipyard_jobs[0], res), Milli::from_int(25));
+
+        let partner_pool_before = w.ledger.balance(&AccountId::DomesticCorpPool(partner.clone()));
+        let pol_before = w.ledger.balance(&AccountId::Polity(pid.clone()));
+        let hauler_before = w.ledger.balance(&haulers::account(&pid));
+        let freight_before = mobilization::free(&w, &pid);
+        let money_before = w.ledger.cumulative_external_flow;
+
+        let mut notes = Vec::new();
+        let mut noop = |_: &str, _: Milli, _: &corporate_market::FillSummary| {};
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+
+        // F1 was skipped (50 still untouched); 10 bought domestic (immediate), 15 bought cross-border (in transit 8d)!
+        assert_eq!(
+            w.galaxy.planets[&cap_pid].dev.firms[&FirmSector::HeavyAlloy].output_inventory[res],
+            Milli::from_int(50)
+        );
+        assert_eq!(
+            w.assets.stock(&OwnerId::Market(pid.clone()), &LocationId::System(cap_sys.clone()), &ItemKey::resource(res), None),
+            Milli::ZERO
+        );
+        assert_eq!(
+            w.assets.stock(&OwnerId::Market(partner.clone()), &LocationId::System(p_cap), &ItemKey::resource(res), None),
+            Milli::from_int(35)
+        );
+        assert!(w.ledger.balance(&AccountId::DomesticCorpPool(partner.clone())) > partner_pool_before);
+        assert!(w.ledger.balance(&AccountId::Polity(pid.clone())) > pol_before); // real import duty collected!
+        assert!(w.ledger.balance(&haulers::account(&pid)) > hauler_before); // real freight paid!
+        assert_eq!(mobilization::free(&w, &pid), freight_before - Milli::from_int(15));
+
+        // 15 cross-border in transit + 10 locked_unused = 25 remaining due; repl_qty == 0!
+        let j_mid = &w.corps[&cid].shipyard_jobs[0];
+        assert_eq!(j_mid.materials_due[res], Milli::from_int(25));
+        assert_eq!(compute_replacement_qty(&w, j_mid, res), Milli::ZERO);
+
+        // Verify SeatView privacy: Lord without audit_right sees empty POs; Lord with audit_right & Corp see both split POs!
+        w.charter.audit_right = false;
+        let lord_view = super::super::projection::project_seat_view(&w, &Seat::Lord { polity_id: pid.clone() });
+        assert!(lord_view.corp.shipyard_jobs[0].material_orders.is_empty());
+        assert!(lord_view.corp.total_material_receivables.is_none());
+        w.charter.audit_right = true;
+        let lord_audit_view = super::super::projection::project_seat_view(&w, &Seat::Lord { polity_id: pid.clone() });
+        assert_eq!(lord_audit_view.corp.shipyard_jobs[0].material_orders.len(), 2);
+        let corp_view = super::super::projection::project_seat_view(&w, &Seat::Corp { corp_id: cid.clone() });
+        assert_eq!(corp_view.corp.shipyard_jobs[0].material_orders.len(), 2);
+
+        // Advance 8 days -> cross-border 15 arrives, then locked_unused 10 offsets remaining -> materials_due empty!
+        w.clock.day += 8;
+        step_in_transit_batches(&mut w, Some(&cid), &mut notes).unwrap();
+        auto_replace_missing_materials(
+            &mut w,
+            &cid,
+            |world, c, _| world.ledger.balance(&AccountId::Corp(c.id.clone())),
+            false,
+            &mut noop,
+            &mut notes,
+        )
+        .unwrap();
+        assert!(w.corps[&cid].shipyard_jobs[0].materials_due.is_empty());
+        assert_eq!(w.ledger.cumulative_external_flow, money_before);
         w.ledger.verify_invariants().unwrap();
     }
 }

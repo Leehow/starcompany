@@ -18,7 +18,17 @@ pub(super) fn ask(w: &WorldV2, cid: &str, s: &FrozenShipSpecs) -> Milli {
             price_cap_per_ship: Milli::ZERO,
         },
     );
-    reference.unit_price
+    // Commercial asking price reflects real modular cost + fixed overhead & margin,
+    // capped by the equivalent-spec replacement benchmark so domestic firms and
+    // carriers are not priced out by legacy benchmark inflation.
+    if s.estimated_cost.raw() > 0 {
+        s.estimated_cost
+            .mul_bp(14_800)
+            .min(reference.unit_price)
+            .max(s.estimated_cost.mul_bp(12_000))
+    } else {
+        reference.unit_price
+    }
 }
 
 fn listed<'a>(w: &'a WorldV2, id: &str) -> Option<(&'a str, &'a ShipInstance)> {
@@ -71,6 +81,36 @@ pub(super) fn reachable(
     }
     system_hop_distance(w, home, from, dest)
         .is_some_and(|h| ship.remaining_dv_milli >= i64::from(h) * military::HOP_DELTA_V_COST_MILLI)
+}
+
+/// Finished, listed ships owned by `cid` that already satisfy an RFQ spec and can
+/// be delivered to `buyer_polity`'s capital.
+pub(super) fn corp_ready_stock_for_rfq(
+    w: &WorldV2,
+    cid: &str,
+    buyer_polity: &str,
+    spec: &RfqSpec,
+) -> Vec<String> {
+    let Some(to) = w.polities.get(buyer_polity).map(|p| p.capital_system_id.as_str()) else {
+        return Vec::new();
+    };
+    w.ledger
+        .offers
+        .keys()
+        .filter(|id| {
+            listed(w, id).is_some_and(|(seller, ship)| {
+                let s = &ship.specs;
+                seller == cid
+                    && s.hull_class == spec.hull_class
+                    && s.armor_milli >= spec.min_armor_milli
+                    && s.firepower_milli >= spec.min_firepower_milli
+                    && s.delta_v_milli >= spec.min_delta_v_milli
+                    && (spec.max_crew_nominal == 0 || s.crew_nominal <= spec.max_crew_nominal)
+                    && reachable(w, cid, ship, buyer_polity, to)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Existing sovereign orders may source a compliant hull from the secondary
@@ -278,9 +318,8 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
         .filter(|s| {
             s.hp_milli > 0
                 && s.specs.hull_class == HullClass::Corvette
-                && matches!(&s.location, LocationId::System(at) if at==sys)
-                && (matches!(&s.owner, OwnerId::NpcEco(_))
-                    || matches!(&s.owner,OwnerId::Market(p) if p==pol))
+                && matches!(&s.location, LocationId::System(at) if at == sys)
+                && matches!(&s.owner, OwnerId::Market(p) if p == pol)
         })
         .count() as i64;
     if busy.raw() <= guards.saturating_mul(cap) {

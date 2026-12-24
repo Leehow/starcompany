@@ -47,6 +47,12 @@ pub struct Ledger {
     #[serde(default)]
     pub yard_batches: BTreeMap<String,(u64,Milli)>,
     #[serde(default)]
+    pub material_orders: BTreeMap<String, crate::v2::types::MaterialPurchaseOrder>,
+    #[serde(default)]
+    pub material_gaps: BTreeMap<String, crate::v2::types::MaterialGapNotice>,
+    #[serde(default)]
+    pub corp_loss_carryforward: BTreeMap<String, Milli>,
+    #[serde(default)]
     pub industry: BTreeMap<String,super::industrial_orders::Book>,
     #[serde(default)]
     pub offers: BTreeMap<String, Milli>,

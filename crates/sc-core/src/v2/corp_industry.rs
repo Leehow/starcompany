@@ -20,7 +20,7 @@
 
 #[path = "yard_orders.rs"]
 mod yard_orders;
-pub(super) use yard_orders::contract_demand;
+pub(super) use yard_orders::{contract_demand, stage_prepaid_phase3};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1736,13 +1736,14 @@ pub(super) fn quote_with_advance(
 
     let scale = bp.hull_class.yard_scale();
     let mut errors = Vec::new();
-    if contract_id.is_none() && !matches!(deployment_mode, Some("house_deal" | "survey_ship"))
+    if contract_id.is_none()
+        && !matches!(deployment_mode, Some("contract" | "house_deal" | "survey_ship"))
         && corp.shipyard_jobs.iter().any(|j| j.contract_id.is_none() && j.house_deal_id.is_none()
             && j.blueprint_id == blueprint_id && !j.materials_due.is_empty()) {
         errors.push("该型舰已全款锁价，正在自动收货".into());
     }
     if contract_id.is_none()
-        && !matches!(deployment_mode, Some("corp_fleet" | "survey_ship" | "house_deal"))
+        && !matches!(deployment_mode, Some("contract" | "corp_fleet" | "survey_ship" | "house_deal"))
         && super::buyers::unsold(world, corp_id, bp.hull_class)
     {
         errors.push("同级成舰尚未售出，请等待买家或选择有合同的批次".into());
@@ -1767,7 +1768,9 @@ pub(super) fn quote_with_advance(
             scale.label_zh(),
             bp.hull_class
         ));
-    } else if busy_on_scale >= berths {
+    } else if busy_on_scale >= berths
+        && !(contract_id.is_none() && deployment_mode == Some("contract"))
+    {
         errors.push(format!(
             "「{}」泊位已满 ({busy_on_scale}/{berths})",
             scale.label_zh()
@@ -2141,6 +2144,9 @@ pub fn start_ship_build_v2(
         }
     }
     if !quote.valid && !quote.can_stage {
+        if super::mobilization::can_stage(&quote) {
+            super::mobilization::request(world, corp_id, blueprint_id, &quote);
+        }
         return Err(CoreError::InvalidAction(format!(
             "无法开造「{}」：{}",
             quote.blueprint_name,
@@ -2176,9 +2182,47 @@ pub fn start_ship_build_v2(
         adjusted_demands.insert(ml.resource_id.clone(), ml.required_qty);
     }
 
+    let now_day = world.clock.day;
+    let staging_deadline_day = {
+        let base = now_day + 2 * crate::v2::types::DAYS_PER_MONTH_V2;
+        if let Some(cid) = contract_id {
+            if let Some(ctr) = world.contracts.procurements.get(cid) {
+                if ctr.deadline_day > now_day {
+                    let safe_stage = ctr
+                        .deadline_day
+                        .saturating_sub(u64::from(quote.estimated_build_days));
+                    if ctr.deadline_day > base {
+                        // Long-horizon contracts (e.g. Cruiser 180-220d) use real latest staging deadline
+                        // `contract_deadline - build_days`, never prematurely cancelling at +60d while healthy.
+                        safe_stage.max(base)
+                    } else {
+                        // Tight contracts preserve at least 1 month overdue priority window before staging cutoff.
+                        safe_stage
+                            .max(now_day + crate::v2::types::DAYS_PER_MONTH_V2 + 1)
+                            .min(ctr.deadline_day)
+                    }
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        } else {
+            base
+        }
+    };
+
     let job_id = world.ids.alloc("sjob");
     let (mat_paid,stock_basis,materials_due) = if quote.can_stage {
-        lock_inputs(world,corp_id,contract_id,&job_id,&quote)?
+        let res = lock_inputs(world,corp_id,contract_id,&job_id,&quote)?;
+        super::locked_supply::create_purchase_orders_for_job(
+            world,
+            corp_id,
+            &job_id,
+            staging_deadline_day,
+            &quote,
+        );
+        res
     } else {
         let (paid,_,_,basis)=vic3_economy::settle_jit(world,corp_id,&adjusted_demands,
             quote.channel_mode,contract_id,&format!("自动订料 {}",bp.name),vic3_economy::JitUse::Consume)?;
@@ -2198,8 +2242,6 @@ pub fn start_ship_build_v2(
 
     super::mobilization::filled(world,corp_id,blueprint_id);
     let total_paid = mat_paid + quote.components_oem_surcharge;
-
-    let now_day = world.clock.day;
 
     // Bind procurement lot if applicable
     let mut chosen_lot_id = lot_id.map(|s| s.to_string());
@@ -2309,6 +2351,10 @@ pub fn start_ship_build_v2(
             spot_replacement: false,
             materials_ordered: materials_due.clone(),
             materials_due,
+            procurement_channel: channel_pref,
+            staging_deadline_day,
+            locked_unused_stock: BTreeMap::new(),
+            failed_suppliers: BTreeMap::new(),
             id: job_id,
             blueprint_id: blueprint_id.to_string(),
             contract_id: contract_id.map(|s| s.to_string()),
@@ -2367,7 +2413,15 @@ pub fn cancel_ship_build(
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到在建船坞任务: {job_id}")))?
     };
 
-    if !job.materials_due.is_empty() {
+    if !job.materials_due.is_empty()
+        && !job.spot_replacement
+        && (super::locked_supply::job_has_active_locked_pos(world, job_id)
+            || !world
+                .ledger
+                .material_orders
+                .values()
+                .any(|po| po.job_id == job_id))
+    {
         return Err(CoreError::InvalidAction("订单已锁价，正在自动收货".into()));
     }
     if job.deployment_mode == "carrier_prepaid" || job.contract_id.is_some() || job.house_deal_id.is_some() {
@@ -2376,9 +2430,32 @@ pub fn cancel_ship_build(
         ));
     }
 
+    // Cancel any remaining linked material purchase orders & refund unspent prepaid funds
+    // (in-transit batches remain tracked and land in Corp HQ stock for full physical conservation).
+    let mut po_notes = Vec::new();
+    let hq_loc = LocationId::System(job.system_id.clone());
+    super::locked_supply::cancel_job_orders(
+        world,
+        corp_id,
+        job_id,
+        AccountId::Corp(corp_id.to_string()),
+        OwnerId::Corp(corp_id.to_string()),
+        hq_loc,
+        "船厂工单取消",
+        &mut po_notes,
+    )?;
+
+    // Refresh bom_cost_paid after any prepaid refund before calculating physical scrap salvage.
+    let net_bom_paid = world
+        .corps
+        .get(corp_id)
+        .and_then(|c| c.shipyard_jobs.iter().find(|j| j.id == job_id))
+        .map(|j| j.bom_cost_paid.max(Milli::ZERO))
+        .unwrap_or(job.bom_cost_paid);
+
     // Recover at most what the recycler can pay for the scrap.
     let recycler = AccountId::NpcEco("npc_shipyard_iron".into());
-    let salvage_cash = job.bom_cost_paid.mul_bp_floor(4_500).min(world.ledger.balance(&recycler));
+    let salvage_cash = net_bom_paid.mul_bp_floor(4_500).min(world.ledger.balance(&recycler));
     if salvage_cash.raw() > 0 {
         world.ledger.transfer(
             recycler,
@@ -2669,7 +2746,7 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
         }
 
         // B4: Forfeit state-funded WIP hulls & remove their workshop tasks (ZERO private export conversion!).
-        let mut open_bills=Vec::new();
+        let mut dropped_jobs: Vec<String> = Vec::new();
         let mut forfeited_wip_salvage = Milli::ZERO;
         if let Some(corp) = world.corps.get_mut(&pc.seller_id) {
             let mut drop_job_ids = BTreeSet::new();
@@ -2677,8 +2754,9 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
                 if j.contract_id.as_deref() == Some(cid.as_str()) {
                     if j.materials_due.is_empty(){
                         forfeited_wip_salvage += j.bom_cost_paid.mul_bp_floor(4_000);
-                    } else {open_bills.push(super::locked_supply::account(&j.id));}
+                    }
                     drop_job_ids.insert(j.id.clone());
+                    dropped_jobs.push(j.id.clone());
                     false
                 } else {
                     true
@@ -2687,12 +2765,27 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
             corp.workshop_tasks
                 .retain(|t| !drop_job_ids.contains(&t.ship_job_id));
         }
-        let recycler = AccountId::NpcEco("npc_shipyard_iron".into());
-        for bill in open_bills {
-            let remaining=world.ledger.balance(&bill);
-            if remaining>Milli::ZERO {world.ledger.transfer(bill.clone(),pol_acc.clone(),remaining,"未交货材料款退回国库",None)?;}
-            world.ledger.balances.remove(&bill);
+        let fallback_owner = OwnerId::Polity(pc.buyer_polity.clone());
+        let fallback_loc = LocationId::Depot(
+            world
+                .polities
+                .get(&pc.buyer_polity)
+                .map(|p| p.capital_system_id.clone())
+                .unwrap_or_default(),
+        );
+        for jid in dropped_jobs {
+            super::locked_supply::cancel_job_orders(
+                world,
+                &pc.seller_id,
+                &jid,
+                pol_acc.clone(),
+                fallback_owner.clone(),
+                fallback_loc.clone(),
+                "军购合同违约取消",
+                &mut notes,
+            )?;
         }
+        let recycler = AccountId::NpcEco("npc_shipyard_iron".into());
         forfeited_wip_salvage = forfeited_wip_salvage.min(world.ledger.balance(&recycler));
         if forfeited_wip_salvage.raw() > 0 {
             world.ledger.transfer(
