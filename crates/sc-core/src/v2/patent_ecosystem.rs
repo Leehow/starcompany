@@ -2680,10 +2680,13 @@ fn settle_vendors_pnl_rd_and_dividends_month(
         }
 
         // 4) Shareholder dividends from post-R&D net profit (`NpcEco -> Corp` proportional to equity_bp + `NpcEco -> Households`)
+        // --- [p3-blindbox-century] Sweep excess retained cash above 2,400 Cr capex cushion so vendors never hoard galaxy liquidity over a century ---
         let free_after_rd = (world.ledger.balance(&vacc) - working_reserve).max(Milli::ZERO);
-        let div_pool = (net_profit - rd_spend)
+        let excess_retained = (world.ledger.balance(&vacc) - Milli::from_int(2_400)).max(Milli::ZERO);
+        let div_pool = ((net_profit - rd_spend)
             .max(Milli::ZERO)
             .mul_bp(VENDOR_DIVIDEND_PAYOUT_BP)
+            + excess_retained)
             .min(free_after_rd);
         let mut corp_div_paid = Milli::ZERO;
         if div_pool.raw() > 0 {

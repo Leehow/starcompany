@@ -601,9 +601,15 @@ pub fn compute_ship_daily_supply_needs(
         })
         .unwrap_or((180_000, 9_200, 10_000, 0));
 
-    let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
-    let (_, arms_cells, refi_cells, _, mass_scale) =
-        count_fitted_city_blocks(macro_st.as_ref(), counts.2);
+    // --- [p3-blindbox-century] Skip macro-block layout lookup on already-initialized non-city hulls (`firms.is_empty()`) ---
+    let (arms_cells, refi_cells, mass_scale) = match world.assets.space_cities.get(ship_id) {
+        Some(city) if city.firms.is_empty() => (0u8, 0u8, 1i64),
+        _ => {
+            let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
+            let (_, a, r, _, ms) = count_fitted_city_blocks(macro_st.as_ref(), counts.2);
+            (a, r, ms)
+        }
+    };
 
     let food_raw = if total_persons <= 0 {
         0
@@ -783,9 +789,17 @@ pub fn reconcile_space_cities(world: &mut WorldV2) {
     }
 
     // 2. Ensure every active ship has an initialized & layout-synced `ShipSpaceCityState`.
+    // --- [p3-blindbox-century] Align periodic full sync with monthly boundary tick so daily ticks only sync new or civilian-populated hulls ---
+    let full_sync_day = (world.clock.day + 1) % crate::v2::types::DAYS_PER_MONTH_V2 == 0;
     let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
     for sid in ship_ids {
-        ensure_ship_space_city_initialized(world, &sid);
+        let has_civilians = world.assets.ship_cohorts.get(&sid).is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c.role == crate::v2::types::ShipCohortRole::Civilian && c.persons > 0)
+        });
+        if full_sync_day || !world.assets.space_cities.contains_key(&sid) || has_civilians {
+            ensure_ship_space_city_initialized(world, &sid);
+        }
     }
 }
 
@@ -927,7 +941,10 @@ pub fn execute_ship_port_call_resupply(
     planet_id: &str,
     planet_daily_berth_used: &mut BTreeMap<PlanetId, Milli>,
 ) -> Result<PortCallReceipt, CoreError> {
-    ensure_ship_space_city_initialized(world, ship_id);
+    // --- [p3-blindbox-century] Avoid redundant macro-block layout re-eval & PlanetNode deep-clone on every port call ---
+    if !world.assets.space_cities.contains_key(ship_id) {
+        ensure_ship_space_city_initialized(world, ship_id);
+    }
 
     let ship_snap = world
         .assets
@@ -935,24 +952,32 @@ pub fn execute_ship_port_call_resupply(
         .get(ship_id)
         .cloned()
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰船: {ship_id}")))?;
-    let planet_snap = world
-        .galaxy
-        .planets
-        .get(planet_id)
-        .cloned()
-        .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
-
-    if !is_planet_open_for_port_call(world, &ship_snap, &planet_snap.system_id, &planet_snap) {
-        return Err(CoreError::InvalidAction(format!(
-            "星球「{}」当前处于封锁、交战或未建城状态，无法开放星港补给",
-            planet_snap.name
-        )));
-    }
+    let ship_pol = ship_affiliated_polity(world, &ship_snap);
+    let (planet_name, planet_system_id, planet_polity_opt, starport_cap, port_dues_bp) = {
+        let pl = world
+            .galaxy
+            .planets
+            .get(planet_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到星球: {planet_id}")))?;
+        if !is_planet_open_for_port_call(world, &ship_snap, &pl.system_id, pl) {
+            return Err(CoreError::InvalidAction(format!(
+                "星球「{}」当前处于封锁、交战或未建城状态，无法开放星港补给",
+                pl.name
+            )));
+        }
+        (
+            pl.name.clone(),
+            pl.system_id.clone(),
+            pl.owner_polity.clone(),
+            compute_planet_starport_daily_throughput_cap(pl),
+            compute_planet_port_dues_bp(world, pl, ship_pol.as_deref()),
+        )
+    };
 
     let Some(owner_acc) = ship_owner_account(world, &ship_snap) else {
         return Err(CoreError::InvalidAction("舰船无有效结算账户".into()));
     };
-    let Some(planet_polity) = planet_snap.owner_polity.clone() else {
+    let Some(planet_polity) = planet_polity_opt else {
         return Err(CoreError::InvalidAction("补给星球无所属政权".into()));
     };
 
@@ -972,20 +997,17 @@ pub fn execute_ship_port_call_resupply(
     let planet_persons = planet_resident_persons(world, planet_id);
     let food_floor = compute_planet_30d_subsistence_floor(planet_persons, "food");
     let cg_floor = compute_planet_30d_subsistence_floor(planet_persons, "consumer_goods");
-    let starport_cap = compute_planet_starport_daily_throughput_cap(&planet_snap);
     let already_used = planet_daily_berth_used
         .get(planet_id)
         .copied()
         .unwrap_or(Milli::ZERO);
     let mut rem_berth = (starport_cap - already_used).max(Milli::ZERO);
 
-    let ship_pol = ship_affiliated_polity(world, &ship_snap);
-    let port_dues_bp = compute_planet_port_dues_bp(world, &planet_snap, ship_pol.as_deref());
     let ruler_acc = local_ruler_account(world, &planet_polity, planet_id);
 
     let mut receipt = PortCallReceipt {
         planet_id: planet_id.to_string(),
-        planet_name: planet_snap.name.clone(),
+        planet_name,
         day: world.clock.day,
         starport_daily_cap: starport_cap,
         planet_food_subsistence_floor: food_floor,
@@ -1183,23 +1205,46 @@ pub fn execute_ship_port_call_resupply(
                     }
 
                     // Deduct real finished inventory & update firm revenue/sales/cash
+                    // --- [p3-blindbox-century] Record mid-month PortCall firm sales into `mobilization::pending_sales`
+                    // so Day-30 Phase-2 settlement carries realized revenue/COGS into monthly P&L, and weight transient
+                    // foreign/nomad port stops at 15% so local utilities never over-build for passing nomad arks! ---
+                    let cogs = milli_mul_floor(fill_qty, unit_cost);
                     let new_firm_bal = world.ledger.balance(&seller_acc);
                     if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
                         if let Some(firm) = pl.dev.firms.get_mut(&sector) {
                             if let Some(slot) = firm.output_inventory.get_mut(res_id) {
                                 *slot = Milli((slot.raw() - fill_qty.raw()).max(0));
                             }
-                            let cogs = milli_mul_floor(fill_qty, unit_cost);
                             firm.last_sales_volume += fill_qty;
                             firm.last_revenue += firm_pay;
                             firm.last_input_cost += cogs;
                             firm.cash = new_firm_bal;
                         }
                     }
+                    {
+                        let sale = world
+                            .ledger
+                            .mobilization
+                            .entry(planet_polity.clone())
+                            .or_default()
+                            .pending_sales
+                            .entry(firm_id.clone())
+                            .or_default();
+                        sale.0 += fill_qty;
+                        sale.1 += firm_pay;
+                        sale.2 += cogs;
+                    }
                     if let Some(dm) = world.markets.domestic.get_mut(&planet_polity) {
-                        *dm.monthly_demand
-                            .entry(res_id.to_string())
-                            .or_insert(Milli::ZERO) += fill_qty;
+                        let demand_signal = if ship_pol.as_deref() == Some(planet_polity.as_str()) {
+                            fill_qty
+                        } else {
+                            fill_qty.mul_bp_floor(1_500)
+                        };
+                        if demand_signal > Milli::ZERO {
+                            *dm.monthly_demand
+                                .entry(res_id.to_string())
+                                .or_insert(Milli::ZERO) += demand_signal;
+                        }
                     }
 
                     rem_cash = world.ledger.balance(&owner_acc);
@@ -1215,7 +1260,7 @@ pub fn execute_ship_port_call_resupply(
             // Market physical stock (still strictly enforcing Guard 1 subsistence floor & Guard 2 berth cap!),
             // paying `DomesticCorpPool` (or `Households` if pool unseeded) + harbour dues to `ruler_acc`.
             let mkt_owner = OwnerId::Market(planet_polity.clone());
-            let mkt_loc = LocationId::System(planet_snap.system_id.clone());
+            let mkt_loc = LocationId::System(planet_system_id.clone());
             let item = ItemKey::resource(res_id);
             let stock = world.assets.stock(&mkt_owner, &mkt_loc, &item, None);
             let purchasable_surplus = Milli((stock.raw() - sub_floor.raw()).max(0));
@@ -1452,9 +1497,125 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
 
     let mut notes = Vec::new();
     let mut planet_daily_berth_used: BTreeMap<PlanetId, Milli> = BTreeMap::new();
+    // --- [p3-blindbox-century] Precompute planet daily starport berth caps & track exhausted ports once per day ---
+    let mut planet_berth_caps: BTreeMap<PlanetId, i64> = BTreeMap::new();
+    let mut planet_exhausted_today: std::collections::BTreeSet<PlanetId> =
+        std::collections::BTreeSet::new();
+    for (pid, pl) in &world.galaxy.planets {
+        if pl.stage == ColonizationStage::Operational {
+            let cap_raw = compute_planet_starport_daily_throughput_cap(pl).raw();
+            planet_berth_caps.insert(pid.clone(), cap_raw);
+            let persons = planet_resident_persons(world, pid);
+            let food_fl = compute_planet_30d_subsistence_floor(persons, "food").raw();
+            let cg_fl = compute_planet_30d_subsistence_floor(persons, "consumer_goods").raw();
+            let mut any_surplus = false;
+            for (sec, res, fl) in [
+                (FirmSector::AgriFood, "food", food_fl),
+                (FirmSector::EnergyGrid, "energy", 0),
+                (FirmSector::LightConsumer, "consumer_goods", cg_fl),
+                (FirmSector::HeavyAlloy, "alloys", 0),
+                (FirmSector::Mining, "minerals", 0),
+            ] {
+                if let Some(firm) = pl.dev.firms.get(&sec) {
+                    let inv = firm.output_inventory.get(res).map_or(0, |m| m.raw());
+                    if inv > fl {
+                        any_surplus = true;
+                        break;
+                    }
+                } else if let Some(ref pol) = pl.owner_polity {
+                    let st = world
+                        .assets
+                        .stock(
+                            &OwnerId::Market(pol.clone()),
+                            &LocationId::System(pl.system_id.clone()),
+                            &ItemKey::resource(res),
+                            None,
+                        )
+                        .raw();
+                    if st > fl {
+                        any_surplus = true;
+                        break;
+                    }
+                }
+            }
+            if !any_surplus || cap_raw <= 0 {
+                planet_exhausted_today.insert(pid.clone());
+            }
+        }
+    }
     let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
 
     for sid in ship_ids {
+        // --- [p3-blindbox-century] O(1) fast-paths for unmanned yard stock & well-provisioned docked non-city hulls ---
+        let (is_unmanned_non_city, skip_full_port_scan) = match (
+            world.assets.ships.get(&sid),
+            world.assets.space_cities.get(&sid),
+        ) {
+            (Some(sh), Some(ct)) if ct.firms.is_empty() => {
+                let has_cohorts = world
+                    .assets
+                    .ship_cohorts
+                    .get(&sid)
+                    .is_some_and(|v| !v.is_empty());
+                let is_ai_polity_or_market = match &sh.owner {
+                    OwnerId::Market(_) => true,
+                    OwnerId::Polity(pid) => world
+                        .polities
+                        .get(pid)
+                        .is_some_and(|p| matches!(p.controller, crate::v2::types::ControllerKind::Ai { .. })),
+                    _ => false,
+                };
+                if sh.crew_assigned == 0 && !has_cohorts {
+                    (true, false)
+                } else if is_ai_polity_or_market
+                    && matches!(sh.location, LocationId::System(_) | LocationId::Depot(_))
+                    && sh.hp_milli >= sh.specs.max_hp_milli
+                    && sh.fuel_ratio_bp >= 8_500
+                    && active_port_system_for_ship(world, sh).is_some()
+                {
+                    let persons = if has_cohorts {
+                        ship_cohorts::total_shipboard_persons(world, &sid)
+                    } else {
+                        sh.crew_assigned as i64
+                    };
+                    let approx_daily_food =
+                        ((persons * DAILY_SHIP_FOOD_PER_1K_PERSONS_MILLI) / 1_000).max(1) + 4;
+                    let approx_daily_prop = (sh.specs.supply_per_day_milli / 2).max(40);
+                    let well_stocked = ct.supply_hold.food_days_milli.raw()
+                        >= approx_daily_food.saturating_mul(7)
+                        && ct.supply_hold.propellant_milli.raw()
+                            >= approx_daily_prop.saturating_mul(7);
+                    (false, well_stocked)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => (false, false),
+        };
+        if is_unmanned_non_city {
+            continue;
+        }
+        if skip_full_port_scan {
+            let needs = compute_ship_daily_supply_needs(world, &sid, false);
+            if needs.total_persons > 0 {
+                if let Some(city) = world.assets.space_cities.get_mut(&sid) {
+                    city.supply_hold.food_days_milli =
+                        (city.supply_hold.food_days_milli - needs.food_milli).max(Milli::ZERO);
+                    city.supply_hold.consumer_goods_milli = (city.supply_hold.consumer_goods_milli
+                        - needs.consumer_goods_milli)
+                        .max(Milli::ZERO);
+                    city.supply_hold.propellant_milli = (city.supply_hold.propellant_milli
+                        - needs.propellant_milli)
+                        .max(Milli::ZERO);
+                    city.supply_hold.repair_spares_milli = (city.supply_hold.repair_spares_milli
+                        - needs.repair_spares_milli)
+                        .max(Milli::ZERO);
+                    city.morale_bp = (city.morale_bp + 60).min(10_000);
+                }
+            }
+            continue;
+        }
+
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
         };
@@ -1481,7 +1642,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 .filter_map(|pid| {
                     let pl = world.galaxy.planets.get(&pid)?;
                     if is_planet_open_for_port_call(world, &ship_snap, sys_id, pl) {
-                        let cap = compute_planet_starport_daily_throughput_cap(pl).raw();
+                        let cap = planet_berth_caps.get(&pid).copied().unwrap_or(STARPORT_BASE_DAILY_CAP_MILLI);
                         Some((pid, cap))
                     } else {
                         None
@@ -1490,10 +1651,13 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 .collect();
             open_planets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-            if let Some((best_planet_id, _)) = open_planets.first() {
+            if let Some((best_planet_id, best_cap)) = open_planets.first() {
+                let port_already_empty = planet_exhausted_today.contains(best_planet_id);
                 // Skip automated daily micro-purchases on idle peacetime AI / feudal fief low-cash garrisons
                 // when they still hold >= 5 days of supplies (preserving civil DevelopmentPlanner budgets!).
-                let should_skip_for_fief_reserve = {
+                let should_skip_for_fief_reserve = if port_already_empty {
+                    true
+                } else {
                     let owner_acc = ship_owner_account(world, &ship_snap);
                     let needs_chk = compute_ship_daily_supply_needs(world, &sid, false);
                     let cur_food = world.assets.space_cities[&sid].supply_hold.food_days_milli;
@@ -1521,17 +1685,25 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                                 && world.ledger.balance(&AccountId::Polity(pid.clone()))
                                     <= Milli::from_int(800)
                         }
+                        // --- [p3-blindbox-century] Unsold market hulls hold no payer account and skip port-call billing ---
+                        None => true,
                         _ => false,
                     }
                 };
 
                 if !should_skip_for_fief_reserve {
-                    let _ = execute_ship_port_call_resupply(
+                    let rec = execute_ship_port_call_resupply(
                         world,
                         &sid,
                         best_planet_id,
                         &mut planet_daily_berth_used,
                     )?;
+                    let used_now = planet_daily_berth_used
+                        .get(best_planet_id)
+                        .map_or(0, |m| m.raw());
+                    if used_now >= *best_cap || rec.starport_bottlenecked {
+                        planet_exhausted_today.insert(best_planet_id.clone());
+                    }
                 }
 
                 // Docked `StarCommercialPromenade` visitor revenue (`Households -> shipfirm -> ShipOwner` rent!)
@@ -2141,6 +2313,33 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         rem_budget -= share;
                         total_civ_wages_paid += share;
                     }
+                }
+            }
+        }
+
+        // --- [p3-blindbox-century] Distribute excess `shipfirm:<ship_id>` retail surplus back to Households ---
+        // Prevents onboard promenade accounts from permanently hoarding galaxy household money supply over decades!
+        {
+            let firm_acc = shipfirm_account(&sid);
+            let cur_bal = world.ledger.balance(&firm_acc);
+            let working_cushion = Milli::from_int(140)
+                + Milli(
+                    (((total_civ_persons as i128)
+                        * (MONTHLY_CIVILIAN_WAGE_PER_1K_PERSONS_MILLI as i128)
+                        * 2)
+                        / 1_000) as i64,
+                );
+            if cur_bal > working_cushion {
+                let surplus = cur_bal - working_cushion;
+                let hh_acc = AccountId::Households(default_polity.clone());
+                if surplus > Milli::ZERO && firm_acc != hh_acc {
+                    world.ledger.transfer(
+                        firm_acc,
+                        hh_acc,
+                        surplus,
+                        format!("shipfirm_retail_dividend:{sid}:{default_polity}"),
+                        None,
+                    )?;
                 }
             }
         }

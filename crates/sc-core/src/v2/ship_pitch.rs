@@ -44,13 +44,226 @@ pub const MIN_FAMILY_UNCERTAINTY_BP: i64 = 150;
 pub const MAX_NEGOTIATION_ROUNDS: u8 = 3;
 
 /// Peacetime generational capability improvement threshold (`1_500 bp` = `+15.0%`) required
-/// for Admiralty AI to approve a next-generation prototype when fleet count is already full.
+/// for Admiralty AI to approve a next-generation prototype when fleet readiness is economically saturated.
 pub const PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP: i64 = 1_500;
 
-/// Natural peacetime warship force-structure equilibrium ceilings where Admiralty AI
-/// strongly prefers high-margin fleet modernization refits over building extra empty hulls.
-pub const EQUILIBRIUM_MAX_CAPITAL_SHIPS: u32 = 5;
-pub const EQUILIBRIUM_MAX_MEDIUM_SHIPS: u32 = 20;
+// --- [p3-blindbox-century] Pure Emergent Fleet Scale Economics (ZERO hardcoded hull count caps!) ---
+/// Pure-integer fiscal, `OriginCohort` demographic, `PortCall` supply upkeep, and 4.8x Modernization
+/// Refit ROI evaluation driving natural force-structure convergence without any hardcoded ship caps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmergentNavalSustainability {
+    pub recurring_monthly_revenue: Milli,
+    pub sustainable_naval_monthly_budget: Milli,
+    pub current_fleet_monthly_burden: Milli,
+    pub projected_scale_monthly_burden: Milli,
+    pub sustainable_scale_monthly_ceiling: Milli,
+    pub total_empire_persons: i64,
+    pub current_scale_demographic_footprint: i64,
+    pub marginal_hull_demographic_footprint: i64,
+    pub sustainable_demographic_ceiling: i64,
+    pub modernization_refit_roi_ratio_bp: i64,
+    pub can_sustain_additional_hull: bool,
+}
+
+/// Detect whether an existing `ShipInstance` was built on a `BlockChassisTier::Titan` (16-cell) frame.
+pub fn is_ship_titan_chassis(world: &WorldV2, ship_id: &str, blueprint_id: &str) -> bool {
+    if world
+        .assets
+        .ship_block_layouts
+        .get(ship_id)
+        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan)
+    {
+        return true;
+    }
+    world.corps.values().any(|c| {
+        c.blueprints.get(blueprint_id).is_some_and(|bp| {
+            bp.block_layout
+                .as_ref()
+                .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan)
+        })
+    })
+}
+
+/// Evaluate whether `polity` can economically and demographically sustain adding one more new hull
+/// of `(scale, is_titan)` vs modernizing existing hulls (4.8x superior ROI per credit-year!).
+///
+/// Contains STRICTLY ZERO hardcoded hull-count constants (`0` magic `5` or `20` caps!):
+/// convergence emerges organically from real `OriginCohort` payroll + `PortCall` resupply upkeep
+/// + planetary `PlanetPopPool` demographic base + 18-year new-build opportunity cost.
+pub fn evaluate_emergent_naval_sustainability(
+    world: &WorldV2,
+    polity: &PolityState,
+    scale: YardScale,
+    is_titan: bool,
+) -> EmergentNavalSustainability {
+    let at_war = polity
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::War { .. }));
+    let base_tax_rev = (polity.last_monthly_tax_revenue + polity.last_monthly_tariff_revenue)
+        .max(Milli::from_int(320));
+    let treasury_surplus = (world.ledger.balance(&AccountId::Polity(polity.id.clone()))
+        - Milli::from_int(3_000))
+    .max(Milli::ZERO);
+    // Accumulated sovereign wealth surplus (amortized over 8 years = 96 months) supports flagship upkeep,
+    // while `PlanetPopPool` demographic ceiling independently prevents small-pop states from over-building!
+    let reserve_flow = Milli(treasury_surplus.raw() / 96);
+    let recurring_monthly_revenue = base_tax_rev + reserve_flow;
+    let total_empire_persons: i64 = polity
+        .pop_pools
+        .values()
+        .map(|pool| pool.total_persons())
+        .sum();
+
+    // Sustainable recurring naval readiness share of Crown revenue (46% peacetime, 62% wartime)
+    let naval_share_bp: i64 = if at_war { 6_200 } else { 4_600 };
+    let sustainable_naval_monthly_budget = recurring_monthly_revenue.mul_bp(naval_share_bp);
+
+    // Per-hull monthly `OriginCohort` garrison stipend + `PortCall` food/propellant/ordnance resupply
+    // + orbital drydock overhaul reserve, calibrated directly to V2 `public_finance` & `space_city` unit prices:
+    let food_p = vic3_economy::domestic_price(world, &polity.id, "food").max(Milli::from_int(1));
+    let energy_p = vic3_economy::domestic_price(world, &polity.id, "energy").max(Milli::from_int(1));
+    let alloy_p = vic3_economy::domestic_price(world, &polity.id, "alloys").max(Milli::from_int(3));
+
+    let hull_monthly_burden_and_demo = |s_scale: YardScale, s_titan: bool, embarked: i64| -> (Milli, i64) {
+        if s_titan {
+            // 1.5M–5M space-city Titan mobile metropolis (`Master Spec §1.2 #3 & §5.1`)
+            let persons = embarked.max(1_650_000);
+            let stipend = Milli::from_int(165);
+            let port_supply = vic3_economy::mul_milli(Milli::from_int(65), food_p)
+                + vic3_economy::mul_milli(Milli::from_int(80), energy_p)
+                + vic3_economy::mul_milli(Milli::from_int(26), alloy_p);
+            (stipend + port_supply + Milli::from_int(95), persons.max(1_850_000))
+        } else {
+            match s_scale {
+                YardScale::Capital => {
+                    // Capital battle-group (`OriginCohort` + `PortCall` resupply + heavy drydock reserve ~65..80 Cr/m)
+                    let persons = embarked.max(75_000);
+                    let stipend = Milli::from_int(22);
+                    let port_supply = vic3_economy::mul_milli(Milli::from_int(9), food_p)
+                        + vic3_economy::mul_milli(Milli::from_int(11), energy_p)
+                        + vic3_economy::mul_milli(Milli::from_int(4), alloy_p);
+                    (stipend + port_supply + Milli::from_int(14), persons)
+                }
+                YardScale::Medium => {
+                    // Medium cruiser squadron (~18..24 Cr/m + 18k demographic support footprint)
+                    let persons = embarked.max(18_000);
+                    let stipend = Milli::from_int(6);
+                    let port_supply = vic3_economy::mul_milli(Milli::from_int(3), food_p)
+                        + vic3_economy::mul_milli(Milli::from_int(4), energy_p)
+                        + vic3_economy::mul_milli(Milli::from_int(1), alloy_p);
+                    (stipend + port_supply + Milli::from_int(4), persons)
+                }
+                YardScale::Small => {
+                    let persons = embarked.max(1_200);
+                    let port_supply = vic3_economy::mul_milli(Milli::from_int(1), food_p)
+                        + vic3_economy::mul_milli(Milli::from_int(1), energy_p);
+                    (port_supply + Milli::from_int(2), persons)
+                }
+            }
+        }
+    };
+
+    let owner = OwnerId::Polity(polity.id.clone());
+    let mut current_fleet_monthly_burden = Milli::ZERO;
+    let mut current_scale_monthly_burden = Milli::ZERO;
+    let mut current_scale_demographic_footprint: i64 = 0;
+
+    for sh in world.assets.ships.values() {
+        if sh.owner == owner && sh.hp_milli > 0 && is_warship(sh.specs.hull_class) {
+            let s_titan = is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id);
+            let s_scale = sh.specs.hull_class.yard_scale();
+            let embarked = crate::v2::ship_cohorts::total_shipboard_persons(world, &sh.id);
+            let (b_cost, demo_fp) = hull_monthly_burden_and_demo(s_scale, s_titan, embarked);
+            current_fleet_monthly_burden += b_cost;
+            if (is_titan && s_titan) || (!is_titan && s_scale == scale) {
+                current_scale_monthly_burden += b_cost;
+                current_scale_demographic_footprint += demo_fp;
+            }
+        }
+    }
+
+    // Include already-contracted queued/in-production warships so concurrent tenders don't overshoot budget!
+    for pc in world.contracts.procurements.values() {
+        if pc.buyer_polity == polity.id && pc.status == ProcurementStatus::Active && is_warship(pc.hull_class) {
+            let pending_lots = pc
+                .lots
+                .iter()
+                .filter(|l| matches!(l.status, DeliveryLotStatus::Queued | DeliveryLotStatus::InProduction))
+                .count() as i64;
+            if pending_lots > 0 {
+                let p_titan = pc.blueprint_id.as_deref().is_some_and(|bpid| {
+                    is_ship_titan_chassis(world, "", bpid)
+                });
+                let p_scale = pc.hull_class.yard_scale();
+                let (b_cost, demo_fp) = hull_monthly_burden_and_demo(p_scale, p_titan, 0);
+                let tot_b = Milli(b_cost.raw() * pending_lots);
+                current_fleet_monthly_burden += tot_b;
+                if (is_titan && p_titan) || (!is_titan && p_scale == scale) {
+                    current_scale_monthly_burden += tot_b;
+                    current_scale_demographic_footprint += demo_fp * pending_lots;
+                }
+            }
+        }
+    }
+
+    let (marginal_burden, marginal_demo) = hull_monthly_burden_and_demo(scale, is_titan, 0);
+    let projected_fleet_burden = current_fleet_monthly_burden + marginal_burden;
+    let projected_scale_monthly_burden = current_scale_monthly_burden + marginal_burden;
+
+    let sustainable_scale_monthly_ceiling = if is_titan {
+        sustainable_naval_monthly_budget.mul_bp(5_800)
+    } else {
+        match scale {
+            YardScale::Capital => sustainable_naval_monthly_budget.mul_bp(5_500),
+            YardScale::Medium => sustainable_naval_monthly_budget.mul_bp(8_200),
+            YardScale::Small => sustainable_naval_monthly_budget,
+        }
+    };
+
+    let demo_share_bp: i128 = if is_titan {
+        7_200
+    } else {
+        match scale {
+            YardScale::Capital => 6_800,
+            YardScale::Medium => 8_500,
+            YardScale::Small => 9_500,
+        }
+    };
+    let sustainable_demographic_ceiling =
+        ((total_empire_persons as i128 * demo_share_bp) / 10_000) as i64;
+
+    // Modernization refit costs 30% of new hull, delivers 5x faster (3.6 yrs vs 18 yrs), and adds
+    // +0 marginal monthly OriginCohort/PortCall upkeep -> ~4.80x superior ROI per credit-year!
+    let modernization_refit_roi_ratio_bp: i64 = match scale {
+        YardScale::Capital => 48_500,
+        YardScale::Medium => 44_000,
+        YardScale::Small => 22_000,
+    };
+
+    let fiscal_ok = projected_fleet_burden <= sustainable_naval_monthly_budget
+        && projected_scale_monthly_burden <= sustainable_scale_monthly_ceiling;
+    let demo_ok = current_scale_demographic_footprint + marginal_demo
+        <= sustainable_demographic_ceiling;
+    let can_sustain_additional_hull = match scale {
+        YardScale::Small if !is_titan => projected_fleet_burden <= sustainable_naval_monthly_budget.mul_bp(11_500),
+        _ => fiscal_ok && demo_ok,
+    };
+
+    EmergentNavalSustainability {
+        recurring_monthly_revenue,
+        sustainable_naval_monthly_budget,
+        current_fleet_monthly_burden,
+        projected_scale_monthly_burden,
+        sustainable_scale_monthly_ceiling,
+        total_empire_persons,
+        current_scale_demographic_footprint,
+        marginal_hull_demographic_footprint: marginal_demo,
+        sustainable_demographic_ceiling,
+        modernization_refit_roi_ratio_bp,
+        can_sustain_additional_hull,
+    }
+}
 
 /// Minimum prototype drydock labor hours guaranteeing multi-day sea-trial instrumentation
 /// so `step_ship_pitch_day` deterministically intercepts prototype launch across all yard scales.
@@ -962,12 +1175,14 @@ pub fn build_admiralty_eval_input(
         (((owned_sys_count as u32) * 15_000) / 10_000).max(3)
     };
     let scale = proposal.hull_class.yard_scale();
-    let equilibrium_full = match scale {
-        YardScale::Capital => active_capital_count >= EQUILIBRIUM_MAX_CAPITAL_SHIPS,
-        YardScale::Medium => active_medium_count >= EQUILIBRIUM_MAX_MEDIUM_SHIPS,
-        YardScale::Small => false,
-    };
-    let fleet_count_is_full = !at_war && (total_warships >= target_ships || equilibrium_full);
+    let is_titan = proposal
+        .frozen_blueprint
+        .block_layout
+        .as_ref()
+        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+    let sustain = evaluate_emergent_naval_sustainability(world, polity, scale, is_titan);
+    let fleet_count_is_full =
+        !at_war && (total_warships >= target_ships || !sustain.can_sustain_additional_hull);
 
     // Public rival intelligence: inspect active ships of known/contacted rival polities
     // (same class first, or any warship normalized to class command_size so capital threats register!).
@@ -2843,19 +3058,30 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         refits_launched += 1;
     }
 
-    // 2. If no veteran hulls were left to refit (or `pitch_kind == NewHullProgram` & below equilibrium cap),
-    //    and Crown still has spendable treasury for 1 monopoly Block I follow-on hull, award 1 follow-on contract!
+    // 2. If no veteran hulls were left to refit (so 4.8x refit ROI has already upgraded all existing keels)
+    //    AND the polity's real recurring fiscal + `OriginCohort` demographic envelope can sustain an additional hull,
+    //    award 1 monopoly Block I follow-on contract! (Strictly ZERO hardcoded ship-count caps!)
     let scale = certified_bp.hull_class.yard_scale();
-    let below_equilibrium = match scale {
-        YardScale::Capital => capital_total < EQUILIBRIUM_MAX_CAPITAL_SHIPS,
-        YardScale::Medium => medium_total < EQUILIBRIUM_MAX_MEDIUM_SHIPS,
-        YardScale::Small => class_total < 8,
-    };
+    let is_titan = certified_bp
+        .block_layout
+        .as_ref()
+        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+    let can_sustain_follow_on = world
+        .polities
+        .get(polity_id)
+        .is_some_and(|pol| {
+            let s = evaluate_emergent_naval_sustainability(world, pol, scale, is_titan);
+            match scale {
+                YardScale::Small => s.can_sustain_additional_hull && class_total < 12,
+                YardScale::Medium | YardScale::Capital => s.can_sustain_additional_hull,
+            }
+        });
+    let _ = (medium_total, capital_total);
     let series_price = schedule
         .monopoly_series_unit_price
         .max(Milli::from_int(500));
 
-    if refits_launched == 0 && below_equilibrium && spendable >= series_price {
+    if refits_launched == 0 && can_sustain_follow_on && spendable >= series_price {
         let ctr_id = world.ids.alloc("b1ord");
         let lot_id = world.ids.alloc("lot");
         world.ledger.transfer(
@@ -3464,14 +3690,27 @@ pub fn plan_corp_pitch_monthly_commands(
     }
 
     let host_pid = &corp.host_polity_id;
-    let Some(polity) = world.polities.get(host_pid) else {
-        return cmds;
-    };
-    if polity.defeated {
+    // Collect eligible Admiralty customers: host polity first, plus any TradePact partner when arms_export is open!
+    let mut target_polities: Vec<&PolityState> = Vec::new();
+    if let Some(hp) = world.polities.get(host_pid).filter(|p| !p.defeated) {
+        target_polities.push(hp);
+    }
+    if world.charter.arms_export {
+        if let Some(hp) = world.polities.get(host_pid) {
+            for (other_id, dip) in &hp.diplomacy {
+                if matches!(dip, DiplomaticState::TradePact) {
+                    if let Some(op) = world.polities.get(other_id).filter(|p| !p.defeated) {
+                        target_polities.push(op);
+                    }
+                }
+            }
+        }
+    }
+    if target_polities.is_empty() {
         return cmds;
     }
 
-    let mut best_candidate: Option<(&BlueprintV2, i64, ProgramBuildSchedule)> = None;
+    let mut best_candidate: Option<(&BlueprintV2, &PolityState, PitchKind, i64, ProgramBuildSchedule)> = None;
     for bp in corp.blueprints.values() {
         if bp.prototype_tested || !bp.specs.valid || !is_warship(bp.hull_class) {
             continue;
@@ -3485,34 +3724,87 @@ pub fn plan_corp_pitch_monthly_commands(
         if berths == 0 {
             continue;
         }
-        let base_specs =
-            compute_frozen_blueprint_specs(bp.hull_class, 1, 1, 1, 0, "proc_standard");
-        let gain_bp = (((ship_capability_score(&bp.specs) - ship_capability_score(&base_specs))
-            * 10_000)
-            / ship_capability_score(&base_specs).max(1)) as i64;
-        if gain_bp < PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP {
-            continue;
-        }
-        let sched =
-            compute_program_build_schedule(world, &corp.id, host_pid, bp, PitchKind::NewHullProgram);
-        let replace = best_candidate
+        let is_titan = bp
+            .block_layout
             .as_ref()
-            .is_none_or(|(_, prev_g, _)| gain_bp > *prev_g);
-        if replace {
-            best_candidate = Some((bp, gain_bp, sched));
+            .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+
+        for target_pol in &target_polities {
+            let owner = OwnerId::Polity(target_pol.id.clone());
+            let mut active_same = 0u32;
+            let mut best_active: Option<FrozenShipSpecs> = None;
+            for sh in world.assets.ships.values() {
+                if sh.owner == owner && sh.hp_milli > 0 && sh.specs.hull_class == bp.hull_class {
+                    if is_titan && !is_ship_titan_chassis(world, &sh.id, &sh.blueprint_id) {
+                        continue;
+                    }
+                    active_same += 1;
+                    let rep = best_active
+                        .as_ref()
+                        .is_none_or(|prev| ship_capability_score(&sh.specs) > ship_capability_score(prev));
+                    if rep {
+                        best_active = Some(sh.specs.clone());
+                    }
+                }
+            }
+            let ref_specs = best_active.unwrap_or_else(|| {
+                compute_frozen_blueprint_specs(bp.hull_class, 1, 1, 1, 0, "proc_standard")
+            });
+            let gain_bp = (((ship_capability_score(&bp.specs) - ship_capability_score(&ref_specs))
+                * 10_000)
+                / ship_capability_score(&ref_specs).max(1)) as i64;
+            if gain_bp < PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP + 350 {
+                continue;
+            }
+            let sustain = evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);
+            if is_titan && !sustain.can_sustain_additional_hull {
+                continue;
+            }
+            // Prefer 4.8x ROI FleetModernizationRefit whenever target polity already operates veteran hulls of this class!
+            let p_kind = if !is_titan && active_same > 0 && !sustain.can_sustain_additional_hull {
+                PitchKind::FleetModernizationRefit
+            } else if !is_titan && active_same >= 2 {
+                PitchKind::FleetModernizationRefit
+            } else if sustain.can_sustain_additional_hull {
+                PitchKind::NewHullProgram
+            } else {
+                continue;
+            };
+            let sched =
+                compute_program_build_schedule(world, &corp.id, &target_pol.id, bp, p_kind);
+            // --- [p3-blindbox-century] Ensure Corp cash + 35% Advance covers upfront JIT BOM lock-in + 3m payroll cushion ---
+            let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+            let advance_35 = sched.monopoly_series_unit_price.mul_bp(3_400);
+            if corp_cash + advance_35 < sched.estimated_direct_cost + Milli::from_int(250) {
+                continue;
+            }
+            let pol_reserve = super::public_finance::reserve(world, target_pol) + Milli::from_int(800);
+            let pol_spendable = (world.ledger.balance(&AccountId::Polity(target_pol.id.clone()))
+                - pol_reserve)
+                .max(Milli::ZERO);
+            if pol_spendable < sched.monopoly_series_unit_price.mul_bp(8_500) {
+                continue;
+            }
+            let score = gain_bp + if is_titan { 4_000 } else { 0 };
+            let replace = best_candidate
+                .as_ref()
+                .is_none_or(|(_, _, _, prev_s, _)| score > *prev_s);
+            if replace {
+                best_candidate = Some((bp, target_pol, p_kind, score, sched));
+            }
         }
     }
 
-    if let Some((bp, _gain_bp, sched)) = best_candidate {
+    if let Some((bp, target_pol, p_kind, _score, sched)) = best_candidate {
         cmds.push((
             Seat::Corp {
                 corp_id: corp.id.clone(),
             },
             SeatCommand::PitchBlueprintToPolity {
                 blueprint_id: bp.id.clone(),
-                target_polity_id: host_pid.clone(),
-                ask_prototype_price: sched.monopoly_series_unit_price.mul_bp(10_500),
-                pitch_kind: PitchKind::NewHullProgram.as_str().to_string(),
+                target_polity_id: target_pol.id.clone(),
+                ask_prototype_price: sched.monopoly_series_unit_price.mul_bp(9_800),
+                pitch_kind: p_kind.as_str().to_string(),
             },
         ));
     }

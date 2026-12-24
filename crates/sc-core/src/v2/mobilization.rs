@@ -247,11 +247,33 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
 // Divisible freight slots. Quantity is committed until the round trip ends.
 // Private company vessels remain dedicated to explicit warehouse convoys.
 pub fn capacity(w: &WorldV2, id: &str) -> Milli {
-    let hauler = super::haulers::owner(id);
-    w.assets.ships.values().filter(|s|(s.owner==hauler || matches!(&s.owner,OwnerId::Polity(p)|OwnerId::Market(p) if p==id))
- &&s.fleet_id.is_none()&&s.hp_milli>0&&s.specs.hull_class==HullClass::Freighter
- &&matches!(&s.location,LocationId::System(sys) if w.galaxy.systems.get(sys).is_some_and(|x|x.blockaded_days==0&&x.occupied_by.is_none())))
- .fold(Milli::from_int(w.rules_cfg.merchant_capacity),|a,s|a+Milli(s.specs.cargo_cap_milli.max(0)))
+    // --- [p3-blindbox-century] Filter HullClass::Freighter first before owner string matching ---
+    let mut extra_cap: i64 = 0;
+    for s in w.assets.ships.values() {
+        if s.specs.hull_class != HullClass::Freighter || s.fleet_id.is_some() || s.hp_milli <= 0 {
+            continue;
+        }
+        let owned = match &s.owner {
+            OwnerId::Polity(p) | OwnerId::Market(p) => p == id,
+            OwnerId::NpcEco(n) => {
+                n.strip_prefix("carrier:").is_some_and(|rest| rest == id)
+            }
+            _ => false,
+        };
+        if !owned {
+            continue;
+        }
+        if let LocationId::System(sys) = &s.location {
+            if w.galaxy
+                .systems
+                .get(sys)
+                .is_some_and(|x| x.blockaded_days == 0 && x.occupied_by.is_none())
+            {
+                extra_cap += s.specs.cargo_cap_milli.max(0);
+            }
+        }
+    }
+    Milli::from_int(w.rules_cfg.merchant_capacity) + Milli(extra_cap)
 }
 pub fn free(w: &WorldV2, id: &str) -> Milli {
     let cap = capacity(w, id);

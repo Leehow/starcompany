@@ -2008,6 +2008,9 @@ pub struct ContractBook {
     // --- [phase2-patent-ecosystem] ---
     #[serde(default)]
     pub patent_ecosystem: super::patent_ecosystem::PatentEcosystemBook,
+    // --- [p3-blindbox-century] ---
+    #[serde(default)]
+    pub blind_box_book: super::blind_box::BlindBoxBook,
 }
 
 // ============================= Diplomacy, Polities & Corp =============================
@@ -3687,6 +3690,15 @@ pub enum SeatCommand {
         fleet_id: String,
         target_region: String,
     },
+    // --- [p3-blindbox-century] Deep-Space Mystery BlindBoxEncounter & Relic R&D ---
+    ResolveBlindBoxAnomaly {
+        anomaly_id: String,
+        tactic: String,
+    },
+    RedeemBlindBoxSampleForRd {
+        sample_id: String,
+        target_frontier: String,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3834,7 +3846,10 @@ impl SeatCommand {
             | SeatCommand::ManageShipPrisoners { .. }
             | SeatCommand::ReverseEngineerCapturedShip { .. }
             // --- [p3-damage-limphome] ---
-            | SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
+            | SeatCommand::SetFleetTargetRegionDoctrine { .. }
+            // --- [p3-blindbox-century] ---
+            | SeatCommand::ResolveBlindBoxAnomaly { .. }
+            | SeatCommand::RedeemBlindBoxSampleForRd { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3969,6 +3984,9 @@ impl SeatCommand {
             SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
                 "set_fleet_target_region_doctrine"
             }
+            // --- [p3-blindbox-century] ---
+            SeatCommand::ResolveBlindBoxAnomaly { .. } => "resolve_blind_box_anomaly",
+            SeatCommand::RedeemBlindBoxSampleForRd { .. } => "redeem_blind_box_sample_for_rd",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4678,6 +4696,19 @@ impl SeatCommand {
                   f("target_region", "enum(balanced|thruster_nozzles|point_defense_airlocks|weapon_mounts|thermal_power_trunk|command_bridge_sensors)", true, "瞄准部位条令"),
               ],
               r#"{"type":"set_fleet_target_region_doctrine","fleet_id":"flt_1","target_region":"thruster_nozzles"}"#),
+            // --- [p3-blindbox-century] Deep-Space Mystery BlindBoxEncounter & Relic R&D ---
+            c("resolve_blind_box_anomaly", "shared", "military", "处置深空航段传感器捕捉到的神秘盲盒预警：选择抵近勘测与迎击、消耗推进工质与航期全推力变轨绕行、或全舰封舱抗冲击通过（直接按真实积木拓扑与龙骨承力图结算）",
+              vec![
+                  f("anomaly_id", "string", true, "待处置的深空盲盒预警 ID (如 bbx_1)"),
+                  f("tactic", "enum(investigate_and_engage|evasive_detour|seal_bulkheads_and_brace)", true, "应对战术（抵近勘测与迎击 / 全推力变轨绕行 / 全舰封舱抗冲击通过）"),
+              ],
+              r#"{"type":"resolve_blind_box_anomaly","anomaly_id":"bbx_1","tactic":"investigate_and_engage"}"#),
+            c("redeem_blind_box_sample_for_rd", "shared", "science", "将深空奇遇捕获的盲盒限定珍稀生物晶格/引力髓核/远古火控核心样本兑换为指定专精科研战线的跨代突破进度",
+              vec![
+                  f("sample_id", "string", true, "未兑换的深空科研样本 ID (如 relic_1)"),
+                  f("target_frontier", "enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)", true, "注入的目标专精科研战线（匹配样本推荐战线可获 1.35x 共振科研突破倍率）"),
+              ],
+              r#"{"type":"redeem_blind_box_sample_for_rd","sample_id":"relic_1","target_frontier":"ClosedLoopBiosphere"}"#),
         ]
     }
 }
@@ -5269,6 +5300,14 @@ mod schema_tests {
             SeatCommand::SetFleetTargetRegionDoctrine {
                 fleet_id: "flt_1".into(),
                 target_region: "thruster_nozzles".into(),
+            // --- [p3-blindbox-century] ---
+            SeatCommand::ResolveBlindBoxAnomaly {
+                anomaly_id: "bbx_1".into(),
+                tactic: "investigate_and_engage".into(),
+            },
+            SeatCommand::RedeemBlindBoxSampleForRd {
+                sample_id: "relic_1".into(),
+                target_frontier: "ClosedLoopBiosphere".into(),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()

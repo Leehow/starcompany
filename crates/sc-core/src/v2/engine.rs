@@ -527,6 +527,8 @@ pub fn new_world_v2(
     crate::v2::patent_ecosystem::init_patent_ecosystem_genesis(&mut world)?;
     // --- [phase2-voyager-nomads] ---
     crate::v2::voyagers::seed_nomad_guilds_at_genesis(&mut world)?;
+    // --- [p3-blindbox-century] ---
+    crate::v2::blind_box::init_blind_box_genesis(&mut world)?;
     // --- [phase0-clock-ledger] ---
     crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(&mut world);
     crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
@@ -1940,6 +1942,26 @@ fn dispatch_command_inner(
         (_, SeatCommand::ReverseEngineerCapturedShip { ship_id }) => {
             super::boarding_combat::reverse_engineer_captured_ship(world, seat, ship_id)
         }
+        // --- [p3-blindbox-century] ---
+        (
+            seat,
+            SeatCommand::ResolveBlindBoxAnomaly {
+                anomaly_id,
+                tactic,
+            },
+        ) => crate::v2::blind_box::resolve_blind_box_anomaly(world, seat, anomaly_id, tactic),
+        (
+            seat,
+            SeatCommand::RedeemBlindBoxSampleForRd {
+                sample_id,
+                target_frontier,
+            },
+        ) => crate::v2::blind_box::redeem_blind_box_sample_for_rd(
+            world,
+            seat,
+            sample_id,
+            target_frontier,
+        ),
 
         // =================== System Commands ===================
         (
@@ -2109,6 +2131,76 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
     notes
 }
 
+// --- [p3-blindbox-century] Consolidate stationary detached retreat splinter fleets at the same port ---
+fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
+    let battle_sys: std::collections::BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
+    for pid in polity_ids {
+        let merges: Vec<(String, Option<String>, Vec<String>)> = {
+            let Some(pol) = world.polities.get(&pid) else {
+                continue;
+            };
+            if pol.fleets.len() <= 2 {
+                continue;
+            };
+            // Primary stationary royal fleet per non-battle system
+            let mut anchor_by_sys: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            for f in pol.fleets.values() {
+                if f.owner_house.is_none()
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && !f.ship_ids.is_empty()
+                    && !battle_sys.contains(&f.system_id)
+                {
+                    anchor_by_sys
+                        .entry(f.system_id.clone())
+                        .or_insert_with(|| f.id.clone());
+                }
+            }
+            let mut list = Vec::new();
+            for f in pol.fleets.values() {
+                if f.owner_house.is_none()
+                    && f.name.starts_with("撤退分舰队")
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && !battle_sys.contains(&f.system_id)
+                {
+                    if let Some(anchor_id) = anchor_by_sys.get(&f.system_id) {
+                        if anchor_id != &f.id {
+                            list.push((f.id.clone(), Some(anchor_id.clone()), f.ship_ids.clone()));
+                        }
+                    } else if f.ship_ids.is_empty() {
+                        list.push((f.id.clone(), None, Vec::new()));
+                    }
+                }
+            }
+            list
+        };
+        for (src_fid, dst_fid_opt, ship_ids) in merges {
+            if let Some(ref dst_fid) = dst_fid_opt {
+                for sid in &ship_ids {
+                    if let Some(sh) = world.assets.ships.get_mut(sid) {
+                        sh.fleet_id = Some(dst_fid.clone());
+                    }
+                }
+            }
+            if let Some(pol) = world.polities.get_mut(&pid) {
+                if let Some(dst_fid) = dst_fid_opt {
+                    if let Some(dst) = pol.fleets.get_mut(&dst_fid) {
+                        for sid in ship_ids {
+                            if !dst.ship_ids.contains(&sid) {
+                                dst.ship_ids.push(sid);
+                            }
+                        }
+                    }
+                }
+                pol.fleets.remove(&src_fid);
+            }
+        }
+    }
+}
 /// Pure-Rust daily tick (STRICTLY 0 Lua calls!) + Monthly 1st macro settlement.
 pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<String>, CoreError> {
     world.ledger.seal();
@@ -2130,6 +2222,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
 
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
+    // --- [p3-blindbox-century] ---
+    consolidate_idle_retreat_splinter_fleets(world);
     notes.extend(military::step_military_day(world));
     // --- [p3-boarding-cutaway] ---
     notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
@@ -2143,6 +2237,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(survey::tick_survey_agencies_day(world)?);
     // --- [phase2-voyager-nomads] ---
     notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
+    // --- [p3-blindbox-century] ---
+    notes.extend(super::blind_box::step_blind_box_day(world)?);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
     let daily_ai_cmds = ai::react_daily(world);
@@ -2217,7 +2313,9 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         // --- [phase2-voyager-nomads] ---
         notes.extend(super::voyagers::settle_voyagers_and_nomads_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
-        let monthly_cmds = ai::plan_month_ai(world, ai_weights);
+        let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);
+        // --- [p3-blindbox-century] ---
+        monthly_cmds.extend(super::blind_box::plan_ai_blind_box_sample_redemptions(world));
         for (seat, cmd) in monthly_cmds {
             let seq = world.last_applied_seq + 1;
             let env = CommandEnvelope {

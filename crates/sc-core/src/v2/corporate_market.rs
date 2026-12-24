@@ -983,7 +983,20 @@ pub fn system_hop_distance(
     to_sys: &str,
 ) -> Option<u32> {
     if from_sys == to_sys { return Some(0); }
-    let enemies=super::military::hostile_fleet_systems_for(world,polity_id);
+    let has_any_war_or_revolt = world
+        .polities
+        .get(polity_id)
+        .is_some_and(|p| p.diplomacy.values().any(|d| matches!(d, super::types::DiplomaticState::War { .. })))
+        || world
+            .governance
+            .houses
+            .values()
+            .any(|h| h.polity_id == polity_id && h.stance == super::types::HouseStance::Revolting);
+    let enemies = if has_any_war_or_revolt {
+        super::military::hostile_fleet_systems_for(world, polity_id)
+    } else {
+        BTreeSet::new()
+    };
     let passable=|id:&str| world.galaxy.systems.get(id).is_some_and(|s|{
         s.blockaded_days==0 && s.occupied_by.is_none() && !enemies.contains(id)
         && s.owner_polity.as_deref().is_none_or(|owner| owner==polity_id ||
@@ -991,29 +1004,89 @@ pub fn system_hop_distance(
            world.polities.get(polity_id).is_some_and(|p|matches!(p.diplomacy.get(owner),Some(super::types::DiplomaticState::TradePact)))))
     });
     if !passable(from_sys) || !passable(to_sys) {return None;}
-    let mut visited = BTreeSet::new();
-    let mut q = VecDeque::new();
-    visited.insert(from_sys.to_string());
-    q.push_back((from_sys.to_string(), 0u32));
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut q: VecDeque<(&str, u32)> = VecDeque::new();
+    visited.insert(from_sys);
+    q.push_back((from_sys, 0u32));
     while let Some((cur, d)) = q.pop_front() {
-
-        let Some(sn) = world.galaxy.systems.get(&cur) else {
+        let Some(sn) = world.galaxy.systems.get(cur) else {
             continue;
         };
         for nb in &sn.neighbors {
             if nb == to_sys {
                 return Some(d + 1);
             }
-            if visited.contains(nb) {
+            if visited.contains(nb.as_str()) {
                 continue;
             }
             if passable(nb) {
-                visited.insert(nb.clone());
-                q.push_back((nb.clone(), d + 1));
+                visited.insert(nb.as_str());
+                q.push_back((nb.as_str(), d + 1));
             }
         }
     }
     None
+}
+
+// --- [p3-blindbox-century] Single-pass zero-clone reverse BFS hop map to `dest_sys` for `execute_domestic_fill` ---
+fn reachable_hop_map_to_dest<'a>(
+    world: &'a WorldV2,
+    polity_id: &str,
+    dest_sys: &'a str,
+) -> Option<BTreeMap<&'a str, u32>> {
+    let has_any_war_or_revolt = world
+        .polities
+        .get(polity_id)
+        .is_some_and(|p| p.diplomacy.values().any(|d| matches!(d, super::types::DiplomaticState::War { .. })))
+        || world
+            .governance
+            .houses
+            .values()
+            .any(|h| h.polity_id == polity_id && h.stance == super::types::HouseStance::Revolting);
+    let enemies = if has_any_war_or_revolt {
+        super::military::hostile_fleet_systems_for(world, polity_id)
+    } else {
+        BTreeSet::new()
+    };
+    let passable = |id: &str| {
+        world.galaxy.systems.get(id).is_some_and(|s| {
+            s.blockaded_days == 0
+                && s.occupied_by.is_none()
+                && !enemies.contains(id)
+                && s.owner_polity.as_deref().is_none_or(|owner| {
+                    owner == polity_id
+                        || (!super::military::polities_at_war(world, polity_id, owner)
+                            && world.polities.get(polity_id).is_some_and(|p| {
+                                matches!(
+                                    p.diplomacy.get(owner),
+                                    Some(super::types::DiplomaticState::TradePact)
+                                )
+                            }))
+                })
+        })
+    };
+    if !passable(dest_sys) {
+        return None;
+    }
+    let mut dist: BTreeMap<&'a str, u32> = BTreeMap::new();
+    let mut q: VecDeque<(&'a str, u32)> = VecDeque::new();
+    dist.insert(dest_sys, 0);
+    q.push_back((dest_sys, 0));
+    while let Some((cur, d)) = q.pop_front() {
+        let Some(sn) = world.galaxy.systems.get(cur) else {
+            continue;
+        };
+        for nb in &sn.neighbors {
+            if dist.contains_key(nb.as_str()) {
+                continue;
+            }
+            if passable(nb) {
+                dist.insert(nb.as_str(), d + 1);
+                q.push_back((nb.as_str(), d + 1));
+            }
+        }
+    }
+    Some(dist)
 }
 
 /// Freight surcharge per hop for inter-planet domestic shipping (reduced by OrbitalTradeHub on origin/dest).
@@ -1115,6 +1188,280 @@ pub fn execute_domestic_fill(
     let Some(sector) = sector_for_commodity(res) else {
         return Ok(FillSummary::default());
     };
+
+    // --- [p3-blindbox-century] Zero-BFS O(planets) fast-path for daily fleet/ship micro-resupply ---
+    if !enforce_local_pref
+        && exclude_firm_id.is_none()
+        && allow_market_buffer
+        && req_qty <= Milli(2_500)
+        && matches!(buyer_acc, AccountId::Polity(_) | AccountId::NobleHouse(_))
+    {
+        let eff_budget = max_budget.min(world.ledger.balance(buyer_acc));
+        if eff_budget.raw() <= 0 {
+            return Ok(FillSummary::default());
+        }
+        // 1. O(1) zero-freight local starport check on `dest_planet_id`
+        if let Some((avail, firm_id, ask_price, unit_c)) = world
+            .galaxy
+            .planets
+            .get(dest_planet_id)
+            .filter(|pl| {
+                pl.owner_polity.as_deref() == Some(polity_id)
+                    && pl.stage == ColonizationStage::Operational
+            })
+            .and_then(|pl| {
+                let firm = pl.dev.firms.get(&sector)?;
+                let avail = firm.output_inventory.get(res).copied().unwrap_or(Milli::ZERO);
+                (avail.raw() > 0).then(|| {
+                    let ask = firm_ask_price(world, firm, res, polity_id);
+                    let uc = firm
+                        .inventory_unit_cost
+                        .get(res)
+                        .copied()
+                        .unwrap_or_else(|| ask.mul_bp_floor(7_500));
+                    (avail, firm.id.clone(), ask, uc)
+                })
+            })
+        {
+            if ask_price.raw() > 0 {
+                let afford_qty = milli_div_floor(eff_budget, ask_price);
+                let fill_qty = req_qty.min(avail).min(afford_qty);
+                if fill_qty.raw() > 0 {
+                    let total_cost = milli_mul_ceil(fill_qty, ask_price).min(eff_budget);
+                    let seller_acc = AccountId::DomesticFirm(firm_id);
+                    if total_cost.raw() > 0 && buyer_acc != &seller_acc {
+                        world.ledger.transfer(
+                            buyer_acc.clone(),
+                            seller_acc.clone(),
+                            total_cost,
+                            "dom_fill_local",
+                            None,
+                        )?;
+                    }
+                    let new_bal = world.ledger.balance(&seller_acc);
+                    if let Some(pl) = world.galaxy.planets.get_mut(dest_planet_id) {
+                        if let Some(firm) = pl.dev.firms.get_mut(&sector) {
+                            if let Some(slot) = firm.output_inventory.get_mut(res) {
+                                *slot = Milli((slot.raw() - fill_qty.raw()).max(0));
+                            }
+                            let cogs = milli_mul(fill_qty, unit_c);
+                            firm.last_sales_volume += fill_qty;
+                            firm.last_revenue += total_cost;
+                            firm.last_input_cost += cogs;
+                            firm.cash = new_bal;
+                        }
+                    }
+                    return Ok(FillSummary {
+                        qty_filled: fill_qty,
+                        total_spent: total_cost,
+                        barrier_paid: Milli::ZERO,
+                        weighted_unit_price: ask_price,
+                    });
+                }
+            }
+        }
+
+        // 2. Single-pass domestic planet fallback without BFS/hostile_fleet_systems_for allocations
+        let fast_dest_sys = world
+            .galaxy
+            .planets
+            .get(dest_planet_id)
+            .map(|p| p.system_id.clone())
+            .or_else(|| world.polities.get(polity_id).map(|p| p.capital_system_id.clone()))
+            .unwrap_or_default();
+        let dest_open = world
+            .galaxy
+            .systems
+            .get(&fast_dest_sys)
+            .is_some_and(|s| s.blockaded_days == 0 && s.occupied_by.is_none());
+        if !dest_open {
+            return Ok(FillSummary::default());
+        }
+
+        let mut cached_free: Option<Milli> = None;
+        let mut best_remote: Option<(bool, Milli, String, String, Milli, Milli)> = None;
+        for (pid, pl) in &world.galaxy.planets {
+            if pid == dest_planet_id
+                || pl.owner_polity.as_deref() != Some(polity_id)
+                || pl.stage != ColonizationStage::Operational
+            {
+                continue;
+            }
+            let Some(firm) = pl.dev.firms.get(&sector) else {
+                continue;
+            };
+            let avail = firm.output_inventory.get(res).copied().unwrap_or(Milli::ZERO);
+            if avail.raw() <= 0 {
+                continue;
+            }
+            let same_sys = pl.system_id == fast_dest_sys;
+            if !same_sys {
+                let free_f = *cached_free
+                    .get_or_insert_with(|| super::mobilization::free(world, polity_id));
+                if free_f.raw() <= 0 {
+                    continue;
+                }
+            }
+            let sys_open = world
+                .galaxy
+                .systems
+                .get(&pl.system_id)
+                .is_some_and(|s| s.blockaded_days == 0 && s.occupied_by.is_none());
+            if !sys_open {
+                continue;
+            }
+            let better = match &best_remote {
+                None => true,
+                Some((b_same, b_avail, ..)) => (same_sys, avail) > (*b_same, *b_avail),
+            };
+            if better {
+                let ask = firm_ask_price(world, firm, res, polity_id);
+                let uc = firm
+                    .inventory_unit_cost
+                    .get(res)
+                    .copied()
+                    .unwrap_or_else(|| ask.mul_bp_floor(7_500));
+                best_remote = Some((same_sys, avail, pid.clone(), firm.id.clone(), ask, uc));
+            }
+        }
+
+        if let Some((same_sys, avail, src_pid, firm_id, ask_price, unit_c)) = best_remote {
+            let freight_unit = if same_sys {
+                Milli::ZERO
+            } else {
+                inter_planet_freight_per_hop(world, &src_pid, dest_planet_id)
+            };
+            let delivered_price = ask_price + freight_unit;
+            if delivered_price.raw() > 0 {
+                let afford_qty = milli_div_floor(eff_budget, delivered_price);
+                let max_cap = if same_sys {
+                    avail
+                } else {
+                    avail.min(cached_free.unwrap_or(Milli::ZERO))
+                };
+                let fill_qty = req_qty.min(max_cap).min(afford_qty);
+                if fill_qty.raw() > 0 {
+                    let total_cost = milli_mul_ceil(fill_qty, delivered_price).min(eff_budget);
+                    let freight = milli_mul(fill_qty, freight_unit).min(total_cost);
+                    let seller_rev = total_cost - freight;
+                    if freight > Milli::ZERO {
+                        world.ledger.transfer(
+                            buyer_acc.clone(),
+                            super::haulers::account(polity_id),
+                            freight,
+                            "dom_freight_fast",
+                            None,
+                        )?;
+                    }
+                    let seller_acc = AccountId::DomesticFirm(firm_id);
+                    if seller_rev.raw() > 0 && buyer_acc != &seller_acc {
+                        world.ledger.transfer(
+                            buyer_acc.clone(),
+                            seller_acc.clone(),
+                            seller_rev,
+                            "dom_fill_fast",
+                            None,
+                        )?;
+                    }
+                    super::mobilization::reserve(
+                        world,
+                        polity_id,
+                        fill_qty,
+                        if same_sys { 0 } else { 8 },
+                    );
+                    let new_bal = world.ledger.balance(&seller_acc);
+                    if let Some(pl) = world.galaxy.planets.get_mut(&src_pid) {
+                        if let Some(firm) = pl.dev.firms.get_mut(&sector) {
+                            if let Some(slot) = firm.output_inventory.get_mut(res) {
+                                *slot = Milli((slot.raw() - fill_qty.raw()).max(0));
+                            }
+                            let cogs = milli_mul(fill_qty, unit_c);
+                            firm.last_sales_volume += fill_qty;
+                            firm.last_revenue += seller_rev;
+                            firm.last_input_cost += cogs;
+                            firm.cash = new_bal;
+                        }
+                    }
+                    return Ok(FillSummary {
+                        qty_filled: fill_qty,
+                        total_spent: total_cost,
+                        barrier_paid: Milli::ZERO,
+                        weighted_unit_price: delivered_price,
+                    });
+                }
+            }
+        }
+
+        // 3. Inline Market buffer fallback (`OwnerId::Market(polity_id)` at `cap_sys`) — never falls through
+        let (cap_sys, cap_pid) = world
+            .polities
+            .get(polity_id)
+            .map(|p| (p.capital_system_id.clone(), p.capital_planet_id.clone()))
+            .unwrap_or_else(|| (fast_dest_sys.clone(), dest_planet_id.to_string()));
+        let mkt_owner = OwnerId::Market(polity_id.to_string());
+        let mkt_loc = LocationId::System(cap_sys.clone());
+        let item = ItemKey::resource(res);
+        let stock = world.assets.stock(&mkt_owner, &mkt_loc, &item, None);
+        if stock.raw() > 0 {
+            let same_cap = cap_sys == fast_dest_sys;
+            let free_f = if same_cap {
+                stock
+            } else {
+                *cached_free.get_or_insert_with(|| super::mobilization::free(world, polity_id))
+            };
+            if free_f.raw() > 0 {
+                let freight_unit = if same_cap {
+                    Milli::ZERO
+                } else {
+                    inter_planet_freight_per_hop(world, &cap_pid, dest_planet_id)
+                };
+                let p_dom = vic3_economy::domestic_price(world, polity_id, res) + freight_unit;
+                if p_dom.raw() > 0 {
+                    let afford = milli_div_floor(eff_budget, p_dom);
+                    let take = req_qty.min(stock).min(afford).min(free_f);
+                    if take.raw() > 0 {
+                        let cost = milli_mul_ceil(take, p_dom).min(eff_budget);
+                        let pool_acc = AccountId::DomesticCorpPool(polity_id.to_string());
+                        let freight = milli_mul(take, freight_unit).min(cost);
+                        if freight > Milli::ZERO {
+                            world.ledger.transfer(
+                                buyer_acc.clone(),
+                                super::haulers::account(polity_id),
+                                freight,
+                                "dom_buffer_freight_fast",
+                                None,
+                            )?;
+                        }
+                        if cost > freight && buyer_acc != &pool_acc {
+                            world.ledger.transfer(
+                                buyer_acc.clone(),
+                                pool_acc,
+                                cost - freight,
+                                "dom_buffer_fill_fast",
+                                None,
+                            )?;
+                        }
+                        world
+                            .assets
+                            .remove_stock(&mkt_owner, &mkt_loc, &item, None, take)?;
+                        super::mobilization::reserve(
+                            world,
+                            polity_id,
+                            take,
+                            if same_cap { 0 } else { 8 },
+                        );
+                        return Ok(FillSummary {
+                            qty_filled: take,
+                            total_spent: cost,
+                            barrier_paid: Milli::ZERO,
+                            weighted_unit_price: p_dom,
+                        });
+                    }
+                }
+            }
+        }
+        return Ok(FillSummary::default());
+    }
     let dest_sys = world
         .galaxy
         .planets
@@ -1135,12 +1482,10 @@ pub fn execute_domestic_fill(
         .unwrap_or((0, 0));
 
     // Gather all reachable, non-blockaded, non-suspended sellers with real `output_inventory[res] > 0`
+    // --- [p3-blindbox-century] Zero-allocation planet scan + lazy single-pass reverse BFS hop map ---
     let mut candidates: Vec<SellerCandidate> = Vec::new();
-    let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();
-    for pid in planet_ids {
-        let Some(pl) = world.galaxy.planets.get(&pid) else {
-            continue;
-        };
+    let mut hop_map_opt: Option<Option<BTreeMap<&str, u32>>> = None;
+    for (pid, pl) in &world.galaxy.planets {
         if pl.owner_polity.as_deref() != Some(polity_id)
             || pl.stage != ColonizationStage::Operational
         {
@@ -1156,15 +1501,25 @@ pub fn execute_domestic_fill(
         if avail.raw() <= 0 {
             continue;
         }
-        let Some(hops) = system_hop_distance(world, polity_id, &pl.system_id, &dest_sys) else {
-            continue;
+        let hops = if pl.system_id == dest_sys {
+            0u32
+        } else {
+            let map_ref = hop_map_opt
+                .get_or_insert_with(|| reachable_hop_map_to_dest(world, polity_id, &dest_sys));
+            let Some(ref map) = map_ref else {
+                continue;
+            };
+            let Some(&h) = map.get(pl.system_id.as_str()) else {
+                continue;
+            };
+            h
         };
         let is_local = pid == dest_planet_id;
         let ask = firm_ask_price(world, firm, res, polity_id);
         let freight = if is_local {
             Milli::ZERO
         } else {
-            let f_hop = inter_planet_freight_per_hop(world, &pid, dest_planet_id);
+            let f_hop = inter_planet_freight_per_hop(world, pid, dest_planet_id);
             Milli(f_hop.raw().saturating_mul(hops as i64))
         };
         let barrier_unit = if !is_local && enforce_local_pref && import_barrier_bp > 0 {
@@ -1178,7 +1533,7 @@ pub fn execute_domestic_fill(
         }
         candidates.push(SellerCandidate {
             round_trip: hops as u64 * 8,
-            planet_id: pid,
+            planet_id: pid.clone(),
             sector,
             firm_id: firm.id.clone(),
             avail,
@@ -1195,6 +1550,7 @@ pub fn execute_domestic_fill(
     let mut total_spent = Milli::ZERO;
     let mut total_barrier = Milli::ZERO;
     let ruler_acc = local_ruler_account(world, polity_id, dest_planet_id);
+    let mut cached_free_freight: Option<Milli> = None;
 
     // Helper closure to execute a single seller fill atomically on both inventory & SFC ledger.
     let mut commit_seller_fill = |world: &mut WorldV2,
@@ -1207,7 +1563,9 @@ pub fn execute_domestic_fill(
         }
         let afford_qty = milli_div_floor(*rem_budget, cand.delivered_price);
         if cand.round_trip > 0 {
-            cand.avail = cand.avail.min(super::mobilization::free(world,polity_id));
+            let cur_free =
+                *cached_free_freight.get_or_insert_with(|| super::mobilization::free(world, polity_id));
+            cand.avail = cand.avail.min(cur_free);
         }
         let fill_qty = want_qty.min(cand.avail).min(afford_qty);
         if fill_qty.raw() <= 0 {
@@ -1259,6 +1617,11 @@ pub fn execute_domestic_fill(
 
         // Deduct real finished inventory & record realized sales, revenue, COGS on selling firm
         super::mobilization::reserve(world,polity_id,fill_qty,cand.round_trip);
+        if cand.round_trip > 0 {
+            if let Some(ref mut cf) = cached_free_freight {
+                *cf = (*cf - fill_qty).max(Milli::ZERO);
+            }
+        }
         cand.avail -= fill_qty;
         *rem_budget -= total_cost;
         total_qty += fill_qty;
@@ -1421,12 +1784,12 @@ pub fn execute_domestic_fill(
             .get(polity_id)
             .map(|p| p.capital_system_id.clone())
             .unwrap_or_else(||dest_sys.clone());
-        let route = system_hop_distance(world,polity_id,&cap_sys,&dest_sys);
         let mkt_owner = OwnerId::Market(polity_id.to_string());
-        let mkt_loc = LocationId::System(cap_sys);
+        let mkt_loc = LocationId::System(cap_sys.clone());
         let item = ItemKey::resource(res);
         let stock = world.assets.stock(&mkt_owner, &mkt_loc, &item, None);
         if stock.raw() > 0 {
+            let route = system_hop_distance(world,polity_id,&cap_sys,&dest_sys);
             let per_hop = inter_planet_freight_per_hop(world, &world.polities[polity_id].capital_planet_id, dest_planet_id);
             let freight_unit = Milli(per_hop.raw().saturating_mul(route.unwrap_or(0) as i64));
             let p_dom = vic3_economy::domestic_price(world, polity_id, res) + freight_unit;

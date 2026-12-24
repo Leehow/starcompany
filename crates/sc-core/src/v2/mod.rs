@@ -51,6 +51,8 @@ pub mod voyagers;
 pub mod boarding_combat;
 // --- [p3-damage-limphome] ---
 pub mod regional_combat;
+// --- [p3-blindbox-century] ---
+pub mod blind_box;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

@@ -55,6 +55,12 @@ import {
   handleVoyagerUiClick,
   renderLordVoyagerChartersHtml,
 } from './voyager_charter_ui.js';
+// --- [p3-blindbox-century] ---
+import {
+  countBlindBoxAlerts,
+  handleBlindBoxUiClick,
+  renderBlindBoxStarMapAlertsHtml,
+} from './blind_box_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -999,6 +1005,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const activeBattles = ctx.battles.length;
 
     const badges = {
+      map: countBlindBoxAlerts(ctx.raw),
       planets: ctx.overDomain > 0 ? ctx.overDomain : 0,
       court: crisisHouses + (ctx.overDomain > 0 ? ctx.overDomain : 0),
       warroom: activeBattles,
@@ -1365,6 +1372,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           `;
         }).join('')}
       </div>
+
+      ${renderBlindBoxStarMapAlertsHtml(ctx.raw)}
 
       ${sysFleets.length ? `
         <div class="v2-card">
@@ -3813,6 +3822,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     // --- [phase2-voyager-nomads] ---
     if (handleVoyagerUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [p3-blindbox-century] ---
+    if (handleBlindBoxUiClick(btn, stageEl, sendCmd)) {
       return;
     }
   });

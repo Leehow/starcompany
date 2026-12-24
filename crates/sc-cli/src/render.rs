@@ -1414,6 +1414,83 @@ fn render_contracts(out: &mut String, view: &Value) {
             }
         }
     }
+    // --- [p3-blindbox-century] Deep-Space Mystery BlindBoxEncounter & Relic R&D ---
+    let bb_opt = view
+        .get("blind_box")
+        .filter(|v| v.is_object())
+        .or_else(|| view.pointer("/contracts/blind_box_book").filter(|v| v.is_object()));
+    if let Some(bb) = bb_opt {
+        let pend = bb.get("pending_anomalies").and_then(Value::as_array);
+        let samples = bb.get("relic_samples").and_then(Value::as_array);
+        let reps = bb.get("recent_reports").and_then(Value::as_array);
+        let pend_len = pend.map_or(0, Vec::len);
+        let unredeemed = i(bb, "/unredeemed_sample_count");
+        let tot_trig = i(bb, "/total_encounters_triggered");
+        if pend_len > 0 || unredeemed > 0 || tot_trig > 0 {
+            out.push_str(&format!(
+                "  [深空神秘盲盒预警与异星科研样本库] pending_alerts={} unredeemed_samples={} | triggered={} detours={} harvested={} redeemed={}\n",
+                pend_len,
+                unredeemed,
+                tot_trig,
+                i(bb, "/total_detours_taken"),
+                i(bb, "/total_relics_harvested"),
+                i(bb, "/total_relics_redeemed"),
+            ));
+            if let Some(parr) = pend {
+                for a in parr {
+                    out.push_str(&format!(
+                        "    [ALERT] {} ship={}({}) leg={}->{} rem={} sensor={} sig=\"{}\" detour_cost=+{}fuel/+{}d(ok={}) exp=D{}\n",
+                        s(a, "/id"),
+                        s(a, "/primary_ship_name"),
+                        s(a, "/primary_ship_id"),
+                        s(a, "/from_system_name"),
+                        s(a, "/to_system_name"),
+                        fmt_bp(i(a, "/route_remoteness_bp")),
+                        fmt_bp(i(a, "/sensor_rating_bp")),
+                        s(a, "/fuzzy_signature_title_zh"),
+                        fmt_bp(i(a, "/detour_extra_fuel_bp")),
+                        i(a, "/detour_extra_days"),
+                        b(a, "/can_afford_detour_fuel"),
+                        i(a, "/expires_day"),
+                    ));
+                }
+                if !parr.is_empty() {
+                    out.push_str("    cmd: resolve_blind_box_anomaly anomaly_id=<id> tactic=<investigate_and_engage|evasive_detour|seal_bulkheads_and_brace>\n");
+                }
+            }
+            if let Some(sarr) = samples {
+                for sp in sarr.iter().filter(|x| !b(x, "/redeemed")) {
+                    out.push_str(&format!(
+                        "    [RELIC] {} ({}) ship={} rd_bonus=+{:.0} rec_frontier={}({})\n",
+                        s(sp, "/id"),
+                        s(sp, "/label_zh"),
+                        s(sp, "/source_ship_name"),
+                        f(sp, "/rd_work_bonus"),
+                        s(sp, "/recommended_frontier"),
+                        s(sp, "/recommended_frontier_label_zh"),
+                    ));
+                }
+                if unredeemed > 0 {
+                    out.push_str("    cmd: redeem_blind_box_sample_for_rd sample_id=<id> target_frontier=<KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere>\n");
+                }
+            }
+            if let Some(rarr) = reps {
+                for r in rarr.iter().take(3) {
+                    out.push_str(&format!(
+                        "    [LOG] D{} {} [{} / {}] stress={} hp_lost={:.0} cas={} bounty={:.1}\n",
+                        i(r, "/day"),
+                        s(r, "/primary_ship_name"),
+                        s(r, "/archetype_title_zh"),
+                        s(r, "/tactic_label_zh"),
+                        fmt_bp(i(r, "/post_impact_edge_util_bp")),
+                        f(r, "/hull_damage_milli") / 1000.0,
+                        i(r, "/casualties_persons"),
+                        f(r, "/bounty_cash_awarded"),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn comp_stage_str(stage: &Value) -> String {
