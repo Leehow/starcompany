@@ -16,7 +16,7 @@ use crate::v2::ledger::Posting;
 use crate::v2::types::{
     fnv1a64, AccountId, CharterProposal, ColonizationStage, ConcessionAuction, ConcessionContract,
     ConcessionStatus, ContractId, DeliveryLot, DeliveryLotStatus, DetRng, DiplomaticState,
-    EscrowSubAccount, ExternalTxKind, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
+    EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
     LocationId, NpcShipyardQuote, OwnerId, PlanetGovernance, ProcurementContract,
     ProcurementStatus, RfqSpec, RfqStatus, RfqTender, Seat, ShipId, ShipInstance, WorldV2,
 };
@@ -58,6 +58,29 @@ fn market_price_for(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
             "armor_plate" => Milli(7_500),
             _ => Milli(3_000),
         })
+}
+
+/// Each NPC yard clears receipts once per month. Contract service costs are
+/// paid to local households, the remaining operating margin funds tax and dividends.
+pub fn settle_local_yards(w: &mut WorldV2) -> Result<(), CoreError> {
+    for (pid, pol) in &mut w.polities {
+        let yard = AccountId::NpcEco(format!("yard:{pid}"));
+        let gross = w.ledger.balance(&yard);
+        if gross == Milli::ZERO { continue; }
+        let costs = gross.mul_bp_floor(7000);
+        let margin = gross - costs;
+        let tax = margin.mul_bp_floor(2000);
+        for (to, amount, label) in [
+            (AccountId::Households(pid.clone()), costs, "船厂承包服务"),
+            (AccountId::Polity(pid.clone()), tax, "船厂利润税"),
+            (AccountId::Households(pid.clone()), margin-tax, "船厂税后分红"),
+        ] {
+            w.ledger.transfer(yard.clone(),to,amount,label,None)?;
+        }
+        pol.last_monthly_tax_revenue += tax;
+        pol.last_domestic_corp_tax += tax;
+    }
+    Ok(())
 }
 
 fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> NpcShipyardQuote {
@@ -189,7 +212,7 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
     };
 
     NpcShipyardQuote {
-        npc_id: "npc_shipyard_general".into(),
+        npc_id: format!("yard:{polity_id}"),
         npc_name: "星区通用造船局".into(),
         unit_price,
         delivery_days_per_ship: days_per_ship,
@@ -1136,7 +1159,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
     Ok(logs)
 }
 
-/// Liquidate all unencumbered corporate commodity stock at `discount_bp` via TradeGate
+/// Liquidate all unencumbered corporate commodity stock at `discount_bp` via local industry
 /// to raise real cash without breaking SFC I2/I3.
 fn liquidate_corp_excess_stock(
     world: &mut WorldV2,
@@ -1153,23 +1176,23 @@ fn liquidate_corp_excess_stock(
         .map(|(k, &v)| (k.location.clone(), k.item.clone(), v))
         .collect();
 
+    let buyer = AccountId::DomesticCorpPool(polity_id.to_owned());
     let mut total_proceeds = Milli::ZERO;
     for (loc, item, qty) in entries {
         let unit_p = market_price_for(world, polity_id, &item.item_id).mul_bp(discount_bp);
         let proceeds = mul_milli(qty, unit_p).max(Milli(1));
-        world
-            .assets
-            .remove_stock(&corp_owner, &loc, &item, None, qty)?;
+        if total_proceeds + proceeds > world.ledger.balance(&buyer) { continue; }
+        world.assets.transfer_stock(&corp_owner, &loc, None, OwnerId::Market(polity_id.into()), loc.clone(), None, &item, qty)?;
         total_proceeds += proceeds;
     }
 
     if total_proceeds.raw() > 0 {
         world.ledger.transfer(
-            AccountId::External,
+            buyer,
             AccountId::Corp(corp_id.to_string()),
             total_proceeds,
             "破产托管变现冗余库存",
-            Some(ExternalTxKind::TradeGate),
+            None,
         )?;
     }
     Ok(total_proceeds)
@@ -1178,7 +1201,7 @@ fn liquidate_corp_excess_stock(
 /// Resolve corporate bankruptcy receivership through one of three non-deadlocking branches:
 /// - Branch 1: Sovereign Bailout (`Polity -> Corp`) + `+800 bp` `profit_share_bp` (capped at `4500`).
 /// - Branch 2: Open Market (12m matching suspension) + liquidate excess stock for working capital + waive arrears.
-/// - Branch 3: Liquidate stock & idle shipyard bay via TradeGate to pay `wages_payable` + discharge remainder.
+/// - Branch 3: Liquidate stock & idle shipyard bay via local industry to pay `wages_payable` + discharge remainder.
 pub fn resolve_receivership(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1277,14 +1300,14 @@ pub fn resolve_receivership(
         3 => {
             let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, 7_000)?;
             let mut sold_bay = false;
-            if world.ledger.balance(&corp_acc).raw() < wages_due.raw() && bays > 1 {
+            if world.ledger.balance(&corp_acc).raw() < wages_due.raw() && bays > 1 && world.ledger.balance(&AccountId::DomesticCorpPool(polity_id.into())) >= Milli::from_int(1000) {
                 let bay_proceeds = Milli::from_int(1_000);
                 world.ledger.transfer(
-                    AccountId::External,
+                    AccountId::DomesticCorpPool(polity_id.into()),
                     corp_acc.clone(),
                     bay_proceeds,
                     "托管分支3：变卖闲置船坞泊位",
-                    Some(ExternalTxKind::TradeGate),
+                    None,
                 )?;
                 if let Some(c) = world.corps.get_mut(&corp_id) {
                     c.shipyard_bays = c.shipyard_bays.saturating_sub(1).max(1);
@@ -2403,7 +2426,7 @@ mod tests {
                     acc,
                     Milli::from_int(amt),
                     "genesis",
-                    Some(ExternalTxKind::Genesis),
+                    Some(crate::v2::types::ExternalTxKind::Genesis),
                 )
                 .unwrap();
         }
@@ -2856,6 +2879,10 @@ mod tests {
         assert!(!w.corps["corp_0"].receivership_active);
         assert_eq!(w.charter.profit_share_bp, 2_300); // 1500 + 800
 
+        // A sale needs a funded buyer. Reallocate existing fixture cash.
+        w.ledger.transfer(AccountId::Polity("empire_0".into()),
+            AccountId::DomesticCorpPool("empire_0".into()), Milli::from_int(1000),
+            "fund local bay buyer",None).unwrap();
         // Test Branch 3 liquidation with zero cash & idle bay
         let rem = w.ledger.balance(&AccountId::Corp("corp_0".into()));
         w.ledger
