@@ -333,6 +333,7 @@ function normalizeCorpView(view) {
     procurements: toList(contracts.procurements),
     auctions: toList(contracts.auctions),
     concessions: toList(contracts.concessions),
+    surveyShipOrders: toList(contracts.survey_ship_orders),
     houses: toList(gov.houses).filter((h) => !hostPolityId || h.polity_id === hostPolityId),
     kickbacks: toList(gov.active_kickbacks),
     houseDeals: toList(gov.active_house_deals),
@@ -412,6 +413,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   let pricesCategoryFilter = 'all';
   let selectedExportPartner = '';
   const sellQtys = new Map();
+  const surveyOrderBpDrafts = new Map();
   let charterDraft = null;
 
   rootEl.innerHTML = `
@@ -609,6 +611,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const openOrders =
       ctx.tenders.filter((t) => t.status === 'open' || t.status === 'corp_quoted').length +
       ctx.houseDeals.length +
+      ctx.surveyShipOrders.length +
       ctx.damagedNavalShips.length;
     const protoAttention = ctx.componentsList.filter(
       (c) => !c.is_baseline_gen0 && (c.stage?.state === 'needs_iteration' || c.stage === 'needs_iteration'),
@@ -1806,6 +1809,51 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         `}
       </div>
 
+      ${ctx.surveyShipOrders.length > 0 ? `
+        <!-- Survey Agency Exploration Corvette Procurement Orders -->
+        <div class="v2-card" style="border-color:rgba(56,189,248,0.45)">
+          <div class="v2-card-title"><span>🔭 星海勘探公司 · 新探测船采购单 (${ctx.surveyShipOrders.length} 份 · 25%定金入坞)</span></div>
+          <div class="v2-col">
+            ${ctx.surveyShipOrders.map((o) => {
+              const exactBps = ctx.blueprints.filter((b) => b.hull_class === o.hull_class);
+              const validSmallBps = exactBps.length > 0
+                ? exactBps
+                : ctx.blueprints.filter((b) => (b.yard_scale || HULL_META[b.hull_class]?.scale) === 'small');
+              const savedBpId = surveyOrderBpDrafts.get(o.id);
+              const selectedBpId = validSmallBps.some((b) => b.id === savedBpId) ? savedBpId : (validSmallBps[0]?.id || '');
+              const daysLeft = Math.max(0, num(o.expires_day, ctx.day) - ctx.day);
+              const minCapText = `${(num(o.min_capability_bp, 10000) / 10000).toFixed(2)}x`;
+              const hullText = o.hull_class === 'corvette'
+                ? 'Corvette 小型探测艇'
+                : `${hullLabel(o.hull_class)} · 小型探测艇`;
+              return `
+                <div class="v2-bay-card" style="border-color:rgba(56,189,248,0.38)">
+                  <div class="v2-between">
+                    <div>
+                      <strong style="color:#7dd3fc">🔭 ${escapeHtml(o.agency_name || '星海勘探公司')}</strong>
+                      <span class="v2-pill v2-pill-cyan" style="margin-left:6px">${escapeHtml(hullText)}</span>
+                    </div>
+                    <span class="v2-pill ${daysLeft <= 10 ? 'v2-pill-danger' : 'v2-pill-warn'} v2-mono">截止第 ${num(o.expires_day, 0)} 日 (剩 ${daysLeft} 日)</span>
+                  </div>
+                  <div class="v2-mono" style="font-size:12px;color:#cbd5e1">
+                    最低勘探性能：<b class="v2-cyan">${minCapText}</b> (${fmtBp(o.min_capability_bp)}) · 采购报价 <b class="v2-good">${fmt(o.reward_trade, 1)} Cr</b> · 接单即付 25% 定金占小型船坞入坞制造
+                  </div>
+                  <div class="v2-row" style="justify-content:space-between;margin-top:4px">
+                    <select class="v2-select" data-survey-order-bp="${escapeHtml(o.id)}" style="flex:1">
+                      ${validSmallBps.length === 0
+                        ? '<option value="">自动匹配标准探测艇蓝图</option>'
+                        : validSmallBps.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === selectedBpId ? 'selected' : ''}>${escapeHtml(b.name)} (${escapeHtml(HULL_META[b.hull_class]?.short || b.hull_class)} · 成本~${fmt(b.estimated_cost, 0)})</option>`).join('')}
+                    </select>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-survey-ship-order="${escapeHtml(o.id)}" data-accept="false">婉拒</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-survey-ship-order="${escapeHtml(o.id)}" data-accept="true">✓ 接单建造 (25%定金入坞)</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      ` : ''}
+
       <div class="v2-grid-2">
         <!-- Noble House True Shipyard Orders -->
         <div class="v2-card">
@@ -2514,6 +2562,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     } else if (t.dataset.exportPartner !== undefined) {
       selectedExportPartner = t.value || '';
       renderCurrentTab(true);
+    } else if (t.dataset.surveyOrderBp) {
+      surveyOrderBpDrafts.set(t.dataset.surveyOrderBp, t.value || '');
     } else if (t.dataset.assignMiner) {
       sendCmd?.({
         type: 'assign_mining_vessel',
@@ -2718,6 +2768,19 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       cloneTargetBpId = '';
       cloneDraftName = '';
       renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.surveyShipOrder) {
+      const oid = btn.dataset.surveyShipOrder;
+      const sel = stageEl.querySelector(`[data-survey-order-bp="${CSS.escape(oid)}"]`);
+      const accept = btn.dataset.accept === 'true';
+      sendCmd?.({
+        type: 'respond_survey_ship_order',
+        offer_id: oid,
+        accept,
+        blueprint_id: accept ? (sel?.value || surveyOrderBpDrafts.get(oid) || null) : null,
+      });
+      surveyOrderBpDrafts.delete(oid);
       return;
     }
     if (btn.dataset.houseDeal) {

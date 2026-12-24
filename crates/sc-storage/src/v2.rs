@@ -622,6 +622,7 @@ mod tests {
             charter: ImperialCharter::default(),
             governance: GovernanceBook::default(),
             contracts: ContractBook::default(),
+            survey_agencies: BTreeMap::new(),
             markets: DualMarketState::default(),
             battles: Vec::new(),
             battle_reports: Vec::new(),

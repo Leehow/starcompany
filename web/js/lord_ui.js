@@ -34,7 +34,10 @@ import {
 } from './lord_art.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
 import {
+  getImperialMetricSpec,
   getResourceSpec,
+  imperialMetricIconSvg,
+  renderMapImperialLegendHtml,
   renderMapResourceLegendHtml,
   resourceIconSvg,
   sortResourcesForDisplay,
@@ -276,6 +279,22 @@ function parseGov(recOrGov) {
   return { mode, label: govModeLabel(mode), raw: recOrGov };
 }
 
+function surveyTierLabel(tier) {
+  if (tier === 'royal_rush') return '皇家重金特快';
+  if (tier === 'expedited') return '加急勘探';
+  return '标准勘探';
+}
+
+function isPlanetFeudalLocked(govRec, govInfo) {
+  if (govRec?.feudal_locked != null) return Boolean(govRec.feudal_locked);
+  const m = govInfo?.mode || parseGov(govRec).mode;
+  return m === 'feudal_fief' || m === 'revolt';
+}
+
+function renderFeudalLockBannerHtml(compact = false) {
+  return `<div class="v2-feudal-lock-banner ${compact ? 'is-compact' : ''}" data-stop-planet-open><span>🛡 世袭贵族自治领 · 产业自主（帝国不可干预税政与营建；收回须武装削藩攻克）</span></div>`;
+}
+
 function parseStance(houseOrStance) {
   const stance = houseOrStance?.stance_label ?? houseOrStance?.stance ?? houseOrStance;
   const deadline = houseOrStance?.ultimatum_deadline_month ?? stance?.ultimatum?.deadline_month ?? null;
@@ -480,6 +499,7 @@ function normalizeLordView(view) {
     marketRowsMap,
     battles: toList(military.active_battles || view?.battles),
     battleReports: toList(military.recent_reports || view?.battle_reports),
+    surveyAgency: view?.survey_agency || null,
     report,
     rulesCfg: view?.rules_cfg || {},
   };
@@ -494,7 +514,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
   let tariffCategoryFilter = 'all';
   let pricesCategoryFilter = 'all';
   let mapOverlay = 'polity';
-  let showMapResources = true;
+  let mapChipMode = 'imperial'; // 'imperial' | 'resources' | 'none'
   let mapCtrl = null;
   let tutorialOverlay = null;
   let lastView = null;
@@ -507,6 +527,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
   const openHelpTabs = new Set();
   const routingDrafts = new Map();
   const crewDrafts = new Map();
+  const surveyDrafts = new Map();
+  const settleDrafts = new Map();
+  const govRetentionDrafts = new Map();
   // Human-friendly units in RFQ form (armor/firepower in standard points, converted ×1000 only at submit boundary!)
   const rfqDraft = {
     title: '帝国边疆巡弋护卫舰招标',
@@ -604,7 +627,315 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const ae = document.activeElement;
     if (!ae || !stageEl.contains(ae)) return false;
     const tag = ae.tagName;
+    if (tag === 'INPUT' && ae.type === 'range') return false;
     return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+  }
+
+  function getSurveyDraft(sysId, quotes) {
+    let d = surveyDrafts.get(sysId);
+    if (!d) {
+      d = { budget_tier: quotes[0]?.tier || 'standard', extra_funding: 0 };
+      surveyDrafts.set(sysId, d);
+    }
+    if (quotes.length > 0 && !quotes.some((q) => q.tier === d.budget_tier)) {
+      d.budget_tier = quotes[0].tier;
+    }
+    return d;
+  }
+
+  function getSettleDraft(sys, q, ctx) {
+    const enfeoffedIds = new Set(ctx.houses.map((h) => h.id));
+    const unlandedNobles = ctx.nobles.filter((n) => !enfeoffedIds.has(n.id));
+    const defHouseName = `${q?.target_planet_name || sys?.name || '边疆'}氏族`;
+    let d = settleDrafts.get(sys.id);
+    if (!d) {
+      d = {
+        mode: 'direct_rule',
+        candidate_id: ctx.candidates[0]?.id || '',
+        local_retention_bp: 3500,
+        house_choice: '__custom__',
+        house_name: defHouseName,
+        due_bp: 3500,
+      };
+      settleDrafts.set(sys.id, d);
+    }
+    if (ctx.candidates.length > 0 && !ctx.candidates.some((c) => c.id === d.candidate_id)) {
+      d.candidate_id = ctx.candidates[0].id;
+    }
+    if (d.house_choice !== '__custom__' && !unlandedNobles.some((n) => n.id === d.house_choice)) {
+      d.house_choice = '__custom__';
+    }
+    if (!d.house_name) d.house_name = defHouseName;
+    return d;
+  }
+
+  function renderGovernorRetentionSliderHtml(planetId, rec, { compact = false } = {}) {
+    const serverRetBp = rec?.local_retention_bp != null ? num(rec.local_retention_bp, 3500) : 3500;
+    const curRetBp = govRetentionDrafts.has(planetId) ? govRetentionDrafts.get(planetId) : serverRetBp;
+    const retPct = Math.round(curRetBp / 100);
+    const remitPct = 100 - retPct;
+    const effBp = rec?.gov_eff_bp != null ? num(rec.gov_eff_bp) : null;
+    const capTakeBp = rec?.gov_capital_take_bp != null ? num(rec.gov_capital_take_bp) : null;
+    const effText = effBp != null ? `${(effBp / 100).toFixed(1)}%` : '--';
+    const capText = capTakeBp != null ? `${(capTakeBp / 100).toFixed(1)}%` : '--';
+
+    return `
+      <div class="v2-gov-slider-box ${compact ? 'is-compact' : ''}" data-stop-planet-open>
+        <div class="v2-between" style="gap:6px;margin-bottom:4px">
+          <strong style="font-size:${compact ? '11.5px' : '12.5px'};color:#bae6fd">⚖ 总督税款留存与上缴首都</strong>
+          <span class="v2-mono" style="font-size:10.5px;color:#cbd5e1">
+            留存 <b class="v2-cyan" data-gov-ret-pct="${escapeHtml(planetId)}">${retPct}%</b> / 上缴 <b class="v2-gold" data-gov-remit-pct="${escapeHtml(planetId)}">${remitPct}%</b>
+          </span>
+        </div>
+        <input type="range" class="v2-range" min="0" max="6500" step="500" value="${curRetBp}" data-gov-retention-slider="${escapeHtml(planetId)}" aria-label="总督地方留存比例">
+        <div class="v2-gov-slider-ends">
+          <span>全收首都 (0%留存 · 直辖低效)</span>
+          <span>最大自治 (65%留存 · 逼近贵族)</span>
+        </div>
+        <div class="v2-gov-slider-readout v2-mono">
+          <span>地方留存 <b class="v2-cyan" data-gov-ret-pct2="${escapeHtml(planetId)}">${retPct}%</b></span>
+          <span>· 上缴首都 <b class="v2-gold" data-gov-remit-pct2="${escapeHtml(planetId)}">${remitPct}%</b></span>
+          <span>· 实征效率 <b class="v2-good">${effText}</b></span>
+          <span>· 首都实得 <b class="v2-gold">${capText}</b></span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSurveyAgencyPanelHtml(ctx, sys) {
+    const ag = ctx.surveyAgency;
+    const so = sys.survey_order || null;
+    if (!so && !sys.can_survey) return '';
+
+    const ships = toList(ag?.ships);
+    const busyCount = ships.filter((s) => s.assigned_system_id).length;
+    const idleCount = Math.max(0, ships.length - busyCount);
+    const skillMul = (num(ag?.crew_skill_bp, 10000) / 10000).toFixed(2);
+    const agencyName = ag?.name || '星海勘探公司';
+    const pendingOrders = num(ag?.pending_shipyard_orders, 0);
+    const shipOffer = ag?.active_ship_offer || null;
+
+    const telemetryHtml = `
+      <div class="v2-survey-telemetry">
+        <div class="v2-between" style="gap:6px">
+          <strong style="font-size:12.5px;color:#7dd3fc">🔭 委托${escapeHtml(agencyName)}探索</strong>
+          ${ag ? `<span class="v2-pill v2-pill-gold v2-mono" style="font-size:10px">资金 ${fmt(ag.cash, 0)} Cr</span>` : ''}
+        </div>
+        ${ag ? `
+          <div class="v2-row" style="gap:5px;margin-top:5px;font-size:10.5px">
+            <span class="v2-pill v2-pill-cyan v2-mono">🛸 探测舰 ${ships.length} (闲${idleCount}/勤${busyCount})</span>
+            <span class="v2-pill v2-mono">🧭 船员 ${skillMul}x</span>
+            ${num(ag.completed_surveys, 0) > 0 ? `<span class="v2-pill v2-mono">已探 ${ag.completed_surveys}</span>` : ''}
+          </div>
+        ` : ''}
+        ${shipOffer ? `
+          <div class="v2-survey-expand-note">🚢 勘探司正向船厂采购新探测艇（报价 ${fmt(shipOffer.reward_trade, 0)} Cr · 截第 ${shipOffer.expires_day} 日）</div>
+        ` : pendingOrders > 0 ? `
+          <div class="v2-survey-expand-note">🏗 船坞在建新探测艇 ×${pendingOrders}，交付后自动扩容勘探能力</div>
+        ` : ''}
+      </div>
+    `;
+
+    if (so) {
+      const pct = Math.max(0, Math.min(100, Math.round(num(so.progress_bp, 0) / 100)));
+      const queued = Boolean(so.queued);
+      return `
+        <div class="v2-survey-agency-card">
+          ${telemetryHtml}
+          <div class="v2-survey-active-box">
+            <div class="v2-between" style="gap:6px;margin-bottom:5px">
+              <strong style="font-size:12px;color:${queued ? '#fcd34d' : '#e0f2fe'}">${queued ? '⏳ 勘探委托排队中' : '📡 深空勘探作业进行中'}</strong>
+              <span class="v2-pill ${queued ? 'v2-pill-warn' : 'v2-pill-cyan'} v2-mono">${pct}%</span>
+            </div>
+            <div class="v2-bar v2-bar-lg" style="margin-bottom:7px">
+              <div class="v2-bar-fill" style="width:${pct}%;background:${queued ? 'linear-gradient(90deg,#d97706,#fbbf24)' : 'linear-gradient(90deg,#38bdf8,#f4d382)'}"></div>
+            </div>
+            <div class="v2-row v2-mono" style="gap:6px;font-size:11px;color:#cbd5e1">
+              <span>档位 <b class="v2-gold">${escapeHtml(surveyTierLabel(so.tier))}</b></span>
+              <span>· 船只 <b class="v2-cyan">${escapeHtml(so.assigned_ship_name || (queued ? '待派空闲船' : '勘探艇'))}</b></span>
+              <span>· 剩余 <b style="color:#fde68a">${queued ? '排队中' : so.eta_days != null ? `${so.eta_days} 天` : '--'}</b></span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const quotes = Array.isArray(ag?.tier_quotes) && ag.tier_quotes.length > 0
+      ? ag.tier_quotes
+      : [
+          { tier: 'standard', label: '标准勘探', fee: ctx.surveyCost, funding_mult_bp: 10000, est_days: 18 },
+          { tier: 'expedited', label: '加急勘探', fee: Math.round(ctx.surveyCost * 2), funding_mult_bp: 14500, est_days: 12 },
+          { tier: 'royal_rush', label: '皇家重金特快', fee: Math.round(ctx.surveyCost * 4), funding_mult_bp: 20000, est_days: 8 },
+        ];
+    const draft = getSurveyDraft(sys.id, quotes);
+    const chosenQ = quotes.find((q) => q.tier === draft.budget_tier) || quotes[0];
+    const extraAmt = Math.max(0, Math.min(200, Math.round(num(draft.extra_funding, 0))));
+
+    return `
+      <div class="v2-survey-agency-card">
+        ${telemetryHtml}
+        <div class="v2-survey-tier-grid">
+          ${quotes.map((q) => {
+            const active = q.tier === draft.budget_tier;
+            return `
+              <button type="button" class="v2-survey-tier-card ${active ? 'is-active' : ''}" data-survey-tier="${escapeHtml(q.tier)}" data-sys="${escapeHtml(sys.id)}">
+                <span class="v2-survey-tier-name">${escapeHtml(q.label || surveyTierLabel(q.tier))}</span>
+                <strong class="v2-mono v2-gold">${fmt(q.fee, 0)} Cr</strong>
+                <small class="v2-mono v2-muted">约 ${num(q.est_days, 12)} 天</small>
+              </button>
+            `;
+          }).join('')}
+        </div>
+        <div class="v2-survey-extra-row">
+          <div class="v2-between" style="font-size:11px;margin-bottom:3px">
+            <span class="v2-muted">追加预算提速（可选 · 0–200 Cr）</span>
+            <strong class="v2-mono v2-gold" data-survey-extra-val="${escapeHtml(sys.id)}">+${extraAmt} Cr</strong>
+          </div>
+          <input type="range" class="v2-range" min="0" max="200" step="20" value="${extraAmt}" data-survey-extra-slider="${escapeHtml(sys.id)}" aria-label="追加勘探预算">
+        </div>
+        <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-cmd="survey_system" data-sys="${escapeHtml(sys.id)}" data-survey-submit-btn="${escapeHtml(sys.id)}">
+          🔭 下单委托勘探（${escapeHtml(chosenQ?.label || surveyTierLabel(draft.budget_tier))} ${fmt(chosenQ?.fee, 0)}${extraAmt > 0 ? ` + ${extraAmt}` : ''} Cr）
+        </button>
+      </div>
+    `;
+  }
+
+  function renderSettleDeckHtml(ctx, sys) {
+    const q = sys?.settle_quote;
+    if (!q || !q.can_settle) return '';
+
+    const draft = getSettleDraft(sys, q, ctx);
+    const enfeoffedIds = new Set(ctx.houses.map((h) => h.id));
+    const unlandedNobles = ctx.nobles.filter((n) => !enfeoffedIds.has(n.id));
+
+    const directEffPct = Math.round(num(q.direct_eff_bp, 4500) / 100);
+    const govMinPct = Math.round(num(q.gov_min_eff_bp, 4500) / 100);
+    const govMaxPct = Math.round(num(q.gov_max_eff_bp, 8600) / 100);
+    const feudalEffPct = Math.round(num(q.feudal_eff_bp, 9000) / 100);
+
+    const rBp = Math.max(0, Math.min(6500, num(draft.local_retention_bp, 3500)));
+    const rPct = Math.round(rBp / 100);
+    const capPct = 100 - rPct;
+    const minE = num(q.gov_min_eff_bp, num(q.direct_eff_bp, 4500));
+    const maxE = num(q.gov_max_eff_bp, num(q.feudal_eff_bp, 8600));
+    const estGovEffPct = Math.round((minE + ((maxE - minE) * rBp) / 6500) / 100);
+    const duePct = Math.round(num(draft.due_bp, 3500) / 100);
+
+    const costBreakdown = `${num(q.claim_cost, 0) > 0 ? `宣称 ${fmt(q.claim_cost, 0)} + ` : ''}开垦 ${fmt(q.reclamation_cost, 0)} + 首批运费 ${fmt(q.freight_cost, 0)}`;
+
+    let detailHtml = '';
+    if (draft.mode === 'direct_rule') {
+      detailHtml = `
+        <div class="v2-settle-detail">
+          <div class="v2-between" style="gap:6px">
+            <strong style="color:#f6dc9b;font-size:12.5px">👑 中央直辖开拓</strong>
+            <span class="v2-pill v2-pill-danger v2-mono">税效 ${directEffPct}%（极低）</span>
+          </div>
+          <div class="v2-mono" style="font-size:11.5px;color:#e8dfc8">
+            总耗资 <b class="v2-gold">${fmt(q.direct_total_cost, 0)} Cr</b> <span class="v2-muted">(${costBreakdown})</span>
+          </div>
+          <div class="v2-muted" style="font-size:11px">需自派皇家舰队驻守 · 事后可改派总督或分封</div>
+          <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-settle-submit="${escapeHtml(sys.id)}" data-settle-mode="direct_rule">
+            👑 直辖开拓（${fmt(q.direct_total_cost, 0)} Cr）
+          </button>
+        </div>
+      `;
+    } else if (draft.mode === 'appointed_gov') {
+      detailHtml = `
+        <div class="v2-settle-detail">
+          <div class="v2-between" style="gap:6px">
+            <strong style="color:#7dd3fc;font-size:12.5px">📜 委派流官总督开拓</strong>
+            <span class="v2-pill v2-pill-cyan v2-mono">税效 ${govMinPct}–${govMaxPct}%</span>
+          </div>
+          <div class="v2-mono" style="font-size:11.5px;color:#e8dfc8">
+            总耗资 <b class="v2-gold">${fmt(q.gov_total_cost, 0)} Cr</b> <span class="v2-muted">(${costBreakdown})</span>
+          </div>
+          <div class="v2-field" style="gap:4px">
+            <label style="font-size:11px">钦点流官候选人</label>
+            <select class="v2-select" data-settle-cand="${escapeHtml(sys.id)}" ${ctx.candidates.length === 0 ? 'disabled' : ''}>
+              ${ctx.candidates.length === 0
+                ? '<option value="">吏部候选池暂空</option>'
+                : ctx.candidates.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === draft.candidate_id ? 'selected' : ''}>${escapeHtml(c.name)} · 能力${fmtBp(c.ability_bp)} · ${escapeHtml(c.trait_hint || '待察')}</option>`).join('')}
+            </select>
+          </div>
+          <div class="v2-gov-slider-box is-compact">
+            <div class="v2-between" style="font-size:11px;margin-bottom:3px">
+              <span style="color:#bae6fd">地方留存 ↔ 回收首都</span>
+              <span class="v2-mono" data-settle-ret-preview="${escapeHtml(sys.id)}">留存 <b class="v2-cyan">${rPct}%</b> / 上缴首都 <b class="v2-gold">${capPct}%</b> · 预估税效 <b class="v2-good">${estGovEffPct}%</b></span>
+            </div>
+            <input type="range" class="v2-range" min="0" max="6500" step="500" value="${rBp}" data-settle-ret-slider="${escapeHtml(sys.id)}" data-min-eff="${minE}" data-max-eff="${maxE}" aria-label="总督地方留存比例">
+            <div class="v2-gov-slider-ends">
+              <span>0% 留存 (全收首都)</span>
+              <span>65% 留存 (高自治)</span>
+            </div>
+          </div>
+          <div class="v2-muted" style="font-size:11px">需自派皇家舰队驻守 · 事后可随时调滑块/换官</div>
+          <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-settle-submit="${escapeHtml(sys.id)}" data-settle-mode="appointed_gov" ${ctx.candidates.length === 0 ? 'disabled' : ''}>
+            📜 派总督开拓（${fmt(q.gov_total_cost, 0)} Cr）
+          </button>
+        </div>
+      `;
+    } else {
+      detailHtml = `
+        <div class="v2-settle-detail">
+          <div class="v2-row" style="gap:5px">
+            <span class="v2-pill v2-pill-good v2-mono">👑 领主开销 ${fmt(q.feudal_lord_cost, 0)} Cr（免开垦费与首批运费！）</span>
+          </div>
+          <div class="v2-row" style="gap:5px">
+            <span class="v2-pill v2-pill-gold v2-mono">税效 ${feudalEffPct}%（最高）</span>
+            <span class="v2-pill v2-pill-purple v2-mono">🛡 自带 ${num(q.noble_garrison_ships, 0)} 舰私军防线</span>
+          </div>
+          <div class="v2-settle-caution">⚠ 分封后不可干预贵族产业，收回须动武</div>
+          <div class="v2-field" style="gap:4px">
+            <label style="font-size:11px">册封世家（选择未受封世家或新建氏族）</label>
+            <select class="v2-select" data-settle-house-select="${escapeHtml(sys.id)}">
+              <option value="__custom__" ${draft.house_choice === '__custom__' ? 'selected' : ''}>✦ 敕封新贵族氏族（自定义家名）</option>
+              ${unlandedNobles.map((n) => `<option value="${escapeHtml(n.id)}" ${draft.house_choice === n.id ? 'selected' : ''}>👑 ${escapeHtml(n.name)}（${escapeHtml(n.rank || '世家')} · 资金 ${fmt(n.cash, 0)}）</option>`).join('')}
+            </select>
+          </div>
+          ${draft.house_choice === '__custom__' ? `
+            <input type="text" class="v2-input" data-settle-house-name="${escapeHtml(sys.id)}" value="${escapeHtml(draft.house_name)}" placeholder="${escapeHtml(`${q.target_planet_name || sys.name}氏族`)}" maxlength="28">
+          ` : ''}
+          <div style="padding:6px 8px;border-radius:7px;background:rgba(168,85,247,0.10);border:1px solid rgba(168,85,247,0.30)">
+            <div class="v2-between" style="font-size:11px;margin-bottom:3px">
+              <span style="color:#e9d5ff">封地年贡比例（20%–50%）</span>
+              <strong class="v2-mono v2-gold" data-settle-due-val="${escapeHtml(sys.id)}">${duePct}%</strong>
+            </div>
+            <input type="range" class="v2-range" min="2000" max="5000" step="500" value="${num(draft.due_bp, 3500)}" data-settle-due-slider="${escapeHtml(sys.id)}" aria-label="封地年贡比例">
+          </div>
+          <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-settle-submit="${escapeHtml(sys.id)}" data-settle-mode="feudal_fief">
+            🛡 颁诏分封开拓（领主 ${fmt(q.feudal_lord_cost, 0)} Cr）
+          </button>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="v2-settle-deck">
+        <div class="v2-between" style="gap:6px;margin-bottom:8px">
+          <strong class="v2-serif" style="font-size:13.5px;color:#f6dc9b">🏛 选择新星开拓体制</strong>
+          <span class="v2-pill v2-pill-good">🌍 ${escapeHtml(q.target_planet_name || '宜居星')}</span>
+        </div>
+        <div class="v2-settle-cards">
+          <button type="button" class="v2-settle-card is-direct ${draft.mode === 'direct_rule' ? 'is-active' : ''}" data-settle-tab="direct_rule" data-sys="${escapeHtml(sys.id)}">
+            <span class="v2-settle-card-title">👑 中央直辖</span>
+            <strong class="v2-mono v2-gold">${fmt(q.direct_total_cost, 0)} Cr</strong>
+            <small class="v2-mono v2-danger">税效 ${directEffPct}%</small>
+          </button>
+          <button type="button" class="v2-settle-card is-gov ${draft.mode === 'appointed_gov' ? 'is-active' : ''}" data-settle-tab="appointed_gov" data-sys="${escapeHtml(sys.id)}">
+            <span class="v2-settle-card-title">📜 委派总督</span>
+            <strong class="v2-mono v2-gold">${fmt(q.gov_total_cost, 0)} Cr</strong>
+            <small class="v2-mono v2-cyan">${govMinPct}–${govMaxPct}%</small>
+          </button>
+          <button type="button" class="v2-settle-card is-feudal ${draft.mode === 'feudal_fief' ? 'is-active' : ''}" data-settle-tab="feudal_fief" data-sys="${escapeHtml(sys.id)}">
+            <span class="v2-settle-card-title">🛡 分封贵族</span>
+            <strong class="v2-mono v2-good">${fmt(q.feudal_lord_cost, 0)} Cr</strong>
+            <small class="v2-mono" style="color:#d8b4fe">${feudalEffPct}% · ${num(q.noble_garrison_ships, 0)}舰</small>
+          </button>
+        </div>
+        ${detailHtml}
+      </div>
+    `;
   }
 
   function renderDock(ctx) {
@@ -716,7 +1047,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               </div>
               <div class="v2-row">
                 <span class="v2-pill v2-pill-cyan v2-mono" data-survey-counter>🔭 已探明 ${ctx.surveyedCount}/${ctx.totalSystemCount}</span>
-                <button type="button" class="v2-btn v2-btn-sm ${showMapResources ? 'v2-btn-primary' : ''}" data-map-action="toggle-res" title="在星图上显示/隐藏已探明星系的矿脉资源">💎 资源</button>
+                <div class="v2-seg" data-map-chip-modes>
+                  <button type="button" data-chip-mode="imperial" class="${mapChipMode === 'imperial' ? 'is-active' : ''}" title="在星图上显示税收、人口、军队兵员与舰船（再次点击隐藏）">👑 政军</button>
+                  <button type="button" data-chip-mode="resources" class="${mapChipMode === 'resources' ? 'is-active' : ''}" title="在星图上显示已探明矿脉与资源产量（再次点击隐藏）">💎 资源</button>
+                </div>
                 <button type="button" class="v2-btn v2-btn-sm" data-map-action="zoom-in">＋</button>
                 <button type="button" class="v2-btn v2-btn-sm" data-map-action="zoom-out">－</button>
                 <button type="button" class="v2-btn v2-btn-sm" data-map-action="fit">全图适配</button>
@@ -753,7 +1087,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
 
     mapCtrl.setOverlay(mapOverlay);
-    mapCtrl.setShowResources(showMapResources);
+    mapCtrl.setChipMode(mapChipMode);
     mapCtrl.setSelected(selectedSystemId);
     mapCtrl.update(ctx.raw);
     const cntEl = stageEl.querySelector('[data-survey-counter]');
@@ -770,8 +1104,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       ? `<span class="v2-mono">种子:${escapeHtml(rep.map_seed)} · 交叉:${rep.intersections ?? 0}</span>`
       : '';
     const govLegendItems = `<span class="v2-res-legend-item" style="color:#f6dc9b">${nobleShieldLegendSvg(12)}<span>分封世家</span></span><span class="v2-res-legend-item" style="color:#bae6fd">${governorSealSvg(12)}<span>流官总督</span></span>`;
+    const chipLegendItems = mapChipMode === 'resources' ? renderMapResourceLegendHtml() : renderMapImperialLegendHtml();
     const legends = {
-      polity: `<span>★ 首都</span><span style="color:#93c5fd">? 待勘探</span><span style="color:#34d399">● 可殖民</span><span style="opacity:.35">|</span>${govLegendItems}<span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}`,
+      polity: `<span>★ 首都</span><span style="color:#93c5fd">? 待勘探</span><span style="color:#34d399">● 可殖民</span><span style="opacity:.35">|</span>${govLegendItems}<span style="opacity:.35">|</span>${chipLegendItems}`,
       governance: `<span style="color:#d4a84f">■ 中央直辖(无标)</span>${govLegendItems}<span style="color:#f59e0b">■ 官缺</span><span style="color:#ef4444">■ 叛乱</span>`,
       distance: '<span style="color:#f4d382">首都 100%</span><span style="color:#f59e0b">d1 45%</span><span style="color:#fb923c">d2 22%</span><span style="color:#ef4444">d3 10% / d≥4 5%</span><span style="color:#fca5a5">超直辖再−20%/星</span>',
       war: '<span style="color:#fbbf24">◆ 战略咽喉</span><span style="color:#c084fc">◌ 富矿争夺带</span><span style="color:#ef4444">--- 交战前线 / 封锁</span><span>▲ 舰队与航线</span>',
@@ -836,13 +1171,39 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           <div class="v2-stat-box"><span>星堡防御</span><strong>${isSensorUnknown ? '未知' : isNeutral ? '未建前哨' : `${Math.round(num(sys.starbase_hp) / 1000)}/${Math.round(num(sys.starbase_max_hp) / 1000)}`}</strong></div>
         </div>
 
+        ${(sys.monthly_tax != null || num(sys.total_population_persons) > 0 || sys.military_persons != null || num(sys.stationed_ship_count) > 0) ? `
+          <div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(212,168,79,0.10);border:1px solid rgba(212,168,79,0.34)">
+            <div style="font-size:11px;color:#f6dc9b;margin-bottom:6px;font-weight:700">👑 星系国政与军力总览</div>
+            <div class="v2-row" style="gap:5px">
+              ${sys.monthly_tax != null ? (() => {
+                const st = getImperialMetricSpec('tax');
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('tax', 12)}<span>税收 ${fmt(sys.monthly_tax, 1)}/月</span></span>`;
+              })() : ''}
+              ${num(sys.total_population_persons) > 0 ? (() => {
+                const st = getImperialMetricSpec('pop');
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('pop', 12)}<span>人口 ${fmt(sys.total_population_persons, 0)}</span></span>`;
+              })() : ''}
+              ${sys.military_persons != null ? (() => {
+                const st = getImperialMetricSpec('troops');
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('troops', 12)}<span>军队 ${fmt(sys.military_persons, 0)}</span></span>`;
+              })() : ''}
+              ${(() => {
+                const sc = num(sys.stationed_ship_count, sysFleets.reduce((s, f) => s + (f.ship_ids?.length || 0), 0));
+                if (sc <= 0 && !isMine) return '';
+                const st = getImperialMetricSpec('ships');
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('ships', 12)}<span>舰船 ${sc} 艘</span></span>`;
+              })()}
+            </div>
+          </div>
+        ` : ''}
+
         ${resSummary.length > 0 ? `
-          <div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(212,168,79,0.08);border:1px solid rgba(212,168,79,0.28)">
-            <div style="font-size:11px;color:#edcb83;margin-bottom:5px;font-weight:700">💎 已探明恒星系资源总览</div>
+          <div style="margin-bottom:10px;padding:7px 10px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid rgba(148,163,184,0.22)">
+            <div style="font-size:11px;color:var(--v2-muted);margin-bottom:5px;font-weight:600">💎 星系矿脉与自然储量参考</div>
             <div class="v2-row" style="gap:5px">
               ${resSummary.map((r) => {
                 const st = getResourceSpec(r.resource_id);
-                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${resourceIconSvg(r.resource_id, 12)}<span>${escapeHtml(resLabel(r.resource_id))} ${fmt(r.total_capacity, 0)}/月</span></span>`;
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}66;color:${st.textColor};background:${st.color}12">${resourceIconSvg(r.resource_id, 12)}<span>${escapeHtml(resLabel(r.resource_id))} ${fmt(r.total_capacity, 0)}/月</span></span>`;
               }).join('')}
               ${sys.uncolonized_habitable_count > 0 ? `<span class="v2-pill v2-pill-good">🌍 可殖民宜居星 ×${sys.uncolonized_habitable_count}</span>` : ''}
             </div>
@@ -857,8 +1218,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         </div>
 
         <div class="v2-col" style="gap:8px;padding-top:8px;border-top:1px solid var(--v2-border)">
-          ${sys.can_survey ? `<button type="button" class="v2-btn v2-btn-primary" data-cmd="survey_system" data-sys="${escapeHtml(sys.id)}">🔭 发射深空勘探探测器 (耗资 ${fmt(ctx.surveyCost)} 信用)</button>` : ''}
-          ${!isSensorUnknown && isNeutral ? `<button type="button" class="v2-btn v2-btn-primary" data-cmd="claim_system" data-sys="${escapeHtml(sys.id)}">⚜ 宣称星系主权 (耗资 ${fmt(ctx.claimCost)} 信用)</button>` : ''}
+          ${(isSensorUnknown || sys.can_survey || sys.survey_order) ? renderSurveyAgencyPanelHtml(ctx, sys) : ''}
+          ${!isSensorUnknown && sys.settle_quote?.can_settle ? renderSettleDeckHtml(ctx, sys) : ''}
+          ${!isSensorUnknown && isNeutral ? `<button type="button" class="v2-btn ${sys.settle_quote?.can_settle ? 'v2-btn-sm v2-btn-ghost' : 'v2-btn-primary'}" data-cmd="claim_system" data-sys="${escapeHtml(sys.id)}">⚜ ${sys.settle_quote?.can_settle ? '仅宣称前哨主权（暂不殖民）' : '宣称星系主权'} (耗资 ${fmt(ctx.claimCost)} 信用)</button>` : ''}
           ${ctx.myFleets.length > 0 ? `
             <div class="v2-row">
               <select class="v2-select" style="flex:1" data-dispatch-fleet>
@@ -885,12 +1247,15 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
       <div class="v2-card">
         <div class="v2-card-title"><span>行星天体与矿脉档案</span><span class="v2-mono v2-muted">${isSensorUnknown ? '迷雾遮蔽' : `${planets.length} 颗`}</span></div>
-        ${isSensorUnknown ? '<div class="v2-empty">该星系尚处星际迷雾之中。请点击上方「发射深空勘探探测器」或派遣舰队进驻，即可探明行星宜居度与战略矿脉！</div>' : planets.length === 0 ? '<div class="v2-empty">本星系为深空航标，无行星天体。</div>' : planets.map((p) => {
+        ${isSensorUnknown ? '<div class="v2-empty">该星系尚处星际迷雾之中。请在上方委托星海勘探公司探索或派遣舰队进驻，即可探明行星宜居度与战略矿脉！</div>' : planets.length === 0 ? '<div class="v2-empty">本星系为深空航标，无行星天体。</div>' : planets.map((p) => {
           const stg = parseStage(p.stage);
           const govRec = ctx.govPlanetsMap.get(p.id);
           const govInfo = govRec ? parseGov(govRec) : (p.governance_mode && p.governance_mode !== 'none' ? parseGov(p.governance_mode) : null);
+          const feudalLocked = isMine && isPlanetFeudalLocked(govRec, govInfo);
+          const isGovPlanet = isMine && govInfo?.mode === 'appointed_gov';
           const deps = (p.deposit_ids || []).map((did) => ctx.depositsMap.get(did)).filter(Boolean);
           const canColonize = isMine && p.habitable && stg.kind === 'claimed';
+          const handledBySettleDeck = Boolean(sys.settle_quote?.can_settle && sys.settle_quote.target_planet_id === p.id);
           const capital = p.id === ctx.myPolity?.capital_planet_id;
           return `
             <div class="v2-map-planet-card ${capital ? 'is-capital' : ''}" data-open-map-planet="${escapeHtml(p.id)}">
@@ -913,6 +1278,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               <button type="button" class="v2-btn v2-btn-sm v2-map-planet-open" data-map-planet-action>
                 ${capital ? '👑 展开首都与家族分区' : '🪐 检视星球'}
               </button>
+              ${feudalLocked ? `<div style="margin-top:7px">${renderFeudalLockBannerHtml(true)}</div>` : ''}
+              ${isGovPlanet && (stg.kind === 'operational' || stg.kind === 'colony') ? `<div style="margin-top:7px">${renderGovernorRetentionSliderHtml(p.id, govRec, { compact: true })}</div>` : ''}
               ${stg.kind === 'operational' ? `
                 <div class="v2-row" style="font-size:11px;margin-top:7px;flex-wrap:wrap">
                   <span class="v2-pill v2-pill-gold">税基 ${fmt(num(p.economy?.city_consumption_tax) + num(p.economy?.corporate_tax_total), 1)}/月</span>
@@ -922,12 +1289,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 </div>
                 ${isMine ? `
                   <div class="v2-row" style="margin-top:7px;gap:6px">
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" style="flex:1" data-inspect-planet="${escapeHtml(p.id)}">🏛 税政企业 / 地方保护</button>
-                    ${p.id !== ctx.myPolity?.capital_planet_id && (!govInfo || govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy') ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-jump-enfeoff="${escapeHtml(p.id)}">👑 分封 / 派官</button>` : ''}
+                    <button type="button" class="v2-btn v2-btn-sm ${feudalLocked ? 'v2-btn-ghost' : 'v2-btn-primary'}" style="flex:1" data-inspect-planet="${escapeHtml(p.id)}">${feudalLocked ? '👁 查看封地档案（不可干预）' : '🏛 税政企业 / 地方保护'}</button>
+                    ${!feudalLocked && p.id !== ctx.myPolity?.capital_planet_id && (!govInfo || govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy') ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-jump-enfeoff="${escapeHtml(p.id)}">👑 分封 / 派官</button>` : ''}
                   </div>
                 ` : ''}
               ` : ''}
-              ${canColonize ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" style="margin-top:8px;width:100%" data-cmd="colonize_planet" data-planet="${escapeHtml(p.id)}">🏛 派遣殖民团建城 (耗资 ${fmt(ctx.colonizeCost)} · 12月完工)</button>` : ''}
+              ${canColonize ? (handledBySettleDeck
+                ? '<div style="margin-top:7px;font-size:11px;color:#6ee7b7" data-stop-planet-open>↑ 请在上方「选择新星开拓体制」中一键决定直辖 / 总督 / 分封开拓</div>'
+                : `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" style="margin-top:8px;width:100%" data-cmd="colonize_planet" data-planet="${escapeHtml(p.id)}">🏛 派遣殖民团建城 (耗资 ${fmt(ctx.colonizeCost)} · 12月完工)</button>`) : ''}
               ${deps.length ? `
                 <div class="v2-col" style="margin-top:8px;gap:5px">
                   ${deps.map((d) => {
@@ -979,7 +1348,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const govRec = ctx.govPlanetsMap.get(p.id);
     const govInfo = parseGov(govRec || p.governance_mode);
     const isDirect = govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy';
-    const isFief = govInfo.mode === 'feudal_fief';
+    const feudalLocked = isPlanetFeudalLocked(govRec, govInfo);
+    const isFief = feudalLocked;
     const isGov = govInfo.mode === 'appointed_gov';
     const houseObj = isFief ? ctx.houses.find((h) => h.planet_id === p.id) : null;
     const govObj = isGov ? ctx.governors.find((g) => g.planet_id === p.id) : null;
@@ -1083,7 +1453,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         ` : ''}
 
         ${(isFief || isGov) ? `
-          <div class="v2-card" style="padding:12px 15px;border-color:${isFief ? 'rgba(168,85,247,0.45)' : 'rgba(56,189,248,0.45)'}">
+          <div class="v2-card" style="padding:12px 15px;border-color:${isFief ? 'rgba(168,85,247,0.52)' : 'rgba(56,189,248,0.45)'};display:flex;flex-direction:column;gap:10px">
             <div class="v2-between" style="flex-wrap:wrap;gap:10px">
               <div class="v2-row" style="gap:10px">
                 ${isFief && houseObj ? portraitMedallionSvg({ id: houseObj.id, houseId: houseObj.id, generation: num(houseObj.generation, 0) + 1, headName: houseObj.head_name, kind: 'noble', color: houseObj.crest_color || houseCrestColor(houseObj.id), size: 48, instanceId: `pl_${houseObj.id}` }) : ''}
@@ -1096,12 +1466,18 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 </div>
               </div>
               <div class="v2-row" style="gap:7px">
-                <select class="v2-select" data-planet-focus="${escapeHtml(p.id)}" title="下达星球发展导向诏令">
-                  ${Object.entries(DEV_FOCUS_LABELS).map(([k, lbl]) => `<option value="${k}" ${p.focus === k ? 'selected' : ''}>导向：${lbl}</option>`).join('')}
-                </select>
-                <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-planet="${escapeHtml(p.id)}" data-amount="300">💰 拨款注资 (300)</button>
+                ${isFief ? `
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-jump-tab="court">👑 前往宫廷封臣（武装削藩）</button>
+                ` : `
+                  <select class="v2-select" data-planet-focus="${escapeHtml(p.id)}" title="下达星球发展导向诏令">
+                    ${Object.entries(DEV_FOCUS_LABELS).map(([k, lbl]) => `<option value="${k}" ${p.focus === k ? 'selected' : ''}>导向：${lbl}</option>`).join('')}
+                  </select>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-planet="${escapeHtml(p.id)}" data-amount="300">💰 拨款注资 (300)</button>
+                `}
               </div>
             </div>
+            ${isFief ? renderFeudalLockBannerHtml(false) : ''}
+            ${isGov ? renderGovernorRetentionSliderHtml(p.id, govRec) : ''}
           </div>
         ` : ''}
 
@@ -1256,9 +1632,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                         <span class="v2-mono v2-good" style="font-size:11px">+${fmt(fm.last_tax_paid, 1)}</span>
                       </div>
                       <div class="v2-row" style="gap:4px">
-                        ${!isFief ? `<button type="button" class="v2-btn v2-btn-sm ${isProtected ? 'v2-btn-good' : 'v2-btn-ghost'}" data-local-policy="${escapeHtml(p.id)}" data-barrier="${num(policy.import_barrier_bp, 0)}" data-pref="${num(policy.local_preference_bp, 0)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${isProtected ? '' : escapeHtml(sec)}" title="将该行业设为本星重点减税(-5%)扶持对象">${isProtected ? '✓重点' : '设重点'}</button>` : ''}
-                        <input type="number" class="v2-input v2-mono" data-firm-sub-amt="${escapeHtml(p.id)}:${escapeHtml(sec)}" value="250" min="50" max="5000" step="50" style="width:58px" title="自定义资助金额 (Cr)">
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-firm="${escapeHtml(p.id)}" data-sector="${escapeHtml(sec)}" data-amount="250">💰 资助</button>
+                        ${isFief ? '<span class="v2-pill v2-pill-purple" style="font-size:10px">🔒 封地自主</span>' : `
+                          <button type="button" class="v2-btn v2-btn-sm ${isProtected ? 'v2-btn-good' : 'v2-btn-ghost'}" data-local-policy="${escapeHtml(p.id)}" data-barrier="${num(policy.import_barrier_bp, 0)}" data-pref="${num(policy.local_preference_bp, 0)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${isProtected ? '' : escapeHtml(sec)}" title="将该行业设为本星重点减税(-5%)扶持对象">${isProtected ? '✓重点' : '设重点'}</button>
+                          <input type="number" class="v2-input v2-mono" data-firm-sub-amt="${escapeHtml(p.id)}:${escapeHtml(sec)}" value="250" min="50" max="5000" step="50" style="width:58px" title="自定义资助金额 (Cr)">
+                          <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-firm="${escapeHtml(p.id)}" data-sector="${escapeHtml(sec)}" data-amount="250">💰 资助</button>
+                        `}
                       </div>
                     </div>
                   </div>
@@ -1294,7 +1672,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     <div class="v2-muted" style="font-size:11px;line-height:1.35">${escapeHtml(pr.summary)}</div>
                     <div class="v2-between" style="margin-top:auto;padding-top:6px">
                       <span class="v2-mono v2-gold" style="font-size:11px">💰 ${pr.cost_trade} Cr · ${pr.build_months}月</span>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-build-civic="${escapeHtml(pr.kind)}" data-planet="${escapeHtml(p.id)}" ${maxed || civicQueue.length >= 2 ? 'disabled' : ''}>${maxed ? '已满级' : '出资兴建'}</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-build-civic="${escapeHtml(pr.kind)}" data-planet="${escapeHtml(p.id)}" ${isFief || maxed || civicQueue.length >= 2 ? 'disabled' : ''}>${isFief ? '封地自主' : maxed ? '已满级' : '出资兴建'}</button>
                     </div>
                   </div>
                 `;
@@ -1346,7 +1724,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                   return `
                     <div class="v2-between" style="font-size:12px;padding:5px 8px;border-radius:6px;background:rgba(212,168,79,0.06)">
                       <span>⛏ <b>${escapeHtml(resLabel(dep.resource_id))}</b> · 品位 ${(num(dep.richness_bp, 10000) / 10000).toFixed(2)}x · 储量 ${fmt(dep.remaining_reserve)}</span>
-                      ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许开采</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">竞标中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}">发包采矿租约</button>`}
+                      ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许开采</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">竞标中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}" ${isFief ? 'disabled' : ''}>${isFief ? '封地自主' : '发包采矿租约'}</button>`}
                     </div>
                   `;
                 }).join('')}
@@ -1428,13 +1806,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 return `
                   <div class="v2-row" style="gap:8px;flex-wrap:wrap;font-size:11px;padding:7px 10px;border-radius:8px;background:rgba(0,0,0,0.2)">
                     <span class="v2-muted">旧版储运配额:</span>
-                    <select class="v2-select" data-route-depot="${escapeHtml(p.id)}" style="width:auto">
+                    <select class="v2-select" data-route-depot="${escapeHtml(p.id)}" style="width:auto" ${isFief ? 'disabled' : ''}>
                       ${ctx.ownedSystems.map((s) => `<option value="${escapeHtml(s.id)}" ${(d.depot_system_id || p.system_id) === s.id ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('')}
                     </select>
-                    <label>储备 ${Math.round(num(d.store_depot_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.store_depot_bp) / 100)}" data-route-slider="store" data-planet="${escapeHtml(p.id)}" style="width:70px"></label>
-                    <label>内销 ${Math.round(num(d.sell_domestic_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.sell_domestic_bp) / 100)}" data-route-slider="domestic" data-planet="${escapeHtml(p.id)}" style="width:70px"></label>
+                    <label>储备 ${Math.round(num(d.store_depot_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.store_depot_bp) / 100)}" data-route-slider="store" data-planet="${escapeHtml(p.id)}" style="width:70px" ${isFief ? 'disabled' : ''}></label>
+                    <label>内销 ${Math.round(num(d.sell_domestic_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.sell_domestic_bp) / 100)}" data-route-slider="domestic" data-planet="${escapeHtml(p.id)}" style="width:70px" ${isFief ? 'disabled' : ''}></label>
                     <span class="v2-mono v2-muted">外贸 ${Math.round(num(d.export_intl_bp) / 100)}%</span>
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-apply-routing="${escapeHtml(p.id)}">保存储运配额</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-apply-routing="${escapeHtml(p.id)}" ${isFief ? 'disabled' : ''}>保存储运配额</button>
                   </div>
                 `;
               })()}
@@ -1612,13 +1990,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                       <div class="v2-bar v2-bar-lg"><div class="v2-bar-fill ${loyPct >= 55 ? 'is-good' : loyPct >= 35 ? 'is-warn' : 'is-danger'}" style="width:${loyPct}%"></div></div>
                     </div>
                     ${h.ai_note ? `<div style="font-size:11.5px;color:#e9d5ff;padding:5px 8px;border-radius:6px;background:rgba(168,85,247,0.12)">${escapeHtml(h.ai_note)}</div>` : ''}
+                    ${renderFeudalLockBannerHtml(true)}
                     <div class="v2-between" style="padding-top:6px;border-top:1px solid rgba(212,168,79,0.18)">
                       <div class="v2-row">
                         <input type="number" class="v2-input v2-mono" data-appease-gift="${escapeHtml(h.id)}" value="300" min="10" step="any" style="width:74px" title="赐金">
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-action="appease-house" data-house="${escapeHtml(h.id)}">💰 赐金</button>
                         <button type="button" class="v2-btn v2-btn-sm" data-inspect-planet="${escapeHtml(h.planet_id)}">🏛 巡视</button>
                       </div>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-action="revoke-house" data-house="${escapeHtml(h.id)}">⚔ 削藩</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-action="revoke-house" data-house="${escapeHtml(h.id)}" title="削藩将引发贵族私军抵抗，须派皇家舰队军事攻克该星系方可收回直辖">⚔ 武装削藩</button>
                     </div>
                   </div>
                 `;
@@ -1626,6 +2005,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
               ${ctx.governors.map((g) => {
                 const pName = ctx.planetsMap.get(g.planet_id)?.name || g.planet_id;
+                const gRec = ctx.govPlanetsMap.get(g.planet_id);
                 const proven = num(g.proven_illicit, 0);
                 const evidencePct = Math.min(100, Math.round((proven / 300) * 100));
                 const revealedSkim = g.audited_last_month_skim != null || g.audited_estate_balance != null;
@@ -1642,6 +2022,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                       </div>
                     </div>
                     <div class="v2-bar"><div class="v2-bar-fill ${proven >= 150 ? 'is-danger' : 'is-warn'}" style="width:${evidencePct}%"></div></div>
+                    ${renderGovernorRetentionSliderHtml(g.planet_id, gRec, { compact: true })}
                     ${g.ai_note ? `<div style="font-size:11.5px;color:#bae6fd;padding:5px 8px;border-radius:6px;background:rgba(56,189,248,0.1)">${escapeHtml(g.ai_note)} · 辖区GDP ${fmt(g.planet_gdp, 0)}</div>` : ''}
                     ${revealedSkim ? `<div style="font-size:11px;color:#fde68a">🔍 审计密报：私产 <b class="v2-mono">${fmt(g.audited_estate_balance, 1)}</b> · 累计截留 <b class="v2-mono">${fmt(g.audited_cumulative_skim, 1)}</b></div>` : ''}
                     <div class="v2-between" style="padding-top:6px;border-top:1px solid rgba(56,189,248,0.18)">
@@ -2616,6 +2997,66 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       return;
     }
 
+    if (t.matches('[data-survey-extra-slider]')) {
+      const sysId = t.dataset.surveyExtraSlider;
+      const val = Math.max(0, Math.min(200, Math.round(num(t.value, 0))));
+      const d = surveyDrafts.get(sysId) || { budget_tier: 'standard', extra_funding: 0 };
+      d.extra_funding = val;
+      surveyDrafts.set(sysId, d);
+      const valEl = stageEl.querySelector(`[data-survey-extra-val="${CSS.escape(sysId)}"]`);
+      if (valEl) valEl.textContent = `+${val} Cr`;
+      return;
+    }
+
+    if (t.matches('[data-settle-ret-slider]')) {
+      const sysId = t.dataset.settleRetSlider;
+      const bp = Math.max(0, Math.min(6500, Math.round(num(t.value, 3500))));
+      const d = settleDrafts.get(sysId);
+      if (d) d.local_retention_bp = bp;
+      const rPct = Math.round(bp / 100);
+      const capPct = 100 - rPct;
+      const minE = num(t.dataset.minEff, 4500);
+      const maxE = num(t.dataset.maxEff, 8600);
+      const estPct = Math.round((minE + ((maxE - minE) * bp) / 6500) / 100);
+      const prevEl = stageEl.querySelector(`[data-settle-ret-preview="${CSS.escape(sysId)}"]`);
+      if (prevEl) {
+        prevEl.innerHTML = `留存 <b class="v2-cyan">${rPct}%</b> / 上缴首都 <b class="v2-gold">${capPct}%</b> · 预估税效 <b class="v2-good">${estPct}%</b>`;
+      }
+      return;
+    }
+
+    if (t.matches('[data-settle-due-slider]')) {
+      const sysId = t.dataset.settleDueSlider;
+      const bp = Math.max(2000, Math.min(5000, Math.round(num(t.value, 3500))));
+      const d = settleDrafts.get(sysId);
+      if (d) d.due_bp = bp;
+      const valEl = stageEl.querySelector(`[data-settle-due-val="${CSS.escape(sysId)}"]`);
+      if (valEl) valEl.textContent = `${Math.round(bp / 100)}%`;
+      return;
+    }
+
+    if (t.matches('[data-settle-house-name]')) {
+      const sysId = t.dataset.settleHouseName;
+      const d = settleDrafts.get(sysId);
+      if (d) d.house_name = t.value;
+      return;
+    }
+
+    if (t.matches('[data-gov-retention-slider]')) {
+      const pid = t.dataset.govRetentionSlider;
+      const bp = Math.max(0, Math.min(6500, Math.round(num(t.value, 3500))));
+      govRetentionDrafts.set(pid, bp);
+      const rPct = Math.round(bp / 100);
+      const remitPct = 100 - rPct;
+      stageEl.querySelectorAll(`[data-gov-ret-pct="${CSS.escape(pid)}"], [data-gov-ret-pct2="${CSS.escape(pid)}"]`).forEach((el) => {
+        el.textContent = `${rPct}%`;
+      });
+      stageEl.querySelectorAll(`[data-gov-remit-pct="${CSS.escape(pid)}"], [data-gov-remit-pct2="${CSS.escape(pid)}"]`).forEach((el) => {
+        el.textContent = `${remitPct}%`;
+      });
+      return;
+    }
+
     if (t.matches('[data-crew-slider]')) {
       const sid = t.dataset.crewSlider;
       const v = Math.round(num(t.value, 0));
@@ -2633,7 +3074,32 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
   stageEl.addEventListener('change', (ev) => {
     const t = ev.target;
-    if (t.matches('[data-route-depot]')) {
+    if (t.matches('[data-gov-retention-slider]')) {
+      const pid = t.dataset.govRetentionSlider;
+      const bp = Math.max(0, Math.min(6500, Math.round(num(t.value, 3500))));
+      govRetentionDrafts.delete(pid);
+      sendCmd?.({
+        type: 'set_governor_retention',
+        planet_id: pid,
+        local_retention_bp: bp,
+      });
+    } else if (t.matches('[data-survey-extra-slider]')) {
+      const sysId = t.dataset.surveyExtraSlider;
+      const val = Math.max(0, Math.min(200, Math.round(num(t.value, 0))));
+      const d = surveyDrafts.get(sysId) || { budget_tier: 'standard', extra_funding: 0 };
+      d.extra_funding = val;
+      surveyDrafts.set(sysId, d);
+      renderCurrentTab(true);
+    } else if (t.matches('[data-settle-cand]')) {
+      const d = settleDrafts.get(t.dataset.settleCand);
+      if (d) d.candidate_id = t.value;
+    } else if (t.matches('[data-settle-house-select]')) {
+      const d = settleDrafts.get(t.dataset.settleHouseSelect);
+      if (d) {
+        d.house_choice = t.value;
+        renderCurrentTab(true);
+      }
+    } else if (t.matches('[data-route-depot]')) {
       const pid = t.dataset.routeDepot;
       const draft = routingDrafts.get(pid) || { depot_system_id: '', store_depot_bp: 2000, sell_domestic_bp: 6000, export_intl_bp: 2000 };
       draft.depot_system_id = t.value;
@@ -2665,10 +3131,69 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
   stageEl.addEventListener('click', (ev) => {
     const btn = ev.target.closest('button');
     const card = ev.target.closest('[data-open-map-planet]');
-    if (card && (!btn || btn.hasAttribute('data-map-planet-action'))) {
+    const interactive = ev.target.closest('button, input, select, textarea, label, [data-stop-planet-open]');
+    if (card && (!interactive || (btn && btn.hasAttribute('data-map-planet-action')))) {
       return openMapPlanet(card.dataset.openMapPlanet);
     }
     if (!btn) return;
+
+    if (btn.dataset.surveyTier) {
+      const sysId = btn.dataset.sys;
+      const d = surveyDrafts.get(sysId) || { budget_tier: 'standard', extra_funding: 0 };
+      d.budget_tier = btn.dataset.surveyTier;
+      surveyDrafts.set(sysId, d);
+      renderCurrentTab(true);
+      return;
+    }
+    if (btn.dataset.settleTab) {
+      const sysId = btn.dataset.sys;
+      const ctxNow = normalizeLordView(lastView || getView?.());
+      const sysObj = ctxNow.systemsMap.get(sysId);
+      if (sysObj) {
+        const d = getSettleDraft(sysObj, sysObj.settle_quote, ctxNow);
+        d.mode = btn.dataset.settleTab;
+        renderCurrentTab(true);
+      }
+      return;
+    }
+    if (btn.dataset.settleSubmit) {
+      const sysId = btn.dataset.settleSubmit;
+      const mode = btn.dataset.settleMode || 'direct_rule';
+      const ctxNow = normalizeLordView(lastView || getView?.());
+      const sysObj = ctxNow.systemsMap.get(sysId);
+      const q = sysObj?.settle_quote;
+      if (!sysObj || !q) return;
+      const d = getSettleDraft(sysObj, q, ctxNow);
+      const payload = {
+        type: 'settle_system',
+        system_id: sysId,
+        mode,
+        planet_id: q.target_planet_id || null,
+      };
+      if (mode === 'appointed_gov') {
+        const candId = d.candidate_id || ctxNow.candidates[0]?.id || null;
+        if (!candId) return;
+        payload.candidate_id = candId;
+        payload.local_retention_bp = Math.max(0, Math.min(6500, Math.round(num(d.local_retention_bp, 3500))));
+      } else if (mode === 'feudal_fief') {
+        const enfeoffedIds = new Set(ctxNow.houses.map((h) => h.id));
+        const unlandedNobles = ctxNow.nobles.filter((n) => !enfeoffedIds.has(n.id));
+        if (d.house_choice && d.house_choice !== '__custom__') {
+          const chosen = unlandedNobles.find((n) => n.id === d.house_choice);
+          if (chosen) {
+            payload.house_id = chosen.id;
+            payload.house_name = chosen.name;
+          }
+        }
+        if (!payload.house_id) {
+          payload.house_id = null;
+          payload.house_name = String(d.house_name || `${q.target_planet_name || sysObj.name}氏族`).trim() || `${q.target_planet_name || sysObj.name}氏族`;
+        }
+        payload.due_bp = Math.max(2000, Math.min(5000, Math.round(num(d.due_bp, 3500))));
+      }
+      sendCmd?.(payload);
+      return;
+    }
 
     if (btn.dataset.toggleHelp) {
       const tid = btn.dataset.toggleHelp;
@@ -2908,10 +3433,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       if (lastView) renderMapLegend(normalizeLordView(lastView));
       return;
     }
-    if (btn.dataset.mapAction === 'toggle-res') {
-      showMapResources = !showMapResources;
-      btn.classList.toggle('v2-btn-primary', showMapResources);
-      mapCtrl?.setShowResources(showMapResources);
+    if (btn.dataset.chipMode) {
+      const clicked = btn.dataset.chipMode;
+      mapChipMode = mapChipMode === clicked ? 'none' : clicked;
+      stageEl.querySelectorAll('[data-chip-mode]').forEach((b) =>
+        b.classList.toggle('is-active', b.dataset.chipMode === mapChipMode),
+      );
+      mapCtrl?.setChipMode(mapChipMode);
+      if (lastView) renderMapLegend(normalizeLordView(lastView));
       return;
     }
     if (btn.dataset.mapAction === 'zoom-in') { mapCtrl?.zoomBy(1.25); return; }
@@ -2922,7 +3451,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     if (btn.dataset.openNobleRoll !== undefined) { onOpenNobleRoll?.(btn.dataset.openNobleRoll || null); return; }
 
     if (btn.dataset.cmd === 'survey_system') {
-      sendCmd?.({ type: 'survey_system', system_id: btn.dataset.sys });
+      const sysId = btn.dataset.sys;
+      const d = surveyDrafts.get(sysId) || { budget_tier: 'standard', extra_funding: 0 };
+      sendCmd?.({
+        type: 'survey_system',
+        system_id: sysId,
+        budget_tier: d.budget_tier || 'standard',
+        extra_funding: Math.max(0, Math.round(num(d.extra_funding, 0))),
+      });
       return;
     }
     if (btn.dataset.cmd === 'claim_system') {

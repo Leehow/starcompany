@@ -636,16 +636,24 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       const myFleetsCount = Array.isArray(v.military?.fleets)
         ? v.military.fleets.filter((f) => !myPol.id || f.owner_polity === myPol.id).length
         : (myPol.fleets ? Object.keys(myPol.fleets).length : 0);
+      const myWarshipCount = num(myPol.warship_count, 0);
+      const myPopPersons = num(myPol.total_population, 0) * 10;
+      const myMilitaryPersons = myPol.total_military_persons != null
+        ? num(myPol.total_military_persons, 0)
+        : (Array.isArray(v.military?.pop_pools)
+            ? v.military.pop_pools.reduce((s, p) => s + num(p.naval_reserve_persons) + num(p.assigned_ship_persons) + num(p.training_persons), 0)
+            : 0);
       const monthlyRev = num(v.fiscal?.last_monthly_tax_revenue ?? myPol.last_monthly_tax_revenue) + num(v.fiscal?.last_monthly_tariff_revenue ?? myPol.last_monthly_tariff_revenue);
       const domUsed = num(myPol.direct_domain_used, 1);
       const domLimit = num(myPol.direct_domain_limit, 1);
       const overDom = num(myPol.over_domain, 0);
       kpisHtml = `
         <div class="v2-kpi-chip"><span>皇家国库</span><strong class="v2-gold">${fmt(treasury, 1)}</strong></div>
+        <div class="v2-kpi-chip" title="帝国每月净税入（含城市消费税、企业税、封臣贡赋与关税）"><span>月税收</span><strong class="v2-good">+${fmt(monthlyRev, 1)}</strong></div>
+        <div class="v2-kpi-chip" title="帝国总人口（实控 ${mySysCount} 星系）"><span>帝国人口</span><strong style="color:#86efac">${fmt(myPopPersons, 0)}</strong></div>
+        <div class="v2-kpi-chip" title="现役舰员 + 预备役 + 在训兵员总计"><span>军队兵员</span><strong style="color:#fca5a5">${fmt(myMilitaryPersons, 0)}</strong></div>
+        <div class="v2-kpi-chip" title="皇家舰船总数与编队数量"><span>舰船 / 舰队</span><strong class="v2-cyan">${myWarshipCount} 舰 · ${myFleetsCount} 支</strong></div>
         <div class="v2-kpi-chip" title="直辖超出上限将导致非首都星球税效暴跌与行政费飙升，请分封贵族或委派总督"><span>直辖领地</span><strong class="${overDom > 0 ? 'v2-danger' : 'v2-good'}">${overDom > 0 ? '⚠ ' : ''}${domUsed}/${domLimit}</strong></div>
-        <div class="v2-kpi-chip"><span>实控疆域</span><strong>${mySysCount} 星系</strong></div>
-        <div class="v2-kpi-chip"><span>月税 + 关税</span><strong class="v2-good">+${fmt(monthlyRev, 1)}</strong></div>
-        <div class="v2-kpi-chip"><span>皇家舰队</span><strong>${myFleetsCount} 支</strong></div>
       `;
     } else {
       const corp = v.corp || v.my_corp || {};

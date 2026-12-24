@@ -348,6 +348,30 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
         }
     }
 
+    // 2b. Accept Survey Agency ship build offer if we have a free Small assembly berth!
+    if let Some(offer) = world
+        .survey_agencies
+        .get(&corp.host_polity_id)
+        .and_then(|a| a.active_ship_offer.as_ref())
+    {
+        let scale = offer.hull_class.yard_scale();
+        let free_berths = free_by_scale.get(&scale).copied().unwrap_or(0);
+        if world.clock.day <= offer.expires_day
+            && free_berths > 0
+            && budget_cash >= Milli::from_int(300)
+        {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::RespondSurveyShipOrder {
+                    offer_id: offer.id.clone(),
+                    accept: true,
+                    blueprint_id: None,
+                },
+            ));
+            *free_by_scale.entry(scale).or_insert(0) = free_berths.saturating_sub(1);
+        }
+    }
+
     // 3. Respond to active governor kickback demands (only for player corp).
     if corp.id == world.player_corp_id {
         for kb in &world.governance.active_kickbacks {
@@ -431,6 +455,7 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
                     SeatCommand::AppointGovernor {
                         planet_id: pid.clone(),
                         candidate_id: sorted_cands[cand_idx].id.clone(),
+                        local_retention_bp: None,
                     },
                 ));
                 cand_idx += 1;
@@ -967,12 +992,35 @@ fn plan_corp_month(
         }
     }
 
-    // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth and ample working capital!
-    let small_busy = corp
+    // 4b. Accept Survey Agency ship order offer if a Small assembly berth is free before filling berths with exports.
+    let mut small_busy = corp
         .shipyard_jobs
         .iter()
         .filter(|j| j.yard_scale == Some(crate::v2::types::YardScale::Small))
         .count() as u32;
+    if small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(300) {
+        if let Some(offer) = world
+            .survey_agencies
+            .get(&corp.host_polity_id)
+            .and_then(|a| a.active_ship_offer.as_ref())
+        {
+            if world.clock.day <= offer.expires_day
+                && offer.hull_class.yard_scale() == crate::v2::types::YardScale::Small
+            {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::RespondSurveyShipOrder {
+                        offer_id: offer.id.clone(),
+                        accept: true,
+                        blueprint_id: None,
+                    },
+                ));
+                small_busy += 1;
+            }
+        }
+    }
+
+    // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth and ample working capital!
     if small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200) {
         if let Some(bp) = corp
             .blueprints
@@ -1258,31 +1306,48 @@ fn plan_polity_month(
     }
 
     // 4a. Deep-space survey up to 2 adjacent unsurveyed systems per month so AI expands through fog legitimately.
-    if spendable >= Milli::from_int(50) {
-        let mut survey_targets: Vec<String> = Vec::new();
-        for sys in world.galaxy.systems.values() {
-            if sys.surveyed_by.contains(&polity.id)
-                || sys.owner_polity.as_deref() == Some(polity.id.as_str())
-            {
-                continue;
+    let survey_fee = Milli::from_int(crate::v2::survey::SURVEY_STANDARD_FEE);
+    if spendable >= survey_fee {
+        let active_survey_systems: BTreeSet<String> = world
+            .survey_agencies
+            .get(&polity.id)
+            .map(|ag| ag.orders.iter().map(|o| o.system_id.clone()).collect())
+            .unwrap_or_default();
+        let max_add = 4usize.saturating_sub(active_survey_systems.len()).min(2);
+        if max_add > 0 {
+            let mut survey_targets: Vec<String> = Vec::new();
+            for sys in world.galaxy.systems.values() {
+                if sys.surveyed_by.contains(&polity.id)
+                    || sys.owner_polity.as_deref() == Some(polity.id.as_str())
+                    || active_survey_systems.contains(&sys.id)
+                {
+                    continue;
+                }
+                let adj_known = sys.neighbors.iter().any(|nbr| {
+                    world.galaxy.systems.get(nbr).is_some_and(|ns| {
+                        ns.owner_polity.as_deref() == Some(polity.id.as_str())
+                            || ns.surveyed_by.contains(&polity.id)
+                    })
+                });
+                if adj_known {
+                    survey_targets.push(sys.id.clone());
+                }
             }
-            let adj_known = sys.neighbors.iter().any(|nbr| {
-                world.galaxy.systems.get(nbr).is_some_and(|ns| {
-                    ns.owner_polity.as_deref() == Some(polity.id.as_str())
-                        || ns.surveyed_by.contains(&polity.id)
-                })
-            });
-            if adj_known {
-                survey_targets.push(sys.id.clone());
+            survey_targets.sort();
+            for sid in survey_targets.into_iter().take(max_add) {
+                if spendable < survey_fee {
+                    break;
+                }
+                spendable = spendable.saturating_sub(survey_fee);
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SurveySystem {
+                        system_id: sid,
+                        budget_tier: Some("standard".into()),
+                        extra_funding: None,
+                    },
+                ));
             }
-        }
-        survey_targets.sort();
-        for sid in survey_targets.into_iter().take(2) {
-            if spendable < Milli::from_int(25) {
-                break;
-            }
-            spendable = spendable.saturating_sub(Milli::from_int(25));
-            cmds.push((seat.clone(), SeatCommand::SurveySystem { system_id: sid }));
         }
     }
 
@@ -1413,6 +1478,7 @@ fn plan_polity_month(
                         SeatCommand::AppointGovernor {
                             planet_id: pid.clone(),
                             candidate_id: best_cand.id.clone(),
+                            local_retention_bp: None,
                         },
                     ));
                 }
@@ -2035,6 +2101,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: 12,
             lord_tutorial: Default::default(),
+            survey_agencies: BTreeMap::new(),
         }
     }
 

@@ -3468,13 +3468,7 @@ pub fn set_local_industry_policy(
     allow_vassal_override: bool,
 ) -> Result<String, CoreError> {
     if !allow_vassal_override {
-        if let Some(rec) = world.governance.planets.get(planet_id) {
-            if matches!(rec.governance, PlanetGovernance::FeudalFief { .. }) {
-                return Err(CoreError::InvalidAction(
-                    "该星为世袭贵族封地，地方产业保护政策由封臣贵族自主制定".into(),
-                ));
-            }
-        }
+        crate::v2::planetary::assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     }
     let clean_barrier = import_barrier_bp.clamp(0, 1_500);
     let clean_pref = local_preference_bp.clamp(0, 4_500);

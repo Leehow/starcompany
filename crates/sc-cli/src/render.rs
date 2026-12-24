@@ -136,7 +136,7 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
         let lim = i(pol, "/direct_domain_limit");
         let over_flag = if used > lim { " [OVER DOMAIN LIMIT!]" } else { "" };
         out.push_str(&format!(
-            "[LORD] {} ({}) | credits={:.1} | domain={}/{}{} | systems={} | planets={} | pop={} | warships={} | city_tax={:.1}/m | corp_tax={:.1}/m | tariff={:.1}/m\n",
+            "[LORD] {} ({}) | credits={:.1} | domain={}/{}{} | systems={} | planets={} | pop={} | troops={} | warships={} | city_tax={:.1}/m | corp_tax={:.1}/m | tariff={:.1}/m\n",
             s(pol, "/name"),
             s(pol, "/id"),
             f(pol, "/treasury"),
@@ -146,6 +146,7 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
             i(pol, "/owned_system_count"),
             i(pol, "/operational_planet_count"),
             i(pol, "/total_population") * 10,
+            i(pol, "/total_military_persons"),
             i(pol, "/warship_count"),
             f(view, "/fiscal/last_city_consumption_tax"),
             f(view, "/fiscal/last_domestic_corp_tax"),
@@ -175,6 +176,39 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
 
     // Actionable alerts for Agents
     if role == "lord" {
+        if let Some(ag) = view.get("survey_agency").filter(|v| !v.is_null()) {
+            let ships_n = ag.get("ships").and_then(Value::as_array).map_or(0, Vec::len);
+            let orders = ag.get("orders").and_then(Value::as_array);
+            let orders_n = orders.map_or(0, Vec::len);
+            out.push_str(&format!(
+                "[SURVEY AGENCY] {} | cash={:.1} | ships={} | skill={} | completed={} | active_orders={} | pending_yard={}\n",
+                s(ag, "/name"),
+                f(ag, "/cash"),
+                ships_n,
+                fmt_bp(i(ag, "/crew_skill_bp")),
+                i(ag, "/completed_surveys"),
+                orders_n,
+                i(ag, "/pending_shipyard_orders"),
+            ));
+            if let Some(ords) = orders {
+                for ord in ords {
+                    out.push_str(&format!(
+                        "  survey_order {} sys={}({}) tier={} prog={} rate={}/d eta={}d ship={}{}\n",
+                        s(ord, "/id"),
+                        s(ord, "/system_id"),
+                        s(ord, "/system_name"),
+                        s(ord, "/tier"),
+                        fmt_bp(i(ord, "/progress_bp")),
+                        fmt_bp(i(ord, "/daily_rate_bp")),
+                        i(ord, "/eta_days"),
+                        ord.get("assigned_ship_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("queued"),
+                        if b(ord, "/queued") { " [QUEUED]" } else { "" },
+                    ));
+                }
+            }
+        }
         if let Some(systems) = view.pointer("/galaxy/systems").and_then(Value::as_array) {
             let surveyable: Vec<&str> = systems
                 .iter()
@@ -245,6 +279,50 @@ fn render_map(out: &mut String, view: &Value) {
         f(view, "/galaxy/claim_cost"),
         f(view, "/galaxy/colonize_cost"),
     ));
+    if let Some(ag) = view.get("survey_agency").filter(|v| !v.is_null()) {
+        let ships = ag.get("ships").and_then(Value::as_array);
+        let orders = ag.get("orders").and_then(Value::as_array);
+        out.push_str(&format!(
+            "  [SURVEY AGENCY] {} | cash={:.1} | skill={} | completed={} | ships={} | orders={}\n",
+            s(ag, "/name"),
+            f(ag, "/cash"),
+            fmt_bp(i(ag, "/crew_skill_bp")),
+            i(ag, "/completed_surveys"),
+            ships.map_or(0, Vec::len),
+            orders.map_or(0, Vec::len),
+        ));
+        if let Some(sh_arr) = ships {
+            for sh in sh_arr {
+                out.push_str(&format!(
+                    "    ship {} ({}) cap={} origin={} assigned={}\n",
+                    s(sh, "/id"),
+                    s(sh, "/name"),
+                    fmt_bp(i(sh, "/capability_bp")),
+                    s(sh, "/origin"),
+                    sh.get("assigned_system_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("idle"),
+                ));
+            }
+        }
+        if let Some(ord_arr) = orders {
+            for ord in ord_arr {
+                out.push_str(&format!(
+                    "    order {} sys={}({}) tier={} prog={} eta={}d ship={}{}\n",
+                    s(ord, "/id"),
+                    s(ord, "/system_id"),
+                    s(ord, "/system_name"),
+                    s(ord, "/tier"),
+                    fmt_bp(i(ord, "/progress_bp")),
+                    i(ord, "/eta_days"),
+                    ord.get("assigned_ship_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("queued"),
+                    if b(ord, "/queued") { " [QUEUED]" } else { "" },
+                ));
+            }
+        }
+    }
     if let Some(systems) = view.pointer("/galaxy/systems").and_then(Value::as_array) {
         for sy in systems {
             let vis = s(sy, "/visibility");
@@ -264,8 +342,57 @@ fn render_map(out: &mut String, view: &Value) {
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut imperial_parts = Vec::new();
+            if let Some(tax) = sy.get("monthly_tax").and_then(Value::as_f64) {
+                imperial_parts.push(format!("tax={tax:.1}/m"));
+            }
+            let pop = i(sy, "/total_population_persons");
+            if pop > 0 {
+                imperial_parts.push(format!("pop={pop}"));
+            }
+            if let Some(troops) = sy.get("military_persons").and_then(Value::as_i64) {
+                if troops > 0 {
+                    imperial_parts.push(format!("troops={troops}"));
+                }
+            }
+            let ships = i(sy, "/stationed_ship_count");
+            if ships > 0 {
+                imperial_parts.push(format!("ships={ships}"));
+            }
+            let imp_str = if imperial_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" imp=[{}]", imperial_parts.join(" "))
+            };
+            let ord_str = sy
+                .get("survey_order")
+                .filter(|v| !v.is_null())
+                .map(|ord| {
+                    format!(
+                        " survey=[{} {} eta={}d{}]",
+                        s(ord, "/tier"),
+                        fmt_bp(i(ord, "/progress_bp")),
+                        i(ord, "/eta_days"),
+                        if b(ord, "/queued") { " queued" } else { "" }
+                    )
+                })
+                .unwrap_or_default();
+            let settle_str = sy
+                .get("settle_quote")
+                .filter(|v| !v.is_null() && b(v, "/can_settle"))
+                .map(|sq| {
+                    format!(
+                        " settle=[direct={:.0}Cr({}) gov={}..{} feudal=0Cr({})]",
+                        f(sq, "/direct_total_cost"),
+                        fmt_bp(i(sq, "/direct_eff_bp")),
+                        fmt_bp(i(sq, "/gov_min_eff_bp")),
+                        fmt_bp(i(sq, "/gov_max_eff_bp")),
+                        fmt_bp(i(sq, "/feudal_eff_bp")),
+                    )
+                })
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  {} ({}) vis={} owner={} hops={} can_survey={} hab={} res=[{}]\n",
+                "  {} ({}) vis={} owner={} hops={} can_survey={} hab={}{}{}{} res=[{}]\n",
                 s(sy, "/id"),
                 s(sy, "/name"),
                 vis,
@@ -276,6 +403,9 @@ fn render_map(out: &mut String, view: &Value) {
                     .unwrap_or_else(|| "-".into()),
                 b(sy, "/can_survey"),
                 i(sy, "/uncolonized_habitable_count"),
+                imp_str,
+                ord_str,
+                settle_str,
                 res.join(", "),
             ));
         }
@@ -410,18 +540,28 @@ fn render_planets(out: &mut String, view: &Value) {
 
 fn render_court(out: &mut String, view: &Value) {
     out.push_str("[IMPERIAL COURT]\n");
+    let gov_planets = view.pointer("/governance/planets").and_then(Value::as_array);
     if let Some(houses) = view.pointer("/governance/houses").and_then(Value::as_array) {
         out.push_str(&format!("  Noble Houses ({}):\n", houses.len()));
         for h in houses {
+            let pid = s(h, "/planet_id");
+            let due_bp = gov_planets
+                .and_then(|arr| arr.iter().find(|pg| s(pg, "/planet_id") == pid))
+                .and_then(|pg| pg.get("due_bp").and_then(Value::as_i64))
+                .unwrap_or_else(|| i(h, "/feudal_due_bp"));
+            let stance = {
+                let st = s(h, "/stance_label");
+                if st == "-" { s(h, "/stance") } else { st }
+            };
             out.push_str(&format!(
                 "    {} ({}) gen={} loyalty={} due={} fief_gdp={:.1} stance={} ai=\"{}\"\n",
                 s(h, "/id"),
                 s(h, "/name"),
                 i(h, "/generation"),
                 fmt_bp(i(h, "/loyalty_bp")),
-                fmt_bp(i(h, "/feudal_due_bp")),
+                fmt_bp(due_bp),
                 f(h, "/fief_gdp"),
-                s(h, "/stance"),
+                stance,
                 s(h, "/ai_note"),
             ));
         }
@@ -429,13 +569,31 @@ fn render_court(out: &mut String, view: &Value) {
     if let Some(govs) = view.pointer("/governance/governors").and_then(Value::as_array) {
         out.push_str(&format!("  Governors ({}):\n", govs.len()));
         for g in govs {
+            let pid = s(g, "/planet_id");
+            let pgov = gov_planets
+                .and_then(|arr| arr.iter().find(|pg| s(pg, "/planet_id") == pid));
+            let ret_str = pgov
+                .and_then(|pg| pg.get("local_retention_bp").and_then(Value::as_i64))
+                .map(fmt_bp)
+                .unwrap_or_else(|| "-".into());
+            let eff_str = pgov
+                .and_then(|pg| pg.get("gov_eff_bp").and_then(Value::as_i64))
+                .map(fmt_bp)
+                .unwrap_or_else(|| "-".into());
+            let cap_str = pgov
+                .and_then(|pg| pg.get("gov_capital_take_bp").and_then(Value::as_i64))
+                .map(fmt_bp)
+                .unwrap_or_else(|| "-".into());
             out.push_str(&format!(
-                "    {} ({}) planet={} term_end=m{} ability={} gdp={:.1} proven_illicit={:.1} ai=\"{}\"\n",
+                "    {} ({}) planet={} term_end=m{} ability={} retention={} eff={} cap_take={} gdp={:.1} proven_illicit={:.1} ai=\"{}\"\n",
                 s(g, "/id"),
                 s(g, "/name"),
-                s(g, "/planet_id"),
+                pid,
                 i(g, "/term_end_month"),
                 fmt_bp(i(g, "/ability_bp")),
+                ret_str,
+                eff_str,
+                cap_str,
                 f(g, "/planet_gdp"),
                 f(g, "/proven_illicit"),
                 s(g, "/ai_note"),
@@ -637,6 +795,22 @@ fn render_contracts(out: &mut String, view: &Value) {
                     s(a, "/resource_id"),
                     f(a, "/min_upfront"),
                     fmt_bp(i(a, "/royalty_bp")),
+                ));
+            }
+        }
+    }
+    if let Some(sv_ords) = view.pointer("/contracts/survey_ship_orders").and_then(Value::as_array) {
+        if !sv_ords.is_empty() {
+            out.push_str(&format!("  Survey Ship Orders ({}):\n", sv_ords.len()));
+            for so in sv_ords {
+                out.push_str(&format!(
+                    "    {} agency={} hull={} min_cap={} reward={:.1} expires=d{}\n",
+                    s(so, "/id"),
+                    s(so, "/agency_name"),
+                    s(so, "/hull_class"),
+                    fmt_bp(i(so, "/min_capability_bp")),
+                    f(so, "/reward_trade"),
+                    i(so, "/expires_day"),
                 ));
             }
         }

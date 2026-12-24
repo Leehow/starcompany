@@ -39,7 +39,7 @@ pub fn trace() -> R<serde_json::Value> {
         .ok_or("no candidate")?
         .id
         .clone();
-    governance::appoint_governor(&mut governor, &id, &pid, &candidate)?;
+    governance::appoint_governor(&mut governor, &id, &pid, &candidate, None)?;
     let gov = match &governor.governance.planets[&pid].governance {
         PlanetGovernance::AppointedGov { gov_id, .. } => gov_id.clone(),
         _ => return Err("missing governor".into()),

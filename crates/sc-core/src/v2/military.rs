@@ -501,27 +501,8 @@ pub fn draft_and_train_crew(
     let planet_pop = planet.population.max(0);
     let planet_name = planet.name.clone();
 
-    // Enforce CK governance draft refusal (Revolt or Restive/Defiant/Ultimatum feudal fief).
-    if let Some(gov_rec) = world.governance.planets.get(planet_id) {
-        match &gov_rec.governance {
-            PlanetGovernance::Revolt { .. } => {
-                return Err(CoreError::InvalidAction(format!(
-                    "{planet_name} 正处于叛乱状态，无法征兵"
-                )));
-            }
-            PlanetGovernance::FeudalFief { house_id, .. } => {
-                if let Some(house) = world.governance.houses.get(house_id) {
-                    if house.stance != HouseStance::Loyal {
-                        return Err(CoreError::InvalidAction(format!(
-                            "封臣 {} 处于离心状态，拒绝配合征兵",
-                            house.name
-                        )));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    // Enforce sovereign non-interference on FeudalFief & Revolt planets (nobles manage their own armies!).
+    crate::v2::planetary::assert_lord_may_manage_planet(world, polity_id, planet_id)?;
 
     // Read pool snapshot before ledger transfer to keep failures 100% atomic.
     let (total_persons, civilian_persons, monthly_drafted) = {
@@ -1142,12 +1123,14 @@ pub fn colonize_planet(
         .map(|p| p.len().saturating_sub(1) as u32)
         .unwrap_or(1);
 
-    let cost = Milli::from_int(PLANET_COLONIZE_COST_TRADE);
+    let reclamation_cost = Milli::from_int(PLANET_COLONIZE_COST_TRADE);
+    let freight_cost = crate::v2::planetary::initial_colony_freight_cost(hops);
+    let cost = reclamation_cost + freight_cost;
     world.ledger.transfer(
         AccountId::Polity(polity_id.to_string()),
         AccountId::Households(polity_id.to_string()),
         cost,
-        format!("边疆殖民启动资金 ({planet_name})"),
+        format!("边疆殖民开垦与首批运费 ({planet_name}, {hops}跳)"),
         None,
     )?;
 
@@ -1199,7 +1182,9 @@ pub fn colonize_planet(
     };
 
     Ok(format!(
-        "已在 {planet_name} 启动殖民建设（耗资 {PLANET_COLONIZE_COST_TRADE} 贸易额，{months_note} 个月后建成运营）{colony_ship_note}"
+        "已在 {planet_name} 启动殖民建设（开垦 {PLANET_COLONIZE_COST_TRADE} + 运费 {} = {} 信用，{months_note} 个月后建成运营）{colony_ship_note}",
+        freight_cost.raw() / 1000,
+        cost.raw() / 1000
     ))
 }
 
@@ -2877,35 +2862,35 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
     }
 
+    let count_ships_for_label = |world: &WorldV2, system_id: &str, label: &str| -> usize {
+        if let Some(hid) = label.strip_prefix("rebel:") {
+            world
+                .polities
+                .values()
+                .flat_map(|p| p.fleets.values())
+                .filter(|f| f.system_id == system_id && f.owner_house.as_deref() == Some(hid))
+                .map(|f| f.ship_ids.len())
+                .sum()
+        } else {
+            world
+                .polities
+                .get(label)
+                .map(|p| {
+                    p.fleets
+                        .values()
+                        .filter(|f| f.system_id == system_id && f.owner_house.is_none())
+                        .map(|f| f.ship_ids.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+    };
+
     // Check which ActiveBattles have concluded (one or both sides eliminated/retreated).
     let mut concluded_indices: Vec<usize> = Vec::new();
     for (idx, bat) in world.battles.iter().enumerate() {
-        let count_ships_for_label = |label: &str| -> usize {
-            if let Some(hid) = label.strip_prefix("rebel:") {
-                world
-                    .polities
-                    .values()
-                    .flat_map(|p| p.fleets.values())
-                    .filter(|f| f.system_id == bat.system_id && f.owner_house.as_deref() == Some(hid))
-                    .map(|f| f.ship_ids.len())
-                    .sum()
-            } else {
-                world
-                    .polities
-                    .get(label)
-                    .map(|p| {
-                        p.fleets
-                            .values()
-                            .filter(|f| f.system_id == bat.system_id && f.owner_house.is_none())
-                            .map(|f| f.ship_ids.len())
-                            .sum()
-                    })
-                    .unwrap_or(0)
-            }
-        };
-
-        let att_left = count_ships_for_label(&bat.attacker_polity);
-        let def_left = count_ships_for_label(&bat.defender_polity);
+        let att_left = count_ships_for_label(world, &bat.system_id, &bat.attacker_polity);
+        let def_left = count_ships_for_label(world, &bat.system_id, &bat.defender_polity);
         if att_left == 0 || def_left == 0 {
             concluded_indices.push(idx);
         }
@@ -2913,24 +2898,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
 
     for idx in concluded_indices.into_iter().rev() {
         let bat = world.battles.remove(idx);
-        let att_left_any = world
-            .polities
-            .get(&bat.attacker_polity)
-            .map(|p| {
-                p.fleets
-                    .values()
-                    .any(|f| f.system_id == bat.system_id && !f.ship_ids.is_empty())
-            })
-            .unwrap_or(false);
-        let def_left_any = world
-            .polities
-            .get(&bat.defender_polity)
-            .map(|p| {
-                p.fleets
-                    .values()
-                    .any(|f| f.system_id == bat.system_id && !f.ship_ids.is_empty())
-            })
-            .unwrap_or(false);
+        let att_left_any = count_ships_for_label(world, &bat.system_id, &bat.attacker_polity) > 0;
+        let def_left_any = count_ships_for_label(world, &bat.system_id, &bat.defender_polity) > 0;
         let winner = if att_left_any && !def_left_any {
             Some(bat.attacker_polity.clone())
         } else if def_left_any && !att_left_any {
@@ -3001,7 +2970,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // -------------------------------------------------------------------------
     let system_ids: Vec<String> = world.galaxy.systems.keys().cloned().collect();
     for sid in system_ids {
-        let (owner_opt, occ_opt, sb_hp, sb_max, sys_name, width) = {
+        let (owner_opt, occ_opt, sb_hp, sb_max, sys_name, width, sys_planet_ids) = {
             let s = &world.galaxy.systems[&sid];
             (
                 s.owner_polity.clone(),
@@ -3010,13 +2979,14 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 s.starbase_max_hp,
                 s.name.clone(),
                 s.engagement_width,
+                s.planet_ids.clone(),
             )
         };
         let Some(owner_pid) = owner_opt else {
             continue;
         };
 
-        // Check if owner has any active loyal ships in system.
+        // Check if owner has any active loyal royal ships (or loyal noble house ships) in system.
         let owner_ships_present = world
             .polities
             .get(&owner_pid)
@@ -3024,6 +2994,23 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 p.fleets
                     .values()
                     .any(|f| f.system_id == sid && f.owner_house.is_none() && !f.ship_ids.is_empty())
+            })
+            .unwrap_or(false);
+        let loyal_house_ships_present = world
+            .polities
+            .get(&owner_pid)
+            .map(|p| {
+                p.fleets.values().any(|f| {
+                    f.system_id == sid
+                        && !f.ship_ids.is_empty()
+                        && f.owner_house.as_ref().is_some_and(|hid| {
+                            world
+                                .governance
+                                .houses
+                                .get(hid)
+                                .is_some_and(|h| h.stance != HouseStance::Revolting)
+                        })
+                })
             })
             .unwrap_or(false);
 
@@ -3065,8 +3052,78 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             continue;
         }
 
-        // Case B: Defender fleets cleared, hostile attacker present and not yet occupier -> siege starbase!
-        if !owner_ships_present {
+        // Case B: Revolting Noble House reconquest siege!
+        // When royal loyal fleets have eliminated all `rebel:<house_id>` ships in a revolting fief system,
+        // they siege the rebel-held fortified starbase and militarily reclaim the planet into DirectRule once HP == 0.
+        if occ_opt.is_none() && owner_ships_present && hostile_attacker.is_none() {
+            let revolt_house_opt = sys_planet_ids.iter().find_map(|pid| {
+                match world.governance.planets.get(pid).map(|r| &r.governance) {
+                    Some(PlanetGovernance::Revolt { house_id, .. }) => Some(house_id.clone()),
+                    _ => None,
+                }
+            });
+            if let Some(revolt_hid) = revolt_house_opt {
+                let rebel_label = format!("rebel:{revolt_hid}");
+                if count_ships_for_label(world, &sid, &rebel_label) == 0 {
+                    let mut royal_snaps = Vec::new();
+                    if let Some(pol) = world.polities.get(&owner_pid) {
+                        for flt in pol.fleets.values() {
+                            if flt.system_id != sid || flt.owner_house.is_some() {
+                                continue;
+                            }
+                            for ship_id in &flt.ship_ids {
+                                if let Some(ship) = world.assets.ships.get(ship_id) {
+                                    if ship.hp_milli > 0
+                                        && ship.fuel_ratio_bp > 0
+                                        && ship.crew_assigned >= ship.specs.crew_min
+                                    {
+                                        royal_snaps.push(CombatShipSnap::from_ship(
+                                            ship,
+                                            flt.id.clone(),
+                                            flt.doctrine,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !royal_snaps.is_empty() {
+                        let (phi_bp, _) = compute_theater_modifiers(&royal_snaps, width);
+                        let mut total_sb_dmg: i64 = 0;
+                        for att in &royal_snaps {
+                            let readiness_bp = compute_ship_readiness_bp(att, phi_bp, 3);
+                            let f_milli = round_div_i128(
+                                (att.firepower_milli as i128) * readiness_bp,
+                                10_000,
+                            );
+                            let pen_i = att.penetration_milli.max(1) as i128;
+                            let sb_dmg = round_div_i128(
+                                f_milli * STARBASE_HIT_BP * pen_i,
+                                10_000 * (pen_i + STARBASE_ARMOR_MILLI),
+                            ) as i64;
+                            total_sb_dmg += sb_dmg.max(0);
+                        }
+                        let next_hp = (sb_hp - total_sb_dmg).max(0);
+                        if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+                            sys.starbase_hp = next_hp;
+                        }
+                        if next_hp == 0 {
+                            match crate::v2::governance::conquer_revolting_house(
+                                world,
+                                &revolt_hid,
+                            ) {
+                                Ok(msg) => events.push(msg),
+                                Err(e) => events.push(format!("平叛接收失败 ({sys_name}): {e}")),
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Case C: Defender fleets cleared (both royal & loyal noble garrisons), hostile attacker present -> siege starbase!
+        if !owner_ships_present && !loyal_house_ships_present {
             if let Some((att_pid, att_snaps)) = hostile_attacker {
                 if occ_opt.as_deref() == Some(att_pid.as_str()) {
                     continue;
@@ -3367,6 +3424,7 @@ mod tests {
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
+            survey_agencies: Default::default(),
         }
     }
 

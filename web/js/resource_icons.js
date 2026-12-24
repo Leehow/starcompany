@@ -28,6 +28,67 @@ export const MAP_DEPOSIT_LEGEND_IDS = [
   'rare_gas',
 ];
 
+export const MAP_IMPERIAL_METRIC_IDS = [
+  'tax',
+  'pop',
+  'troops',
+  'ships',
+];
+
+export const IMPERIAL_METRIC_SPECS = {
+  // 帝国金 · 税收铸币
+  tax: {
+    short: '税收',
+    color: '#facc15',
+    textColor: '#fef08a',
+    layers: [
+      { d: 'M8 1.2 A6.8 6.8 0 1 0 8 14.8 A6.8 6.8 0 1 0 8 1.2 Z', fill: '#facc15' },
+      {
+        d: 'M8 2.5 A5.5 5.5 0 1 0 8 13.5 A5.5 5.5 0 1 0 8 2.5 Z M8 3.6 A4.4 4.4 0 1 1 8 12.4 A4.4 4.4 0 1 1 8 3.6 Z',
+        fill: '#a16207',
+        alpha: 0.58,
+        rule: 'evenodd',
+      },
+      { d: 'M3.4 5.2 C4.7 2.8 7.6 1.8 10.6 2.6 C7.8 3.1 5.1 4.4 3.4 5.2 Z', fill: '#fef9c3', alpha: 0.72 },
+      { d: 'M8 4.8 L10.7 8.0 L8 11.2 L5.3 8.0 Z', fill: '#854d0e', alpha: 0.82 },
+    ],
+  },
+  // 翠绿 · 帝国人口剪影
+  pop: {
+    short: '人口',
+    color: '#4ade80',
+    textColor: '#bbf7d0',
+    layers: [
+      { d: 'M8 1.6 A3.3 3.3 0 1 0 8 8.2 A3.3 3.3 0 1 0 8 1.6 Z', fill: '#4ade80' },
+      { d: 'M2.0 14.5 C2.2 10.4 4.6 8.8 8 8.8 C11.4 8.8 13.8 10.4 14.0 14.5 Z', fill: '#4ade80' },
+      { d: 'M8 1.6 A3.3 3.3 0 0 0 5.4 6.8 C6.4 5.2 7.2 3.2 8 1.6 Z', fill: '#bbf7d0', alpha: 0.45 },
+      { d: 'M8 8.8 C5.2 8.8 3.1 10.0 2.3 13.4 C4.2 12.0 6.1 11.4 8 11.4 Z', fill: '#bbf7d0', alpha: 0.28 },
+    ],
+  },
+  // 赤红 · 交叉军剑（军队兵员）
+  troops: {
+    short: '军队',
+    color: '#f87171',
+    textColor: '#fecaca',
+    layers: [
+      { d: 'M14.4 1.6 L12.0 2.2 L4.4 9.8 L3.2 8.6 L2.0 9.8 L3.6 11.4 L1.8 13.2 L2.8 14.2 L4.6 12.4 L6.2 14.0 L7.4 12.8 L6.2 11.6 L13.8 4.0 Z', fill: '#f87171' },
+      { d: 'M1.6 1.6 L4.0 2.2 L11.6 9.8 L12.8 8.6 L14.0 9.8 L12.4 11.4 L14.2 13.2 L13.2 14.2 L11.4 12.4 L9.8 14.0 L8.6 12.8 L9.8 11.6 L2.2 4.0 Z', fill: '#ef4444' },
+      { d: 'M14.4 1.6 L12.0 2.2 L6.0 8.2 L7.2 9.4 L13.8 4.0 Z', fill: '#fecaca', alpha: 0.5 },
+    ],
+  },
+  // 天青 · 战舰轮廓（驻防舰船）
+  ships: {
+    short: '舰船',
+    color: '#38bdf8',
+    textColor: '#bae6fd',
+    layers: [
+      { d: 'M8.0 1.0 L14.4 13.6 L10.2 11.6 L8.0 14.6 L5.8 11.6 L1.6 13.6 Z', fill: '#38bdf8' },
+      { d: 'M8.0 1.0 L8.0 14.6 L5.8 11.6 L1.6 13.6 Z', fill: '#bae6fd', alpha: 0.42 },
+      { d: 'M8.0 4.4 L9.6 9.3 L8.0 10.8 L6.4 9.3 Z', fill: '#0c4a6e', alpha: 0.68 },
+    ],
+  },
+};
+
 const FALLBACK_SPEC = {
   short: '资',
   color: '#cbd5e1',
@@ -171,6 +232,10 @@ export function getResourceSpec(resourceId) {
   return RESOURCE_ICON_SPECS[resourceId] || FALLBACK_SPEC;
 }
 
+export function getImperialMetricSpec(metricId) {
+  return IMPERIAL_METRIC_SPECS[metricId] || FALLBACK_SPEC;
+}
+
 /** Stable visual display ordering for system resource badges (pure presentation). */
 export function sortResourcesForDisplay(list, idKey = 'resource_id') {
   if (!Array.isArray(list)) return [];
@@ -184,9 +249,7 @@ export function sortResourcesForDisplay(list, idKey = 'resource_id') {
   });
 }
 
-/** Paint a crisp vector resource icon onto an HTML5 Canvas2D context at (x, y) top-left. */
-export function drawResourceIcon(ctx, resourceId, x, y, size = 11) {
-  const spec = getResourceSpec(resourceId);
+function drawLayeredSpec(ctx, spec, x, y, size) {
   const scale = size / 16;
   const baseAlpha = ctx.globalAlpha;
   ctx.save();
@@ -202,9 +265,7 @@ export function drawResourceIcon(ctx, resourceId, x, y, size = 11) {
   ctx.restore();
 }
 
-/** Render the exact same vector resource icon as inline HTML `<svg>` for legends & tooltips. */
-export function resourceIconSvg(resourceId, size = 12) {
-  const spec = getResourceSpec(resourceId);
+function renderLayeredSvg(spec, size) {
   const body = spec.layers
     .map((layer) => {
       const op = layer.alpha != null && layer.alpha < 1 ? ` fill-opacity="${layer.alpha}"` : '';
@@ -215,12 +276,42 @@ export function resourceIconSvg(resourceId, size = 12) {
   return `<svg class="v2-res-ico" viewBox="0 0 16 16" width="${size}" height="${size}" aria-hidden="true">${body}</svg>`;
 }
 
+/** Paint a crisp vector resource icon onto an HTML5 Canvas2D context at (x, y) top-left. */
+export function drawResourceIcon(ctx, resourceId, x, y, size = 11) {
+  drawLayeredSpec(ctx, getResourceSpec(resourceId), x, y, size);
+}
+
+/** Paint a crisp imperial statecraft metric icon (`tax` | `pop` | `troops` | `ships`). */
+export function drawImperialMetricIcon(ctx, metricId, x, y, size = 11) {
+  drawLayeredSpec(ctx, getImperialMetricSpec(metricId), x, y, size);
+}
+
+/** Render the exact same vector resource icon as inline HTML `<svg>` for legends & tooltips. */
+export function resourceIconSvg(resourceId, size = 12) {
+  return renderLayeredSvg(getResourceSpec(resourceId), size);
+}
+
+/** Render an imperial statecraft metric icon as inline HTML `<svg>`. */
+export function imperialMetricIconSvg(metricId, size = 12) {
+  return renderLayeredSvg(getImperialMetricSpec(metricId), size);
+}
+
 /** Render a compact inline legend strip for all star-map deposit icons. */
 export function renderMapResourceLegendHtml(ids = MAP_DEPOSIT_LEGEND_IDS) {
   return ids
     .map((id) => {
       const spec = getResourceSpec(id);
       return `<span class="v2-res-legend-item" style="color:${spec.textColor}">${resourceIconSvg(id, 12)}<span>${spec.short}</span></span>`;
+    })
+    .join('');
+}
+
+/** Render a compact inline legend strip for Space Lord imperial map icons (tax/pop/troops/ships). */
+export function renderMapImperialLegendHtml(ids = MAP_IMPERIAL_METRIC_IDS) {
+  return ids
+    .map((id) => {
+      const spec = getImperialMetricSpec(id);
+      return `<span class="v2-res-legend-item" style="color:${spec.textColor}">${imperialMetricIconSvg(id, 12)}<span>${spec.short}</span></span>`;
     })
     .join('');
 }

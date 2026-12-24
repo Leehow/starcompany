@@ -17,8 +17,11 @@
 import { govModeLabel, governorSealSvg, resLabel, starClassLabel } from './lord_art.js';
 import { drawHeraldryToCanvas, houseCrestSvg } from '../assets/planet/planet_heraldry.js';
 import {
+  drawImperialMetricIcon,
   drawResourceIcon,
+  getImperialMetricSpec,
   getResourceSpec,
+  imperialMetricIconSvg,
   resourceIconSvg,
   sortResourcesForDisplay,
 } from './resource_icons.js';
@@ -255,6 +258,16 @@ function drawGovernorSeal(ctx, cx, cy, size = 16.5, { danger = false, pulse = 0 
   ctx.restore();
 }
 
+function fmtCompactChipValue(val, isMoney = false) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n)) return '0';
+  if (n >= 1_000_000) return `${Number((n / 1_000_000).toFixed(1))}M`;
+  if (n >= 10_000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${Number((n / 1000).toFixed(1))}k`;
+  if (isMoney && n > 0 && n < 10) return Number(n.toFixed(1)).toString();
+  return String(Math.round(n));
+}
+
 function traceRoundRect(ctx, x, y, w, h, r) {
   const rad = Math.min(r, w * 0.5, h * 0.5);
   ctx.beginPath();
@@ -284,6 +297,12 @@ function isExplored(sys) {
 
 function isUnexplored(sys) {
   return sys?.visibility === 'unexplored';
+}
+
+function surveyTierLabel(tier) {
+  if (tier === 'royal_rush') return '皇家重金特快';
+  if (tier === 'expedited') return '加急勘探';
+  return '标准勘探';
 }
 
 function extractNormalized(view) {
@@ -427,7 +446,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
   let starDust = makeStarDust('starcompany_v2');
   let lastSeed = '';
   let overlay = 'polity';
-  let showResources = true;
+  let chipMode = role === 'lord' ? 'imperial' : 'resources'; // 'imperial' | 'resources' | 'none'
   let selectedId = null;
   let hoveredId = null;
   let hasFitted = false;
@@ -644,18 +663,40 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
 
     if (sys.visibility === 'sensor') {
       const owner = sys.owner_polity ? data.politiesMap.get(sys.owner_polity) : null;
-      tooltipEl.innerHTML = `
-        <div class="v2-between" style="margin-bottom:5px">
-          <strong style="font-size:13.5px;color:#93c5fd">🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
-          <span class="v2-pill v2-pill-cyan">待勘探</span>
-        </div>
-        <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
-          <div>恒星光谱：${escapeHtml(starClassLabel(sys.star_class))}</div>
-          ${owner ? `<div>边界侦测：<strong>${escapeHtml(owner.name)}</strong></div>` : ''}
-          ${sys.capital_hops != null ? `<div>距首都：<strong>${sys.capital_hops} 跳</strong></div>` : ''}
-          <div style="color:#fde68a;margin-top:3px">点击星系可发射深空勘探探测器 (${data.surveyCost} 信用) 揭开资源与行星</div>
-        </div>
-      `;
+      const so = sys.survey_order || null;
+      if (so) {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(so.progress_bp || 0) / 100)));
+        const queued = Boolean(so.queued);
+        tooltipEl.innerHTML = `
+          <div class="v2-between" style="margin-bottom:5px">
+            <strong style="font-size:13.5px;color:${queued ? '#fcd34d' : '#7dd3fc'}">🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
+            <span class="v2-pill ${queued ? 'v2-pill-warn' : 'v2-pill-cyan'}">${queued ? '⏳ 勘探排队中' : '勘探进行中'}</span>
+          </div>
+          <div class="v2-bar" style="margin:4px 0 7px">
+            <div class="v2-bar-fill" style="width:${pct}%;background:${queued ? 'linear-gradient(90deg,#d97706,#fbbf24)' : 'linear-gradient(90deg,#38bdf8,#f4d382)'}"></div>
+          </div>
+          <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
+            <div>勘探进度：<strong class="v2-mono" style="color:${queued ? '#fcd34d' : '#7dd3fc'}">${pct}%</strong> · 档位：<strong>${escapeHtml(surveyTierLabel(so.tier))}</strong></div>
+            <div>执勤船只：<strong>${escapeHtml(so.assigned_ship_name || (queued ? '等待空闲探测船' : '星海探测艇'))}</strong></div>
+            <div>预计剩余：<strong class="v2-mono" style="color:#fde68a">${queued ? '排队调度中' : so.eta_days != null ? `${so.eta_days} 日` : '测算中'}</strong></div>
+            <div>恒星光谱：${escapeHtml(starClassLabel(sys.star_class))}${sys.capital_hops != null ? ` · 距首都 <strong>${sys.capital_hops} 跳</strong>` : ''}</div>
+            ${owner ? `<div>边界侦测：<strong>${escapeHtml(owner.name)}</strong></div>` : ''}
+          </div>
+        `;
+      } else {
+        tooltipEl.innerHTML = `
+          <div class="v2-between" style="margin-bottom:5px">
+            <strong style="font-size:13.5px;color:#93c5fd">🔭 ${escapeHtml(sys.name || '未探明星域')}</strong>
+            <span class="v2-pill v2-pill-cyan">待勘探</span>
+          </div>
+          <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
+            <div>恒星光谱：${escapeHtml(starClassLabel(sys.star_class))}</div>
+            ${owner ? `<div>边界侦测：<strong>${escapeHtml(owner.name)}</strong></div>` : ''}
+            ${sys.capital_hops != null ? `<div>距首都：<strong>${sys.capital_hops} 跳</strong></div>` : ''}
+            <div style="color:#fde68a;margin-top:3px">点击星系委托星海勘探公司探索</div>
+          </div>
+        `;
+      }
     } else {
       const owner = sys.owner_polity ? data.politiesMap.get(sys.owner_polity) : null;
       const occ = sys.occupied_by ? data.politiesMap.get(sys.occupied_by) : null;
@@ -694,6 +735,28 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
           }).join('')}</div>`
         : '';
 
+      const impPills = [];
+      if (sys.monthly_tax != null) {
+        const st = getImperialMetricSpec('tax');
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('tax', 12)}<span>税收 ${Number(sys.monthly_tax).toFixed(1)}/月</span></span>`);
+      }
+      if (Number(sys.total_population_persons || 0) > 0) {
+        const st = getImperialMetricSpec('pop');
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('pop', 12)}<span>人口 ${fmtCompactChipValue(sys.total_population_persons)}</span></span>`);
+      }
+      if (sys.military_persons != null) {
+        const st = getImperialMetricSpec('troops');
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('troops', 12)}<span>军队 ${fmtCompactChipValue(sys.military_persons)}</span></span>`);
+      }
+      const shipCnt = Number(sys.stationed_ship_count ?? sysFleets.reduce((s, f) => s + (f.ship_ids?.length || 0), 0));
+      if (shipCnt > 0 || (role === 'lord' && sys.owner_polity === data.playerPolityId)) {
+        const st = getImperialMetricSpec('ships');
+        impPills.push(`<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.62)};color:${st.textColor}">${imperialMetricIconSvg('ships', 12)}<span>舰船 ${shipCnt} 艘</span></span>`);
+      }
+      const impHtml = impPills.length
+        ? `<div class="v2-row" style="margin-top:5px;gap:4px">${impPills.join('')}</div>`
+        : '';
+
       tooltipEl.innerHTML = `
         <div class="v2-between" style="margin-bottom:5px">
           <strong style="font-size:13.5px;color:${role === 'lord' ? '#f6dc9b' : '#7dd3fc'}">${escapeHtml(sys.name || sys.id)}</strong>
@@ -704,18 +767,20 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
           ${hop != null ? `<div>距首都：<strong>${hop} 跳</strong>${effPct != null ? ` · 直辖效率 ${effPct}%` : ''}</div>` : ''}
           ${govModes.length ? `<div>治理：<strong>${govModes.map(govModeLabel).join(' / ')}</strong></div>` : ''}
           <div>行星：${planets.length} 颗 (宜居 ${sys.habitable_planet_count ?? 0} 颗)${sys.owner_polity ? ` · 星堡 <span class="v2-mono">${Math.round((sys.starbase_hp ?? 0) / 1000)}/${Math.round((sys.starbase_max_hp ?? 0) / 1000)}</span>` : ''}</div>
-          ${sysFleets.length ? `<div>在场舰队：<strong>${sysFleets.length} 支</strong> (${sysFleets.reduce((s, f) => s + (f.ship_ids?.length || 0), 0)} 艘)</div>` : ''}
+          ${sysFleets.length ? `<div>在场舰队：<strong>${sysFleets.length} 支</strong> (${shipCnt} 艘)</div>` : ''}
         </div>
         ${govBadgesHtml}
-        ${resHtml}
+        ${role === 'lord' ? `${impHtml}${resHtml}` : `${resHtml}${impHtml}`}
         ${tags.length ? `<div class="v2-row" style="margin-top:6px;gap:4px">${tags.join('')}</div>` : ''}
       `;
     }
 
     tooltipEl.style.display = 'block';
     const pad = 14;
-    const left = sx + pad + 260 > viewW ? Math.max(8, sx - 270) : sx + pad;
-    const top = sy + pad + 170 > viewH ? Math.max(8, sy - 160) : sy + pad;
+    const tipW = tooltipEl.offsetWidth || 260;
+    const tipH = tooltipEl.offsetHeight || 220;
+    const left = sx + pad + tipW > viewW ? Math.max(8, sx - tipW - pad) : sx + pad;
+    const top = sy + pad + tipH > viewH ? Math.max(8, sy - tipH - pad) : sy + pad;
     tooltipEl.style.left = `${left}px`;
     tooltipEl.style.top = `${top}px`;
   }
@@ -1159,25 +1224,103 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       // 2) Frontier Sensor Star (1 hop away from explored space, unsurveyed -> clickable `?` beacon!)
       if (sys.visibility === 'sensor') {
         const r = Math.max(6.5, Math.min(11, 8.2 * Math.sqrt(cam.scale * 11)));
-        obstacles.push({ x1: sx - r - 8, y1: sy - r - 8, x2: sx + r + 8, y2: sy + r + 8 });
+        const so = sys.survey_order || null;
+        const ringR = r + 5.2;
+        const padObs = so ? ringR + 7 : r + 8;
+        obstacles.push({ x1: sx - padObs, y1: sy - padObs, x2: sx + padObs, y2: sy + padObs });
 
-        ctx.strokeStyle = `rgba(125, 211, 252, ${0.42 + 0.35 * pulse})`;
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (so) {
+          const frac = Math.max(0, Math.min(1, Number(so.progress_bp || 0) / 10000));
+          const queued = Boolean(so.queued);
+
+          // Base circular progress track
+          ctx.strokeStyle = queued ? 'rgba(245, 158, 11, 0.28)' : 'rgba(56, 189, 248, 0.24)';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(sx, sy, ringR, 0, Math.PI * 2);
+          ctx.stroke();
+
+          // Animated cyan-gold circular progress arc
+          if (!queued || frac > 0) {
+            const arcGrad = ctx.createLinearGradient(sx - ringR, sy - ringR, sx + ringR, sy + ringR);
+            arcGrad.addColorStop(0, '#38bdf8');
+            arcGrad.addColorStop(0.55, '#7dd3fc');
+            arcGrad.addColorStop(1, '#f4d382');
+            ctx.strokeStyle = arcGrad;
+            ctx.lineWidth = 2.9;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.arc(sx, sy, ringR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.05, frac));
+            ctx.stroke();
+            ctx.lineCap = 'butt';
+          }
+
+          if (!queued) {
+            // Orbiting radar sweep arc + pulsing survey probe dot
+            const orbR = ringR + 4.2;
+            const orbAng = animPhase * 0.055;
+            ctx.strokeStyle = `rgba(56, 189, 248, ${0.26 + 0.24 * pulse})`;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(sx, sy, orbR, orbAng - 0.75, orbAng);
+            ctx.stroke();
+
+            const px = sx + Math.cos(orbAng) * orbR;
+            const py = sy + Math.sin(orbAng) * orbR;
+            ctx.fillStyle = `rgba(56, 189, 248, ${0.32 + 0.36 * pulse})`;
+            ctx.beginPath();
+            ctx.arc(px, py, 4.3 + pulse * 1.6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#fef08a';
+            ctx.beginPath();
+            ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            // Amber dashed clock ring + miniature clock marker when queued
+            const clkR = ringR + 3.8;
+            ctx.strokeStyle = `rgba(245, 158, 11, ${0.52 + 0.36 * pulse})`;
+            ctx.lineWidth = 1.7;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.arc(sx, sy, clkR, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            const cx = sx + clkR * 0.72;
+            const cy = sy - clkR * 0.72;
+            ctx.fillStyle = '#1e1307';
+            ctx.strokeStyle = '#fbbf24';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4.4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(cx, cy);
+            ctx.lineTo(cx, cy - 2.3);
+            ctx.moveTo(cx, cy);
+            ctx.lineTo(cx + 2.0, cy + 0.9);
+            ctx.stroke();
+          }
+        } else {
+          ctx.strokeStyle = `rgba(125, 211, 252, ${0.42 + 0.35 * pulse})`;
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
         ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
         ctx.beginPath();
         ctx.arc(sx, sy, r, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = sys.id === selectedId ? '#f6dc9b' : 'rgba(147, 197, 253, 0.72)';
-        ctx.lineWidth = sys.id === selectedId ? 2.2 : 1.3;
+        ctx.strokeStyle = sys.id === selectedId ? '#f6dc9b' : so ? (so.queued ? '#fbbf24' : '#7dd3fc') : 'rgba(147, 197, 253, 0.72)';
+        ctx.lineWidth = sys.id === selectedId ? 2.2 : 1.4;
         ctx.stroke();
 
-        ctx.fillStyle = '#bae6fd';
+        ctx.fillStyle = so ? (so.queued ? '#fde68a' : '#e0f2fe') : '#bae6fd';
         ctx.font = `700 ${Math.round(r * 1.25)}px ui-monospace, monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -1187,7 +1330,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
           ctx.strokeStyle = sys.id === selectedId ? '#f6dc9b' : 'rgba(255,255,255,0.65)';
           ctx.lineWidth = 1.8;
           ctx.beginPath();
-          ctx.arc(sx, sy, r + 9, 0, Math.PI * 2);
+          ctx.arc(sx, sy, (so ? ringR + 7 : r + 9), 0, Math.PI * 2);
           ctx.stroke();
         }
         continue;
@@ -1478,8 +1621,9 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         const [sx, sy] = worldToScreen(sys.x, sys.y);
         const vis = STAR_VISUALS[sys.star_class] || STAR_VISUALS.G;
         const r = Math.max(5.0, Math.min(12.0, vis.r * Math.sqrt(cam.scale * 11)));
-        const halfW = isExplored(sys) && showResources ? 68 : 38;
-        const botH = isExplored(sys) && showResources ? 38 : 18;
+        const showChipRow = chipMode !== 'none';
+        const halfW = isExplored(sys) && showChipRow ? 74 : sys.survey_order ? 50 : 38;
+        const botH = isExplored(sys) && showChipRow ? 38 : sys.survey_order ? 34 : 18;
         bannerObstacles.push({ x1: sx - halfW, y1: sy - r - 4, x2: sx + halfW, y2: sy + r + botH });
       }
 
@@ -1536,6 +1680,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         const score = (s) => {
           if (s.id === selectedId || s.id === hoveredId) return 0;
           if (s.id === data.capitalSysId) return 1;
+          if (s.survey_order) return 2;
           if (s.owner_polity === data.playerPolityId) return 2;
           if (isExplored(s) && s.uncolonized_habitable_count > 0) return 3;
           if (isExplored(s)) return 4;
@@ -1549,20 +1694,70 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       if (sx < -40 || sx > viewW + 40 || sy < -30 || sy > viewH + 30) continue;
 
       const isFocus = sys.id === selectedId || sys.id === hoveredId || sys.id === data.capitalSysId;
-      if (!isFocus && cam.scale < 0.048) continue;
+      const isSurveying = Boolean(sys.survey_order);
+      if (!isFocus && !isSurveying && cam.scale < 0.048) continue;
 
       const vis = STAR_VISUALS[sys.star_class] || STAR_VISUALS.G;
       const r = Math.max(5.0, Math.min(12.0, vis.r * Math.sqrt(cam.scale * 11)));
       const isSensor = sys.visibility === 'sensor';
       const name = isSensor ? (sys.owner_polity ? sys.name : '待勘探') : (sys.name || sys.id);
 
-      // Build compact icon+number resource chip descriptors from Rust `sys.resource_summary` (ZERO JS calculation!)
+      // Build compact icon+number chips directly from authoritative Rust SeatView fields (ZERO JS calculation!)
       const resChips = [];
-      if (showResources && isExplored(sys) && Array.isArray(sys.resource_summary)) {
+      if (chipMode === 'imperial' && isExplored(sys)) {
+        if (sys.monthly_tax != null) {
+          const st = getImperialMetricSpec('tax');
+          resChips.push({
+            drawKind: 'imperial',
+            key: 'tax',
+            valueText: fmtCompactChipValue(sys.monthly_tax, true),
+            color: st.color,
+            textColor: st.textColor,
+            rich: false,
+          });
+        }
+        const popPersons = Number(sys.total_population_persons || 0);
+        if (popPersons > 0) {
+          const st = getImperialMetricSpec('pop');
+          resChips.push({
+            drawKind: 'imperial',
+            key: 'pop',
+            valueText: fmtCompactChipValue(popPersons, false),
+            color: st.color,
+            textColor: st.textColor,
+            rich: false,
+          });
+        }
+        const milPersons = sys.military_persons != null ? Number(sys.military_persons) : 0;
+        if (milPersons > 0) {
+          const st = getImperialMetricSpec('troops');
+          resChips.push({
+            drawKind: 'imperial',
+            key: 'troops',
+            valueText: fmtCompactChipValue(milPersons, false),
+            color: st.color,
+            textColor: st.textColor,
+            rich: false,
+          });
+        }
+        const shipCount = Number(sys.stationed_ship_count || 0);
+        if (shipCount > 0) {
+          const st = getImperialMetricSpec('ships');
+          resChips.push({
+            drawKind: 'imperial',
+            key: 'ships',
+            valueText: fmtCompactChipValue(shipCount, false),
+            color: st.color,
+            textColor: st.textColor,
+            rich: false,
+          });
+        }
+      } else if (chipMode === 'resources' && isExplored(sys) && Array.isArray(sys.resource_summary)) {
         for (const rm of sortResourcesForDisplay(sys.resource_summary).slice(0, 4)) {
           const st = getResourceSpec(rm.resource_id);
           resChips.push({
-            resourceId: rm.resource_id,
+            drawKind: 'resource',
+            key: rm.resource_id,
             valueText: String(Math.round(Number(rm.total_capacity || 0))),
             color: st.color,
             textColor: st.textColor,
@@ -1573,7 +1768,17 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
 
       let subBadge = null;
       let subColor = '#cbd5e1';
-      if (overlay === 'distance' && sys.capital_hops != null) {
+      if (isSensor && sys.survey_order) {
+        const so = sys.survey_order;
+        const pct = Math.max(0, Math.min(100, Math.round(Number(so.progress_bp || 0) / 100)));
+        if (so.queued) {
+          subBadge = '🔭 排队中';
+          subColor = '#fbbf24';
+        } else {
+          subBadge = so.eta_days != null ? `🔭 ${pct}% · ${so.eta_days}日` : `🔭 ${pct}%`;
+          subColor = '#7dd3fc';
+        }
+      } else if (overlay === 'distance' && sys.capital_hops != null) {
         const effPct = sys.direct_rule_eff_bp != null ? Math.round(sys.direct_rule_eff_bp / 100) : 100;
         subBadge = `d${sys.capital_hops} · ${effPct}%`;
         subColor = HOP_COLORS[Math.min(sys.capital_hops, HOP_COLORS.length - 1)];
@@ -1588,6 +1793,9 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       ctx.font = '600 11px "Inter", "PingFang SC", sans-serif';
       const nameW = ctx.measureText(name).width;
       const lineH = 13;
+
+      ctx.font = '700 9.5px ui-monospace, monospace';
+      const subW = subBadge ? ctx.measureText(subBadge).width + 10 : 0;
 
       // Measure resource icon+value strip width
       const chipIconSize = 10.5;
@@ -1611,10 +1819,10 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
 
       const hasResRow = resChips.length > 0 && (overlay === 'polity' || overlay === 'war' || isFocus);
       const badgeH = (subBadge ? 13 : 0) + (hasResRow ? chipH + 2 : 0);
-      const totalW = Math.max(nameW + 6, subBadge ? 56 : 0, hasResRow ? resStripW + 4 : 0);
+      const totalW = Math.max(nameW + 6, subW, hasResRow ? resStripW + 4 : 0);
       const totalH = lineH + badgeH;
 
-      const labelY = sy + r + 6;
+      const labelY = sy + (isSensor && sys.survey_order ? r + 11 : r + 6);
       const box = {
         x1: sx - totalW / 2 - 2,
         y1: labelY - 1,
@@ -1623,7 +1831,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       };
 
       let drawResRow = hasResRow;
-      if (!isFocus && collidesAny(box, placed)) {
+      if (!isFocus && !isSurveying && collidesAny(box, placed)) {
         const compactBox = { x1: sx - nameW / 2 - 2, y1: labelY - 1, x2: sx + nameW / 2 + 2, y2: labelY + lineH };
         if (collidesAny(compactBox, placed)) continue;
         subBadge = null;
@@ -1673,7 +1881,11 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
           ctx.lineWidth = ch.rich ? 1.1 : 0.8;
           ctx.stroke();
 
-          drawResourceIcon(ctx, ch.resourceId, rx + chipPadL, cursorY + (chipH - chipIconSize) / 2, chipIconSize);
+          if (ch.drawKind === 'imperial') {
+            drawImperialMetricIcon(ctx, ch.key, rx + chipPadL, cursorY + (chipH - chipIconSize) / 2, chipIconSize);
+          } else {
+            drawResourceIcon(ctx, ch.key, rx + chipPadL, cursorY + (chipH - chipIconSize) / 2, chipIconSize);
+          }
 
           ctx.fillStyle = ch.textColor;
           ctx.textAlign = 'left';
@@ -1713,7 +1925,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     if (!data) return false;
     if (data.battles.length > 0) return true;
     for (const sys of data.systemsMap.values()) {
-      if (sys.blockaded_days > 0 || sys.visibility === 'sensor') return true;
+      if (sys.blockaded_days > 0 || sys.visibility === 'sensor' || sys.survey_order) return true;
     }
     for (const terr of data.territories) {
       if ((terr.frontier_edges || []).some((e) => e.is_war_border)) return true;
@@ -1851,8 +2063,14 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         draw();
       }
     },
+    setChipMode(mode) {
+      if (['imperial', 'resources', 'none'].includes(mode)) {
+        chipMode = mode;
+        draw();
+      }
+    },
     setShowResources(flag) {
-      showResources = Boolean(flag);
+      chipMode = flag ? (role === 'lord' ? 'imperial' : 'resources') : 'none';
       draw();
     },
     getOverlay() {

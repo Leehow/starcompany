@@ -2523,3 +2523,223 @@
 @media (max-width: 980px) {
   .v2-price-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ==================== SURVEY AGENCY, 3-WAY SETTLE DECK, GOVERNOR SLIDER & FEUDAL LOCK ==================== */
+.v2-survey-agency-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 92% 8%, rgba(56, 189, 248, 0.14), transparent 54%),
+    linear-gradient(160deg, rgba(16, 22, 38, 0.94), rgba(10, 8, 18, 0.97));
+  border: 1px solid rgba(56, 189, 248, 0.36);
+}
+.v2-survey-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.v2-survey-expand-note {
+  margin-top: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+.v2-survey-active-box {
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: rgba(6, 12, 24, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+.v2-survey-tier-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.v2-survey-tier-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 7px 5px;
+  border-radius: 8px;
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  background: rgba(15, 12, 26, 0.86);
+  color: var(--v2-ink);
+  font: inherit;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+}
+.v2-survey-tier-card:hover {
+  border-color: rgba(125, 211, 252, 0.72);
+  transform: translateY(-1px);
+}
+.v2-survey-tier-card.is-active {
+  border-color: #f4d382;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.2), transparent 72%),
+    linear-gradient(160deg, rgba(36, 26, 52, 0.96), rgba(15, 13, 27, 0.98));
+  box-shadow: 0 0 0 1px rgba(244, 211, 130, 0.45), 0 4px 14px rgba(212, 168, 79, 0.2);
+}
+.v2-survey-tier-name {
+  font-size: 11px;
+  font-weight: 700;
+  color: #e0f2fe;
+  line-height: 1.25;
+}
+.v2-survey-tier-card strong {
+  font-size: 12px;
+}
+.v2-survey-tier-card small {
+  font-size: 10px;
+}
+.v2-survey-extra-row {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(212, 168, 79, 0.2);
+}
+
+/* Three-Way Settlement Expansion Decision Deck */
+.v2-settle-deck {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 90% 8%, rgba(212, 168, 79, 0.14), transparent 55%),
+    linear-gradient(160deg, rgba(28, 19, 42, 0.96), rgba(12, 9, 20, 0.98));
+  border: 1px solid rgba(212, 168, 79, 0.44);
+  box-shadow: inset 0 0 0 1px rgba(10, 7, 16, 0.7), 0 8px 22px rgba(0, 0, 0, 0.42);
+}
+.v2-settle-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.v2-settle-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 7px 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  background: rgba(14, 10, 23, 0.88);
+  color: var(--v2-ink);
+  font: inherit;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+}
+.v2-settle-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(246, 220, 155, 0.72);
+}
+.v2-settle-card-title {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: #f6efe0;
+}
+.v2-settle-card strong { font-size: 11.5px; }
+.v2-settle-card small { font-size: 9.8px; }
+.v2-settle-card.is-direct.is-active {
+  border-color: #f4d382;
+  background: linear-gradient(160deg, rgba(54, 36, 24, 0.95), rgba(18, 12, 24, 0.98));
+  box-shadow: 0 0 0 1px rgba(244, 211, 130, 0.45);
+}
+.v2-settle-card.is-gov.is-active {
+  border-color: #38bdf8;
+  background: linear-gradient(160deg, rgba(16, 36, 56, 0.95), rgba(11, 16, 28, 0.98));
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+}
+.v2-settle-card.is-feudal.is-active {
+  border-color: #c084fc;
+  background: linear-gradient(160deg, rgba(46, 20, 68, 0.95), rgba(18, 10, 28, 0.98));
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.5);
+}
+.v2-settle-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(212, 168, 79, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.v2-settle-caution {
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fecaca;
+  background: linear-gradient(90deg, rgba(153, 27, 27, 0.34), rgba(180, 83, 9, 0.24));
+  border: 1px solid rgba(248, 113, 113, 0.55);
+}
+
+/* Live Governor Tax Retention Slider Box */
+.v2-gov-slider-box {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: linear-gradient(160deg, rgba(12, 26, 44, 0.78), rgba(10, 14, 26, 0.92));
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.v2-gov-slider-box.is-compact {
+  padding: 7px 9px;
+}
+.v2-gov-slider-ends {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--v2-muted);
+}
+.v2-gov-slider-readout {
+  margin-top: 3px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(56, 189, 248, 0.24);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  font-size: 10.8px;
+  color: #dbeafe;
+}
+
+/* Imperial Wax-Seal / Purple Feudal Non-Interference Lock Banner */
+.v2-feudal-lock-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background:
+    radial-gradient(circle at 8% 50%, rgba(185, 28, 28, 0.28), transparent 45%),
+    linear-gradient(135deg, rgba(88, 28, 135, 0.36), rgba(40, 14, 48, 0.9));
+  border: 1px solid rgba(192, 132, 252, 0.56);
+  box-shadow: inset 0 0 0 1px rgba(242, 207, 126, 0.18);
+  color: #f5ebff;
+  font-size: 11.8px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.v2-feudal-lock-banner.is-compact {
+  padding: 6px 8px;
+  font-size: 10.8px;
+}
+
+@media (max-width: 480px) {
+  .v2-survey-tier-grid,
+  .v2-settle-cards {
+    grid-template-columns: 1fr;
+  }
+}

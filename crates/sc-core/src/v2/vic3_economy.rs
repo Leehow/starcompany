@@ -2649,6 +2649,7 @@ mod tests {
             charter: ImperialCharter::default(),
             governance: GovernanceBook::default(),
             contracts: ContractBook::default(),
+            survey_agencies: BTreeMap::new(),
             markets,
             battles: vec![],
             battle_reports: vec![],

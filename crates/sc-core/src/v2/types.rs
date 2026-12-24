@@ -200,6 +200,8 @@ pub enum AccountId {
     LocalAdmin(PlanetId),
     NobleHouse(HouseId),
     GovernorEstate(CharId),
+    /// Independent Imperial Survey / Exploration Agency operating account per polity.
+    SurveyAgency(PolityId),
     Escrow {
         contract_id: ContractId,
         sub: EscrowSubAccount,
@@ -1163,14 +1165,82 @@ impl Default for ImperialCharter {
 
 // ============================= CK Governance =============================
 
+pub const MAX_GOV_RETENTION_BP: u16 = 6_500;
+pub const PLANET_RECLAMATION_COST_TRADE: i64 = 350;
+pub const SURVEY_SHIP_MIN_PRICE_TRADE: i64 = 320;
+
+fn default_gov_retention_bp() -> u16 {
+    3_500
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PlanetGovernance {
     DirectRule,
     FeudalFief { house_id: HouseId, due_bp: u16 },
-    AppointedGov { gov_id: CharId, salary: Milli },
+    AppointedGov {
+        gov_id: CharId,
+        salary: Milli,
+        /// Local fiscal retention / autonomy in bp (`0..=6500`).
+        /// 0 = 100% taken to capital (collapses efficiency to DirectRule);
+        /// 6500 = max autonomy (~35% remitted to capital, efficiency approaches FeudalFief).
+        #[serde(default = "default_gov_retention_bp")]
+        local_retention_bp: u16,
+    },
     Vacancy { since_month: u32 },
     Revolt { house_id: HouseId, since_month: u32 },
+}
+
+// ============================= Survey / Exploration Agency =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurveyShip {
+    pub id: String,
+    pub name: String,
+    /// Survey vessel capability in bp (`10_000` = 1.00x base; shipyard-built vessels reach 11_000..18_000).
+    pub capability_bp: u32,
+    /// `"initial"` | `"shipyard_built"` | `"commercial"`
+    pub origin: String,
+    pub assigned_system_id: Option<SystemId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurveyOrder {
+    pub id: String,
+    pub system_id: SystemId,
+    /// `"standard"` | `"expedited"` | `"royal_rush"`
+    pub tier: String,
+    pub fee_paid: Milli,
+    /// Funding speed multiplier in bp (`10_000`..`32_000`).
+    pub funding_mult_bp: u32,
+    /// Progress `0..=10_000` (`10_000` completes survey).
+    pub progress_bp: u32,
+    pub assigned_ship_id: Option<String>,
+    pub ordered_day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurveyShipOrderOffer {
+    pub id: String,
+    pub polity_id: PolityId,
+    pub agency_name: String,
+    pub hull_class: HullClass,
+    pub min_capability_bp: u32,
+    pub reward_trade: Milli,
+    pub expires_day: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SurveyAgencyState {
+    pub polity_id: PolityId,
+    pub name: String,
+    /// Personnel skill in bp (`10_000` initial, grows +250 bp per completed survey up to 22_000).
+    pub crew_skill_bp: u32,
+    pub ships: Vec<SurveyShip>,
+    pub orders: Vec<SurveyOrder>,
+    pub completed_surveys: u32,
+    pub active_ship_offer: Option<SurveyShipOrderOffer>,
+    pub pending_shipyard_orders: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2826,13 +2896,45 @@ pub enum SeatCommand {
     SetRdSubsidy { monthly_amount: Milli },
     SetCorpTaxRate { new_tax_bp: u16 },
     EnfeoffNoble { planet_id: PlanetId, house_name: String, due_bp: u16, seed_grant: Milli },
-    AppointGovernor { planet_id: PlanetId, candidate_id: CharId },
+    AppointGovernor {
+        planet_id: PlanetId,
+        candidate_id: CharId,
+        #[serde(default)]
+        local_retention_bp: Option<u16>,
+    },
+    SetGovernorRetention {
+        planet_id: PlanetId,
+        local_retention_bp: u16,
+    },
     DismissGovernor { planet_id: PlanetId },
     AuditPlanet { planet_id: PlanetId, budget: Milli },
     PurgeGovernor { planet_id: PlanetId },
     AppeaseHouse { house_id: HouseId, gift: Milli },
     RevokeHouse { house_id: HouseId },
-    SurveySystem { system_id: SystemId },
+    SurveySystem {
+        system_id: SystemId,
+        #[serde(default)]
+        budget_tier: Option<String>,
+        #[serde(default)]
+        extra_funding: Option<Milli>,
+    },
+    SettleSystem {
+        system_id: SystemId,
+        /// `"direct_rule"` | `"appointed_gov"` | `"feudal_fief"`
+        mode: String,
+        #[serde(default)]
+        planet_id: Option<PlanetId>,
+        #[serde(default)]
+        candidate_id: Option<CharId>,
+        #[serde(default)]
+        local_retention_bp: Option<u16>,
+        #[serde(default)]
+        house_id: Option<HouseId>,
+        #[serde(default)]
+        house_name: Option<String>,
+        #[serde(default)]
+        due_bp: Option<u16>,
+    },
     ClaimSystem { system_id: SystemId },
     ColonizePlanet { planet_id: PlanetId },
     UpdateLordTutorial {
@@ -2937,6 +3039,12 @@ pub enum SeatCommand {
     },
     RespondHouseDeal {
         deal_id: String,
+        accept: bool,
+        #[serde(default)]
+        blueprint_id: Option<BlueprintId>,
+    },
+    RespondSurveyShipOrder {
+        offer_id: String,
         accept: bool,
         #[serde(default)]
         blueprint_id: Option<BlueprintId>,
@@ -3098,12 +3206,14 @@ impl SeatCommand {
             | SeatCommand::SetCorpTaxRate { .. }
             | SeatCommand::EnfeoffNoble { .. }
             | SeatCommand::AppointGovernor { .. }
+            | SeatCommand::SetGovernorRetention { .. }
             | SeatCommand::DismissGovernor { .. }
             | SeatCommand::AuditPlanet { .. }
             | SeatCommand::PurgeGovernor { .. }
             | SeatCommand::AppeaseHouse { .. }
             | SeatCommand::RevokeHouse { .. }
             | SeatCommand::SurveySystem { .. }
+            | SeatCommand::SettleSystem { .. }
             | SeatCommand::ClaimSystem { .. }
             | SeatCommand::ColonizePlanet { .. }
             | SeatCommand::UpdateLordTutorial { .. }
@@ -3132,6 +3242,7 @@ impl SeatCommand {
             | SeatCommand::UpgradeConcessionInfra { .. }
             | SeatCommand::ReplyKickback { .. }
             | SeatCommand::RespondHouseDeal { .. }
+            | SeatCommand::RespondSurveyShipOrder { .. }
             | SeatCommand::AssignRdTeams { .. }
             | SeatCommand::ExpandShipyardBay
             | SeatCommand::InvestInDomesticFirm { .. }
@@ -3193,12 +3304,14 @@ impl SeatCommand {
             SeatCommand::SetCorpTaxRate { .. } => "set_corp_tax_rate",
             SeatCommand::EnfeoffNoble { .. } => "enfeoff_noble",
             SeatCommand::AppointGovernor { .. } => "appoint_governor",
+            SeatCommand::SetGovernorRetention { .. } => "set_governor_retention",
             SeatCommand::DismissGovernor { .. } => "dismiss_governor",
             SeatCommand::AuditPlanet { .. } => "audit_planet",
             SeatCommand::PurgeGovernor { .. } => "purge_governor",
             SeatCommand::AppeaseHouse { .. } => "appease_house",
             SeatCommand::RevokeHouse { .. } => "revoke_house",
             SeatCommand::SurveySystem { .. } => "survey_system",
+            SeatCommand::SettleSystem { .. } => "settle_system",
             SeatCommand::ClaimSystem { .. } => "claim_system",
             SeatCommand::ColonizePlanet { .. } => "colonize_planet",
             SeatCommand::UpdateLordTutorial { .. } => "update_lord_tutorial",
@@ -3226,6 +3339,7 @@ impl SeatCommand {
             SeatCommand::UpgradeConcessionInfra { .. } => "upgrade_concession_infra",
             SeatCommand::ReplyKickback { .. } => "reply_kickback",
             SeatCommand::RespondHouseDeal { .. } => "respond_house_deal",
+            SeatCommand::RespondSurveyShipOrder { .. } => "respond_survey_ship_order",
             SeatCommand::AssignRdTeams { .. } => "assign_rd_teams",
             SeatCommand::ExpandShipyardBay => "expand_shipyard_bay",
             SeatCommand::InvestInDomesticFirm { .. } => "invest_in_domestic_firm",
@@ -3283,9 +3397,25 @@ impl SeatCommand {
 
         vec![
             // --- Lord: Exploration & Expansion ---
-            c("survey_system", "lord", "map", "发射深空勘探探测器揭开邻近迷雾星系",
-              vec![f("system_id", "string", true, "目标星系 ID (见 state --section map)")],
-              r#"{"type":"survey_system","system_id":"sys_1"}"#),
+            c("survey_system", "lord", "map", "向星海勘探公司下单探索邻近迷雾星系（加价可提速）",
+              vec![
+                  f("system_id", "string", true, "目标星系 ID (见 state --section map)"),
+                  f("budget_tier", "enum(standard|expedited|royal_rush)", false, "勘探加急档位 (默认 standard)"),
+                  f("extra_funding", "number", false, "额外追加探索经费 (提升速度)"),
+              ],
+              r#"{"type":"survey_system","system_id":"sys_1","budget_tier":"expedited","extra_funding":40}"#),
+            c("settle_system", "lord", "map", "探索完毕后决定星系开拓体制：直辖 / 委派总督 / 分封贵族（贵族0开垦运费自带私军，直辖与总督需付开垦+运费且可改制）",
+              vec![
+                  f("system_id", "string", true, "已探明星系 ID"),
+                  f("mode", "enum(direct_rule|appointed_gov|feudal_fief)", true, "开拓治理体制"),
+                  f("planet_id", "string", false, "目标宜居星 ID (留空默认首颗可殖民宜居星)"),
+                  f("candidate_id", "string", false, "总督候选人 ID (appointed_gov 必填)"),
+                  f("local_retention_bp", "u16(0..6500)", false, "总督地方税款留存比例基点 (0=全收首都，6500=最大自治)"),
+                  f("house_id", "string", false, "指定已有未受封家族 ID (feudal_fief 可选)"),
+                  f("house_name", "string", false, "新册封家族名 (feudal_fief 可选)"),
+                  f("due_bp", "u16(1500..6000)", false, "贵族贡税率基点 (默认 3500)"),
+              ],
+              r#"{"type":"settle_system","system_id":"sys_1","mode":"appointed_gov","candidate_id":"char_1","local_retention_bp":4000}"#),
             c("claim_system", "lord", "map", "宣称已探明无主星系主权",
               vec![f("system_id", "string", true, "已探明无主星系 ID")],
               r#"{"type":"claim_system","system_id":"sys_1"}"#),
@@ -3397,12 +3527,19 @@ impl SeatCommand {
                   f("seed_grant", "number", true, "开府启动金"),
               ],
               r#"{"type":"enfeoff_noble","planet_id":"pl_1","house_name":"铁卫氏族","due_bp":3500,"seed_grant":500}"#),
-            c("appoint_governor", "lord", "court", "向星球委派流官总督",
+            c("appoint_governor", "lord", "court", "向星球委派流官总督（可设初始地方留存比例）",
               vec![
                   f("planet_id", "string", true, "目标星球 ID"),
                   f("candidate_id", "string", true, "候选官 ID (见 state --section court)"),
+                  f("local_retention_bp", "u16(0..6500)", false, "地方税款留存比例基点 (默认 3500)"),
               ],
-              r#"{"type":"appoint_governor","planet_id":"pl_1","candidate_id":"char_1"}"#),
+              r#"{"type":"appoint_governor","planet_id":"pl_1","candidate_id":"char_1","local_retention_bp":3500}"#),
+            c("set_governor_retention", "lord", "court", "调节总督星球税收留存与上缴首都比例（全收首都则效率跌至直辖，高自治逼近贵族效率）",
+              vec![
+                  f("planet_id", "string", true, "总督治理星球 ID"),
+                  f("local_retention_bp", "u16(0..6500)", true, "地方留存比例基点 (0=全收首都，6500=最大自治)"),
+              ],
+              r#"{"type":"set_governor_retention","planet_id":"pl_1","local_retention_bp":4500}"#),
             c("dismiss_governor", "lord", "court", "罢免星球现任总督",
               vec![f("planet_id", "string", true, "星球 ID")],
               r#"{"type":"dismiss_governor","planet_id":"pl_1"}"#),
@@ -3620,6 +3757,13 @@ impl SeatCommand {
                   f("blueprint_id", "string", false, "可选指定用于履约的蓝图 ID"),
               ],
               r#"{"type":"respond_house_deal","deal_id":"hd_1","accept":true,"blueprint_id":null}"#),
+            c("respond_survey_ship_order", "corp", "contracts", "接受或拒绝星海勘探公司新探测船采购单（真实入坞建造，建成交付提升全帝国探索速度）",
+              vec![
+                  f("offer_id", "string", true, "勘探船采购单 ID"),
+                  f("accept", "bool", true, "是否接单建造"),
+                  f("blueprint_id", "string", false, "可选指定适配小型舰蓝图 ID"),
+              ],
+              r#"{"type":"respond_survey_ship_order","offer_id":"so_1","accept":true,"blueprint_id":null}"#),
             c("assign_rd_teams", "corp", "finance", "（旧课题兼容）向企业传统科研课题分配研发团队",
               vec![
                   f("project_id", "string", true, "课题 ID"),
@@ -3876,6 +4020,8 @@ pub struct WorldV2 {
     pub total_months_settled: u32,
     #[serde(default)]
     pub lord_tutorial: LordTutorialState,
+    #[serde(default)]
+    pub survey_agencies: BTreeMap<PolityId, SurveyAgencyState>,
 }
 
 #[cfg(test)]
@@ -3979,6 +4125,11 @@ mod schema_tests {
             SeatCommand::AppointGovernor {
                 planet_id: "pl_1".into(),
                 candidate_id: "char_1".into(),
+                local_retention_bp: Some(3_500),
+            },
+            SeatCommand::SetGovernorRetention {
+                planet_id: "pl_1".into(),
+                local_retention_bp: 4_500,
             },
             SeatCommand::DismissGovernor { planet_id: "pl_1".into() },
             SeatCommand::AuditPlanet {
@@ -3991,7 +4142,21 @@ mod schema_tests {
                 gift: Milli::from_int(200),
             },
             SeatCommand::RevokeHouse { house_id: "h_1".into() },
-            SeatCommand::SurveySystem { system_id: "sys_1".into() },
+            SeatCommand::SurveySystem {
+                system_id: "sys_1".into(),
+                budget_tier: Some("standard".into()),
+                extra_funding: None,
+            },
+            SeatCommand::SettleSystem {
+                system_id: "sys_1".into(),
+                mode: "direct_rule".into(),
+                planet_id: Some("pl_1".into()),
+                candidate_id: None,
+                local_retention_bp: None,
+                house_id: None,
+                house_name: None,
+                due_bp: None,
+            },
             SeatCommand::ClaimSystem { system_id: "sys_1".into() },
             SeatCommand::ColonizePlanet { planet_id: "pl_1".into() },
             SeatCommand::UpdateLordTutorial {
@@ -4089,6 +4254,11 @@ mod schema_tests {
             SeatCommand::ReplyKickback { demand_id: "kb_1".into(), reply: "refuse".into() },
             SeatCommand::RespondHouseDeal {
                 deal_id: "hd_1".into(),
+                accept: true,
+                blueprint_id: None,
+            },
+            SeatCommand::RespondSurveyShipOrder {
+                offer_id: "so_1".into(),
                 accept: true,
                 blueprint_id: None,
             },

@@ -27,6 +27,7 @@ pub mod military;
 pub mod planet_surface;
 pub mod planetary;
 pub mod projection;
+pub mod survey;
 pub mod territory_geom;
 pub mod types;
 pub mod vic3_economy;
