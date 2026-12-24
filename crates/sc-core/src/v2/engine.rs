@@ -523,6 +523,8 @@ pub fn new_world_v2(
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     for pid in &polity_ids { super::banking::init(&mut world, pid)?; }
     super::exchange::seed(&mut world)?;
+    // --- [phase2-patent-ecosystem] ---
+    crate::v2::patent_ecosystem::init_patent_ecosystem_genesis(&mut world)?;
     // --- [phase0-clock-ledger] ---
     crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(&mut world);
     crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
@@ -1764,6 +1766,71 @@ fn dispatch_command_inner(
         (seat, SeatCommand::SettleSeaTrialCalibration { pitch_id, action }) => {
             super::ship_pitch::settle_sea_trial_calibration(world, seat, pitch_id, action)
         }
+        // --- [phase2-patent-ecosystem] ---
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::SetActiveRdFrontiers {
+                frontiers,
+                monthly_budget_per_frontier,
+            },
+        ) => crate::v2::patent_ecosystem::set_active_rd_frontiers(
+            world,
+            corp_id,
+            frontiers.clone(),
+            *monthly_budget_per_frontier,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::PublishPatentListing {
+                frontier_or_patent_id,
+                license_mode,
+                upfront_fee,
+                per_hull_royalty,
+            },
+        ) => crate::v2::patent_ecosystem::publish_patent_listing(
+            world,
+            corp_id,
+            frontier_or_patent_id.clone(),
+            license_mode.clone(),
+            *upfront_fee,
+            *per_hull_royalty,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::LicenseVendorPatent {
+                vendor_id,
+                license_mode,
+            },
+        ) => crate::v2::patent_ecosystem::license_vendor_patent(
+            world,
+            corp_id,
+            vendor_id.clone(),
+            license_mode.clone(),
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::AcquireVendorEquity {
+                vendor_id,
+                target_share_bp,
+            },
+        ) => crate::v2::patent_ecosystem::acquire_vendor_equity(
+            world,
+            corp_id,
+            vendor_id.clone(),
+            *target_share_bp,
+        ),
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::ToggleVendorExportEmbargo {
+                vendor_id,
+                embargo_foreign,
+            },
+        ) => crate::v2::patent_ecosystem::toggle_vendor_export_embargo(
+            world,
+            corp_id,
+            vendor_id.clone(),
+            *embargo_foreign,
+        ),
 
         // =================== System Commands ===================
         (
@@ -2026,6 +2093,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         super::nobility::record(world);
         // --- [prototype-pitch-ai] ---
         notes.extend(super::ship_pitch::step_admiralty_modernization_month(world)?);
+        // --- [phase2-patent-ecosystem] ---
+        notes.extend(crate::v2::patent_ecosystem::settle_patent_ecosystem_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let monthly_cmds = ai::plan_month_ai(world, ai_weights);
         for (seat, cmd) in monthly_cmds {

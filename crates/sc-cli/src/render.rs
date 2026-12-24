@@ -1246,6 +1246,131 @@ fn render_corp_science(out: &mut String, view: &Value) {
             ));
         }
     }
+
+    // --- [phase2-patent-ecosystem] Multi-Frontier R&D, PatentExchange & 3-Tier Supply Flywheel ---
+    if let Some(pe) = view.get("patent_ecosystem").filter(|v| v.is_object()) {
+        let keels: Vec<&str> = pe
+            .get("unlocked_keel_materials")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "[PATENT EXCHANGE & 3-TIER SUPPLY] active_frontiers={} org_mult={}x budget_per_frontier={:.0}/m req_total={:.0}/m paid_last_m={:.0} keels=[{}] pat_royalties={:.1}/m (tot {:.1}) vendor_div={:.1}/m (tot {:.1}) anti_monopoly_levy={:.1}/m\n",
+            i(pe, "/active_count"),
+            i(pe, "/org_cost_multiplier"),
+            f(pe, "/monthly_budget_per_frontier"),
+            f(pe, "/total_monthly_required_cost"),
+            f(pe, "/last_month_paid_rd_cost"),
+            keels.join(","),
+            f(pe, "/last_month_patent_royalties_to_corp"),
+            f(pe, "/cumulative_patent_royalties_to_corp"),
+            f(pe, "/last_month_vendor_dividends_to_corp"),
+            f(pe, "/cumulative_vendor_dividends_to_corp"),
+            f(pe, "/last_month_anti_monopoly_levy"),
+        ));
+        if let Some(fs) = pe.get("frontiers").and_then(Value::as_array) {
+            out.push_str("  Frontiers (6):\n");
+            for fr in fs {
+                out.push_str(&format!(
+                    "    {:<27} ({}) active={} own=Gen.{} eff=Gen.{} gal=Gen.{} pub_pool=Gen.{} prog={}% lineages={} fallback=\"{}\" stalled={}\n",
+                    s(fr, "/id"),
+                    s(fr, "/label_zh"),
+                    b(fr, "/active"),
+                    i(fr, "/corp_own_gen"),
+                    i(fr, "/corp_effective_gen"),
+                    i(fr, "/galactic_frontier_gen"),
+                    i(fr, "/public_pool_gen"),
+                    i(fr, "/progress_pct"),
+                    i(fr, "/independent_lineage_count"),
+                    s(fr, "/domestic_fallback_name_zh"),
+                    b(fr, "/stalled_last_month"),
+                ));
+            }
+        }
+        if let Some(vs) = pe.get("vendors").and_then(Value::as_array) {
+            out.push_str(&format!("  Component Vendors ({}):\n", vs.len()));
+            for v in vs {
+                out.push_str(&format!(
+                    "    {:<19} ({}) home={} domain={} lineage={} Gen.{} eq={}bp embargo={} learn={} civ_ord={}/m div={:.1}/m quotes[1hull={:.0}, per_hull={:.0}+{:.0}, excl={:.0}, eq30%={:.0}, eq100%={:.0}]\n",
+                    s(v, "/id"),
+                    s(v, "/name"),
+                    s(v, "/home_polity_id"),
+                    s(v, "/primary_frontier"),
+                    s(v, "/primary_lineage_id"),
+                    i(v, "/tech_gen"),
+                    i(v, "/corp_equity_bp"),
+                    b(v, "/embargo_foreign"),
+                    fmt_bp(i(v, "/volume_learning_mult_bp")),
+                    i(v, "/last_month_civilian_orders"),
+                    f(v, "/last_month_corp_dividend"),
+                    f(v, "/quote_single_hull_fee"),
+                    f(v, "/quote_per_hull_upfront"),
+                    f(v, "/quote_per_hull_royalty"),
+                    f(v, "/quote_exclusive_fee"),
+                    f(v, "/quote_buy_30pct_cost"),
+                    f(v, "/quote_buy_100pct_cost"),
+                ));
+            }
+        }
+        if let Some(ls) = pe.get("listings").and_then(Value::as_array) {
+            if !ls.is_empty() {
+                out.push_str(&format!("  Published Patent Listings ({}):\n", ls.len()));
+                for l in ls {
+                    out.push_str(&format!(
+                        "    {} ({}) frontier={} Gen.{} mode={} active={} pub_pool={} upfront={:.0} roy={:.0}/hull hulls={} earned={:.1}\n",
+                        s(l, "/id"),
+                        s(l, "/title"),
+                        s(l, "/frontier"),
+                        i(l, "/tech_gen"),
+                        s(l, "/mode"),
+                        b(l, "/active"),
+                        b(l, "/in_public_pool"),
+                        f(l, "/upfront_fee"),
+                        f(l, "/per_hull_royalty"),
+                        i(l, "/hulls_royalty_collected"),
+                        f(l, "/total_royalties_earned"),
+                    ));
+                }
+            }
+        }
+        if let Some(vls) = pe.get("corp_vendor_licenses").and_then(Value::as_array) {
+            if !vls.is_empty() {
+                out.push_str(&format!("  Licensed Vendor Patents ({}):\n", vls.len()));
+                for vl in vls {
+                    out.push_str(&format!(
+                        "    {} vendor={} ({}) Gen.{} mode={} active={} upfront={:.0} roy={:.0}/hull\n",
+                        s(vl, "/id"),
+                        s(vl, "/vendor_id"),
+                        s(vl, "/vendor_name"),
+                        i(vl, "/licensed_gen"),
+                        s(vl, "/mode"),
+                        b(vl, "/active"),
+                        f(vl, "/upfront_paid"),
+                        f(vl, "/per_hull_royalty"),
+                    ));
+                }
+            }
+        }
+        if let Some(cd) = pe.get("civilian_demand").and_then(Value::as_array) {
+            out.push_str(&format!("  CivilianDemandRegistry ({}):\n", cd.len()));
+            for d in cd {
+                out.push_str(&format!(
+                    "    {} ({}) target={} active={} in_build={} net_demand={} ord_m={} vendor_m={} alt_diverted_m={} dom_fallback_m={} built_tot={}\n",
+                    s(d, "/polity_id"),
+                    s(d, "/polity_name"),
+                    i(d, "/target_total_hulls"),
+                    i(d, "/active_civilian_hulls"),
+                    i(d, "/in_build_civilian_hulls"),
+                    i(d, "/net_open_demand"),
+                    i(d, "/last_month_hulls_ordered"),
+                    i(d, "/last_month_vendor_sourced_hulls"),
+                    i(d, "/last_month_alt_lineage_diverted_hulls"),
+                    i(d, "/last_month_domestic_fallback_hulls"),
+                    i(d, "/cumulative_hulls_built"),
+                ));
+            }
+        }
+    }
 }
 
 fn render_corp_workshops(out: &mut String, view: &Value) {

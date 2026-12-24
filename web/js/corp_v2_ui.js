@@ -30,6 +30,12 @@ import {
   handlePitchUiSubmit,
   renderCorpPitchNegotiationHtml,
 } from './pitch_negotiation_ui.js';
+// --- [phase2-patent-ecosystem] ---
+import {
+  handlePatentUiClick,
+  handlePatentUiSubmit,
+  renderPatentExchangeHtml,
+} from './patent_exchange_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -1559,6 +1565,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         `}
       </div>
 
+      ${renderPatentExchangeHtml(ctx.raw, ctx.patents)}
+
       ${(ctx.rdProjects || []).length > 0 ? `
         <details class="v2-fold">
           <summary>
@@ -2981,6 +2989,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (handlePitchUiClick(btn, stageEl, sendCmd)) {
       return;
     }
+    // --- [phase2-patent-ecosystem] ---
+    if (handlePatentUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
   });
 
   // --- [lego-ship-architect] ---
@@ -3007,6 +3019,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [prototype-pitch-ai] ---
     if (handlePitchUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [phase2-patent-ecosystem] ---
+    if (handlePatentUiSubmit(form, sendCmd)) {
       return;
     }
     if (form.dataset.formShowcase) {
