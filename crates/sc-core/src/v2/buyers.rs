@@ -101,6 +101,15 @@ pub(super) fn stock_offer(
         .min_by_key(|(_, price)| *price)
 }
 
+// Private importers pay the destination customs office. Direct sovereign
+// imports have no net customs cash flow within the same treasury.
+pub(super) fn duty(w: &WorldV2, cid: &str, dest: &str, price: Milli) -> Milli {
+    if w.corps[cid].host_polity_id == dest { return Milli::ZERO; }
+    let bp = w.polities[dest].fiscal.tariffs.get("ships")
+        .map_or(w.rules_cfg.tariff_import_bp[1], |t| t.import_bp);
+    price.mul_bp(i64::from(bp.max(0)))
+}
+
 pub(super) fn deliver(
     w: &mut WorldV2,
     id: &str,
@@ -125,7 +134,15 @@ pub(super) fn deliver(
     {
         return Err(invalid());
     }
+    let duty = if matches!(account,AccountId::Polity(_)) { Milli::ZERO }
+        else { duty(w, cid, dest, price) };
+    if w.ledger.balance(&account) < price + duty { return Err(invalid()); }
+    let dest = dest.to_owned();
     let cid = cid.to_owned();
+    if duty > Milli::ZERO {
+        w.ledger.transfer(account.clone(), AccountId::Polity(dest.clone()), duty, "成舰进口关税", None)?;
+        w.polities.get_mut(&dest).unwrap().current_month_tariff_acc += duty;
+    }
     w.ledger.transfer(
         account,
         AccountId::Corp(cid.clone()),
@@ -211,7 +228,7 @@ fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)>
             for (account, key, label) in candidates {
                 let owner = OwnerId::NpcEco(key);
                 let reserve = firm.last_wage_cost + firm.last_input_cost + firm.last_tax_paid;
-                if w.ledger.balance(&account) >= price + reserve && !has(w, &owner, sys, hull) {
+                if w.ledger.balance(&account) >= price + duty(w,cid,pol,price) + reserve && !has(w, &owner, sys, hull) {
                     return Some((account, owner, sys.clone(), label));
                 }
             }
@@ -547,6 +564,17 @@ mod tests {
         w.charter.arms_export = true;
         assert!(stock_offer(&w, &abroad, &s, price - Milli(1)).is_none());
         assert!(stock_offer(&w, &abroad, &s, price).is_some());
+        let mut sale = w.clone();
+        let treasury=AccountId::Polity(abroad.clone());
+        let buyer=AccountId::NpcEco("test_importer".into());
+        let tax=duty(&sale,&sale.player_corp_id,&abroad,price);
+        assert!(tax>Milli::ZERO);
+        sale.ledger.transfer(treasury.clone(),buyer.clone(),price+tax,"test capital",None).unwrap();
+        let before=sale.ledger.balance(&treasury);
+        deliver(&mut sale,"offer",buyer.clone(),OwnerId::NpcEco("test_importer".into()),&to,price).unwrap();
+        assert_eq!(sale.ledger.balance(&treasury),before+tax);
+        assert_eq!(sale.ledger.balance(&buyer),Milli::ZERO);
+        sale.ledger.verify_invariants().unwrap();
         w.galaxy.systems.get_mut(&to).unwrap().blockaded_days = 1;
         assert!(stock_offer(&w, &abroad, &s, price).is_none());
     }

@@ -2776,19 +2776,19 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     </div>
                     <div class="v2-grid-2" style="margin-bottom:8px">
                       <div class="v2-stage-glass">
-                        <div class="v2-muted" style="font-size:11px">🏭 垄断公司报价</div>
+                        <div class="v2-muted" style="font-size:11px">🏭 本国船厂 · 本地就业及税收</div>
                         <strong class="v2-mono" style="font-size:15px">${corpPrice != null ? `${fmt(corpPrice, 1)}/艘` : '待报价'}</strong>
                         ${auditedCost != null ? `<div style="font-size:11px;color:#edcb83">🔍 审计成本 ~${fmt(auditedCost, 1)}</div>` : ''}
                       </div>
                       <div class="v2-stage-glass">
                         <div class="v2-muted" style="font-size:11px">⚓ ${escapeHtml(npcName)}</div>
-                        <strong class="v2-mono" style="font-size:15px">${fmt(npcPrice, 1)}/艘</strong>
+                        <strong class="v2-mono" style="font-size:15px">${t.partner_available ? fmt(npcPrice, 1) + '/艘' : '仅供估价'}</strong>
                       </div>
                     </div>
                     <div class="v2-between">
                       <div class="v2-row">
                         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-award="${escapeHtml(t.id)}" data-to-corp="true" ${corpPrice == null ? 'disabled' : ''}>授标公司并付全款</button>
-                        <button type="button" class="v2-btn v2-btn-sm" data-award="${escapeHtml(t.id)}" data-to-corp="false">授标 NPC 并付全款</button>
+                        <button type="button" class="v2-btn v2-btn-sm" data-award="${escapeHtml(t.id)}" data-to-corp="false" ${t.partner_available ? '' : 'disabled'}>授标合作船厂并付全款</button>
                       </div>
                       <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-requisition="${escapeHtml(t.id)}">⚔ 征用并付全款</button>
                     </div>

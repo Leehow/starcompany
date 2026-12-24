@@ -14,7 +14,7 @@ pub(super) fn settle_yard(
     supplier: Option<(OwnerId, Milli)>,
     prepaid: Option<Milli>,
 ) -> Result<(), CoreError> {
-    let id = &contract.buyer_polity;
+    let id = &super::contracts::producer(contract).to_owned();
     let yard = AccountId::NpcEco(contract.seller_id.clone());
     let households = AccountId::Households(id.clone());
     let cost = if let Some((OwnerId::Corp(cid), price)) = supplier {

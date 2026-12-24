@@ -225,6 +225,16 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
 
 /// Publish a customized military/civilian RFQ tender with a real executable NPC anchor quote
 /// and a 72-hour (3-day) corporate Right-of-First-Refusal matching window.
+pub(super) fn producer(p: &ProcurementContract) -> &str {
+    p.seller_id.strip_prefix("partner_yard:").unwrap_or(&p.buyer_polity)
+}
+
+pub(super) fn eligible_yard(w: &WorldV2, t: &RfqTender) -> bool {
+    if t.buyer_polity != w.player_polity_id { return true; }
+    t.npc_anchor.npc_id.strip_prefix("partner_yard:").is_some_and(|id|
+        super::vic3_economy::open_market_partners(w, &t.buyer_polity).iter().any(|p|p == id))
+}
+
 pub fn publish_rfq(
     world: &mut WorldV2,
     polity_id: &str,
@@ -249,7 +259,19 @@ pub fn publish_rfq(
         return Err(CoreError::InvalidAction("交付截止日必须晚于当前日期".into()));
     }
 
-    let npc_anchor = build_npc_anchor_quote(world, polity_id, &spec);
+    let mut npc_anchor = build_npc_anchor_quote(world, polity_id, &spec);
+    if polity_id == world.player_polity_id {
+        npc_anchor.npc_name = "国内独家 · 暂无可达外商".into();
+        if let Some((_, partner, mut bid)) = super::vic3_economy::open_market_partners(world, polity_id)
+            .into_iter().map(|id| {
+                let bid = build_npc_anchor_quote(world, &id, &spec);
+                (bid.unit_price, id, bid)
+            }).min_by_key(|(price,id,_)| (*price,id.clone())) {
+            bid.npc_name = format!("{} · 进口", world.polities[&partner].name);
+            bid.npc_id = format!("partner_yard:{partner}");
+            npc_anchor = bid;
+        }
+    }
     let contract_id = world.ids.alloc("rfq");
     let now_day = world.clock.day;
     let now_month = world.clock.month_index();
@@ -400,6 +422,10 @@ pub fn award_rfq(
             tender.spec.deadline_day,
         )
     } else {
+        if !eligible_yard(world, &tender) || tender.npc_anchor.unit_price > tender.spec.price_cap_per_ship
+            || now_day + u64::from(tender.npc_anchor.delivery_days_per_ship) * u64::from(tender.spec.quantity) > tender.spec.deadline_day {
+            return Err(CoreError::InvalidAction("无可履约的合作船厂，请核对贸易通路、限价及交期".into()));
+        }
         let matching_suspended = world
             .corps
             .get(&world.player_corp_id)
@@ -859,10 +885,11 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                 // Spend only this lot's prepaid price, never a later lot's working capital.
                 let budget = lot.unit_price;
                 let physical = super::industrial_orders::physical(world,&pc);
-                let work = world.ledger.industry.get(&pc.buyer_polity)
+                let origin = producer(&pc);
+                let work = world.ledger.industry.get(origin)
                     .and_then(|book| book.lots.get(&lot.lot_id));
                 let offer = if work.is_none() {
-                    super::buyers::stock_offer(world, &pc.buyer_polity, &tender.npc_anchor.specs, budget)
+                    super::buyers::stock_offer(world, origin, &tender.npc_anchor.specs, budget)
                 } else { None };
                 let prepaid = if physical && offer.is_none() {
                     let Some(work) = work else { continue };
@@ -910,7 +937,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                     world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
                 )?;
                 if prepaid.is_some() {
-                    let book=world.ledger.industry.get_mut(&pc.buyer_polity).unwrap();
+                    let book=world.ledger.industry.get_mut(origin).unwrap();
                     book.lots.remove(&lot.lot_id);
                     book.delivered+=1;
                 }
@@ -2477,6 +2504,8 @@ mod tests {
             deadline_day: 900,
             price_cap_per_ship: Milli::from_int(40_000),
         };
+        // Exercise an AI country's own integrated yard.
+        w.player_polity_id = "observer".into();
         let id = publish_rfq(&mut w, "empire_0", "两艘巡洋舰".into(), spec).unwrap();
         let quote = w.contracts.tenders[&id].npc_anchor.clone();
         w.clock.day += 4;
@@ -2630,6 +2659,9 @@ mod tests {
         )
         .unwrap();
         w.clock.day = 104;
+        assert!(award_rfq(&mut w, "empire_0", &npc_cid, false).is_err());
+        // Repeat as an AI polity with its own integrated yard.
+        w.player_polity_id = "observer".into();
         award_rfq(&mut w, "empire_0", &npc_cid, false).unwrap();
         w.clock.day = 160;
         let logs = settle_npc_procurement_deliveries(&mut w).unwrap();

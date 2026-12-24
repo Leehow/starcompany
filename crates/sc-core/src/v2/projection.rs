@@ -1023,6 +1023,8 @@ pub struct ViewRfqTender {
     pub corp_quote_blueprint_id: Option<String>,
     /// Populated ONLY when `charter.audit_right == true` (or viewer is Corp/System) and Corp has quoted.
     pub corp_audited_unit_cost: Option<Milli>,
+    #[serde(default)]
+    pub partner_available: bool,
     pub npc_anchor_name: String,
     pub npc_anchor_unit_price: Milli,
     pub is_requisition: bool,
@@ -3483,7 +3485,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             matching_suspended_until_month: c.matching_suspended_until_month,
             total_deliveries: c.total_deliveries,
             advance_purchases: can_see_corp_bom.then(||world.ledger.yard_batches.get(&c.id).copied().unwrap_or_default()),
-            freighter_inquiry: can_see_corp_bom && super::haulers::wants_freighter(world,&c.id),
+            freighter_inquiry: can_see_corp_bom && world.ledger.mobilization.get(&c.host_polity_id).is_some_and(|b|b.carrier.prepaid_job.is_some()),
             unsold_hulls: can_see_corp_bom.then(|| world.ledger.offers.keys()
                 .filter(|id| world.assets.ships.get(*id)
                     .is_some_and(|s| matches!(&s.owner, OwnerId::Corp(cid) if cid == &c.id)))
@@ -3642,6 +3644,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             } else {
                 None
             },
+            partner_available: super::contracts::eligible_yard(world,t),
             npc_anchor_name: t.npc_anchor.npc_name.clone(),
             npc_anchor_unit_price: t.npc_anchor.unit_price,
             is_requisition: t.is_requisition,

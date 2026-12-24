@@ -1684,6 +1684,15 @@ pub fn quote_ship_build_jit(
     deployment_mode: Option<&str>,
     channel_pref: JitProcurementChannel,
 ) -> ShipBuildQuoteV2 {
+    quote_with_advance(world,corp_id,blueprint_id,contract_id,deployment_mode,channel_pref,Milli::ZERO)
+}
+
+// Bid feasibility may count the first prepaid hull. Execution always calls
+// the public wrapper, so only real posted funds can pay the suppliers.
+pub(super) fn quote_with_advance(
+    world: &WorldV2, corp_id: &str, blueprint_id: &str, contract_id: Option<&str>,
+    deployment_mode: Option<&str>, channel_pref: JitProcurementChannel, advance: Milli
+) -> ShipBuildQuoteV2 {
     let empty_err = |msg: String| ShipBuildQuoteV2 {
         blueprint_id: blueprint_id.to_string(),
         blueprint_name: String::new(),
@@ -1960,7 +1969,7 @@ pub fn quote_ship_build_jit(
 
     let grand_total_cash_due = materials_total + total_oem_surcharge;
     let corp_cash_available = world.ledger.balance(&AccountId::Corp(corp_id.to_string()));
-    let affordable = corp_cash_available >= grand_total_cash_due;
+    let affordable = corp_cash_available.raw().saturating_add(advance.raw()) >= grand_total_cash_due.raw();
     if !affordable {
         errors.push(format!(
             "现金不足：实时总价 {} > 可用资金 {}",
@@ -2038,8 +2047,8 @@ pub fn quote_ship_build_jit(
         && quote.material_lines.iter().all(|l| l.order_qty <= Milli::ZERO || l.subtotal > Milli::ZERO);
     if quote.can_stage {
         if channel_pref == JitProcurementChannel::AutoCheapest {
-            return quote_ship_build_jit(world,corp_id,blueprint_id,contract_id,deployment_mode,
-                JitProcurementChannel::DomesticOnly);
+            return quote_with_advance(world,corp_id,blueprint_id,contract_id,deployment_mode,
+                JitProcurementChannel::DomesticOnly,advance);
         }
         quote.batch_due = quote.grand_total_cash_due;
     }
@@ -2357,7 +2366,7 @@ pub fn cancel_ship_build(
     if !job.materials_due.is_empty() {
         return Err(CoreError::InvalidAction("订单已锁价，正在自动收货".into()));
     }
-    if job.contract_id.is_some() || job.house_deal_id.is_some() {
+    if job.deployment_mode == "carrier_prepaid" || job.contract_id.is_some() || job.house_deal_id.is_some() {
         return Err(CoreError::InvalidAction(
             "国家军购合同或已付款直单不可自行拆解取消".into(),
         ));
@@ -2997,6 +3006,21 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         ));
                     }
                 }
+            } else if job.deployment_mode == "carrier_prepaid" {
+                let home = world.corps[&cid].host_polity_id.clone();
+                let carrier = &mut world.ledger.mobilization.get_mut(&home).unwrap().carrier;
+                if carrier.prepaid_job.as_ref() != Some(&job.id) {
+                    return Err(CoreError::InvalidAction("货船与预付订单不匹配".into()));
+                }
+                carrier.prepaid_job = None;
+                carrier.purchased += 1;
+                carrier.from_player += 1;
+                world.assets.transfer_ship_owner(&ship_id, super::haulers::owner(&home))?;
+                let sh = world.assets.ships.get_mut(&ship_id).unwrap();
+                sh.location = LocationId::System(world.polities[&home].capital_system_id.clone());
+                sh.crew_assigned = sh.specs.crew_nominal;
+                world.corps.get_mut(&cid).unwrap().total_deliveries += 1;
+                notes.push(format!("预付货船「{ship_name}」已交付航运公司"));
             } else if job.deployment_mode == "corp_fleet"
                 && matches!(
                     bp.hull_class,

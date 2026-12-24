@@ -29,7 +29,7 @@ pub(super) fn physical(w: &WorldV2, p: &ProcurementContract) -> bool {
             .is_some_and(|t| t.npc_anchor.delivery_days_per_ship as u64 > DAYS_PER_MONTH_V2)
         && w.galaxy
             .planets
-            .get(&w.polities[&p.buyer_polity].capital_planet_id)
+            .get(&w.polities[super::contracts::producer(p)].capital_planet_id)
             .is_some_and(|pl| !pl.dev.firms.is_empty())
 }
 
@@ -47,7 +47,7 @@ fn plans(w: &WorldV2, id: &str) -> Vec<Plan> {
         .contracts
         .procurements
         .values()
-        .filter(|p| p.buyer_polity == id && physical(w, p))
+        .filter(|p| super::contracts::producer(p) == id && physical(w, p))
     {
         let anchor = &w.contracts.tenders[&p.id].npc_anchor;
         for (i, l) in p.lots.iter().enumerate() {

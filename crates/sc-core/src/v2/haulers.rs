@@ -16,7 +16,7 @@ pub struct Carrier {
     closing: Milli,
     prior_profit: Milli,
     peak_months: u32,
-    solicitation: Option<(u64, Milli)>,
+    pub(super) prepaid_job: Option<String>,
     order: Option<Order>,
 }
 
@@ -33,8 +33,7 @@ struct Order {
 
 impl Carrier {
     pub fn ordered(&self) -> bool {
-        // An inquiry about future listed stock is not a signed commission.
-        self.order
+        self.prepaid_job.is_some() || self.order
             .as_ref()
             .is_some_and(|o| o.prepaid > Milli::ZERO || o.ready.is_some())
     }
@@ -74,20 +73,22 @@ pub fn owner(id: &str) -> OwnerId {
     OwnerId::NpcEco(format!("carrier:{id}"))
 }
 
-pub fn wants_freighter(w: &WorldV2, cid: &str) -> bool {
-    let Some(c) = w.corps.get(cid) else {
-        return false;
-    };
-    w.ledger
-        .mobilization
-        .get(&c.host_polity_id)
-        .is_some_and(|b| b.carrier.solicitation.is_some())
-        && !c.shipyard_jobs.iter().any(|j| {
-            j.deployment_mode == "export"
-                && c.blueprints
-                    .get(&j.blueprint_id)
-                    .is_some_and(|bp| bp.hull_class == HullClass::Freighter)
-        })
+// Commit payment and the exact build together. A failed JIT reservation must
+// leave neither a debit nor a partially funded job behind.
+fn commission(w: &mut WorldV2, id: &str, cid: &str, price: Milli) -> Option<String> {
+    let mut next = w.clone();
+    next.ledger.transfer(account(id), AccountId::Corp(cid.into()), price,
+        "航运公司订造货船 · 一次付清", None).ok()?;
+    super::corp_industry::start_ship_build_v2(&mut next, cid, "bp_freighter_mk1",
+        None, None, None, Some("export"), None, Some(JitProcurementChannel::AutoCheapest),
+        Some(price), None).ok()?;
+    let yard = next.corps.get_mut(cid)?;
+    let job = yard.shipyard_jobs.last_mut()?;
+    job.deployment_mode = "carrier_prepaid".into();
+    let key = job.id.clone();
+    yard.monthly_revenue_acc += price;
+    *w = next;
+    Some(key)
 }
 
 // A marginal ship competes with the current return on domestic bonds. Estimate
@@ -204,7 +205,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         }
         return advance_order(w, id, c);
     }
-    if c.peak_months < 2 && c.solicitation.is_none() {
+    if c.prepaid_job.is_some() || c.peak_months < 2 {
         return Ok(());
     }
     let offer = w
@@ -219,15 +220,14 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
             if !w.corps.contains_key(cid)
                 || ship.hp_milli <= 0
                 || ship.specs.hull_class != HullClass::Freighter
-                || price > cash
+                || price + buyers::duty(w, cid, id, price) > cash
                 || ship.fleet_id.is_some()
                 || ship.specs.cargo_cap_milli <= 0
                 || !buyers::reachable(w, cid, ship, id, &sys)
             {
                 return None;
             }
-            if !c.solicitation.is_some_and(|(_, limit)| price <= limit)
-                && !pays_back(w, id, profit, ship.specs.cargo_cap_milli, price)
+            if !pays_back(w, id, profit, ship.specs.cargo_cap_milli, price + buyers::duty(w,cid,id,price))
             {
                 return None;
             }
@@ -236,57 +236,22 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         .min();
     if let Some((price, sid)) = offer {
         buyers::deliver(w, &sid, acc, owner(id), &sys, price)?;
-        c.solicitation = None;
         c.purchased += 1;
         c.from_player += 1;
         c.peak_months = 0;
         return Ok(());
     }
-    let expired = c.solicitation.is_some();
-    if let Some((expires, _)) = c.solicitation {
-        if w.clock.day < expires {
-            return Ok(());
-        }
-        c.solicitation = None;
-    }
-    if !busy {
-        return Ok(());
-    }
     if let Some(yard) = w.corps.values().find(|y| y.host_polity_id == id) {
-        if yard.shipyard_jobs.iter().any(|j| {
-            j.deployment_mode == "export"
-                && yard
-                    .blueprints
-                    .get(&j.blueprint_id)
-                    .is_some_and(|b| b.hull_class == HullClass::Freighter)
-        }) {
-            return Ok(());
-        }
+        let cid = yard.id.clone();
         if let Some(bp) = yard.blueprints.get("bp_freighter_mk1") {
-            if !expired
-                && bp.specs.valid
-                && pays_back(w, id, sustainable, bp.specs.cargo_cap_milli, quote)
-            {
-                let build = super::corp_industry::quote_ship_build_jit(
-                    w,
-                    &yard.id,
-                    &bp.id,
-                    None,
-                    Some("export"),
-                    JitProcurementChannel::AutoCheapest,
-                );
-                // Only count recurring net income earned by the projected
-                // delivery settlement. A forecast never funds a transfer.
-                let months = u64::from(build.estimated_build_days)
-                    .div_ceil(DAYS_PER_MONTH_V2)
-                    .clamp(1, 6);
-                let projected = cash + Milli(sustainable.raw().saturating_mul(months as i64));
-                if projected >= quote && (build.valid || build.can_stage) {
-                    c.solicitation = Some((w.clock.day + (months + 1) * DAYS_PER_MONTH_V2, quote));
-                    return Ok(());
-                }
+            if bp.specs.valid && quote > Milli::ZERO && cash >= quote
+                && pays_back(w, id, sustainable, bp.specs.cargo_cap_milli, quote) {
+                c.prepaid_job = commission(w, id, &cid, quote);
+                if c.prepaid_job.is_some() { c.peak_months = 0; }
             }
         }
+        // Wait for the sole home shipyard instead of spawning a rival.
+        return Ok(());
     }
     // A binding commission is created only after the entire hull price
     // has cleared. All further spending is the contractor's responsibility.
@@ -469,6 +434,25 @@ mod tests {
         stage(w, id, |_, _, _| {}).unwrap();
         settle(w, id).unwrap();
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn domestic_order_prepays_and_locks_one_job() {
+        let mut w=seed();
+        let home=w.player_polity_id.clone();
+        let cid=w.player_corp_id.clone();
+        let revenue=w.corps[&cid].monthly_revenue_acc;
+        let cap=mobilization::capacity(&w,&home);
+        cycle(&mut w,&home,true,2000);
+        cycle(&mut w,&home,true,2000);
+        let job=w.ledger.mobilization[&home].carrier.prepaid_job.clone().unwrap();
+        let credited=w.corps[&cid].monthly_revenue_acc;
+        assert!(credited>revenue);
+        assert_eq!(cap,mobilization::capacity(&w,&home));
+        assert!(super::super::corp_industry::cancel_ship_build(&mut w,&cid,&job).is_err());
+        cycle(&mut w,&home,true,2000);
+        assert_eq!(w.corps[&cid].monthly_revenue_acc,credited);
+        assert_eq!(w.ledger.mobilization[&home].carrier.prepaid_job.as_ref(),Some(&job));
     }
 
     #[test]

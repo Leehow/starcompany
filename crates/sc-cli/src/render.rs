@@ -796,11 +796,14 @@ fn render_contracts(out: &mut String, view: &Value) {
                 "    {} ({}) hull={} qty={} status={} deadline=d{}\n",
                 s(r, "/id"),
                 s(r, "/title"),
-                s(r, "/spec/hull_class"),
-                i(r, "/spec/quantity"),
+                s(r, "/hull_class"),
+                i(r, "/quantity"),
                 s(r, "/status"),
-                i(r, "/spec/deadline_day"),
+                i(r, "/deadline_day"),
             ));
+            out.push_str(&format!("    本国报价={} · {} 报价={} 可选={}\n",
+                r["corp_quote_unit_price"],s(r,"/npc_anchor_name"),
+                r["npc_anchor_unit_price"],r["partner_available"]));
         }
     }
     if let Some(contracts) = view.pointer("/contracts/procurements").and_then(Value::as_array) {
@@ -1242,7 +1245,7 @@ fn render_corp(out: &mut String, view: &Value) {
         out.push_str(&format!("累计预订原料 {} 笔，实付 {}\n",a[0],a[1]));
     }
     if view.pointer("/corp/freighter_inquiry").and_then(Value::as_bool) == Some(true) {
-        out.push_str("Carrier seeking a freighter (inquiry only)\n");
+        out.push_str("Carrier prepaid in full · automatic build in progress\n");
     }
     if let Some(n) = view.pointer("/corp/unsold_hulls").and_then(Value::as_u64) {
         out.push_str(&format!("Finished hulls awaiting buyers: {n}\n"));

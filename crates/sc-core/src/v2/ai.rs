@@ -198,10 +198,9 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
             .values()
             .filter(|bp| blueprint_matches_rfq(bp, &tender.spec))
             .filter(|bp| {
-                use super::{corp_industry::quote_ship_build_jit, types::JitProcurementChannel};
-                let quote = quote_ship_build_jit(
+                let quote = super::corp_industry::quote_with_advance(
                     world, &corp.id, &bp.id, None, Some("contract"),
-                    JitProcurementChannel::AutoCheapest,
+                    super::types::JitProcurementChannel::DomesticOnly,tender.spec.price_cap_per_ship,
                 );
                 // The award funds the whole order. Allow time for material deliveries
                 // when the domestic contractor cannot deliver from current inventory.
@@ -381,7 +380,7 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
         let elapsed = world.clock.day.saturating_sub(t.created_day).min(u32::MAX as u64) as u32;
         let npc = &t.npc_anchor;
         let npc_days = npc.delivery_days_per_ship.saturating_mul(t.spec.quantity);
-        let alternative = if affordable(npc.unit_price) && npc_days <= remaining
+        let alternative = if super::contracts::eligible_yard(world,t) && affordable(npc.unit_price) && npc_days <= remaining
             && npc.specs.delta_v_milli >= t.spec.min_delta_v_milli {
             mission_value(world, polity, &npc.specs, npc.unit_price, hops, npc_days.saturating_add(elapsed))
         } else { 0 };
@@ -411,9 +410,22 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
                         + stock.raw() as i128 + supply.raw() as i128 * cycles
                 })
             })
-            .map(|(price,bp)| (price,mission_value(world,polity,&bp.specs,price,hops,remaining.saturating_add(elapsed))));
+            .and_then(|(price,bp)| {
+                let q = super::corp_industry::quote_with_advance(world, &world.player_corp_id,
+                    &bp.id, None, Some("contract"), super::types::JitProcurementChannel::DomesticOnly,price);
+                let days = (q.estimated_build_days + if q.can_stage { super::types::DAYS_PER_MONTH_V2 as u32 } else { 0 })
+                    .saturating_mul(t.spec.quantity);
+                if !(q.valid || q.can_stage) || days > remaining || q.hq_blockaded { return None; }
+                let score = mission_value(world,polity,&bp.specs,price,hops,days.saturating_add(elapsed));
+                Some((price,score))
+            });
+        // Use a preference in ranking only. No fictitious tax refund in the ledger.
+        let strategic = matches!(t.spec.hull_class,HullClass::Cruiser | HullClass::Battleship);
+        let domestic = polity.id == world.player_polity_id;
+        let bonus = if reinforcement_hops(world,polity).is_some() { 0 }
+            else { i128::from(world.charter.corp_tax_bp) / if strategic { 1 } else { 2 } };
         let (price, to_corp) = match offer {
-            Some((price, score)) if score > 0 && score >= alternative => (price, true),
+            Some((price, score)) if score > 0 && score * (10000 + if domestic {bonus} else {0}) >= alternative * (10000 + if domestic {0} else {bonus}) => (price, true),
             _ if alternative > 0 => (npc.unit_price, false),
             _ => continue,
         };
@@ -1012,8 +1024,7 @@ fn plan_corp_month(
     }
 
     // 5. JIT Commercial Small-Ship Export when Small Slipway has an idle berth and ample working capital!
-    let freight = super::haulers::wants_freighter(world, &corp.id);
-    let hull = if freight { HullClass::Freighter } else { HullClass::Corvette };
+    let hull = HullClass::Corvette;
     if !super::buyers::unsold(world, &corp.id, hull)
         && !corp.shipyard_jobs.iter().any(|j| j.deployment_mode == "export" &&
             corp.blueprints.get(&j.blueprint_id).is_some_and(|b|b.hull_class == hull))
@@ -1033,7 +1044,7 @@ fn plan_corp_month(
             );
             // One export per idle small berth, up to the two starter berths per month.
             let ceiling = q.grand_total_cash_due.mul_bp(10_500);
-            for _ in 0..small_berths.saturating_sub(small_busy).min(if freight {1} else {2}) {
+            for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
                 if !(q.valid || q.can_stage) || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
                     break;
                 }
@@ -1211,8 +1222,14 @@ fn best_procurement(w: &WorldV2, p: &PolityState, cash: Milli, gap: usize) -> Op
         if score <= highest {
             continue;
         }
-        spec.price_cap_per_ship = quote.unit_price;
-        spec.deadline_day = w.clock.day + (days * spec.quantity + 4) as u64;
+        let home = p.id == w.player_polity_id;
+        let urgent = reinforcement_hops(w,p).is_some();
+        let local_limit = quote.unit_price.mul_bp(10_000 + i64::from(w.charter.corp_tax_bp) / 2);
+        spec.price_cap_per_ship = if home && !urgent {
+            local_limit.min(Milli(cash.raw() / i64::from(spec.quantity)))
+        } else { quote.unit_price };
+        let buffer = if home && !urgent { super::types::DAYS_PER_MONTH_V2 * u64::from(spec.quantity) } else { 0 };
+        spec.deadline_day = w.clock.day + (days * spec.quantity + 4) as u64 + buffer;
         highest = score;
         best = Some(spec);
     }
@@ -1382,7 +1399,7 @@ fn plan_polity_month(
                 && matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted)
                 && (world.clock.day <= t.matching_deadline_day
                     || t.corp_quote_unit_price.is_some_and(|q| q <= t.spec.price_cap_per_ship)
-                    || (t.npc_anchor.unit_price <= t.spec.price_cap_per_ship
+                    || (super::contracts::eligible_yard(world,t) && t.npc_anchor.unit_price <= t.spec.price_cap_per_ship
                         && t.npc_anchor.specs.delta_v_milli >= t.spec.min_delta_v_milli
                         && t.npc_anchor.delivery_days_per_ship as u64 * t.spec.quantity as u64
                             <= t.spec.deadline_day - world.clock.day))
@@ -2337,6 +2354,16 @@ mod tests {
     }
 
     #[test]
+    fn lord_procurement_ignores_import_duty() {
+        let mut w=make_ai_world();
+        let plan=|w:&WorldV2| best_procurement(w,&w.polities["emp_0"],Milli::from_int(50000),2).unwrap();
+        w.rules_cfg.tariff_import_bp=[0;3];
+        let a=plan(&w);
+        w.rules_cfg.tariff_import_bp=[9000;3];
+        assert_eq!(serde_json::to_value(a).unwrap(),serde_json::to_value(plan(&w)).unwrap());
+    }
+
+    #[test]
     fn unmatched_advertisement_cannot_force_an_overpriced_npc_award() {
         let mut w = make_ai_world();
         let awards = |w: &WorldV2| react_polity_daily(w, &w.polities["emp_0"])
@@ -2349,7 +2376,8 @@ mod tests {
         t.npc_anchor.unit_price = Milli::from_int(1001);
         assert!(!awards(&w));
         w.contracts.tenders.get_mut("rfq_1").unwrap().npc_anchor.unit_price = Milli::from_int(1000);
-        assert!(awards(&w));
+        // A benchmark alone cannot sell a hull before contact.
+        assert!(!awards(&w));
     }
 
     #[test]

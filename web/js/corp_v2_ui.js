@@ -1005,7 +1005,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
             <div class="v2-stat-box"><span>排产舰船 / 车间任务</span><strong class="v2-warn">${jobs.length} 艘 · ${ctx.workshopTasks.length} 批</strong></div>
             <div class="v2-stat-box"><span>星球工位充裕度</span><strong class="${wfBp < 8500 ? 'v2-danger' : 'v2-good'}">${fmtBp(wfBp)}</strong></div>
             <div class="v2-stat-box"><span>累计预订原料</span><strong>${ctx.corp.advance_purchases?.[0] ?? 0} 批 · ${fmt(ctx.corp.advance_purchases?.[1] ?? 0, 2)}</strong></div>
-            <div class="v2-stat-box"><span>待售成舰</span><strong class="v2-warn">${ctx.corp.unsold_hulls ?? '—'} 艘${ctx.corp.freighter_inquiry ? ' · 运输公司正在询购货船' : ''}</strong></div>
+            <div class="v2-stat-box"><span>待售成舰</span><strong class="v2-warn">${ctx.corp.unsold_hulls ?? '—'} 艘${ctx.corp.freighter_inquiry ? ' · 运输公司已付全款 · 自动建造中' : ''}</strong></div>
             <div class="v2-stat-box"><span>累计交付</span><strong class="v2-good">${num(ctx.corp.total_deliveries)} 艘</strong></div>
           </div>
           <div class="v2-row" style="gap:8px">
