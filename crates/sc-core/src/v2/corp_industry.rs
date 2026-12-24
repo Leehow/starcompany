@@ -38,8 +38,8 @@ use crate::v2::types::{
     ComponentDevStage, ComponentQuoteLineV2, CorpDoctrine, CorpState, DeliveryLotStatus,
     EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HouseDealOffer,
     HullClass, HullSlotDefV2, InstalledComponentSnapV2, JitProcurementChannel, LocationId, OwnerId,
-    ProcurementStatus, ProductionLineMode, ShipBuildQuoteV2, ShipInstance, ShipOriginV2,
-    ShipyardJobV2, WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
+    ProcurementStatus, ProductionLineMode, SettlementMode, ShipBuildQuoteV2, ShipInstance,
+    ShipOriginV2, ShipyardJobV2, WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
 };
 use crate::v2::vic3_economy;
 
@@ -833,7 +833,7 @@ pub fn evaluate_modular_blueprint_specs(
         rel_cnt += 1;
 
         let part_mult = ((slot_scale_bp + 5_000) / 10_000).max(1) as u32;
-        total_labor += cs.unit_labor_hours * part_mult;
+        total_labor = total_labor.saturating_add(cs.unit_labor_hours.saturating_mul(part_mult));
         *part_bom.entry(comp.id.clone()).or_insert(0) += part_mult;
         for (mat_id, &q) in &cs.unit_bom {
             let scaled_q = q.mul_bp(slot_scale_bp);
@@ -1684,7 +1684,37 @@ pub fn quote_ship_build_jit(
     deployment_mode: Option<&str>,
     channel_pref: JitProcurementChannel,
 ) -> ShipBuildQuoteV2 {
-    quote_with_advance(world,corp_id,blueprint_id,contract_id,deployment_mode,channel_pref,Milli::ZERO)
+    // --- [phase0-clock-ledger] ---
+    let posted_stage0_advance = contract_id
+        .and_then(|cid| world.contracts.procurements.get(cid))
+        .filter(|pc| {
+            pc.status == ProcurementStatus::Active
+                && pc.settlement_mode == SettlementMode::RollingMilestone
+        })
+        .and_then(|pc| {
+            let st0 = pc.milestone_schedule.as_ref()?.stages.first()?;
+            if !st0.funded {
+                return None;
+            }
+            let mat_avail = (st0.material_pass_through - st0.material_released)
+                .max(Milli::ZERO)
+                .min(world.ledger.balance(&contracts::mat_escrow_account(&pc.id)));
+            let open_20 = Milli(((st0.service_fee.raw() as i128 * 2_000) / 10_000) as i64);
+            let svc_avail = (open_20 - st0.service_released)
+                .max(Milli::ZERO)
+                .min(world.ledger.balance(&contracts::svc_escrow_account(&pc.id)));
+            Some(mat_avail + svc_avail)
+        })
+        .unwrap_or(Milli::ZERO);
+    quote_with_advance(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        deployment_mode,
+        channel_pref,
+        posted_stage0_advance,
+    )
 }
 
 // Bid feasibility may count the first prepaid hull. Execution always calls
@@ -1760,7 +1790,7 @@ pub(super) fn quote_with_advance(
     let busy_on_scale = corp
         .shipyard_jobs
         .iter()
-        .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+        .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
         .count() as u32;
     if berths == 0 {
         errors.push(format!(
@@ -1862,13 +1892,16 @@ pub(super) fn quote_with_advance(
         let subtotal_surcharge = Milli(unit_surcharge.raw() * (qty as i64));
         total_oem_surcharge += subtotal_surcharge;
 
-        let raw_comp_labor = cs.unit_labor_hours * qty;
-        let labor_saved = ((raw_comp_labor as i64 * labor_save_bp) / 10_000) as u32;
-        total_labor_saved += labor_saved;
+        let raw_comp_labor = (cs.unit_labor_hours as u64) * (qty as u64);
+        let labor_saved = ((raw_comp_labor as i128 * labor_save_bp as i128) / 10_000) as u32;
+        total_labor_saved = total_labor_saved.saturating_add(labor_saved);
 
         let shop_labor = if uses_shop_queue {
-            let l = ((raw_comp_labor as i64 * shop_labor_bp) / 10_000).max(4) as u32;
-            *new_shop_labor.entry(shop_id.to_string()).or_insert(0) += l;
+            let l = ((raw_comp_labor as i128 * shop_labor_bp as i128) / 10_000)
+                .max(4)
+                .min(u32::MAX as i128) as u32;
+            let entry = new_shop_labor.entry(shop_id.to_string()).or_insert(0);
+            *entry = entry.saturating_add(l);
             l
         } else {
             0
@@ -1909,7 +1942,7 @@ pub(super) fn quote_with_advance(
             .get(shop_id)
             .map(|w| workshop_effective_daily_labor(corp, w, wf_eff_bp))
             .unwrap_or(14);
-        let wait_d = (existing_q + *add_labor).div_ceil(daily.max(1));
+        let wait_d = ((existing_q as u64) + (*add_labor as u64)).div_ceil(daily.max(1) as u64) as u32;
         shop_wait_map.insert(shop_id.clone(), wait_d);
         if wait_d > workshop_wait_days {
             workshop_wait_days = wait_d;
@@ -2213,6 +2246,29 @@ pub fn start_ship_build_v2(
     };
 
     let job_id = world.ids.alloc("sjob");
+    // --- [phase0-clock-ledger] ---
+    // If starting a RollingMilestone contract whose Stage 0 is funded in Escrow, release M_0 + 20% S_0
+    // opening tranche before JIT material locking so real posted escrow funds pay Stage 0 inputs.
+    let (contract_settlement_mode, mut initial_milestone_schedule) = if let Some(cid) = contract_id {
+        if world
+            .contracts
+            .procurements
+            .get(cid)
+            .is_some_and(|pc| pc.settlement_mode == SettlementMode::RollingMilestone)
+        {
+            let _ = contracts::release_rolling_stage_payouts(world, cid, corp_id, 0, 0, 1, false)?;
+            let sched = world
+                .contracts
+                .procurements
+                .get(cid)
+                .and_then(|pc| pc.milestone_schedule.clone());
+            (SettlementMode::RollingMilestone, sched)
+        } else {
+            (SettlementMode::LegacyPrepaid, None)
+        }
+    } else {
+        (SettlementMode::LegacyPrepaid, None)
+    };
     let (mat_paid,stock_basis,materials_due) = if quote.can_stage {
         let res = lock_inputs(world,corp_id,contract_id,&job_id,&quote)?;
         super::locked_supply::create_purchase_orders_for_job(
@@ -2378,6 +2434,10 @@ pub fn start_ship_build_v2(
             // Export, cancellation and forfeiture all use the full historic cost.
             bom_cost_paid: total_paid + stock_basis,
             system_id: hq_sys,
+            // --- [phase0-clock-ledger] ---
+            frozen_blueprint: Some(bp.clone()),
+            settlement_mode: contract_settlement_mode,
+            milestone_schedule: initial_milestone_schedule.take(),
         });
     }
 
@@ -2601,7 +2661,7 @@ fn accept_house_order(
             let u = c
                 .shipyard_jobs
                 .iter()
-                .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
                 .count() as u32;
             (b, u)
         })
@@ -2688,6 +2748,11 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
         .filter(|pc| {
             pc.status == ProcurementStatus::Active
                 && pc.seller_is_player_corp
+                && !(pc.settlement_mode == SettlementMode::RollingMilestone
+                    && pc
+                        .milestone_schedule
+                        .as_ref()
+                        .is_some_and(|s| s.funding_hold || s.in_layup_mooring))
                 && now_day > pc.deadline_day.saturating_add(30)
         })
         .map(|pc| pc.id.clone())
@@ -2832,73 +2897,259 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
         let mut progress_milestones: Vec<(String, String)> = Vec::new();
         let mut completed_builds: Vec<(ShipyardJobV2, BlueprintV2, String, bool)> = Vec::new();
 
-        if let Some(corp) = world.corps.get_mut(&cid) {
-            corp.last_workforce_eff_bp = wf_eff_bp;
+        let (pending, blocked_job_ids, host_polity, old_jobs) =
+            if let Some(corp) = world.corps.get_mut(&cid) {
+                corp.last_workforce_eff_bp = wf_eff_bp;
 
-            let mut shop_daily_budget: BTreeMap<String, u32> = BTreeMap::new();
-            for w in corp.workshops.values_mut() {
-                if w.retool_days_left > 0 {
-                    w.retool_days_left -= 1;
-                }
-            }
-            for (wid, w) in &corp.workshops {
-                let cap = workshop_effective_daily_labor(corp, w, wf_eff_bp);
-                shop_daily_budget.insert(wid.clone(), cap);
-            }
-
-            // Deterministic FIFO work across all 7 workshops independently in parallel
-            let mut still_pending_tasks = Vec::with_capacity(corp.workshop_tasks.len());
-            let pending:BTreeSet<_>=corp.shipyard_jobs.iter().filter(|j| !j.materials_due.is_empty()).map(|j|j.id.clone()).collect();
-            let mut old_tasks = std::mem::take(&mut corp.workshop_tasks);
-            for mut task in old_tasks.drain(..) {
-                if pending.contains(&task.ship_job_id) {still_pending_tasks.push(task);continue;}
-                if let Some(rem_budget) = shop_daily_budget.get_mut(&task.workshop_id) {
-                    if *rem_budget > 0 {
-                        let need = task.total_labor.saturating_sub(task.completed_labor);
-                        let work = need.min(*rem_budget);
-                        task.completed_labor += work;
-                        *rem_budget -= work;
+                let mut shop_daily_budget: BTreeMap<String, u32> = BTreeMap::new();
+                for w in corp.workshops.values_mut() {
+                    if w.retool_days_left > 0 {
+                        w.retool_days_left -= 1;
                     }
                 }
-                if task.completed_labor >= task.total_labor {
-                    if let Some(comp) = corp.science.components.get_mut(&task.component_id) {
-                        comp.built_units += task.quantity;
+                for (wid, w) in &corp.workshops {
+                    let cap = workshop_effective_daily_labor(corp, w, wf_eff_bp);
+                    shop_daily_budget.insert(wid.clone(), cap);
+                }
+
+                // Deterministic FIFO work across all 7 workshops independently in parallel
+                let mut still_pending_tasks = Vec::with_capacity(corp.workshop_tasks.len());
+                let pending: BTreeSet<_> = corp
+                    .shipyard_jobs
+                    .iter()
+                    .filter(|j| !j.materials_due.is_empty() || j.is_in_layup_mooring())
+                    .map(|j| j.id.clone())
+                    .collect();
+                let mut old_tasks = std::mem::take(&mut corp.workshop_tasks);
+                for mut task in old_tasks.drain(..) {
+                    if pending.contains(&task.ship_job_id) {
+                        still_pending_tasks.push(task);
+                        continue;
                     }
-                } else {
-                    still_pending_tasks.push(task);
+                    if let Some(rem_budget) = shop_daily_budget.get_mut(&task.workshop_id) {
+                        if *rem_budget > 0 {
+                            let need = task.total_labor.saturating_sub(task.completed_labor);
+                            let work = need.min(*rem_budget);
+                            task.completed_labor = task.completed_labor.saturating_add(work);
+                            *rem_budget -= work;
+                        }
+                    }
+                    if task.completed_labor >= task.total_labor {
+                        if let Some(comp) = corp.science.components.get_mut(&task.component_id) {
+                            comp.built_units = comp.built_units.saturating_add(task.quantity);
+                        }
+                    } else {
+                        still_pending_tasks.push(task);
+                    }
                 }
+                corp.workshop_tasks = still_pending_tasks;
+
+                let blocked_job_ids: BTreeSet<String> = corp
+                    .workshop_tasks
+                    .iter()
+                    .map(|t| t.ship_job_id.clone())
+                    .collect();
+                let host_polity = corp.host_polity_id.clone();
+                let old_jobs = std::mem::take(&mut corp.shipyard_jobs);
+                (pending, blocked_job_ids, host_polity, old_jobs)
+            } else {
+                continue;
+            };
+
+        // 2. Advance Final Assembly Yard Berths (ONLY for jobs whose component workshops have finished!)
+        let mut remaining = Vec::new();
+        for mut job in old_jobs {
+            // --- [phase0-clock-ledger] ---
+            // Orbital LayupMooring jobs occupy ZERO drydock slipways, pause labor, and accrue funding_hold_days.
+            if job.is_in_layup_mooring() {
+                if let Some(ref mut sched) = job.milestone_schedule {
+                    if sched.funding_hold {
+                        sched.funding_hold_days = sched.funding_hold_days.saturating_add(1);
+                    }
+                }
+                if let Some(ref ctr_id) = job.contract_id {
+                    if let Some(pc) = world.contracts.procurements.get_mut(ctr_id) {
+                        pc.milestone_schedule = job.milestone_schedule.clone();
+                        if job.milestone_schedule.as_ref().is_some_and(|s| s.funding_hold) {
+                            pc.deadline_day = pc.deadline_day.saturating_add(1);
+                        }
+                    }
+                }
+                remaining.push(job);
+                continue;
             }
-            corp.workshop_tasks = still_pending_tasks;
 
-            let blocked_job_ids: BTreeSet<String> = corp
-                .workshop_tasks
-                .iter()
-                .map(|t| t.ship_job_id.clone())
-                .collect();
+            if pending.contains(&job.id) || blocked_job_ids.contains(&job.id) {
+                // Stage 0: waiting on 7 Component Workshops to finish sub-assemblies
+                job.stage_index = 0;
+                remaining.push(job);
+                continue;
+            }
 
-            // 2. Advance Final Assembly Yard Berths (ONLY for jobs whose component workshops have finished!)
-            let host_polity = corp.host_polity_id.clone();
-            let mut remaining = Vec::new();
-            let old_jobs = std::mem::take(&mut corp.shipyard_jobs);
+            let (_scale, daily_rate) = {
+                let corp_ref = &world.corps[&cid];
+                let sc = job
+                    .yard_scale
+                    .or_else(|| job.frozen_blueprint.as_ref().map(|b| b.hull_class.yard_scale()))
+                    .unwrap_or_else(|| {
+                        corp_ref
+                            .blueprints
+                            .get(&job.blueprint_id)
+                            .map(|b| b.hull_class.yard_scale())
+                            .unwrap_or(YardScale::Small)
+                    });
+                (sc, yard_effective_daily_labor(corp_ref, sc, wf_eff_bp))
+            };
 
-            for mut job in old_jobs {
-                if pending.contains(&job.id) || blocked_job_ids.contains(&job.id) {
-                    // Stage 0: waiting on 7 Component Workshops to finish sub-assemblies
-                    job.stage_index = 0;
-                    remaining.push(job);
-                    continue;
+            // RollingMilestone ($M_k / S_k$) stage escrow funding, incremental S_k release & FundingHold!
+            if job.settlement_mode == SettlementMode::RollingMilestone {
+                if let Some(ctr_id) = job.contract_id.clone() {
+                    // Sync schedule from authoritative contract if missing on job
+                    if job.milestone_schedule.is_none() {
+                        job.milestone_schedule = world
+                            .contracts
+                            .procurements
+                            .get(&ctr_id)
+                            .and_then(|pc| pc.milestone_schedule.clone());
+                    }
+                    let stage_count = job
+                        .milestone_schedule
+                        .as_ref()
+                        .map(|s| s.stages.len())
+                        .unwrap_or(0);
+                    if stage_count > 0 {
+                        let cur_idx = job
+                            .milestone_schedule
+                            .as_ref()
+                            .map(|s| (s.current_stage as usize).min(stage_count - 1))
+                            .unwrap_or(0);
+                        let (was_hold, is_funded) = job
+                            .milestone_schedule
+                            .as_ref()
+                            .map(|s| (s.funding_hold, s.stages[cur_idx].funded))
+                            .unwrap_or((false, false));
+
+                        if !is_funded || was_hold {
+                            let funded_now =
+                                contracts::try_fund_rolling_stage(world, &ctr_id, cur_idx)?;
+                            if !funded_now {
+                                let mut hold_days = 1u32;
+                                if let Some(ref mut sched) = job.milestone_schedule {
+                                    if !sched.funding_hold {
+                                        sched.funding_hold = true;
+                                        notes.push(format!(
+                                            "【资金断供】军购合同 {ctr_id} 第 {} 阶段托管注资不足，在建船体 `{}` 停工待资 (FundingHold)",
+                                            cur_idx + 1,
+                                            job.id
+                                        ));
+                                    }
+                                    sched.funding_hold_days =
+                                        sched.funding_hold_days.saturating_add(1);
+                                    hold_days = sched.funding_hold_days;
+                                }
+                                if let Some(pc) = world.contracts.procurements.get_mut(&ctr_id) {
+                                    pc.milestone_schedule = job.milestone_schedule.clone();
+                                    pc.deadline_day = pc.deadline_day.saturating_add(1);
+                                }
+                                if hold_days == 90 {
+                                    notes.push(format!(
+                                        "[CORP_ONLY] 合同 {ctr_id} 在建船体 `{}` 断供已满 90 天，现可拖入轨道封存锚地 (LayupMooring) 释放主干船台",
+                                        job.id
+                                    ));
+                                }
+                                remaining.push(job);
+                                continue;
+                            } else {
+                                // Funded! Sync back & release opening M_k + 20% S_k before today's labor.
+                                let (s_start, s_end) =
+                                    rolling_stage_labor_bounds(job.total_labor, stage_count, cur_idx);
+                                let l_k = (s_end.saturating_sub(s_start)).max(1) as u128;
+                                contracts::release_rolling_stage_payouts(
+                                    world, &ctr_id, &cid, cur_idx, 0, l_k, false,
+                                )?;
+                                job.milestone_schedule = world
+                                    .contracts
+                                    .procurements
+                                    .get(&ctr_id)
+                                    .and_then(|pc| pc.milestone_schedule.clone());
+                            }
+                        }
+
+                        // Advance labor strictly within current stage `[s_start, s_end]` so we never cross
+                        // into Stage `cur_idx + 1` without gating on Stage `cur_idx + 1` funding!
+                        let (s_start, s_end) =
+                            rolling_stage_labor_bounds(job.total_labor, stage_count, cur_idx);
+                        job.completed_labor = job
+                            .completed_labor
+                            .saturating_add(daily_rate)
+                            .min(s_end)
+                            .min(job.total_labor);
+                        let w_k = job.completed_labor.saturating_sub(s_start) as u128;
+                        let l_k = s_end.saturating_sub(s_start).max(1) as u128;
+                        let stage_done = job.completed_labor >= s_end;
+                        contracts::release_rolling_stage_payouts(
+                            world, &ctr_id, &cid, cur_idx, w_k, l_k, stage_done,
+                        )?;
+
+                        let new_pct =
+                            ((job.completed_labor as u128) * 100) / (job.total_labor.max(1) as u128);
+                        job.stage_index = match new_pct {
+                            0..=39 => 1,
+                            40..=79 => 2,
+                            _ => 3,
+                        };
+
+                        if stage_done && cur_idx + 1 < stage_count {
+                            let next_idx = cur_idx + 1;
+                            if let Some(pc) = world.contracts.procurements.get_mut(&ctr_id) {
+                                if let Some(ref mut sched) = pc.milestone_schedule {
+                                    sched.current_stage = next_idx as u8;
+                                }
+                            }
+                            let next_funded =
+                                contracts::try_fund_rolling_stage(world, &ctr_id, next_idx)?;
+                            if next_funded {
+                                let (ns_start, ns_end) = rolling_stage_labor_bounds(
+                                    job.total_labor,
+                                    stage_count,
+                                    next_idx,
+                                );
+                                let nl_k = ns_end.saturating_sub(ns_start).max(1) as u128;
+                                contracts::release_rolling_stage_payouts(
+                                    world, &ctr_id, &cid, next_idx, 0, nl_k, false,
+                                )?;
+                            } else {
+                                if let Some(pc) = world.contracts.procurements.get_mut(&ctr_id) {
+                                    if let Some(ref mut sched) = pc.milestone_schedule {
+                                        sched.funding_hold = true;
+                                        sched.funding_hold_days = 0;
+                                    }
+                                }
+                                notes.push(format!(
+                                    "【资金断供】军购合同 {ctr_id} 进入第 {} 阶段时买方托管注资不足，船体 `{}` 转入停工待资 (FundingHold)",
+                                    next_idx + 1,
+                                    job.id
+                                ));
+                            }
+                        }
+
+                        job.milestone_schedule = world
+                            .contracts
+                            .procurements
+                            .get(&ctr_id)
+                            .and_then(|pc| pc.milestone_schedule.clone());
+                    }
                 }
-                let scale = job.yard_scale.unwrap_or_else(|| {
-                    corp.blueprints
-                        .get(&job.blueprint_id)
-                        .map(|b| b.hull_class.yard_scale())
-                        .unwrap_or(YardScale::Small)
-                });
-                let daily_rate = yard_effective_daily_labor(corp, scale, wf_eff_bp);
-
-                let prev_pct = (job.completed_labor * 100) / job.total_labor.max(1);
-                job.completed_labor = (job.completed_labor + daily_rate).min(job.total_labor);
-                let new_pct = (job.completed_labor * 100) / job.total_labor.max(1);
+            } else {
+                // Legacy / private build progress using overflow-free u128 percentage math!
+                let prev_pct =
+                    ((job.completed_labor as u128) * 100) / (job.total_labor.max(1) as u128);
+                job.completed_labor = job
+                    .completed_labor
+                    .saturating_add(daily_rate)
+                    .min(job.total_labor);
+                let new_pct =
+                    ((job.completed_labor as u128) * 100) / (job.total_labor.max(1) as u128);
                 job.stage_index = match new_pct {
                     0..=39 => 1,
                     40..=79 => 2,
@@ -2909,40 +3160,69 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         progress_milestones.push((ctr_id.clone(), lid.clone()));
                     }
                 }
-                if job.completed_labor >= job.total_labor {
-                    let mut was_first_proto = false;
-                    let bp_opt = if let Some(bp) = corp.blueprints.get_mut(&job.blueprint_id) {
-                        if !bp.prototype_tested {
-                            bp.prototype_tested = true;
+            }
+
+            if job.completed_labor >= job.total_labor {
+                let mut was_first_proto = false;
+                let bp_opt = if let Some(corp) = world.corps.get_mut(&cid) {
+                    let mut series_built_count = 1u32;
+                    let mut series_proto_tested = true;
+                    if let Some(live_bp) = corp.blueprints.get_mut(&job.blueprint_id) {
+                        if !live_bp.prototype_tested {
+                            live_bp.prototype_tested = true;
                             was_first_proto = true;
                         }
-                        bp.built_count += 1;
-                        let (mat_bp, _, rel_bonus) = blueprint_maturity_profile(
-                            bp.hull_class,
-                            bp.prototype_tested,
-                            bp.built_count,
+                        live_bp.built_count = live_bp.built_count.saturating_add(1);
+                        let (mat_bp, _, _) = blueprint_maturity_profile(
+                            live_bp.hull_class,
+                            live_bp.prototype_tested,
+                            live_bp.built_count,
                         );
-                        bp.maturity_bp = mat_bp;
-                        let mut snap = bp.clone();
+                        live_bp.maturity_bp = mat_bp;
+                        series_built_count = live_bp.built_count;
+                        series_proto_tested = live_bp.prototype_tested;
+                    } else if job.is_prototype_trial {
+                        was_first_proto = true;
+                    }
+
+                    // Prefer immutable `job.frozen_blueprint` captured at keel-laying so later edits to
+                    // `corp.blueprints[&job.blueprint_id]` NEVER mutate an in-build hull!
+                    let base_bp = job
+                        .frozen_blueprint
+                        .clone()
+                        .or_else(|| corp.blueprints.get(&job.blueprint_id).cloned());
+                    if let Some(mut snap) = base_bp {
+                        snap.built_count = series_built_count;
+                        snap.prototype_tested = series_proto_tested;
+                        let (mat_bp, _, rel_bonus) = blueprint_maturity_profile(
+                            snap.hull_class,
+                            snap.prototype_tested,
+                            snap.built_count,
+                        );
+                        snap.maturity_bp = mat_bp;
                         snap.specs.reliability_bp =
                             (snap.specs.reliability_bp + rel_bonus).min(9_950);
-                        Some(snap)
-                    } else {
-                        None
-                    };
-                    if let Some(ref bp_snap) = bp_opt {
                         if was_first_proto {
-                            let gained = record_whole_ship_sea_trial_feedback(corp, bp_snap, now_day);
+                            let gained = record_whole_ship_sea_trial_feedback(corp, &snap, now_day);
                             if gained == 0 {
                                 was_first_proto = false;
                             }
                         }
-                        completed_builds.push((job, bp_snap.clone(), host_polity.clone(), was_first_proto));
+                        Some(snap)
+                    } else {
+                        None
                     }
                 } else {
-                    remaining.push(job);
+                    None
+                };
+                if let Some(bp_snap) = bp_opt {
+                    completed_builds.push((job, bp_snap, host_polity.clone(), was_first_proto));
                 }
+            } else {
+                remaining.push(job);
             }
+        }
+        if let Some(corp) = world.corps.get_mut(&cid) {
             corp.shipyard_jobs = remaining;
         }
 
@@ -3095,6 +3375,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         ));
                     } else {
                         world.assets.ships.remove(&ship_id);
+                        world.assets.ship_cohorts.remove(&ship_id);
                         if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
                             pl.infra_score_bp = (pl.infra_score_bp + 550).min(22_000);
                         }
@@ -3147,6 +3428,309 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
     }
     notes.extend(enforce_overdue_contract_defaults_day(world)?);
     Ok(notes)
+}
+
+// --- [phase0-clock-ledger] ---
+#[inline]
+pub fn rolling_stage_labor_bounds(total_labor: u32, stage_count: usize, stage_idx: usize) -> (u32, u32) {
+    let k = stage_count.max(1) as u128;
+    let t = total_labor as u128;
+    let idx = stage_idx.min(stage_count.saturating_sub(1)) as u128;
+    let start = ((t * idx) / k) as u32;
+    let end = if (idx + 1) >= k {
+        total_labor
+    } else {
+        ((t * (idx + 1)) / k) as u32
+    };
+    (start, end)
+}
+
+/// Tow a `FundingHold` (`>= 90` days) `RollingMilestone` hull into orbital `LayupMooring`
+/// (immediately freeing its drydock slipway for new builds), or tow it back onto an open slipway
+/// once the buyer funds the next milestone stage.
+pub fn move_build_job_to_layup_mooring(
+    world: &mut WorldV2,
+    corp_id: &str,
+    job_id: &str,
+    resume_to_slipway: bool,
+) -> Result<String, CoreError> {
+    let rng_secret = world.rng_secret.clone();
+    if let Some(c) = world.corps.get_mut(corp_id) {
+        migrate_corp_v23(c, &rng_secret);
+    }
+
+    let (job_idx, job_snap, scale, berths, busy_active) = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let (idx, job) = corp
+            .shipyard_jobs
+            .iter()
+            .enumerate()
+            .find(|(_, j)| j.id == job_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到在建船坞任务: {job_id}")))?;
+        if job.settlement_mode != SettlementMode::RollingMilestone {
+            return Err(CoreError::InvalidAction(
+                "仅分阶段滚动托管 (RollingMilestone) 在建舰支持轨道封存锚地调度".into(),
+            ));
+        }
+        let sc = job
+            .yard_scale
+            .or_else(|| job.frozen_blueprint.as_ref().map(|b| b.hull_class.yard_scale()))
+            .unwrap_or_else(|| {
+                corp.blueprints
+                    .get(&job.blueprint_id)
+                    .map(|b| b.hull_class.yard_scale())
+                    .unwrap_or(YardScale::Small)
+            });
+        let b = corp.assembly_yards.get(&sc).map(|y| y.berths).unwrap_or(0);
+        let busy = corp
+            .shipyard_jobs
+            .iter()
+            .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(sc) == sc)
+            .count() as u32;
+        (idx, job.clone(), sc, b, busy)
+    };
+
+    let sched = job_snap
+        .milestone_schedule
+        .clone()
+        .ok_or_else(|| CoreError::InvalidAction("该工单缺少分阶段托管进度表".into()))?;
+
+    if !resume_to_slipway {
+        if sched.in_layup_mooring {
+            return Err(CoreError::InvalidAction(
+                "该在建船体已处于轨道封存锚地 (LayupMooring)".into(),
+            ));
+        }
+        if !sched.funding_hold || sched.funding_hold_days < 90 {
+            return Err(CoreError::InvalidAction(format!(
+                "买方断供停工满 90 天方可拖入轨道封存锚地（当前断供 {} 天）",
+                sched.funding_hold_days
+            )));
+        }
+
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            if let Some(ref mut s) = corp.shipyard_jobs[job_idx].milestone_schedule {
+                s.in_layup_mooring = true;
+            }
+        }
+        if let Some(ref ctr_id) = job_snap.contract_id {
+            if let Some(pc) = world.contracts.procurements.get_mut(ctr_id) {
+                if let Some(ref mut s) = pc.milestone_schedule {
+                    s.in_layup_mooring = true;
+                }
+            }
+        }
+
+        Ok(format!(
+            "已将断供船体 `{job_id}` 拖入轨道封存锚地（已释放「{}」主干泊位，满 1080 天可依法收归船厂）",
+            scale.label_zh()
+        ))
+    } else {
+        if !sched.in_layup_mooring {
+            return Err(CoreError::InvalidAction(
+                "该船体当前不在轨道封存锚地，无需拖回船台".into(),
+            ));
+        }
+        if berths == 0 || busy_active >= berths {
+            return Err(CoreError::InvalidAction(format!(
+                "「{}」主干泊位当前已满 ({busy_active}/{berths})，请待空闲泊位后再拖回船台",
+                scale.label_zh()
+            )));
+        }
+
+        let stage_count = sched.stages.len().max(1);
+        let cur_idx = (sched.current_stage as usize).min(stage_count - 1);
+        let mut updated_sched = sched;
+
+        if let Some(ref ctr_id) = job_snap.contract_id {
+            if !updated_sched.stages[cur_idx].funded {
+                let funded = contracts::try_fund_rolling_stage(world, ctr_id, cur_idx)?;
+                if !funded {
+                    return Err(CoreError::InvalidAction(format!(
+                        "买方国库仍不足以注资合同 {ctr_id} 第 {} 阶段托管款，无法拖回主干船台恢复施工",
+                        cur_idx + 1
+                    )));
+                }
+                let (s_start, s_end) =
+                    rolling_stage_labor_bounds(job_snap.total_labor, stage_count, cur_idx);
+                let l_k = s_end.saturating_sub(s_start).max(1) as u128;
+                contracts::release_rolling_stage_payouts(
+                    world, ctr_id, corp_id, cur_idx, 0, l_k, false,
+                )?;
+            }
+            if let Some(pc) = world.contracts.procurements.get_mut(ctr_id) {
+                if let Some(ref mut s) = pc.milestone_schedule {
+                    s.in_layup_mooring = false;
+                    s.funding_hold = false;
+                    s.funding_hold_days = 0;
+                    updated_sched = s.clone();
+                }
+            }
+        } else {
+            updated_sched.in_layup_mooring = false;
+            updated_sched.funding_hold = false;
+            updated_sched.funding_hold_days = 0;
+        }
+
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            corp.shipyard_jobs[job_idx].milestone_schedule = Some(updated_sched);
+        }
+
+        Ok(format!(
+            "买方阶段托管款已到位，船体 `{job_id}` 已拖回「{}」主干船台恢复施工",
+            scale.label_zh()
+        ))
+    }
+}
+
+/// Foreclose an unpaid hull in `LayupMooring` once `funding_hold_days >= 1080` (36 months):
+/// settles and closes every remaining `AccountId::Escrow` sub-account to zero (strictly preserving
+/// SFC I1–I4), terminates the defaulted contract, and transfers physical hull asset ownership
+/// directly to `OwnerId::Corp(corp_id)`.
+pub fn foreclose_layup_hull(
+    world: &mut WorldV2,
+    corp_id: &str,
+    job_id: &str,
+) -> Result<String, CoreError> {
+    let job = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        corp.shipyard_jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .cloned()
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到船坞任务: {job_id}")))?
+    };
+
+    if job.settlement_mode != SettlementMode::RollingMilestone {
+        return Err(CoreError::InvalidAction(
+            "仅分阶段滚动托管 (RollingMilestone) 封存船体可执行 36 个月断供留置抵债".into(),
+        ));
+    }
+    let sched = job
+        .milestone_schedule
+        .as_ref()
+        .ok_or_else(|| CoreError::InvalidAction("工单缺少分阶段托管进度表".into()))?;
+    if !sched.in_layup_mooring {
+        return Err(CoreError::InvalidAction(
+            "船体须先转入轨道封存锚地 (LayupMooring) 方可执行留置没收".into(),
+        ));
+    }
+    if sched.funding_hold_days < 1_080 {
+        return Err(CoreError::InvalidAction(format!(
+            "轨道封存断供未满 1080 天（36 个月，当前 {} 天），尚不可执行留置没收",
+            sched.funding_hold_days
+        )));
+    }
+
+    let bp = job
+        .frozen_blueprint
+        .clone()
+        .or_else(|| {
+            world
+                .corps
+                .get(corp_id)
+                .and_then(|c| c.blueprints.get(&job.blueprint_id))
+                .cloned()
+        })
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到关联蓝图: {}", job.blueprint_id)))?;
+
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    let mut notes = Vec::new();
+    super::locked_supply::cancel_job_orders(
+        world,
+        corp_id,
+        job_id,
+        corp_acc.clone(),
+        OwnerId::Corp(corp_id.to_string()),
+        LocationId::System(job.system_id.clone()),
+        "封存满36个月留置结清",
+        &mut notes,
+    )?;
+
+    if let Some(ref ctr_id) = job.contract_id {
+        // Settle and close all Escrow sub-accounts on `ctr_id` to strictly 0 (SFC I4).
+        contracts::close_all_contract_escrows_zero(
+            world,
+            ctr_id,
+            &corp_acc,
+            "封存满36个月断供留置结清托管户",
+        )?;
+        let _ = world.assets.liquidate_lien(
+            ctr_id,
+            OwnerId::Corp(corp_id.to_string()),
+            LocationId::System(job.system_id.clone()),
+        );
+        if let Some(pc) = world.contracts.procurements.get_mut(ctr_id) {
+            for lot in &mut pc.lots {
+                if job.lot_id.as_deref() == Some(lot.lot_id.as_str())
+                    || lot.build_job_id.as_deref() == Some(job_id)
+                    || lot.status != DeliveryLotStatus::Delivered
+                {
+                    lot.status = DeliveryLotStatus::Defaulted;
+                }
+            }
+            if pc
+                .lots
+                .iter()
+                .all(|l| matches!(l.status, DeliveryLotStatus::Delivered | DeliveryLotStatus::Defaulted))
+            {
+                pc.status = ProcurementStatus::Defaulted;
+            }
+        }
+    }
+
+    if let Some(corp) = world.corps.get_mut(corp_id) {
+        corp.shipyard_jobs.retain(|j| j.id != job_id);
+        corp.workshop_tasks.retain(|t| t.ship_job_id != job_id);
+    }
+
+    let ship_id = world.ids.alloc("shp");
+    let progress_bp = (((job.completed_labor as u128) * 10_000) / (job.total_labor.max(1) as u128))
+        .clamp(1_000, 10_000) as i128;
+    let hull_hp = if job.completed_labor >= job.total_labor {
+        bp.specs.max_hp_milli
+    } else {
+        ((bp.specs.max_hp_milli as i128 * progress_bp) / 10_000).max(1) as i64
+    };
+    let mut origin = job.frozen_origin.clone();
+    if let Some(ref mut orig) = origin {
+        orig.commissioned_day = world.clock.day;
+    }
+    let ship_name = job
+        .hull_custom_name
+        .clone()
+        .unwrap_or_else(|| format!("{} (留置船体)", bp.name));
+
+    world.assets.register_ship(ShipInstance {
+        id: ship_id.clone(),
+        name: ship_name.clone(),
+        owner: OwnerId::Corp(corp_id.to_string()),
+        blueprint_id: bp.id.clone(),
+        specs: bp.specs.clone(),
+        hp_milli: hull_hp,
+        crew_assigned: 0,
+        training_bp: 10_000,
+        remaining_dv_milli: bp.specs.delta_v_milli,
+        fuel_ratio_bp: 10_000,
+        supply_ratio_bp: 10_000,
+        location: LocationId::System(job.system_id.clone()),
+        fleet_id: None,
+        damage_remainder: 0,
+        age_months: 0,
+        origin,
+    })?;
+
+    world.ledger.verify_invariants()?;
+
+    Ok(format!(
+        "轨道封存断供满 36 个月，已依法结清归零阶段托管户并将船体资产「{ship_name}」(`{ship_id}`) 收归船厂名下"
+    ))
 }
 
 #[cfg(test)]

@@ -840,7 +840,7 @@ fn start_survey_build(
             let u = c
                 .shipyard_jobs
                 .iter()
-                .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
                 .count() as u32;
             (b, u)
         })
@@ -959,6 +959,7 @@ pub fn complete_survey_ship_delivery(
 
     let capability_bp = compute_blueprint_survey_capability_bp(&bp.specs);
     world.assets.ships.remove(ship_id);
+    world.assets.ship_cohorts.remove(ship_id);
 
     ensure_survey_agency(world, &polity_id);
     let sv_id = world.ids.alloc("svship");

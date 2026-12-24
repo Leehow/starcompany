@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::milli::Milli;
+// --- [phase0-clock-ledger] ---
+pub use crate::v2::ship_cohorts::{ShipCohortRole, ShipOriginCohort};
 
 pub const V2_SCHEMA_VERSION: u32 = 2;
 pub const GALAXY_GEN_VERSION: u32 = 1;
@@ -1866,6 +1868,44 @@ pub struct DeliveryLot {
     pub status: DeliveryLotStatus,
 }
 
+// --- [phase0-clock-ledger] ---
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementMode {
+    #[default]
+    LegacyPrepaid,
+    RollingMilestone,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneStageEscrow {
+    pub stage_index: u8,
+    /// Stage material pass-through cost M_k.
+    pub material_pass_through: Milli,
+    /// Stage engineering & integration service fee S_k.
+    pub service_fee: Milli,
+    #[serde(default)]
+    pub funded: bool,
+    #[serde(default)]
+    pub material_released: Milli,
+    #[serde(default)]
+    pub service_released: Milli,
+    #[serde(default)]
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollingMilestoneSchedule {
+    pub stages: Vec<MilestoneStageEscrow>,
+    pub current_stage: u8,
+    #[serde(default)]
+    pub funding_hold: bool,
+    #[serde(default)]
+    pub funding_hold_days: u32,
+    #[serde(default)]
+    pub in_layup_mooring: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcurementContract {
     pub id: ContractId,
@@ -1880,6 +1920,11 @@ pub struct ProcurementContract {
     pub is_requisition: bool,
     pub lots: Vec<DeliveryLot>,
     pub status: ProcurementStatus,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub settlement_mode: SettlementMode,
+    #[serde(default)]
+    pub milestone_schedule: Option<RollingMilestoneSchedule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2874,6 +2919,22 @@ pub struct ShipyardJobV2 {
     pub stage_index: u8,
     pub bom_cost_paid: Milli,
     pub system_id: SystemId,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub frozen_blueprint: Option<BlueprintV2>,
+    #[serde(default)]
+    pub settlement_mode: SettlementMode,
+    #[serde(default)]
+    pub milestone_schedule: Option<RollingMilestoneSchedule>,
+}
+
+// --- [phase0-clock-ledger] ---
+impl ShipyardJobV2 {
+    pub fn is_in_layup_mooring(&self) -> bool {
+        self.milestone_schedule
+            .as_ref()
+            .is_some_and(|s| s.in_layup_mooring)
+    }
 }
 
 fn default_deployment_mode() -> String {
@@ -3345,6 +3406,15 @@ pub enum SeatCommand {
     CancelShipBuild {
         job_id: String,
     },
+    // --- [phase0-clock-ledger] ---
+    MoveBuildJobToLayupMooring {
+        job_id: String,
+        #[serde(default)]
+        resume_to_slipway: bool,
+    },
+    ForecloseLayupHull {
+        job_id: String,
+    },
     CloneBlueprintBlock {
         source_blueprint_id: BlueprintId,
         new_name: String,
@@ -3578,6 +3648,9 @@ impl SeatCommand {
             | SeatCommand::SubmitRfqQuote { .. }
             | SeatCommand::StartShipBuild { .. }
             | SeatCommand::CancelShipBuild { .. }
+            // --- [phase0-clock-ledger] ---
+            | SeatCommand::MoveBuildJobToLayupMooring { .. }
+            | SeatCommand::ForecloseLayupHull { .. }
             | SeatCommand::CloneBlueprintBlock { .. }
             | SeatCommand::ExpandAssemblyYard { .. }
             | SeatCommand::QueueFactory { .. }
@@ -3680,6 +3753,9 @@ impl SeatCommand {
             SeatCommand::SubmitRfqQuote { .. } => "submit_rfq_quote",
             SeatCommand::StartShipBuild { .. } => "start_ship_build",
             SeatCommand::CancelShipBuild { .. } => "cancel_ship_build",
+            // --- [phase0-clock-ledger] ---
+            SeatCommand::MoveBuildJobToLayupMooring { .. } => "move_build_job_to_layup_mooring",
+            SeatCommand::ForecloseLayupHull { .. } => "foreclose_layup_hull",
             SeatCommand::CloneBlueprintBlock { .. } => "clone_blueprint_block",
             SeatCommand::ExpandAssemblyYard { .. } => "expand_assembly_yard",
             SeatCommand::QueueFactory { .. } => "queue_factory",
@@ -4075,6 +4151,16 @@ impl SeatCommand {
             c("cancel_ship_build", "corp", "shipyard", "拆解已齐料的自建订单（仅按 45% 已付材料残值折现，严禁返还实物材料入仓囤货）",
               vec![f("job_id", "string", true, "在建船坞任务 ID")],
               r#"{"type":"cancel_ship_build","job_id":"job_1"}"#),
+            // --- [phase0-clock-ledger] ---
+            c("move_build_job_to_layup_mooring", "corp", "shipyard", "买方断供满90天时将在建半成品拖入轨道封存锚地（立即腾出干船坞泊位），或续资后拖回船台续建",
+              vec![
+                  f("job_id", "string", true, "在建船坞任务 ID"),
+                  f("resume_to_slipway", "bool", false, "false=拖入轨道封存锚地腾出船台；true=续资后拖回主干船台恢复施工"),
+              ],
+              r#"{"type":"move_build_job_to_layup_mooring","job_id":"sjob_1","resume_to_slipway":false}"#),
+            c("foreclose_layup_hull", "corp", "shipyard", "封存断供满1080天（36个月）依法结清归零阶段托管账户并将船体资产收归船厂名下",
+              vec![f("job_id", "string", true, "封存船坞任务 ID")],
+              r#"{"type":"foreclose_layup_hull","job_id":"sjob_1"}"#),
             c("clone_blueprint_block", "corp", "blueprints", "基于既有中/巨型舰蓝图一键派生下一代 Block II/III 改型并替换升级槽位部件",
               vec![
                   f("source_blueprint_id", "string", true, "源蓝图 ID"),
@@ -4602,6 +4688,14 @@ mod schema_tests {
                 expected_quote_hash: None,
             },
             SeatCommand::CancelShipBuild { job_id: "job_1".into() },
+            // --- [phase0-clock-ledger] ---
+            SeatCommand::MoveBuildJobToLayupMooring {
+                job_id: "sjob_1".into(),
+                resume_to_slipway: false,
+            },
+            SeatCommand::ForecloseLayupHull {
+                job_id: "sjob_1".into(),
+            },
             SeatCommand::CloneBlueprintBlock {
                 source_blueprint_id: "bp_1".into(),
                 new_name: "Block II".into(),

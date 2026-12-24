@@ -17,8 +17,9 @@ use crate::v2::types::{
     fnv1a64, AccountId, CharterProposal, ColonizationStage, ConcessionAuction, ConcessionContract,
     ConcessionStatus, ContractId, DeliveryLot, DeliveryLotStatus, DetRng, DiplomaticState,
     EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
-    LocationId, NpcShipyardQuote, OwnerId, PlanetGovernance, ProcurementContract,
-    ProcurementStatus, RfqSpec, RfqStatus, RfqTender, Seat, ShipId, ShipInstance, WorldV2,
+    LocationId, MilestoneStageEscrow, NpcShipyardQuote, OwnerId, PlanetGovernance,
+    ProcurementContract, ProcurementStatus, RfqSpec, RfqStatus, RfqTender,
+    RollingMilestoneSchedule, Seat, SettlementMode, ShipId, ShipInstance, WorldV2,
 };
 
 fn fmt_milli(m: Milli) -> String {
@@ -489,6 +490,8 @@ pub fn award_rfq(
             is_requisition: false,
             lots,
             status: ProcurementStatus::Active,
+            settlement_mode: SettlementMode::LegacyPrepaid,
+            milestone_schedule: None,
         },
     );
 
@@ -662,6 +665,8 @@ pub fn issue_requisition(
             is_requisition: true,
             lots,
             status: ProcurementStatus::Active,
+            settlement_mode: SettlementMode::LegacyPrepaid,
+            milestone_schedule: None,
         },
     );
 
@@ -722,6 +727,9 @@ fn paid(lot: &DeliveryLot) -> bool {
 /// escrow cash, never an inferred fraction of the original contract amount.
 fn migrate_order(w: &mut WorldV2, cid: &str) -> Result<(), CoreError> {
     let pc = &w.contracts.procurements[cid];
+    if pc.settlement_mode == SettlementMode::RollingMilestone {
+        return Ok(());
+    }
     if pc.status != ProcurementStatus::Active || pc.lots.iter().all(paid) {
         return Ok(());
     }
@@ -765,13 +773,363 @@ pub fn migrate_procurement_payments(w: &mut WorldV2) -> Result<(), CoreError> {
         .contracts
         .procurements
         .iter()
-        .filter(|(_, pc)| pc.status == ProcurementStatus::Active && !pc.lots.iter().all(paid))
+        .filter(|(_, pc)| {
+            pc.settlement_mode != SettlementMode::RollingMilestone
+                && pc.status == ProcurementStatus::Active
+                && !pc.lots.iter().all(paid)
+        })
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for id in ids {
         migrate_order(w, &id)?;
     }
     Ok(())
+}
+
+// --- [phase0-clock-ledger] ---
+pub fn mat_escrow_account(contract_id: &str) -> AccountId {
+    AccountId::Escrow {
+        contract_id: contract_id.to_string(),
+        sub: EscrowSubAccount::Advance,
+    }
+}
+
+pub fn svc_escrow_account(contract_id: &str) -> AccountId {
+    AccountId::Escrow {
+        contract_id: contract_id.to_string(),
+        sub: EscrowSubAccount::Progress,
+    }
+}
+
+pub fn build_rolling_milestone_schedule(
+    stages_ms: &[(Milli, Milli)],
+) -> Result<RollingMilestoneSchedule, CoreError> {
+    if stages_ms.is_empty() || stages_ms.len() > 16 {
+        return Err(CoreError::InvalidAction(
+            "RollingMilestone 分阶段托管至少需 1 个阶段且不超过 16 个阶段".into(),
+        ));
+    }
+    let mut stages = Vec::with_capacity(stages_ms.len());
+    for (idx, &(m_k, s_k)) in stages_ms.iter().enumerate() {
+        if m_k.raw() < 0 || s_k.raw() < 0 || (m_k + s_k).raw() <= 0 {
+            return Err(CoreError::InvalidAction(format!(
+                "第 {} 阶段材料托管额 M_k 或工程服务费 S_k 无效",
+                idx + 1
+            )));
+        }
+        stages.push(MilestoneStageEscrow {
+            stage_index: idx as u8,
+            material_pass_through: m_k,
+            service_fee: s_k,
+            funded: false,
+            material_released: Milli::ZERO,
+            service_released: Milli::ZERO,
+            completed: false,
+        });
+    }
+    Ok(RollingMilestoneSchedule {
+        stages,
+        current_stage: 0,
+        funding_hold: false,
+        funding_hold_days: 0,
+        in_layup_mooring: false,
+    })
+}
+
+/// Award a single-hull `RollingMilestone` ($M_k / S_k$) procurement contract to `corp_id`,
+/// immediately funding Stage 0 (`M_0 + S_0`) from `AccountId::Polity(buyer_polity)` into
+/// `AccountId::Escrow` (without pre-locking multi-decade future stages on Day 0).
+pub fn award_rolling_milestone_contract(
+    world: &mut WorldV2,
+    buyer_polity: &str,
+    corp_id: &str,
+    blueprint_id: &str,
+    hull_class: HullClass,
+    deadline_day: u64,
+    stages_ms: &[(Milli, Milli)],
+) -> Result<ContractId, CoreError> {
+    if !world.polities.contains_key(buyer_polity) {
+        return Err(CoreError::InvalidAction(format!("找不到买方政权: {buyer_polity}")));
+    }
+    if !world.corps.contains_key(corp_id) {
+        return Err(CoreError::InvalidAction(format!("找不到承建船厂: {corp_id}")));
+    }
+    let sched = build_rolling_milestone_schedule(stages_ms)?;
+    let mut total_raw: i128 = 0;
+    for s in &sched.stages {
+        total_raw += (s.material_pass_through.raw() as i128) + (s.service_fee.raw() as i128);
+    }
+    let total_price = Milli(
+        i64::try_from(total_raw)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| CoreError::InvalidAction("分阶段合同总金额溢出".into()))?,
+    );
+
+    let stage0_need = sched.stages[0].material_pass_through + sched.stages[0].service_fee;
+    let buyer_acc = AccountId::Polity(buyer_polity.to_string());
+    if world.ledger.balance(&buyer_acc) < stage0_need {
+        return Err(CoreError::InvalidAction(format!(
+            "买方国库余额不足以注资首阶段托管款（需 {}）",
+            fmt_milli(stage0_need)
+        )));
+    }
+
+    let cid = world.ids.alloc("rmc");
+    let lot_id = world.ids.alloc("lot");
+    let tax_bp_at_award = world.charter.corp_tax_bp;
+    let lot = DeliveryLot {
+        lot_id,
+        contract_id: cid.clone(),
+        unit_price: total_price,
+        advance_released: false,
+        progress_released: false,
+        retention_released: false,
+        build_job_id: None,
+        delivered_ship_id: None,
+        status: DeliveryLotStatus::Queued,
+    };
+
+    world.contracts.procurements.insert(
+        cid.clone(),
+        ProcurementContract {
+            id: cid.clone(),
+            buyer_polity: buyer_polity.to_string(),
+            seller_is_player_corp: corp_id == world.player_corp_id,
+            seller_id: corp_id.to_string(),
+            blueprint_id: Some(blueprint_id.to_string()),
+            hull_class,
+            total_price,
+            tax_bp_at_award,
+            deadline_day,
+            is_requisition: false,
+            lots: vec![lot],
+            status: ProcurementStatus::Active,
+            settlement_mode: SettlementMode::RollingMilestone,
+            milestone_schedule: Some(sched),
+        },
+    );
+
+    let funded = try_fund_rolling_stage(world, &cid, 0)?;
+    debug_assert!(funded);
+    Ok(cid)
+}
+
+/// Attempt to fund Stage `stage_idx` (`M_k + S_k`) from `AccountId::Polity(buyer)` into
+/// `AccountId::Escrow`. Returns `Ok(true)` if already funded or newly funded, or `Ok(false)`
+/// (with zero ledger mutation) if the buyer lacks sufficient funds.
+pub fn try_fund_rolling_stage(
+    world: &mut WorldV2,
+    contract_id: &str,
+    stage_idx: usize,
+) -> Result<bool, CoreError> {
+    let (buyer_polity, already_funded, m_k, s_k) = {
+        let pc = world
+            .contracts
+            .procurements
+            .get(contract_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到分阶段合同: {contract_id}")))?;
+        let sched = pc
+            .milestone_schedule
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidAction("合同缺少 RollingMilestone 计划".into()))?;
+        let st = sched
+            .stages
+            .get(stage_idx)
+            .ok_or_else(|| CoreError::InvalidAction("分阶段索引越界".into()))?;
+        (
+            pc.buyer_polity.clone(),
+            st.funded,
+            st.material_pass_through,
+            st.service_fee,
+        )
+    };
+
+    if already_funded {
+        return Ok(true);
+    }
+
+    let need = m_k + s_k;
+    let buyer_acc = AccountId::Polity(buyer_polity.clone());
+    if world.ledger.balance(&buyer_acc) < need {
+        return Ok(false);
+    }
+
+    if m_k > Milli::ZERO {
+        world.ledger.transfer(
+            buyer_acc.clone(),
+            mat_escrow_account(contract_id),
+            m_k,
+            format!("分阶段军购 {contract_id} 第 {} 阶段材料托管 M_k", stage_idx + 1),
+            None,
+        )?;
+    }
+    if s_k > Milli::ZERO {
+        world.ledger.transfer(
+            buyer_acc,
+            svc_escrow_account(contract_id),
+            s_k,
+            format!("分阶段军购 {contract_id} 第 {} 阶段工程托管 S_k", stage_idx + 1),
+            None,
+        )?;
+    }
+    if let Some(pol) = world.polities.get_mut(&buyer_polity) {
+        pol.last_monthly_expense += need;
+    }
+    if let Some(pc) = world.contracts.procurements.get_mut(contract_id) {
+        if let Some(ref mut sched) = pc.milestone_schedule {
+            if let Some(st) = sched.stages.get_mut(stage_idx) {
+                st.funded = true;
+            }
+            sched.current_stage = stage_idx as u8;
+            sched.funding_hold = false;
+            sched.funding_hold_days = 0;
+        }
+    }
+    Ok(true)
+}
+
+/// Release Stage `stage_idx` material pass-through $M_k$ and incremental engineering service fee $S_k$
+/// (`20%` stage start + `70%` proportional labor + `10%` stage completion, absorbing integer remainder
+/// on final release) from `AccountId::Escrow` to `AccountId::Corp(corp_id)`, closing zeroed Escrow
+/// sub-accounts per SFC I4.
+pub fn release_rolling_stage_payouts(
+    world: &mut WorldV2,
+    contract_id: &str,
+    corp_id: &str,
+    stage_idx: usize,
+    stage_work_done: u128,
+    stage_work_total: u128,
+    stage_completed: bool,
+) -> Result<(Milli, Milli), CoreError> {
+    let (m_k, m_rel, s_k, s_rel, funded) = {
+        let pc = world
+            .contracts
+            .procurements
+            .get(contract_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到分阶段合同: {contract_id}")))?;
+        let sched = pc
+            .milestone_schedule
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidAction("合同缺少 RollingMilestone 计划".into()))?;
+        let st = sched
+            .stages
+            .get(stage_idx)
+            .ok_or_else(|| CoreError::InvalidAction("分阶段索引越界".into()))?;
+        (
+            st.material_pass_through,
+            st.material_released,
+            st.service_fee,
+            st.service_released,
+            st.funded,
+        )
+    };
+
+    if !funded {
+        return Ok((Milli::ZERO, Milli::ZERO));
+    }
+
+    let seller_acc = AccountId::Corp(corp_id.to_string());
+    let mat_esc = mat_escrow_account(contract_id);
+    let svc_esc = svc_escrow_account(contract_id);
+
+    // 1. Material pass-through M_k releases upon stage start.
+    let delta_m = (m_k - m_rel).max(Milli::ZERO).min(world.ledger.balance(&mat_esc));
+    if delta_m > Milli::ZERO {
+        world.ledger.transfer(
+            mat_esc.clone(),
+            seller_acc.clone(),
+            delta_m,
+            format!("分阶段军购 {contract_id} 第 {} 阶段材料款放款 M_k", stage_idx + 1),
+            None,
+        )?;
+        book_sale(world, &seller_acc, delta_m);
+    }
+    if world.ledger.balances.contains_key(&mat_esc) && world.ledger.balance(&mat_esc) == Milli::ZERO
+    {
+        world.ledger.close_account(&mat_esc)?;
+    }
+
+    // 2. Service fee S_k releases as 20% start + 70% * (w_k / L_k) + 10% completion (absorbing remainder!).
+    let s_raw = s_k.raw() as i128;
+    let target_s_raw: i64 = if stage_completed {
+        s_k.raw()
+    } else {
+        let l_k = stage_work_total.max(1) as i128;
+        let w_k = stage_work_done.min(stage_work_total.max(1)) as i128;
+        let open_20 = (s_raw * 2_000) / 10_000;
+        let prog_70 = (s_raw * 7_000 * w_k) / (10_000 * l_k);
+        (open_20 + prog_70).min(s_raw) as i64
+    };
+    let delta_s = Milli(target_s_raw - s_rel.raw())
+        .max(Milli::ZERO)
+        .min(world.ledger.balance(&svc_esc));
+    if delta_s > Milli::ZERO {
+        world.ledger.transfer(
+            svc_esc.clone(),
+            seller_acc.clone(),
+            delta_s,
+            format!("分阶段军购 {contract_id} 第 {} 阶段服务费放款 S_k", stage_idx + 1),
+            None,
+        )?;
+        book_sale(world, &seller_acc, delta_s);
+    }
+    if world.ledger.balances.contains_key(&svc_esc) && world.ledger.balance(&svc_esc) == Milli::ZERO
+    {
+        world.ledger.close_account(&svc_esc)?;
+    }
+
+    if let Some(pc) = world.contracts.procurements.get_mut(contract_id) {
+        if let Some(ref mut sched) = pc.milestone_schedule {
+            if let Some(st) = sched.stages.get_mut(stage_idx) {
+                st.material_released += delta_m;
+                st.service_released += delta_s;
+                if stage_completed {
+                    st.completed = true;
+                }
+            }
+        }
+    }
+
+    Ok((delta_m, delta_s))
+}
+
+/// Settle and close all Escrow sub-accounts of `contract_id` to strictly zero balance (enforcing SFC I4).
+pub fn close_all_contract_escrows_zero(
+    world: &mut WorldV2,
+    contract_id: &str,
+    recipient: &AccountId,
+    reason_prefix: &str,
+) -> Result<Milli, CoreError> {
+    let mut swept = Milli::ZERO;
+    for sub in [
+        EscrowSubAccount::Advance,
+        EscrowSubAccount::Progress,
+        EscrowSubAccount::Retention,
+        EscrowSubAccount::PerformanceBond,
+        EscrowSubAccount::SecurityReserve,
+    ] {
+        let esc = AccountId::Escrow {
+            contract_id: contract_id.to_string(),
+            sub,
+        };
+        let bal = world.ledger.balance(&esc);
+        if bal > Milli::ZERO {
+            world.ledger.transfer(
+                esc.clone(),
+                recipient.clone(),
+                bal,
+                format!("{reason_prefix} ({contract_id} {:?})", sub),
+                None,
+            )?;
+            book_sale(world, recipient, bal);
+            swept += bal;
+        }
+        if world.ledger.balances.contains_key(&esc) {
+            world.ledger.close_account(&esc)?;
+        }
+    }
+    Ok(swept)
 }
 
 fn active_lot<'a>(w: &'a WorldV2, cid: &str, lot_id: &str) -> Result<&'a DeliveryLot, CoreError> {
@@ -825,7 +1183,32 @@ pub fn complete_lot_delivery(
     if matches!(ship.owner, OwnerId::Polity(_)) {
         return Err(CoreError::InvalidAction("舰船已经交付".into()));
     }
-    migrate_order(w, cid)?;
+    if w.contracts.procurements[cid].settlement_mode == SettlementMode::RollingMilestone {
+        let seller_id = w.contracts.procurements[cid].seller_id.clone();
+        let seller_acc = if w.contracts.procurements[cid].seller_is_player_corp {
+            AccountId::Corp(seller_id.clone())
+        } else {
+            AccountId::NpcEco(seller_id.clone())
+        };
+        let k_len = w.contracts.procurements[cid]
+            .milestone_schedule
+            .as_ref()
+            .map(|s| s.stages.len())
+            .unwrap_or(0);
+        for idx in 0..k_len {
+            let _ = release_rolling_stage_payouts(w, cid, &seller_id, idx, 1, 1, true)?;
+        }
+        close_all_contract_escrows_zero(w, cid, &seller_acc, "分阶段军购竣工结清尾款")?;
+        if let Some(pc_mut) = w.contracts.procurements.get_mut(cid) {
+            if let Some(lot_mut) = pc_mut.lots.iter_mut().find(|l| l.lot_id == lot_id) {
+                lot_mut.advance_released = true;
+                lot_mut.progress_released = true;
+                lot_mut.retention_released = true;
+            }
+        }
+    } else {
+        migrate_order(w, cid)?;
+    }
     let pc = w.contracts.procurements.get_mut(cid).unwrap();
     w.assets
         .transfer_ship_owner(&ship_id, OwnerId::Polity(pc.buyer_polity.clone()))?;
@@ -3112,6 +3495,758 @@ mod tests {
         w.clock.day = 90;
         settle_concessions_month(&mut w).unwrap();
         assert!(w.contracts.concessions[&conc_id].security_reserve < sec_before);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn titan_100_year_labor_progress_without_u32_overflow_and_frozen_blueprint_isolation() {
+        let spec = GalaxySpec {
+            map_seed: "titan_labor_overflow_test".into(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let mut w = crate::v2::engine::new_world_v2(
+            "room_titan".into(),
+            &spec,
+            "星穹皇室".into(),
+            "巨构船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let cid = w.player_corp_id.clone();
+        // Expand Capital Megadock so we have 1 Capital berth.
+        crate::v2::corp_industry::expand_assembly_yard(
+            &mut w,
+            &cid,
+            crate::v2::types::YardScale::Capital,
+        )
+        .unwrap();
+
+        // Save a Battleship blueprint and capture its original specs.
+        let orig_specs =
+            crate::v2::military::compute_frozen_blueprint_specs(HullClass::Battleship, 2, 2, 2, 0, "proc_mil_spec");
+        let orig_fire = orig_specs.firepower_milli;
+        let orig_armor = orig_specs.armor_milli;
+        let bp_id = "bp_titan_test".to_string();
+        let bp = BlueprintV2 {
+            id: bp_id.clone(),
+            owner_corp: cid.clone(),
+            name: "泰坦原初构型 Mk-I".into(),
+            hull_class: HullClass::Battleship,
+            thruster_tier: 2,
+            armor_tier: 2,
+            weapon_tier: 2,
+            automation_tier: 0,
+            process_id: "proc_mil_spec".into(),
+            slots: Vec::new(),
+            parent_blueprint_id: None,
+            block_number: 1,
+            prototype_tested: true,
+            maturity_bp: 5_000,
+            patent_id: None,
+            specs: orig_specs,
+            built_count: 0,
+            created_day: w.clock.day,
+        };
+        w.corps.get_mut(&cid).unwrap().blueprints.insert(bp_id.clone(), bp.clone());
+
+        // Seed an in-build Titan-scale job with `total_labor = 75_000_000` (> 50_000_000, where `u32 * 100` would overflow!).
+        let hq_sys = w.corps[&cid].hq_system_id.clone();
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs.push(crate::v2::types::ShipyardJobV2 {
+            materials_prepaid: BTreeMap::new(),
+            spot_replacement: false,
+            materials_ordered: BTreeMap::new(),
+            materials_due: BTreeMap::new(),
+            procurement_channel: crate::v2::types::JitProcurementChannel::DomesticOnly,
+            staging_deadline_day: 0,
+            locked_unused_stock: BTreeMap::new(),
+            failed_suppliers: BTreeMap::new(),
+            id: "sjob_titan_100y".into(),
+            blueprint_id: bp_id.clone(),
+            contract_id: None,
+            lot_id: None,
+            house_deal_id: None,
+            deployment_mode: "export".into(),
+            yard_scale: Some(crate::v2::types::YardScale::Capital),
+            hull_custom_name: None,
+            keel_laid_day: w.clock.day,
+            frozen_origin: None,
+            is_prototype_trial: false,
+            l2_parts_prestocked: 0,
+            total_labor: 75_000_000,
+            completed_labor: 44_000_000, // 44M * 100 = 4.4B > u32::MAX (4.29B)!
+            stage_index: 2,
+            bom_cost_paid: Milli::from_int(8_000),
+            system_id: hq_sys,
+            frozen_blueprint: Some(bp),
+            settlement_mode: SettlementMode::LegacyPrepaid,
+            milestone_schedule: None,
+        });
+
+        // Mutate the live blueprint in `corp.blueprints` AFTER keel-laying -> MUST NOT mutate the in-build hull!
+        {
+            let live_bp = w.corps.get_mut(&cid).unwrap().blueprints.get_mut(&bp_id).unwrap();
+            live_bp.name = "后期篡改蓝图 Mk-IX".into();
+            live_bp.specs.firepower_milli = 9_999_999;
+            live_bp.specs.armor_milli = 11_111;
+        }
+
+        // Step at 44M -> 61M (> 80%) -> 75M (100% completion) with zero u32 overflow!
+        crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        assert!(w.corps[&cid].shipyard_jobs[0].completed_labor > 44_000_000);
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].stage_index, 2);
+
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs[0].completed_labor = 61_000_000;
+        crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].stage_index, 3);
+
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs[0].completed_labor = 74_999_999;
+        let notes = crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        assert!(w.corps[&cid].shipyard_jobs.is_empty(), "75M-labor Titan job must complete cleanly");
+        assert!(notes.iter().any(|n| n.contains("泰坦原初构型 Mk-I")));
+
+        let built_ship = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.blueprint_id == bp_id)
+            .expect("completed ship must be registered");
+        assert_eq!(
+            built_ship.specs.firepower_milli, orig_fire,
+            "in-build hull must use frozen_blueprint firepower, not post-start blueprint edit"
+        );
+        assert_eq!(
+            built_ship.specs.armor_milli, orig_armor,
+            "in-build hull must use frozen_blueprint armor, not post-start blueprint edit"
+        );
+        assert!(built_ship.name.contains("泰坦原初构型 Mk-I"));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn rolling_milestone_stage_escrow_funding_hold_layup_mooring_slipway_release_and_36m_foreclosure() {
+        let spec = GalaxySpec {
+            map_seed: "rolling_milestone_layup_foreclose".into(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let mut w = crate::v2::engine::new_world_v2(
+            "room_rmc".into(),
+            &spec,
+            "天枢皇室".into(),
+            "圣铸重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let corp_seat = Seat::Corp {
+            corp_id: cid.clone(),
+        };
+
+        // Build exactly 1 Capital Megadock berth (`berths = 1`) so slipway contention is strict!
+        crate::v2::corp_industry::expand_assembly_yard(
+            &mut w,
+            &cid,
+            crate::v2::types::YardScale::Capital,
+        )
+        .unwrap();
+        assert_eq!(
+            w.corps[&cid].assembly_yards[&crate::v2::types::YardScale::Capital].berths,
+            1
+        );
+
+        let cap_specs =
+            crate::v2::military::compute_frozen_blueprint_specs(HullClass::Battleship, 2, 2, 2, 0, "proc_standard");
+        let bp_id = "bp_cap_rmc".to_string();
+        w.corps.get_mut(&cid).unwrap().blueprints.insert(
+            bp_id.clone(),
+            BlueprintV2 {
+                id: bp_id.clone(),
+                owner_corp: cid.clone(),
+                name: "无畏级主力舰".into(),
+                hull_class: HullClass::Battleship,
+                thruster_tier: 2,
+                armor_tier: 2,
+                weapon_tier: 2,
+                automation_tier: 0,
+                process_id: "proc_standard".into(),
+                slots: Vec::new(),
+                parent_blueprint_id: None,
+                block_number: 1,
+                prototype_tested: true,
+                maturity_bp: 5_000,
+                patent_id: None,
+                specs: cap_specs,
+                built_count: 0,
+                created_day: w.clock.day,
+            },
+        );
+
+        // Top up Polity treasury from Households (zero External money creation!) to fund Stage 0 (`1200 + 1003.007 Cr`),
+        // then we will drain remaining treasury so Stage 1 (`1500 + 1100 Cr`) enters FundingHold!
+        let pol_acc = AccountId::Polity(pid.clone());
+        let hh_acc = AccountId::Households(pid.clone());
+        let corp_acc = AccountId::Corp(cid.clone());
+        let stage0_m = Milli::from_int(1_200);
+        let stage0_s = Milli(1_003_007); // prime-like Milli to prove exact remainder absorption!
+        let stage1_m = Milli::from_int(1_500);
+        let stage1_s = Milli::from_int(1_100);
+        let stages = [
+            (stage0_m, stage0_s),
+            (stage1_m, stage1_s),
+            (Milli::from_int(1_500), Milli::from_int(1_100)),
+            (Milli::from_int(1_400), Milli::from_int(1_200)),
+        ];
+
+        let cur_pol_bal = w.ledger.balance(&pol_acc);
+        let want_pol = stage0_m + stage0_s + Milli::from_int(200);
+        if cur_pol_bal < want_pol {
+            w.ledger
+                .transfer(hh_acc.clone(), pol_acc.clone(), want_pol - cur_pol_bal, "tax_prep", None)
+                .unwrap();
+        } else if cur_pol_bal > want_pol {
+            w.ledger
+                .transfer(pol_acc.clone(), hh_acc.clone(), cur_pol_bal - want_pol, "drain_excess", None)
+                .unwrap();
+        }
+
+        let pol_before_award = w.ledger.balance(&pol_acc);
+        let dl1 = w.clock.day + 1_800;
+        let rmc_id = award_rolling_milestone_contract(
+            &mut w,
+            &pid,
+            &cid,
+            &bp_id,
+            HullClass::Battleship,
+            dl1,
+            &stages,
+        )
+        .unwrap();
+        w.ledger.verify_invariants().unwrap();
+
+        // Day-0 buyer treasury ONLY locked Stage 0 (`M_0 + S_0`), NOT all 4 stages!
+        assert_eq!(
+            w.ledger.balance(&pol_acc),
+            pol_before_award - (stage0_m + stage0_s)
+        );
+        assert_eq!(w.ledger.balance(&mat_escrow_account(&rmc_id)), stage0_m);
+        assert_eq!(w.ledger.balance(&svc_escrow_account(&rmc_id)), stage0_s);
+
+        // Start build on our 1 Capital Megadock slipway (release Stage 0 opening M_0 + 20% S_0!).
+        let corp_before_open = w.ledger.balance(&corp_acc);
+        release_rolling_stage_payouts(&mut w, &rmc_id, &cid, 0, 0, 400, false).unwrap();
+        let expected_open_20 = Milli(((stage0_s.raw() as i128 * 2_000) / 10_000) as i64);
+        assert_eq!(
+            w.ledger.balance(&corp_acc) - corp_before_open,
+            stage0_m + expected_open_20
+        );
+        assert!(!w.ledger.balances.contains_key(&mat_escrow_account(&rmc_id)), "zeroed M_0 escrow must close (I4)");
+
+        let hq_sys = w.corps[&cid].hq_system_id.clone();
+        let frozen_bp = w.corps[&cid].blueprints[&bp_id].clone();
+        let lot_id = w.contracts.procurements[&rmc_id].lots[0].lot_id.clone();
+        let job_id = "sjob_rmc_cap1".to_string();
+        w.contracts.procurements.get_mut(&rmc_id).unwrap().lots[0].status =
+            DeliveryLotStatus::InProduction;
+        w.contracts.procurements.get_mut(&rmc_id).unwrap().lots[0].build_job_id =
+            Some(job_id.clone());
+        let sched0 = w.contracts.procurements[&rmc_id].milestone_schedule.clone();
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs.push(crate::v2::types::ShipyardJobV2 {
+            materials_prepaid: BTreeMap::new(),
+            spot_replacement: false,
+            materials_ordered: BTreeMap::new(),
+            materials_due: BTreeMap::new(),
+            procurement_channel: crate::v2::types::JitProcurementChannel::DomesticOnly,
+            staging_deadline_day: 0,
+            locked_unused_stock: BTreeMap::new(),
+            failed_suppliers: BTreeMap::new(),
+            id: job_id.clone(),
+            blueprint_id: bp_id.clone(),
+            contract_id: Some(rmc_id.clone()),
+            lot_id: Some(lot_id),
+            house_deal_id: None,
+            deployment_mode: "contract".into(),
+            yard_scale: Some(crate::v2::types::YardScale::Capital),
+            hull_custom_name: Some("帝国曙光号".into()),
+            keel_laid_day: w.clock.day,
+            frozen_origin: None,
+            is_prototype_trial: false,
+            l2_parts_prestocked: 0,
+            total_labor: 1_600, // 4 stages * 400 labor/stage
+            completed_labor: 0,
+            stage_index: 1,
+            bom_cost_paid: stage0_m,
+            system_id: hq_sys.clone(),
+            frozen_blueprint: Some(frozen_bp.clone()),
+            settlement_mode: SettlementMode::RollingMilestone,
+            milestone_schedule: sched0,
+        });
+
+        // Step across Stage 0 (`0..400` labor); buyer only has 200 Cr left (< Stage 1's 2600 Cr),
+        // so completing Stage 0 releases 100% of `stage0_s` (absorbing remainder!) and enters FundingHold!
+        let mut saw_funding_hold_alert = false;
+        for _ in 0..30 {
+            w.clock.day += 1;
+            let notes = crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+            w.ledger.verify_invariants().unwrap();
+            if notes.iter().any(|n| n.contains("【资金断供】")) {
+                saw_funding_hold_alert = true;
+                break;
+            }
+        }
+        assert!(saw_funding_hold_alert, "unfunded Stage 1 transition must emit 【资金断供】");
+        let st0_after = &w.contracts.procurements[&rmc_id]
+            .milestone_schedule
+            .as_ref()
+            .unwrap()
+            .stages[0];
+        assert!(st0_after.completed);
+        assert_eq!(st0_after.material_released, stage0_m);
+        assert_eq!(st0_after.service_released, stage0_s, "final 10% stage release must absorb exact integer remainder");
+        assert!(!w.ledger.balances.contains_key(&svc_escrow_account(&rmc_id)), "completed Stage 0 svc escrow must close at 0 (I4)");
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].completed_labor, 400);
+
+        // Capital berth (1/1) is currently blocked by the stalled hull!
+        let quote_blocked = crate::v2::corp_industry::quote_ship_build_jit(
+            &w,
+            &cid,
+            &bp_id,
+            None,
+            Some("corp_fleet"),
+            crate::v2::types::JitProcurementChannel::DomesticOnly,
+        );
+        assert!(
+            quote_blocked.errors.iter().any(|e| e.contains("泊位已满")),
+            "stalled hull on slipway must still occupy the berth before LayupMooring: {:?}",
+            quote_blocked.errors
+        );
+
+        // Advance 89 stalled days -> labor stays frozen at 400, funding_hold_days == 89, LayupMooring still rejected!
+        for _ in 0..89 {
+            w.clock.day += 1;
+            crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        }
+        assert_eq!(w.corps[&cid].shipyard_jobs[0].completed_labor, 400);
+        assert_eq!(
+            w.corps[&cid].shipyard_jobs[0]
+                .milestone_schedule
+                .as_ref()
+                .unwrap()
+                .funding_hold_days,
+            89
+        );
+        let early_layup = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc".into(),
+                server_seq: 10,
+                seat: corp_seat.clone(),
+                nonce: 10,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::MoveBuildJobToLayupMooring {
+                    job_id: job_id.clone(),
+                    resume_to_slipway: false,
+                },
+            },
+        );
+        assert!(!early_layup.ok, "must reject LayupMooring before 90 funding_hold_days");
+
+        // Day 90 of FundingHold -> tow stalled hull into orbital LayupMooring!
+        w.clock.day += 1;
+        crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        assert_eq!(
+            w.corps[&cid].shipyard_jobs[0]
+                .milestone_schedule
+                .as_ref()
+                .unwrap()
+                .funding_hold_days,
+            90
+        );
+        let tow_rec = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc".into(),
+                server_seq: 11,
+                seat: corp_seat.clone(),
+                nonce: 11,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::MoveBuildJobToLayupMooring {
+                    job_id: job_id.clone(),
+                    resume_to_slipway: false,
+                },
+            },
+        );
+        assert!(tow_rec.ok, "LayupMooring at 90d must succeed: {}", tow_rec.message);
+        assert!(w.corps[&cid].shipyard_jobs[0].is_in_layup_mooring());
+
+        // Verify Capital Megadock slipway (`berths = 1`) is IMMEDIATELY freed (`busy = 0/1`)!
+        let quote_freed = crate::v2::corp_industry::quote_ship_build_jit(
+            &w,
+            &cid,
+            &bp_id,
+            None,
+            Some("corp_fleet"),
+            crate::v2::types::JitProcurementChannel::DomesticOnly,
+        );
+        assert!(
+            !quote_freed.errors.iter().any(|e| e.contains("泊位已满")),
+            "towing stalled hull to LayupMooring must immediately free the Capital slipway: {:?}",
+            quote_freed.errors
+        );
+
+        // Build a second hull in the freed Capital slipway while `job_id` stays parked in LayupMooring!
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs.push(crate::v2::types::ShipyardJobV2 {
+            materials_prepaid: BTreeMap::new(),
+            spot_replacement: false,
+            materials_ordered: BTreeMap::new(),
+            materials_due: BTreeMap::new(),
+            procurement_channel: crate::v2::types::JitProcurementChannel::DomesticOnly,
+            staging_deadline_day: 0,
+            locked_unused_stock: BTreeMap::new(),
+            failed_suppliers: BTreeMap::new(),
+            id: "sjob_new_on_freed_berth".into(),
+            blueprint_id: bp_id.clone(),
+            contract_id: None,
+            lot_id: None,
+            house_deal_id: None,
+            deployment_mode: "export".into(),
+            yard_scale: Some(crate::v2::types::YardScale::Capital),
+            hull_custom_name: Some("新单替补舰".into()),
+            keel_laid_day: w.clock.day,
+            frozen_origin: None,
+            is_prototype_trial: false,
+            l2_parts_prestocked: 0,
+            total_labor: 120,
+            completed_labor: 0,
+            stage_index: 1,
+            bom_cost_paid: Milli::from_int(900),
+            system_id: hq_sys,
+            frozen_blueprint: Some(frozen_bp),
+            settlement_mode: SettlementMode::LegacyPrepaid,
+            milestone_schedule: None,
+        });
+
+        // Advance 989 days (`90 + 989 = 1079` days unpaid): second hull finishes, layup hull still < 1080d!
+        for _ in 0..989 {
+            w.clock.day += 1;
+            crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        }
+        assert!(
+            w.assets.ships.values().any(|s| s.name == "新单替补舰"),
+            "second hull built on freed Capital berth must complete normally"
+        );
+        assert_eq!(w.corps[&cid].shipyard_jobs.len(), 1);
+        assert_eq!(
+            w.corps[&cid].shipyard_jobs[0]
+                .milestone_schedule
+                .as_ref()
+                .unwrap()
+                .funding_hold_days,
+            1_079
+        );
+
+        let early_foreclose = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc".into(),
+                server_seq: 12,
+                seat: corp_seat.clone(),
+                nonce: 12,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::ForecloseLayupHull {
+                    job_id: job_id.clone(),
+                },
+            },
+        );
+        assert!(!early_foreclose.ok, "must reject foreclosure at 1079 days (< 1080d / 36m)");
+
+        // Also deposit a partial retention/escrow balance on `rmc_id` to prove ForecloseLayupHull sweeps & closes it (SFC I4)!
+        let ret_esc = AccountId::Escrow {
+            contract_id: rmc_id.clone(),
+            sub: EscrowSubAccount::Retention,
+        };
+        w.ledger
+            .transfer(pol_acc.clone(), ret_esc.clone(), Milli::from_int(75), "partial_ret_deposit", None)
+            .unwrap();
+        assert_eq!(w.ledger.balance(&ret_esc), Milli::from_int(75));
+
+        // Day 1080 (36 months unpaid) -> ForecloseLayupHull succeeds!
+        w.clock.day += 1;
+        crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+        assert_eq!(
+            w.corps[&cid].shipyard_jobs[0]
+                .milestone_schedule
+                .as_ref()
+                .unwrap()
+                .funding_hold_days,
+            1_080
+        );
+
+        let corp_before_foreclose = w.ledger.balance(&corp_acc);
+        let foreclose_rec = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc".into(),
+                server_seq: 13,
+                seat: corp_seat,
+                nonce: 13,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::ForecloseLayupHull {
+                    job_id: job_id.clone(),
+                },
+            },
+        );
+        assert!(
+            foreclose_rec.ok,
+            "ForecloseLayupHull at 1080d must succeed: {}",
+            foreclose_rec.message
+        );
+
+        // Verify I4: ZERO residual Escrow accounts for `rmc_id`, swept balance transferred cleanly, contract Defaulted,
+        // and physical ShipInstance asset transferred to `OwnerId::Corp(cid)`!
+        for sub in [
+            EscrowSubAccount::Advance,
+            EscrowSubAccount::Progress,
+            EscrowSubAccount::Retention,
+            EscrowSubAccount::PerformanceBond,
+            EscrowSubAccount::SecurityReserve,
+        ] {
+            let esc = AccountId::Escrow {
+                contract_id: rmc_id.clone(),
+                sub,
+            };
+            assert_eq!(w.ledger.balance(&esc), Milli::ZERO);
+            assert!(
+                !w.ledger.balances.contains_key(&esc),
+                "terminal foreclosed contract must close all Escrow sub-accounts (I4): {esc:?}"
+            );
+        }
+        assert_eq!(
+            w.ledger.balance(&corp_acc),
+            corp_before_foreclose + Milli::from_int(75)
+        );
+        assert_eq!(
+            w.contracts.procurements[&rmc_id].status,
+            ProcurementStatus::Defaulted
+        );
+        assert!(w.corps[&cid].shipyard_jobs.is_empty());
+
+        let foreclosed_ship = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.name == "帝国曙光号")
+            .expect("foreclosed hull must exist as a physical ShipInstance asset");
+        assert_eq!(foreclosed_ship.owner, OwnerId::Corp(cid));
+        assert_eq!(foreclosed_ship.crew_assigned, 0);
+        assert!(foreclosed_ship.hp_milli > 0 && foreclosed_ship.hp_milli < foreclosed_ship.specs.max_hp_milli);
+        w.ledger.verify_invariants().unwrap();
+        crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&w).unwrap();
+    }
+
+    #[test]
+    fn rolling_milestone_layup_mooring_resumes_to_slipway_when_refunded_and_delivers_cleanly() {
+        let spec = GalaxySpec {
+            map_seed: "rolling_milestone_resume_delivery".into(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let mut w = crate::v2::engine::new_world_v2(
+            "room_rmc_resume".into(),
+            &spec,
+            "天枢皇室".into(),
+            "圣铸重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let corp_seat = Seat::Corp {
+            corp_id: cid.clone(),
+        };
+        let pol_acc = AccountId::Polity(pid.clone());
+        let hh_acc = AccountId::Households(pid.clone());
+
+        let bp_id = w.corps[&cid]
+            .blueprints
+            .values()
+            .find(|b| b.hull_class.yard_scale() == crate::v2::types::YardScale::Small)
+            .map(|b| b.id.clone())
+            .unwrap_or_else(|| w.corps[&cid].blueprints.keys().next().unwrap().clone());
+        let hull = w.corps[&cid].blueprints[&bp_id].hull_class;
+        let stages = [
+            (Milli::from_int(300), Milli(201_113)),
+            (Milli::from_int(350), Milli(253_779)),
+        ];
+        // Leave Polity enough for Stage 0 only!
+        let cur_bal = w.ledger.balance(&pol_acc);
+        let stage0_tot = stages[0].0 + stages[0].1;
+        if cur_bal > stage0_tot + Milli::from_int(20) {
+            w.ledger
+                .transfer(
+                    pol_acc.clone(),
+                    hh_acc.clone(),
+                    cur_bal - (stage0_tot + Milli::from_int(20)),
+                    "drain_for_hold",
+                    None,
+                )
+                .unwrap();
+        }
+
+        let dl2 = w.clock.day + 600;
+        let rmc_id = award_rolling_milestone_contract(
+            &mut w,
+            &pid,
+            &cid,
+            &bp_id,
+            hull,
+            dl2,
+            &stages,
+        )
+        .unwrap();
+
+        let hq_sys = w.corps[&cid].hq_system_id.clone();
+        let frozen_bp = w.corps[&cid].blueprints[&bp_id].clone();
+        let lot_id = w.contracts.procurements[&rmc_id].lots[0].lot_id.clone();
+        let job_id = "sjob_resume_1".to_string();
+        w.contracts.procurements.get_mut(&rmc_id).unwrap().lots[0].status =
+            DeliveryLotStatus::InProduction;
+        w.contracts.procurements.get_mut(&rmc_id).unwrap().lots[0].build_job_id =
+            Some(job_id.clone());
+        release_rolling_stage_payouts(&mut w, &rmc_id, &cid, 0, 0, 100, false).unwrap();
+        let sched0 = w.contracts.procurements[&rmc_id].milestone_schedule.clone();
+        w.corps.get_mut(&cid).unwrap().shipyard_jobs.push(crate::v2::types::ShipyardJobV2 {
+            materials_prepaid: BTreeMap::new(),
+            spot_replacement: false,
+            materials_ordered: BTreeMap::new(),
+            materials_due: BTreeMap::new(),
+            procurement_channel: crate::v2::types::JitProcurementChannel::DomesticOnly,
+            staging_deadline_day: 0,
+            locked_unused_stock: BTreeMap::new(),
+            failed_suppliers: BTreeMap::new(),
+            id: job_id.clone(),
+            blueprint_id: bp_id,
+            contract_id: Some(rmc_id.clone()),
+            lot_id: Some(lot_id),
+            house_deal_id: None,
+            deployment_mode: "contract".into(),
+            yard_scale: Some(hull.yard_scale()),
+            hull_custom_name: Some("复工交付号".into()),
+            keel_laid_day: w.clock.day,
+            frozen_origin: None,
+            is_prototype_trial: false,
+            l2_parts_prestocked: 0,
+            total_labor: 200,
+            completed_labor: 0,
+            stage_index: 1,
+            bom_cost_paid: stages[0].0,
+            system_id: hq_sys,
+            frozen_blueprint: Some(frozen_bp),
+            settlement_mode: SettlementMode::RollingMilestone,
+            milestone_schedule: sched0,
+        });
+
+        // Complete Stage 0 -> enter FundingHold -> wait 90 days -> tow to LayupMooring.
+        for _ in 0..105 {
+            w.clock.day += 1;
+            crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+            if w.corps[&cid].shipyard_jobs[0]
+                .milestone_schedule
+                .as_ref()
+                .unwrap()
+                .funding_hold_days
+                >= 90
+            {
+                break;
+            }
+        }
+        let tow_out = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc_resume".into(),
+                server_seq: 1,
+                seat: corp_seat.clone(),
+                nonce: 1,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::MoveBuildJobToLayupMooring {
+                    job_id: job_id.clone(),
+                    resume_to_slipway: false,
+                },
+            },
+        );
+        assert!(tow_out.ok);
+
+        // Resuming while buyer is STILL broke must fail cleanly!
+        let premature_resume = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc_resume".into(),
+                server_seq: 2,
+                seat: corp_seat.clone(),
+                nonce: 2,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::MoveBuildJobToLayupMooring {
+                    job_id: job_id.clone(),
+                    resume_to_slipway: true,
+                },
+            },
+        );
+        assert!(!premature_resume.ok);
+
+        // Replenish Polity treasury and resume to slipway -> finishes Stage 1 & delivers to Polity!
+        w.ledger
+            .transfer(hh_acc, pol_acc, Milli::from_int(2_000), "tax_recovery", None)
+            .unwrap();
+        let resume_ok = crate::v2::engine::apply_command(
+            &mut w,
+            &crate::v2::types::CommandEnvelope {
+                room_id: "room_rmc_resume".into(),
+                server_seq: 3,
+                seat: corp_seat,
+                nonce: 3,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::MoveBuildJobToLayupMooring {
+                    job_id: job_id.clone(),
+                    resume_to_slipway: true,
+                },
+            },
+        );
+        assert!(resume_ok.ok, "funded resume must succeed: {}", resume_ok.message);
+
+        for _ in 0..30 {
+            w.clock.day += 1;
+            crate::v2::corp_industry::step_corp_industry_day(&mut w).unwrap();
+            if w.corps[&cid].shipyard_jobs.is_empty() {
+                break;
+            }
+        }
+        assert!(w.corps[&cid].shipyard_jobs.is_empty());
+        assert_eq!(
+            w.contracts.procurements[&rmc_id].status,
+            ProcurementStatus::Completed
+        );
+        assert!(!w.ledger.balances.contains_key(&mat_escrow_account(&rmc_id)));
+        assert!(!w.ledger.balances.contains_key(&svc_escrow_account(&rmc_id)));
+        let delivered = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.name == "复工交付号")
+            .expect("resumed ship must be delivered");
+        assert_eq!(delivered.owner, OwnerId::Polity(pid));
         w.ledger.verify_invariants().unwrap();
     }
 }

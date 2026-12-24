@@ -32,6 +32,8 @@ pub mod nobility;
 pub mod dynasty;
 pub mod patrimony;
 pub mod military;
+// --- [phase0-clock-ledger] ---
+pub mod ship_cohorts;
 pub mod planet_surface;
 pub mod planetary;
 pub mod projection;

@@ -460,6 +460,7 @@ pub fn try_consume_corp_colony_ship_for_lord(
     }
 
     world.assets.ships.remove(&ship_id);
+    world.assets.ship_cohorts.remove(&ship_id);
     if let Some(pol) = world.polities.get_mut(polity_id) {
         pol.last_monthly_expense += buy_price;
     }

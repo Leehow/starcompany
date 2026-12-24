@@ -310,6 +310,9 @@ pub struct AssetRegistry {
     #[serde(default, with = "crate::v2::types::map_as_vec")]
     stock_costs: BTreeMap<StockKey, Milli>,
     pub ships: BTreeMap<ShipId, ShipInstance>,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub ship_cohorts: BTreeMap<ShipId, Vec<crate::v2::ship_cohorts::ShipOriginCohort>>,
 }
 
 impl AssetRegistry {
