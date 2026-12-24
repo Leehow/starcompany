@@ -1,0 +1,92 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-24T14:37:29.358886+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/shipyard-company-gameplay/tri-party/01_draft_codex.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L1-L155",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_industry.rs:L1-L125",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/types.rs:L1368-L1405",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/types.rs:L2187-L2355"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 174.23,
+      "output_bytes": 15198,
+      "stderr_tail": "MVP 路线与硬验收\n\n| 阶段 | 交付范围 | 建议验收门槛 |\n|---|---|---|\n| **Phase 0 基线** | 保留原参数对照组，记录订单、工量、现金、战备与技术世代 | 30 种子×100 年；同种子单核/多核状态哈希一致；SFC 违规 0 |\n| **Phase 1 可玩闭环** | 四级常规工期、阶段冻结、分期付款、在建改配、现役改装、基础情报、Carrier 货船与七类供应商 | 健康财政场景第 10–50 年坞位利用率中位数 65%–90%；连续无可执行订单超过 12 月的占比低于 5%；至少 30% 中大型舰服役前发生有效设计选择；小舰批次下单≤3次操作 |\n| **Phase 2 完整生态** | Titan 分区工程、四类民船、供应商自主科研、授权、联合研发、并购与监管、完整工业 UI | 30 种子×250 年；至少完成一次全生命周期 Titan 建造与改装验证；所有民船订单可追溯付款与需求来源；任一采购策略不在全部规模同时占优；日 Tick P95≤同规模基线 2 倍 |\n\n另设财政崩溃、长期和平、全面禁运、需求骤降四组反事实压测。需求消失时必须允许停工，国库枯竭时必须允许违约。\n\n**最终验收标准是玩家在第 80 年依然需要权衡今天应当冻结哪项技术、为谁保留船坞、把下一代工业能力掌握在谁手里。**\ntokens used\n27,937\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-24T14:43:14.447069+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/shipyard-company-gameplay/tri-party/05_review_codex.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L1-L155",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_industry.rs:L1-L125",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/types.rs:L1368-L1405",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/types.rs:L2187-L2355"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 197.33,
+      "output_bytes": 12231,
+      "stderr_tail": "计支付与清算机制，具体付款比例仍应由游戏经济校准。\n\n**验收还缺三类强基线。**\n\n1. 现有快节奏版本、仅延长工期版本、完整改装版本使用相同种子对照，分别统计真实新增订单、有效施工坞日、停工坞日、交付率和破产率。\n2. `ledger.rs:227–257` 的货币守恒检查无法发现重复合法转账或重复交舰。增加逐合同收付平衡、材料存量、单舰唯一性，以及施工中断后 SQLite 重载重放测试。\n3. `corp_industry.rs:2899–2901` 仍使用 `u32` 工时乘 100 计算进度，扩大工程量须使用 `i128` 中间值并检查转换。固定同一世界规模、线程数与存档，比较日 Tick、月末结算及长期存档增长，验证单线程与多线程结果逐位一致。\n\n以上属于源码静态审查与反例推演，未执行压测，合并稿的性能和经济指标均尚未验证。\n\n## 5. 最值得保护的核心设计 Top 3\n\n1. **长寿命船体与短周期组件解耦。** 让玩家为今天的结构余量支付真实成本，并在多年后兑现工程价值。\n2. **分阶段冻结与有代价的在建改配。** 技术突破发生在错误时间，恰好可以成为最有价值的公司经营决策。\n3. **民用规模研发与军规认证分叉。** 民间市场提供规模经济，巨型总装厂掌握系统集成与军规工程能力，使自研、授权、采购和投资拥有长期共存的基础。\ntokens used\n68,453\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-24T15:58:56.064806+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/shipyard-company-gameplay/tri-party/09_v2_codex.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L1-L155",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/types.rs:L1720-L1797"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 165.92,
+      "output_bytes": 14760,
+      "stderr_tail": "验收门槛 |\n|---|---|\n| Phase 0 基础账本 | 旧档迁移、来源明细、原子成交。百万次人口和资金随机操作后差额均为 0；相同命令不同倍速终态哈希一致 |\n| Phase 1 工业 MVP | 主动推销至原型海试、返工、定型及改装。覆盖全部状态出口；同技术族重复提交无法重抽；标准泰坦 5–6 段、60–100 年完成 |\n| Phase 2 移动城市 | 百万人舰城、工坊、真实补给、游商订船。500 万人舰不创建逐人对象；单一巨头断供后全部功能仍可构造；所有补给货款逐笔对平 |\n| Phase 3 战争与平衡 | 五区战损、逐舱夺舰、残舰撤退、失港崩溃。100 个种子各运行 300 年，普通国家成熟期至少 90% 国家年满足大型 ≤5、中型 ≤20；常规同代单舰对泰坦击毁率低于 1%，围猎可复现夺舰；晚期巨舰船台日净利中位数超过小船 2 倍 |\n\n性能基准建议固定 1,000 艘活动舰、100 艘大型舰、10 场战斗，单线程 release 下日 Tick `p95≤10 ms`，记录硬件与存档版本。上述数值均为**拟验收目标**，尚无实测结果。\n\n**优先打通原型舰与人口账本，再扩展舰城和战争。** 只有造价、工期、人口、补给与残值都能被同一套账本解释，巨舰稀缺、维修优先、武装游商崛起和跳帮夺舰才会成为可信的经济与战争结果。\ntokens used\n25,254\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-24T16:11:57.631841+00:00",
+      "party": "codex",
+      "stage": "quick",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/shipyard-company-gameplay/tri-party/12_lego_codex.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 83.46,
+      "output_bytes": 5060,
+      "stderr_tail": "重型突击母舰 |\n| 独立游商 | 多种航线的盈利能力与维护成本 | 多用途巡商舰 |\n\n订单先设任务底线，再用标准化短场景模拟评估表现，结合客户预算报价。允许同一艘船获得多个定位。客户还应解释溢价原因，例如“右舷被击穿后仍能保住客舱，愿意加价收购”。\n\n## 四、最容易踩的三个坑\n\n1. **邻接奖励变成唯一答案。** 堆芯贴炮必须伴随热集中与殉爆风险，分散供能则提高受损后的可用性。\n2. **空格成为免费装甲或无敌迷宫。** 空位保留基础通道，无有效防护，弹道直接穿过，跳帮人员可以快速通过。\n3. **堆模块骗取高价。** 估值使用实际持续输出、满载机动和受袭后交付能力。十座供不起电的炮无法获得十座炮的报价。\n\n## 五、最小落地与验收\n\n- [ ] 先做大型12格骨架、约10种通用积木，支持拖放、交换、镜像与双格组件。\n- [ ] 接通方向命中、邻接效果、逐舱跳帮，共用布局数据。\n- [ ] 提供正面交火、侧舷海盗跳帮、满载逃逸三种一键试演。\n- [ ] 同一船壳拼出武装商船、方舟、战列舰、突击母舰，四者均有对应客户愿意购买。\n- [ ] 使用完全相同的积木重新排列，至少改变两项实战结果，并能从画面解释原因。\n\n**最终验收标准是玩家会说“我要把兵营挪到客舱旁边，右舷再垫一层货舱”。** 当玩家开始用空间语言思考造船，这套玩法就成立了。\ntokens used\n17,549\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-24T16:22:34.285138+00:00",
+      "party": "codex",
+      "stage": "quick",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/shipyard-company-gameplay/tri-party/14_constraints_codex.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 81.93,
+      "output_bytes": 5518,
+      "stderr_tail": "刚度分摊，禁止每条龙骨重复承担全部质量。远场引力采用分区聚合，避免全船逐对计算。\n3. **垄断与随机惩罚失控。** 保留落后一代的公共技术作为价格上限参照，遭遇提供模糊预警和规避选择，避免玩家因隐藏骰子无解暴毙。\n\n推进模型可参考 [NASA 比冲定义](https://www1.grc.nasa.gov/beginners-guide-to-aeronautics/specific-impulse/)，空间布局影响真实物流的做法可参考 [Cosmoteer 的供应链设计](https://store.steampowered.com/news/posts/?appids=799600&enddate=1591398319&feed=steam_community_announcements)。\n\n## 三、最小落地与验收\n\n- [ ] 实现两种舱体、六种装修、三档材料，同一骨架可反复换用途。\n- [ ] 同质量设备从中轴移到外侧，连接弯矩明显增加，预览与交付检查一致。\n- [ ] 模拟十家公司经营30年，专精企业能够靠授权盈利，全修策略无法持续维持前沿。\n- [ ] 固定随机种子复现同一次跳帮与破舱，改变隔墙和兵营布局后，损失显著不同。\n\n**最终验收标准是玩家能在一次灾难后明确知道下一艘船该怎么改，并且知道该向哪家公司购买什么技术。**\ntokens used\n18,019\n",
+      "attempts": 1
+    }
+  ]
+}
