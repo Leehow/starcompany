@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Book {
+    pub policy: super::policy::State,
     pub tax_bp: u16,
     pub monthly_offer: Milli,
     pub unpaid: BTreeMap<String, Milli>,
@@ -84,6 +85,10 @@ fn limit(w: &WorldV2, id: &str) -> Milli {
     let cash = banking::surplus(w, id);
     let weight =
         ((bp - inflation).max(0) * 10000 / (bp.max(1) + (bp - inflation).max(0))).clamp(0, 10000);
+    // A household can devote more of its surplus to defence, never its living reserve.
+    let weight = if banking::home_threat(w, id) > 0 {
+        weight + (10000 - weight) * super::policy::support_bp(w, id) / 20000
+    } else { weight };
     let target = (cash + p.war_bonds_issued).mul_bp_floor(weight);
     room.min(cash)
         .min((target - p.war_bonds_issued).max(Milli::ZERO))

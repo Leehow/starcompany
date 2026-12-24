@@ -699,13 +699,16 @@ fn pay_order(
             .filter(|&n| n > 0)
             .ok_or_else(|| CoreError::InvalidAction("订单金额无效或溢出".into()))?,
     );
-    w.ledger.transfer(
-        AccountId::Polity(id.into()),
-        seller.clone(),
-        total,
-        format!("军购 {cid} 成交全款"),
-        None,
-    )?;
+    let buyer = AccountId::Polity(id.into());
+    if w.ledger.balance(&buyer) < total
+        && w.contracts.tenders.get(cid).is_some_and(|t|
+            t.buyer_polity == id && super::military::is_warship(t.spec.hull_class))
+        && super::policy::defense_credit(w, id)
+    {
+        super::banking::pay_defense_order(w, id, cid, seller.clone(), total)?;
+    } else {
+        w.ledger.transfer(buyer, seller.clone(), total, format!("军购 {cid} 成交全款"), None)?;
+    }
     book_sale(w, &seller, total);
     w.polities.get_mut(id).unwrap().last_monthly_expense += total;
     Ok(total)
@@ -2568,6 +2571,65 @@ mod tests {
             .map(|(_,q)|q.raw()).sum::<i64>();
         assert_eq!(stocks(owner), 99_000);
         assert_eq!(stocks(OwnerId::Market("empire_0".into())), 1_000);
+    }
+
+    #[test]
+    fn defense_credit_only_funds_an_authorized_shortfall_and_reclaims_principal() {
+        use crate::v2::banking;
+        let (mut w, system, ..) = make_contract_world();
+        let id = "empire_0";
+        banking::init(&mut w, id).unwrap();
+        let seat = Seat::Lord { polity_id: id.into() };
+        let bank = AccountId::Bank(id.into());
+        let buyer = AccountId::Polity(id.into());
+        let seller = AccountId::Corp("corp_0".into());
+        let pool = AccountId::Households(id.into());
+        let start_cash = w.ledger.balance(&bank);
+        let start_seller = w.ledger.balance(&seller);
+        let gap = Milli::from_int(100);
+        let price = Milli::from_int(1_000);
+        let spend = w.ledger.balance(&buyer) - price + gap;
+        w.ledger.transfer(buyer.clone(), pool.clone(), spend, "开支", None).unwrap();
+        let spec = RfqSpec {
+            hull_class: HullClass::Corvette,
+            quantity: 1,
+            min_armor_milli: 35_000,
+            min_firepower_milli: 45_000,
+            min_delta_v_milli: 4_500,
+            max_crew_nominal: 40,
+            deadline_day: 60,
+            price_cap_per_ship: Milli::from_int(1_200),
+        };
+        let cid = publish_rfq(&mut w, id, "应急护卫舰".into(), spec).unwrap();
+        submit_rfq_quote(&mut w, "corp_0", &cid, "bp_corv_1", price).unwrap();
+        let tx = w.ledger.tx_count;
+        w.ledger.mobilization.entry(id.into()).or_default().policy.active.defense_credit = true;
+        assert_eq!(banking::defense_limit(&w, id), Milli::ZERO);
+        w.galaxy.systems.get_mut(&system).unwrap().occupied_by = Some("empire_1".into());
+        w.ledger.mobilization.get_mut(id).unwrap().policy.active.defense_credit = false;
+        assert!(award_rfq(&mut w, id, &cid, true).is_err());
+        w.ledger.mobilization.get_mut(id).unwrap().policy.active.defense_credit = true;
+        w.polities.get_mut(id).unwrap().last_monthly_tax_revenue = Milli::from_int(10);
+        assert!(award_rfq(&mut w, id, &cid, true).is_err());
+        assert_eq!(w.ledger.tx_count, tx);
+        assert!(!w.contracts.procurements.contains_key(&cid));
+        w.polities.get_mut(id).unwrap().last_monthly_tax_revenue = Milli::from_int(1_000);
+        award_rfq(&mut w, id, &cid, true).unwrap();
+        assert_eq!(w.ledger.balance(&bank), start_cash - gap);
+        assert_eq!(w.ledger.balance(&buyer), Milli::ZERO);
+        assert_eq!(w.ledger.balance(&seller), start_seller + price);
+        assert_eq!(banking::defense_limit(&w, id), Milli::ZERO);
+        assert!(award_rfq(&mut w, id, &cid, true).is_err());
+        w.clock.day += 30;
+        banking::settle(&mut w).unwrap();
+        let loan = banking::view(&w, &seat).unwrap();
+        assert_eq!((loan.annual_bp, loan.payoff), (0, gap));
+        w.clock.day = loan.due_day.unwrap();
+        w.ledger.transfer(pool, buyer, gap, "还款资金", None).unwrap();
+        banking::settle(&mut w).unwrap();
+        assert_eq!(w.ledger.balance(&bank), start_cash);
+        assert_eq!(banking::view(&w, &seat).unwrap().principal, Milli::ZERO);
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]

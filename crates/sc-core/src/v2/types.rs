@@ -2625,6 +2625,11 @@ fn default_workshop_id() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShipyardJobV2 {
+    // Original per-line subtotals, never repriced at refund time.
+    #[serde(default)]
+    pub materials_prepaid: BTreeMap<String, Milli>,
+    #[serde(default)]
+    pub spot_replacement: bool,
     #[serde(default)]
     pub materials_ordered: std::collections::BTreeMap<String,Milli>,
     #[serde(default)]
@@ -2992,6 +2997,7 @@ pub enum SeatCommand {
     MoveFleet { fleet_id: FleetId, destination: SystemId },
     SetFleetDoctrine { fleet_id: FleetId, doctrine: FleetDoctrine, retreat_threshold_bp: u32 },
     SetDiplomacy { target_polity: PolityId, action: String }, // declare_war | offer_peace | trade_pact
+    SetEconomicPolicy { mode: String, rates: Option<[u16; 8]>, security: Milli, defense_credit: bool },
     SetPayrollPlan { tax_bp: u16, monthly_offer: Milli },
     IssueWarBond { amount: Milli },
 
@@ -3260,6 +3266,7 @@ impl SeatCommand {
             | SeatCommand::MoveFleet { .. }
             | SeatCommand::SetFleetDoctrine { .. }
             | SeatCommand::SetDiplomacy { .. }
+            | SeatCommand::SetEconomicPolicy { .. }
             | SeatCommand::SetPayrollPlan { .. }
             | SeatCommand::IssueWarBond { .. } => matches!(seat, Seat::Lord { .. }),
 
@@ -3361,6 +3368,7 @@ impl SeatCommand {
             SeatCommand::MoveFleet { .. } => "move_fleet",
             SeatCommand::SetFleetDoctrine { .. } => "set_fleet_doctrine",
             SeatCommand::SetDiplomacy { .. } => "set_diplomacy",
+            SeatCommand::SetEconomicPolicy { .. } => "set_economic_policy",
             SeatCommand::SetPayrollPlan { .. } => "set_payroll_plan",
             SeatCommand::IssueWarBond { .. } => "issue_war_bond",
             SeatCommand::BuildDemonstrator { .. } => "build_demonstrator",
@@ -3632,6 +3640,9 @@ impl SeatCommand {
             c("set_corp_tax_rate", "lord", "fiscal", "按宪章上限微调垄断公司所得税率",
               vec![f("new_tax_bp", "u16(500..5000)", true, "税率基点")],
               r#"{"type":"set_corp_tax_rate","new_tax_bp":2200}"#),
+            c("set_economic_policy", "lord", "fiscal", "下月经济政策、治安预算与卫国授信",
+              vec![f("mode","string",true,"peace / mobilization / war"), f("rates","array",false,"基点：企业、工资、原料、合金、民品、零件、民船、军舰"), f("security","number",true,"每月治安预算"), f("defense_credit","bool",true,"允许动用卫国授信")],
+              r#"{"type":"set_economic_policy","mode":"peace","security":0,"defense_credit":false}"#),
             c("set_payroll_plan", "lord", "fiscal", "工资代扣和每月居民债券发售上限，均可设零",
               vec![f("tax_bp","u16(0..10000)",true,"工资税基点"), f("monthly_offer","number",true,"每月发售上限")],
               r#"{"type":"set_payroll_plan","tax_bp":500,"monthly_offer":100}"#),
@@ -4246,6 +4257,7 @@ mod schema_tests {
                 target_polity: "empire_1".into(),
                 action: "trade_pact".into(),
             },
+            SeatCommand::SetEconomicPolicy { mode: "peace".into(), rates: None, security: Milli::ZERO, defense_credit: false },
             SeatCommand::SetPayrollPlan { tax_bp: 500, monthly_offer: Milli::from_int(100) },
             SeatCommand::IssueWarBond { amount: Milli::from_int(500) },
             SeatCommand::BuildDemonstrator {blueprint_id:"bp_1".into()},

@@ -2303,6 +2303,10 @@ pub fn start_ship_build_v2(
         c.tutorial.order_or_build_done = true;
         c.workshop_tasks.extend(new_tasks);
         c.shipyard_jobs.push(ShipyardJobV2 {
+            materials_prepaid: quote.material_lines.iter()
+                .filter(|l| materials_due.contains_key(&l.resource_id))
+                .map(|l| (l.resource_id.clone(), l.subtotal)).collect(),
+            spot_replacement: false,
             materials_ordered: materials_due.clone(),
             materials_due,
             id: job_id,

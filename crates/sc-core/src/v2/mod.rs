@@ -13,6 +13,7 @@ pub mod haulers;
 pub mod public_finance;
 pub mod banking;
 pub mod catalog;
+pub mod policy;
 pub mod mobilization;
 mod locked_supply;
 pub mod industrial_orders;

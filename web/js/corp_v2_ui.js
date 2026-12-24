@@ -122,7 +122,7 @@ function materialStatus(job) {
     </div>`);
   return `<div class="v2-col" style="font-size:11px;gap:3px" data-waiting-job="${escapeHtml(job.id)}">
     ${rows.join('')}
-    <span class="v2-muted">供应商分批送达，齐料后自动开工，无需再次付款。</span>
+    <span class="v2-muted">${job.spot_replacement ? '余料已退款，按可用资金从国内现货市场自动补购。' : '供应商分批送达，延期单优先供货。逾期退单后自动补购余料。'}</span>
   </div>`;
 }
 

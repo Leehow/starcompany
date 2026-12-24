@@ -15,8 +15,23 @@ pub(super) fn deliver(
     res: &str,
     qty: Milli,
 ) -> Result<Milli, CoreError> {
-    let bill = account(order);
-    if qty <= Milli::ZERO || !w.ledger.balances.contains_key(&bill) {
+    if !w.ledger.balances.contains_key(&account(order)) {
+        return Ok(Milli::ZERO);
+    }
+    fill(w, cid, Some(order), res, qty, Milli::ZERO)
+}
+
+// A cancelled contractor cannot draw on the yard or the buffer pool.
+// Replacement orders pay reachable sellers directly for actual spot fills.
+pub(super) fn fill(
+    w: &mut WorldV2,
+    cid: &str,
+    order: Option<&str>,
+    res: &str,
+    qty: Milli,
+    cash: Milli,
+) -> Result<Milli, CoreError> {
+    if qty <= Milli::ZERO {
         return Ok(Milli::ZERO);
     }
     let corp = w
@@ -67,11 +82,19 @@ pub(super) fn deliver(
     let mut delivered = Milli::ZERO;
     // The pool owns the capital buffer. Its own cash may subsidise another
     // manufacturer's invoice, never a zero-cost purchase from itself.
-    for (payer, buffer) in [
-        (bill, true),
-        (AccountId::DomesticCorpPool(id.clone()), false),
-    ] {
-        let budget = w.ledger.balance(&payer);
+    let payers = match order {
+        Some(job) => vec![
+            (account(job), true),
+            (AccountId::DomesticCorpPool(id.clone()), false),
+        ],
+        None => vec![(AccountId::Corp(cid.into()), true)],
+    };
+    for (payer, buffer) in payers {
+        let budget = if order.is_some() {
+            w.ledger.balance(&payer)
+        } else {
+            cash
+        };
         if delivered >= qty {
             break;
         }

@@ -103,8 +103,12 @@ pub(super) fn stock_offer(
 
 // Private importers pay the destination customs office. Direct sovereign
 // imports have no net customs cash flow within the same treasury.
-pub(super) fn duty(w: &WorldV2, cid: &str, dest: &str, price: Milli) -> Milli {
+pub(super) fn duty(w: &WorldV2, cid: &str, dest: &str, price: Milli, hull: HullClass) -> Milli {
     if w.corps[cid].host_polity_id == dest { return Milli::ZERO; }
+    if let Some(book) = w.ledger.mobilization.get(dest).filter(|b| b.policy.applied_month > 0) {
+        let i = if military::is_warship(hull) { 7 } else { 6 };
+        return price.mul_bp(i64::from(book.policy.active.rates[i]));
+    }
     let bp = w.polities[dest].fiscal.tariffs.get("ships")
         .map_or(w.rules_cfg.tariff_import_bp[1], |t| t.import_bp);
     price.mul_bp(i64::from(bp.max(0)))
@@ -135,7 +139,7 @@ pub(super) fn deliver(
         return Err(invalid());
     }
     let duty = if matches!(account,AccountId::Polity(_)) { Milli::ZERO }
-        else { duty(w, cid, dest, price) };
+        else { duty(w, cid, dest, price, ship.specs.hull_class) };
     if w.ledger.balance(&account) < price + duty { return Err(invalid()); }
     let dest = dest.to_owned();
     let cid = cid.to_owned();
@@ -228,7 +232,7 @@ fn client(w: &WorldV2, id: &str) -> Option<(AccountId, OwnerId, String, String)>
             for (account, key, label) in candidates {
                 let owner = OwnerId::NpcEco(key);
                 let reserve = firm.last_wage_cost + firm.last_input_cost + firm.last_tax_paid;
-                if w.ledger.balance(&account) >= price + duty(w,cid,pol,price) + reserve && !has(w, &owner, sys, hull) {
+                if w.ledger.balance(&account) >= price + duty(w,cid,pol,price,hull) + reserve && !has(w, &owner, sys, hull) {
                     return Some((account, owner, sys.clone(), label));
                 }
             }
@@ -567,7 +571,7 @@ mod tests {
         let mut sale = w.clone();
         let treasury=AccountId::Polity(abroad.clone());
         let buyer=AccountId::NpcEco("test_importer".into());
-        let tax=duty(&sale,&sale.player_corp_id,&abroad,price);
+        let tax=duty(&sale,&sale.player_corp_id,&abroad,price,s.hull_class);
         assert!(tax>Milli::ZERO);
         sale.ledger.transfer(treasury.clone(),buyer.clone(),price+tax,"test capital",None).unwrap();
         let before=sale.ledger.balance(&treasury);

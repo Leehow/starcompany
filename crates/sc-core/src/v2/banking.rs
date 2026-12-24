@@ -160,7 +160,10 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
     let overdue = b.arrears.get(&a).copied().unwrap_or_default() + overdue_interest;
     Some(BankView {
         available,
-        annual_bp: if a == sovereign { 400 } else { 800 } + if stress { 400 } else { 0 },
+        annual_bp: l.map_or_else(
+            || if a == sovereign { 400 } else { 800 } + if stress { 400 } else { 0 },
+            |loan| loan.bp,
+        ),
         principal: l.map_or(Milli::ZERO, |x| x.principal),
         paid_interest: l.map_or(Milli::ZERO, |l| l.paid_interest),
         overdue,
@@ -173,6 +176,132 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
         reserve,
     })
 }
+pub(super) fn home_threat(w: &WorldV2, id: &str) -> i64 {
+    let Some(p) = w.polities.get(id) else { return 0 };
+    // A declaration, or our forces operating on foreign soil, is insufficient.
+    let mut threat = 0;
+    for (enemy, relation) in &p.diplomacy {
+        if !matches!(relation, DiplomaticState::War { .. }) || enemy == id {
+            continue;
+        }
+        for s in w
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| s.owner_polity.as_deref() == Some(id))
+        {
+            if s.occupied_by.as_ref() == Some(enemy) {
+                threat = threat.max(if s.id == p.capital_system_id {
+                    10_000
+                } else {
+                    7_500
+                });
+            }
+        }
+        if w.polities.get(enemy).is_some_and(|other| {
+            other.fleets.values().any(|fleet| {
+                !fleet.ship_ids.is_empty()
+                    && w.galaxy
+                        .systems
+                        .get(&fleet.system_id)
+                        .is_some_and(|s| s.owner_polity.as_deref() == Some(id))
+            })
+        }) {
+            threat = threat.max(5_000);
+        }
+    }
+    threat
+}
+
+/// One non-revolving advance, due after twelve 30-day months. No separate
+/// spending balance: only a validated military tender can draw the shortfall.
+pub fn defense_limit(w: &WorldV2, id: &str) -> Milli {
+    let Some(p) = w.polities.get(id) else {
+        return Milli::ZERO;
+    };
+    if p.defeated || !super::policy::defense_credit(w, id) {
+        return Milli::ZERO;
+    }
+    let threat = home_threat(w, id);
+    if threat == 0 {
+        return Milli::ZERO;
+    }
+    let Some(credit) = view(
+        w,
+        &Seat::Lord {
+            polity_id: id.into(),
+        },
+    ) else {
+        return Milli::ZERO;
+    };
+    if credit.available <= Milli::ZERO
+        || credit.deposit > Milli::ZERO
+        || super::mobilization::report(w, id).overdue > Milli::ZERO
+    {
+        return Milli::ZERO;
+    }
+    // Underwrite only six months' surplus with a 20% revenue haircut.
+    // Keep half of bank equity outside the emergency programme even at full support.
+    let net =
+        p.last_monthly_tax_revenue.mul_bp_floor(8_000) - p.last_monthly_expense.max(Milli::ZERO);
+    let fiscal = net.max(Milli::ZERO).mul_bp_floor(60_000) - p.war_bonds_issued;
+    let mandate = credit
+        .equity
+        .mul_bp_floor(threat / 2)
+        .mul_bp_floor(super::policy::support_bp(w, id).clamp(0, 10_000));
+    credit.available.min(fiscal).min(mandate).max(Milli::ZERO)
+}
+
+pub(super) fn pay_defense_order(
+    w: &mut WorldV2,
+    id: &str,
+    contract: &str,
+    seller: AccountId,
+    total: Milli,
+) -> Result<(), CoreError> {
+    use super::ledger::Posting;
+    let treasury = AccountId::Polity(id.into());
+    let gap = total - w.ledger.balance(&treasury);
+    if gap <= Milli::ZERO || gap > defense_limit(w, id) {
+        return Err(CoreError::InvalidAction(
+            "国库与可用卫国无息额度不足，未付款".into(),
+        ));
+    }
+    let start = w.clock.day;
+    let due = start
+        .checked_add(360)
+        .ok_or_else(|| CoreError::InvalidAction("贷款期限越界".into()))?;
+    let bank = AccountId::Bank(id.into());
+    w.ledger.commit_batch(vec![
+        Posting {
+            from: bank,
+            to: treasury.clone(),
+            amount: gap,
+            reason: format!("卫国无息垫款 {contract}"),
+            external_kind: None,
+        },
+        Posting {
+            from: treasury.clone(),
+            to: seller,
+            amount: total,
+            reason: format!("军购 {contract} 成交全款"),
+            external_kind: None,
+        },
+    ])?;
+    // The positive limit guarantees an existing bank with no sovereign loan.
+    w.ledger.banks.get_mut(id).unwrap().loans.insert(
+        treasury,
+        Loan {
+            principal: gap,
+            paid_interest: Milli::ZERO,
+            bp: 0,
+            start,
+            due,
+        },
+    );
+    Ok(())
+}
+
 /// Cumulative cash flows, plus the current (performing + overdue) principal
 /// and outstanding arrears including simple interest. All amounts are in Milli.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]

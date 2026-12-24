@@ -574,6 +574,8 @@ pub struct ViewFiscal {
     pub households_balance: Option<Milli>,
     pub domestic_corp_pool_balance: Option<Milli>,
     #[serde(default)]
+    pub policy: Option<super::policy::Report>,
+    #[serde(default)]
     pub mobilization: Option<super::mobilization::Report>,
     pub war_bonds_issued: Option<Milli>,
     pub war_bond_cap: Option<Milli>,
@@ -756,6 +758,8 @@ pub struct ViewBlueprint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewShipyardJob {
+    #[serde(default)]
+    pub spot_replacement: bool,
     #[serde(default)]
     pub materials_ordered: std::collections::BTreeMap<String,Milli>,
     #[serde(default)]
@@ -2569,6 +2573,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         } else {
             None
         },
+        policy: can_see_lord_private.then(|| super::policy::report(world, viewer_polity_id)),
         mobilization: can_see_lord_private.then(|| super::mobilization::report(world,viewer_polity_id)),
         war_bonds_issued: if can_see_lord_private {
             host_polity.map(|p| p.war_bonds_issued)
@@ -3058,6 +3063,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .shipyard_jobs
             .iter()
             .map(|j| ViewShipyardJob {
+                spot_replacement: can_see_corp_bom && j.spot_replacement,
                 materials_ordered: if can_see_corp_bom {j.materials_ordered.clone()} else {Default::default()},
                 materials_due: if can_see_corp_bom {j.materials_due.clone()} else {Default::default()},
                 id: j.id.clone(),
@@ -4304,6 +4310,8 @@ mod tests {
                 blueprints,
                 factory_jobs: Vec::new(),
                 shipyard_jobs: vec![ShipyardJobV2 {
+                    materials_prepaid: Default::default(),
+                    spot_replacement: false,
                     materials_ordered: Default::default(),
                     materials_due: Default::default(),
                     id: "job_1".into(),

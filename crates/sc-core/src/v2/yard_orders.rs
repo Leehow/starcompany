@@ -91,10 +91,24 @@ pub(in crate::v2) fn contract_demand(
         .ledger
         .balance(&AccountId::DomesticCorpPool(polity.into()));
     for c in w.corps.values().filter(|c| c.host_polity_id == polity) {
+        let mut cash = free_cash(w, c);
         // Waiting jobs have already paid for their outstanding physical
         // requirements. Never charge their value against free cash again.
         for job in &c.shipyard_jobs {
             let bill = locked_supply::account(&job.id);
+            if job.spot_replacement {
+                for (res, &qty) in &job.materials_due {
+                    let value =
+                        market::mul_milli(qty, market::domestic_price(w, polity, res)).min(cash);
+                    cash -= value;
+                    let row = totals
+                        .entry(res.clone())
+                        .or_insert((Milli::ZERO, Milli::ZERO));
+                    row.0 += qty;
+                    row.1 += value;
+                }
+                continue;
+            }
             if !w.ledger.balances.contains_key(&bill) {
                 continue;
             }
@@ -115,7 +129,6 @@ pub(in crate::v2) fn contract_demand(
                 entry.1 += prepaid + support;
             }
         }
-        let mut cash = free_cash(w, c);
         let mut available = BTreeMap::new();
         let owner = OwnerId::Corp(c.id.clone());
         let hq = LocationId::System(c.hq_system_id.clone());
@@ -148,19 +161,109 @@ pub(in crate::v2) fn contract_demand(
     totals
 }
 
+// The domestic market settles purchases immediately. materials_due contains
+// only unpurchased inputs. Legacy saves have no frozen prices, so retain
+// their original fixed-price contract instead of inventing a refund amount.
+fn release_unfilled(
+    w: &mut WorldV2,
+    cid: &str,
+    i: usize,
+    notes: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let c = &w.corps[cid];
+    let j = &c.shipyard_jobs[i];
+    if j.spot_replacement || j.materials_prepaid.is_empty() {
+        return Ok(());
+    }
+    let mut refund = Milli::ZERO;
+    for (res, qty) in &j.materials_due {
+        let (Some(total), Some(cost)) =
+            (j.materials_ordered.get(res), j.materials_prepaid.get(res))
+        else {
+            return Ok(());
+        };
+        if total.raw() <= 0 || qty > total {
+            return Ok(());
+        }
+        refund += Milli(
+            (i128::from(cost.raw()) * i128::from(qty.raw()) / i128::from(total.raw())) as i64,
+        );
+    }
+    let id = j.id.clone();
+    let bill = locked_supply::account(&id);
+    let pool = AccountId::DomesticCorpPool(c.host_polity_id.clone());
+    let paid = w.ledger.balance(&bill).min(refund);
+    // Never create money to honour a price guarantee. If the contractor
+    // cannot fund the refund, the original obligation stays in force.
+    if !w.ledger.balances.contains_key(&bill) || w.ledger.balance(&pool) < refund - paid {
+        return Ok(());
+    }
+    for (src, amt) in [(bill, paid), (pool, refund - paid)] {
+        if amt > Milli::ZERO {
+            w.ledger.transfer(
+                src,
+                AccountId::Corp(cid.into()),
+                amt,
+                format!("工单 {id} 未采购余料退款"),
+                None,
+            )?;
+        }
+    }
+    locked_supply::finish(w, cid, &id)?;
+    let c = w.corps.get_mut(cid).unwrap();
+    c.monthly_cogs_acc -= refund;
+    c.shipyard_jobs[i].bom_cost_paid -= refund;
+    c.shipyard_jobs[i].spot_replacement = true;
+    notes.push(format!(
+        "工单 {id} 未采购余料已退款 {:.3}，自动转现货补购",
+        refund.to_f64()
+    ));
+    Ok(())
+}
+
 pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Result<(), CoreError> {
     // Each delivery is consumed by its own job, never by free warehouse
     // stock. Progress is committed before requesting the next material.
-    let waiting: Vec<_> = w.corps[cid]
+    let mut waiting: Vec<_> = w.corps[cid]
         .shipyard_jobs
         .iter()
         .enumerate()
         .filter(|(_, j)| !j.materials_due.is_empty())
         .map(|(i, j)| (i, j.id.clone(), j.materials_due.clone()))
         .collect();
+    // Original order date survives retries and save/load. An unavailable
+    // material never stops other orders from accessing unrelated inventory.
+    waiting.sort_by_key(|(i, id, _)| (w.corps[cid].shipyard_jobs[*i].keel_laid_day, id.clone()));
     for (i, job_id, due) in waiting {
+        let age = w
+            .clock
+            .day
+            .saturating_sub(w.corps[cid].shipyard_jobs[i].keel_laid_day);
+        if age >= 2 * DAYS_PER_MONTH_V2 {
+            release_unfilled(w, cid, i, notes)?;
+        }
+        let spot = w.corps[cid].shipyard_jobs[i].spot_replacement;
         for (res, qty) in due {
-            let got = locked_supply::deliver(w, cid, &job_id, &res, qty)?;
+            let got = if spot {
+                let cash = free_cash(w, &w.corps[cid]);
+                let buyer = AccountId::Corp(cid.into());
+                let before = w.ledger.balance(&buyer);
+                let got = locked_supply::fill(w, cid, None, &res, qty, cash)?;
+                let cost = before - w.ledger.balance(&buyer);
+                let c = w.corps.get_mut(cid).unwrap();
+                c.monthly_cogs_acc += cost;
+                c.shipyard_jobs[i].bom_cost_paid += cost;
+                if got > Milli::ZERO {
+                    notes.push(format!(
+                        "工单 {job_id} 现货补购 {res} {:.3}，支出 {:.3}",
+                        got.to_f64(),
+                        cost.to_f64()
+                    ));
+                }
+                got
+            } else {
+                locked_supply::deliver(w, cid, &job_id, &res, qty)?
+            };
             let outstanding = &mut w.corps.get_mut(cid).unwrap().shipyard_jobs[i].materials_due;
             if got >= qty {
                 outstanding.remove(&res);
@@ -169,8 +272,12 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
             }
         }
         if w.corps[cid].shipyard_jobs[i].materials_due.is_empty() {
-            locked_supply::finish(w, cid, &job_id)?;
-            notes.push(format!("工单 {job_id} 的预付材料已全部到齐"));
+            if !spot {
+                locked_supply::finish(w, cid, &job_id)?;
+            }
+            notes.push(format!("工单 {job_id} 的材料已全部到齐"));
+        } else if age == DAYS_PER_MONTH_V2 && !spot {
+            notes.push(format!("工单 {job_id} 余料延期，优先供货"));
         }
     }
 
@@ -381,5 +488,61 @@ mod tests {
         stage(&mut w, &cid, &mut vec![]).unwrap();
         assert_eq!(before, w.ledger.tx_count);
         assert!(!w.ledger.yard_batches.contains_key(&cid));
+    }
+    #[test]
+    fn partial_refund_survives_reload_and_spot_fills_only_the_gap() {
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cash = AccountId::Corp(cid.clone());
+        w.contracts
+            .procurements
+            .get_mut("order")
+            .unwrap()
+            .lots
+            .drain(..2);
+        let market = OwnerId::Market(id.clone());
+        let loc = LocationId::System(w.polities[&id].capital_system_id.clone());
+        let energy = ItemKey::resource("energy");
+        let withheld = w.assets.stock(&market, &loc, &energy, None) - Milli(500);
+        w.assets
+            .remove_stock(&market, &loc, &energy, None, withheld)
+            .unwrap();
+        for pl in w.galaxy.planets.values_mut() {
+            if let Some(f) = pl.dev.firms.get_mut(&FirmSector::EnergyGrid) {
+                f.output_inventory.remove("energy");
+            }
+        }
+        let before = w.ledger.balance(&cash);
+        stage(&mut w, &cid, &mut vec![]).unwrap();
+        let paid = w.ledger.balance(&cash);
+        w.clock.day += DAYS_PER_MONTH_V2;
+        stage(&mut w, &cid, &mut vec![]).unwrap();
+        let job = &w.corps[&cid].shipyard_jobs[0];
+        assert_eq!(job.materials_due["energy"], Milli(500));
+        assert!(!job.spot_replacement);
+        let refund = Milli(job.materials_prepaid["energy"].raw() / 2);
+        assert!(refund > Milli::ZERO);
+        assert_eq!(paid, w.ledger.balance(&cash));
+        w.clock.day += DAYS_PER_MONTH_V2;
+        stage(&mut w, &cid, &mut vec![]).unwrap();
+        assert_eq!(paid + refund, w.ledger.balance(&cash));
+        let job = &mut w.corps.get_mut(&cid).unwrap().shipyard_jobs[0];
+        *job = serde_json::from_slice(&serde_json::to_vec(&*job).unwrap()).unwrap();
+        assert!(job.spot_replacement);
+        stage(&mut w, &cid, &mut vec![]).unwrap();
+        assert_eq!(paid + refund, w.ledger.balance(&cash));
+        w.assets
+            .add_stock(market.clone(), loc.clone(), energy.clone(), None, withheld)
+            .unwrap();
+        stage(&mut w, &cid, &mut vec![]).unwrap();
+        let job = &w.corps[&cid].shipyard_jobs[0];
+        assert!(job.materials_due.is_empty());
+        assert_eq!(
+            w.assets.stock(&market, &loc, &energy, None),
+            withheld - Milli(500)
+        );
+        assert_eq!(before - w.ledger.balance(&cash), job.bom_cost_paid);
+        w.ledger.verify_invariants().unwrap();
     }
 }

@@ -146,6 +146,9 @@ fn collect_all_planets(view: &Value) -> Vec<&Value> {
 fn render_summary(out: &mut String, view: &Value, role: &str) {
     if let Some(h) = view.pointer("/fiscal/exchange") { out.push_str(&format!("Exchange {} shares, founder {} | {}\n",h["total"],h["control"],h["choices"])); out.push_str(&format!("Owners {} | Houses {} | Tax right {} | Land {}\n",h["positions"],h["families"],h["right"],h["districts"])); }
     if let Some(rows)=view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array){ for r in rows {out.push_str(&format!("Noble {} {} | planet {} | wealth {} | income {} | firms {}\n",r["name"],r["rank"],r["planet"],r["net_worth"],r["monthly_income"],r["firm_count"]));} }
+    if let Some(p) = view.pointer("/fiscal/policy").filter(|p| p.is_object()) {
+        out.push_str(&format!("Economic policy {p} | set_economic_policy mode=peace|mobilization|war security=<credits> defense_credit=false\n"));
+    }
     if let Some(m) = view.pointer("/fiscal/mobilization").filter(|m|m.is_object()) {
         out.push_str(&format!("Freight & household finance {m} | set_payroll_plan tax_bp={} monthly_offer={} | issue_war_bond amount=<credits>\n",m["tax_bp"],m["monthly_offer"]));
     }
@@ -1078,6 +1081,9 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
                     j.get("hull_custom_name").and_then(Value::as_str).unwrap_or("-"),
                 ));
                 if waiting {
+                    if j["spot_replacement"].as_bool() == Some(true) {
+                        out.push_str("      余料已退，国内现货自动补购中\n");
+                    }
                     if let Some(resources) = j["materials_ordered"].as_object() {
                         for (res, ordered) in resources {
                             let due = j["materials_due"].get(res.as_str())

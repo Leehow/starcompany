@@ -2357,6 +2357,30 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           </div>
         </details>
 
+        ${(() => {
+          const p = fiscal.policy;
+          if (!p?.presets?.length) return '';
+          const labels = {peace:'和平', mobilization:'动员', war:'战争'};
+          const fields = ['行业利润税（特许船厂另计）','工资税','原料关税','合金关税','民用品关税','零件关税','民船关税','军舰关税'];
+          const draft = p.pending || p.active;
+          return `<details class="v2-fold" data-fold-key="economic_policy" ${openFoldKeys.has('economic_policy')?'open':''}>
+            <summary><strong>国家经济政策 · ${p.applied_month ? labels[p.active.mode] + (p.custom?' · 自定义':'') : '沿用原税制'}</strong>
+            ${p.pending?'下月生效 · '+labels[p.pending.mode]:''}</summary>
+            <div class="v2-fold-body">
+            <div>战争支持度 ${p.support_bp} 基点 · 卫国无息额度 ${fmt(p.defense_limit,2)} Cr</div>
+            <form data-economic-policy>
+              <div class="v2-row">${p.presets.map(x=>`<button type="button" class="v2-btn v2-btn-sm" data-preview-plan="${escapeHtml(x.mode)}" data-bps="${x.rates.join(',')}">预览${labels[x.mode]}</button>`).join('')}</div>
+              <input type="hidden" name="mode" value="${escapeHtml(draft.mode)}">
+              <p>拟议方案 · <strong data-mode-label>${labels[draft.mode]}</strong>　100 基点为 1%。选择预览可恢复该档税率。</p>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px">
+              ${fields.map((label,i)=>`<label>${label}<br><input class="v2-input" name="rates" type="number" min="0" max="${[4500,10000][i]??5000}" required value="${draft.rates[i]}"> 基点</label>`).join('')}
+              <label>每月治安预算（Cr）<br><input class="v2-input" name="security" type="number" min="0" step="0.001" required value="${draft.security}"></label></div>
+              <label><input name="credit" type="checkbox" ${draft.defense_credit?'checked':''}>允许银行在本土遇袭时补足军购差额，360 天后偿还本金</label>
+              <button class="v2-btn v2-btn-primary" type="submit">确认下月执行</button>
+            </form>
+            ${Object.entries(p.planets||{}).map(([id,x])=>`<p>${escapeHtml(ctx.ownedPlanets.find(a=>a.id===id)?.name||id)} · 疲劳 ${x.fatigue_bp} · 支持 ${x.support_bp} · 骚乱风险 ${x.risk_bp}（基点） · 治安实付 / 需求 ${fmt(x.paid,2)} / ${fmt(x.need,2)} Cr ${x.unrest?'发生骚乱':''}</p>`).join('')}
+            </div></details>`;
+        })()}
         <details class="v2-fold" data-fold-key="treasury_bonds" ${openFoldKeys.has('treasury_bonds') ? 'open' : ''}>
           <summary>
             <div class="v2-row"><strong>💰 战争债券、垄断公司科研补贴与一次性注资</strong><span class="v2-pill">债券 ${bondPct}% · 科研补贴 ${fmt(fiscal.rd_monthly_subsidy, 0)}/月</span></div>
@@ -3639,6 +3663,16 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
   });
 
+  stageEl.addEventListener('click', ev => {
+    const btn = ev.target.closest('[data-preview-plan]');
+    if (!btn) return;
+    const form = btn.form;
+    form.elements.namedItem('mode').value = btn.dataset.previewPlan;
+    form.querySelector('[data-mode-label]').textContent = btn.textContent.slice(2);
+    const values = btn.dataset.bps.split(',');
+    form.querySelectorAll('[name="rates"]').forEach((input,i) => {input.value = values[i];});
+  });
+
   stageEl.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const form = ev.target;
@@ -3679,6 +3713,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     if (form.matches('[data-form-subsidize-corp]')) {
       sendCmd?.({ type: 'subsidize_player_corp', amount: Math.max(50, num(fd.get('amount'), 300)) });
+      return;
+    }
+    if (form.matches('[data-economic-policy]')) {
+      sendCmd?.({type:'set_economic_policy', mode:fd.get('mode'), rates:fd.getAll('rates').map(Number),
+        security:Number(fd.get('security')), defense_credit:fd.has('credit')});
       return;
     }
     if (form.matches('[data-form-payroll]')) {

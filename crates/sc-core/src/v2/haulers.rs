@@ -220,14 +220,14 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
             if !w.corps.contains_key(cid)
                 || ship.hp_milli <= 0
                 || ship.specs.hull_class != HullClass::Freighter
-                || price + buyers::duty(w, cid, id, price) > cash
+                || price + buyers::duty(w, cid, id, price, HullClass::Freighter) > cash
                 || ship.fleet_id.is_some()
                 || ship.specs.cargo_cap_milli <= 0
                 || !buyers::reachable(w, cid, ship, id, &sys)
             {
                 return None;
             }
-            if !pays_back(w, id, profit, ship.specs.cargo_cap_milli, price + buyers::duty(w,cid,id,price))
+            if !pays_back(w, id, profit, ship.specs.cargo_cap_milli, price + buyers::duty(w,cid,id,price,HullClass::Freighter))
             {
                 return None;
             }

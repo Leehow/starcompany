@@ -1070,6 +1070,8 @@ fn dispatch_command_inner(
         (Seat::Lord { polity_id }, SeatCommand::SetDiplomacy { target_polity, action }) => {
             military::set_diplomacy(world, polity_id, target_polity, action)
         }
+        (Seat::Lord { polity_id }, SeatCommand::SetEconomicPolicy { mode, rates, security, defense_credit }) =>
+            super::policy::schedule(world, polity_id, mode, *rates, *security, *defense_credit),
         (Seat::Lord { polity_id }, SeatCommand::SetPayrollPlan { tax_bp, monthly_offer }) => {
             if *tax_bp > 10000 || monthly_offer.raw() < 0 || !world.polities.contains_key(polity_id) {
                 return Err(CoreError::InvalidAction("工资税率或发售额无效".into()));
@@ -1688,6 +1690,9 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
         } else if matches!(pl.stage, ColonizationStage::Operational) {
             // Natural pop growth scaled by happiness/stability (~0.4%/month)
             let growth = ((pl.population * 4) / 1000).max(2);
+            let fatigue = pl.owner_polity.as_ref().and_then(|id| world.ledger.mobilization.get(id))
+                .and_then(|b| b.policy.planets.get(&pl.id)).map_or(0, |v| v.fatigue_bp);
+            let growth = growth - growth * fatigue / 12_500;
             pl.population = (pl.population + growth).min(12_000);
             if let Some(ref pid) = pl.owner_polity {
                 if let Some(pol) = world.polities.get_mut(pid) {
@@ -1860,6 +1865,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
             pol.last_monthly_tariff_revenue = pol.current_month_tariff_acc;
             pol.current_month_tariff_acc = Milli::ZERO;
         }
+        notes.extend(super::policy::settle(world)?);
         notes.extend(settle_colonies_and_rd_month(world));
         notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);
