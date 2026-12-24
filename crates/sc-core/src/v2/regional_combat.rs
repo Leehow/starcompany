@@ -1282,7 +1282,10 @@ pub fn maybe_initiate_limp_home(
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return false;
     };
-    if ship_snap.hp_milli <= 0 || ship_snap.fuel_ratio_bp == 0 {
+    if ship_snap.hp_milli <= 0
+        || ship_snap.fuel_ratio_bp == 0
+        || world.assets.active_boardings.contains_key(ship_id)
+    {
         return false;
     }
 

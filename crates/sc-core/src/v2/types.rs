@@ -5300,6 +5300,7 @@ mod schema_tests {
             SeatCommand::SetFleetTargetRegionDoctrine {
                 fleet_id: "flt_1".into(),
                 target_region: "thruster_nozzles".into(),
+            },
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly {
                 anomaly_id: "bbx_1".into(),

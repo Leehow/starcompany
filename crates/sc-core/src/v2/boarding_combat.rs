@@ -1070,6 +1070,14 @@ pub fn check_target_compromised_for_boarding(
     if ship.hp_milli <= 0 {
         return None;
     }
+    if let Some(dmg) = world.assets.ship_damage_profiles.get(target_ship_id) {
+        if dmg.immobilized_for_boarding {
+            return Some("推进喷管区被击瘫断腿待擒".to_string());
+        }
+        if dmg.airlock_breached_for_boarding {
+            return Some("近防网与外舷气闸区被撕开登陆破口".to_string());
+        }
+    }
     let max_hp = ship.specs.max_hp_milli.max(1);
     if (ship.hp_milli as i128) * 10_000 <= (max_hp as i128) * 7_000 {
         let pct = ((ship.hp_milli as i128 * 100) / max_hp as i128).clamp(0, 100);
