@@ -321,6 +321,7 @@ function normalizeCorpView(view) {
     corpShips: toList(corp.corp_ships),
     damagedNavalShips: toList(corp.damaged_naval_ships),
     branches: toList(corp.branches),
+    rdProjects: toList(corp.rd_projects),
     filings: toList(corp.recent_filings),
     tenders: toList(contracts.tenders),
     procurements: toList(contracts.procurements),
@@ -403,6 +404,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
   let shipDeployMode = 'export';
   let firmSectorFilter = 'all';
   let pricesCategoryFilter = 'all';
+  let selectedExportPartner = '';
   const sellQtys = new Map();
   let charterDraft = null;
 
@@ -1443,6 +1445,37 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           </div>
         `}
       </div>
+
+      ${(ctx.rdProjects || []).length > 0 ? `
+        <details class="v2-fold">
+          <summary>
+            <div class="v2-row"><strong>🧪 专项技术课题团队分配 (可用研发团队上限 ${num(ctx.corp.rd_team_capacity, 3)} 支)</strong><span class="v2-pill">${ctx.rdProjects.length} 项课题</span></div>
+            <span class="v2-fold-chevron"></span>
+          </summary>
+          <div class="v2-fold-body">
+            <div class="v2-grid-3">
+              ${ctx.rdProjects.map((pr) => {
+                const done = Boolean(pr.completed);
+                const teams = num(pr.assigned_teams, 0);
+                return `
+                  <div class="v2-bay-card">
+                    <div class="v2-between">
+                      <strong>${escapeHtml(pr.name)}</strong>
+                      <span class="v2-pill ${done ? 'v2-pill-good' : teams > 0 ? 'v2-pill-cyan' : ''}">${done ? '✓ 已完成' : `${teams} 支团队`}</span>
+                    </div>
+                    <div class="v2-mono v2-muted" style="font-size:11px">进度 ${fmt(pr.progress, 0)} / ${fmt(pr.work_required, 0)} · 月费 ${fmt(pr.monthly_cost, 0)}/队</div>
+                    ${!done ? `
+                      <div class="v2-row" style="gap:4px">
+                        ${[0, 1, 2, 3].map((n) => `<button type="button" class="v2-btn v2-btn-sm ${teams === n ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-rd-id="${escapeHtml(pr.id)}" data-rd-teams="${n}">${n} 队</button>`).join('')}
+                      </div>
+                    ` : ''}
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </details>
+      ` : ''}
     `);
   }
 
@@ -1946,8 +1979,17 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
       <!-- Read-Only Live 10-Commodity JIT Price Ticker + Self-Mined Ore Sell Only -->
       <div class="v2-card">
-        <div class="v2-card-title">
+        <div class="v2-card-title" style="flex-wrap:wrap;gap:8px">
           <span>📊 实时 10 类战略物资 JIT 行情与关税看板（严禁买料囤货 · 仅限变现总部自采矿）</span>
+          ${ctx.interstellarMarketOpen && ctx.openMarketPartners.length > 0 ? `
+            <label class="v2-row" style="gap:5px;font-size:11.5px">
+              <span class="v2-muted">出口目标文明:</span>
+              <select class="v2-select" data-export-partner style="width:auto">
+                <option value="" ${!selectedExportPartner ? 'selected' : ''}>默认星际市场</option>
+                ${ctx.openMarketPartners.map((pt) => `<option value="${escapeHtml(pt.polity_id)}" ${selectedExportPartner === pt.polity_id ? 'selected' : ''}>🤝 ${escapeHtml(pt.polity_name)}</option>`).join('')}
+              </select>
+            </label>
+          ` : '<span class="v2-pill v2-pill-warn">🔒 星际市场未开（需领主签互开市场条约）</span>'}
         </div>
         <div class="v2-table-wrap">
           <table class="v2-table">
@@ -1980,21 +2022,25 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                     <td class="v2-mono">${fmt(hqHave, 1)}</td>
                     <td class="v2-mono"><strong>${fmt(pDom, 2)}</strong></td>
                     <td class="v2-mono">
-                      ${impEmbargo
-                        ? '<span class="v2-pill v2-pill-danger">⛔ 硬进口禁运 (不可绕过)</span>'
-                        : `<span class="v2-muted">${num(tCfg.import_bp) >= 0 ? '+' : ''}${fmtBp(tCfg.import_bp)} → </span><strong class="${buyIntlCheaper ? 'v2-good' : 'v2-warn'}">${fmt(intlBuy, 2)}</strong>`}
+                      ${!ctx.interstellarMarketOpen
+                        ? '<span class="v2-muted">🔒 未开启</span>'
+                        : impEmbargo
+                          ? '<span class="v2-pill v2-pill-danger">⛔ 硬进口禁运 (不可绕过)</span>'
+                          : `<span class="v2-muted">${num(tCfg.import_bp) >= 0 ? '+' : ''}${fmtBp(tCfg.import_bp)} → </span><strong class="${buyIntlCheaper ? 'v2-good' : 'v2-warn'}">${fmt(intlBuy, 2)}</strong>`}
                     </td>
                     <td class="v2-mono">
-                      ${expEmbargo
-                        ? '<span class="v2-pill v2-pill-danger">⛔ 硬出口禁令</span>'
-                        : `<span class="v2-muted">-${fmtBp(tCfg.export_bp)} → </span><strong class="${sellIntlBetter ? 'v2-cyan' : 'v2-muted'}">${fmt(intlSell, 2)}</strong>`}
+                      ${!ctx.interstellarMarketOpen
+                        ? '<span class="v2-muted">🔒 未开启</span>'
+                        : expEmbargo
+                          ? '<span class="v2-pill v2-pill-danger">⛔ 硬出口禁令</span>'
+                          : `<span class="v2-muted">-${fmtBp(tCfg.export_bp)} → </span><strong class="${sellIntlBetter ? 'v2-cyan' : 'v2-muted'}">${fmt(intlSell, 2)}</strong>`}
                     </td>
                     <td>
                       ${hqHave >= 1 ? `
                         <div class="v2-row" style="flex-wrap:nowrap">
                           <input type="number" class="v2-input v2-mono" data-sell-qty="${c.id}" value="${q}" min="1" max="${Math.floor(hqHave)}" step="1" style="width:62px">
                           <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-sell-res="${c.id}" data-market="domestic">内卖</button>
-                          <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-sell-res="${c.id}" data-market="international" ${expEmbargo ? 'disabled title="帝国出口禁令中"' : ''}>出口</button>
+                          <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-sell-res="${c.id}" data-market="${selectedExportPartner ? `partner:${escapeHtml(selectedExportPartner)}` : 'international'}" ${!ctx.interstellarMarketOpen || expEmbargo ? 'disabled title="星际市场未开或出口禁令中"' : ''}>出口</button>
                         </div>
                       ` : '<span class="v2-muted" style="font-size:11px">造船下单自动 JIT 采购</span>'}
                     </td>
@@ -2041,7 +2087,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   </div>
                   <div class="v2-stat-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">
                     <div class="v2-stat-box"><span>出厂价/成本</span><strong class="v2-cyan">${fmt(fm.ask_price, 2)} / ${fmt(fm.unit_cost, 2)}</strong></div>
-                    <div class="v2-stat-box"><span>市占 / 效率</span><strong>${fmtBp(fm.sales_share_bp)} · ${Math.round(num(fm.efficiency_bp, 10000) / 100)}%</strong></div>
+                    <div class="v2-stat-box"><span>市占 / 效率+专精</span><strong>${fmtBp(fm.sales_share_bp)} · ${Math.round(num(fm.efficiency_bp, 10000) / 100)}%${num(fm.learning_bonus_bp, 0) > 0 ? ` <small class="v2-good">+${(num(fm.learning_bonus_bp, 0) / 100).toFixed(1)}%</small>` : ''}</strong></div>
                     <div class="v2-stat-box"><span>月净利 / 估值</span><strong class="${num(fm.net_profit) >= 0 ? 'v2-good' : 'v2-danger'}">${num(fm.net_profit) >= 0 ? '+' : ''}${fmt(fm.net_profit, 0)} · ${fmt(fm.valuation, 0)}</strong></div>
                     <div class="v2-stat-box"><span>我司持股</span><strong class="${myStake >= 2500 ? 'v2-good' : 'v2-muted'}">${Math.round(myStake / 100)}%</strong></div>
                   </div>
@@ -2052,9 +2098,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   </div>
                   <div class="v2-between" style="font-size:11px;gap:6px;flex-wrap:wrap">
                     <span class="v2-mono v2-muted">现货：${invEntries.length ? invEntries.map(([k, v]) => `${resLabel(k)} ${fmt(v, 0)}`).join(' · ') : '待月结补货'}</span>
-                    <div class="v2-row" style="gap:5px">
-                      ${myStake < 10000 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="2500" data-lift="false">📈 参股 +25%</button>` : ''}
-                      ${myStake <= 5000 ? `<button type="button" class="v2-btn v2-btn-sm ${shielded ? 'v2-btn-amber' : ''}" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="${Math.max(2500, 5100 - myStake)}" data-lift="${shielded ? 'true' : 'false'}">${shielded ? '⚖ 溢价和解控股' : '👑 控股 51%'}</button>` : ''}
+                    <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+                      ${myStake < 10000 ? `<input type="number" class="v2-input v2-mono" data-invest-stake-pct="${escapeHtml(fm.firm_id)}" value="25" min="10" max="${Math.max(10, Math.round((10000 - myStake) / 100))}" step="5" style="width:52px" title="自定义参股/增持百分比 (%)"><button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="2500" data-lift="false">📈 增持</button>` : ''}
+                      ${myStake <= 5000 ? `<button type="button" class="v2-btn v2-btn-sm ${shielded ? 'v2-btn-amber' : ''}" data-invest-firm="${escapeHtml(fm.firm_id)}" data-stake="${Math.max(2500, 5100 - myStake)}" data-lift="${shielded ? 'true' : 'false'}" data-fixed-stake="true">${shielded ? '⚖ 溢价和解控股' : '👑 控股 51%'}</button>` : ''}
                       ${myStake >= 2500 ? `<button type="button" class="v2-btn v2-btn-sm ${directOn ? 'v2-btn-good' : 'v2-btn-ghost'}" data-toggle-supply="${escapeHtml(fm.firm_id)}" data-enabled="${directOn ? 'false' : 'true'}">${directOn ? '✓ 40%直供中' : '🔗 开启40%直供'}</button>` : ''}
                     </div>
                   </div>
@@ -2064,6 +2110,37 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           </div>
         `}
       </div>
+
+      ${(ctx.rdProjects || []).length > 0 ? `
+        <details class="v2-fold">
+          <summary>
+            <div class="v2-row"><strong>🧪 专项技术课题团队分配 (可用研发团队上限 ${num(ctx.corp.rd_team_capacity, 3)} 支)</strong><span class="v2-pill">${ctx.rdProjects.length} 项课题</span></div>
+            <span class="v2-fold-chevron"></span>
+          </summary>
+          <div class="v2-fold-body">
+            <div class="v2-grid-3">
+              ${ctx.rdProjects.map((pr) => {
+                const done = Boolean(pr.completed);
+                const teams = num(pr.assigned_teams, 0);
+                return `
+                  <div class="v2-bay-card">
+                    <div class="v2-between">
+                      <strong>${escapeHtml(pr.name)}</strong>
+                      <span class="v2-pill ${done ? 'v2-pill-good' : teams > 0 ? 'v2-pill-cyan' : ''}">${done ? '✓ 已完成' : `${teams} 支团队`}</span>
+                    </div>
+                    <div class="v2-mono v2-muted" style="font-size:11px">进度 ${fmt(pr.progress, 0)} / ${fmt(pr.work_required, 0)} · 月费 ${fmt(pr.monthly_cost, 0)}/队</div>
+                    ${!done ? `
+                      <div class="v2-row" style="gap:4px">
+                        ${[0, 1, 2, 3].map((n) => `<button type="button" class="v2-btn v2-btn-sm ${teams === n ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-rd-id="${escapeHtml(pr.id)}" data-rd-teams="${n}">${n} 队</button>`).join('')}
+                      </div>
+                    ` : ''}
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </details>
+      ` : ''}
     `);
   }
 
@@ -2424,6 +2501,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       bpDraft.pending_preset = null;
       requestBlueprintPreview();
       renderCurrentTab(true);
+    } else if (t.dataset.exportPartner !== undefined) {
+      selectedExportPartner = t.value || '';
+      renderCurrentTab(true);
     } else if (t.dataset.assignMiner) {
       sendCmd?.({
         type: 'assign_mining_vessel',
@@ -2456,11 +2536,25 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       renderCurrentTab(true);
       return;
     }
+    if (btn.dataset.rdId) {
+      sendCmd?.({
+        type: 'assign_rd_teams',
+        project_id: btn.dataset.rdId,
+        teams: Math.max(0, Number(btn.dataset.rdTeams)),
+      });
+      return;
+    }
     if (btn.dataset.investFirm) {
+      const pctInput = btn.dataset.fixedStake === 'true'
+        ? null
+        : stageEl.querySelector(`[data-invest-stake-pct="${CSS.escape(btn.dataset.investFirm)}"]`);
+      const stakeBp = pctInput
+        ? Math.max(1000, Math.min(10000, Math.round(num(pctInput.value, 25) * 100)))
+        : Math.max(1000, Math.round(num(btn.dataset.stake, 2500)));
       sendCmd?.({
         type: 'invest_in_domestic_firm',
         firm_id: btn.dataset.investFirm,
-        buy_stake_bp: Math.max(1000, Math.round(num(btn.dataset.stake, 2500))),
+        buy_stake_bp: stakeBp,
         offer_lift_veto: btn.dataset.lift === 'true',
       });
       return;

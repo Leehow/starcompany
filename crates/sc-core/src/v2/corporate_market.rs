@@ -299,10 +299,93 @@ pub fn build_planet_endowment(
     }
 }
 
-/// Starter scale (`Milli`) for each sector on a Capital vs newly established Frontier Colony.
-fn starter_scale_milli(sector: FirmSector, is_capital: bool) -> Milli {
-    if is_capital {
-        match sector {
+fn empire_archetype_idx(polity_id: &str) -> usize {
+    polity_id
+        .strip_prefix("empire_")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+/// Starter scale (`Milli`) for each sector on a Capital vs newly established Frontier Colony,
+/// differentiated by civilization economic archetype so cross-empire trade has real comparative advantage.
+fn starter_scale_milli(sector: FirmSector, is_capital: bool, polity_id: &str) -> Milli {
+    if !is_capital {
+        return match sector {
+            FirmSector::Mining | FirmSector::EnergyGrid | FirmSector::AgriFood => Milli(1_500),
+            FirmSector::LightConsumer => Milli(1_200),
+            _ => Milli::from_int(1),
+        };
+    }
+    let arch = empire_archetype_idx(polity_id);
+    match arch {
+        // Archetype 1 (铁幕铸造霸权): Heavy Mining & Metallurgy Powerhouse
+        1 => match sector {
+            FirmSector::Mining => Milli(5_600),
+            FirmSector::EnergyGrid => Milli(5_000),
+            FirmSector::AgriFood => Milli(2_100),
+            FirmSector::RareGas => Milli(1_300),
+            FirmSector::HeavyAlloy => Milli(4_200),
+            FirmSector::HiTech => Milli(1_100),
+            FirmSector::LightConsumer => Milli(2_800),
+            FirmSector::LuxuryAtelier => Milli(1_500),
+        },
+        // Archetype 2 (青穹导航联邦): High-Tech, Rare Gas & Energy Trade Hub
+        2 => match sector {
+            FirmSector::Mining => Milli(2_200),
+            FirmSector::EnergyGrid => Milli(6_200),
+            FirmSector::AgriFood => Milli(2_600),
+            FirmSector::RareGas => Milli(3_000),
+            FirmSector::HeavyAlloy => Milli(1_700),
+            FirmSector::HiTech => Milli(3_100),
+            FirmSector::LightConsumer => Milli(3_200),
+            FirmSector::LuxuryAtelier => Milli(3_000),
+        },
+        // Archetype 3 (绿焰劫掠汗国): Agri-Food, Light Consumer & Raw Frontier
+        3 => match sector {
+            FirmSector::Mining => Milli(4_200),
+            FirmSector::EnergyGrid => Milli(4_000),
+            FirmSector::AgriFood => Milli(5_200),
+            FirmSector::RareGas => Milli(1_200),
+            FirmSector::HeavyAlloy => Milli(1_600),
+            FirmSector::HiTech => Milli(1_000),
+            FirmSector::LightConsumer => Milli(5_000),
+            FirmSector::LuxuryAtelier => Milli(1_300),
+        },
+        // Archetype 4 (苍翠星灵议会): Bio-Agri, Luxury & Precision Composites
+        4 => match sector {
+            FirmSector::Mining => Milli(2_100),
+            FirmSector::EnergyGrid => Milli(4_200),
+            FirmSector::AgriFood => Milli(4_800),
+            FirmSector::RareGas => Milli(1_800),
+            FirmSector::HeavyAlloy => Milli(1_500),
+            FirmSector::HiTech => Milli(2_600),
+            FirmSector::LightConsumer => Milli(4_000),
+            FirmSector::LuxuryAtelier => Milli(3_800),
+        },
+        // Archetype 5 (黑曜暗影军团): Rare Gas & Heavy Armor Military-Industrial
+        5 => match sector {
+            FirmSector::Mining => Milli(3_800),
+            FirmSector::EnergyGrid => Milli(4_600),
+            FirmSector::AgriFood => Milli(2_000),
+            FirmSector::RareGas => Milli(2_900),
+            FirmSector::HeavyAlloy => Milli(3_900),
+            FirmSector::HiTech => Milli(2_700),
+            FirmSector::LightConsumer => Milli(2_200),
+            FirmSector::LuxuryAtelier => Milli(1_400),
+        },
+        // Archetype 6+ (赤焰边疆公国): Energy & Mineral Boomtown
+        n if n >= 6 => match sector {
+            FirmSector::Mining => Milli(5_200),
+            FirmSector::EnergyGrid => Milli(6_400),
+            FirmSector::AgriFood => Milli(2_400),
+            FirmSector::RareGas => Milli(2_500),
+            FirmSector::HeavyAlloy => Milli(3_100),
+            FirmSector::HiTech => Milli(1_300),
+            FirmSector::LightConsumer => Milli(2_600),
+            FirmSector::LuxuryAtelier => Milli(1_400),
+        },
+        // Archetype 0 (Player Empire): Balanced Capital
+        _ => match sector {
             FirmSector::Mining => Milli(3_500),
             FirmSector::EnergyGrid => Milli(4_500),
             FirmSector::AgriFood => Milli(3_200),
@@ -311,18 +394,142 @@ fn starter_scale_milli(sector: FirmSector, is_capital: bool) -> Milli {
             FirmSector::HiTech => Milli(1_600),
             FirmSector::LightConsumer => Milli(3_500),
             FirmSector::LuxuryAtelier => Milli(2_200),
+        },
+    }
+}
+
+/// Sector-specific initial efficiency bias (bp) reflecting each AI civilization's industrial specialization.
+fn archetype_sector_eff_bp(polity_id: &str, sector: FirmSector, is_capital: bool) -> u32 {
+    if !is_capital {
+        return 10_000;
+    }
+    match (empire_archetype_idx(polity_id), sector) {
+        (1, FirmSector::Mining | FirmSector::HeavyAlloy) => 11_800,
+        (1, FirmSector::AgriFood | FirmSector::HiTech | FirmSector::LuxuryAtelier) => 8_800,
+        (2, FirmSector::RareGas | FirmSector::EnergyGrid | FirmSector::HiTech | FirmSector::LuxuryAtelier) => 11_800,
+        (2, FirmSector::Mining | FirmSector::HeavyAlloy) => 8_800,
+        (3, FirmSector::AgriFood | FirmSector::LightConsumer | FirmSector::Mining) => 11_800,
+        (3, FirmSector::HiTech | FirmSector::LuxuryAtelier | FirmSector::HeavyAlloy) => 8_700,
+        (4, FirmSector::AgriFood | FirmSector::LuxuryAtelier | FirmSector::HiTech) => 11_800,
+        (4, FirmSector::Mining | FirmSector::HeavyAlloy) => 8_800,
+        (5, FirmSector::RareGas | FirmSector::HeavyAlloy | FirmSector::HiTech) => 11_600,
+        (5, FirmSector::AgriFood | FirmSector::LightConsumer) => 8_800,
+        (n, FirmSector::Mining | FirmSector::EnergyGrid | FirmSector::RareGas) if n >= 6 => 11_800,
+        (n, FirmSector::HiTech | FirmSector::LuxuryAtelier) if n >= 6 => 8_800,
+        _ => 10_000,
+    }
+}
+
+/// Apply structural natural-endowment & Day-0 domestic market price differentiation across AI civilizations
+/// so signing an `open_market` treaty unlocks authentic comparative-advantage arbitrage immediately!
+pub fn apply_ai_empire_capital_specialization(world: &mut WorldV2) {
+    let entries: Vec<(String, String)> = world
+        .polities
+        .values()
+        .filter(|p| p.id != world.player_polity_id)
+        .map(|p| (p.id.clone(), p.capital_planet_id.clone()))
+        .collect();
+
+    for (pol_id, cap_pid) in entries {
+        let arch = empire_archetype_idx(&pol_id);
+        if arch == 0 {
+            continue;
         }
-    } else {
-        match sector {
-            FirmSector::Mining | FirmSector::EnergyGrid | FirmSector::AgriFood => Milli(1_500),
-            FirmSector::LightConsumer => Milli(1_200),
-            _ => Milli::from_int(1),
+        // 1. Differentiate capital planet natural reserve caps & grades
+        let (min_g, gas_g, en_g, food_g, min_cap_bp, gas_cap_bp, en_cap_bp, food_cap_bp) = match arch {
+            1 => (13_200i64, 9_400, 11_000, 8_200, 14_500i64, 9_000, 11_500, 7_500),
+            2 => (8_400, 13_600, 12_800, 9_600, 8_000, 14_500, 13_500, 9_500),
+            3 => (11_600, 8_500, 10_200, 13_600, 12_000, 8_200, 10_000, 15_000),
+            4 => (8_400, 10_800, 10_600, 13_400, 8_000, 11_000, 10_500, 14_500),
+            5 => (11_400, 13_200, 11_200, 8_200, 11_800, 14_000, 11_000, 7_800),
+            _ => (13_000, 12_200, 13_400, 8_800, 14_000, 12_500, 14_500, 8_500),
+        };
+        if let Some(pl) = world.galaxy.planets.get_mut(&cap_pid) {
+            let e = &mut pl.endowment;
+            e.mineral_grade_bp = mul_div_floor(e.mineral_grade_bp as i64, min_g, 10_000).clamp(6_500, 16_500) as u32;
+            e.rare_gas_grade_bp = mul_div_floor(e.rare_gas_grade_bp as i64, gas_g, 10_000).clamp(6_500, 16_500) as u32;
+            e.energy_grade_bp = mul_div_floor(e.energy_grade_bp as i64, en_g, 10_000).clamp(6_500, 16_500) as u32;
+            e.agri_grade_bp = mul_div_floor(e.agri_grade_bp as i64, food_g, 10_000).clamp(6_500, 16_500) as u32;
+            e.mineral_flow_cap = Milli(mul_div_floor(e.mineral_flow_cap.raw(), min_cap_bp, 10_000).max(40_000));
+            e.rare_gas_flow_cap = Milli(mul_div_floor(e.rare_gas_flow_cap.raw(), gas_cap_bp, 10_000).max(20_000));
+            e.energy_flow_cap = Milli(mul_div_floor(e.energy_flow_cap.raw(), en_cap_bp, 10_000).max(80_000));
+            e.agri_flow_cap = Milli(mul_div_floor(e.agri_flow_cap.raw(), food_cap_bp, 10_000).max(70_000));
+            e.mineral_recoverable = Milli(mul_div_floor(e.mineral_recoverable.raw(), min_cap_bp, 10_000).max(8_000_000));
+            e.mineral_geo_cap = e.mineral_geo_cap.max(e.mineral_recoverable);
+            e.rare_gas_recoverable = Milli(mul_div_floor(e.rare_gas_recoverable.raw(), gas_cap_bp, 10_000).max(3_500_000));
+            e.rare_gas_geo_cap = e.rare_gas_geo_cap.max(e.rare_gas_recoverable);
+        }
+
+        // 2. Seed matching Day-0 domestic prices & price_history reflecting natural comparative advantage
+        let price_biases: &[(&str, i64)] = match arch {
+            1 => &[
+                ("minerals", 7_800), ("alloys", 8_000), ("armor_plate", 8_200),
+                ("energy", 9_300), ("food", 12_400), ("superconductors", 11_800),
+                ("composites", 11_400), ("luxury_goods", 11_600),
+            ],
+            2 => &[
+                ("rare_gas", 7_600), ("energy", 7_800), ("composites", 8_000),
+                ("superconductors", 7_800), ("luxury_goods", 8_600),
+                ("minerals", 12_200), ("alloys", 11_800), ("armor_plate", 11_600),
+            ],
+            3 => &[
+                ("food", 7_500), ("consumer_goods", 7_800), ("minerals", 9_000),
+                ("composites", 12_200), ("superconductors", 12_500),
+                ("armor_plate", 11_800), ("luxury_goods", 12_000),
+            ],
+            4 => &[
+                ("food", 7_800), ("luxury_goods", 7_600), ("composites", 8_200),
+                ("consumer_goods", 8_600), ("minerals", 12_000),
+                ("alloys", 12_200), ("armor_plate", 12_000),
+            ],
+            5 => &[
+                ("rare_gas", 8_000), ("armor_plate", 8_000), ("alloys", 8_400),
+                ("superconductors", 8_400), ("food", 12_200),
+                ("consumer_goods", 12_000), ("luxury_goods", 11_500),
+            ],
+            _ => &[
+                ("energy", 7_600), ("minerals", 8_000), ("rare_gas", 8_400),
+                ("superconductors", 12_200), ("composites", 11_800),
+                ("luxury_goods", 12_000),
+            ],
+        };
+        if let Some(dm) = world.markets.domestic.get_mut(&pol_id) {
+            for &(res, mult_bp) in price_biases {
+                if let Some(&base_p) = dm.base_prices.get(res) {
+                    let p = Milli(mul_div_floor(base_p.raw(), mult_bp, 10_000).max(500));
+                    dm.prices.insert(res.to_string(), p);
+                    dm.price_history.insert(res.to_string(), vec![p]);
+                }
+            }
         }
     }
 }
 
 fn derived_display_level(scale: Milli) -> u16 {
     ((scale.raw() + 500) / 1_000).clamp(1, 20) as u16
+}
+
+/// Pure-integer Learning-by-Doing (Wright's Law) specialization efficiency bonus in bp (`0..=4_500`).
+/// The more a single-sector company produces and the longer it operates in its craft, the higher
+/// its output efficiency (+0..+45%) and the lower its unit material waste (up to -22%).
+/// Encourages specialized planetary champions instead of jack-of-all-trades conglomerates!
+pub fn compute_learning_bonus_bp(
+    sector: FirmSector,
+    cumulative_output: Milli,
+    specialization_months: u32,
+) -> u32 {
+    let spec = continuous_sector_spec(sector);
+    let sum_out_per_scale: i64 = spec.outputs_per_scale.iter().map(|&(_, q)| q).sum();
+    // Reference 24-month steady output at scale 3.0 -> concave half-saturation point
+    let half_vol_raw = (sum_out_per_scale * 3 * 24 * 1_000).max(50_000);
+    let vol_bp = mul_div_floor(
+        3_500,
+        cumulative_output.raw().max(0),
+        cumulative_output.raw().max(0).saturating_add(half_vol_raw),
+    )
+    .clamp(0, 3_500);
+    let tenure_bp = ((specialization_months as i64) * 40).clamp(0, 1_000);
+    (vol_bp + tenure_bp).clamp(0, 4_500) as u32
 }
 
 /// Compute pure-integer firm valuation (net asset book value + 18-month positive earnings multiple).
@@ -391,7 +598,8 @@ pub fn ensure_planet_firms_funded(
                 continue;
             }
             let spec = continuous_sector_spec(sector);
-            let scale = starter_scale_milli(sector, is_capital);
+            let scale = starter_scale_milli(sector, is_capital, polity_id);
+            let eff_bp = archetype_sector_eff_bp(polity_id, sector, is_capital);
             let init_cap = Milli(mul_div_floor(scale.raw(), spec.half_cap_per_scale, 1));
             let target_labor = mul_div_floor(scale.raw(), spec.jobs_per_scale, 1_000).max(25);
             let seed_cash = if is_capital {
@@ -429,7 +637,10 @@ pub fn ensure_planet_firms_funded(
                 level: derived_display_level(scale),
                 capital_stock: init_cap,
                 installed_scale: scale,
-                efficiency_bp: 10_000,
+                efficiency_bp: eff_bp,
+                cumulative_output: Milli::ZERO,
+                specialization_months: 0,
+                learning_bonus_bp: 0,
                 labor_employed: target_labor,
                 target_labor,
                 input_inventory: input_inv,
@@ -609,6 +820,7 @@ fn inter_planet_freight_per_hop(world: &WorldV2, origin_pid: &str, dest_pid: &st
 }
 
 /// Compute a firm's current ex-factory ask price for a given commodity.
+/// Strict Zero-Loss Pricing Discipline: a rational firm NEVER prices below full unit cost (+4% min margin!).
 pub fn firm_ask_price(world: &WorldV2, firm: &DomesticFirm, res: &str, polity_id: &str) -> Milli {
     let base_p = base_price_of(res);
     let p_floor = Milli(mul_div_floor(base_p.raw(), 3_500, 10_000));
@@ -618,7 +830,7 @@ pub fn firm_ask_price(world: &WorldV2, firm: &DomesticFirm, res: &str, polity_id
         .copied()
         .filter(|m| m.raw() > 0)
         .unwrap_or_else(|| vic3_economy::domestic_price(world, polity_id, res).mul_bp_floor(8_200));
-    let factor_bp = (10_000 + firm.markup_bp).clamp(8_500, 13_500) as i64;
+    let factor_bp = (10_000 + firm.markup_bp).clamp(10_400, 13_800) as i64;
     let ask = Milli(mul_div_floor(unit_c.raw(), factor_bp, 10_000));
     Milli(ask.raw().max(p_floor.raw()))
 }
@@ -1177,38 +1389,114 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         let l_avail = ((civ_persons as i128 * (10_000 - reserved_bp) as i128) / 10_000).max(0) as i64;
         planet_labor_avail.insert(pid.clone(), l_avail);
 
-        // Compute shift-adjusted target labor L_plan across all 8 firms BEFORE hiring:
-        // Firms with full finished-goods warehouses rationally dial back shift headcount instead of
-        // burning 100% idle payroll into bankruptcy!
+        // Compute demand-matched & margin-gated target labor `L_plan` across all 8 single-sector firms
+        // BEFORE hiring (Zero-Loss Rational Discipline!):
+        // - If expected unit revenue cannot cover expected marginal wages + inputs, the firm refuses to
+        //   operate at a loss (`shift_bp = 0`, standby with zero wage bleed!).
+        // - Otherwise, it hires ONLY the workforce needed to serve expected sales + healthy buffer,
+        //   eliminating idle payroll bleed on smaller frontier planets!
+        let est_wage_per_100 = if pl_snap.dev.local_wage_milli.raw() > 0 {
+            pl_snap.dev.local_wage_milli.raw()
+        } else {
+            6_500
+        };
+        let logi_lv_pre =
+            civic_project_level(&pl_snap.dev, ImperialProjectKind::PlanetaryLogisticsGrid) as i64;
+        let hub_lv_pre =
+            civic_project_level(&pl_snap.dev, ImperialProjectKind::OrbitalTradeHub) as i64;
         let mut total_l_star = 0i64;
-        let mut target_by_sec: BTreeMap<FirmSector, (i64, i64)> = BTreeMap::new();
+        let mut target_by_sec: BTreeMap<FirmSector, (i64, i64, bool)> = BTreeMap::new();
         for sector in FirmSector::ALL {
             if let Some(f) = pl_snap.dev.firms.get(&sector) {
                 let spec = continuous_sector_spec(sector);
                 let l_star = mul_div_floor(f.installed_scale.raw(), spec.jobs_per_scale, 1_000).max(20);
                 let sum_out_per_scale: i64 = spec.outputs_per_scale.iter().map(|&(_, q)| q).sum();
-                let nom_out = mul_div_floor(f.installed_scale.raw(), sum_out_per_scale, 1).max(1_000);
+                let total_eff_bp_est = (f.efficiency_bp as i64) + (f.learning_bonus_bp as i64);
+                let grade_est_bp = match sector {
+                    FirmSector::Mining => pl_snap.endowment.mineral_grade_bp as i64,
+                    FirmSector::RareGas => pl_snap.endowment.rare_gas_grade_bp as i64,
+                    FirmSector::EnergyGrid => pl_snap.endowment.energy_grade_bp as i64,
+                    FirmSector::AgriFood => pl_snap.endowment.agri_grade_bp as i64,
+                    _ => 10_000,
+                };
+                let eff_mult_est_bp = mul_div_floor(
+                    mul_div_floor(total_eff_bp_est, grade_est_bp, 10_000),
+                    10_000 + hub_lv_pre * 1_000,
+                    10_000,
+                )
+                .max(4_000);
+                let nom_out = mul_div_floor(
+                    mul_div_floor(f.installed_scale.raw(), eff_mult_est_bp, 10_000),
+                    sum_out_per_scale,
+                    1,
+                )
+                .max(1_000);
                 let cur_out_inv: i64 = f.output_inventory.values().map(|v| v.raw()).sum();
+
+                // 1a. Expected marginal profitability gate (per 1.0 scale unit):
+                //     Refuse to manufacture at a guaranteed loss!
+                let mut profit_guarded_standby = false;
+                if !is_bootstrap {
+                    let learn_disc_bp = (10_000 - (f.learning_bonus_bp as i64 / 2)).clamp(7_800, 10_000);
+                    let logi_disc_bp = (10_000 - logi_lv_pre * 800
+                        - if f.subsidy_buff_months > 0 { 1_000 } else { 0 })
+                    .clamp(6_000, 10_000);
+                    let rev_per_scale: i64 = spec
+                        .outputs_per_scale
+                        .iter()
+                        .map(|&(r, q)| {
+                            let q_eff = mul_div_floor(q * 1_000, eff_mult_est_bp, 10_000);
+                            mul_div_floor(q_eff, vic3_economy::domestic_price(world, &owner_polity, r).raw(), 1_000)
+                        })
+                        .sum();
+                    let in_per_scale: i64 = spec
+                        .inputs_per_scale
+                        .iter()
+                        .map(|&(r, q)| {
+                            let raw_c = mul_div_floor(
+                                q * 1_000,
+                                vic3_economy::domestic_price(world, &owner_polity, r).raw(),
+                                1_000,
+                            );
+                            mul_div_floor(mul_div_floor(raw_c, logi_disc_bp, 10_000), learn_disc_bp, 10_000)
+                        })
+                        .sum();
+                    let wage_per_scale = mul_div_ceil(spec.jobs_per_scale, est_wage_per_100, 100);
+                    // Only run when expected revenue covers at least 98% of marginal cash cost (wages + inputs)
+                    if rev_per_scale < mul_div_floor(in_per_scale + wage_per_scale, 9_800, 10_000) {
+                        profit_guarded_standby = true;
+                    }
+                }
+
+                // 1b. Demand-matched inventory shift (zero over-production wage bleed!)
                 let inv_shift_bp = if is_bootstrap {
                     10_000
-                } else if cur_out_inv >= mul_div_floor(nom_out, 25_000, 10_000) {
-                    2_000 // warehouse saturated -> skeleton shift to clear stock without bleeding cash
-                } else if cur_out_inv >= mul_div_floor(nom_out, 16_000, 10_000) {
-                    5_500
+                } else if profit_guarded_standby {
+                    0
                 } else {
                     let ref_sales = if f.last_sales_volume.raw() > 0 {
                         f.last_sales_volume.raw()
+                    } else if f.specialization_months == 0 {
+                        mul_div_floor(nom_out, 7_500, 10_000)
                     } else {
-                        mul_div_floor(nom_out, 8_500, 10_000)
+                        // Standby recovery probe: test small 12% batch only if warehouse is nearly empty
+                        mul_div_floor(nom_out, 1_200, 10_000)
                     };
-                    let target_inv = mul_div_floor(ref_sales, 11_000, 10_000);
-                    let want = (ref_sales + target_inv - cur_out_inv)
-                        .clamp(mul_div_floor(nom_out, 2_500, 10_000), nom_out);
-                    mul_div_floor(want, 10_000, nom_out).clamp(2_500, 10_000)
+                    if cur_out_inv >= mul_div_floor(nom_out, 28_000, 10_000) {
+                        0 // warehouse overflowing (>=2.8x full monthly output) -> pause cleanly with 0 wage bleed
+                    } else if cur_out_inv >= mul_div_floor(ref_sales.max(nom_out / 5), 18_000, 10_000) {
+                        // Profitable firm with ample inventory: smooth low-shift demand trickle (zero idle wage bleed!)
+                        let trickle = ref_sales.min(mul_div_floor(nom_out, 1_500, 10_000));
+                        mul_div_floor(trickle, 10_000, nom_out).clamp(0, 1_500)
+                    } else {
+                        let target_inv = mul_div_floor(ref_sales, 11_500, 10_000);
+                        let want = (ref_sales + target_inv - cur_out_inv).clamp(0, nom_out);
+                        mul_div_floor(want, 10_000, nom_out).clamp(0, 10_000)
+                    }
                 };
-                // Also scale shift headcount down if pre-existing `input_inventory` is short!
+                // 1c. Pre-existing `input_inventory` availability cap
                 let mut input_shift_bp = 10_000i64;
-                if !is_bootstrap {
+                if !is_bootstrap && inv_shift_bp > 0 {
                     for &(in_res, per_scale) in spec.inputs_per_scale {
                         let need_raw = mul_div_floor(f.installed_scale.raw(), per_scale, 1);
                         if need_raw > 0 {
@@ -1218,14 +1506,18 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                                 .copied()
                                 .unwrap_or(Milli::ZERO)
                                 .raw();
-                            let r_bp = mul_div_floor(have_raw, 10_000, need_raw).clamp(1_500, 10_000);
+                            let r_bp = mul_div_floor(have_raw, 10_000, need_raw).clamp(0, 10_000);
                             input_shift_bp = input_shift_bp.min(r_bp);
                         }
                     }
                 }
                 let shift_bp = inv_shift_bp.min(input_shift_bp);
-                let l_plan = mul_div_floor(l_star, shift_bp, 10_000).max(10);
-                target_by_sec.insert(sector, (l_star, l_plan));
+                let l_plan = if shift_bp <= 0 {
+                    0
+                } else {
+                    mul_div_floor(l_star, shift_bp, 10_000).max(5)
+                };
+                target_by_sec.insert(sector, (l_star, l_plan, profit_guarded_standby || shift_bp == 0));
                 total_l_star += l_plan;
             }
         }
@@ -1255,7 +1547,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             pl.dev.local_wage_milli = Milli(local_wage);
         }
 
-        // Allocate scarce labor by firm competitiveness weight (efficiency + positive profitability bonus)
+        // Allocate scarce labor by firm competitiveness weight (efficiency + learning mastery + profitability)
         // and clamp each firm to its real cash-affordable payroll!
         let mut labor_weights: Vec<(FirmSector, i64, i64, i128)> = Vec::new();
         let mut sum_w: i128 = 0;
@@ -1263,9 +1555,10 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             let Some(f) = pl_snap.dev.firms.get(&sector) else {
                 continue;
             };
-            let (l_star, l_plan) = *target_by_sec.get(&sector).unwrap_or(&(20, 20));
+            let (l_star, l_plan, _) = *target_by_sec.get(&sector).unwrap_or(&(20, 0, true));
             let prof_bonus = if f.last_net_profit.raw() > 0 { 1_800i128 } else { 0 };
-            let w = (l_plan as i128).saturating_mul((f.efficiency_bp as i128) + prof_bonus);
+            let eff_total = (f.efficiency_bp as i128) + (f.learning_bonus_bp as i128);
+            let w = (l_plan as i128).saturating_mul(eff_total + prof_bonus);
             sum_w += w;
             labor_weights.push((sector, l_star, l_plan, w));
         }
@@ -1392,10 +1685,12 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             };
             let blockade_bp = if blockaded { 6_500 } else { 10_000 };
 
-            // Effective scale multiplier in bp (pure integer chained floor)
+            // Effective scale multiplier in bp (pure integer chained floor):
+            // Includes earned Learning-by-Doing specialization bonus (`learning_bonus_bp`, +0..+45%)!
+            let total_eff_bp = (firm_snap.efficiency_bp as i64) + (firm_snap.learning_bonus_bp as i64);
             let mut eff_scale_raw = firm_snap.installed_scale.raw();
             eff_scale_raw = mul_div_floor(eff_scale_raw, capital_factor_bp, 10_000);
-            eff_scale_raw = mul_div_floor(eff_scale_raw, firm_snap.efficiency_bp as i64, 10_000);
+            eff_scale_raw = mul_div_floor(eff_scale_raw, total_eff_bp, 10_000);
             eff_scale_raw = mul_div_floor(eff_scale_raw, grade_bp, 10_000);
             eff_scale_raw = mul_div_floor(eff_scale_raw, infra_base_bp, 10_000);
             eff_scale_raw = mul_div_floor(eff_scale_raw, hub_mult_bp, 10_000);
@@ -1404,9 +1699,18 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             eff_scale_raw = mul_div_floor(eff_scale_raw, blockade_bp, 10_000);
             eff_scale_raw = mul_div_floor(eff_scale_raw, labor_ratio_bp, 10_000);
 
-            // Compute total nominal output capacity across primary/secondary products
+            // Compute full-shift nominal capacity vs actual hired-shift output capacity
             let sum_out_per_scale: i64 = spec.outputs_per_scale.iter().map(|&(_, q)| q).sum();
             let q_tech_total = mul_div_floor(eff_scale_raw, sum_out_per_scale, 1);
+            let q_full_cap = if labor_ratio_bp > 0 {
+                mul_div_floor(q_tech_total, 10_000, labor_ratio_bp)
+            } else {
+                mul_div_floor(
+                    mul_div_floor(firm_snap.installed_scale.raw(), total_eff_bp, 10_000),
+                    sum_out_per_scale,
+                    1,
+                )
+            };
 
             // 2c. Input constraint from PRE-EXISTING `input_inventory` (zero circularity — closes B1!)
             let mut input_ratio_bp = 10_000i64;
@@ -1426,43 +1730,29 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 }
             }
 
-            // 2d. Inventory-cap production plan `Q_plan` (smoothly throttles down to 15% maintenance run once full)
-            let cur_out_inv_sum: i64 = firm_snap.output_inventory.values().map(|v| v.raw()).sum();
-            let plan_ratio_bp = if q_tech_total <= 0 {
-                0
-            } else if cur_out_inv_sum >= mul_div_floor(q_tech_total, 26_000, 10_000) {
-                1_500
-            } else {
-                let ref_sales = if firm_snap.last_sales_volume.raw() > 0 {
-                    firm_snap.last_sales_volume.raw().max(q_tech_total / 2)
-                } else {
-                    mul_div_floor(q_tech_total, 8_500, 10_000)
-                };
-                let target_inv = mul_div_floor(ref_sales, 11_000, 10_000);
-                let want = (ref_sales + target_inv - cur_out_inv_sum)
-                    .clamp(q_tech_total * 20 / 100, q_tech_total);
-                mul_div_floor(want, 10_000, q_tech_total).clamp(0, 10_000)
-            };
-
+            // 2d. Because workforce hiring in Phase 1 ALREADY matched expected profitable demand & inventory,
+            //     `plan_ratio_bp = 10_000` (produce 100% of hired shift -> ZERO idle wage bleed!).
             let nat_ratio_bp = if q_tech_total > 0 {
                 mul_div_floor(natural_cap_milli.raw(), 10_000, q_tech_total).clamp(0, 10_000)
             } else {
                 0
             };
 
-            let final_run_bp = input_ratio_bp.min(plan_ratio_bp).min(nat_ratio_bp);
+            let final_run_bp = input_ratio_bp.min(nat_ratio_bp);
             let actual_scale_raw = mul_div_floor(eff_scale_raw, final_run_bp, 10_000);
             let q_actual_total = mul_div_floor(actual_scale_raw, sum_out_per_scale, 1);
 
-            // Deduct consumed pre-existing inputs & calculate input material cost for produced batch
+            // Deduct consumed pre-existing inputs & apply BOTH logistics grid & Learning-by-Doing waste reduction!
+            let learn_cost_mult_bp = (10_000 - (firm_snap.learning_bonus_bp as i64 / 2)).clamp(7_800, 10_000);
             let logi_cost_mult_bp = (10_000 - logi_lv * 800 - if firm_snap.subsidy_buff_months > 0 { 1_000 } else { 0 }).clamp(6_000, 10_000);
+            let combined_in_mult_bp = mul_div_floor(logi_cost_mult_bp, learn_cost_mult_bp, 10_000).clamp(5_500, 10_000);
             let mut batch_input_cost = Milli::ZERO;
             let mut used_inputs: Vec<(String, Milli)> = Vec::new();
             for &(in_res, per_scale) in spec.inputs_per_scale {
                 let used = Milli(mul_div_floor(actual_scale_raw, per_scale, 1));
                 if used.raw() > 0 {
                     let p_in = vic3_economy::domestic_price(world, &owner_polity, in_res);
-                    batch_input_cost += milli_mul(used, p_in).mul_bp_floor(logi_cost_mult_bp);
+                    batch_input_cost += milli_mul(used, p_in).mul_bp_floor(combined_in_mult_bp);
                     *p_cons.entry(in_res.to_string()).or_insert(Milli::ZERO) += used;
                     used_inputs.push((in_res.to_string(), used));
                 }
@@ -1556,19 +1846,33 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         }
                     }
 
-                    // Dynamic markup adjustment based on finished inventory coverage (closes m1!)
+                    // Dynamic markup adjustment based on finished inventory coverage & Zero-Loss floor!
+                    // Firms NEVER price below cost (`markup_bp >= 400 bp = +4%`), and grow Learning-by-Doing
+                    // specialization mastery (`cumulative_output` & `specialization_months`) strictly from real output!
                     if !is_bootstrap {
+                        if q_actual_total > 0 {
+                            firm.cumulative_output += Milli(q_actual_total);
+                            firm.specialization_months = firm.specialization_months.saturating_add(1);
+                            firm.learning_bonus_bp = compute_learning_bonus_bp(
+                                sector,
+                                firm.cumulative_output,
+                                firm.specialization_months,
+                            );
+                        } else {
+                            // Gentle skill rust only when sitting completely idle
+                            firm.learning_bonus_bp = firm.learning_bonus_bp.saturating_sub(30);
+                        }
                         let new_inv_sum: i64 = firm.output_inventory.values().map(|v| v.raw()).sum();
-                        let ref_demand = firm.last_sales_volume.raw().max(q_tech_total / 2).max(1_000);
+                        let ref_demand = firm.last_sales_volume.raw().max(q_full_cap / 2).max(1_000);
                         let cover_bp = mul_div_floor(new_inv_sum, 10_000, ref_demand);
-                        if cover_bp < 6_000 {
-                            firm.markup_bp = (firm.markup_bp + 250).min(2_600);
-                        } else if cover_bp > 16_000 {
-                            firm.markup_bp = (firm.markup_bp - 250).max(-500);
-                        } else if cover_bp > 11_000 {
-                            firm.markup_bp = (firm.markup_bp - 100).max(400);
-                        } else if firm.markup_bp < 1_400 {
-                            firm.markup_bp = (firm.markup_bp + 100).min(1_400);
+                        if cover_bp < 8_000 {
+                            firm.markup_bp = (firm.markup_bp + 250).min(2_800);
+                        } else if cover_bp > 18_000 {
+                            firm.markup_bp = (firm.markup_bp - 200).max(500);
+                        } else if cover_bp > 13_000 {
+                            firm.markup_bp = (firm.markup_bp - 100).max(800);
+                        } else if firm.markup_bp < 1_500 {
+                            firm.markup_bp = (firm.markup_bp + 100).min(1_500);
                         }
                         if firm.subsidy_buff_months > 0 {
                             firm.subsidy_buff_months -= 1;
@@ -1587,8 +1891,8 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         .unwrap_or(weighted_unit_cost);
                     firm.target_labor = l_star;
                     firm.labor_employed = hired;
-                    firm.suspended = hired == 0 && !is_bootstrap;
-                    firm.last_capacity_output = Milli(q_tech_total);
+                    firm.suspended = hired == 0 && !is_bootstrap && firm_cash.raw() < 20_000;
+                    firm.last_capacity_output = Milli(q_full_cap);
                     firm.last_actual_output = Milli(q_actual_total);
                     firm.last_unit_cost = primary_unit_cost;
                     firm.last_wage_cost = wage_bill;
@@ -1808,8 +2112,9 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                             .max(dom_p.mul_bp_floor(9_200))
                             .max(Milli(500));
                         let corp_cash = world.ledger.balance(&corp_acc);
-                        // Keep at least 250 Cr safety liquidity on Corp so direct contracts never starve wages
-                        let spendable = Milli((corp_cash.raw() - 250_000).max(0));
+                        // Keep at least 900 Cr safety liquidity (~3 months payroll buffer) on Corp so
+                        // automatic 40% direct-supply contracts never starve shipyard payroll!
+                        let spendable = Milli((corp_cash.raw() - 900_000).max(0));
                         let afford = milli_div_floor(spendable, fair_p);
                         let take = max_ship.min(afford);
                         if take.raw() <= 0 {
@@ -2065,18 +2370,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             } else {
                 let fid = firm.id.clone();
                 let idle_w = firm_idle_wage.get(&fid).copied().unwrap_or(Milli::ZERO);
-                // Book depreciation is ALREADY embedded inside `inventory_unit_cost` -> COGS (`last_input_cost`)
-                // whenever the firm produced output this month; only charge unabsorbed depreciation if idle (`q_actual == 0`)!
+                // Book depreciation is already embedded in COGS (`last_input_cost`) whenever produced;
+                // on zero-production standby months (`q_actual == 0`), mothballed lines incur ZERO cash loss!
                 let produced_this_month = firm_monthly_produced_sum
                     .get(&fid)
                     .copied()
                     .unwrap_or(Milli::ZERO);
-                let unabsorbed_deprec = if produced_this_month.raw() == 0 {
-                    firm.last_depreciation
-                } else {
-                    Milli::ZERO
-                };
-                let total_op_cost = firm.last_input_cost + idle_w + unabsorbed_deprec;
+                let total_op_cost = firm.last_input_cost + idle_w;
                 let gross = firm.last_revenue - total_op_cost;
                 let tax_due = if gross.raw() > 0 {
                     gross.mul_bp_floor(eff_tax_bp as i64)
@@ -2112,11 +2412,15 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 } else {
                     0
                 };
-                if gross.raw() <= 0 {
+                let is_standby = produced_this_month.raw() == 0 && firm.labor_employed == 0;
+                if gross.raw() < 0 {
                     firm.loss_streak = firm.loss_streak.saturating_add(1);
                     if firm.cash.raw() < firm.last_wage_cost.raw().max(80_000) {
                         firm.distress_months = firm.distress_months.saturating_add(1);
                     }
+                } else if is_standby && firm.last_sales_volume.raw() == 0 {
+                    // Profit-protected standby without sales still flags idle capacity for horizontal M&A consolidation
+                    firm.loss_streak = firm.loss_streak.saturating_add(1);
                 } else {
                     firm.loss_streak = 0;
                     firm.distress_months = firm.distress_months.saturating_sub(1);
@@ -2128,11 +2432,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 } else if firm.ownership.controller_id.as_deref() == Some("player_corp") {
                     "垄断公司控股".to_string()
                 } else if firm.ownership.controller_id.is_some() {
-                    "跨星集团控股".to_string()
-                } else if firm.last_net_profit.raw() <= 0 {
-                    "竞争亏损".to_string()
-                } else if firm.last_utilization_bp >= 8_000 {
-                    "满产领跑".to_string()
+                    "跨星专精控股".to_string()
+                } else if firm.last_net_profit.raw() < 0 {
+                    "微幅调整".to_string()
+                } else if is_standby {
+                    "控产保本".to_string()
+                } else if firm.last_utilization_bp >= 7_500 {
+                    "专精领跑".to_string()
                 } else {
                     "稳健盈利".to_string()
                 };
@@ -2764,8 +3070,14 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
             if let Some(pl) = world.galaxy.planets.get_mut(pid) {
                 if let Some(fm) = pl.dev.firms.get_mut(&sector) {
                     fm.capital_stock += cap_gain;
-                    fm.installed_scale =
-                        Milli((fm.installed_scale.raw() + scale_gain.raw()).min(20_000));
+                    // Rational capacity downsizing: if chronically under-utilized (<25% for >=2 months),
+                    // trim unused scale by 6%/mo (down to 0.6) so fixed overhead matches profitable niche!
+                    let next_scale_raw = if fm.last_utilization_bp < 2_500 && fm.loss_streak >= 2 {
+                        mul_div_floor(fm.installed_scale.raw(), 9_400, 10_000).max(600)
+                    } else {
+                        (fm.installed_scale.raw() + scale_gain.raw()).min(20_000)
+                    };
+                    fm.installed_scale = Milli(next_scale_raw);
                     fm.efficiency_bp = (fm.efficiency_bp + eff_gain).min(24_000);
                     fm.level = derived_display_level(fm.installed_scale);
                     fm.last_capex_invested = total_capex_spent;
@@ -2776,25 +3088,34 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
         }
     }
 
-    // 5. Parent-to-Subsidiary Efficiency Spillover (+10% gap convergence/mo)
-    let mut parent_effs: BTreeMap<String, u32> = BTreeMap::new();
+    // 5. Strict Same-Sector Specialist Craft & Efficiency Spillover (Parent -> Subsidiary +10%/mo)
+    //    Big specialist companies NEVER diversify across sectors; they share craft mastery ONLY with
+    //    acquired smaller subsidiaries in the EXACT SAME sector!
+    let mut parent_stats: BTreeMap<String, (FirmSector, u32, u32)> = BTreeMap::new();
     for pl in world.galaxy.planets.values() {
         for f in pl.dev.firms.values() {
-            parent_effs.insert(f.id.clone(), f.efficiency_bp);
+            parent_stats.insert(f.id.clone(), (f.sector, f.efficiency_bp, f.learning_bonus_bp));
         }
     }
     for pl in world.galaxy.planets.values_mut() {
         for f in pl.dev.firms.values_mut() {
             if let Some(ref cid) = f.ownership.controller_id {
                 if cid == "player_corp" {
-                    // Player B tech spillover boosts controlled subsidiaries up to 14_000 bp
+                    // Player B industrial management boosts controlled single-sector subsidiaries up to 14_000 bp
                     if f.efficiency_bp < 14_000 {
                         f.efficiency_bp = (f.efficiency_bp + 120).min(14_000);
                     }
-                } else if let Some(&p_eff) = parent_effs.get(cid) {
-                    if p_eff > f.efficiency_bp {
-                        let step = ((p_eff - f.efficiency_bp) / 10).max(40);
-                        f.efficiency_bp = (f.efficiency_bp + step).min(p_eff);
+                } else if let Some(&(p_sec, p_eff, p_learn)) = parent_stats.get(cid) {
+                    // Hard single-sector specialization invariant: parent & subsidiary MUST share sector!
+                    if p_sec == f.sector {
+                        if p_eff > f.efficiency_bp {
+                            let step = ((p_eff - f.efficiency_bp) / 10).max(40);
+                            f.efficiency_bp = (f.efficiency_bp + step).min(p_eff);
+                        }
+                        if p_learn > f.learning_bonus_bp {
+                            let l_step = ((p_learn - f.learning_bonus_bp) / 10).max(30);
+                            f.learning_bonus_bp = (f.learning_bonus_bp + l_step).min(p_learn);
+                        }
                     }
                 }
             }
@@ -2886,15 +3207,27 @@ pub fn validate_antitrust_and_hierarchy(
     Ok(())
 }
 
-/// Evaluate & execute at most one distressed-firm cross-planet acquisition in `(polity_id, sector)`.
+/// Evaluate & execute at most one STRICT HORIZONTAL SAME-SECTOR acquisition in `(polity_id, sector)`.
+/// Big specialist firms can acquire smaller/under-utilized firms in the EXACT SAME sector (transferring
+/// specialist Learning-by-Doing craft & capital), NEVER diversifying into other industries!
 fn try_run_sector_ma_for_polity(
     world: &mut WorldV2,
     polity_id: &str,
     sector: FirmSector,
     now_month: u64,
 ) -> Result<Option<String>, CoreError> {
+    // First find sector leader scale so big specialists can also consolidate small low-util peers cleanly
+    let mut leader_scale_raw = 0i64;
+    for pl in world.galaxy.planets.values() {
+        if pl.owner_polity.as_deref() == Some(polity_id) && pl.stage == ColonizationStage::Operational {
+            if let Some(f) = pl.dev.firms.get(&sector) {
+                leader_scale_raw = leader_scale_raw.max(f.installed_scale.raw());
+            }
+        }
+    }
+
     let mut targets: Vec<(String, String, String, u8, Milli, Milli)> = Vec::new();
-    let mut buyers: Vec<(String, String, String, Milli, u32)> = Vec::new();
+    let mut buyers: Vec<(String, String, String, Milli, u32, u32)> = Vec::new();
 
     for pl in world.galaxy.planets.values() {
         if pl.owner_polity.as_deref() != Some(polity_id)
@@ -2905,12 +3238,15 @@ fn try_run_sector_ma_for_polity(
         let Some(f) = pl.dev.firms.get(&sector) else {
             continue;
         };
+        debug_assert_eq!(f.sector, sector);
         let bal = world.ledger.balance(&AccountId::DomesticFirm(f.id.clone()));
         let shielded = pl.dev.industry_policy.anti_takeover_until_month > now_month;
         let on_cd = f.ownership.takeover_cooldown_until_month > now_month;
 
-        // Eligible target: distressed/losing, unshielded, not on cooldown, not already controlled by Player B
-        if (f.distress_months >= 2 || f.loss_streak >= 3)
+        // Eligible small same-sector target: distressed, standby/stalled, or small low-util peer (<30% util & <=60% leader scale)
+        let small_under_util = f.last_utilization_bp < 3_000
+            && f.installed_scale.raw().saturating_mul(10) <= leader_scale_raw.saturating_mul(6);
+        if (f.distress_months >= 2 || f.loss_streak >= 2 || small_under_util)
             && !shielded
             && !on_cd
             && f.ownership.controller_id.is_none()
@@ -2918,23 +3254,31 @@ fn try_run_sector_ma_for_polity(
         {
             let val = compute_firm_valuation(f, bal);
             let buyout = val.mul_bp_floor(7_500).max(Milli::from_int(100));
+            let urgency = f.distress_months.max(f.loss_streak).max(if small_under_util { 1 } else { 0 });
             targets.push((
                 pl.id.clone(),
                 f.id.clone(),
                 f.name.clone(),
-                f.distress_months.max(f.loss_streak),
+                urgency,
                 buyout,
                 f.last_wage_cost,
             ));
         }
 
-        // Eligible buyer: healthy independent industry leader (`controller_id.is_none()`)
+        // Eligible buyer: profitable independent industry specialist in the EXACT SAME sector
         if f.ownership.controller_id.is_none()
             && f.loss_streak == 0
-            && f.last_net_profit.raw() > 20_000
+            && f.last_net_profit.raw() > 15_000
             && bal.raw() > 500_000
         {
-            buyers.push((pl.id.clone(), f.id.clone(), f.name.clone(), bal, f.efficiency_bp));
+            buyers.push((
+                pl.id.clone(),
+                f.id.clone(),
+                f.name.clone(),
+                bal,
+                f.efficiency_bp,
+                f.learning_bonus_bp,
+            ));
         }
     }
 
@@ -2942,15 +3286,15 @@ fn try_run_sector_ma_for_polity(
         return Ok(None);
     }
     targets.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-    buyers.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+    buyers.sort_by(|a, b| (b.4 + b.5).cmp(&(a.4 + a.5)).then_with(|| b.3.cmp(&a.3)).then_with(|| a.1.cmp(&b.1)));
 
     let (t_pid, t_fid, t_name, _, buyout_price, t_wage) = &targets[0];
-    let (b_pid, b_fid, b_name, b_bal, _) = &buyers[0];
+    let (b_pid, b_fid, b_name, b_bal, b_eff, b_learn) = &buyers[0];
     if t_fid == b_fid {
         return Ok(None);
     }
 
-    // Buyer must afford BOTH equity purchase price AND 2-month working capital injection into target! (closes M4!)
+    // Buyer must afford BOTH equity purchase price AND working capital injection into acquired same-sector branch!
     let working_cap_inject = t_wage.mul_bp_floor(18_000).max(Milli::from_int(120));
     let total_need = *buyout_price + working_cap_inject;
     let keep_reserve = Milli::from_int(220);
@@ -2997,9 +3341,10 @@ fn try_run_sector_ma_for_polity(
     if let Some(bpl) = world.galaxy.planets.get_mut(b_pid) {
         if let Some(bf) = bpl.dev.firms.get_mut(&sector) {
             bf.cash = b_new;
-            bf.last_ma_note = format!("收购控股「{t_name}」({}%)", acquire_bp / 100);
+            bf.last_ma_note = format!("同业控股「{t_name}」({}%)", acquire_bp / 100);
         }
     }
+    let mut transferred_learn_bp = 0u32;
     if let Some(tpl) = world.galaxy.planets.get_mut(t_pid) {
         if let Some(tf) = tpl.dev.firms.get_mut(&sector) {
             tf.ownership.controller_id = Some(b_fid.clone());
@@ -3008,17 +3353,29 @@ fn try_run_sector_ma_for_polity(
             tf.distress_months = 0;
             tf.loss_streak = 0;
             tf.suspended = false;
+            // Immediate horizontal specialist craft transfer (+50% of parent's learning advantage!)
+            if *b_learn > tf.learning_bonus_bp {
+                transferred_learn_bp = (*b_learn - tf.learning_bonus_bp) / 2;
+                tf.learning_bonus_bp = (tf.learning_bonus_bp + transferred_learn_bp).min(4_500);
+            }
+            if *b_eff > tf.efficiency_bp {
+                tf.efficiency_bp = (tf.efficiency_bp + (*b_eff - tf.efficiency_bp) / 3).min(*b_eff);
+            }
             tf.cash = t_new;
-            tf.last_status = "跨星集团控股".to_string();
-            tf.last_ma_note = format!("已被「{b_name}」并购控股并注资重组");
+            tf.last_status = "跨星专精控股".to_string();
+            tf.last_ma_note = format!(
+                "已被同业龙头「{b_name}」并购控股并导入专精工艺(+{:.1}%)",
+                transferred_learn_bp as f64 / 100.0
+            );
         }
     }
 
     Ok(Some(format!(
-        "🏢 国内同业并购：「{b_name}」斥资 {} 信用币收购困境企业「{t_name}」{}% 股权并注资 {} 营运金（产能与税籍留驻原星）！",
+        "🏢 同业横向并购：「{b_name}」斥资 {} 信用币收购同行业「{t_name}」{}% 股权、注资 {} 营运金并导入专精工艺(+{:.1}%)（坚守单产业专精，产能与税籍留驻原星）！",
         buyout_price.raw() / 1000,
         acquire_bp / 100,
-        working_cap_inject.raw() / 1000
+        working_cap_inject.raw() / 1000,
+        transferred_learn_bp as f64 / 100.0
     )))
 }
 
@@ -3809,5 +4166,112 @@ mod tests {
                 .is_none()
         );
         world.ledger.verify_invariants().expect("all SFC invariants clean after M&A & capture!");
+    }
+
+    #[test]
+    fn zero_loss_discipline_learning_by_doing_and_strict_horizontal_ma() {
+        let spec = crate::v2::types::GalaxySpec {
+            system_count: 24,
+            empire_count: 2,
+            map_seed: "zero_loss_learning_spec_seed".into(),
+            use_static_test_map: false,
+        };
+        let mut world = crate::v2::engine::new_world_v2(
+            "r_learn".into(),
+            &spec,
+            "专精帝国".into(),
+            "专精集团".into(),
+            false,
+            false,
+            crate::v2::types::V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pol_id = world.player_polity_id.clone();
+        let cap_pid = world.polities[&pol_id].capital_planet_id.clone();
+        let ai_w = V2AiWeights::default();
+
+        // Run 24 months: verify EVERY active firm keeps zero-loss pricing (`ask >= unit_cost * 1.04`),
+        // accumulates positive Learning-by-Doing specialization bonus, and avoids chronic losses!
+        for _ in 0..24 {
+            for _ in 0..30 {
+                crate::v2::engine::step_day_v2(&mut world, &ai_w).unwrap();
+            }
+            for sector in FirmSector::ALL {
+                let f = &world.galaxy.planets[&cap_pid].dev.firms[&sector];
+                let primary_res = continuous_sector_spec(sector).outputs_per_scale[0].0;
+                let ask = firm_ask_price(&world, f, primary_res, &pol_id);
+                if f.last_unit_cost.raw() > 0 {
+                    let min_ask = f.last_unit_cost.mul_bp_floor(10_350);
+                    assert!(
+                        ask.raw() >= min_ask.raw(),
+                        "sector {:?} priced below break-even margin: ask={} < min_ask={} (cost={})",
+                        sector,
+                        ask.raw(),
+                        min_ask.raw(),
+                        f.last_unit_cost.raw()
+                    );
+                }
+                assert!(
+                    f.last_net_profit.raw() >= -1_000,
+                    "zero-loss discipline violated for {:?}: net_profit={}",
+                    sector,
+                    f.last_net_profit.raw()
+                );
+            }
+        }
+
+        // Verify Learning-by-Doing grew significantly over 24 months of output
+        let mining_f = &world.galaxy.planets[&cap_pid].dev.firms[&FirmSector::Mining];
+        assert!(
+            mining_f.cumulative_output.raw() > 100_000 && mining_f.learning_bonus_bp >= 400,
+            "veteran mining specialist should accumulate substantial learning_bonus_bp (got cum={}, learn={}bp)",
+            mining_f.cumulative_output.raw(),
+            mining_f.learning_bonus_bp
+        );
+        // Verify strict single-sector M&A transfers specialist craft bonus ONLY within same sector
+        let second_pid = world
+            .galaxy
+            .planets
+            .values()
+            .find(|p| p.id != cap_pid && p.habitable)
+            .unwrap()
+            .id
+            .clone();
+        {
+            let pl2 = world.galaxy.planets.get_mut(&second_pid).unwrap();
+            pl2.owner_polity = Some(pol_id.clone());
+            pl2.stage = ColonizationStage::Operational;
+            pl2.population = 600;
+        }
+        ensure_planet_firms_funded(&mut world, &pol_id, &second_pid, false, true).unwrap();
+        let cap_mining_learn = world.galaxy.planets[&cap_pid].dev.firms[&FirmSector::Mining].learning_bonus_bp;
+        {
+            let bf = world.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::Mining).unwrap();
+            bf.loss_streak = 0;
+            bf.last_net_profit = Milli::from_int(60);
+            let tf = world.galaxy.planets.get_mut(&second_pid).unwrap().dev.firms.get_mut(&FirmSector::Mining).unwrap();
+            tf.last_utilization_bp = 1_200;
+            tf.loss_streak = 2;
+            tf.learning_bonus_bp = 0;
+        }
+        let now_m = world.clock.month_index() as u64;
+        let ma = try_run_sector_ma_for_polity(&mut world, &pol_id, FirmSector::Mining, now_m).unwrap();
+        assert!(ma.is_some(), "veteran Mining leader should acquire small low-util Mining peer");
+        let sub = &world.galaxy.planets[&second_pid].dev.firms[&FirmSector::Mining];
+        assert_eq!(sub.sector, FirmSector::Mining, "horizontal M&A must keep strict single-sector lock");
+        assert!(
+            sub.learning_bonus_bp >= cap_mining_learn / 3,
+            "horizontal M&A must transfer specialist craft bonus (parent={}, sub={})",
+            cap_mining_learn,
+            sub.learning_bonus_bp
+        );
+        // Other sectors on second planet remain untouched (big Mining firm NEVER diversifies into Agri/Alloy!)
+        assert!(
+            world.galaxy.planets[&second_pid].dev.firms[&FirmSector::HeavyAlloy]
+                .ownership
+                .controller_id
+                .is_none()
+        );
+        world.ledger.verify_invariants().unwrap();
     }
 }

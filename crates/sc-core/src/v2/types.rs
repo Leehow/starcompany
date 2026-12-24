@@ -625,6 +625,15 @@ pub struct DomesticFirm {
     /// Total Factor Productivity / efficiency in bp (`10_000 = 1.00x`, up to `24_000 = 2.40x`).
     #[serde(default = "default_ten_thousand_u32")]
     pub efficiency_bp: u32,
+    /// Lifetime cumulative production volume in this firm's single specialty sector (Learning-by-Doing).
+    #[serde(default)]
+    pub cumulative_output: Milli,
+    /// Active operating months spent honing its single specialty sector.
+    #[serde(default)]
+    pub specialization_months: u32,
+    /// Earned Wright's-Law specialization efficiency bonus in bp (`0..=4_500`, up to +45% output & -22% input waste).
+    #[serde(default)]
+    pub learning_bonus_bp: u32,
     /// Actual local workers hired & paid this month.
     #[serde(default)]
     pub labor_employed: i64,

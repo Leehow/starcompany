@@ -915,6 +915,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
 
     const econ = p.economy || {};
     const endow = p.endowment || {};
+    const dev = p;
     const policy = p.industry_policy || { import_barrier_bp: 0, local_preference_bp: 0, anti_takeover_until_month: 0, protected_sector: null };
     const shieldOn = Boolean(p.anti_takeover_active);
     const firms = Array.isArray(p.firms) ? p.firms : [];
@@ -1082,7 +1083,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                 </div>
               </div>
               <div class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11.5px">
-                <span class="v2-muted">跨星壁垒:</span>
+                <span class="v2-muted">跨星壁垒 (<b class="v2-mono v2-gold">${Math.round(num(policy.import_barrier_bp, 0) / 100)}%</b>):</span>
                 ${[0, 500, 1000, 1500].map((bp) => `
                   <button type="button" class="v2-btn v2-btn-sm ${num(policy.import_barrier_bp) === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
                     ${isFief ? 'disabled' : ''}
@@ -1092,7 +1093,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                     data-shield="${shieldOn ? 'true' : 'false'}"
                     data-focus-sec="${escapeHtml(policy.protected_sector || '')}">${bp / 100}%</button>
                 `).join('')}
-                <span class="v2-muted" style="margin-left:4px">本地优先:</span>
+                <span class="v2-muted" style="margin-left:4px">本地优先 (<b class="v2-mono v2-gold">${Math.round(num(policy.local_preference_bp, 0) / 100)}%</b>):</span>
                 ${[0, 1500, 3000, 4500].map((bp) => `
                   <button type="button" class="v2-btn v2-btn-sm ${num(policy.local_preference_bp) === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
                     ${isFief ? 'disabled' : ''}
@@ -1112,6 +1113,12 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                   ${shieldOn ? '🛡 解除反收购令' : '🛡 开启6月反收购令 (35/月)'}
                 </button>
               </div>
+              <form class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11px;padding-top:4px;border-top:1px dashed rgba(212,168,79,0.18)" data-form-local-policy="${escapeHtml(p.id)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${escapeHtml(policy.protected_sector || '')}">
+                <span class="v2-muted">精确自定义:</span>
+                <label class="v2-row" style="gap:4px">壁垒%<input class="v2-input v2-mono" name="barrier_pct" type="number" min="0" max="15" step="1" value="${Math.round(num(policy.import_barrier_bp, 0) / 100)}" style="width:52px" ${isFief ? 'disabled' : ''}></label>
+                <label class="v2-row" style="gap:4px">本地优先%<input class="v2-input v2-mono" name="pref_pct" type="number" min="0" max="45" step="1" value="${Math.round(num(policy.local_preference_bp, 0) / 100)}" style="width:54px" ${isFief ? 'disabled' : ''}></label>
+                <button type="submit" class="v2-btn v2-btn-sm v2-btn-ghost" ${isFief ? 'disabled' : ''}>应用自定义</button>
+              </form>
             </div>
           </div>
 
@@ -1156,6 +1163,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                       ${own.supply_contract_player_corp ? '<span class="v2-pill v2-pill-warn">🔗 40%直供玩家B</span>' : ''}
                       <span class="v2-pill v2-mono">规模 ${fmt(fm.installed_scale, 1)}</span>
                       <span class="v2-pill v2-mono">效率 ${Math.round(num(fm.efficiency_bp, 10000) / 100)}%</span>
+                      ${num(fm.learning_bonus_bp, 0) > 0 ? `<span class="v2-pill v2-pill-good v2-mono" title="单一产业干中学专精曲线：累产 ${fmt(fm.cumulative_output, 0)} · 运营 ${num(fm.specialization_months, 0)} 月">🎯 专精 +${(num(fm.learning_bonus_bp, 0) / 100).toFixed(1)}%</span>` : ''}
                       <span class="v2-pill v2-mono">市占 ${fmtBp(shareBp)}</span>
                     </div>
 
@@ -1178,7 +1186,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                       </div>
                       <div class="v2-row" style="gap:4px">
                         ${!isFief ? `<button type="button" class="v2-btn v2-btn-sm ${isProtected ? 'v2-btn-good' : 'v2-btn-ghost'}" data-local-policy="${escapeHtml(p.id)}" data-barrier="${num(policy.import_barrier_bp, 0)}" data-pref="${num(policy.local_preference_bp, 0)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${isProtected ? '' : escapeHtml(sec)}" title="将该行业设为本星重点减税(-5%)扶持对象">${isProtected ? '✓重点' : '设重点'}</button>` : ''}
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-firm="${escapeHtml(p.id)}" data-sector="${escapeHtml(sec)}" data-amount="250">💰 资助 250</button>
+                        <input type="number" class="v2-input v2-mono" data-firm-sub-amt="${escapeHtml(p.id)}:${escapeHtml(sec)}" value="250" min="50" max="5000" step="50" style="width:58px" title="自定义资助金额 (Cr)">
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-firm="${escapeHtml(p.id)}" data-sector="${escapeHtml(sec)}" data-amount="250">💰 资助</button>
                       </div>
                     </div>
                   </div>
@@ -1221,11 +1230,15 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
               }).join('')}
             </div>
 
-            <div class="v2-choice-section-title" style="margin-top:4px">
+            <div class="v2-choice-section-title" style="margin-top:4px;flex-wrap:wrap;gap:6px">
               <span>👑 皇室宫殿、星际奇观与国家垄断公司扶持（纯信用币消费）</span>
-              <div class="v2-row" style="gap:6px">
-                <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B公司 500 Cr</button>
-                <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-corp="1000">🏭 重金扶持玩家B 1000 Cr</button>
+              <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B 500 Cr</button>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-corp="1000">🏭 扶持玩家B 1000 Cr</button>
+                <form class="v2-row" style="gap:4px" data-form-subsidize-corp>
+                  <input class="v2-input v2-mono" name="amount" type="number" min="50" max="10000" step="50" value="300" style="width:68px" title="自定义资助玩家B公司金额">
+                  <button type="submit" class="v2-btn v2-btn-sm v2-btn-ghost">自定义注资</button>
+                </form>
               </div>
             </div>
             <div class="v2-grid-4">
@@ -1269,6 +1282,93 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
               </div>
             </details>
           ` : ''}
+
+          <details class="v2-fold" data-fold-key="planet_legacy_controls" ${openFoldKeys.has('planet_legacy_controls') ? 'open' : ''}>
+            <summary>
+              <div class="v2-row"><strong>🏛 进阶行星市政区划、特种建筑、单星传统税制与储运配置</strong><span class="v2-pill">区划 ${Object.values(dev.districts || {}).reduce((a, b) => a + num(b, 0), 0)}/${num(dev.max_districts, 12)} · 建筑 ${(dev.buildings || []).length}</span></div>
+              <span class="v2-fold-chevron"></span>
+            </summary>
+            <div class="v2-fold-body" style="display:flex;flex-direction:column;gap:12px">
+              <!-- Districts -->
+              <div>
+                <div class="v2-muted" style="font-size:11.5px;margin-bottom:6px">行省市政区划（扩建住房与基础承载）</div>
+                <div class="v2-district-grid">
+                  ${(ctx.districtCatalog || []).map((d) => {
+                    const cnt = num((dev.districts || {})[d.kind], 0);
+                    return `
+                      <div class="v2-district-tile">
+                        <div class="v2-between"><strong>${escapeHtml(d.name || d.kind)}</strong><span class="v2-mono v2-gold">${cnt} 座</span></div>
+                        <div class="v2-muted" style="font-size:10.5px">${escapeHtml(d.summary || '')}</div>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-build-district="${escapeHtml(d.kind)}" data-planet="${escapeHtml(p.id)}" ${isFief ? 'disabled' : ''}>＋ 兴建 (${d.cost_trade || 180} Cr)</button>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+              <!-- Buildings + Demolish -->
+              <div>
+                <div class="v2-muted" style="font-size:11.5px;margin-bottom:6px">特种星球建筑（已建 ${(dev.buildings || []).length} 座 · 可新建或拆除）</div>
+                <div class="v2-row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">
+                  ${(dev.buildings || []).length === 0 ? '<span class="v2-muted" style="font-size:11px">暂无特种建筑</span>' : (dev.buildings || []).map((bk) => {
+                    const bm = (ctx.buildingCatalog || []).find((x) => x.kind === bk);
+                    return `<span class="v2-pill v2-pill-gold">${escapeHtml(bm?.name || bk)} <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:0 5px;margin-left:4px" data-demolish-bldg="${escapeHtml(bk)}" data-planet="${escapeHtml(p.id)}" ${isFief ? 'disabled' : ''} title="拆除该建筑">✕</button></span>`;
+                  }).join('')}
+                </div>
+                <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+                  ${(ctx.buildingCatalog || []).map((b) => `
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-build-building="${escapeHtml(b.kind)}" data-planet="${escapeHtml(p.id)}" ${isFief ? 'disabled' : ''}>＋ ${escapeHtml(b.name || b.kind)} (${b.cost_trade || 220} Cr)</button>
+                  `).join('')}
+                </div>
+              </div>
+              <!-- Per-Planet Legacy Tax Override -->
+              ${(() => {
+                const pTax = p.tax || {};
+                const useDef = pTax.use_empire_default !== false;
+                const pPoll = pTax.poll_tax_tier || ctx.fiscal?.poll_tax_tier || 'medium';
+                const pInd = num(pTax.industry_tax_bp, 1500);
+                const pCons = new Set(Array.isArray(pTax.consumption_tax_goods) ? pTax.consumption_tax_goods : []);
+                return `
+                  <div style="padding:8px 10px;border-radius:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(212,168,79,0.18)">
+                    <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
+                      <span class="v2-muted" style="font-size:11.5px">单星独立税则覆盖 (${useDef ? '跟随帝国默认' : '独立覆盖生效'})</span>
+                      <div class="v2-row" style="gap:5px">
+                        <button type="button" class="v2-btn v2-btn-sm ${useDef ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-mode="${escapeHtml(p.id)}" data-use-default="true" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${isFief ? 'disabled' : ''}>跟随帝国默认</button>
+                        <button type="button" class="v2-btn v2-btn-sm ${!useDef ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-mode="${escapeHtml(p.id)}" data-use-default="false" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${isFief ? 'disabled' : ''}>单星独立覆盖</button>
+                      </div>
+                    </div>
+                    <div class="v2-row" style="gap:5px;flex-wrap:wrap;font-size:11px;margin-bottom:6px">
+                      <span class="v2-muted">人头税档:</span>
+                      ${POLL_TIERS.map((t) => `<button type="button" class="v2-btn v2-btn-sm ${pPoll === t.id ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-poll="${escapeHtml(p.id)}" data-tier="${t.id}" data-ind="${pInd}" ${isFief ? 'disabled' : ''}>${t.label}(${t.rate})</button>`).join('')}
+                      <span class="v2-muted" style="margin-left:6px">工业税:</span>
+                      ${[500, 1000, 1500, 2000, 2500].map((bp) => `<button type="button" class="v2-btn v2-btn-sm ${pInd === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-ind="${escapeHtml(p.id)}" data-poll="${escapeHtml(pPoll)}" data-ind="${bp}" ${isFief ? 'disabled' : ''}>${bp / 100}%</button>`).join('')}
+                    </div>
+                    <div class="v2-row" style="gap:5px;flex-wrap:wrap;font-size:11px">
+                      <span class="v2-muted">单星消费税项:</span>
+                      ${['food', 'consumer_goods', 'luxury_goods', 'energy'].map((g) => `<button type="button" class="v2-btn v2-btn-sm ${pCons.has(g) ? 'v2-btn-amber' : 'v2-btn-ghost'}" data-planet-tax-cons="${escapeHtml(p.id)}" data-good="${g}" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${isFief ? 'disabled' : ''}>${pCons.has(g) ? '✓ ' : ''}${escapeHtml(resShort(g))}</button>`).join('')}
+                    </div>
+                  </div>
+                `;
+              })()}
+              <!-- Legacy Planetary Routing -->
+              ${(() => {
+                const curR = (ctx.routingByPlanet && typeof ctx.routingByPlanet.get === 'function' ? ctx.routingByPlanet.get(p.id) : ctx.routingByPlanet?.[p.id]) || { depot_system_id: p.system_id, store_depot_bp: 2000, sell_domestic_bp: 6000, export_intl_bp: 2000 };
+                const d = routingDrafts.get(p.id) || curR;
+                if (!routingDrafts.has(p.id)) routingDrafts.set(p.id, { ...d });
+                return `
+                  <div class="v2-row" style="gap:8px;flex-wrap:wrap;font-size:11px;padding:7px 10px;border-radius:8px;background:rgba(0,0,0,0.2)">
+                    <span class="v2-muted">旧版储运配额:</span>
+                    <select class="v2-select" data-route-depot="${escapeHtml(p.id)}" style="width:auto">
+                      ${ctx.ownedSystems.map((s) => `<option value="${escapeHtml(s.id)}" ${(d.depot_system_id || p.system_id) === s.id ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('')}
+                    </select>
+                    <label>储备 ${Math.round(num(d.store_depot_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.store_depot_bp) / 100)}" data-route-slider="store" data-planet="${escapeHtml(p.id)}" style="width:70px"></label>
+                    <label>内销 ${Math.round(num(d.sell_domestic_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.sell_domestic_bp) / 100)}" data-route-slider="domestic" data-planet="${escapeHtml(p.id)}" style="width:70px"></label>
+                    <span class="v2-mono v2-muted">外贸 ${Math.round(num(d.export_intl_bp) / 100)}%</span>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-apply-routing="${escapeHtml(p.id)}">保存储运配额</button>
+                  </div>
+                `;
+              })()}
+            </div>
+          </details>
         `}
       </div>
     `);
@@ -1694,6 +1794,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                       <button type="button" class="v2-btn v2-btn-sm ${expEmb ? 'v2-btn-danger' : 'v2-btn-ghost'}" data-fine-tariff="${c.id}" data-imp="${impBp}" data-exp="${expBp}" data-imp-emb="${impEmb}" data-exp-emb="${!expEmb}" title="禁止此商品流向星际市场">${expEmb ? '🚫禁出' : '禁出'}</button>
                     </div>
                   </div>
+                  <div class="v2-row" style="gap:4px;font-size:10.5px;justify-content:flex-end;opacity:0.86">
+                    <span class="v2-muted">三档快捷:</span>
+                    ${TARIFF_POLICIES.map((tp) => `<button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:1px 6px;font-size:10px" data-tariff-res="${c.id}" data-tariff-imp="${tp.id}" data-tariff-exp="${tp.id}">${tp.label}</button>`).join('')}
+                  </div>
                 </div>
               `;
             }).join('')}
@@ -1755,6 +1859,26 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
                 <button type="submit" class="v2-btn v2-btn-sm">调整补贴</button>
               </form>
               <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-subsidize-corp="500">🏭 资助玩家B公司 500 Cr</button>
+            </div>
+          </div>
+        </details>
+
+        <details class="v2-fold" data-fold-key="treasury_legacy_tax" ${openFoldKeys.has('treasury_legacy_tax') ? 'open' : ''}>
+          <summary>
+            <div class="v2-row"><strong>📜 帝国人头税档位与传统分商品消费税开关</strong><span class="v2-pill">人头税 ${escapeHtml(fiscal.poll_tax_tier || 'medium')}</span></div>
+            <span class="v2-fold-chevron"></span>
+          </summary>
+          <div class="v2-fold-body" style="display:flex;flex-direction:column;gap:8px">
+            <div class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11.5px">
+              <span class="v2-muted">人头税档位:</span>
+              ${POLL_TIERS.map((t) => `<button type="button" class="v2-btn v2-btn-sm ${(fiscal.poll_tax_tier || 'medium') === t.id ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-set-poll-tax="${t.id}">${t.label} (${t.rate} · 民心${t.happy})</button>`).join('')}
+            </div>
+            <div class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11.5px">
+              <span class="v2-muted">指定商品消费税:</span>
+              ${['food', 'energy', 'consumer_goods', 'luxury_goods'].map((g) => {
+                const on = Array.isArray(fiscal.consumption_tax_goods) && fiscal.consumption_tax_goods.includes(g);
+                return `<button type="button" class="v2-btn v2-btn-sm ${on ? 'v2-btn-amber' : 'v2-btn-ghost'}" data-toggle-cons="${g}" data-enabled="${on ? 'false' : 'true'}">${on ? '✓ 已开征 ' : '开启 '}${escapeHtml(resShort(g))}</button>`;
+              }).join('')}
             </div>
           </div>
         </details>
@@ -2496,11 +2620,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
       return;
     }
     if (btn.dataset.subsidizeFirm) {
+      const amtInput = stageEl.querySelector(`[data-firm-sub-amt="${CSS.escape(`${btn.dataset.subsidizeFirm}:${btn.dataset.sector}`)}"]`);
+      const amt = Math.max(50, num(amtInput?.value, num(btn.dataset.amount, 250)));
       sendCmd?.({
         type: 'subsidize_firm',
         planet_id: btn.dataset.subsidizeFirm,
         sector: btn.dataset.sector,
-        amount: Math.max(50, num(btn.dataset.amount, 250)),
+        amount: amt,
       });
       return;
     }
@@ -2834,6 +2960,23 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
         sendCmd?.({ type: 'appoint_governor', planet_id: form.dataset.formAppoint, candidate_id: cid });
         openGovFormPlanet.delete(form.dataset.formAppoint);
       }
+      return;
+    }
+    if (form.dataset.formLocalPolicy) {
+      const barrierBp = Math.max(0, Math.min(1500, Math.round(num(fd.get('barrier_pct'), 0) * 100)));
+      const prefBp = Math.max(0, Math.min(4500, Math.round(num(fd.get('pref_pct'), 0) * 100)));
+      sendCmd?.({
+        type: 'set_local_industry_policy',
+        planet_id: form.dataset.formLocalPolicy,
+        import_barrier_bp: barrierBp,
+        local_preference_bp: prefBp,
+        enable_anti_takeover: form.dataset.shield === 'true',
+        protected_sector: form.dataset.focusSec ? form.dataset.focusSec : null,
+      });
+      return;
+    }
+    if (form.matches('[data-form-subsidize-corp]')) {
+      sendCmd?.({ type: 'subsidize_player_corp', amount: Math.max(50, num(fd.get('amount'), 300)) });
       return;
     }
     if (form.matches('[data-form-war-bond]')) {

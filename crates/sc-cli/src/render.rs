@@ -349,12 +349,14 @@ fn render_planets(out: &mut String, view: &Value) {
                     "独立".to_string()
                 };
                 out.push_str(&format!(
-                    "      [{:<14}] {} ({}) scale={:.1} eff={} cap={:.0} val={:.0} | share={} util={} | rev={:.1} cost={:.1} tax({})={:.1} net={:+.1} cash={:.0} | {} [{}]\n",
+                    "      [{:<14}] {} ({}) scale={:.1} eff={}(+{}) spec={}m cap={:.0} val={:.0} | share={} util={} | rev={:.1} cost={:.1} tax({})={:.1} net={:+.1} cash={:.0} | {} [{}]\n",
                     s(fm, "/sector"),
                     s(fm, "/name"),
                     s(fm, "/id"),
                     f(fm, "/installed_scale"),
                     fmt_bp(i(fm, "/efficiency_bp")),
+                    fmt_bp(i(fm, "/learning_bonus_bp")),
+                    i(fm, "/specialization_months"),
                     f(fm, "/capital_stock"),
                     f(fm, "/valuation"),
                     fmt_bp(i(fm, "/last_sales_share_bp")),
@@ -539,13 +541,15 @@ fn render_markets(out: &mut String, view: &Value) {
                 let shield = if b(fm, "/anti_takeover_active") { " [SHIELD]" } else { "" };
                 let supply = if b(fm, "/supply_contract_player_corp") { " [DIRECT-40%]" } else { "" };
                 out.push_str(&format!(
-                    "    {} ({} @ {}) sec={} ask={:.2} cost={:.2} share={} val={:.0} B_stake={} parent={}{}{} | {}\n",
+                    "    {} ({} @ {}) sec={} ask={:.2} cost={:.2} spec=+{}({}m) share={} val={:.0} B_stake={} parent={}{}{} | {}\n",
                     s(fm, "/firm_id"),
                     s(fm, "/name"),
                     s(fm, "/planet_name"),
                     s(fm, "/sector"),
                     f(fm, "/ask_price"),
                     f(fm, "/unit_cost"),
+                    fmt_bp(i(fm, "/learning_bonus_bp")),
+                    i(fm, "/specialization_months"),
                     fmt_bp(i(fm, "/sales_share_bp")),
                     f(fm, "/valuation"),
                     fmt_bp(i(fm, "/player_corp_bp")),

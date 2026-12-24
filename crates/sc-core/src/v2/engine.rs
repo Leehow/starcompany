@@ -508,6 +508,8 @@ pub fn new_world_v2(
         governance::init_polity_governance(&mut world, pid);
     }
     governance::refresh_capital_distances(&mut world);
+    // Differentiate AI civilizations' capital endowments, starter firm scales & Day-0 comparative prices!
+    crate::v2::corporate_market::apply_ai_empire_capital_specialization(&mut world);
     // Compute initial Day-0 planetary GDP, employment & production telemetry without advancing pop/queues!
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     world.ledger.verify_invariants()?;
