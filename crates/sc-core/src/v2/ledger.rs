@@ -323,6 +323,12 @@ pub struct AssetRegistry {
     // --- [phase2-space-city] ---
     #[serde(default)]
     pub space_cities: BTreeMap<ShipId, crate::v2::space_city::ShipSpaceCityState>,
+    // --- [p3-damage-limphome] ---
+    #[serde(default)]
+    pub ship_damage_profiles: BTreeMap<ShipId, crate::v2::regional_combat::ShipRegionalDamageState>,
+    #[serde(default)]
+    pub fleet_aim_doctrines:
+        BTreeMap<crate::v2::types::FleetId, crate::v2::regional_combat::TargetRegionDoctrine>,
 }
 
 impl AssetRegistry {

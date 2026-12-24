@@ -3668,6 +3668,11 @@ pub enum SeatCommand {
         #[serde(default)]
         blueprint_id: Option<BlueprintId>,
     },
+    // --- [p3-damage-limphome] Five-Region Macro-Block Aiming Doctrine ---
+    SetFleetTargetRegionDoctrine {
+        fleet_id: String,
+        target_region: String,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3808,7 +3813,9 @@ impl SeatCommand {
             // --- [prototype-pitch-ai] ---
             | SeatCommand::SettleSeaTrialCalibration { .. }
             // --- [phase2-space-city] ---
-            | SeatCommand::ConfigureShipSpaceCity { .. } => {
+            | SeatCommand::ConfigureShipSpaceCity { .. }
+            // --- [p3-damage-limphome] ---
+            | SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3934,6 +3941,10 @@ impl SeatCommand {
             SeatCommand::ReviewVoyageCharter { .. } => "review_voyage_charter",
             SeatCommand::AcceptVoyagerOrNomadCommission { .. } => {
                 "accept_voyager_or_nomad_commission"
+            }
+            // --- [p3-damage-limphome] ---
+            SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
+                "set_fleet_target_region_doctrine"
             }
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
@@ -4618,6 +4629,13 @@ impl SeatCommand {
                   f("blueprint_id", "string", false, "指定公司大型主力船壳 (Capital) 蓝图 ID（留空自动采用积木式远洋特许武装商船方舟构型）"),
               ],
               r#"{"type":"accept_voyager_or_nomad_commission","commission_id":"vcomm_1","blueprint_id":null}"#),
+            // --- [p3-damage-limphome] ---
+            c("set_fleet_target_region_doctrine", "shared", "military", "配置舰队或企业安保编队的五区部位火控瞄准条令（狙击推进喷管断腿待擒、撕开外舷近防气闸解锁跳帮、拆炮压制、过热断电或致盲舰桥）",
+              vec![
+                  f("fleet_id", "string", true, "皇家舰队 ID（领主席位）或企业安保船队/舰船 ID（公司席位，如 corp_fleet:corp_0）"),
+                  f("target_region", "enum(balanced|thruster_nozzles|point_defense_airlocks|weapon_mounts|thermal_power_trunk|command_bridge_sensors)", true, "瞄准部位条令"),
+              ],
+              r#"{"type":"set_fleet_target_region_doctrine","fleet_id":"flt_1","target_region":"thruster_nozzles"}"#),
         ]
     }
 }
@@ -5191,6 +5209,11 @@ mod schema_tests {
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: "vcomm_1".into(),
                 blueprint_id: None,
+            },
+            // --- [p3-damage-limphome] ---
+            SeatCommand::SetFleetTargetRegionDoctrine {
+                fleet_id: "flt_1".into(),
+                target_region: "thruster_nozzles".into(),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()
