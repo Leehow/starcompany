@@ -3127,101 +3127,337 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     let planet_ids: Vec<String> = world.galaxy.planets.keys().cloned().collect();
 
-    // 1. Real Shareholder Dividends (up to 35% of positive post-tax net profit when cash > 1.5x monthly wage)
-    let player_pol = world.player_polity_id.clone();
-    let player_corp_acc = AccountId::Corp(world.player_corp_id.clone());
-
-    for pid in &planet_ids {
-        let Some((pol_id, firms_snap)) = world.galaxy.planets.get(pid).and_then(|p| {
-            if p.stage == ColonizationStage::Operational {
-                p.owner_polity.clone().map(|own| (own, p.dev.firms.clone()))
-            } else {
-                None
-            }
-        }) else {
-            continue;
+    // 1. Real Shareholder Dividends + Excess Working-Capital Sweep (strictly ONCE per firm per month
+    //    so `patrimony::pay` is never invoked twice; subsidiaries run before parent/independent firms
+    //    so upstreamed subsidiary dividends recycle in the same month).
+    let pay_firm_dividend_waterfall = |world: &mut WorldV2,
+                                       pol_id: &str,
+                                       pid: &str,
+                                       f: &DomesticFirm,
+                                       raw_div: Milli|
+     -> Result<Milli, CoreError> {
+        if raw_div.raw() <= 1_000 {
+            return Ok(Milli::ZERO);
+        }
+        let firm_acc = AccountId::DomesticFirm(f.id.clone());
+        let player_corp_acc = AccountId::Corp(world.player_corp_id.clone());
+        let hh_acc = AccountId::Households(pol_id.to_string());
+        let corp_bp = f.ownership.player_corp_bp.min(10_000) as i64;
+        let parent_bp = f
+            .ownership
+            .parent_firm_bp
+            .min(10_000u16.saturating_sub(f.ownership.player_corp_bp))
+            as i64;
+        let corp_div = if pol_id == world.player_polity_id && corp_bp > 0 {
+            raw_div.mul_bp_floor(corp_bp)
+        } else {
+            Milli::ZERO
         };
-        let hh_acc = AccountId::Households(pol_id.clone());
-        for (sector, f) in firms_snap {
-            let firm_acc = AccountId::DomesticFirm(f.id.clone());
-            let cash = world.ledger.balance(&firm_acc);
-            let min_keep = f.last_wage_cost.mul_bp_floor(15_000).max(Milli::from_int(140))
-                + super::banking::firm_debt(world, &f.id);
-            let mut div_paid = Milli::ZERO;
-            if f.last_net_profit.raw() > 10_000 && cash.raw() > min_keep.raw() {
-                let raw_div = f
-                    .last_net_profit
-                    .mul_bp_floor(3_500)
-                    .min(cash - min_keep);
-                if raw_div.raw() > 1_000 {
-                    let corp_bp = f.ownership.player_corp_bp.min(10_000) as i64;
-                    let parent_bp = f
-                        .ownership
-                        .parent_firm_bp
-                        .min(10_000u16.saturating_sub(f.ownership.player_corp_bp))
-                        as i64;
-                    let corp_div = if pol_id == player_pol && corp_bp > 0 {
-                        raw_div.mul_bp_floor(corp_bp)
-                    } else {
-                        Milli::ZERO
-                    };
-                    let parent_div = if parent_bp > 0 {
-                        if let Some(ref parent_id) = f.ownership.controller_id {
-                            if parent_id != "player_corp" && parent_id != &f.id {
-                                raw_div.mul_bp_floor(parent_bp)
-                            } else {
-                                Milli::ZERO
-                            }
-                        } else {
-                            Milli::ZERO
-                        }
-                    } else {
-                        Milli::ZERO
-                    };
-                    let hh_div = raw_div - corp_div - parent_div;
+        let parent_div = if parent_bp > 0 {
+            if let Some(ref parent_id) = f.ownership.controller_id {
+                if parent_id != "player_corp" && parent_id != &f.id {
+                    raw_div.mul_bp_floor(parent_bp)
+                } else {
+                    Milli::ZERO
+                }
+            } else {
+                Milli::ZERO
+            }
+        } else {
+            Milli::ZERO
+        };
+        let hh_div = raw_div - corp_div - parent_div;
 
-                    if corp_div.raw() > 0 {
-                        world.ledger.transfer(
-                            firm_acc.clone(),
-                            player_corp_acc.clone(),
-                            corp_div,
-                            format!("firm_dividend_corp:{}", f.id),
-                            None,
-                        )?;
-                        if let Some(c) = world.corps.get_mut(&world.player_corp_id) {
-                            c.monthly_revenue_acc += corp_div;
+        if corp_div.raw() > 0 {
+            world.ledger.transfer(
+                firm_acc.clone(),
+                player_corp_acc,
+                corp_div,
+                format!("firm_dividend_corp:{}", f.id),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(&world.player_corp_id) {
+                c.monthly_revenue_acc += corp_div;
+            }
+        }
+        if parent_div.raw() > 0 {
+            if let Some(ref parent_id) = f.ownership.controller_id {
+                let p_acc = AccountId::DomesticFirm(parent_id.clone());
+                world.ledger.transfer(
+                    firm_acc.clone(),
+                    p_acc,
+                    parent_div,
+                    format!("firm_dividend_parent:{}->{}", f.id, parent_id),
+                    None,
+                )?;
+            }
+        }
+        let hh_div = super::patrimony::pay(world, pid, &f.id, hh_div)?;
+        if hh_div.raw() > 0 {
+            world.ledger.transfer(
+                firm_acc,
+                hh_acc,
+                hh_div,
+                format!("firm_dividend_hh:{}", f.id),
+                None,
+            )?;
+        }
+        Ok(raw_div)
+    };
+
+    // Identify the single independent sector leader per (polity, sector) (at most 8 firms per polity)
+    // that retains M&A warchest dry powder (`>500 Cr`), so 80+ small frontier firms across 10+ colonies
+    // do not each hoard 700 Cr out of Household circulation.
+    let mut leader_firms: BTreeSet<String> = BTreeSet::new();
+    for pol_id in &polity_ids {
+        for sector in FirmSector::ALL {
+            let mut best_leader: Option<((i64, u32, i64), String)> = None;
+            for pid in &planet_ids {
+                let Some(pl) = world.galaxy.planets.get(pid) else {
+                    continue;
+                };
+                if pl.stage != ColonizationStage::Operational
+                    || pl.owner_polity.as_deref() != Some(pol_id.as_str())
+                {
+                    continue;
+                }
+                if let Some(f) = pl.dev.firms.get(&sector) {
+                    if f.ownership.controller_id.is_none() && f.loss_streak == 0 {
+                        let bal = world.ledger.balance(&AccountId::DomesticFirm(f.id.clone())).raw();
+                        let rank = (
+                            f.installed_scale.raw(),
+                            f.efficiency_bp + f.learning_bonus_bp,
+                            bal,
+                        );
+                        let better = match &best_leader {
+                            None => true,
+                            Some((b_rank, b_id)) => {
+                                rank > *b_rank || (rank == *b_rank && f.id < *b_id)
+                            }
+                        };
+                        if better {
+                            best_leader = Some((rank, f.id.clone()));
                         }
                     }
-                    if parent_div.raw() > 0 {
-                        if let Some(ref parent_id) = f.ownership.controller_id {
-                            let p_acc = AccountId::DomesticFirm(parent_id.clone());
-                            world.ledger.transfer(
-                                firm_acc.clone(),
-                                p_acc,
-                                parent_div,
-                                format!("firm_dividend_parent:{}->{}", f.id, parent_id),
-                                None,
-                            )?;
-                        }
-                    }
-                    let hh_div=super::patrimony::pay(world,pid,&f.id,hh_div)?;
-                    if hh_div.raw() > 0 {
-                        world.ledger.transfer(
-                            firm_acc.clone(),
-                            hh_acc.clone(),
-                            hh_div,
-                            format!("firm_dividend_hh:{}", f.id),
-                            None,
-                        )?;
-                    }
-                    div_paid = raw_div;
                 }
             }
-            let bal_now = world.ledger.balance(&firm_acc);
-            if let Some(pl) = world.galaxy.planets.get_mut(pid) {
-                if let Some(fm) = pl.dev.firms.get_mut(&sector) {
-                    fm.last_dividend_paid = div_paid;
-                    fm.cash = bal_now;
+            if let Some((_, fid)) = best_leader {
+                leader_firms.insert(fid);
+            }
+        }
+    }
+
+    // Also allow at most ONE profitable active firm per operational planet (in polities reachable
+    // by the commercial shipyard) to accumulate up to commercial escort purchase threshold (~1,250 Cr)
+    // until its star system has 2 commercial convoy escorts, preserving real private escort demand
+    // (`buyers::client`) without letting all 8 firms per planet hoard idle cash forever.
+    let mut max_commercial_hull_price = Milli::ZERO;
+    for (sid, &price) in &world.ledger.offers {
+        if world.assets.ships.get(sid).is_some_and(|s| {
+            s.hp_milli > 0
+                && matches!(
+                    s.specs.hull_class,
+                    super::types::HullClass::Corvette | super::types::HullClass::Mining
+                )
+        }) {
+            max_commercial_hull_price = max_commercial_hull_price.max(price);
+        }
+    }
+    if max_commercial_hull_price == Milli::ZERO {
+        if let Some(c) = world.corps.get(&world.player_corp_id) {
+            for bp in c.blueprints.values() {
+                if bp.specs.valid
+                    && matches!(
+                        bp.hull_class,
+                        super::types::HullClass::Corvette | super::types::HullClass::Mining
+                    )
+                {
+                    max_commercial_hull_price = max_commercial_hull_price
+                        .max(super::buyers::ask(world, &c.id, &bp.specs));
+                }
+            }
+        }
+    }
+    let has_listed_commercial_hull = world.ledger.offers.keys().any(|sid| {
+        world.assets.ships.get(sid).is_some_and(|s| {
+            s.hp_milli > 0
+                && matches!(
+                    s.specs.hull_class,
+                    super::types::HullClass::Corvette | super::types::HullClass::Mining
+                )
+        })
+    }) || world
+        .corps
+        .values()
+        .any(|c| c.shipyard_jobs.iter().any(|j| j.deployment_mode == "export"));
+    let corp_hq_sys = world
+        .corps
+        .get(&world.player_corp_id)
+        .map(|c| c.hq_system_id.clone())
+        .unwrap_or_default();
+    let mut escort_saver_by_polity: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    for pid in &planet_ids {
+        let Some(pl) = world.galaxy.planets.get(pid) else {
+            continue;
+        };
+        if pl.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(ref pol_id) = pl.owner_polity else {
+            continue;
+        };
+        let can_buy_escorts = *pol_id == world.player_polity_id
+            || (world.charter.arms_export
+                && matches!(
+                    world
+                        .polities
+                        .get(&world.player_polity_id)
+                        .and_then(|p| p.diplomacy.get(pol_id)),
+                    Some(super::types::DiplomaticState::TradePact)
+                ));
+        if !can_buy_escorts {
+            continue;
+        }
+        if !corp_hq_sys.is_empty()
+            && !system_hop_distance(world, &world.player_polity_id, &corp_hq_sys, &pl.system_id)
+                .is_some_and(|h| h <= 12)
+        {
+            continue;
+        }
+        let sys_has_market_guard = world.assets.ships.values().any(|s| {
+            s.hp_milli > 0
+                && s.specs.hull_class == super::types::HullClass::Corvette
+                && matches!(&s.location, LocationId::System(at) if at == &pl.system_id)
+                && s.owner == OwnerId::Market(pol_id.clone())
+        });
+        let sys_escorts = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| {
+                s.hp_milli > 0
+                    && s.specs.hull_class == super::types::HullClass::Corvette
+                    && matches!(&s.location, LocationId::System(at) if at == &pl.system_id)
+                    && (s.owner == OwnerId::Market(pol_id.clone())
+                        || matches!(&s.owner, OwnerId::NpcEco(k) if k.starts_with("firm:")))
+            })
+            .count();
+        if sys_has_market_guard || (sys_escorts >= 4 && !has_listed_commercial_hull) {
+            continue;
+        }
+        for f in pl.dev.firms.values() {
+            if f.suspended || f.loss_streak > 0 || f.last_sales_volume <= Milli::ZERO {
+                continue;
+            }
+            let already_has = world.assets.ships.values().any(|s| {
+                s.hp_milli > 0
+                    && s.specs.hull_class == super::types::HullClass::Corvette
+                    && s.owner == OwnerId::NpcEco(f.id.clone())
+            });
+            if already_has {
+                continue;
+            }
+            let bal = world.ledger.balance(&AccountId::DomesticFirm(f.id.clone())).raw();
+            let replace = match escort_saver_by_polity.get(pol_id) {
+                None => true,
+                Some((b_bal, b_id)) => bal > *b_bal || (bal == *b_bal && f.id < *b_id),
+            };
+            if replace {
+                escort_saver_by_polity.insert(pol_id.clone(), (bal, f.id.clone()));
+            }
+        }
+    }
+    let escort_saver_firms: BTreeSet<String> = escort_saver_by_polity
+        .into_values()
+        .map(|(_, fid)| fid)
+        .collect();
+
+    for sub_pass in [true, false] {
+        for pid in &planet_ids {
+            let Some((pol_id, firms_snap)) = world.galaxy.planets.get(pid).and_then(|p| {
+                if p.stage == ColonizationStage::Operational {
+                    p.owner_polity.clone().map(|own| (own, p.dev.firms.clone()))
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let is_capital_planet = world
+                .polities
+                .get(&pol_id)
+                .is_some_and(|p| p.capital_planet_id == *pid);
+            for (sector, f) in firms_snap {
+                let is_sub = f.ownership.controller_id.is_some();
+                if is_sub != sub_pass {
+                    continue;
+                }
+                let is_leader = leader_firms.contains(&f.id);
+                let is_escort_saver = escort_saver_firms.contains(&f.id);
+                let firm_acc = AccountId::DomesticFirm(f.id.clone());
+                let cash = world.ledger.balance(&firm_acc);
+                let debt = super::banking::firm_debt(world, &f.id);
+                let min_keep =
+                    f.last_wage_cost.mul_bp_floor(15_000).max(Milli::from_int(110)) + debt;
+                let profit_div = if is_leader || is_escort_saver {
+                    if f.last_net_profit.raw() > 10_000 && cash > min_keep {
+                        f.last_net_profit.mul_bp_floor(3_500).min(cash - min_keep)
+                    } else {
+                        Milli::ZERO
+                    }
+                } else if f.last_net_profit.raw() > 2_000 && cash > min_keep {
+                    f.last_net_profit.mul_bp_floor(4_500).min(cash - min_keep)
+                } else {
+                    Milli::ZERO
+                };
+                let full_monthly_cost = f.last_wage_cost + f.last_input_cost + f.last_tax_paid;
+                let op_cycle = full_monthly_cost.mul_bp_floor(21_000)
+                    + f.last_depreciation.mul_bp_floor(25_000)
+                    + if is_capital_planet && has_listed_commercial_hull {
+                        Milli::from_int(220)
+                    } else {
+                        Milli::ZERO
+                    };
+                // Only the 8 sector leaders per polity hold an M&A warchest (`~620-760 Cr`), and at most
+                // 1 escort-saving firm per unescorted system saves up to ~1,280 Cr until purchasing its escort;
+                // all other frontier & subsidiary firms keep lean operational working capital (`~135-200 Cr`).
+                let mut strat_floor = if is_leader {
+                    Milli::from_int(560)
+                        + f.installed_scale
+                            .mul_bp_floor(50_000)
+                            .min(Milli::from_int(200))
+                        + Milli((f.learning_bonus_bp as i64 / 400) * 110_000)
+                            .min(Milli::from_int(150))
+                } else {
+                    Milli::from_int(120)
+                        + f.installed_scale
+                            .mul_bp_floor(25_000)
+                            .min(Milli::from_int(80))
+                };
+                if is_escort_saver {
+                    let escort_needed = max_commercial_hull_price.max(Milli::from_int(1_150))
+                        + f.last_wage_cost
+                        + f.last_input_cost
+                        + f.last_tax_paid
+                        + Milli::from_int(120);
+                    strat_floor = strat_floor.max(escort_needed);
+                }
+                let prudent_cap = op_cycle.max(strat_floor) + debt;
+                let excess_div = if cash > prudent_cap {
+                    (cash - prudent_cap).mul_bp_floor(7_500)
+                } else {
+                    Milli::ZERO
+                };
+                let raw_div = profit_div
+                    .max(excess_div)
+                    .min((cash - min_keep).max(Milli::ZERO));
+                let div_paid = pay_firm_dividend_waterfall(world, &pol_id, pid, &f, raw_div)?;
+                let bal_now = world.ledger.balance(&firm_acc);
+                if let Some(pl) = world.galaxy.planets.get_mut(pid) {
+                    if let Some(fm) = pl.dev.firms.get_mut(&sector) {
+                        fm.last_dividend_paid = div_paid;
+                        fm.cash = bal_now;
+                    }
                 }
             }
         }

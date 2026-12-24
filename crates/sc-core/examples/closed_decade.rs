@@ -6,12 +6,170 @@ use sc_core::v2::{
     types::*,
 };
 use sc_core::{milli::Milli, v2::contracts};
+fn dump_ledger_audit(w: &WorldV2, seed: &str, war: bool, label: &str, home: &str, rival: &str) {
+    let mut buckets: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let mut top_firms: Vec<(i64, String)> = Vec::new();
+    let mut top_npc: Vec<(i64, String)> = Vec::new();
+    let mut top_houses: Vec<(i64, String)> = Vec::new();
+    let mut top_local: Vec<(i64, String)> = Vec::new();
+
+    let planet_owner = |pid: &str| -> String {
+        w.galaxy
+            .planets
+            .get(pid)
+            .and_then(|p| p.owner_polity.clone())
+            .unwrap_or_else(|| "unowned".into())
+    };
+    let house_owner = |hid: &str| -> String {
+        if let Some(h) = w.governance.houses.get(hid) {
+            h.polity_id.clone()
+        } else if w.ledger.exchange.families.contains_key(hid) {
+            w.player_polity_id.clone()
+        } else {
+            "other".into()
+        }
+    };
+    let gov_owner = |gid: &str| -> String {
+        w.governance
+            .governors
+            .get(gid)
+            .map(|g| g.polity_id.clone())
+            .unwrap_or_else(|| "other".into())
+    };
+    let tag_pol = |p: &str| -> &'static str {
+        if p == home {
+            "home"
+        } else if p == rival {
+            "rival"
+        } else {
+            "other"
+        }
+    };
+
+    let mut internal_sum = 0i64;
+    for (acc, bal) in &w.ledger.balances {
+        let raw = bal.raw();
+        if raw == 0 || matches!(acc, AccountId::External) {
+            continue;
+        }
+        internal_sum += raw;
+        let key = match acc {
+            AccountId::Households(p) => format!("{}:Households", tag_pol(p)),
+            AccountId::Polity(p) => format!("{}:Polity", tag_pol(p)),
+            AccountId::Bank(p) => format!("{}:Bank", tag_pol(p)),
+            AccountId::DomesticCorpPool(p) => format!("{}:DomesticCorpPool", tag_pol(p)),
+            AccountId::SurveyAgency(p) => format!("{}:SurveyAgency", tag_pol(p)),
+            AccountId::Corp(cid) => {
+                let hp = w
+                    .corps
+                    .get(cid)
+                    .map(|c| c.host_polity_id.as_str())
+                    .unwrap_or("other");
+                format!("{}:Corp", tag_pol(hp))
+            }
+            AccountId::Founder(cid) => {
+                let hp = w
+                    .corps
+                    .get(cid)
+                    .map(|c| c.host_polity_id.as_str())
+                    .unwrap_or("other");
+                format!("{}:Founder", tag_pol(hp))
+            }
+            AccountId::DomesticFirm(fid) => {
+                // firm:{planet_id}:{sector}
+                let pid = fid
+                    .strip_prefix("firm:")
+                    .and_then(|s| s.rsplit_once(':').map(|(pl, _)| pl))
+                    .unwrap_or("");
+                let own = planet_owner(pid);
+                top_firms.push((raw, format!("{}({fid})", tag_pol(&own))));
+                format!("{}:DomesticFirm", tag_pol(&own))
+            }
+            AccountId::LocalAdmin(pid) => {
+                let own = planet_owner(pid);
+                top_local.push((raw, format!("{}({pid})", tag_pol(&own))));
+                format!("{}:LocalAdmin", tag_pol(&own))
+            }
+            AccountId::NobleHouse(hid) => {
+                let own = house_owner(hid);
+                top_houses.push((raw, format!("{}({hid})", tag_pol(&own))));
+                format!("{}:NobleHouse", tag_pol(&own))
+            }
+            AccountId::GovernorEstate(gid) => {
+                let own = gov_owner(gid);
+                format!("{}:GovernorEstate", tag_pol(&own))
+            }
+            AccountId::NpcEco(nid) => {
+                top_npc.push((raw, nid.clone()));
+                if let Some(p) = nid.strip_prefix("carrier:") {
+                    format!("{}:NpcEco(carrier)", tag_pol(p))
+                } else if let Some(p) = nid.strip_prefix("freighter_yard:") {
+                    format!("{}:NpcEco(freighter_yard)", tag_pol(p))
+                } else if nid.starts_with("locked_supply:") {
+                    "home:NpcEco(locked_supply)".to_string()
+                } else {
+                    format!("npc:NpcEco({nid})")
+                }
+            }
+            AccountId::Escrow { .. } => "shared:Escrow".to_string(),
+            AccountId::External => unreachable!(),
+        };
+        *buckets.entry(key).or_insert(0) += raw;
+    }
+
+    eprintln!(
+        "=== AUDIT [{seed} war={war} {label}] total_internal={} Cr (ext={}) ===",
+        internal_sum / 1000,
+        w.ledger.cumulative_external_flow.raw() / 1000
+    );
+    for (k, v) in &buckets {
+        eprintln!("  {k:<32} {:>8} Cr ({v} mCr)", v / 1000);
+    }
+    top_firms.sort_by(|a, b| b.0.cmp(&a.0));
+    top_houses.sort_by(|a, b| b.0.cmp(&a.0));
+    top_local.sort_by(|a, b| b.0.cmp(&a.0));
+    top_npc.sort_by(|a, b| b.0.cmp(&a.0));
+    if !top_firms.is_empty() {
+        let s: Vec<String> = top_firms
+            .iter()
+            .take(8)
+            .map(|(v, n)| format!("{n}={}", v / 1000))
+            .collect();
+        eprintln!("  top_firms: {}", s.join(", "));
+    }
+    if !top_houses.is_empty() {
+        let s: Vec<String> = top_houses
+            .iter()
+            .take(8)
+            .map(|(v, n)| format!("{n}={}", v / 1000))
+            .collect();
+        eprintln!("  top_houses: {}", s.join(", "));
+    }
+    if !top_local.is_empty() {
+        let s: Vec<String> = top_local
+            .iter()
+            .take(8)
+            .map(|(v, n)| format!("{n}={}", v / 1000))
+            .collect();
+        eprintln!("  top_local_admin: {}", s.join(", "));
+    }
+    if !top_npc.is_empty() {
+        let s: Vec<String> = top_npc
+            .iter()
+            .take(8)
+            .map(|(v, n)| format!("{n}={}", v / 1000))
+            .collect();
+        eprintln!("  top_npc: {}", s.join(", "));
+    }
+}
+
 fn main() {
     let months = 120;
     // Optional stress only. Move excess supplier working cash to residents
     // once at inception, keeping the previous month's labour and inputs.
     let tight = std::env::args().any(|s| s == "--tight");
     let batch = tight || std::env::args().any(|s| s == "--batch");
+    let audit = std::env::args().any(|s| s == "--audit");
     println!("seed,war,year,signed,big_signed,big_value,big_completed,big_defaulted,ships_delivered,treasury,year_tax,colonies,freighters,from_player,capacity,free,carrier_cash,company_delivered,unsold,money,defeated,year_low,full_months,months_on_order,company_cash,distress,households,big_to_player,all_to_player,loan_count,issued_milli,repaid_milli,interest_milli,principal_milli,overdue_milli,defaults,npc_batches,npc_spend_milli,npc_physical_deliveries,player_batches,player_spend_milli,alloy_scale_milli,tech_scale_milli,initial_deliveries,initial_defaults,batch");
     for seed in ["freight-a", "freight-b", "freight-c"] {
         let spec = GalaxySpec {
@@ -95,6 +253,9 @@ fn main() {
                 None
             };
             let mut seen = std::collections::BTreeSet::new();
+            if audit {
+                dump_ledger_audit(&w, seed, war, "Y0", id, other);
+            }
             let mut prev = (0, 0, 0);
             let mut annual = (0, 0, 0i64, 0i64);
             let mut low = i64::MAX;
@@ -245,6 +406,9 @@ fn main() {
                 waiting = 0;
                 prev = now;
                 annual = (0, 0, 0, 0);
+                if audit && matches!(day / 360, 1 | 5 | 10) {
+                    dump_ledger_audit(&w, seed, war, &format!("Y{}", day / 360), id, other);
+                }
             }
         }
     }
