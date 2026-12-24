@@ -3588,6 +3588,7 @@ pub enum SeatCommand {
     },
     RefitShipInteriorFitOut {
         ship_id: String,
+        #[serde(with = "u8_str_key_map")]
         cell_fitouts: BTreeMap<u8, crate::v2::ship_blocks::FitOutKind>,
     },
 
@@ -4602,6 +4603,37 @@ impl WorldV2 {
     #[inline]
     pub fn pitch_book_mut(&mut self) -> &mut super::ship_pitch::PitchBook {
         &mut self.contracts.pitch_book
+    }
+}
+
+// --- [lego-ship-architect] String-keyed u8 map serde for internally-tagged SeatCommand ---
+pub mod u8_str_key_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S, V>(map: &BTreeMap<u8, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let str_map: BTreeMap<String, &V> = map.iter().map(|(k, v)| (k.to_string(), v)).collect();
+        str_map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<u8, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let str_map = BTreeMap::<String, V>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in str_map {
+            let idx = k.trim().parse::<u8>().map_err(|e| {
+                serde::de::Error::custom(format!("invalid u8 cell index '{k}': {e}"))
+            })?;
+            out.insert(idx, v);
+        }
+        Ok(out)
     }
 }
 

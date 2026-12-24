@@ -317,9 +317,20 @@ fn parse_typed_arg(raw: &str, field_ty: Option<&str>) -> Value {
                     .collect(),
             );
         }
-        if ty.starts_with("object") {
+        if ty.starts_with("object") || ty.starts_with("map<") {
             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                 return v;
+            }
+            if ty.starts_with("map<") && trimmed.contains(':') {
+                let mut m = Map::new();
+                for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some((mk, mv)) = entry.split_once(':') {
+                        m.insert(mk.trim().to_string(), Value::String(mv.trim().to_string()));
+                    }
+                }
+                if !m.is_empty() {
+                    return Value::Object(m);
+                }
             }
         }
         if ty.starts_with("i32")

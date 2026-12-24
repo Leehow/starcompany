@@ -773,6 +773,8 @@ pub fn compute_slipway_economics_comparison(
             specs,
             built_count: 1,
             created_day: 0,
+            block_layout: None,
+            block_eval: None,
         }
     };
 
@@ -1894,6 +1896,9 @@ fn approve_and_fund_prototype(
                     stage_index: 1,
                     bom_cost_paid: fab_outlay,
                     system_id: hq_sys,
+                    frozen_blueprint: Some(proposal.frozen_blueprint.clone()),
+                    settlement_mode: crate::v2::types::SettlementMode::LegacyPrepaid,
+                    milestone_schedule: None,
                 });
             }
             jid
@@ -2893,6 +2898,8 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                     status: DeliveryLotStatus::Queued,
                 }],
                 status: ProcurementStatus::Active,
+                settlement_mode: crate::v2::types::SettlementMode::LegacyPrepaid,
+                milestone_schedule: None,
             },
         );
         total_budget_committed += series_price;

@@ -588,7 +588,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
             </div>
           </div>
 
-          <!-- Two-Layer Toggle (`HullShell` vs `FitOut`) + Multi-Cell Span Selector -->
+          <!-- Two-Layer Toggle (HullShell vs FitOut) + Multi-Cell Span Selector -->
           <div style="padding:9px 11px;border-radius:8px;background:rgba(15,23,42,0.75);border:1px solid rgba(56,189,248,0.28);margin-bottom:10px">
             <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
               <div class="v2-seg">
@@ -827,7 +827,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
         </div>
       </div>
 
-      <!-- In-Port Fast Layer-2 Interior Fit-Out Refit Dock (`RefitShipInteriorFitOut`) -->
+      <!-- In-Port Fast Layer-2 Interior Fit-Out Refit Dock (RefitShipInteriorFitOut) -->
       <div class="v2-card" data-morph-key="lego-port-refit">
         <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
           <div class="v2-card-title" style="margin:0">

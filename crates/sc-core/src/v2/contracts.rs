@@ -3554,6 +3554,8 @@ mod tests {
             specs: orig_specs,
             built_count: 0,
             created_day: w.clock.day,
+            block_layout: None,
+            block_eval: None,
         };
         w.corps.get_mut(&cid).unwrap().blueprints.insert(bp_id.clone(), bp.clone());
 
@@ -3691,6 +3693,8 @@ mod tests {
                 specs: cap_specs,
                 built_count: 0,
                 created_day: w.clock.day,
+                block_layout: None,
+                block_eval: None,
             },
         );
 
