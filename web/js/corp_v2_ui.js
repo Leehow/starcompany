@@ -218,6 +218,48 @@ function bpMeetsTender(bp, t) {
   return arm >= minArm && fire >= minFire && dv >= minDv && (maxCrew === 0 || crew <= maxCrew);
 }
 
+const DEMO_AUDIENCES = {
+  lord: '本国领主', houses: '本国贵族（定向展示）', foreign: '通航贸易伙伴', all: '国内及通航伙伴',
+};
+
+function renderShowcase(ctx, bp) {
+  const id = escapeHtml(bp.id);
+  const fiscal = ctx.raw?.fiscal || {};
+  const card = toList(fiscal.demos).find(d => d.blueprint_id === bp.id);
+  const ready = fiscal.demo_trials?.[bp.id];
+  const preview = fiscal.demo_quotes?.[bp.id];
+  const status = bp.prototype_tested ? '完成试航' : ready == null ? '设计方案'
+    : ready > ctx.day ? `第 ${num(ready)} 日完成验证` : '技术验证完成';
+  return `
+    <details class="v2-fold" data-morph-key="demo-${id}">
+      <summary><span>样舰展示 · ${status}</span><span class="v2-pill">${card ? '已发布' : '未发布'}</span></summary>
+      <div class="v2-fold-body">
+        <div class="v2-muted">验证舰按市价购料，仅用于展示，不可服役或交付。正式订单仍需投标。</div>
+        ${!bp.prototype_tested && ready == null ? `
+          <form data-form-demonstrator="${id}">
+            <div class="v2-muted">${preview ? fmt(preview.cost,3) + ' Cr · ' + num(preview.days) + ' 日' : '无法试制'} ${escapeHtml(preview?.blocked || '')}</div>
+            <button type="submit" class="v2-btn v2-btn-sm" ${!preview || preview.blocked ? 'disabled' : ''}>采购试制物料并建造验证舰</button>
+          </form>` : ''}
+        ${card ? `<div>${escapeHtml(DEMO_AUDIENCES[card.audience] || card.audience)}${card.house_recipients?.length ? " · " + card.house_recipients.length + " 个家族" : ""} · ${fmt(card.price,3)} Cr · ${num(card.lead_days)} 日 · 可往返 ${num(card.round_trip_hops)} 跳 · 每跳 ${num(card.days_per_hop)} 日</div>` : ''}
+        <form class="v2-col" data-form-showcase="${id}" style="gap:6px">
+          <label>展示对象
+            <select class="v2-input" name="audience">
+              ${Object.entries(DEMO_AUDIENCES).map(([k,v]) => `<option value="${k}" ${card?.audience === k ? 'selected' : ''}>${v}</option>`).join('')}
+            </select>
+          </label>
+          <div class="v2-row" style="flex-wrap:wrap">
+            <label>参考价 Cr <input class="v2-input" name="price" type="number" min="0.001" step="0.001" value="${card ? num(card.price) : ''}" style="width:94px" required></label>
+            <label>交期（日） <input class="v2-input" name="lead_days" type="number" min="1" max="3600" value="${card ? num(card.lead_days) : ''}" style="width:72px" required></label>
+          </div>
+          <div class="v2-row">
+            <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">${card ? '更新展示' : '发布展示'}</button>
+            ${card ? '<button type="submit" class="v2-btn v2-btn-sm" value="withdraw" formnovalidate>撤回展示</button>' : ''}
+          </div>
+        </form>
+      </div>
+    </details>`;
+}
+
 function normalizeCorpView(view) {
   const galaxy = view?.galaxy || {};
   const systemsMap = toMap(galaxy.systems || view?.systems, 'id');
@@ -1689,6 +1731,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   已建 <b>${num(bp.built_count)}</b> 艘 · ${scale === 'small' ? (bp.prototype_tested ? `量产熟练度 <b class="v2-good">${fmtBp(bp.maturity_bp)}</b>` : '<b class="v2-warn">待首舰试航</b>') : '<b class="v2-purple">一舰一型·每艘独立基因</b>'}
                 </div>
 
+                ${renderShowcase(ctx, bp)}
                 ${isCloning ? `
                   <form class="v2-col" style="gap:6px;padding:7px;border-radius:6px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35)" data-form-clone-bp="${escapeHtml(bp.id)}">
                     <input class="v2-input v2-mono" name="new_name" value="${escapeHtml(cloneDraftName || `${bp.name} Block ${nextBlk}`)}" required>
@@ -2879,6 +2922,21 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     ev.preventDefault();
     const form = ev.target;
     const fd = new FormData(form);
+
+    if (form.dataset.formDemonstrator) {
+      sendCmd?.({ type: 'build_demonstrator', blueprint_id: form.dataset.formDemonstrator });
+      return;
+    }
+    if (form.dataset.formShowcase) {
+      const withdraw = ev.submitter?.value === 'withdraw';
+      sendCmd?.({
+        type: 'showcase_blueprint', blueprint_id: form.dataset.formShowcase,
+        audience: withdraw ? 'withdraw' : String(fd.get('audience')),
+        price: withdraw ? 0 : Number(fd.get('price')),
+        lead_days: withdraw ? 0 : Number(fd.get('lead_days')),
+      });
+      return;
+    }
 
     if (form.dataset.formWorkshopLine) {
       const wsId = form.dataset.formWorkshopLine;

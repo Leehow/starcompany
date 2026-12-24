@@ -1096,7 +1096,8 @@ pub fn blueprint_maturity_profile(
         return (0, 10_800, 0);
     }
     if hull_class.yard_scale() != YardScale::Small {
-        return (0, 10_000, 150);
+        let maturity=series_index.min(10)*1000;
+        return (maturity, 10_000, maturity*450/10000);
     }
     let n = series_index.min(10);
     let mat_bp = (n * 1_000).min(10_000);
@@ -1105,22 +1106,7 @@ pub fn blueprint_maturity_profile(
     (mat_bp, labor_mult_bp, rel_bonus_bp)
 }
 
-/// Re-anchored local HQ planet workforce staffing ratio (`4500..=10000 bp`) across 3 Scaled Yards + 7 Workshops (M7).
-/// Day-0 total staff need: `2*85 + 1*140 + 7*28 = 506` persons (matching legacy `520` persons with zero shock!).
-pub fn compute_corp_workforce_efficiency_bp(world: &WorldV2, corp: &CorpState) -> u32 {
-    let Some(pol) = world.polities.get(&corp.host_polity_id) else {
-        return 10_000;
-    };
-    let hq_planet_id = world
-        .galaxy
-        .systems
-        .get(&corp.hq_system_id)
-        .and_then(|s| s.planet_ids.first())
-        .unwrap_or(&pol.capital_planet_id);
-    let Some(pool) = pol.pop_pools.get(hq_planet_id) else {
-        return 10_000;
-    };
-
+pub fn staff_need(corp:&CorpState)->i64 {
     let yard_staff: i64 = if corp.assembly_yards.is_empty() {
         (corp.shipyard_bays.max(1) as i64) * 105
     } else {
@@ -1141,16 +1127,36 @@ pub fn compute_corp_workforce_efficiency_bp(world: &WorldV2, corp: &CorpState) -
             }
         })
         .sum();
-    let corp_staff_need = (yard_staff + workshop_staff).max(120);
+    (yard_staff + workshop_staff).max(120)
+}
 
+/// Re-anchored local HQ planet workforce staffing ratio (`0..=10000 bp`) across 3 Scaled Yards + 7 Workshops (M7).
+/// Day-0 total staff need: `2*85 + 1*140 + 7*28 = 506` persons (matching legacy `520` persons with zero shock!).
+pub fn compute_corp_workforce_efficiency_bp(world: &WorldV2, corp: &CorpState) -> u32 {
+    let Some(pol) = world.polities.get(&corp.host_polity_id) else {
+        return 10_000;
+    };
+    let hq_planet_id = world
+        .galaxy
+        .systems
+        .get(&corp.hq_system_id)
+        .and_then(|s| s.planet_ids.first())
+        .unwrap_or(&pol.capital_planet_id);
+    let Some(pool) = pol.pop_pools.get(hq_planet_id) else {
+        return 10_000;
+    };
+
+    let corp_staff_need = staff_need(corp);
     let survival_floor = (pool.total_persons() * 2_500) / 10_000;
-    let avail_industrial = (pool.civilian_persons - survival_floor).max(120);
+    let available = (pool.civilian_persons - survival_floor).max(0);
+    let combined: i64 = world.corps.values().filter(|c| c.host_polity_id==corp.host_polity_id && c.hq_system_id==corp.hq_system_id).map(staff_need).sum();
+    let avail_industrial = (available as i128 * corp_staff_need as i128 / combined.max(corp_staff_need) as i128) as i64;
 
     if avail_industrial >= corp_staff_need {
         10_000
     } else {
         (((avail_industrial as i128 * 10_000) / (corp_staff_need.max(1) as i128))
-            .clamp(4_500, 10_000)) as u32
+            .clamp(0, 10_000)) as u32
     }
 }
 
@@ -1766,7 +1772,7 @@ pub fn quote_ship_build_jit(
     let series_index = bp.built_count.saturating_add(queued_same_bp);
     let is_prototype_trial = !bp.prototype_tested && series_index == 0;
     let (_mat_bp, series_learning_bp_i64, _rel_bonus) =
-        blueprint_maturity_profile(bp.hull_class, bp.prototype_tested, series_index);
+        blueprint_maturity_profile(bp.hull_class, bp.prototype_tested, bp.built_count);
 
     // Evaluate every mounted component against its dedicated 1:1 Component Workshop!
     let mut adjusted_bom = bp.specs.material_bom.clone();
@@ -1818,7 +1824,7 @@ pub fn quote_ship_build_jit(
 
         // Small-hull series learning also trims non-raw surcharge up to -10%!
         let series_surcharge_mult_bp: i64 = if scale == YardScale::Small {
-            10_000 - ((series_index.min(10) as i64) * 100)
+            10_000 - ((bp.built_count.min(10) as i64) * 100)
         } else {
             10_000
         };

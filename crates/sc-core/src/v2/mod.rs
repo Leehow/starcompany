@@ -9,6 +9,8 @@
 
 pub mod ai;
 pub mod banking;
+pub mod catalog;
+pub mod mobilization;
 pub mod contracts;
 pub mod corp_industry;
 pub mod corp_logistics;

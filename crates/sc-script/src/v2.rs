@@ -298,6 +298,11 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
     .clamp(0, 30_000) as i32;
 
     Ok(V2RulesConfig {
+        procurement_horizon_days: read_opt_i64(tbl,"procurement_horizon_days",def.procurement_horizon_days as i64)?.clamp(1,3600) as u32,
+        merchant_capacity: read_opt_i64(tbl, "merchant_capacity", def.merchant_capacity)?.clamp(0,1000000),
+        yard_pay_share_bp: read_opt_i64(tbl, "yard_pay_share_bp", def.yard_pay_share_bp)?.clamp(0,10000),
+        bond_months: read_opt_i64(tbl, "bond_months", def.bond_months as i64)?.clamp(1,360) as u32,
+        bond_coupon_bp: read_opt_i64(tbl, "bond_coupon_bp", def.bond_coupon_bp)?.clamp(0,1000),
         poll_tax_rates_bp,
         poll_tax_happiness_bp,
         tariff_import_bp,

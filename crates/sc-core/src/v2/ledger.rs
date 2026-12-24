@@ -54,6 +54,12 @@ pub struct Ledger {
     #[serde(default)]
     pub exchange: super::exchange::Book,
     #[serde(default)]
+    pub demos: BTreeMap<String,super::catalog::Demo>,
+    #[serde(default)]
+    pub demo_trials: BTreeMap<String,u64>,
+    #[serde(default)]
+    pub mobilization: BTreeMap<String, super::mobilization::Book>,
+    #[serde(default)]
     pub banks: BTreeMap<String, super::banking::Bank>,
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub balances: BTreeMap<AccountId, Milli>,

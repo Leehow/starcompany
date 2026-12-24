@@ -785,22 +785,21 @@ pub fn system_hop_distance(
     from_sys: &str,
     to_sys: &str,
 ) -> Option<u32> {
-    if from_sys == to_sys {
-        return Some(0);
-    }
-    let from_node = world.galaxy.systems.get(from_sys)?;
-    let to_node = world.galaxy.systems.get(to_sys)?;
-    if from_node.blockaded_days > 0 || to_node.blockaded_days > 0 {
-        return None;
-    }
+    if from_sys == to_sys { return Some(0); }
+    let enemies=super::military::hostile_fleet_systems_for(world,polity_id);
+    let passable=|id:&str| world.galaxy.systems.get(id).is_some_and(|s|{
+        s.blockaded_days==0 && s.occupied_by.is_none() && !enemies.contains(id)
+        && s.owner_polity.as_deref().is_none_or(|owner| owner==polity_id ||
+          (!super::military::polities_at_war(world,polity_id,owner) &&
+           world.polities.get(polity_id).is_some_and(|p|matches!(p.diplomacy.get(owner),Some(super::types::DiplomaticState::TradePact)))))
+    });
+    if !passable(from_sys) || !passable(to_sys) {return None;}
     let mut visited = BTreeSet::new();
     let mut q = VecDeque::new();
     visited.insert(from_sys.to_string());
     q.push_back((from_sys.to_string(), 0u32));
     while let Some((cur, d)) = q.pop_front() {
-        if d >= 10 {
-            continue;
-        }
+
         let Some(sn) = world.galaxy.systems.get(&cur) else {
             continue;
         };
@@ -811,14 +810,7 @@ pub fn system_hop_distance(
             if visited.contains(nb) {
                 continue;
             }
-            let Some(ns) = world.galaxy.systems.get(nb) else {
-                continue;
-            };
-            // Transit allowed through own, neutral, or non-hostile unblocked systems
-            let hostile = ns.owner_polity.as_deref().is_some_and(|own| {
-                own != polity_id && crate::v2::military::polities_at_war(world, polity_id, own)
-            });
-            if !hostile && ns.blockaded_days == 0 {
+            if passable(nb) {
                 visited.insert(nb.clone());
                 q.push_back((nb.clone(), d + 1));
             }
@@ -886,6 +878,7 @@ pub struct FillSummary {
 
 #[derive(Debug, Clone)]
 struct SellerCandidate {
+    round_trip: u64,
     planet_id: String,
     sector: FirmSector,
     firm_id: String,
@@ -986,6 +979,7 @@ pub fn execute_domestic_fill(
             continue;
         }
         candidates.push(SellerCandidate {
+            round_trip: hops as u64 * 8,
             planet_id: pid,
             sector,
             firm_id: firm.id.clone(),
@@ -1014,6 +1008,9 @@ pub fn execute_domestic_fill(
             return Ok(Milli::ZERO);
         }
         let afford_qty = milli_div_floor(*rem_budget, cand.delivered_price);
+        if cand.round_trip > 0 {
+            cand.avail = cand.avail.min(super::mobilization::free(world,polity_id));
+        }
         let fill_qty = want_qty.min(cand.avail).min(afford_qty);
         if fill_qty.raw() <= 0 {
             return Ok(Milli::ZERO);
@@ -1053,6 +1050,7 @@ pub fn execute_domestic_fill(
         }
 
         // Deduct real finished inventory & record realized sales, revenue, COGS on selling firm
+        super::mobilization::reserve(world,polity_id,fill_qty,cand.round_trip);
         cand.avail -= fill_qty;
         *rem_budget -= total_cost;
         total_qty += fill_qty;
@@ -1214,7 +1212,8 @@ pub fn execute_domestic_fill(
             .polities
             .get(polity_id)
             .map(|p| p.capital_system_id.clone())
-            .unwrap_or(dest_sys);
+            .unwrap_or_else(||dest_sys.clone());
+        let route = system_hop_distance(world,polity_id,&cap_sys,&dest_sys);
         let mkt_owner = OwnerId::Market(polity_id.to_string());
         let mkt_loc = LocationId::System(cap_sys);
         let item = ItemKey::resource(res);
@@ -1222,7 +1221,11 @@ pub fn execute_domestic_fill(
         if stock.raw() > 0 {
             let p_dom = vic3_economy::domestic_price(world, polity_id, res);
             let afford = milli_div_floor(rem_budget, p_dom);
-            let take = rem_qty.min(stock).min(afford);
+            let take = match route {
+                None => Milli::ZERO,
+                Some(0) => rem_qty.min(stock).min(afford),
+                Some(_) => rem_qty.min(stock).min(afford).min(super::mobilization::free(world,polity_id)),
+            };
             if take.raw() > 0 {
                 let cost = milli_mul_ceil(take, p_dom).min(rem_budget);
                 let pool_acc = AccountId::DomesticCorpPool(polity_id.to_string());
@@ -1238,6 +1241,7 @@ pub fn execute_domestic_fill(
                 world
                     .assets
                     .remove_stock(&mkt_owner, &mkt_loc, &item, None, take)?;
+                super::mobilization::reserve(world,polity_id,take,route.unwrap_or(0) as u64*8);
                 total_qty += take;
                 total_spent += cost;
             }
@@ -1401,11 +1405,9 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             continue;
         };
 
-        let reserved_bp = if owner_polity == world.player_polity_id {
-            world.charter.reserved_labor_bp as i64
-        } else {
-            1_500
-        };
+        let yard_jobs:i64 = world.corps.values().filter(|c|c.host_polity_id==owner_polity &&
+            world.galaxy.systems.get(&c.hq_system_id).and_then(|s|s.planet_ids.first())==Some(pid))
+            .map(super::corp_industry::staff_need).sum();
         let civ_persons = world
             .polities
             .get(&owner_polity)
@@ -1413,7 +1415,10 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             .map(|pool| pool.civilian_persons)
             .unwrap_or(pl_snap.population * PERSONS_PER_POP);
         // Strictly REAL civilian labor ceiling (ZERO fabricated workers — closes M6!)
-        let l_avail = ((civ_persons as i128 * (10_000 - reserved_bp) as i128) / 10_000).max(0) as i64;
+        let protected = world.polities.get(&owner_polity).and_then(|p|p.pop_pools.get(pid))
+            .map_or(0, |pool|pool.total_persons()/4);
+        let yard_hires=yard_jobs.min((civ_persons-protected).max(0));
+        let l_avail = (civ_persons-yard_hires).max(0);
         planet_labor_avail.insert(pid.clone(), l_avail);
 
         // Compute demand-matched & margin-gated target labor `L_plan` across all 8 single-sector firms
@@ -1557,7 +1562,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             6_500
         };
         let rho_bp = if l_avail > 0 {
-            ((total_l_star as i128 * 10_000) / (l_avail as i128)).clamp(4_000, 22_000) as i64
+            (((total_l_star+yard_jobs) as i128 * 10_000) / (civ_persons.max(1) as i128)).clamp(4_000, 22_000) as i64
         } else {
             22_000
         };
@@ -1642,6 +1647,8 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     format!("firm_wage:{fid}"),
                     None,
                 )?;
+                let withheld = super::mobilization::withhold(world, &owner_polity, wage_bill)?;
+                p_wages -= withheld;
             }
             p_wages += wage_bill;
 

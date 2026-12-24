@@ -3,6 +3,11 @@
 -- 所有数值均为确定性整数（bp = 万分比，10000 = 100%；milli = 千分比，1000 = 1.0）。
 
 return {
+  procurement_horizon_days = 360, -- 舰队采购比较期，含建造及往返时间
+  merchant_capacity = 120, -- 初始民间商船队单航次总载量，0 表示无基础运力
+  yard_pay_share_bp = 6500, -- 船坞与车间开支中工资占比
+  bond_months = 24, -- 发行时锁定期限与月息
+  bond_coupon_bp = 100,
   -- ==================== Victoria 3 分层税制 ====================
   -- 人头/土地税 5 档税率（VeryLow / Low / Medium / High / VeryHigh）
   poll_tax_rates_bp = { 600, 1000, 1500, 2200, 3000 },

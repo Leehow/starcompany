@@ -2152,6 +2152,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
   function renderTreasuryTab(ctx) {
     const fiscal = ctx.fiscal || {};
     const tariffs = ctx.tariffsByRes || {};
+    const mob = fiscal.mobilization || {};
     const bondIssued = num(fiscal.war_bonds_issued ?? ctx.myPolity?.war_bonds_issued, 0);
     const bondCap = num(fiscal.war_bond_cap ?? ctx.myPolity?.war_bond_cap, 10000);
     const bondPct = bondCap > 0 ? Math.min(100, Math.round((bondIssued / bondCap) * 100)) : 0;
@@ -2164,6 +2165,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     });
 
     const revStreams = [
+      { icon: '🧾', name: '工资代扣税', val: num(mob.last_tax, 0), color: '#81d8bf' },
       { icon: '🏙', name: '城市消费税月入', val: num(fiscal.last_city_consumption_tax, 0), color: '#34d399' },
       { icon: '🏭', name: '8类行业公司税月入', val: num(fiscal.last_domestic_corp_tax, 0), color: '#edcb83' },
       { icon: '🚀', name: '国家垄断公司税分成', val: num(fiscal.last_player_corp_tax, 0), color: '#38bdf8' },
@@ -2362,6 +2364,19 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           </summary>
           <div class="v2-fold-body">
             <div class="v2-between" style="flex-wrap:wrap;gap:10px">
+              <div class="v2-card" style="flex-basis:100%" data-morph-key="household-finance">
+                <div class="v2-row"><strong>商业航运</strong> 可用舱位 ${fmt(mob.freight_free,2)} / ${fmt(mob.freight_capacity,2)} · 最近返航日 ${mob.freight_return_day ?? '—'}</div>
+                <div class="v2-muted">跨星系交易占用往返舱位。航道封锁时自动寻找可通行的替代路线，无路可走则停止交易。</div>
+                <form class="v2-row" data-form-payroll style="flex-wrap:wrap">
+                  <label>工资税（基点） <input class="v2-input" type="number" min="0" max="10000" step="1" required name="tax_bp" value="${mob.tax_bp ?? 0}" style="width:90px"></label>
+                  <label>每月发售上限 <input class="v2-input" type="number" min="0" step="0.001" required name="monthly_offer" value="${mob.monthly_offer ?? 0}" style="width:100px"></label>
+                  <button class="v2-btn v2-btn-sm" type="submit">更新代扣与发债计划</button>
+                </form>
+                <div>月息 ${mob.coupon_bp} 基点 · 期限 ${mob.term} 个月 · 当前可认购 ${fmt(mob.available,2)} Cr</div>
+                <div>上月代扣 ${fmt(mob.last_tax,2)} · 自动认购 ${fmt(mob.last_subscription,2)} · 还本付息 ${fmt(mob.debt_service,2)} · 逾期 ${fmt(mob.overdue,2)} Cr</div>
+                <div>最近到期月份编号 ${mob.next_due_month ?? '—'} · 本金 ${fmt(mob.next_principal,2)} Cr</div>
+                <div class="v2-muted">100 基点为 1%。计划设为零可关闭。居民按物价变化与可动用储蓄认购，逾期时暂停发行。</div>
+              </div>
               <form class="v2-row" data-form-war-bond>
                 <span class="v2-muted" style="font-size:12px">已发 ${fmt(bondIssued)}/${fmt(bondCap)}</span>
                 <input class="v2-input v2-mono" name="amount" type="number" value="1500" min="100" step="any" style="width:88px">
@@ -2684,6 +2699,23 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           </div>
         ` : ''}
 
+        <details class="v2-fold" data-fold-key="charter_showcase" ${openFoldKeys.has('charter_showcase') ? 'open' : ''}>
+          <summary><strong>造船公司展示厅 · ${toList(ctx.fiscal?.demos).length} 款</strong><span class="v2-fold-chevron"></span></summary>
+          <div class="v2-fold-body">
+            <p class="v2-muted">展示资料供发标参考。技术验证舰只做演示，量产交期与价格以正式合同为准。</p>
+            <div class="v2-grid-3">
+              ${toList(ctx.fiscal?.demos).map(d => `
+                <div class="v2-card" data-morph-key="demo-${escapeHtml(d.blueprint_id)}">
+                  <strong>${escapeHtml(d.name)}</strong> · ${escapeHtml(HULL_META[d.hull]?.label || d.hull)}
+                  <div>${escapeHtml(d.company)} · ${d.tested ? '已试航' : d.demonstrated ? '技术验证完成' : '设计方案'}</div>
+                  <div class="v2-pill">参考价 ${fmt(d.price,3)} Cr · 交期 ${num(d.lead_days)} 日</div>
+                  <div>可往返 ${num(d.round_trip_hops)} 跳 · 每跳 ${num(d.days_per_hop)} 日</div>
+                  <div>火力 ${fmt(num(d.firepower_milli)/1000,1)} · 装甲 ${fmt(num(d.armor_milli)/1000,1)} · 舰员 ${num(d.crew)}</div>
+                  <div>可靠性 ${fmtBp(d.reliability_bp)} · 量产成熟度 ${fmtBp(d.maturity_bp)}</div>
+                </div>`).join('')}
+            </div>
+          </div>
+        </details>
         <!-- Center Visual Warship Procurement Picker -->
         <form class="v2-choice-deck" data-form-rfq>
           <div class="v2-choice-section-title"><span>⚓ 皇家海军定制招标 · 选定舰级</span></div>
@@ -3647,6 +3679,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     if (form.matches('[data-form-subsidize-corp]')) {
       sendCmd?.({ type: 'subsidize_player_corp', amount: Math.max(50, num(fd.get('amount'), 300)) });
+      return;
+    }
+    if (form.matches('[data-form-payroll]')) {
+      sendCmd?.({ type: 'set_payroll_plan', tax_bp: Number(fd.get('tax_bp')), monthly_offer: Number(fd.get('monthly_offer')) });
       return;
     }
     if (form.matches('[data-form-war-bond]')) {

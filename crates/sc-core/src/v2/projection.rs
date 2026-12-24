@@ -553,6 +553,12 @@ pub struct ViewExternalFlow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewFiscal {
     #[serde(default)]
+    pub demos:Vec<super::catalog::Demo>,
+    #[serde(default)]
+    pub demo_quotes:BTreeMap<String,super::catalog::DemoQuote>,
+    #[serde(default)]
+    pub demo_trials:BTreeMap<String,u64>,
+    #[serde(default)]
     pub exchange: Option<super::exchange::Hall>,
     #[serde(default)]
     pub bank: Option<super::banking::BankView>,
@@ -567,6 +573,8 @@ pub struct ViewFiscal {
     pub treasury: Option<Milli>,
     pub households_balance: Option<Milli>,
     pub domestic_corp_pool_balance: Option<Milli>,
+    #[serde(default)]
+    pub mobilization: Option<super::mobilization::Report>,
     pub war_bonds_issued: Option<Milli>,
     pub war_bond_cap: Option<Milli>,
     pub rd_monthly_subsidy: Option<Milli>,
@@ -2495,6 +2503,17 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .unwrap_or_default();
 
     let fiscal = ViewFiscal {
+        demos:world.ledger.demos.values().filter(|d|is_system||
+            (is_lord && d.visible(world,viewer_polity_id))||
+            (is_corp && world.corps.get(viewer_corp_id).is_some_and(|c|c.blueprints.contains_key(&d.blueprint_id)))).cloned()
+            .map(|mut d|{if is_lord { d.house_recipients.clear(); } d}).collect(),
+        demo_quotes:if is_corp {
+            world.corps.get(viewer_corp_id).into_iter().flat_map(|c|c.blueprints.keys())
+                .filter_map(|id|super::catalog::preview(world,viewer_corp_id,id).map(|q|(id.clone(),q))).collect()
+        }else{BTreeMap::new()},
+        demo_trials:world.ledger.demo_trials.iter().filter(|(id,_)|is_system||
+            (is_corp && world.corps.get(viewer_corp_id).is_some_and(|c|c.blueprints.contains_key(*id))))
+            .map(|(k,v)|(k.clone(),*v)).collect(),
         exchange: super::exchange::view(world,seat),
         bank: super::banking::view(world,seat),
         poll_tax_tier: host_polity
@@ -2538,6 +2557,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         } else {
             None
         },
+        mobilization: can_see_lord_private.then(|| super::mobilization::report(world,viewer_polity_id)),
         war_bonds_issued: if can_see_lord_private {
             host_polity.map(|p| p.war_bonds_issued)
         } else {
@@ -3573,7 +3593,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .contracts
         .tenders
         .values()
-        .filter(|t| is_system || t.buyer_polity == viewer_polity_id)
+        .filter(|t| is_system || t.buyer_polity == viewer_polity_id ||
+            (is_corp && world.ledger.demos.values().any(|d|d.home==viewer_polity_id && d.hull==t.spec.hull_class && d.visible(world,&t.buyer_polity))))
         .map(|t| ViewRfqTender {
             id: t.id.clone(),
             buyer_polity: t.buyer_polity.clone(),

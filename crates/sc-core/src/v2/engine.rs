@@ -1055,39 +1055,25 @@ fn dispatch_command_inner(
         (Seat::Lord { polity_id }, SeatCommand::SetDiplomacy { target_polity, action }) => {
             military::set_diplomacy(world, polity_id, target_polity, action)
         }
+        (Seat::Lord { polity_id }, SeatCommand::SetPayrollPlan { tax_bp, monthly_offer }) => {
+            if *tax_bp > 10000 || monthly_offer.raw() < 0 || !world.polities.contains_key(polity_id) {
+                return Err(CoreError::InvalidAction("工资税率或发售额无效".into()));
+            }
+            let b = world.ledger.mobilization.entry(polity_id.clone()).or_default();
+            b.tax_bp = *tax_bp;
+            b.monthly_offer = *monthly_offer;
+            Ok("工资代扣与每月国债发售计划已更新".into())
+        }
         (Seat::Lord { polity_id }, SeatCommand::IssueWarBond { amount }) => {
-            super::banking::guard_bond(world,&AccountId::Polity(polity_id.clone()))?;
-            if amount.raw() <= 0 {
-                return Err(CoreError::InvalidAction("战争债券发行额必须为正".into()));
-            }
-            let pol = world
-                .polities
-                .get(polity_id)
-                .ok_or_else(|| CoreError::InvalidAction("未知政权".into()))?;
-            let room = pol.war_bond_cap - pol.war_bonds_issued;
-            if amount.raw() > room.raw() {
-                return Err(CoreError::InvalidAction(format!(
-                    "超过战争债券上限（剩余额度 {:.1}）",
-                    room.to_f64()
-                )));
-            }
-            if *amount > super::banking::surplus(world,polity_id) {
-                return Err(CoreError::InvalidAction("居民生活费以外的资金不足".into()));
-            }
-            world.ledger.transfer(
-                AccountId::Households(polity_id.clone()),
-                AccountId::Polity(polity_id.clone()),
-                *amount,
-                "issue_war_bond",
-                None,
-            )?;
-            if let Some(p) = world.polities.get_mut(polity_id) {
-                p.war_bonds_issued += *amount;
-            }
-            Ok(format!("发行战争债券 {:.1} 信用入国库", amount.to_f64()))
+            super::mobilization::issue(world, polity_id, *amount)?;
+            Ok(format!("居民认购战争债券 {:.1} 信用", amount.to_f64()))
         }
 
         // =================== Corp Commands ===================
+        (Seat::Corp {corp_id},SeatCommand::BuildDemonstrator{blueprint_id}) =>
+            super::catalog::build(world,corp_id,blueprint_id),
+        (Seat::Corp {corp_id},SeatCommand::ShowcaseBlueprint{blueprint_id,audience,price,lead_days}) =>
+            super::catalog::publish(world,corp_id,blueprint_id,audience,*price,*lead_days),
         (
             Seat::Corp { corp_id },
             SeatCommand::SaveBlueprint {
@@ -1811,6 +1797,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(corp_science::step_science_bench_tests_day(world));
     notes.extend(corp_industry::step_corp_industry_day(world)?);
     notes.extend(corp_logistics::step_corp_logistics_day(world)?);
+    super::catalog::refresh(world);
 
     // 2. NPC shipyard contract deliveries
     notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
@@ -2893,6 +2880,21 @@ mod tests {
         world.ledger.verify_invariants().unwrap();
     }
 
+    // Multi-hull tests buy from a stocked local exchange, not a corporate warehouse.
+    fn stock_yard_test_market(world: &mut WorldV2) {
+        let id = world.player_polity_id.clone();
+        let cap = world.polities[&id].capital_system_id.clone();
+        for &(res, _) in vic3_economy::CORE_RESOURCES {
+            world.assets.add_stock(
+                OwnerId::Market(id.clone()),
+                LocationId::System(cap.clone()),
+                ItemKey::resource(res),
+                None,
+                Milli::from_int(1_000),
+            ).unwrap();
+        }
+    }
+
     #[test]
     fn corporate_fleets_convoy_blockade_mining_house_deal_overhaul_and_bonds() {
         use crate::v2::types::{
@@ -2916,6 +2918,7 @@ mod tests {
             V2RulesConfig::default(),
         )
         .unwrap();
+        stock_yard_test_market(&mut world);
 
         let lord = Seat::Lord {
             polity_id: world.player_polity_id.clone(),
@@ -4062,6 +4065,25 @@ mod tests {
             V2RulesConfig::default(),
         )
         .unwrap();
+        stock_yard_test_market(&mut world);
+
+        // A tariff can only stale an import quote if the partner is reachable and
+        // the original offer actually beats the domestic landed price.
+        let home = world.player_polity_id.clone();
+        let partner = world.polities.keys().find(|id| **id != home).unwrap().clone();
+        for (a, b) in [(&home, &partner), (&partner, &home)] {
+            world.polities.get_mut(a).unwrap().diplomacy.insert(b.clone(), DiplomaticState::TradePact);
+            let from = world.polities[a].capital_system_id.clone();
+            let to = world.polities[b].capital_system_id.clone();
+            let neighbors = &mut world.galaxy.systems.get_mut(&from).unwrap().neighbors;
+            if !neighbors.contains(&to) {
+                neighbors.push(to);
+            }
+        }
+        world.rules_cfg.merchant_capacity = 1_000;
+        let domestic = vic3_economy::domestic_price(&world, &home, "alloys");
+        world.markets.domestic.get_mut(&partner).unwrap().prices
+            .insert("alloys".into(), domestic.mul_bp_floor(9_000));
 
         let lord = Seat::Lord {
             polity_id: world.player_polity_id.clone(),
@@ -4241,6 +4263,7 @@ mod tests {
             V2RulesConfig::default(),
         )
         .unwrap();
+        stock_yard_test_market(&mut world);
         let corp = Seat::Corp {
             corp_id: world.player_corp_id.clone(),
         };

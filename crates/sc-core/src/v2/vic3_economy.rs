@@ -181,6 +181,11 @@ pub fn tariff_bp_for_policy(cfg: &V2RulesConfig, policy: TariffPolicy, is_import
 /// Return deterministic sorted list of civilizations that currently have an active
 /// mutual Open-Market treaty (`DiplomaticState::TradePact`) with `polity_id`.
 /// Empty at game start (`2200.01.01`) — interstellar trade stays locked until First Contact + Treaty!
+pub fn trade_hops(w:&WorldV2, home:&str, partner:&str)->Option<u32>{
+    let from=&w.polities.get(home)?.capital_system_id;
+    let to=&w.polities.get(partner)?.capital_system_id;
+    super::corporate_market::system_hop_distance(w,home,from,to).map(|h|h.max(1))
+}
 pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
     let Some(pol) = world.polities.get(polity_id) else {
         return Vec::new();
@@ -190,6 +195,7 @@ pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
         .filter_map(|(other, state)| {
             if matches!(state, DiplomaticState::TradePact)
                 && world.polities.get(other).is_some_and(|p| !p.defeated)
+                && trade_hops(world,polity_id,other).is_some()
             {
                 Some(other.clone())
             } else {
@@ -202,19 +208,15 @@ pub fn open_market_partners(world: &WorldV2, polity_id: &str) -> Vec<String> {
 /// Compute pure-integer interstellar shipping cost per unit for `polity_id`
 /// (discounted -15%/lv by Capital `OrbitalTradeHub` civic infrastructure).
 fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
+    let hops = open_market_partners(world,polity_id).iter()
+        .filter_map(|id|trade_hops(world,polity_id,id)).min().unwrap_or(2);
+    route_cost(world,polity_id,hops)
+}
+fn route_cost(world:&WorldV2, polity_id:&str, hops:u32)->Milli {
     let per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(0);
     let Some(polity) = world.polities.get(polity_id) else {
         return Milli(per_hop * 2);
     };
-    let cap_blockaded = world
-        .galaxy
-        .systems
-        .get(&polity.capital_system_id)
-        .map(|s| s.blockaded_days > 0 || s.occupied_by.is_some())
-        .unwrap_or(false);
-    if cap_blockaded {
-        return Milli(per_hop * 4);
-    }
     let hub_lv = world
         .galaxy
         .planets
@@ -227,11 +229,7 @@ fn intl_shipping_cost(world: &WorldV2, polity_id: &str) -> Milli {
         })
         .unwrap_or(0);
     let discount_bp = (10_000 - hub_lv * 1_500).clamp(5_500, 10_000);
-    let hops = if !open_market_partners(world, polity_id).is_empty() {
-        1
-    } else {
-        2
-    };
+    let hops=hops as i64;
     Milli(per_hop * hops).mul_bp(discount_bp)
 }
 
@@ -270,7 +268,7 @@ pub fn partner_import_quote(
         .map(|t| t.import_bp)
         .unwrap_or(world.rules_cfg.tariff_import_bp[1]);
     let tariff_signed = p_partner.mul_bp(import_bp as i64);
-    let shipping = intl_shipping_cost(world, host_pid);
+    let shipping = route_cost(world, host_pid, trade_hops(world,host_pid,partner_pid).unwrap_or(2));
     let total = (p_partner + tariff_signed + shipping).max(Milli(100));
     (total, tariff_signed, shipping)
 }
@@ -290,7 +288,7 @@ pub fn partner_export_quote(
         .map(|t| t.export_bp)
         .unwrap_or(world.rules_cfg.tariff_export_bp[1]);
     let tariff_signed = p_partner.mul_bp(export_bp as i64);
-    let shipping = intl_shipping_cost(world, host_pid);
+    let shipping = route_cost(world, host_pid, trade_hops(world,host_pid,partner_pid).unwrap_or(2));
     let net = (p_partner - tariff_signed - shipping).max(Milli(100));
     (net, tariff_signed, shipping)
 }
@@ -769,10 +767,11 @@ pub fn jit_quote_material_line_with_budget(
         .cloned()
         .unwrap_or_default();
     // B4 / A3: Hard import embargo is ABSOLUTELY non-bypassable even under Aggressive smuggling!
-    let intl_embargoed = tariff_cfg.import_embargo;
+    let disconnected = open_market_partners(world,&host_pid).is_empty();
+    let intl_embargoed = tariff_cfg.import_embargo || disconnected;
 
-    let p_intl = international_price(world, res);
-    let (_raw_landed, raw_tariff_unit, ship_unit) = effective_import_quote(world, &host_pid, res);
+    let (landed, raw_tariff_unit, ship_unit) = effective_import_quote(world, &host_pid, res);
+    let p_intl = (landed - ship_unit - raw_tariff_unit).max(Milli(1));
     let smug_keep_bp: i64 = match smug_lvl {
         SmugglingLevel::None => 10_000,
         SmugglingLevel::Discreet => 6_000,
@@ -817,7 +816,7 @@ pub fn jit_quote_material_line_with_budget(
             tariff_or_subsidy_total: Milli::ZERO,
             subtotal: intl_total,
             embargo_blocked: true,
-            note: format!("帝国海关已对{}实施硬进口禁运（不可绕过）", resource_zh(res)),
+            note: if disconnected && !tariff_cfg.import_embargo { "无可通航的贸易伙伴".into() } else {format!("帝国海关已对{}实施硬进口禁运（不可绕过）", resource_zh(res))},
         };
     }
 
@@ -918,7 +917,8 @@ pub fn jit_quote_materials_batch(
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?
         .host_polity_id
         .clone();
-    let mut remaining_subsidy_budget = world.ledger.balance(&AccountId::Polity(host_pid));
+    let mut space=super::mobilization::free(world,&host_pid);
+    let mut remaining_subsidy_budget = world.ledger.balance(&AccountId::Polity(host_pid.clone()));
     let mut lines = Vec::new();
     let mut total_cash_due = Milli::ZERO;
     let mut net_tariff_total = Milli::ZERO;
@@ -926,7 +926,7 @@ pub fn jit_quote_materials_batch(
         if need.raw() <= 0 {
             continue;
         }
-        let line = jit_quote_material_line_with_budget(
+        let mut line = jit_quote_material_line_with_budget(
             world,
             corp_id,
             res,
@@ -935,6 +935,11 @@ pub fn jit_quote_materials_batch(
             lien_contract_id,
             &mut remaining_subsidy_budget,
         );
+        let mut next=space;
+        match super::mobilization::plan(world,&host_pid,&world.corps[corp_id].hq_system_id,&line,&mut next){
+            Ok(_)=>space=next,
+            Err(note)=>{line.channel="blocked".into();line.note=note;}
+        }
         total_cash_due += line.subtotal;
         net_tariff_total += line.tariff_or_subsidy_total;
         lines.push(line);
@@ -981,6 +986,11 @@ pub fn jit_procure_materials(
         }
     }
 
+    let mut space=super::mobilization::free(world,&host_pid);
+    let mut manifests=BTreeMap::new();
+    for l in &lines {
+        manifests.insert(l.resource_id.clone(),super::mobilization::plan(world,&host_pid,&hq_sys,l,&mut space).map_err(CoreError::InvalidAction)?);
+    }
     // 2. Pre-validate exact HQ concession/lien stock deductions BEFORE touching Ledger (B2)
     let owner = OwnerId::Corp(corp_id.to_string());
     let hq_loc = LocationId::System(hq_sys.clone());
@@ -1016,7 +1026,6 @@ pub fn jit_procure_materials(
 
     // 3. Pre-validate cash + optional residual Advance escrow balance
     let corp_acc = AccountId::Corp(corp_id.to_string());
-    let hh_acc = AccountId::Households(host_pid.clone());
     let pol_acc = AccountId::Polity(host_pid.clone());
     let esc_adv_acc = escrow_contract_id.map(|cid| AccountId::Escrow {
         contract_id: cid.to_string(),
@@ -1047,37 +1056,19 @@ pub fn jit_procure_materials(
             continue;
         }
         if line.channel == "domestic" {
-            let mut rem = line.subtotal;
-            if let Some(ref eacc) = esc_adv_acc {
-                let from_esc = rem.min(esc_remaining);
-                if from_esc.raw() > 0 {
-                    postings.push(Posting {
-                        from: eacc.clone(),
-                        to: hh_acc.clone(),
-                        amount: from_esc,
-                        reason: format!(
-                            "{reason_prefix}·征用托管直采 {} x{}",
-                            line.resource_id,
-                            fmt_milli(line.order_qty)
-                        ),
-                        external_kind: None,
-                    });
-                    esc_remaining -= from_esc;
-                    rem -= from_esc;
+            let loads=&manifests[&line.resource_id];
+            let mut allocated=Milli::ZERO;
+            for (i,load) in loads.iter().enumerate(){
+                let value=if i+1==loads.len(){line.subtotal-allocated}else{
+                    Milli((line.subtotal.raw() as i128*load.qty.raw() as i128/line.order_qty.raw() as i128) as i64)
+                };
+                allocated+=value;
+                let escrow=esc_remaining.min(value);
+                esc_remaining-=escrow;
+                for (from,amount) in [(esc_adv_acc.as_ref().unwrap_or(&corp_acc),escrow),(&corp_acc,value-escrow)]{
+                    if amount.raw()>0 {postings.push(Posting{from:from.clone(),to:load.seller.clone(),amount,
+                        reason:format!("{reason_prefix}·国内即时订货 {}",line.resource_id),external_kind:None});}
                 }
-            }
-            if rem.raw() > 0 {
-                postings.push(Posting {
-                    from: corp_acc.clone(),
-                    to: hh_acc.clone(),
-                    amount: rem,
-                    reason: format!(
-                        "{reason_prefix}·国内即时订货 {} x{}",
-                        line.resource_id,
-                        fmt_milli(line.order_qty)
-                    ),
-                    external_kind: None,
-                });
             }
             total_paid += line.subtotal;
         } else if line.channel == "international" {
@@ -1177,18 +1168,28 @@ pub fn jit_procure_materials(
                     *dm.monthly_demand.entry(line.resource_id.clone()).or_insert(Milli::ZERO) +=
                         line.order_qty;
                 }
-                // Consume domestic listed market spot stock first; any elastic overflow settles via domestic civilian supplier pool (Households).
-                let mkt_have = world.assets.total_owner_stock(&mkt_owner, &line.resource_id);
-                let take_m = mkt_have.min(line.order_qty);
-                if take_m.raw() > 0 {
-                    let _ = world.assets.consume_any_location(
-                        &mkt_owner,
-                        &LocationId::System(cap_sys.clone()),
-                        &ItemKey::resource(&line.resource_id),
-                        take_m,
-                    );
+                let loads=&manifests[&line.resource_id];
+                let mut allocated=Milli::ZERO;
+                for (i,load) in loads.iter().enumerate(){
+                    super::mobilization::reserve(world,&host_pid,load.qty,load.days);
+                    let value=if i+1==loads.len(){line.subtotal-allocated}else{
+                        Milli((line.subtotal.raw() as i128*load.qty.raw() as i128/line.order_qty.raw() as i128) as i64)
+                    };
+                    allocated+=value;
+                    if let Some(pid)=&load.planet {
+                        let sec=super::corporate_market::sector_for_commodity(&line.resource_id).unwrap();
+                        let f=world.galaxy.planets.get_mut(pid).unwrap().dev.firms.get_mut(&sec).unwrap();
+                        *f.output_inventory.get_mut(&line.resource_id).unwrap()-=load.qty;
+                        f.last_sales_volume+=load.qty;
+                        f.last_revenue+=value;
+                        f.last_input_cost+=mul_milli(load.qty,f.inventory_unit_cost.get(&line.resource_id).copied().unwrap_or_default());
+                        f.cash=world.ledger.balance(&load.seller);
+                    } else {
+                        world.assets.remove_stock(&mkt_owner,&LocationId::System(cap_sys.clone()),&ItemKey::resource(&line.resource_id),None,load.qty)?;
+                    }
                 }
             } else if line.channel == "international" {
+                for load in &manifests[&line.resource_id]{super::mobilization::reserve(world,&host_pid,load.qty,load.days);}
                 *world
                     .markets
                     .international
@@ -1413,6 +1414,8 @@ pub fn execute_corp_market_trade(
             .cloned()
             .unwrap()
     };
+    let hops = trade_hops(world,&host_pid,&partner_pid).ok_or_else(||CoreError::InvalidAction("跨国航道中断".into()))?;
+    if qty > super::mobilization::free(world,&host_pid) {return Err(CoreError::InvalidAction("国际运输舱位不足".into()));}
     let partner_name = world
         .polities
         .get(&partner_pid)
@@ -1535,6 +1538,7 @@ pub fn execute_corp_market_trade(
                 polity.last_monthly_expense += Milli(-net_tariff_polity.raw());
             }
         }
+        super::mobilization::reserve(world,&host_pid,qty,hops as u64*8);
         Ok(format!(
             "从「{partner_name}」星际进口「{}」{} 单位：货款+运费 {}，关税/补贴 {}，净支出 {}",
             resource_zh(res),
@@ -1646,6 +1650,7 @@ pub fn execute_corp_market_trade(
                 polity.last_monthly_expense += Milli(-net_tariff_polity.raw());
             }
         }
+        super::mobilization::reserve(world,&host_pid,qty,hops as u64*8);
         Ok(format!(
             "向「{partner_name}」星际出口「{}」{} 单位：毛外汇 {}，关税/退税 {}，净入账 {}",
             resource_zh(res),
@@ -1829,7 +1834,22 @@ pub fn settle_planetary_routing_and_production(
     // Phase 2 (Deterministic Sequential Commit): apply reserve deductions, AssetRegistry & Ledger transfers.
     let logs = Vec::new();
     for plan in plans {
-        for dp in plan.deposits {
+        for mut dp in plan.deposits {
+            let id=&plan.polity_id;
+            let source=&world.galaxy.planets[&plan.planet_id].system_id.clone();
+            let domestic=super::corporate_market::system_hop_distance(world,id,source,&plan.cap_sys_id);
+            let depot=super::corporate_market::system_hop_distance(world,id,source,&plan.depot_system_id);
+            let foreign=open_market_partners(world,id).iter().filter_map(|p|trade_hops(world,id,p)).min();
+            for (q,route) in [(&mut dp.q_dom,domestic),(&mut dp.q_store,depot),
+                (&mut dp.q_intl,domestic.zip(foreign).map(|(a,b)|a+b))] {
+                match route {
+                    None=> *q=Milli::ZERO,
+                    Some(0)=>(),
+                    Some(h)=>{*q=(*q).min(super::mobilization::free(world,id));
+                        super::mobilization::reserve(world,id,*q,h as u64*8);}
+                }
+            }
+            dp.q=dp.q_dom+dp.q_store+dp.q_intl;
             if let Some(dep) = world.galaxy.deposits.get_mut(&dp.deposit_id) {
                 dep.remaining_reserve = (dep.remaining_reserve - dp.q).max(Milli::ZERO);
             }
@@ -2272,6 +2292,12 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             )?;
         }
         let wage_shortfall = total_wages_due - wages_paid;
+        let payroll = plant.mul_bp_floor(world.rules_cfg.yard_pay_share_bp)
+            + (base_opex - plant) + (monthly_fixed_opex - base_opex);
+        let book = world.ledger.mobilization.entry(host_pid.clone()).or_default();
+        let taxable = payroll + book.unpaid.remove(cid).unwrap_or_default().min(prev_wages_payable);
+        if taxable > wages_paid { book.unpaid.insert(cid.clone(), taxable - wages_paid); }
+        super::mobilization::withhold(world, &host_pid, taxable.min(wages_paid))?;
 
         // 5b. Compute 24-month capex depreciation & effective tax rate (respecting tax_bp_at_award for state contracts)
         let mut award_tax_sum: i128 = 0;
@@ -2412,40 +2438,12 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         }
     }
 
-    // 6. War bond monthly interest service (1%/month Polity -> External) & shared defeat conditions.
+    // 6. Service household-held debt before new subscriptions.
     for pid in &polity_ids {
-        let (bonds_issued, cap_sys_id) = {
-            let Some(p) = world.polities.get_mut(pid) else {
-                continue;
-            };
-            let computed_cap = Milli(p.last_monthly_tax_revenue.raw().saturating_mul(12))
-                .max(Milli::from_int(5_000));
-            p.war_bond_cap = computed_cap;
-            (p.war_bonds_issued, p.capital_system_id.clone())
-        };
-
+        let Some(p) = world.polities.get_mut(pid) else { continue };
+        let cap_sys_id = p.capital_system_id.clone();
         let pol_acc = AccountId::Polity(pid.clone());
-        let mut bond_default = false;
-        if bonds_issued.raw() > 0 {
-            let interest_due = bonds_issued.mul_bp(100).max(Milli(1)); // 1%/month = 100 bp
-            let treas = world.ledger.balance(&pol_acc);
-            let paid = interest_due.min(treas);
-            if paid.raw() > 0 {
-                world.ledger.transfer(
-                    pol_acc.clone(),
-                    AccountId::Households(pid.clone()),
-                    paid,
-                    "战争债券月度利息偿付(1%)",
-                    None,
-                )?;
-                if let Some(p) = world.polities.get_mut(pid) {
-                    p.last_monthly_expense += paid;
-                }
-            }
-            if paid.raw() < interest_due.raw() {
-                bond_default = true;
-            }
-        }
+        let bond_default = super::mobilization::close_month(world, pid)?;
 
         let cap_occupied = world
             .galaxy

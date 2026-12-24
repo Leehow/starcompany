@@ -2547,6 +2547,8 @@ pub struct WorkshopLineState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogisticsConvoyV2 {
+    #[serde(default)]
+    pub reserved_until: u64,
     pub id: String,
     pub ship_id: Option<ShipId>,
     pub from_system_id: SystemId,
@@ -2729,7 +2731,13 @@ pub struct CorpState {
 
 /// Parameters loaded from `scripts/rules/v2_rules.lua` (hot-reloadable without recompiling Rust!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct V2RulesConfig {
+    pub procurement_horizon_days:u32,
+    pub merchant_capacity: i64,
+    pub yard_pay_share_bp: i64,
+    pub bond_months: u32,
+    pub bond_coupon_bp: i64,
     pub poll_tax_rates_bp: [u16; 5],
     pub poll_tax_happiness_bp: [i32; 5],
     pub tariff_import_bp: [i32; 3], // Encourage, Balanced, Protect
@@ -2771,6 +2779,11 @@ fn default_over_domain_admin_mult() -> i32 {
 impl Default for V2RulesConfig {
     fn default() -> Self {
         Self {
+            procurement_horizon_days: 360,
+            merchant_capacity: 120,
+            yard_pay_share_bp: 6500,
+            bond_months: 24,
+            bond_coupon_bp: 100,
             poll_tax_rates_bp: [600, 1000, 1500, 2200, 3000],
             poll_tax_happiness_bp: [800, 300, 0, -600, -1400],
             tariff_import_bp: [-1000, 1000, 3000],
@@ -2967,9 +2980,12 @@ pub enum SeatCommand {
     MoveFleet { fleet_id: FleetId, destination: SystemId },
     SetFleetDoctrine { fleet_id: FleetId, doctrine: FleetDoctrine, retreat_threshold_bp: u32 },
     SetDiplomacy { target_polity: PolityId, action: String }, // declare_war | offer_peace | trade_pact
+    SetPayrollPlan { tax_bp: u16, monthly_offer: Milli },
     IssueWarBond { amount: Milli },
 
     // --- Corp R&D, Blueprints, Manufacturing, Bidding, Trade, Kickbacks ---
+    BuildDemonstrator { blueprint_id:String },
+    ShowcaseBlueprint { blueprint_id:String, audience:String, price:Milli, lead_days:u32 },
     SaveBlueprint {
         name: String,
         hull_class: HullClass,
@@ -3232,9 +3248,12 @@ impl SeatCommand {
             | SeatCommand::MoveFleet { .. }
             | SeatCommand::SetFleetDoctrine { .. }
             | SeatCommand::SetDiplomacy { .. }
+            | SeatCommand::SetPayrollPlan { .. }
             | SeatCommand::IssueWarBond { .. } => matches!(seat, Seat::Lord { .. }),
 
-            SeatCommand::SaveBlueprint { .. }
+            SeatCommand::BuildDemonstrator { .. }
+            | SeatCommand::ShowcaseBlueprint { .. }
+            | SeatCommand::SaveBlueprint { .. }
             | SeatCommand::SubmitRfqQuote { .. }
             | SeatCommand::StartShipBuild { .. }
             | SeatCommand::CancelShipBuild { .. }
@@ -3330,7 +3349,10 @@ impl SeatCommand {
             SeatCommand::MoveFleet { .. } => "move_fleet",
             SeatCommand::SetFleetDoctrine { .. } => "set_fleet_doctrine",
             SeatCommand::SetDiplomacy { .. } => "set_diplomacy",
+            SeatCommand::SetPayrollPlan { .. } => "set_payroll_plan",
             SeatCommand::IssueWarBond { .. } => "issue_war_bond",
+            SeatCommand::BuildDemonstrator { .. } => "build_demonstrator",
+            SeatCommand::ShowcaseBlueprint { .. } => "showcase_blueprint",
             SeatCommand::SaveBlueprint { .. } => "save_blueprint",
             SeatCommand::SubmitRfqQuote { .. } => "submit_rfq_quote",
             SeatCommand::StartShipBuild { .. } => "start_ship_build",
@@ -3598,6 +3620,9 @@ impl SeatCommand {
             c("set_corp_tax_rate", "lord", "fiscal", "按宪章上限微调垄断公司所得税率",
               vec![f("new_tax_bp", "u16(500..5000)", true, "税率基点")],
               r#"{"type":"set_corp_tax_rate","new_tax_bp":2200}"#),
+            c("set_payroll_plan", "lord", "fiscal", "工资代扣和每月居民债券发售上限，均可设零",
+              vec![f("tax_bp","u16(0..10000)",true,"工资税基点"), f("monthly_offer","number",true,"每月发售上限")],
+              r#"{"type":"set_payroll_plan","tax_bp":500,"monthly_offer":100}"#),
             c("issue_war_bond", "lord", "fiscal", "发行帝国战争债券筹集国库现金",
               vec![f("amount", "number", true, "发债金额")],
               r#"{"type":"issue_war_bond","amount":1000}"#),
@@ -3678,6 +3703,11 @@ impl SeatCommand {
               r#"{"type":"update_lord_tutorial","active":false,"skipped":true,"mark_court_visited":false,"claim_reward":false}"#),
 
             // --- Corp: Blueprints, Shipyard, Factory, Market, Concessions & R&D ---
+            c("build_demonstrator","corp","blueprints","制造非服役技术验证舰",
+              vec![f("blueprint_id","string",true,"型号")],r#"{"type":"build_demonstrator","blueprint_id":"bp_1"}"#),
+            c("showcase_blueprint","corp","blueprints","发布或撤回展示；不构成订单",
+              vec![f("blueprint_id","string",true,"型号"),f("audience","string",true,"lord / houses / foreign / all / withdraw"),f("price","number",true,"参考单价"),f("lead_days","u32",true,"预计交期")],
+              r#"{"type":"showcase_blueprint","blueprint_id":"bp_1","audience":"lord","price":1200,"lead_days":90}"#),
             c("save_blueprint", "corp", "blueprints", "设计并定型新舰船蓝图（支持槽位级硬物理总装或分级配槽）",
               vec![
                   f("name", "string", true, "蓝图名称"),
@@ -4204,7 +4234,10 @@ mod schema_tests {
                 target_polity: "empire_1".into(),
                 action: "trade_pact".into(),
             },
+            SeatCommand::SetPayrollPlan { tax_bp: 500, monthly_offer: Milli::from_int(100) },
             SeatCommand::IssueWarBond { amount: Milli::from_int(500) },
+            SeatCommand::BuildDemonstrator {blueprint_id:"bp_1".into()},
+            SeatCommand::ShowcaseBlueprint {blueprint_id:"bp_1".into(),audience:"lord".into(),price:Milli::from_int(1200),lead_days:90},
             SeatCommand::SaveBlueprint {
                 name: "Test".into(),
                 hull_class: HullClass::Corvette,

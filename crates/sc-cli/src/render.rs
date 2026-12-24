@@ -71,6 +71,22 @@ pub fn render_state(snap: &Value, section: &str) -> String {
         out.push_str(&format!("!!! GAME OVER: {reason}\n"));
     }
 
+    if matches!(section, "summary" | "contracts" | "charter" | "workshops" | "shipyard" | "blueprints" | "all") {
+        if let Some(cards) = view.pointer("/fiscal/demos").and_then(Value::as_array) {
+            for card in cards {
+                out.push_str(&format!("Showcase {card}\n"));
+            }
+            if role == "corp" {
+                if let Some(quotes)=view.pointer("/fiscal/demo_quotes") {
+                    out.push_str(&format!("Demonstrator quotes {quotes}\n"));
+                }
+                if let Some(trials) = view.pointer("/fiscal/demo_trials") {
+                    out.push_str(&format!("Demonstrators (blueprint → ready day) {trials}\n"));
+                }
+                out.push_str("build_demonstrator blueprint_id=<id> | showcase_blueprint blueprint_id=<id> audience=<lord|houses|foreign|all|withdraw> price=<credits> lead_days=<days>\n");
+            }
+        }
+    }
     match section {
         "summary" => render_summary(&mut out, view, role),
         "map" | "galaxy" | "systems" => render_map(&mut out, view),
@@ -130,6 +146,9 @@ fn collect_all_planets(view: &Value) -> Vec<&Value> {
 fn render_summary(out: &mut String, view: &Value, role: &str) {
     if let Some(h) = view.pointer("/fiscal/exchange") { out.push_str(&format!("Exchange {} shares, founder {} | {}\n",h["total"],h["control"],h["choices"])); out.push_str(&format!("Owners {} | Houses {} | Tax right {} | Land {}\n",h["positions"],h["families"],h["right"],h["districts"])); }
     if let Some(rows)=view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array){ for r in rows {out.push_str(&format!("Noble {} {} | planet {} | wealth {} | income {} | firms {}\n",r["name"],r["rank"],r["planet"],r["net_worth"],r["monthly_income"],r["firm_count"]));} }
+    if let Some(m) = view.pointer("/fiscal/mobilization").filter(|m|m.is_object()) {
+        out.push_str(&format!("Freight & household finance {m} | set_payroll_plan tax_bp={} monthly_offer={} | issue_war_bond amount=<credits>\n",m["tax_bp"],m["monthly_offer"]));
+    }
     if let Some(bank) = view.pointer("/fiscal/bank") { out.push_str(&format!("Bank {bank}\n")); }
     if let Some(pol) = find_player_polity(view) {
         let used = i(pol, "/direct_domain_used");

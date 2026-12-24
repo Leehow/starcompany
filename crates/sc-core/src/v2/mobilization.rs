@@ -1,0 +1,606 @@
+//! Monthly household funding and shared, rolling freight reservations.
+use super::{banking, types::*, vic3_economy::domestic_price};
+use crate::{hooks::CoreError, milli::Milli};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Book {
+    pub tax_bp: u16,
+    pub monthly_offer: Milli,
+    pub unpaid: BTreeMap<String, Milli>,
+    tax: Milli,
+    net: Milli,
+    last_tax: Milli,
+    bought: Milli,
+    paid: Milli,
+    unpaid_interest: Milli,
+    lots: Vec<Lot>,
+    basket: Milli,
+    inflation_bp: i64,
+    trips: BTreeMap<u64, Milli>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Lot {
+    due: u32,
+    principal: Milli,
+    bp: i64,
+}
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Report {
+    pub tax_bp: u16,
+    pub monthly_offer: Milli,
+    pub last_tax: Milli,
+    pub last_subscription: Milli,
+    pub debt_service: Milli,
+    pub overdue: Milli,
+    pub next_due_month: Option<u32>,
+    pub next_principal: Milli,
+    pub available: Milli,
+    pub coupon_bp: i64,
+    pub term: u32,
+    pub freight_capacity: Milli,
+    pub freight_free: Milli,
+    pub freight_return_day: Option<u64>,
+}
+
+fn limit(w: &WorldV2, id: &str) -> Milli {
+    let Some(p) = w.polities.get(id) else {
+        return Milli::ZERO;
+    };
+    let b = w.ledger.mobilization.get(id);
+    if banking::guard_bond(w, &AccountId::Polity(id.into())).is_err()
+        || b.is_some_and(|x| {
+            x.unpaid_interest.raw() > 0 || x.lots.iter().any(|l| l.due <= w.clock.month_index())
+        })
+    {
+        return Milli::ZERO;
+    }
+    let bp = w.rules_cfg.bond_coupon_bp;
+    let inflation = b.map_or(0, |x| x.inflation_bp);
+    // A single portfolio ceiling, not a fresh fraction of cash on each click.
+    let room = (p.war_bond_cap - p.war_bonds_issued).max(Milli::ZERO);
+    let cash = banking::surplus(w, id);
+    let weight =
+        ((bp - inflation).max(0) * 10000 / (bp.max(1) + (bp - inflation).max(0))).clamp(0, 10000);
+    let target = (cash + p.war_bonds_issued).mul_bp_floor(weight);
+    room.min(cash)
+        .min((target - p.war_bonds_issued).max(Milli::ZERO))
+}
+pub fn report(w: &WorldV2, id: &str) -> Report {
+    let blank = Book::default();
+    let b = w.ledger.mobilization.get(id).unwrap_or(&blank);
+    let due = b.lots.iter().map(|l| l.due).min();
+    let sum = |m: u32| {
+        b.lots
+            .iter()
+            .filter(|l| l.due <= m)
+            .fold(Milli::ZERO, |a, l| a + l.principal)
+    };
+    Report {
+        tax_bp: b.tax_bp,
+        monthly_offer: b.monthly_offer,
+        last_tax: b.last_tax,
+        last_subscription: b.bought,
+        debt_service: b.paid,
+        overdue: b.unpaid_interest + sum(w.clock.month_index()),
+        next_due_month: due,
+        next_principal: due.map_or(Milli::ZERO, sum),
+        available: limit(w, id),
+        coupon_bp: w.rules_cfg.bond_coupon_bp,
+        term: w.rules_cfg.bond_months,
+        freight_capacity: capacity(w, id),
+        freight_free: free(w, id),
+        freight_return_day: b.trips.keys().copied().find(|d| *d > w.clock.day),
+    }
+}
+fn migrate(w: &mut WorldV2, id: &str) {
+    let outstanding = w.polities[id].war_bonds_issued;
+    let b = w.ledger.mobilization.entry(id.into()).or_default();
+    if outstanding.raw() > 0 && b.lots.is_empty() {
+        b.lots.push(Lot {
+            due: w.clock.month_index() + w.rules_cfg.bond_months,
+            principal: outstanding,
+            bp: 100,
+        });
+    }
+}
+pub fn issue(w: &mut WorldV2, id: &str, amount: Milli) -> Result<(), CoreError> {
+    let max = limit(w, id);
+    if amount.raw() <= 0 || amount > max {
+        return Err(CoreError::InvalidAction(format!(
+            "居民可认购额度不足或金额无效（当前上限 {} 毫信用）",
+            max.raw()
+        )));
+    }
+    w.ledger.transfer(
+        AccountId::Households(id.into()),
+        AccountId::Polity(id.into()),
+        amount,
+        "issue_war_bond",
+        None,
+    )?;
+    migrate(w, id);
+    let book = w.ledger.mobilization.get_mut(id).unwrap();
+    let due = w.clock.month_index() + w.rules_cfg.bond_months;
+    let bp = w.rules_cfg.bond_coupon_bp;
+    if let Some(l) = book.lots.iter_mut().find(|l| l.due == due && l.bp == bp) {
+        l.principal += amount
+    } else {
+        book.lots.push(Lot {
+            due,
+            principal: amount,
+            bp,
+        });
+        book.lots.sort_by_key(|l| l.due);
+    }
+    w.polities.get_mut(id).unwrap().war_bonds_issued += amount;
+    Ok(())
+}
+pub fn withhold(w: &mut WorldV2, id: &str, gross: Milli) -> Result<Milli, CoreError> {
+    let b = w.ledger.mobilization.entry(id.into()).or_default();
+    let tax = gross.mul_bp_floor(b.tax_bp as i64);
+    if tax.raw() > 0 {
+        w.ledger.transfer(
+            AccountId::Households(id.into()),
+            AccountId::Polity(id.into()),
+            tax,
+            "工资代扣税",
+            None,
+        )?;
+    }
+    let b = w.ledger.mobilization.get_mut(id).unwrap();
+    b.tax += tax;
+    b.net += gross - tax;
+    Ok(tax)
+}
+pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
+    migrate(w, id);
+    let basket = domestic_price(w, id, "food") + domestic_price(w, id, "consumer_goods");
+    let a = AccountId::Polity(id.into());
+    let cash = w.ledger.balance(&a);
+    let b = w.ledger.mobilization.get_mut(id).unwrap();
+    b.inflation_bp = if b.basket.raw() > 0 {
+        (((basket - b.basket).raw() as i128 * 10000) / b.basket.raw() as i128).clamp(-10000, 10000)
+            as i64
+    } else {
+        0
+    };
+    b.basket = basket;
+    b.last_tax = std::mem::take(&mut b.tax);
+    let offer = b.monthly_offer.min(std::mem::take(&mut b.net));
+    let p = w.polities.get_mut(id).unwrap();
+    p.last_monthly_tax_revenue += b.last_tax;
+    p.war_bond_cap =
+        Milli(p.last_monthly_tax_revenue.raw().saturating_mul(12)).max(Milli::from_int(5000));
+    let interest = b
+        .lots
+        .iter()
+        .fold(b.unpaid_interest, |a, l| a + l.principal.mul_bp(l.bp));
+    let coupon = cash.min(interest);
+    b.unpaid_interest = interest - coupon;
+    let mut paid = coupon;
+    for l in &mut b.lots {
+        if l.due > w.clock.month_index() {
+            break;
+        }
+        let amt = l.principal.min(cash - paid);
+        l.principal -= amt;
+        paid += amt;
+        p.war_bonds_issued -= amt;
+    }
+    b.lots.retain(|l| l.principal.raw() > 0);
+    let default =
+        b.unpaid_interest.raw() > 0 || b.lots.iter().any(|l| l.due <= w.clock.month_index());
+    b.paid = paid;
+    p.last_monthly_expense += coupon;
+    if paid.raw() > 0 {
+        w.ledger.transfer(
+            a,
+            AccountId::Households(id.into()),
+            paid,
+            "战争债券还本付息",
+            None,
+        )?;
+    }
+    let buy = offer.min(limit(w, id));
+    if buy.raw() > 0 {
+        issue(w, id, buy)?;
+    }
+    w.ledger.mobilization.get_mut(id).unwrap().bought = buy;
+    Ok(default)
+}
+
+// Divisible freight slots. Quantity is committed until the round trip ends.
+// Private company vessels remain dedicated to explicit warehouse convoys.
+pub fn capacity(w: &WorldV2, id: &str) -> Milli {
+    w.assets.ships.values().filter(|s|matches!(&s.owner,OwnerId::Polity(p)|OwnerId::Market(p) if p==id)
+ &&s.fleet_id.is_none()&&s.hp_milli>0&&s.specs.hull_class==HullClass::Freighter
+ &&matches!(&s.location,LocationId::System(sys) if w.galaxy.systems.get(sys).is_some_and(|x|x.blockaded_days==0&&x.occupied_by.is_none())))
+ .fold(Milli::from_int(w.rules_cfg.merchant_capacity),|a,s|a+Milli(s.specs.cargo_cap_milli.max(0)))
+}
+pub fn free(w: &WorldV2, id: &str) -> Milli {
+    let cap = capacity(w, id);
+    w.ledger.mobilization.get(id).map_or(cap, |b| {
+        b.trips
+            .iter()
+            .filter(|(d, _)| **d > w.clock.day)
+            .fold(cap, |a, (_, q)| a - *q)
+            .max(Milli::ZERO)
+    })
+}
+pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
+    if qty.raw() <= 0 || days == 0 {
+        return;
+    }
+    let trips = &mut w.ledger.mobilization.entry(id.into()).or_default().trips;
+    trips.retain(|day, _| *day > w.clock.day);
+    *trips.entry(w.clock.day + days).or_default() += qty;
+}
+
+pub struct Load {
+    pub planet: Option<String>,
+    pub qty: Milli,
+    pub days: u64,
+    pub seller: AccountId,
+}
+// Plan the entire manifest without mutating inventories, cash or fleet reservations.
+pub fn plan(
+    w: &WorldV2,
+    id: &str,
+    hq: &str,
+    line: &MaterialQuoteLineV2,
+    space: &mut Milli,
+) -> Result<Vec<Load>, String> {
+    use super::{
+        corporate_market::{sector_for_commodity, system_hop_distance},
+        vic3_economy::*,
+    };
+    let mut left = line.order_qty;
+    if left.raw() <= 0 || line.channel == "blocked" {
+        return Ok(vec![]);
+    }
+    let cap = &w.polities[id].capital_system_id;
+    let res = &line.resource_id;
+    if line.channel == "international" {
+        let partner = open_market_partners(w, id)
+            .into_iter()
+            .min_by_key(|p| partner_import_quote(w, id, p, res).0)
+            .ok_or("国际航道中断")?;
+        let hops = trade_hops(w, id, &partner).ok_or("国际航道中断")?
+            + system_hop_distance(w, id, cap, hq).ok_or("国内转运航道中断")?;
+        if left > *space {
+            return Err("进口舱位不足，等待商船返航".into());
+        }
+        *space -= left;
+        return Ok(vec![Load {
+            planet: None,
+            qty: left,
+            days: hops as u64 * 8,
+            seller: AccountId::External,
+        }]);
+    }
+    let sector = sector_for_commodity(res).ok_or("未知原料")?;
+    let mut sources = vec![];
+    let stock = w.assets.stock(
+        &OwnerId::Market(id.into()),
+        &LocationId::System(cap.clone()),
+        &ItemKey::resource(res),
+        None,
+    );
+    if let Some(h) = system_hop_distance(w, id, cap, hq) {
+        sources.push((h, None, stock, AccountId::Households(id.into())))
+    }
+    for (pid, p) in &w.galaxy.planets {
+        if p.owner_polity.as_deref() != Some(id) || p.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let Some(f) = p.dev.firms.get(&sector) else {
+            continue;
+        };
+        let q = f.output_inventory.get(res).copied().unwrap_or_default();
+        if q.raw() <= 0 {
+            continue;
+        }
+        if let Some(h) = system_hop_distance(w, id, &p.system_id, hq) {
+            sources.push((
+                h,
+                Some(pid.clone()),
+                q,
+                AccountId::DomesticFirm(f.id.clone()),
+            ))
+        }
+    }
+    sources.sort_by_key(|s| s.0);
+    let mut manifest = Vec::new();
+    for (h, planet, have, seller) in sources {
+        let mut qty = have.min(left);
+        if h > 0 {
+            qty = qty.min(*space);
+            *space -= qty;
+        }
+        if qty.raw() > 0 {
+            manifest.push(Load {
+                planet,
+                qty,
+                days: h as u64 * 8,
+                seller,
+            });
+            left -= qty;
+        }
+        if left.raw() == 0 {
+            return Ok(manifest);
+        }
+    }
+    Err(format!(
+        "{}可达库存或舱位不足，缺 {} 毫单位",
+        resource_zh(res),
+        left.raw()
+    ))
+}
+
+pub fn extend_trip(w: &mut WorldV2, id: &str, qty: Milli, until: u64, delay: u64) {
+    let trips = &mut w.ledger.mobilization.entry(id.into()).or_default().trips;
+    if let Some(old) = trips.get_mut(&until) {
+        *old = (*old - qty).max(Milli::ZERO);
+    }
+    trips.retain(|_, v| v.raw() > 0);
+    *trips.entry(until.max(w.clock.day) + delay).or_default() += qty;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::vic3_economy::*;
+    fn world() -> WorldV2 {
+        crate::v2::engine::new_world_v2(
+            "mobilization".into(),
+            &GalaxySpec {
+                map_seed: "convoy".into(),
+                empire_count: 2,
+                ..Default::default()
+            },
+            "财政测试".into(),
+            "造船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn local_jit_needs_no_freight_even_when_every_slot_is_busy() {
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cap = w.polities[&id].capital_system_id.clone();
+        assert_eq!(w.corps[&cid].hq_system_id, cap);
+        let room = free(&w, &id);
+        assert!(room > Milli::ZERO);
+        reserve(&mut w, &id, room, 8);
+        let trips = w.ledger.mobilization[&id].trips.clone();
+        let stock = |w: &WorldV2| {
+            w.assets.stock(
+                &OwnerId::Market(id.clone()),
+                &LocationId::System(cap.clone()),
+                &ItemKey::resource("minerals"),
+                None,
+            )
+        };
+        let before = stock(&w);
+        let cash = w.ledger.balance(&AccountId::Corp(cid.clone()));
+        let qty = Milli::from_int(2);
+        let (paid, _, _) = jit_procure_materials(
+            &mut w,
+            &cid,
+            &BTreeMap::from([("minerals".into(), qty)]),
+            JitProcurementChannel::DomesticOnly,
+            None,
+            "本地供料",
+        )
+        .unwrap();
+        assert!(paid > Milli::ZERO);
+        assert_eq!(w.ledger.balance(&AccountId::Corp(cid)), cash - paid);
+        assert_eq!(stock(&w), before - qty);
+        assert_eq!(free(&w, &id), Milli::ZERO);
+        assert_eq!(w.ledger.mobilization[&id].trips, trips);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn third_party_haul_and_remote_jit_share_one_finite_manifest() {
+        use crate::v2::corp_logistics::dispatch_warehouse_haul;
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cap = w.polities[&id].capital_system_id.clone();
+        let dest = w
+            .galaxy
+            .systems
+            .values()
+            .find(|s| s.owner_polity.is_none())
+            .unwrap()
+            .id
+            .clone();
+        w.galaxy
+            .systems
+            .get_mut(&cap)
+            .unwrap()
+            .neighbors
+            .push(dest.clone());
+        w.galaxy
+            .systems
+            .get_mut(&dest)
+            .unwrap()
+            .neighbors
+            .push(cap.clone());
+        w.corps.get_mut(&cid).unwrap().hq_system_id = dest.clone();
+        w.rules_cfg.merchant_capacity = 2;
+        let initial = free(&w, &id);
+        assert!(initial >= Milli::from_int(2));
+        let remaining = Milli(1500);
+        let shipment = initial - remaining;
+        w.assets
+            .add_stock(
+                OwnerId::Corp(cid.clone()),
+                LocationId::System(cap.clone()),
+                ItemKey::resource("food"),
+                None,
+                shipment + Milli(1),
+            )
+            .unwrap();
+        dispatch_warehouse_haul(&mut w, &cid, &cap, &dest, "food", shipment).unwrap();
+        assert!(w.corps[&cid].convoys.last().unwrap().ship_id.is_none());
+        assert_eq!(free(&w, &id), remaining);
+
+        // Each line fits individually. The manifest as a whole is one milli-unit too large.
+        let order = |w: &mut WorldV2, minerals: Milli| {
+            jit_procure_materials(
+                w,
+                &cid,
+                &BTreeMap::from([
+                    ("energy".into(), Milli(1000)),
+                    ("minerals".into(), minerals),
+                ]),
+                JitProcurementChannel::DomesticOnly,
+                None,
+                "跨星系联合采购",
+            )
+        };
+        let balances = w.ledger.balances.clone();
+        let stocks = w.assets.stocks.clone();
+        let tx_count = w.ledger.tx_count;
+        let trips = w.ledger.mobilization[&id].trips.clone();
+        assert!(order(&mut w, Milli(501)).is_err());
+        assert_eq!(w.ledger.tx_count, tx_count);
+        assert_eq!(w.ledger.balances, balances);
+        assert_eq!(w.assets.stocks, stocks);
+        assert_eq!(w.ledger.mobilization[&id].trips, trips);
+        order(&mut w, Milli(500)).unwrap();
+        assert_eq!(free(&w, &id), Milli::ZERO);
+        let stocks = w.assets.stocks.clone();
+        let tx_count = w.ledger.tx_count;
+        assert!(dispatch_warehouse_haul(&mut w, &cid, &cap, &dest, "food", Milli(1)).is_err());
+        assert!(order(&mut w, Milli(1)).is_err());
+        assert_eq!(w.ledger.tx_count, tx_count);
+        assert_eq!(w.assets.stocks, stocks);
+        w.clock.day += 7;
+        assert_eq!(free(&w, &id), Milli::ZERO);
+        w.clock.day += 1;
+        assert_eq!(free(&w, &id), initial);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn interrupted_trade_and_detour() {
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let other = w.polities.keys().find(|p| **p != id).unwrap().clone();
+        let a = w.polities[&id].capital_system_id.clone();
+        let z = w.polities[&other].capital_system_id.clone();
+        let nodes = w
+            .galaxy
+            .systems
+            .keys()
+            .filter(|n| **n != a && **n != z)
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>();
+        let (b, c, d) = (&nodes[0], &nodes[1], &nodes[2]);
+        for (k, s) in &mut w.galaxy.systems {
+            s.neighbors.clear();
+            if nodes.contains(k) {
+                s.owner_polity = None;
+            }
+        }
+        for (src, dst) in [(&a, b), (b, &z), (&a, c), (c, d), (d, &z)] {
+            w.galaxy
+                .systems
+                .get_mut(src)
+                .unwrap()
+                .neighbors
+                .push(dst.clone());
+            w.galaxy
+                .systems
+                .get_mut(dst)
+                .unwrap()
+                .neighbors
+                .push(src.clone());
+        }
+        w.polities
+            .get_mut(&id)
+            .unwrap()
+            .diplomacy
+            .insert(other.clone(), DiplomaticState::TradePact);
+        let quote = |w: &WorldV2| partner_import_quote(w, &id, &other, "minerals").2;
+        let cost = quote(&w);
+        assert_eq!(trade_hops(&w, &id, &other), Some(2));
+        w.galaxy.systems.get_mut(b).unwrap().blockaded_days = 10;
+        assert_eq!(trade_hops(&w, &id, &other), Some(3));
+        assert!(quote(&w) > cost);
+        let cid = w
+            .corps
+            .values()
+            .find(|c| c.host_polity_id == id)
+            .unwrap()
+            .id
+            .clone();
+        let buy = |w: &mut WorldV2| {
+            jit_procure_materials(
+                w,
+                &cid,
+                &BTreeMap::from([("minerals".to_string(), Milli::from_int(1))]),
+                JitProcurementChannel::InternationalOnly,
+                None,
+                "航运测试",
+            )
+        };
+        let cap = free(&w, &id);
+        buy(&mut w).unwrap();
+        assert_eq!(free(&w, &id), cap - Milli::from_int(1));
+        w.galaxy.systems.get_mut(c).unwrap().blockaded_days = 10;
+        assert!(open_market_partners(&w, &id).is_empty());
+        let before = w.ledger.tx_count;
+        assert!(buy(&mut w).is_err());
+        assert_eq!(before, w.ledger.tx_count);
+        w.clock.day += 23;
+        assert!(free(&w, &id) < cap);
+        w.clock.day += 1;
+        assert_eq!(free(&w, &id), cap);
+        w.galaxy.systems.get_mut(b).unwrap().blockaded_days = 0;
+        buy(&mut w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+    #[test]
+    fn payroll_maturity_and_arrears() {
+        let mut w = world();
+        let id = w.player_polity_id.clone();
+        let h = AccountId::Households(id.clone());
+        let a = AccountId::Polity(id.clone());
+        let start = w.ledger.balance(&a);
+        w.rules_cfg.bond_months = 1;
+        let b = w.ledger.mobilization.entry(id.clone()).or_default();
+        b.tax_bp = 1000;
+        b.monthly_offer = Milli::from_int(100);
+        withhold(&mut w, &id, Milli::from_int(1000)).unwrap();
+        close_month(&mut w, &id).unwrap();
+        assert_eq!(w.ledger.balance(&a), start + Milli::from_int(200));
+        let cash = w.ledger.balance(&a);
+        w.ledger
+            .transfer(a.clone(), h.clone(), cash, "财政压力", None)
+            .unwrap();
+        w.clock.day += 30;
+        assert!(close_month(&mut w, &id).unwrap());
+        assert_eq!(report(&w, &id).overdue, Milli::from_int(101));
+        assert!(issue(&mut w, &id, Milli::from_int(1)).is_err());
+        w.ledger
+            .transfer(h, a.clone(), Milli::from_int(102), "税收入库", None)
+            .unwrap();
+        w.clock.day += 30;
+        assert!(!close_month(&mut w, &id).unwrap());
+        assert_eq!(w.polities[&id].war_bonds_issued, Milli::ZERO);
+        assert_eq!(w.ledger.balance(&a), Milli::ZERO);
+        w.ledger.verify_invariants().unwrap();
+    }
+}

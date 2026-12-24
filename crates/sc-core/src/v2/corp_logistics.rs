@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
-use crate::v2::military::{find_system_route, hop_travel_days, is_warship};
+use crate::v2::military::{hop_travel_days, is_warship};
 use crate::v2::types::{
     AccountId, BranchFacilityKind, BranchFacilityV2, ColonizationStage, ConcessionStatus,
     CorpDoctrine, HouseDealOffer, HouseStance, HullClass, ItemKey, LocationId, LogisticsConvoyV2,
@@ -75,12 +75,12 @@ pub fn dispatch_warehouse_haul(
         )));
     }
 
-    let route = find_system_route(world, from_sys, to_sys, Some(&host_pid)).ok_or_else(|| {
+    let hops = super::corporate_market::system_hop_distance(world,&host_pid,from_sys,to_sys).ok_or_else(|| {
         CoreError::InvalidAction(format!(
             "从 `{from_sys}` 到 `{to_sys}` 无畅通友方航道（中途存在未缔结通商国境或敌军封锁咽喉）"
         ))
     })?;
-    let hops = route.len().saturating_sub(1).max(1) as u32;
+
 
     let owner = OwnerId::Corp(corp_id.to_string());
     let from_loc = LocationId::System(from_sys.to_string());
@@ -127,6 +127,9 @@ pub fn dispatch_warehouse_haul(
                 actual_qty,
             )
         } else {
+            if quantity > super::mobilization::free(world,&host_pid) {
+                return Err(CoreError::InvalidAction("商业船队舱位不足，请减量或等待返航".into()));
+            }
             // Chartered third-party logistics carrier: pay per-hop shipping fee `Corp -> Households`
             let mut per_hop = world.rules_cfg.shipping_cost_per_hop_milli.max(60);
             if doctrine == CorpDoctrine::FreeTrader {
@@ -136,7 +139,7 @@ pub fn dispatch_warehouse_haul(
             let freight_fee = vic3_economy::mul_milli(quantity, unit_fee).max(Milli(100));
             world.ledger.transfer(
                 AccountId::Corp(corp_id.to_string()),
-                AccountId::Households(host_pid),
+                AccountId::Households(host_pid.clone()),
                 freight_fee,
                 format!("第三方商业船队运费 ({from_sys}->{to_sys} {item_id})"),
                 None,
@@ -144,6 +147,7 @@ pub fn dispatch_warehouse_haul(
             if let Some(c) = world.corps.get_mut(corp_id) {
                 c.monthly_cogs_acc += freight_fee;
             }
+            super::mobilization::reserve(world,&host_pid,quantity,hops as u64*8);
             (
                 None,
                 format!("第三方航运承运（运费 {}）", fmt_milli(freight_fee)),
@@ -181,6 +185,7 @@ pub fn dispatch_warehouse_haul(
             to_system_id: to_sys.to_string(),
             item: ikey,
             quantity: ship_qty,
+            reserved_until: world.clock.day + hops as u64 * 8,
             days_left: transit_days,
             total_days: transit_days,
         });
@@ -728,18 +733,29 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     for cid in corp_ids {
         // 1. Advance active `InTransit` convoys and unload arrived stock into `to_system_id`!
         let mut arrived: Vec<LogisticsConvoyV2> = Vec::new();
-        if let Some(corp) = world.corps.get_mut(&cid) {
-            let mut in_flight = Vec::with_capacity(corp.convoys.len());
-            for mut cvy in corp.convoys.drain(..) {
-                if cvy.days_left <= 1 {
-                    arrived.push(cvy);
-                } else {
-                    cvy.days_left -= 1;
-                    in_flight.push(cvy);
-                }
+        let (host, convoys) = {
+            let c=world.corps.get_mut(&cid).unwrap();
+            (c.host_polity_id.clone(),std::mem::take(&mut c.convoys))
+        };
+        let mut in_flight=Vec::new();
+        for mut cvy in convoys {
+            let route=super::corporate_market::system_hop_distance(world,&host,&cvy.from_system_id,&cvy.to_system_id);
+            let delay;
+            if let Some(h)=route {
+                let speed=cvy.ship_id.as_ref().and_then(|s|world.assets.ships.get(s))
+                    .map_or(4,|s|hop_travel_days(s.specs.accel_milli));
+                delay=(h*speed).saturating_sub(cvy.total_days);
+                cvy.total_days+=delay;
+                cvy.days_left+=delay;
+                cvy.days_left=cvy.days_left.saturating_sub(1);
+            } else { delay=1; }
+            if delay>0 && cvy.ship_id.is_none() {
+                super::mobilization::extend_trip(world,&host,cvy.quantity,cvy.reserved_until,delay as u64);
+                cvy.reserved_until=cvy.reserved_until.max(now_day)+delay as u64;
             }
-            corp.convoys = in_flight;
+            if cvy.days_left==0 {arrived.push(cvy)} else {in_flight.push(cvy)}
         }
+        world.corps.get_mut(&cid).unwrap().convoys=in_flight;
 
         let owner = OwnerId::Corp(cid.clone());
         for cvy in arrived {

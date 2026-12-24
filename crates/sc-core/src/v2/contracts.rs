@@ -60,7 +60,7 @@ fn market_price_for(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
         })
 }
 
-fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> NpcShipyardQuote {
+pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> NpcShipyardQuote {
     let (
         base_price_int,
         base_armor,
@@ -105,7 +105,13 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
 
     let eff_armor = base_armor.max(spec.min_armor_milli);
     let eff_fire = base_fire.max(spec.min_firepower_milli);
-    let eff_dv = base_dv.max(spec.min_delta_v_milli);
+    // A range requirement cannot invent propulsion. Quote the cheapest feasible engine.
+    let upgrade=if spec.min_delta_v_milli>base_dv && super::military::is_warship(spec.hull_class){
+        (1..=3).map(|tier|super::military::compute_frozen_blueprint_specs(spec.hull_class,tier,1,1,0,"proc_standard"))
+            .find(|s|s.delta_v_milli>=spec.min_delta_v_milli)
+    }else{None};
+    let eff_dv=upgrade.as_ref().map_or(base_dv,|s|s.delta_v_milli);
+    let base_accel=upgrade.as_ref().map_or(base_accel,|s|s.accel_milli);
     let nominal_crew = if spec.max_crew_nominal > 0 {
         spec.hull_class.base_crew_nominal().min(spec.max_crew_nominal).max(10)
     } else {
@@ -123,6 +129,11 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
     bom.insert("armor_plate".into(), Milli::from_int(armor_q).mul_bp(armor_ratio_bp));
     bom.insert("composites".into(), Milli::from_int(comp_q));
 
+    if let Some(engine)=&upgrade {
+        for (r,q) in &engine.material_bom{
+            let current=bom.entry(r.clone()).or_default(); *current=(*current).max(*q);
+        }
+    }
     let mut bom_val = Milli::ZERO;
     for (res, &qty) in &bom {
         bom_val += mul_milli(qty, market_price_for(world, polity_id, res));
@@ -386,6 +397,9 @@ pub fn award_rfq(
                 "仍在公司 72 小时优先匹配权窗口内（截止第 {} 天），暂不可授标 NPC 船厂",
                 tender.matching_deadline_day
             )));
+        }
+        if tender.npc_anchor.specs.delta_v_milli<tender.spec.min_delta_v_milli{
+            return Err(CoreError::InvalidAction("通用造船局现有引擎无法满足航程要求".into()));
         }
         let npc_id = tender.npc_anchor.npc_id.clone();
         let npc_deadline = now_day

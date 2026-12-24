@@ -28,7 +28,7 @@ const TRAINING_DURATION_DAYS: u32 = 60;
 const DEMOB_DURATION_DAYS: u32 = 30;
 const TRUCE_DURATION_MONTHS: u32 = 36;
 const SURVIVAL_WORKFORCE_FLOOR_BP: i64 = 2_500;
-const HOP_DELTA_V_COST_MILLI: i64 = 550;
+pub(super) const HOP_DELTA_V_COST_MILLI: i64 = 550;
 const HIT_ACCEL_REF_MILLI: i128 = 5_000;
 const STARBASE_ARMOR_MILLI: i128 = 120_000;
 const STARBASE_HIT_BP: i128 = 8_500;
@@ -378,7 +378,7 @@ fn system_controller<'a>(world: &'a WorldV2, system_id: &str) -> Option<&'a str>
 }
 
 /// Systems currently containing active hostile fleets relative to `polity_id`.
-fn hostile_fleet_systems_for(world: &WorldV2, polity_id: &str) -> BTreeSet<String> {
+pub(super) fn hostile_fleet_systems_for(world: &WorldV2, polity_id: &str) -> BTreeSet<String> {
     let mut blocked = BTreeSet::new();
     for (other_pid, other_pol) in &world.polities {
         for fleet in other_pol.fleets.values() {
