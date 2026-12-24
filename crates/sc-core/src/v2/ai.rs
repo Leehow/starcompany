@@ -973,7 +973,8 @@ fn plan_corp_month(
         .iter()
         .filter(|j| j.yard_scale == Some(crate::v2::types::YardScale::Small))
         .count() as u32;
-    if small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200) {
+    if small_busy < small_berths && corp_cash.saturating_sub(reserved_cash) >= Milli::from_int(1_200)
+        && super::corp_industry::funded_buyer(world,&corp.host_polity_id,HullClass::Corvette,Milli::from_int(1_200)).is_some() {
         if let Some(bp) = corp
             .blueprints
             .values()
@@ -987,9 +988,9 @@ fn plan_corp_month(
                 Some("export"),
                 crate::v2::types::JitProcurementChannel::AutoCheapest,
             );
-            // One export per idle small berth, up to the two starter berths per month.
+            // Limit speculative builds to one funded prospective sale.
             let ceiling = q.grand_total_cash_due.mul_bp(10_500);
-            for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
+            for _ in 0..small_berths.saturating_sub(small_busy).min(1) {
                 if !q.valid || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
                     break;
                 }
