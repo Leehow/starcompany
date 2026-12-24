@@ -93,6 +93,281 @@ pub fn retire(w: &mut WorldV2, id: &str) {
         }
     }
 }
+
+/// Pure-integer valuation per share of the chartered monopoly shipyard.
+/// Uses the same earnings + asset formula as `exchange::view`, falling back to
+/// conservative NAV when the firm is young or unprofitable. Returns `None` if <= 0.
+pub fn share_unit_price(w: &WorldV2) -> Option<i64> {
+    let cid = &w.player_corp_id;
+    let c = w.corps.get(cid)?;
+    let b = &w.ledger.exchange;
+    let total = BASE + b.issued;
+    if total <= 0 {
+        return None;
+    }
+    let cash = w.ledger.balance(&AccountId::Corp(cid.clone()));
+    let bank = banking::view(
+        w,
+        &Seat::Corp {
+            corp_id: cid.clone(),
+        },
+    );
+    let liabilities = c.corp_bonds_issued
+        + c.wages_payable
+        + c.dividend_payable
+        + bank.as_ref().map_or(Milli::ZERO, |v| v.payoff);
+    let assets = cash
+        + Milli(
+            c.capex_depreciation
+                .iter()
+                .map(|(m, a)| *m as i64 * a.raw())
+                .sum(),
+        );
+    let income = forecast(c);
+    let market_val = assets + income - liabilities;
+    if !c.receivership_active
+        && !bank.is_some_and(|v| v.overdue.raw() > 0)
+        && market_val.raw() > 0
+    {
+        let unit = market_val.raw() / total;
+        if unit > 0 {
+            return Some(unit);
+        }
+    }
+    let nav = (cash - liabilities).max(Milli::ZERO);
+    let nav_unit = nav.raw() / total;
+    (nav_unit > 0).then_some(nav_unit)
+}
+
+/// Read-only liquidation plan for a migrating family's shipyard shares against real funded buyers.
+/// Tracks committed buyer spend in `spent` so downstream asset sales never double-count buyer cash.
+/// Unsold shares stay with `seller_id` — zero fabricated money.
+pub(crate) fn plan_sell_family_shares(
+    w: &WorldV2,
+    polity_id: &str,
+    seller_id: &str,
+    spent: &mut BTreeMap<AccountId, Milli>,
+) -> (Vec<(String, i64, Milli)>, i64) {
+    let owned = w.ledger.exchange.owners.get(seller_id).copied().unwrap_or(0);
+    if owned <= 0 || polity_id != w.player_polity_id {
+        return (Vec::new(), owned.max(0));
+    }
+    let Some(unit) = share_unit_price(w) else {
+        return (Vec::new(), owned);
+    };
+    let b = &w.ledger.exchange;
+    let total = BASE + b.issued;
+
+    let mut buyer_ids = std::collections::BTreeSet::new();
+    for id in b.families.keys() {
+        if id != seller_id {
+            buyer_ids.insert(id.clone());
+        }
+    }
+    for h in w.governance.houses.values() {
+        if h.polity_id == polity_id && h.stance == HouseStance::Loyal && h.id != seller_id {
+            buyer_ids.insert(h.id.clone());
+        }
+    }
+    buyer_ids.insert("public".to_string());
+
+    let mut bids: Vec<(bool, i64, String, i64)> = Vec::new();
+    for bid in buyer_ids {
+        let acc = account(&bid, polity_id);
+        let prior = spent.get(&acc).copied().unwrap_or(Milli::ZERO);
+        let cap = if bid == "public" {
+            (banking::surplus(w, polity_id) - prior)
+                .max(Milli::ZERO)
+                .mul_bp_floor(1_000)
+        } else {
+            (w.ledger.balance(&acc) - prior)
+                .max(Milli::ZERO)
+                .mul_bp_floor(4_000)
+        };
+        let room = (total / 4 - b.owners.get(&bid).copied().unwrap_or(0)).max(0);
+        let qty = (cap.raw() / unit).min(room).max(0);
+        if qty > 0 {
+            bids.push((bid == "public", cap.raw(), bid, qty));
+        }
+    }
+    // Prefer real noble/capital family buyers first, then public households; richest first, deterministic ID tie-break.
+    bids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut rem = owned;
+    let mut fills = Vec::new();
+    for (_, _, bid, qty) in bids {
+        if rem <= 0 {
+            break;
+        }
+        let take = rem.min(qty);
+        let price = Milli(unit * take);
+        if take > 0 && price.raw() > 0 {
+            let acc = account(&bid, polity_id);
+            *spent.entry(acc).or_default() += price;
+            fills.push((bid, take, price));
+            rem -= take;
+        }
+    }
+    (fills, rem)
+}
+
+/// Execute planned share transfers atomically via `world.ledger` (zero external flow).
+pub(crate) fn apply_sell_family_shares(
+    w: &mut WorldV2,
+    polity_id: &str,
+    seller_id: &str,
+    fills: &[(String, i64, Milli)],
+) -> Result<(i64, i64, Milli), CoreError> {
+    if fills.is_empty() {
+        let rem = w.ledger.exchange.owners.get(seller_id).copied().unwrap_or(0);
+        return Ok((0, rem, Milli::ZERO));
+    }
+    let seller_acc = AccountId::NobleHouse(seller_id.to_string());
+    let mut postings = Vec::with_capacity(fills.len());
+    let mut sold = 0i64;
+    let mut proceeds = Milli::ZERO;
+    for (bid, qty, price) in fills {
+        if *qty <= 0 || price.raw() <= 0 {
+            continue;
+        }
+        postings.push(Posting {
+            from: account(bid, polity_id),
+            to: seller_acc.clone(),
+            amount: *price,
+            reason: format!("迁徙家族出售船厂股权 ({qty}股)"),
+            external_kind: None,
+        });
+        sold += *qty;
+        proceeds += *price;
+    }
+    if !postings.is_empty() {
+        w.ledger.commit_batch(postings)?;
+    }
+    let b = &mut w.ledger.exchange;
+    let cur = b.owners.get(seller_id).copied().unwrap_or(0);
+    let rem = (cur - sold).max(0);
+    if rem == 0 {
+        b.owners.remove(seller_id);
+    } else {
+        b.owners.insert(seller_id.to_string(), rem);
+    }
+    for (bid, qty, price) in fills {
+        if *qty > 0 && price.raw() > 0 {
+            *b.owners.entry(bid.clone()).or_default() += *qty;
+        }
+    }
+    Ok((sold, rem, proceeds))
+}
+
+/// Read-only buyout plan for a migrating family's capital tax-assignment right.
+/// Returns `Some((Some(buyer_family_id), price))` for transfer to another capital family,
+/// or `Some((None, price))` for Crown redemption by `Polity(polity_id)`.
+pub(crate) fn plan_sell_family_tax_right(
+    w: &WorldV2,
+    polity_id: &str,
+    seller_id: &str,
+    spent: &mut BTreeMap<AccountId, Milli>,
+) -> Option<(Option<String>, Milli)> {
+    if polity_id != w.player_polity_id {
+        return None;
+    }
+    let right = w.ledger.exchange.right.as_ref()?;
+    if right.buyer != seller_id || right.left == 0 {
+        return None;
+    }
+    let monthly = w
+        .governance
+        .planets
+        .get(&right.planet)
+        .map_or(Milli::ZERO, |v| v.last_tax_remitted)
+        .max(Milli::ZERO)
+        .mul_bp_floor(2_000);
+    if monthly.raw() <= 0 {
+        return None;
+    }
+    let price = Milli(
+        ((i128::from(monthly.raw()) * i128::from(right.left) * 70) / 100)
+            .min(i128::from(i64::MAX)) as i64,
+    );
+    if price.raw() <= 0 {
+        return None;
+    }
+
+    // 1. Try another funded capital family first (within 60% of its remaining liquid cash).
+    let mut fam_bids: Vec<(i64, String)> = w
+        .ledger
+        .exchange
+        .families
+        .keys()
+        .filter(|id| id.as_str() != seller_id)
+        .filter_map(|id| {
+            let acc = account(id, polity_id);
+            let prior = spent.get(&acc).copied().unwrap_or(Milli::ZERO);
+            let avail = (w.ledger.balance(&acc) - prior)
+                .max(Milli::ZERO)
+                .mul_bp_floor(6_000);
+            (avail >= price).then_some((avail.raw(), id.clone()))
+        })
+        .collect();
+    fam_bids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((_, buyer_id)) = fam_bids.into_iter().next() {
+        *spent.entry(account(&buyer_id, polity_id)).or_default() += price;
+        return Some((Some(buyer_id), price));
+    }
+
+    // 2. Otherwise allow Crown redemption if treasury keeps >= 500 Cr buffer.
+    let pol_acc = AccountId::Polity(polity_id.to_string());
+    let prior = spent.get(&pol_acc).copied().unwrap_or(Milli::ZERO);
+    let pol_avail = (w.ledger.balance(&pol_acc) - prior - Milli::from_int(500)).max(Milli::ZERO);
+    if pol_avail >= price {
+        *spent.entry(pol_acc).or_default() += price;
+        return Some((None, price));
+    }
+    None
+}
+
+pub(crate) fn apply_sell_family_tax_right(
+    w: &mut WorldV2,
+    polity_id: &str,
+    seller_id: &str,
+    plan: Option<&(Option<String>, Milli)>,
+) -> Result<(bool, Milli), CoreError> {
+    let Some((buyer_opt, price)) = plan else {
+        return Ok((false, Milli::ZERO));
+    };
+    if price.raw() <= 0 {
+        return Ok((false, Milli::ZERO));
+    }
+    let seller_acc = AccountId::NobleHouse(seller_id.to_string());
+    match buyer_opt {
+        Some(buyer_id) => {
+            w.ledger.transfer(
+                account(buyer_id, polity_id),
+                seller_acc,
+                *price,
+                "迁徙家族转让首都税收权",
+                None,
+            )?;
+            if let Some(r) = &mut w.ledger.exchange.right {
+                r.buyer = buyer_id.clone();
+            }
+        }
+        None => {
+            w.ledger.transfer(
+                AccountId::Polity(polity_id.to_string()),
+                seller_acc,
+                *price,
+                "皇室赎回迁徙家族首都税收权",
+                None,
+            )?;
+            if let Some(pol) = w.polities.get_mut(polity_id) {
+                pol.last_monthly_expense += *price;
+            }
+            w.ledger.exchange.right = None;
+        }
+    }
+    Ok((true, *price))
+}
 fn label(w: &WorldV2, id: &str) -> String {
     if id == "public" {
         return "居民".into();

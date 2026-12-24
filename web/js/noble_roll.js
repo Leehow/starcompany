@@ -94,7 +94,7 @@ function ledger(h, govHouse){
  <div class="nr-star">${sky}${portrait}<div>
  <span class="nr-smallcaps">${esc(h.rank)} · 第 ${esc(h.generation)} 代${govHouse?.head_name ? ' · 家主 ' + esc(govHouse.head_name) : ''}</span>
  <h3>${esc(h.name)}</h3>
- <div class="nr-head-line"><span class="nr-pill ${h.planet?'':'nr-free'}">${h.planet?'封地 · '+esc(h.planet):'尚未受封'}</span></div>
+ <div class="nr-head-line"><span class="nr-pill ${h.planet?'':'nr-free'}">${h.planet?'封地 · '+esc(h.planet):'尚未受封'}</span>${h.influence_bp!=null?`<span class="nr-pill">政治影响 ${(Number(h.influence_bp)/100).toFixed(1)}%</span>`:''}</div>
  </div>${shield}</div>
  <div class="nr-body"><div class="nr-stats">${stat('家族净资产',fmt(h.net_worth))}${stat('可用现金',fmt(h.cash))}${stat('月度收入',delta(h.monthly_income))}</div>
  <div class="nr-section">月度收支</div>

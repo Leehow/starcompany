@@ -623,6 +623,7 @@ pub fn set_planet_routing(
             "星球资源流向三路配比之和必须等于 10000 bp，当前为 {total_bp} bp"
         )));
     }
+    crate::v2::planetary::assert_lord_may_manage_planet(world, polity_id, planet_id)?;
     let planet = world
         .galaxy
         .planets

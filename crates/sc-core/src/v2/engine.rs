@@ -1045,6 +1045,16 @@ fn dispatch_command_inner(
             military::assign_ship_crew(world, polity_id, ship_id, *crew_count)
         }
         (Seat::Lord { polity_id }, SeatCommand::MoveFleet { fleet_id, destination }) => {
+            if world
+                .polities
+                .get(polity_id)
+                .and_then(|p| p.fleets.get(fleet_id))
+                .is_some_and(|f| f.owner_house.is_some())
+            {
+                return Err(CoreError::InvalidAction(
+                    "贵族私军舰队归世袭家族自主统辖，中央领主不可直接调遣".into(),
+                ));
+            }
             military::move_fleet(world, polity_id, fleet_id, destination)
         }
         (
@@ -1063,6 +1073,11 @@ fn dispatch_command_inner(
                 .fleets
                 .get_mut(fleet_id)
                 .ok_or_else(|| CoreError::InvalidAction("未知舰队".into()))?;
+            if flt.owner_house.is_some() {
+                return Err(CoreError::InvalidAction(
+                    "贵族私军舰队归世袭家族自主统辖，中央领主不可更改其作战条令".into(),
+                ));
+            }
             flt.doctrine = *doctrine;
             flt.retreat_threshold_bp = (*retreat_threshold_bp).clamp(1_000, 7_000);
             Ok(format!("舰队「{}」作战条令已更新", flt.name))

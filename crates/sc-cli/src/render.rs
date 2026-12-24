@@ -443,6 +443,7 @@ fn render_map(out: &mut String, view: &Value) {
 
 fn render_planets(out: &mut String, view: &Value) {
     let my_id = find_player_polity(view).map(|p| s(p, "/id")).unwrap_or("");
+    let gov_planets = view.pointer("/governance/planets").and_then(Value::as_array);
     out.push_str("[PLANETS · PURE-CREDIT FISCAL TAX & 8-SECTOR DOMESTIC FIRMS]\n");
     for p in collect_all_planets(view) {
         let owner = p.get("owner_polity").and_then(Value::as_str).unwrap_or("");
@@ -450,6 +451,14 @@ fn render_planets(out: &mut String, view: &Value) {
         if owner != my_id && !(b(p, "/habitable") && stg == "claimed") {
             continue;
         }
+        let pgov = gov_planets.and_then(|arr| arr.iter().find(|pg| s(pg, "/planet_id") == s(p, "/id")));
+        let can_manage = pgov
+            .and_then(|pg| pg.get("lord_can_manage").and_then(Value::as_bool))
+            .unwrap_or_else(|| !matches!(s(p, "/governance_mode"), "appointed_gov" | "feudal_fief" | "revolt"));
+        let local_tr_str = pgov
+            .and_then(|pg| pg.get("local_treasury").and_then(Value::as_f64))
+            .map(|v| format!(" local_treasury={v:.2}"))
+            .unwrap_or_default();
         let civic_str: Vec<String> = p
             .get("civic_projects")
             .and_then(Value::as_object)
@@ -463,12 +472,14 @@ fn render_planets(out: &mut String, view: &Value) {
             })
             .unwrap_or_default();
         out.push_str(&format!(
-            "  {} ({}) sys={} stage={} gov={} eff={} admin_est={:.1}Cr | wage={:.1}Cr/100w\n    endowment: min_rem={:.0}/{:.0}(g={}) gas_rem={:.0}/{:.0}(g={}) en_cap={:.0} food_cap={:.0}\n    local_policy: barrier={} pref={} anti_takeover={} focus_rebate={}\n    city_tax_rate={} spend={:.1}Cr -> city_tax={:.1}Cr/m | corp_tax_total={:.1}Cr/m | gdp={:.1}Cr/m | pop={} stability={}\n    civic=[{}] civic_queue={} ai_note=\"{}\"\n",
+            "  {} ({}) sys={} stage={} gov={} manageable={}{} eff={} admin_est={:.1}Cr | wage={:.1}Cr/100w\n    endowment: min_rem={:.0}/{:.0}(g={}) gas_rem={:.0}/{:.0}(g={}) en_cap={:.0} food_cap={:.0}\n    local_policy: barrier={} pref={} anti_takeover={} focus_rebate={}\n    city_tax_rate={} spend={:.1}Cr -> city_tax={:.1}Cr/m | corp_tax_total={:.1}Cr/m | gdp={:.1}Cr/m | pop={} stability={}\n    civic=[{}] civic_queue={} ai_note=\"{}\"\n",
             s(p, "/id"),
             s(p, "/name"),
             s(p, "/system_id"),
             stg,
             s(p, "/governance_mode"),
+            if can_manage { "yes" } else { "no(delegated)" },
+            local_tr_str,
             fmt_bp(i(p, "/direct_rule_eff_bp")),
             f(p, "/direct_rule_admin_est"),
             f(p, "/local_wage_milli"),
@@ -583,11 +594,12 @@ fn render_court(out: &mut String, view: &Value) {
                 if st == "-" { s(h, "/stance") } else { st }
             };
             out.push_str(&format!(
-                "    {} ({}) gen={} loyalty={} due={} fief_gdp={:.1} stance={} ai=\"{}\"\n",
+                "    {} ({}) gen={} loyalty={} influence={} due={} fief_gdp={:.1} stance={} ai=\"{}\"\n",
                 s(h, "/id"),
                 s(h, "/name"),
                 i(h, "/generation"),
                 fmt_bp(i(h, "/loyalty_bp")),
+                fmt_bp(i(h, "/influence_bp")),
                 fmt_bp(due_bp),
                 f(h, "/fief_gdp"),
                 stance,
@@ -631,6 +643,27 @@ fn render_court(out: &mut String, view: &Value) {
                 f(g, "/proven_illicit"),
                 s(g, "/ai_note"),
             ));
+        }
+    }
+    if let Some(nobles) = view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array) {
+        let unlanded: Vec<&Value> = nobles
+            .iter()
+            .filter(|n| n.get("planet").is_none_or(Value::is_null))
+            .collect();
+        if !unlanded.is_empty() {
+            out.push_str(&format!("  Unlanded Capital Families ({}):\n", unlanded.len()));
+            for n in unlanded {
+                out.push_str(&format!(
+                    "    {} ({}) rank={} influence={} cash={:.1} net_worth={:.1} shares={}\n",
+                    s(n, "/id"),
+                    s(n, "/name"),
+                    s(n, "/rank"),
+                    fmt_bp(i(n, "/influence_bp")),
+                    f(n, "/cash"),
+                    f(n, "/net_worth"),
+                    i(n, "/shares"),
+                ));
+            }
         }
     }
     if let Some(cands) = view.pointer("/governance/candidates").and_then(Value::as_array) {
@@ -777,14 +810,20 @@ fn render_fleets(out: &mut String, view: &Value) {
     out.push_str("[FLEETS & MILITARY]\n");
     if let Some(fleets) = view.pointer("/military/fleets").and_then(Value::as_array) {
         for fl in fleets {
+            let house_tag = fl
+                .get("owner_house")
+                .and_then(Value::as_str)
+                .map(|hid| format!(" owner_house={hid} [NOBLE_PRIVATE]"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  {} ({}) sys={} ships={} doctrine={} travel_days={}\n",
+                "  {} ({}) sys={} ships={} doctrine={} travel_days={}{}\n",
                 s(fl, "/id"),
                 s(fl, "/name"),
                 s(fl, "/system_id"),
                 fl.get("ship_ids").and_then(Value::as_array).map_or(0, Vec::len),
                 s(fl, "/doctrine"),
                 i(fl, "/travel_days_left"),
+                house_tag,
             ));
         }
     }

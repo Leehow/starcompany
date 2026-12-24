@@ -421,6 +421,8 @@ pub struct ViewHouse {
     pub last_monthly_retention: Option<Milli>,
     pub fief_gdp: Option<Milli>,
     pub ai_note: Option<String>,
+    #[serde(default)]
+    pub influence_bp: Option<i32>,
 }
 
 /// Strictly redacted governor view:
@@ -482,6 +484,10 @@ pub struct ViewHouseDealOffer {
     pub expires_day: u64,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPlanetGov {
     #[serde(default)]
@@ -498,6 +504,12 @@ pub struct ViewPlanetGov {
     pub gov_capital_take_bp: Option<u32>,
     pub feudal_eff_bp: u32,
     pub feudal_locked: bool,
+    /// Authoritative backend permission matching `planetary::assert_lord_may_manage_planet`.
+    #[serde(default = "default_true_bool")]
+    pub lord_can_manage: bool,
+    /// Authoritative backend permission matching `planetary::invest_planet`.
+    #[serde(default = "default_true_bool")]
+    pub lord_can_invest: bool,
     pub cached_hops: u32,
     pub effective_hops: u32,
     /// Lord-only fiscal telemetry per planet; None for Corp.
@@ -2188,6 +2200,16 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             rec.governance,
             PlanetGovernance::FeudalFief { .. } | PlanetGovernance::Revolt { .. }
         );
+        let lord_can_manage = !matches!(
+            rec.governance,
+            PlanetGovernance::AppointedGov { .. }
+                | PlanetGovernance::FeudalFief { .. }
+                | PlanetGovernance::Revolt { .. }
+        );
+        let lord_can_invest = !feudal_locked;
+        let local_bal = world
+            .ledger
+            .balance(&AccountId::LocalAdmin(rec.planet_id.clone()));
 
         let (
             house_id,
@@ -2273,7 +2295,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             _ => (None, None, None, None, None, None, None, None),
         };
         gov_planets.push(ViewPlanetGov {
-            local_treasury: (can_see_lord_private && matches!(rec.governance, PlanetGovernance::AppointedGov { .. })).then(||world.ledger.balance(&AccountId::LocalAdmin(rec.planet_id.clone()))),
+            local_treasury: (can_see_lord_private
+                && (matches!(
+                    rec.governance,
+                    PlanetGovernance::AppointedGov { .. } | PlanetGovernance::Vacancy { .. }
+                ) || local_bal.raw() > 0))
+            .then_some(local_bal),
             planet_id: rec.planet_id.clone(),
             mode: gov_mode_str(&rec.governance).to_string(),
             house_id,
@@ -2286,6 +2313,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             gov_capital_take_bp,
             feudal_eff_bp,
             feudal_locked,
+            lord_can_manage,
+            lord_can_invest,
             cached_hops: rec.cached_hops,
             effective_hops: rec.effective_hops,
             last_tax_gross: if can_see_lord_private {
@@ -2350,6 +2379,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     .planets
                     .get(&h.planet_id)
                     .map(|p| p.dev.last_ai_note.clone())
+            } else {
+                None
+            },
+            influence_bp: if show_exact {
+                Some(crate::v2::dynasty::influence_bp(world, &h.id))
             } else {
                 None
             },

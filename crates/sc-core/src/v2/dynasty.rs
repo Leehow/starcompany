@@ -1,6 +1,6 @@
 //! Household wealth cohorts and parcels. A parcel conveys a share of the
 //! landlord's net rent, never the right to levy taxes or appoint a governor.
-use super::{banking, types::*};
+use super::{banking, ledger::Posting, types::*};
 use crate::{hooks::CoreError, milli::Milli};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,16 @@ pub struct Registry {
     pub parcels: BTreeMap<String, BTreeMap<String, u16>>,
     pub last_month: Option<u32>,
     pub paid: BTreeMap<String, Milli>,
+    /// Gradual capital political influence in basis points (`0..=10_000`),
+    /// decaying smoothly when a house loses land/power or relocates far from capital.
+    #[serde(default)]
+    pub influence_bp: BTreeMap<String, i32>,
+    /// Houses displaced from a former fief (e.g. foreign conquest), subject to influence decay.
+    #[serde(default)]
+    pub displaced: BTreeSet<String>,
 }
+
+const MAX_CAPITAL_FAMILIES: usize = 6;
 fn landlord(w: &WorldV2, planet: &str) -> Option<String> {
     let pl = w.galaxy.planets.get(planet)?;
     if pl.owner_polity.as_ref() != Some(&w.player_polity_id)
@@ -97,6 +106,250 @@ pub fn parcel_income(w: &WorldV2, id: &str) -> Milli {
         return Milli::ZERO;
     }
     w.ledger.dynasties.paid.get(id).copied().unwrap_or_default()
+}
+
+/// Pure-integer equilibrium capital political influence (`0..=10_000 bp`) for a family or house.
+/// Landed houses far from the capital and displaced/landless ex-lords have sharply lower court pull.
+pub fn target_influence_bp(w: &WorldV2, id: &str) -> i32 {
+    let net_raw = wealth(w, id).raw().max(0);
+    let wealth_score = ((i128::from(net_raw.min(10_000_000)) * 4_500) / 10_000_000) as i32;
+
+    if let Some(h) = w.governance.houses.get(id) {
+        if h.polity_id == w.player_polity_id {
+            let active_fief = matches!(
+                w.governance.planets.get(&h.planet_id).map(|r| &r.governance),
+                Some(PlanetGovernance::FeudalFief { house_id, .. }) if house_id == id
+            );
+            if active_fief {
+                let hops = w
+                    .governance
+                    .planets
+                    .get(&h.planet_id)
+                    .map(|r| r.effective_hops)
+                    .unwrap_or(2)
+                    .min(8) as i32;
+                let dist_weight_bp = (10_000 - hops.min(6) * 1_100).clamp(3_000, 10_000);
+                let land_prestige = (2_500 - hops * 550).max(0);
+                let honors = h.honors_bp.clamp(0, 1_200);
+                let mut target = (wealth_score * dist_weight_bp) / 10_000 + land_prestige + honors;
+                match h.stance {
+                    HouseStance::Revolting => target = 0,
+                    HouseStance::Defiant | HouseStance::Ultimatum { .. } => target /= 3,
+                    HouseStance::Restive => target = (target * 7_500) / 10_000,
+                    HouseStance::Loyal => {}
+                }
+                return target.clamp(0, 10_000);
+            }
+            if h.stance == HouseStance::Revolting {
+                return 0;
+            }
+            return (wealth_score / 4).clamp(0, 1_500);
+        }
+    }
+
+    if w.ledger.exchange.families.contains_key(id) {
+        if w.ledger.dynasties.displaced.contains(id) {
+            return (wealth_score / 3).clamp(0, 1_500);
+        }
+        let capital_presence = if net_raw >= 700_000 {
+            2_000
+        } else {
+            ((i128::from(net_raw) * 2_000) / 700_000) as i32
+        };
+        let b = &w.ledger.exchange;
+        let total = (10_000 + b.issued).max(1);
+        let shares_bonus = ((i128::from(b.owners.get(id).copied().unwrap_or(0).max(0)) * 1_500)
+            / i128::from(total))
+            .min(1_500) as i32;
+        let right_bonus = if b.right.as_ref().is_some_and(|r| r.buyer == id) {
+            1_000
+        } else {
+            0
+        };
+        return (wealth_score + capital_presence + shares_bonus + right_bonus).clamp(0, 10_000);
+    }
+
+    0
+}
+
+/// Current stored political influence (`0..=10_000 bp`), defaulting to initial equilibrium before first tick.
+pub fn influence_bp(w: &WorldV2, id: &str) -> i32 {
+    w.ledger
+        .dynasties
+        .influence_bp
+        .get(id)
+        .copied()
+        .unwrap_or_else(|| target_influence_bp(w, id))
+}
+
+/// Record a family's pre-transition influence so migration or loss of land decays gradually rather than cliff-dropping.
+pub(crate) fn snapshot_influence(w: &mut WorldV2, id: &str) {
+    if !w.ledger.dynasties.influence_bp.contains_key(id) {
+        let cur = target_influence_bp(w, id);
+        w.ledger.dynasties.influence_bp.insert(id.to_string(), cur);
+    }
+}
+
+/// Mark a displaced house that lost its fief so its capital political influence decays gradually.
+pub(crate) fn mark_displaced(w: &mut WorldV2, id: &str) {
+    snapshot_influence(w, id);
+    w.ledger.dynasties.displaced.insert(id.to_string());
+}
+
+/// Read-only liquidation plan for a migrating family's parcels on planets other than `exclude_planet`.
+/// Only funded landlords, capital families, or loyal houses can buy; unsold `bp` stays with `seller_id`.
+pub(crate) fn plan_sell_family_parcels(
+    w: &WorldV2,
+    polity_id: &str,
+    seller_id: &str,
+    exclude_planet: &str,
+    spent: &mut BTreeMap<AccountId, Milli>,
+) -> (Vec<(String, String, u16, Milli, bool)>, u32) {
+    let mut fills = Vec::new();
+    let mut remaining_bp = 0u32;
+    if polity_id != w.player_polity_id {
+        return (fills, 0);
+    }
+
+    let planets: Vec<String> = w.ledger.dynasties.parcels.keys().cloned().collect();
+    for planet in planets {
+        if planet == exclude_planet {
+            continue;
+        }
+        let Some(seller_bp) = w
+            .ledger
+            .dynasties
+            .parcels
+            .get(&planet)
+            .and_then(|m| m.get(seller_id).copied())
+            .filter(|&bp| bp > 0)
+        else {
+            continue;
+        };
+        let land_val = w
+            .ledger
+            .land
+            .get(&planet)
+            .map(|r| r.value)
+            .unwrap_or(Milli::ZERO);
+        if land_val.raw() <= 0 {
+            remaining_bp += u32::from(seller_bp);
+            continue;
+        }
+
+        let owner_opt = landlord(w, &planet);
+        let mut candidates: Vec<(bool, i64, String, Milli)> = Vec::new();
+        if let Some(ref own) = owner_opt {
+            if own != seller_id {
+                let acc = AccountId::NobleHouse(own.clone());
+                let prior = spent.get(&acc).copied().unwrap_or(Milli::ZERO);
+                let avail = (w.ledger.balance(&acc) - prior - Milli::from_int(300)).max(Milli::ZERO);
+                if avail.raw() > 0 {
+                    candidates.push((true, avail.raw(), own.clone(), avail));
+                }
+            }
+        }
+        let mut other_ids = BTreeSet::new();
+        for id in w.ledger.exchange.families.keys() {
+            if id != seller_id && owner_opt.as_deref() != Some(id.as_str()) {
+                other_ids.insert(id.clone());
+            }
+        }
+        for h in w.governance.houses.values() {
+            if h.polity_id == polity_id
+                && h.stance == HouseStance::Loyal
+                && h.id != seller_id
+                && owner_opt.as_deref() != Some(h.id.as_str())
+            {
+                other_ids.insert(h.id.clone());
+            }
+        }
+        for bid in other_ids {
+            let acc = AccountId::NobleHouse(bid.clone());
+            let prior = spent.get(&acc).copied().unwrap_or(Milli::ZERO);
+            let avail = (w.ledger.balance(&acc) - prior - Milli::from_int(500)).max(Milli::ZERO);
+            if avail.raw() > 0 {
+                candidates.push((false, avail.raw(), bid, avail));
+            }
+        }
+        // Landlord buyback first, then wealthiest other family/house, deterministic ID tie-break.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut rem = seller_bp;
+        for (is_landlord, _, bid, avail) in candidates {
+            if rem == 0 {
+                break;
+            }
+            let max_bp = ((i128::from(avail.raw()) * 10_000) / i128::from(land_val.raw()))
+                .min(i128::from(rem)) as u16;
+            if max_bp == 0 {
+                continue;
+            }
+            let price = land_val.mul_bp_floor(i64::from(max_bp));
+            if price.raw() <= 0 || price > avail {
+                continue;
+            }
+            *spent.entry(AccountId::NobleHouse(bid.clone())).or_default() += price;
+            fills.push((planet.clone(), bid, max_bp, price, is_landlord));
+            rem -= max_bp;
+        }
+        remaining_bp += u32::from(rem);
+    }
+
+    (fills, remaining_bp)
+}
+
+pub(crate) fn apply_sell_family_parcels(
+    w: &mut WorldV2,
+    seller_id: &str,
+    fills: &[(String, String, u16, Milli, bool)],
+) -> Result<(u32, Milli), CoreError> {
+    if fills.is_empty() {
+        return Ok((0, Milli::ZERO));
+    }
+    let seller_acc = AccountId::NobleHouse(seller_id.to_string());
+    let mut postings = Vec::with_capacity(fills.len());
+    let mut sold_bp = 0u32;
+    let mut proceeds = Milli::ZERO;
+    for (planet, buyer, bp, price, _) in fills {
+        if *bp == 0 || price.raw() <= 0 {
+            continue;
+        }
+        postings.push(Posting {
+            from: AccountId::NobleHouse(buyer.clone()),
+            to: seller_acc.clone(),
+            amount: *price,
+            reason: format!("迁徙家族出售封地地块 ({planet})"),
+            external_kind: None,
+        });
+        sold_bp += u32::from(*bp);
+        proceeds += *price;
+    }
+    if !postings.is_empty() {
+        w.ledger.commit_batch(postings)?;
+    }
+    for (planet, buyer, bp, price, is_landlord) in fills {
+        if *bp == 0 || price.raw() <= 0 {
+            continue;
+        }
+        if let Some(holders) = w.ledger.dynasties.parcels.get_mut(planet) {
+            if let Some(cur) = holders.get_mut(seller_id) {
+                *cur = cur.saturating_sub(*bp);
+                if *cur == 0 {
+                    holders.remove(seller_id);
+                }
+            }
+            if !*is_landlord {
+                *holders.entry(buyer.clone()).or_default() += *bp;
+            }
+        }
+    }
+    w.ledger.dynasties.parcels.retain(|_, h| !h.is_empty());
+    Ok((sold_bp, proceeds))
 }
 pub fn rank(w: &WorldV2, id: &str) -> String {
     if !family(w, id) {
@@ -194,9 +447,14 @@ pub fn update(w: &mut WorldV2) -> Result<(), CoreError> {
             *w.ledger.dynasties.paid.entry(buyer).or_default() += pay;
         }
     }
-    if month % 12 == 0 {
+    let should_emerge = month % 12 == 0
+        || (month % 6 == 0 && w.ledger.exchange.families.is_empty());
+    let mut newly_emerged: Option<String> = None;
+    if should_emerge && w.ledger.exchange.families.len() < MAX_CAPITAL_FAMILIES {
         let p = w.player_polity_id.clone();
-        let savings = banking::surplus(w, &p).mul_bp_floor(1000);
+        let savings = banking::surplus(w, &p)
+            .mul_bp_floor(1000)
+            .min(Milli::from_int(5_000));
         if savings >= Milli::from_int(1000) {
             let id = w.ids.alloc("family");
             w.ledger.transfer(
@@ -206,11 +464,16 @@ pub fn update(w: &mut WorldV2) -> Result<(), CoreError> {
                 "富裕家庭资产从居民账户分账",
                 None,
             )?;
-            w.ledger
-                .exchange
-                .families
-                .insert(id, format!("新兴家族·{}", month / 12));
+            let label = if month % 12 == 0 {
+                format!("新兴家族·{}", month / 12)
+            } else {
+                format!("新兴家族·{}年下", month / 12)
+            };
+            w.ledger.exchange.families.insert(id.clone(), label);
+            newly_emerged = Some(id);
         }
+    }
+    if month % 12 == 0 {
         // A cash-strapped landlord offers a tenth of the estate once a year.
         for planet in w.ledger.land.keys().cloned().collect::<Vec<_>>() {
             let Some(owner) = landlord(w, &planet) else {
@@ -253,6 +516,44 @@ pub fn update(w: &mut WorldV2) -> Result<(), CoreError> {
         )
         .cloned()
         .collect();
+    // Gradually drift capital political influence toward equilibrium (decay on distance/loss, organic ascent for new nobility).
+    for id in &ids {
+        let target = target_influence_bp(w, id);
+        if let Some(cur) = w.ledger.dynasties.influence_bp.get_mut(id) {
+            if *cur > target {
+                let step = ((*cur - target + 11) / 12).clamp(1, 350);
+                *cur = (*cur - step).max(target);
+            } else if *cur < target {
+                let step = ((target - *cur + 17) / 18).clamp(1, 250);
+                *cur = (*cur + step).min(target);
+            }
+        } else {
+            let init = if newly_emerged.as_deref() == Some(id.as_str()) {
+                (target / 2).clamp(800, target)
+            } else {
+                target
+            };
+            w.ledger.dynasties.influence_bp.insert(id.clone(), init);
+        }
+    }
+    w.ledger
+        .dynasties
+        .influence_bp
+        .retain(|id, _| ids.contains(id));
+    let keep_displaced: BTreeSet<String> = w
+        .ledger
+        .dynasties
+        .displaced
+        .iter()
+        .filter(|id| {
+            ids.contains(*id)
+                && !(w.ledger.exchange.families.contains_key(*id)
+                    && wealth(w, id) >= Milli::from_int(3_000)
+                    && w.ledger.exchange.owners.get(*id).copied().unwrap_or(0) > 0)
+        })
+        .cloned()
+        .collect();
+    w.ledger.dynasties.displaced = keep_displaced;
     w.ledger.dynasties.members = ids
         .into_iter()
         .filter(|id| {

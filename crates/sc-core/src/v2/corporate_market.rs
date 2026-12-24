@@ -989,14 +989,15 @@ pub fn firm_ask_price(world: &WorldV2, firm: &DomesticFirm, res: &str, polity_id
 }
 
 /// Local ruler account receiving inter-planet import barriers or anti-takeover settlements.
+/// Under AppointedGov, trade-barrier revenue and provincial policy fees belong to the province's
+/// public `LocalAdmin(planet_id)` treasury, NEVER the governor's personal `GovernorEstate`.
 pub fn local_ruler_account(world: &WorldV2, polity_id: &str, planet_id: &str) -> AccountId {
     match world.governance.planets.get(planet_id).map(|r| &r.governance) {
-        Some(PlanetGovernance::FeudalFief { house_id, .. }) => {
+        Some(PlanetGovernance::FeudalFief { house_id, .. })
+        | Some(PlanetGovernance::Revolt { house_id, .. }) => {
             AccountId::NobleHouse(house_id.clone())
         }
-        Some(PlanetGovernance::AppointedGov { gov_id, .. }) => {
-            AccountId::GovernorEstate(gov_id.clone())
-        }
+        Some(PlanetGovernance::AppointedGov { .. }) => AccountId::LocalAdmin(planet_id.to_string()),
         _ => AccountId::Polity(polity_id.to_string()),
     }
 }
@@ -3696,6 +3697,8 @@ pub fn on_planet_owner_changed(
             }
         }
     }
+    // Transition planetary governance, LocalAdmin public treasury, displaced governor/house, and concessions cleanly.
+    let _ = crate::v2::governance::on_planet_conquered(world, planet_id, _old_polity, new_polity);
 }
 
 // ============================= Player & AI Command Handlers =============================

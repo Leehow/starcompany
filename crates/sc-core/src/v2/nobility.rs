@@ -25,6 +25,8 @@ pub struct Row {
     pub history: Vec<Milli>,
     pub detail: String,
     pub parcel_income: Milli,
+    #[serde(default)]
+    pub influence_bp: i32,
 }
 pub fn roll(w: &WorldV2) -> Vec<Row> {
     let book = &w.ledger.exchange;
@@ -86,6 +88,7 @@ pub fn roll(w: &WorldV2) -> Vec<Row> {
             history: book.history.get(id).cloned().unwrap_or_default(),
             detail,
             parcel_income,
+            influence_bp: dynasty::influence_bp(w, id),
         });
     }
     rows.sort_by(|a, b| b.net_worth.cmp(&a.net_worth).then(a.id.cmp(&b.id)));

@@ -3450,7 +3450,7 @@ impl SeatCommand {
                   f("extra_funding", "number", false, "额外追加探索经费 (提升速度)"),
               ],
               r#"{"type":"survey_system","system_id":"sys_1","budget_tier":"expedited","extra_funding":40}"#),
-            c("settle_system", "lord", "map", "探索完毕后决定星系开拓体制：直辖 / 委派总督 / 分封贵族（贵族0开垦运费自带私军，直辖与总督需付开垦+运费且可改制）",
+            c("settle_system", "lord", "map", "探索完毕后决定星系开拓体制：直辖 / 委派总督 / 分封贵族（领主0支出，贵族自付宣称+开垦+首批运费并自带私军，直辖与总督由国库出资且可改制）",
               vec![
                   f("system_id", "string", true, "已探明星系 ID"),
                   f("mode", "enum(direct_rule|appointed_gov|feudal_fief)", true, "开拓治理体制"),
@@ -3459,7 +3459,7 @@ impl SeatCommand {
                   f("local_retention_bp", "u16(0..6500)", false, "总督地方税款留存比例基点 (0=全收首都，6500=最大自治)"),
                   f("house_id", "string", false, "指定已有未受封家族 ID (feudal_fief 可选)"),
                   f("house_name", "string", false, "新册封家族名 (feudal_fief 可选)"),
-                  f("due_bp", "u16(1500..6000)", false, "贵族贡税率基点 (默认 3500)"),
+                  f("due_bp", "u16(1500..6000)", false, "贵族贡税率基点 (默认 3000)"),
               ],
               r#"{"type":"settle_system","system_id":"sys_1","mode":"appointed_gov","candidate_id":"char_1","local_retention_bp":4000}"#),
             c("claim_system", "lord", "map", "宣称已探明无主星系主权",
@@ -3503,7 +3503,7 @@ impl SeatCommand {
                   f("focus", "enum(balanced|extraction|industry|civic|fortress)", true, "发展导向"),
               ],
               r#"{"type":"set_planet_dev_focus","planet_id":"pl_1","focus":"industry"}"#),
-            c("invest_planet", "lord", "planets", "从国库向封臣或行星注资加速发展",
+            c("invest_planet", "lord", "planets", "从国库向直辖星球或总督辖区公账注资加速发展（封地不可干预）",
               vec![
                   f("planet_id", "string", true, "星球 ID"),
                   f("amount", "number", true, "注资金额 (信用币)"),
@@ -3554,7 +3554,7 @@ impl SeatCommand {
                   f("protected_sector", "enum(mining|energy_grid|agri_food|rare_gas|heavy_alloy|hi_tech|light_consumer|luxury_atelier)", false, "重点减税 -5% 扶持行业"),
               ],
               r#"{"type":"set_local_industry_policy","planet_id":"pl_0","import_barrier_bp":800,"local_preference_bp":2500,"enable_anti_takeover":true,"protected_sector":"heavy_alloy"}"#),
-            c("set_planet_routing", "lord", "planets", "配置星球产出配流比例 (三项之和=10000 bp)",
+            c("set_planet_routing", "lord", "planets", "配置直辖星球产出配流比例 (三项之和=10000 bp，总督/封地不可干预)",
               vec![
                   f("planet_id", "string", true, "星球 ID"),
                   f("depot_system_id", "string", true, "储运目标星系 ID"),
@@ -3565,14 +3565,14 @@ impl SeatCommand {
               r#"{"type":"set_planet_routing","planet_id":"pl_0","depot_system_id":"sys_0","store_depot_bp":2000,"sell_domestic_bp":6000,"export_intl_bp":2000}"#),
 
             // --- Lord: Court, Enfeoffment & Governors ---
-            c("enfeoff_noble", "lord", "court", "将非首都星球分封给世袭贵族（90%税效+贵族AI自主种田）",
+            c("enfeoff_noble", "lord", "court", "将非首都星球分封给世袭贵族（92%税效+贵族AI自主种田，首都家族迁封自动按真实买方变现首都资产并实付运费）",
               vec![
                   f("planet_id", "string", true, "目标星球 ID"),
                   f("house_name", "string", true, "新册封贵族氏族名"),
-                  f("due_bp", "u16(1500..6000)", true, "上贡比例基点 (3500=35%)"),
+                  f("due_bp", "u16(1500..7000)", true, "上贡比例基点 (推荐新封地默认 3000=30%)"),
                   f("seed_grant", "number", true, "开府启动金"),
               ],
-              r#"{"type":"enfeoff_noble","planet_id":"pl_1","house_name":"铁卫氏族","due_bp":3500,"seed_grant":500}"#),
+              r#"{"type":"enfeoff_noble","planet_id":"pl_1","house_name":"铁卫氏族","due_bp":3000,"seed_grant":500}"#),
             c("appoint_governor", "lord", "court", "向星球委派流官总督（可设初始地方留存比例）",
               vec![
                   f("planet_id", "string", true, "目标星球 ID"),

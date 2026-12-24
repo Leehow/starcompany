@@ -292,6 +292,24 @@ function isPlanetFeudalLocked(govRec, govInfo) {
   return m === 'feudal_fief' || m === 'revolt';
 }
 
+function isPlanetManageable(govRec, govInfo) {
+  if (govRec?.lord_can_manage != null) return Boolean(govRec.lord_can_manage);
+  const m = govInfo?.mode || parseGov(govRec).mode;
+  return m === 'direct_rule' || m === 'vacancy';
+}
+
+function isPlanetInvestable(govRec, govInfo) {
+  if (govRec?.lord_can_invest != null) return Boolean(govRec.lord_can_invest);
+  return !isPlanetFeudalLocked(govRec, govInfo);
+}
+
+function delegatedLockLabel(govInfo, fallback = '地方自主') {
+  const m = govInfo?.mode;
+  if (m === 'appointed_gov') return '总督辖区';
+  if (m === 'feudal_fief' || m === 'revolt') return '封地自主';
+  return fallback;
+}
+
 function renderFeudalLockBannerHtml(compact = false) {
   return `<div class="v2-feudal-lock-banner ${compact ? 'is-compact' : ''}" data-stop-planet-open><span>🛡 世袭贵族自治领 · 产业自主（帝国不可干预税政与营建；收回须武装削藩攻克）</span></div>`;
 }
@@ -405,6 +423,8 @@ function normalizeLordView(view) {
   const myFleets = toList(military.fleets || myPolity?.fleets || view?.fleets).filter(
     (f) => !myPolityId || !f.owner_polity || f.owner_polity === myPolityId,
   );
+  const royalFleets = myFleets.filter((f) => !f.owner_house);
+  const nobleFleets = myFleets.filter((f) => Boolean(f.owner_house));
   const popPoolsMap = toMap(military.pop_pools || myPolity?.pop_pools, 'planet_id');
 
   const fiscal = view?.fiscal || myPolity?.fiscal || {};
@@ -496,6 +516,8 @@ function normalizeLordView(view) {
     concessions,
     shipsMap,
     myFleets,
+    royalFleets,
+    nobleFleets,
     popPoolsMap,
     marketRowsMap,
     battles: toList(military.active_battles || view?.battles),
@@ -656,7 +678,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         local_retention_bp: 3500,
         house_choice: '__custom__',
         house_name: defHouseName,
-        due_bp: 3500,
+        due_bp: 3000,
       };
       settleDrafts.set(sys.id, d);
     }
@@ -820,7 +842,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const minE = num(q.gov_min_eff_bp, num(q.direct_eff_bp, 4500));
     const maxE = num(q.gov_max_eff_bp, num(q.feudal_eff_bp, 8600));
     const estGovEffPct = Math.round((minE + ((maxE - minE) * rBp) / 6500) / 100);
-    const duePct = Math.round(num(draft.due_bp, 3500) / 100);
+    const duePct = Math.round(num(draft.due_bp, 3000) / 100);
 
     const costBreakdown = `${num(q.claim_cost, 0) > 0 ? `宣称 ${fmt(q.claim_cost, 0)} + ` : ''}开垦 ${fmt(q.reclamation_cost, 0)} + 首批运费 ${fmt(q.freight_cost, 0)}`;
 
@@ -880,7 +902,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       detailHtml = `
         <div class="v2-settle-detail">
           <div class="v2-row" style="gap:5px">
-            <span class="v2-pill v2-pill-good v2-mono">👑 领主开销 ${fmt(q.feudal_lord_cost, 0)} Cr（免开垦费与首批运费！）</span>
+            <span class="v2-pill v2-pill-good v2-mono">👑 领主开销 ${fmt(q.feudal_lord_cost, 0)} Cr（贵族自付宣称+开垦+首批运费，首都世家先向真实买方变现）</span>
           </div>
           <div class="v2-row" style="gap:5px">
             <span class="v2-pill v2-pill-gold v2-mono">税效 ${feudalEffPct}%（最高）</span>
@@ -899,10 +921,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           ` : ''}
           <div style="padding:6px 8px;border-radius:7px;background:rgba(168,85,247,0.10);border:1px solid rgba(168,85,247,0.30)">
             <div class="v2-between" style="font-size:11px;margin-bottom:3px">
-              <span style="color:#e9d5ff">封地年贡比例（20%–50%）</span>
+              <span style="color:#e9d5ff">封地年贡比例（20%–50%，新封地默认 30%）</span>
               <strong class="v2-mono v2-gold" data-settle-due-val="${escapeHtml(sys.id)}">${duePct}%</strong>
             </div>
-            <input type="range" class="v2-range" min="2000" max="5000" step="500" value="${num(draft.due_bp, 3500)}" data-settle-due-slider="${escapeHtml(sys.id)}" aria-label="封地年贡比例">
+            <input type="range" class="v2-range" min="2000" max="5000" step="500" value="${num(draft.due_bp, 3000)}" data-settle-due-slider="${escapeHtml(sys.id)}" aria-label="封地年贡比例">
           </div>
           <button type="button" class="v2-btn v2-btn-primary" style="width:100%" data-settle-submit="${escapeHtml(sys.id)}" data-settle-mode="feudal_fief">
             🛡 颁诏分封开拓（领主 ${fmt(q.feudal_lord_cost, 0)} Cr）
@@ -1222,10 +1244,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           ${(isSensorUnknown || sys.can_survey || sys.survey_order) ? renderSurveyAgencyPanelHtml(ctx, sys) : ''}
           ${!isSensorUnknown && sys.settle_quote?.can_settle ? renderSettleDeckHtml(ctx, sys) : ''}
           ${!isSensorUnknown && isNeutral ? `<button type="button" class="v2-btn ${sys.settle_quote?.can_settle ? 'v2-btn-sm v2-btn-ghost' : 'v2-btn-primary'}" data-cmd="claim_system" data-sys="${escapeHtml(sys.id)}">⚜ ${sys.settle_quote?.can_settle ? '仅宣称前哨主权（暂不殖民）' : '宣称星系主权'} (耗资 ${fmt(ctx.claimCost)} 信用)</button>` : ''}
-          ${ctx.myFleets.length > 0 ? `
+          ${ctx.royalFleets.length > 0 ? `
             <div class="v2-row">
               <select class="v2-select" style="flex:1" data-dispatch-fleet>
-                ${ctx.myFleets.map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name)} (${f.ship_ids?.length || 0}舰 · ${escapeHtml(ctx.systemsMap.get(f.system_id)?.name || f.system_id)})</option>`).join('')}
+                ${ctx.royalFleets.map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name)} (${f.ship_ids?.length || 0}舰 · ${escapeHtml(ctx.systemsMap.get(f.system_id)?.name || f.system_id)})</option>`).join('')}
               </select>
               <button type="button" class="v2-btn v2-btn-sm" data-action="dispatch-fleet" data-dest="${escapeHtml(sys.id)}">${isSensorUnknown ? '派舰探索' : '调遣进驻'}</button>
             </div>
@@ -1350,6 +1372,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const govInfo = parseGov(govRec || p.governance_mode);
     const isDirect = govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy';
     const feudalLocked = isPlanetFeudalLocked(govRec, govInfo);
+    const canManage = isPlanetManageable(govRec, govInfo);
+    const canInvest = isPlanetInvestable(govRec, govInfo);
+    const lockLbl = delegatedLockLabel(govInfo);
     const isFief = feudalLocked;
     const isGov = govInfo.mode === 'appointed_gov';
     const houseObj = isFief ? ctx.houses.find((h) => h.planet_id === p.id) : null;
@@ -1435,7 +1460,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 <strong style="color:#d8b4fe">🛡 册封世袭贵族（90% 税效 · 贵族 AI 自主护商减税）</strong>
                 <div class="v2-row">
                   <input class="v2-input" name="house_name" value="${escapeHtml(p.name)}氏族" style="flex:1" required>
-                  <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" value="35" style="width:66px" title="上贡(%)">
+                  <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" value="30" style="width:66px" title="上贡(%)">
                   <input class="v2-input v2-mono" name="seed_grant" type="number" min="0" max="10000" value="500" style="width:76px" title="启动金">
                   <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">颁布分封诏书</button>
                 </div>
@@ -1471,7 +1496,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                   <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-jump-tab="court">👑 前往宫廷封臣（武装削藩）</button>
                 ` : `
                   <span class="v2-pill">辖区公账 ${fmt(govRec?.local_treasury, 2)} Cr</span>
-                  <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-planet="${escapeHtml(p.id)}" data-amount="300">💰 拨款注资 (300)</button>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-invest-planet="${escapeHtml(p.id)}" data-amount="300" ${canInvest ? '' : 'disabled'}>💰 拨款注资 (300)</button>
                 `}
               </div>
             </div>
@@ -1525,16 +1550,16 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                   居民薪资 <b class="v2-mono">${fmt(econ.household_wage_income, 1)}</b> · 消费 <b class="v2-mono">${fmt(econ.city_consumption_spend, 1)}</b> → 税入 <b class="v2-mono v2-good">+${fmt(econ.city_consumption_tax, 1)} Cr/月</b>
                 </div>
                 <div class="v2-row" style="gap:4px">
-                  <button type="button" class="v2-btn v2-btn-sm" ${isGov || isFief || cityTaxBp <= 0 ? 'disabled' : ''} data-city-tax="${escapeHtml(p.id)}" data-bp="${Math.max(0, cityTaxBp - 200)}">−2%</button>
+                  <button type="button" class="v2-btn v2-btn-sm" ${!canManage || cityTaxBp <= 0 ? 'disabled' : ''} data-city-tax="${escapeHtml(p.id)}" data-bp="${Math.max(0, cityTaxBp - 200)}">−2%</button>
                   <strong class="v2-mono v2-gold" style="min-width:44px;text-align:center">${(cityTaxBp / 100).toFixed(0)}%</strong>
-                  <button type="button" class="v2-btn v2-btn-sm" ${isGov || isFief || cityTaxBp >= 2500 ? 'disabled' : ''} data-city-tax="${escapeHtml(p.id)}" data-bp="${Math.min(2500, cityTaxBp + 200)}">＋2%</button>
+                  <button type="button" class="v2-btn v2-btn-sm" ${!canManage || cityTaxBp >= 2500 ? 'disabled' : ''} data-city-tax="${escapeHtml(p.id)}" data-bp="${Math.min(2500, cityTaxBp + 200)}">＋2%</button>
                 </div>
               </div>
               <div class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11.5px">
                 <span class="v2-muted">跨星壁垒 (<b class="v2-mono v2-gold">${Math.round(num(policy.import_barrier_bp, 0) / 100)}%</b>):</span>
                 ${[0, 500, 1000, 1500].map((bp) => `
                   <button type="button" class="v2-btn v2-btn-sm ${num(policy.import_barrier_bp) === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
-                    ${isGov || isFief ? 'disabled' : ''}
+                    ${!canManage ? 'disabled' : ''}
                     data-local-policy="${escapeHtml(p.id)}"
                     data-barrier="${bp}"
                     data-pref="${num(policy.local_preference_bp, 0)}"
@@ -1544,7 +1569,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 <span class="v2-muted" style="margin-left:4px">本地优先 (<b class="v2-mono v2-gold">${Math.round(num(policy.local_preference_bp, 0) / 100)}%</b>):</span>
                 ${[0, 1500, 3000, 4500].map((bp) => `
                   <button type="button" class="v2-btn v2-btn-sm ${num(policy.local_preference_bp) === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
-                    ${isGov || isFief ? 'disabled' : ''}
+                    ${!canManage ? 'disabled' : ''}
                     data-local-policy="${escapeHtml(p.id)}"
                     data-barrier="${num(policy.import_barrier_bp, 0)}"
                     data-pref="${bp}"
@@ -1552,7 +1577,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     data-focus-sec="${escapeHtml(policy.protected_sector || '')}">${bp / 100}%</button>
                 `).join('')}
                 <button type="button" class="v2-btn v2-btn-sm ${shieldOn ? 'v2-btn-danger' : ''}" style="margin-left:auto"
-                  ${isGov || isFief ? 'disabled' : ''}
+                  ${!canManage ? 'disabled' : ''}
                   data-local-policy="${escapeHtml(p.id)}"
                   data-barrier="${num(policy.import_barrier_bp, 0)}"
                   data-pref="${num(policy.local_preference_bp, 0)}"
@@ -1563,9 +1588,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               </div>
               <form class="v2-row" style="gap:6px;flex-wrap:wrap;font-size:11px;padding-top:4px;border-top:1px dashed rgba(212,168,79,0.18)" data-form-local-policy="${escapeHtml(p.id)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${escapeHtml(policy.protected_sector || '')}">
                 <span class="v2-muted">精确自定义:</span>
-                <label class="v2-row" style="gap:4px">壁垒%<input class="v2-input v2-mono" name="barrier_pct" type="number" min="0" max="15" step="1" value="${Math.round(num(policy.import_barrier_bp, 0) / 100)}" style="width:52px" ${isGov || isFief ? 'disabled' : ''}></label>
-                <label class="v2-row" style="gap:4px">本地优先%<input class="v2-input v2-mono" name="pref_pct" type="number" min="0" max="45" step="1" value="${Math.round(num(policy.local_preference_bp, 0) / 100)}" style="width:54px" ${isGov || isFief ? 'disabled' : ''}></label>
-                <button type="submit" class="v2-btn v2-btn-sm v2-btn-ghost" ${isGov || isFief ? 'disabled' : ''}>应用自定义</button>
+                <label class="v2-row" style="gap:4px">壁垒%<input class="v2-input v2-mono" name="barrier_pct" type="number" min="0" max="15" step="1" value="${Math.round(num(policy.import_barrier_bp, 0) / 100)}" style="width:52px" ${!canManage ? 'disabled' : ''}></label>
+                <label class="v2-row" style="gap:4px">本地优先%<input class="v2-input v2-mono" name="pref_pct" type="number" min="0" max="45" step="1" value="${Math.round(num(policy.local_preference_bp, 0) / 100)}" style="width:54px" ${!canManage ? 'disabled' : ''}></label>
+                <button type="submit" class="v2-btn v2-btn-sm v2-btn-ghost" ${!canManage ? 'disabled' : ''}>应用自定义</button>
               </form>
             </div>
           </div>
@@ -1627,13 +1652,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     <div class="v2-between" style="padding-top:6px;border-top:1px solid rgba(212,168,79,0.18);gap:6px;flex-wrap:wrap">
                       <div class="v2-row" style="gap:4px">
                         <span class="v2-muted" style="font-size:11px">行业税</span>
-                        <button type="button" class="v2-btn v2-btn-sm" ${isGov || isFief || taxBp <= 0 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sec)}" data-planet="${escapeHtml(p.id)}" data-bp="${Math.max(0, taxBp - 500)}">−5%</button>
+                        <button type="button" class="v2-btn v2-btn-sm" ${!canManage || taxBp <= 0 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sec)}" data-planet="${escapeHtml(p.id)}" data-bp="${Math.max(0, taxBp - 500)}">−5%</button>
                         <strong class="v2-mono v2-gold" style="min-width:36px;text-align:center">${Math.round(taxBp / 100)}%</strong>
-                        <button type="button" class="v2-btn v2-btn-sm" ${isGov || isFief || taxBp >= 4500 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sec)}" data-planet="${escapeHtml(p.id)}" data-bp="${Math.min(4500, taxBp + 500)}">＋5%</button>
+                        <button type="button" class="v2-btn v2-btn-sm" ${!canManage || taxBp >= 4500 ? 'disabled' : ''} data-sector-tax="${escapeHtml(sec)}" data-planet="${escapeHtml(p.id)}" data-bp="${Math.min(4500, taxBp + 500)}">＋5%</button>
                         <span class="v2-mono v2-good" style="font-size:11px">+${fmt(fm.last_tax_paid, 1)}</span>
                       </div>
                       <div class="v2-row" style="gap:4px">
-                        ${isFief ? '<span class="v2-pill v2-pill-purple" style="font-size:10px">🔒 封地自主</span>' : `
+                        ${!canManage ? `<span class="v2-pill ${isFief ? 'v2-pill-purple' : 'v2-pill-cyan'}" style="font-size:10px">🔒 ${escapeHtml(lockLbl)}</span>` : `
                           <button type="button" class="v2-btn v2-btn-sm ${isProtected ? 'v2-btn-good' : 'v2-btn-ghost'}" data-local-policy="${escapeHtml(p.id)}" data-barrier="${num(policy.import_barrier_bp, 0)}" data-pref="${num(policy.local_preference_bp, 0)}" data-shield="${shieldOn ? 'true' : 'false'}" data-focus-sec="${isProtected ? '' : escapeHtml(sec)}" title="将该行业设为本星重点减税(-5%)扶持对象">${isProtected ? '✓重点' : '设重点'}</button>
                           <input type="number" class="v2-input v2-mono" data-firm-sub-amt="${escapeHtml(p.id)}:${escapeHtml(sec)}" value="250" min="50" max="5000" step="50" style="width:58px" title="自定义资助金额 (Cr)">
                           <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-subsidize-firm="${escapeHtml(p.id)}" data-sector="${escapeHtml(sec)}" data-amount="250">💰 资助</button>
@@ -1673,7 +1698,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     <div class="v2-muted" style="font-size:11px;line-height:1.35">${escapeHtml(pr.summary)}</div>
                     <div class="v2-between" style="margin-top:auto;padding-top:6px">
                       <span class="v2-mono v2-gold" style="font-size:11px">💰 ${pr.cost_trade} Cr · ${pr.build_months}月</span>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-build-civic="${escapeHtml(pr.kind)}" data-planet="${escapeHtml(p.id)}" ${isGov || isFief || maxed || civicQueue.length >= 2 ? 'disabled' : ''}>${isFief ? '封地自主' : maxed ? '已满级' : '出资兴建'}</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-build-civic="${escapeHtml(pr.kind)}" data-planet="${escapeHtml(p.id)}" ${!canManage || maxed || civicQueue.length >= 2 ? 'disabled' : ''}>${!canManage ? escapeHtml(lockLbl) : maxed ? '已满级' : '出资兴建'}</button>
                     </div>
                   </div>
                 `;
@@ -1725,7 +1750,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                   return `
                     <div class="v2-between" style="font-size:12px;padding:5px 8px;border-radius:6px;background:rgba(212,168,79,0.06)">
                       <span>⛏ <b>${escapeHtml(resLabel(dep.resource_id))}</b> · 品位 ${(num(dep.richness_bp, 10000) / 10000).toFixed(2)}x · 储量 ${fmt(dep.remaining_reserve)}</span>
-                      ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许开采</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">竞标中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}" ${isGov || isFief ? 'disabled' : ''}>${isFief ? '封地自主' : '发包采矿租约'}</button>`}
+                      ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许开采</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">竞标中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}" ${!canManage ? 'disabled' : ''}>${!canManage ? escapeHtml(lockLbl) : '发包采矿租约'}</button>`}
                     </div>
                   `;
                 }).join('')}
@@ -1749,7 +1774,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                       <div class="v2-district-tile">
                         <div class="v2-between"><strong>${escapeHtml(d.name || d.kind)}</strong><span class="v2-mono v2-gold">${cnt} 座</span></div>
                         <div class="v2-muted" style="font-size:10.5px">${escapeHtml(d.summary || '')}</div>
-                        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-build-district="${escapeHtml(d.kind)}" data-planet="${escapeHtml(p.id)}" ${isGov || isFief ? 'disabled' : ''}>＋ 兴建 (${d.cost_trade || 180} Cr)</button>
+                        <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-build-district="${escapeHtml(d.kind)}" data-planet="${escapeHtml(p.id)}" ${!canManage ? 'disabled' : ''}>＋ 兴建 (${d.cost_trade || 180} Cr)</button>
                       </div>
                     `;
                   }).join('')}
@@ -1761,12 +1786,12 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 <div class="v2-row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">
                   ${(dev.buildings || []).length === 0 ? '<span class="v2-muted" style="font-size:11px">暂无特种建筑</span>' : (dev.buildings || []).map((bk) => {
                     const bm = (ctx.buildingCatalog || []).find((x) => x.kind === bk);
-                    return `<span class="v2-pill v2-pill-gold">${escapeHtml(bm?.name || bk)} <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:0 5px;margin-left:4px" data-demolish-bldg="${escapeHtml(bk)}" data-planet="${escapeHtml(p.id)}" ${isGov || isFief ? 'disabled' : ''} title="拆除该建筑">✕</button></span>`;
+                    return `<span class="v2-pill v2-pill-gold">${escapeHtml(bm?.name || bk)} <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:0 5px;margin-left:4px" data-demolish-bldg="${escapeHtml(bk)}" data-planet="${escapeHtml(p.id)}" ${!canManage ? 'disabled' : ''} title="拆除该建筑">✕</button></span>`;
                   }).join('')}
                 </div>
                 <div class="v2-row" style="gap:6px;flex-wrap:wrap">
                   ${(ctx.buildingCatalog || []).map((b) => `
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-build-building="${escapeHtml(b.kind)}" data-planet="${escapeHtml(p.id)}" ${isGov || isFief ? 'disabled' : ''}>＋ ${escapeHtml(b.name || b.kind)} (${b.cost_trade || 220} Cr)</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-build-building="${escapeHtml(b.kind)}" data-planet="${escapeHtml(p.id)}" ${!canManage ? 'disabled' : ''}>＋ ${escapeHtml(b.name || b.kind)} (${b.cost_trade || 220} Cr)</button>
                   `).join('')}
                 </div>
               </div>
@@ -1782,19 +1807,19 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
                       <span class="v2-muted" style="font-size:11.5px">单星独立税则覆盖 (${useDef ? '跟随帝国默认' : '独立覆盖生效'})</span>
                       <div class="v2-row" style="gap:5px">
-                        <button type="button" class="v2-btn v2-btn-sm ${useDef ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-mode="${escapeHtml(p.id)}" data-use-default="true" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${isGov || isFief ? 'disabled' : ''}>跟随帝国默认</button>
-                        <button type="button" class="v2-btn v2-btn-sm ${!useDef ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-mode="${escapeHtml(p.id)}" data-use-default="false" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${isGov || isFief ? 'disabled' : ''}>单星独立覆盖</button>
+                        <button type="button" class="v2-btn v2-btn-sm ${useDef ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-mode="${escapeHtml(p.id)}" data-use-default="true" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${!canManage ? 'disabled' : ''}>跟随帝国默认</button>
+                        <button type="button" class="v2-btn v2-btn-sm ${!useDef ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-mode="${escapeHtml(p.id)}" data-use-default="false" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${!canManage ? 'disabled' : ''}>单星独立覆盖</button>
                       </div>
                     </div>
                     <div class="v2-row" style="gap:5px;flex-wrap:wrap;font-size:11px;margin-bottom:6px">
                       <span class="v2-muted">人头税档:</span>
-                      ${POLL_TIERS.map((t) => `<button type="button" class="v2-btn v2-btn-sm ${pPoll === t.id ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-poll="${escapeHtml(p.id)}" data-tier="${t.id}" data-ind="${pInd}" ${isGov || isFief ? 'disabled' : ''}>${t.label}(${t.rate})</button>`).join('')}
+                      ${POLL_TIERS.map((t) => `<button type="button" class="v2-btn v2-btn-sm ${pPoll === t.id ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-poll="${escapeHtml(p.id)}" data-tier="${t.id}" data-ind="${pInd}" ${!canManage ? 'disabled' : ''}>${t.label}(${t.rate})</button>`).join('')}
                       <span class="v2-muted" style="margin-left:6px">工业税:</span>
-                      ${[500, 1000, 1500, 2000, 2500].map((bp) => `<button type="button" class="v2-btn v2-btn-sm ${pInd === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-ind="${escapeHtml(p.id)}" data-poll="${escapeHtml(pPoll)}" data-ind="${bp}" ${isGov || isFief ? 'disabled' : ''}>${bp / 100}%</button>`).join('')}
+                      ${[500, 1000, 1500, 2000, 2500].map((bp) => `<button type="button" class="v2-btn v2-btn-sm ${pInd === bp ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-planet-tax-ind="${escapeHtml(p.id)}" data-poll="${escapeHtml(pPoll)}" data-ind="${bp}" ${!canManage ? 'disabled' : ''}>${bp / 100}%</button>`).join('')}
                     </div>
                     <div class="v2-row" style="gap:5px;flex-wrap:wrap;font-size:11px">
                       <span class="v2-muted">单星消费税项:</span>
-                      ${['food', 'consumer_goods', 'luxury_goods', 'energy'].map((g) => `<button type="button" class="v2-btn v2-btn-sm ${pCons.has(g) ? 'v2-btn-amber' : 'v2-btn-ghost'}" data-planet-tax-cons="${escapeHtml(p.id)}" data-good="${g}" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${isGov || isFief ? 'disabled' : ''}>${pCons.has(g) ? '✓ ' : ''}${escapeHtml(resShort(g))}</button>`).join('')}
+                      ${['food', 'consumer_goods', 'luxury_goods', 'energy'].map((g) => `<button type="button" class="v2-btn v2-btn-sm ${pCons.has(g) ? 'v2-btn-amber' : 'v2-btn-ghost'}" data-planet-tax-cons="${escapeHtml(p.id)}" data-good="${g}" data-poll="${escapeHtml(pPoll)}" data-ind="${pInd}" ${!canManage ? 'disabled' : ''}>${pCons.has(g) ? '✓ ' : ''}${escapeHtml(resShort(g))}</button>`).join('')}
                     </div>
                   </div>
                 `;
@@ -1807,13 +1832,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 return `
                   <div class="v2-row" style="gap:8px;flex-wrap:wrap;font-size:11px;padding:7px 10px;border-radius:8px;background:rgba(0,0,0,0.2)">
                     <span class="v2-muted">旧版储运配额:</span>
-                    <select class="v2-select" data-route-depot="${escapeHtml(p.id)}" style="width:auto" ${isGov || isFief ? 'disabled' : ''}>
+                    <select class="v2-select" data-route-depot="${escapeHtml(p.id)}" style="width:auto" ${!canManage ? 'disabled' : ''}>
                       ${ctx.ownedSystems.map((s) => `<option value="${escapeHtml(s.id)}" ${(d.depot_system_id || p.system_id) === s.id ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('')}
                     </select>
-                    <label>储备 ${Math.round(num(d.store_depot_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.store_depot_bp) / 100)}" data-route-slider="store" data-planet="${escapeHtml(p.id)}" style="width:70px" ${isGov || isFief ? 'disabled' : ''}></label>
-                    <label>内销 ${Math.round(num(d.sell_domestic_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.sell_domestic_bp) / 100)}" data-route-slider="domestic" data-planet="${escapeHtml(p.id)}" style="width:70px" ${isGov || isFief ? 'disabled' : ''}></label>
+                    <label>储备 ${Math.round(num(d.store_depot_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.store_depot_bp) / 100)}" data-route-slider="store" data-planet="${escapeHtml(p.id)}" style="width:70px" ${!canManage ? 'disabled' : ''}></label>
+                    <label>内销 ${Math.round(num(d.sell_domestic_bp) / 100)}% <input type="range" min="0" max="100" step="10" value="${Math.round(num(d.sell_domestic_bp) / 100)}" data-route-slider="domestic" data-planet="${escapeHtml(p.id)}" style="width:70px" ${!canManage ? 'disabled' : ''}></label>
                     <span class="v2-mono v2-muted">外贸 ${Math.round(num(d.export_intl_bp) / 100)}%</span>
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-apply-routing="${escapeHtml(p.id)}" ${isGov || isFief ? 'disabled' : ''}>保存储运配额</button>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-apply-routing="${escapeHtml(p.id)}" ${!canManage ? 'disabled' : ''}>保存储运配额</button>
                   </div>
                 `;
               })()}
@@ -1924,7 +1949,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                       <div class="v2-col" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(212,168,79,0.22);gap:9px">
                         <form class="v2-row" data-form-enfeoff="${escapeHtml(p.id)}">
                           <input class="v2-input" name="house_name" value="${escapeHtml(p.name)}氏族" style="flex:1;min-width:110px" required>
-                          <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" step="1" value="35" style="width:62px" title="上贡(%)">
+                          <input class="v2-input v2-mono" name="due_pct" type="number" min="15" max="60" step="1" value="30" style="width:62px" title="上贡(%)">
                           <input class="v2-input v2-mono" name="seed_grant" type="number" min="0" max="10000" step="any" value="500" style="width:72px" title="启动金">
                           <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">🛡 册封贵族</button>
                         </form>
@@ -1985,7 +2010,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                     </div>
                     <div>
                       <div class="v2-between" style="font-size:11.5px;margin-bottom:3px">
-                        <span class="v2-muted">忠诚度 · 封地 GDP <b class="v2-gold">${fmt(h.fief_gdp, 0)}</b>/月</span>
+                        <span class="v2-muted">忠诚度 · 政治影响 <b class="v2-cyan">${fmtBp(h.influence_bp ?? nobleRow?.influence_bp ?? 0)}</b> · 封地 GDP <b class="v2-gold">${fmt(h.fief_gdp, 0)}</b>/月</span>
                         <strong class="v2-mono ${loyPct >= 55 ? 'v2-good' : loyPct >= 35 ? 'v2-warn' : 'v2-danger'}">${loyPct}%</strong>
                       </div>
                       <div class="v2-bar v2-bar-lg"><div class="v2-bar-fill ${loyPct >= 55 ? 'is-good' : loyPct >= 35 ? 'is-warn' : 'is-danger'}" style="width:${loyPct}%"></div></div>
@@ -2073,7 +2098,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                       ${heraldicShieldSvg(n, 36)}
                     </div>
                     <div class="v2-between" style="font-size:12px">
-                      <span class="v2-muted">净资产 <b class="v2-mono v2-gold">${fmt(n.net_worth, 0)}</b> · 现金 <b class="v2-mono">${fmt(n.cash, 0)}</b></span>
+                      <span class="v2-muted">净资产 <b class="v2-mono v2-gold">${fmt(n.net_worth, 0)}</b> · 现金 <b class="v2-mono">${fmt(n.cash, 0)}</b> · 政治影响 <b class="v2-mono v2-cyan">${fmtBp(n.influence_bp)}</b></span>
                       <span class="v2-mono ${inc > 0 ? 'v2-good' : inc < 0 ? 'v2-danger' : 'v2-muted'}">${inc > 0 ? '+' : ''}${fmt(inc, 1)}/月</span>
                     </div>
                     <div class="v2-between" style="padding-top:6px;border-top:1px solid rgba(212,168,79,0.18)">
@@ -2330,6 +2355,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
             <div class="v2-grid-2">
               ${statePlanets.map((p) => {
                 const deps = (p.deposit_ids || []).map((did) => ctx.depositsMap.get(did)).filter(Boolean);
+                const pGovRec = ctx.govPlanetsMap.get(p.id);
+                const pGovInfo = parseGov(pGovRec || p.governance_mode);
+                const pCanManage = isPlanetManageable(pGovRec, pGovInfo);
+                const pLockLbl = delegatedLockLabel(pGovInfo);
                 return `
                   <div class="v2-conscript-card" style="flex-direction:column;align-items:stretch;gap:8px">
                     <div class="v2-between">
@@ -2345,7 +2374,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                         return `
                           <div class="v2-between" style="font-size:12px;padding:4px 8px;border-radius:6px;background:rgba(212,168,79,0.06)">
                             <span>⛏ <b>${escapeHtml(resLabel(dep.resource_id))}</b> · <span class="v2-gold">${(num(dep.richness_bp, 10000) / 10000).toFixed(2)}x</span> · ${fmt(dep.base_capacity)}/月</span>
-                            ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">拍卖中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}">发包采矿</button>`}
+                            ${dep.concession_id ? '<span class="v2-pill v2-pill-cyan">已特许</span>' : isAuctioning ? '<span class="v2-pill v2-pill-warn">拍卖中</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-quick-auction="${escapeHtml(dep.id)}" ${pCanManage ? '' : 'disabled'}>${pCanManage ? '发包采矿' : escapeHtml(pLockLbl)}</button>`}
                           </div>
                         `;
                       }).join('')}
@@ -2485,11 +2514,14 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               ${sortedDraftPlanets.map((p) => {
                 const stg = parseStage(p.stage);
                 const isOp = stg.kind === 'operational';
+                const pGovRec = ctx.govPlanetsMap.get(p.id);
+                const pGovInfo = parseGov(pGovRec || p.governance_mode);
+                const canDraft = isOp && isPlanetManageable(pGovRec, pGovInfo);
                 const pool = ctx.popPoolsMap.get(p.id) || {};
                 const res = num(pool.naval_reserve_persons, 0);
                 const maxDraft = num(pool.monthly_draft_cap, 30);
                 return `
-                  <div class="v2-stage-glass v2-between ${isOp ? '' : 'is-building'}">
+                  <div class="v2-stage-glass v2-between ${canDraft ? '' : 'is-building'}">
                     <div class="v2-row" style="gap:9px">
                       ${planetOrbSvg(p.planet_class, p.id, 34)}
                       <div>
@@ -2497,9 +2529,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                         <div class="v2-mono v2-muted" style="font-size:11px">${isOp ? `预备役 <b class="v2-good">${fmt(res)}</b> · 练兵 ${fmt(pool.training_persons)}` : `🚧 ${escapeHtml(stg.label)}`}</div>
                       </div>
                     </div>
-                    <form class="v2-row" data-form-draft="${escapeHtml(p.id)}" data-draft-ready="${isOp ? '1' : '0'}">
-                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(120, Math.max(1, maxDraft))}" min="1" max="${Math.max(1, maxDraft)}" step="1" style="width:62px" ${isOp ? '' : 'disabled'}>
-                      <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" ${isOp ? '' : 'disabled'}>${isOp ? '⚔ 征兵' : '建城中'}</button>
+                    <form class="v2-row" data-form-draft="${escapeHtml(p.id)}" data-draft-ready="${canDraft ? '1' : '0'}">
+                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(120, Math.max(1, maxDraft))}" min="1" max="${Math.max(1, maxDraft)}" step="1" style="width:62px" ${canDraft ? '' : 'disabled'}>
+                      <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" ${canDraft ? '' : 'disabled'}>${!isOp ? '建城中' : canDraft ? '⚔ 征兵' : escapeHtml(delegatedLockLabel(pGovInfo))}</button>
                     </form>
                   </div>
                 `;
@@ -2511,6 +2543,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         <!-- Center Visual Fleet Hangar Showcase -->
         <div class="v2-choice-deck">
           ${ctx.myFleets.length === 0 ? '<div class="v2-empty">尚未编成皇家舰队。前往「宪章招标」采购战舰。</div>' : ctx.myFleets.map((f) => {
+            const isNoblePrivate = Boolean(f.owner_house);
             const ships = (f.ship_ids || []).map((sid) => ctx.shipsMap.get(sid)).filter(Boolean);
             let smallCmd = 0, capCmd = 0, undercrewedCount = 0;
             for (const sh of ships) {
@@ -2526,33 +2559,36 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               <div class="v2-card" style="padding:14px">
                 <div class="v2-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
                   <div class="v2-row" style="gap:8px">
-                    <strong class="v2-serif" style="font-size:16.5px;color:#f6e3b4">⚜ ${escapeHtml(f.name)}</strong>
+                    <strong class="v2-serif" style="font-size:16.5px;color:#f6e3b4">${isNoblePrivate ? '🛡' : '⚜'} ${escapeHtml(f.name)}</strong>
+                    ${isNoblePrivate ? '<span class="v2-pill v2-pill-purple">贵族私军 · 自主统辖</span>' : ''}
                     <span class="v2-pill">📍 ${escapeHtml(sysName)}${f.travel_days_left > 0 ? ` → ${f.travel_days_left}日` : ''}</span>
                     <span class="v2-pill ${screenOk ? 'v2-pill-good' : 'v2-wax-seal'}">${capCmd === 0 ? '轻型分舰队' : screenOk ? `🛡 护屏 ${smallCmd}/${capCmd}` : `⚠ 护屏不足`}</span>
                   </div>
                   <div class="v2-row" style="gap:6px">
-                    ${undercrewedCount > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-crew-all-fleet="${escapeHtml(f.id)}">⚡ 一键满编</button>` : ''}
-                    <select class="v2-select" data-fleet-doctrine="${escapeHtml(f.id)}" data-retreat="${num(f.retreat_threshold_bp, 3500)}">
-                      ${Object.entries(DOCTRINE_LABELS).map(([k, lbl]) => `<option value="${k}" ${f.doctrine === k ? 'selected' : ''}>${lbl}</option>`).join('')}
-                    </select>
-                    <select class="v2-select" data-fleet-dest="${escapeHtml(f.id)}">
-                      ${toList(ctx.systemsMap)
-                        .filter((s) => s.visibility !== 'unexplored')
-                        .map((s) => {
-                          const own = s.owner_polity;
-                          const pol = own ? ctx.politiesMap.get(own) : null;
-                          const isMine = own === ctx.myPolityId;
-                          const isSensor = s.visibility === 'sensor';
-                          const isWarEnemy = !isMine && own && parseDiplomacy(pol?.diplomacy_with_player ?? ctx.myPolity?.diplomacy?.[own]).key === 'war';
-                          const tag = isMine ? '本国' : isWarEnemy ? `⚔敌` : isSensor ? '🔭待探' : pol ? pol.name : '中立';
-                          const sortKey = s.id === f.system_id ? 0 : isWarEnemy ? 1 : isSensor ? 2 : isMine ? 3 : 4;
-                          return { s, sortKey, hopNum: s.capital_hops ?? 99, label: `${s.name} [${tag}]` };
-                        })
-                        .sort((a, b) => a.sortKey - b.sortKey || a.hopNum - b.hopNum)
-                        .map(({ s, label }) => `<option value="${escapeHtml(s.id)}" ${s.id === f.system_id ? 'selected' : ''}>${escapeHtml(label)}</option>`)
-                        .join('')}
-                    </select>
-                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-action="move-fleet-inline" data-fleet="${escapeHtml(f.id)}">⚔ 出征</button>
+                    ${isNoblePrivate ? '<span class="v2-muted" style="font-size:11.5px">封臣私军不可由中央调遣或改令</span>' : `
+                      ${undercrewedCount > 0 ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-crew-all-fleet="${escapeHtml(f.id)}">⚡ 一键满编</button>` : ''}
+                      <select class="v2-select" data-fleet-doctrine="${escapeHtml(f.id)}" data-retreat="${num(f.retreat_threshold_bp, 3500)}">
+                        ${Object.entries(DOCTRINE_LABELS).map(([k, lbl]) => `<option value="${k}" ${f.doctrine === k ? 'selected' : ''}>${lbl}</option>`).join('')}
+                      </select>
+                      <select class="v2-select" data-fleet-dest="${escapeHtml(f.id)}">
+                        ${toList(ctx.systemsMap)
+                          .filter((s) => s.visibility !== 'unexplored')
+                          .map((s) => {
+                            const own = s.owner_polity;
+                            const pol = own ? ctx.politiesMap.get(own) : null;
+                            const isMine = own === ctx.myPolityId;
+                            const isSensor = s.visibility === 'sensor';
+                            const isWarEnemy = !isMine && own && parseDiplomacy(pol?.diplomacy_with_player ?? ctx.myPolity?.diplomacy?.[own]).key === 'war';
+                            const tag = isMine ? '本国' : isWarEnemy ? `⚔敌` : isSensor ? '🔭待探' : pol ? pol.name : '中立';
+                            const sortKey = s.id === f.system_id ? 0 : isWarEnemy ? 1 : isSensor ? 2 : isMine ? 3 : 4;
+                            return { s, sortKey, hopNum: s.capital_hops ?? 99, label: `${s.name} [${tag}]` };
+                          })
+                          .sort((a, b) => a.sortKey - b.sortKey || a.hopNum - b.hopNum)
+                          .map(({ s, label }) => `<option value="${escapeHtml(s.id)}" ${s.id === f.system_id ? 'selected' : ''}>${escapeHtml(label)}</option>`)
+                          .join('')}
+                      </select>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-action="move-fleet-inline" data-fleet="${escapeHtml(f.id)}">⚔ 出征</button>
+                    `}
                   </div>
                 </div>
 
@@ -2586,8 +2622,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                         </div>
                         <div class="v2-row" style="gap:6px;margin-top:2px">
                           <span class="v2-mono v2-muted" style="font-size:11px" data-crew-val="${escapeHtml(sh.id)}">${curCrew}/${nom}</span>
-                          <input type="range" class="v2-range" style="flex:1" min="0" max="${nom}" value="${curCrew}" data-crew-slider="${escapeHtml(sh.id)}" data-nom="${nom}">
-                          <button type="button" class="v2-btn v2-btn-sm" data-apply-crew="${escapeHtml(sh.id)}">配员</button>
+                          <input type="range" class="v2-range" style="flex:1" min="0" max="${nom}" value="${curCrew}" data-crew-slider="${escapeHtml(sh.id)}" data-nom="${nom}" ${isNoblePrivate ? 'disabled' : ''}>
+                          <button type="button" class="v2-btn v2-btn-sm" data-apply-crew="${escapeHtml(sh.id)}" ${isNoblePrivate ? 'disabled' : ''}>配员</button>
                         </div>
                       </div>
                     `;
@@ -3252,7 +3288,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           payload.house_id = null;
           payload.house_name = String(d.house_name || `${q.target_planet_name || sysObj.name}氏族`).trim() || `${q.target_planet_name || sysObj.name}氏族`;
         }
-        payload.due_bp = Math.max(2000, Math.min(5000, Math.round(num(d.due_bp, 3500))));
+        payload.due_bp = Math.max(2000, Math.min(5000, Math.round(num(d.due_bp, 3000))));
       }
       sendCmd?.(payload);
       return;
@@ -3685,7 +3721,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const fd = new FormData(form);
 
     if (form.dataset.formEnfeoff) {
-      const duePct = fd.get('due_pct') != null ? num(fd.get('due_pct'), 35) : num(fd.get('due_bp'), 3500) / 100;
+      const duePct = fd.get('due_pct') != null ? num(fd.get('due_pct'), 30) : num(fd.get('due_bp'), 3000) / 100;
       sendCmd?.({
         type: 'enfeoff_noble',
         planet_id: form.dataset.formEnfeoff,

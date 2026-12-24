@@ -233,6 +233,112 @@ pub fn stats(w: &WorldV2, id: &str) -> (usize, Milli, Milli) {
     out
 }
 
+/// Read-only liquidation plan for residual local firm stakes held by `house_id` on planets
+/// other than `exclude_planet`. Only funded local `Households` surplus can buy back stakes.
+pub(crate) fn plan_liquidate_house_positions(
+    w: &WorldV2,
+    polity_id: &str,
+    house_id: &str,
+    exclude_planet: &str,
+    spent: &mut BTreeMap<AccountId, Milli>,
+) -> Vec<(String, i64, Milli)> {
+    let mut fills = Vec::new();
+    let hh_acc = AccountId::Households(polity_id.to_string());
+    let prior = spent.get(&hh_acc).copied().unwrap_or(Milli::ZERO);
+    let mut avail = (super::banking::surplus(w, polity_id) - prior).max(Milli::ZERO);
+    if avail.raw() <= 0 {
+        return fills;
+    }
+
+    for (fid, pos) in &w.ledger.holdings.by_firm {
+        if pos.house != house_id || pos.planet == exclude_planet || pos.residual_bp <= 0 {
+            continue;
+        }
+        let Some(f) = w
+            .galaxy
+            .planets
+            .get(&pos.planet)
+            .and_then(|pl| {
+                pl.dev
+                    .firms
+                    .values()
+                    .find(|f| f.id == *fid && f.generation == pos.generation && free(f) > 0)
+            })
+        else {
+            continue;
+        };
+        let full_val = price(w, f)
+            .mul_bp_floor(free(f))
+            .mul_bp_floor(pos.residual_bp);
+        if full_val.raw() <= 0 || avail.raw() <= 0 {
+            continue;
+        }
+        let (sell_bp, pay) = if avail >= full_val {
+            (pos.residual_bp, full_val)
+        } else {
+            let bp = (i128::from(avail.raw()) * i128::from(pos.residual_bp)
+                / i128::from(full_val.raw())) as i64;
+            if bp <= 0 {
+                continue;
+            }
+            let p = price(w, f).mul_bp_floor(free(f)).mul_bp_floor(bp).min(avail);
+            if p.raw() <= 0 {
+                continue;
+            }
+            (bp, p)
+        };
+        avail -= pay;
+        *spent.entry(hh_acc.clone()).or_default() += pay;
+        fills.push((fid.clone(), sell_bp, pay));
+    }
+    fills
+}
+
+pub(crate) fn apply_liquidate_house_positions(
+    w: &mut WorldV2,
+    polity_id: &str,
+    house_id: &str,
+    fills: &[(String, i64, Milli)],
+) -> Result<(usize, Milli), CoreError> {
+    if fills.is_empty() {
+        return Ok((0, Milli::ZERO));
+    }
+    let hh_acc = AccountId::Households(polity_id.to_string());
+    let house_acc = AccountId::NobleHouse(house_id.to_string());
+    let mut postings = Vec::with_capacity(fills.len());
+    let mut sold_cnt = 0usize;
+    let mut proceeds = Milli::ZERO;
+    for (fid, sell_bp, pay) in fills {
+        if *sell_bp <= 0 || pay.raw() <= 0 {
+            continue;
+        }
+        postings.push(super::ledger::Posting {
+            from: hh_acc.clone(),
+            to: house_acc.clone(),
+            amount: *pay,
+            reason: format!("迁徙家族转让本地企业股权 {fid}"),
+            external_kind: None,
+        });
+        sold_cnt += 1;
+        proceeds += *pay;
+    }
+    if !postings.is_empty() {
+        w.ledger.commit_batch(postings)?;
+    }
+    for (fid, sell_bp, pay) in fills {
+        if *sell_bp <= 0 || pay.raw() <= 0 {
+            continue;
+        }
+        if let Some(pos) = w.ledger.holdings.by_firm.get_mut(fid) {
+            pos.residual_bp = (pos.residual_bp - *sell_bp).max(0);
+            if pos.residual_bp == 0 {
+                w.ledger.holdings.by_firm.remove(fid);
+            }
+        }
+    }
+    Ok((sold_cnt, proceeds))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

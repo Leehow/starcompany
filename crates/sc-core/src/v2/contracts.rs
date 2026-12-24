@@ -1207,6 +1207,7 @@ pub fn list_concession_auction(
             "仅可挂牌本国已建成运营星球的矿床".into(),
         ));
     }
+    crate::v2::planetary::assert_lord_may_manage_planet(world, polity_id, &dep.planet_id)?;
     if world
         .contracts
         .auctions
@@ -1440,7 +1441,7 @@ pub fn upgrade_concession_infra(
     ))
 }
 
-fn close_concession_escrows(
+pub(crate) fn close_concession_escrows(
     world: &mut WorldV2,
     cid: &str,
     polity_id: &str,
@@ -1918,7 +1919,8 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
                             .clamp(600, 4_200)
                     })
                     .unwrap_or(1_200);
-                let net = royalty_paid - royalty_paid.mul_bp_floor(i64::from(*local_retention_bp));
+                let ret_bp = (*local_retention_bp).min(crate::v2::types::MAX_GOV_RETENTION_BP);
+                let net = royalty_paid - royalty_paid.mul_bp_floor(i64::from(ret_bp));
                 let gov_cut = net.mul_bp_floor(s_bp);
                 polity_cut = net - gov_cut;
 
