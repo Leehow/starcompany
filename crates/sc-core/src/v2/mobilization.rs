@@ -20,6 +20,8 @@ pub struct Book {
     basket: Milli,
     inflation_bp: i64,
     requests: BTreeMap<String, Request>,
+    // Delivered volume, revenue and COGS since the last industrial settlement.
+    pub(super) pending_sales: BTreeMap<String, (Milli, Milli, Milli)>,
     trips: BTreeMap<u64, Milli>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

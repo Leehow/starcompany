@@ -121,69 +121,39 @@ pub fn continuous_sector_spec(sector: FirmSector) -> ContinuousSectorSpec {
     }
 }
 
-// Calculate the additional monthly scale implied by unfilled orders. Process
-// finished products before inputs; one joint run covers both co-products.
-fn yard_work(mut unmet: impl FnMut(&str) -> Milli) -> BTreeMap<FirmSector, i64> {
-    use FirmSector::*;
-    let mut inputs = BTreeMap::<&str, i64>::new();
-    let mut work = BTreeMap::new();
-    for sector in [
-        LuxuryAtelier, LightConsumer, HiTech, HeavyAlloy, RareGas, AgriFood, Mining, EnergyGrid,
-    ] {
-        let spec = continuous_sector_spec(sector);
-        let mut scale = 0;
-        for &(res, qty) in spec.outputs_per_scale {
-            let need = unmet(res).raw().saturating_add(inputs.get(res).copied().unwrap_or(0));
-            scale = scale.max(mul_div_ceil(need, 1, qty));
-        }
-        if scale > 0 {
-            work.insert(sector, scale);
-            for &(res, qty) in spec.inputs_per_scale {
-                let entry = inputs.entry(res).or_default();
-                *entry = entry.saturating_add(scale.saturating_mul(qty));
+// Only the order book sees buyer identity. Factories see market prices and
+// aggregate demand. Existing inventory covers a request before new production.
+fn include_unfilled_orders(world: &mut WorldV2, id: &str) {
+    for &(resource, _) in vic3_economy::CORE_RESOURCES {
+        let missing = super::mobilization::unmet(world, id, resource);
+        if missing > Milli::ZERO {
+            if let Some(book) = world.markets.domestic.get_mut(id) {
+                *book.monthly_demand.entry(resource.into()).or_default() += missing;
             }
         }
     }
-    work
 }
 
-// Share each national shortage proportionally among the installed lines.
-// This is a planning signal only. No sales, inventory or cash are created.
-fn yard_pressure_bp(world: &WorldV2) -> BTreeMap<String, BTreeMap<FirmSector, i64>> {
-    let mut capacity = BTreeMap::<String, BTreeMap<FirmSector, i64>>::new();
-    for p in world.galaxy.planets.values() {
-        if p.stage != ColonizationStage::Operational {
-            continue;
-        }
-        let Some(id) = &p.owner_polity else { continue };
-        let lines = capacity.entry(id.clone()).or_default();
-        for (&sector, f) in &p.dev.firms {
-            let scale = lines.entry(sector).or_default();
-            *scale = scale.saturating_add(f.installed_scale.raw());
-        }
-    }
-    for (id, lines) in &mut capacity {
-        let work = yard_work(|res| super::mobilization::unmet(world, id, res));
-        for (sector, scale) in lines {
-            let need = work.get(sector).copied().unwrap_or(0);
-            *scale = mul_div_ceil(need, 10_000, *scale).min(10_000);
-        }
-    }
-    capacity
+fn scarcity_bp(world: &WorldV2, id: &str, sector: FirmSector) -> i64 {
+    let Some(book) = world.markets.domestic.get(id) else { return 0 };
+    // Joint production can serve multiple shortages with the same run.
+    continuous_sector_spec(sector).outputs_per_scale.iter().map(|&(res, _)| {
+        let demand = book.last_monthly_demand.get(res).copied().unwrap_or_default().raw();
+        let supply = book.last_monthly_supply.get(res).copied().unwrap_or_default().raw();
+        mul_div_floor((demand - supply).max(0), 10_000, demand.max(1))
+    }).max().unwrap_or(0)
 }
 
-#[test]
-fn yard_orders_share_joint_output_and_propagate_to_mines_and_power() {
-    assert!(yard_work(|_| Milli::ZERO).is_empty());
-    let work = yard_work(|res| match res {
-        "alloys" => Milli::from_int(10),
-        "armor_plate" => Milli::from_int(2),
-        _ => Milli::ZERO,
-    });
-    assert_eq!(work[&FirmSector::HeavyAlloy], 1_000);
-    assert_eq!(work[&FirmSector::Mining], 500);
-    assert_eq!(work[&FirmSector::EnergyGrid], 250);
-    assert_eq!(work.len(), 3);
+// Compare the expected receipts from a marginal batch with replacement
+// input and wage costs at current local prices.
+fn margin_bp(world: &WorldV2, id: &str, sector: FirmSector, wage: Milli, efficiency: i64) -> i64 {
+    let spec = continuous_sector_spec(sector);
+    let value = |recipe: &[(&str, i64)]| recipe.iter().map(|&(res, qty)|
+        vic3_economy::domestic_price(world, id, res).raw().saturating_mul(qty)
+    ).sum::<i64>();
+    let revenue = mul_div_floor(value(spec.outputs_per_scale), efficiency, 10_000);
+    let costs = value(spec.inputs_per_scale) + mul_div_ceil(spec.jobs_per_scale, wage.raw(), 100);
+    mul_div_floor((revenue - costs).max(0), 10_000, revenue.max(1))
 }
 
 pub fn sector_for_commodity(res: &str) -> Option<FirmSector> {
@@ -1439,15 +1409,14 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         ensure_planet_firms_funded(world, &owner_pol, pid, is_cap, is_bootstrap)?;
     }
 
-    // Reset monthly domestic market volume accumulators
-    for pol_id in &polity_ids {
-        if let Some(dm) = world.markets.domestic.get_mut(pol_id) {
-            dm.monthly_supply.clear();
-            dm.monthly_demand.clear();
+    // clear_market_book closes the previous month. Keep purchases posted
+    // since then, including JIT sales, and add only outstanding demand.
+    if !is_bootstrap {
+        for id in &polity_ids {
+            include_unfilled_orders(world, id);
         }
     }
 
-    let yard_pressure = yard_pressure_bp(world);
     // Track per-planet labor, wages, production, consumption & household spending
     let mut planet_wages_total: BTreeMap<String, Milli> = BTreeMap::new();
     let mut planet_jobs_total: BTreeMap<String, i64> = BTreeMap::new();
@@ -1592,13 +1561,11 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         mul_div_floor(want, 10_000, nom_out).clamp(0, 10_000)
                     }
                 };
-                let pressure = yard_pressure.get(&owner_polity)
-                    .and_then(|lines| lines.get(&sector)).copied().unwrap_or(0);
-                let inv_shift_bp = if profit_guarded_standby {
-                    inv_shift_bp
-                } else {
-                    (inv_shift_bp + pressure).min(10_000)
-                };
+                let inv_shift_bp = if !is_bootstrap && !profit_guarded_standby {
+                    let margin = margin_bp(world, &owner_polity, sector, Milli(est_wage_per_100), eff_mult_est_bp);
+                    let opportunity = scarcity_bp(world, &owner_polity, sector);
+                    inv_shift_bp.max(mul_div_floor(opportunity, margin, 10_000))
+                } else { inv_shift_bp };
                 // 1c. Pre-existing `input_inventory` availability cap
                 let mut input_shift_bp = 10_000i64;
                 if !is_bootstrap && inv_shift_bp > 0 {
@@ -2004,9 +1971,13 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     firm.last_unit_cost = primary_unit_cost;
                     firm.last_wage_cost = wage_bill;
                     firm.last_depreciation = book_deprec;
-                    firm.last_sales_volume = Milli::ZERO;
-                    firm.last_revenue = Milli::ZERO;
-                    firm.last_input_cost = Milli::ZERO;
+                    // JIT cash was already transferred. Carry the sale into this
+                    // month's profit calculation exactly once without a second transfer.
+                    let (volume, revenue, cogs) = world.ledger.mobilization.get_mut(&owner_polity)
+                        .and_then(|book| book.pending_sales.remove(&firm.id)).unwrap_or_default();
+                    firm.last_sales_volume = volume;
+                    firm.last_revenue = revenue;
+                    firm.last_input_cost = cogs;
                     firm.cash = world.ledger.balance(&firm_acc);
                 }
             }
@@ -3070,7 +3041,6 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
     }
 
     // 4. Material-Funded Maintenance CapEx + Expansion / Efficiency CapEx (closes M2 & Major-A2!)
-    let yard_pressure = yard_pressure_bp(world);
     for pid in &planet_ids {
         let Some((pol_id, firms_snap, endow, emp_bp)) = world.galaxy.planets.get(pid).and_then(|p| {
             if p.stage == ColonizationStage::Operational {
@@ -3103,17 +3073,13 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                 let surplus = cash - keep_floor;
                 // (a) Maintenance CapEx: offset monthly 1.5% depreciation first (prevents healthy mid-util firms shrinking!)
                 let maint_budget = f.last_depreciation.mul_bp_floor(12_000).min(surplus);
-                // Staffed, profitable firms may invest against still-unfilled yard orders.
-                let pressure = if f.labor_employed > 0 {
-                    yard_pressure.get(&pol_id).and_then(|lines| lines.get(&sector))
-                        .copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                let projected_bp = f.last_utilization_bp as i64 + pressure;
-                let grow_budget = if projected_bp >= 7_500 && surplus.raw() > maint_budget.raw() + 80_000 {
-                    let ceiling = Milli(mul_div_floor(320_000, 10_000 + pressure, 10_000));
-                    (surplus - maint_budget).mul_bp_floor(3_500).min(ceiling)
+                let wage = world.galaxy.planets[pid].dev.local_wage_milli;
+                let margin = margin_bp(world, &pol_id, sector, wage,
+                    f.efficiency_bp as i64 + f.learning_bonus_bp as i64);
+                // Spare equipment can take extra shifts before capital is committed.
+                let grow_budget = if f.last_utilization_bp >= 7_500 && margin > 0
+                    && surplus.raw() > maint_budget.raw() + 80_000 {
+                    (surplus - maint_budget).mul_bp_floor(margin.min(3_500)).min(Milli::from_int(320))
                 } else {
                     Milli::ZERO
                 };
@@ -3879,6 +3845,42 @@ mod tests {
             V2RulesConfig::default(),
         )
         .expect("new_world_v2")
+    }
+
+    #[test]
+    fn market_margin_responds_to_output_prices_and_input_costs() {
+        let mut w = make_world("price_margin");
+        let id = w.player_polity_id.clone();
+        let margin = |w: &WorldV2| margin_bp(w, &id, FirmSector::HeavyAlloy, Milli(6500), 10_000);
+        let set = |w: &mut WorldV2, key: &str, n| {
+            w.markets.domestic.get_mut(&id).unwrap().prices.insert(key.into(), Milli::from_int(n));
+        };
+        set(&mut w, "minerals", 2);
+        set(&mut w, "energy", 2);
+        set(&mut w, "armor_plate", 7);
+        set(&mut w, "alloys", 4);
+        assert_eq!(margin(&w), 0);
+        set(&mut w, "alloys", 10);
+        assert!(margin(&w) > 0);
+        set(&mut w, "minerals", 9);
+        assert_eq!(margin(&w), 0);
+    }
+
+    #[test]
+    fn shortage_reaches_prices_without_inventing_sales() {
+        let mut control = make_world("price_shortage");
+        let id = control.player_polity_id.clone();
+        control.clock.day = crate::v2::types::DAYS_PER_MONTH_V2;
+        let mut short = control.clone();
+        let book = short.markets.domestic.get_mut(&id).unwrap();
+        *book.monthly_demand.entry("alloys".into()).or_default() += Milli::from_int(100);
+        settle_competitive_corporate_month(&mut control).unwrap();
+        settle_competitive_corporate_month(&mut short).unwrap();
+        let normal = &control.markets.domestic[&id];
+        let scarce = &short.markets.domestic[&id];
+        assert_eq!(scarce.last_monthly_demand["alloys"] - normal.last_monthly_demand["alloys"], Milli::from_int(100));
+        assert!(scarce.prices["alloys"] > normal.prices["alloys"]);
+        short.ledger.verify_invariants().unwrap();
     }
 
     #[test]

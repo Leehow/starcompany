@@ -1180,9 +1180,12 @@ pub fn jit_procure_materials(
                         let sec=super::corporate_market::sector_for_commodity(&line.resource_id).unwrap();
                         let f=world.galaxy.planets.get_mut(pid).unwrap().dev.firms.get_mut(&sec).unwrap();
                         *f.output_inventory.get_mut(&line.resource_id).unwrap()-=load.qty;
-                        f.last_sales_volume+=load.qty;
-                        f.last_revenue+=value;
-                        f.last_input_cost+=mul_milli(load.qty,f.inventory_unit_cost.get(&line.resource_id).copied().unwrap_or_default());
+                        let cogs = mul_milli(load.qty, f.inventory_unit_cost.get(&line.resource_id).copied().unwrap_or_default());
+                        let sale = world.ledger.mobilization.entry(host_pid.clone()).or_default()
+                            .pending_sales.entry(f.id.clone()).or_default();
+                        sale.0 += load.qty;
+                        sale.1 += value;
+                        sale.2 += cogs;
                         f.cash=world.ledger.balance(&load.seller);
                     } else {
                         world.assets.remove_stock(&mkt_owner,&LocationId::System(cap_sys.clone()),&ItemKey::resource(&line.resource_id),None,load.qty)?;
