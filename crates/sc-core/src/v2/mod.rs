@@ -49,6 +49,8 @@ pub mod patent_ecosystem;
 pub mod voyagers;
 // --- [p3-boarding-cutaway] ---
 pub mod boarding_combat;
+// --- [p3-damage-limphome] ---
+pub mod regional_combat;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

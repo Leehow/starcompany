@@ -328,6 +328,12 @@ pub struct AssetRegistry {
     pub active_boardings: BTreeMap<ShipId, crate::v2::boarding_combat::ShipBoardingCampaign>,
     #[serde(default)]
     pub ship_chronicles: BTreeMap<ShipId, Vec<String>>,
+    // --- [p3-damage-limphome] ---
+    #[serde(default)]
+    pub ship_damage_profiles: BTreeMap<ShipId, crate::v2::regional_combat::ShipRegionalDamageState>,
+    #[serde(default)]
+    pub fleet_aim_doctrines:
+        BTreeMap<crate::v2::types::FleetId, crate::v2::regional_combat::TargetRegionDoctrine>,
 }
 
 impl AssetRegistry {

@@ -957,13 +957,20 @@ fn render_fleets(out: &mut String, view: &Value) {
                 .and_then(Value::as_str)
                 .map(|hid| format!(" owner_house={hid} [NOBLE_PRIVATE]"))
                 .unwrap_or_default();
+            // --- [p3-damage-limphome] ---
+            let aim_str = fl
+                .get("target_region_doctrine")
+                .and_then(Value::as_str)
+                .filter(|x| !x.is_empty())
+                .unwrap_or("balanced");
             out.push_str(&format!(
-                "  {} ({}) sys={} ships={} doctrine={} travel_days={}{}\n",
+                "  {} ({}) sys={} ships={} doctrine={} aim={} travel_days={}{}\n",
                 s(fl, "/id"),
                 s(fl, "/name"),
                 s(fl, "/system_id"),
                 fl.get("ship_ids").and_then(Value::as_array).map_or(0, Vec::len),
                 s(fl, "/doctrine"),
+                aim_str,
                 i(fl, "/travel_days_left"),
                 house_tag,
             ));
@@ -1043,6 +1050,78 @@ fn render_fleets(out: &mut String, view: &Value) {
                         can_re,
                         s(sh, "/id"),
                         s(sh, "/id"),
+                    ));
+                }
+            }
+        }
+    }
+    // --- [p3-damage-limphome] ---
+    out.push_str("  cmd: set_fleet_target_region_doctrine fleet_id=<id> target_region=balanced|thruster_nozzles|point_defense_airlocks|weapon_mounts|thermal_power_trunk|command_bridge_sensors\n");
+    if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
+        let reg_damaged_ships: Vec<&Value> = ships
+            .iter()
+            .filter(|sh| {
+                sh.get("regional_damage").is_some_and(|rd| {
+                    i(rd, "/keel_integrity_bp") < 10_000
+                        || i(rd, "/thruster_nozzles_bp") < 10_000
+                        || i(rd, "/weapon_mounts_bp") < 10_000
+                        || i(rd, "/point_defense_airlocks_bp") < 10_000
+                        || i(rd, "/thermal_power_trunk_bp") < 10_000
+                        || i(rd, "/command_bridge_sensors_bp") < 10_000
+                        || b(rd, "/immobilized_for_boarding")
+                        || b(rd, "/airlock_breached_for_boarding")
+                        || rd.get("limp_home").is_some_and(Value::is_object)
+                        || b(rd, "/prime_for_modernization")
+                        || i(rd, "/starvation_zero_days") > 0
+                })
+            })
+            .collect();
+        if !reg_damaged_ships.is_empty() {
+            out.push_str(&format!(
+                "  [FIVE-REGION DAMAGE & LIMP-HOME STATUS ({} hulls)]\n",
+                reg_damaged_ships.len()
+            ));
+            for sh in reg_damaged_ships {
+                if let Some(rd) = sh.get("regional_damage") {
+                    let limp_tag = rd
+                        .get("limp_home")
+                        .filter(|v| v.is_object())
+                        .map(|lh| {
+                            format!(
+                                " [LIMP_HOME -> {}({}) {}d]",
+                                s(lh, "/target_port_name"),
+                                s(lh, "/target_port_system_id"),
+                                i(lh, "/hop_days_left")
+                            )
+                        })
+                        .unwrap_or_default();
+                    let flags = format!(
+                        "{}{}{}{}",
+                        if b(rd, "/immobilized_for_boarding") { " [IMMOBILIZED]" } else { "" },
+                        if b(rd, "/airlock_breached_for_boarding") { " [AIRLOCK_BREACHED]" } else { "" },
+                        if b(rd, "/prime_for_modernization") { " [PRIME_REFIT]" } else { "" },
+                        if i(rd, "/starvation_zero_days") > 0 {
+                            format!(" [STARVATION:{}d/15d]", i(rd, "/starvation_zero_days"))
+                        } else {
+                            String::new()
+                        },
+                    );
+                    out.push_str(&format!(
+                        "    {} ({}) hp={}/{} keel={} regions=[thr:{} wpn:{} pd:{} thm:{} cmd:{}] breached={:?} depress={:?}{}{}\n",
+                        s(sh, "/id"),
+                        s(sh, "/name"),
+                        i(sh, "/hp_milli") / 1000,
+                        i(sh, "/max_hp_milli") / 1000,
+                        fmt_bp(i(rd, "/keel_integrity_bp")),
+                        fmt_bp(i(rd, "/thruster_nozzles_bp")),
+                        fmt_bp(i(rd, "/weapon_mounts_bp")),
+                        fmt_bp(i(rd, "/point_defense_airlocks_bp")),
+                        fmt_bp(i(rd, "/thermal_power_trunk_bp")),
+                        fmt_bp(i(rd, "/command_bridge_sensors_bp")),
+                        rd.get("breached_cells").unwrap_or(&Value::Null),
+                        rd.get("depressurized_cells").unwrap_or(&Value::Null),
+                        limp_tag,
+                        flags,
                     ));
                 }
             }
@@ -1898,6 +1977,20 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                         s(sh, "/id"),
                     ));
                 }
+            }
+            // --- [p3-damage-limphome] ---
+            if let Some(rd) = sh.get("regional_damage").filter(|v| v.is_object()) {
+                out.push_str(&format!(
+                    "      [FIVE-REGION] keel={} thr={} wpn={} pd={} thm={} cmd={} immob={} airlock_breach={}\n",
+                    fmt_bp(i(rd, "/keel_integrity_bp")),
+                    fmt_bp(i(rd, "/thruster_nozzles_bp")),
+                    fmt_bp(i(rd, "/weapon_mounts_bp")),
+                    fmt_bp(i(rd, "/point_defense_airlocks_bp")),
+                    fmt_bp(i(rd, "/thermal_power_trunk_bp")),
+                    fmt_bp(i(rd, "/command_bridge_sensors_bp")),
+                    b(rd, "/immobilized_for_boarding"),
+                    b(rd, "/airlock_breached_for_boarding"),
+                ));
             }
         }
     }

@@ -1946,6 +1946,53 @@ impl CombatShipSnap {
             supply_ratio_bp: ship.supply_ratio_bp,
         }
     }
+
+    // --- [p3-damage-limphome] ---
+    fn from_ship_with_regional(
+        world: &WorldV2,
+        ship: &crate::v2::types::ShipInstance,
+        fleet_id: String,
+        doctrine: FleetDoctrine,
+    ) -> Self {
+        let mut snap = Self::from_ship(ship, fleet_id, doctrine);
+        let st = world.assets.ship_damage_profiles.get(&ship.id);
+        let mods = crate::v2::regional_combat::compute_regional_combat_modifiers(st);
+        let wpn_acc_bp = ((mods.firepower_scale_bp as i128)
+            * (mods.accuracy_and_cmd_scale_bp as i128))
+            / 10_000;
+        let scale_i64 = |v: i64, bp: i128| -> i64 {
+            if v <= 0 || bp <= 0 {
+                0
+            } else {
+                round_div_i128((v as i128) * bp, 10_000) as i64
+            }
+        };
+        snap.firepower_milli = scale_i64(snap.firepower_milli, wpn_acc_bp);
+        snap.kinetic_firepower_milli = scale_i64(snap.kinetic_firepower_milli, wpn_acc_bp);
+        snap.thermal_firepower_milli = scale_i64(snap.thermal_firepower_milli, wpn_acc_bp);
+        snap.missile_firepower_milli = scale_i64(snap.missile_firepower_milli, wpn_acc_bp);
+        snap.pd_intercept_milli = scale_i64(snap.pd_intercept_milli, mods.pd_scale_bp as i128);
+        snap.accel_milli = scale_i64(snap.accel_milli, mods.accel_scale_bp as i128).max(400);
+        snap.evasion_bp =
+            (((snap.evasion_bp as u64) * (mods.accel_scale_bp as u64)) / 10_000) as u32;
+        snap.sustained_duty_bp = (((snap.sustained_duty_bp as u64)
+            * (mods.duty_cycle_scale_bp as u64))
+            / 10_000)
+            .clamp(2_500, 10_000) as u32;
+        if mods.duty_cycle_scale_bp < 7_000 {
+            snap.burst_rounds /= 2;
+        }
+        snap.fleet_cmd_bp = (((snap.fleet_cmd_bp as u64)
+            * (mods.accuracy_and_cmd_scale_bp as u64))
+            / 10_000) as u32;
+        snap.ew_power_bp = (((snap.ew_power_bp as u64)
+            * (mods.accuracy_and_cmd_scale_bp as u64))
+            / 10_000) as u32;
+        snap.ew_resist_bp = (((snap.ew_resist_bp as u64)
+            * (mods.accuracy_and_cmd_scale_bp as u64))
+            / 10_000) as u32;
+        snap
+    }
 }
 
 /// Shared pure-integer weapon readiness & duty-cycle output scale (in bp, `10000 = 1.00x`).
@@ -2432,6 +2479,25 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             if active_battle_systems.contains(&cur_sys) {
                 continue;
             }
+            // --- [p3-damage-limphome] ---
+            let any_immobilized = ship_ids.iter().any(|sid| {
+                world
+                    .assets
+                    .ship_damage_profiles
+                    .get(sid)
+                    .is_some_and(|st| st.immobilized_for_boarding)
+            });
+            if any_immobilized {
+                if let Some(f) = world
+                    .polities
+                    .get_mut(pid)
+                    .and_then(|p| p.fleets.get_mut(&fid))
+                {
+                    f.route.clear();
+                    f.travel_days_left = 0;
+                }
+                continue;
+            }
             let any_zero_fuel = ship_ids.iter().any(|sid| {
                 world
                     .assets
@@ -2853,7 +2919,13 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             for sid in &fleet.ship_ids {
                 if let Some(ship) = world.assets.ships.get(sid) {
                     if ship.hp_milli > 0 {
-                        entry.push(CombatShipSnap::from_ship(ship, fleet.id.clone(), fleet.doctrine));
+                        // --- [p3-damage-limphome] ---
+                        entry.push(CombatShipSnap::from_ship_with_regional(
+                            world,
+                            ship,
+                            fleet.id.clone(),
+                            fleet.doctrine,
+                        ));
                     }
                 }
             }
@@ -2877,6 +2949,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         battle_id: String,
         sys_id: String,
         sys_name: String,
+        next_round: u32,
         attacker_fac: CombatFaction,
         defender_fac: CombatFaction,
         att_snaps: Vec<CombatShipSnap>,
@@ -3027,6 +3100,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             battle_id: task.battle_id.clone(),
             sys_id: task.sys_id.clone(),
             sys_name: task.sys_name.clone(),
+            next_round: task.next_round,
             attacker_fac: task.attacker_fac.clone(),
             defender_fac: task.defender_fac.clone(),
             att_snaps: task.att_snaps.clone(),
@@ -3058,8 +3132,50 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         let mut att_untracked_crew_loss: i64 = 0;
         let mut def_untracked_crew_loss: i64 = 0;
 
+        // --- [p3-damage-limphome] Five-Region Macro-Block Damage, Keel Resilience & LimpHome ---
+        let att_aim = crate::v2::regional_combat::dominant_side_aim_doctrine(
+            world,
+            res.att_snaps
+                .iter()
+                .map(|s| (s.fleet_id.as_str(), s.command_size)),
+        );
+        let def_aim = crate::v2::regional_combat::dominant_side_aim_doctrine(
+            world,
+            res.def_snaps
+                .iter()
+                .map(|s| (s.fleet_id.as_str(), s.command_size)),
+        );
+        let att_total_cmd: u32 = res.att_snaps.iter().map(|s| s.command_size).sum();
+        let def_total_cmd: u32 = res.def_snaps.iter().map(|s| s.command_size).sum();
+        let att_cap_cnt: u32 = res
+            .att_snaps
+            .iter()
+            .filter(|s| s.hull_class.is_capital())
+            .count() as u32;
+        let def_cap_cnt: u32 = res
+            .def_snaps
+            .iter()
+            .filter(|s| s.hull_class.is_capital())
+            .count() as u32;
+
         for snap in &res.att_snaps {
             if let Some(&dmg_sub) = res.dmg_to_att.get(&snap.ship_id) {
+                let Some(prev_hp) = world.assets.ships.get(&snap.ship_id).map(|s| s.hp_milli)
+                else {
+                    continue;
+                };
+                let reg_out = crate::v2::regional_combat::apply_round_regional_combat_damage(
+                    world,
+                    &snap.ship_id,
+                    dmg_sub,
+                    def_aim,
+                    def_total_cmd,
+                    def_cap_cnt,
+                    res.next_round,
+                    sys_id,
+                );
+                att_crew_loss_round += reg_out.depressurization_shock_casualties;
+
                 let has_cohorts = world
                     .assets
                     .ship_cohorts
@@ -3067,12 +3183,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     .is_some_and(|cs| !cs.is_empty());
                 let mut pending_cohort_loss: Option<(bool, u32)> = None;
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
-                    let prev_hp = ship.hp_milli;
-                    let total_sub = (ship.damage_remainder as i128) + dmg_sub;
-                    let hp_loss = (total_sub / 1_000) as i64;
-                    ship.damage_remainder = (total_sub % 1_000) as i64;
-                    let next_hp = (prev_hp - hp_loss).max(0);
-                    ship.hp_milli = next_hp;
+                    let next_hp = reg_out.effective_next_hp_milli;
                     let crew_killed = compute_round_crew_casualties(
                         prev_hp,
                         next_hp,
@@ -3082,7 +3193,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         snap.damage_control_bp,
                     );
                     if has_cohorts {
-                        pending_cohort_loss = Some((next_hp == 0, crew_killed));
+                        pending_cohort_loss = Some((reg_out.hull_destroyed, crew_killed));
                     } else if crew_killed > 0 {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         att_crew_loss_round += crew_killed as i64;
@@ -3090,7 +3201,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             att_untracked_crew_loss += crew_killed as i64;
                         }
                     }
-                    if next_hp == 0 {
+                    if reg_out.hull_destroyed {
                         att_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
                     }
                 }
@@ -3116,6 +3227,22 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
         for snap in &res.def_snaps {
             if let Some(&dmg_sub) = res.dmg_to_def.get(&snap.ship_id) {
+                let Some(prev_hp) = world.assets.ships.get(&snap.ship_id).map(|s| s.hp_milli)
+                else {
+                    continue;
+                };
+                let reg_out = crate::v2::regional_combat::apply_round_regional_combat_damage(
+                    world,
+                    &snap.ship_id,
+                    dmg_sub,
+                    att_aim,
+                    att_total_cmd,
+                    att_cap_cnt,
+                    res.next_round,
+                    sys_id,
+                );
+                def_crew_loss_round += reg_out.depressurization_shock_casualties;
+
                 let has_cohorts = world
                     .assets
                     .ship_cohorts
@@ -3123,12 +3250,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     .is_some_and(|cs| !cs.is_empty());
                 let mut pending_cohort_loss: Option<(bool, u32)> = None;
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
-                    let prev_hp = ship.hp_milli;
-                    let total_sub = (ship.damage_remainder as i128) + dmg_sub;
-                    let hp_loss = (total_sub / 1_000) as i64;
-                    ship.damage_remainder = (total_sub % 1_000) as i64;
-                    let next_hp = (prev_hp - hp_loss).max(0);
-                    ship.hp_milli = next_hp;
+                    let next_hp = reg_out.effective_next_hp_milli;
                     let crew_killed = compute_round_crew_casualties(
                         prev_hp,
                         next_hp,
@@ -3138,7 +3260,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         snap.damage_control_bp,
                     );
                     if has_cohorts {
-                        pending_cohort_loss = Some((next_hp == 0, crew_killed));
+                        pending_cohort_loss = Some((reg_out.hull_destroyed, crew_killed));
                     } else if crew_killed > 0 {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         def_crew_loss_round += crew_killed as i64;
@@ -3146,7 +3268,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             def_untracked_crew_loss += crew_killed as i64;
                         }
                     }
-                    if next_hp == 0 {
+                    if reg_out.hull_destroyed {
                         def_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
                     }
                 }
@@ -3180,6 +3302,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             }
             world.assets.ships.remove(sid);
             world.assets.ship_cohorts.remove(sid);
+            world.assets.ship_damage_profiles.remove(sid);
         }
         for (sid, fid) in &def_destroyed {
             if let Some(pol) = world.polities.get_mut(&defender_fac.polity_id) {
@@ -3189,6 +3312,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             }
             world.assets.ships.remove(sid);
             world.assets.ship_cohorts.remove(sid);
+            world.assets.ship_damage_profiles.remove(sid);
         }
 
         // Permanently subtract any untracked fallback crew casualties from royal PlanetPopPool::assigned_ship_persons
@@ -3255,6 +3379,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 };
                 let mut retreating_ships: Vec<String> = Vec::new();
                 for sid in &ship_ids {
+                    // --- [p3-damage-limphome] ---
+                    let retreat_blocked = world
+                        .assets
+                        .ship_damage_profiles
+                        .get(sid)
+                        .is_some_and(|st| st.immobilized_for_boarding || st.limp_home.is_some());
+                    if retreat_blocked {
+                        continue;
+                    }
                     if let Some(ship) = world.assets.ships.get(sid) {
                         let below_thresh = (ship.hp_milli as i128) * 10_000
                             < (ship.specs.max_hp_milli as i128) * (threshold_bp as i128);

@@ -1577,7 +1577,22 @@ fn dispatch_command_inner(
             concession_id.as_deref(),
         ),
         (Seat::Corp { corp_id }, SeatCommand::ServiceNavalOverhaul { ship_id }) => {
-            corp_logistics::service_naval_overhaul(world, corp_id, ship_id)
+            let res = corp_logistics::service_naval_overhaul(world, corp_id, ship_id)?;
+            // --- [p3-damage-limphome] ---
+            if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
+                for r in crate::v2::regional_combat::DamageRegion::ALL {
+                    st.region_integrity_bp
+                        .insert(r, crate::v2::regional_combat::MAX_INTEGRITY_BP);
+                }
+                st.keel_integrity_bp = crate::v2::regional_combat::MAX_INTEGRITY_BP;
+                st.breached_cells.clear();
+                st.depressurized_cells.clear();
+                st.cell_damage_bp.clear();
+                st.limp_home = None;
+                st.prime_for_modernization = true;
+                st.refresh_threshold_flags();
+            }
+            Ok(res)
         }
         (Seat::Corp { corp_id }, SeatCommand::LobbyNobleHouse { house_id, gift }) => {
             corp_logistics::lobby_noble_house(world, corp_id, house_id, *gift)
@@ -1815,6 +1830,19 @@ fn dispatch_command_inner(
             resupply_policy,
             *promenade_rent_bp,
             onboard_factory_mode,
+        ),
+        // --- [p3-damage-limphome] ---
+        (
+            seat,
+            SeatCommand::SetFleetTargetRegionDoctrine {
+                fleet_id,
+                target_region,
+            },
+        ) => super::regional_combat::set_fleet_target_region_doctrine(
+            world,
+            seat,
+            fleet_id,
+            target_region,
         ),
         // --- [phase2-patent-ecosystem] ---
         (
@@ -2107,6 +2135,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
     // --- [phase2-space-city] ---
     notes.extend(super::space_city::step_space_city_day(world)?);
+    // --- [p3-damage-limphome] ---
+    notes.extend(super::regional_combat::step_regional_combat_day(world)?);
     super::policy::advance_support(world);
 
     // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation

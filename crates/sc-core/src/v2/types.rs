@@ -3682,6 +3682,11 @@ pub enum SeatCommand {
     ReverseEngineerCapturedShip {
         ship_id: String,
     },
+    // --- [p3-damage-limphome] Five-Region Macro-Block Aiming Doctrine ---
+    SetFleetTargetRegionDoctrine {
+        fleet_id: String,
+        target_region: String,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3827,7 +3832,9 @@ impl SeatCommand {
             | SeatCommand::ConfigureShipSpaceCity { .. }
             // --- [p3-boarding-cutaway] ---
             | SeatCommand::ManageShipPrisoners { .. }
-            | SeatCommand::ReverseEngineerCapturedShip { .. } => {
+            | SeatCommand::ReverseEngineerCapturedShip { .. }
+            // --- [p3-damage-limphome] ---
+            | SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3958,6 +3965,10 @@ impl SeatCommand {
             SeatCommand::LaunchMarineBoardingAssault { .. } => "launch_marine_boarding_assault",
             SeatCommand::ManageShipPrisoners { .. } => "manage_ship_prisoners",
             SeatCommand::ReverseEngineerCapturedShip { .. } => "reverse_engineer_captured_ship",
+            // --- [p3-damage-limphome] ---
+            SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
+                "set_fleet_target_region_doctrine"
+            }
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4660,6 +4671,13 @@ impl SeatCommand {
                   f("ship_id", "string", true, "已停靠本国星港/船坞的外国战利舰 ID"),
               ],
               r#"{"type":"reverse_engineer_captured_ship","ship_id":"ship_enemy_1"}"#),
+            // --- [p3-damage-limphome] ---
+            c("set_fleet_target_region_doctrine", "shared", "military", "配置舰队或企业安保编队的五区部位火控瞄准条令（狙击推进喷管断腿待擒、撕开外舷近防气闸解锁跳帮、拆炮压制、过热断电或致盲舰桥）",
+              vec![
+                  f("fleet_id", "string", true, "皇家舰队 ID（领主席位）或企业安保船队/舰船 ID（公司席位，如 corp_fleet:corp_0）"),
+                  f("target_region", "enum(balanced|thruster_nozzles|point_defense_airlocks|weapon_mounts|thermal_power_trunk|command_bridge_sensors)", true, "瞄准部位条令"),
+              ],
+              r#"{"type":"set_fleet_target_region_doctrine","fleet_id":"flt_1","target_region":"thruster_nozzles"}"#),
         ]
     }
 }
@@ -5246,6 +5264,11 @@ mod schema_tests {
             },
             SeatCommand::ReverseEngineerCapturedShip {
                 ship_id: "ship_enemy_1".into(),
+            },
+            // --- [p3-damage-limphome] ---
+            SeatCommand::SetFleetTargetRegionDoctrine {
+                fleet_id: "flt_1".into(),
+                target_region: "thruster_nozzles".into(),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()

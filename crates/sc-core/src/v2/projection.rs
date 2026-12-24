@@ -979,6 +979,9 @@ pub struct ViewCorpShip {
     pub ship_chronicle: Vec<String>,
     #[serde(default)]
     pub cutaway_summary: Option<crate::v2::boarding_combat::ViewShipCutawaySummary>,
+    // --- [p3-damage-limphome] ---
+    #[serde(default)]
+    pub regional_damage: Option<crate::v2::regional_combat::ViewShipRegionalDamage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1385,6 +1388,9 @@ pub struct ViewShip {
     pub ship_chronicle: Vec<String>,
     #[serde(default)]
     pub cutaway_summary: Option<crate::v2::boarding_combat::ViewShipCutawaySummary>,
+    // --- [p3-damage-limphome] ---
+    #[serde(default)]
+    pub regional_damage: Option<crate::v2::regional_combat::ViewShipRegionalDamage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1401,6 +1407,11 @@ pub struct ViewFleet {
     pub total_command_size: u32,
     pub doctrine: FleetDoctrine,
     pub retreat_threshold_bp: u32,
+    // --- [p3-damage-limphome] ---
+    #[serde(default)]
+    pub target_region_doctrine: String,
+    #[serde(default)]
+    pub target_region_doctrine_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3917,6 +3928,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     cutaway_summary: crate::v2::boarding_combat::project_ship_cutaway_summary(
                         world, seat, &s.id,
                     ),
+                    // --- [p3-damage-limphome] ---
+                    regional_damage: crate::v2::regional_combat::project_ship_regional_damage(
+                        world, &s.id,
+                    ),
                 })
                 .collect();
 
@@ -4568,6 +4583,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .sum();
             let hide_route = !can_see_lord_private && flt.owner_polity == viewer_polity_id
                 || (is_lord && flt.owner_polity != viewer_polity_id);
+            let aim_doc = world
+                .assets
+                .fleet_aim_doctrines
+                .get(&flt.id)
+                .copied()
+                .unwrap_or_default();
             fleets_view.push(ViewFleet {
                 id: flt.id.clone(),
                 name: flt.name.clone(),
@@ -4585,6 +4606,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 total_command_size: total_cmd,
                 doctrine: flt.doctrine,
                 retreat_threshold_bp: flt.retreat_threshold_bp,
+                // --- [p3-damage-limphome] ---
+                target_region_doctrine: aim_doc.as_str().to_string(),
+                target_region_doctrine_label: aim_doc.label_zh().to_string(),
             });
         }
     }
@@ -4670,6 +4694,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 ship_chronicle: crate::v2::boarding_combat::project_ship_chronicle(world, &s.id),
                 cutaway_summary: crate::v2::boarding_combat::project_ship_cutaway_summary(
                     world, seat, &s.id,
+                ),
+                // --- [p3-damage-limphome] ---
+                regional_damage: crate::v2::regional_combat::project_ship_regional_damage(
+                    world, &s.id,
                 ),
             }
         })

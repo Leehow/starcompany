@@ -1,0 +1,3002 @@
+//! Phase 3 Five-Region Macro-Block `DamageRegion` Combat Kernel, Directional Ballistic Occlusion,
+//! Keel Near-Indestructibility, `LimpHome` ("拖着残破躯体返航大修并跨代升级") & Portless Starvation/Exile Collapse.
+//!
+//! Strict engineering invariants (`AGENTS.md` & Master Spec §6.1, §6.2 #1 & #3, §7.2):
+//! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `i64` / `i128` / `u16` `bp`), ZERO floats.
+//! - Deterministic `BTreeMap` / `BTreeSet` only, ZERO hash collections.
+//! - Zero post-genesis money creation (external ledger contra account is NEVER touched here).
+//! - 100% conserved natural persons (`OriginCohort` reconciled with `PlanetPopPool::assigned_ship_persons`).
+//! - Strictly authentic StarCompany in-universe terminology only.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hooks::CoreError;
+use crate::milli::Milli;
+use crate::v2::military::{
+    find_system_route, hop_travel_days, polities_at_war, HOP_DELTA_V_COST_MILLI,
+};
+use crate::v2::ship_blocks::{
+    self, chassis_cell_catalog, evaluate_macro_block_layout, synthesize_preset_layout,
+    BlockChassisTier, FitOutKind, HullShellKind, KeelMaterialTier, MacroBlockEvaluation,
+    MacroBlockLayout, MacroCellCoordDef,
+};
+use crate::v2::ship_cohorts;
+use crate::v2::space_city;
+use crate::v2::types::{
+    AccountId, ColonizationStage, DetRng, DiplomaticState, FleetV2, HouseStance,
+    HullClass, ItemKey, LocationId, OwnerId, PlanetGovernance, Seat, ShipId, ShipInstance,
+    SystemId, WorldV2,
+};
+use crate::v2::voyagers::NomadGuildRecord;
+
+// ============================= Pure-Integer Calibration Constants =============================
+
+pub const MAX_INTEGRITY_BP: u16 = 10_000;
+/// `ThrusterNozzles <= 1_200 bp` disables strategic retreat & LimpHome ("断腿待擒").
+pub const THRUSTER_IMMOBILIZED_THRESHOLD_BP: u16 = 1_200;
+/// `PointDefenseAirlocks <= 3_500 bp` tears open outer defense net & hull airlocks for Marine boarding.
+pub const PD_AIRLOCK_BREACH_THRESHOLD_BP: u16 = 3_500;
+/// Subsystem integrity below `2_500 bp` on weapons or bridge triggers `LimpHome` if thrusters > 1,200 bp.
+pub const LIMP_HOME_SUBSYSTEM_THRESHOLD_BP: u16 = 2_500;
+/// Hull HP ratio below `3_500 bp` (35%) triggers `LimpHome` if thrusters > 1,200 bp.
+pub const LIMP_HOME_HP_THRESHOLD_BP: i128 = 3_500;
+/// Consecutive days at `0` supply days remaining (`supply_ratio_bp == 0`) for a portless polity before collapse.
+pub const PORTLESS_STARVATION_COLLAPSE_DAYS: u16 = 15;
+
+#[inline]
+fn round_div_i128(num: i128, den: i128) -> i128 {
+    if den <= 0 {
+        return 0;
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+fn fmt_milli_int(m: Milli) -> String {
+    let raw = m.raw();
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let whole = abs / 1_000;
+    let frac = (abs % 1_000) / 10;
+    format!("{sign}{whole}.{frac:02}")
+}
+
+// ============================= 1. Persistent Enums & Damage State =============================
+
+/// Five attackable ship subsystems mapped directly onto the `MacroBlockLayout` grid (§6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DamageRegion {
+    ThrusterNozzles,
+    WeaponMounts,
+    PointDefenseAirlocks,
+    ThermalPowerTrunk,
+    CommandBridgeSensors,
+}
+
+impl DamageRegion {
+    pub const ALL: [Self; 5] = [
+        Self::ThrusterNozzles,
+        Self::WeaponMounts,
+        Self::PointDefenseAirlocks,
+        Self::ThermalPowerTrunk,
+        Self::CommandBridgeSensors,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThrusterNozzles => "thruster_nozzles",
+            Self::WeaponMounts => "weapon_mounts",
+            Self::PointDefenseAirlocks => "point_defense_airlocks",
+            Self::ThermalPowerTrunk => "thermal_power_trunk",
+            Self::CommandBridgeSensors => "command_bridge_sensors",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::ThrusterNozzles => "推进喷管区",
+            Self::WeaponMounts => "主副武备区",
+            Self::PointDefenseAirlocks => "近防与外舷气闸区",
+            Self::ThermalPowerTrunk => "散热与配电干线",
+            Self::CommandBridgeSensors => "指挥舰桥与传感器",
+        }
+    }
+}
+
+/// Fleet-level precision aiming doctrine (`SeatCommand::SetFleetTargetRegionDoctrine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetRegionDoctrine {
+    #[default]
+    Balanced,
+    ThrusterNozzles,
+    PointDefenseAirlocks,
+    WeaponMounts,
+    ThermalPowerTrunk,
+    CommandBridgeSensors,
+}
+
+impl TargetRegionDoctrine {
+    pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Ok(Self::Balanced),
+            "thruster_nozzles" => Ok(Self::ThrusterNozzles),
+            "point_defense_airlocks" => Ok(Self::PointDefenseAirlocks),
+            "weapon_mounts" => Ok(Self::WeaponMounts),
+            "thermal_power_trunk" => Ok(Self::ThermalPowerTrunk),
+            "command_bridge_sensors" => Ok(Self::CommandBridgeSensors),
+            other => Err(CoreError::InvalidAction(format!(
+                "无效的舰队部位瞄准条令 `{other}`（可选: balanced | thruster_nozzles | point_defense_airlocks | weapon_mounts | thermal_power_trunk | command_bridge_sensors）"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::ThrusterNozzles => "thruster_nozzles",
+            Self::PointDefenseAirlocks => "point_defense_airlocks",
+            Self::WeaponMounts => "weapon_mounts",
+            Self::ThermalPowerTrunk => "thermal_power_trunk",
+            Self::CommandBridgeSensors => "command_bridge_sensors",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Balanced => "均衡齐射",
+            Self::ThrusterNozzles => "断腿狙击·推进喷管区",
+            Self::PointDefenseAirlocks => "破舱接舷·近防与气闸区",
+            Self::WeaponMounts => "拆炮压制·主副武备区",
+            Self::ThermalPowerTrunk => "过热断电·散热配电干线",
+            Self::CommandBridgeSensors => "致盲斩首·舰桥与传感器",
+        }
+    }
+
+    pub fn focused_region(self) -> Option<DamageRegion> {
+        match self {
+            Self::Balanced => None,
+            Self::ThrusterNozzles => Some(DamageRegion::ThrusterNozzles),
+            Self::PointDefenseAirlocks => Some(DamageRegion::PointDefenseAirlocks),
+            Self::WeaponMounts => Some(DamageRegion::WeaponMounts),
+            Self::ThermalPowerTrunk => Some(DamageRegion::ThermalPowerTrunk),
+            Self::CommandBridgeSensors => Some(DamageRegion::CommandBridgeSensors),
+        }
+    }
+}
+
+/// Active emergency return voyage for a battered warship with surviving propulsion (`LimpHome`, §6.2 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimpHomeRoute {
+    pub origin_system_id: SystemId,
+    pub target_port_system_id: SystemId,
+    pub remaining_hops: Vec<SystemId>,
+    pub hop_days_left: u32,
+    pub started_day: u64,
+    pub reason_zh: String,
+}
+
+fn default_region_integrity_map() -> BTreeMap<DamageRegion, u16> {
+    let mut m = BTreeMap::new();
+    for r in DamageRegion::ALL {
+        m.insert(r, MAX_INTEGRITY_BP);
+    }
+    m
+}
+
+fn default_full_keel_bp() -> u16 {
+    MAX_INTEGRITY_BP
+}
+
+/// Per-ship 5-region subsystem integrity, structural keel state, hull breaches, depressurization,
+/// boarding vulnerability flags, `LimpHome` status, and portless starvation counter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipRegionalDamageState {
+    #[serde(default = "default_region_integrity_map")]
+    pub region_integrity_bp: BTreeMap<DamageRegion, u16>,
+    #[serde(default = "default_full_keel_bp")]
+    pub keel_integrity_bp: u16,
+    #[serde(default)]
+    pub breached_cells: BTreeSet<u8>,
+    #[serde(default)]
+    pub depressurized_cells: BTreeSet<u8>,
+    #[serde(default)]
+    pub limp_home: Option<LimpHomeRoute>,
+    #[serde(default)]
+    pub immobilized_for_boarding: bool,
+    #[serde(default)]
+    pub airlock_breached_for_boarding: bool,
+    #[serde(default)]
+    pub prime_for_modernization: bool,
+    #[serde(default)]
+    pub limp_home_count: u32,
+    #[serde(default)]
+    pub starvation_zero_days: u16,
+    #[serde(default, with = "crate::v2::types::u8_str_key_map")]
+    pub cell_damage_bp: BTreeMap<u8, u16>,
+    #[serde(default)]
+    pub last_damage_note_zh: Option<String>,
+}
+
+impl Default for ShipRegionalDamageState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShipRegionalDamageState {
+    pub fn new() -> Self {
+        Self {
+            region_integrity_bp: default_region_integrity_map(),
+            keel_integrity_bp: MAX_INTEGRITY_BP,
+            breached_cells: BTreeSet::new(),
+            depressurized_cells: BTreeSet::new(),
+            limp_home: None,
+            immobilized_for_boarding: false,
+            airlock_breached_for_boarding: false,
+            prime_for_modernization: false,
+            limp_home_count: 0,
+            starvation_zero_days: 0,
+            cell_damage_bp: BTreeMap::new(),
+            last_damage_note_zh: None,
+        }
+    }
+
+    pub fn region_bp(&self, region: DamageRegion) -> u16 {
+        self.region_integrity_bp
+            .get(&region)
+            .copied()
+            .unwrap_or(MAX_INTEGRITY_BP)
+    }
+
+    pub fn set_region_bp(&mut self, region: DamageRegion, val: u16) {
+        let clamped = val.min(MAX_INTEGRITY_BP);
+        self.region_integrity_bp.insert(region, clamped);
+        self.refresh_threshold_flags();
+    }
+
+    pub fn refresh_threshold_flags(&mut self) {
+        for r in DamageRegion::ALL {
+            self.region_integrity_bp.entry(r).or_insert(MAX_INTEGRITY_BP);
+        }
+        self.immobilized_for_boarding =
+            self.region_bp(DamageRegion::ThrusterNozzles) <= THRUSTER_IMMOBILIZED_THRESHOLD_BP;
+        self.airlock_breached_for_boarding =
+            self.region_bp(DamageRegion::PointDefenseAirlocks) <= PD_AIRLOCK_BREACH_THRESHOLD_BP
+                || !self.breached_cells.is_empty()
+                    && self.region_bp(DamageRegion::PointDefenseAirlocks) <= 4_500;
+    }
+
+    pub fn has_any_regional_damage(&self) -> bool {
+        self.keel_integrity_bp < MAX_INTEGRITY_BP
+            || DamageRegion::ALL
+                .iter()
+                .any(|&r| self.region_bp(r) < MAX_INTEGRITY_BP)
+            || !self.breached_cells.is_empty()
+            || !self.depressurized_cells.is_empty()
+    }
+}
+
+// ============================= 2. Projection Views (`SeatView`) =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDamageRegionRow {
+    pub region: String,
+    pub label_zh: String,
+    pub integrity_bp: u16,
+    pub status_zh: String,
+    pub effect_zh: String,
+    pub mapped_cells: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewLimpHomeStatus {
+    pub origin_system_id: String,
+    pub target_port_system_id: String,
+    pub target_port_name: String,
+    pub remaining_hops: Vec<String>,
+    pub hop_days_left: u32,
+    pub started_day: u64,
+    pub reason_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShipRegionalDamage {
+    pub keel_integrity_bp: u16,
+    pub thruster_nozzles_bp: u16,
+    pub weapon_mounts_bp: u16,
+    pub point_defense_airlocks_bp: u16,
+    pub thermal_power_trunk_bp: u16,
+    pub command_bridge_sensors_bp: u16,
+    pub region_integrity_bp: BTreeMap<String, u16>,
+    pub regions: Vec<ViewDamageRegionRow>,
+    pub breached_cells: Vec<u8>,
+    pub depressurized_cells: Vec<u8>,
+    pub immobilized_for_boarding: bool,
+    pub airlock_breached_for_boarding: bool,
+    pub limp_home: Option<ViewLimpHomeStatus>,
+    pub prime_for_modernization: bool,
+    pub limp_home_count: u32,
+    pub starvation_zero_days: u16,
+    pub effective_firepower_scale_bp: u16,
+    pub effective_duty_cycle_scale_bp: u16,
+    pub effective_accuracy_scale_bp: u16,
+    pub last_damage_note_zh: Option<String>,
+}
+
+// ============================= 3. Macro-Block Grid Resolution & Ballistic Occlusion =============================
+
+#[derive(Debug, Clone)]
+struct CombatCellInfo {
+    coord: MacroCellCoordDef,
+    block_idx: Option<usize>,
+    shell: Option<HullShellKind>,
+    fitout: Option<FitOutKind>,
+    primary_region: Option<DamageRegion>,
+    covered_cells: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CombatGridResolved {
+    pub chassis: BlockChassisTier,
+    pub keel_material: KeelMaterialTier,
+    pub reinforce_steel_girders: bool,
+    cells: Vec<CombatCellInfo>,
+    neighbors_of: Vec<Vec<u8>>,
+    pub honeycomb_cells: u8,
+    pub citadel_cells: u8,
+    pub hospital_cells: u8,
+    pub promenade_or_habitat_in_megabay: bool,
+    pub has_cookoff_risk: bool,
+}
+
+fn map_cell_to_damage_region(
+    shell: Option<HullShellKind>,
+    fitout: Option<FitOutKind>,
+    coord: &MacroCellCoordDef,
+) -> Option<DamageRegion> {
+    match fitout {
+        Some(FitOutKind::MagneticTorchEngine) => return Some(DamageRegion::ThrusterNozzles),
+        Some(FitOutKind::HeavyTurretOrSpinalMount) => return Some(DamageRegion::WeaponMounts),
+        Some(FitOutKind::PointDefenseArray | FitOutKind::AssaultShuttleHangar) => {
+            return Some(DamageRegion::PointDefenseAirlocks);
+        }
+        Some(FitOutKind::ThermalRadiatorWing | FitOutKind::FusionReactorCore) => {
+            return Some(DamageRegion::ThermalPowerTrunk);
+        }
+        Some(FitOutKind::ArmoredCommandBridge | FitOutKind::FireControlSupercomputer) => {
+            return Some(DamageRegion::CommandBridgeSensors);
+        }
+        _ => {}
+    }
+    match shell {
+        Some(HullShellKind::SternNozzleBay) => Some(DamageRegion::ThrusterNozzles),
+        Some(HullShellKind::ExteriorApertureBay) => Some(DamageRegion::PointDefenseAirlocks),
+        Some(HullShellKind::ArmoredCitadelVault) => Some(DamageRegion::ThermalPowerTrunk),
+        Some(HullShellKind::OpenMegaBay) if coord.is_exterior_perimeter => {
+            Some(DamageRegion::PointDefenseAirlocks)
+        }
+        Some(_) => Some(DamageRegion::ThermalPowerTrunk),
+        None => None,
+    }
+}
+
+pub(crate) fn resolve_combat_block_grid(world: &WorldV2, ship: &ShipInstance) -> CombatGridResolved {
+    let (layout, eval_opt): (MacroBlockLayout, Option<MacroBlockEvaluation>) =
+        if let Some((l, ev)) = ship_blocks::resolve_ship_macro_state(world, &ship.id) {
+            (l, Some(ev))
+        } else {
+            let (tier, preset) = match ship.specs.hull_class {
+                HullClass::Corvette | HullClass::Survey => {
+                    (BlockChassisTier::Small, "escort_corvette")
+                }
+                HullClass::Destroyer => (BlockChassisTier::Small, "strike_destroyer"),
+                HullClass::Mining => (BlockChassisTier::Small, "industrial_ark"),
+                HullClass::Freighter => (BlockChassisTier::Small, "armed_merchantman"),
+                HullClass::Colony => (BlockChassisTier::Medium, "armed_star_liner"),
+                HullClass::Cruiser => (BlockChassisTier::Medium, "cruiser_combatant"),
+                HullClass::Battleship => {
+                    if ship.specs.max_hp_milli >= 15_000_000
+                        || ship.specs.dry_mass_milli >= 25_000_000
+                    {
+                        (BlockChassisTier::Titan, "dreadnought")
+                    } else {
+                        (BlockChassisTier::Capital, "dreadnought")
+                    }
+                }
+            };
+            let synth = synthesize_preset_layout(tier, preset);
+            let ev = evaluate_macro_block_layout(world.corps.get(&world.player_corp_id), &synth);
+            (synth, Some(ev))
+        };
+
+    let coords = chassis_cell_catalog(layout.chassis);
+    let n_cells = coords.len();
+    let mut cells: Vec<CombatCellInfo> = coords
+        .into_iter()
+        .map(|coord| CombatCellInfo {
+            coord,
+            block_idx: None,
+            shell: None,
+            fitout: None,
+            primary_region: None,
+            covered_cells: Vec::new(),
+        })
+        .collect();
+
+    for (b_idx, blk) in layout.blocks.iter().enumerate() {
+        if let Ok(cov) = blk.covered_cells(layout.chassis) {
+            let fo = blk
+                .fitout
+                .unwrap_or_else(|| FitOutKind::default_for_shell(blk.shell));
+            for &cid in &cov {
+                if (cid as usize) < n_cells {
+                    let info = &mut cells[cid as usize];
+                    info.block_idx = Some(b_idx);
+                    info.shell = Some(blk.shell);
+                    info.fitout = Some(fo);
+                    info.primary_region =
+                        map_cell_to_damage_region(Some(blk.shell), Some(fo), &info.coord);
+                    info.covered_cells = cov.clone();
+                }
+            }
+        }
+    }
+
+    let mut neighbors_of = vec![Vec::new(); n_cells];
+    for (u, v) in ship_blocks::chassis_structural_edges(layout.chassis) {
+        if (u as usize) < n_cells && (v as usize) < n_cells {
+            neighbors_of[u as usize].push(v);
+            neighbors_of[v as usize].push(u);
+        }
+    }
+
+    let mut honeycomb_cells = 0u8;
+    let mut citadel_cells = 0u8;
+    let mut hospital_cells = 0u8;
+    let mut promenade_or_habitat_in_megabay = false;
+    for c in &cells {
+        match c.shell {
+            Some(HullShellKind::HoneycombCellDeck) => {
+                honeycomb_cells = honeycomb_cells.saturating_add(1);
+            }
+            Some(HullShellKind::ArmoredCitadelVault) => {
+                citadel_cells = citadel_cells.saturating_add(1);
+            }
+            Some(HullShellKind::OpenMegaBay) => {
+                if matches!(
+                    c.fitout,
+                    Some(FitOutKind::StarCommercialPromenade | FitOutKind::CivilianHabitatCity)
+                ) {
+                    promenade_or_habitat_in_megabay = true;
+                }
+            }
+            _ => {}
+        }
+        if c.fitout == Some(FitOutKind::FieldHospitalBioLab) {
+            hospital_cells = hospital_cells.saturating_add(1);
+        }
+    }
+    let has_cookoff_risk = eval_opt
+        .as_ref()
+        .is_some_and(|ev| !ev.cookoff_splash_cells.is_empty());
+
+    CombatGridResolved {
+        chassis: layout.chassis,
+        keel_material: layout.keel_material,
+        reinforce_steel_girders: layout.reinforce_steel_girders,
+        cells,
+        neighbors_of,
+        honeycomb_cells,
+        citadel_cells,
+        hospital_cells,
+        promenade_or_habitat_in_megabay,
+        has_cookoff_risk,
+    }
+}
+
+/// Ballistic stopping threshold (in `cell_damage_bp` units) before a shell breaches open.
+fn shell_breach_threshold_bp(shell: HullShellKind, keel_mat: KeelMaterialTier) -> u16 {
+    let base: i64 = match shell {
+        HullShellKind::OpenMegaBay => 1_550,
+        HullShellKind::SternNozzleBay => 3_400,
+        HullShellKind::ExteriorApertureBay => 3_600,
+        HullShellKind::HoneycombCellDeck => 5_800,
+        HullShellKind::ArmoredCitadelVault => 7_800,
+    };
+    let mat_bp: i64 = match keel_mat {
+        KeelMaterialTier::StandardSteel => 10_000,
+        KeelMaterialTier::CarbonNanoKeel => 11_800,
+        KeelMaterialTier::InertialGravityMesh => 13_200,
+    };
+    ((base * mat_bp) / 10_000).clamp(1_350, 9_800) as u16
+}
+
+/// Ballistic ray attenuation (`0..=10_000 bp`): fraction of incoming ray energy absorbed by this cell,
+/// shielding deeper cells behind it. Empty skeleton corridors (`None`) absorb `0 bp` (shots pass straight through!).
+fn shell_occlusion_absorb_bp(shell: Option<HullShellKind>, already_breached: bool) -> i128 {
+    let Some(sh) = shell else {
+        return 0; // Empty skeleton corridor: zero attenuation, straight penetration!
+    };
+    let intact_bp: i128 = match sh {
+        HullShellKind::ArmoredCitadelVault => 8_600,
+        HullShellKind::HoneycombCellDeck => 7_800,
+        HullShellKind::ExteriorApertureBay => 6_000,
+        HullShellKind::SternNozzleBay => 5_500,
+        HullShellKind::OpenMegaBay => 3_800,
+    };
+    if already_breached {
+        intact_bp / 2
+    } else {
+        intact_bp
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BallisticArc {
+    FrontalBow,
+    PortBroadside,
+    StarboardBroadside,
+    AftEnfilade,
+}
+
+fn build_directional_rays(chassis: BlockChassisTier, arc: BallisticArc) -> Vec<Vec<u8>> {
+    let rows = chassis.grid_rows();
+    let has_deep = chassis.has_deep_core();
+    let mut rays = Vec::new();
+    match arc {
+        BallisticArc::FrontalBow => {
+            for col in 0..3u8 {
+                let mut ray = Vec::with_capacity(rows as usize + 1);
+                for row in 0..rows {
+                    ray.push(row * 3 + col);
+                    if has_deep && row == 2 && col == 1 {
+                        ray.push(15);
+                    }
+                }
+                rays.push(ray);
+            }
+        }
+        BallisticArc::PortBroadside => {
+            for row in 0..rows {
+                let mut ray = vec![row * 3, row * 3 + 1];
+                if has_deep && row == 2 {
+                    ray.push(15);
+                }
+                ray.push(row * 3 + 2);
+                rays.push(ray);
+            }
+        }
+        BallisticArc::StarboardBroadside => {
+            for row in 0..rows {
+                let mut ray = vec![row * 3 + 2, row * 3 + 1];
+                if has_deep && row == 2 {
+                    ray.push(15);
+                }
+                ray.push(row * 3);
+                rays.push(ray);
+            }
+        }
+        BallisticArc::AftEnfilade => {
+            for col in 0..3u8 {
+                let mut ray = Vec::with_capacity(rows as usize + 1);
+                for rev_r in (0..rows).rev() {
+                    ray.push(rev_r * 3 + col);
+                    if has_deep && rev_r == 2 && col == 1 {
+                        ray.push(15);
+                    }
+                }
+                rays.push(ray);
+            }
+        }
+    }
+    rays
+}
+
+// ============================= 4. Subsystem Combat Modifiers =============================
+
+#[derive(Debug, Clone, Copy)]
+pub struct RegionalCombatModifiers {
+    pub firepower_scale_bp: u32,
+    pub pd_scale_bp: u32,
+    pub accel_scale_bp: u32,
+    pub duty_cycle_scale_bp: u32,
+    pub accuracy_and_cmd_scale_bp: u32,
+    pub immobilized: bool,
+    pub in_limp_home: bool,
+}
+
+pub fn compute_regional_combat_modifiers(
+    state: Option<&ShipRegionalDamageState>,
+) -> RegionalCombatModifiers {
+    let Some(st) = state else {
+        return RegionalCombatModifiers {
+            firepower_scale_bp: 10_000,
+            pd_scale_bp: 10_000,
+            accel_scale_bp: 10_000,
+            duty_cycle_scale_bp: 10_000,
+            accuracy_and_cmd_scale_bp: 10_000,
+            immobilized: false,
+            in_limp_home: false,
+        };
+    };
+
+    let thr_bp = st.region_bp(DamageRegion::ThrusterNozzles) as u32;
+    let wpn_bp = st.region_bp(DamageRegion::WeaponMounts) as u32;
+    let pd_bp = st.region_bp(DamageRegion::PointDefenseAirlocks) as u32;
+    let thm_bp = st.region_bp(DamageRegion::ThermalPowerTrunk) as u32;
+    let cmd_bp = st.region_bp(DamageRegion::CommandBridgeSensors) as u32;
+
+    let firepower_scale_bp = if wpn_bp == 0 {
+        0
+    } else {
+        wpn_bp.clamp(800, 10_000)
+    };
+    let pd_scale_bp = pd_bp.clamp(0, 10_000);
+    let accel_scale_bp = if st.immobilized_for_boarding || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP as u32 {
+        1_000
+    } else {
+        (2_500 + (thr_bp * 7_500) / 10_000).clamp(1_500, 10_000)
+    };
+    let duty_cycle_scale_bp = (3_500 + (thm_bp * 6_500) / 10_000).clamp(3_500, 10_000);
+    let accuracy_and_cmd_scale_bp = (4_200 + (cmd_bp * 5_800) / 10_000).clamp(4_200, 10_000);
+
+    RegionalCombatModifiers {
+        firepower_scale_bp,
+        pd_scale_bp,
+        accel_scale_bp,
+        duty_cycle_scale_bp,
+        accuracy_and_cmd_scale_bp,
+        immobilized: st.immobilized_for_boarding,
+        in_limp_home: st.limp_home.is_some(),
+    }
+}
+
+/// Resolve the dominant `TargetRegionDoctrine` across a side's participating fleets in a battle.
+pub fn dominant_side_aim_doctrine<'a, I>(
+    world: &WorldV2,
+    fleet_ids_with_cmd: I,
+) -> TargetRegionDoctrine
+where
+    I: IntoIterator<Item = (&'a str, u32)>,
+{
+    let mut tally: BTreeMap<TargetRegionDoctrine, u32> = BTreeMap::new();
+    for (fid, cmd_w) in fleet_ids_with_cmd {
+        let doc = world
+            .assets
+            .fleet_aim_doctrines
+            .get(fid)
+            .copied()
+            .unwrap_or(TargetRegionDoctrine::Balanced);
+        *tally.entry(doc).or_insert(0) += cmd_w.max(1);
+    }
+    // Prefer any explicitly chosen non-Balanced aiming doctrine if present; otherwise highest command weight.
+    let mut best_focused: Option<(TargetRegionDoctrine, u32)> = None;
+    let mut best_any: (TargetRegionDoctrine, u32) = (TargetRegionDoctrine::Balanced, 0);
+    for (doc, w) in tally {
+        if w > best_any.1 {
+            best_any = (doc, w);
+        }
+        if doc != TargetRegionDoctrine::Balanced
+            && best_focused.is_none_or(|(_, bw)| w > bw)
+        {
+            best_focused = Some((doc, w));
+        }
+    }
+    best_focused.map(|(d, _)| d).unwrap_or(best_any.0)
+}
+
+// ============================= 5. Per-Round Regional Damage, Occlusion, Keel & LimpHome =============================
+
+#[derive(Debug, Clone)]
+pub struct RoundRegionalDamageOutcome {
+    pub effective_next_hp_milli: i64,
+    pub hull_destroyed: bool,
+    pub depressurization_shock_casualties: i64,
+    pub entered_limp_home: bool,
+}
+
+/// Structural keel minimum hull HP floor (`bp` of `max_hp_milli`) preserved whenever `keel_integrity_bp > 0`
+/// on `Capital` and `Titan` hulls (and on `Medium` hulls escaping via `LimpHome`).
+fn structural_keel_hp_floor_bp(chassis: BlockChassisTier) -> i128 {
+    match chassis {
+        BlockChassisTier::Titan => 1_800,   // 18% structural citadel skeleton
+        BlockChassisTier::Capital => 1_200, // 12% structural keel frame
+        BlockChassisTier::Medium => 800,    // 8% cruiser keel frame (while keel holds / limping home)
+        BlockChassisTier::Small => 0,
+    }
+}
+
+/// Resolve one battle round of directional block-grid occlusion, 5-region subsystem degradation,
+/// `OpenMegaBay` depressurization vs `HoneycombCellDeck` blast-door isolation,
+/// near-indestructible Capital/Titan keel absorption, and `LimpHome` trigger check!
+#[allow(clippy::too_many_arguments)]
+pub fn apply_round_regional_combat_damage(
+    world: &mut WorldV2,
+    ship_id: &str,
+    raw_dmg_submilli: i128,
+    attacker_aim: TargetRegionDoctrine,
+    attacker_total_cmd: u32,
+    attacker_capital_count: u32,
+    battle_round: u32,
+    system_id: &str,
+) -> RoundRegionalDamageOutcome {
+    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+        return RoundRegionalDamageOutcome {
+            effective_next_hp_milli: 0,
+            hull_destroyed: false,
+            depressurization_shock_casualties: 0,
+            entered_limp_home: false,
+        };
+    };
+    let max_hp = ship_snap.specs.max_hp_milli.max(1);
+    if raw_dmg_submilli <= 0 {
+        return RoundRegionalDamageOutcome {
+            effective_next_hp_milli: ship_snap.hp_milli,
+            hull_destroyed: false,
+            depressurization_shock_casualties: 0,
+            entered_limp_home: false,
+        };
+    }
+
+    let grid = resolve_combat_block_grid(world, &ship_snap);
+    let chassis = grid.chassis;
+
+    // Select directional ballistic arc from aiming doctrine + deterministic round seed:
+    let mut rng = DetRng::from_parts(
+        &world.map_seed,
+        ship_id,
+        world.clock.day.wrapping_mul(31).wrapping_add(battle_round as u64),
+    );
+    let arc = match attacker_aim {
+        TargetRegionDoctrine::ThrusterNozzles => BallisticArc::AftEnfilade,
+        TargetRegionDoctrine::PointDefenseAirlocks => {
+            if rng.next_u64() % 2 == 0 {
+                BallisticArc::PortBroadside
+            } else {
+                BallisticArc::StarboardBroadside
+            }
+        }
+        TargetRegionDoctrine::CommandBridgeSensors | TargetRegionDoctrine::WeaponMounts => {
+            if battle_round % 3 == 0 {
+                BallisticArc::PortBroadside
+            } else {
+                BallisticArc::FrontalBow
+            }
+        }
+        TargetRegionDoctrine::ThermalPowerTrunk => {
+            if battle_round % 2 == 0 {
+                BallisticArc::PortBroadside
+            } else {
+                BallisticArc::StarboardBroadside
+            }
+        }
+        TargetRegionDoctrine::Balanced => match (rng.next_u64() % 4) as u8 {
+            0 | 1 => BallisticArc::FrontalBow,
+            2 => BallisticArc::PortBroadside,
+            _ => BallisticArc::StarboardBroadside,
+        },
+    };
+
+    let rays = build_directional_rays(chassis, arc);
+    let ray_count = rays.len().max(1) as i128;
+
+    // Normalize incoming damage relative to target `max_hp_milli` in basis points (`10_000 bp = 100% max_hp`).
+    let raw_hp_dmg_bp = round_div_i128(raw_dmg_submilli * 10_000, (max_hp as i128) * 1_000).max(1);
+
+    // Focused subsystem fire converts 35% of brute hull-shattering kinetic energy into precision mount/nozzle/airlock hits!
+    let hull_dmg_mult_bp: i128 = if attacker_aim == TargetRegionDoctrine::Balanced {
+        10_000
+    } else {
+        6_500
+    };
+    let precision_subsys_boost_bp: i128 = if attacker_aim == TargetRegionDoctrine::Balanced {
+        10_000
+    } else {
+        32_000
+    };
+
+    let mut newly_depressurized_cells: BTreeSet<u8> = BTreeSet::new();
+    let mut reactor_citadel_breached = false;
+
+    {
+        let state = world
+            .assets
+            .ship_damage_profiles
+            .entry(ship_id.to_string())
+            .or_default();
+        state.refresh_threshold_flags();
+
+        let mut region_loss_acc: BTreeMap<DamageRegion, i128> = BTreeMap::new();
+
+        // Weight rays toward cells containing `attacker_aim.focused_region()` if focused!
+        let focused = attacker_aim.focused_region();
+        let mut ray_weights: Vec<i128> = Vec::with_capacity(rays.len());
+        for ray in &rays {
+            let mut w: i128 = 100;
+            if let Some(target_reg) = focused {
+                for (depth, &cid) in ray.iter().enumerate() {
+                    let c = &grid.cells[cid as usize];
+                    if c.primary_region == Some(target_reg) {
+                        // Outer exposed target region gets strong aiming lock; deeper shielded cell gets moderate lock.
+                        w += if depth == 0 { 260 } else { 110 };
+                    }
+                }
+            }
+            ray_weights.push(w);
+        }
+        let total_ray_w: i128 = ray_weights.iter().copied().sum::<i128>().max(1);
+
+        // Cell-level impact energy scaled so outer cells realistically absorb and breach under heavy salvos.
+        let grid_impact_mult_bp: i128 = if focused.is_some() { 22_500 } else { 13_500 };
+        let total_grid_impact_bp =
+            round_div_i128(raw_hp_dmg_bp * ray_count * grid_impact_mult_bp, 10_000).max(ray_count);
+
+        for (ray, &rw) in rays.iter().zip(ray_weights.iter()) {
+            let mut rem_ray_bp = round_div_i128(total_grid_impact_bp * rw, total_ray_w);
+            for &cid in ray {
+                if rem_ray_bp <= 0 {
+                    break;
+                }
+                let cell = &grid.cells[cid as usize];
+                let already_breached = state.breached_cells.contains(&cid);
+                let absorb_bp = shell_occlusion_absorb_bp(cell.shell, already_breached);
+                if absorb_bp == 0 {
+                    // Empty skeleton corridor (`shell == None`): zero attenuation, shot penetrates straight through!
+                    continue;
+                }
+
+                let absorbed = round_div_i128(rem_ray_bp * absorb_bp, 10_000).max(1);
+                rem_ray_bp = (rem_ray_bp - absorbed).max(0);
+
+                // Accumulate structural bay damage on this specific macro-block cell
+                let prev_cell_dmg = state.cell_damage_bp.get(&cid).copied().unwrap_or(0) as i128;
+                let next_cell_dmg = (prev_cell_dmg + absorbed).min(10_000) as u16;
+                state.cell_damage_bp.insert(cid, next_cell_dmg);
+
+                if let Some(sh) = cell.shell {
+                    let thresh = shell_breach_threshold_bp(sh, grid.keel_material);
+                    if next_cell_dmg >= thresh {
+                        state.breached_cells.insert(cid);
+                        if cell.fitout == Some(FitOutKind::FusionReactorCore) {
+                            reactor_citadel_breached = true;
+                        }
+                        if sh == HullShellKind::OpenMegaBay {
+                            // OpenMegaBay has zero internal blast bulkheads -> instant whole-bay depressurization!
+                            let mut queue = VecDeque::new();
+                            for &cov_id in &cell.covered_cells {
+                                queue.push_back(cov_id);
+                            }
+                            queue.push_back(cid);
+                            while let Some(cur_id) = queue.pop_front() {
+                                if state.depressurized_cells.insert(cur_id) {
+                                    newly_depressurized_cells.insert(cur_id);
+                                }
+                                for &nb in &grid.neighbors_of[cur_id as usize] {
+                                    if grid.cells[nb as usize].shell
+                                        == Some(HullShellKind::OpenMegaBay)
+                                        && !state.depressurized_cells.contains(&nb)
+                                    {
+                                        queue.push_back(nb);
+                                    }
+                                }
+                            }
+                        }
+                        // Note: `HoneycombCellDeck` & `ArmoredCitadelVault` auto-seal blast doors!
+                        // `breached_cells` stays strictly localized to `cid` (1 cell) and `depressurized_cells` stays untouched!
+                    }
+                }
+
+                if let Some(reg) = cell.primary_region {
+                    let focus_mult: i128 = if focused == Some(reg) {
+                        precision_subsys_boost_bp
+                    } else if focused.is_some() {
+                        6_000
+                    } else {
+                        10_000
+                    };
+                    let reg_hit = round_div_i128(absorbed * focus_mult, 10_000 * 2);
+                    *region_loss_acc.entry(reg).or_insert(0) += reg_hit;
+                }
+            }
+        }
+
+        // Direct precision fire against exposed external nozzles / airlock turrets / sensor masts
+        // guarantees focused aiming doctrine degrades the targeted subsystem even on ships with minimal dedicated blocks!
+        if let Some(target_reg) = focused {
+            let direct_focus_loss = round_div_i128(raw_hp_dmg_bp * 33_000, 10_000).max(195);
+            *region_loss_acc.entry(target_reg).or_insert(0) += direct_focus_loss;
+        } else {
+            let spread = (raw_hp_dmg_bp / 4).max(5);
+            for r in [
+                DamageRegion::WeaponMounts,
+                DamageRegion::PointDefenseAirlocks,
+                DamageRegion::ThermalPowerTrunk,
+            ] {
+                *region_loss_acc.entry(r).or_insert(0) += spread;
+            }
+        }
+
+        for (reg, delta) in region_loss_acc {
+            if delta > 0 {
+                let cur = state.region_bp(reg) as i128;
+                let next = (cur - delta).clamp(0, MAX_INTEGRITY_BP as i128) as u16;
+                state.region_integrity_bp.insert(reg, next);
+            }
+        }
+        state.refresh_threshold_flags();
+    }
+
+    // Apply conserved decompression shock casualties on newly depressurized `OpenMegaBay` cells!
+    let mut depressurization_shock_casualties: i64 = 0;
+    if !newly_depressurized_cells.is_empty() {
+        let total_onboard = ship_cohorts::total_shipboard_persons(world, ship_id);
+        if total_onboard > 0 {
+            // Shock casualty rate per newly depressurized OpenMegaBay cell:
+            // Higher if commercial promenade / civilian habitat is inside an uncompartmentalized mega-bay;
+            // mitigated by -40% when `FieldHospitalBioLab` is aboard!
+            let base_rate_per_cell_bp: i128 = if grid.promenade_or_habitat_in_megabay {
+                260 // 2.6% per exposed open promenade/habitat bay cell
+            } else {
+                110 // 1.1% per open cargo/industrial bay cell
+            };
+            let hospital_mult_bp: i128 = if grid.hospital_cells > 0 { 6_000 } else { 10_000 };
+            let raw_shock = round_div_i128(
+                (total_onboard as i128)
+                    * (newly_depressurized_cells.len() as i128)
+                    * base_rate_per_cell_bp
+                    * hospital_mult_bp,
+                10_000 * 10_000,
+            )
+            .max(1) as i64;
+            if let Ok(lost_map) =
+                ship_cohorts::apply_cohort_casualties_by_origin(world, ship_id, raw_shock)
+            {
+                depressurization_shock_casualties = lost_map.values().copied().sum();
+            }
+        }
+    }
+
+    // Compute structural `keel_integrity_bp` wear and near-indestructibility clamping for Capital & Titan hulls!
+    let scaled_dmg_sub = round_div_i128(raw_dmg_submilli * hull_dmg_mult_bp, 10_000);
+    let (prev_hp, prev_rem, fuel_bp) = {
+        let sh = &world.assets.ships[ship_id];
+        (sh.hp_milli, sh.damage_remainder, sh.fuel_ratio_bp)
+    };
+    let total_sub = (prev_rem as i128) + scaled_dmg_sub;
+    let hp_loss = (total_sub / 1_000) as i64;
+    let next_rem = (total_sub % 1_000) as i64;
+    let mut candidate_next_hp = (prev_hp - hp_loss).max(0);
+
+    // Shear-wall stiffening factor from `HoneycombCellDeck` + `ArmoredCitadelVault` + `KeelMaterialTier`
+    let shear_stiff_bonus =
+        (grid.honeycomb_cells as i128) * 1_800 + (grid.citadel_cells as i128) * 2_200;
+    let mat_keel_mult_bp: i128 = match grid.keel_material {
+        KeelMaterialTier::StandardSteel => 10_000,
+        KeelMaterialTier::CarbonNanoKeel => 15_500,
+        KeelMaterialTier::InertialGravityMesh => 21_000,
+    };
+    let girder_bonus_bp: i128 = if grid.reinforce_steel_girders {
+        2_500
+    } else {
+        0
+    };
+
+    let has_medium_escape_route = matches!(chassis, BlockChassisTier::Medium)
+        && fuel_bp > 0
+        && find_limp_home_escape_route(world, &ship_snap, system_id).is_some();
+
+    let mut hull_destroyed = false;
+    {
+        let state = world
+            .assets
+            .ship_damage_profiles
+            .entry(ship_id.to_string())
+            .or_default();
+
+        match chassis {
+            BlockChassisTier::Titan => {
+                // Master Spec §6.2: Titan structural keel destruction rate MUST be < 1% in conventional
+                // solo/small-fleet combat! Only overwhelming multi-fleet siege (`attacker_total_cmd >= 48`
+                // or `>= 4` enemy Capital warships pounding an exposed core) or catastrophic reactor cook-off
+                // under heavy siege can fracture a Titan's main load-bearing keel to 0!
+                let under_multi_fleet_siege =
+                    attacker_total_cmd >= 48 || attacker_capital_count >= 4;
+                let cookoff_detonation = reactor_citadel_breached
+                    && grid.has_cookoff_risk
+                    && state.region_bp(DamageRegion::ThermalPowerTrunk) == 0
+                    && attacker_total_cmd >= 28;
+
+                let resist_div =
+                    ((28_000 + shear_stiff_bonus + girder_bonus_bp) * mat_keel_mult_bp) / 10_000;
+                let raw_keel_wear = ((raw_hp_dmg_bp * 1_200) / resist_div.max(1_000)).max(0);
+
+                if under_multi_fleet_siege || cookoff_detonation {
+                    let siege_wear = if cookoff_detonation {
+                        raw_keel_wear + 2_200
+                    } else {
+                        (raw_keel_wear * 4).max(180)
+                    };
+                    state.keel_integrity_bp =
+                        state.keel_integrity_bp.saturating_sub(siege_wear as u16);
+                } else {
+                    // Conventional solo/small-fleet gunfire strips outer blocks & subsystems,
+                    // while DeepCore #15 + Honeycomb/Citadel spine holds >= 6,500 bp!
+                    let next_k = state
+                        .keel_integrity_bp
+                        .saturating_sub((raw_keel_wear as u16).min(35))
+                        .max(6_500);
+                    state.keel_integrity_bp = next_k;
+                }
+
+                if state.keel_integrity_bp > 0 {
+                    let floor_hp =
+                        ((max_hp as i128 * structural_keel_hp_floor_bp(chassis)) / 10_000).max(1)
+                            as i64;
+                    candidate_next_hp = candidate_next_hp.max(floor_hp);
+                } else {
+                    candidate_next_hp = 0;
+                    hull_destroyed = true;
+                }
+            }
+            BlockChassisTier::Capital => {
+                // Capital (`Battleship`) keel: absorbs heavy naval punishment so battered flagships
+                // either LimpHome (when thrusters > 1,200 bp) or survive immobilized for Marine boarding!
+                // Only sustained multi-fleet siege (`attacker_total_cmd >= 28` or 0-fuel cornered siege)
+                // or unbuffered reactor cook-off can shatter `keel_integrity_bp` to 0.
+                let resist_div =
+                    ((14_000 + shear_stiff_bonus + girder_bonus_bp) * mat_keel_mult_bp) / 10_000;
+                let base_wear = ((raw_hp_dmg_bp * 1_800) / resist_div.max(1_000)).max(8);
+                let cookoff = reactor_citadel_breached
+                    && grid.has_cookoff_risk
+                    && state.region_bp(DamageRegion::ThermalPowerTrunk) == 0;
+                let heavy_siege = attacker_total_cmd >= 28
+                    || (fuel_bp == 0 && candidate_next_hp == 0 && attacker_total_cmd >= 16);
+
+                if cookoff {
+                    state.keel_integrity_bp = state
+                        .keel_integrity_bp
+                        .saturating_sub((base_wear as u16).saturating_add(2_600));
+                } else if heavy_siege {
+                    state.keel_integrity_bp = state
+                        .keel_integrity_bp
+                        .saturating_sub((base_wear as u16).saturating_mul(3).max(450));
+                } else {
+                    // Normal engagement: keel holds above 3,200 bp so ship either Limps Home or awaits boarding!
+                    state.keel_integrity_bp = state
+                        .keel_integrity_bp
+                        .saturating_sub((base_wear as u16).min(140))
+                        .max(3_200);
+                }
+
+                if state.keel_integrity_bp > 0 {
+                    let floor_hp =
+                        ((max_hp as i128 * structural_keel_hp_floor_bp(chassis)) / 10_000).max(1)
+                            as i64;
+                    candidate_next_hp = candidate_next_hp.max(floor_hp);
+                } else {
+                    candidate_next_hp = 0;
+                    hull_destroyed = true;
+                }
+            }
+            BlockChassisTier::Medium => {
+                // Medium (`Cruiser` / `Colony`): if it still has fuel & residual thrust (`> 1,200 bp`)
+                // and an escape route exists, its keel holds through the blow so it can disengage into `LimpHome`!
+                // If cornered with 0 fuel or immobilized, sustained gunfire fractures the keel to 0.
+                let can_escape_port = !state.immobilized_for_boarding && has_medium_escape_route;
+                let wear = ((raw_hp_dmg_bp * 45) / 100).max(25) as u16;
+                if can_escape_port {
+                    state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear).max(2_000);
+                    let floor_hp =
+                        ((max_hp as i128 * structural_keel_hp_floor_bp(chassis)) / 10_000).max(1)
+                            as i64;
+                    candidate_next_hp = candidate_next_hp.max(floor_hp);
+                } else {
+                    state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear.max(900));
+                    if candidate_next_hp == 0 {
+                        state.keel_integrity_bp = 0;
+                        hull_destroyed = true;
+                    }
+                }
+            }
+            BlockChassisTier::Small => {
+                let wear = ((raw_hp_dmg_bp * 85) / 100).max(40) as u16;
+                state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear);
+                if candidate_next_hp == 0 {
+                    state.keel_integrity_bp = 0;
+                    hull_destroyed = true;
+                }
+            }
+        }
+    }
+
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        sh.damage_remainder = next_rem;
+        sh.hp_milli = candidate_next_hp;
+    }
+
+    // Check Outcome 1 (`LimpHome` trigger) for surviving Medium / Capital / Titan hulls!
+    let mut entered_limp_home = false;
+    if !hull_destroyed && matches!(chassis, BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan) {
+        entered_limp_home = maybe_initiate_limp_home(world, ship_id, system_id);
+    }
+
+    if hull_destroyed {
+        world.assets.ship_damage_profiles.remove(ship_id);
+    }
+
+    RoundRegionalDamageOutcome {
+        effective_next_hp_milli: candidate_next_hp,
+        hull_destroyed,
+        depressurization_shock_casualties,
+        entered_limp_home,
+    }
+}
+
+// ============================= 6. Outcome 1: `LimpHome` Disengagement & Dockyard Repair =============================
+
+fn is_safe_friendly_repair_system(world: &WorldV2, polity_id: &str, sys_id: &str, avoid_sys: &str) -> bool {
+    if sys_id == avoid_sys {
+        return false;
+    }
+    let Some(sys) = world.galaxy.systems.get(sys_id) else {
+        return false;
+    };
+    let ctrl = sys.occupied_by.as_deref().or(sys.owner_polity.as_deref());
+    let friendly = match ctrl {
+        Some(c) if c == polity_id => true,
+        Some(c) => world
+            .polities
+            .get(polity_id)
+            .and_then(|p| p.diplomacy.get(c))
+            .is_some_and(|d| matches!(d, DiplomaticState::TradePact)),
+        None => false,
+    };
+    if !friendly || sys.blockaded_days > 0 {
+        return false;
+    }
+    if world.battles.iter().any(|b| b.system_id == sys_id) {
+        return false;
+    }
+    // Must not contain active hostile fleets
+    for (other_pid, other_pol) in &world.polities {
+        for flt in other_pol.fleets.values() {
+            if flt.ship_ids.is_empty() || flt.system_id != sys_id {
+                continue;
+            }
+            let rebel_hostile = other_pid == polity_id
+                && flt.owner_house.as_ref().is_some_and(|hid| {
+                    world
+                        .governance
+                        .houses
+                        .get(hid)
+                        .is_some_and(|h| h.stance == HouseStance::Revolting)
+                });
+            if rebel_hostile || polities_at_war(world, polity_id, other_pid) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Rank and find the nearest safe repair shipyard / operational starport escape route `[from_sys, hop1, ..., target_port]`.
+fn find_limp_home_escape_route(
+    world: &WorldV2,
+    ship: &ShipInstance,
+    from_sys: &str,
+) -> Option<(SystemId, Vec<SystemId>)> {
+    let polity_id = match &ship.owner {
+        OwnerId::Polity(pid) => pid.clone(),
+        OwnerId::Corp(cid) => world.corps.get(cid)?.host_polity_id.clone(),
+        OwnerId::NobleHouse(hid) => world
+            .governance
+            .houses
+            .get(hid)
+            .map(|h| h.polity_id.clone())
+            .or_else(|| {
+                world
+                    .governance
+                    .voyager_book
+                    .charters
+                    .get(hid)
+                    .map(|c| c.polity_id.clone())
+            })?,
+        OwnerId::NpcEco(_) | OwnerId::Market(_) | OwnerId::InternationalMarket => return None,
+    };
+
+    // Candidate systems: prioritize shipyard systems (corp HQ / forward shipyard), then operational planets, then friendly neighbors!
+    let mut shipyard_systems = BTreeSet::new();
+    for corp in world.corps.values() {
+        if corp.host_polity_id == polity_id {
+            shipyard_systems.insert(corp.hq_system_id.clone());
+            for br in &corp.branches {
+                if let Some(pl) = world.galaxy.planets.get(&br.planet_id) {
+                    shipyard_systems.insert(pl.system_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(usize, u8, SystemId, Vec<SystemId>)> = None;
+    for cand_sys in world.galaxy.systems.keys() {
+        if !is_safe_friendly_repair_system(world, &polity_id, cand_sys, from_sys) {
+            continue;
+        }
+        let has_op_planet = world.galaxy.systems[cand_sys].planet_ids.iter().any(|pid| {
+            world.galaxy.planets.get(pid).is_some_and(|pl| {
+                pl.stage == ColonizationStage::Operational
+                    && pl.owner_polity.as_deref() == Some(polity_id.as_str())
+            })
+        });
+        let tier_prio: u8 = if shipyard_systems.contains(cand_sys) && has_op_planet {
+            0
+        } else if has_op_planet {
+            1
+        } else {
+            2
+        };
+
+        let route_opt = find_system_route(world, from_sys, cand_sys, Some(&polity_id))
+            .filter(|r| r.len() >= 2)
+            .or_else(|| {
+                // Direct 1-hop friendly retreat neighbor check
+                world
+                    .galaxy
+                    .systems
+                    .get(from_sys)
+                    .and_then(|s| s.neighbors.iter().find(|&n| n == cand_sys))
+                    .map(|n| vec![from_sys.to_string(), n.clone()])
+            });
+
+        if let Some(route) = route_opt {
+            let hops = route.len() - 1;
+            let key = (tier_prio, hops);
+            let better = match &best {
+                None => true,
+                Some((b_hops, b_prio, _, _)) => key < (*b_prio, *b_hops),
+            };
+            if better {
+                best = Some((hops, tier_prio, cand_sys.clone(), route));
+            }
+        }
+    }
+
+    best.map(|(_, _, target, route)| (target, route))
+}
+
+/// Check whether `ship_id` meets `LimpHome` criteria (`hp < 35%` OR `weapons < 2,500 bp` OR `bridge < 2,500 bp`,
+/// while `ThrusterNozzles > 1,200 bp`, `fuel_ratio_bp > 0`, and not immobilized/boarded).
+/// If so, records `LimpHomeRoute` and immediately disengages the battered hull onto the first return hop!
+pub fn maybe_initiate_limp_home(
+    world: &mut WorldV2,
+    ship_id: &str,
+    current_sys: &str,
+) -> bool {
+    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+        return false;
+    };
+    if ship_snap.hp_milli <= 0 || ship_snap.fuel_ratio_bp == 0 {
+        return false;
+    }
+
+    let (thr_bp, wpn_bp, cmd_bp, keel_bp, immobilized, already_limping) = {
+        let st = world
+            .assets
+            .ship_damage_profiles
+            .entry(ship_id.to_string())
+            .or_default();
+        st.refresh_threshold_flags();
+        (
+            st.region_bp(DamageRegion::ThrusterNozzles),
+            st.region_bp(DamageRegion::WeaponMounts),
+            st.region_bp(DamageRegion::CommandBridgeSensors),
+            st.keel_integrity_bp,
+            st.immobilized_for_boarding,
+            st.limp_home.is_some(),
+        )
+    };
+
+    if already_limping || immobilized || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP {
+        return false;
+    }
+
+    let max_hp = ship_snap.specs.max_hp_milli.max(1) as i128;
+    let hp_low = (ship_snap.hp_milli as i128) * 10_000 < max_hp * LIMP_HOME_HP_THRESHOLD_BP;
+    let wpn_crippled = wpn_bp < LIMP_HOME_SUBSYSTEM_THRESHOLD_BP;
+    let bridge_crippled = cmd_bp < LIMP_HOME_SUBSYSTEM_THRESHOLD_BP;
+
+    if !(hp_low || wpn_crippled || bridge_crippled) {
+        return false;
+    }
+
+    let Some((target_port, full_route)) = find_limp_home_escape_route(world, &ship_snap, current_sys)
+    else {
+        return false;
+    };
+    if full_route.len() < 2 {
+        return false;
+    }
+
+    let first_escape_hop = full_route[1].clone();
+    let further_hops = full_route[2..].to_vec();
+
+    let reason_zh = if wpn_crippled {
+        format!("主副武备重创 ({}.{}%)", wpn_bp / 100, (wpn_bp % 100) / 10)
+    } else if bridge_crippled {
+        format!(
+            "舰桥传感重创 ({}.{}%)",
+            cmd_bp / 100,
+            (cmd_bp % 100) / 10
+        )
+    } else {
+        let hp_bp = ((ship_snap.hp_milli as i128) * 10_000 / max_hp) as u32;
+        format!("外层装甲重创 (HP {}.{}%)", hp_bp / 100, (hp_bp % 100) / 10)
+    };
+
+    let eff_accel = ((ship_snap.specs.accel_milli as i64) * (thr_bp as i64) / 10_000).max(1_200);
+    let next_hop_days = if further_hops.is_empty() {
+        0
+    } else {
+        hop_travel_days(eff_accel) + 2
+    };
+
+    let now_day = world.clock.day;
+    let target_port_name = world
+        .galaxy
+        .systems
+        .get(&target_port)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| target_port.clone());
+
+    if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
+        st.limp_home = Some(LimpHomeRoute {
+            origin_system_id: current_sys.to_string(),
+            target_port_system_id: target_port.clone(),
+            remaining_hops: further_hops.clone(),
+            hop_days_left: next_hop_days,
+            started_day: now_day,
+            reason_zh: reason_zh.clone(),
+        });
+        st.last_damage_note_zh = Some(format!(
+            "【残躯返航】{}（主龙骨完好 {}.{}%），凭残余推力 ({}.{}%) 返航 {} 大修",
+            reason_zh,
+            keel_bp / 100,
+            (keel_bp % 100) / 10,
+            thr_bp / 100,
+            (thr_bp % 100) / 10,
+            target_port_name
+        ));
+    }
+
+    // Disengage ship (detaching into its own LimpHome return detachment if mixed fleet!) onto `first_escape_hop`
+    if let OwnerId::Polity(ref pid) = ship_snap.owner {
+        if let Some(ref orig_fid) = ship_snap.fleet_id {
+            let fleet_info = world
+                .polities
+                .get(pid)
+                .and_then(|p| p.fleets.get(orig_fid))
+                .map(|f| (f.ship_ids.clone(), f.doctrine, f.retreat_threshold_bp, f.owner_house.clone()));
+            if let Some((f_ships, doc, thresh, owner_house)) = fleet_info {
+                if f_ships.len() <= 1 {
+                    if let Some(flt) = world
+                        .polities
+                        .get_mut(pid)
+                        .and_then(|p| p.fleets.get_mut(orig_fid))
+                    {
+                        flt.system_id = first_escape_hop.clone();
+                        flt.route = further_hops.clone();
+                        flt.travel_days_left = next_hop_days;
+                    }
+                } else {
+                    let limp_fid = world.ids.alloc("flt");
+                    if let Some(pol) = world.polities.get_mut(pid) {
+                        if let Some(flt) = pol.fleets.get_mut(orig_fid) {
+                            flt.ship_ids.retain(|s| s != ship_id);
+                        }
+                        pol.fleets.insert(
+                            limp_fid.clone(),
+                            FleetV2 {
+                                id: limp_fid.clone(),
+                                name: format!("残躯返航编队·{}", ship_snap.name),
+                                owner_polity: pid.clone(),
+                                owner_house,
+                                system_id: first_escape_hop.clone(),
+                                route: further_hops,
+                                travel_days_left: next_hop_days,
+                                ship_ids: vec![ship_id.to_string()],
+                                doctrine: doc,
+                                retreat_threshold_bp: thresh,
+                            },
+                        );
+                    }
+                    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+                        sh.fleet_id = Some(limp_fid);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        sh.location = LocationId::System(first_escape_hop);
+        sh.remaining_dv_milli = (sh.remaining_dv_milli - HOP_DELTA_V_COST_MILLI).max(0);
+        if sh.specs.delta_v_milli > 0 {
+            sh.fuel_ratio_bp = round_div_i128(
+                sh.remaining_dv_milli as i128 * 10_000,
+                sh.specs.delta_v_milli as i128,
+            )
+            .clamp(0, 10_000) as u32;
+        }
+    }
+
+    world.logs.push(format!(
+        "{} · 【残躯返航】巨舰「{}」{}，主龙骨依然坚固 ({}.{}%)，拖着残躯脱离战线返航「{}」船坞大修！",
+        world.clock.format_date(),
+        ship_snap.name,
+        reason_zh,
+        keel_bp / 100,
+        (keel_bp % 100) / 10,
+        target_port_name
+    ));
+    if world.logs.len() > 80 {
+        let excess = world.logs.len() - 80;
+        world.logs.drain(0..excess);
+    }
+
+    true
+}
+
+/// Execute dockyard regional repair for a ship docked at an operational friendly starport/shipyard,
+/// settling repair spares & real Credit overhaul charges (`0` money creation!) and flagging veteran
+/// `LimpHome` hulls with `prime_for_modernization = true`!
+fn step_dockyard_regional_repairs_for_ship(
+    world: &mut WorldV2,
+    ship_id: &str,
+) -> Result<Option<String>, CoreError> {
+    let needs_work = world
+        .assets
+        .ship_damage_profiles
+        .get(ship_id)
+        .is_some_and(|st| st.limp_home.is_some() || st.has_any_regional_damage());
+    if !needs_work {
+        return Ok(None);
+    }
+
+    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+        return Ok(None);
+    };
+    let sys_id = match &ship_snap.location {
+        LocationId::System(s) | LocationId::Depot(s) => s.clone(),
+        _ => return Ok(None),
+    };
+
+    // Check if currently in transit along `LimpHomeRoute`
+    let mut limp_arrived_today = false;
+    if let Some(limp) = world
+        .assets
+        .ship_damage_profiles
+        .get(ship_id)
+        .and_then(|st| st.limp_home.clone())
+    {
+        if sys_id != limp.target_port_system_id && !limp.remaining_hops.is_empty() {
+            // Sync with fleet transit if attached to a fleet, or advance standalone limp route
+            let fleet_still_moving = match (&ship_snap.owner, ship_snap.fleet_id.as_deref()) {
+                (OwnerId::Polity(pid), Some(fid)) => world
+                    .polities
+                    .get(pid)
+                    .and_then(|p| p.fleets.get(fid))
+                    .is_some_and(|f| !f.route.is_empty() || f.travel_days_left > 0),
+                _ => false,
+            };
+            if !fleet_still_moving {
+                let st = world.assets.ship_damage_profiles.get_mut(ship_id).unwrap();
+                if let Some(ref mut lr) = st.limp_home {
+                    lr.hop_days_left = lr.hop_days_left.saturating_sub(1);
+                    if lr.hop_days_left == 0 && !lr.remaining_hops.is_empty() {
+                        let nxt = lr.remaining_hops.remove(0);
+                        if !lr.remaining_hops.is_empty() {
+                            lr.hop_days_left = 4;
+                        }
+                        if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+                            sh.location = LocationId::System(nxt.clone());
+                        }
+                    }
+                }
+            } else {
+                // Keep `limp.remaining_hops` mirrored from fleet route
+                if let OwnerId::Polity(ref pid) = ship_snap.owner {
+                    if let Some(fid) = ship_snap.fleet_id.as_deref() {
+                        if let Some(flt) = world.polities.get(pid).and_then(|p| p.fleets.get(fid))
+                        {
+                            if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
+                                if let Some(ref mut lr) = st.limp_home {
+                                    lr.remaining_hops = flt.route.clone();
+                                    lr.hop_days_left = flt.travel_days_left;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let now_at_target = world
+                .assets
+                .ships
+                .get(ship_id)
+                .is_some_and(|s| s.location == LocationId::System(limp.target_port_system_id.clone()));
+            if !now_at_target {
+                return Ok(None);
+            }
+            limp_arrived_today = true;
+        } else if sys_id == limp.target_port_system_id {
+            limp_arrived_today = true;
+        }
+    }
+
+    let cur_sys = match &world.assets.ships[ship_id].location {
+        LocationId::System(s) | LocationId::Depot(s) => s.clone(),
+        _ => return Ok(None),
+    };
+
+    // Must be in an unblockaded, battle-free friendly starport system with an operational planet or shipyard!
+    if world.battles.iter().any(|b| b.system_id == cur_sys) {
+        return Ok(None);
+    }
+    let Some(sys_node) = world.galaxy.systems.get(&cur_sys) else {
+        return Ok(None);
+    };
+    if sys_node.blockaded_days > 0 {
+        return Ok(None);
+    }
+    let has_open_port_planet = sys_node.planet_ids.iter().any(|pid| {
+        world
+            .galaxy
+            .planets
+            .get(pid)
+            .is_some_and(|pl| space_city::is_planet_open_for_port_call(world, &ship_snap, &cur_sys, pl))
+    });
+    if !has_open_port_planet {
+        return Ok(None);
+    }
+
+    // Consume physical repair spares (`supply_hold.repair_spares_milli` or owner depot `alloys`) + real Credit dockyard fee!
+    let mut spares_used = Milli::ZERO;
+    if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+        let take = city.supply_hold.repair_spares_milli.min(Milli::from_int(3));
+        if take > Milli::ZERO {
+            city.supply_hold.repair_spares_milli -= take;
+            spares_used += take;
+        }
+    }
+    if spares_used < Milli::from_int(2) {
+        let want = Milli::from_int(2) - spares_used;
+        let alloy_item = ItemKey::resource("alloys");
+        for loc in [
+            LocationId::Depot(cur_sys.clone()),
+            LocationId::System(cur_sys.clone()),
+        ] {
+            let have = world.assets.stock(&ship_snap.owner, &loc, &alloy_item, None);
+            let take = have.min(want - spares_used);
+            if take > Milli::ZERO
+                && world
+                    .assets
+                    .remove_stock(&ship_snap.owner, &loc, &alloy_item, None, take)
+                    .is_ok()
+            {
+                spares_used += take;
+            }
+        }
+    }
+
+    let owner_acc_opt = match &ship_snap.owner {
+        OwnerId::Polity(pid) => Some(AccountId::Polity(pid.clone())),
+        OwnerId::Corp(cid) => Some(AccountId::Corp(cid.clone())),
+        OwnerId::NobleHouse(hid) => Some(AccountId::NobleHouse(hid.clone())),
+        OwnerId::NpcEco(nid) => Some(AccountId::NpcEco(nid.clone())),
+        OwnerId::Market(_) | OwnerId::InternationalMarket => None,
+    };
+
+    let host_port_polity = sys_node
+        .owner_polity
+        .clone()
+        .unwrap_or_else(|| world.player_polity_id.clone());
+    let local_yard_corp: Option<String> = world
+        .corps
+        .values()
+        .find(|c| {
+            c.hq_system_id == cur_sys
+                || c.branches.iter().any(|b| {
+                    world
+                        .galaxy
+                        .planets
+                        .get(&b.planet_id)
+                        .is_some_and(|p| p.system_id == cur_sys)
+                })
+        })
+        .map(|c| c.id.clone());
+
+    let cmd_sz = ship_snap.specs.hull_class.command_size() as i64;
+    let daily_fee_target = Milli::from_int((cmd_sz * 3).max(6));
+    let mut paid_fee = Milli::ZERO;
+
+    if let Some(payer_acc) = owner_acc_opt {
+        let recipient_acc = if let Some(ref ycid) = local_yard_corp {
+            let c_acc = AccountId::Corp(ycid.clone());
+            if c_acc == payer_acc {
+                AccountId::Households(host_port_polity.clone())
+            } else {
+                c_acc
+            }
+        } else {
+            AccountId::Households(host_port_polity.clone())
+        };
+        let avail = world.ledger.balance(&payer_acc);
+        let actual_pay = daily_fee_target.min(avail);
+        if actual_pay > Milli::ZERO && payer_acc != recipient_acc {
+            world.ledger.transfer(
+                payer_acc,
+                recipient_acc.clone(),
+                actual_pay,
+                format!("dockyard_regional_overhaul:{ship_id}:{cur_sys}"),
+                None,
+            )?;
+            paid_fee = actual_pay;
+            if let AccountId::Corp(ref ycid) = recipient_acc {
+                if let Some(c) = world.corps.get_mut(ycid) {
+                    c.monthly_revenue_acc += actual_pay;
+                }
+            }
+            if let OwnerId::Polity(ref pid) = ship_snap.owner {
+                if let Some(pol) = world.polities.get_mut(pid) {
+                    pol.last_monthly_expense += actual_pay;
+                }
+            }
+        }
+    }
+
+    if spares_used == Milli::ZERO && paid_fee == Milli::ZERO {
+        return Ok(None);
+    }
+
+    // Repair rate: faster in major shipyard (`+2,600 bp`/day), standard in planetary starport (`+1,600 bp`/day).
+    let base_step_bp: u16 = if local_yard_corp.is_some() { 2_600 } else { 1_600 };
+    let funding_ratio_bp: u32 = if paid_fee >= daily_fee_target || spares_used >= Milli::from_int(1)
+    {
+        10_000
+    } else {
+        5_500
+    };
+    let repair_bp = (((base_step_bp as u32) * funding_ratio_bp) / 10_000).max(600) as u16;
+
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        let hp_add = ((sh.specs.max_hp_milli as i128 * (repair_bp as i128)) / 10_000).max(1) as i64;
+        sh.hp_milli = (sh.hp_milli + hp_add).min(sh.specs.max_hp_milli);
+    }
+
+    let mut completed_limp_overhaul = false;
+    if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
+        for r in DamageRegion::ALL {
+            let cur = st.region_bp(r);
+            let nxt = cur.saturating_add(repair_bp).min(MAX_INTEGRITY_BP);
+            st.region_integrity_bp.insert(r, nxt);
+        }
+        st.keel_integrity_bp = st
+            .keel_integrity_bp
+            .saturating_add(repair_bp / 2)
+            .min(MAX_INTEGRITY_BP);
+        for val in st.cell_damage_bp.values_mut() {
+            *val = val.saturating_sub(repair_bp);
+        }
+        st.cell_damage_bp.retain(|_, &mut v| v > 0);
+        if st.cell_damage_bp.is_empty() {
+            st.breached_cells.clear();
+            st.depressurized_cells.clear();
+        }
+        st.refresh_threshold_flags();
+
+        let all_operational = DamageRegion::ALL.iter().all(|&r| st.region_bp(r) >= 8_500);
+        if st.limp_home.is_some() && (limp_arrived_today || all_operational) {
+            if all_operational {
+                st.limp_home = None;
+                st.breached_cells.clear();
+                st.depressurized_cells.clear();
+                st.refresh_threshold_flags();
+                st.limp_home_count = st.limp_home_count.saturating_add(1);
+                st.prime_for_modernization = true;
+                st.last_damage_note_zh = Some(
+                    "已返港完成五区损管大修，主龙骨完好，列为新一代部件/内部重装修优先跨代升级标的"
+                        .to_string(),
+                );
+                completed_limp_overhaul = true;
+            }
+        }
+    }
+
+    if completed_limp_overhaul {
+        let port_name = world
+            .galaxy
+            .systems
+            .get(&cur_sys)
+            .map(|s| s.name.clone())
+            .unwrap_or(cur_sys);
+        return Ok(Some(format!(
+            "【返航大修竣工】老兵舰「{}」在「{}」完成五区部位抢修出坞（支出 {} Cr），已标记为跨代现代化改装优先船体！",
+            ship_snap.name,
+            port_name,
+            fmt_milli_int(paid_fee)
+        )));
+    }
+    Ok(None)
+}
+
+// ============================= 7. Outcome 3: Portless Starvation / Exile Collapse (§6.2 #3) =============================
+
+/// True if `polity_id` still controls at least one operational habitable planet not occupied by a hostile power
+/// and not currently in open revolt.
+pub fn polity_has_operational_unoccupied_planet(world: &WorldV2, polity_id: &str) -> bool {
+    for pl in world.galaxy.planets.values() {
+        if pl.owner_polity.as_deref() != Some(polity_id)
+            || !pl.habitable
+            || pl.stage != ColonizationStage::Operational
+        {
+            continue;
+        }
+        let sys_ok = world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
+            s.occupied_by.as_deref().is_none_or(|occ| occ == polity_id) && s.blockaded_days == 0
+        });
+        let in_revolt = world
+            .governance
+            .planets
+            .get(&pl.id)
+            .is_some_and(|g| matches!(g.governance, PlanetGovernance::Revolt { .. }));
+        if sys_ok && !in_revolt {
+            return true;
+        }
+    }
+    false
+}
+
+/// True if `ship` has any open accessible `PortCall` supply planet (either home polity operational planet
+/// or an open `TradePact` ally planet in its current system).
+fn ship_has_accessible_open_supply_port(world: &WorldV2, polity_id: &str, ship: &ShipInstance) -> bool {
+    if polity_has_operational_unoccupied_planet(world, polity_id) {
+        return true;
+    }
+    // Check if currently docked at a TradePact ally's open starport
+    if let LocationId::System(ref sys_id) | LocationId::Depot(ref sys_id) = ship.location {
+        if let Some(sys) = world.galaxy.systems.get(sys_id) {
+            for pid in &sys.planet_ids {
+                if let Some(pl) = world.galaxy.planets.get(pid) {
+                    if let Some(ally_pol) = pl.owner_polity.as_deref() {
+                        let has_pact = world
+                            .polities
+                            .get(polity_id)
+                            .and_then(|p| p.diplomacy.get(ally_pol))
+                            .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
+                        if has_pact
+                            && space_city::is_planet_open_for_port_call(world, ship, sys_id, pl)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Find hostile enemy polity present in `sys_id` (enemy fleet in system or enemy occupation/ownership at war with `polity_id`).
+fn find_hostile_captor_in_system(
+    world: &WorldV2,
+    polity_id: &str,
+    sys_id: &str,
+) -> Option<String> {
+    // 1. Check enemy fleets physically present in `sys_id`
+    for (other_pid, other_pol) in &world.polities {
+        if !polities_at_war(world, polity_id, other_pid) {
+            continue;
+        }
+        let has_enemy_fleet = other_pol
+            .fleets
+            .values()
+            .any(|f| f.system_id == sys_id && !f.ship_ids.is_empty());
+        if has_enemy_fleet {
+            return Some(other_pid.clone());
+        }
+    }
+    // 2. Check if system itself is controlled/occupied by a belligerent enemy polity with operational starbase
+    if let Some(sys) = world.galaxy.systems.get(sys_id) {
+        if let Some(ctrl) = sys.occupied_by.as_deref().or(sys.owner_polity.as_deref()) {
+            if ctrl != polity_id && polities_at_war(world, polity_id, ctrl) && sys.starbase_hp > 0 {
+                return Some(ctrl.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
+
+    for sid in ship_ids {
+        let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
+            continue;
+        };
+        let OwnerId::Polity(ref pid) = ship_snap.owner else {
+            continue;
+        };
+
+        if ship_has_accessible_open_supply_port(world, pid, &ship_snap) {
+            if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
+                st.starvation_zero_days = 0;
+            }
+            continue;
+        }
+
+        // Polity is portless! Check if ship's `space_city` `ShipSupplyHold` food & propellant are exhausted (`0` days remaining).
+        let hold_exhausted = world
+            .assets
+            .space_cities
+            .get(&sid)
+            .map(|c| {
+                c.supply_hold.food_days_milli <= Milli::ZERO
+                    && c.supply_hold.propellant_milli <= Milli::ZERO
+            })
+            .unwrap_or(ship_snap.fuel_ratio_bp == 0 && ship_snap.supply_ratio_bp <= 1_500);
+
+        if !hold_exhausted {
+            if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
+                st.starvation_zero_days = 0;
+            }
+            continue;
+        }
+
+        // Force `supply_ratio_bp == 0` and `fuel_ratio_bp == 0` during total portless starvation
+        if let Some(sh) = world.assets.ships.get_mut(&sid) {
+            sh.supply_ratio_bp = 0;
+            sh.fuel_ratio_bp = 0;
+            sh.remaining_dv_milli = 0;
+        }
+
+        let zero_days = {
+            let st = world
+                .assets
+                .ship_damage_profiles
+                .entry(sid.clone())
+                .or_default();
+            st.starvation_zero_days = st.starvation_zero_days.saturating_add(1);
+            st.starvation_zero_days
+        };
+
+        if zero_days < PORTLESS_STARVATION_COLLAPSE_DAYS {
+            continue;
+        }
+
+        // >= 15 consecutive days at 0 supply days remaining on a portless empire -> Outcome 3 Collapse!
+        // Ensure 100% of crew & passengers are cohort-reconciled before ownership transition!
+        ship_cohorts::reconcile_or_migrate_ship_cohorts(world);
+
+        let cur_sys = match &ship_snap.location {
+            LocationId::System(s) | LocationId::Depot(s) => Some(s.clone()),
+            LocationId::InTransit { to, .. } => Some(to.clone()),
+            LocationId::TradeGate => None,
+        };
+
+        let captor_opt = cur_sys
+            .as_deref()
+            .and_then(|sys_id| find_hostile_captor_in_system(world, pid, sys_id));
+
+        if let Some(captor_pid) = captor_opt {
+            // Outcome 3A: In active hostile system -> surrender intact to occupying/enemy polity!
+            let total_persons = ship_cohorts::total_shipboard_persons(world, &sid);
+            let converted_mil = ship_cohorts::convert_captured_cohorts_to_prisoners(
+                world,
+                &sid,
+                OwnerId::Polity(captor_pid.clone()),
+            )?;
+            if let Some(city) = world.assets.space_cities.get_mut(&sid) {
+                city.last_owner_account = Some(AccountId::Polity(captor_pid.clone()));
+            }
+            if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
+                st.starvation_zero_days = 0;
+                st.limp_home = None;
+                st.last_damage_note_zh = Some(format!(
+                    "母国尽失补给星港且断粮断油满 15 日，已向 {} 整舰投降（在舰 {} 人全部保全）",
+                    captor_pid, total_persons
+                ));
+            }
+            let captor_name = world
+                .polities
+                .get(&captor_pid)
+                .map(|p| p.name.clone())
+                .unwrap_or(captor_pid);
+            notes.push(format!(
+                "【失港断粮投降】「{}」因母国尽失星港、补给耗尽满 15 日，向驻留军「{}」整舰投降（{} 名军士转战俘，全舰 {} 名自然人 100% 守恒保全）！",
+                ship_snap.name, captor_name, converted_mil, total_persons
+            ));
+        } else {
+            // Outcome 3B: Deep space / neutral border -> transform into a new exiled neutral `NomadGuild` ark!
+            let guild_id = format!("nomad:exile_{sid}");
+            let guild_name = format!("流亡星海方舟团·{}", ship_snap.name);
+            let total_persons = ship_cohorts::total_shipboard_persons(world, &sid);
+
+            // Detach from former polity's fleets while keeping 100% of `OriginCohort` persons alive aboard!
+            if let Some(pol) = world.polities.get_mut(pid) {
+                for flt in pol.fleets.values_mut() {
+                    flt.ship_ids.retain(|x| x != &sid);
+                }
+            }
+
+            let sys_now = cur_sys.unwrap_or_else(|| {
+                world
+                    .galaxy
+                    .systems
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            let dest_sys = world
+                .galaxy
+                .systems
+                .values()
+                .find(|s| {
+                    s.id != sys_now
+                        && s.planet_ids.iter().any(|pl_id| {
+                            world
+                                .galaxy
+                                .planets
+                                .get(pl_id)
+                                .is_some_and(|p| p.stage == ColonizationStage::Operational)
+                        })
+                })
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| sys_now.clone());
+
+            let hops = find_system_route(world, &sys_now, &dest_sys, None)
+                .map(|r| r.len().saturating_sub(1) as u32)
+                .unwrap_or(1)
+                .max(1);
+
+            if let Some(sh) = world.assets.ships.get_mut(&sid) {
+                sh.owner = OwnerId::NpcEco(guild_id.clone());
+                sh.fleet_id = None;
+                sh.location = LocationId::System(sys_now.clone());
+                // Emergency solar/drift restart mode under neutral banner
+                sh.fuel_ratio_bp = 2_500;
+                sh.supply_ratio_bp = 2_500;
+                sh.remaining_dv_milli = (sh.specs.delta_v_milli / 4).max(HOP_DELTA_V_COST_MILLI);
+            }
+
+            // Optional zero-sum survival purse transfer strictly from onboard `shipfirm:<sid>` working cash (NEVER External!)
+            let firm_acc = space_city::shipfirm_account(&sid);
+            let guild_acc = AccountId::NpcEco(guild_id.clone());
+            let firm_cash = world.ledger.balance(&firm_acc);
+            if firm_cash > Milli::from_int(10) && firm_acc != guild_acc {
+                let seed_purse = firm_cash.mul_bp_floor(5_000);
+                if seed_purse > Milli::ZERO {
+                    world.ledger.transfer(
+                        firm_acc,
+                        guild_acc.clone(),
+                        seed_purse,
+                        format!("exile_nomad_guild_mutual_aid:{sid}"),
+                        None,
+                    )?;
+                }
+            }
+            // Ensure account entry exists in `ledger.balances` even at 0 balance
+            world.ledger.balances.entry(guild_acc.clone()).or_insert(Milli::ZERO);
+
+            if let Some(city) = world.assets.space_cities.get_mut(&sid) {
+                city.last_owner_account = Some(guild_acc);
+            }
+            if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
+                st.starvation_zero_days = 0;
+                st.limp_home = None;
+                st.last_damage_note_zh = Some(format!(
+                    "母国失港断供满 15 日，全舰 {} 人自立为中立流亡游商方舟「{}」",
+                    total_persons, guild_name
+                ));
+            }
+
+            world.governance.voyager_book.nomad_guilds.insert(
+                guild_id.clone(),
+                NomadGuildRecord {
+                    guild_id,
+                    name: guild_name.clone(),
+                    flagship_id: sid.clone(),
+                    ship_ids: vec![sid.clone()],
+                    current_system_id: sys_now,
+                    dest_system_id: dest_sys,
+                    travel_days_left: hops * 5,
+                    cargo_lots_avg_cost: BTreeMap::new(),
+                    cumulative_arbitrage_profit: Milli::ZERO,
+                    cumulative_tariffs_and_dues_paid: Milli::ZERO,
+                    active_commission_id: None,
+                    active_build_job_id: None,
+                    commissions_completed: 0,
+                    last_status_note: "失港流亡舰城转为中立自由游商方舟".to_string(),
+                },
+            );
+
+            notes.push(format!(
+                "【流亡方舟自立】「{}」因母国尽失星港、断粮断油满 15 日，全舰 {} 名军民在深空降下旧旗、自立为中立游商船团「{}」（在舰人口 100% 守恒）！",
+                ship_snap.name, total_persons, guild_name
+            ));
+        }
+    }
+
+    Ok(notes)
+}
+
+// ============================= 8. Daily Regional Combat & Command Entrypoints =============================
+
+/// Daily tick wired into `engine::step_day_v2` right after `space_city::step_space_city_day`:
+/// 1. Prunes orphan `ship_damage_profiles` / `fleet_aim_doctrines` for removed ships/fleets.
+/// 2. Advances `LimpHomeRoute` arrivals and settles real-account dockyard regional repairs + `prime_for_modernization`.
+/// 3. Evaluates Outcome 3 Portless Starvation / Exile Collapse (`0` person drift, `0` External flow).
+pub fn step_regional_combat_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    world
+        .assets
+        .ship_damage_profiles
+        .retain(|sid, _| world.assets.ships.contains_key(sid));
+
+    let mut notes = Vec::new();
+    let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
+    for sid in ship_ids {
+        if let Some(msg) = step_dockyard_regional_repairs_for_ship(world, &sid)? {
+            notes.push(msg);
+        }
+    }
+
+    notes.extend(step_portless_starvation_collapse_day(world)?);
+    Ok(notes)
+}
+
+/// Authoritative handler for `SeatCommand::SetFleetTargetRegionDoctrine`.
+/// Allowed for `Seat::Lord` on polity fleets and `Seat::Corp` on corporate security fleets/ships.
+pub fn set_fleet_target_region_doctrine(
+    world: &mut WorldV2,
+    seat: &Seat,
+    fleet_id: &str,
+    target_region: &str,
+) -> Result<String, CoreError> {
+    let clean_fid = fleet_id.trim();
+    if clean_fid.is_empty() {
+        return Err(CoreError::InvalidAction("舰队编号不能为空".into()));
+    }
+    let doctrine = TargetRegionDoctrine::parse_str(target_region)?;
+
+    match seat {
+        Seat::Lord { polity_id } => {
+            let pol = world
+                .polities
+                .get(polity_id)
+                .ok_or_else(|| CoreError::InvalidAction(format!("找不到政权: {polity_id}")))?;
+            let flt = pol
+                .fleets
+                .get(clean_fid)
+                .ok_or_else(|| CoreError::InvalidAction(format!("找不到本国所属舰队: {clean_fid}")))?;
+            if let Some(ref hid) = flt.owner_house {
+                let revolting = world
+                    .governance
+                    .houses
+                    .get(hid)
+                    .is_some_and(|h| h.stance == HouseStance::Revolting);
+                if revolting {
+                    return Err(CoreError::InvalidAction(
+                        "叛乱贵族私军舰队不听从皇室火控指令".into(),
+                    ));
+                }
+            }
+            let fname = flt.name.clone();
+            world
+                .assets
+                .fleet_aim_doctrines
+                .insert(clean_fid.to_string(), doctrine);
+            Ok(format!(
+                "皇家舰队「{fname}」({clean_fid}) 火控部位瞄准条令已切换为「{}」",
+                doctrine.label_zh()
+            ))
+        }
+        Seat::Corp { corp_id } => {
+            if !world.corps.contains_key(corp_id) {
+                return Err(CoreError::InvalidAction(format!("找不到公司: {corp_id}")));
+            }
+            // Reject attempts by Corp to command a royal polity fleet!
+            let is_polity_fleet = world
+                .polities
+                .values()
+                .any(|p| p.fleets.contains_key(clean_fid));
+            if is_polity_fleet {
+                return Err(CoreError::InvalidAction(
+                    "公司席位仅可为本公司自营安保船队配置瞄准部位条令，无权越权指挥皇家海军舰队"
+                        .into(),
+                ));
+            }
+            let corp_owner = OwnerId::Corp(corp_id.clone());
+            let canonical_corp_fleet = format!("corp_fleet:{corp_id}");
+            let valid_corp_target = clean_fid == corp_id
+                || clean_fid == canonical_corp_fleet
+                || clean_fid == "corp_security"
+                || world.assets.ships.values().any(|s| {
+                    s.owner == corp_owner
+                        && (s.id == clean_fid || s.fleet_id.as_deref() == Some(clean_fid))
+                });
+            if !valid_corp_target {
+                return Err(CoreError::InvalidAction(format!(
+                    "找不到公司自营安保船队或舰船 `{clean_fid}`（可用 `{canonical_corp_fleet}` 或公司舰船 ID）"
+                )));
+            }
+            world
+                .assets
+                .fleet_aim_doctrines
+                .insert(clean_fid.to_string(), doctrine);
+            if clean_fid == corp_id || clean_fid == "corp_security" {
+                world
+                    .assets
+                    .fleet_aim_doctrines
+                    .insert(canonical_corp_fleet, doctrine);
+            }
+            Ok(format!(
+                "企业自营安保编队 ({clean_fid}) 火控部位瞄准条令已切换为「{}」",
+                doctrine.label_zh()
+            ))
+        }
+        Seat::System => {
+            world
+                .assets
+                .fleet_aim_doctrines
+                .insert(clean_fid.to_string(), doctrine);
+            Ok(format!(
+                "系统设定编队 {clean_fid} 部位瞄准条令 -> {}",
+                doctrine.as_str()
+            ))
+        }
+    }
+}
+
+/// Project `ViewShipRegionalDamage` for `ViewShip` & `ViewCorpShip` (100% pure Rust, zero JS math!).
+pub fn project_ship_regional_damage(
+    world: &WorldV2,
+    ship_id: &str,
+) -> Option<ViewShipRegionalDamage> {
+    let ship = world.assets.ships.get(ship_id)?;
+    let state = world
+        .assets
+        .ship_damage_profiles
+        .get(ship_id)
+        .cloned()
+        .unwrap_or_default();
+    let grid = resolve_combat_block_grid(world, ship);
+    let mods = compute_regional_combat_modifiers(Some(&state));
+
+    let mut mapped_by_reg: BTreeMap<DamageRegion, Vec<u8>> = BTreeMap::new();
+    for c in &grid.cells {
+        if let Some(reg) = c.primary_region {
+            mapped_by_reg.entry(reg).or_default().push(c.coord.cell_id);
+        }
+    }
+
+    let mut region_map_str = BTreeMap::new();
+    let mut rows = Vec::with_capacity(5);
+    for reg in DamageRegion::ALL {
+        let bp = state.region_bp(reg);
+        region_map_str.insert(reg.as_str().to_string(), bp);
+        let status_zh = if bp >= 8_500 {
+            "完好"
+        } else if bp >= 5_000 {
+            "轻损"
+        } else if bp > 1_500 {
+            "重创"
+        } else {
+            "瘫痪"
+        }
+        .to_string();
+
+        let effect_zh = match reg {
+            DamageRegion::ThrusterNozzles => {
+                if state.immobilized_for_boarding || bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP {
+                    "推进瘫痪·丧失战略撤退能力（断腿待擒）".to_string()
+                } else {
+                    format!(
+                        "有效推进与机动效率 {}.{}%",
+                        mods.accel_scale_bp / 100,
+                        (mods.accel_scale_bp % 100) / 10
+                    )
+                }
+            }
+            DamageRegion::WeaponMounts => format!(
+                "有效主副炮火力输出 {}.{}%",
+                mods.firepower_scale_bp / 100,
+                (mods.firepower_scale_bp % 100) / 10
+            ),
+            DamageRegion::PointDefenseAirlocks => {
+                if state.airlock_breached_for_boarding {
+                    "外舷近防撕裂·接舷气闸破口已暴露".to_string()
+                } else {
+                    format!(
+                        "防空拦截网效率 {}.{}%",
+                        mods.pd_scale_bp / 100,
+                        (mods.pd_scale_bp % 100) / 10
+                    )
+                }
+            }
+            DamageRegion::ThermalPowerTrunk => format!(
+                "持续供电与排热占空比 {}.{}%",
+                mods.duty_cycle_scale_bp / 100,
+                (mods.duty_cycle_scale_bp % 100) / 10
+            ),
+            DamageRegion::CommandBridgeSensors => format!(
+                "远程火控锁定与编队协同 {}.{}%",
+                mods.accuracy_and_cmd_scale_bp / 100,
+                (mods.accuracy_and_cmd_scale_bp % 100) / 10
+            ),
+        };
+
+        rows.push(ViewDamageRegionRow {
+            region: reg.as_str().to_string(),
+            label_zh: reg.label_zh().to_string(),
+            integrity_bp: bp,
+            status_zh,
+            effect_zh,
+            mapped_cells: mapped_by_reg.remove(&reg).unwrap_or_default(),
+        });
+    }
+
+    let limp_home = state.limp_home.as_ref().map(|lh| {
+        let target_port_name = world
+            .galaxy
+            .systems
+            .get(&lh.target_port_system_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| lh.target_port_system_id.clone());
+        ViewLimpHomeStatus {
+            origin_system_id: lh.origin_system_id.clone(),
+            target_port_system_id: lh.target_port_system_id.clone(),
+            target_port_name,
+            remaining_hops: lh.remaining_hops.clone(),
+            hop_days_left: lh.hop_days_left,
+            started_day: lh.started_day,
+            reason_zh: lh.reason_zh.clone(),
+        }
+    });
+
+    Some(ViewShipRegionalDamage {
+        keel_integrity_bp: state.keel_integrity_bp,
+        thruster_nozzles_bp: state.region_bp(DamageRegion::ThrusterNozzles),
+        weapon_mounts_bp: state.region_bp(DamageRegion::WeaponMounts),
+        point_defense_airlocks_bp: state.region_bp(DamageRegion::PointDefenseAirlocks),
+        thermal_power_trunk_bp: state.region_bp(DamageRegion::ThermalPowerTrunk),
+        command_bridge_sensors_bp: state.region_bp(DamageRegion::CommandBridgeSensors),
+        region_integrity_bp: region_map_str,
+        regions: rows,
+        breached_cells: state.breached_cells.iter().copied().collect(),
+        depressurized_cells: state.depressurized_cells.iter().copied().collect(),
+        immobilized_for_boarding: state.immobilized_for_boarding,
+        airlock_breached_for_boarding: state.airlock_breached_for_boarding,
+        limp_home,
+        prime_for_modernization: state.prime_for_modernization,
+        limp_home_count: state.limp_home_count,
+        starvation_zero_days: state.starvation_zero_days,
+        effective_firepower_scale_bp: mods.firepower_scale_bp as u16,
+        effective_duty_cycle_scale_bp: mods.duty_cycle_scale_bp as u16,
+        effective_accuracy_scale_bp: mods.accuracy_and_cmd_scale_bp as u16,
+        last_damage_note_zh: state.last_damage_note_zh,
+    })
+}
+
+// ============================= 9. Unit Tests (Done Criteria #1, #2, #3) =============================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::ai::V2AiWeights;
+    use crate::v2::engine::{apply_command, new_world_v2, step_day_v2};
+    use crate::v2::military;
+    use crate::v2::ship_blocks::MacroBlockPlacement;
+    use crate::v2::ship_cohorts::{embark_persons_to_ship, verify_all_ship_cohorts_conserved, ShipCohortRole};
+    use crate::v2::types::{
+        CommandEnvelope, FleetDoctrine, GalaxySpec, MaterialFamily, SeatCommand, V2RulesConfig,
+    };
+
+    fn boot_two_empire_world(seed: &str) -> WorldV2 {
+        let spec = GalaxySpec {
+            map_seed: seed.to_string(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        new_world_v2(
+            format!("room_{seed}"),
+            &spec,
+            "星穹皇室".into(),
+            "轨道重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn register_macro_block_ship(
+        world: &mut WorldV2,
+        polity_id: &str,
+        fleet_id: &str,
+        system_id: &str,
+        name: &str,
+        layout: MacroBlockLayout,
+        embark_civilians: i64,
+    ) -> ShipId {
+        let eval = evaluate_macro_block_layout(world.corps.get(&world.player_corp_id), &layout);
+        let specs = eval.synthesized_specs.clone();
+        let sid = world.ids.alloc("shp");
+        let crew_need = specs.crew_nominal as i64;
+
+        world
+            .assets
+            .register_ship(ShipInstance {
+                id: sid.clone(),
+                name: name.to_string(),
+                owner: OwnerId::Polity(polity_id.to_string()),
+                blueprint_id: "bp_macro_test".to_string(),
+                hp_milli: specs.max_hp_milli,
+                remaining_dv_milli: specs.delta_v_milli,
+                specs,
+                crew_assigned: 0,
+                training_bp: 10_000,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(system_id.to_string()),
+                fleet_id: Some(fleet_id.to_string()),
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+
+        let mut fo_map = BTreeMap::new();
+        for blk in &layout.blocks {
+            if let (Ok(cov), Some(fo)) = (blk.covered_cells(layout.chassis), blk.fitout) {
+                for c in cov {
+                    fo_map.insert(c, fo);
+                }
+            }
+        }
+        world.assets.ship_fitouts.insert(sid.clone(), fo_map);
+        world.assets.ship_block_layouts.insert(sid.clone(), layout);
+        world.assets.ship_block_evals.insert(sid.clone(), eval);
+
+        let cap_planet = world.polities[polity_id].capital_planet_id.clone();
+        if let Some(pool) = world
+            .polities
+            .get_mut(polity_id)
+            .and_then(|p| p.pop_pools.get_mut(&cap_planet))
+        {
+            // Expand test planet civilian & naval reserve capacity cleanly while keeping pool accounting exact
+            pool.naval_reserve_persons += crew_need + 2_000;
+            pool.civilian_persons += embark_civilians + 10_000;
+        }
+        if let Some(pl) = world.galaxy.planets.get_mut(&cap_planet) {
+            let new_tot = world.polities[polity_id].pop_pools[&cap_planet].total_persons();
+            pl.population = new_tot / crate::v2::types::PERSONS_PER_POP;
+        }
+
+        embark_persons_to_ship(
+            world,
+            polity_id,
+            &cap_planet,
+            &sid,
+            ShipCohortRole::NavalCrew,
+            crew_need,
+        )
+        .unwrap();
+        if embark_civilians > 0 {
+            embark_persons_to_ship(
+                world,
+                polity_id,
+                &cap_planet,
+                &sid,
+                ShipCohortRole::Civilian,
+                embark_civilians,
+            )
+            .unwrap();
+        }
+
+        let pol = world.polities.get_mut(polity_id).unwrap();
+        pol.fleets
+            .entry(fleet_id.to_string())
+            .or_insert_with(|| FleetV2 {
+                id: fleet_id.to_string(),
+                name: format!("测试舰队-{fleet_id}"),
+                owner_polity: polity_id.to_string(),
+                owner_house: None,
+                system_id: system_id.to_string(),
+                route: Vec::new(),
+                travel_days_left: 0,
+                ship_ids: Vec::new(),
+                doctrine: FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 3_500,
+            })
+            .ship_ids
+            .push(sid.clone());
+
+        space_city::ensure_ship_space_city_initialized(world, &sid);
+        verify_all_ship_cohorts_conserved(world).unwrap();
+        sid
+    }
+
+    #[test]
+    fn aim_doctrine_cripples_thrusters_and_airlocks_with_megabay_depressurization_vs_honeycomb_isolation() {
+        let mut world = boot_two_empire_world("p3_reg_aim_1");
+        let emp0_cap = world.polities["empire_0"].capital_system_id.clone();
+        let emp1_cap = world.polities["empire_1"].capital_system_id.clone();
+        let sys_battle = world
+            .galaxy
+            .systems
+            .values()
+            .find(|s| s.id != emp0_cap && s.id != emp1_cap && s.owner_polity.is_none())
+            .map(|s| s.id.clone())
+            .unwrap();
+        military::set_diplomacy(&mut world, "empire_0", "empire_1", "declare_war").unwrap();
+
+        // Controlled apples-to-apples twin Capital hulls in `sys_battle`:
+        // 1) `open_bay_cap`: flanks (cells 3&6, 5&8) are `2x1 OpenMegaBay` + bow cell #0 left empty skeleton corridor!
+        // 2) `honeycomb_cap`: flanks (cells 3&6, 5&8) are `2x1 HoneycombCellDeck` with auto-sealing blast doors!
+        let b = |anchor_cell: u8, sr: u8, sc: u8, shell: HullShellKind, fitout: FitOutKind| {
+            MacroBlockPlacement {
+                anchor_cell,
+                span_rows: sr,
+                span_cols: sc,
+                shell,
+                fitout: Some(fitout),
+            }
+        };
+
+        let open_layout = MacroBlockLayout {
+            chassis: BlockChassisTier::Capital,
+            blocks: vec![
+                // Cell #0 intentionally left EMPTY skeleton corridor to verify unattenuated frontal penetration!
+                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+                b(3, 2, 1, HullShellKind::OpenMegaBay, FitOutKind::StarCommercialPromenade),
+                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+                b(5, 2, 1, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+                b(10, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            ],
+            reinforce_steel_girders: false,
+            keel_material: KeelMaterialTier::StandardSteel,
+            material_family: MaterialFamily::Superalloy,
+            process_id: "proc_standard".to_string(),
+            preferred_hull_class: Some(HullClass::Battleship),
+        };
+
+        let honeycomb_layout = MacroBlockLayout {
+            chassis: BlockChassisTier::Capital,
+            blocks: vec![
+                b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+                b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+                b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+                b(3, 2, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+                b(4, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+                b(5, 2, 1, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+                b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+                b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+                b(10, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+                b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            ],
+            reinforce_steel_girders: false,
+            keel_material: KeelMaterialTier::StandardSteel,
+            material_family: MaterialFamily::Superalloy,
+            process_id: "proc_standard".to_string(),
+            preferred_hull_class: Some(HullClass::Battleship),
+        };
+
+        let open_ship = register_macro_block_ship(
+            &mut world,
+            "empire_1",
+            "flt_def_open",
+            &sys_battle,
+            "通高商街巨舰",
+            open_layout,
+            40_000,
+        );
+        let honey_ship = register_macro_block_ship(
+            &mut world,
+            "empire_1",
+            "flt_def_honey",
+            &sys_battle,
+            "蜂窝隔舱巨舰",
+            honeycomb_layout,
+            40_000,
+        );
+
+        // Verify frontal empty corridor (#0) penetration: a frontal volley on `open_ship` skips empty #0 and hits cell #3 behind it!
+        let grid_open = resolve_combat_block_grid(&world, &world.assets.ships[&open_ship]);
+        assert_eq!(grid_open.cells[0].shell, None, "cell #0 must be empty corridor");
+        assert_eq!(shell_occlusion_absorb_bp(grid_open.cells[0].shell, false), 0);
+
+        // Spawn an empire_0 strike fleet in `sys_battle` and issue `SetFleetTargetRegionDoctrine` via `apply_command`!
+        let att_layout = synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought");
+        let _att_1 = register_macro_block_ship(
+            &mut world,
+            "empire_0",
+            "flt_strike",
+            &sys_battle,
+            "破交主力一号",
+            att_layout.clone(),
+            0,
+        );
+        let _att_2 = register_macro_block_ship(
+            &mut world,
+            "empire_0",
+            "flt_strike",
+            &sys_battle,
+            "破交主力二号",
+            att_layout.clone(),
+            0,
+        );
+        let _att_3 = register_macro_block_ship(
+            &mut world,
+            "empire_0",
+            "flt_strike",
+            &sys_battle,
+            "破交主力三号",
+            att_layout,
+            0,
+        );
+
+        let room_id = world.room_id.clone();
+        let lord_seat = Seat::Lord {
+            polity_id: "empire_0".to_string(),
+        };
+        let rec1 = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: room_id.clone(),
+                server_seq: 1,
+                seat: lord_seat.clone(),
+                nonce: 1,
+                target_day: None,
+                cmd: SeatCommand::SetFleetTargetRegionDoctrine {
+                    fleet_id: "flt_strike".to_string(),
+                    target_region: "thruster_nozzles".to_string(),
+                },
+            },
+        );
+        assert!(rec1.ok, "{}", rec1.message);
+        assert_eq!(
+            world.assets.fleet_aim_doctrines["flt_strike"],
+            TargetRegionDoctrine::ThrusterNozzles
+        );
+
+        // Also verify Corp seat can set aiming doctrine on its own corporate security fleet, and is blocked from royal fleets!
+        let corp_seat = Seat::Corp {
+            corp_id: world.player_corp_id.clone(),
+        };
+        let bad_corp = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: room_id.clone(),
+                server_seq: 2,
+                seat: corp_seat.clone(),
+                nonce: 2,
+                target_day: None,
+                cmd: SeatCommand::SetFleetTargetRegionDoctrine {
+                    fleet_id: "flt_strike".to_string(),
+                    target_region: "weapon_mounts".to_string(),
+                },
+            },
+        );
+        assert!(!bad_corp.ok);
+        let ok_corp = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: room_id.clone(),
+                server_seq: 3,
+                seat: corp_seat,
+                nonce: 3,
+                target_day: None,
+                cmd: SeatCommand::SetFleetTargetRegionDoctrine {
+                    fleet_id: "corp_fleet:corp_0".to_string(),
+                    target_region: "point_defense_airlocks".to_string(),
+                },
+            },
+        );
+        assert!(ok_corp.ok, "{}", ok_corp.message);
+
+        // Phase A: Fight with `thruster_nozzles` doctrine until both defenders' propulsion is crippled (`immobilized_for_boarding == true`)!
+        for _ in 0..8 {
+            world.clock.day += 1;
+            military::step_military_day(&mut world);
+            let o_imm = world
+                .assets
+                .ship_damage_profiles
+                .get(&open_ship)
+                .is_some_and(|s| s.immobilized_for_boarding);
+            let h_imm = world
+                .assets
+                .ship_damage_profiles
+                .get(&honey_ship)
+                .is_some_and(|s| s.immobilized_for_boarding);
+            if o_imm && h_imm {
+                break;
+            }
+        }
+
+        // Phase B: Switch aiming doctrine to `point_defense_airlocks` to tear open PD & boarding airlocks and hit outer flank bays!
+        let rec2 = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id,
+                server_seq: 4,
+                seat: lord_seat,
+                nonce: 4,
+                target_day: None,
+                cmd: SeatCommand::SetFleetTargetRegionDoctrine {
+                    fleet_id: "flt_strike".to_string(),
+                    target_region: "point_defense_airlocks".to_string(),
+                },
+            },
+        );
+        assert!(rec2.ok, "{}", rec2.message);
+
+        for _ in 0..10 {
+            world.clock.day += 1;
+            military::step_military_day(&mut world);
+        }
+
+        // Both Capital hulls MUST still exist (keel intact, immobilized for boarding instead of vaporized!)
+        assert!(world.assets.ships.contains_key(&open_ship));
+        assert!(world.assets.ships.contains_key(&honey_ship));
+
+        let st_open = &world.assets.ship_damage_profiles[&open_ship];
+        let st_honey = &world.assets.ship_damage_profiles[&honey_ship];
+
+        assert!(
+            st_open.immobilized_for_boarding
+                && st_open.region_bp(DamageRegion::ThrusterNozzles) <= THRUSTER_IMMOBILIZED_THRESHOLD_BP,
+            "open_ship thrusters must be crippled: {:?}",
+            st_open
+        );
+        assert!(
+            st_honey.immobilized_for_boarding
+                && st_honey.region_bp(DamageRegion::ThrusterNozzles) <= THRUSTER_IMMOBILIZED_THRESHOLD_BP,
+            "honey_ship thrusters must be crippled: {:?}",
+            st_honey
+        );
+        assert!(
+            st_open.airlock_breached_for_boarding
+                && st_open.region_bp(DamageRegion::PointDefenseAirlocks) <= PD_AIRLOCK_BREACH_THRESHOLD_BP,
+            "open_ship PD/airlocks must be breached for boarding: {:?}",
+            st_open
+        );
+        assert!(
+            st_honey.airlock_breached_for_boarding
+                && st_honey.region_bp(DamageRegion::PointDefenseAirlocks) <= PD_AIRLOCK_BREACH_THRESHOLD_BP,
+            "honey_ship PD/airlocks must be breached for boarding: {:?}",
+            st_honey
+        );
+
+        // OpenMegaBay (`2x1` cells 3 & 6 / 5 & 8) suffers whole-bay multi-cell depressurization + higher civilian casualties,
+        // whereas HoneycombCellDeck auto-seals blast doors (`0` depressurized cells)!
+        assert!(
+            st_open.depressurized_cells.len() >= 2,
+            "OpenMegaBay breach must trigger multi-cell whole-bay depressurization, got {:?}",
+            st_open.depressurized_cells
+        );
+        assert!(
+            st_honey.depressurized_cells.is_empty(),
+            "HoneycombCellDeck blast doors must isolate breach with 0 whole-bay depressurization, got {:?}",
+            st_honey.depressurized_cells
+        );
+        let open_rem_persons = ship_cohorts::total_shipboard_persons(&world, &open_ship);
+        let honey_rem_persons = ship_cohorts::total_shipboard_persons(&world, &honey_ship);
+        assert!(
+            open_rem_persons < honey_rem_persons,
+            "OpenMegaBay depressurization must inflict strictly heavier civilian/crew shock casualties ({open_rem_persons} vs {honey_rem_persons})"
+        );
+
+        // Verify `ViewShipRegionalDamage` projection parity!
+        let proj_open = project_ship_regional_damage(&world, &open_ship).expect("must project");
+        assert!(proj_open.immobilized_for_boarding && proj_open.airlock_breached_for_boarding);
+        assert_eq!(proj_open.regions.len(), 5);
+
+        // Verify strict ledger & natural-person conservation!
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn titan_keel_survives_100_conventional_seeds_and_battered_capital_limps_home_for_repair() {
+        // Part 1: 100 deterministic seeds of conventional solo / small-fleet combat (1 Battleship + 2 Cruisers + 2 Destroyers)
+        // against a `Titan` over 15 battle rounds -> Titan structural keel destruction rate MUST be < 1% (0 in 100)!
+        let base_world = boot_two_empire_world("p3_titan_keel_100");
+        let sys_arena = base_world.polities["empire_1"].capital_system_id.clone();
+        let titan_layout = synthesize_preset_layout(BlockChassisTier::Titan, "dreadnought");
+        let cap_layout = synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought");
+        let med_layout = synthesize_preset_layout(BlockChassisTier::Medium, "cruiser_combatant");
+        let sml_layout = synthesize_preset_layout(BlockChassisTier::Small, "strike_destroyer");
+
+        let mut titan_destroyed_count = 0usize;
+        for seed_idx in 0..100u64 {
+            let mut w = base_world.clone();
+            w.map_seed = format!("titan_duel_seed_{seed_idx}");
+            military::set_diplomacy(&mut w, "empire_0", "empire_1", "declare_war").unwrap();
+
+            let titan_id = register_macro_block_ship(
+                &mut w,
+                "empire_1",
+                "flt_titan",
+                &sys_arena,
+                "天穹不沉泰坦",
+                titan_layout.clone(),
+                150_000,
+            );
+            // Small enemy fleet: 1 Capital + 2 Medium Cruisers + 2 Small Destroyers (`total_cmd = 8 + 8 + 4 = 20 < 48`)
+            register_macro_block_ship(&mut w, "empire_0", "flt_raid", &sys_arena, "敌战列", cap_layout.clone(), 0);
+            register_macro_block_ship(&mut w, "empire_0", "flt_raid", &sys_arena, "敌巡一", med_layout.clone(), 0);
+            register_macro_block_ship(&mut w, "empire_0", "flt_raid", &sys_arena, "敌巡二", med_layout.clone(), 0);
+            register_macro_block_ship(&mut w, "empire_0", "flt_raid", &sys_arena, "敌驱一", sml_layout.clone(), 0);
+            register_macro_block_ship(&mut w, "empire_0", "flt_raid", &sys_arena, "敌驱二", sml_layout.clone(), 0);
+
+            for _ in 0..15 {
+                w.clock.day += 1;
+                military::step_military_day(&mut w);
+                if w.battles.is_empty() {
+                    break;
+                }
+            }
+            if !w.assets.ships.contains_key(&titan_id)
+                || w.assets.ships[&titan_id].hp_milli <= 0
+                || w.assets
+                    .ship_damage_profiles
+                    .get(&titan_id)
+                    .is_some_and(|st| st.keel_integrity_bp == 0)
+            {
+                titan_destroyed_count += 1;
+            }
+        }
+        assert_eq!(
+            titan_destroyed_count, 0,
+            "Titan structural keel destruction rate in 100 conventional small-fleet battles must be 0 (< 1%)"
+        );
+
+        // Part 2: Battered Capital ship with `ThrusterNozzles > 1,200 bp` enters `LimpHome`, disengages to friendly shipyard,
+        // repairs 5-region damage using real funds/spares, and flags `prime_for_modernization == true`!
+        let mut w = boot_two_empire_world("p3_limp_home_cap");
+        let home_sys = w.polities["empire_0"].capital_system_id.clone();
+        let front_sys = w.galaxy.systems[&home_sys]
+            .neighbors
+            .first()
+            .cloned()
+            .expect("capital must have neighbor");
+        w.galaxy.systems.get_mut(&front_sys).unwrap().owner_polity = Some("empire_1".into());
+        military::set_diplomacy(&mut w, "empire_0", "empire_1", "declare_war").unwrap();
+
+        let vet_cap = register_macro_block_ship(
+            &mut w,
+            "empire_0",
+            "flt_vanguard",
+            &front_sys,
+            "远征老旗舰·定远号",
+            cap_layout.clone(),
+            25_000,
+        );
+        // Outnumber `vet_cap` in `front_sys` with 3 enemy Capital dreadnoughts (using `weapon_mounts` aim so thrusters stay > 1,200 bp!)
+        for k in 0..3 {
+            register_macro_block_ship(
+                &mut w,
+                "empire_1",
+                "flt_ambush",
+                &front_sys,
+                &format!("敌主力舰-{k}"),
+                cap_layout.clone(),
+                0,
+            );
+        }
+        w.assets
+            .fleet_aim_doctrines
+            .insert("flt_ambush".into(), TargetRegionDoctrine::WeaponMounts);
+
+        let mut saw_limp_home = false;
+        for _ in 0..12 {
+            w.clock.day += 1;
+            military::step_military_day(&mut w);
+            if w.assets
+                .ship_damage_profiles
+                .get(&vet_cap)
+                .is_some_and(|st| st.limp_home.is_some())
+            {
+                saw_limp_home = true;
+                break;
+            }
+        }
+        assert!(
+            saw_limp_home,
+            "battered Capital ship with ThrusterNozzles > 1,200 bp must trigger LimpHome instead of dying!"
+        );
+        assert!(w.assets.ships.contains_key(&vet_cap));
+        assert_ne!(
+            w.assets.ships[&vet_cap].location,
+            LocationId::System(front_sys),
+            "LimpHome ship must immediately disengage out of the battle system"
+        );
+
+        // Step days via `step_day_v2` until `vet_cap` reaches `home_sys` shipyard and completes dockyard repair!
+        let ai_w = V2AiWeights::default();
+        for _ in 0..20 {
+            step_day_v2(&mut w, &ai_w).unwrap();
+            let repaired = w
+                .assets
+                .ship_damage_profiles
+                .get(&vet_cap)
+                .is_some_and(|st| st.limp_home.is_none() && st.prime_for_modernization);
+            if repaired {
+                break;
+            }
+        }
+
+        let st_after = &w.assets.ship_damage_profiles[&vet_cap];
+        assert!(
+            st_after.limp_home.is_none() && st_after.prime_for_modernization && st_after.limp_home_count >= 1,
+            "veteran hull must finish dockyard repair and flag prime_for_modernization: {:?}",
+            st_after
+        );
+        assert!(st_after.region_bp(DamageRegion::WeaponMounts) >= 8_500);
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn portless_empire_supply_exhaustion_triggers_conserved_surrender_or_exile_nomad_ark_with_zero_person_drift() {
+        let mut w = boot_two_empire_world("p3_portless_collapse");
+        let emp1_cap_sys = w.polities["empire_1"].capital_system_id.clone();
+        let emp0_cap_sys = w.polities["empire_0"].capital_system_id.clone();
+        // Find a neutral deep-space system free of empire_0 fleets
+        let deep_space_sys = w
+            .galaxy
+            .systems
+            .values()
+            .find(|s| s.id != emp1_cap_sys && s.id != emp0_cap_sys && s.owner_polity.is_none())
+            .map(|s| s.id.clone())
+            .unwrap();
+
+        military::set_diplomacy(&mut w, "empire_0", "empire_1", "declare_war").unwrap();
+
+        // Spawn two Capital space-city arks for `empire_1`, each carrying 120,000 embarked civilians + naval crew!
+        let ark_layout = crate::v2::voyagers::synthesize_voyager_ark_layout();
+        let ship_surrender = register_macro_block_ship(
+            &mut w,
+            "empire_1",
+            "flt_trapped",
+            &emp0_cap_sys, // hostile system with empire_0's home fleet present!
+            "困守巨舰·天枢俘号",
+            ark_layout.clone(),
+            120_000,
+        );
+        let ship_exile = register_macro_block_ship(
+            &mut w,
+            "empire_1",
+            "flt_deep",
+            &deep_space_sys, // neutral deep space with zero enemy fleets!
+            "远航孤舟·星海流亡号",
+            ark_layout,
+            120_000,
+        );
+
+        // Snapshot total galaxy natural persons across all PlanetPopPools BEFORE portless collapse
+        let total_galaxy_persons_before: i64 = w
+            .polities
+            .values()
+            .flat_map(|p| p.pop_pools.values())
+            .map(|pool| pool.total_persons())
+            .sum();
+        let surrender_onboard_before = ship_cohorts::total_shipboard_persons(&w, &ship_surrender);
+        let exile_onboard_before = ship_cohorts::total_shipboard_persons(&w, &ship_exile);
+        assert!(surrender_onboard_before > 120_000 && exile_onboard_before > 120_000);
+
+        // Now `empire_1` loses ALL operational planets (occupied by `empire_0`) AND both ships exhaust food & propellant!
+        for sys in w.galaxy.systems.values_mut() {
+            if sys.owner_polity.as_deref() == Some("empire_1") {
+                sys.occupied_by = Some("empire_0".to_string());
+            }
+        }
+        assert!(!polity_has_operational_unoccupied_planet(&w, "empire_1"));
+
+        for sid in [&ship_surrender, &ship_exile] {
+            let city = w.assets.space_cities.get_mut(sid).unwrap();
+            city.supply_hold.food_days_milli = Milli::ZERO;
+            city.supply_hold.propellant_milli = Milli::ZERO;
+            city.supply_hold.consumer_goods_milli = Milli::ZERO;
+            let sh = w.assets.ships.get_mut(sid).unwrap();
+            sh.fuel_ratio_bp = 0;
+            sh.remaining_dv_milli = 0;
+            sh.supply_ratio_bp = 0;
+        }
+
+        let initial_ext_flow = w.ledger.cumulative_external_flow;
+        let initial_nomad_count = w.governance.voyager_book.nomad_guilds.len();
+
+        // Step 15 days of portless starvation (`supply_ratio_bp == 0` for 15 days)!
+        for day_i in 1..=15 {
+            w.clock.day += 1;
+            let _ = space_city::step_space_city_day(&mut w).unwrap();
+            let notes = step_regional_combat_day(&mut w).unwrap();
+            if day_i < 15 {
+                assert_eq!(w.assets.ships[&ship_surrender].supply_ratio_bp, 0);
+                assert_eq!(w.assets.ships[&ship_exile].supply_ratio_bp, 0);
+            } else {
+                assert!(
+                    notes.iter().any(|n| n.contains("失港断粮投降"))
+                        && notes.iter().any(|n| n.contains("流亡方舟自立")),
+                    "day 15 must emit both conserved surrender and exile ark events: {notes:?}"
+                );
+            }
+        }
+
+        // 1. Verify `ship_surrender` surrendered intact to `empire_0` with crew converted to `Prisoner` (`crew_assigned == 0`)!
+        assert_eq!(
+            w.assets.ships[&ship_surrender].owner,
+            OwnerId::Polity("empire_0".into())
+        );
+        assert_eq!(w.assets.ships[&ship_surrender].crew_assigned, 0);
+        assert_eq!(
+            ship_cohorts::total_shipboard_persons(&w, &ship_surrender),
+            surrender_onboard_before,
+            "0 lives may be deleted on portless surrender!"
+        );
+        let has_prisoners = w.assets.ship_cohorts[&ship_surrender]
+            .iter()
+            .any(|c| c.role == ShipCohortRole::Prisoner && c.persons > 0);
+        assert!(has_prisoners, "surrendered military crew must convert to Prisoner cohorts");
+
+        // 2. Verify `ship_exile` transformed into a new exiled neutral `NomadGuild` ark registered in `voyager_book.nomad_guilds`!
+        let expected_guild_id = format!("nomad:exile_{ship_exile}");
+        assert_eq!(
+            w.assets.ships[&ship_exile].owner,
+            OwnerId::NpcEco(expected_guild_id.clone())
+        );
+        assert_eq!(
+            w.governance.voyager_book.nomad_guilds.len(),
+            initial_nomad_count + 1
+        );
+        assert!(
+            w.governance
+                .voyager_book
+                .nomad_guilds
+                .contains_key(&expected_guild_id)
+        );
+        assert_eq!(
+            ship_cohorts::total_shipboard_persons(&w, &ship_exile),
+            exile_onboard_before,
+            "0 lives may be deleted when transforming into an exiled NomadGuild ark!"
+        );
+
+        // 3. Verify ZERO natural-person drift across the entire galaxy and ZERO External money creation!
+        let total_galaxy_persons_after: i64 = w
+            .polities
+            .values()
+            .flat_map(|p| p.pop_pools.values())
+            .map(|pool| pool.total_persons())
+            .sum();
+        assert_eq!(
+            total_galaxy_persons_after, total_galaxy_persons_before,
+            "galaxy-wide natural person total must have 0 drift!"
+        );
+        assert_eq!(w.ledger.cumulative_external_flow, initial_ext_flow);
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+}
