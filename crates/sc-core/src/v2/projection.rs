@@ -837,6 +837,11 @@ pub struct ViewShipyardJob {
     pub system_id: String,
     /// Hidden from Lord unless `charter.audit_right == true`!
     pub bom_cost_paid: Option<Milli>,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub settlement_mode: crate::v2::types::SettlementMode,
+    #[serde(default)]
+    pub milestone_schedule: Option<crate::v2::types::RollingMilestoneSchedule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1123,6 +1128,11 @@ pub struct ViewProcurement {
     pub is_requisition: bool,
     pub status: ProcurementStatus,
     pub lots: Vec<ViewDeliveryLot>,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub settlement_mode: crate::v2::types::SettlementMode,
+    #[serde(default)]
+    pub milestone_schedule: Option<crate::v2::types::RollingMilestoneSchedule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1328,6 +1338,9 @@ pub struct ViewShip {
     pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
     #[serde(default)]
     pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub cohorts: Vec<crate::v2::types::ShipOriginCohort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3478,6 +3491,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     } else {
                         None
                     },
+                    // --- [phase0-clock-ledger] ---
+                    settlement_mode: j.settlement_mode,
+                    milestone_schedule: j.milestone_schedule.clone(),
                 }
             })
             .collect();
@@ -4090,6 +4106,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     status: l.status,
                 })
                 .collect(),
+            // --- [phase0-clock-ledger] ---
+            settlement_mode: p.settlement_mode,
+            milestone_schedule: p.milestone_schedule.clone(),
         })
         .collect();
 
@@ -4488,6 +4507,13 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
+                // --- [phase0-clock-ledger] ---
+                cohorts: world
+                    .assets
+                    .ship_cohorts
+                    .get(&s.id)
+                    .cloned()
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -4920,6 +4946,9 @@ mod tests {
                     stage_index: 1,
                     bom_cost_paid: Milli::from_int(195),
                     system_id: "sys_0".into(),
+                    frozen_blueprint: None,
+                    settlement_mode: Default::default(),
+                    milestone_schedule: None,
                 }],
                 monthly_revenue_acc: Milli::ZERO,
                 monthly_state_rev_acc: Milli::ZERO,

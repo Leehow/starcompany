@@ -523,6 +523,9 @@ pub fn new_world_v2(
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     for pid in &polity_ids { super::banking::init(&mut world, pid)?; }
     super::exchange::seed(&mut world)?;
+    // --- [phase0-clock-ledger] ---
+    crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(&mut world);
+    crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
     world.ledger.seal();
     world.ledger.verify_invariants()?;
     Ok(world)
@@ -1282,6 +1285,22 @@ fn dispatch_command_inner(
         (Seat::Corp { corp_id }, SeatCommand::CancelShipBuild { job_id }) => {
             corp_industry::cancel_ship_build(world, corp_id, job_id)
         }
+        // --- [phase0-clock-ledger] ---
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::MoveBuildJobToLayupMooring {
+                job_id,
+                resume_to_slipway,
+            },
+        ) => corp_industry::move_build_job_to_layup_mooring(
+            world,
+            corp_id,
+            job_id,
+            *resume_to_slipway,
+        ),
+        (Seat::Corp { corp_id }, SeatCommand::ForecloseLayupHull { job_id }) => {
+            corp_industry::foreclose_layup_hull(world, corp_id, job_id)
+        }
         (
             Seat::Corp { corp_id },
             SeatCommand::CloneBlueprintBlock {
@@ -1955,8 +1974,14 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         };
         // Guarded AI commands (e.g. insufficient cash or duplicate bid) may legitimately reject;
         // log only under `SC_DEBUG_AI=1` to keep normal gameplay logs crisp.
+        let is_war_decl = matches!(
+            &env.cmd,
+            SeatCommand::SetDiplomacy { action, .. } if action == "declare_war"
+        );
         let rec = apply_command(world, &env);
-        if !rec.ok && std::env::var_os("SC_DEBUG_AI").is_some() {
+        if rec.ok && is_war_decl && !rec.message.is_empty() {
+            notes.push(rec.message);
+        } else if !rec.ok && std::env::var_os("SC_DEBUG_AI").is_some() {
             eprintln!("[ai-daily] rejected seq={seq}: {}", rec.message);
         }
     }
@@ -2013,7 +2038,14 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
                 target_day: Some(world.clock.day),
                 cmd,
             };
-            let _ = apply_command(world, &env);
+            let is_war_decl = matches!(
+                &env.cmd,
+                SeatCommand::SetDiplomacy { action, .. } if action == "declare_war"
+            );
+            let rec = apply_command(world, &env);
+            if rec.ok && is_war_decl && !rec.message.is_empty() {
+                notes.push(rec.message);
+            }
         }
 
         world.ledger.flush_month_report(month)?;

@@ -652,6 +652,9 @@ pub fn assign_ship_crew(
     ship_id: &str,
     target_crew: u32,
 ) -> Result<String, CoreError> {
+    // --- [phase0-clock-ledger] ---
+    crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(world);
+
     let (ship_name, current_crew, crew_nominal, ship_sys) = {
         let ship = world
             .assets
@@ -700,29 +703,31 @@ pub fn assign_ship_crew(
     })
     .cloned();
 
-    let pol = world.polities.get_mut(polity_id).unwrap();
-
     if delta > 0 {
-        // Pull strictly from local and/or capital naval_reserve_persons.
+        // Pull strictly from local and/or capital naval_reserve_persons via conserved OriginCohorts.
         let mut candidate_ids: Vec<String> = Vec::new();
-        if let Some(ref lp) = local_planet_id {
-            if pol.pop_pools.contains_key(lp) {
-                candidate_ids.push(lp.clone());
-            }
-        }
-        if !candidate_ids.contains(&capital_planet_id) && pol.pop_pools.contains_key(&capital_planet_id)
         {
-            candidate_ids.push(capital_planet_id.clone());
-        }
-        let available: i64 = candidate_ids
-            .iter()
-            .filter_map(|pid| pol.pop_pools.get(pid))
-            .map(|p| p.naval_reserve_persons)
-            .sum();
-        if available < delta {
-            return Err(CoreError::InvalidAction(format!(
-                "当地/首都海军预备役不足：仅有 {available} 人，增编需 {delta} 人"
-            )));
+            let pol = world.polities.get(polity_id).unwrap();
+            if let Some(ref lp) = local_planet_id {
+                if pol.pop_pools.contains_key(lp) {
+                    candidate_ids.push(lp.clone());
+                }
+            }
+            if !candidate_ids.contains(&capital_planet_id)
+                && pol.pop_pools.contains_key(&capital_planet_id)
+            {
+                candidate_ids.push(capital_planet_id.clone());
+            }
+            let available: i64 = candidate_ids
+                .iter()
+                .filter_map(|pid| pol.pop_pools.get(pid))
+                .map(|p| p.naval_reserve_persons)
+                .sum();
+            if available < delta {
+                return Err(CoreError::InvalidAction(format!(
+                    "当地/首都海军预备役不足：仅有 {available} 人，增编需 {delta} 人"
+                )));
+            }
         }
 
         let mut remaining = delta;
@@ -730,43 +735,84 @@ pub fn assign_ship_crew(
             if remaining == 0 {
                 break;
             }
-            if let Some(pool) = pol.pop_pools.get_mut(&pid) {
-                let take = pool.naval_reserve_persons.min(remaining);
-                pool.naval_reserve_persons -= take;
-                pool.assigned_ship_persons += take;
+            let avail = world
+                .polities
+                .get(polity_id)
+                .and_then(|p| p.pop_pools.get(&pid))
+                .map(|pool| pool.naval_reserve_persons)
+                .unwrap_or(0);
+            let take = avail.min(remaining);
+            if take > 0 {
+                crate::v2::ship_cohorts::embark_persons_to_ship(
+                    world,
+                    polity_id,
+                    &pid,
+                    ship_id,
+                    crate::v2::types::ShipCohortRole::NavalCrew,
+                    take,
+                )?;
                 remaining -= take;
             }
         }
+        if let Some(ship) = world.assets.ships.get_mut(ship_id) {
+            ship.crew_assigned = clamped_target;
+        }
     } else {
-        // Return `-delta` from assigned_ship_persons -> naval_reserve_persons on the pools holding assigned crew.
-        let mut remaining = -delta;
-        let mut ordered_pools: Vec<String> = Vec::new();
-        if let Some(ref lp) = local_planet_id {
-            ordered_pools.push(lp.clone());
-        }
-        if !ordered_pools.contains(&capital_planet_id) {
-            ordered_pools.push(capital_planet_id.clone());
-        }
-        for pid in pol.pop_pools.keys() {
-            if !ordered_pools.contains(pid) {
-                ordered_pools.push(pid.clone());
+        // Return `-delta` from assigned_ship_persons -> naval_reserve_persons via exact OriginCohorts.
+        let need_unassign = -delta;
+        let tracked_nav = world
+            .assets
+            .ship_cohorts
+            .get(ship_id)
+            .map(|cs| crate::v2::ship_cohorts::naval_crew_persons(cs))
+            .unwrap_or(0);
+        if tracked_nav >= need_unassign {
+            let mut preferred: Vec<String> = Vec::new();
+            if let Some(ref lp) = local_planet_id {
+                preferred.push(lp.clone());
+            }
+            if !preferred.contains(&capital_planet_id) {
+                preferred.push(capital_planet_id.clone());
+            }
+            crate::v2::ship_cohorts::disembark_persons_from_ship_ordered(
+                world,
+                ship_id,
+                None,
+                &preferred,
+                crate::v2::types::ShipCohortRole::NavalCrew,
+                need_unassign,
+                false,
+            )?;
+        } else {
+            let pol = world.polities.get_mut(polity_id).unwrap();
+            let mut remaining = need_unassign;
+            let mut ordered_pools: Vec<String> = Vec::new();
+            if let Some(ref lp) = local_planet_id {
+                ordered_pools.push(lp.clone());
+            }
+            if !ordered_pools.contains(&capital_planet_id) {
+                ordered_pools.push(capital_planet_id.clone());
+            }
+            for pid in pol.pop_pools.keys() {
+                if !ordered_pools.contains(pid) {
+                    ordered_pools.push(pid.clone());
+                }
+            }
+            for pid in ordered_pools {
+                if remaining == 0 {
+                    break;
+                }
+                if let Some(pool) = pol.pop_pools.get_mut(&pid) {
+                    let give = pool.assigned_ship_persons.min(remaining);
+                    pool.assigned_ship_persons -= give;
+                    pool.naval_reserve_persons += give;
+                    remaining -= give;
+                }
+            }
+            if let Some(ship) = world.assets.ships.get_mut(ship_id) {
+                ship.crew_assigned = clamped_target;
             }
         }
-        for pid in ordered_pools {
-            if remaining == 0 {
-                break;
-            }
-            if let Some(pool) = pol.pop_pools.get_mut(&pid) {
-                let give = pool.assigned_ship_persons.min(remaining);
-                pool.assigned_ship_persons -= give;
-                pool.naval_reserve_persons += give;
-                remaining -= give;
-            }
-        }
-    }
-
-    if let Some(ship) = world.assets.ships.get_mut(ship_id) {
-        ship.crew_assigned = clamped_target;
     }
 
     Ok(format!(
@@ -1315,7 +1361,7 @@ pub fn set_diplomacy(
             }
 
             super::policy::declared(world, target, polity_id);
-            Ok(format!("已向 {target_name} 正式宣战！"))
+            Ok(format!("【宣战】已向 {target_name} 正式宣战！"))
         }
         "offer_peace" => {
             let war_score_a = match cur {
@@ -2250,6 +2296,9 @@ fn add_war_score(world: &mut WorldV2, winner: &str, loser: &str, delta_bp: i32) 
 /// 4) Resolve simultaneous daily auto-combat (theater crowding, screening, snapshot i128 damage,
 ///    casualties, hop-by-hop retreat `< 35%` HP, battle reports, starbase capture/liberation).
 pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
+    // --- [phase0-clock-ledger] ---
+    crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(world);
+
     let mut events: Vec<String> = Vec::new();
     let now_day = world.clock.day;
     let now_month = world.clock.month_index();
@@ -2976,9 +3025,17 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         let mut def_destroyed: Vec<(String, String)> = Vec::new();
         let mut att_crew_loss_round: i64 = 0;
         let mut def_crew_loss_round: i64 = 0;
+        let mut att_untracked_crew_loss: i64 = 0;
+        let mut def_untracked_crew_loss: i64 = 0;
 
         for snap in &res.att_snaps {
             if let Some(&dmg_sub) = res.dmg_to_att.get(&snap.ship_id) {
+                let has_cohorts = world
+                    .assets
+                    .ship_cohorts
+                    .get(&snap.ship_id)
+                    .is_some_and(|cs| !cs.is_empty());
+                let mut pending_cohort_loss: Option<(bool, u32)> = None;
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
                     let prev_hp = ship.hp_milli;
                     let total_sub = (ship.damage_remainder as i128) + dmg_sub;
@@ -2994,18 +3051,45 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         ship.crew_assigned,
                         snap.damage_control_bp,
                     );
-                    if crew_killed > 0 {
+                    if has_cohorts {
+                        pending_cohort_loss = Some((next_hp == 0, crew_killed));
+                    } else if crew_killed > 0 {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         att_crew_loss_round += crew_killed as i64;
+                        att_untracked_crew_loss += crew_killed as i64;
                     }
                     if next_hp == 0 {
                         att_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
+                    }
+                }
+                if let Some((destroyed, crew_killed)) = pending_cohort_loss {
+                    if destroyed {
+                        let lost_map = crate::v2::ship_cohorts::apply_all_cohorts_destroyed(
+                            world,
+                            &snap.ship_id,
+                        )
+                        .unwrap_or_default();
+                        att_crew_loss_round += lost_map.values().copied().sum::<i64>();
+                    } else if crew_killed > 0 {
+                        let lost_map = crate::v2::ship_cohorts::apply_cohort_casualties_by_origin(
+                            world,
+                            &snap.ship_id,
+                            crew_killed as i64,
+                        )
+                        .unwrap_or_default();
+                        att_crew_loss_round += lost_map.values().copied().sum::<i64>();
                     }
                 }
             }
         }
         for snap in &res.def_snaps {
             if let Some(&dmg_sub) = res.dmg_to_def.get(&snap.ship_id) {
+                let has_cohorts = world
+                    .assets
+                    .ship_cohorts
+                    .get(&snap.ship_id)
+                    .is_some_and(|cs| !cs.is_empty());
+                let mut pending_cohort_loss: Option<(bool, u32)> = None;
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
                     let prev_hp = ship.hp_milli;
                     let total_sub = (ship.damage_remainder as i128) + dmg_sub;
@@ -3021,12 +3105,33 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         ship.crew_assigned,
                         snap.damage_control_bp,
                     );
-                    if crew_killed > 0 {
+                    if has_cohorts {
+                        pending_cohort_loss = Some((next_hp == 0, crew_killed));
+                    } else if crew_killed > 0 {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         def_crew_loss_round += crew_killed as i64;
+                        def_untracked_crew_loss += crew_killed as i64;
                     }
                     if next_hp == 0 {
                         def_destroyed.push((snap.ship_id.clone(), snap.fleet_id.clone()));
+                    }
+                }
+                if let Some((destroyed, crew_killed)) = pending_cohort_loss {
+                    if destroyed {
+                        let lost_map = crate::v2::ship_cohorts::apply_all_cohorts_destroyed(
+                            world,
+                            &snap.ship_id,
+                        )
+                        .unwrap_or_default();
+                        def_crew_loss_round += lost_map.values().copied().sum::<i64>();
+                    } else if crew_killed > 0 {
+                        let lost_map = crate::v2::ship_cohorts::apply_cohort_casualties_by_origin(
+                            world,
+                            &snap.ship_id,
+                            crew_killed as i64,
+                        )
+                        .unwrap_or_default();
+                        def_crew_loss_round += lost_map.values().copied().sum::<i64>();
                     }
                 }
             }
@@ -3040,6 +3145,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
             }
             world.assets.ships.remove(sid);
+            world.assets.ship_cohorts.remove(sid);
         }
         for (sid, fid) in &def_destroyed {
             if let Some(pol) = world.polities.get_mut(&defender_fac.polity_id) {
@@ -3048,15 +3154,16 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
             }
             world.assets.ships.remove(sid);
+            world.assets.ship_cohorts.remove(sid);
         }
 
-        // Permanently subtract round crew casualties from royal PlanetPopPool::assigned_ship_persons
-        // (rebel noble house private ships are not drawn from royal PlanetPopPool).
-        if att_crew_loss_round > 0 && attacker_fac.rebel_house.is_none() {
-            record_ship_crew_casualties(world, &attacker_fac.polity_id, sys_id, att_crew_loss_round);
+        // Permanently subtract any untracked fallback crew casualties from royal PlanetPopPool::assigned_ship_persons
+        // (cohort-tracked ships already settled exact origin_planet casualties above; rebel noble ships use private pools).
+        if att_untracked_crew_loss > 0 && attacker_fac.rebel_house.is_none() {
+            record_ship_crew_casualties(world, &attacker_fac.polity_id, sys_id, att_untracked_crew_loss);
         }
-        if def_crew_loss_round > 0 && defender_fac.rebel_house.is_none() {
-            record_ship_crew_casualties(world, &defender_fac.polity_id, sys_id, def_crew_loss_round);
+        if def_untracked_crew_loss > 0 && defender_fac.rebel_house.is_none() {
+            record_ship_crew_casualties(world, &defender_fac.polity_id, sys_id, def_untracked_crew_loss);
         }
 
         // Update active battle counters by exact `battle_id`.

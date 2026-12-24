@@ -936,10 +936,28 @@ fn render_contracts(out: &mut String, view: &Value) {
     }
     if let Some(contracts) = view.pointer("/contracts/procurements").and_then(Value::as_array) {
         for contract in contracts {
+            // --- [phase0-clock-ledger] ---
+            let mode_tag = match contract.get("settlement_mode").and_then(Value::as_str) {
+                Some("rolling_milestone") => {
+                    let cur = contract.pointer("/milestone_schedule/current_stage").and_then(Value::as_u64).unwrap_or(0) + 1;
+                    let tot = contract.pointer("/milestone_schedule/stages").and_then(Value::as_array).map_or(0, Vec::len);
+                    let hold = contract.pointer("/milestone_schedule/funding_hold_days").and_then(Value::as_u64).unwrap_or(0);
+                    let layup = contract.pointer("/milestone_schedule/in_layup_mooring").and_then(Value::as_bool).unwrap_or(false);
+                    if layup {
+                        format!(" [RollingMilestone S{cur}/{tot} · 轨道封存 {hold}d]")
+                    } else if hold > 0 {
+                        format!(" [RollingMilestone S{cur}/{tot} · 断供待资 {hold}d]")
+                    } else {
+                        format!(" [RollingMilestone S{cur}/{tot}]")
+                    }
+                }
+                _ => String::new(),
+            };
             out.push_str(&format!(
-                "  军购 {} buyer={} seller={} status={} total={:.3} deadline=d{}\n",
+                "  军购 {} buyer={} seller={} status={} total={:.3} deadline=d{}{}\n",
                 s(contract, "/id"), s(contract, "/buyer_polity"), s(contract, "/seller_id"),
                 s(contract, "/status"), f(contract, "/total_price"), i(contract, "/deadline_day"),
+                mode_tag,
             ));
             for lot in contract["lots"].as_array().into_iter().flatten() {
                 let paid = b(lot, "/advance_released") && b(lot, "/progress_released")
@@ -1223,7 +1241,16 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
         for y in yards {
             let sc = s(y, "/scale");
             let busy = sjobs
-                .map(|arr| arr.iter().filter(|j| s(j, "/yard_scale") == sc).count())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|j| {
+                            s(j, "/yard_scale") == sc
+                                && j.pointer("/milestone_schedule/in_layup_mooring")
+                                    .and_then(Value::as_bool)
+                                    != Some(true)
+                        })
+                        .count()
+                })
                 .unwrap_or(0);
             out.push_str(&format!(
                 "    {:<8} berths={}/{} daily_labor={}h/d/berth\n",
@@ -1278,12 +1305,31 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
             for j in sjobs {
                 let waiting = j["materials_due"].as_object()
                     .is_some_and(|due| due.values().any(|qty| qty.as_f64().unwrap_or_default() > 0.0));
-                let stage_lbl = match i(j, "/stage_index") {
-                    _ if waiting => "已全款锁价 · 待料 · 齐料自动开工",
-                    0 => "Stage0:车间备件",
-                    1 => "Stage1:龙骨合拢",
-                    2 => "Stage2:舾装联调",
-                    _ => "Stage3:试航交付",
+                // --- [phase0-clock-ledger] ---
+                let in_layup = j
+                    .pointer("/milestone_schedule/in_layup_mooring")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let hold_days = j
+                    .pointer("/milestone_schedule/funding_hold_days")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let funding_hold = j
+                    .pointer("/milestone_schedule/funding_hold")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let stage_lbl = if in_layup {
+                    format!("轨道封存锚地(LayupMooring·断供{hold_days}d)")
+                } else if funding_hold {
+                    format!("断供停工(FundingHold·{hold_days}d)")
+                } else {
+                    match i(j, "/stage_index") {
+                        _ if waiting => "已全款锁价 · 待料 · 齐料自动开工".to_string(),
+                        0 => "Stage0:车间备件".to_string(),
+                        1 => "Stage1:龙骨合拢".to_string(),
+                        2 => "Stage2:舾装联调".to_string(),
+                        _ => "Stage3:试航交付".to_string(),
+                    }
                 };
                 out.push_str(&format!(
                     "    {} bp={} scale={} mode={} {} labor={}/{} name={}\n",

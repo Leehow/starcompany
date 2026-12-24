@@ -317,6 +317,9 @@ pub struct AssetRegistry {
     pub ship_block_layouts: BTreeMap<ShipId, crate::v2::ship_blocks::MacroBlockLayout>,
     #[serde(default)]
     pub ship_block_evals: BTreeMap<ShipId, crate::v2::ship_blocks::MacroBlockEvaluation>,
+    // --- [phase0-clock-ledger] ---
+    #[serde(default)]
+    pub ship_cohorts: BTreeMap<ShipId, Vec<crate::v2::ship_cohorts::ShipOriginCohort>>,
 }
 
 impl AssetRegistry {

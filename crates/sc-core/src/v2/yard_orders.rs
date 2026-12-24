@@ -471,6 +471,8 @@ mod tests {
                 deadline_day: w.clock.day + DAYS_PER_MONTH_V2 * 2,
                 is_requisition: false,
                 status: ProcurementStatus::Active,
+                settlement_mode: Default::default(),
+                milestone_schedule: None,
                 lots: (0..3)
                     .map(|n| DeliveryLot {
                         lot_id: format!("lot{n}"),

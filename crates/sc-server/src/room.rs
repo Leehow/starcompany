@@ -85,14 +85,29 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn speed_interval(speed: u8) -> Duration {
+pub fn speed_interval(speed: u8) -> Duration {
     match speed.clamp(MIN_SPEED, MAX_SPEED) {
-        1 => Duration::from_millis(650),
-        2 => Duration::from_millis(300),
-        3 => Duration::from_millis(130),
-        4 => Duration::from_millis(75),
-        _ => Duration::from_millis(45),
+        1 => Duration::from_millis(1_000),
+        2 => Duration::from_millis(500),
+        3 => Duration::from_millis(200),
+        4 => Duration::from_millis(50),
+        _ => Duration::from_millis(10),
     }
+}
+
+pub const CRITICAL_KEYFRAME_TAGS: [&str; 6] = [
+    "【海试揭晓】",
+    "【封舱决策】",
+    "【跳帮警报】",
+    "【深空奇遇】",
+    "【宣战】",
+    "【资金断供】",
+];
+
+pub fn event_triggers_keyframe_slowdown(event_text: &str) -> bool {
+    CRITICAL_KEYFRAME_TAGS
+        .iter()
+        .any(|tag| event_text.contains(tag))
 }
 
 fn clock_mode_to_str(mode: ClockMode) -> &'static str {
@@ -1501,6 +1516,19 @@ impl ClockController {
         }
     }
 
+    fn drop_speed_to_baseline(&mut self) -> bool {
+        let mut changed = false;
+        if self.lord_want_speed > MIN_SPEED {
+            self.lord_want_speed = MIN_SPEED;
+            changed = true;
+        }
+        if self.corp_want_speed > MIN_SPEED {
+            self.corp_want_speed = MIN_SPEED;
+            changed = true;
+        }
+        changed
+    }
+
     fn account_timed_lease(
         &mut self,
         now: Instant,
@@ -2230,6 +2258,8 @@ impl RoomActor {
         corp_events: &mut Vec<String>,
     ) -> Result<bool, ()> {
         let prev_month = self.world.clock.month_index();
+        let prev_lord_len = lord_events.len();
+        let prev_corp_len = corp_events.len();
         match step_day_v2(&mut self.world, &self.ai_weights) {
             Ok(events) => {
                 let date_tag = self.world.clock.format_date();
@@ -2263,6 +2293,18 @@ impl RoomActor {
                         self.world.clock.day, new_month
                     ));
                     return Err(());
+                }
+
+                // Day-boundary smart keyframe slowdown: drop any >1× speed vote down to 1×
+                // whenever a stepped day emits a critical decision event.
+                let has_critical_keyframe = lord_events[prev_lord_len..]
+                    .iter()
+                    .any(|ev| event_triggers_keyframe_slowdown(ev))
+                    || corp_events[prev_corp_len..]
+                        .iter()
+                        .any(|ev| event_triggers_keyframe_slowdown(ev));
+                if has_critical_keyframe {
+                    let _ = self.clock.drop_speed_to_baseline();
                 }
 
                 if crossed_month {
@@ -2327,7 +2369,7 @@ impl RoomActor {
             self.broadcast_clock();
         }
 
-        let (paused, speed) = self.clock.effective(
+        let (paused, _speed) = self.clock.effective(
             is_lord_ai(&self.world),
             is_corp_ai(&self.world),
             self.frozen_fault.is_some(),
@@ -2339,6 +2381,7 @@ impl RoomActor {
         }
 
         if self.clock.next_day_tick.is_some_and(|t| now >= t) {
+            let prev_want = (self.clock.lord_want_speed, self.clock.corp_want_speed);
             let mut lord_events = Vec::new();
             let mut corp_events = Vec::new();
             if let Ok(crossed_month) =
@@ -2347,8 +2390,17 @@ impl RoomActor {
                 self.persist_live_state();
                 self.broadcast_seat_updates_split(lord_events, corp_events, crossed_month);
             }
-            if !self.is_paused() {
-                self.clock.next_day_tick = Some(Instant::now() + speed_interval(speed));
+            if (self.clock.lord_want_speed, self.clock.corp_want_speed) != prev_want {
+                self.broadcast_clock();
+            }
+            let (eff_paused, eff_speed) = self.clock.effective(
+                is_lord_ai(&self.world),
+                is_corp_ai(&self.world),
+                self.frozen_fault.is_some(),
+                self.world.game_over_reason.is_some(),
+            );
+            if !eff_paused {
+                self.clock.next_day_tick = Some(Instant::now() + speed_interval(eff_speed));
             } else {
                 self.clock.next_day_tick = None;
             }
@@ -3282,5 +3334,176 @@ mod tests {
         assert!(saw_day5, "connected browser WS must receive live day=5 update after CLI step");
         drop(mgr);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn slow_tempo_clock_speed_intervals_and_critical_keyframe_auto_slowdown() {
+        // 1. Verify 1x = 1000ms (1s/day) slow-tempo baseline through 100x = 10ms across all 5 tiers.
+        assert_eq!(MIN_SPEED, 1);
+        assert_eq!(MAX_SPEED, 5);
+        assert_eq!(speed_interval(1), Duration::from_millis(1_000));
+        assert_eq!(speed_interval(2), Duration::from_millis(500));
+        assert_eq!(speed_interval(3), Duration::from_millis(200));
+        assert_eq!(speed_interval(4), Duration::from_millis(50));
+        assert_eq!(speed_interval(5), Duration::from_millis(10));
+        assert_eq!(speed_interval(99), Duration::from_millis(10));
+
+        for tag in [
+            "【海试揭晓】原型舰实测完成",
+            "【封舱决策】主反应堆井即将封舱",
+            "【跳帮警报】敌军陆战队破舱登舰",
+            "【深空奇遇】探测到高能引力异常",
+            "【宣战】已向敌国正式宣战！",
+            "【资金断供】买方托管注资不足",
+        ] {
+            assert!(
+                event_triggers_keyframe_slowdown(tag),
+                "critical keyframe tag must trigger auto-slowdown: {tag}"
+            );
+        }
+        assert!(!event_triggers_keyframe_slowdown("【月度事件】丰收季"));
+        assert!(!event_triggers_keyframe_slowdown("200 名新兵结业转入皇家海军预备役"));
+
+        // 2. Live RoomActor cruising at 100x (speed=5) automatically drops to 1x (speed=1) at day boundary
+        // when a RollingMilestone stage transition emits 【资金断供】!
+        let scripts_dir = test_scripts_dir();
+        let spec = GalaxySpec {
+            map_seed: "keyframe_slowdown_seed".into(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let (rules, weights) = load_v2_rules_helper(&scripts_dir).unwrap();
+        let mut world = new_world_v2(
+            "room_keyframe".into(),
+            &spec,
+            "天枢帝国".into(),
+            "星联造船".into(),
+            false,
+            false,
+            rules,
+        )
+        .unwrap();
+
+        let buyer_pid = world.player_polity_id.clone();
+        let corp_id = world.player_corp_id.clone();
+        let bp_id = world.corps[&corp_id]
+            .blueprints
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let bp_hull = world.corps[&corp_id].blueprints[&bp_id].hull_class;
+
+        // Award a 2-stage RollingMilestone contract (Stage 0 = 400 Cr funded now; Stage 1 = 50,000 Cr > buyer balance!).
+        let kf_dl = world.clock.day + 360;
+        let ctr_id = sc_core::v2::contracts::award_rolling_milestone_contract(
+            &mut world,
+            &buyer_pid,
+            &corp_id,
+            &bp_id,
+            bp_hull,
+            kf_dl,
+            &[
+                (sc_core::milli::Milli::from_int(250), sc_core::milli::Milli::from_int(150)),
+                (sc_core::milli::Milli::from_int(30_000), sc_core::milli::Milli::from_int(20_000)),
+            ],
+        )
+        .unwrap();
+
+        // Put an active RollingMilestone job 1 day away from finishing Stage 0 (`s_end = 50`).
+        let hq_sys = world.corps[&corp_id].hq_system_id.clone();
+        let frozen_bp = world.corps[&corp_id].blueprints[&bp_id].clone();
+        let sched = world.contracts.procurements[&ctr_id].milestone_schedule.clone();
+        let lot_id = world.contracts.procurements[&ctr_id].lots[0].lot_id.clone();
+        world.corps.get_mut(&corp_id).unwrap().shipyard_jobs.push(
+            sc_core::v2::types::ShipyardJobV2 {
+                materials_prepaid: BTreeMap::new(),
+                spot_replacement: false,
+                materials_ordered: BTreeMap::new(),
+                materials_due: BTreeMap::new(),
+                procurement_channel: sc_core::v2::types::JitProcurementChannel::DomesticOnly,
+                staging_deadline_day: 0,
+                locked_unused_stock: BTreeMap::new(),
+                failed_suppliers: BTreeMap::new(),
+                id: "sjob_kf_1".into(),
+                blueprint_id: bp_id,
+                contract_id: Some(ctr_id),
+                lot_id: Some(lot_id),
+                house_deal_id: None,
+                deployment_mode: "contract".into(),
+                yard_scale: Some(bp_hull.yard_scale()),
+                hull_custom_name: None,
+                keel_laid_day: world.clock.day,
+                frozen_origin: None,
+                is_prototype_trial: false,
+                l2_parts_prestocked: 0,
+                total_labor: 100,
+                completed_labor: 49,
+                stage_index: 1,
+                bom_cost_paid: sc_core::milli::Milli::from_int(200),
+                system_id: hq_sys,
+                frozen_blueprint: Some(frozen_bp),
+                settlement_mode: sc_core::v2::types::SettlementMode::RollingMilestone,
+                milestone_schedule: sched,
+            },
+        );
+
+        let lord_seat = Seat::Lord {
+            polity_id: buyer_pid,
+        };
+        let corp_seat = Seat::Corp { corp_id };
+        let (init_lord, init_corp) = project_both_seats(&world, &lord_seat, &corp_seat);
+        let (lv, lh) = serialize_view_and_hash(&init_lord);
+        let (cv, ch) = serialize_view_and_hash(&init_corp);
+        let mut clock_ctrl = ClockController::new(ClockMode::CoopFlexible);
+        clock_ctrl.on_seat_connected(true);
+        clock_ctrl.on_seat_connected(false);
+        clock_ctrl.set_vote(true, false, 5);
+        clock_ctrl.set_vote(false, false, 5);
+        assert_eq!(clock_ctrl.effective(false, false, false, false), (false, 5));
+
+        let init_clock = clock_ctrl.snapshot(false, false, None, false);
+        let shared = Arc::new(RwLock::new(RoomSharedSnapshot {
+            day: 0,
+            date: world.clock.format_date(),
+            month_index: 0,
+            lord_rev: 1,
+            corp_rev: 1,
+            lord_view: lv,
+            lord_hash: lh,
+            corp_view: cv,
+            corp_hash: ch,
+            corp_state_for_preview: None,
+            clock: init_clock,
+            game_over_reason: None,
+        }));
+        let store = V2Store::open_in_memory().unwrap();
+        let mut actor = RoomActor::new(
+            "room_keyframe".into(),
+            "Keyframe Slowdown Test".into(),
+            scripts_dir,
+            world,
+            store,
+            weights,
+            clock_ctrl,
+            lord_seat,
+            corp_seat,
+            init_lord,
+            init_corp,
+            shared,
+        );
+
+        let mut l_ev = Vec::new();
+        let mut c_ev = Vec::new();
+        actor.step_one_day_core(&mut l_ev, &mut c_ev).unwrap();
+        assert!(
+            c_ev.iter().any(|e| e.contains("【资金断供】")),
+            "expected 【资金断供】 keyframe event on unfunded stage transition: {c_ev:?}"
+        );
+        let payload = actor.clock_payload();
+        assert_eq!(payload.lord_want_speed, 1);
+        assert_eq!(payload.corp_want_speed, 1);
+        assert_eq!(payload.effective_speed, 1);
     }
 }

@@ -2688,6 +2688,9 @@ mod tests {
             stage_index: 0,
             bom_cost_paid: prepaid,
             system_id: sys,
+            frozen_blueprint: None,
+            settlement_mode: Default::default(),
+            milestone_schedule: None,
         });
     }
 
@@ -2968,6 +2971,8 @@ mod tests {
                 is_requisition: false,
                 lots: vec![],
                 status: ProcurementStatus::Active,
+                settlement_mode: Default::default(),
+                milestone_schedule: None,
             },
         );
         for (jid, poid, oday, dday) in [

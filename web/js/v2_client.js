@@ -495,8 +495,11 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         const myWantPaused = role === 'lord'
           ? Boolean(currentClock?.lord_want_paused ?? currentClock?.paused)
           : Boolean(currentClock?.corp_want_paused ?? currentClock?.paused);
+        const myWantSpeed = role === 'lord'
+          ? num(currentClock?.lord_want_speed, currentClock?.speed || 1)
+          : num(currentClock?.corp_want_speed, currentClock?.speed || 1);
         const nextPaused = currentClock?.paused ? !myWantPaused : true;
-        sendClockVote(nextPaused, currentClock.speed || 1);
+        sendClockVote(nextPaused, myWantSpeed || 1);
       } else if (btn.dataset.hudSpeed) {
         sendClockVote(false, Number(btn.dataset.hudSpeed));
       } else if (btn.dataset.hudStep) {
@@ -744,7 +747,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <button type="button" class="v2-btn v2-btn-sm ${playBtnCls}" data-hud-action="toggle-play" title="${escapeHtml(playBtnTitle)}">${playBtnLabel}</button>
           ${clockVotesHtml}
           <div class="v2-seg">
-            ${[1, 2, 3].map((sp) => `<button type="button" class="${!paused && speed === sp ? 'is-active' : ''}" data-hud-speed="${sp}">${sp}x</button>`).join('')}
+            ${[[1, '1×'], [2, '2×'], [3, '5×'], [4, '20×'], [5, '100×']].map(([sp, lbl]) => `<button type="button" class="${!paused && speed === sp ? 'is-active' : ''}" data-hud-speed="${sp}" title="切换至 ${lbl} 倍速">${lbl}</button>`).join('')}
           </div>
           <button type="button" class="v2-btn v2-btn-sm" data-hud-step="1" title="单步推进 1 日">+1日</button>
           <button type="button" class="v2-btn v2-btn-sm" data-hud-step="30" title="单步推进 1 月 (30日)">+1月</button>
@@ -1322,9 +1325,12 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       const myWantPaused = role === 'lord'
         ? Boolean(currentClock?.lord_want_paused ?? currentClock?.paused)
         : Boolean(currentClock?.corp_want_paused ?? currentClock?.paused);
+      const myWantSpeed = role === 'lord'
+        ? num(currentClock?.lord_want_speed, currentClock?.speed || 1)
+        : num(currentClock?.corp_want_speed, currentClock?.speed || 1);
       const nextPaused = currentClock?.paused ? !myWantPaused : true;
-      sendClockVote(nextPaused, currentClock.speed || 1);
-    } else if (ev.key === '1' || ev.key === '2' || ev.key === '3') {
+      sendClockVote(nextPaused, myWantSpeed || 1);
+    } else if (ev.key >= '1' && ev.key <= '5') {
       sendClockVote(false, Number(ev.key));
     } else if (ev.key === 'Escape' && chronicleOpen) {
       chronicleOpen = false;
