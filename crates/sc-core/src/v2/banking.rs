@@ -35,6 +35,10 @@ pub struct Bank {
     recovered: BTreeMap<AccountId, Milli>,
     #[serde(default)]
     firm_totals: FirmStats,
+    #[serde(default)]
+    defense_credit_drawn: Milli,
+    #[serde(default)]
+    defense_credit_draws: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankView {
@@ -177,18 +181,40 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
     })
 }
 
-/// One non-revolving advance, due after twelve 30-day months. No separate
-/// spending balance: only a validated military tender can draw the shortfall.
-pub fn defense_limit(w: &WorldV2, id: &str) -> Milli {
+pub fn defense_credit_stats(w: &WorldV2, id: &str) -> (Milli, u64) {
+    w.ledger
+        .banks
+        .get(id)
+        .map_or((Milli::ZERO, 0), |b| {
+            (b.defense_credit_drawn, b.defense_credit_draws)
+        })
+}
+
+/// Evaluate defensive procurement credit limit alongside its explicit eligibility reason.
+/// Strictly requires active war AND genuine homeland attack/occupation/blockade.
+pub fn defense_credit_status(w: &WorldV2, id: &str) -> (Milli, String) {
     let Some(p) = w.polities.get(id) else {
-        return Milli::ZERO;
+        return (Milli::ZERO, "未知政权".into());
     };
-    if p.defeated || !super::policy::defense_credit(w, id) {
-        return Milli::ZERO;
+    if p.defeated {
+        return (Milli::ZERO, "政权已覆灭".into());
+    }
+    if !super::policy::defense_credit(w, id) {
+        return (Milli::ZERO, "未启用卫国授信政策".into());
+    }
+    let at_war = p
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::War { .. }));
+    if !at_war {
+        return (Milli::ZERO, "当前未处于战争状态".into());
+    }
+    if !super::policy::homeland_threatened(w, id) {
+        return (Milli::ZERO, "本土未遇袭或被占（仅卫国防御开放）".into());
     }
     let mandate_bp = super::policy::mandate_bp(w, id).clamp(0, 10_000);
     if mandate_bp == 0 {
-        return Milli::ZERO;
+        return (Milli::ZERO, "战争支持度低于 30%（授权不足）".into());
     }
     let Some(credit) = view(
         w,
@@ -196,24 +222,48 @@ pub fn defense_limit(w: &WorldV2, id: &str) -> Milli {
             polity_id: id.into(),
         },
     ) else {
-        return Milli::ZERO;
+        return (Milli::ZERO, "国家银行尚未设立".into());
     };
-    if credit.available <= Milli::ZERO
-        || credit.deposit > Milli::ZERO
-        || super::mobilization::report(w, id).overdue > Milli::ZERO
-    {
-        return Milli::ZERO;
+    if credit.available <= Milli::ZERO {
+        return (
+            Milli::ZERO,
+            "银行可贷流动性不足或存在未结清主权贷款/逾期".into(),
+        );
     }
-    // Underwrite only six months' surplus with a 20% revenue haircut.
+    if credit.deposit > Milli::ZERO {
+        return (Milli::ZERO, "国库在银行尚有存款，须先动用自有存款".into());
+    }
+    if super::mobilization::report(w, id).overdue > Milli::ZERO {
+        return (Milli::ZERO, "存在战争债券逾期，暂停新增卫国授信".into());
+    }
+    // Underwrite only six months' conservative recurring fiscal surplus (20% revenue haircut),
+    // excluding one-time warship procurement spikes so a solvent defender can still finance defense.
     // Keep half of bank equity outside the emergency programme even at full support.
-    let net =
-        p.last_monthly_tax_revenue.mul_bp_floor(8_000) - p.last_monthly_expense.max(Milli::ZERO);
+    let recurring = super::public_finance::recurring_expense(w, p);
+    let net = p.last_monthly_tax_revenue.mul_bp_floor(8_000) - recurring.max(Milli::ZERO);
     let fiscal = net.max(Milli::ZERO).mul_bp_floor(60_000) - p.war_bonds_issued;
     let mandate = credit
         .equity
         .mul_bp_floor(5_000)
         .mul_bp_floor(mandate_bp);
-    credit.available.min(fiscal).min(mandate).max(Milli::ZERO)
+    let limit = credit.available.min(fiscal).min(mandate).max(Milli::ZERO);
+    if limit <= Milli::ZERO {
+        (
+            Milli::ZERO,
+            "保守财政偿债空间不足（已扣减战争债券与经常性支出）".into(),
+        )
+    } else {
+        (
+            limit,
+            "可用（本土遇袭/被占，支持度、银行流动性与偿债能力核验通过）".into(),
+        )
+    }
+}
+
+/// One non-revolving advance, due after twelve 30-day months. No separate
+/// spending balance: only a validated military tender can draw the shortfall.
+pub fn defense_limit(w: &WorldV2, id: &str) -> Milli {
+    defense_credit_status(w, id).0
 }
 
 pub(super) fn pay_defense_order(
@@ -253,7 +303,8 @@ pub(super) fn pay_defense_order(
         },
     ])?;
     // The positive limit guarantees an existing bank with no sovereign loan.
-    w.ledger.banks.get_mut(id).unwrap().loans.insert(
+    let bank_book = w.ledger.banks.get_mut(id).unwrap();
+    bank_book.loans.insert(
         treasury,
         Loan {
             principal: gap,
@@ -263,6 +314,8 @@ pub(super) fn pay_defense_order(
             due,
         },
     );
+    bank_book.defense_credit_drawn += gap;
+    bank_book.defense_credit_draws += 1;
     Ok(())
 }
 

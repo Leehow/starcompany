@@ -358,9 +358,21 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
 
     // A demonstration is not a binding quote. Neither bidder may bypass the
     // advertised ceiling, the mission range or the cash required for escrow.
-    let mut budget = (world.ledger.balance(&AccountId::Polity(polity.id.clone()))
+    let treasury_bal = world.ledger.balance(&AccountId::Polity(polity.id.clone()));
+    let homeland_urgent = reinforcement_hops(world, polity).is_some();
+    let defense_credit_avail = if homeland_urgent && super::policy::defense_credit(world, &polity.id) {
+        super::banking::defense_limit(world, &polity.id)
+    } else {
+        Milli::ZERO
+    };
+    let mut budget = (treasury_bal
         - super::public_finance::reserve(world, polity)
         - Milli(V2AiWeights::default().lord_treasury_floor_milli)).raw() as i128;
+    let mut defense_budget = if homeland_urgent && defense_credit_avail > Milli::ZERO {
+        (treasury_bal + defense_credit_avail).raw() as i128
+    } else {
+        budget
+    };
     for t in world.contracts.tenders.values() {
         if t.buyer_polity != polity.id || t.spec.deadline_day <= world.clock.day {
             continue;
@@ -371,8 +383,16 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             continue;
         }
         let qty = t.spec.quantity as i128;
+        let use_defense_budget = homeland_urgent
+            && is_warship(t.spec.hull_class)
+            && defense_credit_avail > Milli::ZERO;
+        let eff_budget = if use_defense_budget {
+            defense_budget.max(budget)
+        } else {
+            budget
+        };
         let affordable = |price: Milli| {
-            price.raw() > 0 && price <= t.spec.price_cap_per_ship && price.raw() as i128 * qty <= budget
+            price.raw() > 0 && price <= t.spec.price_cap_per_ship && price.raw() as i128 * qty <= eff_budget
         };
         let remaining = (t.spec.deadline_day-world.clock.day).min(u32::MAX as u64) as u32;
         let hops = (t.spec.min_delta_v_milli.max(0) / (2 * super::military::HOP_DELTA_V_COST_MILLI))
@@ -430,6 +450,7 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
             _ => continue,
         };
         budget -= price.raw() as i128 * qty;
+        defense_budget -= price.raw() as i128 * qty;
         cmds.push((seat.clone(), SeatCommand::AwardRfq { contract_id: t.id.clone(), to_corp }));
     }
 
@@ -535,27 +556,83 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
 
     let in_battle_sys: BTreeSet<String> = world.battles.iter().map(|b| b.system_id.clone()).collect();
 
-    let mut war_targets: Vec<String> = Vec::new();
-    // Priority 1: liberate our own occupied systems & suppress rebel systems.
+    let system_has_operational_planet = |sid: &str| -> bool {
+        world.galaxy.systems.get(sid).is_some_and(|s| {
+            s.planet_ids.iter().any(|pid| {
+                world
+                    .galaxy
+                    .planets
+                    .get(pid)
+                    .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
+            })
+        })
+    };
+    let enemy_fleet_systems: BTreeSet<String> = active_war_enemies
+        .iter()
+        .filter_map(|eid| world.polities.get(eid))
+        .flat_map(|ep| ep.fleets.values())
+        .filter(|f| f.owner_house.is_none() && !f.ship_ids.is_empty())
+        .map(|f| f.system_id.clone())
+        .collect();
+
+    // Prioritized targets: (tier, system_id), lower tier wins before hop distance.
+    // Priority 1: defend/liberate populated home worlds & intercept enemy fleets inside homeland
+    // (avoiding sterile 1-hop ping-pong over uninhabited frontier rocks while enemy threatens core worlds).
+    let mut urgent_defend_targets: Vec<(u8, String)> = Vec::new();
+    let mut border_reclaim_targets: Vec<(u8, String)> = Vec::new();
     for sys in world.galaxy.systems.values() {
-        if (sys.owner_polity.as_deref() == Some(polity.id.as_str()) && sys.occupied_by.is_some())
-            || rebel_systems.contains(&sys.id)
-        {
-            war_targets.push(sys.id.clone());
+        let is_own = sys.owner_polity.as_deref() == Some(polity.id.as_str());
+        if rebel_systems.contains(&sys.id) {
+            urgent_defend_targets.push((0, sys.id.clone()));
+            continue;
+        }
+        if !is_own {
+            continue;
+        }
+        let populated = sys.id == polity.capital_system_id || system_has_operational_planet(&sys.id);
+        let enemy_present = enemy_fleet_systems.contains(&sys.id) || in_battle_sys.contains(&sys.id);
+        let occupied = sys.occupied_by.is_some();
+        if populated && (occupied || enemy_present || sys.blockaded_days > 0) {
+            urgent_defend_targets.push((0, sys.id.clone()));
+        } else if enemy_present {
+            urgent_defend_targets.push((1, sys.id.clone()));
+        } else if occupied {
+            border_reclaim_targets.push((2, sys.id.clone()));
         }
     }
-    // Priority 2: attack enemy non-occupied systems.
-    if !active_war_enemies.is_empty() {
+
+    // Priority 2: counter-offensive / invasion targeting enemy populated worlds & capital FIRST
+    // (once homeland core worlds & active enemy incursions are cleared!).
+    let mut offense_targets: Vec<(u8, String)> = Vec::new();
+    if urgent_defend_targets.is_empty() && !active_war_enemies.is_empty() {
         for sys in world.galaxy.systems.values() {
             if let Some(ref own) = sys.owner_polity {
                 if active_war_enemies.contains(own)
                     && sys.occupied_by.as_deref() != Some(polity.id.as_str())
                 {
-                    war_targets.push(sys.id.clone());
+                    let is_cap = world
+                        .polities
+                        .get(own)
+                        .is_some_and(|ep| ep.capital_system_id == sys.id);
+                    let populated = is_cap || system_has_operational_planet(&sys.id);
+                    let tier = if populated { 0 } else { 2 };
+                    offense_targets.push((tier, sys.id.clone()));
                 }
             }
         }
     }
+    let war_targets: Vec<(u8, String)> = if !urgent_defend_targets.is_empty() {
+        urgent_defend_targets
+    } else if !offense_targets.is_empty() {
+        // Prefer populated enemy worlds (tier 0) over border reclaim (tier 1) and empty enemy rocks (tier 2).
+        let mut combined = offense_targets;
+        for (_, sid) in border_reclaim_targets {
+            combined.push((1, sid));
+        }
+        combined
+    } else {
+        border_reclaim_targets
+    };
 
     for fleet in polity.fleets.values() {
         if fleet.owner_house.is_some()
@@ -565,50 +642,74 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
         {
             continue;
         }
-        // Verify fleet is combat-ready (all warships crewed >= crew_min and fuel > 0).
-        let mut can_depart = true;
+        // Verify crew readiness separately from fuel so 0-fuel stranded fleets can legally limp home!
+        let mut crew_ok = true;
+        let mut any_zero_fuel = false;
         let mut low_fuel_or_hp = false;
         for sid in &fleet.ship_ids {
             let Some(ship) = world.assets.ships.get(sid) else {
-                can_depart = false;
+                crew_ok = false;
                 break;
             };
-            if (is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min)
-                || ship.fuel_ratio_bp == 0
-            {
-                can_depart = false;
+            if is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
+                crew_ok = false;
                 break;
             }
-            if ship.fuel_ratio_bp < 2_500 || ship.hp_milli * 100 < ship.specs.max_hp_milli * 45 {
+            if ship.fuel_ratio_bp == 0 {
+                any_zero_fuel = true;
+                low_fuel_or_hp = true;
+            } else if ship.fuel_ratio_bp < 2_500 || ship.hp_milli * 100 < ship.specs.max_hp_milli * 45 {
                 low_fuel_or_hp = true;
             }
         }
-        if !can_depart {
+        if !crew_ok {
             continue;
         }
 
         if low_fuel_or_hp && fleet.system_id != polity.capital_system_id {
-            cmds.push((
-                seat.clone(),
-                SeatCommand::MoveFleet {
-                    fleet_id: fleet.id.clone(),
-                    destination: polity.capital_system_id.clone(),
-                },
-            ));
+            // Prefer nearest friendly unblockaded port (or capital) so stranded fleets resupply cleanly.
+            let recall_dest = world
+                .galaxy
+                .systems
+                .values()
+                .filter(|s| {
+                    s.owner_polity.as_deref() == Some(polity.id.as_str())
+                        && s.occupied_by.is_none()
+                        && s.blockaded_days == 0
+                })
+                .filter_map(|s| {
+                    find_system_route(world, &fleet.system_id, &s.id, None)
+                        .map(|p| (p.len(), s.id.clone()))
+                })
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, id)| id)
+                .unwrap_or_else(|| polity.capital_system_id.clone());
+            if recall_dest != fleet.system_id {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::MoveFleet {
+                        fleet_id: fleet.id.clone(),
+                        destination: recall_dest,
+                    },
+                ));
+            }
+            continue;
+        }
+        if any_zero_fuel {
             continue;
         }
 
         if !war_targets.is_empty() {
-            // Pick nearest target by hyperlane hop count (deterministic tie-break by system id).
+            // Pick highest-priority tier first, then nearest hyperlane hop count (deterministic tie-break).
             let best_target = war_targets
                 .iter()
-                .filter(|t| *t != &fleet.system_id)
-                .filter_map(|t| {
+                .filter(|(_, t)| *t != fleet.system_id)
+                .filter_map(|(tier, t)| {
                     find_system_route(world, &fleet.system_id, t, None)
-                        .map(|p| (p.len(), t.clone()))
+                        .map(|p| (*tier, p.len(), t.clone()))
                 })
-                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                .map(|(_, t)| t);
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)))
+                .map(|(_, _, t)| t);
             if let Some(dest) = best_target {
                 cmds.push((
                     seat.clone(),
@@ -1449,15 +1550,25 @@ fn plan_polity_month(
     }
     if gap > 0 && pending_tender_ships == 0 {
         let urgent = reinforcement_hops(world, polity).is_some();
-        if let Some(spec) = best_procurement(world, polity, spendable, gap) {
+        let def_credit = if urgent && super::policy::defense_credit(world, &polity.id) {
+            super::banking::defense_limit(world, &polity.id)
+        } else {
+            Milli::ZERO
+        };
+        let proc_budget = if urgent && def_credit > Milli::ZERO {
+            (treasury - super::public_finance::reserve(world, polity)).max(Milli::ZERO) + def_credit
+        } else {
+            spendable
+        };
+        if let Some(spec) = best_procurement(world, polity, proc_budget, gap) {
             let total = Milli(spec.price_cap_per_ship.raw() * spec.quantity as i64);
             // A smaller tranche of the preferred class, or a fully funded
             // alternative batch, need not wait for the entire forecast.
             let ready = preferred.as_ref().is_some_and(|plan|
-                spendable >= plan.price_cap_per_ship && (spec.hull_class != plan.hull_class || spec.quantity >= plan.quantity))
+                proc_budget >= plan.price_cap_per_ship && (spec.hull_class != plan.hull_class || spec.quantity >= plan.quantity))
                 || spec.quantity as usize == gap.min(3);
             if urgent || ready {
-                spendable -= total;
+                spendable = (spendable - total).max(Milli::ZERO);
                 let mission = if urgent { "紧急增援" }
                     else if at_war { "长期部署" } else { "本土巡防" };
                 cmds.push((seat.clone(),SeatCommand::PublishRfq{
@@ -1779,6 +1890,65 @@ fn plan_polity_month(
                     },
                 ));
             }
+        }
+    }
+
+    // 7b. National Economic Policy, Security Budget & Defensive Procurement Credit activation.
+    {
+        let homeland_threatened = super::policy::homeland_threatened(world, &polity.id)
+            || reinforcement_hops(world, polity).is_some();
+        let pol_report = super::policy::report(world, &polity.id);
+        let cur_plan = pol_report
+            .state
+            .pending
+            .as_ref()
+            .unwrap_or(&pol_report.state.active);
+        let desired_mode = if homeland_threatened {
+            "war"
+        } else if at_war {
+            "mobilization"
+        } else {
+            "peace"
+        };
+        let desired_credit = homeland_threatened;
+        let total_sec_need = pol_report
+            .state
+            .planets
+            .values()
+            .fold(Milli::ZERO, |acc, p| acc + p.need);
+        let max_fatigue = pol_report
+            .state
+            .planets
+            .values()
+            .map(|p| p.fatigue_bp)
+            .max()
+            .unwrap_or(0);
+        let desired_security = if max_fatigue >= 2_000 && total_sec_need > Milli::ZERO {
+            total_sec_need
+                .min(polity.last_monthly_tax_revenue.mul_bp_floor(2_500))
+                .min(treasury.mul_bp_floor(500))
+                .max(Milli::ZERO)
+        } else {
+            Milli::ZERO
+        };
+        let sec_diff = (desired_security - cur_plan.security).raw().abs();
+        let should_update = (pol_report.state.applied_month > 0
+            || homeland_threatened
+            || at_war
+            || max_fatigue >= 2_000)
+            && (cur_plan.mode != desired_mode
+                || cur_plan.defense_credit != desired_credit
+                || sec_diff > Milli::from_int(5).raw());
+        if should_update {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::SetEconomicPolicy {
+                    mode: desired_mode.into(),
+                    rates: None,
+                    security: desired_security,
+                    defense_credit: desired_credit,
+                },
+            ));
         }
     }
 

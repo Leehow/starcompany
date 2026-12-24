@@ -124,7 +124,7 @@ fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
     Milli(daily.raw() * 30)
 }
 
-pub(super) fn monthly_savings(w: &WorldV2, p: &PolityState) -> Milli {
+pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {
     let admin = w
         .governance
         .planets
@@ -136,12 +136,25 @@ pub(super) fn monthly_savings(w: &WorldV2, p: &PolityState) -> Milli {
                 .is_some_and(|pl| pl.owner_polity.as_ref() == Some(&p.id))
         })
         .fold(Milli::ZERO, |total, r| total + r.last_admin_cost);
-    (p.last_monthly_tax_revenue
-        - admin
-        - monthly_upkeep(w, p)
-        - p.fiscal.rd_monthly_subsidy
-        - mobilization::report(w, &p.id).debt_service)
-        .max(Milli::ZERO)
+    let security_paid = w
+        .ledger
+        .mobilization
+        .get(&p.id)
+        .map_or(Milli::ZERO, |b| {
+            b.policy
+                .planets
+                .values()
+                .fold(Milli::ZERO, |a, v| a + v.paid)
+        });
+    admin
+        + monthly_upkeep(w, p)
+        + p.fiscal.rd_monthly_subsidy
+        + mobilization::report(w, &p.id).debt_service
+        + security_paid
+}
+
+pub(super) fn monthly_savings(w: &WorldV2, p: &PolityState) -> Milli {
+    (p.last_monthly_tax_revenue - recurring_expense(w, p)).max(Milli::ZERO)
 }
 
 pub(super) fn reserve(w: &WorldV2, p: &PolityState) -> Milli {

@@ -14,10 +14,11 @@ use rayon::prelude::*;
 use crate::hooks::CoreError;
 use crate::milli::{ln_milli_ratio, Milli};
 use crate::v2::types::{
-    AccountId, ActiveBattle, BattleReport, ColonizationStage, DemobCohort, DiplomaticState,
-    FleetDoctrine, FleetV2, FrozenShipSpecs, HouseStance, HullClass, ItemKey, LocationId, OwnerId,
-    PlanetGovRecord, PlanetGovernance, PlanetPopPool, PlanetaryResourceRouting, TrainingCohort,
-    WorldV2, DAYS_PER_MONTH_V2, PERSONS_PER_POP,
+    canonical_war_key, AccountId, ActiveBattle, BattleReport, ColonizationStage, DemobCohort,
+    DiplomaticState, FleetDoctrine, FleetV2, FrozenShipSpecs, HouseStance, HullClass, ItemKey,
+    LocationId, OwnerId, PlanetGovRecord, PlanetGovernance, PlanetPopPool,
+    PlanetaryResourceRouting, TrainingCohort, VassalAgreement, WarGoal, WarRecord, WorldV2,
+    DAYS_PER_MONTH_V2, PERSONS_PER_POP,
 };
 
 pub(super) const TRAINING_COST_PER_PERSON_TRADE: i64 = 2;
@@ -1268,15 +1269,67 @@ pub fn set_diplomacy(
                 .unwrap()
                 .diplomacy
                 .insert(polity_id.to_string(), DiplomaticState::War { war_score_bp: 0 });
+
+            // Record bilateral war initiator, start day, pre-war borders, and default war goals:
+            // initiator starts with Annex; defender defaults strictly to DefeatInvader (击退入侵).
+            let mut original_borders = BTreeMap::new();
+            for sys in world.galaxy.systems.values() {
+                if let Some(ref own) = sys.owner_polity {
+                    if own == polity_id || own == target {
+                        original_borders.insert(sys.id.clone(), own.clone());
+                    }
+                }
+            }
+            world.ledger.wars.insert(
+                canonical_war_key(polity_id, target),
+                WarRecord {
+                    initiator: polity_id.to_string(),
+                    defender: target.to_string(),
+                    start_day: world.clock.day,
+                    original_borders,
+                    initiator_goal: WarGoal::Annex,
+                    defender_goal: WarGoal::DefeatInvader,
+                    initiator_goal_switched: false,
+                    defender_goal_switched: false,
+                    defender_homeland_invaded: false,
+                    defender_counter_offensive: false,
+                    last_safety_restored_day: None,
+                },
+            );
+            // Any mutual tributary vassalage terminates upon outbreak of war.
+            if world
+                .ledger
+                .vassals
+                .get(polity_id)
+                .is_some_and(|v| v.overlord == target)
+            {
+                world.ledger.vassals.remove(polity_id);
+            }
+            if world
+                .ledger
+                .vassals
+                .get(target)
+                .is_some_and(|v| v.overlord == polity_id)
+            {
+                world.ledger.vassals.remove(target);
+            }
+
             super::policy::declared(world, target, polity_id);
             Ok(format!("已向 {target_name} 正式宣战！"))
         }
         "offer_peace" => {
-            if !matches!(cur, DiplomaticState::War { .. }) {
-                return Err(CoreError::InvalidAction(format!(
-                    "与 {target_name} 当前并未交战"
-                )));
-            }
+            let war_score_a = match cur {
+                DiplomaticState::War { war_score_bp } => war_score_bp,
+                _ => {
+                    return Err(CoreError::InvalidAction(format!(
+                        "与 {target_name} 当前并未交战"
+                    )));
+                }
+            };
+            let war_score_b = match world.polities[target].diplomacy.get(polity_id).copied() {
+                Some(DiplomaticState::War { war_score_bp }) => war_score_bp,
+                _ => -war_score_a,
+            };
             let truce_until = now_month + TRUCE_DURATION_MONTHS;
             world
                 .polities
@@ -1297,10 +1350,23 @@ pub fn set_diplomacy(
                     || (b.attacker_polity == target && b.defender_polity == polity_id))
             });
 
-            // Settle occupied non-capital border systems and clear remaining occupations.
+            // Consume bilateral WarRecord and settle borders strictly according to each side's war goal:
+            // - DefeatInvader NEVER auto-annexes enemy border systems; occupied enemy systems return cleanly.
+            // - Annex transfers occupied non-capital enemy systems to the occupier.
+            // - Vassalize returns occupied enemy systems and establishes a tributary vassal agreement when victorious.
+            let war_opt = world.ledger.wars.remove(&canonical_war_key(polity_id, target));
+            let goal_of = |who: &str| -> WarGoal {
+                match &war_opt {
+                    Some(war) if war.initiator == who => war.initiator_goal,
+                    Some(war) if war.defender == who => war.defender_goal,
+                    _ => WarGoal::DefeatInvader,
+                }
+            };
+
             let cap_a = world.polities[polity_id].capital_system_id.clone();
             let cap_b = world.polities[target].capital_system_id.clone();
             let mut transfers: Vec<(String, String)> = Vec::new();
+            let mut occupied_enemy_counts: BTreeMap<String, usize> = BTreeMap::new();
 
             for sys in world.galaxy.systems.values_mut() {
                 let is_pair = (sys.owner_polity.as_deref() == Some(polity_id)
@@ -1309,17 +1375,23 @@ pub fn set_diplomacy(
                         && sys.occupied_by.as_deref() == Some(polity_id));
                 if is_pair {
                     if let Some(occ) = sys.occupied_by.take() {
-                        if sys.id != cap_a && sys.id != cap_b {
+                        *occupied_enemy_counts.entry(occ.clone()).or_insert(0) += 1;
+                        let may_annex = goal_of(&occ) == WarGoal::Annex
+                            && sys.id != cap_a
+                            && sys.id != cap_b;
+                        if may_annex {
                             sys.owner_polity = Some(occ.clone());
                             sys.starbase_hp = sys.starbase_max_hp / 2;
                             transfers.push((sys.id.clone(), occ));
                         } else {
+                            // Keep original owner; clear occupation cleanly.
                             sys.starbase_hp = sys.starbase_max_hp / 2;
                         }
                     }
                     sys.blockaded_days = 0;
                 }
             }
+            let annexed_count = transfers.len();
             for (sid, new_owner) in transfers {
                 if let Some(planet_ids) = world.galaxy.systems.get(&sid).map(|s| s.planet_ids.clone())
                 {
@@ -1344,8 +1416,40 @@ pub fn set_diplomacy(
                 }
             }
 
+            let mut vassal_note = String::new();
+            let a_occ = occupied_enemy_counts.get(polity_id).copied().unwrap_or(0);
+            let b_occ = occupied_enemy_counts.get(target).copied().unwrap_or(0);
+            if goal_of(polity_id) == WarGoal::Vassalize && (a_occ > 0 || war_score_a >= 2_500) {
+                world.ledger.vassals.insert(
+                    target.to_string(),
+                    VassalAgreement {
+                        overlord: polity_id.to_string(),
+                        tribute_bp: 1_500,
+                        established_month: now_month,
+                        until_month: now_month + 60,
+                    },
+                );
+                vassal_note = format!("，{target_name} 确立附庸朝贡条约（60月·15%税贡）");
+            } else if goal_of(target) == WarGoal::Vassalize && (b_occ > 0 || war_score_b >= 2_500) {
+                world.ledger.vassals.insert(
+                    polity_id.to_string(),
+                    VassalAgreement {
+                        overlord: target.to_string(),
+                        tribute_bp: 1_500,
+                        established_month: now_month,
+                        until_month: now_month + 60,
+                    },
+                );
+                vassal_note = format!("，本国接受 {target_name} 附庸朝贡条约（60月·15%税贡）");
+            }
+
+            let border_note = if annexed_count > 0 {
+                format!("，按战争目标移交 {annexed_count} 座边境星系")
+            } else {
+                "（维持战前主权边界，未触发领土吞并）".to_string()
+            };
             Ok(format!(
-                "与 {target_name} 缔结停战和约（停战期 36 个月，至第 {truce_until} 月）"
+                "与 {target_name} 缔结停战和约（停战期 36 个月，至第 {truce_until} 月）{border_note}{vassal_note}"
             ))
         }
         "open_market" | "trade_pact" => {
@@ -1410,6 +1514,136 @@ pub fn set_diplomacy(
             Ok(format!("已终止与「{target_name}」的互开市场条约，双边星际贸易关闭"))
         }
         other => Err(CoreError::InvalidAction(format!("未知外交指令: {other}"))),
+    }
+}
+
+/// Switch a belligerent's active war goal AT MOST ONCE (with war-support shock).
+///
+/// Defender rules:
+/// - Defaults to `DefeatInvader` (击退入侵).
+/// - Must first liberate ALL occupied/threatened home systems AND enter enemy territory
+///   (counter-offensive) before switching once to `Annex` or `Vassalize`.
+/// - Cannot be toggled repeatedly; incurs an immediate war-support shock.
+pub fn set_war_goal(
+    world: &mut WorldV2,
+    polity_id: &str,
+    target: &str,
+    goal: WarGoal,
+) -> Result<String, CoreError> {
+    if polity_id == target {
+        return Err(CoreError::InvalidAction("不能对本国设置战争目标".into()));
+    }
+    if !world.polities.contains_key(polity_id) || !world.polities.contains_key(target) {
+        return Err(CoreError::InvalidAction("找不到指定政权".into()));
+    }
+    if !polities_at_war(world, polity_id, target) {
+        return Err(CoreError::InvalidAction(
+            "双方当前未处于战争状态，无法调整战争目标".into(),
+        ));
+    }
+
+    let key = canonical_war_key(polity_id, target);
+    let war = if let Some(existing) = world.ledger.wars.get(&key).cloned() {
+        existing
+    } else {
+        // Legacy save fallback: synthesize conservative WarRecord treating caller as defender.
+        let mut original_borders = BTreeMap::new();
+        for sys in world.galaxy.systems.values() {
+            if let Some(ref own) = sys.owner_polity {
+                if own == polity_id || own == target {
+                    original_borders.insert(sys.id.clone(), own.clone());
+                }
+            }
+        }
+        let rec = WarRecord {
+            initiator: target.to_string(),
+            defender: polity_id.to_string(),
+            start_day: world.clock.day,
+            original_borders,
+            initiator_goal: WarGoal::Annex,
+            defender_goal: WarGoal::DefeatInvader,
+            ..Default::default()
+        };
+        world.ledger.wars.insert(key.clone(), rec.clone());
+        rec
+    };
+
+    let target_name = world.polities[target].name.clone();
+    if polity_id == war.defender {
+        if war.defender_goal_switched {
+            return Err(CoreError::InvalidAction(
+                "本场战争防守方已调整过一次战争目标，不可反复切换".into(),
+            ));
+        }
+        if goal == war.defender_goal {
+            return Err(CoreError::InvalidAction(format!(
+                "当前战争目标已是「{}」",
+                goal.label_zh()
+            )));
+        }
+        if !matches!(goal, WarGoal::Annex | WarGoal::Vassalize) {
+            return Err(CoreError::InvalidAction(
+                "反攻阶段防守方仅可一次性升级目标为「领土兼并」或「附庸化」".into(),
+            ));
+        }
+        if !super::policy::is_defender_homeland_safe(world, &war) {
+            return Err(CoreError::InvalidAction(
+                "本土仍有星系被占领或遭敌舰威胁，须先收复失地并确保本土安全后才可调整战争目标"
+                    .into(),
+            ));
+        }
+        let in_enemy =
+            war.defender_counter_offensive || super::policy::defender_in_enemy_territory(world, &war);
+        if !in_enemy {
+            return Err(CoreError::InvalidAction(
+                "须在收复本土后将主力舰队推进敌境进入反攻阶段，方可改设战争目标".into(),
+            ));
+        }
+        let shock = match goal {
+            WarGoal::Annex => world.rules_cfg.war_goal_switch_annex_shock_bp,
+            WarGoal::Vassalize => world.rules_cfg.war_goal_switch_vassalize_shock_bp,
+            WarGoal::DefeatInvader => 0,
+        };
+        if let Some(rec) = world.ledger.wars.get_mut(&key) {
+            rec.defender_goal = goal;
+            rec.defender_goal_switched = true;
+            rec.defender_counter_offensive = true;
+        }
+        super::policy::apply_war_goal_shock(world, polity_id, shock);
+        Ok(format!(
+            "反攻阶段已将对「{target_name}」的战争目标一次性调整为「{}」（国内战争支持度冲击 -{}.{}%）",
+            goal.label_zh(),
+            shock / 100,
+            (shock % 100) / 10
+        ))
+    } else {
+        if war.initiator_goal_switched {
+            return Err(CoreError::InvalidAction(
+                "本场战争发起方已调整过一次战争目标，不可反复切换".into(),
+            ));
+        }
+        if goal == war.initiator_goal {
+            return Err(CoreError::InvalidAction(format!(
+                "当前战争目标已是「{}」",
+                goal.label_zh()
+            )));
+        }
+        let shock = if matches!(goal, WarGoal::Annex | WarGoal::Vassalize) {
+            world.rules_cfg.war_goal_switch_vassalize_shock_bp / 2
+        } else {
+            0
+        };
+        if let Some(rec) = world.ledger.wars.get_mut(&key) {
+            rec.initiator_goal = goal;
+            rec.initiator_goal_switched = true;
+        }
+        if shock > 0 {
+            super::policy::apply_war_goal_shock(world, polity_id, shock);
+        }
+        Ok(format!(
+            "已将对「{target_name}」的战争目标一次性调整为「{}」",
+            goal.label_zh()
+        ))
     }
 }
 
@@ -1482,15 +1716,22 @@ fn record_ship_crew_casualties(world: &mut WorldV2, polity_id: &str, system_id: 
     }
 
     let mut rem = crew_lost;
+    let mut lost_by_planet: Vec<(String, i64)> = Vec::new();
     for pid in ordered {
         if rem == 0 {
             break;
         }
         if let Some(pool) = pol.pop_pools.get_mut(&pid) {
             let take = pool.assigned_ship_persons.min(rem);
-            pool.assigned_ship_persons -= take;
-            rem -= take;
+            if take > 0 {
+                pool.assigned_ship_persons -= take;
+                rem -= take;
+                lost_by_planet.push((pid, take));
+            }
         }
+    }
+    for (pid, take) in lost_by_planet {
+        super::policy::record_casualties(world, polity_id, &pid, take);
     }
 }
 
@@ -2442,7 +2683,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     } else {
                         ship.supply_ratio_bp = ship
                             .supply_ratio_bp
-                            .saturating_sub(1_200)
+                            .saturating_sub(400)
                             .max(target_sup)
                             .max(1_500);
                     }
@@ -2451,7 +2692,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         ship.fuel_ratio_bp = (ship.fuel_ratio_bp + 2_000).min(10_000);
                     } else if energy_ratio < 10_000 {
                         let deficit = 10_000u32.saturating_sub(energy_ratio);
-                        let drain = ((deficit as u64 * 600 + 5_000) / 10_000) as u32;
+                        let drain = ((deficit as u64 * 100 + 5_000) / 10_000) as u32;
                         ship.fuel_ratio_bp = ship.fuel_ratio_bp.saturating_sub(drain);
                     }
                     ship.remaining_dv_milli =
@@ -3782,5 +4023,227 @@ mod tests {
             stranded.fuel_ratio_bp,
             stranded.supply_ratio_bp
         );
+    }
+
+    #[test]
+    fn default_defender_goal_blocks_auto_annexation_on_peace() {
+        let mut w = make_test_world();
+        // Give attacker emp_1 a non-capital border system sys_2.
+        w.galaxy.systems.get_mut("sys_2").unwrap().owner_polity = Some("emp_1".into());
+        set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
+
+        let key = canonical_war_key("emp_0", "emp_1");
+        let rec = &w.ledger.wars[&key];
+        assert_eq!(rec.initiator, "emp_1");
+        assert_eq!(rec.defender, "emp_0");
+        assert_eq!(rec.initiator_goal, WarGoal::Annex);
+        assert_eq!(rec.defender_goal, WarGoal::DefeatInvader);
+        assert_eq!(rec.original_borders.get("sys_2").map(String::as_str), Some("emp_1"));
+
+        // Defender emp_0 occupies attacker's non-capital border system sys_2 while keeping DefeatInvader.
+        w.galaxy.systems.get_mut("sys_2").unwrap().occupied_by = Some("emp_0".into());
+
+        // Peace settlement MUST NOT auto-annex sys_2 for a DefeatInvader defender!
+        set_diplomacy(&mut w, "emp_0", "emp_1", "offer_peace").unwrap();
+        assert_eq!(w.galaxy.systems["sys_2"].owner_polity.as_deref(), Some("emp_1"));
+        assert_eq!(w.galaxy.systems["sys_2"].occupied_by, None);
+        assert!(!w.ledger.wars.contains_key(&key));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn defender_liberation_counter_offensive_one_time_goal_switch_with_shock_and_second_switch_rejected() {
+        let mut w = make_test_world();
+        w.galaxy.systems.get_mut("sys_2").unwrap().owner_polity = Some("emp_1".into());
+        set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
+
+        // Enemy occupies defender's capital sys_0 -> war support jumps, goal switch blocked!
+        w.galaxy.systems.get_mut("sys_0").unwrap().occupied_by = Some("emp_1".into());
+        super::super::policy::advance_support(&mut w);
+        let peak_support = super::super::policy::support_bp(&w, "emp_0");
+        assert!(peak_support > 3_000);
+        assert!(
+            set_war_goal(&mut w, "emp_0", "emp_1", WarGoal::Annex).is_err(),
+            "cannot switch war goal while homeland is still occupied"
+        );
+
+        // Liberate homeland sys_0 -> safety restored decays support gently; still need counter-offensive entry!
+        w.galaxy.systems.get_mut("sys_0").unwrap().occupied_by = None;
+        w.clock.day += 1;
+        super::super::policy::advance_support(&mut w);
+        let decayed_support = super::super::policy::support_bp(&w, "emp_0");
+        assert!(
+            decayed_support < peak_support,
+            "restoring home safety must gently decay war support: {peak_support} -> {decayed_support}"
+        );
+        assert!(
+            set_war_goal(&mut w, "emp_0", "emp_1", WarGoal::Annex).is_err(),
+            "must enter enemy territory on counter-offensive before switching goal"
+        );
+
+        // Launch counter-offensive into enemy border system sys_2!
+        let _ship = spawn_ship(&mut w, "emp_0", "flt_counter", "sys_2", HullClass::Cruiser, 200, 10_000);
+        w.galaxy.systems.get_mut("sys_2").unwrap().occupied_by = Some("emp_0".into());
+        w.clock.day += 1;
+        super::super::policy::advance_support(&mut w);
+
+        let before_switch = super::super::policy::support_bp(&w, "emp_0");
+        set_war_goal(&mut w, "emp_0", "emp_1", WarGoal::Annex).unwrap();
+        let after_switch = super::super::policy::support_bp(&w, "emp_0");
+        assert_eq!(
+            before_switch - after_switch,
+            w.rules_cfg.war_goal_switch_annex_shock_bp.min(before_switch),
+            "switching to Annex must incur war-support shock"
+        );
+
+        // Second switch MUST be rejected (cannot toggle repeatedly)!
+        assert!(
+            set_war_goal(&mut w, "emp_0", "emp_1", WarGoal::Vassalize).is_err(),
+            "second goal switch must be rejected"
+        );
+        assert!(
+            set_war_goal(&mut w, "emp_0", "emp_1", WarGoal::DefeatInvader).is_err(),
+            "toggling back must be rejected"
+        );
+
+        // Save/load roundtrip preserves WarRecord & switched flag!
+        let saved = serde_json::to_string(&w).unwrap();
+        let mut loaded: WorldV2 = serde_json::from_str(&saved).unwrap();
+        assert!(set_war_goal(&mut loaded, "emp_0", "emp_1", WarGoal::Vassalize).is_err());
+
+        // Peace now legally annexes sys_2 because defender switched goal to Annex!
+        set_diplomacy(&mut loaded, "emp_0", "emp_1", "offer_peace").unwrap();
+        assert_eq!(loaded.galaxy.systems["sys_2"].owner_polity.as_deref(), Some("emp_0"));
+        assert_eq!(loaded.galaxy.systems["sys_2"].occupied_by, None);
+        loaded.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn defender_vassalize_goal_establishes_tribute_without_annexation_and_roundtrips() {
+        let mut w = make_test_world();
+        w.galaxy.systems.get_mut("sys_2").unwrap().owner_polity = Some("emp_1".into());
+        set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
+
+        // Defender counter-attacks and occupies sys_2, switches once to Vassalize.
+        let _ship = spawn_ship(&mut w, "emp_0", "flt_vassal", "sys_2", HullClass::Cruiser, 200, 10_000);
+        w.galaxy.systems.get_mut("sys_2").unwrap().occupied_by = Some("emp_0".into());
+        set_war_goal(&mut w, "emp_0", "emp_1", WarGoal::Vassalize).unwrap();
+
+        // Peace returns sys_2 to emp_1 (NO annexation) and creates tributary vassal agreement!
+        set_diplomacy(&mut w, "emp_0", "emp_1", "offer_peace").unwrap();
+        assert_eq!(w.galaxy.systems["sys_2"].owner_polity.as_deref(), Some("emp_1"));
+        let term = w.ledger.vassals.get("emp_1").expect("vassal agreement must exist");
+        assert_eq!(term.overlord, "emp_0");
+        assert_eq!(term.tribute_bp, 1_500);
+
+        // Verify monthly tributary transfer is strictly zero-sum & ledger-conserved!
+        w.polities.get_mut("emp_1").unwrap().last_monthly_tax_revenue = Milli::from_int(1_000);
+        let a_before = w.ledger.balance(&AccountId::Polity("emp_0".into()));
+        let b_before = w.ledger.balance(&AccountId::Polity("emp_1".into()));
+        super::super::policy::settle(&mut w).unwrap();
+        assert_eq!(w.ledger.balance(&AccountId::Polity("emp_0".into())), a_before + Milli::from_int(150));
+        assert_eq!(w.ledger.balance(&AccountId::Polity("emp_1".into())), b_before - Milli::from_int(150));
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn ai_defender_enables_defense_credit_and_draws_bank_advance_under_homeland_attack() {
+        let mut w = crate::v2::engine::new_world_v2(
+            "ai_def".into(),
+            &crate::v2::types::GalaxySpec {
+                map_seed: "ai_defense_credit".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "守国".into(),
+            "船厂".into(),
+            true,
+            true,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let def_id = "empire_1".to_string();
+        let att_id = "empire_0".to_string();
+        let def_cap = w.polities[&def_id].capital_system_id.clone();
+
+        // Declare war & genuinely occupy defender's capital with attacker.
+        set_diplomacy(&mut w, &att_id, &def_id, "declare_war").unwrap();
+        w.galaxy.systems.get_mut(&def_cap).unwrap().occupied_by = Some(att_id.clone());
+        super::super::policy::advance_support(&mut w);
+
+        // Give defender healthy monthly tax base, drain treasury to 1,000 Cr (below Corvette cost ~1,236 Cr,
+        // within treasury + defense_limit ~1,376 Cr), and verify AI monthly planner schedules "war" + defense_credit=true!
+        w.polities.get_mut(&def_id).unwrap().last_monthly_tax_revenue = Milli::from_int(1_200);
+        let bal = w.ledger.balance(&AccountId::Polity(def_id.clone()));
+        let drain = (bal - Milli::from_int(1_000)).max(Milli::ZERO);
+        if drain > Milli::ZERO {
+            w.ledger
+                .transfer(
+                    AccountId::Polity(def_id.clone()),
+                    AccountId::Households(def_id.clone()),
+                    drain,
+                    "测试：战时消耗国库余款",
+                    None,
+                )
+                .unwrap();
+        }
+        let cmds = crate::v2::ai::plan_month_ai(&w, &crate::v2::ai::V2AiWeights::default());
+        let scheduled_credit = cmds.iter().any(|(seat, cmd)| {
+            matches!(seat, crate::v2::types::Seat::Lord { polity_id } if polity_id == &def_id)
+                && matches!(
+                    cmd,
+                    crate::v2::types::SeatCommand::SetEconomicPolicy {
+                        defense_credit: true,
+                        ..
+                    }
+                )
+        });
+        assert!(scheduled_credit, "AI defender under homeland occupation must schedule defense_credit=true");
+
+        // Apply policy next month -> defense_limit opens and AI can fund emergency warship via bank!
+        super::super::policy::schedule(&mut w, &def_id, "war", None, Milli::ZERO, true).unwrap();
+        super::super::policy::settle(&mut w).unwrap();
+        w.polities.get_mut(&def_id).unwrap().last_monthly_tax_revenue = Milli::from_int(1_200);
+        let (limit, reason) = super::super::banking::defense_credit_status(&w, &def_id);
+        assert!(limit > Milli::ZERO, "defense_limit must open under attack: reason={reason}");
+
+        // Publish an urgent warship RFQ and verify AI daily reactor awards it via banking::pay_defense_order!
+        let baseline = compute_frozen_blueprint_specs(HullClass::Corvette, 1, 1, 1, 0, "proc_standard");
+        let spec = crate::v2::types::RfqSpec {
+            hull_class: HullClass::Corvette,
+            quantity: 1,
+            min_armor_milli: baseline.armor_milli * 9 / 10,
+            min_firepower_milli: baseline.firepower_milli * 9 / 10,
+            min_delta_v_milli: 1_100,
+            max_crew_nominal: baseline.crew_nominal,
+            deadline_day: w.clock.day + 180,
+            price_cap_per_ship: Milli::from_int(2_000),
+        };
+        let cid = crate::v2::contracts::publish_rfq(&mut w, &def_id, "紧急护卫舰".into(), spec).unwrap();
+        // Fast-forward past 72h matching window so NPC shipyard quote can be awarded immediately.
+        w.clock.day += 4;
+        let price = w.contracts.tenders[&cid].npc_anchor.unit_price;
+        let cash_now = w.ledger.balance(&AccountId::Polity(def_id.clone()));
+        assert!(
+            price > cash_now,
+            "price {price:?} must exceed cash {cash_now:?} to force defense credit draw"
+        );
+        assert!(
+            price <= cash_now + limit,
+            "price {price:?} must fit cash {cash_now:?} + defense_limit {limit:?}"
+        );
+        // Verify AI daily reactor actively emits AwardRfq using defense_credit!
+        let daily_cmds = crate::v2::ai::react_daily(&w);
+        let ai_awarded = daily_cmds.iter().any(|(seat, cmd)| {
+            matches!(seat, crate::v2::types::Seat::Lord { polity_id } if polity_id == &def_id)
+                && matches!(cmd, crate::v2::types::SeatCommand::AwardRfq { contract_id, .. } if contract_id == &cid)
+        });
+        assert!(ai_awarded, "AI daily reactor must actively award urgent warship RFQ using defense credit");
+        crate::v2::contracts::award_rfq(&mut w, &def_id, &cid, false).unwrap();
+        let (drawn, draws) = super::super::banking::defense_credit_stats(&w, &def_id);
+        assert_eq!(draws, 1);
+        assert_eq!(drawn, price - cash_now);
+        w.ledger.verify_invariants().unwrap();
     }
 }

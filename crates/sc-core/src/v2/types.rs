@@ -1962,6 +1962,73 @@ pub enum DiplomaticState {
     War { war_score_bp: i32 },
 }
 
+/// Strategic war goal held by each belligerent in a bilateral war.
+///
+/// - Defender always starts at `DefeatInvader` (击退入侵), which liberates homeland and drives
+///   back the invader without auto-annexing enemy border systems on peace.
+/// - Attacker starts at `Annex` (有限边境兼并), authorizing transfer of occupied non-capital
+///   enemy systems on peace.
+/// - During an active counter-offensive after liberating homeland, a defender may switch AT MOST
+///   ONCE to `Annex` or `Vassalize` (incurring an immediate war-support shock).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarGoal {
+    #[default]
+    DefeatInvader,
+    Annex,
+    Vassalize,
+}
+
+impl WarGoal {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            WarGoal::DefeatInvader => "击退入侵",
+            WarGoal::Annex => "领土兼并",
+            WarGoal::Vassalize => "附庸化",
+        }
+    }
+}
+
+/// Canonical bilateral war key for two polities (`min::max`).
+pub fn canonical_war_key(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}::{b}")
+    } else {
+        format!("{b}::{a}")
+    }
+}
+
+/// Authoritative record of an active bilateral war, persisted in `Ledger::wars`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WarRecord {
+    pub initiator: PolityId,
+    pub defender: PolityId,
+    pub start_day: u64,
+    /// Snapshot of pre-war system ownership for both belligerents at declaration time.
+    pub original_borders: BTreeMap<SystemId, PolityId>,
+    pub initiator_goal: WarGoal,
+    pub defender_goal: WarGoal,
+    pub initiator_goal_switched: bool,
+    pub defender_goal_switched: bool,
+    /// True once enemy forces entered or occupied any home system of the defender.
+    pub defender_homeland_invaded: bool,
+    /// True once defender has liberated homeland and pushed warships into enemy space.
+    pub defender_counter_offensive: bool,
+    /// First day homeland safety was restored after an invasion (triggers gentle support decay).
+    pub last_safety_restored_day: Option<u64>,
+}
+
+/// Tributary vassalage term established via a `Vassalize` war goal peace settlement.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VassalAgreement {
+    pub overlord: PolityId,
+    pub tribute_bp: u16,
+    pub established_month: u32,
+    pub until_month: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolityState {
     pub id: PolityId,
@@ -2780,6 +2847,35 @@ pub struct V2RulesConfig {
     /// Administrative upkeep multiplier added per excess direct-rule planet (bp, default 8500 = +85% each!).
     #[serde(default = "default_over_domain_admin_mult")]
     pub over_domain_admin_mult_bp: i32,
+    // --- Economic Policy, Planet War Fatigue & War Support (Lua-parameterized) ---
+    #[serde(default = "default_policy_fatigue_pp_weight_bp")]
+    pub policy_fatigue_pp_weight_bp: i64,
+    #[serde(default = "default_policy_fatigue_shortage_bp")]
+    pub policy_fatigue_shortage_bp: i64,
+    #[serde(default = "default_policy_fatigue_casualty_weight_bp")]
+    pub policy_fatigue_casualty_weight_bp: i64,
+    #[serde(default = "default_policy_fatigue_war_amp_bp")]
+    pub policy_fatigue_war_amp_bp: i64,
+    #[serde(default = "default_policy_fatigue_recovery_bp")]
+    pub policy_fatigue_recovery_bp: i64,
+    #[serde(default = "default_policy_unrest_threshold_bp")]
+    pub policy_unrest_threshold_bp: i64,
+    #[serde(default = "default_policy_unrest_cooldown_months")]
+    pub policy_unrest_cooldown_months: u32,
+    #[serde(default = "default_policy_birth_workforce_lag_months")]
+    pub policy_birth_workforce_lag_months: u32,
+    #[serde(default = "default_policy_fatigue_birth_penalty_bp")]
+    pub policy_fatigue_birth_penalty_bp: i64,
+    #[serde(default = "default_war_support_daily_gain_cap_bp")]
+    pub war_support_daily_gain_cap_bp: i64,
+    #[serde(default = "default_war_support_daily_decay_cap_bp")]
+    pub war_support_daily_decay_cap_bp: i64,
+    #[serde(default = "default_war_support_casualty_drag_bp")]
+    pub war_support_casualty_drag_bp: i64,
+    #[serde(default = "default_war_goal_switch_annex_shock_bp")]
+    pub war_goal_switch_annex_shock_bp: i64,
+    #[serde(default = "default_war_goal_switch_vassalize_shock_bp")]
+    pub war_goal_switch_vassalize_shock_bp: i64,
     pub lua_revision: u64,
 }
 
@@ -2791,6 +2887,48 @@ fn default_over_domain_tax_pen() -> i32 {
 }
 fn default_over_domain_admin_mult() -> i32 {
     8_500
+}
+fn default_policy_fatigue_pp_weight_bp() -> i64 {
+    2_800
+}
+fn default_policy_fatigue_shortage_bp() -> i64 {
+    125
+}
+fn default_policy_fatigue_casualty_weight_bp() -> i64 {
+    12_000
+}
+fn default_policy_fatigue_war_amp_bp() -> i64 {
+    2_500
+}
+fn default_policy_fatigue_recovery_bp() -> i64 {
+    300
+}
+fn default_policy_unrest_threshold_bp() -> i64 {
+    4_500
+}
+fn default_policy_unrest_cooldown_months() -> u32 {
+    3
+}
+fn default_policy_birth_workforce_lag_months() -> u32 {
+    18
+}
+fn default_policy_fatigue_birth_penalty_bp() -> i64 {
+    8_000
+}
+fn default_war_support_daily_gain_cap_bp() -> i64 {
+    15
+}
+fn default_war_support_daily_decay_cap_bp() -> i64 {
+    10
+}
+fn default_war_support_casualty_drag_bp() -> i64 {
+    4_000
+}
+fn default_war_goal_switch_annex_shock_bp() -> i64 {
+    1_800
+}
+fn default_war_goal_switch_vassalize_shock_bp() -> i64 {
+    1_200
 }
 
 impl Default for V2RulesConfig {
@@ -2820,6 +2958,20 @@ impl Default for V2RulesConfig {
             direct_domain_base_limit: 1,
             over_domain_tax_pen_bp: 2_000,
             over_domain_admin_mult_bp: 8_500,
+            policy_fatigue_pp_weight_bp: default_policy_fatigue_pp_weight_bp(),
+            policy_fatigue_shortage_bp: default_policy_fatigue_shortage_bp(),
+            policy_fatigue_casualty_weight_bp: default_policy_fatigue_casualty_weight_bp(),
+            policy_fatigue_war_amp_bp: default_policy_fatigue_war_amp_bp(),
+            policy_fatigue_recovery_bp: default_policy_fatigue_recovery_bp(),
+            policy_unrest_threshold_bp: default_policy_unrest_threshold_bp(),
+            policy_unrest_cooldown_months: default_policy_unrest_cooldown_months(),
+            policy_birth_workforce_lag_months: default_policy_birth_workforce_lag_months(),
+            policy_fatigue_birth_penalty_bp: default_policy_fatigue_birth_penalty_bp(),
+            war_support_daily_gain_cap_bp: default_war_support_daily_gain_cap_bp(),
+            war_support_daily_decay_cap_bp: default_war_support_daily_decay_cap_bp(),
+            war_support_casualty_drag_bp: default_war_support_casualty_drag_bp(),
+            war_goal_switch_annex_shock_bp: default_war_goal_switch_annex_shock_bp(),
+            war_goal_switch_vassalize_shock_bp: default_war_goal_switch_vassalize_shock_bp(),
             lua_revision: 1,
         }
     }
@@ -2997,6 +3149,7 @@ pub enum SeatCommand {
     MoveFleet { fleet_id: FleetId, destination: SystemId },
     SetFleetDoctrine { fleet_id: FleetId, doctrine: FleetDoctrine, retreat_threshold_bp: u32 },
     SetDiplomacy { target_polity: PolityId, action: String }, // declare_war | offer_peace | trade_pact
+    SetWarGoal { target_polity: PolityId, goal: WarGoal },
     SetEconomicPolicy { mode: String, rates: Option<[u16; 8]>, security: Milli, defense_credit: bool },
     SetPayrollPlan { tax_bp: u16, monthly_offer: Milli },
     IssueWarBond { amount: Milli },
@@ -3266,6 +3419,7 @@ impl SeatCommand {
             | SeatCommand::MoveFleet { .. }
             | SeatCommand::SetFleetDoctrine { .. }
             | SeatCommand::SetDiplomacy { .. }
+            | SeatCommand::SetWarGoal { .. }
             | SeatCommand::SetEconomicPolicy { .. }
             | SeatCommand::SetPayrollPlan { .. }
             | SeatCommand::IssueWarBond { .. } => matches!(seat, Seat::Lord { .. }),
@@ -3368,6 +3522,7 @@ impl SeatCommand {
             SeatCommand::MoveFleet { .. } => "move_fleet",
             SeatCommand::SetFleetDoctrine { .. } => "set_fleet_doctrine",
             SeatCommand::SetDiplomacy { .. } => "set_diplomacy",
+            SeatCommand::SetWarGoal { .. } => "set_war_goal",
             SeatCommand::SetEconomicPolicy { .. } => "set_economic_policy",
             SeatCommand::SetPayrollPlan { .. } => "set_payroll_plan",
             SeatCommand::IssueWarBond { .. } => "issue_war_bond",
@@ -3716,6 +3871,12 @@ impl SeatCommand {
                   f("action", "enum(open_market|close_market|trade_pact|declare_war|offer_peace)", true, "外交动作"),
               ],
               r#"{"type":"set_diplomacy","target_polity":"empire_1","action":"open_market"}"#),
+            c("set_war_goal", "lord", "diplomacy", "在反攻阶段一次性调整当前战争目标（附带战争支持度冲击，不可反复切换）",
+              vec![
+                  f("target_polity", "string", true, "当前交战的目标文明 ID"),
+                  f("goal", "enum(defeat_invader|annex|vassalize)", true, "战争目标（defeat_invader/annex/vassalize）"),
+              ],
+              r#"{"type":"set_war_goal","target_polity":"empire_1","goal":"annex"}"#),
             c("update_lord_tutorial", "lord", "tutorial", "更新或领取太空领主 6 步新手教学状态",
               vec![
                   f("active", "bool", false, "开关教学浮层"),
@@ -4256,6 +4417,10 @@ mod schema_tests {
             SeatCommand::SetDiplomacy {
                 target_polity: "empire_1".into(),
                 action: "trade_pact".into(),
+            },
+            SeatCommand::SetWarGoal {
+                target_polity: "empire_1".into(),
+                goal: WarGoal::Annex,
             },
             SeatCommand::SetEconomicPolicy { mode: "peace".into(), rates: None, security: Milli::ZERO, defense_credit: false },
             SeatCommand::SetPayrollPlan { tax_bp: 500, monthly_offer: Milli::from_int(100) },

@@ -73,6 +73,10 @@ pub struct Ledger {
     pub mobilization: BTreeMap<String, super::mobilization::Book>,
     #[serde(default)]
     pub banks: BTreeMap<String, super::banking::Bank>,
+    #[serde(default)]
+    pub wars: BTreeMap<String, super::types::WarRecord>,
+    #[serde(default)]
+    pub vassals: BTreeMap<String, super::types::VassalAgreement>,
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub balances: BTreeMap<AccountId, Milli>,
     pub cumulative_external_flow: Milli,
