@@ -1,8 +1,8 @@
-import { resLabel } from './lord_art.js';
+import { portraitMedallionSvg, resLabel } from './lord_art.js';
 import { morphHtml } from './dom_morph.js';
 import {
   DEMO_SCENARIOS, extractPlanetContext, fmtBp, fmtMoney, fmtYieldDeltaBp, getCapitalDistricts,
-  houseCrestSvg, resolveDistrictDetail, seededPrng,
+  houseCrestColor, houseCrestSvg, resolveDistrictDetail, seededPrng,
 } from '../assets/planet/planet_model.js';
 import { isWebGLAvailable, createPlanetGlobe } from '../assets/planet/planet_globe.js';
 
@@ -105,10 +105,22 @@ function districtDetail(detail, prefix) {
     isExpense && value > 0 ? `<span class="pv-loss">−${fmtMoney(value)}</span>` : delta(value)
   )).join('');
   const history = house.history.map(n => `<span>${delta(n)}</span>`).join('');
+  const portrait = portraitMedallionSvg({
+    id: house.id,
+    houseId: house.id,
+    generation: Number(house.generation || 1),
+    headName: house.head_name || '',
+    kind: 'noble',
+    color: house.crest_color || houseCrestColor(house.id),
+    rank: house.rank || '',
+    size: 64,
+    instanceId: `${prefix}_pv_${house.id}`,
+  });
   return `<section data-pv-district-detail="${esc(districtId)}">
-    <div class="pv-house">${houseCrestSvg(house.id, { instanceId: prefix + '-detail' })}
-      <div><small>${esc(districtName)}${detail.houseIsDemoSample ? ' · 样例家族' : ''}</small>
-        <h3>${esc(house.name)}</h3>${esc(house.rank)} · 第 ${house.generation} 代</div></div>
+    <div class="pv-house">${portrait}
+      <div style="flex:1;min-width:0"><small>${esc(districtName)}${detail.houseIsDemoSample ? ' · 样例家族' : ''}</small>
+        <h3>${esc(house.name)}</h3>${esc(house.rank)} · 第 ${house.generation} 代</div>
+      ${houseCrestSvg(house.id, { size: 44, instanceId: prefix + '-detail', className: 'pv-house-crest' })}</div>
     ${regionStrip(detail.region)}
     <div class="pv-stats">
       ${stat('家族净资产', fmtMoney(house.net_worth))}

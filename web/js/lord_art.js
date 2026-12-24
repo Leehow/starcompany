@@ -11,6 +11,8 @@
  *   - Clean Chinese localization maps so raw internal identifiers never leak to UI
  */
 
+import { renderPortraitMedallionSvg } from './noble_portraits.js';
+
 export const LORD_ART = {
   throne: 'assets/lord_throne.jpg',
   cartography: 'assets/lord_cartography.jpg',
@@ -129,109 +131,11 @@ export function imperialCornerFiligreeSvg() {
 }
 
 /**
- * CK3-inspired procedural Imperial Portrait Medallion.
- * Pure visual presentation driven by stable hash(id), rank, stance/trait & color.
+ * Modular Composable Imperial Portrait Medallion.
+ * Delegates to `noble_portraits.js` (pure presentation, family DNA + per-head face modules).
  */
-export function portraitMedallionSvg({
-  id = 'char',
-  kind = 'noble', // 'noble' | 'governor' | 'candidate'
-  danger = false,
-  color = '',
-  size = 68,
-} = {}) {
-  const h = stableHash(`${kind}:${id}`);
-  const uid = `pm_${h.toString(36)}_${size}`;
-
-  const skinTones = ['#d9b69a', '#caa082', '#e2c4aa', '#be9174', '#d1aa8d'];
-  const cloakPalettes = {
-    noble: ['#5b1b32', '#3d1c4d', '#6e1d26', '#2a2252', '#52291a'],
-    governor: ['#17364f', '#1c4054', '#263452', '#1b3d3b', '#2b3248'],
-    candidate: ['#282c3e', '#342b3c', '#203642', '#3a2c24', '#293440'],
-  };
-  const skin = skinTones[h % skinTones.length];
-  const cloakList = cloakPalettes[kind] || cloakPalettes.noble;
-  const cloak = color || cloakList[(h >>> 4) % cloakList.length];
-  const ringCol = danger
-    ? '#ef4444'
-    : kind === 'noble'
-      ? '#edcb83'
-      : kind === 'governor'
-        ? '#5ec8f8'
-        : '#b89456';
-  const bgTop = danger ? '#3c1118' : kind === 'noble' ? '#2c1732' : '#122236';
-  const bgBot = '#0b0811';
-
-  const hairStyle = (h >>> 8) % 4;
-  const hasBeard = ((h >>> 11) % 3) === 0;
-  const headgear = kind === 'noble' ? ((h >>> 13) % 3) : kind === 'governor' ? 3 : 4;
-
-  // Hair path
-  let hairSvg = '';
-  if (hairStyle === 0) {
-    hairSvg = '<path d="M23 28c0-9 5-14 13-14s13 5 13 14c-2-5-6-7-13-7s-11 2-13 7z" fill="#231c26"/>';
-  } else if (hairStyle === 1) {
-    hairSvg = '<path d="M22 30c-1-10 5-16 14-16s15 6 14 16c-1-6-5-9-14-9s-13 3-14 9z" fill="#443944"/>';
-  } else if (hairStyle === 2) {
-    hairSvg = '<path d="M23 31c0-11 5-17 13-17s13 6 13 17c-2-4-4-8-13-8s-11 4-13 8z" fill="#6b5c58"/>';
-  } else {
-    hairSvg = '<path d="M24 27c1-8 5-12 12-12s11 4 12 12c-3-4-7-5-12-5s-9 1-12 5z" fill="#9b9290"/>';
-  }
-
-  // Headgear / Coronet / Bureaucrat crest
-  let crownSvg = '';
-  if (headgear === 0) {
-    crownSvg = '<path d="M25 21 L27 14 L32 18 L36 12 L40 18 L45 14 L47 21 Z" fill="#edcb83" stroke="#5b3e12" stroke-width="0.9"/>';
-  } else if (headgear === 1) {
-    crownSvg = '<path d="M25 20 Q36 14 47 20 L45 23 Q36 19 27 23 Z" fill="#d4a84f" stroke="#472d08" stroke-width="0.8"/><circle cx="36" cy="17.5" r="1.8" fill="#b91c1c"/>';
-  } else if (headgear === 3) {
-    // Imperial Governor official collar/emblem cap
-    crownSvg = '<path d="M25 20 L36 14 L47 20 L45 22 L27 22 Z" fill="#23374d" stroke="#edcb83" stroke-width="0.9"/><circle cx="36" cy="17.5" r="1.4" fill="#7dd3fc"/>';
-  }
-
-  const beardSvg = hasBeard
-    ? '<path d="M28 38c2 5 5 7 8 7s6-2 8-7c-2 2-5 3-8 3s-6-1-8-3z" fill="#322830" opacity="0.82"/>'
-    : '';
-
-  return `<svg class="v2-portrait-medallion" width="${size}" height="${size}" viewBox="0 0 72 72" aria-hidden="true">
-    <defs>
-      <radialGradient id="${uid}_bg" cx="50%" cy="32%" r="68%">
-        <stop offset="0%" stop-color="${bgTop}"/>
-        <stop offset="100%" stop-color="${bgBot}"/>
-      </radialGradient>
-      <linearGradient id="${uid}_cloak" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${esc(cloak)}"/>
-        <stop offset="100%" stop-color="#110b16"/>
-      </linearGradient>
-      <clipPath id="${uid}_clip"><circle cx="36" cy="36" r="30.5"/></clipPath>
-    </defs>
-    <circle cx="36" cy="36" r="34" fill="#0d0914" stroke="${ringCol}" stroke-width="2.2"/>
-    <circle cx="36" cy="36" r="31.2" fill="url(#${uid}_bg)" stroke="rgba(237,203,131,0.34)" stroke-width="0.9"/>
-    <g clip-path="url(#${uid}_clip)">
-      <!-- Subtle warm rim backlight -->
-      <circle cx="48" cy="24" r="18" fill="${ringCol}" opacity="0.14"/>
-      <!-- Mantle / Shoulders -->
-      <path d="M10 70 C12 52 21 47 36 47 C51 47 60 52 62 70 Z" fill="url(#${uid}_cloak)" stroke="rgba(237,203,131,0.52)" stroke-width="1.2"/>
-      <!-- Ceremonial gold chain / sash -->
-      <path d="M24 49 Q36 58 48 49" fill="none" stroke="#edcb83" stroke-width="1.8" stroke-linecap="round" opacity="0.88"/>
-      <circle cx="36" cy="54.2" r="2.3" fill="${danger ? '#ef4444' : '#edcb83'}"/>
-      <!-- Neck & Face -->
-      <rect x="31.5" y="40" width="9" height="9" rx="3" fill="${skin}"/>
-      <ellipse cx="36" cy="32" rx="10.5" ry="12.2" fill="${skin}"/>
-      <!-- Subtle shadow on left cheek for sculpted chiaroscuro -->
-      <path d="M36 20 A10.5 12.2 0 0 0 36 44 L36 44 C31 43 27 38 27 32 C27 25 31 21 36 20 Z" fill="#1b0f18" opacity="0.22"/>
-      <!-- Eyes & Nose -->
-      <circle cx="32" cy="31.5" r="1.15" fill="#1c141c"/>
-      <circle cx="40" cy="31.5" r="1.15" fill="#1c141c"/>
-      <path d="M36 31.5 L35.2 35.8 L37.2 35.8" fill="none" stroke="#6c4936" stroke-width="0.85" stroke-linecap="round"/>
-      <path d="M33 38.6 Q36 40 39 38.6" fill="none" stroke="#6c4936" stroke-width="0.9" stroke-linecap="round"/>
-      ${beardSvg}
-      ${hairSvg}
-      ${crownSvg}
-    </g>
-    <!-- Top & bottom brass stud rivets -->
-    <circle cx="36" cy="2.6" r="1.7" fill="${ringCol}"/>
-    <circle cx="36" cy="69.4" r="1.4" fill="${ringCol}" opacity="0.7"/>
-  </svg>`;
+export function portraitMedallionSvg(opts = {}) {
+  return renderPortraitMedallionSvg(opts);
 }
 
 /** Shaded Planetary Biome Orb SVG for Star Map Dossier & Planetary Cards. */

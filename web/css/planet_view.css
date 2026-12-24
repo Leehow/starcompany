@@ -252,12 +252,21 @@ dialog.pv[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
   height: 29px;
   filter: drop-shadow(0 2px 3px #0008);
 }
-.pv-house > svg {
+.pv-house > svg.pv-house-crest {
+  width: 44px;
   height: auto;
-  padding: 4px;
+  padding: 3px;
   border: 1px solid #cba66585;
   border-radius: 8px;
   background: radial-gradient(#354753, #0a1520);
+}
+.pv-house > svg.v2-portrait-medallion {
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
 }
 .pv-inline {
   display: grid;

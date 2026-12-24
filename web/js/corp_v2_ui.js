@@ -22,6 +22,11 @@ import { mountCorpDrydockScene } from './corp_v2_scene.js';
 import { createCorpTutorialOverlay } from './corp_tutorial.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
 import {
+  getResourceSpec,
+  renderMapResourceLegendHtml,
+  resourceIconSvg,
+} from './resource_icons.js';
+import {
   CATEGORY_ZH,
   COMPONENT_SUBTYPES,
   CORP_ART,
@@ -650,6 +655,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               </div>
               <button type="button" class="v2-btn v2-btn-sm" data-map-fit>⌖ 居中总览</button>
             </div>
+            <div class="v2-map-legend" data-corp-map-legend>${renderMapResourceLegendHtml()}</div>
           </div>
           <div class="v2-col" data-corp-map-dossier></div>
         </div>
@@ -657,8 +663,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       const canvas = mapMountEl.querySelector('[data-corp-map-canvas]');
       corpMap = createGalaxyV2Map(canvas, {
         role: 'corp',
-        onSelectSystem: (sysId) => {
-          selectedMapSystemId = sysId || '';
+        onSelectSystem: (sys) => {
+          selectedMapSystemId = (typeof sys === 'string' ? sys : sys?.id) || '';
           if (lastView) renderMapDossier(normalizeCorpView(lastView));
         },
       });
@@ -734,12 +740,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   <span class="v2-pill">${escapeHtml(GOV_MODE_ZH[pl.governance_mode] || pl.governance_mode || '未建制')}</span>
                 </div>
                 <div class="v2-muted" style="font-size:11px">人口 ${fmt(num(pl.population) * 10)} 人 · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
-                ${(pl.deposits || []).map((d) => `
+                ${(pl.deposits || []).map((d) => {
+                  const st = getResourceSpec(d.resource_id);
+                  return `
                   <div class="v2-between" style="font-size:11.5px;padding-top:4px;border-top:1px dashed rgba(148,163,184,0.16)">
-                    <span>⛏ ${escapeHtml(resLabel(d.resource_id))} (品位 ${(num(d.richness_bp) / 10000).toFixed(1)}x · Lv.${d.infra_level})</span>
+                    <span class="v2-res-legend-item" style="color:${st.textColor}">${resourceIconSvg(d.resource_id, 12)}<span>${escapeHtml(resLabel(d.resource_id))} (品位 ${(num(d.richness_bp) / 10000).toFixed(1)}x · Lv.${d.infra_level})</span></span>
                     <span class="v2-mono">${d.concession_id ? '<b class="v2-good">已特许</b>' : `月潜 ${fmt(d.base_capacity, 0)}`}</span>
                   </div>
-                `).join('')}
+                `;
+                }).join('')}
                 ${ownedByHost ? `
                   <div class="v2-row" style="margin-top:6px;gap:5px">
                     ${hasRefinery ? '<span class="v2-pill v2-pill-good">✓ 已有区域精炼厂</span>' : `<button type="button" class="v2-btn v2-btn-sm" data-build-branch="${escapeHtml(pl.id)}" data-branch-kind="regional_refinery">＋建区域精炼厂 (650)</button>`}

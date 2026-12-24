@@ -13,7 +13,7 @@
  */
 
 import { createInlinePlanetPanel } from './planet_view.js';
-import { houseCrestSvg } from '../assets/planet/planet_model.js';
+import { houseCrestColor, houseCrestSvg } from '../assets/planet/planet_model.js';
 import { createGalaxyV2Map } from './galaxy_v2_map.js';
 import { createLordTutorialOverlay } from './lord_tutorial.js';
 import { morphHtml, resetMorphCache } from './dom_morph.js';
@@ -31,6 +31,12 @@ import {
   warshipHullSvg,
 } from './lord_art.js';
 import { renderMarketPricesHtml } from './market_prices_panel.js';
+import {
+  getResourceSpec,
+  renderMapResourceLegendHtml,
+  resourceIconSvg,
+  sortResourcesForDisplay,
+} from './resource_icons.js';
 
 const LORD_TABS = [
   { id: 'map', label: '星图疆域', title: '御前星图与疆域总览', icon: 'map' },
@@ -456,6 +462,7 @@ function normalizeLordView(view) {
     gov,
     govPlanetsMap,
     houses,
+    nobles: Array.isArray(fiscal.exchange?.nobles) ? fiscal.exchange.nobles : [],
     governors,
     candidates,
     charter,
@@ -476,7 +483,7 @@ function normalizeLordView(view) {
   };
 }
 
-export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpenPlanetView } = {}) {
+export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpenPlanetView, onOpenNobleRoll } = {}) {
   let activeTab = 'map';
   let selectedSystemId = null;
   let drawerPlanetId = null;
@@ -761,7 +768,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       ? `<span class="v2-mono">种子:${escapeHtml(rep.map_seed)} · 交叉:${rep.intersections ?? 0}</span>`
       : '';
     const legends = {
-      polity: '<span>★ 首都</span><span style="color:#93c5fd">? 待勘探迷雾</span><span style="color:#34d399">● 可殖民宜居</span><span style="color:#fbbf24">矿</span>/<span style="color:#38bdf8">能</span>/<span style="color:#34d399">粮</span> 探明资源',
+      polity: `<span>★ 首都</span><span style="color:#93c5fd">? 待勘探迷雾</span><span style="color:#34d399">● 可殖民宜居</span><span style="opacity:.35">|</span>${renderMapResourceLegendHtml()}`,
       governance: '<span style="color:#d4a84f">■ 中央直辖</span><span style="color:#a855f7">■ 世袭贵族</span><span style="color:#38bdf8">■ 流官总督</span><span style="color:#f59e0b">■ 官缺</span><span style="color:#ef4444">■ 叛乱</span>',
       distance: '<span style="color:#f4d382">首都 100%</span><span style="color:#f59e0b">d1 45%</span><span style="color:#fb923c">d2 22%</span><span style="color:#ef4444">d3 10% / d≥4 5%</span><span style="color:#fca5a5">超直辖再−20%/星</span>',
       war: '<span style="color:#fbbf24">◆ 战略咽喉</span><span style="color:#c084fc">◌ 富矿争夺带</span><span style="color:#ef4444">--- 交战前线 / 封锁</span><span>▲ 舰队与航线</span>',
@@ -803,7 +810,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     const dipState = foreignPolity
       ? parseDiplomacy(foreignPolity.diplomacy_with_player ?? ctx.myPolity?.diplomacy?.[foreignPolity.id])
       : null;
-    const resSummary = Array.isArray(sys.resource_summary) ? sys.resource_summary : [];
+    const resSummary = sortResourcesForDisplay(sys.resource_summary);
 
     morphHtml(drawerEl, `
       <div class="v2-card" style="overflow:hidden">
@@ -830,7 +837,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           <div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(212,168,79,0.08);border:1px solid rgba(212,168,79,0.28)">
             <div style="font-size:11px;color:#edcb83;margin-bottom:5px;font-weight:700">💎 已探明恒星系资源总览</div>
             <div class="v2-row" style="gap:5px">
-              ${resSummary.map((r) => `<span class="v2-pill v2-pill-gold v2-mono">${escapeHtml(resLabel(r.resource_id))} ${fmt(r.total_capacity, 0)}/月</span>`).join('')}
+              ${resSummary.map((r) => {
+                const st = getResourceSpec(r.resource_id);
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${resourceIconSvg(r.resource_id, 12)}<span>${escapeHtml(resLabel(r.resource_id))} ${fmt(r.total_capacity, 0)}/月</span></span>`;
+              }).join('')}
               ${sys.uncolonized_habitable_count > 0 ? `<span class="v2-pill v2-pill-good">🌍 可殖民宜居星 ×${sys.uncolonized_habitable_count}</span>` : ''}
             </div>
           </div>
@@ -1073,8 +1083,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           <div class="v2-card" style="padding:12px 15px;border-color:${isFief ? 'rgba(168,85,247,0.45)' : 'rgba(56,189,248,0.45)'}">
             <div class="v2-between" style="flex-wrap:wrap;gap:10px">
               <div class="v2-row" style="gap:10px">
-                ${isFief && houseObj ? portraitMedallionSvg({ id: houseObj.id, kind: 'noble', color: houseObj.crest_color, size: 48 }) : ''}
-                ${isGov && govObj ? portraitMedallionSvg({ id: govObj.id, kind: 'governor', size: 48 }) : ''}
+                ${isFief && houseObj ? portraitMedallionSvg({ id: houseObj.id, houseId: houseObj.id, generation: num(houseObj.generation, 0) + 1, headName: houseObj.head_name, kind: 'noble', color: houseObj.crest_color || houseCrestColor(houseObj.id), size: 48, instanceId: `pl_${houseObj.id}` }) : ''}
+                ${isGov && govObj ? portraitMedallionSvg({ id: govObj.id, kind: 'governor', size: 48, instanceId: `pl_${govObj.id}` }) : ''}
                 <div>
                   <strong class="v2-serif" style="font-size:15px;color:${isFief ? '#e9d5ff' : '#7dd3fc'}">
                     ${isFief ? `🛡 世袭封地 · ${escapeHtml(houseObj?.name || '贵族领地')}` : `📜 流官辖区 · 总督 ${escapeHtml(govObj?.name || '')}`}
@@ -1451,6 +1461,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       return !isCapital && stg.kind === 'operational' && (govInfo.mode === 'direct_rule' || govInfo.mode === 'vacancy');
     });
     const capitalPlanet = sortedPlanets.find((p) => p.id === ctx.myPolity?.capital_planet_id) || sortedPlanets[0];
+    const noblesById = toMap(ctx.nobles, 'id');
+    const enfeoffedIds = new Set(ctx.houses.map((h) => h.id));
+    const unlandedNobles = ctx.nobles.filter((n) => !enfeoffedIds.has(n.id));
 
     morphHtml(stageEl, `
       <div class="v2-chamber-wrap" data-morph-key="tab-court">
@@ -1465,7 +1478,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
             <span class="v2-pill ${ctx.overDomain > 0 ? 'v2-wax-seal' : 'v2-pill-gold'}">👑 直辖 ${ctx.directDomainUsed}/${ctx.directDomainLimit}${ctx.overDomain > 0 ? ' · 超限!' : ''}</span>
             <span class="v2-pill ${olsonRisk ? 'v2-pill-danger' : 'v2-pill-gold'}">⏳ 任期视界 ${tenureMonths}月</span>
             <span class="${tyrannyBp > 0 ? 'v2-wax-seal' : 'v2-pill v2-pill-good'}">⚖ 暴政 ${fmtBp(tyrannyBp)}</span>
-            <span class="v2-pill">👑 封臣 ${ctx.houses.length} · 📜 总督 ${ctx.governors.length}</span>
+            <span class="v2-pill">👑 世家 ${ctx.houses.length + unlandedNobles.length} · 📜 总督 ${ctx.governors.length}</span>
           `,
           bottomHtml: `
             <div class="v2-stage-strip">
@@ -1558,11 +1571,23 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 const danger = stance.key === 'defiant' || stance.key === 'ultimatum' || stance.key === 'revolting';
                 const planetName = ctx.planetsMap.get(h.planet_id)?.name || h.planet_id;
                 const gen = num(h.generation, 0);
+                const nobleRow = noblesById.get(h.id);
                 const pips = Array.from({ length: 5 }, (_, idx) => `<span class="v2-dynasty-pip ${idx < gen ? 'is-past' : idx === gen ? 'is-current' : ''}"></span>`).join('');
                 return `
                   <div class="v2-house-card ${danger ? 'is-danger' : ''}">
                     <div class="v2-heraldry-header">
-                      ${portraitMedallionSvg({ id: h.id, kind: 'noble', danger, color: h.crest_color, size: 70 })}
+                      ${portraitMedallionSvg({
+                        id: h.id,
+                        houseId: h.id,
+                        generation: gen + 1,
+                        headName: h.head_name,
+                        kind: 'noble',
+                        danger,
+                        color: h.crest_color || houseCrestColor(h.id),
+                        rank: nobleRow?.rank || '',
+                        size: 70,
+                        instanceId: `court_${h.id}`,
+                      })}
                       <div style="flex:1;min-width:0">
                         <div class="v2-between">
                           <strong class="v2-serif" style="font-size:16px;color:#f6e3b4">${escapeHtml(h.name)}</strong>
@@ -1604,7 +1629,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 return `
                   <div class="v2-gov-card">
                     <div class="v2-heraldry-header">
-                      ${portraitMedallionSvg({ id: g.id, kind: 'governor', danger: proven >= 150, size: 64 })}
+                      ${portraitMedallionSvg({ id: g.id, kind: 'governor', danger: proven >= 150, size: 64, instanceId: `gov_${g.id}` })}
                       <div style="flex:1;min-width:0">
                         <div class="v2-between">
                           <strong class="v2-serif" style="font-size:15.5px;color:#7dd3fc">${escapeHtml(g.name)}</strong>
@@ -1629,6 +1654,52 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               }).join('')}
             </div>
           ` : ''}
+
+          ${unlandedNobles.length > 0 ? `
+            <div class="v2-choice-section-title">
+              <span>🏛 帝国在册世家 · 首领肖像 (${unlandedNobles.length})</span>
+            </div>
+            <div class="v2-grid-2">
+              ${unlandedNobles.map((n) => {
+                const inc = num(n.monthly_income, 0);
+                return `
+                  <div class="v2-house-card">
+                    <div class="v2-heraldry-header">
+                      ${portraitMedallionSvg({
+                        id: n.id,
+                        houseId: n.id,
+                        generation: num(n.generation, 1),
+                        kind: 'noble',
+                        color: houseCrestColor(n.id),
+                        rank: n.rank,
+                        size: 66,
+                        instanceId: `court_nob_${n.id}`,
+                      })}
+                      <div style="flex:1;min-width:0">
+                        <div class="v2-between">
+                          <strong class="v2-serif" style="font-size:15.5px;color:#f6e3b4">${escapeHtml(n.name)}</strong>
+                          <span class="v2-pill v2-pill-gold">${escapeHtml(n.rank || '世家')}</span>
+                        </div>
+                        <div class="v2-row" style="font-size:12px;margin-top:4px;gap:8px;color:var(--v2-muted)">
+                          <span>第 ${num(n.generation, 1)} 代家主</span>
+                          <span>· 尚未受封</span>
+                        </div>
+                      </div>
+                      ${heraldicShieldSvg(n, 36)}
+                    </div>
+                    <div class="v2-between" style="font-size:12px">
+                      <span class="v2-muted">净资产 <b class="v2-mono v2-gold">${fmt(n.net_worth, 0)}</b> · 现金 <b class="v2-mono">${fmt(n.cash, 0)}</b></span>
+                      <span class="v2-mono ${inc > 0 ? 'v2-good' : inc < 0 ? 'v2-danger' : 'v2-muted'}">${inc > 0 ? '+' : ''}${fmt(inc, 1)}/月</span>
+                    </div>
+                    <div class="v2-between" style="padding-top:6px;border-top:1px solid rgba(212,168,79,0.18)">
+                      <span class="v2-muted" style="font-size:11px">持船厂 ${num(n.shares, 0)} 股 · 属地企业 ${num(n.firm_count, 0)} 家</span>
+                      <button type="button" class="v2-btn v2-btn-sm" data-open-noble-roll="${escapeHtml(n.id)}">📜 贵族名册</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
         </div>
 
         <!-- Collapsible Drawers: Candidate Pool & Full Planet Distance Ledger -->
@@ -1642,7 +1713,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               ${ctx.candidates.map((c) => `
                 <div class="v2-between" style="padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--v2-border)">
                   <div class="v2-row" style="gap:10px">
-                    ${portraitMedallionSvg({ id: c.id, kind: 'candidate', size: 42 })}
+                    ${portraitMedallionSvg({ id: c.id, kind: 'candidate', size: 42, instanceId: `cand_${c.id}` })}
                     <div>
                       <strong>${escapeHtml(c.name)}</strong>
                       <span class="v2-pill v2-pill-gold" style="margin-left:6px">${escapeHtml(c.trait_hint || '待察')}</span>
@@ -2844,6 +2915,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     if (btn.dataset.mapAction === 'fit') { mapCtrl?.fitToScreen(); return; }
 
     if (btn.dataset.openOther !== undefined) { onOpenOtherRole?.(); return; }
+    if (btn.dataset.openNobleRoll !== undefined) { onOpenNobleRoll?.(btn.dataset.openNobleRoll || null); return; }
 
     if (btn.dataset.cmd === 'survey_system') {
       sendCmd?.({ type: 'survey_system', system_id: btn.dataset.sys });

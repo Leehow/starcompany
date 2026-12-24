@@ -15,6 +15,12 @@
  */
 
 import { govModeLabel, resLabel, starClassLabel } from './lord_art.js';
+import {
+  drawResourceIcon,
+  getResourceSpec,
+  resourceIconSvg,
+  sortResourcesForDisplay,
+} from './resource_icons.js';
 
 const WORLD_W = 12000;
 const WORLD_H = 8000;
@@ -32,17 +38,6 @@ const STAR_VISUALS = {
   neutron: { core: '#ffffff', glow: '#22d3ee', r: 7.2 },
   binary: { core: '#fef08a', glow: '#38bdf8', r: 8.8 },
   unknown: { core: '#94a3b8', glow: '#475569', r: 6.5 },
-};
-
-const RESOURCE_CHIP_STYLE = {
-  minerals: { abbr: '矿', color: '#fbbf24' },
-  energy: { abbr: '能', color: '#38bdf8' },
-  food: { abbr: '粮', color: '#34d399' },
-  alloys: { abbr: '合', color: '#c084fc' },
-  rare_gas: { abbr: '稀', color: '#f472b6' },
-  composites: { abbr: '复', color: '#22d3ee' },
-  superconductors: { abbr: '导', color: '#a78bfa' },
-  armor_plate: { abbr: '甲', color: '#fb923c' },
 };
 
 const GOV_COLORS = {
@@ -175,6 +170,21 @@ function hexToRgba(hex, alpha) {
     return `rgba(${r},${g},${b},${alpha})`;
   }
   return hex;
+}
+
+function traceRoundRect(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
 }
 
 function parseGovMode(gov) {
@@ -510,7 +520,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       const planets = (sys.planet_ids || []).map((pid) => data.planetsMap.get(pid)).filter(Boolean);
       const govModes = getSystemGovModes(sys);
       const sysFleets = data.fleets.filter((f) => f.system_id === sys.id);
-      const resList = Array.isArray(sys.resource_summary) ? sys.resource_summary : [];
+      const resList = sortResourcesForDisplay(sys.resource_summary);
 
       const tags = [];
       if (sys.uncolonized_habitable_count > 0) {
@@ -522,8 +532,8 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
 
       const resHtml = resList.length
         ? `<div class="v2-row" style="margin-top:5px;gap:4px">${resList.map((r) => {
-            const st = RESOURCE_CHIP_STYLE[r.resource_id] || { abbr: resLabel(r.resource_id).slice(0, 1), color: '#cbd5e1' };
-            return `<span class="v2-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.55)};color:${st.color}">${escapeHtml(resLabel(r.resource_id))} ${Math.round(Number(r.total_capacity || 0))}/月</span>`;
+            const st = getResourceSpec(r.resource_id);
+            return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${hexToRgba(st.color, 0.58)};color:${st.textColor}">${resourceIconSvg(r.resource_id, 12)}<span>${escapeHtml(resLabel(r.resource_id))} ${Math.round(Number(r.total_capacity || 0))}/月</span></span>`;
           }).join('')}</div>`
         : '';
 
@@ -1276,8 +1286,8 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         const [sx, sy] = worldToScreen(sys.x, sys.y);
         const vis = STAR_VISUALS[sys.star_class] || STAR_VISUALS.G;
         const r = Math.max(5.0, Math.min(12.0, vis.r * Math.sqrt(cam.scale * 11)));
-        const halfW = isExplored(sys) && showResources ? 58 : 38;
-        const botH = isExplored(sys) && showResources ? 34 : 18;
+        const halfW = isExplored(sys) && showResources ? 68 : 38;
+        const botH = isExplored(sys) && showResources ? 38 : 18;
         bannerObstacles.push({ x1: sx - halfW, y1: sy - r - 4, x2: sx + halfW, y2: sy + r + botH });
       }
 
@@ -1354,14 +1364,16 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       const isSensor = sys.visibility === 'sensor';
       const name = isSensor ? (sys.owner_polity ? sys.name : '待勘探') : (sys.name || sys.id);
 
-      // Build compact resource chip descriptors from Rust `sys.resource_summary` (ZERO JS calculation!)
+      // Build compact icon+number resource chip descriptors from Rust `sys.resource_summary` (ZERO JS calculation!)
       const resChips = [];
       if (showResources && isExplored(sys) && Array.isArray(sys.resource_summary)) {
-        for (const rm of sys.resource_summary.slice(0, 3)) {
-          const st = RESOURCE_CHIP_STYLE[rm.resource_id] || { abbr: resLabel(rm.resource_id).slice(0, 1), color: '#cbd5e1' };
+        for (const rm of sortResourcesForDisplay(sys.resource_summary).slice(0, 4)) {
+          const st = getResourceSpec(rm.resource_id);
           resChips.push({
-            text: `${st.abbr}${Math.round(Number(rm.total_capacity || 0))}`,
+            resourceId: rm.resource_id,
+            valueText: String(Math.round(Number(rm.total_capacity || 0))),
             color: st.color,
+            textColor: st.textColor,
             rich: Number(rm.max_richness_bp || 10000) >= 12000,
           });
         }
@@ -1385,21 +1397,28 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       const nameW = ctx.measureText(name).width;
       const lineH = 13;
 
-      // Measure resource strip width
-      ctx.font = '700 9.5px ui-monospace, monospace';
+      // Measure resource icon+value strip width
+      const chipIconSize = 10.5;
+      const chipH = 14.5;
+      const chipGap = 3;
+      const chipPadL = 3.5;
+      const chipIconGap = 2.5;
+      const chipPadR = 4;
+      ctx.font = '700 9.8px ui-monospace, monospace';
       let resStripW = 0;
       const chipWidths = [];
       if (resChips.length > 0) {
         for (const ch of resChips) {
-          const w = ctx.measureText(ch.text).width + 6;
+          const numW = ctx.measureText(ch.valueText).width;
+          const w = chipPadL + chipIconSize + chipIconGap + numW + chipPadR;
           chipWidths.push(w);
-          resStripW += w + 3;
+          resStripW += w + chipGap;
         }
-        resStripW -= 3;
+        resStripW -= chipGap;
       }
 
       const hasResRow = resChips.length > 0 && (overlay === 'polity' || overlay === 'war' || isFocus);
-      const badgeH = (subBadge ? 13 : 0) + (hasResRow ? 14 : 0);
+      const badgeH = (subBadge ? 13 : 0) + (hasResRow ? chipH + 2 : 0);
       const totalW = Math.max(nameW + 6, subBadge ? 56 : 0, hasResRow ? resStripW + 4 : 0);
       const totalH = lineH + badgeH;
 
@@ -1445,21 +1464,30 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
       }
 
       if (drawResRow && resChips.length > 0) {
-        ctx.font = '700 9.2px ui-monospace, monospace';
+        ctx.font = '700 9.8px ui-monospace, monospace';
         let rx = sx - resStripW / 2;
         for (let i = 0; i < resChips.length; i++) {
           const ch = resChips[i];
           const cw = chipWidths[i];
-          ctx.fillStyle = 'rgba(7, 8, 16, 0.88)';
-          ctx.fillRect(rx, cursorY, cw, 12.5);
-          ctx.strokeStyle = hexToRgba(ch.color, ch.rich ? 0.9 : 0.55);
-          ctx.lineWidth = ch.rich ? 1.1 : 0.75;
-          ctx.strokeRect(rx + 0.4, cursorY + 0.4, cw - 0.8, 11.7);
-          ctx.fillStyle = ch.color;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          ctx.fillText(ch.text, rx + cw / 2, cursorY + 1.5);
-          rx += cw + 3;
+          traceRoundRect(ctx, rx, cursorY, cw, chipH, 3.5);
+          ctx.fillStyle = 'rgba(7, 9, 18, 0.88)';
+          ctx.fill();
+          if (ch.rich) {
+            ctx.fillStyle = hexToRgba(ch.color, 0.14);
+            ctx.fill();
+          }
+          traceRoundRect(ctx, rx + 0.4, cursorY + 0.4, cw - 0.8, chipH - 0.8, 3.2);
+          ctx.strokeStyle = hexToRgba(ch.color, ch.rich ? 0.88 : 0.48);
+          ctx.lineWidth = ch.rich ? 1.1 : 0.8;
+          ctx.stroke();
+
+          drawResourceIcon(ctx, ch.resourceId, rx + chipPadL, cursorY + (chipH - chipIconSize) / 2, chipIconSize);
+
+          ctx.fillStyle = ch.textColor;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(ch.valueText, rx + chipPadL + chipIconSize + chipIconGap, cursorY + chipH / 2 + 0.5);
+          rx += cw + chipGap;
         }
       }
     }
