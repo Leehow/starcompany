@@ -2654,6 +2654,7 @@ mod tests {
             "NPC外购护卫舰".into(),
             RfqSpec {
                 deadline_day: 200,
+                price_cap_per_ship: Milli::from_int(40_000),
                 ..spec
             },
         )
@@ -2663,6 +2664,7 @@ mod tests {
         // Repeat as an AI polity with its own integrated yard.
         w.player_polity_id = "observer".into();
         award_rfq(&mut w, "empire_0", &npc_cid, false).unwrap();
+        w.player_polity_id = "empire_0".into(); // Observe the delivery notifications.
         w.clock.day = 160;
         let logs = settle_npc_procurement_deliveries(&mut w).unwrap();
         assert_eq!(logs.len(), 2);
