@@ -8,10 +8,12 @@
  *   This module is a pure declarative imperial presentation layer & command dispatcher.
  *
  * Exports:
- *   createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole })
+ *   createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpenPlanetView })
  *     -> { render(view, clock), setTab(tabId), getActiveTab(), destroy() }
  */
 
+import { createInlinePlanetPanel } from './planet_view.js';
+import { houseCrestSvg } from '../assets/planet/planet_model.js';
 import { createGalaxyV2Map } from './galaxy_v2_map.js';
 import { createLordTutorialOverlay } from './lord_tutorial.js';
 import { morphHtml, resetMorphCache } from './dom_morph.js';
@@ -164,32 +166,7 @@ function lordDockIconSvg(kind) {
 
 /** Custom inline SVG heraldic crest per Noble House */
 function heraldicShieldSvg(house, size = 40) {
-  const color = house?.crest_color || '#7c3aed';
-  const seed = String(house?.id || house?.name || 'house');
-  let h = 0;
-  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
-  const motif = h % 4;
-  let charge = '';
-  if (motif === 0) {
-    charge = '<path d="M24 14 L27 20 L37 18 L31 27 L35 34 L24 30 L13 34 L17 27 L11 18 L21 20 Z" fill="#f6dc9b" stroke="#2c1905" stroke-width="0.9"/>';
-  } else if (motif === 1) {
-    charge = '<path d="M17 16 h4 v4 h6 v-4 h4 v9 l-2 2 v10 h-10 v-10 l-2-2 Z" fill="#f6dc9b" stroke="#2c1905" stroke-width="0.9"/><circle cx="24" cy="28" r="2.3" fill="#2c1905"/>';
-  } else if (motif === 2) {
-    charge = '<polygon points="24,13 27,21 35,21 29,26 31,34 24,29 17,34 19,26 13,21 21,21" fill="#f6dc9b" stroke="#2c1905" stroke-width="0.9"/>';
-  } else {
-    charge = '<path d="M15 15 L33 35 M33 15 L15 35" stroke="#f6dc9b" stroke-width="3" stroke-linecap="round"/><polygon points="24,15 31,25 24,35 17,25" fill="rgba(246,220,155,0.28)" stroke="#f6dc9b" stroke-width="1.4"/>';
-  }
-  return `<svg class="v2-heraldry-shield" style="width:${size}px;height:${Math.round(size * 1.12)}px" viewBox="0 0 48 54" aria-hidden="true">
-    <defs>
-      <linearGradient id="hs_${h % 9973}_${size}" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="${escapeHtml(color)}" stop-opacity="0.95"/>
-        <stop offset="100%" stop-color="#140c1f" stop-opacity="0.98"/>
-      </linearGradient>
-    </defs>
-    <path d="M6 6 H42 V27 C42 39 33 47 24 51 C15 47 6 39 6 27 Z" fill="url(#hs_${h % 9973}_${size})" stroke="#d4a84f" stroke-width="2.4"/>
-    <path d="M10 10 H38 V26 C38 36 31 43 24 46.5 C17 43 10 36 10 26 Z" fill="none" stroke="rgba(246,220,155,0.42)" stroke-width="1"/>
-    ${charge}
-  </svg>`;
+  return houseCrestSvg(house?.id || house?.name || 'house', { size, className: 'v2-heraldry-shield' });
 }
 
 /**
@@ -499,9 +476,11 @@ function normalizeLordView(view) {
   };
 }
 
-export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {}) {
+export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpenPlanetView } = {}) {
   let activeTab = 'map';
   let selectedSystemId = null;
+  let drawerPlanetId = null;
+  let inlinePlanetPanel = null;
   let selectedPlanetId = null;
   let tariffCategoryFilter = 'all';
   let pricesCategoryFilter = 'all';
@@ -644,7 +623,65 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     `).join(''));
   }
 
+  function showPlanetSlot(open) {
+    const layout = stageEl.querySelector('.v2-map-layout');
+    if (!layout) return;
+    layout.classList.toggle('is-planet-open', open);
+    layout.querySelector('[data-lord-map-system-panel]').hidden = open;
+    layout.querySelector('[data-lord-map-planet-panel]').hidden = !open;
+  }
+
+  function closeMapPlanet() {
+    inlinePlanetPanel?.close();
+    inlinePlanetPanel = null;
+    drawerPlanetId = null;
+    showPlanetSlot(false);
+  }
+
+  function inspectPlanet(pid) {
+    selectedPlanetId = pid;
+    activeTab = 'planets';
+    renderCurrentTab(true);
+  }
+
+  function mapPlanets(ctx, sys) {
+    const rank = p => {
+      if (p.id === ctx.myPolity?.capital_planet_id) return 0;
+      if (!p.habitable) return 5;
+      return { operational: 1, colony: 2, claimed: 3 }[parseStage(p.stage).kind] ?? 4;
+    };
+    return (sys?.planet_ids || []).map(pid => ctx.planetsMap.get(pid)).filter(Boolean)
+      .sort((a, b) => rank(a) - rank(b));
+  }
+
+  function openMapPlanet(pid) {
+    const host = stageEl.querySelector('[data-lord-map-planet-panel]');
+    if (!host || !lastView || inlinePlanetPanel) return;
+    const ctx = normalizeLordView(lastView);
+    const planets = mapPlanets(ctx, ctx.systemsMap.get(selectedSystemId));
+    if (!planets.some(p => p.id === pid)) return;
+    drawerPlanetId = pid;
+    showPlanetSlot(true);
+    inlinePlanetPanel = createInlinePlanetPanel(host, {
+      onClose() {
+        closeMapPlanet();
+        renderMapDrawer(normalizeLordView(lastView));
+      },
+      onExpandModal: onOpenPlanetView,
+      onInspectTaxes: inspectPlanet,
+      onColonize: planetId => sendCmd?.({ type: 'colonize_planet', planet_id: planetId }),
+    });
+    inlinePlanetPanel.setPlanet(lastView, pid, planets);
+    if (!inlinePlanetPanel.isOpen()) return closeMapPlanet();
+    if (window.matchMedia('(max-width: 1120px)').matches) {
+      const hud = rootEl.parentElement?.querySelector('[data-v2-hud]');
+      host.style.scrollMarginTop = `${(hud?.offsetHeight ?? 0) + 8}px`;
+      host.scrollIntoView({ block: 'start' });
+    }
+  }
+
   function destroyMap() {
+    if (inlinePlanetPanel) closeMapPlanet();
     if (mapCtrl) {
       mapCtrl.destroy();
       mapCtrl = null;
@@ -679,7 +716,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
             <canvas class="v2-map-canvas" data-lord-map-canvas></canvas>
             <div class="v2-map-legend" data-lord-map-legend></div>
           </div>
-          <aside class="v2-map-drawer" data-lord-map-drawer></aside>
+          <aside class="v2-map-drawer" data-lord-map-drawer>
+            <div data-lord-map-system-panel></div>
+            <div data-lord-map-planet-panel hidden></div>
+          </aside>
         </div>
       `;
       const canvas = stageEl.querySelector('[data-lord-map-canvas]');
@@ -730,9 +770,22 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
   }
 
   function renderMapDrawer(ctx) {
-    const drawerEl = stageEl.querySelector('[data-lord-map-drawer]');
+    const drawerEl = stageEl.querySelector('[data-lord-map-system-panel]');
     if (!drawerEl) return;
     const sys = selectedSystemId ? ctx.systemsMap.get(selectedSystemId) : null;
+    if (drawerEl.dataset.systemId !== (selectedSystemId ?? '')) {
+      drawerEl.dataset.systemId = selectedSystemId ?? '';
+      closeMapPlanet();
+      drawerEl.scrollTop = 0;
+    }
+    if (drawerPlanetId != null) {
+      drawerPlanetId = inlinePlanetPanel.getPlanetId();
+      if (sys?.planet_ids?.includes(drawerPlanetId)) {
+        inlinePlanetPanel.update(ctx.raw);
+        if (inlinePlanetPanel.isOpen()) return;
+      }
+      closeMapPlanet();
+    }
     if (!sys || sys.visibility === 'unexplored') {
       morphHtml(drawerEl, `<div class="v2-card"><div class="v2-card-title">御前星图档案 · 深空迷雾</div><div class="v2-empty">点击左侧星图中已探明的星系，或点击母星旁带「?」的边缘星系发射深空勘探探测器，逐步揭开星海迷雾！</div></div>`);
       return;
@@ -744,7 +797,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     const isNeutral = !sys.owner_polity;
     const hop = sys.capital_hops;
     const effPct = sys.direct_rule_eff_bp != null ? Math.round(sys.direct_rule_eff_bp / 100) : null;
-    const planets = (sys.planet_ids || []).map((pid) => ctx.planetsMap.get(pid)).filter(Boolean);
+    const planets = mapPlanets(ctx, sys);
     const sysFleets = ctx.myFleets.filter((f) => f.system_id === sys.id);
     const foreignPolity = !isMine && sys.owner_polity ? owner : null;
     const dipState = foreignPolity
@@ -825,23 +878,28 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
           const govInfo = govRec ? parseGov(govRec) : (p.governance_mode && p.governance_mode !== 'none' ? parseGov(p.governance_mode) : null);
           const deps = (p.deposit_ids || []).map((did) => ctx.depositsMap.get(did)).filter(Boolean);
           const canColonize = isMine && p.habitable && stg.kind === 'claimed';
+          const capital = p.id === ctx.myPolity?.capital_planet_id;
           return `
-            <div style="padding:10px;border-radius:8px;background:rgba(11,9,16,0.58);border:1px solid rgba(212,168,79,0.24);margin-bottom:9px">
+            <div class="v2-map-planet-card ${capital ? 'is-capital' : ''}" data-open-map-planet="${escapeHtml(p.id)}">
               <div class="v2-planet-row-head">
                 ${planetOrbSvg(p.planet_class, p.id, 38)}
                 <div style="flex:1;min-width:0">
-                  <div class="v2-between">
-                    <strong>${escapeHtml(p.name || p.id)}</strong>
-                    <span class="v2-pill ${stg.kind === 'operational' ? 'v2-pill-good' : stg.kind === 'colony' ? 'v2-pill-warn' : 'v2-pill-gold'}">${stg.label}</span>
+                  <strong>${escapeHtml(p.name || p.id)}</strong>
+                  <div class="v2-row v2-map-planet-badges">
+                    ${capital ? '<span class="v2-pill v2-pill-gold">👑 首都</span>' : ''}
+                    ${p.habitable ? '<span class="v2-pill v2-pill-good">🌍 宜居</span>' : '<span class="v2-pill v2-muted">🪨 非宜居</span>'}
+                    <span class="v2-pill ${stg.kind === 'colony' ? 'v2-pill-warn' : ''}">${escapeHtml(stg.label)}</span>
                   </div>
                   <div class="v2-row v2-muted" style="font-size:11.5px;margin-top:3px">
                     <span>${escapeHtml(planetClassLabel(p.planet_class))}</span>
-                    <span>· ${p.habitable ? '宜居' : '非宜居'}</span>
                     <span>· 人口 <b class="v2-mono" style="color:var(--v2-ink)">${fmt(num(p.population) * 10)}</b></span>
                     ${govInfo ? `<span>· ${escapeHtml(govInfo.label)}</span>` : ''}
                   </div>
                 </div>
               </div>
+              <button type="button" class="v2-btn v2-btn-sm v2-map-planet-open" data-map-planet-action>
+                ${capital ? '👑 展开首都与家族分区' : '🪐 检视星球'}
+              </button>
               ${stg.kind === 'operational' ? `
                 <div class="v2-row" style="font-size:11px;margin-top:7px;flex-wrap:wrap">
                   <span class="v2-pill v2-pill-gold">税基 ${fmt(num(p.economy?.city_consumption_tax) + num(p.economy?.corporate_tax_total), 1)}/月</span>
@@ -2412,6 +2470,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
     if (destroyed) return;
     const view = lastView || getView?.();
     if (!view) {
+      destroyMap();
       stageEl.innerHTML = `<div class="v2-card"><div class="v2-empty">正在等待帝国权威世界快照...</div></div>`;
       return;
     }
@@ -2530,6 +2589,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
 
   stageEl.addEventListener('click', (ev) => {
     const btn = ev.target.closest('button');
+    const card = ev.target.closest('[data-open-map-planet]');
+    if (card && (!btn || btn.hasAttribute('data-map-planet-action'))) {
+      return openMapPlanet(card.dataset.openMapPlanet);
+    }
     if (!btn) return;
 
     if (btn.dataset.toggleHelp) {
@@ -2544,13 +2607,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
       renderCurrentTab(true);
       return;
     }
-    if (btn.dataset.inspectPlanet) {
-      selectedPlanetId = btn.dataset.inspectPlanet;
-      if (activeTab === 'map') destroyMap();
-      activeTab = 'planets';
-      renderCurrentTab(true);
-      return;
-    }
+    if (btn.dataset.inspectPlanet) return inspectPlanet(btn.dataset.inspectPlanet);
     if (btn.dataset.jumpEnfeoff) {
       selectedPlanetId = btn.dataset.jumpEnfeoff;
       openGovFormPlanet.add(btn.dataset.jumpEnfeoff);

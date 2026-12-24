@@ -1,5 +1,6 @@
 import * as THREE from './vendor/three/three.module.min.js';
 import { biomeGroupForClass, seededPrng } from './planet_model.js';
+import { drawHeraldryToCanvas } from './planet_heraldry.js';
 
 const TAU = 2 * Math.PI;
 const WIDTH = 1024;
@@ -262,6 +263,42 @@ function seedVector({ seedLat, seedLon }) {
   return new THREE.Vector3(-Math.cos(phi) * r, Math.sin(seedLat), Math.sin(phi) * r);
 }
 
+function nearestSeed(point, seeds) {
+  let best = -2, index = -1;
+  for (let i = 0; i < seeds.length; i++) {
+    const dot = point.dot(seeds[i]);
+    if (dot > best) { best = dot; index = i; }
+  }
+  return index;
+}
+
+// Equal-area Fibonacci samples avoid over-weighting polar texels. All cells,
+// including neutral ones, compete for samples in the same frame as picking.
+function districtCentroids(seeds) {
+  if (seeds.length < 2) return seeds.map(seed => seed.clone());
+  const sums = seeds.map(() => new THREE.Vector3());
+  const point = new THREE.Vector3();
+  const samples = 2048, goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < samples; i++) {
+    const y = 1 - (2 * i + 1) / samples;
+    const r = Math.sqrt(1 - y * y), phi = i * goldenAngle;
+    point.set(r * Math.cos(phi), y, r * Math.sin(phi));
+    sums[nearestSeed(point, seeds)].add(point);
+  }
+  return sums.map((sum, i) => sum.lengthSq() ? sum.normalize() : seeds[i].clone());
+}
+
+// A camera-facing quad cuts into the sphere at oblique angles. Preserve the
+// projected anchor and size, but depth-test the whole badge just in front of
+// the globe. Hemisphere visibility is handled in planet-local space below.
+function crestDepth(shader) {
+  shader.vertexShader = shader.vertexShader.replace('#include <logdepthbuf_vertex>', `
+    vec4 front = projectionMatrix * vec4(0., 0., 1.05 - length(cameraPosition), 1.);
+    gl_Position.z = front.z / front.w * gl_Position.w;
+    #include <logdepthbuf_vertex>
+  `);
+}
+
 // First plane: exact nearest seed at every texel center. Keep the two runners-up
 // alongside it so the shader can resolve the bisectors at sub-texel precision,
 // including triple junctions. Selection and color changes never touch this map.
@@ -431,6 +468,10 @@ export function createPlanetGlobe(containerEl, options = {}) {
   let isRunning = false, isDisposed = false, rafCount = 0;
   const instanceId = nextInstance;
   const scene = new THREE.Scene();
+  const crestGroup = new THREE.Group();
+  const crestTextures = new Map();
+  const cameraUnit = new THREE.Vector3();
+  let centroids = [];
   const camera = new THREE.PerspectiveCamera(48, 1, 0.05, 50);
   const orbit = { ...HOME };
   const ray = new THREE.Raycaster();
@@ -442,6 +483,65 @@ export function createPlanetGlobe(containerEl, options = {}) {
   function listen(target, type, handler, settings) {
     target.addEventListener(type, handler, settings);
     listeners.push(() => target.removeEventListener(type, handler, settings));
+  }
+
+  function clearCrests() {
+    for (const sprite of crestGroup.children) sprite.material.dispose();
+    crestGroup.clear();
+    for (const texture of crestTextures.values()) texture.dispose();
+    crestTextures.clear();
+  }
+
+  function crestTexture(houseId, selected, hovered) {
+    const key = `${houseId}|${selected ? 1 : 0}|${hovered ? 1 : 0}`;
+    let texture = crestTextures.get(key);
+    if (!texture) {
+      const art = document.createElement('canvas');
+      art.width = 224;
+      art.height = 260;
+      const ctx = art.getContext('2d', { willReadFrequently: true });
+      drawHeraldryToCanvas(ctx, houseId, art.width, art.height, { selected, hovered });
+      texture = new THREE.CanvasTexture(art);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      crestTextures.set(key, texture);
+    }
+    return texture;
+  }
+
+  function setCrests(districts) {
+    clearCrests();
+    districts.forEach(({ kind, houseId, id }, i) => {
+      if (kind !== 'noble' || !houseId) return;
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        transparent: true, depthTest: true, depthWrite: false, toneMapped: false,
+      }));
+      sprite.material.onBeforeCompile = crestDepth;
+      sprite.userData = { districtId: id, houseId, centroidUnit: centroids[i] };
+      sprite.position.copy(centroids[i]).multiplyScalar(1.045);
+      sprite.renderOrder = 12;
+      crestGroup.add(sprite);
+    });
+  }
+
+  function updateCrests() {
+    if (!crestGroup.children.length) return;
+    planetMesh.worldToLocal(cameraUnit.copy(camera.position)).normalize();
+    const baseScale = clamp(0.22 * orbit.distance / HOME.distance, 0.14, 0.32);
+    for (const sprite of crestGroup.children) {
+      const { districtId, houseId, centroidUnit } = sprite.userData;
+      const facing = centroidUnit.dot(cameraUnit);
+      sprite.material.opacity = smooth(0.08, 0.30, facing);
+      sprite.visible = sprite.material.opacity > 0;
+      const selected = districtId === selectedId;
+      const hovered = !selected && districtId === hoveredId;
+      if (sprite.userData.selected !== selected || sprite.userData.hovered !== hovered) {
+        sprite.material.map = crestTexture(houseId, selected, hovered);
+        sprite.userData.selected = selected;
+        sprite.userData.hovered = hovered;
+      }
+      const scale = baseScale * (selected ? 1.24 : hovered ? 1.14 : 1);
+      sprite.scale.set(scale, scale * 260 / 224, 1);
+    }
   }
 
   function dispose() {
@@ -456,6 +556,8 @@ export function createPlanetGlobe(containerEl, options = {}) {
       if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
     }
     pointers.clear();
+    clearCrests();
+    centroids = [];
     ids = [];
     seeds = [];
     const resources = new Set(maps);
@@ -491,7 +593,10 @@ export function createPlanetGlobe(containerEl, options = {}) {
       frame = null;
       if (!isRunning) return;
       rafCount++;
-      try { renderer.render(scene, camera); } catch (error) { fail(error); }
+      try {
+        updateCrests();
+        renderer.render(scene, camera);
+      } catch (error) { fail(error); }
     });
   }
 
@@ -569,6 +674,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     if (!showOverlay || !Array.isArray(districts) || !districts.length) {
       if (!overlayMesh.visible) return;
       overlayMesh.visible = false;
+      clearCrests();
       ids = [];
       seeds = [];
       selectedId = null;
@@ -578,7 +684,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
       return;
     }
     const signature = JSON.stringify(districts.map(d => [d.seedLat, d.seedLon]));
-    const styles = JSON.stringify(districts.map(d => [d.id, d.color, d.pattern]));
+    const styles = JSON.stringify(districts.map(d => [d.id, d.color, d.pattern, d.kind, d.houseId]));
     if (overlayMesh.visible && geometryKey === signature && styleKey === styles) {
       setSelection(selection);
       return;
@@ -588,6 +694,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     seeds = districts.map(seedVector);
     if (signature !== geometryKey) {
       const cells = ownershipMap(seeds);
+      centroids = districtCentroids(seeds);
       uniforms.cells.value?.dispose();
       uniforms.cells.value = cells;
       geometryKey = signature;
@@ -609,6 +716,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
       data[offset + 3] = pattern === 'hatch' ? 1 : pattern === 'dots' ? 2 : 0;
     });
     uniforms.districts.value.needsUpdate = true;
+    setCrests(districts);
     overlayMesh.visible = true;
     selectedId = selection;
     uniforms.selected.value = ids.indexOf(selection);
@@ -624,15 +732,20 @@ export function createPlanetGlobe(containerEl, options = {}) {
     ndc.set(2 * (clientX - rect.left) / rect.width - 1, 1 - 2 * (clientY - rect.top) / rect.height);
     if (Math.abs(ndc.x) > 1 || Math.abs(ndc.y) > 1) return null;
     ray.setFromCamera(ndc, camera);
+    // A wheel or release event can arrive before the pending frame. Raycast
+    // the current pose, ignoring invisible sprites and transparent corners.
+    updateCrests();
+    crestGroup.updateMatrixWorld();
+    for (const { object, uv } of ray.intersectObjects(crestGroup.children, false)) {
+      if (!object.visible) continue;
+      const art = object.material.map.image;
+      const alpha = art.getContext('2d').getImageData(uv.x * art.width, (1 - uv.y) * art.height, 1, 1).data[3];
+      if (alpha > 210) return object.userData.districtId;
+    }
     const hit = ray.intersectObject(planetMesh, false)[0];
     if (!hit) return null;
     const local = planetMesh.worldToLocal(hit.point.clone()).normalize();
-    let best = -2, id = null;
-    for (let i = 0; i < seeds.length; i++) {
-      const d = local.dot(seeds[i]);
-      if (d > best) { best = d; id = ids[i]; }
-    }
-    return id;
+    return ids[nearestSeed(local, seeds)];
   }
 
   function zoom(factor) {
@@ -712,7 +825,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     overlayMesh = new THREE.Mesh(sphere, districtMaterial());
     overlayMesh.visible = false;
     overlayMesh.renderOrder = 1;
-    planetMesh.add(overlayMesh);
+    planetMesh.add(overlayMesh, crestGroup);
     atmosphere = new THREE.Mesh(sphere, atmosphereMaterial(sun));
     atmosphere.scale.setScalar(1.055);
     atmosphere.renderOrder = 2;
@@ -753,6 +866,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     getCameraState: () => ({ ...orbit }),
     getStats: () => ({
       instanceId, mode: 'webgl', isRunning, isDisposed, rafCount,
+      crestCount: crestGroup.children.length,
       rendererGeometries: renderer?.info.memory.geometries ?? 0,
       rendererTextures: renderer?.info.memory.textures ?? 0,
     }),

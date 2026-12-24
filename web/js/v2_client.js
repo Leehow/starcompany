@@ -482,6 +482,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       getView: () => currentView,
       getRoomAuth: () => ({ roomId, token }),
       onOpenOtherRole: () => openOtherRoleTab(roomId, role),
+      onOpenPlanetView: (planetId, opts) => planetView.open(currentView, planetId, opts),
     };
     roleUi = role === 'lord' ? createLordUi(roleMount, commonDeps) : createCorpV2Ui(roleMount, commonDeps);
 

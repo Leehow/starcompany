@@ -14,6 +14,7 @@ import {
   fmtPopPersons,
   fmtPopUnits,
   fmtBp,
+  generateHouseHeraldry,
   houseCrestColor,
   houseCrestSvg,
   DEMO_SCENARIOS,
@@ -21,6 +22,11 @@ import {
   getCapitalDistricts,
   resolveDistrictDetail,
 } from '../../web/assets/planet/planet_model.js';
+
+import {
+  SHIELD_SHAPES, FIELD_DIVISIONS, HERALDIC_CHARGES, HERALDIC_LAYOUTS,
+  drawHeraldryToCanvas,
+} from '../../web/assets/planet/planet_heraldry.js';
 
 function makeMockView({
   seat = { kind: 'lord', polity_id: 'empire_0' },
@@ -375,11 +381,98 @@ test('deterministic FNV-1a hashSeed, Mulberry32 seededPrng, and house heraldry',
   assert.equal(svg, houseCrestSvg('estate_empire_0_0'));
 });
 
+test('modular heraldry catalogs are frozen and reachable from deterministic house specs', () => {
+  const catalogs = [SHIELD_SHAPES, FIELD_DIVISIONS, HERALDIC_CHARGES, HERALDIC_LAYOUTS];
+  for (const list of catalogs) {
+    assert.ok(Object.isFrozen(list));
+    assert.ok(list.every(Object.isFrozen));
+  }
+  assert.equal(typeof drawHeraldryToCanvas, 'function');
+  assert.deepEqual(SHIELD_SHAPES.map(s => s.id), ['heater', 'gothic', 'baroque', 'pavise', 'roundel', 'lozenge']);
+  assert.deepEqual(FIELD_DIVISIONS, ['solid', 'per_pale', 'per_fess', 'quarterly', 'per_bend', 'chevron', 'cross', 'saltire', 'chief']);
+  assert.deepEqual(HERALDIC_CHARGES.map(c => c.id), [
+    'aquila', 'crown', 'lion', 'sunburst', 'swords', 'tower', 'fleur', 'astrolabe', 'crescent_star', 'key', 'anchor', 'antlers',
+  ]);
+  assert.deepEqual(HERALDIC_LAYOUTS, ['single_grand', 'chief_trio', 'two_over_one', 'quarterly_paired', 'flanked_supporters']);
+  for (const list of [SHIELD_SHAPES, HERALDIC_CHARGES]) {
+    assert.equal(new Set(list.map(s => s.path)).size, list.length);
+    for (const item of list) assert.match(item.path, /^M[MLHVQCAZ\d ,.\-]+Z$/i);
+  }
+  for (const s of SHIELD_SHAPES) assert.notEqual(s.path, s.innerPath);
+
+  const ids = ['estate_empire_0_0', 'estate_empire_0_1', 'demo_house_rising', 'house_1', 'house_2', 'house_3'];
+  const examples = ids.map(id => generateHouseHeraldry(id));
+  for (const key of ['shield', 'division', 'primaryColor', 'primaryCharge']) {
+    assert.equal(new Set(examples.map(s => s[key])).size, ids.length, key);
+  }
+  assert.equal(new Set(ids.map(houseCrestColor)).size, ids.length);
+  const specs = Array.from({ length: 512 }, (_, i) => generateHouseHeraldry('estate_' + i));
+  for (const [i, key] of ['shield', 'division', 'primaryCharge', 'layout'].entries()) {
+    assert.deepEqual(new Set(specs.map(s => s[key])), new Set(catalogs[i].map(item => item.id ?? item)));
+  }
+  assert.deepEqual(new Set(specs.map(s => s.ornament)), new Set(['bordure', 'rivets', 'laurel', 'none']));
+  const luminance = hex => {
+    const [r, g, b] = hex.slice(1).match(/../g).map(pair => {
+      const c = parseInt(pair, 16) / 255;
+      return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
+    });
+    return .2126 * r + .7152 * g + .0722 * b;
+  };
+  for (const s of specs) {
+    assert.ok(Object.isFrozen(s));
+    assert.equal(s.seed, hashSeed(s.id));
+    assert.deepEqual(generateHouseHeraldry(s.id), s);
+    assert.notEqual(s.primaryCharge, s.secondaryCharge);
+    assert.notEqual(s.primaryColor, s.secondaryColor);
+    assert.notEqual(s.chargeColor, s.chargeAccent);
+    for (const metal of [s.chargeColor, s.chargeAccent]) {
+      for (const field of [s.primaryColor, s.secondaryColor]) {
+        assert.ok((luminance(metal) + .05) / (luminance(field) + .05) >= 4, s.id);
+      }
+    }
+  }
+});
+
+test('crest SVG is self-contained, has stable scoped references and uses the assembled paths', () => {
+  const seen = new Set();
+  const counts = { single_grand: 1, chief_trio: 4, two_over_one: 3, quarterly_paired: 4, flanked_supporters: 3 };
+  for (let i = 0; i < 96; i++) {
+    const id = 'house_' + i;
+    const spec = generateHouseHeraldry(id);
+    const svg = houseCrestSvg(id);
+    assert.equal(svg, houseCrestSvg(id));
+    assert.match(svg, /^<svg viewBox="0 0 100 116" .*aria-hidden="true" class="pv-crest".*<\/svg>$/);
+    assert.doesNotMatch(svg, /undefined|NaN|Infinity|<script|<image/);
+    assert.ok(svg.includes(SHIELD_SHAPES.find(s => s.id === spec.shield).innerPath));
+    assert.ok(svg.includes(HERALDIC_CHARGES.find(c => c.id === spec.primaryCharge).path));
+    if (spec.layout !== 'single_grand') {
+      assert.ok(svg.includes(HERALDIC_CHARGES.find(c => c.id === spec.secondaryCharge).path));
+    }
+    assert.ok(svg.split('<g transform=').length - 1 >= counts[spec.layout]);
+    assert.equal(svg.match(/<g /g).length, svg.match(/<\/g>/g).length);
+    const ids = [...svg.matchAll(/ id="([^"]+)"/g)].map(m => m[1]);
+    assert.ok(ids.length >= 3 && svg.includes('<clipPath') && svg.includes('<linearGradient'));
+    for (const name of ids) {
+      assert.ok(!seen.has(name), name);
+      seen.add(name);
+    }
+    assert.deepEqual(new Set([...svg.matchAll(/url\(#([^)]+)\)/g)].map(m => m[1])), new Set(ids));
+  }
+  const sized = houseCrestSvg('house_1', { size: 48, className: 'house "seal"' });
+  assert.match(sized, /class="house &quot;seal&quot;" width="48"/);
+  const legend = houseCrestSvg('house_1', { instanceId: 'legend' });
+  const detail = houseCrestSvg('house_1', { instanceId: 'detail' });
+  assert.equal(legend, houseCrestSvg('house_1', { instanceId: 'legend' }));
+  for (const [, name] of legend.matchAll(/ id="([^"]+)"/g)) assert.ok(!detail.includes(name));
+  assert.doesNotMatch(houseCrestSvg('"><script>'), /<script>/);
+});
+
 test('waiting states return ready: false cleanly', () => {
   for (const bad of [null, undefined, {}, { seat: { kind: 'lord' } }, { seat: 'lord', polities: [] }]) {
     const ctx = extractPlanetContext(bad);
     assert.equal(ctx.ready, false);
     assert.deepEqual(ctx.planets, []);
+    assert.equal(ctx.allPlanetsById.size, 0);
     assert.deepEqual(ctx.nobles, []);
     assert.equal(ctx.noblesById.size, 0);
   }
@@ -401,6 +494,7 @@ test('corp seat guard blocks planet and noble extraction for both object and str
     assert.equal(ctx.myPolity, null);
     assert.equal(ctx.capitalPlanetId, null);
     assert.deepEqual(ctx.planets, []);
+    assert.equal(ctx.allPlanetsById.size, 0);
     assert.deepEqual(ctx.nobles, []);
     assert.equal(ctx.noblesById.size, 0);
   }
@@ -442,6 +536,44 @@ test('extractPlanetContext sorts own planets, supports string lord seat, and res
   assert.equal(col.governance.governor?.name, '沈清远');
 });
 
+test('allPlanetsById indexes charted planets, preserves ownership and normalizes deposits without mutating the projection', () => {
+  const view = makeMockView();
+  const [home, chart] = view.galaxy.systems;
+  home.visibility = 'visible';
+  chart.visibility = 'surveyed';
+  const deposit = { id: 'd1', resource_id: 'ore', richness_bp: 12700, base_capacity: 21.75,
+    remaining_reserve: 12500.125, concession_id: 'c7' };
+  chart.planets[1].deposits = [{ ...deposit, infra_level: 2 }, { ...deposit, id: 'd2', concession_id: null }];
+  const claimed = { owner_polity: 'empire_0', stage: 'claimed', habitable: true };
+  home.planets.push({ ...claimed, id: 'target' }, { ...claimed, id: 'dry', habitable: false });
+  chart.planets.push({ ...claimed, id: 'foreign', owner_polity: 'unknown' });
+  for (const visibility of ['sensor', 'unexplored']) {
+    view.galaxy.systems.push({ visibility, planets: [{ id: visibility }] });
+  }
+  const before = structuredClone(view);
+  const { planets, allPlanetsById: all } = extractPlanetContext(view);
+  assert.deepEqual(view, before);
+  assert.ok(all instanceof Map);
+  assert.deepEqual(new Set(all.keys()), new Set(['pl_1', 'pl_2', 'pl_3', 'pl_99', 'pl_unowned', 'target', 'dry', 'foreign']));
+  assert.deepEqual(planets.map(p => p.id), ['pl_1', 'pl_2', 'pl_3', 'dry', 'target']);
+  for (const p of planets) {
+    assert.equal(p, all.get(p.id));
+    assert.equal(p.isOwned, true);
+    assert.equal(p.ownerPolityName, '苍狼星域帝国');
+  }
+  assert.deepEqual([...all.values()].filter(p => p.canColonize).map(p => p.id), ['target']);
+  assert.equal(all.get('pl_1').systemVisibility, 'visible');
+  assert.equal(all.get('pl_99').systemVisibility, 'surveyed');
+  assert.equal(all.get('pl_99').isOwned, false);
+  assert.equal(all.get('pl_99').ownerPolityId, 'rival_1');
+  assert.equal(all.get('pl_99').ownerPolityName, '红曜联邦');
+  assert.equal(all.get('foreign').ownerPolityName, null);
+  assert.equal(all.get('pl_unowned').ownerPolityId, null);
+  assert.equal(all.get('pl_unowned').ownerPolityName, null);
+  assert.deepEqual(all.get('pl_unowned').deposits, [deposit, { ...deposit, id: 'd2', concession_id: null }]);
+  assert.deepEqual(all.get('pl_99').deposits, []);
+});
+
 test('capital vs non-capital district gating and real empty state when demoMode is false', () => {
   const ctx = extractPlanetContext(makeMockView());
   const [cap, nonCap] = ctx.planets;
@@ -478,7 +610,10 @@ test('capital vs non-capital district gating and real empty state when demoMode 
   assert.equal(capReal.districts.length, 2);
   assert.equal(capReal.districts[0].isDemo, false);
   assert.equal(capReal.districts[0].displayOwner, '苍栎家族');
+  assert.equal(capReal.districts[0].color, houseCrestColor('estate_empire_0_0'));
   assert.equal(capReal.districts[1].houseId, null);
+  const missing = getCapitalDistricts({ planet: { isCapital: true, capital_districts: [{ kind: 'noble' }] } });
+  assert.ok(!missing.districts[0].houseId);
 });
 
 test('all 3 demo scenarios: fixed spherical geometry, shrinking house, variable smallholder, rising house', () => {

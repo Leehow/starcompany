@@ -1,3 +1,4 @@
+import { resLabel } from './lord_art.js';
 import { morphHtml } from './dom_morph.js';
 import {
   DEMO_SCENARIOS, extractPlanetContext, fmtBp, fmtMoney, getCapitalDistricts,
@@ -22,7 +23,9 @@ const closeButton = '<button type="button" data-pv-close aria-label="关闭星�
 const demoBadge = '<span class="pv-badge" data-pv-demo-badge>分区演示</span>';
 const stat = (label, value) => `<div><small>${label}</small><b>${value}</b></div>`;
 const line = (label, value) => `<div class="pv-line"><span>${label}</span><b>${value}</b></div>`;
-const swatch = item => `<i class="pv-swatch ${item.pattern}" style="background-color:${item.color}" aria-hidden="true"></i>`;
+const swatch = (item, instanceId) => item.kind === 'noble'
+  ? houseCrestSvg(item.houseId, { instanceId })
+  : `<i class="pv-swatch ${item.pattern}" style="background-color:${item.color}" aria-hidden="true"></i>`;
 const delta = n => `<span class="${n < 0 ? 'pv-loss' : n > 0 ? 'pv-gain' : ''}">${n > 0 ? '+' : ''}${fmtMoney(n)}</span>`;
 
 function header(planet, planets, in3D) {
@@ -59,7 +62,7 @@ function governance(planet) {
   </section>`;
 }
 
-function districtDetail(detail) {
+function districtDetail(detail, prefix) {
   const { districtId, districtName, house, incomeItems } = detail;
   if (!house) {
     return `<section data-pv-district-detail="${esc(districtId)}">
@@ -72,7 +75,7 @@ function districtDetail(detail) {
   )).join('');
   const history = house.history.map(n => `<span>${delta(n)}</span>`).join('');
   return `<section data-pv-district-detail="${esc(districtId)}">
-    <div class="pv-house">${houseCrestSvg(house.id)}
+    <div class="pv-house">${houseCrestSvg(house.id, { instanceId: prefix + '-detail' })}
       <div><small>${esc(districtName)}${detail.houseIsDemoSample ? ' · 样例家族' : ''}</small>
         <h3>${esc(house.name)}</h3>${esc(house.rank)} · 第 ${house.generation} 代</div></div>
     <div class="pv-stats">
@@ -86,32 +89,31 @@ function districtDetail(detail) {
   </section>`;
 }
 
-function sidebar(planet, overlay, selected, context) {
-  if (!planet.isCapital) return governance(planet);
+function districts(overlay, selected, context, prefix) {
   if (!overlay) {
     return `<section data-pv-empty-districts>
       <h3>暂无地块数据</h3>
       <p>首都尚无地块权属记录。可在本地预览分区变化，演示不会写入存档。</p>
       <button type="button" data-pv-demo-toggle>开启分区演示</button>
-    </section>${governance(planet)}`;
+    </section>`;
   }
 
-  const scenarios = DEMO_SCENARIOS.map(s =>
+  const scenarios = overlay.scenario && DEMO_SCENARIOS.map(s =>
     `<button type="button" data-pv-scenario="${s.id}" aria-pressed="${s.id === overlay.scenario.id}"
       title="${esc(s.label)}">${esc(s.label.split(' · ').at(-1))}</button>`
   ).join('');
   const legend = overlay.legend.map(group =>
     `<button type="button" data-pv-legend-item="${esc(group.key)}" data-pv-legend-kind="${group.kind}"
       data-pv-house-id="${esc(group.houseId)}" aria-pressed="${group.districtIds.includes(selected?.id)}">
-      ${swatch(group)}<span>${esc(group.label)}</span><span class="pv-legend-count">${group.districtCount}</span>
+      ${swatch(group, prefix + '-legend')}<span>${esc(group.label)}</span><span class="pv-legend-count">${group.districtCount}</span>
     </button>`
   ).join('');
-  return `<div class="pv-row pv-demo-head">${demoBadge}
+  const controls = scenarios ? `<div class="pv-row pv-demo-head">${demoBadge}
       <button type="button" data-pv-demo-toggle>退出分区演示</button></div>
     <div class="pv-scenarios" role="group" aria-label="演示格局">${scenarios}</div>
-    <p class="pv-summary">${esc(overlay.scenario.summary)}</p>
-    <div class="pv-legend" role="group" aria-label="分区图例">${legend}</div>
-    ${selected ? districtDetail(resolveDistrictDetail(selected, context)) : '<p>选择星球分区或图例，查看归属与详情。</p>'}`;
+    <p class="pv-summary">${esc(overlay.scenario.summary)}</p>` : '';
+  return `${controls}<div class="pv-legend" role="group" aria-label="分区图例">${legend}</div>
+    ${selected ? districtDetail(resolveDistrictDetail(selected, context), prefix) : '<p>选择星球分区或图例，查看归属与详情。</p>'}`;
 }
 
 // Illustration only. Districts are separate controls, never inferred from the terrain.
@@ -122,9 +124,9 @@ const palettes = {
   default: ['#403955', '#817e9c', '#565570', '#c8bac7', '#c8d6ff'],
 };
 
-function planetSvg(planet, mapSeed) {
+function planetSvg(planet, mapSeed, prefix) {
   const rand = seededPrng(`${mapSeed}:${planet.id}:${planet.planetClass}`);
-  const [deep, sea, land, sand, rim] = palettes[planet.biomeGroup];
+  const [deep, sea, land, sand, rim] = palettes[planet.biomeGroup] ?? palettes.default;
   const scale = planet.biomeGroup === 'ocean' ? 0.33 : 1;
   const continents = Array.from({ length: 18 }, () => {
     const cx = rand() * 320, cy = rand() * 320, size = (12 + rand() * 59) * scale;
@@ -134,7 +136,7 @@ function planetSvg(planet, mapSeed) {
       const r = size * (0.65 + 0.28 * rand() + 0.22 * Math.sin(a * 3 + phase) + 0.16 * Math.cos(a * 7 - phase));
       return `${Math.round(cx + r * Math.cos(a))},${Math.round(cy + 0.72 * r * Math.sin(a))}`;
     });
-    return `<polygon points="${coast.join(' ')}" fill="url(#pv-land)" stroke="${sand}" stroke-width=".6"/>`;
+    return `<polygon points="${coast.join(' ')}" fill="url(#${prefix}-land)" stroke="${sand}" stroke-width=".6"/>`;
   }).join('');
   const bands = Array.from({ length: 54 }, () => {
     const x = Math.round(rand() * 350 - 110), y = Math.round(rand() * 340);
@@ -144,38 +146,94 @@ function planetSvg(planet, mapSeed) {
   }).join('');
   return `<svg class="pv-orb" role="img" aria-label="${esc(planet.name)}" viewBox="-36 -36 392 392">
     <defs>
-      <clipPath id="pv-disc"><circle cx="160" cy="160" r="150"/></clipPath>
-      <radialGradient id="pv-sea" cx=".32" cy=".28" r=".76"><stop stop-color="${sea}"/><stop offset="1" stop-color="${deep}"/></radialGradient>
-      <linearGradient id="pv-land" x2=".35" y2="1"><stop stop-color="${sand}"/><stop offset=".62" stop-color="${land}"/></linearGradient>
-      <radialGradient id="pv-night" cx=".29" cy=".27" r=".74">
+      <clipPath id="${prefix}-disc"><circle cx="160" cy="160" r="150"/></clipPath>
+      <radialGradient id="${prefix}-sea" cx=".32" cy=".28" r=".76"><stop stop-color="${sea}"/><stop offset="1" stop-color="${deep}"/></radialGradient>
+      <linearGradient id="${prefix}-land" x2=".35" y2="1"><stop stop-color="${sand}"/><stop offset=".62" stop-color="${land}"/></linearGradient>
+      <radialGradient id="${prefix}-night" cx=".29" cy=".27" r=".74">
         <stop stop-color="#fff9d8" stop-opacity=".2"/><stop offset=".44" stop-color="#000b1d" stop-opacity=".03"/>
         <stop offset=".81" stop-color="#02091b" stop-opacity=".82"/><stop offset="1" stop-color="#000614" stop-opacity=".98"/>
       </radialGradient>
-      <radialGradient id="pv-air">
+      <radialGradient id="${prefix}-air">
         <stop offset=".71" stop-color="${rim}" stop-opacity="0"/><stop offset=".815" stop-color="${rim}" stop-opacity=".55"/>
         <stop offset=".84" stop-color="${rim}" stop-opacity=".12"/><stop offset="1" stop-color="${rim}" stop-opacity="0"/>
       </radialGradient>
     </defs>
-    <circle cx="160" cy="160" r="150" fill="url(#pv-sea)"/>
-    <g clip-path="url(#pv-disc)"><g transform="rotate(-18 160 160)">${continents}
+    <circle cx="160" cy="160" r="150" fill="url(#${prefix}-sea)"/>
+    <g clip-path="url(#${prefix}-disc)"><g transform="rotate(-18 160 160)">${continents}
       <g fill="#fff" opacity=".28">${bands}</g></g></g>
-    <circle cx="160" cy="160" r="150" fill="url(#pv-night)"/>
-    <circle cx="160" cy="160" r="184" fill="url(#pv-air)"/>
+    <circle cx="160" cy="160" r="150" fill="url(#${prefix}-night)"/>
+    <circle cx="160" cy="160" r="184" fill="url(#${prefix}-air)"/>
   </svg>`;
 }
 
-function fallback(illustration, overlay, selectedId) {
+function fallback(illustration, overlay, selectedId, prefix) {
   const tiles = overlay?.districts.map(d =>
     `<button type="button" data-pv-district-tile="${esc(d.id)}" aria-pressed="${d.id === selectedId}"
-      title="${esc(d.displayOwner)}">${swatch(d)}<span>${esc(d.name)}</span></button>`
+      title="${esc(d.displayOwner)}">${swatch(d, prefix + '-tile-' + d.id)}<span>${esc(d.name)}</span></button>`
   ).join('');
   return `${illustration}
     <small>当前环境未启用 WebGL · 二维概览模式</small>
     ${tiles ? `<div class="pv-tiles">${tiles}</div>` : ''}`;
 }
 
+function planetBadges(p) {
+  return `${p.isCapital ? '<span class="pv-badge">首都</span>' : ''}
+    <span class="pv-pill ${p.habitable ? '' : 'pv-rock'}">${p.habitable ? '宜居' : '非宜居'}</span>`;
+}
+
+function inlineHeader(planet, planets, in3D, options) {
+  return `<div class="pv-row pv-inline-actions">
+      <button type="button" data-pv-inline-back>← 返回星系</button>
+      ${in3D ? '<button type="button" data-pv-reset>复位视角</button>' : ''}
+      ${planet.isOwned && options.onExpandModal ? '<button type="button" data-pv-inline-expand>⤢ 放大</button>' : ''}
+    </div>
+    <div class="pv-switcher" role="group" aria-label="切换同星系行星">
+      ${planets.map(p => `<button type="button" data-pv-inline-switch="${esc(p.id)}" aria-pressed="${p.id === planet.id}">
+        <strong>${esc(p.name)}</strong>${planetBadges(p)}</button>`).join('')}
+    </div>
+    <div class="pv-title"><h2>${esc(planet.name)}</h2>${planetBadges(planet)}</div>
+    <div class="pv-meta"><span>${esc(planet.planetClassLabel)}</span>
+      <span title="${esc(planet.populationUnitsFormatted)}">人口 <b>${planet.populationFormatted}</b></span>
+      <span>${esc(planet.governanceLabel)}</span></div>`;
+}
+
+function inlineDetails(planet, districtHtml, options) {
+  const operational = planet.stage.kind === 'operational';
+  const governed = planet.isOwned && (planet.isCapital || operational || planet.stage.kind === 'colony');
+  const deposits = (planet.deposits ?? []).map(d =>
+    line(`⛏ ${esc(resLabel(d.resource_id))}`, `${fmtMoney(d.base_capacity)} / 月`)
+  ).join('');
+  return `${districtHtml ? `<h3 class="pv-section-title">首都家族分区</h3>${districtHtml}` : ''}
+    ${governed ? governance(planet) : `<section class="pv-governance">
+      <div class="pv-row"><h3>${planet.habitable ? '🌍 宜居星球' : '🪨 非宜居星球'}</h3>
+        <span class="pv-pill">${esc(planet.stage.label)}</span></div>
+      ${line('所在星系', esc(planet.systemName))}
+      ${line('星球归属', esc(planet.ownerPolityName || (planet.ownerPolityId ? '未知政权' : '尚未殖民')))}
+      ${planet.population ? line('人口', planet.populationFormatted) : ''}
+    </section>`}
+    ${planet.isOwned && operational && options.onInspectTaxes
+      ? '<button type="button" class="pv-action" data-pv-inline-taxes>🏛 税政企业 / 地方保护</button>' : ''}
+    ${planet.canColonize && options.onColonize
+      ? '<button type="button" class="pv-action" data-pv-inline-colonize>🏛 派遣殖民团建城</button>' : ''}
+    ${deposits ? `<h4 class="pv-section-title">已探明矿脉</h4>${deposits}` : ''}`;
+}
+
 export function createPlanetView() {
-  let dialog = null, parts = null, globe = null;
+  const { open, update, close } = createPlanetSurface();
+  return { open, update, close };
+}
+
+export function createInlinePlanetPanel(hostEl, options = {}) {
+  const { setPlanet, update, close, isOpen, getPlanetId, getDebug } = createPlanetSurface(hostEl, options);
+  return { setPlanet, update, close, isOpen, getPlanetId, getDebug };
+}
+
+// The two surfaces share rendering and selection logic, but never a camera or a canvas.
+function createPlanetSurface(hostEl = null, options = {}) {
+  const inline = !!hostEl;
+  const prefix = inline ? 'pv-inline' : 'pv';
+  let systemOrder = null;
+  let surface = null, parts = null, globe = null;
   let currentView = null, context = null, planet = null, overlay = null;
   let illustration = null;
   let selectedPlanetId = null, selectedDistrictId = null, hoveredDistrictId = null;
@@ -189,11 +247,12 @@ export function createPlanetView() {
   }
 
   function close() {
-    const d = dialog;
-    dialog = null;
+    const d = surface;
+    surface = null;
     globe?.dispose();
     globe = null;
     currentView = context = planet = parts = selectedPlanetId = illustration = null;
+    systemOrder = null;
     fallbackActive = false;
     clearDemo();
     if (d) {
@@ -215,10 +274,14 @@ export function createPlanetView() {
 
   function drawDetails() {
     drawHud();
-    morphHtml(parts.sidebar, sidebar(planet, overlay, district(selectedDistrictId), context));
+    const districtHtml = planet.isCapital && (!inline || planet.isOwned)
+      ? districts(overlay, district(selectedDistrictId), context, prefix) : '';
+    const content = inline ? inlineDetails(planet, districtHtml, options)
+      : districtHtml + (overlay ? '' : governance(planet));
+    morphHtml(parts.sidebar, content);
     if (fallbackActive) {
-      illustration ??= planetSvg(planet, context.mapSeed);
-      morphHtml(parts.fallback, fallback(illustration, overlay, selectedDistrictId));
+      illustration ??= planetSvg(planet, context.mapSeed, prefix);
+      morphHtml(parts.fallback, fallback(illustration, overlay, selectedDistrictId, prefix));
     }
   }
 
@@ -230,29 +293,29 @@ export function createPlanetView() {
     drawDetails();
     const detail = parts.sidebar.querySelector('[data-pv-district-detail]');
     if (detail && detail.offsetTop > parts.sidebar.scrollTop + parts.sidebar.clientHeight - 120) {
-      parts.sidebar.scrollTop = detail.offsetTop - parts.sidebar.querySelector('.pv-demo-head').offsetHeight;
+      parts.sidebar.scrollTop = detail.offsetTop - (parts.sidebar.querySelector('.pv-demo-head')?.offsetHeight ?? 0);
     }
   }
 
   function initGlobe() {
-    const owner = dialog;
+    const owner = surface;
     const forceFallback = !!window.__STARCOMPANY_FORCE_PLANET_2D ||
       new URLSearchParams(window.location.search).get('planet_fallback') === '1';
     if (!forceFallback && isWebGLAvailable()) {
       globe = createPlanetGlobe(parts.canvas, {
         forceFallback,
         onSelectDistrict(id) {
-          if (dialog === owner && !fallbackActive) selectDistrict(id);
+          if (surface === owner && !fallbackActive) selectDistrict(id);
         },
         onHoverDistrict(id) {
-          if (dialog !== owner || !overlay || fallbackActive || hoveredDistrictId === id) return;
+          if (surface !== owner || !overlay || fallbackActive || hoveredDistrictId === id) return;
           hoveredDistrictId = id;
           drawHud();
         },
         onError() {
           // A renderer can report failure synchronously during construction or a texture update.
           queueMicrotask(() => {
-            if (dialog !== owner || fallbackActive) return;
+            if (surface !== owner || fallbackActive) return;
             fallbackActive = true;
             globe?.dispose();
             globe = null;
@@ -265,15 +328,21 @@ export function createPlanetView() {
     fallbackActive = !globe;
   }
 
-  function update(view) {
-    if (!dialog?.open) return;
+  function isOpen() {
+    return inline ? !!surface : !!surface?.open;
+  }
+
+  function update(view, startDemo = false) {
+    if (!isOpen()) return;
     if (view?.seat === 'corp' || view?.seat?.kind === 'corp') return close();
     currentView = view;
     const previousSeed = context?.mapSeed;
     context = extractPlanetContext(view);
     const previous = planet;
-    planet = context.planets.find(p => p.id === selectedPlanetId) ?? context.planets[0];
+    planet = inline ? context.allPlanetsById.get(selectedPlanetId)
+      : context.planets.find(p => p.id === selectedPlanetId) ?? context.planets[0];
     if (!context.ready || !planet) {
+      if (inline) return close();
       clearDemo();
       globe?.setDistricts([], { selectedId: null, showOverlay: false });
       parts.canvas.hidden = parts.fallback.hidden = true;
@@ -284,10 +353,23 @@ export function createPlanetView() {
       return;
     }
 
-    if (!planet.isCapital || previous?.id !== planet.id) clearDemo();
+    // claim_system sets the system owner while the planet itself remains unowned
+    // until colonize_planet succeeds. Keep that distinction in the owned picker.
+    if (inline && !planet.canColonize && planet.ownerPolityId == null &&
+        planet.habitable && planet.stage.kind === 'claimed') {
+      const system = view.galaxy.systems.find(s => s?.id === planet.systemId);
+      if (system?.owner_polity != null && system.owner_polity === context.myPolity.id && !system.occupied_by) {
+        planet = { ...planet, canColonize: true };
+      }
+    }
+    const capital = planet.isCapital && (!inline || planet.isOwned);
+    if (!capital || previous?.id !== planet.id || previousSeed !== context.mapSeed) clearDemo();
+    if (capital && startDemo) demoMode = true;
+    if (planet.hasRealDistrictData && demoMode) clearDemo();
     if (previous?.id !== planet.id) parts.sidebar.scrollTop = 0;
     selectedPlanetId = planet.id;
-    overlay = demoMode ? getCapitalDistricts({ planet, context, demoMode, demoScenarioId }) : null;
+    const result = capital ? getCapitalDistricts({ planet, context, demoMode, demoScenarioId }) : null;
+    overlay = result?.districts.length ? result : null;
     if (!district(selectedDistrictId)) selectedDistrictId = null;
     if (!district(hoveredDistrictId)) hoveredDistrictId = null;
 
@@ -299,9 +381,16 @@ export function createPlanetView() {
     }
     parts.canvas.hidden = fallbackActive;
     parts.fallback.hidden = !fallbackActive;
-    morphHtml(parts.header, header(planet, context.planets, !!globe));
-    const select = parts.header.querySelector('select');
-    if (select.value !== selectedPlanetId) select.value = selectedPlanetId;
+    if (inline) {
+      const siblings = Array.from(context.allPlanetsById.values()).filter(p => p.systemId === planet.systemId);
+      if (systemOrder) siblings.sort((a, b) =>
+        (systemOrder.get(a.id) ?? Infinity) - (systemOrder.get(b.id) ?? Infinity));
+      morphHtml(parts.header, inlineHeader(planet, siblings, !!globe, options));
+    } else {
+      morphHtml(parts.header, header(planet, context.planets, !!globe));
+      const select = parts.header.querySelector('select');
+      if (select.value !== selectedPlanetId) select.value = selectedPlanetId;
+    }
     drawDetails();
     globe?.setPlanet({
       mapSeed: context.mapSeed, planetId: planet.id,
@@ -316,6 +405,21 @@ export function createPlanetView() {
     const data = button.dataset;
     if ('pvClose' in data) return close();
     if ('pvReset' in data) return globe?.resetView();
+    if (inline) {
+      if ('pvInlineBack' in data) {
+        close();
+        return options.onClose?.();
+      }
+      if (data.pvInlineSwitch) {
+        selectedPlanetId = data.pvInlineSwitch;
+        return update(currentView);
+      }
+      if ('pvInlineExpand' in data && planet.isOwned) return options.onExpandModal?.(planet.id, { demoMode });
+      if ('pvInlineTaxes' in data && planet.isOwned && planet.stage.kind === 'operational') {
+        return options.onInspectTaxes?.(planet.id);
+      }
+      if ('pvInlineColonize' in data && planet.canColonize) return options.onColonize?.(planet.id);
+    }
     if (!planet?.isCapital) return;
     if ('pvDemoToggle' in data) {
       if (demoMode) clearDemo();
@@ -333,16 +437,25 @@ export function createPlanetView() {
     }
   }
 
-  function open(view, planetId = null) {
-    if (dialog && !dialog.open) close();
-    if (planetId != null) selectedPlanetId = String(planetId);
-    if (dialog) return update(view);
+  function getDebug() {
+    return {
+      selectedPlanetId, selectedDistrictId, demoMode, demoScenarioId, fallbackActive,
+      camera: globe?.getCameraState?.() ?? null, globeStats: globe?.getStats?.() ?? null,
+    };
+  }
+
+  function mountSurface() {
     ensureStyle();
-    const d = document.createElement('dialog');
-    dialog = d;
-    d.className = 'pv';
-    d.dataset.planetView = '';
-    d.setAttribute('aria-labelledby', 'pv-heading');
+    const d = document.createElement(inline ? 'section' : 'dialog');
+    surface = d;
+    d.className = inline ? 'pv pv-inline' : 'pv';
+    if (inline) {
+      d.dataset.pvInline = '';
+      d.setAttribute('aria-label', '星球视图');
+    } else {
+      d.dataset.planetView = '';
+      d.setAttribute('aria-labelledby', 'pv-heading');
+    }
     // Only the four leaf panels are morphed. The renderer owns the canvas mount.
     function mount(parent, name, tag = 'div') {
       const node = document.createElement(tag);
@@ -351,8 +464,8 @@ export function createPlanetView() {
       parent.append(node);
       return node;
     }
-    const top = mount(d, 'header', 'header');
-    const main = mount(d, 'main');
+    const top = mount(d, inline ? 'inline-header' : 'header', 'header');
+    const main = inline ? d : mount(d, 'main');
     const stage = mount(main, 'stage');
     parts = {
       header: top,
@@ -362,21 +475,37 @@ export function createPlanetView() {
       sidebar: mount(main, 'sidebar', 'aside'),
     };
     parts.fallback.hidden = true;
-    d.__planetViewDebug = () => ({
-      selectedPlanetId, selectedDistrictId, demoMode, demoScenarioId, fallbackActive,
-      camera: globe?.getCameraState?.() ?? null, globeStats: globe?.getStats?.() ?? null,
-    });
+    d.__planetViewDebug = getDebug;
     d.onclick = onClick;
+    if (inline) {
+      parts.canvas.dataset.pvInlineCanvas = '';
+      hostEl.replaceChildren(d);
+      return;
+    }
     d.onchange = event => {
       if (!event.target.matches('[data-pv-planet-select]')) return;
       selectedPlanetId = event.target.value;
       update(currentView);
     };
-    d.onclose = () => { if (dialog === d) close(); };
+    d.onclose = () => { if (surface === d) close(); };
     document.body.append(d);
     d.showModal();
+  }
+
+  function open(view, planetId = null, opts = {}) {
+    if (surface && !surface.open) close();
+    clearDemo();
+    selectedPlanetId = planetId == null ? null : String(planetId);
+    if (!surface) mountSurface();
+    update(view, opts.demoMode === true);
+  }
+
+  function setPlanet(view, planetId, systemPlanets = null) {
+    selectedPlanetId = String(planetId);
+    systemOrder = systemPlanets && new Map(systemPlanets.map((p, i) => [String(p.id ?? p), i]));
+    if (!surface) mountSurface();
     update(view);
   }
 
-  return { open, update, close };
+  return { open, setPlanet, update, close, isOpen, getPlanetId: () => selectedPlanetId, getDebug };
 }

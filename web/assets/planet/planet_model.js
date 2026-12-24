@@ -17,6 +17,10 @@
  *    a noble house for neutral (`smallholder` / `unassigned`) districts.
  */
 
+import { hashSeed, seededPrng, generateHouseHeraldry, houseCrestColor, houseCrestSvg } from './planet_heraldry.js';
+
+export { hashSeed, seededPrng, generateHouseHeraldry, houseCrestColor, houseCrestSvg };
+
 export const PLANET_CLASS_ZH = Object.freeze({
   continental: '大陆宜居星',
   ocean: '海洋宜居星',
@@ -89,30 +93,6 @@ export function parseStage(stage) {
   return { kind: 'unknown', label: JSON.stringify(stage), monthsLeft: 0 };
 }
 
-/** Deterministic FNV-1a 32-bit unsigned hash. */
-export function hashSeed(str) {
-  let h = 2166136261 >>> 0;
-  const s = String(str ?? '');
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h >>> 0;
-}
-
-/** Deterministic Mulberry32 PRNG seeded from a string or integer, returning [0, 1). */
-export function seededPrng(seedStr) {
-  let a = typeof seedStr === 'number' && Number.isFinite(seedStr)
-    ? (seedStr >>> 0)
-    : hashSeed(seedStr);
-  return function nextRandom() {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 const MONEY_FMT = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
 const INT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
@@ -145,45 +125,6 @@ export function fmtBp(bp) {
   const n = numOrNull(bp);
   if (n == null) return '—';
   return `${(n / 100).toFixed(1)}%`;
-}
-
-// Vibrant royal heraldic palette (distinct from neutral slate/gray smallholder & unassigned tints)
-const HOUSE_PALETTE = Object.freeze([
-  '#2c948d', // 0: Imperial Jade-Teal
-  '#d18f34', // 1: Sovereign Amber-Gold
-  '#4a78cc', // 2: Royal Sapphire
-  '#d4693b', // 3: Vermilion Bronze
-  '#8d5cc9', // 4: Regal Amethyst
-  '#3b9968', // 5: Forest Emerald
-  '#c84b5d', // 6: Imperial Crimson
-  '#bd4d8e', // 7: Tyrian Rose
-]);
-
-const CREST_GLYPHS = Object.freeze([
-  'M50 20L55 44L75 50L55 56L50 81L45 56L25 50L45 44Z',
-  'M24 28L50 47L76 28L67 51L54 58L50 79L46 58L33 51ZM31 24L50 31L69 24L50 42Z',
-  'M50 20L76 60L50 46L24 60ZM50 54L70 66L50 81L30 66Z',
-  'M26 33L43 44L50 21L57 44L74 33L66 58H34ZM36 65H64L50 80Z',
-]);
-
-/** Deterministic vibrant/royal palette hex color from noble house id. */
-export function houseCrestColor(id) {
-  const h = hashSeed(String(id ?? 'house'));
-  return HOUSE_PALETTE[h % HOUSE_PALETTE.length];
-}
-
-/** Heraldic shield SVG matching `noble_roll.js` aesthetic, colored by `houseCrestColor(id)`. */
-export function houseCrestSvg(id) {
-  const key = String(id ?? 'house');
-  const tint = houseCrestColor(key);
-  const glyphIdx = hashSeed(`glyph:${key}`) % CREST_GLYPHS.length;
-  return `<svg viewBox="0 0 100 112" width="100%" aria-hidden="true">`
-    + `<path fill="${tint}" stroke="#e3c17c" stroke-width="3" d="M7 11L27 14L50 5L73 14L93 11V52Q92 85 50 107Q8 85 7 52Z"/>`
-    + `<path fill="#06111e" opacity=".27" d="M50 7L73 16L91 13V52Q90 83 50 105Z"/>`
-    + `<path fill="none" stroke="#edd4a1" d="M14 19L28 21L50 12L72 21L86 19V52Q84 80 50 99Q16 80 14 52Z"/>`
-    + `<path fill="#ffe2a3" d="${CREST_GLYPHS[glyphIdx]}"/>`
-    + `<path fill="#fff4d8" d="M50 41L56 50L50 59L44 50Z"/>`
-    + `</svg>`;
 }
 
 export const DEMO_SCENARIOS = Object.freeze([
@@ -391,6 +332,7 @@ export function extractPlanetContext(view) {
     myPolity: null,
     capitalPlanetId: null,
     planets: [],
+    allPlanetsById: new Map(),
     noblesById: new Map(),
     nobles: [],
     hasRealDistrictData: false,
@@ -436,30 +378,50 @@ export function extractPlanetContext(view) {
     }
   }
 
-  // Extract own planets across all systems
+  // Share each normalized record between the chart index and the owned-planet picker.
+  const polityNames = new Map(polities.filter(p => p?.id != null && p.name != null)
+    .map(p => [String(p.id), String(p.name)]));
+  const allPlanetsById = new Map();
   const planets = [];
   for (const sys of view.galaxy.systems) {
     if (!sys || !Array.isArray(sys.planets)) continue;
+    // Older projections omit visibility when the planets themselves are present.
+    const systemVisibility = String(sys.visibility ?? 'visible');
+    if (systemVisibility !== 'visible' && systemVisibility !== 'surveyed') continue;
     for (const p of sys.planets) {
       if (!p || p.id == null) continue;
-      if (p.owner_polity !== myPolity.id) continue;
+      const isOwned = p.owner_polity != null && p.owner_polity === myPolity.id;
+      const ownerPolityId = p.owner_polity == null ? null : String(p.owner_polity);
 
       const pid = String(p.id);
       const isCapital = capitalPlanetId != null && pid === capitalPlanetId;
       const stageInfo = parseStage(p.stage);
       const popUnits = num(p.population, 0);
       const govRec = govPlanetsById.get(pid) || null;
-      const govMode = String(govRec?.mode || p.governance_mode || 'direct_rule');
+      const govMode = String(govRec?.mode || p.governance_mode || (isOwned ? 'direct_rule' : 'none'));
       const govHouse = govRec?.house_id ? (govHousesById.get(String(govRec.house_id)) || null) : null;
       const govOfficial = govRec?.gov_id ? (govGovernorsById.get(String(govRec.gov_id)) || null) : null;
       const eco = p.economy && typeof p.economy === 'object' ? p.economy : {};
       const firms = Array.isArray(p.firms) ? p.firms : [];
 
-      planets.push({
+      const planet = {
         id: pid,
         name: String(p.name || pid),
         systemId: String(sys.id ?? p.system_id ?? ''),
         systemName: String(sys.name || sys.id || ''),
+        systemVisibility,
+        isOwned,
+        ownerPolityId,
+        ownerPolityName: polityNames.get(ownerPolityId) ?? null,
+        canColonize: isOwned && Boolean(p.habitable) && stageInfo.kind === 'claimed',
+        deposits: Array.isArray(p.deposits) ? p.deposits.filter(d => d?.id != null).map(d => ({
+          id: String(d.id),
+          resource_id: String(d.resource_id ?? ''),
+          richness_bp: num(d.richness_bp),
+          base_capacity: num(d.base_capacity),
+          remaining_reserve: num(d.remaining_reserve),
+          concession_id: d.concession_id == null ? null : String(d.concession_id),
+        })) : [],
         isCapital,
         planetClass: String(p.planet_class || ''),
         planet_class: String(p.planet_class || ''),
@@ -524,7 +486,9 @@ export function extractPlanetContext(view) {
         },
         hasRealDistrictData: Array.isArray(p.capital_districts) && p.capital_districts.length > 0,
         raw: p,
-      });
+      };
+      allPlanetsById.set(pid, planet);
+      if (isOwned) planets.push(planet);
     }
   }
 
@@ -562,6 +526,7 @@ export function extractPlanetContext(view) {
     myPolity,
     capitalPlanetId,
     planets,
+    allPlanetsById,
     noblesById,
     nobles,
     hasRealDistrictData,
@@ -606,7 +571,8 @@ function normalizeRealDistricts(rawList, context) {
     const seedLon = numOrNull(raw?.seedLon ?? raw?.seed_lon) ?? slot.seedLon;
 
     if (kind === 'noble') {
-      const houseId = String(raw.houseId ?? raw.house_id);
+      // A missing id must not become a drawable house named "undefined".
+      const houseId = String(raw.houseId ?? raw.house_id ?? '');
       const live = noblesById.get(houseId) || null;
       return {
         id,

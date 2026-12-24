@@ -245,3 +245,126 @@ dialog.pv[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
   .pv-main { overflow: hidden auto; grid-template-rows: 260px auto; }
   .pv-sidebar { overflow: visible; }
 }
+
+.pv-legend button > svg, .pv-tiles button > svg {
+  flex: none;
+  width: 26px;
+  height: 29px;
+  filter: drop-shadow(0 2px 3px #0008);
+}
+.pv-house > svg {
+  height: auto;
+  padding: 4px;
+  border: 1px solid #cba66585;
+  border-radius: 8px;
+  background: radial-gradient(#354753, #0a1520);
+}
+.pv-inline {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  height: max(680px, calc(100dvh - 110px));
+  box-sizing: border-box;
+  border: 1px solid #a08351;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #0b151e;
+  color: #ede9dc;
+  font: 14px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  scrollbar-color: #61757b #101e28;
+}
+.pv-inline-header {
+  padding: 10px 14px 12px;
+  background: linear-gradient(120deg, #203240, #111b28);
+  border-bottom: 1px solid #a0835159;
+}
+.pv-inline .pv-inline-actions { gap: 6px; }
+.pv-inline-actions button { padding: 5px 10px; font-size: 13px; }
+.pv-inline-actions [data-pv-inline-back] { margin-right: auto; }
+.pv-inline-actions [data-pv-inline-expand] { color: #f5d496; border-color: #a08351; }
+.pv-switcher {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 9px 0;
+}
+.pv-switcher button {
+  flex: 1 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.pv-switcher strong { width: 100%; white-space: nowrap; }
+.pv-switcher :is(.pv-badge, .pv-pill) { font-size: 11px; padding: 0 4px; }
+.pv-rock { color: #bac5cf; border-color: #627384; background: #25313c; }
+.pv-inline .pv-title { gap: 7px; }
+.pv-inline h2 { font-size: 21px; }
+.pv-inline h3 { font-size: 18px; }
+.pv-inline .pv-meta { margin-top: 4px; }
+.pv-inline .pv-stage {
+  width: 100%;
+  height: auto;
+  grid-template-rows: clamp(270px, 34dvh, 340px) auto;
+}
+.pv-inline .pv-stage-hud {
+  padding: 6px 12px;
+  min-height: 36px;
+  gap: 7px;
+  font-size: 12px;
+  border-block: 1px solid #344752;
+}
+.pv-inline .pv-sidebar {
+  min-height: 0;
+  padding: 0 14px 16px;
+  border: 0;
+  overflow-y: auto;
+}
+.pv-inline .pv-section-title { margin: 15px 0 8px; }
+.pv-inline [data-pv-empty-districts] {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #52636d;
+  border-radius: 8px;
+}
+.pv-inline [data-pv-empty-districts] h3 { font-size: 16px; color: #deebf4; }
+.pv-inline [data-pv-empty-districts] p { margin: 4px 0 10px; }
+.pv-inline [data-pv-empty-districts] button, .pv-inline .pv-action {
+  width: 100%;
+  font-weight: 650;
+  color: #241b0f;
+  background: linear-gradient(110deg, #efce8f, #c49a54);
+  border-color: #e4be7c;
+}
+.pv-inline :is(.pv-action, [data-pv-empty-districts] button):not(:disabled):hover {
+  color: #241b0f;
+  background: #ffe3a9;
+}
+.pv-inline .pv-action { margin-top: 14px; }
+.pv-inline .pv-demo-head { padding: 6px 0 9px; }
+.pv-inline .pv-scenarios { grid-template-columns: 1fr 1.9fr 1.2fr; }
+.pv-inline .pv-governance, .pv-inline [data-pv-district-detail] { padding-top: 14px; }
+.pv-inline .pv-stats { padding: 10px 0; }
+.pv-inline .pv-stats b { font-size: 16px; }
+.pv-inline .pv-line { padding: 6px 0; }
+.pv-inline .pv-fallback { padding: 4px 8px 8px; gap: 4px; }
+.pv-inline .pv-tiles { gap: 4px; }
+.pv-inline .pv-tiles button { font-size: 12px; gap: 4px; padding: 3px 5px; }
+.pv-inline .pv-tiles button > svg { width: 18px; height: 20px; }
+@media (min-width: 1121px) and (max-height: 790px) {
+  .is-planet-open .v2-map-drawer { overflow-y: auto; }
+}
+@media (max-width: 1120px) {
+  .pv-inline { height: auto; grid-template-rows: auto auto auto; }
+  .pv-inline .pv-sidebar { max-height: 64dvh; overscroll-behavior: auto; }
+}
+@media (max-width: 760px) {
+  .pv-tiles button > svg { width: 18px; height: 20px; }
+  .pv-inline-header { padding-inline: 9px; }
+  .pv-inline-actions button { padding-inline: 6px; font-size: 12px; }
+  .pv-inline .pv-scenarios button { font-size: 12px; }
+}
