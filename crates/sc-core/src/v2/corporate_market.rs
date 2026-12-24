@@ -2652,12 +2652,30 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
     Ok(logs)
 }
 
+/// Monthly capacity in milli-cargo * hops. The charter baseline is one
+/// 120-unit hull at four days/hop. Count each eligible corporate ship once.
+pub fn freight_budget(world: &WorldV2, pid: &str) -> i64 {
+    let mut budget = 120_000 * 30 / (2 * 4);
+    for ship in world.assets.ships.values() {
+        let OwnerId::Corp(id) = &ship.owner else { continue };
+        let Some(corp) = world.corps.get(id) else { continue };
+        if corp.host_polity_id != pid || ship.hp_milli <= 0 || ship.fleet_id.is_some()
+            || ship.specs.hull_class != super::types::HullClass::Freighter
+            || corp.convoys.iter().any(|c| c.ship_id.as_ref() == Some(&ship.id)) { continue; }
+        let days = i64::from(super::military::hop_travel_days(ship.specs.accel_milli));
+        budget += ship.specs.cargo_cap_milli.max(120_000) * 30 / (2 * days);
+    }
+    budget
+}
+
 /// Bilateral open-market residual clearing between polities that signed `open_market` (`TradePact`).
 /// Strictly skipped when a polity has ZERO open-market partners!
 fn settle_open_market_bilateral_spillover(
     world: &mut WorldV2,
     polity_ids: &[String],
 ) -> Result<(), CoreError> {
+    let mut remaining: BTreeMap<_,_> = polity_ids.iter()
+        .map(|id| (id.clone(), freight_budget(world, id))).collect();
     let goods = [
         "minerals",
         "energy",
@@ -2679,13 +2697,16 @@ fn settle_open_market_bilateral_spillover(
         let trade_cap_mult = if grand_exch { 12_500i64 } else { 10_000i64 };
 
         for partner_pol in partners {
+            let Some(hops) = vic3_economy::bilateral_hops(world, buyer_pol, &partner_pol) else { continue };
+            let distance = i64::from(hops.max(1));
+            let Some(budget) = remaining.get_mut(&partner_pol) else { continue };
             for res in goods {
                 let Some(sector) = sector_for_commodity(res) else {
                     continue;
                 };
                 // Check if buyer polity has higher domestic price (shortage) & partner has surplus finished inventory
                 let p_buyer = vic3_economy::domestic_price(world, buyer_pol, res);
-                let (landed, tariff_unit, _ship) =
+                let (landed, tariff_unit, ship) =
                     vic3_economy::partner_import_quote(world, buyer_pol, &partner_pol, res);
                 let imp_emb = world
                     .polities
@@ -2728,7 +2749,7 @@ fn settle_open_market_bilateral_spillover(
                 let max_qty = surplus.mul_bp_floor(3_500).mul_bp_floor(trade_cap_mult);
                 let buyer_pool = AccountId::Households(buyer_pol.clone());
                 let avail_cash = world.ledger.balance(&buyer_pool).mul_bp_floor(400);
-                let take = max_qty.min(milli_div_floor(avail_cash, landed));
+                let take = max_qty.min(milli_div_floor(avail_cash, landed)).min(Milli(*budget / distance));
                 if take.raw() < 1_000 {
                     continue;
                 }
@@ -2738,7 +2759,15 @@ fn settle_open_market_bilateral_spillover(
                 } else {
                     Milli::ZERO
                 };
-                let seller_rev = total_cost - tariff_amt;
+                let freight = milli_mul(take, ship);
+                if freight >= total_cost - tariff_amt { continue; }
+                let seller_rev = total_cost - tariff_amt - freight;
+                if freight.raw() > 0 {
+                    world.ledger.transfer(
+                        buyer_pool.clone(), AccountId::Households(partner_pol.clone()),
+                        freight, format!("freight:{partner_pol}->{buyer_pol}:{res}"), None,
+                    )?;
+                }
                 let seller_acc = AccountId::DomesticFirm(s_fid.clone());
 
                 if seller_rev.raw() > 0 {
@@ -2762,6 +2791,7 @@ fn settle_open_market_bilateral_spillover(
                         pol.current_month_tariff_acc += tariff_amt;
                     }
                 }
+                *budget -= take.raw() * distance;
                 let new_bal = world.ledger.balance(&seller_acc);
                 if let Some(pl) = world.galaxy.planets.get_mut(&s_pid) {
                     if let Some(f) = pl.dev.firms.get_mut(&sector) {
