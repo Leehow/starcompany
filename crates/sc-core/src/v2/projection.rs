@@ -3764,7 +3764,6 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
-                capex_depreciation: Vec::new(),
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
                 distress_months: 0,

@@ -2604,7 +2604,6 @@ pub struct CorpState {
     pub monthly_cogs_acc: Milli,
     pub monthly_rd_acc: Milli,
     pub rd_carryforward: Milli,
-    pub capex_depreciation: Vec<(u32, Milli)>,
     pub dividend_payable: Milli,
     pub wages_payable: Milli,
     pub distress_months: u32,

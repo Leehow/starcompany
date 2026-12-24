@@ -30,6 +30,7 @@ for s in seeds:
  series=[l.split() for l in t.splitlines() if re.match(r'^\d+ [0-9.]+ [0-9.]+ [0-9.]+ [0-9.]+$',l)]
  assert [int(r[0]) for r in series]==list(range(1,37))
  m='single'
+ gate('payroll and research funded', 'funded 36 payroll_opex' in t)
  gate('36 months',all(D(r[1])>=opening and D(r[3])>0 and D(r[4])==0 for r in series))
 print('FAILURES',len(fails))
 sys.exit(int(bool(fails)))

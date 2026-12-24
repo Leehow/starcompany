@@ -125,9 +125,15 @@ fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> N
         bom_val += mul_milli(qty, market_price_for(world, polity_id, res));
     }
     let labor_cost = Milli::from_int((labor_hours as i64) * 2);
-    let unit_price = Milli::from_int(base_price_int)
+    let mut unit_price = Milli::from_int(base_price_int)
         .mul_bp(spec_mult_bp)
         .max((bom_val + labor_cost).mul_bp(12_000));
+
+    // A single cruiser commissions a dedicated production line. Spread
+    // the non-recurring engineering charge across multi-ship orders.
+    if spec.hull_class == HullClass::Cruiser {
+        unit_price += Milli(9_000_000 / i64::from(spec.quantity.max(1)));
+    }
 
     let diff_bp = world
         .corps
@@ -1531,7 +1537,7 @@ pub fn bid_concession(
 }
 
 /// Upgrade a corporation-held concession deposit's `infra_level` (1 -> 2 -> 3),
-/// paying real funds to Households and recording 24-month Capex depreciation.
+/// paying real funds to Households.
 pub fn upgrade_concession_infra(
     world: &mut WorldV2,
     corp_id: &str,
@@ -1587,13 +1593,9 @@ pub fn upgrade_concession_infra(
     if let Some(dep) = world.galaxy.deposits.get_mut(&deposit_id) {
         dep.infra_level = (dep.infra_level + 1).min(3);
     }
-    if let Some(corp) = world.corps.get_mut(corp_id) {
-        // Capitalize over 24 months (anti-tax-zeroing rule CL-B2)
-        corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
-    }
 
     Ok(format!(
-        "矿床 {deposit_id} 已升级至 Lv.{}（资本化投入 {}，按 24 个月折旧）",
+        "矿床 {deposit_id} 已升级至 Lv.{}（一次性投入 {}）",
         cur_lvl + 1,
         fmt_milli(cost)
     ))
@@ -1823,14 +1825,6 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
 
             if let Some(d) = world.galaxy.deposits.get_mut(&auc.deposit_id) {
                 d.concession_id = Some(cid.clone());
-            }
-            if is_corp {
-                if let Some(c) = world.corps.get_mut(&holder_id) {
-                    if upfront.raw() >= 24 {
-                        c.capex_depreciation
-                            .push((24, Milli(upfront.raw() / 24)));
-                    }
-                }
             }
             if let Some(p) = world.polities.get_mut(&auc.polity_id) {
                 p.last_monthly_tax_revenue += upfront_direct;
@@ -2543,7 +2537,6 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
-                capex_depreciation: vec![],
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
                 distress_months: 0,

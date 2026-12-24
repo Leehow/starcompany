@@ -2288,24 +2288,8 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             charter_tax_bp
         };
 
-        let (dep_this_month, rd_pool) = {
-            let c = world.corps.get_mut(cid).unwrap();
-            let mut dep = Milli::ZERO;
-            let mut next_caps = Vec::with_capacity(c.capex_depreciation.len());
-            for (rem, monthly_amt) in c.capex_depreciation.drain(..) {
-                if rem > 0 {
-                    dep += monthly_amt;
-                    if rem > 1 {
-                        next_caps.push((rem - 1, monthly_amt));
-                    }
-                }
-            }
-            c.capex_depreciation = next_caps;
-            let pool = rd_cur + c.rd_carryforward;
-            (dep, pool)
-        };
-
-        let gross_profit = revenue - cogs - monthly_fixed_opex - dep_this_month;
+        let rd_pool = rd_cur + world.corps[cid].rd_carryforward;
+        let gross_profit = revenue - cogs - monthly_fixed_opex;
         let (rd_deducted, next_rd_carry, taxable_profit) = if gross_profit.raw() > 0 {
             let cap = gross_profit.mul_bp_floor(rd_cap_bp);
             let ded = rd_pool.min(cap);
@@ -2369,7 +2353,18 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
         }
         let next_div_payable = total_div_due - div_paid;
-        super::exchange::distribute(world,cid,gross_profit-rd_cur-tax_due-div_this_month,c_safe+wage_shortfall+next_div_payable)?;
+        // State contracts also pay a charter profit share. Retain half of
+        // their remaining profit for the next design cycle before dividends.
+        let after_share = (gross_profit - rd_cur - tax_due - div_this_month).max(Milli::ZERO);
+        let retained_bp = if revenue > Milli::ZERO {
+            (i128::from(state_rev.raw()) * 5_000 / i128::from(revenue.raw())).clamp(0, 5_000) as i64
+        } else {
+            0
+        };
+        super::exchange::distribute(
+            world, cid, after_share.mul_bp_floor(10_000 - retained_bp),
+            c_safe + wage_shortfall + next_div_payable,
+        )?;
         let cash_closing = world.ledger.balance(&corp_acc);
 
         if let Some(c) = world.corps.get_mut(cid) {
@@ -2600,7 +2595,6 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
-                capex_depreciation: vec![],
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
                 distress_months: 0,

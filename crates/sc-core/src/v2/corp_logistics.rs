@@ -550,7 +550,6 @@ pub fn build_branch_facility(
         entry.daily_labor_per_berth = (entry.daily_labor_per_berth + 4).min(55);
         crate::v2::corp_industry::sync_legacy_shipyard_bays(corp);
     }
-    corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
 
     Ok(match kind {
         BranchFacilityKind::RegionalRefinery => format!(

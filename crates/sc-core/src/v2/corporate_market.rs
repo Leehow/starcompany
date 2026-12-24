@@ -4232,16 +4232,19 @@ mod tests {
             mining_f.learning_bonus_bp
         );
         // Verify strict single-sector M&A transfers specialist craft bonus ONLY within same sector
+        // Expansion can already have put the first habitable planet under
+        // a rival parent with a live takeover cooldown. Seed a fresh peer.
         let second_pid = world
             .galaxy
             .planets
             .values()
-            .find(|p| p.id != cap_pid && p.habitable)
+            .find(|p| p.owner_polity.is_none() && p.dev.firms.is_empty())
             .unwrap()
             .id
             .clone();
         {
             let pl2 = world.galaxy.planets.get_mut(&second_pid).unwrap();
+            pl2.habitable = true;
             pl2.owner_polity = Some(pol_id.clone());
             pl2.stage = ColonizationStage::Operational;
             pl2.population = 600;

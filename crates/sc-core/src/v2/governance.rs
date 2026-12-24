@@ -264,7 +264,8 @@ fn generate_gov_candidates(world: &mut WorldV2, count: usize, salt_tag: u64) -> 
         } else {
             "野心勃勃".to_string()
         };
-        let expected_salary = Milli::from_int(60 + ((ability_bp as i64 - 7_500).max(0) / 60));
+        // Keep governor pay below a small colony’s ordinary monthly tax yield.
+        let expected_salary = Milli::from_int(12 + ((ability_bp as i64 - 7_500).max(0) / 240));
         out.push(GovCandidate {
             id,
             name,
@@ -345,7 +346,7 @@ pub fn init_polity_governance(world: &mut WorldV2, polity_id: &str) {
             let term_len = world.rules_cfg.gov_term_months.max(24);
             let death_offset = rng.range_u64(18, (term_len as u64) + 18) as u32;
             let loyalty_bp = rng.range_i64(8_800, 9_400) as i32;
-            let salary = Milli::from_int(80);
+            let salary = Milli::from_int(20);
 
             world.governance.governors.insert(
                 gov_id.clone(),
@@ -1610,7 +1611,10 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     pl.dev.economy.corporate_tax_total = corp_col;
                     pl.dev.economy.city_consumption_tax = city_col;
                 }
-                let admin_paid = admin_cost.min(world.ledger.balance(&pol_acc));
+                // Local offices share staff. Scale routine grants to the local
+                // tax base, leaving a small fixed allowance for frontier planets.
+                let budget = Milli::from_int(12) + (collected + poll).mul_bp_floor(4_000);
+                let admin_paid = admin_cost.min(budget).min(world.ledger.balance(&pol_acc));
                 if admin_paid.raw() > 0 {
                     world.ledger.commit_batch(vec![
                         Posting {
@@ -1883,7 +1887,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
 
                 // Admin cost = (6 + 1.2d) * S_p + salary
                 let admin_base = Milli((((60 + 12 * d) as i128 * s_p_milli) / 10) as i64);
-                let admin_paid = admin_base.min(world.ledger.balance(&pol_acc));
+                let budget = Milli::from_int(8) + (remitted + poll).mul_bp_floor(2_500);
+                let admin_paid = admin_base.min(budget).min(world.ledger.balance(&pol_acc));
                 if admin_paid.raw() > 0 {
                     world.ledger.commit_batch(vec![
                         Posting {
@@ -2513,7 +2518,6 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
-                capex_depreciation: vec![],
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
                 distress_months: 0,

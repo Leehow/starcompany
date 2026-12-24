@@ -308,13 +308,7 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<Hall> {
         + c.wages_payable
         + c.dividend_payable
         + bank.as_ref().map_or(Milli::ZERO, |v| v.payoff);
-    let assets = cash
-        + Milli(
-            c.capex_depreciation
-                .iter()
-                .map(|(m, a)| *m as i64 * a.raw())
-                .sum(),
-        );
+    let assets = cash;
     let income = forecast(c);
     hall.yard = Some((c.name.clone(), assets, liabilities, income, b.last_dividend));
     if founder.raw() > 0 {

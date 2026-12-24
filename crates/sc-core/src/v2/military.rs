@@ -2319,7 +2319,14 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let mut total_got = got_depot;
                 let shortfall = eff_need - got_depot;
                 if shortfall.raw() > 0 && can_market_resupply {
-                    let avail_cash = world.ledger.balance(&payer_account);
+                    // Docked fleets can wait for stores. Do not spend the
+                    // sovereign emergency reserve on routine spot purchases.
+                    let balance = world.ledger.balance(&payer_account);
+                    let avail_cash = if idle_friendly_port && owner_house.is_none() {
+                        (balance - Milli::from_int(1_200)).max(Milli::ZERO)
+                    } else {
+                        balance
+                    };
                     if avail_cash.raw() > 0 {
                         if let Ok(fill) = crate::v2::corporate_market::execute_domestic_fill(
                             world,
@@ -2372,19 +2379,19 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 // Station-keeping ships docked in friendly unblockaded port use standby fuel/supply rates;
                 // active transit, combat, or expedition fleets consume full operational logistics.
                 let energy_need = if idle_friendly_port {
-                    Milli((sup_per_day / 12).max(50))
+                    Milli((sup_per_day / 36).max(15))
                 } else {
                     Milli((sup_per_day / 2).max(100))
                 };
                 let food_need = if idle_friendly_port {
-                    Milli((crew_assigned as i64) * 3)
+                    Milli(crew_assigned as i64)
                 } else {
                     Milli((crew_assigned as i64) * 5)
                 };
                 let wear_bp = 10_000u32.saturating_sub(rel_bp) as i64;
                 let alloy_need = Milli(round_div_i128(
                     sup_per_day as i128 * wear_bp as i128,
-                    if idle_friendly_port { 80_000 } else { 40_000 },
+                    if idle_friendly_port { 240_000 } else { 40_000 },
                 ) as i64);
 
                 let energy_ratio = draw_or_procure(world, "energy", energy_need);

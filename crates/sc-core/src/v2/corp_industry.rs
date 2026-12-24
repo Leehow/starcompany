@@ -1367,7 +1367,6 @@ pub fn upgrade_workshop(
     if let Some(w) = corp.workshops.get_mut(&norm_id) {
         w.level += 1;
     }
-    corp.capex_depreciation.push((24, Milli(cost.raw() / 24)));
     Ok(format!(
         "「{w_name}」已扩建至 Lv.{}（日产能 +50%，专精流水线可锁 SKU 上限增至 {} 款）",
         cur_lvl + 1,
@@ -1425,10 +1424,9 @@ pub fn expand_assembly_yard(
     entry.berths += 1;
     let new_berths = entry.berths;
     sync_legacy_shipyard_bays(corp);
-    corp.capex_depreciation.push((24, Milli(capex.raw() / 24)));
 
     Ok(format!(
-        "「{}」扩建完工：泊位增至 {new_berths}/{}（资本支出 {}，24个月折旧）",
+        "「{}」扩建完工：泊位增至 {new_berths}/{}（一次性支出 {}）",
         scale.label_zh(),
         scale.max_berths(),
         fmt_milli(capex)
@@ -1499,8 +1497,6 @@ pub fn unlock_tooling_improvement(
     if let Some(corp) = world.corps.get_mut(corp_id) {
         corp.unlocked_tooling.insert(tooling_id.to_string());
         corp.monthly_cogs_acc += mat_paid;
-        corp.capex_depreciation
-            .push((24, Milli(cash_cost.raw() / 24)));
     }
 
     Ok(format!(
@@ -2887,9 +2883,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     .get(&cid)
                     .is_some_and(|c| c.doctrine == CorpDoctrine::FreeTrader)
                 {
-                    13_000
+                    14_500
                 } else {
-                    12_200
+                    13_700
                 };
                 let labor_val = Milli((job.total_labor as i64) * 380);
                 let cost_basis = bp.specs.estimated_cost.max(job.bom_cost_paid + labor_val);

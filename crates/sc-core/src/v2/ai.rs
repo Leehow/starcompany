@@ -58,7 +58,7 @@ impl Default for V2AiWeights {
             corp_restock_cash_bp: 2_500,
             corp_expand_cash_milli: 12_000_000,
             lord_ships_per_system_bp: 15_000,
-            lord_treasury_floor_milli: 800_000,
+            lord_treasury_floor_milli: 4_000_000,
             lord_enfeoff_min_hops: 2,
             lord_gov_min_hops: 3,
             lord_aggression_bp: 10_000,
@@ -1064,7 +1064,13 @@ fn plan_polity_month(
     // 1. Resolve player corp receivership if we are AI Player Lord.
     if polity.is_player_lord {
         if let Some(c) = world.corps.get(&world.player_corp_id) {
-            if c.receivership_active {
+            // Keep an abandoned yard in receivership until it has work
+            // or operating receipts. Manual restructuring remains available.
+            if c.receivership_active && (!c.shipyard_jobs.is_empty()
+                || c.filings.last().is_some_and(|f| f.revenue > Milli::ZERO)
+                || world.contracts.procurements.values().any(|p| {
+                    p.seller_id == c.id && p.status == ProcurementStatus::Active
+                })) {
                 let branch = if treasury >= Milli::from_int(1_500) {
                     1
                 } else {
@@ -1091,7 +1097,7 @@ fn plan_polity_month(
         .sum();
     let desired_buffer: i64 = if at_war { 160 } else { 80 };
     let crew_shortfall = (unfilled_crew + desired_buffer).saturating_sub(reserve_and_training);
-    if crew_shortfall > 0 && treasury >= Milli::from_int(200) {
+    if crew_shortfall > 0 && spendable >= Milli::from_int(200) {
         let reserved_bp: i64 = if polity.is_player_lord {
             world.charter.reserved_labor_bp as i64
         } else {
@@ -1216,7 +1222,7 @@ fn plan_polity_month(
         // Keep a public hull benchmark independent of a bidder's private costs.
         let cap_bp = match hull {
             HullClass::Corvette => 31_000,
-            HullClass::Cruiser => 38_000,
+            HullClass::Cruiser => 80_000,
             _ => 13_500,
         };
         let cap_price = baseline.estimated_cost.mul_bp(cap_bp);
@@ -1467,7 +1473,17 @@ fn plan_polity_month(
     }
 
     // 7. Victoria 3 Poll Tax & Tariff Matrix Tuning (only emit when desired policy changes!).
-    let desired_poll = if treasury < Milli(weights.lord_treasury_floor_milli / 2) {
+    let reserve = Milli(weights.lord_treasury_floor_milli);
+    if treasury < reserve && polity.fiscal.city_consumption_tax_bp < 1_700 {
+        cmds.push((seat.clone(), SeatCommand::SetCityConsumptionTax {
+            tax_bp: 1_700, planet_id: None,
+        }));
+    } else if treasury > reserve.mul_bp(20_000) && polity.fiscal.city_consumption_tax_bp == 1_700 {
+        cmds.push((seat.clone(), SeatCommand::SetCityConsumptionTax {
+            tax_bp: 1_000, planet_id: None,
+        }));
+    }
+    let desired_poll = if treasury < reserve {
         PollTaxTier::High
     } else if treasury > Milli(weights.lord_treasury_floor_milli * 3) && !at_war {
         PollTaxTier::Low
@@ -1881,7 +1897,6 @@ mod tests {
                 monthly_cogs_acc: Milli::ZERO,
                 monthly_rd_acc: Milli::ZERO,
                 rd_carryforward: Milli::ZERO,
-                capex_depreciation: Vec::new(),
                 dividend_payable: Milli::ZERO,
                 wages_payable: Milli::ZERO,
                 distress_months: 0,
