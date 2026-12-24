@@ -41,6 +41,13 @@ pub struct ExternalFlowReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    /// Genesis is the only funding window for a live simulation.
+    #[serde(default)]
+    pub sealed_supply: Option<Milli>,
+    #[serde(default)]
+    pub tax_adjustment: Milli,
+    #[serde(default)]
+    pub family_services: Milli,
     #[serde(default)]
     pub holdings:super::patrimony::Holdings,
     #[serde(default)]
@@ -96,6 +103,9 @@ impl Ledger {
         }
 
         let touches_external = matches!(from, AccountId::External) || matches!(to, AccountId::External);
+        if touches_external && self.sealed_supply.is_some() {
+            return Err(CoreError::InvalidAction("开局分配已结束，必须指定有余额的交易对方".into()));
+        }
         if touches_external && external_kind.is_none() {
             return Err(CoreError::InvalidAction(
                 "涉及 External 对冲户的交易必须声明白名单 ExternalTxKind".into(),
@@ -203,6 +213,9 @@ impl Ledger {
                 }
                 sum_internal += bal.raw() as i128;
             }
+        }
+        if self.sealed_supply.is_some_and(|s| i128::from(s.raw()) != sum_internal) {
+            return Err(CoreError::InvalidAction("星系货币存量变化".into()));
         }
         if sum_all != 0 {
             return Err(CoreError::InvalidAction(format!(
@@ -516,4 +529,62 @@ mod tests {
         ledger.close_account(&accounts[5]).unwrap();
         ledger.verify_invariants().unwrap();
     }
+}
+
+/// Integer thousandths. Only the portion above each threshold pays the next rate.
+pub fn bracket_tax(profit: Milli) -> Milli {
+    let p = i128::from(profit.raw().max(0));
+    Milli(((5*p + 10*(p-100_000).max(0) + 10*(p-500_000).max(0))/100) as i64)
+}
+
+/// Close the player realm's direct firms and unlanded families after ordinary
+/// settlement. Honor explicit sector policies. Never draw more cash than available.
+pub fn settle_direct_policy(w: &mut super::types::WorldV2) -> Result<(), CoreError> {
+    use super::types::{ColonizationStage,PlanetGovernance};
+    let pid=&w.player_polity_id;
+    let treasury=AccountId::Polity(pid.clone());
+    let households=AccountId::Households(pid.clone());
+    let mut firms=BTreeMap::new();
+    for (id,p) in &w.galaxy.planets {
+        if p.owner_polity.as_ref()!=Some(pid) || p.stage!=ColonizationStage::Operational
+            || !matches!(w.governance.planets.get(id).map(|r|&r.governance),Some(PlanetGovernance::DirectRule)) {continue}
+        for (sec,f) in &p.dev.firms {
+            if (!p.tax.use_empire_default && p.tax.sector_tax_overrides.contains_key(sec))
+                || super::planetary::effective_sector_tax_bp(w,pid,p,*sec)!=sec.default_tax_bp() {continue}
+            firms.insert(f.id.clone(),(id.clone(),*sec));
+        }
+    }
+    let mut delta=Milli::ZERO;
+    for (fid,(id,sec)) in firms {
+        let acc=AccountId::DomesticFirm(fid);
+        let pl=w.galaxy.planets.get_mut(&id).unwrap();
+        let f=pl.dev.firms.get_mut(&sec).unwrap();
+        let cash=w.ledger.balance(&acc);
+        let diff=bracket_tax(f.last_gross_profit)-f.last_tax_paid;
+        let (from,to,change)=if diff.raw()>=0 {
+            (acc.clone(),treasury.clone(),diff.min(cash))
+        } else {
+            (treasury.clone(),acc.clone(),-((-diff).min(w.ledger.balance(&treasury))))
+        };
+        w.ledger.transfer(from,to,Milli(change.raw().abs()),"直辖企业累进税差额",None)?;
+        f.last_tax_paid+=change;
+        f.last_net_profit=f.last_gross_profit-f.last_tax_paid;
+        f.cash=w.ledger.balance(&acc);
+        pl.dev.economy.corporate_tax_total+=change;
+        delta+=change;
+    }
+    if let Some(pol)=w.polities.get_mut(pid){
+        pol.last_domestic_corp_tax+=delta;
+        pol.last_monthly_tax_revenue+=delta;
+    }
+    let mut services=Milli::ZERO;
+    for id in w.ledger.exchange.families.keys().cloned().collect::<Vec<_>>() {
+        let account=AccountId::NobleHouse(id);
+        let amount=Milli((w.ledger.balance(&account).raw()-500_000).max(0)/100);
+        w.ledger.transfer(account,households.clone(),amount,"家族雇佣与服务",None)?;
+        services+=amount;
+    }
+    w.ledger.tax_adjustment=delta;
+    w.ledger.family_services=services;
+    Ok(())
 }
