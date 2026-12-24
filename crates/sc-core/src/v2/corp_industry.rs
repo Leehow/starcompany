@@ -33,7 +33,7 @@ use crate::v2::military::is_warship;
 use crate::v2::types::{
     fnv1a64, AccountId, AssemblyYardState, BlueprintSlotInstallV2, BlueprintV2, ComponentCategory,
     ComponentDevStage, ComponentQuoteLineV2, CorpDoctrine, CorpState, DeliveryLotStatus,
-    EscrowSubAccount, ExternalTxKind, FleetDoctrine, FleetV2, FrozenShipSpecs, HouseDealOffer,
+    EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HouseDealOffer,
     HullClass, HullSlotDefV2, InstalledComponentSnapV2, JitProcurementChannel, LocationId, OwnerId,
     ProcurementStatus, ProductionLineMode, ShipBuildQuoteV2, ShipInstance, ShipOriginV2,
     ShipyardJobV2, WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
@@ -1922,6 +1922,16 @@ pub fn quote_ship_build_jit(
             ml.subtotal.raw()
         ));
     }
+    // Bind automatic supplier selection to the import policy even when
+    // switching routes leaves the rounded aggregate unchanged.
+    if channel_pref != JitProcurementChannel::DomesticOnly {
+        for line in &material_lines {
+            if let Some(policy) = world.polities.get(&corp.host_polity_id)
+                .and_then(|p|p.fiscal.tariffs.get(&line.resource_id)) {
+                sig.push_str(&format!("|I:{}:{}:{}",line.resource_id,policy.import_bp,policy.import_embargo));
+            }
+        }
+    }
     let quote_hash = format!("q{:016x}", fnv1a64(sig.as_bytes()));
 
     ShipBuildQuoteV2 {
@@ -2198,7 +2208,7 @@ pub fn start_ship_build_v2(
     ))
 }
 
-/// Cancel an in-progress non-contract corporate ship build (ZERO material hoarding refund — 45% cash salvage only via TradeGate!).
+/// Cancel an in-progress non-contract corporate ship build (ZERO material hoarding refund — up to 45% funded by local industry).
 pub fn cancel_ship_build(
     world: &mut WorldV2,
     corp_id: &str,
@@ -2222,15 +2232,16 @@ pub fn cancel_ship_build(
         ));
     }
 
-    // 45% salvage cash recovery via External TradeGate (strictly I1-I4 compliant, ZERO warehouse stock returned!)
-    let salvage_cash = job.bom_cost_paid.mul_bp_floor(4_500);
+    // The local industrial pool buys scrap up to its available cash.
+    let recycler = AccountId::DomesticCorpPool(world.corps[corp_id].host_polity_id.clone());
+    let salvage_cash = job.bom_cost_paid.mul_bp_floor(4_500).min(world.ledger.balance(&recycler));
     if salvage_cash.raw() > 0 {
         world.ledger.transfer(
-            AccountId::External,
+            recycler,
             AccountId::Corp(corp_id.to_string()),
             salvage_cash,
             format!("在建舰体拆解废钢残值回收 ({job_id})"),
-            Some(ExternalTxKind::TradeGate),
+            None,
         )?;
     }
 
@@ -2539,13 +2550,15 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
             corp.workshop_tasks
                 .retain(|t| !drop_job_ids.contains(&t.ship_job_id));
         }
+        let recycler = AccountId::DomesticCorpPool(pc.buyer_polity.clone());
+        forfeited_wip_salvage = forfeited_wip_salvage.min(world.ledger.balance(&recycler));
         if forfeited_wip_salvage.raw() > 0 {
             world.ledger.transfer(
-                AccountId::External,
+                recycler,
                 pol_acc,
                 forfeited_wip_salvage,
                 format!("军购 {cid} 违约在建船体收归拆解赔付国库"),
-                Some(ExternalTxKind::TradeGate),
+                None,
             )?;
         }
 
@@ -2877,7 +2890,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     bp.hull_class
                 ));
             } else {
-                // Commercial ship export via Sector Trade Gate: live JIT cost-plus margin!
+                // Commercial ship sale to a funded partner: live JIT cost-plus margin!
                 let margin_bp = if world
                     .corps
                     .get(&cid)
@@ -2896,20 +2909,21 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     0
                 };
                 let sale_val = cost_basis.mul_bp(margin_bp + quality_bonus_bp);
-                let _ = world.ledger.transfer(
-                    AccountId::External,
-                    AccountId::Corp(cid.clone()),
-                    sale_val,
-                    "commercial_ship_export",
-                    Some(ExternalTxKind::TradeGate),
-                );
+                let Some(buyer) = funded_buyer(world,&host_polity,bp.hull_class,sale_val) else {
+                    notes.push(format!("「{ship_name}」暂无可支付的买方，留在船厂"));
+                    continue;
+                };
+                world.ledger.transfer(AccountId::Polity(buyer.clone()),AccountId::Corp(cid.clone()),sale_val,"跨国购舰",None)?;
+                world.assets.transfer_ship_owner(&ship_id,OwnerId::Polity(buyer.clone()))?;
+                let port = world.polities[&buyer].capital_system_id.clone();
+                world.assets.ships.get_mut(&ship_id).unwrap().location = LocationId::System(port);
+                world.polities.get_mut(&buyer).unwrap().last_monthly_expense += sale_val;
                 if let Some(c) = world.corps.get_mut(&cid) {
                     c.monthly_revenue_acc += sale_val;
                     c.total_deliveries += 1;
                 }
-                world.assets.ships.remove(&ship_id);
                 notes.push(format!(
-                    "「{ship_name}」外销跨星区贸易门，营收 {} 贸易额",
+                    "「{ship_name}」出口至 {buyer}，营收 {} 贸易额",
                     fmt_milli(sale_val)
                 ));
             }
@@ -2918,4 +2932,17 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
 
     notes.extend(enforce_overdue_contract_defaults_day(world)?);
     Ok(notes)
+}
+
+/// Only AI-controlled treaty partners with an actual shortage may buy a finished vessel.
+pub fn funded_buyer(w: &WorldV2, host: &str, hull: HullClass, price: Milli) -> Option<String> {
+    if super::military::is_warship(hull) && !w.charter.arms_export { return None; }
+    vic3_economy::open_market_partners(w,host).into_iter().filter(|pid| {
+        let p = &w.polities[pid];
+        if !matches!(p.controller,super::types::ControllerKind::Ai{..})
+            || w.ledger.balance(&AccountId::Polity(pid.clone())) < price + Milli::from_int(10_000) { return false; }
+        let systems = w.galaxy.systems.values().filter(|s| s.owner_polity.as_ref()==Some(pid)).count();
+        let owned = w.assets.ships.values().filter(|s| s.owner==OwnerId::Polity(pid.clone()) && s.specs.hull_class==hull).count();
+        owned < systems.max(1)
+    }).min_by_key(|p|vic3_economy::bilateral_hops(w,host,p))
 }
