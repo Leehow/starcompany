@@ -33,7 +33,7 @@ use crate::v2::military::is_warship;
 use crate::v2::types::{
     fnv1a64, AccountId, AssemblyYardState, BlueprintSlotInstallV2, BlueprintV2, ComponentCategory,
     ComponentDevStage, ComponentQuoteLineV2, CorpDoctrine, CorpState, DeliveryLotStatus,
-    EscrowSubAccount, ExternalTxKind, FleetDoctrine, FleetV2, FrozenShipSpecs, HouseDealOffer,
+    EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HouseDealOffer,
     HullClass, HullSlotDefV2, InstalledComponentSnapV2, JitProcurementChannel, LocationId, OwnerId,
     ProcurementStatus, ProductionLineMode, ShipBuildQuoteV2, ShipInstance, ShipOriginV2,
     ShipyardJobV2, WorkshopLineState, WorkshopOrderTaskV2, WorldV2, YardScale,
@@ -2222,15 +2222,15 @@ pub fn cancel_ship_build(
         ));
     }
 
-    // 45% salvage cash recovery via External TradeGate (strictly I1-I4 compliant, ZERO warehouse stock returned!)
+    // 45% salvage cash recovery via the trade syndicate (strictly I1-I4 compliant, ZERO warehouse stock returned!)
     let salvage_cash = job.bom_cost_paid.mul_bp_floor(4_500);
     if salvage_cash.raw() > 0 {
         world.ledger.transfer(
-            AccountId::External,
+            super::circulation::merchant(),
             AccountId::Corp(corp_id.to_string()),
             salvage_cash,
             format!("在建舰体拆解废钢残值回收 ({job_id})"),
-            Some(ExternalTxKind::TradeGate),
+            None,
         )?;
     }
 
@@ -2539,13 +2539,14 @@ pub fn enforce_overdue_contract_defaults_day(world: &mut WorldV2) -> Result<Vec<
             corp.workshop_tasks
                 .retain(|t| !drop_job_ids.contains(&t.ship_job_id));
         }
+        let forfeited_wip_salvage = forfeited_wip_salvage.min(world.ledger.balance(&super::circulation::merchant()));
         if forfeited_wip_salvage.raw() > 0 {
             world.ledger.transfer(
-                AccountId::External,
+                super::circulation::merchant(),
                 pol_acc,
                 forfeited_wip_salvage,
                 format!("军购 {cid} 违约在建船体收归拆解赔付国库"),
-                Some(ExternalTxKind::TradeGate),
+                None,
             )?;
         }
 
@@ -2896,26 +2897,29 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     0
                 };
                 let sale_val = cost_basis.mul_bp(margin_bp + quality_bonus_bp);
-                let _ = world.ledger.transfer(
-                    AccountId::External,
-                    AccountId::Corp(cid.clone()),
-                    sale_val,
-                    "commercial_ship_export",
-                    Some(ExternalTxKind::TradeGate),
-                );
-                if let Some(c) = world.corps.get_mut(&cid) {
-                    c.monthly_revenue_acc += sale_val;
-                    c.total_deliveries += 1;
-                }
-                world.assets.ships.remove(&ship_id);
-                notes.push(format!(
-                    "「{ship_name}」外销跨星区贸易门，营收 {} 贸易额",
-                    fmt_milli(sale_val)
-                ));
+                world.assets.pending_exports.insert(ship_id, (cid.clone(), sale_val));
             }
         }
     }
 
+    // Retry unsold vessels without rebuilding or crediting income twice.
+    for (id, (cid, price)) in std::mem::take(&mut world.assets.pending_exports) {
+        let Some(ship) = world.assets.ships.get(&id) else { continue };
+        if ship.owner != OwnerId::Corp(cid.clone()) || ship.fleet_id.is_some() {
+            continue;
+        }
+        let Some(corp) = world.corps.get_mut(&cid) else { continue };
+        let buyer = super::circulation::merchant();
+        if world.ledger.balance(&buyer) < price {
+            world.assets.pending_exports.insert(id, (cid, price));
+            continue;
+        }
+        world.ledger.transfer(buyer, AccountId::Corp(cid), price, "commercial_ship_export", None)?;
+        corp.monthly_revenue_acc += price;
+        corp.total_deliveries += 1;
+        notes.push(format!("「{}」外销跨星区贸易门，营收 {} 贸易额", ship.name, fmt_milli(price)));
+        world.assets.ships.remove(&id);
+    }
     notes.extend(enforce_overdue_contract_defaults_day(world)?);
     Ok(notes)
 }

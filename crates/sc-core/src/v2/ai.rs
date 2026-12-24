@@ -384,6 +384,16 @@ fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatC
         if tender.buyer_polity != polity.id {
             continue;
         }
+        // Other commitments can consume tax receipts between publication and award.
+        if tender.spec.hull_class == HullClass::Cruiser && tender.spec.quantity >= 4
+            && world.ledger.cycles.get(&polity.id).is_some_and(|c| {
+                c.batches > 0 && c.available() < Milli(
+                    tender.spec.price_cap_per_ship.raw().saturating_mul(i64::from(tender.spec.quantity))
+                )
+            })
+        {
+            continue;
+        }
         match tender.status {
             RfqStatus::CorpQuoted => {
                 let to_corp = tender.corp_quote_unit_price.is_some_and(|q| {
@@ -728,7 +738,11 @@ fn plan_corp_month(
     // STRICT NON-INTERFERENCE INVARIANT: AI reads ONLY public fitted estimates (`estimated_law_sweet_spot_bp`),
     // NEVER hidden `true_*` constants!
     if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
-        let target_sci = (corp_cash.mul_bp(100)).clamp(Milli::from_int(30), Milli::from_int(90));
+        // Reinvest surplus above a three-year operating and expansion reserve.
+        // Preserve the base research programme when cash is tight.
+        let reinvest = (corp_cash - Milli::from_int(25_000)).max(Milli::ZERO)
+            .mul_bp_floor(250).min(Milli::from_int(440));
+        let target_sci = corp_cash.mul_bp(100).clamp(Milli::from_int(30), Milli::from_int(90)) + reinvest;
         if (corp.science.basic_monthly_budget - target_sci).raw().abs() >= 40_000 {
             cmds.push((
                 seat.clone(),
@@ -989,7 +1003,9 @@ fn plan_corp_month(
             );
             // One export per idle small berth, up to the two starter berths per month.
             let ceiling = q.grand_total_cash_due.mul_bp(10_500);
-            for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
+            let demand = (world.ledger.balance(&super::circulation::merchant()).raw()
+                / 1_000_000).clamp(0, 2) as u32;
+            for _ in 0..small_berths.saturating_sub(small_busy).min(demand) {
                 if !q.valid || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
                     break;
                 }
@@ -1211,7 +1227,9 @@ fn plan_polity_month(
     if current_plus_pending < target_ships && pending_tender_ships == 0 && spendable >= Milli::from_int(700) {
         let gap = target_ships - current_plus_pending;
         // Commission a series only after a lead order, against actual fleet demand.
-        let series = gap >= 4 && spendable >= Milli::from_int(60_000)
+        let cycle = world.ledger.cycles.get(&polity.id).filter(|c| c.batches > 0);
+        let funded = cycle.is_none_or(|c| c.available() >= Milli::from_int(56_000));
+        let series = funded && gap >= 4 && spendable >= Milli::from_int(60_000)
             && world.contracts.procurements.values().any(|pc| {
                 pc.buyer_polity == polity.id && pc.hull_class == HullClass::Cruiser
             }) && !world.contracts.procurements.values().any(|pc| {
@@ -1245,7 +1263,14 @@ fn plan_polity_month(
             1
         };
         let total_cap = Milli(cap_price.raw() * (qty as i64));
-        if spendable >= total_cap {
+        // Save for a full run even during protracted wars. Allow emergency
+        // screens if the effective fleet falls below three hulls. Fill a
+        // residual gap only once the next series is already funded.
+        let emergency = at_war && current_plus_pending < 3;
+        let residual = gap < 4 && cycle.is_some_and(|c| {
+            c.available() >= Milli::from_int(56_000) + total_cap
+        });
+        if (series || cycle.is_none() || emergency || residual) && spendable >= total_cap {
             spendable -= total_cap;
             cmds.push((
                 seat.clone(),
@@ -1485,11 +1510,14 @@ fn plan_polity_month(
 
     // 7. Victoria 3 Poll Tax & Tariff Matrix Tuning (only emit when desired policy changes!).
     let reserve = Milli(weights.lord_treasury_floor_milli);
-    if treasury < reserve && polity.fiscal.city_consumption_tax_bp < 1_700 {
+    let saving = world.ledger.cycles.get(&polity.id)
+        .is_some_and(|c| c.batches > 0 && c.available() < Milli::from_int(56_000))
+        && current_plus_pending + 4 <= target_ships;
+    if (treasury < reserve || saving) && polity.fiscal.city_consumption_tax_bp < 1_700 {
         cmds.push((seat.clone(), SeatCommand::SetCityConsumptionTax {
             tax_bp: 1_700, planet_id: None,
         }));
-    } else if treasury > reserve.mul_bp(20_000) && polity.fiscal.city_consumption_tax_bp == 1_700 {
+    } else if !saving && treasury > reserve.mul_bp(20_000) && polity.fiscal.city_consumption_tax_bp == 1_700 {
         cmds.push((seat.clone(), SeatCommand::SetCityConsumptionTax {
             tax_bp: 1_000, planet_id: None,
         }));

@@ -1651,13 +1651,17 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole } = {})
 
     const revStreams = [
       { icon: '🏙', name: '城市消费税月入', val: num(fiscal.last_city_consumption_tax, 0), color: '#34d399' },
-      { icon: '🏭', name: '8类行业公司税月入', val: num(fiscal.last_domestic_corp_tax, 0), color: '#edcb83' },
+      { icon: '🏭', name: '境内企业利润税月入', val: num(fiscal.last_domestic_corp_tax, 0), color: '#edcb83' },
       { icon: '🚀', name: '国家垄断公司税分成', val: num(fiscal.last_player_corp_tax, 0), color: '#38bdf8' },
       { icon: '⚓', name: '跨国海关关税月入', val: num(fiscal.last_monthly_tariff_revenue, 0), color: '#c084fc' },
     ];
 
     morphHtml(stageEl, `
       <div class="v2-chamber-wrap" data-morph-key="tab-treasury">
+        ${fiscal.cycle ? `<div class="v2-card">
+          居民服务消费 ${fmt(fiscal.cycle.services, 1)} · 已计入城市税 ${fmt(fiscal.cycle.service_tax, 1)} · 服务商与地方船厂利润税 ${fmt(fiscal.cycle.supplier_tax, 1)} · 物流外包 ${fmt(fiscal.cycle.freight, 1)} · 承包及分红回到居民 ${fmt(fiscal.cycle.household_receipts, 1)}
+          ${fiscal.cycle.batches ? `<br>已签巡洋舰大单 ${fiscal.cycle.batches} 笔 · 首单后城市税、企业税与人口税 ${fmt(fiscal.cycle.taxes_since_first, 1)} Cr · 后续全部开支 ${fmt(fiscal.cycle.spent_since_first, 1)} Cr` : ''}
+        </div>` : ''}
         ${imperialChamberStageHtml({
           tabId: 'treasury',
           art: LORD_ART.exchequer,

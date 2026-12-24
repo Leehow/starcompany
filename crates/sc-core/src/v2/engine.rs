@@ -515,6 +515,7 @@ pub fn new_world_v2(
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
     for pid in &polity_ids { super::banking::init(&mut world, pid)?; }
     super::exchange::seed(&mut world)?;
+    world.ledger.fixed_supply = Some(world.ledger.cumulative_external_flow);
     world.ledger.verify_invariants()?;
     Ok(world)
 }
@@ -911,11 +912,11 @@ fn dispatch_command_inner(
             if *claim_reward {
                 if !world.lord_tutorial.reward_claimed {
                     world.ledger.transfer(
-                        AccountId::External,
+                        super::circulation::merchant(),
                         AccountId::Polity(polity_id.clone()),
                         Milli::from_int(500),
                         "tutorial_lord_graduation_grant",
-                        Some(ExternalTxKind::Genesis),
+                        None,
                     )?;
                     world.lord_tutorial.reward_claimed = true;
                     world.lord_tutorial.completed = true;
@@ -1351,9 +1352,9 @@ fn dispatch_command_inner(
                 .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
             corp.overtime_shift = *overtime;
             Ok(if *overtime {
-                "已启用双班赶工制：船坞与四大车间日工时 +60%，月度固定薪资运维 +45%".into()
+                "已启用双班赶工制：船坞与四大车间日工时 +60%，月度设备维护费 +45%".into()
             } else {
-                "已恢复标准常白班制：薪资运维与工时回归正常基准".into()
+                "已恢复标准常白班制：设备维护费与工时回归正常基准".into()
             })
         }
         (Seat::Corp { corp_id }, SeatCommand::SetCorpDoctrine { doctrine }) => {
@@ -1444,7 +1445,7 @@ fn dispatch_command_inner(
             if *claim_reward {
                 let already = world.corps[corp_id].tutorial.reward_claimed;
                 if !already {
-                    // Closed SFC reward transfer from Households angel venture pool (or Genesis if low)!
+                    // Closed SFC reward transfer from Households angel venture pool (or merchant sponsorship)!
                     let hh_acc = AccountId::Households(host_pid);
                     let bonus = Milli::from_int(500);
                     if world.ledger.balance(&hh_acc) >= bonus + Milli::from_int(500) {
@@ -1457,11 +1458,11 @@ fn dispatch_command_inner(
                         )?;
                     } else {
                         world.ledger.transfer(
-                            AccountId::External,
+                            super::circulation::merchant(),
                             AccountId::Corp(corp_id.clone()),
                             bonus,
-                            "tutorial_corp_graduation_genesis_grant",
-                            Some(ExternalTxKind::Genesis),
+                            "tutorial_corp_graduation_trade_grant",
+                            None,
                         )?;
                     }
                     let c = world.corps.get_mut(corp_id).unwrap();
@@ -1716,7 +1717,7 @@ fn settle_colonies_and_rd_month(world: &mut WorldV2) -> Vec<String> {
                     proj.progress += gain;
                     if proj.progress.raw() >= proj.work_required.raw() {
                         proj.completed = true;
-                        proj.assigned_teams = 0;
+                        // Keep teams through the final month’s scientist payment.
                         corp.unlocked_tags.insert(proj.unlock_tag.clone());
                         unlocked_names.push(proj.name.clone());
                     }
@@ -1738,6 +1739,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     }
     let mut notes = Vec::new();
 
+    world.ledger.fixed_supply.get_or_insert(world.ledger.cumulative_external_flow);
     // 1. Corp daily test-stand firing, 4-workshop manufacturing, drydock builds & physical logistics convoys!
     notes.extend(corp_science::step_science_bench_tests_day(world));
     notes.extend(corp_industry::step_corp_industry_day(world)?);
@@ -1800,6 +1802,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai(world)?);
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
 
+        super::circulation::settle(world)?;
         super::banking::recover_month(world)?;
         super::dynasty::update(world)?;
         super::nobility::record(world);
@@ -4032,7 +4035,7 @@ mod tests {
         // Drain Polity treasury to just 15.00 so shared subsidy budget binds across multiple commodities!
         let pol_acc = AccountId::Polity(world.player_polity_id.clone());
         let drain_amt = world.ledger.balance(&pol_acc) - Milli::from_int(15);
-        world.ledger.transfer(pol_acc.clone(), AccountId::External, drain_amt, "test_drain", Some(ExternalTxKind::TradeGate)).unwrap();
+        world.ledger.transfer(pol_acc.clone(), AccountId::Households(world.player_polity_id.clone()), drain_amt, "test_drain", None).unwrap();
 
         let q_sub = corp_industry::quote_ship_build_jit(
             &world,

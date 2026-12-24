@@ -944,7 +944,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           </div>
           <div class="v2-row" style="gap:8px">
             <button type="button" class="v2-btn v2-btn-sm ${overtime ? 'v2-btn-amber' : ''}" data-toggle-shift="${!overtime}">
-              ${overtime ? '🔥 双班赶工中 (+60%工时 / +45%薪资)' : '⏱ 切换双班赶工 (+60%工时)'}
+              ${overtime ? '🔥 双班赶工中 (+60%工时 / +45%设备维护费)' : '⏱ 切换双班赶工 (+60%工时)'}
             </button>
             <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-reopen-tut>🎓 总师教学</button>
           </div>
@@ -1463,7 +1463,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                       <strong>${escapeHtml(pr.name)}</strong>
                       <span class="v2-pill ${done ? 'v2-pill-good' : teams > 0 ? 'v2-pill-cyan' : ''}">${done ? '✓ 已完成' : `${teams} 支团队`}</span>
                     </div>
-                    <div class="v2-mono v2-muted" style="font-size:11px">进度 ${fmt(pr.progress, 0)} / ${fmt(pr.work_required, 0)} · 月费 ${fmt(pr.monthly_cost, 0)}/队</div>
+                    <div class="v2-mono v2-muted" style="font-size:11px">进度 ${fmt(pr.progress, 0)} / ${fmt(pr.work_required, 0)} · 每队每月项目费 ${fmt(pr.monthly_cost, 0)} + 科学家 60</div>
                     ${!done ? `
                       <div class="v2-row" style="gap:4px">
                         ${[0, 1, 2, 3].map((n) => `<button type="button" class="v2-btn v2-btn-sm ${teams === n ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-rd-id="${escapeHtml(pr.id)}" data-rd-teams="${n}">${n} 队</button>`).join('')}
@@ -2128,7 +2128,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                       <strong>${escapeHtml(pr.name)}</strong>
                       <span class="v2-pill ${done ? 'v2-pill-good' : teams > 0 ? 'v2-pill-cyan' : ''}">${done ? '✓ 已完成' : `${teams} 支团队`}</span>
                     </div>
-                    <div class="v2-mono v2-muted" style="font-size:11px">进度 ${fmt(pr.progress, 0)} / ${fmt(pr.work_required, 0)} · 月费 ${fmt(pr.monthly_cost, 0)}/队</div>
+                    <div class="v2-mono v2-muted" style="font-size:11px">进度 ${fmt(pr.progress, 0)} / ${fmt(pr.work_required, 0)} · 每队每月项目费 ${fmt(pr.monthly_cost, 0)} + 科学家 60</div>
                     ${!done ? `
                       <div class="v2-row" style="gap:4px">
                         ${[0, 1, 2, 3].map((n) => `<button type="button" class="v2-btn v2-btn-sm ${teams === n ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-rd-id="${escapeHtml(pr.id)}" data-rd-teams="${n}">${n} 队</button>`).join('')}
@@ -2169,7 +2169,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const isIncoming = proposal && proposal.proposer?.kind === 'lord';
     const bonds = num(ctx.corp.corp_bonds_issued, 0);
     const divPayable = num(ctx.corp.dividend_payable, 0);
-    const wagesPayable = num(ctx.corp.wages_payable, 0);
+    const fixedDue = num(ctx.corp.wages_payable, 0);
 
     paintBody(`
       ${corpHeroHtml({
@@ -2179,11 +2179,11 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         desc: '确立五大企业经营信条，竞拍外环富矿开采权（自采原矿在造船 JIT 核价时自动 0 成本抵扣），公关世袭贵族催生高利订单，并与领主博弈《帝国宪章》！',
       })}
 
-      ${(divPayable > 0 || wagesPayable > 0 || ctx.corp.receivership_active) ? `
+      ${(divPayable > 0 || fixedDue > 0 || ctx.corp.receivership_active) ? `
         <div class="v2-contraband-banner" style="padding:11px 14px">
           ${ctx.corp.receivership_active ? '<b>🚨 破产托管激活</b>：等待领主裁决救助/重组方案！ ' : ''}
           ${divPayable > 0 ? `<b>⚠ 应付国有利润分成挂账 ${fmt(divPayable, 1)}</b>（清偿前冻结新矿权竞拍）。 ` : ''}
-          ${wagesPayable > 0 ? `<b>⚠ 应付欠薪 ${fmt(wagesPayable, 1)}</b>。` : ''}
+          ${fixedDue > 0 ? `<b>⚠ 待付固定费用 ${fmt(fixedDue, 1)}</b>。` : ''}
         </div>
       ` : ''}
 
@@ -2340,13 +2340,15 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           ${ctx.filings.length === 0 ? '<div class="v2-empty">首个月结日后生成企业穿透损益表。</div>' : `
             <div class="v2-table-wrap">
               <table class="v2-table v2-mono" style="font-size:11.5px">
-                <thead><tr><th>月</th><th>营收</th><th>成本</th><th>科研</th><th>毛利</th><th>税(AMT)</th><th>分成</th><th>现金</th></tr></thead>
+                <thead><tr><th>月</th><th>营收</th><th>成本</th><th>设备维护</th><th>科学家</th><th>研发项目</th><th>毛利</th><th>税(AMT)</th><th>分成</th><th>现金</th></tr></thead>
                 <tbody>
                   ${[...ctx.filings].reverse().slice(0, 8).map((f) => `
                     <tr>
                       <td>M${f.month}</td>
                       <td class="v2-good">${fmt(f.revenue, 0)}</td>
                       <td>${fmt(f.cogs, 0)}</td>
+                      <td>${fmt(f.maintenance, 1)}</td>
+                      <td>${fmt(f.scientist_cost, 1)}</td>
                       <td>${fmt(f.rd_expense, 0)}</td>
                       <td class="${num(f.gross_profit) >= 0 ? 'v2-good' : 'v2-danger'}">${fmt(f.gross_profit, 0)}</td>
                       <td class="v2-warn">${fmt(f.tax_paid, 0)}</td>

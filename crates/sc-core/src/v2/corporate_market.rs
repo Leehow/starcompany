@@ -2376,7 +2376,16 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                     .get(&fid)
                     .copied()
                     .unwrap_or(Milli::ZERO);
-                let total_op_cost = firm.last_input_cost + idle_w;
+                let operating = firm.last_input_cost + idle_w;
+                // Freight contracts are paid from realized sales. Respect small
+                // margins and leave loss-making firms out of optional outsourcing.
+                let payer = AccountId::DomesticFirm(fid.clone());
+                let freight = firm.last_revenue.mul_bp_floor(1500)
+                    .min((firm.last_revenue - operating).max(Milli::ZERO).mul_bp_floor(5000))
+                    .min(world.ledger.balance(&payer));
+                world.ledger.transfer(payer, super::circulation::merchant(), freight,
+                    "境内企业采购星区配送服务", None)?;
+                let total_op_cost = operating + freight;
                 let gross = firm.last_revenue - total_op_cost;
                 let tax_due = if gross.raw() > 0 {
                     gross.mul_bp_floor(eff_tax_bp as i64)
@@ -2811,11 +2820,21 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
             let cash = world.ledger.balance(&firm_acc);
             let min_keep = f.last_wage_cost.mul_bp_floor(15_000).max(Milli::from_int(140));
             let mut div_paid = Milli::ZERO;
-            if f.last_net_profit.raw() > 10_000 && cash.raw() > min_keep.raw() {
-                let raw_div = f
-                    .last_net_profit
-                    .mul_bp_floor(3_500)
-                    .min(cash - min_keep);
+            // Also release retained cash above seed capital and three
+            // months' operating cover. All shareholders keep their weights.
+            // Capital-sector leaders also keep 20% of their seed for
+            // acquisitions, so payouts do not crowd out branch expansion.
+            let seed = if world.polities.get(&pol_id).is_some_and(|pol| pol.capital_planet_id == *pid) {
+                Milli::from_int(620).mul_bp_floor(12_000)
+            } else {
+                Milli::from_int(260)
+            };
+            let surplus = (cash - seed.max(min_keep + min_keep)).max(Milli::ZERO);
+            let ordinary = if f.last_net_profit.raw() > 10_000 {
+                f.last_net_profit.mul_bp_floor(3_500)
+            } else { Milli::ZERO };
+            if cash > min_keep {
+                let raw_div = ordinary.max(surplus.mul_bp_floor(2_500)).min(cash - min_keep);
                 if raw_div.raw() > 1_000 {
                     let corp_bp = f.ownership.player_corp_bp.min(10_000) as i64;
                     let parent_bp = f
@@ -3801,7 +3820,7 @@ mod tests {
             }
         }
         for ep in &extra_pids {
-            ensure_planet_firms_funded(&mut world, &pol_id, ep, false, true).unwrap();
+            ensure_planet_firms_funded(&mut world, &pol_id, ep, false, false).unwrap();
         }
         let all_three = vec![cap_pid.clone(), extra_pids[0].clone(), extra_pids[1].clone()];
         let prices = [1_000i64, 2_000i64, 3_000i64];
@@ -3948,7 +3967,7 @@ mod tests {
         }
         assert_eq!(extra_pids.len(), 2, "expected 2 neighbor planets");
         for ep in &extra_pids {
-            ensure_planet_firms_funded(&mut world, &pol_id, ep, false, true).unwrap();
+            ensure_planet_firms_funded(&mut world, &pol_id, ep, false, false).unwrap();
         }
         let p_strong = extra_pids[0].clone();
         let p_weak = extra_pids[1].clone();
@@ -4021,11 +4040,11 @@ mod tests {
         world
             .ledger
             .transfer(
-                AccountId::External,
+                AccountId::Polity(pol_id.clone()),
                 AccountId::Corp(corp_id.clone()),
                 Milli::from_int(8_000),
                 "test_corp_equity_funds",
-                Some(ExternalTxKind::Genesis),
+                None,
             )
             .unwrap();
 
@@ -4104,11 +4123,11 @@ mod tests {
             world
                 .ledger
                 .transfer(
-                    AccountId::External,
+                    AccountId::Polity(pol_id.clone()),
                     AccountId::DomesticFirm(cap_alloy_fid),
                     Milli::from_int(3_000),
                     "test_leader_warchest",
-                    Some(ExternalTxKind::Genesis),
+                    None,
                 )
                 .unwrap();
             let cf = world
@@ -4249,7 +4268,7 @@ mod tests {
             pl2.stage = ColonizationStage::Operational;
             pl2.population = 600;
         }
-        ensure_planet_firms_funded(&mut world, &pol_id, &second_pid, false, true).unwrap();
+        ensure_planet_firms_funded(&mut world, &pol_id, &second_pid, false, false).unwrap();
         let cap_mining_learn = world.galaxy.planets[&cap_pid].dev.firms[&FirmSector::Mining].learning_bonus_bp;
         {
             let bf = world.galaxy.planets.get_mut(&cap_pid).unwrap().dev.firms.get_mut(&FirmSector::Mining).unwrap();

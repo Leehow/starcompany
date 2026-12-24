@@ -155,7 +155,7 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
 
     if let Some(corp) = view.get("corp").filter(|v| !v.is_null()) {
         out.push_str(&format!(
-            "[CORP] {} ({}) | cash={:.1} | bays={}/{} | wf={} | doctrine={} | patents={} | bonds={:.0} | smug={}/{} | wages_due={:.1} | div_due={:.1} | receivership={}\n",
+            "[CORP] {} ({}) | cash={:.1} | bays={}/{} | wf={} | doctrine={} | patents={} | bonds={:.0} | smug={}/{} | fixed_due={:.1} | div_due={:.1} | receivership={}\n",
             s(corp, "/name"),
             s(corp, "/id"),
             f(corp, "/cash"),
@@ -171,6 +171,17 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
             f(corp, "/dividend_payable"),
             b(corp, "/receivership_active"),
         ));
+    }
+
+    if let Some(c) = view.pointer("/fiscal/cycle").filter(|c| c.is_object()) {
+        out.push_str(&format!("[CITY] services={:.1} service_tax={:.1} supplier_tax={:.1} households_in={:.1} batches={} net_since_first={:.1}\n",
+            f(c,"/services"), f(c,"/service_tax"), f(c,"/supplier_tax"), f(c,"/household_receipts"),
+            i(c,"/batches"), f(c,"/taxes_since_first") - f(c,"/spent_since_first")));
+    }
+    if let Some(r) = view.pointer("/corp/recent_filings").and_then(Value::as_array)
+        .and_then(|rows| rows.last()).filter(|r| !r["maintenance"].is_null()) {
+        out.push_str(&format!("[COST] maintenance={:.1} scientists={:.1} research={:.1}\n",
+            f(r,"/maintenance"), f(r,"/scientist_cost"), f(r,"/rd_expense")));
     }
 
     // Actionable alerts for Agents

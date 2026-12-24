@@ -2575,7 +2575,10 @@ pub struct CorpMonthlyFiling {
     pub month: u32,
     pub revenue: Milli,
     pub cogs: Milli,
+    /// Legacy aggregate used by loan coverage and old saves.
     pub wages_and_opex: Milli,
+    #[serde(default)]
+    pub scientist_cost: Milli,
     pub rd_expense: Milli,
     pub gross_profit: Milli,
     pub tax_paid: Milli,
@@ -2659,6 +2662,8 @@ pub struct V2RulesConfig {
     pub tariff_export_bp: [i32; 3],
     pub rd_deduction_cap_bp: u16,
     pub amt_state_rev_bp: u16,
+    #[serde(default = "default_service_budget")]
+    pub service_budget_bp: u16,
     pub noble_handover_min_months: u32,
     pub noble_handover_max_months: u32,
     pub noble_loyalty_decay_bp: u16, // 7800 = 0.78
@@ -2691,6 +2696,8 @@ fn default_over_domain_admin_mult() -> i32 {
     8_500
 }
 
+fn default_service_budget() -> u16 { 3500 }
+
 impl Default for V2RulesConfig {
     fn default() -> Self {
         Self {
@@ -2700,6 +2707,7 @@ impl Default for V2RulesConfig {
             tariff_export_bp: [-500, 1000, 3000],
             rd_deduction_cap_bp: 3000,
             amt_state_rev_bp: 200,
+            service_budget_bp: default_service_budget(),
             noble_handover_min_months: 24,
             noble_handover_max_months: 36,
             noble_loyalty_decay_bp: 7800,
@@ -3701,7 +3709,7 @@ impl SeatCommand {
             c("unlock_tooling_improvement", "corp", "shipyard", "投资解锁轨道船坞与车间工装夹具改造项目",
               vec![f("tooling_id", "enum(imp_quick_jig|imp_weld_phased_qa|imp_cryo_reclaim_loop)", true, "工装改造项目 ID")],
               r#"{"type":"unlock_tooling_improvement","tooling_id":"imp_quick_jig"}"#),
-            c("set_shift_policy", "corp", "shipyard", "开关船坞与车间双班赶工制（产能+60%，月度薪资+45%）",
+            c("set_shift_policy", "corp", "shipyard", "开关船坞与车间双班赶工制（产能+60%，设备维护费+45%）",
               vec![f("overtime", "bool", true, "true=开启双班赶工, false=标准单班")],
               r#"{"type":"set_shift_policy","overtime":true}"#),
             c("set_corp_doctrine", "corp", "concessions", "确立公司五大核心董事会战略信条",

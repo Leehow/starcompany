@@ -1,0 +1,460 @@
+account,opening,incoming,outgoing,closing
+"Polity(""empire_0"")",108000000,260197647,301412896,66784751
+"Polity(""empire_1"")",97200000,65808643,102943704,60064939
+"Polity(""empire_2"")",97200000,67028528,95975859,68252669
+"Polity(""empire_3"")",97200000,64288255,115265825,46222430
+"Corp(""corp_0"")",6500000,458732990,389971535,75261455
+"NpcEco(""city_services:empire_0"")",0,805429012,800571083,4857929
+"NpcEco(""city_services:empire_1"")",0,225181734,225181734,0
+"NpcEco(""city_services:empire_2"")",0,252145508,252145508,0
+"NpcEco(""city_services:empire_3"")",0,224708022,224336079,371943
+"NpcEco(""npc_energy_grid"")",4000000,0,3999988,12
+"NpcEco(""npc_mining_guild"")",4000000,0,3999981,19
+"NpcEco(""npc_shipyard_general:empire_1"")",0,75971437,75971437,0
+"NpcEco(""npc_shipyard_general:empire_2"")",0,76381834,76381834,0
+"NpcEco(""npc_shipyard_general:empire_3"")",0,75857304,75857304,0
+"NpcEco(""npc_shipyard_iron"")",4000000,240575918,241828989,2746929
+"Households(""empire_0"")",12850000,1172233567,1164370709,20712858
+"Households(""empire_1"")",12850000,360268459,367251291,5867168
+"Households(""empire_2"")",12850000,362899445,372424955,3324490
+"Households(""empire_3"")",12850000,363832899,367753811,8929088
+"Bank(""empire_0"")",13150000,5457671,4479158,14128513
+"Bank(""empire_1"")",11950000,3611173,4387044,11174129
+"Bank(""empire_2"")",11950000,3477132,4535522,10891610
+"Bank(""empire_3"")",11950000,3736907,4151646,11535261
+"DomesticCorpPool(""empire_0"")",3500000,2544142,4748141,1296001
+"DomesticCorpPool(""empire_1"")",3500000,3174169,5774771,899398
+"DomesticCorpPool(""empire_2"")",3500000,3578054,5065870,2012184
+"DomesticCorpPool(""empire_3"")",3500000,3081140,5367475,1213665
+"DomesticFirm(""firm:pl_100:agri_food"")",0,928614,645184,283430
+"DomesticFirm(""firm:pl_100:energy_grid"")",0,941020,657241,283779
+"DomesticFirm(""firm:pl_100:heavy_alloy"")",0,853333,569091,284242
+"DomesticFirm(""firm:pl_100:hi_tech"")",0,749102,458655,290447
+"DomesticFirm(""firm:pl_100:light_consumer"")",0,1148855,865661,283194
+"DomesticFirm(""firm:pl_100:luxury_atelier"")",0,703818,419000,284818
+"DomesticFirm(""firm:pl_100:mining"")",0,696168,410858,285310
+"DomesticFirm(""firm:pl_100:rare_gas"")",0,445979,199766,246213
+"DomesticFirm(""firm:pl_103:agri_food"")",0,5675876,5394171,281705
+"DomesticFirm(""firm:pl_103:energy_grid"")",0,6117252,5830142,287110
+"DomesticFirm(""firm:pl_103:heavy_alloy"")",0,2214516,1929983,284533
+"DomesticFirm(""firm:pl_103:hi_tech"")",0,876500,589725,286775
+"DomesticFirm(""firm:pl_103:light_consumer"")",0,7849220,7563964,285256
+"DomesticFirm(""firm:pl_103:luxury_atelier"")",0,2446508,2049843,396665
+"DomesticFirm(""firm:pl_103:mining"")",0,934902,651245,283657
+"DomesticFirm(""firm:pl_103:rare_gas"")",0,569561,285782,283779
+"DomesticFirm(""firm:pl_106:agri_food"")",0,897207,613603,283604
+"DomesticFirm(""firm:pl_106:energy_grid"")",0,1621210,1337297,283913
+"DomesticFirm(""firm:pl_106:heavy_alloy"")",0,849397,567136,282261
+"DomesticFirm(""firm:pl_106:hi_tech"")",0,705478,417735,287743
+"DomesticFirm(""firm:pl_106:light_consumer"")",0,2076866,1793271,283595
+"DomesticFirm(""firm:pl_106:luxury_atelier"")",0,845889,571011,274878
+"DomesticFirm(""firm:pl_106:mining"")",0,617273,332560,284713
+"DomesticFirm(""firm:pl_106:rare_gas"")",0,440512,195315,245197
+"DomesticFirm(""firm:pl_111:agri_food"")",0,3723127,3394762,328365
+"DomesticFirm(""firm:pl_111:energy_grid"")",0,971176,687378,283798
+"DomesticFirm(""firm:pl_111:heavy_alloy"")",0,769709,486628,283081
+"DomesticFirm(""firm:pl_111:hi_tech"")",0,1478682,1195283,283399
+"DomesticFirm(""firm:pl_111:light_consumer"")",0,1278436,994685,283751
+"DomesticFirm(""firm:pl_111:luxury_atelier"")",0,783184,496128,287056
+"DomesticFirm(""firm:pl_111:mining"")",0,863408,580180,283228
+"DomesticFirm(""firm:pl_111:rare_gas"")",0,865010,581938,283072
+"DomesticFirm(""firm:pl_114:agri_food"")",0,1520250,1236714,283536
+"DomesticFirm(""firm:pl_114:energy_grid"")",0,1159914,876140,283774
+"DomesticFirm(""firm:pl_114:heavy_alloy"")",0,786839,503446,283393
+"DomesticFirm(""firm:pl_114:hi_tech"")",0,895819,629966,265853
+"DomesticFirm(""firm:pl_114:light_consumer"")",0,1282292,994937,287355
+"DomesticFirm(""firm:pl_114:luxury_atelier"")",0,1180458,913436,267022
+"DomesticFirm(""firm:pl_114:mining"")",0,612594,328422,284172
+"DomesticFirm(""firm:pl_114:rare_gas"")",0,446721,161871,284850
+"DomesticFirm(""firm:pl_119:agri_food"")",0,5572033,5287614,284419
+"DomesticFirm(""firm:pl_119:energy_grid"")",0,4443738,4159184,284554
+"DomesticFirm(""firm:pl_119:heavy_alloy"")",0,4870489,4577768,292721
+"DomesticFirm(""firm:pl_119:hi_tech"")",0,1413390,1129644,283746
+"DomesticFirm(""firm:pl_119:light_consumer"")",0,9051806,8751483,300323
+"DomesticFirm(""firm:pl_119:luxury_atelier"")",0,9284537,9065149,219388
+"DomesticFirm(""firm:pl_119:mining"")",0,2864158,2567392,296766
+"DomesticFirm(""firm:pl_119:rare_gas"")",0,1137572,854502,283070
+"DomesticFirm(""firm:pl_122:agri_food"")",0,5712458,5416698,295760
+"DomesticFirm(""firm:pl_122:energy_grid"")",0,6306006,6003885,302121
+"DomesticFirm(""firm:pl_122:heavy_alloy"")",0,3017144,2727653,289491
+"DomesticFirm(""firm:pl_122:hi_tech"")",0,1746761,1456849,289912
+"DomesticFirm(""firm:pl_122:light_consumer"")",0,4339880,4054972,284908
+"DomesticFirm(""firm:pl_122:luxury_atelier"")",0,5027910,4735057,292853
+"DomesticFirm(""firm:pl_122:mining"")",0,959804,675970,283834
+"DomesticFirm(""firm:pl_122:rare_gas"")",0,3868629,3559655,308974
+"DomesticFirm(""firm:pl_127:agri_food"")",0,956650,673404,283246
+"DomesticFirm(""firm:pl_127:energy_grid"")",0,898013,614305,283708
+"DomesticFirm(""firm:pl_127:heavy_alloy"")",0,723347,441070,282277
+"DomesticFirm(""firm:pl_127:hi_tech"")",0,804161,517350,286811
+"DomesticFirm(""firm:pl_127:light_consumer"")",0,1775756,1492414,283342
+"DomesticFirm(""firm:pl_127:luxury_atelier"")",0,1254611,970158,284453
+"DomesticFirm(""firm:pl_127:mining"")",0,694878,411259,283619
+"DomesticFirm(""firm:pl_127:rare_gas"")",0,402747,119466,283281
+"DomesticFirm(""firm:pl_130:agri_food"")",0,942965,659065,283900
+"DomesticFirm(""firm:pl_130:energy_grid"")",0,921797,616420,305377
+"DomesticFirm(""firm:pl_130:heavy_alloy"")",0,965917,682743,283174
+"DomesticFirm(""firm:pl_130:hi_tech"")",0,877020,593490,283530
+"DomesticFirm(""firm:pl_130:light_consumer"")",0,940275,661146,279129
+"DomesticFirm(""firm:pl_130:luxury_atelier"")",0,603511,322136,281375
+"DomesticFirm(""firm:pl_130:mining"")",0,644979,358832,286147
+"DomesticFirm(""firm:pl_130:rare_gas"")",0,423652,179730,243922
+"DomesticFirm(""firm:pl_133:agri_food"")",0,880594,596978,283616
+"DomesticFirm(""firm:pl_133:energy_grid"")",0,874330,500239,374091
+"DomesticFirm(""firm:pl_133:heavy_alloy"")",0,1025477,741250,284227
+"DomesticFirm(""firm:pl_133:hi_tech"")",0,938139,644938,293201
+"DomesticFirm(""firm:pl_133:light_consumer"")",0,1136415,874592,261823
+"DomesticFirm(""firm:pl_133:luxury_atelier"")",0,861670,672945,188725
+"DomesticFirm(""firm:pl_133:mining"")",0,659190,371252,287938
+"DomesticFirm(""firm:pl_133:rare_gas"")",0,387170,104325,282845
+"DomesticFirm(""firm:pl_138:agri_food"")",0,1025631,740942,284689
+"DomesticFirm(""firm:pl_138:energy_grid"")",0,816276,531964,284312
+"DomesticFirm(""firm:pl_138:heavy_alloy"")",0,580939,296986,283953
+"DomesticFirm(""firm:pl_138:hi_tech"")",0,1311394,1018244,293150
+"DomesticFirm(""firm:pl_138:light_consumer"")",0,1226298,929690,296608
+"DomesticFirm(""firm:pl_138:luxury_atelier"")",0,689185,402031,287154
+"DomesticFirm(""firm:pl_138:mining"")",0,1893557,1601406,292151
+"DomesticFirm(""firm:pl_138:rare_gas"")",0,539310,256100,283210
+"DomesticFirm(""firm:pl_141:agri_food"")",0,4772549,4479934,292615
+"DomesticFirm(""firm:pl_141:energy_grid"")",0,1392782,1108852,283930
+"DomesticFirm(""firm:pl_141:heavy_alloy"")",0,1395972,1106540,289432
+"DomesticFirm(""firm:pl_141:hi_tech"")",0,1191312,906671,284641
+"DomesticFirm(""firm:pl_141:light_consumer"")",0,1848030,1570331,277699
+"DomesticFirm(""firm:pl_141:luxury_atelier"")",0,923206,638817,284389
+"DomesticFirm(""firm:pl_141:mining"")",0,1481836,1198226,283610
+"DomesticFirm(""firm:pl_141:rare_gas"")",0,688613,403221,285392
+"DomesticFirm(""firm:pl_150:agri_food"")",0,4375720,4070353,305367
+"DomesticFirm(""firm:pl_150:energy_grid"")",0,6462309,6153394,308915
+"DomesticFirm(""firm:pl_150:heavy_alloy"")",0,2324306,1965964,358342
+"DomesticFirm(""firm:pl_150:hi_tech"")",0,1410028,1055240,354788
+"DomesticFirm(""firm:pl_150:light_consumer"")",0,5998499,5713464,285035
+"DomesticFirm(""firm:pl_150:luxury_atelier"")",0,3357192,3071546,285646
+"DomesticFirm(""firm:pl_150:mining"")",0,991614,707383,284231
+"DomesticFirm(""firm:pl_150:rare_gas"")",0,549350,269651,279699
+"DomesticFirm(""firm:pl_15:agri_food"")",0,4470051,4185752,284299
+"DomesticFirm(""firm:pl_15:energy_grid"")",0,4399801,4113460,286341
+"DomesticFirm(""firm:pl_15:heavy_alloy"")",0,5929109,5636175,292934
+"DomesticFirm(""firm:pl_15:hi_tech"")",0,1322931,1037960,284971
+"DomesticFirm(""firm:pl_15:light_consumer"")",0,8540331,8237438,302893
+"DomesticFirm(""firm:pl_15:luxury_atelier"")",0,7646194,7354116,292078
+"DomesticFirm(""firm:pl_15:mining"")",0,1223297,940047,283250
+"DomesticFirm(""firm:pl_15:rare_gas"")",0,1324260,1033238,291022
+"DomesticFirm(""firm:pl_161:agri_food"")",0,908292,623975,284317
+"DomesticFirm(""firm:pl_161:energy_grid"")",0,760294,475865,284429
+"DomesticFirm(""firm:pl_161:heavy_alloy"")",0,587130,305140,281990
+"DomesticFirm(""firm:pl_161:hi_tech"")",0,856289,571231,285058
+"DomesticFirm(""firm:pl_161:light_consumer"")",0,809036,525534,283502
+"DomesticFirm(""firm:pl_161:luxury_atelier"")",0,510019,237094,272925
+"DomesticFirm(""firm:pl_161:mining"")",0,426996,142473,284523
+"DomesticFirm(""firm:pl_161:rare_gas"")",0,407016,162194,244822
+"DomesticFirm(""firm:pl_164:agri_food"")",0,880491,597337,283154
+"DomesticFirm(""firm:pl_164:energy_grid"")",0,816239,532652,283587
+"DomesticFirm(""firm:pl_164:heavy_alloy"")",0,1799925,1516296,283629
+"DomesticFirm(""firm:pl_164:hi_tech"")",0,761006,473378,287628
+"DomesticFirm(""firm:pl_164:light_consumer"")",0,2698503,2408177,290326
+"DomesticFirm(""firm:pl_164:luxury_atelier"")",0,1432716,1150053,282663
+"DomesticFirm(""firm:pl_164:mining"")",0,705330,421258,284072
+"DomesticFirm(""firm:pl_164:rare_gas"")",0,407125,124049,283076
+"DomesticFirm(""firm:pl_170:agri_food"")",0,1528176,1244963,283213
+"DomesticFirm(""firm:pl_170:energy_grid"")",0,1081801,798178,283623
+"DomesticFirm(""firm:pl_170:heavy_alloy"")",0,581686,297126,284560
+"DomesticFirm(""firm:pl_170:hi_tech"")",0,719301,434448,284853
+"DomesticFirm(""firm:pl_170:light_consumer"")",0,2845625,2574476,271149
+"DomesticFirm(""firm:pl_170:luxury_atelier"")",0,891138,606920,284218
+"DomesticFirm(""firm:pl_170:mining"")",0,609628,326137,283491
+"DomesticFirm(""firm:pl_170:rare_gas"")",0,560116,274728,285388
+"DomesticFirm(""firm:pl_182:agri_food"")",0,5597529,5309932,287597
+"DomesticFirm(""firm:pl_182:energy_grid"")",0,909876,626230,283646
+"DomesticFirm(""firm:pl_182:heavy_alloy"")",0,2214158,1932886,281272
+"DomesticFirm(""firm:pl_182:hi_tech"")",0,940686,653096,287590
+"DomesticFirm(""firm:pl_182:light_consumer"")",0,4015598,3718665,296933
+"DomesticFirm(""firm:pl_182:luxury_atelier"")",0,1097444,813427,284017
+"DomesticFirm(""firm:pl_182:mining"")",0,740726,457276,283450
+"DomesticFirm(""firm:pl_182:rare_gas"")",0,424055,156820,267235
+"DomesticFirm(""firm:pl_194:agri_food"")",0,651722,362659,289063
+"DomesticFirm(""firm:pl_194:energy_grid"")",0,607682,308214,299468
+"DomesticFirm(""firm:pl_194:heavy_alloy"")",0,680048,396604,283444
+"DomesticFirm(""firm:pl_194:hi_tech"")",0,756237,466503,289734
+"DomesticFirm(""firm:pl_194:light_consumer"")",0,1185797,886648,299149
+"DomesticFirm(""firm:pl_194:luxury_atelier"")",0,457163,246811,210352
+"DomesticFirm(""firm:pl_194:mining"")",0,425243,136211,289032
+"DomesticFirm(""firm:pl_194:rare_gas"")",0,386604,137476,249128
+"DomesticFirm(""firm:pl_1:agri_food"")",620000,10234744,10083540,771204
+"DomesticFirm(""firm:pl_1:energy_grid"")",620000,15178046,15228020,570026
+"DomesticFirm(""firm:pl_1:heavy_alloy"")",620000,16976503,16758181,838322
+"DomesticFirm(""firm:pl_1:hi_tech"")",620000,12267269,12084522,802747
+"DomesticFirm(""firm:pl_1:light_consumer"")",620000,25713117,25450348,882769
+"DomesticFirm(""firm:pl_1:luxury_atelier"")",620000,21535142,21796409,358733
+"DomesticFirm(""firm:pl_1:mining"")",620000,11710938,11517281,813657
+"DomesticFirm(""firm:pl_1:rare_gas"")",620000,386008,265113,740895
+"DomesticFirm(""firm:pl_23:agri_food"")",620000,6722341,6572698,769643
+"DomesticFirm(""firm:pl_23:energy_grid"")",620000,16188689,15956467,852222
+"DomesticFirm(""firm:pl_23:heavy_alloy"")",620000,3357610,3389914,587696
+"DomesticFirm(""firm:pl_23:hi_tech"")",620000,2817227,2683725,753502
+"DomesticFirm(""firm:pl_23:light_consumer"")",620000,10283275,10155729,747546
+"DomesticFirm(""firm:pl_23:luxury_atelier"")",620000,6052878,5966427,706451
+"DomesticFirm(""firm:pl_23:mining"")",620000,3731579,3573027,778552
+"DomesticFirm(""firm:pl_23:rare_gas"")",620000,319540,198556,740984
+"DomesticFirm(""firm:pl_29:agri_food"")",0,6110820,5816775,294045
+"DomesticFirm(""firm:pl_29:energy_grid"")",0,923489,640028,283461
+"DomesticFirm(""firm:pl_29:heavy_alloy"")",0,2155208,1871448,283760
+"DomesticFirm(""firm:pl_29:hi_tech"")",0,926807,642217,284590
+"DomesticFirm(""firm:pl_29:light_consumer"")",0,2782027,2530017,252010
+"DomesticFirm(""firm:pl_29:luxury_atelier"")",0,3099009,2928373,170636
+"DomesticFirm(""firm:pl_29:mining"")",0,725216,440932,284284
+"DomesticFirm(""firm:pl_29:rare_gas"")",0,648510,364568,283942
+"DomesticFirm(""firm:pl_35:agri_food"")",0,5153011,4864043,288968
+"DomesticFirm(""firm:pl_35:energy_grid"")",0,878914,595396,283518
+"DomesticFirm(""firm:pl_35:heavy_alloy"")",0,2655059,2371764,283295
+"DomesticFirm(""firm:pl_35:hi_tech"")",0,729234,445455,283779
+"DomesticFirm(""firm:pl_35:light_consumer"")",0,2595828,2330321,265507
+"DomesticFirm(""firm:pl_35:luxury_atelier"")",0,2504218,2225866,278352
+"DomesticFirm(""firm:pl_35:mining"")",0,726182,440838,285344
+"DomesticFirm(""firm:pl_35:rare_gas"")",0,626298,323342,302956
+"DomesticFirm(""firm:pl_39:agri_food"")",620000,8219022,8088481,750541
+"DomesticFirm(""firm:pl_39:energy_grid"")",620000,12124892,11958997,785895
+"DomesticFirm(""firm:pl_39:heavy_alloy"")",620000,4365891,4233232,752659
+"DomesticFirm(""firm:pl_39:hi_tech"")",620000,2061369,1923316,758053
+"DomesticFirm(""firm:pl_39:light_consumer"")",620000,9032926,8905215,747711
+"DomesticFirm(""firm:pl_39:luxury_atelier"")",620000,10341985,10280796,681189
+"DomesticFirm(""firm:pl_39:mining"")",620000,2665757,2537067,748690
+"DomesticFirm(""firm:pl_39:rare_gas"")",620000,1025264,897954,747310
+"DomesticFirm(""firm:pl_45:agri_food"")",0,1839441,1556318,283123
+"DomesticFirm(""firm:pl_45:energy_grid"")",0,1252136,968653,283483
+"DomesticFirm(""firm:pl_45:heavy_alloy"")",0,1599463,1314958,284505
+"DomesticFirm(""firm:pl_45:hi_tech"")",0,2959713,2684381,275332
+"DomesticFirm(""firm:pl_45:light_consumer"")",0,1842021,1562275,279746
+"DomesticFirm(""firm:pl_45:luxury_atelier"")",0,867978,583845,284133
+"DomesticFirm(""firm:pl_45:mining"")",0,606023,322414,283609
+"DomesticFirm(""firm:pl_45:rare_gas"")",0,508042,223789,284253
+"DomesticFirm(""firm:pl_51:agri_food"")",0,1785084,1501808,283276
+"DomesticFirm(""firm:pl_51:energy_grid"")",0,1222955,939359,283596
+"DomesticFirm(""firm:pl_51:heavy_alloy"")",0,1645893,1362758,283135
+"DomesticFirm(""firm:pl_51:hi_tech"")",0,2237090,1956879,280211
+"DomesticFirm(""firm:pl_51:light_consumer"")",0,2084731,1799150,285581
+"DomesticFirm(""firm:pl_51:luxury_atelier"")",0,850135,565801,284334
+"DomesticFirm(""firm:pl_51:mining"")",0,592937,308707,284230
+"DomesticFirm(""firm:pl_51:rare_gas"")",0,531659,246720,284939
+"DomesticFirm(""firm:pl_55:agri_food"")",620000,19823549,19502789,940760
+"DomesticFirm(""firm:pl_55:energy_grid"")",620000,12298306,12604607,313699
+"DomesticFirm(""firm:pl_55:heavy_alloy"")",620000,3597420,3467615,749805
+"DomesticFirm(""firm:pl_55:hi_tech"")",620000,2232947,2117290,735657
+"DomesticFirm(""firm:pl_55:light_consumer"")",620000,11959638,11832183,747455
+"DomesticFirm(""firm:pl_55:luxury_atelier"")",620000,4744035,4778596,585439
+"DomesticFirm(""firm:pl_55:mining"")",620000,920104,932339,607765
+"DomesticFirm(""firm:pl_55:rare_gas"")",620000,297102,230029,687073
+"DomesticFirm(""firm:pl_61:agri_food"")",0,761719,477746,283973
+"DomesticFirm(""firm:pl_61:energy_grid"")",0,846922,563460,283462
+"DomesticFirm(""firm:pl_61:heavy_alloy"")",0,1788532,1504296,284236
+"DomesticFirm(""firm:pl_61:hi_tech"")",0,640084,356656,283428
+"DomesticFirm(""firm:pl_61:light_consumer"")",0,1347576,1064541,283035
+"DomesticFirm(""firm:pl_61:luxury_atelier"")",0,1711397,1423173,288224
+"DomesticFirm(""firm:pl_61:mining"")",0,1749227,1463958,285269
+"DomesticFirm(""firm:pl_61:rare_gas"")",0,416382,133140,283242
+"DomesticFirm(""firm:pl_67:agri_food"")",0,794716,511605,283111
+"DomesticFirm(""firm:pl_67:energy_grid"")",0,816379,532872,283507
+"DomesticFirm(""firm:pl_67:heavy_alloy"")",0,609400,326237,283163
+"DomesticFirm(""firm:pl_67:hi_tech"")",0,621034,337257,283777
+"DomesticFirm(""firm:pl_67:light_consumer"")",0,1412281,1123599,288682
+"DomesticFirm(""firm:pl_67:luxury_atelier"")",0,1982010,1702282,279728
+"DomesticFirm(""firm:pl_67:mining"")",0,508469,224439,284030
+"DomesticFirm(""firm:pl_67:rare_gas"")",0,428413,145872,282541
+"DomesticFirm(""firm:pl_71:agri_food"")",0,2355004,2071966,283038
+"DomesticFirm(""firm:pl_71:energy_grid"")",0,2655972,2355499,300473
+"DomesticFirm(""firm:pl_71:heavy_alloy"")",0,1481351,1149488,331863
+"DomesticFirm(""firm:pl_71:hi_tech"")",0,1494373,1165509,328864
+"DomesticFirm(""firm:pl_71:light_consumer"")",0,2305306,2050156,255150
+"DomesticFirm(""firm:pl_71:luxury_atelier"")",0,2183290,1906293,276997
+"DomesticFirm(""firm:pl_71:mining"")",0,853921,562428,291493
+"DomesticFirm(""firm:pl_71:rare_gas"")",0,1209468,924878,284590
+"DomesticFirm(""firm:pl_79:agri_food"")",0,757520,474367,283153
+"DomesticFirm(""firm:pl_79:energy_grid"")",0,816346,532783,283563
+"DomesticFirm(""firm:pl_79:heavy_alloy"")",0,752511,468800,283711
+"DomesticFirm(""firm:pl_79:hi_tech"")",0,635009,351111,283898
+"DomesticFirm(""firm:pl_79:light_consumer"")",0,1347603,1064021,283582
+"DomesticFirm(""firm:pl_79:luxury_atelier"")",0,1463380,1177653,285727
+"DomesticFirm(""firm:pl_79:mining"")",0,614058,330300,283758
+"DomesticFirm(""firm:pl_79:rare_gas"")",0,402173,118871,283302
+"DomesticFirm(""firm:pl_7:agri_food"")",0,4961314,4661237,300077
+"DomesticFirm(""firm:pl_7:energy_grid"")",0,4231468,3926447,305021
+"DomesticFirm(""firm:pl_7:heavy_alloy"")",0,2903876,2596020,307856
+"DomesticFirm(""firm:pl_7:hi_tech"")",0,5553106,5232026,321080
+"DomesticFirm(""firm:pl_7:light_consumer"")",0,4970984,4658488,312496
+"DomesticFirm(""firm:pl_7:luxury_atelier"")",0,2354230,2067961,286269
+"DomesticFirm(""firm:pl_7:mining"")",0,947852,661906,285946
+"DomesticFirm(""firm:pl_7:rare_gas"")",0,606582,323048,283534
+"DomesticFirm(""firm:pl_85:agri_food"")",0,763534,480193,283341
+"DomesticFirm(""firm:pl_85:energy_grid"")",0,796490,512796,283694
+"DomesticFirm(""firm:pl_85:heavy_alloy"")",0,691794,409235,282559
+"DomesticFirm(""firm:pl_85:hi_tech"")",0,630717,343135,287582
+"DomesticFirm(""firm:pl_85:light_consumer"")",0,929129,621787,307342
+"DomesticFirm(""firm:pl_85:luxury_atelier"")",0,611778,441264,170514
+"DomesticFirm(""firm:pl_85:mining"")",0,700420,414921,285499
+"DomesticFirm(""firm:pl_85:rare_gas"")",0,437287,193103,244184
+"DomesticFirm(""firm:pl_97:agri_food"")",0,830161,546882,283279
+"DomesticFirm(""firm:pl_97:energy_grid"")",0,2520159,2235778,284381
+"DomesticFirm(""firm:pl_97:heavy_alloy"")",0,835381,539726,295655
+"DomesticFirm(""firm:pl_97:hi_tech"")",0,803735,499690,304045
+"DomesticFirm(""firm:pl_97:light_consumer"")",0,1197743,917221,280522
+"DomesticFirm(""firm:pl_97:luxury_atelier"")",0,757280,473704,283576
+"DomesticFirm(""firm:pl_97:mining"")",0,665622,380640,284982
+"DomesticFirm(""firm:pl_97:rare_gas"")",0,426811,182854,243957
+"LocalAdmin(""pl_100"")",0,1247554,1247554,0
+"LocalAdmin(""pl_103"")",0,2467889,2467889,0
+"LocalAdmin(""pl_106"")",0,693261,693261,0
+"LocalAdmin(""pl_111"")",0,1655406,1655406,0
+"LocalAdmin(""pl_114"")",0,1364275,1364275,0
+"LocalAdmin(""pl_119"")",0,2414823,2414823,0
+"LocalAdmin(""pl_122"")",0,3675628,3675628,0
+"LocalAdmin(""pl_127"")",0,1288337,1288337,0
+"LocalAdmin(""pl_130"")",0,1197231,1197231,0
+"LocalAdmin(""pl_133"")",0,1028954,1028954,0
+"LocalAdmin(""pl_138"")",0,1265995,1265995,0
+"LocalAdmin(""pl_141"")",0,844299,844299,0
+"LocalAdmin(""pl_15"")",0,2035874,2035874,0
+"LocalAdmin(""pl_150"")",0,3182466,3182466,0
+"LocalAdmin(""pl_161"")",0,1065189,1065189,0
+"LocalAdmin(""pl_164"")",0,753491,753491,0
+"LocalAdmin(""pl_170"")",0,682256,682256,0
+"LocalAdmin(""pl_182"")",0,1034551,1034551,0
+"LocalAdmin(""pl_194"")",0,879311,879311,0
+"LocalAdmin(""pl_29"")",0,1072906,1072906,0
+"LocalAdmin(""pl_35"")",0,926675,926675,0
+"LocalAdmin(""pl_45"")",0,732335,732335,0
+"LocalAdmin(""pl_51"")",0,702565,702565,0
+"LocalAdmin(""pl_61"")",0,609613,609613,0
+"LocalAdmin(""pl_67"")",0,586037,586037,0
+"LocalAdmin(""pl_7"")",0,2948966,2948966,0
+"LocalAdmin(""pl_79"")",0,569631,569631,0
+"LocalAdmin(""pl_85"")",0,1111013,1111013,0
+"LocalAdmin(""pl_97"")",0,1283526,1283526,0
+"NobleHouse(""estate_empire_0_0"")",2000000,3051004,4860333,190671
+"NobleHouse(""estate_empire_0_1"")",2500000,3367105,5588206,278899
+"NobleHouse(""family_1145"")",0,2915056,2018930,896126
+"NobleHouse(""family_1426"")",0,2911450,1951373,960077
+"NobleHouse(""family_1714"")",0,2823837,1784424,1039413
+"NobleHouse(""family_1971"")",0,2330895,1273094,1057801
+"NobleHouse(""family_2270"")",0,2333362,1132716,1200646
+"NobleHouse(""family_2542"")",0,1973035,736447,1236588
+"NobleHouse(""family_2809"")",0,1722859,370377,1352482
+"NobleHouse(""family_3044"")",0,1790861,94862,1695999
+"NobleHouse(""family_570"")",0,3729064,3585228,143836
+"NobleHouse(""family_883"")",0,2974616,2131503,843113
+"NobleHouse(""house_668"")",0,1108016,941092,166924
+"NobleHouse(""house_670"")",0,846643,704675,141968
+"NobleHouse(""house_672"")",0,604438,422378,182060
+"NobleHouse(""house_704"")",0,952683,793195,159488
+"NobleHouse(""house_705"")",0,524230,355742,168488
+"NobleHouse(""house_727"")",0,612021,345151,266870
+"NobleHouse(""house_729"")",0,802759,662189,140570
+"NobleHouse(""house_730"")",0,697882,490635,207247
+"NobleHouse(""house_761"")",0,1151980,708122,443858
+"NobleHouse(""house_763"")",0,809320,560729,248591
+"NobleHouse(""house_765"")",0,774519,600423,174096
+"NobleHouse(""house_810"")",0,998038,845886,152152
+"NobleHouse(""house_831"")",0,2013400,1792454,220946
+"GovernorEstate(""gov_1007"")",0,572682,572682,0
+"GovernorEstate(""gov_1034"")",0,736102,736102,0
+"GovernorEstate(""gov_1095"")",0,398991,398991,0
+"GovernorEstate(""gov_1116"")",0,1077604,1077604,0
+"GovernorEstate(""gov_1364"")",0,884960,884960,0
+"GovernorEstate(""gov_1396"")",0,571130,571130,0
+"GovernorEstate(""gov_1417"")",0,826973,826973,0
+"GovernorEstate(""gov_1445"")",0,799215,799215,0
+"GovernorEstate(""gov_1477"")",0,1170145,1170145,0
+"GovernorEstate(""gov_1478"")",0,736788,736788,0
+"GovernorEstate(""gov_1499"")",0,325290,325290,0
+"GovernorEstate(""gov_1551"")",0,439128,439128,0
+"GovernorEstate(""gov_1572"")",0,502247,502247,0
+"GovernorEstate(""gov_1599"")",0,1389104,1389104,0
+"GovernorEstate(""gov_1622"")",0,848941,848941,0
+"GovernorEstate(""gov_1643"")",0,517680,517680,0
+"GovernorEstate(""gov_1664"")",0,621655,621655,0
+"GovernorEstate(""gov_1705"")",0,828757,828757,0
+"GovernorEstate(""gov_1834"")",0,850495,850495,0
+"GovernorEstate(""gov_1861"")",0,818127,818127,0
+"GovernorEstate(""gov_1962"")",0,1373369,1373369,0
+"GovernorEstate(""gov_1990"")",0,760269,760269,0
+"GovernorEstate(""gov_2011"")",0,643982,643982,0
+"GovernorEstate(""gov_2032"")",0,578096,578096,0
+"GovernorEstate(""gov_2053"")",0,665137,665137,0
+"GovernorEstate(""gov_2054"")",0,502384,502384,0
+"GovernorEstate(""gov_2096"")",0,916648,916648,0
+"GovernorEstate(""gov_2123"")",0,625157,625157,0
+"GovernorEstate(""gov_2157"")",0,1249993,1249993,0
+"GovernorEstate(""gov_2178"")",0,559048,559048,0
+"GovernorEstate(""gov_2231"")",0,335014,335014,0
+"GovernorEstate(""gov_2290"")",0,595280,595280,0
+"GovernorEstate(""gov_2472"")",0,856629,856629,0
+"GovernorEstate(""gov_2493"")",0,849709,849709,0
+"GovernorEstate(""gov_2581"")",0,748245,319035,429210
+"GovernorEstate(""gov_2602"")",0,936423,936423,0
+"GovernorEstate(""gov_2603"")",0,493465,205606,287859
+"GovernorEstate(""gov_2604"")",0,428017,177033,250984
+"GovernorEstate(""gov_2625"")",0,438602,177860,260742
+"GovernorEstate(""gov_2626"")",0,263442,263442,0
+"GovernorEstate(""gov_2653"")",0,955570,383810,571760
+"GovernorEstate(""gov_2654"")",0,578800,225394,353406
+"GovernorEstate(""gov_2695"")",0,490390,179456,310934
+"GovernorEstate(""gov_2696"")",0,378398,378398,0
+"GovernorEstate(""gov_2785"")",0,645899,474197,171702
+"GovernorEstate(""gov_2806"")",0,405451,116055,289396
+"GovernorEstate(""gov_2947"")",0,170031,23952,146079
+"GovernorEstate(""gov_3039"")",0,51005,2509,48496
+"GovernorEstate(""gov_3040"")",0,28196,1409,26787
+"GovernorEstate(""gov_3041"")",0,25873,1293,24580
+"GovernorEstate(""gov_788"")",0,1159390,1159390,0
+"GovernorEstate(""gov_809"")",0,1127448,1127448,0
+"GovernorEstate(""gov_832"")",0,811183,811183,0
+"GovernorEstate(""gov_853"")",0,1102546,1102546,0
+"GovernorEstate(""gov_874"")",0,700486,700486,0
+"GovernorEstate(""gov_902"")",0,813604,813604,0
+"GovernorEstate(""gov_923"")",0,982276,982276,0
+"GovernorEstate(""gov_944"")",0,833481,833481,0
+"GovernorEstate(""gov_965"")",0,896112,896112,0
+"GovernorEstate(""gov_986"")",0,676488,676488,0
+"Escrow { contract_id: ""rfq_1310"", sub: Advance }",0,19300620,19300620,0
+"Escrow { contract_id: ""rfq_1310"", sub: Progress }",0,16543388,16543388,0
+"Escrow { contract_id: ""rfq_1310"", sub: Retention }",0,19300624,19300624,0
+"Escrow { contract_id: ""rfq_2095"", sub: Advance }",0,19488608,19488608,0
+"Escrow { contract_id: ""rfq_2095"", sub: Progress }",0,16704520,16704520,0
+"Escrow { contract_id: ""rfq_2095"", sub: Retention }",0,19488612,19488612,0
+"Escrow { contract_id: ""rfq_278"", sub: Advance }",0,438960,438960,0
+"Escrow { contract_id: ""rfq_278"", sub: Progress }",0,658440,658440,0
+"Escrow { contract_id: ""rfq_278"", sub: Retention }",0,1097400,1097400,0
+"Escrow { contract_id: ""rfq_279"", sub: Advance }",0,509716,509716,0
+"Escrow { contract_id: ""rfq_279"", sub: Progress }",0,764576,764576,0
+"Escrow { contract_id: ""rfq_279"", sub: Retention }",0,1274296,1274296,0
+"Escrow { contract_id: ""rfq_280"", sub: Advance }",0,520024,520024,0
+"Escrow { contract_id: ""rfq_280"", sub: Progress }",0,780036,780036,0
+"Escrow { contract_id: ""rfq_280"", sub: Retention }",0,1300064,1300064,0
+"Escrow { contract_id: ""rfq_281"", sub: Advance }",0,518074,518074,0
+"Escrow { contract_id: ""rfq_281"", sub: Progress }",0,777112,777112,0
+"Escrow { contract_id: ""rfq_281"", sub: Retention }",0,1295192,1295192,0
+"Escrow { contract_id: ""rfq_3006"", sub: Advance }",0,19600000,19600000,0
+"Escrow { contract_id: ""rfq_3006"", sub: Progress }",0,16800000,4200000,12600000
+"Escrow { contract_id: ""rfq_3006"", sub: Retention }",0,19600000,0,19600000
+"Escrow { contract_id: ""rfq_333"", sub: Advance }",0,5334000,5334000,0
+"Escrow { contract_id: ""rfq_333"", sub: Progress }",0,4572000,4572000,0
+"Escrow { contract_id: ""rfq_333"", sub: Retention }",0,5334000,5334000,0
+"Escrow { contract_id: ""rfq_334"", sub: Advance }",0,5776488,5776488,0
+"Escrow { contract_id: ""rfq_334"", sub: Progress }",0,4951275,4951275,0
+"Escrow { contract_id: ""rfq_334"", sub: Retention }",0,5776490,5776490,0
+"Escrow { contract_id: ""rfq_335"", sub: Advance }",0,5819593,5819593,0
+"Escrow { contract_id: ""rfq_335"", sub: Progress }",0,4988223,4988223,0
+"Escrow { contract_id: ""rfq_335"", sub: Retention }",0,5819594,5819594,0
+"Escrow { contract_id: ""rfq_336"", sub: Advance }",0,5782664,5782664,0
+"Escrow { contract_id: ""rfq_336"", sub: Progress }",0,4956569,4956569,0
+"Escrow { contract_id: ""rfq_336"", sub: Retention }",0,5782665,5782665,0
+"Escrow { contract_id: ""rfq_375"", sub: Advance }",0,19565224,19565224,0
+"Escrow { contract_id: ""rfq_375"", sub: Progress }",0,16770192,16770192,0
+"Escrow { contract_id: ""rfq_375"", sub: Retention }",0,19565228,19565228,0
+"Escrow { contract_id: ""rfq_376"", sub: Advance }",0,19921508,19921508,0
+"Escrow { contract_id: ""rfq_376"", sub: Progress }",0,17075576,17075576,0
+"Escrow { contract_id: ""rfq_376"", sub: Retention }",0,19921512,19921512,0
+"Escrow { contract_id: ""rfq_377"", sub: Advance }",0,20004004,20004004,0
+"Escrow { contract_id: ""rfq_377"", sub: Progress }",0,17146288,17146288,0
+"Escrow { contract_id: ""rfq_377"", sub: Retention }",0,20004008,20004008,0
+"Escrow { contract_id: ""rfq_378"", sub: Advance }",0,19860756,19860756,0
+"Escrow { contract_id: ""rfq_378"", sub: Progress }",0,17023508,17023508,0
+"Escrow { contract_id: ""rfq_378"", sub: Retention }",0,19860764,19860764,0
+"External",-556840000,0,0,-556840000

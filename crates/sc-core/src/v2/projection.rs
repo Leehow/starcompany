@@ -473,6 +473,8 @@ pub struct ViewFiscal {
     pub war_bond_cap: Option<Milli>,
     pub rd_monthly_subsidy: Option<Milli>,
     pub last_monthly_tax_revenue: Option<Milli>,
+    #[serde(default)]
+    pub cycle: Option<super::circulation::Cycle>,
     pub last_city_consumption_tax: Option<Milli>,
     pub last_domestic_corp_tax: Option<Milli>,
     pub last_player_corp_tax: Option<Milli>,
@@ -822,6 +824,10 @@ pub struct ViewCorpFiling {
     pub dividend_payable: Milli,
     /// Cost & profit internals hidden from Lord unless `charter.audit_right == true`!
     pub cogs: Option<Milli>,
+    #[serde(default)]
+    pub maintenance: Option<Milli>,
+    #[serde(default)]
+    pub scientist_cost: Option<Milli>,
     pub wages_and_opex: Option<Milli>,
     pub rd_expense: Option<Milli>,
     pub gross_profit: Option<Milli>,
@@ -2067,6 +2073,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         } else {
             None
         },
+        cycle: if can_see_lord_private {
+            world.ledger.cycles.get(viewer_polity_id).cloned()
+        } else { None },
         last_city_consumption_tax: if can_see_lord_private {
             host_polity.map(|p| p.last_city_consumption_tax)
         } else {
@@ -2633,6 +2642,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 profit_share_paid: f.profit_share_paid,
                 dividend_payable: f.dividend_payable,
                 cogs: if can_see_corp_bom { Some(f.cogs) } else { None },
+                maintenance: can_see_corp_bom.then_some(f.wages_and_opex - f.scientist_cost),
+                scientist_cost: can_see_corp_bom.then_some(f.scientist_cost),
                 wages_and_opex: if can_see_corp_bom {
                     Some(f.wages_and_opex)
                 } else {

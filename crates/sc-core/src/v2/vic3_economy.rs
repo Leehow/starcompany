@@ -17,7 +17,7 @@ use crate::milli::Milli;
 use crate::v2::ledger::Posting;
 use crate::v2::types::{
     AccountId, ColonizationStage, CorpMonthlyFiling, DiplomaticState, DualMarketState,
-    EscrowSubAccount, ExternalTxKind, ItemKey, JitProcurementChannel, LocationId, MarketBook,
+    EscrowSubAccount, ItemKey, JitProcurementChannel, LocationId, MarketBook,
     MaterialQuoteLineV2, OwnerId, PlanetGovernance, PlanetaryResourceRouting, PollTaxTier,
     ProductionLineMode, ResourceTariffConfig, SmugglingLevel, TariffPolicy, V2RulesConfig,
     WorldV2, BASELINE_COLONY_POP,
@@ -1099,26 +1099,26 @@ pub fn jit_procure_materials(
                 }
                 postings.push(Posting {
                     from: corp_acc.clone(),
-                    to: AccountId::External,
+                    to: super::circulation::merchant(),
                     amount: ext_leg,
                     reason: format!(
                         "{reason_prefix}·国际即时订货 {} x{}",
                         line.resource_id,
                         fmt_milli(line.order_qty)
                     ),
-                    external_kind: Some(ExternalTxKind::TradeGate),
+                    external_kind: None,
                 });
             } else {
                 postings.push(Posting {
                     from: corp_acc.clone(),
-                    to: AccountId::External,
+                    to: super::circulation::merchant(),
                     amount: ext_leg,
                     reason: format!(
                         "{reason_prefix}·国际即时订货 {} x{}",
                         line.resource_id,
                         fmt_milli(line.order_qty)
                     ),
-                    external_kind: Some(ExternalTxKind::TradeGate),
+                    external_kind: None,
                 });
                 if line.tariff_or_subsidy_total.raw() > 0 {
                     postings.push(Posting {
@@ -1581,11 +1581,11 @@ pub fn execute_corp_market_trade(
         }
         if bridge_rem.raw() > 0 {
             postings.push(Posting {
-                from: AccountId::External,
+                from: super::circulation::merchant(),
                 to: corp_acc.clone(),
                 amount: bridge_rem,
                 reason: format!("跨星区清算桥接出口 {} x{}", resource_zh(res), fmt_milli(qty)),
-                external_kind: Some(ExternalTxKind::TradeGate),
+                external_kind: None,
             });
         }
         let mut net_tariff_polity = Milli::ZERO;
@@ -1880,12 +1880,20 @@ pub fn settle_planetary_routing_and_production(
                 }
             }
 
-            // 3. Export via International Trade Gate (External -> Polity, ExternalTxKind::TradeGate)
+            // 3. Export via International Trade Gate (merchant -> Polity)
             if dp.q_intl.raw() > 0 {
                 let p_intl = international_price(world, &dp.resource_id);
                 let ship = intl_shipping_cost(world, &plan.polity_id);
                 let unit_net = (p_intl - ship).max(Milli(100));
                 let val_intl = mul_milli(dp.q_intl, unit_net);
+                if val_intl > world.ledger.balance(&super::circulation::merchant()) {
+                    world.assets.add_stock(
+                        OwnerId::Polity(plan.polity_id.clone()),
+                        LocationId::Depot(plan.depot_system_id.clone()),
+                        ItemKey::resource(&dp.resource_id), None, dp.q_intl,
+                    )?;
+                    continue;
+                }
                 *world
                     .markets
                     .international
@@ -1894,11 +1902,11 @@ pub fn settle_planetary_routing_and_production(
                     .or_insert(Milli::ZERO) += dp.q_intl;
                 if val_intl.raw() > 0 {
                     world.ledger.transfer(
-                        AccountId::External,
+                        super::circulation::merchant(),
                         AccountId::Polity(plan.polity_id.clone()),
                         val_intl,
                         format!("官营矿产国际出口 {}", dp.resource_id),
-                        Some(ExternalTxKind::TradeGate),
+                        None,
                     )?;
                 }
             }
@@ -2181,7 +2189,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         world.markets.price_history_index_bp.drain(0..drop);
     }
 
-    // 5. Settle Corporate Monthly Filings (Wages, 24m Capex Depreciation, 30% R&D Cap, AMT, Profit Share + C_safe).
+    // 5. Settle Corporate Monthly Filings (Maintenance, science staff, 30% R&D Cap, AMT, Profit Share + C_safe).
     let rd_cap_bp = world.rules_cfg.rd_deduction_cap_bp as i64;
     let amt_bp = world.rules_cfg.amt_state_rev_bp as i64;
     let charter_tax_bp = world.charter.corp_tax_bp as i64;
@@ -2241,7 +2249,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let hh_acc = AccountId::Households(host_pid.clone());
         let pol_acc = AccountId::Polity(host_pid.clone());
 
-        // A1 / M7: Re-anchored fixed monthly payroll across 3 Scaled Assembly Yards + 7 Mode-Aware Workshops.
+        // A1 / M7: Re-anchored fixed monthly maintenance across 3 Scaled Assembly Yards + 7 Mode-Aware Workshops.
         // Day-0 (2S+1M yards = 155, 7xLv1 Flexible = 84, HQ = 35 -> 274/m; switching to OemOutsource cuts opex!).
         // Only a whole quiet month qualifies for standby. HQ and research stay funded.
         let standby = !overtime && revenue == Milli::ZERO && cogs == Milli::ZERO
@@ -2251,29 +2259,24 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             });
         let plant = Milli::from_int(yard_opex + workshop_opex);
         let plant = if standby { plant.mul_bp(1_000) } else { plant };
-        let base_opex = plant + Milli::from_int((rd_teams as i64) * 60 + 35);
-        let monthly_fixed_opex = if overtime {
-            base_opex.mul_bp(14_500)
-        } else {
-            base_opex
-        };
-
-        // 5a. Wages paid to Households (shortfall accrues to wages_payable, triggers receivership at distress >= 3)
-        let total_wages_due = monthly_fixed_opex + prev_wages_payable;
-        let cash_before_wages = world.ledger.balance(&corp_acc);
-        let wages_paid = total_wages_due.min(cash_before_wages);
-        if wages_paid.raw() > 0 {
-            world.ledger.transfer(
-                corp_acc.clone(),
-                hh_acc,
-                wages_paid,
-                "公司月度薪资与船坞固定运维",
-                None,
-            )?;
+        let maintenance = plant + Milli::from_int(35);
+        let maintenance = if overtime { maintenance.mul_bp(14_500) } else { maintenance };
+        let scientist_cost = Milli::from_int(i64::from(rd_teams) * 60);
+        let monthly_fixed_opex = maintenance + scientist_cost;
+        // Old saves use wages_payable for all fixed arrears. Clear them
+        // first, then scientists, then the bundled maintenance contract.
+        let mut wage_shortfall = Milli::ZERO;
+        for (due, reason) in [
+            (prev_wages_payable, "清偿固定费用欠款"),
+            (scientist_cost, "科学家团队费用"),
+            (maintenance, "设备维护（含场地及本地运维服务）"),
+        ] {
+            let paid = due.min(world.ledger.balance(&corp_acc));
+            world.ledger.transfer(corp_acc.clone(), hh_acc.clone(), paid, reason, None)?;
+            wage_shortfall += due - paid;
         }
-        let wage_shortfall = total_wages_due - wages_paid;
 
-        // 5b. Compute 24-month capex depreciation & effective tax rate (respecting tax_bp_at_award for state contracts)
+        // 5b. Effective tax rate locked at award for state contracts.
         let mut award_tax_sum: i128 = 0;
         let mut award_tax_cnt: i128 = 0;
         for pc in world.contracts.procurements.values() {
@@ -2324,6 +2327,9 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 None,
             )?;
             if let Some(p) = world.polities.get_mut(&host_pid) {
+                if let Some(c) = world.ledger.cycles.get_mut(&host_pid).filter(|c| c.batches > 0) {
+                    c.taxes_since_first += tax_paid;
+                }
                 p.last_player_corp_tax += tax_paid;
                 p.last_monthly_tax_revenue += tax_paid;
             }
@@ -2369,6 +2375,9 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
 
         if let Some(c) = world.corps.get_mut(cid) {
             c.rd_carryforward = next_rd_carry;
+            for project in c.rd_projects.iter_mut().filter(|p| p.completed) {
+                project.assigned_teams = 0;
+            }
             c.wages_payable = wage_shortfall;
             c.dividend_payable = next_div_payable;
             c.cumulative_profit += net_profit;
@@ -2377,7 +2386,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 if c.distress_months >= 3 && !c.receivership_active {
                     c.receivership_active = true;
                     logs.push(format!(
-                        "警告：公司 {} 连续 {} 个月欠薪，触发破产托管重整 (Receivership)！",
+                        "警告：公司 {} 连续 {} 个月拖欠固定费用，触发破产托管重整 (Receivership)！",
                         c.name, c.distress_months
                     ));
                 }
@@ -2389,6 +2398,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 revenue,
                 cogs,
                 wages_and_opex: monthly_fixed_opex,
+                scientist_cost,
                 rd_expense: rd_cur,
                 gross_profit,
                 tax_paid,
@@ -2491,6 +2501,8 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     Ok(logs)
 }
 
+#[cfg(test)]
+use super::types::ExternalTxKind;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,6 +41,14 @@ pub struct ExternalFlowReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    /// Fixed after the initial allocation. Older saves seal on the next tick.
+    #[serde(default)]
+    pub fixed_supply: Option<Milli>,
+    /// Opt-in for offline reconciliation. A failed batch drops its scratch audit too.
+    #[serde(skip)]
+    pub audit: Option<BTreeMap<(AccountId, AccountId), i128>>,
+    #[serde(default)]
+    pub cycles: BTreeMap<String, super::circulation::Cycle>,
     #[serde(default)]
     pub holdings:super::patrimony::Holdings,
     #[serde(default)]
@@ -96,6 +104,9 @@ impl Ledger {
         }
 
         let touches_external = matches!(from, AccountId::External) || matches!(to, AccountId::External);
+        if touches_external && self.fixed_supply.is_some() {
+            return Err(CoreError::InvalidAction("开局后资金必须在已有账户间结算".into()));
+        }
         if touches_external && external_kind.is_none() {
             return Err(CoreError::InvalidAction(
                 "涉及 External 对冲户的交易必须声明白名单 ExternalTxKind".into(),
@@ -130,6 +141,14 @@ impl Ledger {
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
 
+        if let Some(flows) = &mut self.audit {
+            *flows.entry((from.clone(), to.clone())).or_default() += i128::from(amount.raw());
+        }
+        if let AccountId::Polity(pid) = &from {
+            if let Some(c) = self.cycles.get_mut(pid).filter(|c| c.batches > 0) {
+                c.spent_since_first += amount;
+            }
+        }
         self.balances.insert(from.clone(), Milli(from_next));
         self.balances.insert(to.clone(), Milli(to_next));
 
@@ -209,6 +228,9 @@ impl Ledger {
                 "违反 I1：全局复式账本零和残差 = {sum_all}"
             )));
         }
+        if self.fixed_supply.is_some_and(|m| i128::from(m.raw()) != sum_internal) {
+            return Err(CoreError::InvalidAction("开局后货币总量发生变化".into()));
+        }
         if sum_internal != self.cumulative_external_flow.raw() as i128 {
             return Err(CoreError::InvalidAction(format!(
                 "违反 I2：内部货币总量 {sum_internal} != 累计白名单外部净流入 {}",
@@ -268,6 +290,9 @@ pub struct AssetRegistry {
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub stocks: BTreeMap<StockKey, Milli>,
     pub ships: BTreeMap<ShipId, ShipInstance>,
+    /// Unsold export inventory, at the original asking price. No receivable.
+    #[serde(default)]
+    pub pending_exports: BTreeMap<ShipId, (String, Milli)>,
 }
 
 impl AssetRegistry {

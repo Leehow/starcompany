@@ -116,7 +116,8 @@ def fleet(cli, command, work, seed, finance, idle_tail):
         if not exporting:
             assert c["total_deliveries"] == 4 and f["revenue"] == 0
         assert f["rd_expense"] == (260 if m <= 36 else 3120 if m == 37 else 120)
-        assert f["wages_and_opex"] > 0
+        assert f["maintenance"] > 0
+        assert f["maintenance"] + f["scientist_cost"] == f["wages_and_opex"]
         cash = c["cash"] - opening - b["payoff"]
         if m <= 36:
             total_rd += f["rd_expense"]
@@ -139,7 +140,8 @@ def fleet(cli, command, work, seed, finance, idle_tail):
         assert c["total_deliveries"] > 4 and cash > 0
     print("PASS", json.dumps(dict(seed=seed, finance=finance, price=price, opening=opening,
         treasury_before=before["treasury"], treasury_after=post["treasury"], treasury_min=treasury_min,
-        treasury_end=h["treasury"], credit_before=base_credit, credit_after=credit["available"],
+        orders=h["cycle"]["batches"], taxes=h["cycle"]["taxes_since_first"],
+        spent=h["cycle"]["spent_since_first"], treasury_end=h["treasury"], credit_before=base_credit, credit_after=credit["available"],
         advance=advance, expansion=capex, settled=settled, net_after_capex=net, rd36=total_rd,
         fixed36=total_fixed, surplus36=surplus, after_shock=shock, surplus60=five_year, surplus_end=cash, delivered=c["total_deliveries"]), default=str))
 

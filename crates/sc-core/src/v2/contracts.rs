@@ -16,7 +16,7 @@ use crate::v2::ledger::Posting;
 use crate::v2::types::{
     fnv1a64, AccountId, CharterProposal, ColonizationStage, ConcessionAuction, ConcessionContract,
     ConcessionStatus, ContractId, DeliveryLot, DeliveryLotStatus, DetRng, DiplomaticState,
-    EscrowSubAccount, ExternalTxKind, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
+    EscrowSubAccount, FleetDoctrine, FleetV2, FrozenShipSpecs, HullClass,
     LocationId, NpcShipyardQuote, OwnerId, PlanetGovernance, ProcurementContract,
     ProcurementStatus, RfqSpec, RfqStatus, RfqTender, Seat, ShipId, ShipInstance, WorldV2,
 };
@@ -389,7 +389,7 @@ pub fn award_rfq(
                 tender.matching_deadline_day
             )));
         }
-        let npc_id = tender.npc_anchor.npc_id.clone();
+        let npc_id = format!("{}:{polity_id}", tender.npc_anchor.npc_id);
         let npc_deadline = now_day
             + (tender.npc_anchor.delivery_days_per_ship as u64) * (tender.spec.quantity as u64);
         (
@@ -484,6 +484,9 @@ pub fn award_rfq(
     }
     world.ledger.commit_batch(postings)?;
     world.ledger.close_account(&esc_adv)?;
+    if tender.spec.hull_class == HullClass::Cruiser && qty >= 4 {
+        world.ledger.cycles.entry(polity_id.into()).or_default().batches += 1;
+    }
 
     let mut lots = Vec::with_capacity(tender.spec.quantity as usize);
     for _ in 0..tender.spec.quantity {
@@ -883,8 +886,6 @@ pub fn complete_lot_delivery(
         seller_is_corp,
         seller_id,
         deadline_day,
-        is_req,
-        unit_price,
         progress_done,
         remaining_ret_lots,
     ) = {
@@ -910,8 +911,6 @@ pub fn complete_lot_delivery(
             pc.seller_is_player_corp,
             pc.seller_id.clone(),
             pc.deadline_day,
-            pc.is_requisition,
-            lot.unit_price,
             lot.progress_released,
             rem,
         )
@@ -926,14 +925,10 @@ pub fn complete_lot_delivery(
         sub: EscrowSubAccount::Retention,
     };
     let esc_bal = world.ledger.balance(&esc_ret);
-    let ret_amt = if remaining_ret_lots <= 1 {
-        esc_bal
-    } else if is_req {
-        Milli(esc_bal.raw() / remaining_ret_lots.max(1))
-    } else {
-        let expected = unit_price - unit_price.mul_bp_floor(2_000) - unit_price.mul_bp_floor(3_000);
-        expected.min(esc_bal)
-    };
+    // A batch has a single unit price. Split its actual retention pool
+    // evenly across outstanding acceptances, including old partially paid
+    // saves. The final vessel receives any remaining milli-credits.
+    let ret_amt = Milli(esc_bal.raw() / remaining_ret_lots);
 
     // Late penalty: 0.2%/day (20 bp/day) capped at 20% (2000 bp)
     let late_days = world.clock.day.saturating_sub(deadline_day);
@@ -1154,9 +1149,11 @@ fn liquidate_corp_excess_stock(
         .collect();
 
     let mut total_proceeds = Milli::ZERO;
+    let cash = world.ledger.balance(&super::circulation::merchant());
     for (loc, item, qty) in entries {
         let unit_p = market_price_for(world, polity_id, &item.item_id).mul_bp(discount_bp);
         let proceeds = mul_milli(qty, unit_p).max(Milli(1));
+        if total_proceeds + proceeds > cash { continue; }
         world
             .assets
             .remove_stock(&corp_owner, &loc, &item, None, qty)?;
@@ -1165,11 +1162,11 @@ fn liquidate_corp_excess_stock(
 
     if total_proceeds.raw() > 0 {
         world.ledger.transfer(
-            AccountId::External,
+            super::circulation::merchant(),
             AccountId::Corp(corp_id.to_string()),
             total_proceeds,
             "破产托管变现冗余库存",
-            Some(ExternalTxKind::TradeGate),
+            None,
         )?;
     }
     Ok(total_proceeds)
@@ -1230,7 +1227,7 @@ pub fn resolve_receivership(
                     corp_acc,
                     hh_acc,
                     pay_wages,
-                    "托管重整清偿历史欠薪",
+                    "托管重整清偿历史固定费用欠款",
                     None,
                 )?;
             }
@@ -1244,7 +1241,7 @@ pub fn resolve_receivership(
                 p.last_monthly_expense += bailout;
             }
             Ok(format!(
-                "托管分支 1 完成：国库注资 {} 清偿欠薪，国有利润分成上调至 {} bp（封顶 4500 bp）",
+                "托管分支 1 完成：国库注资 {} 清偿固定费用欠款，国有利润分成上调至 {} bp（封顶 4500 bp）",
                 fmt_milli(bailout),
                 world.charter.profit_share_bp
             ))
@@ -1257,7 +1254,7 @@ pub fn resolve_receivership(
                     corp_acc,
                     hh_acc,
                     pay_wages,
-                    "托管分支2：变现库存清偿欠薪",
+                    "托管分支2：变现库存清偿固定费用欠款",
                     None,
                 )?;
             }
@@ -1277,14 +1274,15 @@ pub fn resolve_receivership(
         3 => {
             let mut raised = liquidate_corp_excess_stock(world, &corp_id, polity_id, 7_000)?;
             let mut sold_bay = false;
-            if world.ledger.balance(&corp_acc).raw() < wages_due.raw() && bays > 1 {
+            if world.ledger.balance(&corp_acc).raw() < wages_due.raw() && bays > 1
+                && world.ledger.balance(&super::circulation::merchant()) >= Milli::from_int(1_000) {
                 let bay_proceeds = Milli::from_int(1_000);
                 world.ledger.transfer(
-                    AccountId::External,
+                    super::circulation::merchant(),
                     corp_acc.clone(),
                     bay_proceeds,
                     "托管分支3：变卖闲置船坞泊位",
-                    Some(ExternalTxKind::TradeGate),
+                    None,
                 )?;
                 if let Some(c) = world.corps.get_mut(&corp_id) {
                     c.shipyard_bays = c.shipyard_bays.saturating_sub(1).max(1);
@@ -1298,7 +1296,7 @@ pub fn resolve_receivership(
                     corp_acc,
                     hh_acc,
                     pay_wages,
-                    "托管分支3：清算资产清偿欠薪",
+                    "托管分支3：清算资产清偿固定费用欠款",
                     None,
                 )?;
             }
@@ -1312,14 +1310,14 @@ pub fn resolve_receivership(
                 c.receivership_active = false;
             }
             Ok(format!(
-                "托管分支 3 完成：变现资产 {}（{}），实发欠薪 {}，企业降档恢复正常运转",
+                "托管分支 3 完成：变现资产 {}（{}），实发固定费用欠款 {}，企业降档恢复正常运转",
                 fmt_milli(raised),
                 if sold_bay { "含出让1座船坞泊位" } else { "仅变现库存" },
                 fmt_milli(pay_wages)
             ))
         }
         _ => Err(CoreError::InvalidAction(
-            "无效破产托管分支（仅支持 1=注资换分成 / 2=开放市场变现豁免 / 3=清算资产发薪）".into(),
+            "无效破产托管分支（仅支持 1=注资换分成 / 2=开放市场变现豁免 / 3=清算资产偿付固定费用）".into(),
         )),
     }
 }
@@ -2358,6 +2356,8 @@ pub fn set_corp_tax_rate(
 }
 
 #[cfg(test)]
+use super::types::ExternalTxKind;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::v2::galaxy_gen::generate_galaxy;
@@ -2394,6 +2394,7 @@ mod tests {
             (AccountId::Polity(pid.clone()), 100_000),
             (AccountId::Corp(cid.clone()), 30_000),
             (AccountId::Households(pid.clone()), 80_000),
+            (super::super::circulation::merchant(), 4_000),
             (AccountId::NpcEco("npc_mining_corp".into()), 25_000),
             (AccountId::NpcEco("npc_energy_corp".into()), 25_000),
         ] {

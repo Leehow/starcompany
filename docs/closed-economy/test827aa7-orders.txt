@@ -1,0 +1,22 @@
+{
+    "rfq_1310": (
+        55144632,
+        "corp_0",
+        Completed,
+    ),
+    "rfq_2095": (
+        55681740,
+        "corp_0",
+        Completed,
+    ),
+    "rfq_3006": (
+        56000000,
+        "corp_0",
+        Active,
+    ),
+    "rfq_375": (
+        55900644,
+        "corp_0",
+        Completed,
+    ),
+}

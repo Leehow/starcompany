@@ -53,7 +53,7 @@ def batch(cli, command, state, months):
     print("paid", p["total_price"], "settled", c["cash"], "net", round(c["cash"] - start, 3))
     print(c["recent_filings"][-4:])
     settled = c["cash"]
-    payroll = research = 0
+    fixed = research = 0
     for m in range(1, months + 1):
         cli("step", "30")
         view = state()
@@ -63,17 +63,19 @@ def batch(cli, command, state, months):
         depreciation = round(filing["revenue"] - filing["cogs"]
                              - filing["wages_and_opex"] - filing["gross_profit"], 3)
 
-        payroll += round(filing["wages_and_opex"] * 1000)
+        billed = filing["maintenance"] + filing["scientist_cost"]
+        assert abs(billed - filing["wages_and_opex"]) < .0005
+        fixed += round(billed * 1000)
         research += round(filing["rd_expense"] * 1000)
         if (bank["principal"] or bank["overdue"] or view["game_over_reason"]
                 or filing["wages_and_opex"] <= 0 or depreciation != 0
-                or min(c["cash"], settled - (payroll + research) / 1000) < start - 0.0005):
+                or min(c["cash"], settled - (fixed + research) / 1000) < start - 0.0005):
             raise RuntimeError(f"Unfunded standby month {m}")
         print(m, c["cash"], filing["wages_and_opex"], filing["rd_expense"], filing["revenue"], flush=True)
         if (c["wages_payable"] or c["receivership_active"] or c["total_deliveries"] != 1
                 or filing["rd_expense"] <= 0 or filing["revenue"] != 0):
             raise RuntimeError("Invalid standby month")
-    print("funded", months, "payroll_opex", payroll / 1000, "research", research / 1000,
+    print("funded", months, "fixed_costs", fixed / 1000, "research", research / 1000,
           "surplus", round(c["cash"] - start, 3))
     if c["cash"] < start:
         raise RuntimeError("Net order proceeds did not fund the requested standby period")
@@ -131,7 +133,7 @@ def simulate(args, work, scenario=None):
             return scenario(cli, command, work)
         distressed = False
         military = 0
-        print("month,cash,delivered,wages_due,receivership,military_delivered")
+        print("month,cash,delivered,fixed_due,receivership,military_delivered")
         for month in range(1, args.months + 1):
             if args.mode == "active":
                 for t in state()["contracts"]["tenders"]:

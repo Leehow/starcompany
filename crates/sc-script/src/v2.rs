@@ -304,6 +304,8 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         tariff_export_bp,
         rd_deduction_cap_bp,
         amt_state_rev_bp,
+        service_budget_bp: read_opt_i64(tbl, "service_budget_bp", def.service_budget_bp as i64)?
+            .clamp(0, 10_000) as u16,
         noble_handover_min_months,
         noble_handover_max_months,
         noble_loyalty_decay_bp,

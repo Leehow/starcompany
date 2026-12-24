@@ -1993,6 +1993,9 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         if levy.raw()>0{
             world.ledger.transfer(hh_acc,pol_acc,levy,format!("{} 人口税",planet.name),None)?;
             world.ledger.poll.insert(planet_id.clone(),levy);
+            if let Some(c) = world.ledger.cycles.get_mut(&pid).filter(|c| c.batches > 0) {
+                c.taxes_since_first += levy;
+            }
             if let Some(pol)=world.polities.get_mut(&pid){pol.last_monthly_tax_revenue+=levy;}
             if let Some(rec)=world.governance.planets.get_mut(&planet_id){rec.last_tax_remitted+=levy;rec.last_tax_gross+=poll;}
         }
