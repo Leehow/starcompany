@@ -65,6 +65,9 @@ pub struct SeatView {
     pub military: ViewMilitary,
     pub charter: ViewCharter,
     pub survey_agency: Option<ViewSurveyAgency>,
+    // --- [phase2-patent-ecosystem] ---
+    #[serde(default)]
+    pub patent_ecosystem: crate::v2::patent_ecosystem::ViewPatentEcosystem,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
@@ -4841,6 +4844,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         military,
         charter,
         survey_agency: survey_agency_view,
+        // --- [phase2-patent-ecosystem] ---
+        patent_ecosystem: crate::v2::patent_ecosystem::project_patent_ecosystem(world, seat),
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),

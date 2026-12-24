@@ -36,6 +36,12 @@ import {
   handleSpaceCityUiSubmit,
   renderCorpSpaceCityInspectorHtml,
 } from './space_city_ui.js';
+// --- [phase2-patent-ecosystem] ---
+import {
+  handlePatentUiClick,
+  handlePatentUiSubmit,
+  renderPatentExchangeHtml,
+} from './patent_exchange_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -1565,6 +1571,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         `}
       </div>
 
+      ${renderPatentExchangeHtml(ctx.raw, ctx.patents)}
+
       ${(ctx.rdProjects || []).length > 0 ? `
         <details class="v2-fold">
           <summary>
@@ -2993,6 +3001,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (handleSpaceCityUiClick(btn, stageEl, sendCmd, () => renderCurrentTab(true))) {
       return;
     }
+    // --- [phase2-patent-ecosystem] ---
+    if (handlePatentUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
   });
 
   // --- [lego-ship-architect] ---
@@ -3023,6 +3035,10 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [phase2-space-city] ---
     if (handleSpaceCityUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [phase2-patent-ecosystem] ---
+    if (handlePatentUiSubmit(form, sendCmd)) {
       return;
     }
     if (form.dataset.formShowcase) {

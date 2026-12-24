@@ -2002,6 +2002,9 @@ pub struct ContractBook {
     // --- [prototype-pitch-ai] ---
     #[serde(default)]
     pub pitch_book: super::ship_pitch::PitchBook,
+    // --- [phase2-patent-ecosystem] ---
+    #[serde(default)]
+    pub patent_ecosystem: super::patent_ecosystem::PatentEcosystemBook,
 }
 
 // ============================= Diplomacy, Polities & Corp =============================
@@ -3628,6 +3631,30 @@ pub enum SeatCommand {
         onboard_factory_mode: String,
     },
 
+    // --- [phase2-patent-ecosystem] Multi-Frontier R&D, PatentExchange & Vendor Equity ---
+    SetActiveRdFrontiers {
+        frontiers: Vec<String>,
+        monthly_budget_per_frontier: Milli,
+    },
+    PublishPatentListing {
+        frontier_or_patent_id: String,
+        license_mode: String,
+        upfront_fee: Milli,
+        per_hull_royalty: Milli,
+    },
+    LicenseVendorPatent {
+        vendor_id: String,
+        license_mode: String,
+    },
+    AcquireVendorEquity {
+        vendor_id: String,
+        target_share_bp: u16,
+    },
+    ToggleVendorExportEmbargo {
+        vendor_id: String,
+        embargo_foreign: bool,
+    },
+
     // --- Shared Bilateral Charter ---
     ProposeCharter {
         corp_tax_bp: u16,
@@ -3748,7 +3775,13 @@ impl SeatCommand {
             | SeatCommand::RefitShipInteriorFitOut { .. }
             // --- [prototype-pitch-ai] ---
             | SeatCommand::PitchBlueprintToPolity { .. }
-            | SeatCommand::ReplyPitchCounterOffer { .. } => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::ReplyPitchCounterOffer { .. }
+            // --- [phase2-patent-ecosystem] ---
+            | SeatCommand::SetActiveRdFrontiers { .. }
+            | SeatCommand::PublishPatentListing { .. }
+            | SeatCommand::LicenseVendorPatent { .. }
+            | SeatCommand::AcquireVendorEquity { .. }
+            | SeatCommand::ToggleVendorExportEmbargo { .. } => matches!(seat, Seat::Corp { .. }),
 
             SeatCommand::AcceptOffer { .. }
             | SeatCommand::BankAction { .. }
@@ -3873,6 +3906,12 @@ impl SeatCommand {
             SeatCommand::SettleSeaTrialCalibration { .. } => "settle_sea_trial_calibration",
             // --- [phase2-space-city] ---
             SeatCommand::ConfigureShipSpaceCity { .. } => "configure_ship_space_city",
+            // --- [phase2-patent-ecosystem] ---
+            SeatCommand::SetActiveRdFrontiers { .. } => "set_active_rd_frontiers",
+            SeatCommand::PublishPatentListing { .. } => "publish_patent_listing",
+            SeatCommand::LicenseVendorPatent { .. } => "license_vendor_patent",
+            SeatCommand::AcquireVendorEquity { .. } => "acquire_vendor_equity",
+            SeatCommand::ToggleVendorExportEmbargo { .. } => "toggle_vendor_export_embargo",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4508,6 +4547,40 @@ impl SeatCommand {
                   f("onboard_factory_mode", "enum(auto|overdrive|conservation|standby)", true, "随舰军械与精炼工坊运行模式"),
               ],
               r#"{"type":"configure_ship_space_city","ship_id":"shp_1","resupply_policy":"standard","promenade_rent_bp":1800,"onboard_factory_mode":"auto"}"#),
+
+            // --- [phase2-patent-ecosystem] Specialized Multi-Frontier R&D, PatentExchange & 3-Tier Supply Flywheel ---
+            c("set_active_rd_frontiers", "corp", "science", "配置专精前沿科研战线与单线基础月预算（主攻 1-2 项享 1x 黄金效率；超 2 项触发 [1+max(0,N-2)^2] 平方递增组织成本）",
+              vec![
+                  f("frontiers", "array<enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)>", true, "当前激活的前沿科研战线列表 (建议专精 1-2 项)"),
+                  f("monthly_budget_per_frontier", "number", true, "每条战线基础月度科研预算 (信用币，实付本国居民科研薪资)"),
+              ],
+              r#"{"type":"set_active_rd_frontiers","frontiers":["KeelGravityMaterials","MagneticTorchPropulsion"],"monthly_budget_per_frontier":120}"#),
+            c("publish_patent_listing", "corp", "science", "向星际专利交易所挂牌出售本厂突破的前沿技术/专利（向全星系民船厂、部件商与外国船厂收取首付及按船计件版税）",
+              vec![
+                  f("frontier_or_patent_id", "string", true, "前沿战线代号 (如 KeelGravityMaterials) 或已注册专利 ID"),
+                  f("license_mode", "enum(per_hull|regional_exclusive|buyout)", true, "授权模式（按船计件 / 区域独占 / 专利一次性买断）"),
+                  f("upfront_fee", "number", true, "首付签约许可金 / 买断总价 (信用币)"),
+                  f("per_hull_royalty", "number", true, "每建造一艘采用该技术船体的自动计件版税 (信用币)"),
+              ],
+              r#"{"type":"publish_patent_listing","frontier_or_patent_id":"MagneticTorchPropulsion","license_mode":"per_hull","upfront_fee":140,"per_hull_royalty":35}"#),
+            c("license_vendor_patent", "corp", "science", "向跨国专业部件巨头购买专利授权（无需盲目铺开 5 条科研战线即可合法解锁高代部件与先进承力龙骨材料）",
+              vec![
+                  f("vendor_id", "string", true, "目标专业部件巨头 ID (见 state --section patents)"),
+                  f("license_mode", "enum(single_hull|per_hull|exclusive)", true, "引进授权模式（单船许可 / 按船计件长期授权 / 24个月排他独占）"),
+              ],
+              r#"{"type":"license_vendor_patent","vendor_id":"tianshu_lattice","license_mode":"per_hull"}"#),
+            c("acquire_vendor_equity", "corp", "science", "对跨国专业部件巨头发起参股共生 (10%-49% 享分红与折扣且保留全球民船订单飞轮) 或 100% 全资控股吞并 (获禁运封锁权但触发避险转单与皇室反垄断税)",
+              vec![
+                  f("vendor_id", "string", true, "目标专业部件巨头 ID"),
+                  f("target_share_bp", "u16(1000..4900|10000)", true, "目标持股基点 (1000..=4900 为参股共生，10000 为 100% 全资吞并)"),
+              ],
+              r#"{"type":"acquire_vendor_equity","vendor_id":"chiyao_torch","target_share_bp":3000}"#),
+            c("toggle_vendor_export_embargo", "corp", "science", "对已 100% 全资控股的跨国部件商下达或解除对外国技术出口禁运令（迫使他国转向替代物理流派或本国保底工艺）",
+              vec![
+                  f("vendor_id", "string", true, "已 100% 控股的部件巨头 ID"),
+                  f("embargo_foreign", "bool", true, "true=对外国禁运封锁该物理流派, false=恢复跨国商业供货"),
+              ],
+              r#"{"type":"toggle_vendor_export_embargo","vendor_id":"tianshu_lattice","embargo_foreign":true}"#),
         ]
     }
 }
@@ -5048,6 +5121,29 @@ mod schema_tests {
                 resupply_policy: "standard".into(),
                 promenade_rent_bp: 1_800,
                 onboard_factory_mode: "auto".into(),
+            },
+            // --- [phase2-patent-ecosystem] ---
+            SeatCommand::SetActiveRdFrontiers {
+                frontiers: vec!["KeelGravityMaterials".into()],
+                monthly_budget_per_frontier: Milli::from_int(120),
+            },
+            SeatCommand::PublishPatentListing {
+                frontier_or_patent_id: "KeelGravityMaterials".into(),
+                license_mode: "per_hull".into(),
+                upfront_fee: Milli::from_int(140),
+                per_hull_royalty: Milli::from_int(35),
+            },
+            SeatCommand::LicenseVendorPatent {
+                vendor_id: "tianshu_lattice".into(),
+                license_mode: "per_hull".into(),
+            },
+            SeatCommand::AcquireVendorEquity {
+                vendor_id: "chiyao_torch".into(),
+                target_share_bp: 3_000,
+            },
+            SeatCommand::ToggleVendorExportEmbargo {
+                vendor_id: "tianshu_lattice".into(),
+                embargo_foreign: true,
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()
