@@ -50,6 +50,8 @@ pub struct Pressure {
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub sentiment: Sentiment,
     pub active: Plan,
     pub pending: Option<Plan>,
     pub applied_month: u32,
@@ -122,16 +124,155 @@ pub fn defense_credit(w: &WorldV2, id: &str) -> bool {
         .get(id)
         .is_some_and(|b| b.policy.active.defense_credit)
 }
-pub fn support_bp(w: &WorldV2, id: &str) -> i64 {
-    let threat = super::banking::home_threat(w, id);
-    let trust = w
-        .polities
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sentiment {
+    pub current: Option<i64>,
+    pub target_bp: i64,
+    pub change_bp: i64,
+    last_day: Option<u64>,
+    // Only explicit incoming declarations open a surprise window. Older
+    // saves still accrue normal support and never replay old shocks.
+    incoming: BTreeMap<String, u64>,
+    last_shock: Option<u64>,
+}
+
+pub(super) fn declared(w: &mut WorldV2, defender: &str, attacker: &str) {
+    w.ledger
+        .mobilization
+        .entry(defender.into())
+        .or_default()
+        .policy
+        .sentiment
+        .incoming
+        .insert(attacker.into(), w.clock.day);
+}
+
+fn base(w: &WorldV2, id: &str) -> i64 {
+    w.polities
         .get(id)
         .and_then(|p| w.galaxy.planets.get(&p.capital_planet_id))
-        .map_or(0, |p| p.stability_bp.clamp(0, 10000) as i64);
-    // Local danger mobilizes the population even before occupation.
-    // Defensive support does not erase fatigue or multiply goods.
-    trust / 4 + (5000 + trust / 4) * threat / 10000
+        .map_or(0, |p| p.stability_bp.clamp(0, 10000) as i64 / 4)
+}
+pub fn support_bp(w: &WorldV2, id: &str) -> i64 {
+    w.ledger
+        .mobilization
+        .get(id)
+        .and_then(|b| b.policy.sentiment.current)
+        .unwrap_or_else(|| base(w, id))
+        .clamp(0, 10000)
+}
+pub(super) fn mandate_bp(w: &WorldV2, id: &str) -> i64 {
+    if !w.polities.get(id).is_some_and(|p| {
+        p.diplomacy
+            .values()
+            .any(|d| matches!(d, DiplomaticState::War { .. }))
+    }) {
+        return 0;
+    }
+    ((support_bp(w, id) - 3000).max(0) * 10000) / 7000
+}
+
+// One update per simulated day. Territory changes influence the target,
+// never grant repeatable points. Civilian and industrial exposure are
+// measured once per world even when several enemy fleets are present.
+pub(super) fn advance_support(w: &mut WorldV2) {
+    let day = w.clock.day;
+    for (id, p) in &w.polities {
+        if p.defeated {
+            continue;
+        }
+        let mut s = w
+            .ledger
+            .mobilization
+            .get(id)
+            .map(|b| b.policy.sentiment.clone())
+            .unwrap_or_default();
+        if s.last_day == Some(day) {
+            continue;
+        }
+        let war = |who: &str| matches!(p.diplomacy.get(who), Some(DiplomaticState::War { .. }));
+        s.incoming.retain(|who, _| war(who));
+        let mut danger = std::collections::BTreeSet::new();
+        let mut shock = false;
+        for (enemy, rel) in &p.diplomacy {
+            if !matches!(rel, DiplomaticState::War { .. }) {
+                continue;
+            }
+            let surprise = s
+                .incoming
+                .get(enemy)
+                .is_some_and(|start| day.saturating_sub(*start) < 7);
+            for sys in w
+                .galaxy
+                .systems
+                .values()
+                .filter(|sys| sys.owner_polity.as_ref() == Some(id))
+            {
+                let occupied = sys.occupied_by.as_ref() == Some(enemy);
+                let fleet = w.polities.get(enemy).is_some_and(|e| {
+                    e.fleets.values().any(|f| {
+                        f.system_id == sys.id
+                            && f.ship_ids.iter().any(|ship| {
+                                w.assets.ships.get(ship).is_some_and(|h| {
+                                    h.hp_milli > 0
+                                        && super::military::is_warship(h.specs.hull_class)
+                                })
+                            })
+                    })
+                });
+                if occupied || fleet {
+                    danger.insert(&sys.id);
+                    if surprise && sys.id == p.capital_system_id {
+                        shock = true
+                    }
+                }
+            }
+        }
+        let mut total = 0i128;
+        let mut exposed = 0i128;
+        let mut shortage = 0i128;
+        for pl in w.galaxy.planets.values().filter(|pl| {
+            pl.owner_polity.as_ref() == Some(id) && pl.stage == ColonizationStage::Operational
+        }) {
+            let weight = i128::from(pl.population.max(0))
+                + pl.dev
+                    .firms
+                    .values()
+                    .map(|f| i128::from(f.labor_employed.max(0)) / i128::from(PERSONS_PER_POP))
+                    .sum::<i128>();
+            total += weight;
+            if danger.contains(&pl.system_id) {
+                exposed += weight;
+            }
+            shortage += weight * pl.dev.economy.shortage_tags.len().min(3) as i128;
+        }
+        let capital = danger.contains(&p.capital_system_id);
+        let old = support_bp(w, id);
+        s.target_bp =
+            (base(w, id) + (exposed * 5500 / total.max(1)) as i64 + if capital { 3000 } else { 0 }
+                - (shortage * 350 / total.max(1)) as i64)
+                .clamp(0, 10000);
+        let mut value = old + (s.target_bp - old).clamp(-10, 15);
+        if shock
+            && s.last_shock
+                .is_none_or(|last| day.saturating_sub(last) >= 360)
+        {
+            value = value.max((old + 3500).min(s.target_bp));
+            s.last_shock = Some(day);
+            // Consume all current windows so simultaneous attacks cannot stack.
+            s.incoming.clear();
+        }
+        s.change_bp = value - old;
+        s.current = Some(value);
+        s.last_day = Some(day);
+        w.ledger
+            .mobilization
+            .entry(id.clone())
+            .or_default()
+            .policy
+            .sentiment = s;
+    }
 }
 fn apply(w: &mut WorldV2, id: &str, plan: &Plan) {
     let r = plan.rates;
@@ -293,10 +434,46 @@ mod tests {
         super::super::military::set_diplomacy(&mut w, &b, &a, "declare_war").unwrap();
         assert_eq!(support_bp(&w, &a), normal);
         w.galaxy.systems.get_mut(&home).unwrap().occupied_by = Some(b.clone());
-        assert!(support_bp(&w, &a) > normal);
+        advance_support(&mut w);
+        let peak = support_bp(&w, &a);
+        assert!(peak > normal + 1000);
+        assert!(mandate_bp(&w, &a) > 0);
         assert_eq!(support_bp(&w, &b), foreign);
         w.galaxy.systems.get_mut(&home).unwrap().occupied_by = None;
+        w.clock.day += 1;
+        advance_support(&mut w);
+        assert_eq!(support_bp(&w, &a), peak - 10);
+        let encoded = serde_json::to_string(&w.ledger.mobilization[&a].policy).unwrap();
+        w.ledger.mobilization.get_mut(&a).unwrap().policy = serde_json::from_str(&encoded).unwrap();
+        w.galaxy.systems.get_mut(&home).unwrap().occupied_by = Some(b.clone());
+        w.clock.day += 1;
+        advance_support(&mut w);
+        advance_support(&mut w);
+        assert_eq!(support_bp(&w, &a), peak + 5);
+    }
+
+    #[test]
+    fn ordinary_exposure_ramps_and_empty_border_does_not_pay() {
+        let mut w = world();
+        let a = w.player_polity_id.clone();
+        let b = w.polities.keys().find(|id| **id != a).unwrap().clone();
+        let home = w.polities[&a].capital_system_id.clone();
+        super::super::military::set_diplomacy(&mut w, &b, &a, "declare_war").unwrap();
+        let normal = support_bp(&w, &a);
+        let border = w
+            .galaxy
+            .systems
+            .values_mut()
+            .find(|s| s.owner_polity.is_none())
+            .unwrap();
+        border.owner_polity = Some(a.clone());
+        border.occupied_by = Some(b.clone());
+        advance_support(&mut w);
         assert_eq!(support_bp(&w, &a), normal);
+        w.clock.day += 10;
+        w.galaxy.systems.get_mut(&home).unwrap().occupied_by = Some(b.clone());
+        advance_support(&mut w);
+        assert_eq!(support_bp(&w, &a), normal + 15);
     }
 
     #[test]

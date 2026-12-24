@@ -2605,6 +2605,7 @@ mod tests {
         let tx = w.ledger.tx_count;
         w.ledger.mobilization.entry(id.into()).or_default().policy.active.defense_credit = true;
         assert_eq!(banking::defense_limit(&w, id), Milli::ZERO);
+        w.ledger.mobilization.get_mut(id).unwrap().policy.sentiment.current = Some(9000);
         w.galaxy.systems.get_mut(&system).unwrap().occupied_by = Some("empire_1".into());
         w.ledger.mobilization.get_mut(id).unwrap().policy.active.defense_credit = false;
         assert!(award_rfq(&mut w, id, &cid, true).is_err());

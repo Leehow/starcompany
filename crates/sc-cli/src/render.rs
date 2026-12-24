@@ -147,6 +147,13 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
     if let Some(h) = view.pointer("/fiscal/exchange") { out.push_str(&format!("Exchange {} shares, founder {} | {}\n",h["total"],h["control"],h["choices"])); out.push_str(&format!("Owners {} | Houses {} | Tax right {} | Land {}\n",h["positions"],h["families"],h["right"],h["districts"])); }
     if let Some(rows)=view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array){ for r in rows {out.push_str(&format!("Noble {} {} | planet {} | wealth {} | income {} | firms {}\n",r["name"],r["rank"],r["planet"],r["net_worth"],r["monthly_income"],r["firm_count"]));} }
     if let Some(p) = view.pointer("/fiscal/policy").filter(|p| p.is_object()) {
+        if let Some(sentiment) = p.get("sentiment").filter(|v| v.is_object()) {
+            out.push_str(&format!(
+                "War support {} | today {:+} bp | target {} | defense credit {} Cr | Support affects bond demand, tolerance of wartime hardship and defense credit limits.\n",
+                fmt_bp(i(p, "/support_bp")), i(sentiment, "/change_bp"),
+                fmt_bp(i(sentiment, "/target_bp")), p["defense_limit"]
+            ));
+        }
         out.push_str(&format!("Economic policy {p} | set_economic_policy mode=peace|mobilization|war security=<credits> defense_credit=false\n"));
     }
     if let Some(m) = view.pointer("/fiscal/mobilization").filter(|m|m.is_object()) {

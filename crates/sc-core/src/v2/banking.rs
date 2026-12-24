@@ -176,42 +176,6 @@ pub fn view(w: &WorldV2, s: &Seat) -> Option<BankView> {
         reserve,
     })
 }
-pub(super) fn home_threat(w: &WorldV2, id: &str) -> i64 {
-    let Some(p) = w.polities.get(id) else { return 0 };
-    // A declaration, or our forces operating on foreign soil, is insufficient.
-    let mut threat = 0;
-    for (enemy, relation) in &p.diplomacy {
-        if !matches!(relation, DiplomaticState::War { .. }) || enemy == id {
-            continue;
-        }
-        for s in w
-            .galaxy
-            .systems
-            .values()
-            .filter(|s| s.owner_polity.as_deref() == Some(id))
-        {
-            if s.occupied_by.as_ref() == Some(enemy) {
-                threat = threat.max(if s.id == p.capital_system_id {
-                    10_000
-                } else {
-                    7_500
-                });
-            }
-        }
-        if w.polities.get(enemy).is_some_and(|other| {
-            other.fleets.values().any(|fleet| {
-                !fleet.ship_ids.is_empty()
-                    && w.galaxy
-                        .systems
-                        .get(&fleet.system_id)
-                        .is_some_and(|s| s.owner_polity.as_deref() == Some(id))
-            })
-        }) {
-            threat = threat.max(5_000);
-        }
-    }
-    threat
-}
 
 /// One non-revolving advance, due after twelve 30-day months. No separate
 /// spending balance: only a validated military tender can draw the shortfall.
@@ -222,8 +186,8 @@ pub fn defense_limit(w: &WorldV2, id: &str) -> Milli {
     if p.defeated || !super::policy::defense_credit(w, id) {
         return Milli::ZERO;
     }
-    let threat = home_threat(w, id);
-    if threat == 0 {
+    let mandate_bp = super::policy::mandate_bp(w, id).clamp(0, 10_000);
+    if mandate_bp == 0 {
         return Milli::ZERO;
     }
     let Some(credit) = view(
@@ -247,8 +211,8 @@ pub fn defense_limit(w: &WorldV2, id: &str) -> Milli {
     let fiscal = net.max(Milli::ZERO).mul_bp_floor(60_000) - p.war_bonds_issued;
     let mandate = credit
         .equity
-        .mul_bp_floor(threat / 2)
-        .mul_bp_floor(super::policy::support_bp(w, id).clamp(0, 10_000));
+        .mul_bp_floor(5_000)
+        .mul_bp_floor(mandate_bp);
     credit.available.min(fiscal).min(mandate).max(Milli::ZERO)
 }
 

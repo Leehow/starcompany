@@ -2367,7 +2367,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
             <summary><strong>国家经济政策 · ${p.applied_month ? labels[p.active.mode] + (p.custom?' · 自定义':'') : '沿用原税制'}</strong>
             ${p.pending?'下月生效 · '+labels[p.pending.mode]:''}</summary>
             <div class="v2-fold-body">
-            <div>战争支持度 ${p.support_bp} 基点 · 卫国无息额度 ${fmt(p.defense_limit,2)} Cr</div>
+            <div class="v2-row" style="flex-wrap:wrap">
+              <strong>战争支持度 ${fmtBp(p.support_bp)}</strong>
+              ${p.sentiment ? `<span class="v2-pill">今日 ${p.sentiment.change_bp > 0 ? '+' : ''}${num(p.sentiment.change_bp, 0)} 基点</span>
+              <span>当前目标 ${fmtBp(p.sentiment.target_bp)}</span>` : ''}
+              <span>卫国无息额度 ${fmt(p.defense_limit,2)} Cr</span>
+            </div>
+            <div class="v2-muted">支持度影响居民认购战债的意愿、民众对战时负担的容忍度和银行的卫国授信额度。100 基点为 1 个百分点。</div>
             <form data-economic-policy>
               <div class="v2-row">${p.presets.map(x=>`<button type="button" class="v2-btn v2-btn-sm" data-preview-plan="${escapeHtml(x.mode)}" data-bps="${x.rates.join(',')}">预览${labels[x.mode]}</button>`).join('')}</div>
               <input type="hidden" name="mode" value="${escapeHtml(draft.mode)}">

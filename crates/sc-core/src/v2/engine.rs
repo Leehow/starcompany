@@ -1826,6 +1826,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
 
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
     notes.extend(military::step_military_day(world));
+    super::policy::advance_support(world);
 
     // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
     notes.extend(survey::tick_survey_agencies_day(world)?);

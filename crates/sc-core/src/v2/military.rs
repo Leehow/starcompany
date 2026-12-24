@@ -1268,6 +1268,7 @@ pub fn set_diplomacy(
                 .unwrap()
                 .diplomacy
                 .insert(polity_id.to_string(), DiplomaticState::War { war_score_bp: 0 });
+            super::policy::declared(world, target, polity_id);
             Ok(format!("已向 {target_name} 正式宣战！"))
         }
         "offer_peace" => {

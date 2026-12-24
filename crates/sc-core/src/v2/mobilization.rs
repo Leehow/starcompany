@@ -86,9 +86,7 @@ fn limit(w: &WorldV2, id: &str) -> Milli {
     let weight =
         ((bp - inflation).max(0) * 10000 / (bp.max(1) + (bp - inflation).max(0))).clamp(0, 10000);
     // A household can devote more of its surplus to defence, never its living reserve.
-    let weight = if banking::home_threat(w, id) > 0 {
-        weight + (10000 - weight) * super::policy::support_bp(w, id) / 20000
-    } else { weight };
+    let weight = weight + (10000 - weight) * super::policy::mandate_bp(w, id) / 20000;
     let target = (cash + p.war_bonds_issued).mul_bp_floor(weight);
     room.min(cash)
         .min((target - p.war_bonds_issued).max(Milli::ZERO))
