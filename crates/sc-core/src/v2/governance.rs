@@ -1446,7 +1446,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     // Reset per-polity monthly tax breakdowns before waterfall collection.
     for p in world.polities.values_mut() {
         p.last_city_consumption_tax = Milli::ZERO;
-        p.last_domestic_corp_tax = Milli::ZERO;
+        // Domestic tax was reset before local shipyards paid their share.
         p.last_player_corp_tax = Milli::ZERO;
     }
 
