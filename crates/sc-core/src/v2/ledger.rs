@@ -41,6 +41,20 @@ pub struct ExternalFlowReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    #[serde(default)]
+    pub holdings:super::patrimony::Holdings,
+    #[serde(default)]
+    pub dynasties:super::dynasty::Registry,
+    #[serde(default)]
+    pub land: BTreeMap<String,super::land::Rent>,
+    #[serde(default)]
+    pub poll: BTreeMap<String,Milli>,
+    #[serde(default)]
+    pub tribute: BTreeMap<String,Milli>,
+    #[serde(default)]
+    pub exchange: super::exchange::Book,
+    #[serde(default)]
+    pub banks: BTreeMap<String, super::banking::Bank>,
     #[serde(with = "crate::v2::types::map_as_vec")]
     pub balances: BTreeMap<AccountId, Milli>,
     pub cumulative_external_flow: Milli,

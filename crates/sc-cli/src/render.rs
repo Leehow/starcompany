@@ -128,6 +128,9 @@ fn collect_all_planets(view: &Value) -> Vec<&Value> {
 }
 
 fn render_summary(out: &mut String, view: &Value, role: &str) {
+    if let Some(h) = view.pointer("/fiscal/exchange") { out.push_str(&format!("Exchange {} shares, founder {} | {}\n",h["total"],h["control"],h["choices"])); out.push_str(&format!("Owners {} | Houses {} | Tax right {} | Land {}\n",h["positions"],h["families"],h["right"],h["districts"])); }
+    if let Some(rows)=view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array){ for r in rows {out.push_str(&format!("Noble {} {} | planet {} | wealth {} | income {} | firms {}\n",r["name"],r["rank"],r["planet"],r["net_worth"],r["monthly_income"],r["firm_count"]));} }
+    if let Some(bank) = view.pointer("/fiscal/bank") { out.push_str(&format!("Bank {bank}\n")); }
     if let Some(pol) = find_player_polity(view) {
         let used = i(pol, "/direct_domain_used");
         let lim = i(pol, "/direct_domain_limit");

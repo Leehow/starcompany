@@ -1202,7 +1202,9 @@ pub fn resolve_receivership(
 
     match branch {
         1 => {
-            let bailout = (wages_due + Milli::from_int(1_200)).max(Milli::from_int(1_500));
+            let seat=Seat::Corp{corp_id:corp_id.clone()};
+            let debt=super::banking::view(world,&seat).map_or(Milli::ZERO,|v|v.overdue);
+            let bailout = (wages_due + Milli::from_int(1_200)).max(Milli::from_int(1_500))+debt;
             if world.ledger.balance(&pol_acc).raw() < bailout.raw() {
                 return Err(CoreError::InvalidAction(format!(
                     "国库余额不足以执行分支 1 注资救助（需 {}），请选择分支 2 或分支 3",
@@ -1216,6 +1218,7 @@ pub fn resolve_receivership(
                 "托管重整分支1：国库注资救助",
                 None,
             )?;
+            if debt.raw()>0{super::banking::operate(world,&seat,"repay",Milli::ZERO,0)?;}
             let pay_wages = wages_due.min(world.ledger.balance(&corp_acc));
             if pay_wages.raw() > 0 {
                 world.ledger.transfer(

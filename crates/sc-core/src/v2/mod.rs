@@ -8,15 +8,21 @@
 //!   evaluated strictly at Monthly 1st boundaries (0 Lua crossings during daily ticks!).
 
 pub mod ai;
+pub mod banking;
 pub mod contracts;
 pub mod corp_industry;
 pub mod corp_logistics;
 pub mod corp_science;
 pub mod corporate_market;
 pub mod engine;
+pub mod exchange;
 pub mod galaxy_gen;
 pub mod governance;
 pub mod ledger;
+pub mod land;
+pub mod nobility;
+pub mod dynasty;
+pub mod patrimony;
 pub mod military;
 pub mod planetary;
 pub mod projection;

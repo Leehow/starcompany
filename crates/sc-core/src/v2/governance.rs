@@ -487,7 +487,8 @@ pub fn enfeoff_noble(
         }
     }
 
-    let house_id = world.ids.alloc("house");
+    let legacy = if polity_id==world.player_polity_id {world.ledger.exchange.families.iter().find(|(_,name)|*name==&house_name).map(|(id,_)|id.clone()).or_else(||world.ledger.exchange.families.keys().next().cloned())}else{None};
+    let house_id = legacy.clone().unwrap_or_else(||world.ids.alloc("house"));
     if seed_grant.raw() > 0 {
         world.ledger.transfer(
             AccountId::Polity(polity_id.to_string()),
@@ -510,6 +511,7 @@ pub fn enfeoff_noble(
     let color = CREST_COLORS[(rng.next_u64() as usize) % CREST_COLORS.len()].to_string();
     let head_name = format!("初代家督·{}", house_name.trim());
 
+    if legacy.is_some(){world.ledger.exchange.families.remove(&house_id);}
     world.governance.houses.insert(
         house_id.clone(),
         NobleHouse {
@@ -1091,6 +1093,7 @@ pub fn revoke_house(
         }
     }
 
+    super::exchange::retire(world,house_id);
     world.governance.houses.remove(house_id);
     world
         .governance
@@ -1437,6 +1440,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         .active_kickbacks
         .retain(|k| now_month <= k.created_month + 2);
 
+    world.ledger.poll.clear();
+    world.ledger.tribute.clear();
     // Reset per-polity monthly tax breakdowns before waterfall collection.
     for p in world.polities.values_mut() {
         p.last_city_consumption_tax = Milli::ZERO;
@@ -1469,28 +1474,22 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             continue;
         }
 
-        let (eff_tier, poll_bp_u16, _ind_tax_bp, _cons_goods) =
-            crate::v2::planetary::effective_planet_tax(world, &pid, &planet);
-        let _ = eff_tier;
-        let pop = planet.population.max(100) as i128;
-        let infra_bp = planet.infra_score_bp.clamp(5_000, 25_000) as i128;
-
-        // Sovereign Fiscal Tax Base:
-        // Primary: Real City Consumption Tax (`Households`) + Real 8-Sector Corporate Tax (`DomesticCorpPool`)!
-        // Fallback (isolated legacy governance tests without planetary settlement): baseline citizen tax.
-        let (city_tax_base, corp_tax_base) = if planet.dev.economy.city_consumption_tax.raw() > 0
-            || planet.dev.economy.corporate_tax_total.raw() > 0
-        {
-            (
-                planet.dev.economy.city_consumption_tax,
-                planet.dev.economy.corporate_tax_total,
-            )
-        } else {
-            let citizen_base_milli = (pop * 2_200_000i128 * infra_bp)
-                / ((BASELINE_COLONY_POP as i128) * 10_000i128);
-            let fallback_city = Milli(((citizen_base_milli * (poll_bp_u16 as i128)) / 10_000i128).max(0) as i64);
-            (fallback_city, Milli::ZERO)
+        let rent=match world.governance.planets.get(&planet_id).map(|r|r.governance.clone()){
+            Some(PlanetGovernance::FeudalFief{house_id,..})=>super::land::collect(world,&planet_id,&pid,&house_id)?,
+            _=>Milli::ZERO,
         };
+        // Read post-rent operating profit and tax liabilities.
+        let planet=world.galaxy.planets[&planet_id].clone();
+        let (_, poll_bp_u16, _, _) = crate::v2::planetary::effective_planet_tax(world, &pid, &planet);
+        let pop = planet.population.max(0) as i128;
+        let city_tax_base=planet.dev.economy.city_consumption_tax;
+        let corp_tax_base=planet.dev.economy.corporate_tax_total;
+        // Cap the population assessment by actual local payroll. No second fallback levy.
+        let standard=Milli((pop*2_200_000/(BASELINE_COLONY_POP as i128)) as i64);
+        let base=if planet.dev.firms.is_empty() && planet.dev.economy.household_wage_income==Milli::ZERO && planet.dev.economy.jobs_total==0 {
+            Milli::ZERO
+        }else{standard.min(planet.dev.economy.household_wage_income.max(Milli::ZERO))};
+        let poll=base.mul_bp_floor(poll_bp_u16 as i64);
         let t_p = city_tax_base + corp_tax_base;
         let s_p_milli = (pop * 1_000i128) / (BASELINE_COLONY_POP as i128);
         let domain_stats = crate::v2::planetary::compute_polity_domain_stats(world, &pid);
@@ -1700,7 +1699,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     .map(|h| (h.loyalty_bp, h.stance))
                     .unwrap_or((9_000, HouseStance::Loyal));
 
-                let stat_due = collected.mul_bp_floor(due_bp as i64);
+                let stat_due = rent.mul_bp_floor(due_bp as i64);
                 let withhold_bp = if matches!(
                     stance,
                     HouseStance::Defiant | HouseStance::Ultimatum { .. } | HouseStance::Revolting
@@ -1712,30 +1711,26 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     0
                 };
                 let withheld = stat_due.mul_bp_floor(withhold_bp);
-                let remitted = stat_due - withheld;
-                let r_house = collected - remitted;
+                let tribute=stat_due-withheld;
+                let remitted=collected+tribute;
+                let r_house=rent-tribute;
+                if tribute.raw()>0{
+                    postings.push(Posting{from:AccountId::NobleHouse(house_id.clone()),to:pol_acc.clone(),amount:tribute,reason:format!("封地 {} 租金贡赋",planet.name),external_kind:None});
+                }
 
-                if remitted.raw() > 0 {
+                if collected.raw() > 0 {
                     postings.push(Posting {
                         from: local_acc.clone(),
                         to: pol_acc.clone(),
-                        amount: remitted,
-                        reason: format!("封地 {} 上缴贡税", planet.name),
-                        external_kind: None,
-                    });
-                }
-                if r_house.raw() > 0 {
-                    postings.push(Posting {
-                        from: local_acc.clone(),
-                        to: AccountId::NobleHouse(house_id.clone()),
-                        amount: r_house,
-                        reason: format!("封地 {} 贵族留存", planet.name),
+                        amount: collected,
+                        reason: format!("封地 {} 上缴企业税与消费税", planet.name),
                         external_kind: None,
                     });
                 }
                 if !postings.is_empty() {
                     world.ledger.commit_batch(postings)?;
                 }
+                world.ledger.tribute.insert(planet_id.clone(),tribute);
                 for (sec, fid, paid) in actual_firm_taxes {
                     let bal = world.ledger.balance(&AccountId::DomesticFirm(fid));
                     if let Some(pl) = world.galaxy.planets.get_mut(&planet_id) {
@@ -1761,13 +1756,8 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     rec.last_admin_cost = Milli::ZERO;
                 }
                 if let Some(p) = world.polities.get_mut(&pid) {
-                    let city_share = if collected.raw() > 0 {
-                        Milli(((remitted.raw() as i128 * city_col.raw() as i128) / collected.raw() as i128) as i64)
-                    } else {
-                        Milli::ZERO
-                    };
-                    p.last_city_consumption_tax += city_share;
-                    p.last_domestic_corp_tax += remitted - city_share;
+                    p.last_city_consumption_tax += city_col;
+                    p.last_domestic_corp_tax += corp_col;
                     p.last_monthly_tax_revenue += remitted;
                 }
             }
@@ -1967,7 +1957,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 let collected = t_p.mul_bp_floor(7_500).min(world.ledger.balance(&hh_acc));
                 if collected.raw() > 0 {
                     world.ledger.transfer(
-                        hh_acc,
+                        hh_acc.clone(),
                         AccountId::NobleHouse(house_id.clone()),
                         collected,
                         format!("叛乱行星 {} 叛军征税", planet.name),
@@ -1986,6 +1976,20 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     ));
                 }
             }
+        }
+        // Separate imperial levy on occupied population, after local collections.
+        let poll_eff=match rec_snapshot.governance{
+            PlanetGovernance::Revolt{..}=>0,
+            PlanetGovernance::Vacancy{..}=>4000,
+            PlanetGovernance::DirectRule=>crate::v2::planetary::direct_rule_efficiency_bp(rec_snapshot.effective_hops,has_admin_spire,domain_stats.over_domain,turnover_pen,&world.rules_cfg),
+            _=>10000,
+        };
+        let levy=poll.mul_bp_floor(poll_eff).min(world.ledger.balance(&hh_acc));
+        if levy.raw()>0{
+            world.ledger.transfer(hh_acc,pol_acc,levy,format!("{} 人口税",planet.name),None)?;
+            world.ledger.poll.insert(planet_id.clone(),levy);
+            if let Some(pol)=world.polities.get_mut(&pid){pol.last_monthly_tax_revenue+=levy;}
+            if let Some(rec)=world.governance.planets.get_mut(&planet_id){rec.last_tax_remitted+=levy;rec.last_tax_gross+=poll;}
         }
     }
 
@@ -2432,7 +2436,11 @@ mod tests {
             let pl = galaxy.planets.get_mut(&pl_id).unwrap();
             pl.owner_polity = Some(pid.clone());
             pl.stage = ColonizationStage::Operational;
-            pl.population = 2_000;
+            pl.population = 3_600;
+            pl.dev.districts.insert(crate::v2::types::PlanetDistrictKind::City,3);
+            pl.dev.economy.housing_cap=36_000;
+            pl.dev.economy.household_wage_income=Milli::from_int(400);
+            pl.dev.economy.city_consumption_tax=Milli::from_int(24);
         }
 
         let mut ledger = Ledger::new();
@@ -2592,6 +2600,25 @@ mod tests {
         // Frequent firing drives EMA -> 3m: 1200 + 600 + floor(2400*18/21) = 3857 bp (38.6%)!
         let s_churn = compute_governor_skim_bp(&gov, 5, 0, 3_000, 18);
         assert_eq!(s_churn, 3_857);
+    }
+
+    #[test]
+    fn feudal_rent_and_imperial_taxes_are_distinct(){
+        let (mut w,_,id,_)=make_gov_test_world();
+        enfeoff_noble(&mut w,"empire_0",&id,"封地".into(),2500,Milli::ZERO).unwrap();
+        w.clock.day=30;
+        settle_governance_month(&mut w).unwrap();
+        let rent=&w.ledger.land[&id];
+        let h=w.governance.houses.values().next().unwrap();
+        let t=w.ledger.tribute[&id];
+        assert_eq!(rent.urban,Milli::from_int(32));
+        assert_eq!(t,Milli::from_int(8));
+        assert_eq!(h.last_monthly_retention,Milli::from_int(24));
+        assert_eq!(w.ledger.balance(&AccountId::NobleHouse(h.id.clone())),h.last_monthly_retention);
+        assert!(w.ledger.poll[&id].raw()>0);
+        let e=&w.galaxy.planets[&id].dev.economy;
+        assert_eq!(w.governance.planets[&id].last_tax_remitted,e.city_consumption_tax+e.corporate_tax_total+w.ledger.poll[&id]+t);
+        w.ledger.verify_invariants().unwrap();
     }
 
     #[test]

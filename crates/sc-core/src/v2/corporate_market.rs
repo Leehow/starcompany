@@ -2867,6 +2867,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
                             )?;
                         }
                     }
+                    let hh_div=super::patrimony::pay(world,pid,&f.id,hh_div)?;
                     if hh_div.raw() > 0 {
                         world.ledger.transfer(
                             firm_acc.clone(),
@@ -3321,10 +3322,11 @@ fn try_run_sector_ma_for_polity(
         return Ok(None);
     }
 
+    let hh_buyout=super::patrimony::ma_sale(world,t_pid,t_fid,&buyer_acc,*buyout_price)?;
     world.ledger.transfer(
         buyer_acc.clone(),
         hh_acc,
-        *buyout_price,
+        hh_buyout,
         format!("ma_buyout:{b_fid}->{t_fid}"),
         None,
     )?;
@@ -3638,6 +3640,7 @@ pub fn invest_in_domestic_firm(
             )?;
         }
     }
+    let hh_payout=super::patrimony::sale(world,&planet_id,&target.id,hh_payout)?;
     if hh_payout.raw() > 0 {
         world.ledger.transfer(
             corp_acc.clone(),

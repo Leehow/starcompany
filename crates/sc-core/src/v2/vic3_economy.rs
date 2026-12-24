@@ -2217,9 +2217,9 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 .map(|w| {
                     let extra = (w.level.saturating_sub(1)) as i64;
                     match w.line_mode {
-                        ProductionLineMode::OemOutsource => 10,
-                        ProductionLineMode::FlexibleJobShop => 22 + extra * 24,
-                        ProductionLineMode::DedicatedFlowLine => 30 + extra * 28,
+                        ProductionLineMode::OemOutsource => 6,
+                        ProductionLineMode::FlexibleJobShop => 12 + extra * 24,
+                        ProductionLineMode::DedicatedFlowLine => 16 + extra * 28,
                     }
                 })
                 .sum();
@@ -2242,9 +2242,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let pol_acc = AccountId::Polity(host_pid.clone());
 
         // A1 / M7: Re-anchored fixed monthly payroll across 3 Scaled Assembly Yards + 7 Mode-Aware Workshops.
-        // Day-0 (2S+1M yards = 325, 7xLv1 Flexible = 154, HQ = 50 -> 529/m; switching to OemOutsource cuts opex!).
-        let base_opex =
-            Milli::from_int(yard_opex + workshop_opex + (rd_teams as i64) * 60 + 50);
+        // Day-0 (2S+1M yards = 155, 7xLv1 Flexible = 84, HQ = 35 -> 274/m; switching to OemOutsource cuts opex!).
+        // Only a whole quiet month qualifies for standby. HQ and research stay funded.
+        let standby = !overtime && revenue == Milli::ZERO && cogs == Milli::ZERO
+            && world.corps.get(cid).is_some_and(|c| {
+                !c.assembly_yards.is_empty() && c.shipyard_jobs.is_empty()
+                    && c.workshop_tasks.is_empty() && c.factory_jobs.is_empty()
+            });
+        let plant = Milli::from_int(yard_opex + workshop_opex);
+        let plant = if standby { plant.mul_bp(1_000) } else { plant };
+        let base_opex = plant + Milli::from_int((rd_teams as i64) * 60 + 35);
         let monthly_fixed_opex = if overtime {
             base_opex.mul_bp(14_500)
         } else {
@@ -2362,6 +2369,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
         }
         let next_div_payable = total_div_due - div_paid;
+        super::exchange::distribute(world,cid,gross_profit-rd_cur-tax_due-div_this_month,c_safe+wage_shortfall+next_div_payable)?;
         let cash_closing = world.ledger.balance(&corp_acc);
 
         if let Some(c) = world.corps.get_mut(cid) {
@@ -2425,10 +2433,10 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             if paid.raw() > 0 {
                 world.ledger.transfer(
                     pol_acc.clone(),
-                    AccountId::External,
+                    AccountId::Households(pid.clone()),
                     paid,
                     "战争债券月度利息偿付(1%)",
-                    Some(ExternalTxKind::BondService),
+                    None,
                 )?;
                 if let Some(p) = world.polities.get_mut(pid) {
                     p.last_monthly_expense += paid;

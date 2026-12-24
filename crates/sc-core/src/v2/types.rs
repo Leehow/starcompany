@@ -192,6 +192,8 @@ pub enum AccountId {
     Corp(CorpId),
     NpcEco(CompanyId),
     Households(PolityId),
+    Bank(PolityId),
+    Founder(CorpId),
     DomesticCorpPool(PolityId),
     /// Per-planet independent domestic corporation ledger account (`"firm:{planet_id}:{sector}"`).
     DomesticFirm(String),
@@ -1398,8 +1400,8 @@ impl YardScale {
 
     pub fn monthly_opex_per_berth(self) -> i64 {
         match self {
-            YardScale::Small => 85,
-            YardScale::Medium => 155,
+            YardScale::Small => 40,
+            YardScale::Medium => 75,
             YardScale::Capital => 240,
         }
     }
@@ -2722,6 +2724,8 @@ impl Default for V2RulesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SeatCommand {
+    AcceptOffer { quote: String },
+    BankAction { action: String, #[serde(default)] amount: Milli, #[serde(default)] days: u32 },
     // --- Lord Political, CK, Vic3, Diplomacy, Military ---
     SetPollTaxTier { tier: PollTaxTier },
     ToggleConsumptionTax { resource_id: String, enabled: bool },
@@ -3152,7 +3156,7 @@ impl SeatCommand {
             | SeatCommand::RepayCorpBond { .. }
             | SeatCommand::UpdateCorpTutorial { .. } => matches!(seat, Seat::Corp { .. }),
 
-            SeatCommand::ProposeCharter { .. } | SeatCommand::RespondCharterProposal { .. } => {
+            SeatCommand::AcceptOffer { .. } | SeatCommand::BankAction { .. } | SeatCommand::ProposeCharter { .. } | SeatCommand::RespondCharterProposal { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -3242,6 +3246,8 @@ impl SeatCommand {
             SeatCommand::ServiceNavalOverhaul { .. } => "service_naval_overhaul",
             SeatCommand::LobbyNobleHouse { .. } => "lobby_noble_house",
             SeatCommand::SetSmugglingPosture { .. } => "set_smuggling_posture",
+            SeatCommand::AcceptOffer { .. } => "accept_offer",
+            SeatCommand::BankAction { .. } => "bank_action",
             SeatCommand::IssueCorpBond { .. } => "issue_corp_bond",
             SeatCommand::RepayCorpBond { .. } => "repay_corp_bond",
             SeatCommand::UpdateCorpTutorial { .. } => "update_corp_tutorial",
@@ -3752,6 +3758,8 @@ impl SeatCommand {
               r#"{"type":"update_corp_tutorial","active":false,"skipped":true,"claim_reward":false}"#),
 
             // --- Shared Bilateral Charter ---
+            c("accept_offer","shared","fiscal","确认证券大厅方案",vec![f("quote","string",true,"fiscal.exchange.choices 中的报价编号")],r#"{"type":"accept_offer","quote":"q001"}"#),
+            c("bank_action","shared","fiscal","国家银行",vec![f("action","string",true,"borrow/repay/deposit/withdraw"),f("amount","number",false,"金额"),f("days","u32",false,"期限1至1080天")],r#"{"type":"bank_action","action":"borrow","amount":500,"days":180}"#),
             c("propose_charter", "shared", "charter", "发起修订《帝国特许宪章》双边提案",
               vec![
                   f("corp_tax_bp", "u16(500..5000)", true, "公司所得税基点"),
@@ -4156,6 +4164,8 @@ mod schema_tests {
                 gift: Milli::from_int(120),
             },
             SeatCommand::SetSmugglingPosture { level: SmugglingLevel::Discreet },
+            SeatCommand::AcceptOffer { quote:"q001".into() },
+            SeatCommand::BankAction { action:"borrow".into(), amount:Milli::from_int(500), days:180 },
             SeatCommand::IssueCorpBond { amount: Milli::from_int(500) },
             SeatCommand::RepayCorpBond { amount: Milli::from_int(500) },
             SeatCommand::UpdateCorpTutorial {

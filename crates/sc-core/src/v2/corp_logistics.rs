@@ -638,6 +638,7 @@ pub fn issue_corp_bond(
     corp_id: &str,
     amount: Milli,
 ) -> Result<String, CoreError> {
+    super::banking::guard_bond(world,&AccountId::Corp(corp_id.to_string()))?;
     if amount.raw() <= 0 {
         return Err(CoreError::InvalidAction("企业发债金额必须为正".into()));
     }
@@ -656,8 +657,8 @@ pub fn issue_corp_bond(
             fmt_milli(cur_bonds)
         )));
     }
-    let hh_acc = AccountId::Households(host_pid);
-    if world.ledger.balance(&hh_acc) < amount + Milli::from_int(500) {
+    let hh_acc = AccountId::Households(host_pid.clone());
+    if super::banking::surplus(world,&host_pid) < amount {
         return Err(CoreError::InvalidAction(
             "国内民间储蓄资金池流动性不足以认购本期企业债".into(),
         ));

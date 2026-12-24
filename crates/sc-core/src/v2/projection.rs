@@ -454,6 +454,10 @@ pub struct ViewExternalFlow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewFiscal {
+    #[serde(default)]
+    pub exchange: Option<super::exchange::Hall>,
+    #[serde(default)]
+    pub bank: Option<super::banking::BankView>,
     /// Public tax/tariff schedule visible to both Lord & Corp (Corp needs landed tariff costs).
     pub poll_tax_tier: PollTaxTier,
     pub consumption_tax_goods: BTreeSet<String>,
@@ -2000,6 +2004,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .unwrap_or_default();
 
     let fiscal = ViewFiscal {
+        exchange: super::exchange::view(world,seat),
+        bank: super::banking::view(world,seat),
         poll_tax_tier: host_polity
             .map(|p| p.fiscal.poll_tax_tier)
             .unwrap_or(PollTaxTier::Medium),

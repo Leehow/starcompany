@@ -1,0 +1,320 @@
+//! Fief investment acquires a fraction of the residual local shareholder pool.
+//! Corporate/parent stakes have already been taken out before any split here.
+use super::{corporate_market::compute_firm_valuation, types::*};
+use crate::{hooks::CoreError, milli::Milli};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Holdings {
+    by_firm: BTreeMap<String, Position>,
+    last_invest: Option<u32>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Position {
+    planet: String,
+    house: String,
+    generation: u32,
+    residual_bp: i64,
+    last_payment: Option<u32>,
+    dividend: Milli,
+}
+
+fn landed<'a>(w: &'a WorldV2, pl: &str) -> Option<&'a NobleHouse> {
+    let PlanetGovernance::FeudalFief { house_id, .. } = &w.governance.planets.get(pl)?.governance
+    else {
+        return None;
+    };
+    let h = w.governance.houses.get(house_id)?;
+    let p = w.galaxy.planets.get(pl)?;
+    (h.polity_id == w.player_polity_id
+        && h.planet_id == pl
+        && p.stage == ColonizationStage::Operational
+        && p.owner_polity.as_ref() == Some(&h.polity_id)
+        && h.stance != HouseStance::Revolting)
+        .then_some(h)
+}
+fn free(f: &DomesticFirm) -> i64 {
+    10_000u16
+        .saturating_sub(f.ownership.player_corp_bp)
+        .saturating_sub(f.ownership.parent_firm_bp) as i64
+}
+fn price(w: &WorldV2, f: &DomesticFirm) -> Milli {
+    compute_firm_valuation(f, w.ledger.balance(&AccountId::DomesticFirm(f.id.clone())))
+}
+fn current<'a>(w: &'a WorldV2, fid: &str, pos: &Position) -> Option<&'a DomesticFirm> {
+    if landed(w, &pos.planet)?.id != pos.house {
+        return None;
+    }
+    w.galaxy
+        .planets
+        .get(&pos.planet)?
+        .dev
+        .firms
+        .values()
+        .find(|f| f.id == fid && f.generation == pos.generation && free(f) > 0)
+}
+pub fn invest(w: &mut WorldV2) -> Result<(), CoreError> {
+    let month = w.clock.month_index();
+    if w.ledger.holdings.last_invest == Some(month) {
+        return Ok(());
+    }
+    // Lost fiefs, reorganized firms and fully acquired firms no longer pay the old owner.
+    let mut positions = std::mem::take(&mut w.ledger.holdings.by_firm);
+    positions.retain(|fid, pos| current(w, fid, pos).is_some());
+    w.ledger.holdings.by_firm = positions;
+    for h in w.governance.houses.values() {
+        if landed(w, &h.planet_id).map(|x| &x.id) != Some(&h.id) {
+            continue;
+        }
+        let from = AccountId::NobleHouse(h.id.clone());
+        let reserve = h
+            .last_monthly_retention
+            .mul_bp_floor(30_000)
+            .max(Milli::from_int(300))
+            + h.tax_arrears;
+        let budget = (w.ledger.balance(&from) - reserve)
+            .max(Milli::ZERO)
+            .mul_bp_floor(2500);
+        if budget.raw() == 0 {
+            continue;
+        }
+        // At most one position increased per month. Favor sustainable earnings yield.
+        let target = w.galaxy.planets[&h.planet_id]
+            .dev
+            .firms
+            .values()
+            .filter_map(|f| {
+                if f.suspended || f.last_net_profit.raw() <= 0 || free(f) == 0 {
+                    return None;
+                }
+                let owned = w
+                    .ledger
+                    .holdings
+                    .by_firm
+                    .get(&f.id)
+                    .map_or(0, |p| p.residual_bp);
+                let value = price(w, f);
+                let pool = value.mul_bp_floor(free(f)).raw() as i128;
+                if pool <= 0 {
+                    return None;
+                }
+                let bp = (4000 - owned)
+                    .min(1000)
+                    .min((budget.raw() as i128 * 10000 / pool).min(1000) as i64);
+                if bp <= 0 {
+                    return None;
+                }
+                let cost = Milli(((pool * bp as i128 + 9999) / 10000) as i64);
+                if cost > budget {
+                    return None;
+                }
+                let score = f.last_net_profit.raw() as i128 * 1_000_000 / value.raw() as i128;
+                Some((score, f.id.clone(), f.generation, bp, cost))
+            })
+            .max();
+        if let Some((_, fid, generation, bp, cost)) = target {
+            w.ledger.transfer(
+                from,
+                AccountId::Households(h.polity_id.clone()),
+                cost,
+                format!("封地家族受让居民股权 {fid}"),
+                None,
+            )?;
+            let pos = w
+                .ledger
+                .holdings
+                .by_firm
+                .entry(fid)
+                .or_insert_with(|| Position {
+                    planet: h.planet_id.clone(),
+                    house: h.id.clone(),
+                    generation,
+                    residual_bp: 0,
+                    last_payment: None,
+                    dividend: Milli::ZERO,
+                });
+            pos.residual_bp += bp;
+        }
+    }
+    w.ledger.holdings.last_invest = Some(month);
+    Ok(())
+}
+
+fn split(
+    w: &mut WorldV2,
+    planet_id: &str,
+    firm_id: &str,
+    payer: AccountId,
+    amount: Milli,
+    dividend: bool,
+) -> Result<Milli, CoreError> {
+    let Some(pos) = w.ledger.holdings.by_firm.get(firm_id) else {
+        return Ok(amount);
+    };
+    if pos.planet != planet_id || current(w, firm_id, pos).is_none() || amount.raw() <= 0 {
+        return Ok(amount);
+    }
+    let month = w.clock.month_index();
+    if dividend && pos.last_payment == Some(month) {
+        return Err(CoreError::InvalidAction("本月该企业已向家族分红".into()));
+    }
+    if w.ledger.balance(&payer) < amount {
+        return Err(CoreError::InvalidAction("股权结算资金不足".into()));
+    }
+    let share = amount.mul_bp_floor(pos.residual_bp);
+    if share.raw() > 0 {
+        let to = AccountId::NobleHouse(pos.house.clone());
+        let reason = if dividend {
+            "封地企业分红"
+        } else {
+            "封地股权出售"
+        };
+        w.ledger
+            .transfer(payer, to, share, format!("{reason} {firm_id}"), None)?;
+    }
+    if dividend {
+        let m = w.ledger.holdings.by_firm.get_mut(firm_id).unwrap();
+        m.dividend = share;
+        m.last_payment = Some(month);
+    }
+    Ok(amount - share)
+}
+pub fn pay(
+    w: &mut WorldV2,
+    planet_id: &str,
+    firm_id: &str,
+    amount: Milli,
+) -> Result<Milli, CoreError> {
+    split(
+        w,
+        planet_id,
+        firm_id,
+        AccountId::DomesticFirm(firm_id.into()),
+        amount,
+        true,
+    )
+}
+pub fn sale(
+    w: &mut WorldV2,
+    planet_id: &str,
+    firm_id: &str,
+    amount: Milli,
+) -> Result<Milli, CoreError> {
+    let payer = AccountId::Corp(w.player_corp_id.clone());
+    split(w, planet_id, firm_id, payer, amount, false)
+}
+pub fn ma_sale(
+    w: &mut WorldV2,
+    planet_id: &str,
+    firm_id: &str,
+    payer: &AccountId,
+    amount: Milli,
+) -> Result<Milli, CoreError> {
+    split(w, planet_id, firm_id, payer.clone(), amount, false)
+}
+pub fn stats(w: &WorldV2, id: &str) -> (usize, Milli, Milli) {
+    let mut out = (0, Milli::ZERO, Milli::ZERO);
+    for (fid, pos) in &w.ledger.holdings.by_firm {
+        if pos.house != id && pos.planet != id {
+            continue;
+        }
+        let Some(f) = current(w, fid, pos) else {
+            continue;
+        };
+        out.0 += 1;
+        if pos.last_payment == Some(w.clock.month_index()) {
+            out.1 += pos.dividend
+        }
+        out.2 += price(w, f)
+            .mul_bp_floor(free(f))
+            .mul_bp_floor(pos.residual_bp);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (WorldV2, String, String, String) {
+        let mut w = crate::v2::engine::new_world_v2(
+            "patrimony".into(),
+            &GalaxySpec::default(),
+            "国".into(),
+            "船".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let p = w.player_polity_id.clone();
+        let pl = w.polities[&p].capital_planet_id.clone();
+        // Reuse a fully funded industrial planet as an ordinary fief.
+        w.polities.get_mut(&p).unwrap().capital_planet_id = "test_other_capital".into();
+        crate::v2::governance::enfeoff_noble(
+            &mut w,
+            &p,
+            &pl,
+            "星河".into(),
+            2500,
+            Milli::from_int(1500),
+        )
+        .unwrap();
+        let h = landed(&w, &pl).unwrap().id.clone();
+        let firms = &mut w.galaxy.planets.get_mut(&pl).unwrap().dev.firms;
+        for f in firms.values_mut() {
+            f.last_net_profit = Milli::ZERO;
+        }
+        let f = firms.values_mut().next().unwrap();
+        f.last_net_profit = Milli::from_int(20);
+        f.suspended = false;
+        f.ownership.player_corp_bp = 3000;
+        let fid = f.id.clone();
+        (w, pl, h, fid)
+    }
+    #[test]
+    fn seller_and_dividend_cash_balance() {
+        let (mut w, pl, h, fid) = fixture();
+        let hh = AccountId::Households(w.player_polity_id.clone());
+        let firm = AccountId::DomesticFirm(fid.clone());
+        let owner = AccountId::NobleHouse(h.clone());
+        let balances = |w: &WorldV2| {
+            (
+                w.ledger.balance(&hh),
+                w.ledger.balance(&owner),
+                w.ledger.balance(&firm),
+            )
+        };
+        let before = balances(&w);
+        invest(&mut w).unwrap();
+        let after = balances(&w);
+        assert_eq!(before.0 + before.1, after.0 + after.1);
+        assert!(after.0 > before.0);
+        assert_eq!(before.2, after.2);
+        invest(&mut w).unwrap();
+        assert_eq!(balances(&w), after);
+        let amount = Milli::from_int(7);
+        let remainder = pay(&mut w, &pl, &fid, amount).unwrap();
+        assert_eq!(remainder, Milli(6300));
+        assert_eq!(stats(&w, &h).1, Milli(700));
+        assert!(pay(&mut w, &pl, &fid, amount).is_err());
+        assert_eq!(balances(&w).1, after.1 + Milli(700));
+        assert_eq!(balances(&w).2, after.2 - Milli(700));
+        w.ledger.verify_invariants().unwrap();
+    }
+    #[test]
+    fn no_purchases_from_governors_or_reserved_cash() {
+        let (mut w, pl, h, _) = fixture();
+        w.governance.houses.get_mut(&h).unwrap().tax_arrears = Milli::from_int(10000);
+        invest(&mut w).unwrap();
+        assert!(w.ledger.holdings.by_firm.is_empty());
+        w.clock.day += 30;
+        w.governance.houses.get_mut(&h).unwrap().tax_arrears = Milli::ZERO;
+        w.governance.planets.get_mut(&pl).unwrap().governance = PlanetGovernance::AppointedGov {
+            gov_id: "gov".into(),
+            salary: Milli::ZERO,
+        };
+        invest(&mut w).unwrap();
+        assert!(w.ledger.holdings.by_firm.is_empty());
+    }
+}

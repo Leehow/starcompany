@@ -56,7 +56,7 @@ impl Default for V2AiWeights {
         Self {
             corp_rfq_markup_bp: 12_200,
             corp_restock_cash_bp: 2_500,
-            corp_expand_cash_milli: 2_500_000,
+            corp_expand_cash_milli: 12_000_000,
             lord_ships_per_system_bp: 15_000,
             lord_treasury_floor_milli: 800_000,
             lord_enfeoff_min_hops: 2,
@@ -728,7 +728,7 @@ fn plan_corp_month(
     // STRICT NON-INTERFERENCE INVARIANT: AI reads ONLY public fitted estimates (`estimated_law_sweet_spot_bp`),
     // NEVER hidden `true_*` constants!
     if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
-        let target_sci = (corp_cash.mul_bp(350)).clamp(Milli::from_int(80), Milli::from_int(260));
+        let target_sci = (corp_cash.mul_bp(100)).clamp(Milli::from_int(30), Milli::from_int(90));
         if (corp.science.basic_monthly_budget - target_sci).raw().abs() >= 40_000 {
             cmds.push((
                 seat.clone(),
@@ -987,7 +987,13 @@ fn plan_corp_month(
                 Some("export"),
                 crate::v2::types::JitProcurementChannel::AutoCheapest,
             );
-            if q.valid && corp_cash.saturating_sub(reserved_cash) >= q.grand_total_cash_due + Milli::from_int(600) {
+            // One export per idle small berth, up to the two starter berths per month.
+            let ceiling = q.grand_total_cash_due.mul_bp(10_500);
+            for _ in 0..small_berths.saturating_sub(small_busy).min(2) {
+                if !q.valid || corp_cash.saturating_sub(reserved_cash) < ceiling + Milli::from_int(600) {
+                    break;
+                }
+                reserved_cash += ceiling;
                 cmds.push((
                     seat.clone(),
                     SeatCommand::StartShipBuild {
@@ -1204,9 +1210,23 @@ fn plan_polity_month(
         } else {
             HullClass::Destroyer
         };
-        let qty = if hull == HullClass::Corvette { 2 } else { 1 };
+        let gap = target_ships - current_plus_pending;
         let baseline = compute_frozen_blueprint_specs(hull, 1, 1, 1, 0, "proc_standard");
-        let cap_price = baseline.estimated_cost.mul_bp(13_500);
+        // The legacy corvette estimate omits much of the starter workshop cost.
+        // Keep a public hull benchmark independent of a bidder's private costs.
+        let cap_bp = match hull {
+            HullClass::Corvette => 31_000,
+            HullClass::Cruiser => 38_000,
+            _ => 13_500,
+        };
+        let cap_price = baseline.estimated_cost.mul_bp(cap_bp);
+        // Group the fleet shortage into one funded order, with at most three hulls.
+        let qty = if hull == HullClass::Corvette {
+            let affordable = spendable.raw() / cap_price.raw().max(1);
+            (gap.min(3) as i64).min(affordable).max(1) as u32
+        } else {
+            1
+        };
         let total_cap = Milli(cap_price.raw() * (qty as i64));
         if spendable >= total_cap {
             spendable -= total_cap;
@@ -1219,9 +1239,14 @@ fn plan_polity_month(
                         quantity: qty,
                         min_armor_milli: baseline.armor_milli * 9 / 10,
                         min_firepower_milli: baseline.firepower_milli * 9 / 10,
-                        min_delta_v_milli: baseline.delta_v_milli * 9 / 10,
+                        // Standard modular cruisers trade range for armor (Mk I has 4,952).
+                        min_delta_v_milli: if hull == HullClass::Cruiser {
+                            baseline.delta_v_milli * 77 / 100
+                        } else {
+                            baseline.delta_v_milli * 9 / 10
+                        },
                         max_crew_nominal: baseline.crew_nominal,
-                        deadline_day: world.clock.day + 90,
+                        deadline_day: world.clock.day + if hull == HullClass::Cruiser { 120 } else { 90 },
                         price_cap_per_ship: cap_price,
                     },
                 },

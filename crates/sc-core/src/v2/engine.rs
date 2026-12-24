@@ -87,10 +87,11 @@ pub fn new_world_v2(
         let settled_planets = vec![(cap_pid.clone(), cap_sid.clone(), 2400_i64, 0_u32)];
 
         // Genesis pure-Credit treasury + households + domestic corporate working capital pool (SFC I1/I2 compliant!)
+        // Sovereign opening reserves cover several procurements; recurring receipts still use the tax ledger.
         let start_treasury = if is_player {
-            Milli::from_int(6_500)
+            Milli::from_int(26_000)
         } else {
-            Milli::from_int(5_500)
+            Milli::from_int(22_000)
         };
         ledger.transfer(
             AccountId::External,
@@ -316,6 +317,7 @@ pub fn new_world_v2(
         ("bp_cruiser_mk1", "壁垒级主力巡洋舰", HullClass::Cruiser, "heavy_brawler", 0, "proc_standard"),
         ("bp_destroyer_mk1", "铁卫级防空驱逐舰", HullClass::Destroyer, "mirror_escort", 0, "proc_standard"),
         ("bp_battleship_mk1", "天穹级战列旗舰", HullClass::Battleship, "heavy_brawler", 0, "proc_standard"),
+        ("bp_colony_mk1", "启明级殖民工程船", HullClass::Colony, "balanced", 0, "proc_standard"),
         ("bp_freighter_mk1", "星河级重载物流货船", HullClass::Freighter, "balanced", 0, "proc_standard"),
         ("bp_mining_mk1", "深掘级激光采矿船", HullClass::Mining, "balanced", 0, "proc_standard"),
     ] {
@@ -512,6 +514,8 @@ pub fn new_world_v2(
     crate::v2::corporate_market::apply_ai_empire_capital_specialization(&mut world);
     // Compute initial Day-0 planetary GDP, employment & production telemetry without advancing pop/queues!
     let _ = crate::v2::planetary::settle_planetary_economy_month(&mut world);
+    for pid in &polity_ids { super::banking::init(&mut world, pid)?; }
+    super::exchange::seed(&mut world)?;
     world.ledger.verify_invariants()?;
     Ok(world)
 }
@@ -632,6 +636,8 @@ fn dispatch_command_inner(
     cmd: &SeatCommand,
 ) -> Result<String, CoreError> {
     match (seat, cmd) {
+        (_, SeatCommand::AcceptOffer {quote}) => super::exchange::trade(world,seat,quote),
+        (_, SeatCommand::BankAction {action,amount,days}) => super::banking::operate(world,seat,action,*amount,*days),
         (Seat::Lord { polity_id }, SeatCommand::SetPollTaxTier { tier }) => {
             vic3_economy::set_poll_tax_tier(world, polity_id, *tier)
         }
@@ -996,6 +1002,7 @@ fn dispatch_command_inner(
             military::set_diplomacy(world, polity_id, target_polity, action)
         }
         (Seat::Lord { polity_id }, SeatCommand::IssueWarBond { amount }) => {
+            super::banking::guard_bond(world,&AccountId::Polity(polity_id.clone()))?;
             if amount.raw() <= 0 {
                 return Err(CoreError::InvalidAction("战争债券发行额必须为正".into()));
             }
@@ -1010,12 +1017,15 @@ fn dispatch_command_inner(
                     room.to_f64()
                 )));
             }
+            if *amount > super::banking::surplus(world,polity_id) {
+                return Err(CoreError::InvalidAction("居民生活费以外的资金不足".into()));
+            }
             world.ledger.transfer(
-                AccountId::External,
+                AccountId::Households(polity_id.clone()),
                 AccountId::Polity(polity_id.clone()),
                 *amount,
                 "issue_war_bond",
-                Some(ExternalTxKind::WarBond),
+                None,
             )?;
             if let Some(p) = world.polities.get_mut(polity_id) {
                 p.war_bonds_issued += *amount;
@@ -1762,6 +1772,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
 
     // 5. Advance calendar day
     world.clock.day += 1;
+    notes.extend(super::banking::settle(world)?);
 
     // 6. Monthly 1st Macro Boundary
     if world.clock.day % DAYS_PER_MONTH_V2 == 0 {
@@ -1781,10 +1792,18 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(corp_logistics::settle_corp_logistics_and_finance_month(world)?);
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
         notes.extend(governance::settle_governance_month(world)?);
+        world.ledger.exchange.royalties.clear();
+        world.ledger.exchange.dividends.clear();
+        super::exchange::tax(world)?;
+        super::patrimony::invest(world)?;
         notes.extend(crate::v2::corporate_market::settle_post_tax_dividends_capex_and_ma(world)?);
+        super::banking::rebalance(world)?;
         notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai(world)?);
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
 
+        super::banking::recover_month(world)?;
+        super::dynasty::update(world)?;
+        super::nobility::record(world);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let monthly_cmds = ai::plan_month_ai(world, ai_weights);
         for (seat, cmd) in monthly_cmds {

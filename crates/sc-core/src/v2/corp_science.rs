@@ -159,8 +159,8 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
     }
 
     let mut book = CorpScienceBook {
-        basic_monthly_budget: Milli::from_int(120),
-        materials_monthly_budget: Milli::from_int(120),
+        basic_monthly_budget: Milli::from_int(60),
+        materials_monthly_budget: Milli::from_int(60),
         physics_laws,
         materials,
         components: BTreeMap::new(),

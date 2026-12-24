@@ -8,6 +8,7 @@
 
 import { createLordUi } from './lord_ui.js';
 import { createCorpV2Ui } from './corp_v2_ui.js';
+import { createNobleRoll } from './noble_roll.js';
 import { morphHtml } from './dom_morph.js';
 
 const SYSTEM_COUNTS = [
@@ -106,6 +107,7 @@ async function postApi(method, body = {}) {
 
 export function initV2App(mountEl, { onReturnClassic } = {}) {
   let destroyed = false;
+  const nobleRoll=createNobleRoll();
   let mode = 'lobby'; // 'lobby' | 'room'
 
   // Lobby state (leave map_seed empty by default so backend generates a fresh random spiral galaxy every time!)
@@ -499,6 +501,23 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         aiEnabled = !aiEnabled;
         sendToggleAi(aiEnabled);
         updateHud();
+      } else if (btn.dataset.hudAction === 'nobles') {
+        nobleRoll.open(currentView);
+      } else if (btn.dataset.hudAction === 'exchange') {
+        openHall();
+      } else if (btn.dataset.hudAction === 'bank') {
+        const b = currentView?.fiscal?.bank;
+        if (!b) return showToast('当前存档没有银行', 'info');
+        const dialog = document.createElement('dialog');
+        dialog.innerHTML = '<form method="dialog"><h3>国家银行</h3><p></p><select name="actionType"><option value="borrow">借款</option><option value="repay">全部还清</option><option value="deposit">存款</option><option value="withdraw">取款</option></select><label> 金额 <input name="amount" type="number" min="0" step="0.001" value="500"></label><label> 借期（天）<input name="days" type="number" min="1" max="1080" value="180"></label><button value="ok">确认</button><button value="cancel" formnovalidate>取消</button></form>';
+        dialog.querySelector('p').textContent = `可借 ${b.available} · 新贷年利率 ${b.annual_bp} 基点 · 存款 ${b.deposit} · 逾期 ${b.overdue} · 其中逾期利息 ${b.overdue_interest??0} · 本金 ${b.principal} · 今日结清 ${b.payoff} · 到期日 ${b.due_day ?? '—'}`;
+        dialog.onclose = () => {
+          const f = dialog.querySelector('form').elements;
+          if (dialog.returnValue === 'ok') sendCmd({type:'bank_action',action:f.actionType.value,amount:Number(f.amount.value),days:Number(f.days.value)});
+          dialog.remove();
+        };
+        document.body.appendChild(dialog);
+        dialog.showModal();
       } else if (btn.dataset.hudAction === 'reload-lua') {
         sendReloadLua();
         showToast('已请求热重载 Lua 规则与 AI 脚本...', 'info', 2200);
@@ -533,7 +552,60 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     updateHud();
   }
 
+  let hallDialog = null;
+  let pendingQuote = null;
+  function drawHall() {
+    if (!hallDialog) return;
+    const h = currentView?.fiscal?.exchange;
+    if (!h) { hallDialog.close(); return; }
+    const active = h.choices.find(c=>c.quote===pendingQuote);
+    const stale = pendingQuote && !active;
+    if (stale) pendingQuote = null;
+    const esc = escapeHtml;
+    const rows = h.firms.map(([name,assets,profit,div,value]) =>
+      `<tr><td>${esc(name)}</td><td>${assets}</td><td>${profit}</td><td>${div}</td><td>${value}</td></tr>`).join('');
+    const cards = h.choices.map(x=>`<article style="border:1px solid #47607c;border-radius:12px;background:#12253b;padding:16px;flex:1 1 215px">
+      <strong style="color:#f4d395">${esc(x.title)}</strong>
+      <div style="font-size:20px;margin:12px 0;color:#8bdfd5">${x.action==='assign'?'国库到账 '+x.treasury:x.action==='sell'?'个人到账 '+x.personal:'公司到账 '+x.company}</div>
+      <div>${x.action==='assign'?'每月预计让渡 '+x.forgone:'成交后持股 '+esc(x.retained)}</div>
+      <p style="min-height:3em;color:#b8cbdf">${esc(x.explanation)}</p>
+      ${x.shares ? `<p>${x.shares} 股 · 按上月分红估算，个人少收 ${x.forgone}</p>`:''}
+      <button type="button" class="v2-btn" data-offer="${esc(x.action)}" data-quote="${esc(x.quote)}">${active?.quote===x.quote?'已选择':'选择方案'}</button>
+      </article>`).join('');
+    morphHtml(hallDialog,`<header style="display:flex;justify-content:space-between;align-items:center"><h2>证券大厅</h2><button class="v2-btn" data-close-hall>关闭</button></header>
+    <div style="margin-bottom:16px" data-positions>创始人持股 <b>${esc(h.control)}</b> · 总股本 ${h.total} 股 ${h.owner_cash==null?'':' · 个人现金 '+h.owner_cash}</div>
+    ${h.right?`<p>首都税收权 · 剩余 ${h.right.left} 个月 · 已支付 ${h.right.paid}</p>`:''}
+    <section style="display:flex;gap:12px;flex-wrap:wrap">${cards||esc(h.reason)}</section>
+    ${active?`<div style="padding:14px 0;color:#f4d395">确认「${esc(active.title)}」？成交后资金立即划转。 <button class="v2-btn" data-confirm-offer="${esc(active.quote)}">确认成交</button></div>`:stale?'<p>报价已更新，请重新选择。</p>':''}
+    ${h.yard?`<p>${esc(h.yard[0])} · 现金及设备 ${h.yard[1]} · 负债 ${h.yard[2]} · 近十二月估算收益 ${h.yard[3]} · 上月股息 ${h.yard[4]}</p>`:''}
+    <details class="v2-fold" data-fold-key="owners"><summary>股东名册</summary>${h.positions.map(([name,n])=>`<p>${esc(name)}　${n} 股</p>`).join('')}</details>
+    <details class="v2-fold" data-fold-key="rents"><summary>封地租金与帝国税款</summary><div style="overflow:auto"><table style="width:100%;text-align:right"><thead><tr><th>星球</th><th>贵族</th><th>地价估算</th><th>城市租金</th><th>农租</th><th>贡赋</th><th>人口税</th></tr></thead><tbody>${(h.districts||[]).map(([planet,owner,value,urban,farm,tax,poll])=>`<tr><td>${esc(planet)}</td><td>${esc(owner)}</td><td>${value}</td><td>${urban}</td><td>${farm}</td><td>${tax}</td><td>${poll}</td></tr>`).join('')}</tbody></table></div></details>
+    <details class="v2-fold" data-fold-key="families"><summary>贵族家产与投资</summary>${(h.families||[]).map(([name,home,cash,n])=>`<p>${esc(name)} · ${esc(home)} · ${cash==null?'':'家产现金 '+cash+' · '}${n} 股</p>`).join('')}</details>
+    <details class="v2-fold" data-fold-key="firms"><summary>国内企业行情</summary><div style="overflow:auto"><table style="width:100%;text-align:right"><thead><tr><th>企业</th><th>现金及设备</th><th>上月利润</th><th>分红</th><th>估值</th></tr></thead><tbody>${rows}</tbody></table></div></details>`);
+  }
+  function openHall() {
+    if (hallDialog) return;
+    const d = document.createElement('dialog');
+    hallDialog = d;
+    d.dataset.exchangeHall = '';
+    d.style.cssText='width:min(810px,91vw);max-height:85vh;overflow:auto;background:#0b182a;color:#e0ecf7;padding:22px;border:1px solid #527092;border-radius:16px;box-shadow:0 20px 90px #000b;line-height:1.6';
+    d.onclose=()=>{d.remove();hallDialog=null;pendingQuote=null;};
+    d.onclick=e=>{
+      const b=e.target.closest('button');
+      if(!b)return;
+      if(b.hasAttribute('data-close-hall')) return d.close();
+      if(b.dataset.confirmOffer && b.dataset.confirmOffer===pendingQuote){
+        sendCmd({type:'accept_offer',quote:pendingQuote});
+        pendingQuote=null;
+      }else pendingQuote=b.dataset.quote||null;
+      drawHall();
+    };
+    document.body.appendChild(d);d.showModal();drawHall();
+  }
+
   function updateHud() {
+    nobleRoll.update(currentView);
+    drawHall();
     const hudEl = bodyEl.querySelector('[data-v2-hud]');
     if (!hudEl || mode !== 'room') return;
 
@@ -665,6 +737,9 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
 
         ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm ${currentView?.lord_tutorial?.active ? 'v2-btn-amber' : ''}" data-hud-action="toggle-lord-tutorial" title="开启/隐藏太空领主 6 步新手引导">📖 教学</button>` : ''}
         <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI中' : '🤖 AI'}</button>
+        ${role==='lord'?'<button type="button" class="v2-btn v2-btn-sm" data-hud-action="nobles">家族名册</button>':''}
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="exchange">证券大厅</button>
+        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="bank">国家银行</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="rollback" title="回滚当前房间至最近已验证月度快照 (对应 CLI rollback)">⏪ 回滚</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 邀请${partnerName}</button>
@@ -862,6 +937,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       roleUi.destroy();
       roleUi = null;
     }
+    nobleRoll.close();
+    hallDialog?.close();
     mode = 'lobby';
     roomId = null;
     role = null;
@@ -1257,6 +1334,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     joinRoom,
     startLordTutorial,
     destroy() {
+      nobleRoll.close();
+      hallDialog?.close();
       destroyed = true;
       stopLobbyPoll();
       window.removeEventListener('keydown', onKeyDown);
