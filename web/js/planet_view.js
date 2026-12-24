@@ -1,7 +1,7 @@
 import { resLabel } from './lord_art.js';
 import { morphHtml } from './dom_morph.js';
 import {
-  DEMO_SCENARIOS, extractPlanetContext, fmtBp, fmtMoney, getCapitalDistricts,
+  DEMO_SCENARIOS, extractPlanetContext, fmtBp, fmtMoney, fmtYieldDeltaBp, getCapitalDistricts,
   houseCrestSvg, resolveDistrictDetail, seededPrng,
 } from '../assets/planet/planet_model.js';
 import { isWebGLAvailable, createPlanetGlobe } from '../assets/planet/planet_globe.js';
@@ -62,11 +62,42 @@ function governance(planet) {
   </section>`;
 }
 
+function yieldStat(label, bp, formatted = fmtYieldDeltaBp(bp)) {
+  const tone = bp == null || bp === 10000 ? '' : bp > 10000 ? 'pv-gain' : 'pv-loss';
+  return `<span class="${tone}">${label} ${formatted}</span>`;
+}
+
+function climateDossier(s) {
+  if (!s) return '';
+  return `<section data-pv-climate>
+    <div class="pv-row"><h3>地貌气候</h3>
+      <span class="pv-pill">${esc(s.landformLabel)}</span>
+      <span class="pv-pill">${esc(s.climateLabel)}</span>
+      ${s.hasRing ? '<span class="pv-badge">🪐 行星环</span>' : ''}</div>
+    <div class="pv-stats">
+      ${stat('地表均温', s.tempFormatted)}
+      ${stat('海洋 / 云量', `${s.seaLevelLabel} · 云 ${s.cloudCoverLabel}`)}
+      ${stat('构造板块', s.plateCount == null ? '—' : `${s.plateCount} 块`)}
+    </div>
+    <div class="pv-row pv-yields"><small>地形禀赋修正</small>
+      ${yieldStat('农', s.agriYieldBp, s.agriDeltaLabel)}
+      ${yieldStat('矿', s.mineralYieldBp, s.mineralDeltaLabel)}
+      ${yieldStat('能', s.energyYieldBp, s.energyDeltaLabel)}
+    </div>
+  </section>`;
+}
+
+function regionStrip(r) {
+  if (!r) return '';
+  return `<div data-pv-region-terrain>地貌：${esc(r.terrainLabel)} · ${r.tempFormatted} · ${yieldStat('农', r.agriModBp)} · ${yieldStat('城', r.urbanModBp)} · ${yieldStat('矿', r.mineralModBp)}</div>`;
+}
+
 function districtDetail(detail, prefix) {
   const { districtId, districtName, house, incomeItems } = detail;
   if (!house) {
     return `<section data-pv-district-detail="${esc(districtId)}">
       <div class="pv-row"><h3>${esc(districtName)}</h3><span class="pv-pill">${swatch(detail)}${esc(detail.ownerLabel)}</span></div>
+      ${regionStrip(detail.region)}
       <p>${esc(detail.description)}</p></section>`;
   }
 
@@ -78,6 +109,7 @@ function districtDetail(detail, prefix) {
     <div class="pv-house">${houseCrestSvg(house.id, { instanceId: prefix + '-detail' })}
       <div><small>${esc(districtName)}${detail.houseIsDemoSample ? ' · 样例家族' : ''}</small>
         <h3>${esc(house.name)}</h3>${esc(house.rank)} · 第 ${house.generation} 代</div></div>
+    ${regionStrip(detail.region)}
     <div class="pv-stats">
       ${stat('家族净资产', fmtMoney(house.net_worth))}
       ${stat('可用现金', fmtMoney(house.cash))}
@@ -124,11 +156,42 @@ const palettes = {
   default: ['#403955', '#817e9c', '#565570', '#c8bac7', '#c8d6ff'],
 };
 
+const climatePalettes = {
+  temperate_humid: palettes.continental,
+  tropical_lush: ['#073957', '#16a7ac', '#237057', '#9cc969', '#abffeb'],
+  oceanic_mild: palettes.ocean,
+  savanna_warm: ['#1d4657', '#55a19d', '#998241', '#eac578', '#ffd397'],
+  arid_steppe: ['#263e4d', '#599699', '#9b6540', '#e3bd80', '#ffc180'],
+  scorching_desert: ['#283c57', '#338895', '#b45a35', '#ffcf8b', '#ffb777'],
+  boreal_cold: ['#0a314f', '#548faa', '#476b6c', '#b1c8a5', '#aeeaff'],
+  polar_frigid: ['#14294d', '#508bad', '#6990ad', '#d2e8ef', '#defaff'],
+  volcanic_torrid: ['#531628', '#e55723', '#4a2430', '#f47631', '#ff6834'],
+  toxic_haze: ['#2b3641', '#71aa78', '#626342', '#d1c564', '#dcfd91'],
+  barren_vacuum: palettes.default,
+  gas_storm: ['#452f51', '#daae83', '#995345', '#ffda9c', '#e5c9ff'],
+};
+
+// Opposite arc sweeps put the far half behind the disc and the near half above it.
+function ringHalf(sweep) {
+  return `<g transform="rotate(-18 160 160)" fill="none" stroke="#f2d5a0">
+    <path d="M-21 160 A181 45 0 0 ${sweep} 341 160" stroke-width="10" opacity=".38"/>
+    <path d="M-30 160 A190 49 0 0 ${sweep} 350 160" stroke-width="2" opacity=".64"/>
+  </g>`;
+}
+
 function planetSvg(planet, mapSeed, prefix) {
   const rand = seededPrng(`${mapSeed}:${planet.id}:${planet.planetClass}`);
-  const [deep, sea, land, sand, rim] = palettes[planet.biomeGroup] ?? palettes.default;
-  const scale = planet.biomeGroup === 'ocean' ? 0.33 : 1;
-  const continents = Array.from({ length: 18 }, () => {
+  const s = planet.surface;
+  const [deep, sea, land, sand, rim] = climatePalettes[s?.climate] ?? palettes[planet.biomeGroup] ?? palettes.default;
+  const gas = s?.climate === 'gas_storm';
+  const ring = s?.has_ring === true;
+  const ice = (s?.ice_cap_bp ?? 0) / 10000;
+  const clouds = (s?.cloud_cover_bp ?? 4500) / 10000;
+  // On dry worlds draw inland seas over rock instead of leaving an ocean background.
+  const water = (s?.sea_level_bp ?? 5000) / 10000;
+  const dry = !gas && water < .5;
+  const scale = s ? Math.sqrt(2 * Math.min(water, 1 - water)) : planet.biomeGroup === 'ocean' ? .33 : 1;
+  const coasts = Array.from({ length: gas || !scale ? 0 : 18 }, () => {
     const cx = rand() * 320, cy = rand() * 320, size = (12 + rand() * 59) * scale;
     const phase = rand() * Math.PI * 2;
     const coast = Array.from({ length: 64 }, (_, i) => {
@@ -136,9 +199,12 @@ function planetSvg(planet, mapSeed, prefix) {
       const r = size * (0.65 + 0.28 * rand() + 0.22 * Math.sin(a * 3 + phase) + 0.16 * Math.cos(a * 7 - phase));
       return `${Math.round(cx + r * Math.cos(a))},${Math.round(cy + 0.72 * r * Math.sin(a))}`;
     });
-    return `<polygon points="${coast.join(' ')}" fill="url(#${prefix}-land)" stroke="${sand}" stroke-width=".6"/>`;
+    return `<polygon points="${coast.join(' ')}" fill="url(#${prefix}-${dry ? 'sea' : 'land'})" stroke="${sand}" stroke-width=".6"/>`;
   }).join('');
-  const bands = Array.from({ length: 54 }, () => {
+  const caps = ice > 0 ? [10, 310].map(y =>
+    `<ellipse cx="160" cy="${y}" rx="165" ry="${150 * ice}" fill="#e1f5ff" opacity=".89"/>`
+  ).join('') : '';
+  const bands = Array.from({ length: Math.round(120 * clouds) }, () => {
     const x = Math.round(rand() * 350 - 110), y = Math.round(rand() * 340);
     const width = Math.round(30 + rand() * 180);
     const bend = Math.round((160 - y) * 0.16);
@@ -158,11 +224,13 @@ function planetSvg(planet, mapSeed, prefix) {
         <stop offset=".84" stop-color="${rim}" stop-opacity=".12"/><stop offset="1" stop-color="${rim}" stop-opacity="0"/>
       </radialGradient>
     </defs>
-    <circle cx="160" cy="160" r="150" fill="url(#${prefix}-sea)"/>
-    <g clip-path="url(#${prefix}-disc)"><g transform="rotate(-18 160 160)">${continents}
-      <g fill="#fff" opacity=".28">${bands}</g></g></g>
+    ${ring ? ringHalf(1) : ''}
+    <circle cx="160" cy="160" r="150" fill="url(#${prefix}-${dry ? 'land' : 'sea'})"/>
+    <g clip-path="url(#${prefix}-disc)"><g transform="rotate(-18 160 160)">${coasts}${caps}
+      <g fill="${gas ? sand : '#fff'}" opacity=".28">${bands}</g></g></g>
     <circle cx="160" cy="160" r="150" fill="url(#${prefix}-night)"/>
     <circle cx="160" cy="160" r="184" fill="url(#${prefix}-air)"/>
+    ${ring ? ringHalf(0) : ''}
   </svg>`;
 }
 
@@ -215,6 +283,7 @@ function inlineDetails(planet, districtHtml, options) {
       ? '<button type="button" class="pv-action" data-pv-inline-taxes>🏛 税政企业 / 地方保护</button>' : ''}
     ${planet.canColonize && options.onColonize
       ? '<button type="button" class="pv-action" data-pv-inline-colonize>🏛 派遣殖民团建城</button>' : ''}
+    ${climateDossier(planet.surfaceSummary)}
     ${deposits ? `<h4 class="pv-section-title">已探明矿脉</h4>${deposits}` : ''}`;
 }
 
@@ -235,7 +304,7 @@ function createPlanetSurface(hostEl = null, options = {}) {
   let systemOrder = null;
   let surface = null, parts = null, globe = null;
   let currentView = null, context = null, planet = null, overlay = null;
-  let illustration = null;
+  let illustration = null, illustrationKey = null;
   let selectedPlanetId = null, selectedDistrictId = null, hoveredDistrictId = null;
   let demoMode = false, demoScenarioId = DEMO_SCENARIOS[0].id, fallbackActive = false;
 
@@ -251,7 +320,7 @@ function createPlanetSurface(hostEl = null, options = {}) {
     surface = null;
     globe?.dispose();
     globe = null;
-    currentView = context = planet = parts = selectedPlanetId = illustration = null;
+    currentView = context = planet = parts = selectedPlanetId = illustration = illustrationKey = null;
     systemOrder = null;
     fallbackActive = false;
     clearDemo();
@@ -277,10 +346,16 @@ function createPlanetSurface(hostEl = null, options = {}) {
     const districtHtml = planet.isCapital && (!inline || planet.isOwned)
       ? districts(overlay, district(selectedDistrictId), context, prefix) : '';
     const content = inline ? inlineDetails(planet, districtHtml, options)
-      : districtHtml + (overlay ? '' : governance(planet));
+      : districtHtml + climateDossier(planet.surfaceSummary) + (overlay ? '' : governance(planet));
     morphHtml(parts.sidebar, content);
     if (fallbackActive) {
-      illustration ??= planetSvg(planet, context.mapSeed, prefix);
+      const s = planet.surface;
+      const key = JSON.stringify([context.mapSeed, planet.id, planet.name, planet.planetClass,
+        s?.climate, s?.sea_level_bp, s?.ice_cap_bp, s?.cloud_cover_bp, s?.has_ring]);
+      if (key !== illustrationKey) {
+        illustration = planetSvg(planet, context.mapSeed, prefix);
+        illustrationKey = key;
+      }
       morphHtml(parts.fallback, fallback(illustration, overlay, selectedDistrictId, prefix));
     }
   }
@@ -373,8 +448,6 @@ function createPlanetSurface(hostEl = null, options = {}) {
     if (!district(selectedDistrictId)) selectedDistrictId = null;
     if (!district(hoveredDistrictId)) hoveredDistrictId = null;
 
-    if (previous?.id !== planet.id || previous?.planetClass !== planet.planetClass ||
-        previous?.name !== planet.name || previousSeed !== context.mapSeed) illustration = null;
     if (!globe && !fallbackActive) {
       parts.canvas.hidden = false;
       initGlobe();
@@ -395,6 +468,7 @@ function createPlanetSurface(hostEl = null, options = {}) {
     globe?.setPlanet({
       mapSeed: context.mapSeed, planetId: planet.id,
       planetClass: planet.planetClass, isCapital: planet.isCapital,
+      population: planet.population, surface: planet.surface,
     });
     globe?.setDistricts(overlay?.districts ?? [], { selectedId: selectedDistrictId, showOverlay: !!overlay });
   }

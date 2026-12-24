@@ -940,6 +940,8 @@ pub struct PlanetNode {
     #[serde(default)]
     pub endowment: PlanetResourceEndowment,
     #[serde(default)]
+    pub surface: Option<super::planet_surface::PlanetSurfaceProfile>,
+    #[serde(default)]
     pub dev: PlanetDevelopment,
     #[serde(default)]
     pub tax: PlanetTaxPolicy,

@@ -24,6 +24,7 @@ pub mod nobility;
 pub mod dynasty;
 pub mod patrimony;
 pub mod military;
+pub mod planet_surface;
 pub mod planetary;
 pub mod projection;
 pub mod territory_geom;

@@ -179,6 +179,8 @@ pub struct ViewPlanet {
     pub deposits: Vec<ViewDeposit>,
     // --- Continuous Natural Endowment, Local Industrial Protection & Independent Firms (pure Rust!) ---
     pub endowment: crate::v2::types::PlanetResourceEndowment,
+    #[serde(default)]
+    pub surface: Option<crate::v2::planet_surface::PlanetSurfaceProfile>,
     pub industry_policy: crate::v2::types::LocalIndustryPolicy,
     pub local_wage_milli: Milli,
     pub anti_takeover_active: bool,
@@ -1370,6 +1372,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         cached_hops: gov_rec.map(|r| r.cached_hops),
                         deposits: deposits_view,
                         endowment: pl.endowment.clone(),
+                        surface: Some(pl.surface.clone().unwrap_or_else(|| {
+                            crate::v2::planet_surface::generate_planet_surface(
+                                &world.galaxy.report.map_seed,
+                                &pl.id,
+                                &pl.planet_class,
+                                pl.habitable,
+                            )
+                        })),
                         industry_policy: pl.dev.industry_policy.clone(),
                         local_wage_milli: pl.dev.local_wage_milli,
                         anti_takeover_active: pl.dev.industry_policy.anti_takeover_until_month

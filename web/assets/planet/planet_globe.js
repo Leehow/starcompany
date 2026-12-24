@@ -30,19 +30,19 @@ export function isWebGLAvailable() {
 
 // SphereGeometry's seam is on -X. Both rasters start at the north pole.
 // Hoist the longitude trig out of the inner loop, keeping texel-center sampling.
-function eachDirection(visit) {
-  const cos = new Float64Array(WIDTH);
-  const sin = new Float64Array(WIDTH);
-  for (let x = 0; x < WIDTH; x++) {
-    const phi = (x + 0.5) / WIDTH * TAU;
+function eachDirection(visit, width = WIDTH) {
+  const cos = new Float64Array(width);
+  const sin = new Float64Array(width);
+  for (let x = 0; x < width; x++) {
+    const phi = (x + 0.5) / width * TAU;
     cos[x] = -Math.cos(phi);
     sin[x] = Math.sin(phi);
   }
-  for (let y = 0; y < HEIGHT; y++) {
-    const theta = (y + 0.5) / HEIGHT * Math.PI;
+  for (let y = 0; y < width/2; y++) {
+    const theta = (y + 0.5) / width * TAU;
     const r = Math.sin(theta), py = Math.cos(theta);
-    for (let x = 0; x < WIDTH; x++) {
-      visit(cos[x] * r, py, sin[x] * r, y * WIDTH + x);
+    for (let x = 0; x < width; x++) {
+      visit(cos[x] * r, py, sin[x] * r, y * width + x);
     }
   }
 }
@@ -59,15 +59,15 @@ function mix(a, b, t) {
 // Periodic 3D value lattice. No noise or color decision depends on a UV
 // coordinate, so longitude wrapping and convergence at the poles are automatic.
 function noiseField(random) {
-  const grid = new Float32Array(64 ** 3);
+  const grid = new Float32Array(32 ** 3);
   for (let i = 0; i < grid.length; i++) grid[i] = random() * 2 - 1;
   return (x, y, z) => {
     const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
     const u = x - i, v = y - j, w = z - k;
     const a = u * u * (3 - 2 * u), b = v * v * (3 - 2 * v), c = w * w * (3 - 2 * w);
-    const x0 = i & 63, x1 = (i + 1) & 63;
-    const y0 = (j & 63) << 6, y1 = ((j + 1) & 63) << 6;
-    const z0 = (k & 63) << 12, z1 = ((k + 1) & 63) << 12;
+    const x0 = i & 31, x1 = (i + 1) & 31;
+    const y0 = (j & 31) << 5, y1 = ((j + 1) & 31) << 5;
+    const z0 = (k & 31) << 10, z1 = ((k + 1) & 31) << 10;
     return mix(
       mix(mix(grid[z0+y0+x0], grid[z0+y0+x1], a), mix(grid[z0+y1+x0], grid[z0+y1+x1], a), b),
       mix(mix(grid[z1+y0+x0], grid[z1+y0+x1], a), mix(grid[z1+y1+x0], grid[z1+y1+x1], a), b), c);
@@ -87,175 +87,534 @@ function biomeFor(planetClass) {
   return { key, group, tint };
 }
 
-function surfaceMaps(seed, { key, group }) {
-  // The model's string PRNG is FNV-1a followed by Mulberry32.
-  const random = seededPrng(seed);
-  const noise = noiseField(random);
+// Class defaults are for pre-profile views. A supplied zero (e.g. airless
+// cloud cover) is meaningful, so never default individual fields by truthiness.
+function legacySurface({ key, group }) {
   const lush = key === 'tropical' || key === 'gaia';
-  const ocean = group === 'ocean';
-  const salt = key === 'desert' ? 0xffedbc : 0xf1d5b3;
-  const stormY = random() * 0.64 - 0.32;
-  const stormZ = random() * 0.7 - 0.35;
-  const craters = [];
-  if (group === 'default') {
-    for (let i = 0; i < 68; i++) {
-      const y = random() * 2 - 1, r = Math.sqrt(1 - y * y), phi = TAU * random();
-      const radius = 0.018 + 0.146 * random() ** 3;
-      craters.push({ x: r * Math.cos(phi), y, z: r * Math.sin(phi), scale: 2 / (radius * radius) });
+  const [landform, climate, sea, temp, moisture, clouds, ice] = ({
+    continental: ['continents', lush ? 'tropical_lush' : 'temperate_humid', 5500, lush ? 230 : 148, lush ? 8200 : 5700, 4100, 1100],
+    ocean: ['archipelago', 'oceanic_mild', 8200, 175, 7900, 5300, 700],
+    arid: key === 'savanna' ? ['pangaea', 'savanna_warm', 3100, 235, 4000, 2400, 300]
+      : ['rift_canyons', 'arid_steppe', key === 'desert' ? 400 : 1200, 280, 1600, 1200, 0],
+    ice: key === 'tundra' ? ['continents', 'boreal_cold', 4100, -25, 4100, 3200, 4100]
+      : ['ice_shell', 'polar_frigid', 2100, -350, 3600, 2600, 8600],
+    molten: ['magma_crust', 'volcanic_torrid', 0, 2600, 0, 2200, 0],
+    gas_giant: ['gas_bands', 'gas_storm', 0, -900, 0, 9300, 0],
+    default: key === 'toxic' ? ['cratered_rock', 'toxic_haze', 1200, 940, 2700, 7100, 0]
+      : key === 'alpine' ? ['continents', 'boreal_cold', 3200, 40, 4600, 3500, 2900]
+      : ['cratered_rock', 'barren_vacuum', 0, -360, 0, 0, 0],
+  })[group];
+  return {
+    landform, climate, plate_count: 11, sea_level_bp: sea, mean_temp_deci_c: temp,
+    moisture_bp: moisture, cloud_cover_bp: clouds, ice_cap_bp: ice,
+    axial_tilt_deci_deg: 234, vulcanism_bp: group === 'molten' ? 9100 : 5100,
+  };
+}
+
+// Sample broad fields at 1/8 resolution, including both poles. Longitude
+// wraps in every pass, including the upwind fetch and bilinear reconstruction.
+const GRID = WIDTH / 8;
+const FIELD_SIZE = GRID * (GRID / 2 + 1);
+
+function spherePoint(y, angle) {
+  const r = Math.sqrt(1 - y*y);
+  return new THREE.Vector3(r * Math.cos(angle), y, r * Math.sin(angle));
+}
+
+function tectonics(random, profile) {
+  const form = profile.landform;
+  const count = clamp(profile.plate_count, 8, 14);
+  const phase = random() * TAU;
+  const axis = spherePoint(random() * 0.46 - 0.23, phase);
+  const continents = [];
+  const n = 3 + Math.floor(random() * 3);
+  for (let i = 0; i < n; i++) {
+    continents.push(spherePoint((i % 2 ? 1 : -1) * (0.16 + random() * 0.46), phase + TAU * i / n));
+  }
+  function relief(x, y, z) {
+    const a = x*axis.x + y*axis.y + z*axis.z;
+    switch (form) {
+      case 'pangaea': return 0.74 * a;
+      case 'twin_continents': return 1.32 * (Math.abs(a) - 0.5);
+      case 'inland_sea': return 0.48 - 1.65 * Math.abs(a - 0.3);
+      case 'continents': {
+        let nearest = -1;
+        for (const c of continents) nearest = Math.max(nearest, x*c.x + y*c.y + z*c.z);
+        return 1.85 * (nearest - 0.7);
+      }
+      case 'archipelago': return 0.15 * Math.abs(a);
+      case 'rift_canyons': return 0.24 * (1 - y*y);
+      default: return 0;
     }
   }
-
-  const pixels = new Uint8ClampedArray(WIDTH * HEIGHT * 4);
-  const elevation = new Float32Array(WIDTH * HEIGHT / 4);
-  const roughness = new Float32Array(elevation.length);
-  let red, green, blue;
-  function paint(low, high, t) {
-    t = clamp(t, 0, 1);
-    red = mix(low >> 16, high >> 16, t);
-    green = mix((low >> 8) & 255, (high >> 8) & 255, t);
-    blue = mix(low & 255, high & 255, t);
+  const plates = [];
+  for (let i = 0; i < count; i++) {
+    const p = spherePoint(1 - 2 * (i + 0.25 + random()*0.5) / count, phase + i*2.39996 + random()*0.7);
+    const drift = spherePoint(random()*2 - 1, TAU*random()).projectOnPlane(p).setLength(0.45 + random()*0.55);
+    const bias = relief(p.x, p.y, p.z) * 0.24 + (random() - 0.5) * 0.38;
+    plates.push({ p, drift, bias });
   }
-  function glaze(color, amount) {
-    red = mix(red, color >> 16, amount);
-    green = mix(green, (color >> 8) & 255, amount);
-    blue = mix(blue, color & 255, amount);
-  }
+  // Relative velocity along the great-circle bisector normal. Swapping
+  // neighbors reverses both vectors, so stress is continuous across the fault.
+  const borders = plates.map(a => plates.map(b => {
+    const delta = b.p.clone().sub(a.p);
+    const scale = 1 / (delta.length() || 1);
+    const stress = a.drift.clone().sub(b.drift).dot(delta) * scale;
+    return { scale, stress };
+  }));
+  return { plates, borders, relief };
+}
 
-  eachDirection((x, y, z, i) => {
-    // Warp plate boundaries first, then add progressively finer drainage,
-    // folded ranges and scree. Offset octaves to decorrelate lattice axes.
-    const wind = noise(3*x + 8, 3*y, 3*z);
-    const wet = noise(4*x, 4*y + 11, 4*z);
-    const u = x + 0.13 * wind, v = y + 0.11 * wet, w = z + 0.10 * noise(3*x, 3*y, 3*z + 7);
-    const grain = noise(119*u, 119*v, 119*w);
-    const fine = noise(55*u, 55*v, 55*w) + 0.54 * grain;
-    const detail = noise(25*u, 25*v, 25*w) + 0.53 * fine;
-    const hills = noise(12*u, 12*v, 12*w) + 0.54 * detail;
-    const land = noise(2.5*u, 2.5*v, 2.5*w) + 0.56 * noise(5.7*u, 5.7*v, 5.7*w) + 0.31 * hills;
-    const fold = noise(7*u + 23, 7*v, 7*w) + 0.32 * detail;
-    const crest = 1 - Math.min(1, Math.abs(fold));
-    const ridge = crest * crest * crest * crest;
-    const latitude = Math.abs(y) + 0.058 * wet + 0.022 * hills;
-    let h, rough, light = 1 + 0.055 * grain;
-
-    if (group === 'continental' || ocean) {
-      const level = ocean ? land * 0.61 + 0.35 * ridge - 0.69 : land - 0.095;
-      const ice = smooth(lush ? 0.975 : 0.925, lush ? 0.99 : 0.94, latitude + fine * 0.009);
-      if (level < 0) {
-        const current = 0.045 * Math.sin(21 * land + 7 * wet + 2 * detail);
-        paint(ocean ? 0x03133f : 0x061537, ocean ? 0x1163aa : 0x11548a,
-          1 + level * 0.97 + 0.11 * wind + current + 0.05 * ridge);
-        glaze(0x169da8, smooth(-0.27, -0.045, level) * 0.83);
-        glaze(0x7df3d1, smooth(-0.077, -0.005, level));
-        if (ocean) {
-          const reef = 1 - smooth(0.004, 0.033, Math.abs(level + 0.09 + 0.04 * fine));
-          glaze(0xa3ffea, reef * 0.78);
-        }
-        h = 0.14 + 0.006 * detail + 0.003 * ridge;
-        rough = 0.225 + 0.044 * wet;
-        light = 1 + 0.025 * grain;
-      } else {
-        const mountain = smooth(0.08, 0.62, level + 0.24 * hills) * (0.38 + 0.7 * ridge);
-        const dry = smooth(-0.36, 0.65, 0.45 * level - wet + 0.25 * hills - (lush ? 0.42 : 0));
-        paint(lush ? 0x074536 : 0x134634, lush ? 0x72b849 : 0x8fa846, 0.46 + hills * 0.51 + 0.19 * fine);
-        glaze(0xd8ae5c, dry * 0.9);
-        glaze(0xe8d594, 1 - smooth(0, 0.044, level));
-        glaze(0x735948, smooth(0.13, 0.46, mountain));
-        glaze(0xadb0a3, smooth(0.39, 0.73, mountain + 0.09 * fine));
-        glaze(0xf8fbff, smooth(0.69, 0.83, mountain + latitude * 0.25 + 0.12 * detail));
-        h = 0.17 + 0.12 * level + 0.52 * mountain + 0.043 * fine;
-        rough = 0.86;
-        light += 0.10 * fine + 0.08 * ridge;
-      }
-      glaze(0xe1f6ff, ice);
-      h = mix(h, 0.26 + 0.04 * hills, ice);
-      rough = mix(rough, 0.55, ice);
-    } else if (group === 'arid') {
-      const mesa = smooth(0.24, 0.30, land + 0.14 * hills);
-      const ravine = 1 - smooth(0.012, 0.084, Math.abs(fold + 0.05 * fine));
-      const dune = Math.sin(183 * (y + 0.3 * z) + 17 * wind + 5 * hills);
-      const sand = smooth(-0.35, 0.51, wet - land * 0.58);
-      paint(0x903c26, key === 'desert' ? 0xffcb6d : 0xed994c, 0.52 + hills * 0.38 + wind * 0.25);
-      glaze(key === 'savanna' ? 0xb1a34d : 0xf5bd74, sand * (0.74 + 0.19 * dune));
-      glaze(0x532b28, mesa * (0.66 + 0.12 * detail));
-      glaze(0x461d20, ravine * 0.83);
-      glaze(salt, 1 - smooth(-0.76, -0.54, land + 0.05 * fine));
-      h = 0.38 + 0.16 * land + 0.21 * mesa - 0.19 * ravine + 0.037 * fine + 0.028 * dune * sand;
-      rough = 0.91;
-      light += 0.063 * Math.sin(52 * land + detail);
-    } else if (group === 'ice') {
-      const sheet = smooth(-0.38, 0.24, latitude - land + (key === 'tundra' ? -0.59 : -0.12));
-      const crack = 1 - smooth(0.003, 0.05, Math.abs(fold));
-      paint(0x273648, 0x8296a0, 0.42 + hills * 0.6);
-      glaze(0xe0f5ff, sheet * (0.86 + 0.12 * ridge));
-      glaze(0x70eaff, crack * 0.88);
-      h = 0.32 + 0.16 * sheet + 0.20 * ridge - 0.21 * crack + 0.047 * detail;
-      rough = 0.86 - 0.49 * sheet;
-    } else if (group === 'molten') {
-      const fissure = Math.abs(land + 0.12 * detail);
-      paint(0x0e0b16, 0x584041, 0.42 + hills * 0.42);
-      glaze(0xd12003, 1 - smooth(0.008, 0.15, fissure));
-      glaze(0xff7808, 1 - smooth(0.005, 0.046, fissure));
-      glaze(0xffed80, 1 - smooth(0, 0.015, fissure));
-      h = 0.36 + 0.11 * hills + 0.16 * ridge - 0.25 * (1 - smooth(0, 0.09, fissure));
-      rough = 0.68;
-    } else if (group === 'gas_giant') {
-      const dy = y - stormY, dz = (z - stormZ) * 0.63;
-      const eye = Math.sqrt(dy * dy + dz * dz);
-      const turn = 5.4 * (1 - smooth(0, 0.27, eye)) * smooth(0.24, 0.56, x);
-      const band = stormY + dy * Math.cos(turn) - dz * Math.sin(turn) + 0.034 * wind + 0.009 * hills;
-      paint(0x74373a, 0xf9d8a2, 0.58 + 0.31 * Math.sin(32 * band) + 0.21 * Math.sin(84 * band + wind));
-      glaze(0x8298a2, smooth(0.44, 0.93, Math.sin(17 * band + 0.3 * detail)) * 0.72);
-      glaze(0xc15d38, smooth(3.1, 5.4, turn));
-      light = 1 + 0.055 * Math.sin(260 * band + 1.5 * fine) + 0.03 * grain;
-      h = 0.5 + 0.009 * fine;
-      rough = 0.94;
-    } else {
-      let impact = 0;
-      for (const c of craters) {
-        const d = (1 - x * c.x - y * c.y - z * c.z) * c.scale;
-        if (d < 1.55) impact += 0.17 * (1 - smooth(0, 0.55, Math.abs(d - 1))) - 0.2 * (1 - smooth(0.35, 1, d));
-      }
-      paint(key === 'toxic' ? 0x39342b : 0x28232a, key === 'toxic' ? 0xc4ca54 : 0xc5ae96,
-        0.47 + 0.36 * land + 0.2 * ridge + 0.13 * fine + impact);
-      if (key === 'alpine') glaze(0xe7eff1, smooth(0.44, 0.83, land + ridge * 0.44));
-      h = 0.35 + 0.15 * land + 0.23 * ridge + 0.075 * fine + impact;
-      rough = 0.88;
-    }
-
-    pixels[4*i] = red * light;
-    pixels[4*i+1] = green * light;
-    pixels[4*i+2] = blue * light;
-    pixels[4*i+3] = 255;
-    // Box-filter the same four spherical samples into each relief/material texel.
-    const j = (Math.floor(i / (2 * WIDTH)) * WIDTH + i % WIDTH) >> 1;
-    elevation[j] += h * 255 / 4;
-    roughness[j] += rough * 255 / 4;
+// Elevation relative to the shoreline and characteristic T/RH near each
+// regional seed. Retain regional variation within each biome.
+function regionAnchors(profile) {
+  const targets = {
+    deep_ocean: [-0.62], coastal_shelf: [-0.067], fertile_plains: [0.12, 16, 0.59],
+    temperate_forest: [0.22, 12, 0.8], rainforest: [0.18, 26, 0.91],
+    savanna_grass: [0.2, 24, 0.38], arid_desert: [0.24, 29, 0.12],
+    highland_mesa: [0.53], alpine_mountains: [0.86, -5], frozen_tundra: [0.17, -3],
+    glacial_ice: [0.26, -22], volcanic_rift: [-0.25], barren_crater: [0.08], gas_vortex: [0],
+  };
+  return (profile.regions ?? []).map(r => {
+    const p = seedVector({ seedLat: r.seed_lat_mrad / 1000, seedLon: r.seed_lon_mrad / 1000 });
+    const [level, temp, wet] = targets[r.terrain] ?? [];
+    const h = (r.elevation_bp - profile.sea_level_bp) / 10000;
+    return {
+      p, kind: r.terrain, height: mix(h, level ?? h, 0.8),
+      temp: mix(r.temp_deci_c / 10, temp ?? r.temp_deci_c / 10, 0.68),
+      wet: mix(r.moisture_bp / 10000, wet ?? r.moisture_bp / 10000, 0.65),
+    };
   });
+}
 
-  function canvasFor(data, width) {
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = width / 2;
-    const ctx = canvas.getContext('2d');
-    const image = ctx.createImageData(width, canvas.height);
-    if (data === pixels) image.data.set(data);
-    else {
-      for (let i = 0; i < data.length; i++) {
-        image.data[4*i] = image.data[4*i+1] = image.data[4*i+2] = data[i];
-        image.data[4*i+3] = 255;
+function climateGrid(profile, random, noise, anchors) {
+  const { plates, borders, relief } = tectonics(random, profile);
+  const form = profile.landform, activity = profile.vulcanism_bp / 10000;
+  const tilt = profile.axial_tilt_deci_deg / 450;
+  const sea = profile.sea_level_bp / 10000;
+  const height = new Float32Array(FIELD_SIZE), weight = new Float32Array(FIELD_SIZE);
+  const temp = new Float32Array(FIELD_SIZE), wet = new Float32Array(FIELD_SIZE);
+  const fault = new Float32Array(FIELD_SIZE), folds = new Float32Array(FIELD_SIZE);
+  const weather = new Float32Array(FIELD_SIZE), owner = new Uint8Array(FIELD_SIZE);
+  const histogram = new Float64Array(2048);
+  let area = 0;
+  for (let row = 0; row <= GRID/2; row++) {
+    const y = Math.cos(row*TAU/GRID), r = Math.sqrt(1 - y*y);
+    for (let col = 0; col < GRID; col++) {
+      const i = row*GRID + col, phi = col*TAU/GRID;
+      const x = -Math.cos(phi)*r, z = Math.sin(phi)*r;
+      const wind = noise(3*x+8, 3*y, 3*z), rain = noise(4*x, 4*y+11, 4*z);
+      const hills = noise(13*x, 13*y, 13*z) + 0.5*noise(26*x, 26*y, 26*z);
+      const u = x + 0.16*wind + 0.045*hills, v = y + 0.14*rain - 0.05*hills;
+      const w = z + 0.16*noise(3*x, 3*y, 3*z+7) + 0.06*noise(11*x, 11*y, 11*z);
+      let first = 0, second = 0, best = -3, next = -3;
+      for (let j = 0; j < plates.length; j++) {
+        const p = plates[j].p, dot = u*p.x + v*p.y + w*p.z;
+        if (dot > best) {
+          next = best; second = first;
+          best = dot; first = j;
+        } else if (dot > next) { next = dot; second = j; }
       }
+      const { scale, stress } = borders[first][second];
+      const distance = (best - next)*scale;
+      const belt = 1 - smooth(0, 0.19, distance);
+      const rift = 1 - smooth(0, 0.074, distance);
+      const lift = belt*Math.max(0, stress)*(0.36 + activity*0.72);
+      const trench = rift*Math.max(0, -stress);
+      const bias = mix(plates[first].bias, plates[second].bias, 0.5*belt);
+      const rock = noise(2.8*u, 2.8*v, 2.8*w) + 0.57*noise(6*u, 6*v, 6*w);
+      const fold = Math.abs(noise(8*u+23, 8*v, 8*w) + 0.26*hills);
+      let h = relief(u, v, w) + bias + 0.48*rock + 0.23*hills;
+      if (form === 'archipelago') {
+        const arc = 1 - smooth(0.01, 0.12, Math.abs(distance - 0.085));
+        h = 0.3*h + 0.46*hills + arc*(0.52 + 0.45*rock) - 0.24*rift;
+      } else if (form === 'rift_canyons') {
+        h += 0.28*smooth(-0.12, 0.04, rock) - 0.54*rift - 0.24*(1 - smooth(0, 0.09, fold));
+      }
+      h += lift*(0.46 + 0.68*(1 - smooth(0, 0.48, fold))) - 0.57*trench;
+      owner[i] = first;
+      fault[i] = distance / (1 + 0.48*trench);
+      folds[i] = lift + 0.13*(1 - smooth(0, 0.4, fold));
+      weather[i] = wind;
+      // Compact cosine kernels evaluated on the unwarped sphere. Only the
+      // immediate neighborhood is pinned, preserving the large-scale relief.
+      let strength = 0, level = 0, heat = 0, water = 0;
+      for (const a of anchors) {
+        const d = x*a.p.x + y*a.p.y + z*a.p.z;
+        if (d <= 0.83) continue;
+        const k = (d - 0.83) / 0.17, influence = k*k*k*k;
+        strength += influence;
+        level += a.height*influence;
+        heat += a.temp*influence;
+        water += a.wet*influence;
+        if (a.kind === 'alpine_mountains') folds[i] += 0.72*influence;
+      }
+      const pin = Math.min(0.98, strength);
+      const norm = strength ? pin/strength : 0;
+      weight[i] = 1 - pin;
+      height[i] = h*weight[i] + level*norm;
+      // Solve for the sea threshold at which this point goes underwater.
+      // cos(latitude) prevents oversampling the poles in the area quantile.
+      histogram[clamp(Math.floor(1024 + 256*height[i]/weight[i]), 0, 2047)] += r;
+      area += r;
+      const lat = Math.abs(y + 0.075*wind);
+      const itcz = 1 - smooth(0.02, 0.26, lat);
+      const subtropical = 1 - smooth(0.05, 0.25, Math.abs(lat - 0.46));
+      temp[i] = (profile.mean_temp_deci_c/10 + (0.33 - y*y)*(34 + 12*tilt) + 4*rain)*weight[i] + heat*norm;
+      wet[i] = (profile.moisture_bp/10000 + 0.16*itcz - 0.22*subtropical + 0.24*rain + 0.08*hills)*weight[i] + water*norm;
     }
-    ctx.putImageData(image, 0, 0);
-    return canvas;
   }
-  return [canvasFor(pixels, WIDTH), canvasFor(elevation, WIDTH / 2), canvasFor(roughness, WIDTH / 2)]
-    .map((canvas, i) => {
-      const texture = new THREE.CanvasTexture(canvas);
-      texture.wrapS = THREE.RepeatWrapping;
-      if (i === 0) texture.colorSpace = THREE.SRGBColorSpace;
-      return texture;
-    });
+  let target = sea*area, bin = 0;
+  while (bin < histogram.length-1 && target > histogram[bin]) target -= histogram[bin++];
+  const datum = (bin - 1024 + 0.5)/256;
+  for (let i = 0; i < height.length; i++) {
+    height[i] = sea === 0 ? Math.max(0.04, 0.34 + 0.48*height[i])
+      : sea === 1 ? Math.min(-0.06, -0.45 + 0.35*height[i]) : (height[i] - datum*weight[i]) / (1 + Math.abs(datum)*1.45*weight[i]);
+  }
+
+  // Trade winds reverse in the mid-latitude westerlies. Trace the upwind
+  // ridge and nearest water along each parallel, fading the fetch at the poles.
+  for (let row = 0; row <= GRID/2; row++) {
+    const lat = Math.abs(Math.cos(row*TAU/GRID));
+    const west = smooth(0.39, 0.58, lat)*(1 - smooth(0.82, 0.95, lat));
+    for (let col = 0; col < GRID; col++) {
+      const base = row*GRID, i = base + col, h = Math.max(0, height[i]);
+      let eastPeak = 0, westPeak = 0, water = 0;
+      for (let step = 1; step <= 7; step++) {
+        const east = height[base + ((col + step) & (GRID-1))];
+        const westward = height[base + ((col - step) & (GRID-1))];
+        const fetch = 1 - step/8;
+        if (east < 0 || westward < 0) water = Math.max(water, fetch);
+        eastPeak = Math.max(eastPeak, (east - h)*fetch);
+        westPeak = Math.max(westPeak, (westward - h)*fetch);
+      }
+      const shadow = smooth(0.055, 0.61, mix(eastPeak, westPeak, west));
+      wet[i] += (0.16*water - 0.38*shadow)*weight[i]*(1 - smooth(0.95, 1, lat));
+      temp[i] -= h*15*weight[i];
+    }
+  }
+  return { height, wet, temp, folds, fault, weather, owner };
+}
+
+// Local east/north coordinates keep storms elliptical across the date line.
+// Gas vortices use the regional centers. Cloud cyclones favor mid-latitudes.
+function vortices(random, gas, anchors) {
+  const storms = [];
+  for (let i = 0; i < (gas ? 6 : 12); i++) {
+    const y = (i%2 ? -1 : 1)*(0.42 + random()*0.38);
+    const p = gas && anchors[i]?.kind === 'gas_vortex' ? anchors[i].p : spherePoint(y, random()*TAU);
+    const east = new THREE.Vector3(p.z, 0, -p.x).normalize();
+    const north = p.clone().cross(east);
+    storms.push({ p, east, north, radius: gas ? 0.36 : 0.29 + 0.16*random() });
+  }
+  return storms;
+}
+
+function cloudField(grid, random, anchors, gas) {
+  const canvas = document.createElement('canvas');
+  canvas.width = WIDTH/2;
+  canvas.height = HEIGHT/2;
+  const ctx = canvas.getContext('2d');
+  const image = ctx.createImageData(canvas.width, canvas.height);
+  const storms = vortices(random, gas, anchors);
+  const jets = new Float32Array(FIELD_SIZE);
+  for (let row = 0; row <= GRID/2; row++) {
+    const y = Math.cos(row*TAU/GRID), r = Math.sqrt(1-y*y);
+    for (let col = 0; col < GRID; col++) {
+      const i = row*GRID + col, x = -Math.cos(col*TAU/GRID)*r, z = Math.sin(col*TAU/GRID)*r;
+      let band = y + grid.weather[i]*(gas ? 0.036 : 0.115);
+      for (const { p, east, north, radius } of storms) {
+        if (x*p.x + y*p.y + z*p.z < 1 - radius*radius*(gas ? 2.3 : 1)) continue;
+        const a = (x*east.x + z*east.z)*(gas ? 0.52 : 1);
+        const b = x*north.x + y*north.y + z*north.z;
+        const d = Math.sqrt(a*a + b*b)/radius;
+        if (d >= 1) continue;
+        const turn = (p.y < 0 ? -1 : 1)*(gas ? 5.1 : 7.4)*(1 - smooth(0, 1, d));
+        band += b*(Math.cos(turn) - 1) + a*Math.sin(turn);
+      }
+      jets[i] = band;
+    }
+  }
+  return { ctx, image, jets };
+}
+
+function sample(field, a, b, u, v) {
+  return mix(mix(field[a], field[b], u), mix(field[a+GRID], field[b+GRID], u), v);
+}
+
+// Index impact bowls by latitude so even the smallest rims can be sampled
+// at relief resolution without testing every crater at every pixel.
+function craterRows(random, anchors) {
+  const rows = Array.from({ length: HEIGHT/2 }, () => []);
+  for (let i = 0; i < 180; i++) {
+    const p = anchors[i]?.kind === 'barren_crater' ? anchors[i].p : spherePoint(random()*2-1, TAU*random());
+    const radius = 0.014 + 0.14*random()**4;
+    const crater = { p, scale: 2/(radius*radius) };
+    const center = Math.acos(p.y)*HEIGHT/TAU, span = radius*1.3*HEIGHT/TAU;
+    for (let row = Math.max(0, Math.floor(center-span)); row < Math.min(HEIGHT/2, center+span); row++) {
+      rows[row].push(crater);
+    }
+  }
+  return rows;
+}
+
+// Interpolate packed sRGB, keeping the red and blue lanes independent.
+function blend(low, high, t) {
+  return blend256(low, high, (clamp(t, 0, 1)*256) | 0);
+}
+
+function blend256(low, high, b) {
+  const a = 256-b;
+  const rb = (Math.imul(low & 0xff00ff, a) + Math.imul(high & 0xff00ff, b)) >>> 8;
+  const g = ((low & 0x00ff00)*a + (high & 0x00ff00)*b) >>> 8;
+  return (rb & 0xff00ff) | (g & 0x00ff00);
+}
+
+// Reconstruct between material texel centers with a final, full-resolution
+// octave of spherical grain. The same grain perturbs the sample footprint.
+function albedoPixels(base, seed) {
+  const pixels = new Uint8ClampedArray(WIDTH*HEIGHT*4);
+  const cos = new Float32Array(WIDTH), sin = new Float32Array(WIDTH);
+  for (let col = 0; col < WIDTH; col++) {
+    const phi = (col + 0.5)*TAU/WIDTH;
+    cos[col] = -Math.cos(phi);
+    sin[col] = Math.sin(phi);
+  }
+  for (let row = 0; row < HEIGHT; row++) {
+    const theta = (row + 0.5)*TAU/WIDTH;
+    const radius = 181*Math.sin(theta);
+    const rowSeed = seed ^ Math.imul(Math.floor(181*Math.cos(theta)), 19349663);
+    const top = Math.max(0, (row - 1) >> 1)*(WIDTH/2);
+    const bot = Math.min(HEIGHT/2-1, (row + 1) >> 1)*(WIDTH/2);
+    for (let col = 0; col < WIDTH; col++) {
+      const l = ((col - 1) >> 1) & (WIDTH/2-1), r = (l+1) & (WIDTH/2-1);
+      const cell = rowSeed ^ Math.imul(Math.floor(radius*cos[col]), 73856093)
+        ^ Math.imul(Math.floor(radius*sin[col]), 83492791);
+      const grain = Math.imul(cell ^ (cell >>> 13), 0x5bd1e995) >> 26;
+      const u = 200 - (col&1)*144 + grain;
+      const v = 200 - (row&1)*144 - grain;
+      const color = blend256(blend256(base[top+l], base[top+r], u), blend256(base[bot+l], base[bot+r], u), v);
+      const light = 1 + grain*0.0044;
+      const i = 4*(row*WIDTH + col);
+      pixels[i] = (color >> 16)*light;
+      pixels[i+1] = ((color >> 8) & 255)*light;
+      pixels[i+2] = (color & 255)*light;
+      pixels[i+3] = 255;
+    }
+  }
+  return pixels;
+}
+
+function surfaceMaps(seedKey, profile, cities) {
+  const random = seededPrng(seedKey), noise = noiseField(random);
+  const anchors = regionAnchors(profile);
+  const form = profile.landform, gas = form === 'gas_bands', lava = form === 'magma_crust';
+  const toxic = profile.climate === 'toxic_haze', barren = profile.climate === 'barren_vacuum';
+  const iceCap = profile.ice_cap_bp / 10000, activity = profile.vulcanism_bp / 10000;
+  const grid = climateGrid(profile, random, noise, anchors);
+  const impacts = form === 'cratered_rock' ? craterRows(random, anchors) : null;
+  const cover = profile.cloud_cover_bp / 10000;
+  const sky = cover >= 0.04 || gas ? cloudField(grid, random, anchors, gas) : null;
+  const base = new Uint32Array(WIDTH*HEIGHT/4);
+  const bump = new Uint8ClampedArray(WIDTH*HEIGHT/4);
+  const roughness = new Uint8ClampedArray(bump.length*4);
+  const glow = new Uint8ClampedArray(bump.length*4);
+  eachDirection((x, y, z, i) => {
+    const row = Math.floor(i / (WIDTH/2)), col = i % (WIDTH/2);
+    const a = (row >> 2)*GRID + (col >> 2);
+    const b = (col >> 2) === GRID-1 ? a-GRID+1 : a+1;
+    const u = 0.125 + (col&3)*0.25, v = 0.125 + (row&3)*0.25;
+    const grain = noise(87*x, 87*y, 87*z);
+    const fine = noise(45*x, 45*y, 45*z) + 0.5*grain;
+    const wind = sample(grid.weather, a,b,u,v);
+    const relief = sample(grid.height, a,b,u,v);
+    const level = profile.sea_level_bp === 0 ? Math.max(0.015, relief + 0.06*fine)
+      : profile.sea_level_bp === 10000 ? Math.min(-0.025, relief + 0.06*fine) : relief + 0.092*fine;
+    const folds = sample(grid.folds, a,b,u,v);
+    const ridge = 1 - smooth(0, 0.54, Math.abs(fine + 0.36*wind));
+    const mountain = folds*(0.45 + 0.62*ridge) + 0.48*smooth(0.42, 0.93, level)*(0.6 + 0.52*ridge);
+    const tempC = sample(grid.temp, a,b,u,v) - 17*mountain - 1.3*fine;
+    const moisture = sample(grid.wet, a,b,u,v) + 0.065*fine;
+    let color, h, rough, light = 1 + 0.085*grain, heat = 0, urban = 0;
+    const jet = sky ? sample(sky.jets, a,b,u,v) : 0;
+    if (cover >= 0.04) {
+      const vapor = noise(6*x, 15*jet, 6*z) + 0.56*noise(21*x, 43*jet, 21*z);
+      const itcz = 1 - smooth(0.01, 0.24, Math.abs(y));
+      const density = smooth(0.08, 0.86, vapor + 0.37*grain + 0.32*itcz + 0.18*moisture);
+      const data = sky.image.data;
+      data[4*i] = data[4*i+1] = data[4*i+2] = 255;
+      data[4*i+3] = 255*cover*density;
+    }
+    if (gas) {
+      const band = jet + 0.005*fine;
+      color = blend(0x78363a, 0xffdfa9, 0.56 + 0.33*Math.sin(32*band) + 0.21*Math.sin(84*band + wind));
+      color = blend(color, 0x7294a9, smooth(0.4, 0.96, Math.sin(17*band + 0.3*fine))*0.79);
+      light += 0.068*Math.sin(238*band + 1.4*fine);
+      h = 0.5 + 0.01*fine;
+      rough = 0.94;
+    } else if (lava || form === 'ice_shell') {
+      // Interpolate signed distances across the bisector so even sub-grid
+      // faults remain unbroken on the ice and lava maps.
+      const { owner, fault } = grid;
+      const plate = owner[a];
+      const top = mix(fault[a], owner[b] === plate ? fault[b] : -fault[b], u);
+      const bottom = mix(owner[a+GRID] === plate ? fault[a+GRID] : -fault[a+GRID],
+        owner[b+GRID] === plate ? fault[b+GRID] : -fault[b+GRID], u);
+      const crack = Math.abs(mix(top, bottom, v) + 0.012*fine);
+      const secondary = Math.abs(wind + 0.24*relief + 0.014*fine);
+      if (lava) {
+        const d = Math.min(crack, 0.014 + 1.18*secondary);
+        heat = 1 - smooth(0.006, 0.026 + 0.016*activity, d);
+        color = blend(0x100e19, 0x645153, 0.26 + 0.36*fine + 0.44*level + 0.34*mountain);
+        color = blend(color, 0xb12409, 1 - smooth(0.008, 0.106, d));
+        color = blend(color, 0xff820c, heat);
+        h = 0.34 + 0.21*level + 0.2*mountain - 0.26*heat + 0.071*fine;
+        rough = 0.78;
+      } else {
+        const seam = 1 - smooth(0.003, 0.039, Math.min(crack, 2.1*secondary));
+        const sheet = smooth(-0.32, 0.54, iceCap - 0.42 + 0.35*level - tempC/90 + 0.16*fine);
+        color = blend(0x1b415e, 0xb8e2f4, 0.21 + 0.56*sheet + 0.19*wind);
+        color = blend(color, 0xf2fbff, sheet*(0.36 + 0.28*ridge));
+        color = blend(color, 0x164365, 0.94*seam);
+        h = 0.27 + 0.23*sheet + 0.21*mountain + 0.13*ridge - 0.28*seam;
+        rough = 0.81 - 0.46*sheet;
+      }
+    } else if (barren || toxic || impacts) {
+      let impact = 0;
+      if (impacts) for (const { p, scale } of impacts[row]) {
+        const d = (1 - x*p.x - y*p.y - z*p.z)*scale;
+        if (d < 1.55) impact += 0.26*(1 - smooth(0, 0.5, Math.abs(d-1))) - 0.2*(1 - smooth(0.3, 1, d));
+      }
+      color = blend(toxic ? 0x39342b : 0x28232a, toxic ? 0xc4ca54 : 0xc5ae96,
+        0.29 + 0.48*level + 0.26*mountain + 0.13*fine + impact);
+      h = 0.28 + 0.25*level + 0.24*mountain + 0.06*fine + impact;
+      rough = 0.89;
+    } else {
+      const polar = iceCap > 0 ? smooth(0.97-iceCap, 1.04-iceCap, Math.abs(y) + 0.046*wind + 0.018*fine) : 0;
+      const ice = Math.max(1 - smooth(-14, -5, tempC), polar*(1 - smooth(-3, 6, tempC)));
+      if (level < 0) {
+        color = blend(0x031031, 0x1265a0, 1 + level*1.23 + 0.11*wind + 0.04*fine);
+        color = blend(color, 0x129da6, smooth(-0.22, -0.055, level));
+        color = blend(color, 0x86efd2, smooth(-0.082, 0, level));
+        if (form === 'archipelago') {
+          const reef = 1 - smooth(0.003, 0.026, Math.abs(level + 0.072 + 0.019*grain));
+          color = blend(color, 0xbcffe8, reef*0.86);
+        }
+        h = 0.13 + 0.006*fine;
+        rough = 0.24 + 0.04*wind;
+        light = 1 + 0.027*grain;
+      } else {
+        const rock = smooth(0.27, 0.65, mountain + 0.23*level + 0.065*fine);
+        const desert = 1 - smooth(0.2, 0.35, moisture);
+        const valley = (1 - smooth(0, 0.063, Math.abs(wind + 0.12*fine)))*(1 - smooth(0.1, 0.4, level));
+        // Whittaker gradients, with warm wet forest separated from the
+        // temperate canopy and sparse tundra below the growing threshold.
+        color = blend(0xb89345, 0x969d47, 0.52 + 0.54*fine);
+        color = blend(color, 0x79ac4c, smooth(0.39, 0.55, moisture));
+        color = blend(color, 0x236038, smooth(0.56, 0.73, moisture));
+        color = blend(color, 0x07533b, smooth(17, 24, tempC)*smooth(0.67, 0.82, moisture));
+        color = blend(color, 0x3b8845, valley*smooth(0.3, 0.57, moisture));
+        let dune = 0;
+        if (desert > 0) {
+          dune = Math.sin(188*(y + 0.3*z) + 21*wind + 3*fine);
+          color = blend(color, 0xa44929, desert);
+          color = blend(color, 0xf7be70, desert*clamp(0.77 - 0.45*level + 0.32*wind + 0.16*dune, 0, 1));
+          color = blend(color, 0xffe9ba, desert*(1 - smooth(0.06, 0.16, level)));
+        }
+        color = blend(color, 0x909583, 1 - smooth(-5, 5, tempC));
+        color = blend(color, 0xe8d498, 1 - smooth(0, 0.033, level));
+        color = blend(color, 0x804932, smooth(0.46, 0.63, level)*desert*0.68);
+        color = blend(color, 0x625954, rock);
+        color = blend(color, 0xadb0aa, rock*ridge);
+        color = blend(color, 0xf6fbff, rock*(1 - smooth(-4, 3, tempC)));
+        h = 0.16 + 0.25*level + 0.37*mountain + 0.033*fine + 0.019*dune;
+        rough = 0.86;
+        light += 0.1*fine + 0.09*ridge;
+        if (cities) {
+          const coast = 1 - smooth(0.02, 0.14, level);
+          const fertile = smooth(0.26, 0.49, moisture)*(1 - smooth(0.12, 0.44, level));
+          urban = Math.max(coast, fertile*0.73)*(1-ice)*(1-rock)*smooth(-9, 6, tempC);
+        }
+      }
+      color = blend(color, 0xe0f4ff, ice);
+      h = mix(h, 0.28 + 0.036*fine, ice);
+      rough = mix(rough, 0.55, ice);
+    }
+
+    base[i] = (Math.min(255, (color >> 16)*light) << 16)
+      | (Math.min(255, ((color >> 8) & 255)*light) << 8) | Math.min(255, (color & 255)*light);
+    bump[i] = h*255;
+    roughness[4*i+1] = rough*255;
+    roughness[4*i+3] = glow[4*i+3] = 255;
+    if (urban > 0) {
+      const cluster = smooth(0.1, 0.58, noise(19*x, 19*y, 19*z) + 0.18*wind);
+      const intensity = urban*cluster*smooth(0.14, 0.66, grain + 0.24*fine);
+      glow[4*i] = 255*intensity;
+      glow[4*i+1] = 173*intensity;
+      glow[4*i+2] = 68*intensity;
+    } else if (heat > 0) {
+      glow[4*i] = heat*255;
+      glow[4*i+1] = heat*heat*180;
+      glow[4*i+2] = heat**4*60;
+    }
+  }, WIDTH/2);
+
+  const pixels = albedoPixels(base, Math.floor(seededPrng(seedKey + ':grain')()*4294967296));
+
+  function texture(bytes, width, color = false, format = THREE.RGBAFormat) {
+    const map = new THREE.DataTexture(new Uint8Array(bytes.buffer), width, width/2, format);
+    map.flipY = true;
+    map.wrapS = THREE.RepeatWrapping;
+    map.generateMipmaps = true;
+    map.magFilter = THREE.LinearFilter;
+    map.minFilter = THREE.LinearMipmapLinearFilter;
+    if (color) map.colorSpace = THREE.SRGBColorSpace;
+    map.needsUpdate = true;
+    return map;
+  }
+  let clouds = null;
+  if (cover >= 0.04) {
+    sky.ctx.putImageData(sky.image, 0, 0);
+    clouds = new THREE.CanvasTexture(sky.ctx.canvas);
+    clouds.wrapS = THREE.RepeatWrapping;
+    clouds.colorSpace = THREE.SRGBColorSpace;
+  }
+  return [texture(pixels, WIDTH, true), texture(bump, WIDTH/2, false, THREE.RedFormat),
+    texture(roughness, WIDTH/2), texture(glow, WIDTH/2, true), clouds];
+}
+
+function ringMesh(sunDir) {
+  const material = new THREE.ShaderMaterial({
+    uniforms: { sunDir: { value: sunDir } },
+    transparent: true, side: THREE.DoubleSide, depthWrite: false,
+    vertexShader: `
+      varying vec3 point;
+      void main() {
+        point = (modelMatrix * vec4(position, 1.)).xyz;
+        gl_Position = projectionMatrix * viewMatrix * vec4(point, 1.);
+      }`,
+    fragmentShader: `
+      uniform vec3 sunDir;
+      varying vec3 point;
+      void main() {
+        float r = length(point);
+        float t = (r - 1.32) / .76;
+        float bands = .54 + .13*sin(18.*t) + .09*cos(61.*t)
+          + .08*cos(163.*t) + .07*sin(397.*t);
+        float gap = smoothstep(.012, .027, abs(t - .64))
+                  * smoothstep(.002, .012, abs(t - .83));
+        float alpha = bands * gap * smoothstep(0., .14, t) * (1. - smoothstep(.89, 1., t));
+        float along = min(0., dot(point, sunDir));
+        float lit = smoothstep(.92, 1.04, length(point - along*sunDir));
+        vec3 color = mix(vec3(.43,.30,.21), vec3(.94,.90,.78), .5 + .34*cos(12.*t) + .16*sin(72.*t));
+        gl_FragColor = vec4(color * mix(.075, 1., lit), alpha);
+        #include <colorspace_fragment>
+      }`,
+  });
+  material.forceSinglePass = true;
+  const ring = new THREE.Mesh(new THREE.RingGeometry(1.32, 2.08, 96), material);
+  ring.renderOrder = 4;
+  return ring;
 }
 
 function seedVector({ seedLat, seedLon }) {
@@ -462,7 +821,10 @@ export function createPlanetGlobe(containerEl, options = {}) {
   if (options.forceFallback || !containerEl || !isWebGLAvailable()) return null;
 
   let renderer, canvas, gl, observer, frame = null;
-  let planetMesh, overlayMesh, atmosphere, accent;
+  let planetMesh, overlayMesh, atmosphere, accent, cloudMesh, ring;
+  const sunDir = new THREE.Vector3();
+  const nightOnly = { value: false };
+  let ringTilt = 0, cloudOpacity = 1;
   let planetKey, geometryKey, styleKey, maps = [], seeds = [], ids = [];
   let selectedId = null, hoveredId = null;
   let isRunning = false, isDisposed = false, rafCount = 0;
@@ -560,7 +922,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     centroids = [];
     ids = [];
     seeds = [];
-    const resources = new Set(maps);
+    const resources = new Set(maps.filter(Boolean));
     scene.traverse(object => {
       if (object.geometry) resources.add(object.geometry);
       if (object.material) resources.add(object.material);
@@ -571,7 +933,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     for (const resource of resources) resource.dispose();
     scene.clear();
     maps = [];
-    planetMesh = overlayMesh = atmosphere = accent = null;
+    planetMesh = overlayMesh = atmosphere = accent = cloudMesh = ring = null;
     try { renderer?.dispose(); } catch { /* Context loss can interrupt driver cleanup. */ } finally {
       releaseContext(gl);
       canvas?.remove();
@@ -608,7 +970,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     renderer.setDrawingBufferSize(width, height, dpr);
     overlayMesh.material.uniforms.dpr.value = dpr;
     camera.aspect = width / height;
-    camera.zoom = Math.min(1, camera.aspect);
+    camera.zoom = ring ? Math.min(0.72, 0.445 * camera.aspect) : Math.min(1, camera.aspect);
     camera.updateProjectionMatrix();
     invalidate();
   }
@@ -617,6 +979,7 @@ export function createPlanetGlobe(containerEl, options = {}) {
     // Longitude zero points along +X. Turn it toward the fixed +Z camera;
     // rotating the globe keeps the sun and star field fixed in screen space.
     planetMesh.rotation.set(orbit.pitch, orbit.yaw - Math.PI / 2, 0, 'XYZ');
+    if (ring) ring.rotation.set(orbit.pitch + Math.PI/2 + 0.26 + ringTilt*0.34, -0.12 - ringTilt*0.58, 0, 'XYZ');
     camera.position.z = orbit.distance;
     camera.updateMatrixWorld();
     planetMesh.updateMatrixWorld();
@@ -630,21 +993,54 @@ export function createPlanetGlobe(containerEl, options = {}) {
     hover(null);
   }
 
-  function setPlanet({ mapSeed, planetId, planetClass }) {
-    const key = `${mapSeed}|${planetId}|${planetClass}`;
-    if (isDisposed || key === planetKey) return;
+  function setPlanet({ mapSeed, planetId, planetClass, isCapital, population = 0, surface = null }) {
+    if (isDisposed) return;
+    const seedKey = `${mapSeed}:${planetId}:${planetClass}:${String(surface?.terrain_seed ?? '')}`;
+    const cities = population >= 500 && surface?.climate !== 'barren_vacuum'
+      && planetClass !== 'gas_giant' && planetClass !== 'molten';
+    // SeatView sends fresh objects on monthly updates. Only the fixed
+    // rendering fields (12 anchors) matter, never the changing POP count.
+    const key = JSON.stringify([seedKey, cities, surface?.landform, surface?.climate,
+      surface?.plate_count, surface?.sea_level_bp, surface?.mean_temp_deci_c,
+      surface?.moisture_bp, surface?.cloud_cover_bp, surface?.ice_cap_bp,
+      surface?.axial_tilt_deci_deg, surface?.vulcanism_bp, surface?.has_ring,
+      surface?.regions?.map(r => [r.seed_lat_mrad, r.seed_lon_mrad, r.elevation_bp,
+        r.temp_deci_c, r.moisture_bp, r.terrain])]);
+    if (key === planetKey) return;
     try {
       const biome = biomeFor(planetClass);
-      const textures = surfaceMaps(`${mapSeed}:${planetId}:${planetClass}`, biome);
-      for (const texture of maps) texture.dispose();
+      const profile = surface ?? legacySurface(biome);
+      const molten = profile.landform === 'magma_crust';
+      const gas = profile.landform === 'gas_bands';
+      const nightLights = cities && !molten && !gas && profile.climate !== 'barren_vacuum';
+      const textures = surfaceMaps(seedKey, profile, nightLights);
+      for (const texture of maps) texture?.dispose();
       maps = textures;
       const material = planetMesh.material;
-      [material.map, material.bumpMap, material.roughnessMap] = maps;
-      const molten = biome.group === 'molten';
-      material.emissiveMap = molten ? material.map : null;
-      material.emissive.setHex(molten ? 0xff7634 : 0);
-      material.emissiveIntensity = molten ? 1.36 : 0;
+      [material.map, material.bumpMap, material.roughnessMap, material.emissiveMap, cloudMesh.material.map] = maps;
+      nightOnly.value = nightLights;
+      material.emissive.setHex(0xffffff);
+      material.emissiveIntensity = molten ? 1.85 : nightLights ? 1.6 : 0;
       material.needsUpdate = true;
+      cloudMesh.visible = profile.cloud_cover_bp >= 400;
+      cloudOpacity = gas ? 0.32 : 0.92;
+      cloudMesh.material.opacity = cloudOpacity * (overlayMesh.visible ? 0.24 : 1);
+      cloudMesh.material.color.setHex(gas ? 0xffe5c1 : molten ? 0x9a766f :
+        profile.climate === 'toxic_haze' ? 0xd6da82 : 0xf7fbff);
+      cloudMesh.material.needsUpdate = true;
+      if (ring) {
+        scene.remove(ring);
+        ring.geometry.dispose();
+        ring.material.dispose();
+        ring = null;
+      }
+      if (profile.has_ring === true) {
+        ring = ringMesh(sunDir);
+        ringTilt = profile.axial_tilt_deci_deg * Math.PI / 1800;
+        scene.add(ring);
+      }
+      applyOrbit();
+      resize();
       atmosphere.material.uniforms.tint.value.setHex(biome.tint);
       accent.color.setHex(0x85baff).lerp(atmosphere.material.uniforms.tint.value, 0.55);
       planetKey = key;
@@ -670,6 +1066,11 @@ export function createPlanetGlobe(containerEl, options = {}) {
 
   function setDistricts(districts = [], { selectedId: selection = null, showOverlay = false } = {}) {
     if (isDisposed) return;
+    const opacity = cloudOpacity * (showOverlay ? 0.24 : 1);
+    if (cloudMesh.material.opacity !== opacity) {
+      cloudMesh.material.opacity = opacity;
+      invalidate();
+    }
     const uniforms = overlayMesh.material.uniforms;
     if (!showOverlay || !Array.isArray(districts) || !districts.length) {
       if (!overlayMesh.visible) return;
@@ -815,20 +1216,39 @@ export function createPlanetGlobe(containerEl, options = {}) {
 
     const sun = new THREE.DirectionalLight(0xfff4df, 3.45);
     sun.position.set(-4.2, 3.1, 3.4);
+    sunDir.copy(sun.position).normalize();
     accent = new THREE.DirectionalLight(0x85baff, 1.3);
     accent.position.set(3.8, 0.7, -4.1);
     scene.add(sun, accent, new THREE.HemisphereLight(0xd3e8ff, 0x9185a6, 0.64), starField());
 
     const sphere = new THREE.SphereGeometry(1, 128, 80);
     planetMesh = new THREE.Mesh(sphere, new THREE.MeshStandardMaterial({ bumpScale: 0.012 }));
+    planetMesh.material.onBeforeCompile = shader => {
+      shader.uniforms.nightOnly = nightOnly;
+      shader.uniforms.sunDir = { value: sunDir };
+      // Use the geometric normal before bump perturbation for a smooth
+      // terminator. GLSL smoothstep requires increasing edges.
+      shader.fragmentShader = 'uniform bool nightOnly; uniform vec3 sunDir;\n' +
+        shader.fragmentShader.replace('#include <emissivemap_fragment>', `
+          #include <emissivemap_fragment>
+          if (nightOnly) {
+            vec3 worldNormal = inverseTransformDirection(normalize(vNormal), viewMatrix);
+            totalEmissiveRadiance *= 1. - smoothstep(-.22, .18, dot(worldNormal, sunDir));
+          }
+        `);
+    };
     scene.add(planetMesh);
+    cloudMesh = new THREE.Mesh(sphere, new THREE.MeshLambertMaterial({ transparent: true, depthWrite: false }));
+    cloudMesh.scale.setScalar(1.015);
+    cloudMesh.visible = false;
+    cloudMesh.renderOrder = 2;
     overlayMesh = new THREE.Mesh(sphere, districtMaterial());
     overlayMesh.visible = false;
-    overlayMesh.renderOrder = 1;
-    planetMesh.add(overlayMesh, crestGroup);
+    overlayMesh.renderOrder = 6;
+    planetMesh.add(cloudMesh, overlayMesh, crestGroup);
     atmosphere = new THREE.Mesh(sphere, atmosphereMaterial(sun));
     atmosphere.scale.setScalar(1.055);
-    atmosphere.renderOrder = 2;
+    atmosphere.renderOrder = 3;
     scene.add(atmosphere);
 
     listen(canvas, 'pointerdown', pointerDown);

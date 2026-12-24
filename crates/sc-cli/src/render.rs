@@ -338,6 +338,22 @@ fn render_planets(out: &mut String, view: &Value) {
             p.get("civic_queue").and_then(Value::as_array).map_or(0, Vec::len),
             s(p, "/last_ai_note"),
         ));
+        if let Some(surf) = p.get("surface").and_then(Value::as_object) {
+            let temp_c = surf.get("mean_temp_deci_c").and_then(Value::as_i64).unwrap_or(0) as f64 / 10.0;
+            out.push_str(&format!(
+                "    surface: landform={} climate={} temp={:.1}C sea={} cloud={} ice={} ring={} yield(agri={} min={} en={})\n",
+                surf.get("landform").and_then(Value::as_str).unwrap_or("-"),
+                surf.get("climate").and_then(Value::as_str).unwrap_or("-"),
+                temp_c,
+                fmt_bp(surf.get("sea_level_bp").and_then(Value::as_i64).unwrap_or(0)),
+                fmt_bp(surf.get("cloud_cover_bp").and_then(Value::as_i64).unwrap_or(0)),
+                fmt_bp(surf.get("ice_cap_bp").and_then(Value::as_i64).unwrap_or(0)),
+                surf.get("has_ring").and_then(Value::as_bool).unwrap_or(false),
+                fmt_bp(surf.get("agri_yield_bp").and_then(Value::as_i64).unwrap_or(10_000)),
+                fmt_bp(surf.get("mineral_yield_bp").and_then(Value::as_i64).unwrap_or(10_000)),
+                fmt_bp(surf.get("energy_yield_bp").and_then(Value::as_i64).unwrap_or(10_000)),
+            ));
+        }
         if let Some(firms) = p.get("firms").and_then(Value::as_array) {
             for fm in firms {
                 let corp_bp = i(fm, "/ownership/player_corp_bp");

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
   PLANET_CLASS_ZH,
+  LANDFORM_ZH, CLIMATE_ZH, TERRAIN_ZH,
+  landformLabel, climateLabel, terrainLabel,
+  fmtTempDeciC, fmtYieldDeltaBp,
   GOV_MODE_ZH,
   planetClassLabel,
   govModeLabel,
@@ -288,6 +291,105 @@ function makeMockView({
     },
   };
 }
+
+// Regional samples from sc-cli state, seed test827aa7, pl_1. Keep the raw wire names.
+function makeSurface() {
+  const regions = [
+    ['北极圈浅海港湾', 'coastal_shelf', 1160, -3142, 6475, 43, 9055, 10794, 11797, 9612],
+    ['北纬高地褶皱山脉', 'alpine_mountains', 848, -742, 9121, 88, 6690, 7146, 7997, 12907],
+    ['北溟深海洋盆', 'deep_ocean', 621, 1658, 5807, 117, 9746, 9538, 8844, 9172],
+    ['西陆深海洋盆', 'deep_ocean', 430, -2225, 6034, 183, 9441, 9874, 8728, 9144],
+    ['中纬深海洋盆', 'deep_ocean', 253, 175, 3710, 218, 9800, 9880, 8451, 9522],
+    ['东渊深海洋盆', 'deep_ocean', 83, 2575, 4157, 210, 9800, 9765, 9108, 9487],
+    ['赤道西浅海港湾', 'coastal_shelf', -83, -1308, 7393, 261, 9800, 10818, 11667, 9501],
+    ['赤道东深海洋盆', 'deep_ocean', -253, 1092, 3506, 180, 9800, 9432, 8578, 9438],
+    ['南溟深海洋盆', 'deep_ocean', -430, -2791, 3867, 139, 7957, 9496, 8626, 9509],
+    ['南陆浅海港湾', 'coastal_shelf', -621, -392, 7210, 155, 9531, 11122, 12249, 9287],
+    ['南纬高地浅海港湾', 'coastal_shelf', -848, 2008, 6203, 53, 9271, 10667, 11810, 9646],
+    ['南极圈深海洋盆', 'deep_ocean', -1160, -1875, 1765, 28, 9799, 9281, 9027, 9433],
+  ].map(([name, terrain, seed_lat_mrad, seed_lon_mrad, elevation_bp, temp_deci_c,
+    moisture_bp, agri_mod_bp, urban_mod_bp, mineral_mod_bp], i) => ({
+    id: `reg_${String(i + 1).padStart(2, '0')}`, name, terrain, seed_lat_mrad, seed_lon_mrad,
+    elevation_bp, temp_deci_c, moisture_bp, agri_mod_bp, urban_mod_bp, mineral_mod_bp,
+  }));
+  return {
+    terrain_seed: 872913, landform: 'twin_continents', climate: 'oceanic_mild',
+    plate_count: 10, sea_level_bp: 7531, mean_temp_deci_c: 135, moisture_bp: 8574,
+    cloud_cover_bp: 6215, ice_cap_bp: 1520, axial_tilt_deci_deg: 278, vulcanism_bp: 5910,
+    has_ring: false, agri_yield_bp: 9882, mineral_yield_bp: 9819, energy_yield_bp: 10461,
+    habitability_bp: 8233, regions,
+  };
+}
+
+test('surface catalogs and climate formatters use Rust units and signed relative yields', () => {
+  for (const [catalog, label, size] of [
+    [LANDFORM_ZH, landformLabel, 10], [CLIMATE_ZH, climateLabel, 12], [TERRAIN_ZH, terrainLabel, 14],
+  ]) {
+    assert.equal(Object.keys(catalog).length, size);
+    for (const [id, zh] of Object.entries(catalog)) assert.equal(label(id), zh);
+    assert.equal(label('unknown'), 'unknown');
+    assert.equal(label(null), '—');
+  }
+  assert.equal(landformLabel('rift_canyons'), '大裂谷高地');
+  assert.equal(climateLabel('boreal_cold'), '亚寒带冷湿');
+  assert.equal(terrainLabel('fertile_plains'), '冲积平原');
+  assert.equal(terrainLabel('gas_vortex'), '气态涡旋');
+  assert.equal(fmtTempDeciC(148), '14.8°C');
+  assert.equal(fmtTempDeciC(-125), '-12.5°C');
+  assert.equal(fmtTempDeciC(0), '0.0°C');
+  assert.equal(fmtYieldDeltaBp(10620), '+6.2%');
+  assert.equal(fmtYieldDeltaBp(9400), '−6.0%');
+  assert.equal(fmtYieldDeltaBp(10000), '标准');
+  assert.equal(fmtYieldDeltaBp(9999), '−0.01%');
+  assert.equal(fmtYieldDeltaBp(12200), '+22.0%');
+  for (const value of [null, undefined, NaN]) {
+    assert.equal(fmtTempDeciC(value), '—');
+    assert.equal(fmtYieldDeltaBp(value), '—');
+  }
+});
+
+test('surface summaries cover both planet indexes without changing ownership or the projection', () => {
+  const view = makeMockView();
+  const [home, chart] = view.galaxy.systems;
+  home.planets[1].surface = makeSurface();
+  home.planets[0].surface = { ...makeSurface(), has_ring: true, agri_yield_bp: 10620 };
+  home.planets[0].surface.regions[11].terrain = 'rainforest';
+  chart.planets[1].surface = { ...makeSurface(), climate: 'barren_vacuum', habitability_bp: 0,
+    sea_level_bp: 0, ice_cap_bp: 0, cloud_cover_bp: 0 };
+  chart.planets[2].surface = null;
+  const before = structuredClone(view);
+  const { planets, allPlanetsById: all } = extractPlanetContext(view);
+  assert.deepEqual(view, before);
+  const [capital, legacy, colony] = planets;
+  assert.equal(capital, all.get('pl_1'));
+  assert.deepEqual(capital.surface, before.galaxy.systems[0].planets[1].surface);
+  assert.deepEqual(capital.surfaceSummary, {
+    landform: 'twin_continents', landformLabel: '双洲大陆', climate: 'oceanic_mild',
+    climateLabel: '海洋温和', tempFormatted: '13.5°C', seaLevelLabel: '75%',
+    cloudCoverLabel: '62%', iceCapLabel: '15%', plateCount: 10, hasRing: false,
+    agriYieldBp: 9882, mineralYieldBp: 9819, energyYieldBp: 10461, habitabilityBp: 8233,
+    agriDeltaLabel: '−1.2%', mineralDeltaLabel: '−1.8%', energyDeltaLabel: '+4.6%',
+    dominantTerrains: [
+      { terrain: 'deep_ocean', label: '深海洋盆', count: 7 },
+      { terrain: 'coastal_shelf', label: '浅海港湾', count: 4 },
+      { terrain: 'alpine_mountains', label: '褶皱山脉', count: 1 },
+    ],
+  });
+  assert.equal(colony.surfaceSummary.hasRing, true);
+  assert.equal(colony.surfaceSummary.agriDeltaLabel, '+6.2%');
+  // Four types, with a tie for third. The earlier Rust region wins.
+  assert.deepEqual(colony.surfaceSummary.dominantTerrains.map(t => [t.terrain, t.count]),
+    [['deep_ocean', 6], ['coastal_shelf', 4], ['alpine_mountains', 1]]);
+  const barren = all.get('pl_unowned');
+  assert.equal(planets.includes(barren), false);
+  assert.equal(barren.surfaceSummary.climateLabel, '真空贫瘠');
+  assert.equal(barren.surfaceSummary.habitabilityBp, 0);
+  assert.equal(barren.surfaceSummary.seaLevelLabel, '0%');
+  for (const p of [legacy, all.get('pl_99')]) {
+    assert.equal(p.surface, null);
+    assert.equal(p.surfaceSummary, null);
+  }
+});
 
 test('localization labels, biome groups, and colonization stage parser', () => {
   assert.equal(PLANET_CLASS_ZH.continental, '大陆宜居星');
@@ -614,6 +716,72 @@ test('capital vs non-capital district gating and real empty state when demoMode 
   assert.equal(capReal.districts[1].houseId, null);
   const missing = getCapitalDistricts({ planet: { isCapital: true, capital_districts: [{ kind: 'noble' }] } });
   assert.ok(!missing.districts[0].houseId);
+});
+
+test('Rust regions align with all 12 slots without assigning owners or changing the family ledger', () => {
+  const view = makeMockView();
+  const surface = makeSurface();
+  view.galaxy.systems[0].planets[1].surface = surface;
+  const context = extractPlanetContext(view);
+  const planet = context.planets[0];
+  const empty = getCapitalDistricts({ planet, context });
+  assert.equal(empty.note, '暂无地块数据');
+  assert.deepEqual(empty.districts, []);
+  for (const { id: demoScenarioId } of DEMO_SCENARIOS) {
+    const opts = { context, planet, demoScenarioId, demoMode: true };
+    const demo = getCapitalDistricts(opts);
+    const legacy = getCapitalDistricts({ ...opts, planet: { ...planet, surface: null } });
+    assert.deepEqual(demo.legend, legacy.legend);
+    for (const [i, d] of demo.districts.entries()) {
+      const r = surface.regions[i];
+      assert.deepEqual(d, {
+        ...legacy.districts[i], seedLat: r.seed_lat_mrad / 1000, seedLon: r.seed_lon_mrad / 1000,
+        region: {
+          id: r.id, name: r.name, terrain: r.terrain, terrainLabel: terrainLabel(r.terrain),
+          tempDeciC: r.temp_deci_c, tempFormatted: fmtTempDeciC(r.temp_deci_c),
+          moistureBp: r.moisture_bp, elevationBp: r.elevation_bp, agriModBp: r.agri_mod_bp,
+          urbanModBp: r.urban_mod_bp, mineralModBp: r.mineral_mod_bp,
+        },
+      });
+      const detail = resolveDistrictDetail(d, context);
+      const oldDetail = resolveDistrictDetail(legacy.districts[i], context);
+      assert.equal(oldDetail.region, null);
+      assert.deepEqual(detail, { ...oldDetail, region: d.region });
+      if (d.kind === 'noble') {
+        assert.equal(detail.incomeItems.length, 7);
+        assert.equal(detail.incomeItems.find(it => it.key === 'tribute').isExpense, true);
+        if (detail.isLiveNoble) {
+          assert.equal(detail.incomeScopeLabel, '全家族月收入');
+          assert.equal(detail.house.monthly_income, context.noblesById.get(d.houseId).monthly_income);
+        }
+      } else {
+        assert.equal(detail.house, null);
+        assert.equal(detail.incomeItems, undefined);
+      }
+    }
+  }
+});
+
+test('real districts keep their identity and use supplied coordinates if the region array is incomplete', () => {
+  const view = makeMockView({ capitalDistricts: [
+    { id: 'real_01', kind: 'noble', house_id: 'estate_empire_0_0', seed_lat: 0, seed_lon: 1 },
+    { id: 'real_02', kind: 'smallholder' },
+  ] });
+  const surface = makeSurface();
+  view.galaxy.systems[0].planets[1].surface = surface;
+  const context = extractPlanetContext(view);
+  const planet = context.planets[0];
+  const real = getCapitalDistricts({ planet, context });
+  assert.equal(real.mode, 'real');
+  assert.deepEqual(real.districts.map(d => d.id), ['real_01', 'real_02']);
+  assert.equal(real.districts[0].seedLon, -3.142);
+  assert.equal(resolveDistrictDetail(real.districts[0], context).region.terrainLabel, '浅海港湾');
+  assert.equal(resolveDistrictDetail(real.districts[1], context).region.terrainLabel, '褶皱山脉');
+  const incomplete = { ...surface, regions: surface.regions.slice(1) };
+  const partial = getCapitalDistricts({ planet: { ...planet, surface: incomplete }, context });
+  assert.equal(partial.districts[0].seedLat, 0);
+  assert.equal(partial.districts[0].seedLon, 1);
+  assert.ok(partial.districts.every(d => d.region === null));
 });
 
 test('all 3 demo scenarios: fixed spherical geometry, shrinking house, variable smallholder, rising house', () => {

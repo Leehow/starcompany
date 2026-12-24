@@ -355,6 +355,36 @@ dialog.pv[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
 .pv-inline .pv-tiles { gap: 4px; }
 .pv-inline .pv-tiles button { font-size: 12px; gap: 4px; padding: 3px 5px; }
 .pv-inline .pv-tiles button > svg { width: 18px; height: 20px; }
+
+.pv [data-pv-climate] {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid #a0835159;
+  border-radius: 8px;
+  background: linear-gradient(120deg, #192e3e, #101d2a 80%);
+}
+.pv [data-pv-climate] .pv-row { flex-wrap: wrap; gap: 4px; }
+.pv [data-pv-climate] h3 { margin-right: auto; font-size: 16px; }
+.pv [data-pv-climate] :is(.pv-badge, .pv-pill) { padding: 1px 5px; letter-spacing: 0; }
+.pv [data-pv-climate] .pv-stats {
+  grid-template-columns: 1fr 1.5fr 1fr;
+  padding: 9px 0;
+  text-align: center;
+}
+.pv [data-pv-climate] .pv-stats > div + div { border-left: 1px solid #a083514d; }
+.pv [data-pv-climate] small { font-size: 12px; margin: 0; }
+.pv [data-pv-climate] b { font-size: 15px; }
+.pv-yields { padding-top: 8px; font-size: 13px; }
+.pv-yields span, .pv [data-pv-region-terrain] span { white-space: nowrap; }
+.pv [data-pv-district-detail] { container-type: inline-size; }
+.pv [data-pv-region-terrain] {
+  padding: 7px 0;
+  border-bottom: 1px solid #a0835159;
+  color: #ebd7ae;
+  font-size: clamp(11px, 3.5cqi, 13px);
+  text-align: center;
+}
+
 @media (min-width: 1121px) and (max-height: 790px) {
   .is-planet-open .v2-map-drawer { overflow-y: auto; }
 }

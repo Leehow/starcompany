@@ -3179,6 +3179,7 @@ mod tests {
             crime_bp: 300,
             deposits: Vec::new(),
             endowment: Default::default(),
+            surface: None,
             dev: Default::default(),
             tax: Default::default(),
         };
@@ -3197,6 +3198,7 @@ mod tests {
             crime_bp: 200,
             deposits: Vec::new(),
             endowment: Default::default(),
+            surface: None,
             dev: Default::default(),
             tax: Default::default(),
         };

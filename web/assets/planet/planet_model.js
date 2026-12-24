@@ -40,6 +40,56 @@ export const PLANET_CLASS_ZH = Object.freeze({
   asteroid: '小行星矿带',
 });
 
+export const LANDFORM_ZH = Object.freeze({
+  pangaea: '超大陆板块',
+  twin_continents: '双洲大陆',
+  continents: '多洲大陆',
+  archipelago: '岛链群岛',
+  inland_sea: '内陆海盆',
+  rift_canyons: '大裂谷高地',
+  ice_shell: '冰壳冰原',
+  magma_crust: '熔岩地壳',
+  gas_bands: '气态云带',
+  cratered_rock: '陨坑岩壳',
+});
+
+export const CLIMATE_ZH = Object.freeze({
+  temperate_humid: '温带湿润',
+  tropical_lush: '热带雨林',
+  oceanic_mild: '海洋温和',
+  savanna_warm: '暖干稀树',
+  arid_steppe: '干旱戈壁',
+  scorching_desert: '酷热沙海',
+  boreal_cold: '亚寒带冷湿',
+  polar_frigid: '极地冰封',
+  volcanic_torrid: '火山灼热',
+  toxic_haze: '毒雾窒息',
+  barren_vacuum: '真空贫瘠',
+  gas_storm: '气态风暴',
+});
+
+export const TERRAIN_ZH = Object.freeze({
+  deep_ocean: '深海洋盆',
+  coastal_shelf: '浅海港湾',
+  fertile_plains: '冲积平原',
+  temperate_forest: '温带林地',
+  rainforest: '热带雨林',
+  savanna_grass: '稀树草原',
+  arid_desert: '荒漠沙海',
+  highland_mesa: '高原台地',
+  alpine_mountains: '褶皱山脉',
+  frozen_tundra: '极地冻土',
+  glacial_ice: '冰盖冰川',
+  volcanic_rift: '火山裂谷',
+  barren_crater: '陨坑岩地',
+  gas_vortex: '气态涡旋',
+});
+
+const surfaceLabel = (catalog, id) => Object.hasOwn(catalog, id) ? catalog[id] : String(id || '—');
+export const landformLabel = id => surfaceLabel(LANDFORM_ZH, id);
+export const climateLabel = id => surfaceLabel(CLIMATE_ZH, id);
+export const terrainLabel = id => surfaceLabel(TERRAIN_ZH, id);
+
 export const GOV_MODE_ZH = Object.freeze({
   direct_rule: '中央直辖',
   feudal_fief: '世袭贵族',
@@ -125,6 +175,58 @@ export function fmtBp(bp) {
   const n = numOrNull(bp);
   if (n == null) return '—';
   return `${(n / 100).toFixed(1)}%`;
+}
+
+export function fmtTempDeciC(deciC) {
+  const n = numOrNull(deciC);
+  return n == null ? '—' : `${(n / 10).toFixed(1)}°C`;
+}
+
+export function fmtYieldDeltaBp(bp) {
+  const n = numOrNull(bp);
+  if (n == null) return '—';
+  if (n === 10000) return '标准';
+  const diff = Math.abs(n - 10000);
+  // Round in whole bp and keep tiny differences visible instead of displaying ±0.0%.
+  const percent = diff < 5 ? (diff / 100).toFixed(2) : (Math.round(diff / 10) / 10).toFixed(1);
+  return `${n > 10000 ? '+' : '−'}${percent}%`;
+}
+
+function coverageLabel(bp) {
+  const n = numOrNull(bp);
+  return n == null ? '—' : `${Math.round(n / 100)}%`;
+}
+
+function summarizeSurface(surface) {
+  if (!surface) return null;
+  const counts = new Map();
+  for (const region of Array.isArray(surface.regions) ? surface.regions : []) {
+    const terrain = region?.terrain;
+    if (terrain) counts.set(terrain, (counts.get(terrain) ?? 0) + 1);
+  }
+  // Stable sort keeps Rust region order for ties. Yields come directly from the profile.
+  const dominantTerrains = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 3)
+    .map(([terrain, count]) => ({ terrain, label: terrainLabel(terrain), count }));
+  return {
+    landform: surface.landform,
+    landformLabel: landformLabel(surface.landform),
+    climate: surface.climate,
+    climateLabel: climateLabel(surface.climate),
+    tempFormatted: fmtTempDeciC(surface.mean_temp_deci_c),
+    seaLevelLabel: coverageLabel(surface.sea_level_bp),
+    cloudCoverLabel: coverageLabel(surface.cloud_cover_bp),
+    iceCapLabel: coverageLabel(surface.ice_cap_bp),
+    plateCount: numOrNull(surface.plate_count),
+    hasRing: surface.has_ring === true,
+    agriYieldBp: numOrNull(surface.agri_yield_bp),
+    mineralYieldBp: numOrNull(surface.mineral_yield_bp),
+    energyYieldBp: numOrNull(surface.energy_yield_bp),
+    habitabilityBp: numOrNull(surface.habitability_bp),
+    agriDeltaLabel: fmtYieldDeltaBp(surface.agri_yield_bp),
+    mineralDeltaLabel: fmtYieldDeltaBp(surface.mineral_yield_bp),
+    energyDeltaLabel: fmtYieldDeltaBp(surface.energy_yield_bp),
+    dominantTerrains,
+  };
 }
 
 export const DEMO_SCENARIOS = Object.freeze([
@@ -403,6 +505,7 @@ export function extractPlanetContext(view) {
       const govOfficial = govRec?.gov_id ? (govGovernorsById.get(String(govRec.gov_id)) || null) : null;
       const eco = p.economy && typeof p.economy === 'object' ? p.economy : {};
       const firms = Array.isArray(p.firms) ? p.firms : [];
+      const surface = p.surface && typeof p.surface === 'object' ? p.surface : null;
 
       const planet = {
         id: pid,
@@ -427,6 +530,8 @@ export function extractPlanetContext(view) {
         planet_class: String(p.planet_class || ''),
         planetClassLabel: planetClassLabel(p.planet_class),
         biomeGroup: biomeGroupForClass(p.planet_class),
+        surface,
+        surfaceSummary: summarizeSurface(surface),
         habitable: Boolean(p.habitable),
         stage: stageInfo,
         rawStage: p.stage,
@@ -558,7 +663,31 @@ function buildLegend(districts) {
   return Array.from(groups.values());
 }
 
-function normalizeRealDistricts(rawList, context) {
+// Region order describes physical terrain only. It never creates ownership records.
+function districtGeometry(regions, i, slot, raw) {
+  const r = regions?.length === CAPITAL_DISTRICT_SLOTS.length ? regions[i] : null;
+  const lat = numOrNull(r?.seed_lat_mrad);
+  const lon = numOrNull(r?.seed_lon_mrad);
+  return {
+    seedLat: lat == null ? numOrNull(raw?.seedLat ?? raw?.seed_lat) ?? slot.seedLat : lat / 1000,
+    seedLon: lon == null ? numOrNull(raw?.seedLon ?? raw?.seed_lon) ?? slot.seedLon : lon / 1000,
+    region: r ? {
+      id: r.id,
+      name: r.name,
+      terrain: r.terrain,
+      terrainLabel: terrainLabel(r.terrain),
+      tempDeciC: r.temp_deci_c,
+      tempFormatted: fmtTempDeciC(r.temp_deci_c),
+      moistureBp: r.moisture_bp,
+      elevationBp: r.elevation_bp,
+      agriModBp: r.agri_mod_bp,
+      urbanModBp: r.urban_mod_bp,
+      mineralModBp: r.mineral_mod_bp,
+    } : null,
+  };
+}
+
+function normalizeRealDistricts(rawList, context, regions) {
   const noblesById = context?.noblesById instanceof Map ? context.noblesById : new Map();
   const districts = rawList.map((raw, i) => {
     const slot = CAPITAL_DISTRICT_SLOTS[i % CAPITAL_DISTRICT_SLOTS.length];
@@ -567,8 +696,7 @@ function normalizeRealDistricts(rawList, context) {
       : (raw?.house_id || raw?.houseId ? 'noble' : 'unassigned');
     const id = String(raw?.id || slot.id);
     const name = String(raw?.name || slot.name);
-    const seedLat = numOrNull(raw?.seedLat ?? raw?.seed_lat) ?? slot.seedLat;
-    const seedLon = numOrNull(raw?.seedLon ?? raw?.seed_lon) ?? slot.seedLon;
+    const geometry = districtGeometry(regions, i, slot, raw);
 
     if (kind === 'noble') {
       // A missing id must not become a drawable house named "undefined".
@@ -583,8 +711,7 @@ function normalizeRealDistricts(rawList, context) {
         displayOwner: live?.name || String(raw.displayOwner ?? raw.owner_name ?? houseId),
         color: houseCrestColor(houseId),
         pattern: 'solid',
-        seedLat,
-        seedLon,
+        ...geometry,
         isDemo: false,
         demoTag: '',
       };
@@ -600,8 +727,7 @@ function normalizeRealDistricts(rawList, context) {
       displayOwner: neutral.displayOwner,
       color: neutral.color,
       pattern: neutral.pattern,
-      seedLat,
-      seedLon,
+      ...geometry,
       isDemo: false,
       demoTag: '',
     };
@@ -660,10 +786,11 @@ export function getCapitalDistricts({ planet, context, demoMode = false, demoSce
     };
   }
 
+  const regions = planet.surface?.regions;
   if (!demoMode) {
     const rawDistricts = planet?.raw?.capital_districts ?? planet?.capital_districts;
     if (Array.isArray(rawDistricts) && rawDistricts.length > 0) {
-      return normalizeRealDistricts(rawDistricts, context);
+      return normalizeRealDistricts(rawDistricts, context, regions);
     }
     return {
       mode: 'empty',
@@ -679,6 +806,7 @@ export function getCapitalDistricts({ planet, context, demoMode = false, demoSce
   const nobles = Array.isArray(context?.nobles) ? context.nobles : [];
 
   const districts = CAPITAL_DISTRICT_SLOTS.map((slot, idx) => {
+    const geometry = districtGeometry(regions, idx, slot);
     const role = assignments[idx];
     if (role === 'smallholder' || role === 'unassigned') {
       const neutral = role === 'smallholder' ? SMALLHOLDER_STYLE : UNASSIGNED_STYLE;
@@ -691,8 +819,7 @@ export function getCapitalDistricts({ planet, context, demoMode = false, demoSce
         displayOwner: neutral.displayOwner,
         color: neutral.color,
         pattern: neutral.pattern,
-        seedLat: slot.seedLat,
-        seedLon: slot.seedLon,
+        ...geometry,
         isDemo: true,
         demoTag: '分区演示',
       };
@@ -708,8 +835,7 @@ export function getCapitalDistricts({ planet, context, demoMode = false, demoSce
       displayOwner: actor.name,
       color: houseCrestColor(actor.houseId),
       pattern: 'solid',
-      seedLat: slot.seedLat,
-      seedLon: slot.seedLon,
+      ...geometry,
       isDemo: true,
       demoTag: '分区演示',
     };
@@ -752,6 +878,7 @@ export function resolveDistrictDetail(district, context) {
       kind: district.kind,
       districtId: String(district.id ?? ''),
       districtName: String(district.name ?? ''),
+      region: district.region || null,
       ownerLabel: district.displayOwner || neutral.displayOwner,
       color: district.color || neutral.color,
       pattern: district.pattern || neutral.pattern,
@@ -831,6 +958,7 @@ export function resolveDistrictDetail(district, context) {
     kind: 'noble',
     districtId: String(district.id ?? ''),
     districtName: String(district.name ?? ''),
+    region: district.region || null,
     ownerLabel: house.name || district.displayOwner || house.id,
     color: district.color || houseCrestColor(house.id),
     pattern: district.pattern || 'solid',
