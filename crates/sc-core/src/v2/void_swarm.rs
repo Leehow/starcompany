@@ -1,0 +1,2192 @@
+//! Phase 5A: Deep-Space Void Bio-Swarm Invasion Crisis Engine (`深空噬星虫潮`).
+//!
+//! Hard Engineering Invariants (`AGENTS.md` & `PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md` §3):
+//! - 100% pure-integer fixed-point arithmetic (`Milli(i64)` / `i128` / `bp`), ZERO `f64`/`f32`.
+//! - Deterministic `BTreeMap` / `BTreeSet` ONLY (ZERO `HashMap`/`HashSet`), ZERO `Uuid::new_v4()`.
+//! - Zero credit usage & zero post-genesis `External` ledger transfers (`0 mCr` SFC drift).
+//! - 100% conserved natural human persons (`PlanetPopPool` + `OriginCohort` drift = `0`):
+//!   - Bio-swarm organisms (`噬星撕裂战虫`, `酸蚀喷吐巨虫`, `利维坦母巢巨兽`) are alien biological entities
+//!     with `crew_nominal = 0`, `crew_min = 0`, `crew_assigned = 0` and ZERO entries in `ship_cohorts`.
+//!   - Planetary infestation harvests real `food` / `minerals` stocks and devours civilian surface
+//!     population in exact lockstep (`1 pop = PERSONS_PER_POP = 10 persons`) from `PlanetPopPool.civilian_persons`
+//!     and `PlanetNode.population`, never touching `assigned_ship_persons`.
+//! - Strictly authentic StarCompany in-universe Chinese terminology ONLY.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hooks::CoreError;
+use crate::milli::Milli;
+use crate::v2::military;
+use crate::v2::types::{
+    ColonizationStage, ControllerKind, DiplomaticState, FleetDoctrine, FleetV2, FrozenShipSpecs,
+    HullClass, ItemKey, LocationId, OwnerId, PlanetId, PolityId, PolityState, Seat, ShipInstance,
+    SystemId, Vic3FiscalPolicy, WorldV2, DAYS_PER_MONTH_V2, PERSONS_PER_POP,
+};
+
+pub const VOID_SWARM_POLITY_ID: &str = "void_swarm";
+pub const VOID_SWARM_NAME_ZH: &str = "噬星母巢虫群";
+pub const VOID_SWARM_COLOR: &str = "#e11d48";
+
+pub const DEFAULT_VOID_SWARM_TRIGGER_MONTH: u32 = 900; // Year 75
+pub const SUBSPACE_TREMOR_LEAD_MONTHS: u32 = 18; // 540 days before breach
+pub const BROOD_WAVE_BIOMASS_COST: i64 = 2_400;
+pub const MAX_ACTIVE_SWARM_SHIPS: usize = 210;
+
+pub const BIO_CASTE_RIPPER_BP_ID: &str = "bio_caste_ripper";
+pub const BIO_CASTE_ACID_SPITTER_BP_ID: &str = "bio_caste_acid_spitter";
+pub const BIO_CASTE_LEVIATHAN_BP_ID: &str = "bio_caste_leviathan";
+
+pub const BIO_CASTE_RIPPER_NAME_ZH: &str = "噬星撕裂战虫";
+pub const BIO_CASTE_ACID_SPITTER_NAME_ZH: &str = "酸蚀喷吐巨虫";
+pub const BIO_CASTE_LEVIATHAN_NAME_ZH: &str = "利维坦母巢巨兽";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_trigger_month() -> u32 {
+    DEFAULT_VOID_SWARM_TRIGGER_MONTH
+}
+
+fn default_intensity_bp() -> u32 {
+    10_000
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VoidSwarmStage {
+    #[default]
+    Dormant,
+    SubspaceTremors,
+    BroodInvasion,
+    Purged,
+}
+
+impl VoidSwarmStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dormant => "dormant",
+            Self::SubspaceTremors => "subspace_tremors",
+            Self::BroodInvasion => "brood_invasion",
+            Self::Purged => "purged",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Dormant => "深空静默潜伏",
+            Self::SubspaceTremors => "深空引力震颤预警",
+            Self::BroodInvasion => "噬星虫潮全面入侵",
+            Self::Purged => "母巢全面肃清",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoidSwarmBook {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_trigger_month")]
+    pub trigger_month: u32,
+    #[serde(default = "default_intensity_bp")]
+    pub intensity_bp: u32,
+    #[serde(default)]
+    pub stage: VoidSwarmStage,
+    #[serde(default)]
+    pub tremor_system_ids: Vec<SystemId>,
+    #[serde(default)]
+    pub hive_system_ids: BTreeSet<SystemId>,
+    #[serde(default)]
+    pub hive_biomass_units: i64,
+    #[serde(default)]
+    pub brood_waves_spawned: u32,
+    #[serde(default)]
+    pub planets_devoured: u32,
+    #[serde(default)]
+    pub brood_ships_destroyed_by_civs: u32,
+    #[serde(default)]
+    pub peak_swarm_power: i64,
+    #[serde(default)]
+    pub devoured_planet_ids: BTreeSet<PlanetId>,
+}
+
+impl Default for VoidSwarmBook {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger_month: DEFAULT_VOID_SWARM_TRIGGER_MONTH,
+            intensity_bp: 10_000,
+            stage: VoidSwarmStage::Dormant,
+            tremor_system_ids: Vec::new(),
+            hive_system_ids: BTreeSet::new(),
+            hive_biomass_units: 0,
+            brood_waves_spawned: 0,
+            planets_devoured: 0,
+            brood_ships_destroyed_by_civs: 0,
+            peak_swarm_power: 0,
+            devoured_planet_ids: BTreeSet::new(),
+        }
+    }
+}
+
+/// Configure Void Bio-Swarm crisis parameters for scenarios, unit tests, and 200-year benchmarks.
+pub fn configure_void_swarm_crisis(
+    world: &mut WorldV2,
+    enabled: bool,
+    trigger_month: u32,
+    intensity_bp: u32,
+) {
+    let book = &mut world.governance.void_swarm;
+    book.enabled = enabled;
+    book.trigger_month = trigger_month;
+    book.intensity_bp = intensity_bp.clamp(1_000, 50_000);
+}
+
+#[inline]
+pub fn is_void_swarm_polity(polity_id: &str) -> bool {
+    polity_id == VOID_SWARM_POLITY_ID
+}
+
+#[inline]
+pub fn is_void_swarm_owner(owner: &OwnerId) -> bool {
+    matches!(owner, OwnerId::Polity(pid) if pid == VOID_SWARM_POLITY_ID)
+}
+
+#[inline]
+fn ship_composite_power(specs: &FrozenShipSpecs) -> i64 {
+    specs
+        .firepower_milli
+        .saturating_add(specs.armor_milli / 2)
+        .saturating_add(specs.max_hp_milli / 10)
+        .max(1)
+}
+
+/// Total combat power of active `VOID_SWARM_POLITY_ID` biological organisms.
+pub fn current_void_swarm_fleet_power(world: &WorldV2) -> i64 {
+    world
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.hp_milli > 0 && is_void_swarm_owner(&s.owner))
+        .map(|s| ship_composite_power(&s.specs))
+        .fold(0_i64, i64::saturating_add)
+}
+
+/// Total warship combat power across all living civilized (non-swarm) polities.
+pub fn current_civilized_galaxy_fleet_power(world: &WorldV2) -> i64 {
+    world
+        .assets
+        .ships
+        .values()
+        .filter(|s| {
+            if s.hp_milli <= 0 || !military::is_warship(s.specs.hull_class) {
+                return false;
+            }
+            match &s.owner {
+                OwnerId::Polity(pid) => {
+                    pid != VOID_SWARM_POLITY_ID
+                        && world.polities.get(pid).is_some_and(|p| !p.defeated)
+                }
+                OwnerId::NobleHouse(hid) => world
+                    .governance
+                    .houses
+                    .get(hid)
+                    .and_then(|h| world.polities.get(&h.polity_id))
+                    .is_some_and(|p| !p.defeated),
+                _ => false,
+            }
+        })
+        .map(|s| ship_composite_power(&s.specs))
+        .fold(0_i64, i64::saturating_add)
+}
+
+/// Deterministically select `1..=3` well-separated outer-rim edge star systems for subspace breach.
+pub fn select_outer_rim_breach_systems(world: &WorldV2) -> Vec<SystemId> {
+    if world.galaxy.systems.is_empty() {
+        return Vec::new();
+    }
+    let n = world.galaxy.systems.len() as i128;
+    let sum_x: i128 = world.galaxy.systems.values().map(|s| s.x as i128).sum();
+    let sum_y: i128 = world.galaxy.systems.values().map(|s| s.y as i128).sum();
+    let cx = sum_x / n;
+    let cy = sum_y / n;
+
+    let capital_set: BTreeSet<&str> = world
+        .polities
+        .values()
+        .filter(|p| p.id != VOID_SWARM_POLITY_ID && !p.defeated)
+        .map(|p| p.capital_system_id.as_str())
+        .collect();
+
+    let target_count = (world.galaxy.systems.len() / 16).clamp(1, 3);
+
+    // Score outer-rim candidates strictly in integer math: radial distance^2 + edge degree bonus,
+    // preferring non-capital outer rim systems so civilizations have frontier reaction depth.
+    let mut candidates: Vec<(bool, i128, SystemId, i128, i128)> = world
+        .galaxy
+        .systems
+        .values()
+        .map(|s| {
+            let dx = (s.x as i128) - cx;
+            let dy = (s.y as i128) - cy;
+            let r2 = dx * dx + dy * dy;
+            let edge_bonus: i128 = match s.neighbors.len() {
+                0 | 1 => r2 / 4 + 50_000,
+                2 => r2 / 8 + 20_000,
+                _ => 0,
+            };
+            let non_capital = !capital_set.contains(s.id.as_str());
+            let neutral_bonus: i128 = if s.owner_polity.is_none() {
+                r2 / 10 + 10_000
+            } else {
+                0
+            };
+            (non_capital, r2 + edge_bonus + neutral_bonus, s.id.clone(), dx, dy)
+        })
+        .collect();
+
+    // Sort: non_capital DESC, score DESC, system_id ASC.
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut chosen: Vec<(SystemId, i128, i128)> = Vec::with_capacity(target_count);
+    for (_, _, sid, dx, dy) in &candidates {
+        if chosen.len() >= target_count {
+            break;
+        }
+        if chosen.is_empty() {
+            chosen.push((sid.clone(), *dx, *dy));
+            continue;
+        }
+        // Prefer breach points in distinct angular sectors (`dot <= 0` or well separated)
+        let well_separated = chosen.iter().all(|(prev_sid, pdx, pdy)| {
+            let not_neighbor = world
+                .galaxy
+                .systems
+                .get(prev_sid)
+                .is_none_or(|ps| !ps.neighbors.contains(sid));
+            let dot = (*dx) * (*pdx) + (*dy) * (*pdy);
+            let len_a = ((*dx) * (*dx) + (*dy) * (*dy)).max(1);
+            let len_b = ((*pdx) * (*pdx) + (*pdy) * (*pdy)).max(1);
+            // Allow up to ~60 deg cos^2 <= 0.25 (`4 * dot^2 <= len_a * len_b`) or negative dot
+            not_neighbor && (dot <= 0 || 4 * dot.saturating_mul(dot) <= len_a.saturating_mul(len_b))
+        });
+        if well_separated {
+            chosen.push((sid.clone(), *dx, *dy));
+        }
+    }
+
+    // Fallback fill if map geometry is compact
+    for (_, _, sid, dx, dy) in &candidates {
+        if chosen.len() >= target_count {
+            break;
+        }
+        if !chosen.iter().any(|(c_sid, _, _)| c_sid == sid) {
+            chosen.push((sid.clone(), *dx, *dy));
+        }
+    }
+
+    chosen.into_iter().map(|(sid, _, _)| sid).collect()
+}
+
+#[inline]
+fn scale_stat_bp(base: i64, scale_bp: i128) -> i64 {
+    (((base as i128) * scale_bp + 5_000) / 10_000).clamp(1_000, i64::MAX as i128 / 4) as i64
+}
+
+/// Build uniform biological organism specs (`噬星撕裂战虫`, `酸蚀喷吐巨虫`, `利维坦母巢巨兽`)
+/// scaled deterministically to current civilized galaxy power × `intensity_bp / 10_000`.
+fn build_bio_caste_specs(hull_class: HullClass, scale_bp: i128) -> FrozenShipSpecs {
+    let (
+        base_armor,
+        base_fire,
+        base_kin,
+        base_thm,
+        base_mis,
+        base_pd,
+        base_pen,
+        base_hp,
+        accel_milli,
+        dv_milli,
+        evasion_bp,
+        kin_res_bp,
+        thm_res_bp,
+        doc,
+    ) = match hull_class {
+        // 噬星撕裂战虫: fast organic swarmer + bio-spine barrage (vulnerable to thermal sweepers & PD!)
+        HullClass::Corvette | HullClass::Destroyer => (
+            38_000_i64,
+            54_000_i64,
+            26_000_i64,
+            6_000_i64,
+            22_000_i64,
+            6_000_i64,
+            36_000_i64,
+            210_000_i64,
+            2_300_i64,
+            9_000_i64,
+            2_100_u32,
+            1_400_u32,
+            250_u32,
+            "missile",
+        ),
+        // 酸蚀喷吐巨虫: mid-range bio-plasma & corrosive spore artillery
+        HullClass::Cruiser => (
+            115_000_i64,
+            185_000_i64,
+            65_000_i64,
+            55_000_i64,
+            65_000_i64,
+            18_000_i64,
+            105_000_i64,
+            760_000_i64,
+            1_450_i64,
+            9_000_i64,
+            950_u32,
+            1_800_u32,
+            350_u32,
+            "laser",
+        ),
+        // 利维坦母巢巨兽: massive synapse bio-hive carrier
+        _ => (
+            240_000_i64,
+            390_000_i64,
+            140_000_i64,
+            120_000_i64,
+            130_000_i64,
+            48_000_i64,
+            175_000_i64,
+            1_750_000_i64,
+            1_050_i64,
+            9_000_i64,
+            450_u32,
+            2_400_u32,
+            500_u32,
+            "railgun",
+        ),
+    };
+
+    FrozenShipSpecs {
+        hull_class,
+        dry_mass_milli: 120_000,
+        wet_mass_milli: 150_000,
+        accel_milli,
+        delta_v_milli: dv_milli,
+        armor_milli: scale_stat_bp(base_armor, scale_bp),
+        firepower_milli: scale_stat_bp(base_fire, scale_bp),
+        penetration_milli: scale_stat_bp(base_pen, scale_bp),
+        max_hp_milli: scale_stat_bp(base_hp, scale_bp),
+        reliability_bp: 9_600,
+        // Alien biological entity: ZERO human crew!
+        crew_nominal: 0,
+        crew_min: 0,
+        automation_bp: 10_000,
+        supply_per_day_milli: 0,
+        labor_hours: 0,
+        material_bom: BTreeMap::new(),
+        estimated_cost: Milli::ZERO,
+        max_structural_mass_milli: 250_000,
+        power_gen_milli: 80_000,
+        power_draw_milli: 60_000,
+        heat_gen_milli: 40_000,
+        heat_diss_milli: 65_000,
+        cargo_cap_milli: 0,
+        mining_yield_bp: 0,
+        colony_speed_bp: 0,
+        screen_bonus_bp: if hull_class.is_small_screen() { 1_200 } else { 0 },
+        weapon_doctrine: doc.to_string(),
+        part_bom: BTreeMap::new(),
+        valid: true,
+        validation_errors: Vec::new(),
+        kinetic_firepower_milli: scale_stat_bp(base_kin, scale_bp),
+        thermal_firepower_milli: scale_stat_bp(base_thm, scale_bp),
+        missile_firepower_milli: scale_stat_bp(base_mis, scale_bp),
+        pd_intercept_milli: scale_stat_bp(base_pd, scale_bp),
+        kinetic_resist_bp: kin_res_bp,
+        thermal_resist_bp: thm_res_bp,
+        evasion_bp,
+        ew_power_bp: 900,
+        ew_resist_bp: 2_200,
+        damage_control_bp: 2_400,
+        fleet_cmd_bp: if hull_class.is_capital() { 1_800 } else { 0 },
+        burst_rounds: 3,
+        sustained_duty_bp: 9_500,
+        supply_save_bp: 10_000,
+    }
+}
+
+/// Caste counts `(rippers, acid_spitters, leviathans)` for a single homogeneous brood fleet:
+/// `12..=18` `噬星撕裂战虫`, `4..=8` `酸蚀喷吐巨虫`, `1..=2` `利维坦母巢巨兽`.
+pub fn brood_fleet_caste_counts(intensity_bp: u32) -> (u32, u32, u32) {
+    let clamped = intensity_bp.clamp(2_500, 20_000);
+    let rippers = (12 + (clamped * 6) / 20_000).clamp(12, 18);
+    let spitters = (4 + (clamped * 4) / 20_000).clamp(4, 8);
+    let leviathans = if clamped >= 8_500 { 2 } else { 1 };
+    (rippers, spitters, leviathans)
+}
+
+fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
+    let intensity_bp = world.governance.void_swarm.intensity_bp.max(1_000) as i128;
+    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
+    let base_r = ship_composite_power(&build_bio_caste_specs(HullClass::Corvette, 10_000)) as i128;
+    let base_s = ship_composite_power(&build_bio_caste_specs(HullClass::Cruiser, 10_000)) as i128;
+    let base_l = ship_composite_power(&build_bio_caste_specs(HullClass::Battleship, 10_000)) as i128;
+    let unscaled_wave_power =
+        base_r * (r_cnt as i128) + base_s * (s_cnt as i128) + base_l * (l_cnt as i128);
+
+    let civ_power = (current_civilized_galaxy_fleet_power(world) as i128).max(1_800_000);
+    // Combined breach waves scale to ~85% of total civilized galaxy fleet power at 10_000 bp:
+    // overwhelming for any single empire alone (~5x one nation's navy), yet defeatable by a united coalition!
+    let target_total = (((civ_power * 8_500) / 10_000) * intensity_bp) / 10_000;
+    let target_per_wave = target_total / (wave_divider.max(1) as i128);
+    ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).clamp(3_500, 120_000)
+}
+
+/// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`
+/// with every living civilized polity during `BroodInvasion`.
+fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primary_hive_sys: &str) {
+    let cap_planet = world
+        .galaxy
+        .systems
+        .get(primary_hive_sys)
+        .and_then(|s| s.planet_ids.first().cloned())
+        .unwrap_or_default();
+
+    if !world.polities.contains_key(VOID_SWARM_POLITY_ID) {
+        world.polities.insert(
+            VOID_SWARM_POLITY_ID.to_string(),
+            PolityState {
+                id: VOID_SWARM_POLITY_ID.to_string(),
+                name: VOID_SWARM_NAME_ZH.to_string(),
+                color: VOID_SWARM_COLOR.to_string(),
+                is_player_lord: false,
+                controller: ControllerKind::Ai {
+                    profile: "void_swarm_hive".into(),
+                },
+                capital_system_id: primary_hive_sys.to_string(),
+                capital_planet_id: cap_planet,
+                war_bonds_issued: Milli::ZERO,
+                war_bond_cap: Milli::ZERO,
+                fiscal: Vic3FiscalPolicy::default(),
+                diplomacy: BTreeMap::new(),
+                pop_pools: BTreeMap::new(),
+                fleets: BTreeMap::new(),
+                last_monthly_tax_revenue: Milli::ZERO,
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
+                last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
+                last_monthly_expense: Milli::ZERO,
+                wonders: BTreeMap::new(),
+                capital_occupied_months: 0,
+                insolvent_months: 0,
+                defeated: false,
+            },
+        );
+    } else if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
+        sw.defeated = false;
+        if !primary_hive_sys.is_empty() {
+            sw.capital_system_id = primary_hive_sys.to_string();
+        }
+    }
+
+    let other_pids: Vec<PolityId> = world
+        .polities
+        .values()
+        .filter(|p| p.id != VOID_SWARM_POLITY_ID && !p.defeated)
+        .map(|p| p.id.clone())
+        .collect();
+
+    for pid in &other_pids {
+        let already_war = world
+            .polities
+            .get(pid)
+            .and_then(|p| p.diplomacy.get(VOID_SWARM_POLITY_ID))
+            .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
+        if !already_war {
+            if let Some(p) = world.polities.get_mut(pid) {
+                p.diplomacy.insert(
+                    VOID_SWARM_POLITY_ID.to_string(),
+                    DiplomaticState::War { war_score_bp: 0 },
+                );
+            }
+            if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
+                sw.diplomacy.insert(
+                    pid.clone(),
+                    DiplomaticState::War { war_score_bp: 0 },
+                );
+            }
+        }
+    }
+}
+
+/// Spawn one uniform biological brood fleet (`噬星第 N 虫巢战群`) at `system_id`.
+pub fn spawn_homogeneous_brood_fleet(
+    world: &mut WorldV2,
+    system_id: &str,
+    scale_bp: i128,
+) -> Result<String, CoreError> {
+    let wave_no = world.governance.void_swarm.brood_waves_spawned + 1;
+    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
+
+    let ripper_specs = build_bio_caste_specs(HullClass::Corvette, scale_bp);
+    let spitter_specs = build_bio_caste_specs(HullClass::Cruiser, scale_bp);
+    let leviathan_specs = build_bio_caste_specs(HullClass::Battleship, scale_bp);
+
+    let fleet_id = world.ids.alloc("flt");
+    let mut ship_ids = Vec::with_capacity((r_cnt + s_cnt + l_cnt) as usize);
+
+    for (count, caste_name, bp_id, specs) in [
+        (
+            r_cnt,
+            BIO_CASTE_RIPPER_NAME_ZH,
+            BIO_CASTE_RIPPER_BP_ID,
+            ripper_specs,
+        ),
+        (
+            s_cnt,
+            BIO_CASTE_ACID_SPITTER_NAME_ZH,
+            BIO_CASTE_ACID_SPITTER_BP_ID,
+            spitter_specs,
+        ),
+        (
+            l_cnt,
+            BIO_CASTE_LEVIATHAN_NAME_ZH,
+            BIO_CASTE_LEVIATHAN_BP_ID,
+            leviathan_specs,
+        ),
+    ] {
+        for idx in 1..=count {
+            let ship_id = world.ids.alloc("shp");
+            world.assets.register_ship(ShipInstance {
+                id: ship_id.clone(),
+                name: format!("{caste_name}·W{wave_no}-{idx:02}"),
+                owner: OwnerId::Polity(VOID_SWARM_POLITY_ID.to_string()),
+                blueprint_id: bp_id.to_string(),
+                hp_milli: specs.max_hp_milli,
+                remaining_dv_milli: specs.delta_v_milli,
+                specs: specs.clone(),
+                crew_assigned: 0,
+                training_bp: 10_500,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(system_id.to_string()),
+                fleet_id: Some(fleet_id.clone()),
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })?;
+            ship_ids.push(ship_id);
+        }
+    }
+
+    let fleet_name = format!("噬星第 {wave_no} 虫巢战群");
+    if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
+        sw.fleets.insert(
+            fleet_id.clone(),
+            FleetV2 {
+                id: fleet_id.clone(),
+                name: fleet_name,
+                owner_polity: VOID_SWARM_POLITY_ID.to_string(),
+                owner_house: None,
+                system_id: system_id.to_string(),
+                route: Vec::new(),
+                travel_days_left: 0,
+                ship_ids,
+                doctrine: FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 0,
+            },
+        );
+    }
+
+    world.governance.void_swarm.brood_waves_spawned = wave_no;
+    let cur_power = current_void_swarm_fleet_power(world);
+    if cur_power > world.governance.void_swarm.peak_swarm_power {
+        world.governance.void_swarm.peak_swarm_power = cur_power;
+    }
+
+    Ok(fleet_id)
+}
+
+fn reveal_systems_to_all_civilizations(world: &mut WorldV2, sys_ids: &[SystemId]) {
+    let civ_pids: Vec<PolityId> = world
+        .polities
+        .keys()
+        .filter(|pid| pid.as_str() != VOID_SWARM_POLITY_ID)
+        .cloned()
+        .collect();
+    for sid in sys_ids {
+        if let Some(sys) = world.galaxy.systems.get_mut(sid) {
+            for pid in &civ_pids {
+                sys.surveyed_by.insert(pid.clone());
+            }
+        }
+    }
+}
+
+fn trigger_subspace_tremors(world: &mut WorldV2) -> Vec<String> {
+    let breach_systems = if world.governance.void_swarm.tremor_system_ids.is_empty() {
+        select_outer_rim_breach_systems(world)
+    } else {
+        world.governance.void_swarm.tremor_system_ids.clone()
+    };
+    if breach_systems.is_empty() {
+        return Vec::new();
+    }
+    reveal_systems_to_all_civilizations(world, &breach_systems);
+    let names: Vec<String> = breach_systems
+        .iter()
+        .map(|sid| {
+            world
+                .galaxy
+                .systems
+                .get(sid)
+                .map(|s| format!("{}({sid})", s.name))
+                .unwrap_or_else(|| sid.clone())
+        })
+        .collect();
+    world.governance.void_swarm.tremor_system_ids = breach_systems;
+    world.governance.void_swarm.stage = VoidSwarmStage::SubspaceTremors;
+
+    vec![format!(
+        "【深空引力震颤预警】外环边缘星系 [{}] 侦测到超高频生物亚空间脉冲！深空噬星虫潮预计将在 {} 个月内破界涌入，请全星区文明尽速战备联防！",
+        names.join("、"),
+        world
+            .governance
+            .void_swarm
+            .trigger_month
+            .saturating_sub(world.clock.month_index())
+            .max(1)
+    )]
+}
+
+fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    if world.governance.void_swarm.tremor_system_ids.is_empty() {
+        world.governance.void_swarm.tremor_system_ids = select_outer_rim_breach_systems(world);
+    }
+    let breach_systems = world.governance.void_swarm.tremor_system_ids.clone();
+    if breach_systems.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    reveal_systems_to_all_civilizations(world, &breach_systems);
+    let primary_hive = breach_systems[0].clone();
+    ensure_void_swarm_polity_and_war_state(world, &primary_hive);
+
+    let intensity_bp = world.governance.void_swarm.intensity_bp as i128;
+    let init_biomass = ((((BROOD_WAVE_BIOMASS_COST as i128) * 3 / 4) * intensity_bp) / 10_000)
+        .clamp(600, BROOD_WAVE_BIOMASS_COST as i128 - 100) as i64;
+    world.governance.void_swarm.stage = VoidSwarmStage::BroodInvasion;
+    world.governance.void_swarm.hive_biomass_units = init_biomass;
+
+    let scale_bp = compute_brood_wave_scale_bp(world, breach_systems.len());
+    let mut sys_labels = Vec::new();
+
+    for sid in &breach_systems {
+        world.governance.void_swarm.hive_system_ids.insert(sid.clone());
+        let human_defenders_present = world
+            .polities
+            .values()
+            .filter(|p| p.id != VOID_SWARM_POLITY_ID && !p.defeated)
+            .flat_map(|p| p.fleets.values())
+            .any(|f| f.system_id == *sid && !f.ship_ids.is_empty());
+
+        if let Some(sys) = world.galaxy.systems.get_mut(sid) {
+            sys_labels.push(format!("{}({sid})", sys.name));
+            if sys.owner_polity.is_none() {
+                sys.owner_polity = Some(VOID_SWARM_POLITY_ID.to_string());
+                sys.occupied_by = None;
+                sys.starbase_hp = sys.starbase_max_hp.max(450_000);
+            } else if !human_defenders_present {
+                sys.occupied_by = Some(VOID_SWARM_POLITY_ID.to_string());
+                sys.starbase_hp = 0;
+            }
+        }
+        spawn_homogeneous_brood_fleet(world, sid, scale_bp)?;
+    }
+
+    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
+    Ok(vec![format!(
+        "【深空噬星虫潮全面入侵】「{VOID_SWARM_NAME_ZH}」自外环突破口 [{}] 破界涌入！首批孵化 {} 支同构虫巢战群（每群编组 {} 噬星撕裂战虫 + {} 酸蚀喷吐巨虫 + {} 利维坦母巢巨兽）！",
+        sys_labels.join("、"),
+        breach_systems.len(),
+        r_cnt,
+        s_cnt,
+        l_cnt
+    )])
+}
+
+fn count_active_swarm_ships_in_system(world: &WorldV2, sys_id: &str) -> usize {
+    let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) else {
+        return 0;
+    };
+    sw.fleets
+        .values()
+        .filter(|f| f.system_id == sys_id && f.travel_days_left == 0)
+        .flat_map(|f| f.ship_ids.iter())
+        .filter(|sid| world.assets.ships.get(*sid).is_some_and(|s| s.hp_milli > 0))
+        .count()
+}
+
+fn count_total_active_swarm_ships(world: &WorldV2) -> usize {
+    world
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.hp_milli > 0 && is_void_swarm_owner(&s.owner))
+        .count()
+}
+
+fn any_civilized_ships_in_system(world: &WorldV2, sys_id: &str) -> bool {
+    world
+        .polities
+        .values()
+        .filter(|p| p.id != VOID_SWARM_POLITY_ID && !p.defeated)
+        .flat_map(|p| p.fleets.values())
+        .filter(|f| f.system_id == sys_id && f.travel_days_left == 0)
+        .flat_map(|f| f.ship_ids.iter())
+        .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
+}
+
+/// Harvest real planetary `food` / `minerals` stocks and civilian surface population (`1 pop = 10 persons`
+/// lockstep) on swarm-occupied systems, converting harvested matter into `hive_biomass_units`.
+fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    let system_ids: Vec<SystemId> = world.galaxy.systems.keys().cloned().collect();
+
+    for sid in system_ids {
+        let swarm_ships_here = count_active_swarm_ships_in_system(world, &sid);
+        let human_ships_here = any_civilized_ships_in_system(world, &sid);
+        let (owner_opt, occ_opt, planet_ids, sys_name) = {
+            let s = &world.galaxy.systems[&sid];
+            (
+                s.owner_polity.clone(),
+                s.occupied_by.clone(),
+                s.planet_ids.clone(),
+                s.name.clone(),
+            )
+        };
+
+        let swarm_controls = (occ_opt.as_deref() == Some(VOID_SWARM_POLITY_ID)
+            || owner_opt.as_deref() == Some(VOID_SWARM_POLITY_ID))
+            && (swarm_ships_here > 0 || !human_ships_here);
+
+        if !swarm_controls {
+            // Check if a previously infested hive node has been cleared & liberated by civilized fleets!
+            if world.governance.void_swarm.hive_system_ids.contains(&sid)
+                && swarm_ships_here == 0
+                && (human_ships_here
+                    || (occ_opt.as_deref() != Some(VOID_SWARM_POLITY_ID)
+                        && owner_opt.as_deref() != Some(VOID_SWARM_POLITY_ID)))
+            {
+                world.governance.void_swarm.hive_system_ids.remove(&sid);
+                if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+                    if sys.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+                        sys.owner_polity = None;
+                        sys.starbase_hp = 0;
+                    }
+                    if sys.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+                        sys.occupied_by = None;
+                    }
+                }
+                notes.push(format!(
+                    "【焚毁噬星母巢】联军舰队成功肃清 {sys_name}({sid}) 的虫群孢子母巢节点！"
+                ));
+            }
+            continue;
+        }
+
+        // System is controlled by Void Swarm -> register active hive node!
+        world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .insert(sid.clone());
+
+        if swarm_ships_here == 0 {
+            continue;
+        }
+
+        // 1. Harvest real `food` and `minerals` stocks from local market / depot (0 mCr SFC mutation!).
+        if let Some(ref human_pid) = owner_opt.filter(|p| p != VOID_SWARM_POLITY_ID) {
+            for res in ["food", "minerals"] {
+                let item = ItemKey::resource(res);
+                for (stk_owner, stk_loc) in [
+                    (
+                        OwnerId::Market(human_pid.clone()),
+                        LocationId::System(sid.clone()),
+                    ),
+                    (
+                        OwnerId::Polity(human_pid.clone()),
+                        LocationId::Depot(sid.clone()),
+                    ),
+                ] {
+                    let avail = world.assets.stock(&stk_owner, &stk_loc, &item, None);
+                    let take = avail.min(Milli::from_int(15));
+                    if take > Milli::ZERO {
+                        world
+                            .assets
+                            .remove_stock(&stk_owner, &stk_loc, &item, None, take)?;
+                        // 1.000 stock unit -> +6 biomass units
+                        let gained = ((take.raw() as i128 * 6) / 1_000).max(1) as i64;
+                        world.governance.void_swarm.hive_biomass_units = world
+                            .governance
+                            .void_swarm
+                            .hive_biomass_units
+                            .saturating_add(gained);
+                    }
+                }
+            }
+        }
+
+        // 2. Devour civilian surface biomass in strict `1 pop = PERSONS_PER_POP (10 persons)` lockstep!
+        for pl_id in planet_ids {
+            let Some((pl_owner, pl_stage, pl_name)) =
+                world.galaxy.planets.get(&pl_id).and_then(|p| {
+                    let own = p.owner_polity.clone()?;
+                    if own == VOID_SWARM_POLITY_ID {
+                        return None;
+                    }
+                    Some((own, p.stage, p.name.clone()))
+                })
+            else {
+                continue;
+            };
+            if !matches!(
+                pl_stage,
+                ColonizationStage::Operational | ColonizationStage::Colony { .. }
+            ) {
+                continue;
+            }
+
+            let daily_pop_bite: i64 = (4 + (swarm_ships_here as i64) / 3).clamp(4, 24);
+            let mut persons_devoured: i64 = 0;
+            let mut delta_pop: i64 = 0;
+            let mut surface_stripped = false;
+
+            if let Some(pol) = world.polities.get_mut(&pl_owner) {
+                if let Some(pool) = pol.pop_pools.get_mut(&pl_id) {
+                    let avail_whole_pops = pool.civilian_persons / PERSONS_PER_POP;
+                    let take_pops = avail_whole_pops.min(daily_pop_bite);
+                    if take_pops > 0 {
+                        let prev_total = pool.total_persons();
+                        let eat_persons = take_pops * PERSONS_PER_POP;
+                        pool.civilian_persons -= eat_persons;
+                        let next_total = pool.total_persons();
+                        delta_pop = prev_total.div_euclid(PERSONS_PER_POP)
+                            - next_total.div_euclid(PERSONS_PER_POP);
+                        persons_devoured = eat_persons;
+                    } else if pool.civilian_persons > 0
+                        && pool.training_persons == 0
+                        && pool.naval_reserve_persons == 0
+                        && pool.demob_persons == 0
+                        && pool.assigned_ship_persons == 0
+                    {
+                        let prev_total = pool.total_persons();
+                        let eat_persons = pool.civilian_persons;
+                        pool.civilian_persons = 0;
+                        let next_total = pool.total_persons();
+                        delta_pop = prev_total.div_euclid(PERSONS_PER_POP)
+                            - next_total.div_euclid(PERSONS_PER_POP);
+                        persons_devoured = eat_persons;
+                    }
+                    surface_stripped = pool.civilian_persons < PERSONS_PER_POP;
+                }
+            }
+
+            if delta_pop > 0 {
+                if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
+                    pl.population = (pl.population - delta_pop).max(0);
+                    pl.stability_bp = (pl.stability_bp - 150).max(0);
+                }
+            }
+            if persons_devoured > 0 {
+                super::policy::record_casualties(world, &pl_owner, &pl_id, persons_devoured);
+                // Each 10 civilian persons (1 pop) yields +12 hive biomass units
+                let bio_gain = ((persons_devoured / PERSONS_PER_POP).max(1)) * 12;
+                world.governance.void_swarm.hive_biomass_units = world
+                    .governance
+                    .void_swarm
+                    .hive_biomass_units
+                    .saturating_add(bio_gain);
+            }
+            if surface_stripped
+                && !world
+                    .governance
+                    .void_swarm
+                    .devoured_planet_ids
+                    .contains(&pl_id)
+            {
+                world
+                    .governance
+                    .void_swarm
+                    .devoured_planet_ids
+                    .insert(pl_id.clone());
+                world.governance.void_swarm.planets_devoured += 1;
+                notes.push(format!(
+                    "【殖民星遭虫潮吞噬】{sys_name} 星系「{pl_name}」地表生态与平民生物质遭噬星母巢吞噬殆尽，化为外环虫巢孵化温床！"
+                ));
+            }
+        }
+    }
+
+    Ok(notes)
+}
+
+/// Shortest BFS hyperlane path from `start_sys` to the nearest non-infested civilized target system.
+fn find_nearest_swarm_target_system(world: &WorldV2, start_sys: &str) -> Option<SystemId> {
+    if !world.galaxy.systems.contains_key(start_sys) {
+        return None;
+    }
+
+    // Priority 1: Systems with operational/colonizing non-swarm planets NOT yet occupied by Void Swarm,
+    //             or systems currently holding civilized warships.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited.insert(start_sys.to_string());
+    queue.push_back(start_sys.to_string());
+
+    let mut fallback_owned: Option<String> = None;
+
+    while let Some(cur) = queue.pop_front() {
+        if cur != start_sys {
+            if let Some(sys) = world.galaxy.systems.get(&cur) {
+                let not_swarm_occupied = sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
+                    && sys.owner_polity.as_deref() != Some(VOID_SWARM_POLITY_ID);
+                let has_prey_planet = not_swarm_occupied
+                    && sys.planet_ids.iter().any(|pl_id| {
+                        world.galaxy.planets.get(pl_id).is_some_and(|pl| {
+                            pl.owner_polity
+                                .as_deref()
+                                .is_some_and(|o| o != VOID_SWARM_POLITY_ID)
+                                && matches!(
+                                    pl.stage,
+                                    ColonizationStage::Operational
+                                        | ColonizationStage::Colony { .. }
+                                )
+                                && pl.population > 0
+                        })
+                    });
+                let has_enemy_fleet = any_civilized_ships_in_system(world, &cur);
+                if has_prey_planet || has_enemy_fleet {
+                    return Some(cur);
+                }
+                if fallback_owned.is_none()
+                    && not_swarm_occupied
+                    && sys
+                        .owner_polity
+                        .as_deref()
+                        .is_some_and(|o| o != VOID_SWARM_POLITY_ID)
+                {
+                    fallback_owned = Some(cur.clone());
+                }
+            }
+        }
+        if let Some(sys) = world.galaxy.systems.get(&cur) {
+            let mut nbrs = sys.neighbors.clone();
+            nbrs.sort();
+            for nb in nbrs {
+                if visited.insert(nb.clone()) {
+                    queue.push_back(nb);
+                }
+            }
+        }
+    }
+
+    fallback_owned
+}
+
+/// Dispatch idle `"void_swarm"` brood fleets toward adjacent/nearest civilized systems.
+fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
+    let active_battle_sys: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
+
+    let fleet_snapshots: Vec<(String, String)> = world
+        .polities
+        .get(VOID_SWARM_POLITY_ID)
+        .map(|sw| {
+            sw.fleets
+                .values()
+                .filter(|f| {
+                    f.route.is_empty()
+                        && f.travel_days_left == 0
+                        && !f.ship_ids.is_empty()
+                        && !active_battle_sys.contains(&f.system_id)
+                })
+                .map(|f| (f.id.clone(), f.system_id.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Count stationary swarm fleets per system so 1 feeder fleet can finish sieging/harvesting
+    // an active planet while extra replicated brood fleets immediately push outward!
+    let mut stationary_per_sys: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, sid) in &fleet_snapshots {
+        *stationary_per_sys.entry(sid.clone()).or_insert(0) += 1;
+    }
+
+    for (fid, cur_sys) in fleet_snapshots {
+        let Some(sys) = world.galaxy.systems.get(&cur_sys) else {
+            continue;
+        };
+        // If sieging a human starbase not yet occupied, stay until starbase falls to 0 HP!
+        let needs_siege = sys
+            .owner_polity
+            .as_deref()
+            .is_some_and(|o| o != VOID_SWARM_POLITY_ID)
+            && sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID);
+        if needs_siege {
+            continue;
+        }
+
+        // If feeding on a populated planet with >= 150 pop remaining, keep 1 feeder fleet in orbit
+        // while any additional brood fleets in the same system march outward!
+        let rich_biomass_here = sys.planet_ids.iter().any(|pl_id| {
+            world.galaxy.planets.get(pl_id).is_some_and(|pl| {
+                let Some(ref own) = pl.owner_polity else {
+                    return false;
+                };
+                if own == VOID_SWARM_POLITY_ID {
+                    return false;
+                }
+                world
+                    .polities
+                    .get(own)
+                    .and_then(|p| p.pop_pools.get(pl_id))
+                    .is_some_and(|pool| pool.civilian_persons >= 150 * PERSONS_PER_POP)
+            })
+        });
+        let count_here = stationary_per_sys.get(&cur_sys).copied().unwrap_or(1);
+        if rich_biomass_here && count_here <= 1 {
+            continue;
+        }
+        if rich_biomass_here {
+            if let Some(c) = stationary_per_sys.get_mut(&cur_sys) {
+                *c = c.saturating_sub(1);
+            }
+        }
+
+        if let Some(dest) = find_nearest_swarm_target_system(world, &cur_sys) {
+            let _ = military::move_fleet(world, VOID_SWARM_POLITY_ID, &fid, &dest);
+        }
+    }
+}
+
+/// Spawn fresh homogeneous brood fleets at active `hive_system_ids` whenever harvested
+/// `hive_biomass_units >= BROOD_WAVE_BIOMASS_COST`.
+fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    if world.governance.void_swarm.stage != VoidSwarmStage::BroodInvasion {
+        return Ok(notes);
+    }
+    if world.governance.void_swarm.hive_biomass_units < BROOD_WAVE_BIOMASS_COST {
+        return Ok(notes);
+    }
+
+    let hive_list: Vec<SystemId> = world
+        .governance
+        .void_swarm
+        .hive_system_ids
+        .iter()
+        .cloned()
+        .collect();
+    if hive_list.is_empty() {
+        return Ok(notes);
+    }
+
+    let active_ships = count_total_active_swarm_ships(world);
+    if active_ships >= MAX_ACTIVE_SWARM_SHIPS {
+        return Ok(notes);
+    }
+
+    let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().max(2));
+    // Spawn up to 2 replicated brood waves per check in deterministic round-robin across hive nodes
+    let mut spawned = 0usize;
+    while world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST
+        && count_total_active_swarm_ships(world) < MAX_ACTIVE_SWARM_SHIPS
+        && spawned < 2
+    {
+        let idx = (world.governance.void_swarm.brood_waves_spawned as usize) % hive_list.len();
+        let spawn_sys = &hive_list[idx];
+        // Do not spawn directly inside a system where civilized fleets have already wiped out swarm presence
+        if any_civilized_ships_in_system(world, spawn_sys)
+            && count_active_swarm_ships_in_system(world, spawn_sys) == 0
+        {
+            break;
+        }
+        world.governance.void_swarm.hive_biomass_units -= BROOD_WAVE_BIOMASS_COST;
+        spawn_homogeneous_brood_fleet(world, spawn_sys, scale_bp)?;
+        spawned += 1;
+        let sname = world
+            .galaxy
+            .systems
+            .get(spawn_sys)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| spawn_sys.clone());
+        notes.push(format!(
+            "【母巢生物质增殖】噬星母巢在 {sname}({spawn_sys}) 消耗生物质孵化出「噬星第 {} 虫巢战群」！",
+            world.governance.void_swarm.brood_waves_spawned
+        ));
+    }
+
+    Ok(notes)
+}
+
+/// Check if all `"void_swarm"` fleets have been destroyed AND all hive nodes purged (or biomass exhausted).
+fn check_and_transition_swarm_purged(world: &mut WorldV2) -> Vec<String> {
+    if world.governance.void_swarm.stage != VoidSwarmStage::BroodInvasion {
+        return Vec::new();
+    }
+    let active_ships = count_total_active_swarm_ships(world);
+    if active_ships > 0 {
+        return Vec::new();
+    }
+    let hives_left = !world.governance.void_swarm.hive_system_ids.is_empty();
+    let can_still_spawn =
+        hives_left && world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST;
+    if can_still_spawn {
+        return Vec::new();
+    }
+
+    // All swarm bio-ships destroyed and hives purged / biomass exhausted -> Purged!
+    world.governance.void_swarm.stage = VoidSwarmStage::Purged;
+    world.governance.void_swarm.hive_system_ids.clear();
+    world.governance.void_swarm.hive_biomass_units = 0;
+
+    for sys in world.galaxy.systems.values_mut() {
+        if sys.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+            sys.owner_polity = None;
+            sys.starbase_hp = 0;
+        }
+        if sys.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+            sys.occupied_by = None;
+        }
+    }
+
+    let other_pids: Vec<PolityId> = world
+        .polities
+        .keys()
+        .filter(|pid| pid.as_str() != VOID_SWARM_POLITY_ID)
+        .cloned()
+        .collect();
+    if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
+        sw.defeated = true;
+        sw.fleets.clear();
+        for pid in &other_pids {
+            sw.diplomacy.insert(pid.clone(), DiplomaticState::Peace);
+        }
+    }
+    for pid in &other_pids {
+        if let Some(p) = world.polities.get_mut(pid) {
+            p.diplomacy
+                .insert(VOID_SWARM_POLITY_ID.to_string(), DiplomaticState::Peace);
+        }
+    }
+
+    vec![format!(
+        "【深空噬星虫潮全面肃清】全星区联军彻底歼灭「{VOID_SWARM_NAME_ZH}」全部生物战群并焚毁所有外环母巢（累计击杀生物战舰 {} 艘）！银河重归诸文明均势时代！",
+        world.governance.void_swarm.brood_ships_destroyed_by_civs
+    )]
+}
+
+/// Daily pure-Rust Void Bio-Swarm tick (0 Lua calls, 0 credit flows, 0 human `OriginCohort` drift).
+pub fn step_void_swarm_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    if !world.governance.void_swarm.enabled {
+        return Ok(Vec::new());
+    }
+    let mut notes = Vec::new();
+    let now_day = world.clock.day;
+    let trigger_month = world.governance.void_swarm.trigger_month;
+    let tremor_month = trigger_month.saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
+    let tremor_day = (tremor_month as u64) * DAYS_PER_MONTH_V2;
+    let breach_day = (trigger_month as u64) * DAYS_PER_MONTH_V2;
+
+    if world.governance.void_swarm.stage == VoidSwarmStage::Dormant {
+        if now_day >= breach_day {
+            notes.extend(trigger_brood_invasion(world)?);
+        } else if now_day >= tremor_day {
+            notes.extend(trigger_subspace_tremors(world));
+        }
+    } else if world.governance.void_swarm.stage == VoidSwarmStage::SubspaceTremors
+        && now_day >= breach_day
+    {
+        notes.extend(trigger_brood_invasion(world)?);
+    }
+
+    if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
+        let primary_hive = world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .iter()
+            .next()
+            .cloned()
+            .or_else(|| world.governance.void_swarm.tremor_system_ids.first().cloned())
+            .unwrap_or_default();
+        ensure_void_swarm_polity_and_war_state(world, &primary_hive);
+
+        notes.extend(harvest_infested_planets_day(world)?);
+        notes.extend(try_replicate_brood_waves_from_biomass(world)?);
+        dispatch_idle_brood_fleets_day(world);
+        notes.extend(check_and_transition_swarm_purged(world));
+
+        let cur_power = current_void_swarm_fleet_power(world);
+        if cur_power > world.governance.void_swarm.peak_swarm_power {
+            world.governance.void_swarm.peak_swarm_power = cur_power;
+        }
+    }
+
+    Ok(notes)
+}
+
+/// Monthly Void Bio-Swarm macro settlement: passive deep-space spore trickle into active hives,
+/// wave replication check, and purge verification.
+pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    if !world.governance.void_swarm.enabled {
+        return Ok(Vec::new());
+    }
+    let mut notes = Vec::new();
+    let now_month = world.clock.month_index();
+    let trigger_month = world.governance.void_swarm.trigger_month;
+    let tremor_month = trigger_month.saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
+
+    if world.governance.void_swarm.stage == VoidSwarmStage::Dormant {
+        if now_month >= trigger_month {
+            notes.extend(trigger_brood_invasion(world)?);
+        } else if now_month >= tremor_month {
+            notes.extend(trigger_subspace_tremors(world));
+        }
+    } else if world.governance.void_swarm.stage == VoidSwarmStage::SubspaceTremors
+        && now_month >= trigger_month
+    {
+        notes.extend(trigger_brood_invasion(world)?);
+    }
+
+    if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
+        // Only active hives with surviving swarm organisms draw modest organic spore metabolism (+120/hive/month);
+        // once civilized fleets blockade & destroy hive fleets, passive accumulation ceases so the swarm is 100% defeatable.
+        let active_guarded_hives = world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .iter()
+            .filter(|sid| count_active_swarm_ships_in_system(world, sid) > 0)
+            .count() as i64;
+        if active_guarded_hives > 0 {
+            world.governance.void_swarm.hive_biomass_units = world
+                .governance
+                .void_swarm
+                .hive_biomass_units
+                .saturating_add(active_guarded_hives * 120);
+        }
+        notes.extend(try_replicate_brood_waves_from_biomass(world)?);
+        dispatch_idle_brood_fleets_day(world);
+        notes.extend(check_and_transition_swarm_purged(world));
+    }
+
+    Ok(notes)
+}
+
+/// Shortest hyperlane hop distance from any star system owned by `polity_id` (or its capital)
+/// to any active Void Swarm fleet or hive node.
+fn min_hops_from_polity_to_swarm(world: &WorldV2, polity_id: &str) -> u32 {
+    let mut swarm_sources: BTreeSet<String> = world
+        .governance
+        .void_swarm
+        .hive_system_ids
+        .iter()
+        .cloned()
+        .collect();
+    if let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) {
+        for f in sw.fleets.values() {
+            if !f.ship_ids.is_empty() {
+                swarm_sources.insert(f.system_id.clone());
+            }
+        }
+    }
+    if swarm_sources.is_empty() {
+        for sid in &world.governance.void_swarm.tremor_system_ids {
+            swarm_sources.insert(sid.clone());
+        }
+    }
+    if swarm_sources.is_empty() {
+        return 99;
+    }
+
+    let mut target_systems: BTreeSet<&str> = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| s.owner_polity.as_deref() == Some(polity_id))
+        .map(|s| s.id.as_str())
+        .collect();
+    if let Some(pol) = world.polities.get(polity_id) {
+        target_systems.insert(pol.capital_system_id.as_str());
+    }
+    if target_systems.is_empty() {
+        return 99;
+    }
+
+    let mut dist: BTreeMap<String, u32> = BTreeMap::new();
+    let mut q: VecDeque<String> = VecDeque::new();
+    for src in swarm_sources {
+        if target_systems.contains(src.as_str()) {
+            return 0;
+        }
+        dist.insert(src.clone(), 0);
+        q.push_back(src);
+    }
+    while let Some(cur) = q.pop_front() {
+        let d = dist[&cur];
+        if let Some(sys) = world.galaxy.systems.get(&cur) {
+            for nb in &sys.neighbors {
+                if !dist.contains_key(nb) {
+                    let nd = d + 1;
+                    if target_systems.contains(nb.as_str()) {
+                        return nd;
+                    }
+                    dist.insert(nb.clone(), nd);
+                    q.push_back(nb.clone());
+                }
+            }
+        }
+    }
+    99
+}
+
+/// Authoritative pure-integer Void Bio-Swarm existential threat level (`0..=10_000 bp`) for `polity_id`:
+/// - `0` when `Dormant` / `Purged` / disabled
+/// - `1_500` during `SubspaceTremors` (pre-breach warning)
+/// - `2_500..=10_000` during `BroodInvasion`, scaled by Swarm-to-civilized power ratio & hop proximity.
+pub fn void_swarm_threat_bp_for_polity(world: &WorldV2, polity_id: &str) -> u32 {
+    let book = &world.governance.void_swarm;
+    if !book.enabled || polity_id == VOID_SWARM_POLITY_ID {
+        return 0;
+    }
+    match book.stage {
+        VoidSwarmStage::Dormant | VoidSwarmStage::Purged => 0,
+        VoidSwarmStage::SubspaceTremors => 1_500,
+        VoidSwarmStage::BroodInvasion => {
+            let swarm_power = current_void_swarm_fleet_power(world) as i128;
+            let civ_power = (current_civilized_galaxy_fleet_power(world) as i128).max(1);
+            let power_ratio_bp = ((swarm_power * 6_500) / civ_power).clamp(500, 6_000);
+            let hops = min_hops_from_polity_to_swarm(world, polity_id);
+            let prox_bp: i128 = match hops {
+                0 | 1 => 3_500,
+                2 => 2_500,
+                3 => 1_700,
+                4 | 5 => 1_000,
+                _ => 400,
+            };
+            let hive_pressure_bp: i128 =
+                ((book.hive_system_ids.len() as i128) * 300).min(1_500);
+            (2_500 + power_ratio_bp + prox_bp + hive_pressure_bp - 900).clamp(2_500, 10_000) as u32
+        }
+    }
+}
+
+// ============================= SeatView Projection =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ViewSwarmSystemNode {
+    pub system_id: String,
+    pub system_name: String,
+    pub is_tremor_origin: bool,
+    pub is_active_hive: bool,
+    pub stationed_brood_fleets: u32,
+    pub stationed_brood_ships: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ViewVoidSwarmCrisis {
+    pub enabled: bool,
+    pub stage: String,
+    pub stage_label_zh: String,
+    pub trigger_month: u32,
+    pub tremor_start_month: u32,
+    pub months_until_breach: u32,
+    pub intensity_bp: u32,
+    pub viewer_threat_bp: u32,
+    pub viewer_nearest_hops: u32,
+    pub nodes: Vec<ViewSwarmSystemNode>,
+    pub hive_system_ids: Vec<String>,
+    pub hive_biomass_units: i64,
+    pub next_wave_biomass_threshold: i64,
+    pub next_wave_progress_pct: u32,
+    pub brood_waves_spawned: u32,
+    pub active_brood_fleets: u32,
+    pub active_brood_ships: u32,
+    pub ripper_count: u32,
+    pub acid_spitter_count: u32,
+    pub leviathan_count: u32,
+    pub current_swarm_power: i64,
+    pub civilized_galaxy_power: i64,
+    pub peak_swarm_power: i64,
+    pub planets_devoured: u32,
+    pub brood_ships_destroyed_by_civs: u32,
+    pub advisory_zh: String,
+}
+
+pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmCrisis {
+    let book = &world.governance.void_swarm;
+    let viewer_polity_id = match seat {
+        Seat::Lord { polity_id } => polity_id.as_str(),
+        Seat::Corp { corp_id } => world
+            .corps
+            .get(corp_id)
+            .map(|c| c.host_polity_id.as_str())
+            .unwrap_or(world.player_polity_id.as_str()),
+        Seat::System => world.player_polity_id.as_str(),
+    };
+
+    let now_month = world.clock.month_index();
+    let tremor_start_month = book
+        .trigger_month
+        .saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
+    let months_until_breach = if matches!(
+        book.stage,
+        VoidSwarmStage::Dormant | VoidSwarmStage::SubspaceTremors
+    ) {
+        book.trigger_month.saturating_sub(now_month)
+    } else {
+        0
+    };
+
+    let mut ripper_count = 0u32;
+    let mut acid_spitter_count = 0u32;
+    let mut leviathan_count = 0u32;
+    for s in world.assets.ships.values() {
+        if s.hp_milli > 0 && is_void_swarm_owner(&s.owner) {
+            match s.blueprint_id.as_str() {
+                BIO_CASTE_RIPPER_BP_ID => ripper_count += 1,
+                BIO_CASTE_ACID_SPITTER_BP_ID => acid_spitter_count += 1,
+                BIO_CASTE_LEVIATHAN_BP_ID => leviathan_count += 1,
+                _ => match s.specs.hull_class {
+                    HullClass::Corvette | HullClass::Destroyer => ripper_count += 1,
+                    HullClass::Cruiser => acid_spitter_count += 1,
+                    _ => leviathan_count += 1,
+                },
+            }
+        }
+    }
+    let active_brood_ships = ripper_count + acid_spitter_count + leviathan_count;
+    let active_brood_fleets = world
+        .polities
+        .get(VOID_SWARM_POLITY_ID)
+        .map(|sw| sw.fleets.values().filter(|f| !f.ship_ids.is_empty()).count() as u32)
+        .unwrap_or(0);
+
+    let mut node_ids: BTreeSet<String> = book.tremor_system_ids.iter().cloned().collect();
+    for hid in &book.hive_system_ids {
+        node_ids.insert(hid.clone());
+    }
+    if let Some(sw) = world.polities.get(VOID_SWARM_POLITY_ID) {
+        for f in sw.fleets.values() {
+            if !f.ship_ids.is_empty() {
+                node_ids.insert(f.system_id.clone());
+            }
+        }
+    }
+
+    let nodes: Vec<ViewSwarmSystemNode> = node_ids
+        .into_iter()
+        .map(|sid| {
+            let sname = world
+                .galaxy
+                .systems
+                .get(&sid)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| sid.clone());
+            let (flts, shps) = world
+                .polities
+                .get(VOID_SWARM_POLITY_ID)
+                .map(|sw| {
+                    let mut fc = 0u32;
+                    let mut sc = 0u32;
+                    for f in sw.fleets.values() {
+                        if f.system_id == sid && !f.ship_ids.is_empty() {
+                            fc += 1;
+                            sc += f
+                                .ship_ids
+                                .iter()
+                                .filter(|id| {
+                                    world.assets.ships.get(*id).is_some_and(|s| s.hp_milli > 0)
+                                })
+                                .count() as u32;
+                        }
+                    }
+                    (fc, sc)
+                })
+                .unwrap_or((0, 0));
+            ViewSwarmSystemNode {
+                is_tremor_origin: book.tremor_system_ids.contains(&sid),
+                is_active_hive: book.hive_system_ids.contains(&sid),
+                system_id: sid,
+                system_name: sname,
+                stationed_brood_fleets: flts,
+                stationed_brood_ships: shps,
+            }
+        })
+        .collect();
+
+    let viewer_threat_bp = void_swarm_threat_bp_for_polity(world, viewer_polity_id);
+    let viewer_nearest_hops = if matches!(
+        book.stage,
+        VoidSwarmStage::SubspaceTremors | VoidSwarmStage::BroodInvasion
+    ) {
+        min_hops_from_polity_to_swarm(world, viewer_polity_id)
+    } else {
+        99
+    };
+
+    let next_wave_progress_pct = if book.hive_biomass_units <= 0 {
+        0
+    } else {
+        (((book.hive_biomass_units as i128) * 100) / (BROOD_WAVE_BIOMASS_COST as i128))
+            .clamp(0, 100) as u32
+    };
+
+    let current_swarm_power = current_void_swarm_fleet_power(world);
+    let civilized_galaxy_power = current_civilized_galaxy_fleet_power(world);
+
+    let advisory_zh = match book.stage {
+        VoidSwarmStage::Dormant => {
+            "深空外环引力背景平稳，暂无生物母巢亚空间震颤信号。".to_string()
+        }
+        VoidSwarmStage::SubspaceTremors => format!(
+            "外环边缘已锁定 {} 处生物引力震颤突破口（距破界仅剩 {} 个月）！建议立即与邻邦停战缔结通商条约，研发高热能齐射与双重近防阵列抗虫舰型。",
+            book.tremor_system_ids.len(),
+            months_until_breach
+        ),
+        VoidSwarmStage::BroodInvasion => format!(
+            "噬星母巢正在吞噬殖民星生物质增殖同构战群（活跃母巢 {} 处，生物质储备 {}/{}）！须集结多文明联军封锁咽喉星系并反攻焚毁全部母巢节点！",
+            book.hive_system_ids.len(),
+            book.hive_biomass_units,
+            BROOD_WAVE_BIOMASS_COST
+        ),
+        VoidSwarmStage::Purged => format!(
+            "深空噬星母巢已被全星区联军彻底焚毁肃清（累计歼灭虫群生物舰 {} 艘）。共同外部威胁解除，列强重回多极均势竞争。",
+            book.brood_ships_destroyed_by_civs
+        ),
+    };
+
+    ViewVoidSwarmCrisis {
+        enabled: book.enabled,
+        stage: book.stage.as_str().to_string(),
+        stage_label_zh: book.stage.label_zh().to_string(),
+        trigger_month: book.trigger_month,
+        tremor_start_month,
+        months_until_breach,
+        intensity_bp: book.intensity_bp,
+        viewer_threat_bp,
+        viewer_nearest_hops,
+        nodes,
+        hive_system_ids: book.hive_system_ids.iter().cloned().collect(),
+        hive_biomass_units: book.hive_biomass_units,
+        next_wave_biomass_threshold: BROOD_WAVE_BIOMASS_COST,
+        next_wave_progress_pct,
+        brood_waves_spawned: book.brood_waves_spawned,
+        active_brood_fleets,
+        active_brood_ships,
+        ripper_count,
+        acid_spitter_count,
+        leviathan_count,
+        current_swarm_power,
+        civilized_galaxy_power,
+        peak_swarm_power: book.peak_swarm_power,
+        planets_devoured: book.planets_devoured,
+        brood_ships_destroyed_by_civs: book.brood_ships_destroyed_by_civs,
+        advisory_zh,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::ai::V2AiWeights;
+    use crate::v2::boarding_combat::launch_marine_boarding_assault;
+    use crate::v2::contracts::{award_rfq, publish_rfq, submit_rfq_quote};
+    use crate::v2::engine::{new_world_v2, step_day_v2};
+    use crate::v2::military::set_diplomacy;
+    use crate::v2::projection::{diff_seat_views, project_seat_view};
+    use crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved;
+    use crate::v2::types::{AccountId, GalaxySpec, RfqSpec, V2RulesConfig};
+
+    fn make_7civ_world(seed: &str) -> WorldV2 {
+        let spec = GalaxySpec {
+            map_seed: seed.to_string(),
+            system_count: 96,
+            empire_count: 7,
+            use_static_test_map: false,
+        };
+        new_world_v2(
+            format!("room_{seed}"),
+            &spec,
+            "星穹神圣帝国".into(),
+            "星港特许重工集团".into(),
+            true,
+            true,
+            V2RulesConfig::default(),
+        )
+        .expect("7-empire new_world_v2 must succeed")
+    }
+
+    #[test]
+    fn seven_empire_new_world_spawns_symmetric_seven_megacorps_zero_sfc_and_cohort_drift() {
+        let mut world = make_7civ_world("p5a_7civ_symmetric_seed");
+        assert_eq!(world.polities.len(), 7);
+        assert_eq!(world.corps.len(), 7);
+        assert_eq!(world.player_polity_id, "empire_0");
+        assert_eq!(world.player_corp_id, "corp_0");
+
+        let mut seen_names = BTreeSet::new();
+        for idx in 0..7 {
+            let pid = format!("empire_{idx}");
+            let cid = format!("corp_{idx}");
+            assert_eq!(
+                world.host_corp_id_for_polity(&pid),
+                Some(cid.clone()),
+                "polity {pid} must resolve to sovereign MegaCorp {cid}"
+            );
+            let corp = world.corps.get(&cid).expect("corp must exist");
+            assert_eq!(corp.host_polity_id, pid);
+            assert_eq!(corp.hq_system_id, world.polities[&pid].capital_system_id);
+            assert!(
+                seen_names.insert(corp.name.clone()),
+                "each of the 7 MegaCorps must have a distinct lore name"
+            );
+            assert_eq!(
+                world.ledger.balance(&AccountId::Corp(cid.clone())),
+                Milli::from_int(6_500),
+                "{cid} must be funded with 6,500 Cr at genesis before ledger.seal()"
+            );
+            assert_eq!(corp.workshops.len(), 7);
+            assert_eq!(corp.assembly_yards.len(), 3);
+            assert!(
+                world
+                    .contracts
+                    .patent_ecosystem
+                    .corp_rd_plans
+                    .contains_key(&cid),
+                "PatentEcosystemBook must register R&D plan for {cid}"
+            );
+            if idx == 0 {
+                assert!(corp.blueprints.contains_key("bp_corvette_mk1"));
+            } else {
+                let expected_bp = format!("bp_c{idx}_corvette_mk1");
+                assert!(
+                    corp.blueprints.contains_key(&expected_bp),
+                    "rival {cid} must own starter blueprint {expected_bp}"
+                );
+            }
+        }
+
+        // Advance 60 days (2 monthly macro settlements across all 7 polities & 7 MegaCorps)
+        // and verify 0 mCr post-genesis External flow + 0 natural-person cohort drift!
+        let weights = V2AiWeights::default();
+        for _ in 0..60 {
+            step_day_v2(&mut world, &weights).expect("step_day_v2 must succeed");
+            world
+                .ledger
+                .verify_invariants()
+                .expect("SFC invariants must hold with 0 mCr External drift");
+            verify_all_ship_cohorts_conserved(&world)
+                .expect("human ship_cohorts and PlanetPopPool must have 0 person drift");
+        }
+    }
+
+    #[test]
+    fn rival_corp_2_quotes_and_wins_domestic_empire_2_rfq_and_cross_border_trade_pact_rfq() {
+        let mut world = make_7civ_world("p5a_multicorp_rfq_seed");
+        world.ledger.seal();
+
+        // 1. Domestic RFQ: empire_2 publishes RFQ -> corp_2 quotes & wins -> payment goes to corp_2!
+        let d0 = world.clock.day;
+        let rfq_dom = publish_rfq(
+            &mut world,
+            "empire_2",
+            "青穹联邦护航舰采购".into(),
+            RfqSpec {
+                hull_class: HullClass::Corvette,
+                quantity: 2,
+                min_armor_milli: 10_000,
+                min_firepower_milli: 10_000,
+                min_delta_v_milli: 2_000,
+                max_crew_nominal: 120,
+                deadline_day: d0 + 120,
+                price_cap_per_ship: Milli::from_int(1_400),
+            },
+        )
+        .expect("empire_2 publish_rfq");
+
+        // Foreign corp_3 WITHOUT TradePact must be rejected from bidding on empire_2's RFQ
+        let illegal_foreign = submit_rfq_quote(
+            &mut world,
+            "corp_3",
+            &rfq_dom,
+            "bp_c3_corvette_mk1",
+            Milli::from_int(900),
+        );
+        assert!(
+            illegal_foreign.is_err(),
+            "foreign corp without TradePact must not quote on rival RFQ"
+        );
+
+        let corp0_before = world.ledger.balance(&AccountId::Corp("corp_0".into()));
+        let corp2_before = world.ledger.balance(&AccountId::Corp("corp_2".into()));
+
+        submit_rfq_quote(
+            &mut world,
+            "corp_2",
+            &rfq_dom,
+            "bp_c2_corvette_mk1",
+            Milli::from_int(920),
+        )
+        .expect("host corp_2 quote must succeed");
+        assert_eq!(
+            world.contracts.tenders[&rfq_dom].corp_quote_seller_id.as_deref(),
+            Some("corp_2")
+        );
+
+        award_rfq(&mut world, "empire_2", &rfq_dom, true).expect("empire_2 award to corp_2");
+        assert_eq!(world.contracts.procurements[&rfq_dom].seller_id, "corp_2");
+        assert_eq!(
+            world.ledger.balance(&AccountId::Corp("corp_2".into())) - corp2_before,
+            Milli::from_int(1_840),
+            "corp_2 must receive exact 2 * 920 Cr contract payment"
+        );
+        assert_eq!(
+            world.ledger.balance(&AccountId::Corp("corp_0".into())),
+            corp0_before,
+            "player corp_0 balance must remain untouched"
+        );
+        world.ledger.verify_invariants().unwrap();
+
+        // 2. Cross-border TradePact RFQ: establish mutual first contact, sign TradePact -> corp_2 wins empire_3 RFQ!
+        let cap2 = world.polities["empire_2"].capital_system_id.clone();
+        let cap3 = world.polities["empire_3"].capital_system_id.clone();
+        world
+            .galaxy
+            .systems
+            .get_mut(&cap3)
+            .unwrap()
+            .surveyed_by
+            .insert("empire_2".into());
+        world
+            .galaxy
+            .systems
+            .get_mut(&cap2)
+            .unwrap()
+            .surveyed_by
+            .insert("empire_3".into());
+        set_diplomacy(&mut world, "empire_2", "empire_3", "trade_pact").unwrap();
+        let d1 = world.clock.day;
+        let rfq_intl = publish_rfq(
+            &mut world,
+            "empire_3",
+            "绿焰汗国跨国巡洋舰招标".into(),
+            RfqSpec {
+                hull_class: HullClass::Cruiser,
+                quantity: 1,
+                min_armor_milli: 20_000,
+                min_firepower_milli: 20_000,
+                min_delta_v_milli: 2_000,
+                max_crew_nominal: 300,
+                deadline_day: d1 + 180,
+                price_cap_per_ship: Milli::from_int(3_800),
+            },
+        )
+        .unwrap();
+
+        // Host corp_3 quotes 3,100 Cr first, then TradePact partner corp_2 undercuts at 2,850 Cr!
+        submit_rfq_quote(
+            &mut world,
+            "corp_3",
+            &rfq_intl,
+            "bp_c3_cruiser_mk1",
+            Milli::from_int(3_100),
+        )
+        .unwrap();
+        submit_rfq_quote(
+            &mut world,
+            "corp_2",
+            &rfq_intl,
+            "bp_c2_cruiser_mk1",
+            Milli::from_int(2_850),
+        )
+        .expect("TradePact partner corp_2 competitive undercut must succeed");
+        assert_eq!(
+            world.contracts.tenders[&rfq_intl].corp_quote_seller_id.as_deref(),
+            Some("corp_2")
+        );
+
+        let corp2_mid = world.ledger.balance(&AccountId::Corp("corp_2".into()));
+        award_rfq(&mut world, "empire_3", &rfq_intl, true).expect("empire_3 award to corp_2");
+        assert_eq!(world.contracts.procurements[&rfq_intl].seller_id, "corp_2");
+        assert_eq!(
+            world.ledger.balance(&AccountId::Corp("corp_2".into())) - corp2_mid,
+            Milli::from_int(2_850)
+        );
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn subspace_tremors_to_brood_invasion_spawns_homogeneous_bio_brood_fleets_at_outer_rim() {
+        let mut world = make_7civ_world("p5a_tremor_to_breach_seed");
+        // Trigger breach at Month 19 -> SubspaceTremors starts 18 months earlier at Month 1 (Day 30)!
+        configure_void_swarm_crisis(&mut world, true, 19, 10_000);
+        assert_eq!(world.governance.void_swarm.stage, VoidSwarmStage::Dormant);
+        assert_eq!(void_swarm_threat_bp_for_polity(&world, "empire_0"), 0);
+
+        // Advance to Day 30 (Month 1): Dormant -> SubspaceTremors (540 days before Month 19 breach!)
+        world.clock.day = 30;
+        let tremor_notes = step_void_swarm_day(&mut world).unwrap();
+        assert!(!tremor_notes.is_empty());
+        assert_eq!(
+            world.governance.void_swarm.stage,
+            VoidSwarmStage::SubspaceTremors
+        );
+        let breach_count = world.governance.void_swarm.tremor_system_ids.len();
+        assert!(
+            (1..=3).contains(&breach_count),
+            "must select 1..=3 outer-rim tremor systems, got {breach_count}"
+        );
+        assert_eq!(void_swarm_threat_bp_for_polity(&world, "empire_0"), 1_500);
+        for sid in &world.governance.void_swarm.tremor_system_ids {
+            assert!(
+                world.galaxy.systems[sid].surveyed_by.contains("empire_0"),
+                "subspace gravitational pulse must reveal outer-rim coordinate {sid} on sensors"
+            );
+        }
+
+        // Advance 540 days to Day 570 (Month 19): SubspaceTremors -> BroodInvasion!
+        world.clock.day = 19 * DAYS_PER_MONTH_V2;
+        let breach_notes = step_void_swarm_day(&mut world).unwrap();
+        assert!(!breach_notes.is_empty());
+        assert_eq!(
+            world.governance.void_swarm.stage,
+            VoidSwarmStage::BroodInvasion
+        );
+        assert_eq!(
+            world.governance.void_swarm.brood_waves_spawned,
+            breach_count as u32
+        );
+
+        let swarm_pol = world
+            .polities
+            .get(VOID_SWARM_POLITY_ID)
+            .expect("void_swarm polity must exist");
+        assert_eq!(swarm_pol.name, "噬星母巢虫群");
+        assert!(swarm_pol.pop_pools.is_empty());
+        assert_eq!(swarm_pol.fleets.len(), breach_count);
+
+        // Permanent war with all 7 living civilizations, and diplomatic peace offers rejected!
+        for idx in 0..7 {
+            let pid = format!("empire_{idx}");
+            assert!(matches!(
+                world.polities[&pid].diplomacy.get(VOID_SWARM_POLITY_ID),
+                Some(DiplomaticState::War { .. })
+            ));
+            let threat = void_swarm_threat_bp_for_polity(&world, &pid);
+            assert!(
+                (2_500..=10_000).contains(&threat),
+                "BroodInvasion threat must be in 2500..=10000 bp, got {threat}"
+            );
+        }
+        assert!(set_diplomacy(&mut world, "empire_0", VOID_SWARM_POLITY_ID, "offer_peace").is_err());
+
+        // Verify every brood fleet is homogeneous with exact bio-caste organism brackets & 0 human crew!
+        for flt in world.polities[VOID_SWARM_POLITY_ID].fleets.values() {
+            assert!(flt.name.starts_with("噬星第 ") && flt.name.ends_with(" 虫巢战群"));
+            let mut rippers = Vec::new();
+            let mut spitters = Vec::new();
+            let mut leviathans = Vec::new();
+            for sid in &flt.ship_ids {
+                let sh = &world.assets.ships[sid];
+                assert_eq!(sh.crew_assigned, 0);
+                assert_eq!(sh.specs.crew_nominal, 0);
+                assert_eq!(sh.specs.crew_min, 0);
+                assert!(!world.assets.ship_cohorts.contains_key(sid));
+                match sh.blueprint_id.as_str() {
+                    BIO_CASTE_RIPPER_BP_ID => rippers.push(sh.specs.clone()),
+                    BIO_CASTE_ACID_SPITTER_BP_ID => spitters.push(sh.specs.clone()),
+                    BIO_CASTE_LEVIATHAN_BP_ID => leviathans.push(sh.specs.clone()),
+                    other => panic!("unexpected swarm bio-caste blueprint: {other}"),
+                }
+            }
+            assert!((12..=18).contains(&rippers.len()));
+            assert!((4..=8).contains(&spitters.len()));
+            assert!((1..=2).contains(&leviathans.len()));
+            assert!(rippers.windows(2).all(|w| w[0] == w[1]), "all rippers in brood wave must have identical specs");
+            assert!(spitters.windows(2).all(|w| w[0] == w[1]), "all spitters in brood wave must have identical specs");
+            assert!(leviathans.windows(2).all(|w| w[0] == w[1]), "all leviathans in brood wave must have identical specs");
+        }
+
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn planet_infestation_harvests_stocks_and_devours_civilians_replicating_broods_with_zero_drift() {
+        let mut world = make_7civ_world("p5a_biomass_harvest_seed");
+        // Set up an infested frontier planet belonging to empire_1 while empire_1's capital sailors
+        // remain embarked in space so `OriginCohort` conservation is tested under live infestation!
+        let target_sys = world.polities["empire_1"].capital_system_id.clone();
+        let target_pl = world.polities["empire_1"].capital_planet_id.clone();
+
+        // Move empire_1's royal fleet to a distant peaceful system so empire_1's sailors stay alive
+        // in space without 1-hop battle casualties while the brood infests `target_sys`!
+        let far_sys = world.polities["empire_5"].capital_system_id.clone();
+        let emp1_fids: Vec<String> = world.polities["empire_1"].fleets.keys().cloned().collect();
+        for fid in emp1_fids {
+            let sids = world.polities["empire_1"].fleets[&fid].ship_ids.clone();
+            world
+                .polities
+                .get_mut("empire_1")
+                .unwrap()
+                .fleets
+                .get_mut(&fid)
+                .unwrap()
+                .system_id = far_sys.clone();
+            for sid in sids {
+                world.assets.ships.get_mut(&sid).unwrap().location =
+                    LocationId::System(far_sys.clone());
+            }
+        }
+
+        // Force breach at `target_sys` on Day 0 with biomass just below 1-wave replication threshold
+        configure_void_swarm_crisis(&mut world, true, 0, 10_000);
+        world.governance.void_swarm.tremor_system_ids = vec![target_sys.clone()];
+        step_void_swarm_day(&mut world).unwrap();
+        assert_eq!(
+            world.governance.void_swarm.stage,
+            VoidSwarmStage::BroodInvasion
+        );
+        world.governance.void_swarm.hive_biomass_units = BROOD_WAVE_BIOMASS_COST - 220;
+
+        let waves_before = world.governance.void_swarm.brood_waves_spawned;
+        let pop_before = world.galaxy.planets[&target_pl].population;
+        let civ_before = world.polities["empire_1"].pop_pools[&target_pl].civilian_persons;
+        let total_persons_before =
+            world.polities["empire_1"].pop_pools[&target_pl].total_persons();
+        let assigned_before =
+            world.polities["empire_1"].pop_pools[&target_pl].assigned_ship_persons;
+        assert!(
+            assigned_before > 0,
+            "empire_1 must have active embarked sailors in space"
+        );
+
+        let food_before = world.assets.stock(
+            &OwnerId::Market("empire_1".into()),
+            &LocationId::System(target_sys.clone()),
+            &ItemKey::resource("food"),
+            None,
+        );
+        let min_before = world.assets.stock(
+            &OwnerId::Market("empire_1".into()),
+            &LocationId::System(target_sys.clone()),
+            &ItemKey::resource("minerals"),
+            None,
+        );
+
+        let weights = V2AiWeights::default();
+        for _ in 0..8 {
+            step_day_v2(&mut world, &weights).unwrap();
+            verify_all_ship_cohorts_conserved(&world)
+                .expect("zero human OriginCohort/PlanetPopPool drift during planet devouring");
+            world
+                .ledger
+                .verify_invariants()
+                .expect("zero mCr SFC drift during planet devouring");
+        }
+
+        let pop_after = world.galaxy.planets[&target_pl].population;
+        let civ_after = world.polities["empire_1"].pop_pools[&target_pl].civilian_persons;
+        let total_persons_after =
+            world.polities["empire_1"].pop_pools[&target_pl].total_persons();
+        let assigned_after =
+            world.polities["empire_1"].pop_pools[&target_pl].assigned_ship_persons;
+        let food_after = world.assets.stock(
+            &OwnerId::Market("empire_1".into()),
+            &LocationId::System(target_sys.clone()),
+            &ItemKey::resource("food"),
+            None,
+        );
+        let min_after = world.assets.stock(
+            &OwnerId::Market("empire_1".into()),
+            &LocationId::System(target_sys.clone()),
+            &ItemKey::resource("minerals"),
+            None,
+        );
+
+        assert!(
+            food_after < food_before && min_after < min_before,
+            "infesting swarm must harvest real planetary food & minerals stocks"
+        );
+        assert!(
+            pop_after < pop_before && civ_after < civ_before,
+            "infesting swarm must devour civilian population"
+        );
+        assert_eq!(
+            assigned_after, assigned_before,
+            "surface devouring must never touch embarked assigned_ship_persons"
+        );
+        assert_eq!(
+            (pop_before - pop_after) * PERSONS_PER_POP,
+            total_persons_before - total_persons_after,
+            "PlanetNode.population and PlanetPopPool.total_persons() must decrease in exact 1 pop = 10 persons lockstep!"
+        );
+        assert!(
+            world.governance.void_swarm.brood_waves_spawned > waves_before,
+            "harvested biomass must replicate fresh homogeneous brood fleet waves!"
+        );
+    }
+
+    #[test]
+    fn destroying_swarm_fleets_and_purging_hive_nodes_transitions_to_purged() {
+        let mut world = make_7civ_world("p5a_purge_victory_seed");
+        configure_void_swarm_crisis(&mut world, true, 0, 10_000);
+        step_void_swarm_day(&mut world).unwrap();
+        assert_eq!(
+            world.governance.void_swarm.stage,
+            VoidSwarmStage::BroodInvasion
+        );
+        assert!(!world.governance.void_swarm.hive_system_ids.is_empty());
+
+        // Simulate coalition fleets destroying all Void Swarm ships and moving into every hive system!
+        let swarm_ship_ids: Vec<String> = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| is_void_swarm_owner(&s.owner))
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(!swarm_ship_ids.is_empty());
+        for sid in &swarm_ship_ids {
+            world.assets.ships.remove(sid);
+        }
+        if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
+            for f in sw.fleets.values_mut() {
+                f.ship_ids.clear();
+            }
+        }
+        world.governance.void_swarm.brood_ships_destroyed_by_civs = swarm_ship_ids.len() as u32;
+
+        // Place civilized fleets at all hive_system_ids to purge the spore hives
+        let hive_sids: Vec<String> = world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .iter()
+            .cloned()
+            .collect();
+        for (idx, hsid) in hive_sids.iter().enumerate() {
+            let pid = format!("empire_{}", idx % 7);
+            let fid = world.polities[&pid].fleets.keys().next().unwrap().clone();
+            let ship_ids = world.polities[&pid].fleets[&fid].ship_ids.clone();
+            if let Some(f) = world
+                .polities
+                .get_mut(&pid)
+                .and_then(|p| p.fleets.get_mut(&fid))
+            {
+                f.system_id = hsid.clone();
+                f.route.clear();
+                f.travel_days_left = 0;
+            }
+            for sh_id in ship_ids {
+                if let Some(sh) = world.assets.ships.get_mut(&sh_id) {
+                    sh.location = LocationId::System(hsid.clone());
+                }
+            }
+        }
+
+        let weights = V2AiWeights::default();
+        step_day_v2(&mut world, &weights).unwrap();
+
+        assert_eq!(
+            world.governance.void_swarm.stage,
+            VoidSwarmStage::Purged,
+            "clearing all swarm ships and purging hive nodes must transition to Purged"
+        );
+        assert!(world.governance.void_swarm.hive_system_ids.is_empty());
+        assert_eq!(world.governance.void_swarm.hive_biomass_units, 0);
+        assert!(world.polities[VOID_SWARM_POLITY_ID].defeated);
+        for idx in 0..7 {
+            let pid = format!("empire_{idx}");
+            assert_eq!(void_swarm_threat_bp_for_polity(&world, &pid), 0);
+            assert_eq!(
+                world.polities[&pid].diplomacy.get(VOID_SWARM_POLITY_ID),
+                Some(&DiplomaticState::Peace),
+                "purging Void Swarm must end permanent crisis war state for {pid}"
+            );
+        }
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn seat_view_projection_diff_and_boarding_immunity_invariants() {
+        let mut world = make_7civ_world("p5a_projection_and_boarding_seed");
+        let lord_seat = Seat::Lord {
+            polity_id: "empire_0".into(),
+        };
+        let v_dormant = project_seat_view(&world, &lord_seat);
+        assert_eq!(v_dormant.void_swarm.stage, "dormant");
+        assert_eq!(v_dormant.void_swarm.viewer_threat_bp, 0);
+
+        let emp0_cap = world.polities["empire_0"].capital_system_id.clone();
+        let emp0_fid = world.polities["empire_0"]
+            .fleets
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        configure_void_swarm_crisis(&mut world, true, 0, 10_000);
+        world.governance.void_swarm.tremor_system_ids = vec![emp0_cap.clone()];
+        step_void_swarm_day(&mut world).unwrap();
+
+        let v_inv = project_seat_view(&world, &lord_seat);
+        let dirty = diff_seat_views(&v_dormant, &v_inv);
+        assert!(
+            dirty.contains(&"void_swarm".to_string()),
+            "diff_seat_views must flag void_swarm section change"
+        );
+        assert_eq!(v_inv.void_swarm.stage, "brood_invasion");
+        assert_eq!(v_inv.void_swarm.stage_label_zh, "噬星虫潮全面入侵");
+        assert!(v_inv.void_swarm.active_brood_ships >= 17);
+        assert!(v_inv.void_swarm.viewer_threat_bp >= 2_500);
+
+        // Attempt to launch a human marine boarding assault against an alien bio-organism -> MUST reject!
+        let swarm_ship_id = world
+            .assets
+            .ships
+            .values()
+            .find(|s| is_void_swarm_owner(&s.owner))
+            .unwrap()
+            .id
+            .clone();
+        world.assets.ships.get_mut(&swarm_ship_id).unwrap().hp_milli = 10_000;
+        let board_res = launch_marine_boarding_assault(
+            &mut world,
+            "empire_0",
+            &emp0_fid,
+            &swarm_ship_id,
+            true,
+        );
+        assert!(
+            board_res.is_err(),
+            "human marines must never board/capture alien bio-swarm organisms into human cohorts"
+        );
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+}
+

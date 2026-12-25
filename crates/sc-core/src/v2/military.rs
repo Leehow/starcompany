@@ -1266,6 +1266,13 @@ pub fn set_diplomacy(
     target: &str,
     action: &str,
 ) -> Result<String, CoreError> {
+    if polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+        || target == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+    {
+        return Err(CoreError::InvalidAction(
+            "深空噬星母巢无视一切人类外交与停战照会，唯有全面肃清母巢方可终结虫潮".into(),
+        ));
+    }
     if polity_id == target {
         return Err(CoreError::InvalidAction("不能对本国执行外交操作".into()));
     }
@@ -2650,6 +2657,27 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // 3. Daily Logistics Consumption (Energy, Food, Reliability Wear Alloys)
     // -------------------------------------------------------------------------
     for pid in &polity_ids {
+        // --- [p5a-swarm-multicorp] Bio-swarm organisms sustain organically without Credit market draws ---
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            let swarm_sids: Vec<String> = world
+                .polities
+                .get(pid)
+                .map(|p| {
+                    p.fleets
+                        .values()
+                        .flat_map(|f| f.ship_ids.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for sid in swarm_sids {
+                if let Some(ship) = world.assets.ships.get_mut(&sid) {
+                    ship.fuel_ratio_bp = 10_000;
+                    ship.supply_ratio_bp = 10_000;
+                    ship.remaining_dv_milli = ship.specs.delta_v_milli;
+                }
+            }
+            continue;
+        }
         let cap_sys = world.polities[pid].capital_system_id.clone();
         let fleet_entries: Vec<(String, String, Option<String>, Vec<String>, bool)> = world.polities
             [pid]
@@ -3294,6 +3322,20 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
 
         // Remove destroyed ships from fleets & AssetRegistry.
+        if attacker_fac.polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            world.governance.void_swarm.brood_ships_destroyed_by_civs = world
+                .governance
+                .void_swarm
+                .brood_ships_destroyed_by_civs
+                .saturating_add(att_destroyed.len() as u32);
+        }
+        if defender_fac.polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            world.governance.void_swarm.brood_ships_destroyed_by_civs = world
+                .governance
+                .void_swarm
+                .brood_ships_destroyed_by_civs
+                .saturating_add(def_destroyed.len() as u32);
+        }
         for (sid, fid) in &att_destroyed {
             if let Some(pol) = world.polities.get_mut(&attacker_fac.polity_id) {
                 if let Some(flt) = pol.fleets.get_mut(fid) {
@@ -3317,10 +3359,16 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
 
         // Permanently subtract any untracked fallback crew casualties from royal PlanetPopPool::assigned_ship_persons
         // (cohort-tracked ships already settled exact origin_planet casualties above; rebel noble ships use private pools).
-        if att_untracked_crew_loss > 0 && attacker_fac.rebel_house.is_none() {
+        if att_untracked_crew_loss > 0
+            && attacker_fac.rebel_house.is_none()
+            && attacker_fac.polity_id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+        {
             record_ship_crew_casualties(world, &attacker_fac.polity_id, sys_id, att_untracked_crew_loss);
         }
-        if def_untracked_crew_loss > 0 && defender_fac.rebel_house.is_none() {
+        if def_untracked_crew_loss > 0
+            && defender_fac.rebel_house.is_none()
+            && defender_fac.polity_id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+        {
             record_ship_crew_casualties(world, &defender_fac.polity_id, sys_id, def_untracked_crew_loss);
         }
 
@@ -3335,7 +3383,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
 
         // Attempt hop-by-hop retreat along friendly hyperlanes for surviving ships < 35% HP with fuel > 0!
         for fac in [attacker_fac, defender_fac] {
-            if fac.rebel_house.is_some() {
+            if fac.rebel_house.is_some()
+                || fac.polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+            {
                 continue;
             }
             let cap_sys = world.polities[&fac.polity_id].capital_system_id.clone();

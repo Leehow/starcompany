@@ -1514,7 +1514,10 @@ pub fn pitch_blueprint_to_polity(
     };
 
     if target_polity_id != host_polity_id {
-        if is_warship(bp.hull_class) && !world.charter.arms_export {
+        if is_warship(bp.hull_class)
+            && host_polity_id == world.player_polity_id
+            && !world.charter.arms_export
+        {
             return Err(CoreError::InvalidAction(
                 "帝国特许宪章当前禁止向外国政权推销军用战舰蓝图".into(),
             ));
@@ -3695,7 +3698,7 @@ pub fn plan_corp_pitch_monthly_commands(
     if let Some(hp) = world.polities.get(host_pid).filter(|p| !p.defeated) {
         target_polities.push(hp);
     }
-    if world.charter.arms_export {
+    if host_pid != &world.player_polity_id || world.charter.arms_export {
         if let Some(hp) = world.polities.get(host_pid) {
             for (other_id, dip) in &hp.diplomacy {
                 if matches!(dip, DiplomaticState::TradePact) {

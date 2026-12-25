@@ -57,6 +57,8 @@ pub mod blind_box;
 pub mod regional_shipyards;
 // --- [p4c-rebellion-parliament] ---
 pub mod rebellion_regime;
+// --- [p5a-swarm-multicorp] ---
+pub mod void_swarm;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

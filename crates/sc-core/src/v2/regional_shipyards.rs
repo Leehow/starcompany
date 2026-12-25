@@ -515,7 +515,12 @@ pub struct RegionalShipyardsBook {
 // ============================= 2. Genesis & Preference Helpers =============================
 
 pub fn init_regional_shipyards_genesis(world: &mut WorldV2) {
-    let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
+    let polity_ids: Vec<PolityId> = world
+        .polities
+        .keys()
+        .filter(|pid| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .cloned()
+        .collect();
     let baseline_corp_bps: BTreeSet<String> = world
         .corps
         .values()
@@ -3573,7 +3578,12 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
     }
 
     // 5. Update Imperial Corp & Regional Shipyard proficiency / idle atrophy (`帝国船厂退化`).
-    let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
+    let polity_ids: Vec<PolityId> = world
+        .polities
+        .keys()
+        .filter(|pid| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .cloned()
+        .collect();
     for pid in &polity_ids {
         let active_corp_scales: BTreeSet<YardScale> = world
             .corps

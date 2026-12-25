@@ -893,6 +893,9 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return;
     };
+    if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner) {
+        return;
+    }
     let owner_acc = ship_owner_account(world, &ship_snap);
     let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
     let counts = ship_role_person_counts(world, ship_id);

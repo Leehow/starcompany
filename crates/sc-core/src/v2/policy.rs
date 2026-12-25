@@ -473,6 +473,9 @@ pub(super) fn advance_support(w: &mut WorldV2) {
 
     let polity_ids: Vec<String> = w.polities.keys().cloned().collect();
     for id in polity_ids {
+        if id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         let Some(p) = w.polities.get(&id) else {
             continue;
         };
@@ -967,7 +970,7 @@ fn apply(w: &mut WorldV2, id: &str, plan: &Plan) {
 
 pub fn apply_pending(w: &mut WorldV2) {
     for id in w.ledger.mobilization.keys().cloned().collect::<Vec<_>>() {
-        if !w.polities.contains_key(&id) {
+        if id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID || !w.polities.contains_key(&id) {
             continue;
         }
         if let Some(plan) = w
@@ -993,7 +996,7 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let unrest_cooldown = w.rules_cfg.policy_unrest_cooldown_months.max(1);
 
     for id in w.ledger.mobilization.keys().cloned().collect::<Vec<_>>() {
-        if !w.polities.contains_key(&id) {
+        if id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID || !w.polities.contains_key(&id) {
             continue;
         }
         let book = &w.ledger.mobilization[&id];

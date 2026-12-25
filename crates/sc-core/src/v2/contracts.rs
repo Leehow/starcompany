@@ -162,8 +162,8 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
         .max((bom_val + labor_cost).mul_bp(12_000));
 
     let diff_bp = world
-        .corps
-        .get(&world.player_corp_id)
+        .host_corp_id_for_polity(polity_id)
+        .and_then(|cid| world.corps.get(&cid))
         .map(|c| c.science.npc_tech_diffusion_bp as i64)
         .unwrap_or(0);
     let diff_mult_bp = 10_000 + diff_bp;
@@ -314,10 +314,11 @@ pub fn publish_rfq(
     let now_day = world.clock.day;
     let now_month = world.clock.month_index();
 
-    // If corp's matching right is suspended under receivership Branch 2, matching window is 0 days.
-    let matching_suspended = world
-        .corps
-        .get(&world.player_corp_id)
+    // If host corp's matching right is suspended under receivership Branch 2, matching window is 0 days.
+    let host_corp_id = world.host_corp_id_for_polity(polity_id);
+    let matching_suspended = host_corp_id
+        .as_deref()
+        .and_then(|cid| world.corps.get(cid))
         .map(|c| c.matching_suspended_until_month > now_month)
         .unwrap_or(false);
     let matching_deadline_day = if matching_suspended {
@@ -337,6 +338,7 @@ pub fn publish_rfq(
             matching_deadline_day,
             corp_quote_unit_price: None,
             corp_quote_blueprint_id: None,
+            corp_quote_seller_id: None,
             npc_anchor,
             is_requisition: false,
             status: RfqStatus::Open,
@@ -357,14 +359,52 @@ pub fn submit_rfq_quote(
     if unit_price.raw() <= 0 {
         return Err(CoreError::InvalidAction("报价单价必须大于 0".into()));
     }
-    let bp = world
-        .corps
-        .get(corp_id)
-        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?
-        .blueprints
-        .get(blueprint_id)
-        .ok_or_else(|| CoreError::InvalidAction(format!("找不到冻结蓝图: {blueprint_id}")))?
+    let (host_polity_id, bp) = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let bp = corp
+            .blueprints
+            .get(blueprint_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到冻结蓝图: {blueprint_id}")))?
+            .clone();
+        (corp.host_polity_id.clone(), bp)
+    };
+
+    let buyer_polity = world
+        .contracts
+        .tenders
+        .get(contract_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到招标书: {contract_id}")))?
+        .buyer_polity
         .clone();
+
+    if host_polity_id != buyer_polity {
+        let has_trade_pact = world
+            .polities
+            .get(&host_polity_id)
+            .and_then(|p| p.diplomacy.get(&buyer_polity))
+            .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
+        if !has_trade_pact && !world.charter.arms_export {
+            return Err(CoreError::InvalidAction(
+                "跨国竞标外国招标须两国已缔结通商条约 (TradePact) 或开放军贸许可".into(),
+            ));
+        }
+        if !has_trade_pact {
+            return Err(CoreError::InvalidAction(
+                "跨国竞标外国招标须两国已缔结通商条约 (TradePact)".into(),
+            ));
+        }
+        if super::military::is_warship(bp.specs.hull_class)
+            && host_polity_id == world.player_polity_id
+            && !world.charter.arms_export
+        {
+            return Err(CoreError::InvalidAction(
+                "帝国特许宪章当前禁止向外国政权出口军用战舰".into(),
+            ));
+        }
+    }
 
     let tender = world
         .contracts
@@ -407,8 +447,21 @@ pub fn submit_rfq_quote(
         )));
     }
 
+    if let (Some(prev_seller), Some(prev_price)) = (
+        tender.corp_quote_seller_id.as_deref(),
+        tender.corp_quote_unit_price,
+    ) {
+        if prev_seller != corp_id && unit_price >= prev_price {
+            return Err(CoreError::InvalidAction(format!(
+                "已有船厂 ({prev_seller}) 提交更低合规报价 {}，跨厂竞价须低于当前最低报价",
+                fmt_milli(prev_price)
+            )));
+        }
+    }
+
     tender.corp_quote_unit_price = Some(unit_price);
     tender.corp_quote_blueprint_id = Some(blueprint_id.to_string());
+    tender.corp_quote_seller_id = Some(corp_id.to_string());
     tender.status = RfqStatus::CorpQuoted;
 
     Ok(format!(
@@ -458,7 +511,11 @@ pub fn award_rfq(
             .corp_quote_blueprint_id
             .clone()
             .ok_or_else(|| CoreError::InvalidAction("公司报价缺少蓝图编号".into()))?;
-        let cid = world.player_corp_id.clone();
+        let cid = tender
+            .corp_quote_seller_id
+            .clone()
+            .or_else(|| world.host_corp_id_for_polity(polity_id))
+            .unwrap_or_else(|| world.player_corp_id.clone());
         (
             q_price,
             cid.clone(),
@@ -471,9 +528,10 @@ pub fn award_rfq(
             || now_day + u64::from(tender.npc_anchor.delivery_days_per_ship) * u64::from(tender.spec.quantity) > tender.spec.deadline_day {
             return Err(CoreError::InvalidAction("无可履约的合作船厂，请核对贸易通路、限价及交期".into()));
         }
-        let matching_suspended = world
-            .corps
-            .get(&world.player_corp_id)
+        let host_corp_id = world.host_corp_id_for_polity(polity_id);
+        let matching_suspended = host_corp_id
+            .as_deref()
+            .and_then(|cid| world.corps.get(cid))
             .map(|c| c.matching_suspended_until_month > now_month)
             .unwrap_or(false);
         if !matching_suspended
@@ -546,12 +604,14 @@ pub fn award_rfq(
             RfqStatus::AwardedToNpc
         };
     }
-    if to_corp {
-        world.contracts.consecutive_failed_tenders = 0;
-    } else if tender.corp_quote_unit_price.is_none()
-        && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(11_000)
-    {
-        world.contracts.consecutive_failed_tenders += 1;
+    if polity_id == world.player_polity_id {
+        if to_corp {
+            world.contracts.consecutive_failed_tenders = 0;
+        } else if tender.corp_quote_unit_price.is_none()
+            && tender.spec.price_cap_per_ship >= tender.npc_anchor.unit_price.mul_bp(11_000)
+        {
+            world.contracts.consecutive_failed_tenders += 1;
+        }
     }
 
     // --- [p4b-regional-yards] Settle 2A 4.0% statutory royalty & record competitive award telemetry ---
@@ -640,7 +700,9 @@ pub fn issue_requisition(
     }
 
     // M2: Unified YardScale feasibility check (never trust legacy flat `shipyard_bays`!)
-    let corp_id = world.player_corp_id.clone();
+    let corp_id = world
+        .host_corp_id_for_polity(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction("找不到国家特许造船公司".into()))?;
     let req_scale = tender.spec.hull_class.yard_scale();
     let (scale_berths, chosen_bp_id, specs_for_cost) = {
         let corp = world
@@ -947,7 +1009,7 @@ pub fn award_rolling_milestone_contract(
         ProcurementContract {
             id: cid.clone(),
             buyer_polity: buyer_polity.to_string(),
-            seller_is_player_corp: corp_id == world.player_corp_id,
+            seller_is_player_corp: world.corps.contains_key(corp_id),
             seller_id: corp_id.to_string(),
             blueprint_id: Some(blueprint_id.to_string()),
             hull_class,
@@ -1512,10 +1574,12 @@ pub fn resolve_receivership(
     polity_id: &str,
     branch: u8,
 ) -> Result<String, CoreError> {
-    if polity_id != world.player_polity_id {
+    if !world.polities.contains_key(polity_id) {
         return Err(CoreError::InvalidAction("仅宿主领主可裁决公司破产托管".into()));
     }
-    let corp_id = world.player_corp_id.clone();
+    let corp_id = world
+        .host_corp_id_for_polity(polity_id)
+        .ok_or_else(|| CoreError::InvalidAction("找不到国家垄断公司".into()))?;
     let (active, wages_due, bays) = {
         let corp = world
             .corps
@@ -2008,8 +2072,10 @@ pub fn settle_concessions_month(world: &mut WorldV2) -> Result<Vec<String>, Core
             (upfront.raw() as i128) + pv_months * monthly_roy
         };
 
-        // Evaluate valid player Corp bid (capturing exact disqualification reason for transparent UX)
-        let corp_id = world.player_corp_id.clone();
+        // Evaluate valid host Chartered MegaCorp bid (capturing exact disqualification reason for transparent UX)
+        let corp_id = world
+            .host_corp_id_for_polity(&auc.polity_id)
+            .unwrap_or_else(|| world.player_corp_id.clone());
         let mut corp_reject_reason: Option<String> = None;
         let corp_candidate = auc.corp_bid.and_then(|(upfront, committed)| {
             let corp = world.corps.get(&corp_id)?;

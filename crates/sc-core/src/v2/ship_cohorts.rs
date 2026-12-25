@@ -132,10 +132,15 @@ fn sync_ship_crew_assigned(world: &mut WorldV2, ship_id: &str) {
 /// Seamlessly migrate any legacy ship with `crew_assigned > 0` and missing/incomplete `ship_cohorts`
 /// by attributing `NavalCrew` cohorts to the owning polity's unattributed `assigned_ship_persons` planets.
 pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
-    // 1. Prune orphan ship IDs and normalize existing cohort lists.
+    // 1. Prune orphan ship IDs, alien Void Bio-Swarm organisms, and normalize existing cohort lists.
     let valid_ships: Vec<ShipId> = world.assets.ship_cohorts.keys().cloned().collect();
     for sid in valid_ships {
-        if !world.assets.ships.contains_key(&sid) {
+        let is_swarm_ship = world
+            .assets
+            .ships
+            .get(&sid)
+            .is_some_and(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner));
+        if !world.assets.ships.contains_key(&sid) || is_swarm_ship {
             world.assets.ship_cohorts.remove(&sid);
             continue;
         }
@@ -158,6 +163,9 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
     // 3. For each polity, attribute any unattributed `assigned_ship_persons` onto legacy Polity ships.
     let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
     for pid in polity_ids {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         let (cap_planet_id, mut unattributed): (PlanetId, BTreeMap<PlanetId, i64>) = {
             let Some(pol) = world.polities.get(&pid) else {
                 continue;
@@ -617,6 +625,15 @@ pub fn apply_cohort_casualties_by_origin(
     if casualties <= 0 {
         return Ok(BTreeMap::new());
     }
+    if world
+        .assets
+        .ships
+        .get(ship_id)
+        .is_some_and(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner))
+    {
+        world.assets.ship_cohorts.remove(ship_id);
+        return Ok(BTreeMap::new());
+    }
     let Some(cohorts) = world.assets.ship_cohorts.get_mut(ship_id) else {
         return Ok(BTreeMap::new());
     };
@@ -798,6 +815,9 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
                 "在舰人口守恒失败：ship_cohorts 存在已销毁舰船 `{sid}` 的孤儿记录"
             )));
         };
+        if crate::v2::void_swarm::is_void_swarm_owner(&ship.owner) {
+            continue;
+        }
         let mut nav_sum: i64 = 0;
         for c in cohorts {
             if c.persons <= 0 {
@@ -827,6 +847,9 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
 
     let mut seen_pools: BTreeMap<PlanetId, i64> = BTreeMap::new();
     for (pid, pol) in &world.polities {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         for (pl_id, pool) in &pol.pop_pools {
             if pool.civilian_persons < 0
                 || pool.training_persons < 0

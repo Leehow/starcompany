@@ -932,7 +932,12 @@ const VENDOR_SEEDS: [VendorSeedSpec; 10] = [
 ];
 
 fn populate_ecosystem_structures(world: &mut WorldV2) {
-    let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
+    let polity_ids: Vec<String> = world
+        .polities
+        .keys()
+        .filter(|pid| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .cloned()
+        .collect();
     let fallback_polity = world.player_polity_id.clone();
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
 
@@ -3333,9 +3338,16 @@ pub struct ViewPatentEcosystem {
     pub cumulative_vendor_dividends_to_corp: Milli,
 }
 
-pub fn project_patent_ecosystem(world: &WorldV2, _seat: &Seat) -> ViewPatentEcosystem {
+pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosystem {
     let book = &world.contracts.patent_ecosystem;
-    let corp_id = &world.player_corp_id;
+    let resolved_host_corp = match seat {
+        Seat::Corp { corp_id } => Some(corp_id.clone()),
+        Seat::Lord { polity_id } => world.host_corp_id_for_polity(polity_id),
+        Seat::System => Some(world.player_corp_id.clone()),
+    };
+    let corp_id: &String = resolved_host_corp
+        .as_ref()
+        .unwrap_or(&world.player_corp_id);
     let default_plan = CorpFrontierRdPlan::default();
     let plan = book.corp_rd_plans.get(corp_id).unwrap_or(&default_plan);
     let quote = plan.quote();

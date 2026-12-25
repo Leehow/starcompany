@@ -3841,6 +3841,7 @@ mod tests {
                 matching_deadline_day: 3,
                 corp_quote_unit_price: None,
                 corp_quote_blueprint_id: None,
+                corp_quote_seller_id: None,
                 npc_anchor: NpcShipyardQuote {
                     npc_id: "npc_1".into(),
                     npc_name: "通用船厂".into(),

@@ -516,7 +516,9 @@ pub fn tick_survey_agencies_day(world: &mut WorldV2) -> Result<Vec<String>, Core
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
 
     for pid in polity_ids {
-        if world.polities.get(&pid).is_none_or(|p| p.defeated) {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+            || world.polities.get(&pid).is_none_or(|p| p.defeated)
+        {
             continue;
         }
         let is_player = pid == player_pid;

@@ -539,6 +539,8 @@ mod tests {
             .find(|p| **p != w.player_polity_id)
             .unwrap()
             .clone();
+        // Isolate the non-MegaCorp domestic contractor `Order` fallback path (`assembly_account`).
+        w.corps.retain(|_, c| c.host_polity_id != id);
         let initial = mobilization::capacity(&w, &id);
         let external = w.ledger.cumulative_external_flow;
         cycle(&mut w, &id, true, 0);

@@ -1166,6 +1166,13 @@ pub fn launch_marine_boarding_assault(
         )
     };
 
+    if attacker_polity == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+        || defender_polity == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+    {
+        return Err(CoreError::InvalidAction(
+            "目标为深空噬星虫群有机生物母体，无人类气闸与廊道舱室，不可执行接舷跳帮夺舰".into(),
+        ));
+    }
     if defender_polity == attacker_polity {
         return Err(CoreError::InvalidAction("不可对本国舰艇发起跳帮突击".into()));
     }
@@ -3127,7 +3134,10 @@ pub fn project_boarding_target_options(
             let Some(def_pid) = ship_affiliated_polity(world, sid) else {
                 continue;
             };
-            if def_pid == viewer_polity_id || !polities_at_war(world, viewer_polity_id, &def_pid) {
+            if def_pid == viewer_polity_id
+                || def_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                || !polities_at_war(world, viewer_polity_id, &def_pid)
+            {
                 continue;
             }
             let Some(reason) = check_target_compromised_for_boarding(world, sid) else {

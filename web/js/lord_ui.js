@@ -72,6 +72,12 @@ import {
   handleParliamentRebellionUiSubmit,
   renderLordParliamentAndPactsHtml,
 } from './parliament_rebellion_ui.js';
+// --- [p5a-swarm-multicorp] ---
+import {
+  handleVoidSwarmUiClick,
+  renderLordVoidSwarmCrisisHtml,
+  renderVoidSwarmMapAlertHtml,
+} from './void_swarm_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -1385,6 +1391,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       </div>
 
       ${renderBlindBoxStarMapAlertsHtml(ctx.raw)}
+      ${/* --- [p5a-swarm-multicorp] --- */ renderVoidSwarmMapAlertHtml(ctx.raw)}
 
       ${sysFleets.length ? `
         <div class="v2-card">
@@ -2616,6 +2623,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
         <!-- Center Visual Fleet Hangar Showcase -->
         <div class="v2-choice-deck">
+          ${/* --- [p5a-swarm-multicorp] --- */ renderLordVoidSwarmCrisisHtml(ctx.raw, ctx.myFleets)}
           ${ctx.myFleets.length === 0 ? '<div class="v2-empty">尚未编成皇家舰队。前往「宪章招标」采购战舰。</div>' : ctx.myFleets.map((f) => {
             const isNoblePrivate = Boolean(f.owner_house);
             const ships = (f.ship_ids || []).map((sid) => ctx.shipsMap.get(sid)).filter(Boolean);
@@ -3031,6 +3039,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
         <!-- Center Visual Rival Empire Banner Gallery -->
         <div class="v2-choice-deck">
+          ${/* --- [p5a-swarm-multicorp] --- */ renderLordVoidSwarmCrisisHtml(ctx.raw, ctx.myFleets)}
           <div class="v2-choice-section-title"><span>👑 星区列强纹章议席 (${others.length} 国)</span></div>
           ${others.length === 0 ? '<div class="v2-empty">当前星区暂无其他列强势力。</div>' : `
             <div class="v2-council-grid">
@@ -3848,6 +3857,19 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     // --- [p4c-rebellion-parliament] ---
     if (handleParliamentRebellionUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [p5a-swarm-multicorp] ---
+    if (handleVoidSwarmUiClick(btn, stageEl, sendCmd, (sysId) => {
+      selectedSystemId = sysId;
+      if (activeTab !== 'map') {
+        activeTab = 'map';
+        renderCurrentTab(true);
+      } else if (lastView) {
+        mapCtrl?.setSelected(sysId);
+        renderMapDrawer(normalizeLordView(lastView));
+      }
+    })) {
       return;
     }
   });

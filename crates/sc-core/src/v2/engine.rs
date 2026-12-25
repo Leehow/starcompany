@@ -35,6 +35,17 @@ const EMPIRE_PALETTE: &[(&str, &str)] = &[
     ("赤焰边疆公国", "#f97316"),
 ];
 
+// --- [p5a-swarm-multicorp] 7-Civilization Chartered Shipyard MegaCorp Palette ---
+const CORP_PALETTE: &[&str] = &[
+    "星港特许重工集团",
+    "铁幕黑铁联合船厂",
+    "青穹深空造舰财团",
+    "绿焰星海铸舰总局",
+    "苍翠轨道重工院",
+    "黑曜暗星军工联合体",
+    "赤焰边疆特许造船厂",
+];
+
 pub fn new_world_v2(
     room_id: String,
     spec: &GalaxySpec,
@@ -450,6 +461,161 @@ pub fn new_world_v2(
             },
         },
     );
+
+    // --- [p5a-swarm-multicorp] Symmetric Chartered Shipyard MegaCorps (`corp_1 .. corp_6`) ---
+    for idx in 1..cap_sys_ids.len() {
+        let rival_cid = format!("corp_{idx}");
+        let rival_pid = polity_ids[idx].clone();
+        let rival_hq_sys = cap_sys_ids[idx].clone();
+        let rival_corp_title = CORP_PALETTE[idx % CORP_PALETTE.len()].to_string();
+
+        ledger.transfer(
+            AccountId::External,
+            AccountId::Corp(rival_cid.clone()),
+            Milli::from_int(6_500),
+            "genesis_corp_cash",
+            Some(ExternalTxKind::Genesis),
+        )?;
+
+        let rival_science = corp_science::init_corp_science(&rng_secret);
+        let rival_workshops = corp_industry::init_corp_workshops();
+        let rival_yards = corp_industry::init_assembly_yards();
+
+        let mut rival_bps = BTreeMap::new();
+        for (bp_suffix, bp_name, hc, role, auto_tier, proc_id) in [
+            ("corvette_mk1", "猎隼级护航护卫舰", HullClass::Corvette, "balanced", 0, "proc_standard"),
+            ("cruiser_mk1", "壁垒级主力巡洋舰", HullClass::Cruiser, "heavy_brawler", 0, "proc_standard"),
+            ("destroyer_mk1", "铁卫级防空驱逐舰", HullClass::Destroyer, "mirror_escort", 0, "proc_standard"),
+            ("battleship_mk1", "天穹级战列旗舰", HullClass::Battleship, "heavy_brawler", 0, "proc_standard"),
+            ("colony_mk1", "启明级殖民工程船", HullClass::Colony, "balanced", 0, "proc_standard"),
+            ("freighter_mk1", "星河级重载物流货船", HullClass::Freighter, "balanced", 0, "proc_standard"),
+            ("mining_mk1", "深掘级激光采矿船", HullClass::Mining, "balanced", 0, "proc_standard"),
+            ("survey_mk1", "微光级深空探测艇", HullClass::Survey, "survey_scout", 0, "proc_budget_cast"),
+        ] {
+            let bp_id = format!("bp_c{idx}_{bp_suffix}");
+            let slots = corp_industry::synthesize_slots_for_role(None, hc, role);
+            let specs = corp_industry::evaluate_modular_blueprint_specs(None, hc, &slots, proc_id);
+            rival_bps.insert(
+                bp_id.clone(),
+                BlueprintV2 {
+                    id: bp_id,
+                    owner_corp: rival_cid.clone(),
+                    name: bp_name.to_string(),
+                    hull_class: hc,
+                    thruster_tier: 1,
+                    armor_tier: 1,
+                    weapon_tier: 1,
+                    automation_tier: auto_tier,
+                    process_id: proc_id.to_string(),
+                    slots,
+                    parent_blueprint_id: None,
+                    block_number: 1,
+                    prototype_tested: true,
+                    maturity_bp: if hc.yard_scale() == crate::v2::types::YardScale::Small {
+                        1_000
+                    } else {
+                        0
+                    },
+                    patent_id: None,
+                    specs,
+                    built_count: 0,
+                    created_day: 0,
+                    block_layout: None,
+                    block_eval: None,
+                },
+            );
+        }
+
+        let rival_rd_projects = vec![
+            CorpRdProject {
+                id: "rd_ai_firecontrol".into(),
+                name: "AI 自动化火控与减员舰桥".into(),
+                discipline: "physics".into(),
+                work_required: Milli::from_int(120),
+                progress: Milli::ZERO,
+                assigned_teams: 0,
+                monthly_cost: Milli::from_int(80),
+                completed: false,
+                unlock_tag: "automation_t3".into(),
+            },
+            CorpRdProject {
+                id: "rd_composite_armor".into(),
+                name: "纳米陶钢复合装甲锻造".into(),
+                discipline: "engineering".into(),
+                work_required: Milli::from_int(140),
+                progress: Milli::ZERO,
+                assigned_teams: 0,
+                monthly_cost: Milli::from_int(90),
+                completed: false,
+                unlock_tag: "armor_t3".into(),
+            },
+            CorpRdProject {
+                id: "rd_plasma_drive".into(),
+                name: "高比冲磁约束等离子推进".into(),
+                discipline: "engineering".into(),
+                work_required: Milli::from_int(160),
+                progress: Milli::ZERO,
+                assigned_teams: 0,
+                monthly_cost: Milli::from_int(100),
+                completed: false,
+                unlock_tag: "thruster_t3".into(),
+            },
+        ];
+
+        corps.insert(
+            rival_cid.clone(),
+            CorpState {
+                id: rival_cid,
+                name: rival_corp_title,
+                host_polity_id: rival_pid,
+                hq_system_id: rival_hq_sys,
+                controller: ControllerKind::Ai {
+                    profile: "corp_rival".into(),
+                },
+                shipyard_bays: 3,
+                labor_per_day_per_bay: 30,
+                rd_team_capacity: 3,
+                rd_projects: rival_rd_projects,
+                unlocked_tags: BTreeSet::new(),
+                blueprints: rival_bps,
+                factory_jobs: Vec::new(),
+                shipyard_jobs: Vec::new(),
+                monthly_revenue_acc: Milli::ZERO,
+                monthly_state_rev_acc: Milli::ZERO,
+                monthly_cogs_acc: Milli::ZERO,
+                monthly_rd_acc: Milli::ZERO,
+                rd_carryforward: Milli::ZERO,
+                capex_depreciation: Vec::new(),
+                dividend_payable: Milli::ZERO,
+                wages_payable: Milli::ZERO,
+                distress_months: 0,
+                receivership_active: false,
+                matching_suspended_until_month: 0,
+                filings: Vec::new(),
+                total_deliveries: 0,
+                cumulative_profit: Milli::ZERO,
+                science: rival_science,
+                workshops: rival_workshops,
+                workshop_tasks: Vec::new(),
+                assembly_yards: rival_yards,
+                unlocked_tooling: BTreeSet::new(),
+                overtime_shift: false,
+                doctrine: crate::v2::types::CorpDoctrine::VerticalTitan,
+                branches: Vec::new(),
+                convoys: Vec::new(),
+                auto_haul_concessions: true,
+                mining_assignments: BTreeMap::new(),
+                smuggling_level: crate::v2::types::SmugglingLevel::None,
+                smuggling_heat_bp: 0,
+                corp_bonds_issued: Milli::ZERO,
+                last_workforce_eff_bp: 10_000,
+                tutorial: crate::v2::types::CorpTutorialState {
+                    active: false,
+                    ..Default::default()
+                },
+            },
+        );
+    }
 
     let markets = vic3_economy::init_markets(&polity_ids);
 
@@ -2224,6 +2390,9 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
         world.battles.iter().map(|b| b.system_id.clone()).collect();
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     for pid in polity_ids {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         let merges: Vec<(String, Option<String>, Vec<String>)> = {
             let Some(pol) = world.polities.get(&pid) else {
                 continue;
@@ -2330,6 +2499,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::regional_shipyards::step_regional_shipyards_day(world)?);
     // --- [p4c-rebellion-parliament] ---
     notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
+    // --- [p5a-swarm-multicorp] ---
+    notes.extend(super::void_swarm::step_void_swarm_day(world)?);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
     let daily_ai_cmds = ai::react_daily(world);
@@ -2407,6 +2578,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(super::regional_shipyards::settle_regional_shipyards_month(world)?);
         // --- [p4c-rebellion-parliament] ---
         notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
+        // --- [p5a-swarm-multicorp] ---
+        notes.extend(super::void_swarm::settle_void_swarm_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);
         // --- [p3-blindbox-century] ---

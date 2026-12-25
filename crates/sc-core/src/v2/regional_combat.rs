@@ -1803,6 +1803,9 @@ fn find_hostile_captor_in_system(
 ) -> Option<String> {
     // 1. Check enemy fleets physically present in `sys_id`
     for (other_pid, other_pol) in &world.polities {
+        if other_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         if !polities_at_war(world, polity_id, other_pid) {
             continue;
         }
@@ -1817,7 +1820,11 @@ fn find_hostile_captor_in_system(
     // 2. Check if system itself is controlled/occupied by a belligerent enemy polity with operational starbase
     if let Some(sys) = world.galaxy.systems.get(sys_id) {
         if let Some(ctrl) = sys.occupied_by.as_deref().or(sys.owner_polity.as_deref()) {
-            if ctrl != polity_id && polities_at_war(world, polity_id, ctrl) && sys.starbase_hp > 0 {
+            if ctrl != polity_id
+                && ctrl != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && polities_at_war(world, polity_id, ctrl)
+                && sys.starbase_hp > 0
+            {
                 return Some(ctrl.to_string());
             }
         }
@@ -1836,6 +1843,9 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
         let OwnerId::Polity(ref pid) = ship_snap.owner else {
             continue;
         };
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
 
         if ship_has_accessible_open_supply_port(world, pid, &ship_snap) {
             if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {

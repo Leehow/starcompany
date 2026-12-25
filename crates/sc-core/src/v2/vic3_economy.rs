@@ -2141,6 +2141,9 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     // 3. Domestic population baseline demand, mood refresh & Vic3 targeted consumption taxes.
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     for pid in &polity_ids {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         refresh_polity_planet_mood(world, pid);
         let pop_total: i64 = world
             .galaxy
@@ -2569,6 +2572,9 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
 
     // 6. Service household-held debt before new subscriptions.
     for pid in &polity_ids {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
         let Some(p) = world.polities.get_mut(pid) else { continue };
         let cap_sys_id = p.capital_system_id.clone();
         let pol_acc = AccountId::Polity(pid.clone());

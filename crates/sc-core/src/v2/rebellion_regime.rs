@@ -3743,7 +3743,10 @@ pub fn settle_rebellion_and_parliament_month(world: &mut WorldV2) -> Result<Vec<
     let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
 
     for pid in polity_ids {
-        if !world.polities.contains_key(&pid) || world.polities[&pid].defeated {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+            || !world.polities.contains_key(&pid)
+            || world.polities[&pid].defeated
+        {
             continue;
         }
         if world
@@ -5150,6 +5153,7 @@ mod tests {
                 matching_deadline_day: world.clock.day + 3,
                 corp_quote_unit_price: None,
                 corp_quote_blueprint_id: None,
+                corp_quote_seller_id: None,
                 npc_anchor: NpcShipyardQuote {
                     npc_id: "npc_shipyard_iron".to_string(),
                     npc_name: "铁锚通用造船局".to_string(),

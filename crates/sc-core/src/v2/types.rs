@@ -1367,6 +1367,9 @@ pub struct GovernanceBook {
     // --- [p4c-rebellion-parliament] ---
     #[serde(default)]
     pub regime_book: crate::v2::rebellion_regime::RebellionRegimeBook,
+    // --- [p5a-swarm-multicorp] ---
+    #[serde(default)]
+    pub void_swarm: crate::v2::void_swarm::VoidSwarmBook,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -1841,6 +1844,9 @@ pub struct RfqTender {
     pub matching_deadline_day: u64,
     pub corp_quote_unit_price: Option<Milli>,
     pub corp_quote_blueprint_id: Option<BlueprintId>,
+    // --- [p5a-swarm-multicorp] ---
+    #[serde(default)]
+    pub corp_quote_seller_id: Option<CorpId>,
     pub npc_anchor: NpcShipyardQuote,
     pub is_requisition: bool,
     pub status: RfqStatus,
@@ -4924,6 +4930,18 @@ impl WorldV2 {
         &mut self,
     ) -> &mut super::regional_shipyards::RegionalShipyardsBook {
         &mut self.contracts.regional_shipyards
+    }
+
+    // --- [p5a-swarm-multicorp] ---
+    /// Resolve the sovereign Chartered Shipyard MegaCorp hosted in `polity_id`.
+    pub fn host_corp_id_for_polity(&self, polity_id: &str) -> Option<CorpId> {
+        if polity_id == self.player_polity_id && self.corps.contains_key(&self.player_corp_id) {
+            return Some(self.player_corp_id.clone());
+        }
+        self.corps
+            .values()
+            .find(|c| c.host_polity_id == polity_id)
+            .map(|c| c.id.clone())
     }
 }
 

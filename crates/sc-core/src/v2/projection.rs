@@ -77,6 +77,9 @@ pub struct SeatView {
     // --- [p4c-rebellion-parliament] ---
     #[serde(default)]
     pub regime_and_parliament: crate::v2::rebellion_regime::ViewRegimeAndParliament,
+    // --- [p5a-swarm-multicorp] ---
+    #[serde(default)]
+    pub void_swarm: crate::v2::void_swarm::ViewVoidSwarmCrisis,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
@@ -1138,6 +1141,9 @@ pub struct ViewRfqTender {
     pub matching_deadline_day: u64,
     pub corp_quote_unit_price: Option<Milli>,
     pub corp_quote_blueprint_id: Option<String>,
+    // --- [p5a-swarm-multicorp] ---
+    #[serde(default)]
+    pub corp_quote_seller_id: Option<String>,
     /// Populated ONLY when `charter.audit_right == true` (or viewer is Corp/System) and Corp has quoted.
     pub corp_audited_unit_cost: Option<Milli>,
     #[serde(default)]
@@ -1676,9 +1682,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             .unwrap_or(world.player_polity_id.as_str()),
         Seat::System => world.player_polity_id.as_str(),
     };
+    let viewer_host_corp = world.host_corp_id_for_polity(viewer_polity_id);
     let viewer_corp_id = match seat {
         Seat::Corp { corp_id } => corp_id.as_str(),
-        _ => world.player_corp_id.as_str(),
+        _ => viewer_host_corp
+            .as_deref()
+            .unwrap_or(world.player_corp_id.as_str()),
     };
     let can_see_lord_private = is_lord || is_system;
     let can_see_corp_private = is_corp || is_system;
@@ -4211,39 +4220,61 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .contracts
         .tenders
         .values()
-        .filter(|t| is_system || t.buyer_polity == viewer_polity_id ||
-            (is_corp && world.ledger.demos.values().any(|d|d.home==viewer_polity_id && d.hull==t.spec.hull_class && d.visible(world,&t.buyer_polity))))
-        .map(|t| ViewRfqTender {
-            id: t.id.clone(),
-            buyer_polity: t.buyer_polity.clone(),
-            title: t.title.clone(),
-            hull_class: t.spec.hull_class,
-            quantity: t.spec.quantity,
-            min_armor_milli: t.spec.min_armor_milli,
-            min_firepower_milli: t.spec.min_firepower_milli,
-            min_delta_v_milli: t.spec.min_delta_v_milli,
-            max_crew_nominal: t.spec.max_crew_nominal,
-            deadline_day: t.spec.deadline_day,
-            price_cap_per_ship: t.spec.price_cap_per_ship,
-            matching_deadline_day: t.matching_deadline_day,
-            corp_quote_unit_price: t.corp_quote_unit_price,
-            corp_quote_blueprint_id: t.corp_quote_blueprint_id.clone(),
-            corp_audited_unit_cost: if can_see_corp_bom {
-                t.corp_quote_blueprint_id.as_ref().and_then(|bp_id| {
-                    world
-                        .corps
-                        .get(viewer_corp_id)
-                        .and_then(|c| c.blueprints.get(bp_id))
-                        .map(|bp| bp.specs.estimated_cost)
-                })
-            } else {
-                None
-            },
-            partner_available: super::contracts::eligible_yard(world,t),
-            npc_anchor_name: t.npc_anchor.npc_name.clone(),
-            npc_anchor_unit_price: t.npc_anchor.unit_price,
-            is_requisition: t.is_requisition,
-            status: t.status,
+        .filter(|t| {
+            is_system
+                || t.buyer_polity == viewer_polity_id
+                || (is_corp
+                    && (world.ledger.demos.values().any(|d| {
+                        d.home == viewer_polity_id
+                            && d.hull == t.spec.hull_class
+                            && d.visible(world, &t.buyer_polity)
+                    }) || crate::v2::vic3_economy::open_market_partners(world, viewer_polity_id)
+                        .iter()
+                        .any(|p| p == &t.buyer_polity)))
+        })
+        .map(|t| {
+            let quoted_seller = t
+                .corp_quote_seller_id
+                .as_deref()
+                .unwrap_or(viewer_corp_id);
+            let show_bom = is_system
+                || (is_corp && quoted_seller == viewer_corp_id)
+                || (can_see_corp_bom
+                    && t.buyer_polity == viewer_polity_id
+                    && quoted_seller == viewer_corp_id);
+            ViewRfqTender {
+                id: t.id.clone(),
+                buyer_polity: t.buyer_polity.clone(),
+                title: t.title.clone(),
+                hull_class: t.spec.hull_class,
+                quantity: t.spec.quantity,
+                min_armor_milli: t.spec.min_armor_milli,
+                min_firepower_milli: t.spec.min_firepower_milli,
+                min_delta_v_milli: t.spec.min_delta_v_milli,
+                max_crew_nominal: t.spec.max_crew_nominal,
+                deadline_day: t.spec.deadline_day,
+                price_cap_per_ship: t.spec.price_cap_per_ship,
+                matching_deadline_day: t.matching_deadline_day,
+                corp_quote_unit_price: t.corp_quote_unit_price,
+                corp_quote_blueprint_id: t.corp_quote_blueprint_id.clone(),
+                corp_quote_seller_id: t.corp_quote_seller_id.clone(),
+                corp_audited_unit_cost: if show_bom {
+                    t.corp_quote_blueprint_id.as_ref().and_then(|bp_id| {
+                        world
+                            .corps
+                            .get(quoted_seller)
+                            .and_then(|c| c.blueprints.get(bp_id))
+                            .map(|bp| bp.specs.estimated_cost)
+                    })
+                } else {
+                    None
+                },
+                partner_available: super::contracts::eligible_yard(world, t),
+                npc_anchor_name: t.npc_anchor.npc_name.clone(),
+                npc_anchor_unit_price: t.npc_anchor.unit_price,
+                is_requisition: t.is_requisition,
+                status: t.status,
+            }
         })
         .collect();
 
@@ -4251,7 +4282,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .contracts
         .procurements
         .values()
-        .filter(|p| is_system || p.buyer_polity == viewer_polity_id || p.seller_is_player_corp)
+        .filter(|p| {
+            is_system
+                || p.buyer_polity == viewer_polity_id
+                || (is_corp && p.seller_id == viewer_corp_id)
+        })
         .map(|p| ViewProcurement {
             id: p.id.clone(),
             buyer_polity: p.buyer_polity.clone(),
@@ -4957,6 +4992,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         regime_and_parliament: crate::v2::rebellion_regime::project_regime_and_parliament(
             world, seat,
         ),
+        // --- [p5a-swarm-multicorp] ---
+        void_swarm: crate::v2::void_swarm::project_void_swarm_crisis(world, seat),
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),
@@ -5028,6 +5065,10 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     // --- [p4c-rebellion-parliament] ---
     if prev.regime_and_parliament != next.regime_and_parliament {
         dirty.push("regime_and_parliament".to_string());
+    }
+    // --- [p5a-swarm-multicorp] ---
+    if prev.void_swarm != next.void_swarm {
+        dirty.push("void_swarm".to_string());
     }
     if prev.lord_tutorial != next.lord_tutorial {
         dirty.push("lord_tutorial".to_string());

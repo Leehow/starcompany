@@ -157,6 +157,30 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
             fmt_bp(i(rp, "/imperial_yard_preference_cap_bp")),
         ));
     }
+    // --- [p5a-swarm-multicorp] ---
+    if let Some(vs) = view.get("void_swarm").filter(|v| v.is_object()) {
+        let stg = s(vs, "/stage");
+        if stg != "dormant" {
+            out.push_str(&format!(
+                "[VOID SWARM] {} ({stg}) | threat={} hops={} | waves={} fleets={} ships={} (ripper={} acid={} leviathan={}) | hives={} biomass={}/{} ({}%) | devoured={} kills={}\n",
+                s(vs, "/stage_label_zh"),
+                fmt_bp(i(vs, "/viewer_threat_bp")),
+                i(vs, "/viewer_nearest_hops"),
+                i(vs, "/brood_waves_spawned"),
+                i(vs, "/active_brood_fleets"),
+                i(vs, "/active_brood_ships"),
+                i(vs, "/ripper_count"),
+                i(vs, "/acid_spitter_count"),
+                i(vs, "/leviathan_count"),
+                vs.get("hive_system_ids").and_then(Value::as_array).map_or(0, Vec::len),
+                i(vs, "/hive_biomass_units"),
+                i(vs, "/next_wave_biomass_threshold"),
+                i(vs, "/next_wave_progress_pct"),
+                i(vs, "/planets_devoured"),
+                i(vs, "/brood_ships_destroyed_by_civs"),
+            ));
+        }
+    }
     if let Some(h) = view.pointer("/fiscal/exchange") { out.push_str(&format!("Exchange {} shares, founder {} | {}\n",h["total"],h["control"],h["choices"])); out.push_str(&format!("Owners {} | Houses {} | Tax right {} | Land {}\n",h["positions"],h["families"],h["right"],h["districts"])); }
     if let Some(rows)=view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array){ for r in rows {out.push_str(&format!("Noble {} {} | planet {} | wealth {} | income {} | firms {}\n",r["name"],r["rank"],r["planet"],r["net_worth"],r["monthly_income"],r["firm_count"]));} }
     if let Some(p) = view.pointer("/fiscal/policy").filter(|p| p.is_object()) {
@@ -2503,6 +2527,20 @@ fn render_corp(out: &mut String, view: &Value) {
 
 fn render_diplomacy(out: &mut String, view: &Value) {
     out.push_str("[DIPLOMACY]\n");
+    // --- [p5a-swarm-multicorp] ---
+    if let Some(vs) = view.get("void_swarm").filter(|v| v.is_object() && b(v, "/enabled")) {
+        out.push_str(&format!(
+            "  [VOID SWARM CRISIS] stage={} ({}) trigger_month={} threat={} hives={} ships={} kills={} | {}\n",
+            s(vs, "/stage_label_zh"),
+            s(vs, "/stage"),
+            i(vs, "/trigger_month"),
+            fmt_bp(i(vs, "/viewer_threat_bp")),
+            vs.get("hive_system_ids").and_then(Value::as_array).map_or(0, Vec::len),
+            i(vs, "/active_brood_ships"),
+            i(vs, "/brood_ships_destroyed_by_civs"),
+            s(vs, "/advisory_zh"),
+        ));
+    }
     if let Some(v) = view.pointer("/fiscal/vassal_of").filter(|v| v.is_object()) {
         out.push_str(&format!(
             "  [VASSAL STATUS] overlord={} tribute={} until_month={}\n",
