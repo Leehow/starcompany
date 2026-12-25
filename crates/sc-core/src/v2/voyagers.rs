@@ -3256,28 +3256,75 @@ pub fn grant_voyager_blind_box_rd(
     let _ = try_synthesize_voyager_upgrade_plan(world, house_id);
 }
 
-fn find_friendly_shipyard_corp_at_system(
+#[derive(Debug, Clone)]
+enum FriendlyDockYard {
+    ImperialCorp {
+        corp_id: CorpId,
+        host_polity_id: PolityId,
+    },
+    RegionalYard {
+        yard_account: AccountId,
+        host_polity_id: PolityId,
+        eval_corp_id: Option<CorpId>,
+    },
+}
+
+fn find_friendly_shipyard_berth_at_system(
     world: &WorldV2,
     voyager_polity_id: &str,
     system_id: &str,
-) -> Option<CorpId> {
+) -> Option<FriendlyDockYard> {
     let sys = world.galaxy.systems.get(system_id)?;
     if sys.blockaded_days > 0 || sys.occupied_by.is_some() {
         return None;
     }
-    for (cid, corp) in &world.corps {
-        if corp.hq_system_id != system_id {
-            continue;
-        }
-        let friendly = corp.host_polity_id == voyager_polity_id
+    let is_friendly_polity = |host_pid: &str| -> bool {
+        host_pid == voyager_polity_id
             || world
                 .polities
                 .get(voyager_polity_id)
-                .and_then(|p| p.diplomacy.get(&corp.host_polity_id))
-                .is_some_and(|d| !matches!(d, crate::v2::types::DiplomaticState::War { .. }));
-        if friendly {
-            return Some(cid.clone());
+                .and_then(|p| p.diplomacy.get(host_pid))
+                .is_some_and(|d| !matches!(d, crate::v2::types::DiplomaticState::War { .. }))
+    };
+    for (cid, corp) in &world.corps {
+        let has_branch_yard = corp.branches.iter().any(|b| {
+            b.kind == crate::v2::types::BranchFacilityKind::ForwardShipyard
+                && world
+                    .galaxy
+                    .planets
+                    .get(&b.planet_id)
+                    .is_some_and(|pl| pl.system_id == system_id)
+        });
+        if corp.hq_system_id != system_id && !has_branch_yard {
+            continue;
         }
+        if is_friendly_polity(&corp.host_polity_id) {
+            return Some(FriendlyDockYard::ImperialCorp {
+                corp_id: cid.clone(),
+                host_polity_id: corp.host_polity_id.clone(),
+            });
+        }
+    }
+    for yard in world.contracts.regional_shipyards.yards.values() {
+        if yard.is_shutdown_by_crown {
+            continue;
+        }
+        let Some(pl) = world.galaxy.planets.get(&yard.planet_id) else {
+            continue;
+        };
+        if pl.system_id != system_id || !is_friendly_polity(&yard.polity_id) {
+            continue;
+        }
+        let eval_corp_id = world
+            .corps
+            .iter()
+            .find(|(_, c)| c.host_polity_id == yard.polity_id)
+            .map(|(cid, _)| cid.clone());
+        return Some(FriendlyDockYard::RegionalYard {
+            yard_account: yard.ledger_account(),
+            host_polity_id: yard.polity_id.clone(),
+            eval_corp_id,
+        });
     }
     None
 }
@@ -3414,7 +3461,7 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
 
     crate::v2::space_city::ensure_ship_space_city_initialized(world, flagship_id);
     let friendly_yard_opt =
-        find_friendly_shipyard_corp_at_system(world, &rec_snap.polity_id, current_sys);
+        find_friendly_shipyard_berth_at_system(world, &rec_snap.polity_id, current_sys);
 
     // 1. Check if flagship already carries an intact `ShipboardComponentWorkshop` on an `OpenMegaBay`.
     let (orig_chassis, orig_cell_count, has_workshop) =
@@ -3432,11 +3479,17 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
     // If lacking an onboard workshop, install `ShipboardComponentWorkshop` inside an existing `OpenMegaBay` cell
     // when calling at a friendly shipyard (paying real refit fee `NobleHouse -> Corp`, STRICTLY keeping `chassis` & cell count immutable!).
     if !has_workshop {
-        if let Some(ref yard_corp_id) = friendly_yard_opt {
+        if let Some(ref dock_yard) = friendly_yard_opt {
             let house_acc = AccountId::NobleHouse(house_id.to_string());
             let ws_install_fee = Milli::from_int(140);
             if world.ledger.balance(&house_acc) >= ws_install_fee + Milli::from_int(3_400) {
                 if let Some((base_lay, _)) = resolve_ship_macro_state(world, flagship_id) {
+                    let eval_corp_ref = match dock_yard {
+                        FriendlyDockYard::ImperialCorp { corp_id, .. } => world.corps.get(corp_id),
+                        FriendlyDockYard::RegionalYard { eval_corp_id, .. } => {
+                            eval_corp_id.as_ref().and_then(|cid| world.corps.get(cid))
+                        }
+                    };
                     // Prefer Spine cell #4 (`OpenMegaBay`), then #5 / #3 (`OpenMegaBay`), NEVER changing `chassis` or `HullShell`!
                     let mut chosen_lay = None;
                     for pref_anchor in [4u8, 5, 3, 10] {
@@ -3453,10 +3506,7 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
                             }
                         }
                         if hit {
-                            let ev = evaluate_macro_block_layout(
-                                world.corps.get(yard_corp_id),
-                                &cand,
-                            );
+                            let ev = evaluate_macro_block_layout(eval_corp_ref, &cand);
                             if ev.synthesized_specs.valid
                                 && cand.chassis == orig_chassis
                                 && cand.chassis.cell_count() == orig_cell_count
@@ -3468,14 +3518,24 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
                     }
 
                     if let Some((ws_lay, ws_eval)) = chosen_lay {
-                        let yard_host_pid = world
-                            .corps
-                            .get(yard_corp_id)
-                            .map(|c| c.host_polity_id.clone())
-                            .unwrap_or_else(|| rec_snap.polity_id.clone());
+                        let (yard_acc, yard_host_pid, corp_acc_id_opt) = match dock_yard {
+                            FriendlyDockYard::ImperialCorp {
+                                corp_id,
+                                host_polity_id,
+                            } => (
+                                AccountId::Corp(corp_id.clone()),
+                                host_polity_id.clone(),
+                                Some(corp_id.clone()),
+                            ),
+                            FriendlyDockYard::RegionalYard {
+                                yard_account,
+                                host_polity_id,
+                                ..
+                            } => (yard_account.clone(), host_polity_id.clone(), None),
+                        };
                         world.ledger.transfer(
                             house_acc.clone(),
-                            AccountId::Corp(yard_corp_id.clone()),
+                            yard_acc.clone(),
                             ws_install_fee,
                             format!(
                                 "远洋世家「{}」进坞加装随舰精密部件生产车间",
@@ -3485,19 +3545,21 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
                         )?;
                         let labor_pay = ws_install_fee
                             .mul_bp_floor(4_200)
-                            .min(world.ledger.balance(&AccountId::Corp(yard_corp_id.clone())));
+                            .min(world.ledger.balance(&yard_acc));
                         if labor_pay > Milli::ZERO {
                             world.ledger.transfer(
-                                AccountId::Corp(yard_corp_id.clone()),
+                                yard_acc,
                                 AccountId::Households(yard_host_pid),
                                 labor_pay,
                                 "随舰精密部件车间改装技工薪资",
                                 None,
                             )?;
                         }
-                        if let Some(corp) = world.corps.get_mut(yard_corp_id) {
-                            corp.monthly_revenue_acc += ws_install_fee;
-                            corp.monthly_cogs_acc += labor_pay;
+                        if let Some(ref cid) = corp_acc_id_opt {
+                            if let Some(corp) = world.corps.get_mut(cid) {
+                                corp.monthly_revenue_acc += ws_install_fee;
+                                corp.monthly_cogs_acc += labor_pay;
+                            }
                         }
                         if let Some(sh) = world.assets.ships.get_mut(flagship_id) {
                             sh.specs = ws_eval.synthesized_specs.clone();
@@ -3552,7 +3614,7 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
     // 3. All required functional components have been fabricated onboard (`missing_component_opt == None`)!
     //    Upon calling at a friendly system with a shipyard, pay drydock berth rental fee (`NobleHouse -> Corp`)
     //    to iteratively upgrade flagship `specs` & `block_number` (`3A` strict chassis immutability!).
-    let Some(yard_corp_id) = friendly_yard_opt else {
+    let Some(dock_yard) = friendly_yard_opt else {
         return Ok(notes);
     };
 
@@ -3576,15 +3638,25 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
         city.workshop_target_component = "auto".to_string();
     }
 
-    // Settle drydock berth rental & calibration labor (`AccountId::NobleHouse -> AccountId::Corp -> Households`)
-    let yard_host_pid = world
-        .corps
-        .get(&yard_corp_id)
-        .map(|c| c.host_polity_id.clone())
-        .unwrap_or_else(|| rec_snap.polity_id.clone());
+    // Settle drydock berth rental & calibration labor (`AccountId::NobleHouse -> ImperialCorp or RegionalYard -> Households`)
+    let (yard_acc, yard_host_pid, corp_acc_id_opt) = match dock_yard {
+        FriendlyDockYard::ImperialCorp {
+            corp_id,
+            host_polity_id,
+        } => (
+            AccountId::Corp(corp_id.clone()),
+            host_polity_id,
+            Some(corp_id),
+        ),
+        FriendlyDockYard::RegionalYard {
+            yard_account,
+            host_polity_id,
+            ..
+        } => (yard_account, host_polity_id, None),
+    };
     world.ledger.transfer(
         house_acc,
-        AccountId::Corp(yard_corp_id.clone()),
+        yard_acc.clone(),
         berth_rental_fee,
         format!(
             "远洋世家「{}」自带随舰自产部件租用干坞泊位升级 ({})",
@@ -3594,19 +3666,21 @@ pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
     )?;
     let dock_wage = berth_rental_fee
         .mul_bp_floor(4_500)
-        .min(world.ledger.balance(&AccountId::Corp(yard_corp_id.clone())));
+        .min(world.ledger.balance(&yard_acc));
     if dock_wage > Milli::ZERO {
         world.ledger.transfer(
-            AccountId::Corp(yard_corp_id.clone()),
+            yard_acc,
             AccountId::Households(yard_host_pid),
             dock_wage,
             format!("远洋巨轮干坞校准合拢技工薪资 ({})", plan.title_zh),
             None,
         )?;
     }
-    if let Some(corp) = world.corps.get_mut(&yard_corp_id) {
-        corp.monthly_revenue_acc += berth_rental_fee;
-        corp.monthly_cogs_acc += dock_wage;
+    if let Some(ref cid) = corp_acc_id_opt {
+        if let Some(corp) = world.corps.get_mut(cid) {
+            corp.monthly_revenue_acc += berth_rental_fee;
+            corp.monthly_cogs_acc += dock_wage;
+        }
     }
 
     // Iteratively upgrade flagship `specs` (pure-integer fixed-point scaling) while keeping `HullShell` cell count 100% immutable!
@@ -3972,7 +4046,7 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                         let enough_ws_cash = world.ledger.balance(&acc) >= Milli::from_int(3_400);
                         (!has_ws && enough_ws_cash) || all_parts_ready
                     })
-                    && find_friendly_shipyard_corp_at_system(world, &polity_id, &arrived_sys)
+                    && find_friendly_shipyard_berth_at_system(world, &polity_id, &arrived_sys)
                         .is_none();
                 if steer_to_yard {
                     if let Some(hq_sys) = world
@@ -3981,7 +4055,7 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                         .map(|c| c.hq_system_id.clone())
                     {
                         if hq_sys != arrived_sys
-                            && find_friendly_shipyard_corp_at_system(world, &polity_id, &hq_sys)
+                            && find_friendly_shipyard_berth_at_system(world, &polity_id, &hq_sys)
                                 .is_some()
                         {
                             let hops = crate::v2::military::find_system_route(
