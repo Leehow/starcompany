@@ -232,7 +232,11 @@ pub fn classify_layout_doctrine(layout: &MacroBlockLayout) -> AiShipDoctrine {
     if hangar_cells >= 1 && (hangar_cells + marine_cells + hospital_cells >= 3 || heavy_guns == 0) {
         return AiShipDoctrine::BoardingAssaultCarrier;
     }
-    if pd_cells >= 2 && radiator_cells >= 2 && (workshop_cells >= 1 || radiator_cells >= honeycomb_cells) {
+    if pd_cells >= 2
+        && (radiator_cells >= 2
+            || (radiator_cells >= 1 && honeycomb_cells == 0 && heavy_guns == 0))
+        && (workshop_cells >= 1 || radiator_cells >= honeycomb_cells)
+    {
         return AiShipDoctrine::AntiSwarmThermalSweeper;
     }
     if honeycomb_cells >= 2 && pd_cells >= heavy_guns && fire_ctrl_cells == 0 {
@@ -3211,9 +3215,20 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     let ranked_frontiers = score_corp_comparative_advantage_frontiers(world, corp);
     let avail_for_rd = corp_cash.saturating_sub(*reserved_cash);
     let mut chosen_two: Vec<TechFrontier> = Vec::new();
-    let desired_budget = (avail_for_rd.mul_bp(130)).clamp(Milli::from_int(45), Milli::from_int(140));
+    let cur_m = world.clock.month_index();
+    let min_keep_rd = if cur_m < 25 {
+        Milli::from_int(1_650)
+    } else {
+        Milli::from_int(650)
+    };
+    let min_start_rd = if cur_m < 25 {
+        Milli::from_int(2_200)
+    } else {
+        Milli::from_int(850)
+    };
+    let desired_budget = (avail_for_rd.mul_bp(135)).clamp(Milli::from_int(38), Milli::from_int(140));
 
-    if avail_for_rd < Milli::from_int(1_650) || corp.dividend_payable > Milli::ZERO {
+    if avail_for_rd < min_keep_rd || corp.dividend_payable > Milli::ZERO {
         if plan_opt.is_some_and(|p| !p.active_frontiers.is_empty()) {
             cmds.push((
                 seat.clone(),
@@ -3241,7 +3256,7 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     // Avoid micro-jitter on budget if active pair is unchanged; always re-focus if active count > 2 or pair changed!
     let pair_changed = cur_active != chosen_two.as_slice();
     let budget_changed = (cur_budget - desired_budget).raw().abs() >= 25_000;
-    if !chosen_two.is_empty() && avail_for_rd >= Milli::from_int(2_200) && (pair_changed || budget_changed) {
+    if !chosen_two.is_empty() && avail_for_rd >= min_start_rd && (pair_changed || budget_changed) {
         cmds.push((
             seat.clone(),
             SeatCommand::SetActiveRdFrontiers {

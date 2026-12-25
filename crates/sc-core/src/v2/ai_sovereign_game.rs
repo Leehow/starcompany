@@ -1345,6 +1345,7 @@ pub fn choose_optimal_frontier_settlement(
 
             let can_seed_new_house = world.clock.month_index() >= 6
                 && domain_stats.direct_used >= domain_stats.direct_limit
+                && (owned_houses_count < 3 || spendable < crown_outlay + Milli::from_int(150))
                 && if polity.id == world.player_polity_id {
                     world.ledger.exchange.families.is_empty()
                 } else {
@@ -1802,7 +1803,8 @@ pub fn plan_geopolitical_diplomacy_and_charter(
             if target_has_revolt || target_distracted {
                 strength_thresh_bp = (strength_thresh_bp * 7_800) / 10_000;
             }
-            let fleet_ready = own_power >= 200_000
+            let fleet_ready = own_power >= 400_000
+                && (now_month >= 26 || !has_open_frontier)
                 && (own_power as i128) * 10_000 >= (target_power as i128) * strength_thresh_bp;
             // Allow breaking a stale non-crisis peacetime `TradePact` (e.g. post-Swarm re-fracturing!)
             // when predatory/revanchist bargaining surplus is strongly positive (`u_war_bp >= 750`).

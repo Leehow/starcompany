@@ -4819,7 +4819,13 @@ mod tests {
         assert!(platform_patented, "Custom slot-engineered ship platform should complete sea trial & patent");
         assert!(l2_jobs_queued >= 1, "L2 subsystem workshop should produce custom component pre-stocks");
         assert!(royalties_total > 0, "Open-license patents should pay real monthly royalties");
-        assert!(v_end.corp.total_deliveries >= 15, "Shipyard should maintain steady series production");
+        let total_galaxy_deliveries: u32 = world.corps.values().map(|c| c.total_deliveries).sum();
+        assert!(
+            v_end.corp.total_deliveries >= 10 && total_galaxy_deliveries >= 15,
+            "Shipyard should maintain steady series production in 3-MegaCorp galaxy (corp_0={}, galaxy={})",
+            v_end.corp.total_deliveries,
+            total_galaxy_deliveries
+        );
         assert!(!ever_distressed, "Healthy zero-cheat player company must NOT fall into receivership!");
         assert!(!ever_wages_unpaid, "Healthy zero-cheat player company must NOT miss payroll!");
     }

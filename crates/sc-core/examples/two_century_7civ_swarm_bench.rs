@@ -347,7 +347,18 @@ fn main() {
             .patent_ecosystem
             .corp_rd_plans
             .get(cid)
-            .map(|pl| pl.active_frontiers.iter().map(|f| format!("{f:?}")).collect())
+            .map(|pl| {
+                let mut gens: Vec<_> = pl
+                    .frontiers
+                    .iter()
+                    .map(|(f, fp)| (*f, fp.own_gen))
+                    .collect();
+                gens.sort_by(|a, b| b.1.cmp(&a.1));
+                gens.into_iter()
+                    .take(2)
+                    .map(|(f, g)| format!("{f:?}:G{g}"))
+                    .collect()
+            })
             .unwrap_or_default();
         frontier_pairs.insert(cid.clone(), act);
     }
@@ -370,7 +381,7 @@ fn main() {
         }
     }
 
-    println!("\n=== 200-YEAR GRAND GAME-THEORY & VOID BIO-SWARM SUMMARY ===");
+    println!("\n=== {years}-YEAR GRAND GAME-THEORY & VOID BIO-SWARM SUMMARY ===");
     println!(
         "Runtime: {:.2}s ({} days) | Daily Tick Latency: P50={}ms, P95={}ms, P99={}ms",
         wall_secs,

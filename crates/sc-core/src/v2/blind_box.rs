@@ -1014,11 +1014,20 @@ fn choose_ai_default_tactic(world: &WorldV2, anom: &PendingBlindBoxAnomaly) -> B
     ) else {
         return BlindBoxTactic::SealBulkheadsAndBrace;
     };
-    let fuel_ok = world
-        .assets
-        .ships
-        .get(&anom.primary_ship_id)
-        .is_some_and(|s| s.fuel_ratio_bp > u32::from(anom.detour_extra_fuel_bp) + 1_500);
+    let need_fuel = u32::from(anom.detour_extra_fuel_bp);
+    let fuel_ok = !anom.group_ship_ids.is_empty()
+        && anom.group_ship_ids.iter().all(|sid| {
+            world
+                .assets
+                .ships
+                .get(sid)
+                .is_none_or(|s| s.hp_milli <= 0 || s.fuel_ratio_bp > need_fuel + 1_500)
+        })
+        && world
+            .assets
+            .ships
+            .get(&anom.primary_ship_id)
+            .is_some_and(|s| s.fuel_ratio_bp > need_fuel + 1_500);
 
     let well_armed_or_scientific = (profile.heavy_turret_cells + profile.point_defense_cells >= 2
         && profile.max_edge_util_bp <= 8_800)

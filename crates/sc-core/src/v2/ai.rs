@@ -1418,6 +1418,16 @@ fn react_polity_daily_with_routes(
         polity,
         &mut daily_whip_budget,
     ));
+    if geo_eval.swarm_active {
+        cmds.extend(
+            super::ai_sovereign_game::plan_crisis_expeditionary_fleet_routing(
+                world,
+                polity,
+                geo_eval,
+                sov_routes,
+            ),
+        );
+    }
     cmds.extend(
         super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
             world,
@@ -1440,9 +1450,8 @@ fn react_polity_daily_with_routes(
 
 /// Pure-Rust daily tactical reactor (0 Lua calls!).
 ///
-/// Minimum AI polity count before fanning out daily ticks to Rayon work-stealing
-/// (avoids 360x/year thread-unpark overhead on 7..20-polity galaxies).
-const PAR_AI_POLITY_THRESHOLD: usize = 6;
+/// Minimum AI polity count for parallelizing multi-agent AI evaluation across CPU cores.
+const PAR_MONTHLY_AI_THRESHOLD: usize = 6;
 
 /// Evaluates AI Corps and AI Polities cleanly: sequential for small polity counts (zero Rayon
 /// barrier overhead), or parallel via `rayon::join` + `par_iter()` when scaling to large worlds,
@@ -1470,7 +1479,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
     let (mut corp_buckets, mut polity_buckets): (
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
-    ) = if ai_polities.len() >= PAR_AI_POLITY_THRESHOLD {
+    ) = if ai_polities.len() >= PAR_MONTHLY_AI_THRESHOLD {
         rayon::join(
             || {
                 ai_corps
@@ -2199,7 +2208,8 @@ fn best_procurement_mode(
     if gap == 0 || cash.raw() <= 0 { return None; }
     let hops = mission_hops(w, p, routes)?;
     let need = 2 * hops as i64 * HOP_DELTA_V_COST_MILLI;
-    let home = p.id == w.player_polity_id;
+    let host_corp = super::ai_sovereign_game::host_corp_for_polity(w, &p.id);
+    let home = host_corp.is_some();
     let isolated_home = home && super::vic3_economy::open_market_partners(w, &p.id).is_empty();
     let mut best = None;
     let mut highest = 0;
@@ -2217,7 +2227,7 @@ fn best_procurement_mode(
     };
     let mut existing_due: BTreeMap<String, i128> = BTreeMap::new();
     if isolated_home {
-        if let Some(corp) = w.corps.get(&w.player_corp_id) {
+        if let Some(corp) = host_corp {
             for j in &corp.shipyard_jobs {
                 for (r, q) in &j.materials_due {
                     *existing_due.entry(r.clone()).or_insert(0) += q.raw() as i128;
@@ -2313,7 +2323,7 @@ fn best_procurement_mode(
         // When diplomatically isolated, do not tender hulls that the sole domestic
         // shipyard physically lacks drydock berths or a compliant blueprint to fulfill.
         if isolated_home {
-            let Some(corp) = w.corps.get(&w.player_corp_id) else {
+            let Some(corp) = host_corp else {
                 continue;
             };
             let berths = corp
@@ -2388,9 +2398,8 @@ fn best_procurement_mode(
         let score=mission_value(w,p,&s,d.price,hops,d.lead_days+4,routes);
         if score<=highest {continue}
         highest=score;
-        let demo_bom = w
-            .corps
-            .get(&w.player_corp_id)
+        let demo_bom = host_corp
+            .or_else(|| w.corps.get(&w.player_corp_id))
             .and_then(|c| c.blueprints.get(&d.blueprint_id))
             .map(|bp| &bp.specs.material_bom)
             .unwrap_or(&s.material_bom);
@@ -2996,7 +3005,7 @@ fn plan_polity_month_with_routes(
                 && !enfeoffed_this_month
                 && need_delegate
                 && pl.population >= 200
-                && (owned_houses_count < 4 || deficit_direct)
+                && (owned_houses_count < 2 || (deficit_direct && owned_houses_count < 4))
                 && (grant > Milli::ZERO || deficit_direct)
             {
                 enfeoffed_this_month = true;
@@ -3010,14 +3019,15 @@ fn plan_polity_month_with_routes(
                         seed_grant: grant,
                     },
                 ));
-            } else if (domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_gov_min_hops)
+            } else if (domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops)
                 && !world.governance.candidates.is_empty()
             {
+                let salary_cap = rec.last_tax_gross.max(Milli::from_int(55));
                 if let Some(best_cand) = world
                     .governance
                     .candidates
                     .iter()
-                    .filter(|c| c.expected_salary <= rec.last_tax_remitted)
+                    .filter(|c| c.expected_salary <= salary_cap)
                     .max_by(|a, b| a.ability_bp.cmp(&b.ability_bp).then_with(|| b.id.cmp(&a.id)))
                 {
                     cmds.push((
@@ -3083,6 +3093,16 @@ fn plan_polity_month_with_routes(
             sov_routes,
         ),
     );
+    if geo_eval.swarm_active {
+        cmds.extend(
+            super::ai_sovereign_game::plan_crisis_expeditionary_fleet_routing(
+                world,
+                polity,
+                geo_eval,
+                sov_routes,
+            ),
+        );
+    }
     cmds.extend(
         super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
             world,
@@ -3123,7 +3143,7 @@ pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatC
     let (mut corp_buckets, mut polity_buckets): (
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
-    ) = if ai_polities.len() >= PAR_AI_POLITY_THRESHOLD {
+    ) = if ai_polities.len() >= PAR_MONTHLY_AI_THRESHOLD {
         rayon::join(
             || {
                 ai_corps

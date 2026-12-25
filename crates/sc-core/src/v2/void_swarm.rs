@@ -31,8 +31,9 @@ pub const VOID_SWARM_COLOR: &str = "#e11d48";
 
 pub const DEFAULT_VOID_SWARM_TRIGGER_MONTH: u32 = 900; // Year 75
 pub const SUBSPACE_TREMOR_LEAD_MONTHS: u32 = 18; // 540 days before breach
-pub const BROOD_WAVE_BIOMASS_COST: i64 = 2_400;
-pub const MAX_ACTIVE_SWARM_SHIPS: usize = 210;
+pub const BROOD_WAVE_BIOMASS_COST: i64 = 3_200;
+pub const MAX_ACTIVE_SWARM_SHIPS: usize = 110;
+pub const MAX_TOTAL_SWARM_WAVES: u32 = 9;
 
 pub const BIO_CASTE_RIPPER_BP_ID: &str = "bio_caste_ripper";
 pub const BIO_CASTE_ACID_SPITTER_BP_ID: &str = "bio_caste_acid_spitter";
@@ -442,11 +443,12 @@ fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
         base_r * (r_cnt as i128) + base_s * (s_cnt as i128) + base_l * (l_cnt as i128);
 
     let civ_power = (current_civilized_galaxy_fleet_power(world) as i128).max(1_800_000);
-    // Combined breach waves scale to ~85% of total civilized galaxy fleet power at 10_000 bp:
-    // overwhelming for any single empire alone (~5x one nation's navy), yet defeatable by a united coalition!
-    let target_total = (((civ_power * 8_500) / 10_000) * intensity_bp) / 10_000;
+    // Combined breach waves scale to ~70% of total civilized galaxy fleet power at 10_000 bp,
+    // with per-organism linear stat scale capped at 13_500 bp (avoiding quadratic HP*firepower raid-boss inflation):
+    // overwhelming for any single empire alone (~4x one nation's navy), yet killable & purgeable by a united coalition!
+    let target_total = (((civ_power * 7_000) / 10_000) * intensity_bp) / 10_000;
     let target_per_wave = target_total / (wave_divider.max(1) as i128);
-    ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).clamp(3_500, 120_000)
+    ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).clamp(3_500, 13_500)
 }
 
 /// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`
@@ -501,7 +503,7 @@ fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primary_hive_sys:
     let other_pids: Vec<PolityId> = world
         .polities
         .values()
-        .filter(|p| p.id != VOID_SWARM_POLITY_ID && !p.defeated)
+        .filter(|p| p.id != VOID_SWARM_POLITY_ID)
         .map(|p| p.id.clone())
         .collect();
 
@@ -1103,15 +1105,18 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     }
 
     let active_ships = count_total_active_swarm_ships(world);
-    if active_ships >= MAX_ACTIVE_SWARM_SHIPS {
+    if active_ships >= MAX_ACTIVE_SWARM_SHIPS
+        || world.governance.void_swarm.brood_waves_spawned >= MAX_TOTAL_SWARM_WAVES
+    {
         return Ok(notes);
     }
 
-    let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().max(2));
+    let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().max(3));
     // Spawn up to 2 replicated brood waves per check in deterministic round-robin across hive nodes
     let mut spawned = 0usize;
     while world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST
         && count_total_active_swarm_ships(world) < MAX_ACTIVE_SWARM_SHIPS
+        && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
         && spawned < 2
     {
         let idx = (world.governance.void_swarm.brood_waves_spawned as usize) % hive_list.len();
@@ -1150,8 +1155,9 @@ fn check_and_transition_swarm_purged(world: &mut WorldV2) -> Vec<String> {
         return Vec::new();
     }
     let hives_left = !world.governance.void_swarm.hive_system_ids.is_empty();
-    let can_still_spawn =
-        hives_left && world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST;
+    let can_still_spawn = hives_left
+        && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
+        && world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST;
     if can_still_spawn {
         return Vec::new();
     }

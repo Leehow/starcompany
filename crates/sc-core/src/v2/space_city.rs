@@ -1773,6 +1773,15 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         .collect();
 
     for sid in ship_ids {
+        if !world.assets.space_cities.contains_key(&sid)
+            || world
+                .assets
+                .ships
+                .get(&sid)
+                .is_none_or(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner))
+        {
+            continue;
+        }
         // --- [p3-blindbox-century] O(1) fast-paths for unmanned yard stock & well-provisioned docked non-city hulls ---
         let (is_unmanned_non_city, skip_full_port_scan) = match (
             world.assets.ships.get(&sid),
@@ -2420,6 +2429,11 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
         };
+        if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner)
+            || !world.assets.space_cities.contains_key(&sid)
+        {
+            continue;
+        }
         let Some(owner_acc) = ship_owner_account(world, &ship_snap) else {
             continue;
         };

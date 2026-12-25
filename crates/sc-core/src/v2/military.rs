@@ -2725,7 +2725,27 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             };
             let has_supply_line = sys_id == cap_sys
                 || find_system_route(world, &sys_id, &cap_sys, Some(pid)).is_some();
-            let in_friendly_sys = is_friendly_system(world, &sys_id, pid);
+            let fighting_void_swarm = matches!(
+                world
+                    .polities
+                    .get(pid)
+                    .and_then(|p| p.diplomacy.get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)),
+                Some(DiplomaticState::War { .. })
+            );
+            let in_allied_coalition_port = fighting_void_swarm
+                && world.galaxy.systems.get(&sys_id).is_some_and(|s| {
+                    s.occupied_by.is_none()
+                        && s.owner_polity.as_deref().is_some_and(|op| {
+                            op != pid
+                                && op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                                && matches!(
+                                    world.polities.get(pid).and_then(|p| p.diplomacy.get(op)),
+                                    Some(DiplomaticState::TradePact)
+                                )
+                        })
+                });
+            let in_friendly_sys =
+                is_friendly_system(world, &sys_id, pid) || in_allied_coalition_port;
             let is_blockaded = blockaded_systems.contains(&sys_id);
             let in_combat = active_battle_systems.contains(&sys_id);
             let idle_friendly_port =

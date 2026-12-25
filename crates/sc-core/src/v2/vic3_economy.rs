@@ -16,8 +16,8 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::ledger::Posting;
 use crate::v2::types::{
-    AccountId, ColonizationStage, CorpMonthlyFiling, DiplomaticState, DualMarketState,
-    ItemKey, JitProcurementChannel, LocationId, MarketBook,
+    AccountId, ColonizationStage, ControllerKind, CorpMonthlyFiling, DiplomaticState,
+    DualMarketState, ItemKey, JitProcurementChannel, LocationId, MarketBook,
     MaterialQuoteLineV2, OwnerId, PlanetGovernance, PlanetaryResourceRouting, PollTaxTier,
     ProductionLineMode, ResourceTariffConfig, SmugglingLevel, TariffPolicy, V2RulesConfig,
     WorldV2, BASELINE_COLONY_POP,
@@ -2620,15 +2620,56 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
 
         if let Some(msg) = defeat_msg {
             logs.push(msg.clone());
-            let any_human_seat = world
-                .polities
-                .get(&world.player_polity_id)
-                .is_some_and(|p| matches!(p.controller, crate::v2::types::ControllerKind::Human { .. }))
-                || world
-                    .corps
-                    .get(&world.player_corp_id)
-                    .is_some_and(|c| matches!(c.controller, crate::v2::types::ControllerKind::Human { .. }));
-            if pid == &world.player_polity_id && any_human_seat && world.game_over_reason.is_none()
+            // Clear active human wars against the fallen polity and re-host any Chartered MegaCorp
+            // hosted there to the occupying conqueror (or strongest surviving civilized polity).
+            let conqueror_opt = world
+                .galaxy
+                .systems
+                .get(&cap_sys_id)
+                .and_then(|s| s.occupied_by.clone())
+                .filter(|occ| {
+                    occ != pid
+                        && occ != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                        && world.polities.get(occ).is_some_and(|op| !op.defeated)
+                })
+                .or_else(|| {
+                    world
+                        .polities
+                        .values()
+                        .find(|op| {
+                            op.id != *pid
+                                && op.id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                                && !op.defeated
+                        })
+                        .map(|op| op.id.clone())
+                });
+            for (oid, op) in world.polities.iter_mut() {
+                if oid == pid {
+                    op.diplomacy
+                        .retain(|k, _| k == crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+                } else if oid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                    && matches!(op.diplomacy.get(pid), Some(DiplomaticState::War { .. }))
+                {
+                    op.diplomacy.insert(pid.clone(), DiplomaticState::Peace);
+                }
+            }
+            if let Some(ref new_host) = conqueror_opt {
+                for corp in world.corps.values_mut() {
+                    if &corp.host_polity_id == pid {
+                        corp.host_polity_id = new_host.clone();
+                    }
+                }
+            }
+
+            let human_lord_defeated = pid == &world.player_polity_id
+                && world
+                    .polities
+                    .get(pid)
+                    .is_some_and(|p| matches!(p.controller, ControllerKind::Human { .. }));
+            let all_civilizations_extinct = !world.polities.values().any(|p| {
+                p.id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID && !p.defeated
+            });
+            if (human_lord_defeated || all_civilizations_extinct) && world.game_over_reason.is_none()
             {
                 world.game_over_reason = Some(msg);
             }
