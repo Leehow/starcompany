@@ -3083,6 +3083,9 @@ mod tests {
 
         // Helper to insert a clean, capable governor (`greed_bp = 700, ability_bp = 11_200`) whenever needed.
         let ensure_governor = |w: &mut WorldV2, retention_bp: u16, greedy: bool| {
+            if w.galaxy.planets[&target_pid].owner_polity.as_deref() != Some(pid.as_str()) {
+                return;
+            }
             let need_appoint = !matches!(
                 w.governance.planets[&target_pid].governance,
                 PlanetGovernance::AppointedGov { .. }
@@ -3108,8 +3111,20 @@ mod tests {
                     },
                 );
                 let cid = w.governance.candidates[0].id.clone();
-                crate::v2::governance::appoint_governor(w, &pid, &target_pid, &cid, Some(retention_bp))
-                    .unwrap();
+                if let Err(e) =
+                    crate::v2::governance::appoint_governor(w, &pid, &target_pid, &cid, Some(retention_bp))
+                {
+                    let pl = &w.galaxy.planets[&target_pid];
+                    panic!(
+                        "appoint_governor failed at m={} retention_bp={} greedy={}: {:?} (owner={:?}, stage={:?})",
+                        w.clock.month_index(),
+                        retention_bp,
+                        greedy,
+                        e,
+                        pl.owner_polity,
+                        pl.stage
+                    );
+                }
             }
         };
 

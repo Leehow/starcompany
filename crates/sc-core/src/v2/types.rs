@@ -3370,7 +3370,7 @@ fn default_pact_join_grievance_bp() -> u16 {
     5_000
 }
 fn default_void_swarm_wave_cooldown_days() -> u32 {
-    120
+    360
 }
 fn default_rolling_milestone_capital_enabled() -> bool {
     true
