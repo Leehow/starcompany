@@ -71,6 +71,9 @@ pub struct SeatView {
     // --- [p3-blindbox-century] ---
     #[serde(default)]
     pub blind_box: crate::v2::blind_box::ViewBlindBoxBook,
+    // --- [p4c-rebellion-parliament] ---
+    #[serde(default)]
+    pub regime_and_parliament: crate::v2::rebellion_regime::ViewRegimeAndParliament,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
@@ -4943,6 +4946,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         patent_ecosystem: crate::v2::patent_ecosystem::project_patent_ecosystem(world, seat),
         // --- [p3-blindbox-century] ---
         blind_box: blind_box_book,
+        // --- [p4c-rebellion-parliament] ---
+        regime_and_parliament: crate::v2::rebellion_regime::project_regime_and_parliament(
+            world, seat,
+        ),
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),
@@ -5006,6 +5013,10 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     }
     if prev.survey_agency != next.survey_agency {
         dirty.push("survey_agency".to_string());
+    }
+    // --- [p4c-rebellion-parliament] ---
+    if prev.regime_and_parliament != next.regime_and_parliament {
+        dirty.push("regime_and_parliament".to_string());
     }
     if prev.lord_tutorial != next.lord_tutorial {
         dirty.push("lord_tutorial".to_string());

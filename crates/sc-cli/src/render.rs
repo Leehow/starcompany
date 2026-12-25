@@ -91,7 +91,7 @@ pub fn render_state(snap: &Value, section: &str) -> String {
         "summary" => render_summary(&mut out, view, role),
         "map" | "galaxy" | "systems" => render_map(&mut out, view),
         "planets" => render_planets(&mut out, view),
-        "court" => render_court(&mut out, view),
+        "court" | "parliament" | "regime" => render_court(&mut out, view),
         "fiscal" | "markets" | "tariffs" => render_markets(&mut out, view),
         "fleets" | "military" => render_fleets(&mut out, view),
         "contracts" | "charter" => render_contracts(&mut out, view),
@@ -144,6 +144,19 @@ fn collect_all_planets(view: &Value) -> Vec<&Value> {
 }
 
 fn render_summary(out: &mut String, view: &Value, role: &str) {
+    // --- [p4c-rebellion-parliament] ---
+    if let Some(rp) = view.get("regime_and_parliament").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "Regime {} ({}) | title={} | house={} | crisis={} | open_procurement={} (yard_pref_cap={})\n",
+            s(rp, "/regime_label_zh"),
+            s(rp, "/regime"),
+            s(rp, "/ruler_title_zh"),
+            s(rp, "/dynasty_name"),
+            b(rp, "/legitimacy_crisis"),
+            b(rp, "/open_procurement_mandate"),
+            fmt_bp(i(rp, "/imperial_yard_preference_cap_bp")),
+        ));
+    }
     if let Some(h) = view.pointer("/fiscal/exchange") { out.push_str(&format!("Exchange {} shares, founder {} | {}\n",h["total"],h["control"],h["choices"])); out.push_str(&format!("Owners {} | Houses {} | Tax right {} | Land {}\n",h["positions"],h["families"],h["right"],h["districts"])); }
     if let Some(rows)=view.pointer("/fiscal/exchange/nobles").and_then(Value::as_array){ for r in rows {out.push_str(&format!("Noble {} {} | planet {} | wealth {} | income {} | firms {}\n",r["name"],r["rank"],r["planet"],r["net_worth"],r["monthly_income"],r["firm_count"]));} }
     if let Some(p) = view.pointer("/fiscal/policy").filter(|p| p.is_object()) {
@@ -819,6 +832,89 @@ fn render_court(out: &mut String, view: &Value) {
             }
         }
         out.push_str("    cmd: review_voyage_charter house_id=<id> approve=<true|false> voyage_due_bp=<1500..5500>\n");
+    }
+    // --- [p4c-rebellion-parliament] Regime, PeacePetitions, UndergroundPacts & 1A Parliament ---
+    if let Some(rp) = view.get("regime_and_parliament").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [政体宪制与朝野局势] regime={}({}) ruler={} dynasty={} crisis={} open_procurement={} pref_cap={}\n",
+            s(rp, "/regime_label_zh"),
+            s(rp, "/regime"),
+            s(rp, "/ruler_title_zh"),
+            s(rp, "/dynasty_name"),
+            b(rp, "/legitimacy_crisis"),
+            b(rp, "/open_procurement_mandate"),
+            fmt_bp(i(rp, "/imperial_yard_preference_cap_bp")),
+        ));
+        if s(rp, "/regime") == "parliamentary_republic" {
+            out.push_str(&format!(
+                "    [联省议会] total_seats={} majority={}\n",
+                i(rp, "/total_parliament_seats"),
+                i(rp, "/majority_parliament_seats"),
+            ));
+            if let Some(bills) = rp.get("active_bills").and_then(Value::as_array) {
+                for bl in bills {
+                    out.push_str(&format!(
+                        "      bill {} [{} / {}] {} | yea={}/{} nay={} undecided={} grants={:.1}Cr expires=D{}\n",
+                        s(bl, "/bill_id"),
+                        s(bl, "/bill_kind"),
+                        s(bl, "/status_label_zh"),
+                        s(bl, "/title_zh"),
+                        i(bl, "/yea_seats"),
+                        i(bl, "/majority_seats"),
+                        i(bl, "/nay_seats"),
+                        i(bl, "/undecided_seats"),
+                        f(bl, "/grants_disbursed"),
+                        i(bl, "/expires_day"),
+                    ));
+                }
+            }
+            out.push_str("    cmd: propose_parliament_bill bill_kind=<declare_war|tax_reform|emergency_defense_budget|shipyard_regulation> target_id=<polity_id> param_bp=<bp>\n");
+            out.push_str("    cmd: whip_parliament_vote bill_id=<id> tactic=<infra_grant|fiscal_concession|defense_pork> grant_amount=<credits>\n");
+        }
+        if let Some(pets) = rp.get("peace_petitions").and_then(Value::as_array) {
+            if !pets.is_empty() {
+                for pt in pets {
+                    out.push_str(&format!(
+                        "    [停战请愿书] {} vs {} status={} support={} max_fatigue={} expires=D{}\n",
+                        s(pt, "/petition_id"),
+                        s(pt, "/war_target_name"),
+                        s(pt, "/status_label_zh"),
+                        fmt_bp(i(pt, "/support_bp_snapshot")),
+                        fmt_bp(i(pt, "/max_planet_fatigue_bp")),
+                        i(pt, "/expires_day"),
+                    ));
+                }
+                out.push_str("    cmd: respond_peace_petition petition_id=<id> accept=<true|false>\n");
+            }
+        }
+        if let Some(griev) = rp.get("grievances").and_then(Value::as_array) {
+            for gv in griev.iter().filter(|g| i(g, "/grievance_bp") > 0).take(8) {
+                out.push_str(&format!(
+                    "    [不满度] {} ({} @ {}) grievance={} yard_shutdown={}\n",
+                    s(gv, "/subject_name"),
+                    s(gv, "/subject_kind"),
+                    s(gv, "/planet_id"),
+                    fmt_bp(i(gv, "/grievance_bp")),
+                    b(gv, "/shipyard_shutdown"),
+                ));
+            }
+        }
+        if let Some(pacts) = rp.get("visible_underground_pacts").and_then(Value::as_array) {
+            for pc in pacts {
+                out.push_str(&format!(
+                    "    [侦破地下同盟] {} goal={} stage={} leader={} planets={:?} loop=[raw={} ind={} yard={} army={}]\n",
+                    s(pc, "/pact_id"),
+                    s(pc, "/goal_label_zh"),
+                    s(pc, "/stage_label_zh"),
+                    s(pc, "/leader_label_zh"),
+                    pc.get("member_planets").unwrap_or(&Value::Null),
+                    b(pc, "/closed_loop_checklist/has_raw_subsistence"),
+                    b(pc, "/closed_loop_checklist/has_refined_industry"),
+                    b(pc, "/closed_loop_checklist/has_shipbuilding_capacity"),
+                    b(pc, "/closed_loop_checklist/has_armed_forces"),
+                ));
+            }
+        }
     }
 }
 

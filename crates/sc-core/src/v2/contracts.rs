@@ -403,6 +403,13 @@ pub fn award_rfq(
     if !matches!(tender.status, RfqStatus::Open | RfqStatus::CorpQuoted) {
         return Err(CoreError::InvalidAction("该招标书已被授标或关闭".into()));
     }
+    // --- [p4c-rebellion-parliament] Open-competition mandate under ParliamentaryRepublic ---
+    crate::v2::rebellion_regime::enforce_parliament_rfq_award_gate(
+        world,
+        polity_id,
+        contract_id,
+        to_corp,
+    )?;
 
     let now_day = world.clock.day;
     let now_month = world.clock.month_index();

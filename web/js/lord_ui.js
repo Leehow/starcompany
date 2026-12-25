@@ -61,6 +61,12 @@ import {
   handleBlindBoxUiClick,
   renderBlindBoxStarMapAlertsHtml,
 } from './blind_box_ui.js';
+// --- [p4c-rebellion-parliament] ---
+import {
+  handleParliamentRebellionUiClick,
+  handleParliamentRebellionUiSubmit,
+  renderLordParliamentAndPactsHtml,
+} from './parliament_rebellion_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -1959,6 +1965,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
 
         <!-- Center Visual Choice Deck: Vassal Portraits, Governor Medallions & Delegatable Frontier Planets -->
         <div class="v2-choice-deck">
+          ${renderLordParliamentAndPactsHtml(ctx.raw)}
           ${delegatablePlanets.length > 0 ? `
             <div class="v2-choice-section-title">
               <span>🏛 待赐封 / 派官边疆行省 (${delegatablePlanets.length})</span>
@@ -3828,6 +3835,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     if (handleBlindBoxUiClick(btn, stageEl, sendCmd)) {
       return;
     }
+    // --- [p4c-rebellion-parliament] ---
+    if (handleParliamentRebellionUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
   });
 
   stageEl.addEventListener('click', ev => {
@@ -3849,6 +3860,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     // --- [p3-boarding-cutaway] ---
     if (handleShipCutawayUiSubmit(form, sendCmd)) {
+      return;
+    }
+    // --- [p4c-rebellion-parliament] ---
+    if (handleParliamentRebellionUiSubmit(form, sendCmd)) {
       return;
     }
     const fd = new FormData(form);
