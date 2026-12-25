@@ -10,9 +10,50 @@
  */
 
 const uiState = {
-  lord: { shipId: '', tab: 'boarding', cellId: -1 },
-  corp: { shipId: '', tab: 'city', cellId: -1 },
+  lord: { shipId: '', tab: 'boarding', cellId: -1, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
+  corp: { shipId: '', tab: 'city', cellId: -1, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
 };
+
+async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onLocalRerender) {
+  const st = uiState[role] || uiState.lord;
+  const auth = typeof getRoomAuth === 'function' ? getRoomAuth() : null;
+  if (!auth?.roomId || !auth?.token || !shipId || !draftMap || draftMap.size === 0) {
+    st.refitPreview = null;
+    st.refitPreviewLoading = false;
+    onLocalRerender?.();
+    return;
+  }
+  st.refitPreviewLoading = true;
+  onLocalRerender?.();
+  try {
+    const cell_fitouts = {};
+    for (const [k, v] of draftMap.entries()) {
+      cell_fitouts[String(k)] = v;
+    }
+    const res = await fetch('/api/v2/ship_refit.preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        room_id: auth.roomId,
+        token: auth.token,
+        ship_id: shipId,
+        cell_fitouts,
+        preset_id: null,
+      }),
+    });
+    const data = await res.json();
+    if (st.shipId === shipId) {
+      st.refitPreview = data;
+    }
+  } catch (err) {
+    if (st.shipId === shipId) {
+      st.refitPreview = { ok: false, error_zh: String(err?.message || err) };
+    }
+  } finally {
+    st.refitPreviewLoading = false;
+    onLocalRerender?.();
+  }
+}
 
 function escapeHtml(val) {
   return String(val ?? '')
@@ -56,6 +97,7 @@ const TAB_DEFS = [
   { id: 'city', icon: '🏙', label: '太空城市与百万人口' },
   { id: 'damage', icon: '🛡', label: '五区部位战损与残躯状态' },
   { id: 'boarding', icon: '⚔', label: '积木走廊红蓝跳帮巷战' },
+  { id: 'refit', icon: '🔧', label: '内饰改装（不动毛坯）' },
   { id: 'chronicle', icon: '📜', label: '海试校准与百年终身舰历' },
 ];
 
@@ -117,7 +159,7 @@ function collectCutawayEntries(view, role) {
 
   for (const sh of rawOwnShips) {
     if (!sh || !sh.id || seen.has(sh.id)) continue;
-    if (!sh.cutaway_summary && !sh.boarding_campaign) continue;
+    if (!sh.cutaway_summary && !sh.boarding_campaign && !sh.interior_refit) continue;
     seen.add(sh.id);
     entries.push({
       id: sh.id,
@@ -129,6 +171,7 @@ function collectCutawayEntries(view, role) {
       spaceCity: sh.space_city || null,
       regionalDamage: sh.regional_damage || null,
       maintenance: sh.maintenance || null,
+      interiorRefit: sh.interior_refit || null,
       chronicles: Array.isArray(sh.ship_chronicle) ? sh.ship_chronicle : [],
     });
   }
@@ -651,6 +694,168 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
   `;
 }
 
+function fmtDeltaPair(before, after, unit = '') {
+  const b = num(before, 0);
+  const a = num(after, 0);
+  const d = a - b;
+  const cls = d > 0 ? 'v2-good' : d < 0 ? 'v2-danger' : 'v2-muted';
+  const sign = d > 0 ? '+' : '';
+  return `<span>${fmtCr(b, 0)}${unit} ➔ <b class="${cls}">${fmtCr(a, 0)}${unit} (${sign}${fmtCr(d, 0)})</b></span>`;
+}
+
+function renderTab5InteriorFitOutRefit(entry, role, st) {
+  const ir = entry.interiorRefit;
+  if (!ir) {
+    return `
+      <div class="v2-empty" data-morph-key="cut-t5-empty-${role}-${escapeHtml(entry.id)}">
+        该舰当前非积木毛坯×内饰架构（或为敌方目标舰），暂不支持在港模块化换装内饰。通过「积木毛坯×装修设计台」下水的新一代中大型/泰坦舰可在百年服役期内随时停港切换内饰用途。
+      </div>
+    `;
+  }
+
+  const presets = Array.isArray(ir.presets) ? ir.presets : [];
+  const blocks = Array.isArray(ir.blocks) ? ir.blocks : [];
+  const draftMap = st.refitDraft instanceof Map ? st.refitDraft : new Map();
+  const pv = st.refitPreview && st.refitPreview.ship_id === entry.id ? st.refitPreview : null;
+
+  return `
+    <div data-morph-key="cut-t5-${role}-${escapeHtml(entry.id)}">
+      <div style="padding:10px 12px;border-radius:8px;background:rgba(14,116,144,0.20);border:1px solid rgba(56,189,248,0.45);margin-bottom:10px">
+        <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:4px">
+          <strong style="color:#bae6fd;font-size:13.5px">🔧 ${escapeHtml(ir.refit_mode_label_zh)}</strong>
+          <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+            <span class="v2-pill v2-pill-cyan">当前定位：${escapeHtml(ir.current_class_name)}</span>
+            <span class="v2-pill ${ir.can_refit_now ? 'v2-pill-good' : 'v2-pill-danger'}">${ir.can_refit_now ? '✓ 在港可原地秒改' : '⛔ 暂不可改装'}</span>
+          </div>
+        </div>
+        <div class="v2-muted" style="font-size:11.5px">${escapeHtml(ir.refit_mode_note_zh)}</div>
+        ${ir.block_reason_zh ? `<div class="v2-danger" style="font-size:11.5px;margin-top:4px">⚠ ${escapeHtml(ir.block_reason_zh)}</div>` : ''}
+      </div>
+
+      <!-- One-Click Auto-Calculated Role Conversion Presets -->
+      <div style="margin-bottom:10px">
+        <div class="v2-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
+          <strong style="font-size:13px;color:#fde68a">⚡ 一键整船内饰转职方案（Rust 全自动核价与差值计算 · 零手算）</strong>
+          <span class="v2-muted" style="font-size:11px">支付账户：${escapeHtml(ir.payer_label_zh)}</span>
+        </div>
+        ${presets.length === 0 ? `
+          <div class="v2-empty" style="padding:10px">该舰现有锁定毛坯骨架下的舱段已处于最简配置，或暂无可一键切换的差异化内饰预设。</div>
+        ` : `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:8px">
+            ${presets.map((pr) => `
+              <div class="v2-stage-glass" data-morph-key="cut-refit-pre-${role}-${escapeHtml(entry.id)}-${escapeHtml(pr.preset_id)}" style="padding:9px 11px;display:flex;flex-direction:column;justify-content:space-between;gap:6px;border:1px solid rgba(56,189,248,0.34)">
+                <div>
+                  <div class="v2-between" style="gap:6px">
+                    <strong style="color:#f6e3b4;font-size:13px">${escapeHtml(pr.label_zh)}</strong>
+                    <span class="v2-pill ${pr.can_afford ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">${fmtCr(pr.total_price_cr, 0)} Cr</span>
+                  </div>
+                  <div class="v2-muted" style="font-size:11px;margin-top:3px">${escapeHtml(pr.summary_zh)}</div>
+                  <div class="v2-row v2-mono" style="gap:5px;margin-top:5px;flex-wrap:wrap;font-size:10.5px">
+                    <span class="v2-pill">改 ${num(pr.changed_blocks)}/${num(pr.total_blocks)} 舱 (${(num(pr.refit_ratio_bp) / 100).toFixed(1)}%)</span>
+                    <span class="v2-pill v2-pill-cyan">➔ ${escapeHtml(pr.after_class_name)}</span>
+                    ${num(pr.onboard_saved_cr) > 0 ? `<span class="v2-pill v2-pill-good">随舰自产省 ${fmtCr(pr.onboard_saved_cr, 0)} Cr</span>` : ''}
+                  </div>
+                  <div class="v2-mono" style="font-size:11px;color:#6ee7b7;margin-top:5px">
+                    Δ ${escapeHtml(pr.delta_summary_zh)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="v2-btn v2-btn-sm ${pr.can_afford && ir.can_refit_now ? 'v2-btn-primary' : ''}"
+                  ${!pr.can_afford || !ir.can_refit_now ? 'disabled' : ''}
+                  data-cutaway-apply-preset-ship="${escapeHtml(entry.id)}"
+                  data-cutaway-apply-preset-json="${escapeHtml(JSON.stringify(pr.cell_fitouts || {}))}"
+                >
+                  ${!ir.can_refit_now ? '需先停泊安全港' : pr.can_afford ? `⚡ 一键按此内饰换装 (${fmtCr(pr.total_price_cr, 0)} Cr)` : '资金不足'}
+                </button>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <!-- Collapsible Fine-Grained Per-Cell Interior Customization with Live Rust Preview -->
+      <details class="v2-fold" data-morph-key="cut-refit-custom-${role}-${escapeHtml(entry.id)}" ${(draftMap.size > 0 || pv || st.refitPreviewLoading) ? 'open' : ''}>
+        <summary>
+          <strong>🛠 精细自选单舱段内饰微调（锁毛坯骨架 · 实时 Rust 差量核价预演）</strong>
+          <span class="v2-fold-chevron"></span>
+        </summary>
+        <div class="v2-fold-body">
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:7px;margin-bottom:9px">
+            ${blocks.map((blk) => {
+              const cid = num(blk.anchor_cell);
+              const curVal = draftMap.has(cid) ? draftMap.get(cid) : (blk.current_fitout || '');
+              const compat = Array.isArray(blk.compatible_fitouts) ? blk.compatible_fitouts : [];
+              return `
+                <div style="padding:7px 9px;border-radius:6px;background:rgba(15,23,42,0.58);border:1px solid ${draftMap.has(cid) ? '#38bdf8' : 'rgba(148,163,184,0.22)'};font-size:11.5px">
+                  <div class="v2-between" style="margin-bottom:4px">
+                    <strong>舱段 #${cid} (${num(blk.span_rows)}×${num(blk.span_cols)})</strong>
+                    <span class="v2-pill" style="font-size:10px">${escapeHtml(blk.shell_label_zh)}</span>
+                  </div>
+                  ${blk.locked_core ? `
+                    <div class="v2-muted" style="font-size:11px">🔒 核心结构舱：${escapeHtml(blk.current_fitout_label_zh)}</div>
+                  ` : `
+                    <select
+                      class="v2-select"
+                      style="width:100%;font-size:11.5px"
+                      data-cutaway-refit-cell="${cid}"
+                      data-cutaway-refit-ship="${escapeHtml(entry.id)}"
+                      data-cutaway-refit-role="${role}"
+                    >
+                      ${compat.map(([k, lbl]) => `
+                        <option value="${escapeHtml(k)}" ${curVal === k ? 'selected' : ''}>${escapeHtml(lbl)}</option>
+                      `).join('')}
+                    </select>
+                  `}
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          ${st.refitPreviewLoading ? '<div class="v2-muted" style="font-size:11.5px">⏳ 正在调用 Rust 纯整数内饰改装核价引擎...</div>' : ''}
+
+          ${pv && pv.ok ? `
+            <div style="padding:9px 11px;border-radius:7px;background:rgba(15,23,42,0.78);border:1px solid ${pv.valid && pv.can_afford ? 'rgba(52,211,153,0.5)' : 'rgba(248,113,113,0.5)'};margin-bottom:8px">
+              <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:5px">
+                <strong style="color:#fde68a;font-size:12.5px">
+                  📐 实时改装预演：【${escapeHtml(pv.prev_class_name)}】➔【${escapeHtml(pv.next_class_name)}】
+                </strong>
+                <span class="v2-pill ${pv.can_afford ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">
+                  净报价 ${fmtCr(pv.total_payer_price_cr, 0)} Cr（余额 ${fmtCr(pv.payer_balance_cr, 0)} Cr）
+                </span>
+              </div>
+              <div class="v2-grid-3 v2-mono" style="gap:6px;font-size:11px">
+                <div>火力：${fmtDeltaPair(pv.firepower_before, pv.firepower_after)}</div>
+                <div>护甲：${fmtDeltaPair(pv.armor_before, pv.armor_after)}</div>
+                <div>Δv 航程：${fmtDeltaPair(pv.delta_v_before, pv.delta_v_after)}</div>
+                <div>货舱容积：${fmtDeltaPair(pv.cargo_cap_before, pv.cargo_cap_after)}</div>
+                <div>陆战载员：${fmtDeltaPair(pv.marine_cap_before, pv.marine_cap_after, '人')}</div>
+                <div>靠港商街：${fmtDeltaPair(pv.commercial_income_before_cr, pv.commercial_income_after_cr, 'Cr')}</div>
+              </div>
+              ${Array.isArray(pv.validation_errors) && pv.validation_errors.length > 0 ? `
+                <div class="v2-danger" style="font-size:11px;margin-top:5px">⚠ ${escapeHtml(pv.validation_errors.join('；'))}</div>
+              ` : ''}
+            </div>
+          ` : ''}
+
+          <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+            <span class="v2-muted" style="font-size:11px">已修改 ${draftMap.size} 处舱段内饰（仅换兼容内部模块，毛坯骨架不变）</span>
+            <button
+              type="button"
+              class="v2-btn v2-btn-sm v2-btn-good"
+              ${draftMap.size === 0 || !ir.can_refit_now || (pv && (!pv.valid || !pv.can_afford)) ? 'disabled' : ''}
+              data-cutaway-exec-custom-refit="${escapeHtml(entry.id)}"
+              data-cutaway-refit-role="${role}"
+            >
+              ⚡ 确认执行自定义内饰改装 (${draftMap.size} 舱段${pv?.ok ? ` · ${fmtCr(pv.total_payer_price_cr, 0)} Cr` : ''})
+            </button>
+          </div>
+        </div>
+      </details>
+    </div>
+  `;
+}
+
 function renderTab4SeaTrialAndChronicle(entry, role) {
   const cut = entry.cutaway;
   const st = cut?.sea_trial_lineage;
@@ -748,7 +953,14 @@ function renderShipCutawayCoreHtml(view, role) {
   if (entries.length > 0 && !entries.some((e) => e.id === st.shipId)) {
     st.shipId = entries[0].id;
   }
-  const activeEntry = entries.find((e) => e.id === st.shipId) || entries[0];
+  let activeEntry = entries.find((e) => e.id === st.shipId) || entries[0];
+  if (st.tab === 'refit' && activeEntry && !activeEntry.interiorRefit) {
+    const firstRefittable = entries.find((e) => Boolean(e.interiorRefit));
+    if (firstRefittable) {
+      st.shipId = firstRefittable.id;
+      activeEntry = firstRefittable;
+    }
+  }
   if (activeEntry?.boarding && st.tab !== 'boarding' && activeEntry.isEnemyBoardedTarget) {
     st.tab = 'boarding';
   }
@@ -757,9 +969,9 @@ function renderShipCutawayCoreHtml(view, role) {
     <div class="v2-card" data-morph-key="ship-cutaway-4tab-${role}" style="margin-top:12px;border-color:rgba(248,113,113,0.38)">
       <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
         <div>
-          <strong style="font-size:15px;color:#fef2f2">⚔ 巨舰内部「太空城市 &amp; 跳帮巷战」四页签立体剖面台</strong>
+          <strong style="font-size:15px;color:#fef2f2">⚔ 巨舰内部「太空城市 &amp; 跳帮巷战 &amp; 内饰改装」五页签立体剖面台</strong>
           <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
-            同一张积木骨架实时驱动：百万在舰人口与战俘收容 · 五大部位损管 · 逐格红蓝走廊巷战 · 海试校准与百年终身舰历
+            同一张积木骨架实时驱动：百万在舰人口与战俘收容 · 五大部位损管 · 逐格红蓝走廊巷战 · 非龙骨在港内饰改装 · 海试校准与百年终身舰历
           </div>
         </div>
         <div class="v2-row" style="gap:6px;flex-wrap:wrap">
@@ -780,7 +992,9 @@ function renderShipCutawayCoreHtml(view, role) {
               ? '⚔ 巷战中'
               : e.cutaway?.is_captured_foreign_prize
                 ? '🏆 战利舰'
-                : '';
+                : e.interiorRefit
+                  ? '🔧 可改内饰'
+                  : '';
             return `
               <button
                 type="button"
@@ -816,9 +1030,11 @@ function renderShipCutawayCoreHtml(view, role) {
           ? renderTab1SpaceCityAndPrisoners(activeEntry, role)
           : st.tab === 'damage'
             ? renderTab2RegionalDamageAndKeel(view, activeEntry, role)
-            : st.tab === 'chronicle'
-              ? renderTab4SeaTrialAndChronicle(activeEntry, role)
-              : renderTab3BoardingCorridorCutaway(view, activeEntry, role, st)}
+            : st.tab === 'refit'
+              ? renderTab5InteriorFitOutRefit(activeEntry, role, st)
+              : st.tab === 'chronicle'
+                ? renderTab4SeaTrialAndChronicle(activeEntry, role)
+                : renderTab3BoardingCorridorCutaway(view, activeEntry, role, st)}
       ` : ''}
     </div>
   `;
@@ -840,7 +1056,44 @@ export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender
     const st = uiState[role] || uiState.lord;
     st.shipId = btn.dataset.cutawayShip;
     st.cellId = -1;
+    st.refitDraft = new Map();
+    st.refitPreview = null;
     onLocalRerender?.();
+    return true;
+  }
+
+  if (btn.dataset.cutawayApplyPresetShip && btn.dataset.cutawayApplyPresetJson) {
+    try {
+      const cell_fitouts = JSON.parse(btn.dataset.cutawayApplyPresetJson);
+      if (cell_fitouts && Object.keys(cell_fitouts).length > 0) {
+        sendCmd?.({
+          type: 'refit_ship_interior_fit_out',
+          ship_id: btn.dataset.cutawayApplyPresetShip,
+          cell_fitouts,
+        });
+      }
+    } catch {}
+    return true;
+  }
+
+  if (btn.dataset.cutawayExecCustomRefit) {
+    const role = btn.dataset.cutawayRefitRole || 'lord';
+    const st = uiState[role] || uiState.lord;
+    const shipId = btn.dataset.cutawayExecCustomRefit;
+    if (st.refitDraft instanceof Map && st.refitDraft.size > 0) {
+      const cell_fitouts = {};
+      for (const [k, v] of st.refitDraft.entries()) {
+        cell_fitouts[String(k)] = v;
+      }
+      sendCmd?.({
+        type: 'refit_ship_interior_fit_out',
+        ship_id: shipId,
+        cell_fitouts,
+      });
+      st.refitDraft = new Map();
+      st.refitPreview = null;
+      onLocalRerender?.();
+    }
     return true;
   }
 
@@ -911,5 +1164,18 @@ export function handleShipCutawayUiSubmit(form, sendCmd) {
     action: 'ransom',
     ransom_price: price,
   });
+  return true;
+}
+
+export function handleShipCutawayUiChange(targetEl, getRoomAuth, onLocalRerender) {
+  if (!targetEl || targetEl.dataset.cutawayRefitCell === undefined) return false;
+  const role = targetEl.dataset.cutawayRefitRole || 'lord';
+  const shipId = targetEl.dataset.cutawayRefitShip || '';
+  const cid = Number(targetEl.dataset.cutawayRefitCell);
+  const st = uiState[role] || uiState.lord;
+  if (!(st.refitDraft instanceof Map)) st.refitDraft = new Map();
+  st.shipId = shipId;
+  st.refitDraft.set(cid, targetEl.value);
+  fetchCutawayRefitPreview(role, shipId, st.refitDraft, getRoomAuth, onLocalRerender);
   return true;
 }

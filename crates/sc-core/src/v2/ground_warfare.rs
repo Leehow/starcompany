@@ -2622,11 +2622,58 @@ pub struct ViewPlanetGarrisonSummary {
     pub theater: String,
     pub theater_label_zh: String,
     pub vacuum_toxic: bool,
+    #[serde(default)]
+    pub frontage_limit: i64,
     pub fort_level: u8,
     pub total_garrison_heads: i64,
     pub units_summary_zh: String,
     pub training_count: usize,
     pub free_reserve_persons: i64,
+    #[serde(default)]
+    pub readiness_label_zh: String,
+    #[serde(default)]
+    pub recommended_unit_kind: String,
+    #[serde(default)]
+    pub recommended_unit_label_zh: String,
+    #[serde(default)]
+    pub recommended_adapt_bp: i64,
+    #[serde(default)]
+    pub recommended_reason_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewInvasionTargetPreview {
+    pub planet_id: String,
+    pub planet_name: String,
+    pub system_id: String,
+    pub system_name: String,
+    pub defender_polity: String,
+    pub defender_name: String,
+    pub is_wild_enclave: bool,
+    pub theater_label_zh: String,
+    pub vacuum_toxic: bool,
+    pub frontage_limit: i64,
+    pub fort_level: u8,
+    pub defender_heads: i64,
+    pub defender_summary_zh: String,
+    pub best_fleet_id: Option<String>,
+    pub best_fleet_name: String,
+    pub fleet_in_orbit: bool,
+    pub attacker_embarked_heads: i64,
+    pub estimated_win_bp: u32,
+    pub win_verdict_zh: String,
+    pub recommended_counter_branch: String,
+    pub recommended_counter_label_zh: String,
+    pub tactical_advice_zh: String,
+    pub can_launch_now: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGroundCounterTip {
+    pub theater_or_rule_zh: String,
+    pub frontage_note_zh: String,
+    pub winners_zh: String,
+    pub avoid_zh: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2654,6 +2701,63 @@ pub struct ViewGroundWarfareSummary {
     pub catalog: Vec<ViewGroundUnitCatalogRow>,
     pub garrisons: Vec<ViewPlanetGarrisonSummary>,
     pub active_campaigns: Vec<ViewGroundCampaign>,
+    #[serde(default)]
+    pub invasion_previews: Vec<ViewInvasionTargetPreview>,
+    #[serde(default)]
+    pub counter_matrix: Vec<ViewGroundCounterTip>,
+}
+
+/// Pure-Rust optimal branch advisor for a given `(CombatTheater, vacuum_toxic)` pair (zero JS heuristics!).
+pub fn recommend_best_branch_for_theater(
+    theater: CombatTheater,
+    vacuum_toxic: bool,
+    facing_entropy_or_corridor: bool,
+) -> (GroundUnitKind, i64, String) {
+    if facing_entropy_or_corridor {
+        return (
+            GroundUnitKind::GenePaladin,
+            theater_adaptability_bp(GroundUnitKind::GenePaladin, theater) as i64,
+            "狭廊高密接舷 / 抗裂隙熵蚀恐惧：曜髓基因禁卫免疫士气冲击且狭廊战力拉满".into(),
+        );
+    }
+    if vacuum_toxic {
+        return (
+            GroundUnitKind::ExoHazmatRanger,
+            round_div_i128(
+                theater_adaptability_bp(GroundUnitKind::ExoHazmatRanger, theater)
+                    * vacuum_survival_bp(GroundUnitKind::ExoHazmatRanger, true),
+                10_000,
+            ) as i64,
+            "真空/毒瘴独立生存门禁生效：全密封极境游骑兵享有 1.10× 环境优势，未密封步兵攻防暴跌至 35%".into(),
+        );
+    }
+    match theater {
+        CombatTheater::ShipCorridorZeroG => (
+            GroundUnitKind::VoidBreacher,
+            theater_adaptability_bp(GroundUnitKind::VoidBreacher, theater) as i64,
+            "舰内狭廊（战宽6，禁止装甲/重炮）：破壁突击队 1.50× 或曜髓基因禁卫 1.55× 主宰通道".into(),
+        ),
+        CombatTheater::OpenPlainsArid => (
+            GroundUnitKind::MechanizedArmor,
+            theater_adaptability_bp(GroundUnitKind::MechanizedArmor, theater) as i64,
+            "开阔平原（战宽40）：岩盾重装装甲团 1.40× 配远震重炮 1.35× 形成碾压火力，反杀开阔地基因禁卫".into(),
+        ),
+        CombatTheater::ExtremeCold | CombatTheater::ExtremeHeatVolcanic => (
+            GroundUnitKind::ExoHazmatRanger,
+            theater_adaptability_bp(GroundUnitKind::ExoHazmatRanger, theater) as i64,
+            "极端寒热战区：寂空极境游骑兵 1.40–1.45× 全天候恒温适配，远胜常规步军".into(),
+        ),
+        CombatTheater::SubterraneanCavern => (
+            GroundUnitKind::SubterraneanSapper,
+            theater_adaptability_bp(GroundUnitKind::SubterraneanSapper, theater) as i64,
+            "地下溶洞（战宽18）：穴城工兵旅 1.55× 坑道爆破，专克重装机甲与装甲团".into(),
+        ),
+        CombatTheater::UrbanMetropolis => (
+            GroundUnitKind::LineInfantry,
+            theater_adaptability_bp(GroundUnitKind::LineInfantry, theater) as i64,
+            "温带都市（战宽30）：驻界步军 1.15× 高控地性价比稳守蜂巢巷战，可混编工兵防装甲".into(),
+        ),
+    }
 }
 
 pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewGroundWarfareSummary {
@@ -2717,17 +2821,31 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             .and_then(|p| p.pop_pools.get(&pl.id))
             .map(|pp| pp.naval_reserve_persons)
             .unwrap_or(0);
+        let (rec_kind, rec_adapt_bp, rec_reason) = recommend_best_branch_for_theater(th, vt, false);
+        let readiness = if tot >= 4_000 {
+            "防务稳固"
+        } else if tot >= 1_000 {
+            "兵力偏薄"
+        } else {
+            "空虚待编"
+        };
         garrisons.push(ViewPlanetGarrisonSummary {
             planet_id: pl.id.clone(),
             planet_name: pl.name.clone(),
             theater: th.as_str().to_string(),
             theater_label_zh: th.label_zh().to_string(),
             vacuum_toxic: vt,
+            frontage_limit: th.default_frontage_limit(),
             fort_level: pf.map(|f| f.fort_level).unwrap_or(1),
             total_garrison_heads: tot,
             units_summary_zh,
             training_count: pf.map(|f| f.training_queue.len()).unwrap_or(0),
             free_reserve_persons: free_res,
+            readiness_label_zh: readiness.to_string(),
+            recommended_unit_kind: rec_kind.as_str().to_string(),
+            recommended_unit_label_zh: rec_kind.spec().label_zh.to_string(),
+            recommended_adapt_bp: rec_adapt_bp,
+            recommended_reason_zh: rec_reason,
         });
     }
 
@@ -2772,6 +2890,231 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         })
         .collect();
 
+    // Auto-calculate Invasion Previews for hostile enemy planets & active Wild Faction enclaves (zero JS math!)
+    let mut invasion_previews = Vec::new();
+    let own_fleets: Vec<&crate::v2::types::FleetV2> = world
+        .polities
+        .get(polity_id)
+        .map(|p| {
+            p.fleets
+                .values()
+                .filter(|f| f.owner_house.is_none() && !f.ship_ids.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut target_planets: Vec<(u8, &PlanetNode, String, bool)> = Vec::new();
+    for pl in world.galaxy.planets.values() {
+        let Some(ref owner) = pl.owner_polity else {
+            continue;
+        };
+        if owner == polity_id || owner == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
+        let is_wild = crate::v2::wild_factions::is_wild_faction_polity(owner);
+        let at_war = crate::v2::military::polities_at_war(world, polity_id, owner);
+        if is_wild {
+            let purged = world
+                .governance
+                .wild_factions
+                .factions
+                .get(owner)
+                .is_none_or(|f| f.purged);
+            if !purged {
+                target_planets.push((if at_war { 0 } else { 1 }, pl, owner.clone(), true));
+            }
+        } else if at_war && matches!(pl.stage, ColonizationStage::Operational) {
+            target_planets.push((0, pl, owner.clone(), false));
+        }
+    }
+    target_planets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+
+    for (_, pl, def_pid, is_wild) in target_planets.into_iter().take(6) {
+        let (th, vt) = resolve_planet_theater(pl);
+        let (def_units, fort_lvl) = if is_wild {
+            crate::v2::wild_factions::enclave_garrison_units(world, &def_pid)
+        } else {
+            let mut m = BTreeMap::new();
+            let mut fort = 1u8;
+            if let Some(pf) = book.planet_forces.get(&pl.id) {
+                fort = pf.fort_level;
+                for sl in &pf.garrison_slices {
+                    if sl.heads > 0 {
+                        *m.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                    }
+                }
+            }
+            (m, fort)
+        };
+        let def_heads: i64 = def_units.values().sum();
+        let def_summary = if def_units.is_empty() {
+            "无守军编制".to_string()
+        } else {
+            def_units
+                .iter()
+                .map(|(k, h)| format!("{}×{}", k.spec().label_zh, h))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        let has_dread = def_units.keys().any(|k| k.spec().inflicts_entropy_dread);
+        let (rec_branch, _, rec_reason) = recommend_best_branch_for_theater(th, vt, has_dread);
+
+        // Pick best viewer fleet (prefer one already in orbit with embarked forces, else fleet with most embarked forces)
+        let best_flt = own_fleets
+            .iter()
+            .map(|f| {
+                let in_orb = f.system_id == pl.system_id && f.travel_days_left == 0;
+                let mut units: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+                for sid in &f.ship_ids {
+                    if let Some(slices) = book.ship_ground_slices.get(sid) {
+                        for sl in slices {
+                            if sl.heads > 0 {
+                                *units.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                            }
+                        }
+                    } else if let Some(cohorts) = world.assets.ship_cohorts.get(sid) {
+                        let mar: i64 = cohorts
+                            .iter()
+                            .filter(|c| c.role == ShipCohortRole::Marine && c.persons > 0)
+                            .map(|c| c.persons)
+                            .sum();
+                        if mar > 0 {
+                            *units.entry(GroundUnitKind::VoidBreacher).or_insert(0) += mar;
+                        }
+                    }
+                }
+                let heads: i64 = units.values().sum();
+                (in_orb, heads, *f, units)
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let (best_fid, best_fname, in_orbit, att_heads, att_units) = match best_flt {
+            Some((orb, h, f, u)) => (Some(f.id.clone()), f.name.clone(), orb, h, u),
+            None => (None, "暂无主力舰队".into(), false, 0, BTreeMap::new()),
+        };
+
+        let mut dry_att_rem = BTreeMap::new();
+        let mut dry_def_rem = BTreeMap::new();
+        let dry_out = resolve_front_round(
+            &FrontCombatInput {
+                theater: th,
+                vacuum_toxic: vt,
+                frontage_limit: th.default_frontage_limit(),
+                defender_fort_level: fort_lvl,
+                attacker_units: att_units,
+                defender_units: def_units,
+                attacker_doctrine: doctrine.clone(),
+                defender_doctrine: book.doctrines.get(&def_pid).cloned().unwrap_or_default(),
+                attacker_paladin_supplied: paladin_supply_ok,
+                defender_paladin_supplied: book.paladin_supply_ok.get(&def_pid).copied().unwrap_or(true),
+                attacker_extra_mult_bp: 10_000,
+                defender_extra_mult_bp: 10_000,
+            },
+            &mut dry_att_rem,
+            &mut dry_def_rem,
+        );
+        let est_win_bp: u32 = if att_heads <= 0 {
+            0
+        } else if def_heads <= 0 {
+            9_900
+        } else {
+            let sum = (dry_out.attacker_engaged_power + dry_out.defender_engaged_power).max(1);
+            ((dry_out.attacker_engaged_power * 10_000) / sum).clamp(100, 9_900) as u32
+        };
+        let win_verdict = if att_heads <= 0 {
+            "需先登舰配兵"
+        } else if est_win_bp >= 6_500 {
+            "胜算极高 · 推荐强攻"
+        } else if est_win_bp >= 4_500 {
+            "势均力敌 · 建议增援"
+        } else {
+            "强攻高损 · 需换克制兵种"
+        };
+        let sys_ok = world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
+            s.starbase_hp <= 0 || s.occupied_by.as_deref() == Some(polity_id)
+        });
+        let at_war = crate::v2::military::polities_at_war(world, polity_id, &def_pid);
+        let can_launch_now = in_orbit && att_heads > 0 && sys_ok && at_war && !book.active_campaigns.contains_key(&pl.id);
+
+        let advice = if att_heads <= 0 {
+            format!("请先在本国行星征募「{}」并登舰编入突击舱。{rec_reason}", rec_branch.spec().label_zh)
+        } else if !at_war {
+            format!("当前尚未宣战：可在外交页对「{}」宣布清剿后派舰队入轨登陆。{rec_reason}", world.polities.get(&def_pid).map(|p| p.name.as_str()).unwrap_or(&def_pid))
+        } else if !in_orbit {
+            format!("请将「{best_fname}」调遣至该星系并击毁轨道星堡后发动登陆。{rec_reason}")
+        } else {
+            rec_reason
+        };
+
+        invasion_previews.push(ViewInvasionTargetPreview {
+            planet_id: pl.id.clone(),
+            planet_name: pl.name.clone(),
+            system_id: pl.system_id.clone(),
+            system_name: world
+                .galaxy
+                .systems
+                .get(&pl.system_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| pl.system_id.clone()),
+            defender_polity: def_pid.clone(),
+            defender_name: world
+                .polities
+                .get(&def_pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| def_pid.clone()),
+            is_wild_enclave: is_wild,
+            theater_label_zh: th.label_zh().to_string(),
+            vacuum_toxic: vt,
+            frontage_limit: th.default_frontage_limit(),
+            fort_level: fort_lvl,
+            defender_heads: def_heads,
+            defender_summary_zh: def_summary,
+            best_fleet_id: best_fid,
+            best_fleet_name: best_fname,
+            fleet_in_orbit: in_orbit,
+            attacker_embarked_heads: att_heads,
+            estimated_win_bp: est_win_bp,
+            win_verdict_zh: win_verdict.to_string(),
+            recommended_counter_branch: rec_branch.as_str().to_string(),
+            recommended_counter_label_zh: rec_branch.spec().label_zh.to_string(),
+            tactical_advice_zh: advice,
+            can_launch_now,
+        });
+    }
+
+    let counter_matrix = vec![
+        ViewGroundCounterTip {
+            theater_or_rule_zh: "舰内狭廊 / 零重力跳帮".into(),
+            frontage_note_zh: "战宽 W=6（极窄瓶颈）".into(),
+            winners_zh: "曜髓基因禁卫 (1.55×) · 裂舱破壁突击队 (1.50×)".into(),
+            avoid_zh: "重装甲 / 重炮禁止入舱 (0×)".into(),
+        },
+        ViewGroundCounterTip {
+            theater_or_rule_zh: "开阔平原 / 沙海装甲战".into(),
+            frontage_note_zh: "战宽 W=40（大兵团展开）".into(),
+            winners_zh: "岩盾重装装甲 (1.40×) + 远震重炮 (1.35×) 反杀暴露禁卫".into(),
+            avoid_zh: "孤军投放昂贵基因禁卫 (0.85× 且被重装/重炮 2.0× 克制)".into(),
+        },
+        ViewGroundCounterTip {
+            theater_or_rule_zh: "地下溶洞 / 坑道要塞".into(),
+            frontage_note_zh: "战宽 W=18（地形伏击）".into(),
+            winners_zh: "穴城工兵旅 (1.55× · 伏击重装甲 1.85×) · 基因禁卫 (1.38×)".into(),
+            avoid_zh: "重装甲 (0.45×) / 远震重炮 (0.40×)".into(),
+        },
+        ViewGroundCounterTip {
+            theater_or_rule_zh: "极寒 / 熔岩 / 真空毒瘴".into(),
+            frontage_note_zh: "独立真空生存门禁".into(),
+            winners_zh: "寂空极境游骑兵 (1.45× + 全密封 1.10×) · 基因禁卫".into(),
+            avoid_zh: "未密封驻界步军 / 穴城工兵（真空下攻防暴跌至 35%）".into(),
+        },
+        ViewGroundCounterTip {
+            theater_or_rule_zh: "对抗裂隙熵蚀战团恐惧".into(),
+            frontage_note_zh: "敌方光环 -25% 士气".into(),
+            winners_zh: "曜髓基因禁卫（免疫恐惧且 1.90× 净蚀克制）".into(),
+            avoid_zh: "低士气纯步军硬冲".into(),
+        },
+    ];
+
     ViewGroundWarfareSummary {
         doctrine,
         paladin_supply_ok,
@@ -2781,6 +3124,8 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         catalog,
         garrisons,
         active_campaigns,
+        invasion_previews,
+        counter_matrix,
     }
 }
 

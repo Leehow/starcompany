@@ -19,7 +19,7 @@ use crate::v2::military::{hop_travel_days, HOP_DELTA_V_COST_MILLI};
 use crate::v2::types::{
     AccountId, BlueprintSlotInstallV2, BlueprintV2, ComponentCategory, ComponentDevStage,
     CorpState, FrozenShipSpecs, HullClass, JitProcurementChannel, LocationId, MaterialFamily,
-    OwnerId, WorldV2, YardScale,
+    OwnerId, Seat, WorldV2, YardScale,
 };
 use crate::v2::vic3_economy;
 
@@ -978,6 +978,17 @@ pub fn synthesize_preset_layout(chassis: BlockChassisTier, preset: &str) -> Macr
             b(7, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
             b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
         ],
+        (BlockChassisTier::Medium, "anti_swarm_thermal") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(6, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(8, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
         (BlockChassisTier::Medium, _) => vec![
             b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
             b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
@@ -1014,6 +1025,20 @@ pub fn synthesize_preset_layout(chassis: BlockChassisTier, preset: &str) -> Macr
             b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
             b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
             b(8, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+        ],
+        (BlockChassisTier::Capital, "anti_swarm_thermal") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
             b(9, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
             b(10, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
             b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
@@ -1061,6 +1086,24 @@ pub fn synthesize_preset_layout(chassis: BlockChassisTier, preset: &str) -> Macr
             b(11, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
         ],
 
+        (BlockChassisTier::Titan, "anti_swarm_thermal") => vec![
+            b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(3, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(4, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+            b(5, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(6, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(7, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(8, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(9, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(10, 1, 1, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(11, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(12, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(13, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(14, 1, 1, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(15, 1, 1, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
         (BlockChassisTier::Titan, "dreadnought") => vec![
             b(0, 1, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
             b(1, 2, 1, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
@@ -5118,6 +5161,636 @@ pub fn preview_ship_macro_layout(
     }
 }
 
+// ============================= 10B. In-Port Interior FitOut Refit Auto-Calculator (Lord & Corp) =============================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShipInteriorRefitPreset {
+    pub preset_id: String,
+    pub label_zh: String,
+    pub summary_zh: String,
+    pub changed_blocks: u32,
+    pub total_blocks: u32,
+    pub refit_ratio_bp: i64,
+    pub total_price_cr: i64,
+    pub onboard_saved_cr: i64,
+    pub can_afford: bool,
+    pub after_class_name: String,
+    pub after_role_tags_zh: Vec<String>,
+    pub delta_summary_zh: String,
+    pub cell_fitouts: BTreeMap<u8, FitOutKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShipInteriorRefitBlock {
+    pub anchor_cell: u8,
+    pub span_rows: u8,
+    pub span_cols: u8,
+    pub shell: HullShellKind,
+    pub shell_label_zh: String,
+    pub current_fitout: Option<FitOutKind>,
+    pub current_fitout_label_zh: String,
+    pub locked_core: bool,
+    pub compatible_fitouts: Vec<(FitOutKind, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShipInteriorRefitSummary {
+    pub ship_id: String,
+    pub ship_name: String,
+    pub chassis: BlockChassisTier,
+    pub can_refit_now: bool,
+    pub block_reason_zh: Option<String>,
+    pub refit_mode_label_zh: String,
+    pub refit_mode_note_zh: String,
+    pub payer_label_zh: String,
+    pub current_class_name: String,
+    pub current_role_tags_zh: Vec<String>,
+    pub blocks: Vec<ViewShipInteriorRefitBlock>,
+    pub presets: Vec<ViewShipInteriorRefitPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShipInteriorRefitPreviewResponse {
+    pub ok: bool,
+    pub error_zh: Option<String>,
+    pub ship_id: String,
+    pub ship_name: String,
+    pub is_rolling_zone_non_keel: bool,
+    pub refit_mode_label_zh: String,
+    pub refit_mode_note_zh: String,
+    pub changed_blocks: u32,
+    pub total_blocks: u32,
+    pub refit_ratio_bp: i64,
+    pub est_material_cost_cr: i64,
+    pub onboard_parts_saved_cr: i64,
+    pub labor_fee_cr: i64,
+    pub total_payer_price_cr: i64,
+    pub payer_label_zh: String,
+    pub payer_balance_cr: i64,
+    pub can_afford: bool,
+    pub valid: bool,
+    pub validation_errors: Vec<String>,
+    pub prev_class_name: String,
+    pub next_class_name: String,
+    pub prev_role_tags_zh: Vec<String>,
+    pub next_role_tags_zh: Vec<String>,
+    pub firepower_before: i64,
+    pub firepower_after: i64,
+    pub armor_before: i64,
+    pub armor_after: i64,
+    pub delta_v_before: i64,
+    pub delta_v_after: i64,
+    pub cargo_cap_before: i64,
+    pub cargo_cap_after: i64,
+    pub population_before: i64,
+    pub population_after: i64,
+    pub marine_cap_before: i64,
+    pub marine_cap_after: i64,
+    pub commercial_income_before_cr: i64,
+    pub commercial_income_after_cr: i64,
+    pub duty_cycle_before_bp: u32,
+    pub duty_cycle_after_bp: u32,
+    pub cell_fitouts_to_apply: BTreeMap<u8, FitOutKind>,
+}
+
+/// Synthesize a shell-compatible Layer-2 `FitOutKind` map strictly preserving every locked Layer-1 `HullShell`
+/// as well as core Command Bridge / Fusion Reactor / Stern Torch propulsion blocks!
+pub fn synthesize_interior_refit_preset_for_layout(
+    layout: &MacroBlockLayout,
+    preset_id: &str,
+) -> BTreeMap<u8, FitOutKind> {
+    let mut out = BTreeMap::new();
+    let mut open_idx = 0usize;
+    let mut honey_idx = 0usize;
+    let mut ext_idx = 0usize;
+
+    for blk in &layout.blocks {
+        // Keep core bridge, fusion cores, and stern propulsion intact so ship never breaks validity
+        if matches!(
+            blk.fitout,
+            Some(
+                FitOutKind::ArmoredCommandBridge
+                    | FitOutKind::FusionReactorCore
+                    | FitOutKind::MagneticTorchEngine
+            )
+        ) || blk.shell == HullShellKind::ArmoredCitadelVault
+            || blk.shell == HullShellKind::SternNozzleBay
+        {
+            continue;
+        }
+        let target_fo = match (preset_id, blk.shell) {
+            ("boarding_carrier", HullShellKind::OpenMegaBay) => {
+                open_idx += 1;
+                if open_idx % 2 == 1 {
+                    FitOutKind::AssaultShuttleHangar
+                } else {
+                    FitOutKind::ShipboardArmsFactory
+                }
+            }
+            ("boarding_carrier", HullShellKind::HoneycombCellDeck) => {
+                honey_idx += 1;
+                if honey_idx == 2 {
+                    FitOutKind::FieldHospitalBioLab
+                } else {
+                    FitOutKind::HeavyMarineBarracks
+                }
+            }
+            ("boarding_carrier", HullShellKind::ExteriorApertureBay) => {
+                ext_idx += 1;
+                if ext_idx == 1 {
+                    FitOutKind::ThermalRadiatorWing
+                } else {
+                    FitOutKind::PointDefenseArray
+                }
+            }
+
+            ("armed_merchant", HullShellKind::OpenMegaBay) => {
+                open_idx += 1;
+                if open_idx % 2 == 1 {
+                    FitOutKind::BulkCargoRacks
+                } else {
+                    FitOutKind::StarCommercialPromenade
+                }
+            }
+            ("armed_merchant", HullShellKind::HoneycombCellDeck) => {
+                honey_idx += 1;
+                if honey_idx == 2 {
+                    FitOutKind::HeavyMarineBarracks
+                } else {
+                    FitOutKind::CivilianHabitatCity
+                }
+            }
+            ("armed_merchant", HullShellKind::ExteriorApertureBay) => {
+                ext_idx += 1;
+                if ext_idx == 1 {
+                    FitOutKind::ThermalRadiatorWing
+                } else {
+                    FitOutKind::PointDefenseArray
+                }
+            }
+
+            ("dreadnought", HullShellKind::OpenMegaBay) => FitOutKind::ShipboardArmsFactory,
+            ("dreadnought", HullShellKind::HoneycombCellDeck) => {
+                honey_idx += 1;
+                if honey_idx == 1 {
+                    FitOutKind::FireControlSupercomputer
+                } else {
+                    FitOutKind::HeavyMarineBarracks
+                }
+            }
+            ("dreadnought", HullShellKind::ExteriorApertureBay) => {
+                ext_idx += 1;
+                if ext_idx == 2 {
+                    FitOutKind::ThermalRadiatorWing
+                } else if ext_idx == 3 {
+                    FitOutKind::PointDefenseArray
+                } else {
+                    FitOutKind::HeavyTurretOrSpinalMount
+                }
+            }
+
+            ("anti_swarm_thermal", HullShellKind::OpenMegaBay) => FitOutKind::ShipboardArmsFactory,
+            ("anti_swarm_thermal", HullShellKind::HoneycombCellDeck) => {
+                honey_idx += 1;
+                if honey_idx == 1 {
+                    FitOutKind::FireControlSupercomputer
+                } else {
+                    FitOutKind::FieldHospitalBioLab
+                }
+            }
+            ("anti_swarm_thermal", HullShellKind::ExteriorApertureBay) => {
+                ext_idx += 1;
+                if ext_idx % 3 == 1 {
+                    FitOutKind::HeavyTurretOrSpinalMount
+                } else if ext_idx % 3 == 2 {
+                    FitOutKind::ThermalRadiatorWing
+                } else {
+                    FitOutKind::PointDefenseArray
+                }
+            }
+
+            ("industrial_ark", HullShellKind::OpenMegaBay) => {
+                open_idx += 1;
+                if open_idx == 1
+                    && FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(layout.chassis)
+                {
+                    FitOutKind::ShipboardComponentWorkshop
+                } else if open_idx % 2 == 0 {
+                    FitOutKind::StarCommercialPromenade
+                } else {
+                    FitOutKind::HeavyOreSolarRefinery
+                }
+            }
+            ("industrial_ark", HullShellKind::HoneycombCellDeck) => FitOutKind::CivilianHabitatCity,
+            ("industrial_ark", HullShellKind::ExteriorApertureBay) => {
+                ext_idx += 1;
+                if ext_idx == 1 {
+                    FitOutKind::ThermalRadiatorWing
+                } else {
+                    FitOutKind::PointDefenseArray
+                }
+            }
+            _ => continue,
+        };
+
+        if target_fo.is_compatible_with(blk.shell)
+            && target_fo.is_chassis_compatible(layout.chassis)
+            && blk.fitout != Some(target_fo)
+        {
+            out.insert(blk.anchor_cell, target_fo);
+        }
+    }
+    out
+}
+
+/// Pure read-only Rust auto-calculator for `POST /api/v2/ship_refit.preview` (works for BOTH Lord & Corp!).
+pub fn preview_ship_interior_refit(
+    world: &WorldV2,
+    seat: &Seat,
+    ship_id: &str,
+    custom_cell_fitouts: Option<&BTreeMap<u8, FitOutKind>>,
+    preset_id: Option<&str>,
+) -> ShipInteriorRefitPreviewResponse {
+    let err_resp = |msg: String| ShipInteriorRefitPreviewResponse {
+        ok: false,
+        error_zh: Some(msg),
+        ship_id: ship_id.to_string(),
+        ship_name: ship_id.to_string(),
+        is_rolling_zone_non_keel: true,
+        refit_mode_label_zh: "非龙骨局部轮流改装".into(),
+        refit_mode_note_zh: String::new(),
+        changed_blocks: 0,
+        total_blocks: 0,
+        refit_ratio_bp: 0,
+        est_material_cost_cr: 0,
+        onboard_parts_saved_cr: 0,
+        labor_fee_cr: 0,
+        total_payer_price_cr: 0,
+        payer_label_zh: String::new(),
+        payer_balance_cr: 0,
+        can_afford: false,
+        valid: false,
+        validation_errors: Vec::new(),
+        prev_class_name: String::new(),
+        next_class_name: String::new(),
+        prev_role_tags_zh: Vec::new(),
+        next_role_tags_zh: Vec::new(),
+        firepower_before: 0,
+        firepower_after: 0,
+        armor_before: 0,
+        armor_after: 0,
+        delta_v_before: 0,
+        delta_v_after: 0,
+        cargo_cap_before: 0,
+        cargo_cap_after: 0,
+        population_before: 0,
+        population_after: 0,
+        marine_cap_before: 0,
+        marine_cap_after: 0,
+        commercial_income_before_cr: 0,
+        commercial_income_after_cr: 0,
+        duty_cycle_before_bp: 0,
+        duty_cycle_after_bp: 0,
+        cell_fitouts_to_apply: BTreeMap::new(),
+    };
+
+    let Some(sh) = world.assets.ships.get(ship_id) else {
+        return err_resp(format!("找不到舰船: {ship_id}"));
+    };
+    let viewer_polity_id = match seat {
+        Seat::Lord { polity_id } => polity_id.clone(),
+        Seat::Corp { corp_id } => world
+            .corps
+            .get(corp_id)
+            .map(|c| c.host_polity_id.clone())
+            .unwrap_or_else(|| world.player_polity_id.clone()),
+        Seat::System => world.player_polity_id.clone(),
+    };
+    let corp_id = match seat {
+        Seat::Corp { corp_id } => corp_id.clone(),
+        _ => world
+            .host_corp_id_for_polity(&viewer_polity_id)
+            .unwrap_or_else(|| world.player_corp_id.clone()),
+    };
+
+    let Some((base_layout, prev_eval)) = resolve_ship_macro_state(world, ship_id) else {
+        return err_resp(format!("「{}」非积木毛坯×内饰架构舰船，无法进行模块化内舱重装", sh.name));
+    };
+
+    let mut target_map = if let Some(pid) = preset_id {
+        synthesize_interior_refit_preset_for_layout(&base_layout, pid)
+    } else {
+        BTreeMap::new()
+    };
+    if let Some(custom) = custom_cell_fitouts {
+        for (&k, &v) in custom {
+            target_map.insert(k, v);
+        }
+    }
+
+    let mut next_layout = base_layout.clone();
+    let mut changed_blocks = BTreeSet::new();
+    let mut applied_map = BTreeMap::new();
+    let mut changed_fitouts = Vec::new();
+    let mut compat_errors = Vec::new();
+
+    for (&cid, &fo) in &target_map {
+        if !fo.is_chassis_compatible(base_layout.chassis) {
+            compat_errors.push(format!("舱格 #{cid} 不可安装「{}」（需大型/泰坦船壳）", fo.label_zh()));
+            continue;
+        }
+        if let Some((idx, blk)) = next_layout.blocks.iter_mut().enumerate().find(|(_, b)| {
+            b.covered_cells(base_layout.chassis)
+                .is_ok_and(|cov| cov.contains(&cid))
+        }) {
+            if !fo.is_compatible_with(blk.shell) {
+                compat_errors.push(format!(
+                    "舱格 #{cid} 毛坯「{}」不兼容「{}」",
+                    blk.shell.label_zh(),
+                    fo.label_zh()
+                ));
+                continue;
+            }
+            if blk.fitout != Some(fo) {
+                blk.fitout = Some(fo);
+                if changed_blocks.insert(idx) {
+                    changed_fitouts.push(fo);
+                }
+                applied_map.insert(blk.anchor_cell, fo);
+            }
+        }
+    }
+
+    let next_eval = evaluate_macro_block_layout(world.corps.get(&corp_id), &next_layout);
+    let total_blocks = next_layout.blocks.len().max(1) as u32;
+    let changed_cnt = changed_blocks.len() as u32;
+    let refit_ratio_bp = if changed_cnt == 0 {
+        0
+    } else {
+        (450 + ((changed_cnt as i64) * 1_050) / (total_blocks as i64)).clamp(500, 1_500)
+    };
+
+    let mut refit_demands: BTreeMap<String, Milli> = BTreeMap::new();
+    if changed_cnt > 0 {
+        for (res, &full_qty) in &next_eval.synthesized_specs.material_bom {
+            refit_demands.insert(res.clone(), full_qty.mul_bp_floor(refit_ratio_bp).max(Milli(500)));
+        }
+    }
+
+    let baseline_mat_cost = if refit_demands.is_empty() {
+        Milli::ZERO
+    } else {
+        vic3_economy::jit_quote_materials_batch(
+            world,
+            &corp_id,
+            &refit_demands,
+            JitProcurementChannel::AutoCheapest,
+            None,
+        )
+        .map(|(_, c, _)| c)
+        .unwrap_or_else(|_| next_eval.synthesized_specs.estimated_cost.mul_bp_floor(refit_ratio_bp))
+    };
+
+    // Estimate onboard shipboard-component credit savings read-only (zero state mutation!)
+    let onboard_stock_qty = world
+        .assets
+        .space_cities
+        .get(ship_id)
+        .map(|sc| sc.shipboard_component_stock.values().map(|&v| i64::from(v)).sum::<i64>())
+        .unwrap_or(0);
+    let onboard_saved_milli = if onboard_stock_qty > 0 && changed_cnt > 0 {
+        baseline_mat_cost.mul_bp_floor((onboard_stock_qty.min(changed_cnt as i64) * 2_500).min(8_000))
+    } else {
+        Milli::ZERO
+    };
+    let est_mat_milli = (baseline_mat_cost - onboard_saved_milli).max(Milli::ZERO);
+    let labor_fee_milli = if changed_cnt == 0 {
+        Milli::ZERO
+    } else {
+        next_eval
+            .synthesized_specs
+            .estimated_cost
+            .mul_bp_floor(refit_ratio_bp / 3)
+            .max(Milli::from_int(15))
+    };
+    let corp_outlay = est_mat_milli + labor_fee_milli;
+
+    let (payer_label, payer_balance, total_payer_price) = match &sh.owner {
+        OwnerId::Polity(pid) => (
+            "帝国国库（含28%船厂快改承建费）".to_string(),
+            world.ledger.balance(&AccountId::Polity(pid.clone())),
+            corp_outlay.mul_bp(12_800),
+        ),
+        OwnerId::NobleHouse(hid) => (
+            "世家/行商金库（含28%船厂快改承建费）".to_string(),
+            world.ledger.balance(&AccountId::NobleHouse(hid.clone())),
+            corp_outlay.mul_bp(12_800),
+        ),
+        OwnerId::NpcEco(gid) => (
+            "游商行会金库（含28%船厂快改承建费）".to_string(),
+            world.ledger.balance(&AccountId::NpcEco(gid.clone())),
+            corp_outlay.mul_bp(12_800),
+        ),
+        _ => (
+            "造船巨企现金（内部料工直算）".to_string(),
+            world.ledger.balance(&AccountId::Corp(corp_id.clone())),
+            corp_outlay,
+        ),
+    };
+
+    let mut validation_errors = compat_errors;
+    if !next_eval.synthesized_specs.valid {
+        validation_errors.extend(next_eval.synthesized_specs.validation_errors.clone());
+    }
+    let valid = validation_errors.is_empty() && changed_cnt > 0;
+    let can_afford = payer_balance >= total_payer_price;
+
+    // Mask internal Corp raw cost breakdown for non-audit Lord seat (only total buyer price shown!)
+    let show_internal_cost =
+        matches!(seat, Seat::Corp { .. } | Seat::System) || world.charter.audit_right;
+
+    ShipInteriorRefitPreviewResponse {
+        ok: true,
+        error_zh: None,
+        ship_id: ship_id.to_string(),
+        ship_name: sh.name.clone(),
+        is_rolling_zone_non_keel: true,
+        refit_mode_label_zh: "非龙骨局部轮流改装（不动毛坯 · 零干坞扣留）".into(),
+        refit_mode_note_zh: "下水后毛坯骨架永久锁定，仅更换内部装修模块（耗新建 5%–15% 费用）；不抽离编队，船内商业租户照常营业（85%租金），相邻军事舱照常训练。".into(),
+        changed_blocks: changed_cnt,
+        total_blocks,
+        refit_ratio_bp,
+        est_material_cost_cr: if show_internal_cost { est_mat_milli.raw() / 1_000 } else { 0 },
+        onboard_parts_saved_cr: onboard_saved_milli.raw() / 1_000,
+        labor_fee_cr: if show_internal_cost { labor_fee_milli.raw() / 1_000 } else { 0 },
+        total_payer_price_cr: total_payer_price.raw() / 1_000,
+        payer_label_zh: payer_label,
+        payer_balance_cr: payer_balance.raw() / 1_000,
+        can_afford,
+        valid,
+        validation_errors,
+        prev_class_name: prev_eval.dynamic_class_name.clone(),
+        next_class_name: next_eval.dynamic_class_name.clone(),
+        prev_role_tags_zh: prev_eval.capabilities.role_tags_zh.clone(),
+        next_role_tags_zh: next_eval.capabilities.role_tags_zh.clone(),
+        firepower_before: prev_eval.synthesized_specs.firepower_milli / 1_000,
+        firepower_after: next_eval.synthesized_specs.firepower_milli / 1_000,
+        armor_before: prev_eval.synthesized_specs.armor_milli / 1_000,
+        armor_after: next_eval.synthesized_specs.armor_milli / 1_000,
+        delta_v_before: prev_eval.synthesized_specs.delta_v_milli,
+        delta_v_after: next_eval.synthesized_specs.delta_v_milli,
+        cargo_cap_before: prev_eval.synthesized_specs.cargo_cap_milli / 1_000,
+        cargo_cap_after: next_eval.synthesized_specs.cargo_cap_milli / 1_000,
+        population_before: prev_eval.population_capacity_persons,
+        population_after: next_eval.population_capacity_persons,
+        marine_cap_before: prev_eval.marine_capacity_persons,
+        marine_cap_after: next_eval.marine_capacity_persons,
+        commercial_income_before_cr: prev_eval.commercial_income_per_port_milli / 1_000,
+        commercial_income_after_cr: next_eval.commercial_income_per_port_milli / 1_000,
+        duty_cycle_before_bp: prev_eval.duty_cycle_bp,
+        duty_cycle_after_bp: next_eval.duty_cycle_bp,
+        cell_fitouts_to_apply: applied_map,
+    }
+}
+
+/// Project lightweight pre-calculated Interior Refit options onto `ViewShip` / `ViewCorpShip`
+/// so both Web UI and `sc-cli` get instant zero-math one-click conversion decisions!
+pub fn project_ship_interior_refit_summary(
+    world: &WorldV2,
+    seat: &Seat,
+    ship_id: &str,
+) -> Option<ViewShipInteriorRefitSummary> {
+    let sh = world.assets.ships.get(ship_id)?;
+    let (layout, prev_eval) = resolve_ship_macro_state(world, ship_id)?;
+
+    let (can_refit_now, block_reason_zh) = match &sh.location {
+        LocationId::System(sid) | LocationId::Depot(sid) => {
+            let blocked = world
+                .galaxy
+                .systems
+                .get(sid)
+                .is_some_and(|s| s.blockaded_days > 0 || s.occupied_by.is_some());
+            if blocked {
+                (false, Some("所在星系正处于交战封锁中，解封后可原地改舱".into()))
+            } else {
+                (true, None)
+            }
+        }
+        _ => (false, Some("舰船航行途中，停泊友方星港后即可原地改舱".into())),
+    };
+
+    let blocks: Vec<ViewShipInteriorRefitBlock> = layout
+        .blocks
+        .iter()
+        .map(|blk| {
+            let locked_core = matches!(
+                blk.fitout,
+                Some(
+                    FitOutKind::ArmoredCommandBridge
+                        | FitOutKind::FusionReactorCore
+                        | FitOutKind::MagneticTorchEngine
+                )
+            ) || blk.shell == HullShellKind::ArmoredCitadelVault
+                || blk.shell == HullShellKind::SternNozzleBay;
+            let compatible_fitouts: Vec<(FitOutKind, String)> = FitOutKind::ALL
+                .iter()
+                .copied()
+                .filter(|f| f.is_compatible_with(blk.shell) && f.is_chassis_compatible(layout.chassis))
+                .map(|f| (f, f.label_zh().to_string()))
+                .collect();
+            ViewShipInteriorRefitBlock {
+                anchor_cell: blk.anchor_cell,
+                span_rows: blk.span_rows,
+                span_cols: blk.span_cols,
+                shell: blk.shell,
+                shell_label_zh: blk.shell.label_zh().to_string(),
+                current_fitout: blk.fitout,
+                current_fitout_label_zh: blk
+                    .fitout
+                    .map(|f| f.label_zh().to_string())
+                    .unwrap_or_else(|| "未装修".into()),
+                locked_core,
+                compatible_fitouts,
+            }
+        })
+        .collect();
+
+    let preset_defs = [
+        ("boarding_carrier", "⚔ 跳帮突击母舰内饰", "突击登陆艇机库 + 重装陆战队兵营 + 战地医院"),
+        ("armed_merchant", "🚢 远洋武装巨商内饰", "大宗货架 + 星际商业天街 + 居住社区 + 近防自卫"),
+        ("dreadnought", "🛡 主力决战重炮内饰", "外舷重炮阵 + 超算火控 + 随舰军火厂"),
+        ("anti_swarm_thermal", "🔥 抗虫热能清场内饰", "高占空比液滴散热翼 + 密集近防网 + 烧灼重炮"),
+        ("industrial_ark", "🏭 移动工业舰城内饰", "随舰组件车间/精炼厂 + 商业天街 + 生态居住城"),
+    ];
+
+    let mut presets = Vec::new();
+    let mut payer_label_zh = "帝国国库".to_string();
+    for (pid, lbl, desc) in preset_defs {
+        let prev = preview_ship_interior_refit(world, seat, ship_id, None, Some(pid));
+        if !prev.payer_label_zh.is_empty() {
+            payer_label_zh = prev.payer_label_zh.clone();
+        }
+        if prev.ok && prev.valid && prev.changed_blocks > 0 {
+            let mut deltas = Vec::new();
+            let dfp = prev.firepower_after - prev.firepower_before;
+            if dfp != 0 {
+                deltas.push(format!("火力 {:+}", dfp));
+            }
+            let dmar = prev.marine_cap_after - prev.marine_cap_before;
+            if dmar != 0 {
+                deltas.push(format!("陆战 {:+}k", dmar / 1_000));
+            }
+            let dcargo = prev.cargo_cap_after - prev.cargo_cap_before;
+            if dcargo != 0 {
+                deltas.push(format!("货舱 {:+}", dcargo));
+            }
+            let dcomm = prev.commercial_income_after_cr - prev.commercial_income_before_cr;
+            if dcomm != 0 {
+                deltas.push(format!("商街 {:+} Cr/港", dcomm));
+            }
+            let dpop = prev.population_after - prev.population_before;
+            if dpop != 0 {
+                deltas.push(format!("载员 {:+}k", dpop / 1_000));
+            }
+            let delta_summary_zh = if deltas.is_empty() {
+                "保持同级战力，切换特种功能舱".to_string()
+            } else {
+                deltas.join(" · ")
+            };
+            presets.push(ViewShipInteriorRefitPreset {
+                preset_id: pid.to_string(),
+                label_zh: lbl.to_string(),
+                summary_zh: desc.to_string(),
+                changed_blocks: prev.changed_blocks,
+                total_blocks: prev.total_blocks,
+                refit_ratio_bp: prev.refit_ratio_bp,
+                total_price_cr: prev.total_payer_price_cr,
+                onboard_saved_cr: prev.onboard_parts_saved_cr,
+                can_afford: prev.can_afford,
+                after_class_name: prev.next_class_name,
+                after_role_tags_zh: prev.next_role_tags_zh,
+                delta_summary_zh,
+                cell_fitouts: prev.cell_fitouts_to_apply,
+            });
+        }
+    }
+
+    Some(ViewShipInteriorRefitSummary {
+        ship_id: ship_id.to_string(),
+        ship_name: sh.name.clone(),
+        chassis: layout.chassis,
+        can_refit_now,
+        block_reason_zh,
+        refit_mode_label_zh: "非龙骨局部轮流改装（不动毛坯 · 零干坞扣留）".into(),
+        refit_mode_note_zh: "船壳毛坯骨架下水永久锁定，内部装修停港即可按需秒换（仅耗 5%–15% 费用，租户照常营业、军队照常训练）。".into(),
+        payer_label_zh,
+        current_class_name: prev_eval.dynamic_class_name,
+        current_role_tags_zh: prev_eval.capabilities.role_tags_zh,
+        blocks,
+        presets,
+    })
+}
+
 // ============================= 11. Unit Tests =============================
 
 #[cfg(test)]
@@ -6009,5 +6682,27 @@ mod tests {
             cap_hp_left_bp > swarm_hp_left_bp,
             "Equal-cost Capital dreadnought (hp_left={cap_hp_left_bp} bp) must decisively outperform {swarm_count} Small escorts (hp_left={swarm_hp_left_bp} bp) via heavy-armor deflection & scale breakthroughs!"
         );
+    }
+
+    #[test]
+    fn anti_swarm_thermal_presets_pass_topology_across_all_chassis() {
+        for chassis in [
+            BlockChassisTier::Small,
+            BlockChassisTier::Medium,
+            BlockChassisTier::Capital,
+            BlockChassisTier::Titan,
+        ] {
+            let layout = synthesize_preset_layout(chassis, "anti_swarm_thermal");
+            let ev = evaluate_macro_block_layout(None, &layout);
+            assert!(
+                ev.synthesized_specs.valid,
+                "anti_swarm_thermal preset on {chassis:?} must pass all hard constraints, got issues: {:?}",
+                ev.synthesized_specs.validation_errors
+            );
+            assert!(
+                ev.synthesized_specs.firepower_milli > 0,
+                "anti_swarm_thermal preset on {chassis:?} must have positive firepower"
+            );
+        }
     }
 }

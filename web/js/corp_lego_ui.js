@@ -11,10 +11,10 @@
 import { MATERIAL_META, PROCESS_META, resLabel } from './corp_art.js';
 
 const CHASSIS_TABS = [
-  { id: 'small', short: '小型船壳 (6格)', sub: '2×3 · 小格 1k居/1k兵/0.5k执勤 · 数月', sections: '1 整段' },
-  { id: 'medium', short: '中型船壳 (9格)', sub: '3×3 · 中格 12k居/2k兵/2k执勤 · 数年', sections: '2 分段' },
-  { id: 'capital', short: '大型船壳 (12格)', sub: '4×3 · 大格 10万居/2万兵/5k执勤 · 十几年', sections: '4 分段' },
-  { id: 'titan', short: '泰坦舰城 (16格)', sub: '5×3+深核 · 巨格 80万居/15万兵/2万执勤 · 百年', sections: '6 巨型分段' },
+  { id: 'small', short: '小型船壳 (6格)', sub: '2×3 · 1k居/1k兵 · 数月', sections: '1 整段' },
+  { id: 'medium', short: '中型船壳 (9格)', sub: '3×3 · 1.2万居/2k兵 · 数年', sections: '2 分段' },
+  { id: 'capital', short: '大型船壳 (12格)', sub: '4×3 · 10万居/2万兵 · 十几年', sections: '4 分段' },
+  { id: 'titan', short: '泰坦舰城 (16格)', sub: '5×3+深核 · 80万居/15万兵 · 百年', sections: '6 巨型分段' },
 ];
 
 const LEGO_PRESETS = [
@@ -22,6 +22,7 @@ const LEGO_PRESETS = [
   { id: 'armed_star_liner', label: '🏙 装甲星际客轮', hint: '高刚度多分隔蜂窝居住社区 + 战地医院 + 防空网' },
   { id: 'assault_carrier', label: '⚔ 跳帮突击母舰', hint: '外舷突击登陆艇机库 + 重装陆战队兵营 + 战地医院' },
   { id: 'dreadnought', label: '🛡 主力决战巨舰', hint: '中轴脊柱重炮 + 双核装甲井 + 超算火控' },
+  { id: 'anti_swarm_thermal', label: '🔥 抗虫热能清场舰', hint: '高占空比液滴散热翼 + 密集近防阵 + 烧灼重炮' },
   { id: 'industrial_ark', label: '🏭 深空工业母舰', hint: '中轴随舰兵工厂 + 矿石日冕精炼厂 + 远洋补给仓' },
   { id: 'space_city_titan', label: '🌌 太空移动都会', hint: '跨四格生态居住穹顶 + 繁华商业街 + 长磁喷管火炬阵' },
 ];
@@ -246,8 +247,8 @@ function renderMacroCrossSectionSvg({
           stroke="${isSel ? '#fde047' : isBreach ? '#ef4444' : vis.stroke}"
           stroke-width="${isSel ? 2.8 : activeLayer === 'fitout' ? 2.0 : 1.7}"/>
         ${isCookoff ? `<rect x="${left + 3}" y="${top + 3}" width="${width - 6}" height="${height - 6}" rx="6" fill="none" stroke="rgba(251,191,36,0.55)" stroke-dasharray="3,3" stroke-width="1.2"/>` : ''}
-        <text x="${cx}" y="${cy - 6}" text-anchor="middle" fill="#f8fafc" font-weight="600" font-size="11">${esc(primaryTitle.slice(0, 14))}</text>
-        <text x="${cx}" y="${cy + 12}" text-anchor="middle" fill="#cbd5e1" font-size="9.5">${esc(subTitle.slice(0, 16))}</text>
+        <text x="${cx}" y="${cy - 6}" text-anchor="middle" fill="#f8fafc" font-weight="600" font-size="10.5">${esc(primaryTitle.slice(0, num(blk.span_cols, 1) > 1 ? 16 : 9))}</text>
+        <text x="${cx}" y="${cy + 12}" text-anchor="middle" fill="#cbd5e1" font-size="8.6">${esc(subTitle.slice(0, num(blk.span_cols, 1) > 1 ? 18 : 10))}</text>
         ${isDepress ? `<text x="${left + 8}" y="${top + 14}" fill="#fca5a5" font-size="9" font-weight="700">⚠ 失压</text>` : isBreach ? `<text x="${left + 8}" y="${top + 14}" fill="#fde047" font-size="9" font-weight="700">⚡ 命中</text>` : ''}
       </g>
     `);
@@ -353,7 +354,50 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
     previewDebounceTimer: 0,
     refitShipId: '',
     refitDraftMap: new Map(),
+    refitPreviewResp: null,
+    refitPreviewLoading: false,
   };
+
+  async function fetchLegoRefitPreview(shipId, draftMap) {
+    const auth = getRoomAuth?.() || {};
+    if (!auth.roomId || !auth.token || !shipId || !draftMap || draftMap.size === 0) {
+      state.refitPreviewResp = null;
+      state.refitPreviewLoading = false;
+      requestRender?.();
+      return;
+    }
+    state.refitPreviewLoading = true;
+    requestRender?.();
+    try {
+      const cell_fitouts = {};
+      for (const [k, v] of draftMap.entries()) {
+        cell_fitouts[String(k)] = v;
+      }
+      const res = await fetch('/api/v2/ship_refit.preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          room_id: auth.roomId,
+          token: auth.token,
+          ship_id: shipId,
+          cell_fitouts,
+          preset_id: null,
+        }),
+      });
+      const data = await res.json();
+      if (state.refitShipId === shipId) {
+        state.refitPreviewResp = data;
+      }
+    } catch (err) {
+      if (state.refitShipId === shipId) {
+        state.refitPreviewResp = { ok: false, error_zh: String(err?.message || err) };
+      }
+    } finally {
+      state.refitPreviewLoading = false;
+      requestRender?.();
+    }
+  }
 
   function currentPreviewKey(extraTag = '') {
     const auth = getRoomAuth?.() || {};
@@ -610,10 +654,10 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
           <div class="v2-grid-4" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:7px">
             ${CHASSIS_TABS.map((ch) => `
               <button type="button" class="v2-btn ${state.chassis === ch.id ? 'v2-btn-primary' : ''}"
-                style="flex-direction:column;align-items:flex-start;padding:5px 8px"
+                style="flex-direction:column;align-items:flex-start;padding:5px 7px;overflow:hidden;white-space:normal;text-align:left;line-height:1.25"
                 data-lego-chassis="${ch.id}">
                 <strong style="font-size:12px">${esc(ch.short)}</strong>
-                <small style="opacity:.82;font-size:9.8px">${esc(ch.sub)}</small>
+                <small style="opacity:.82;font-size:9.6px">${esc(ch.sub)}</small>
               </button>
             `).join('')}
           </div>
@@ -753,6 +797,41 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
         </form>
 
         <div class="v2-col">
+          ${ev ? (() => {
+            const quotes = [
+              ev.customer_quotes?.navy_quote,
+              ev.customer_quotes?.merchant_quote,
+              ev.customer_quotes?.voyager_quote,
+            ].filter(Boolean);
+            const bestQuote = quotes.reduce(
+              (best, q) => (!best || num(q.projected_margin_bp, -99999) > num(best.projected_margin_bp, -99999) ? q : best),
+              null,
+            );
+            const bestFix = !launchSafe && Array.isArray(ev.structural?.fix_suggestions) ? ev.structural.fix_suggestions[0] : null;
+            return `
+              <div class="v2-card" data-morph-key="lego-decision-summary" style="padding:10px 13px;border:1.5px solid ${specsValid ? 'rgba(52,211,153,0.55)' : 'rgba(248,113,113,0.65)'};background:${specsValid ? 'rgba(6,78,59,0.22)' : 'rgba(127,29,29,0.22)'}">
+                <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:5px">
+                  <strong style="font-size:13.5px;color:${specsValid ? '#6ee7b7' : '#fecaca'}">
+                    ⚡ 总师自动决策摘要 · ${esc(ev.dynamic_class_name)}
+                  </strong>
+                  <span class="v2-pill ${specsValid ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">
+                    ${specsValid ? `性价比 ${(num(ev.cost_efficiency_index_bp, 10000) / 10000).toFixed(2)}× · 可立项` : `龙骨/动力红线待解`}
+                  </span>
+                </div>
+                <div class="v2-between" style="flex-wrap:wrap;gap:8px;align-items:center">
+                  <div style="font-size:11.5px;color:#e2e8f0;flex:1;min-width:210px">
+                    ${bestQuote ? `最匹配买家：<b>${esc(bestQuote.buyer_name_zh)}</b>（建议估值 <b class="v2-good">${fmt(bestQuote.willingness_to_pay, 0)} Cr</b> · 预计毛利 <b class="${num(bestQuote.projected_margin_bp) >= 1500 ? 'v2-good' : 'v2-warn'}">${num(bestQuote.projected_margin_bp) >= 0 ? '+' : ''}${fmtBp(bestQuote.projected_margin_bp)}</b>）` : '全部物理与估值指标由后端 Rust 实时自动演算。'}
+                  </div>
+                  ${bestFix ? `
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-lego-apply-fix="0">⚡ 一键应用推荐破局：${esc(bestFix.title_zh)}</button>
+                  ` : specsValid ? `
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-lego-save-and-pitch>📨 一键定型并递交推销</button>
+                  ` : ''}
+                </div>
+              </div>
+            `;
+          })() : ''}
+
           ${ev && !launchSafe && Array.isArray(ev.structural?.fix_suggestions) && ev.structural.fix_suggestions.length > 0 ? `
             <div class="v2-card" style="padding:11px 13px;border:1.5px solid #ef4444;background:rgba(127,29,29,0.28)">
               <div class="v2-card-title" style="color:#fecaca;font-size:13px">
@@ -936,14 +1015,52 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
               ${activeRefitShip ? (() => {
                 const draft = state.refitDraftMap.get(activeRefitShip.id) || new Map();
                 const blks = activeRefitShip.block_layout?.blocks || [];
+                const ir = activeRefitShip.interior_refit || null;
+                const presets = Array.isArray(ir?.presets) ? ir.presets : [];
+                const pv = state.refitPreviewResp && state.refitPreviewResp.ship_id === activeRefitShip.id
+                  ? state.refitPreviewResp
+                  : null;
                 return `
+                  ${ir ? `
+                    <div style="padding:8px 10px;border-radius:7px;background:rgba(14,116,144,0.18);border:1px solid rgba(56,189,248,0.38);font-size:11.5px">
+                      <strong style="color:#bae6fd">🔧 ${esc(ir.refit_mode_label_zh)}</strong>
+                      <span class="v2-muted" style="margin-left:6px">${esc(ir.refit_mode_note_zh)}</span>
+                    </div>
+                  ` : ''}
+
+                  ${presets.length > 0 ? `
+                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:7px">
+                      ${presets.map((pr) => `
+                        <div style="padding:8px 10px;border-radius:7px;background:rgba(15,23,42,0.65);border:1px solid rgba(56,189,248,0.34);display:flex;flex-direction:column;justify-content:space-between;gap:5px">
+                          <div>
+                            <div class="v2-between" style="gap:4px">
+                              <strong style="font-size:12.5px;color:#f6e3b4">${esc(pr.label_zh)}</strong>
+                              <span class="v2-pill ${pr.can_afford ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">${fmt(pr.total_price_cr, 0)} Cr</span>
+                            </div>
+                            <div class="v2-muted" style="font-size:10.5px;margin-top:2px">改 ${num(pr.changed_blocks)}/${num(pr.total_blocks)} 舱 (${fmtBp(pr.refit_ratio_bp)}) ➔ ${esc(pr.after_class_name)}</div>
+                            <div class="v2-mono" style="font-size:10.5px;color:#6ee7b7;margin-top:3px">Δ ${esc(pr.delta_summary_zh)}</div>
+                          </div>
+                          <button
+                            type="button"
+                            class="v2-btn v2-btn-sm ${pr.can_afford && ir?.can_refit_now ? 'v2-btn-primary' : ''}"
+                            ${!pr.can_afford || !ir?.can_refit_now ? 'disabled' : ''}
+                            data-lego-refit-preset-ship="${esc(activeRefitShip.id)}"
+                            data-lego-refit-preset-json="${esc(JSON.stringify(pr.cell_fitouts || {}))}"
+                          >
+                            ⚡ 一键按此方案换装 (${fmt(pr.total_price_cr, 0)} Cr)
+                          </button>
+                        </div>
+                      `).join('')}
+                    </div>
+                  ` : ''}
+
                   <div class="v2-grid-3">
                     ${blks.map((b) => {
                       const cid = num(b.anchor_cell);
                       const curFo = draft.get(cid) || b.fitout || '';
                       const compat = fitoutCatalog.filter((f) => (f.compatible_shells || []).includes(b.shell));
                       return `
-                        <div style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border);font-size:11.5px">
+                        <div style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid ${draft.has(cid) ? '#38bdf8' : 'var(--v2-border)'};font-size:11.5px">
                           <div class="v2-between" style="margin-bottom:4px">
                             <strong>舱段 #${cid} (${b.span_rows}×${b.span_cols})</strong>
                             <span class="v2-pill">${esc(shellMap.get(b.shell)?.label_zh || b.shell)}</span>
@@ -955,10 +1072,29 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                       `;
                     }).join('')}
                   </div>
-                  <div class="v2-between" style="margin-top:4px">
+
+                  ${state.refitPreviewLoading ? '<div class="v2-muted" style="font-size:11px">⏳ 正在通过 Rust 实时核价并演算改后属性...</div>' : ''}
+                  ${pv && pv.ok ? `
+                    <div style="padding:8px 10px;border-radius:7px;background:rgba(15,23,42,0.75);border:1px solid ${pv.valid && pv.can_afford ? 'rgba(52,211,153,0.48)' : 'rgba(248,113,113,0.48)'};font-size:11.5px">
+                      <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:4px">
+                        <strong style="color:#fde68a">📐 自定义改装预演：【${esc(pv.prev_class_name)}】➔【${esc(pv.next_class_name)}】</strong>
+                        <span class="v2-pill ${pv.can_afford ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">总价 ${fmt(pv.total_payer_price_cr, 0)} Cr (料 ${fmt(pv.est_material_cost_cr, 0)} + 工 ${fmt(pv.labor_fee_cr, 0)}${num(pv.onboard_parts_saved_cr) > 0 ? ` · 随舰省 ${fmt(pv.onboard_parts_saved_cr, 0)}` : ''})</span>
+                      </div>
+                      <div class="v2-row v2-mono" style="gap:10px;flex-wrap:wrap;font-size:11px">
+                        <span>火力 ${fmt(pv.firepower_before)}➔<b>${fmt(pv.firepower_after)}</b></span>
+                        <span>护甲 ${fmt(pv.armor_before)}➔<b>${fmt(pv.armor_after)}</b></span>
+                        <span>货舱 ${fmt(pv.cargo_cap_before)}➔<b>${fmt(pv.cargo_cap_after)}</b></span>
+                        <span>陆战 ${fmtPop(pv.marine_cap_before)}➔<b>${fmtPop(pv.marine_cap_after)}</b></span>
+                        <span>商街 ${fmt(pv.commercial_income_before_cr)}➔<b>${fmt(pv.commercial_income_after_cr)} Cr/港</b></span>
+                      </div>
+                      ${Array.isArray(pv.validation_errors) && pv.validation_errors.length > 0 ? `<div class="v2-danger" style="font-size:11px;margin-top:4px">⚠ ${esc(pv.validation_errors.join('；'))}</div>` : ''}
+                    </div>
+                  ` : ''}
+
+                  <div class="v2-between" style="margin-top:4px;flex-wrap:wrap;gap:6px">
                     <span class="v2-muted" style="font-size:11.5px">已选改 ${draft.size} 处舱段装修（保留原有毛坯承力骨架，按实时物价 JIT 采购内装修物料）</span>
-                    <button type="button" class="v2-btn v2-btn-good" ${draft.size === 0 ? 'disabled' : ''} data-lego-exec-refit="${esc(activeRefitShip.id)}">
-                      ⚡ 立即执行港口快速重装修 (${draft.size} 舱段)
+                    <button type="button" class="v2-btn v2-btn-good" ${draft.size === 0 || (pv && (!pv.valid || !pv.can_afford)) ? 'disabled' : ''} data-lego-exec-refit="${esc(activeRefitShip.id)}">
+                      ⚡ 立即执行港口快速重装修 (${draft.size} 舱段${pv?.ok ? ` · ${fmt(pv.total_payer_price_cr, 0)} Cr` : ''})
                     </button>
                   </div>
                 `;
@@ -1006,6 +1142,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
     }
     if (t.dataset.legoRefitShipSel !== undefined) {
       state.refitShipId = t.value;
+      state.refitPreviewResp = null;
       requestRender?.();
       return true;
     }
@@ -1018,7 +1155,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
         state.refitDraftMap.set(sid, m);
       }
       m.set(cid, t.value);
-      requestRender?.();
+      fetchLegoRefitPreview(sid, m);
       return true;
     }
     return false;
@@ -1242,6 +1379,24 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
       }
       return true;
     }
+    const refitPresetBtn = ev.target.closest('[data-lego-refit-preset-ship]');
+    if (refitPresetBtn) {
+      const sid = refitPresetBtn.dataset.legoRefitPresetShip;
+      try {
+        const cell_fitouts = JSON.parse(refitPresetBtn.dataset.legoRefitPresetJson || '{}');
+        if (sid && Object.keys(cell_fitouts).length > 0) {
+          sendCmd?.({
+            type: 'refit_ship_interior_fit_out',
+            ship_id: sid,
+            cell_fitouts,
+          });
+          state.refitDraftMap.delete(sid);
+          state.refitPreviewResp = null;
+          requestRender?.();
+        }
+      } catch {}
+      return true;
+    }
     const refitBtn = ev.target.closest('[data-lego-exec-refit]');
     if (refitBtn) {
       const sid = refitBtn.dataset.legoExecRefit;
@@ -1257,6 +1412,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
           cell_fitouts,
         });
         state.refitDraftMap.delete(sid);
+        state.refitPreviewResp = null;
         requestRender?.();
       }
       return true;

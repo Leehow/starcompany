@@ -38,6 +38,7 @@ import {
 } from './space_city_ui.js';
 // --- [p3-boarding-cutaway] ---
 import {
+  handleShipCutawayUiChange,
   handleShipCutawayUiClick,
   handleShipCutawayUiSubmit,
   renderCorpShipCutawayTabsHtml,
@@ -2274,8 +2275,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       ${corpHeroHtml({
         art: CORP_ART.logistics,
         kicker: 'ZERO-HOARDING JIT SUPPLY // LIVE COMMODITY TICKER × EQUITY M&A × SPACE-CITY CUTAWAY',
-        title: '🚚 商路变现、产业并购与巨舰四页签剖面生态',
-        desc: '船厂按造船需求自动采购并优先抵扣总部自采库存；可在此调配商路变现与上游企业股权并购，或切换检视在役巨舰四页签剖面与百万人口太空城市生态。',
+        title: '🚚 商路变现、产业并购与巨舰五页签剖面生态',
+        desc: '船厂按造船需求自动采购并优先抵扣总部自采库存；可在此调配商路变现与上游企业股权并购，或切换检视在役巨舰五页签剖面、非龙骨内饰改装与百万人口太空城市生态。',
       })}
 
       ${renderSubTabBarHtml(
@@ -2289,7 +2290,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
           },
           {
             id: 'fleet_cutaway',
-            label: '🚢 巨舰四页签剖面与舰城生态',
+            label: '🚢 巨舰五页签剖面与舰城生态',
             badge: `${fleetAndCapIds.size} 舰`,
           },
         ],
@@ -2902,6 +2903,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         ship_id: t.dataset.assignMiner,
         concession_id: t.value || null,
       });
+    } else if (handleShipCutawayUiChange(t, getRoomAuth, () => renderCurrentTab(true))) {
+      return;
     }
   });
 

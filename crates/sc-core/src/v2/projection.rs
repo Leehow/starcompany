@@ -1057,6 +1057,9 @@ pub struct ViewCorpShip {
     // --- [lifecycle-sla-maintenance] ---
     #[serde(default)]
     pub maintenance: Option<ViewShipMaintenanceStatus>,
+    // --- [interior-fitout-refit-ui] ---
+    #[serde(default)]
+    pub interior_refit: Option<crate::v2::ship_blocks::ViewShipInteriorRefitSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1489,6 +1492,9 @@ pub struct ViewShip {
     // --- [lifecycle-sla-maintenance] ---
     #[serde(default)]
     pub maintenance: Option<ViewShipMaintenanceStatus>,
+    // --- [interior-fitout-refit-ui] ---
+    #[serde(default)]
+    pub interior_refit: Option<crate::v2::ship_blocks::ViewShipInteriorRefitSummary>,
 }
 
 fn project_ship_maintenance_status(
@@ -1574,12 +1580,42 @@ pub struct ViewFleet {
 pub struct ViewBattle {
     pub id: String,
     pub system_id: String,
+    #[serde(default)]
+    pub system_name: String,
     pub attacker_polity: String,
+    #[serde(default)]
+    pub attacker_name: String,
     pub defender_polity: String,
+    #[serde(default)]
+    pub defender_name: String,
     pub started_day: u64,
     pub rounds: u32,
     pub attacker_losses: u32,
     pub defender_losses: u32,
+    #[serde(default)]
+    pub attacker_ship_count: u32,
+    #[serde(default)]
+    pub defender_ship_count: u32,
+    #[serde(default)]
+    pub attacker_hp_pct: u8,
+    #[serde(default)]
+    pub defender_hp_pct: u8,
+    #[serde(default)]
+    pub attacker_firepower_k: i64,
+    #[serde(default)]
+    pub defender_firepower_k: i64,
+    #[serde(default)]
+    pub viewer_is_involved: bool,
+    #[serde(default)]
+    pub viewer_fleet_ids: Vec<String>,
+    #[serde(default)]
+    pub recommended_aim_region: String,
+    #[serde(default)]
+    pub recommended_aim_label_zh: String,
+    #[serde(default)]
+    pub recommended_aim_reason_zh: String,
+    #[serde(default)]
+    pub intel_mult_summary_zh: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4133,6 +4169,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     ),
                     // --- [lifecycle-sla-maintenance] ---
                     maintenance: project_ship_maintenance_status(world, &s.id),
+                    // --- [interior-fitout-refit-ui] ---
+                    interior_refit: crate::v2::ship_blocks::project_ship_interior_refit_summary(
+                        world, seat, &s.id,
+                    ),
                 })
                 .collect();
 
@@ -4924,6 +4964,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 LocationId::InTransit { from, .. } => Some(from.clone()),
                 LocationId::TradeGate => None,
             };
+            let is_owned_by_viewer = owner_pol.as_deref() == Some(viewer_polity_id);
             ViewShip {
                 id: s.id.clone(),
                 name: s.name.clone(),
@@ -4952,7 +4993,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 fleet_id: s.fleet_id.clone(),
                 origin: s.origin.clone(),
                 // --- [lego-ship-architect] ---
-                block_layout: if can_see_corp_bom {
+                block_layout: if can_see_corp_bom || is_owned_by_viewer
+                {
                     crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id).map(|(l, _)| l)
                 } else {
                     None
@@ -4988,6 +5030,15 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 ),
                 // --- [lifecycle-sla-maintenance] ---
                 maintenance: project_ship_maintenance_status(world, &s.id),
+                // --- [interior-fitout-refit-ui] ---
+                interior_refit: if can_see_corp_bom || is_owned_by_viewer
+                {
+                    crate::v2::ship_blocks::project_ship_interior_refit_summary(
+                        world, seat, &s.id,
+                    )
+                } else {
+                    None
+                },
             }
         })
         .collect();
@@ -4995,15 +5046,160 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let active_battles: Vec<ViewBattle> = world
         .battles
         .iter()
-        .map(|b| ViewBattle {
-            id: b.id.clone(),
-            system_id: b.system_id.clone(),
-            attacker_polity: b.attacker_polity.clone(),
-            defender_polity: b.defender_polity.clone(),
-            started_day: b.started_day,
-            rounds: b.rounds,
-            attacker_losses: b.attacker_losses,
-            defender_losses: b.defender_losses,
+        .map(|b| {
+            let sys_name = world
+                .galaxy
+                .systems
+                .get(&b.system_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| b.system_id.clone());
+            let att_name = world
+                .polities
+                .get(&b.attacker_polity)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| b.attacker_polity.clone());
+            let def_name = world
+                .polities
+                .get(&b.defender_polity)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| b.defender_polity.clone());
+
+            let side_stats = |pid: &str| -> (u32, u8, i64, bool, i64) {
+                let mut cnt = 0u32;
+                let mut cur_hp = 0i128;
+                let mut max_hp = 0i128;
+                let mut fp = 0i128;
+                let mut has_cap = false;
+                let mut avg_ev = 0i128;
+                for sh in world.assets.ships.values() {
+                    if sh.hp_milli <= 0 {
+                        continue;
+                    }
+                    let in_sys = matches!(&sh.location, LocationId::System(s) if s == &b.system_id);
+                    if !in_sys {
+                        continue;
+                    }
+                    if matches!(&sh.owner, OwnerId::Polity(op) if op == pid) {
+                        cnt += 1;
+                        cur_hp += sh.hp_milli as i128;
+                        max_hp += sh.specs.max_hp_milli.max(1) as i128;
+                        fp += sh.specs.firepower_milli.max(0) as i128;
+                        avg_ev += sh.specs.evasion_bp as i128;
+                        if sh.specs.hull_class.is_capital() {
+                            has_cap = true;
+                        }
+                    }
+                }
+                let hp_pct = if max_hp > 0 {
+                    ((cur_hp * 100) / max_hp).clamp(0, 100) as u8
+                } else {
+                    0
+                };
+                let ev = if cnt > 0 { (avg_ev / cnt as i128) as i64 } else { 0 };
+                (cnt, hp_pct, (fp / 1_000) as i64, has_cap, ev)
+            };
+
+            let (att_cnt, att_hp, att_fp, att_cap, att_ev) = side_stats(&b.attacker_polity);
+            let (def_cnt, def_hp, def_fp, def_cap, def_ev) = side_stats(&b.defender_polity);
+            let viewer_involved =
+                b.attacker_polity == viewer_polity_id || b.defender_polity == viewer_polity_id;
+            let enemy_pid = if b.attacker_polity == viewer_polity_id {
+                b.defender_polity.as_str()
+            } else {
+                b.attacker_polity.as_str()
+            };
+            let (enemy_has_cap, enemy_ev) = if enemy_pid == b.defender_polity {
+                (def_cap, def_ev)
+            } else {
+                (att_cap, att_ev)
+            };
+            let viewer_fleet_ids: Vec<String> = if viewer_involved {
+                world
+                    .polities
+                    .get(viewer_polity_id)
+                    .map(|p| {
+                        p.fleets
+                            .values()
+                            .filter(|f| {
+                                f.owner_house.is_none()
+                                    && f.system_id == b.system_id
+                                    && !f.ship_ids.is_empty()
+                            })
+                            .map(|f| f.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let (rec_aim, rec_lbl, rec_reason) = if enemy_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                (
+                    "weapon_mounts",
+                    "主炮塔与发射管 (压制虫潮火力)",
+                    "噬星虫群不可跳帮且无干坞返修，优先压制其酸蚀/生物武器囊大幅降低我方损耗",
+                )
+            } else if enemy_has_cap && !crate::v2::wild_factions::is_non_civilized_polity(enemy_pid) {
+                (
+                    "point_defense_airlocks",
+                    "近防阵与登舰气闸 (破防备跳帮)",
+                    "敌阵含高价值主力舰/泰坦，击毁气闸近防网后即可派陆战队/基因禁卫破舱夺舰",
+                )
+            } else if enemy_ev >= 1_600 {
+                (
+                    "thruster_nozzles",
+                    "尾喷管与推进器 (截瘫高机动舰)",
+                    "敌舰高机动高闪避，打断其推进尾喷管可立即锁死闪避并阻止脱战逃逸",
+                )
+            } else {
+                (
+                    "thermal_power_trunk",
+                    "散热翼与主配电干线 (热瘫痪)",
+                    "压制敌舰散热与配电干线可使其武器充能占空比暴跌，加速全线击溃",
+                )
+            };
+
+            let intel_mods = crate::v2::combat_intel::compute_intel_volley_modifiers(
+                world,
+                viewer_polity_id,
+                enemy_pid,
+            );
+            let fmt_bp_mult = |bp: i128| -> String {
+                let b = bp.max(0);
+                format!("{}.{:02}×", b / 10_000, (b % 10_000) / 100)
+            };
+            let intel_mult_summary_zh = format!(
+                "矛/盾克制倍率：动能 {} · 热能 {} · 导弹 {}",
+                fmt_bp_mult(intel_mods.kinetic_mult_bp),
+                fmt_bp_mult(intel_mods.thermal_mult_bp),
+                fmt_bp_mult(intel_mods.missile_mult_bp),
+            );
+
+            ViewBattle {
+                id: b.id.clone(),
+                system_id: b.system_id.clone(),
+                system_name: sys_name,
+                attacker_polity: b.attacker_polity.clone(),
+                attacker_name: att_name,
+                defender_polity: b.defender_polity.clone(),
+                defender_name: def_name,
+                started_day: b.started_day,
+                rounds: b.rounds,
+                attacker_losses: b.attacker_losses,
+                defender_losses: b.defender_losses,
+                attacker_ship_count: att_cnt,
+                defender_ship_count: def_cnt,
+                attacker_hp_pct: att_hp,
+                defender_hp_pct: def_hp,
+                attacker_firepower_k: att_fp,
+                defender_firepower_k: def_fp,
+                viewer_is_involved: viewer_involved,
+                viewer_fleet_ids,
+                recommended_aim_region: rec_aim.to_string(),
+                recommended_aim_label_zh: rec_lbl.to_string(),
+                recommended_aim_reason_zh: rec_reason.to_string(),
+                intel_mult_summary_zh,
+            }
         })
         .collect();
 

@@ -532,6 +532,13 @@ pub enum RoomMsg {
         channel: sc_core::v2::types::JitProcurementChannel,
         reply: oneshot::Sender<sc_core::v2::types::ShipBuildQuoteV2>,
     },
+    PreviewShipInteriorRefit {
+        seat: Seat,
+        ship_id: String,
+        cell_fitouts: Option<std::collections::BTreeMap<u8, sc_core::v2::ship_blocks::FitOutKind>>,
+        preset_id: Option<String>,
+        reply: oneshot::Sender<sc_core::v2::ship_blocks::ShipInteriorRefitPreviewResponse>,
+    },
     RollbackLastVerified {
         reason: String,
     },
@@ -1272,6 +1279,31 @@ impl RoomManager {
         })?;
         rx.await
             .map_err(|_| "房间协程未响应实时核价请求".to_string())
+    }
+
+    /// Authoritative Pure-Rust Live In-Port Interior FitOut Refit Preview computed inside `RoomActor`
+    /// (authenticated to EITHER `lord_token` or `corp_token`, zero JS math!).
+    pub async fn preview_ship_interior_refit(
+        &self,
+        room_id: &str,
+        token: &str,
+        ship_id: String,
+        cell_fitouts: Option<std::collections::BTreeMap<u8, sc_core::v2::ship_blocks::FitOutKind>>,
+        preset_id: Option<String>,
+    ) -> Result<sc_core::v2::ship_blocks::ShipInteriorRefitPreviewResponse, String> {
+        let auth = self
+            .resolve_token(room_id, token)
+            .ok_or_else(|| "无效的房间或席位访问令牌".to_string())?;
+        let (tx, rx) = oneshot::channel();
+        auth.handle.send(RoomMsg::PreviewShipInteriorRefit {
+            seat: auth.seat,
+            ship_id,
+            cell_fitouts,
+            preset_id,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "房间协程未响应内饰改装预演请求".to_string())
     }
 
     /// Trigger manual rollback to last verified monthly snapshot (e.g. after fault freeze).
@@ -2856,6 +2888,23 @@ impl RoomActor {
                     channel,
                 );
                 let _ = reply.send(q);
+            }
+
+            RoomMsg::PreviewShipInteriorRefit {
+                seat,
+                ship_id,
+                cell_fitouts,
+                preset_id,
+                reply,
+            } => {
+                let resp = sc_core::v2::ship_blocks::preview_ship_interior_refit(
+                    &self.world,
+                    &seat,
+                    &ship_id,
+                    cell_fitouts.as_ref(),
+                    preset_id.as_deref(),
+                );
+                let _ = reply.send(resp);
             }
 
             RoomMsg::RollbackLastVerified { reason } => {

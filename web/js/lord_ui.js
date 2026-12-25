@@ -46,6 +46,7 @@ import {
 } from './space_city_ui.js';
 // --- [p3-boarding-cutaway] ---
 import {
+  handleShipCutawayUiChange,
   handleShipCutawayUiClick,
   handleShipCutawayUiSubmit,
   renderLordShipCutawayTabsHtml,
@@ -82,6 +83,7 @@ import {
 import {
   handleGroundWildUiClick,
   renderLordGroundWarfareHtml,
+  renderLordSpaceBattlesHtml,
   renderWildFactionsHtml,
 } from './ground_wild_ui.js';
 import {
@@ -588,7 +590,7 @@ function normalizeLordView(view) {
   };
 }
 
-export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpenPlanetView, onOpenNobleRoll } = {}) {
+export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOtherRole, onOpenPlanetView, onOpenNobleRoll } = {}) {
   let activeTab = 'map';
   let selectedSystemId = null;
   let drawerPlanetId = null;
@@ -2639,6 +2641,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         <!-- Center Visual Fleet Hangar Showcase -->
         <div class="v2-choice-deck">
           ${/* --- [p5a-swarm-multicorp] --- */ renderLordVoidSwarmCrisisHtml(ctx.raw, ctx.myFleets)}
+          ${/* --- [live-space-battles-theater] --- */ renderLordSpaceBattlesHtml(ctx.raw, openFoldKeys)}
           ${ctx.myFleets.length === 0 ? '<div class="v2-empty">尚未编成皇家舰队。前往「宪章招标」采购战舰。</div>' : ctx.myFleets.map((f) => {
             const isNoblePrivate = Boolean(f.owner_house);
             const ships = (f.ship_ids || []).map((sid) => ctx.shipsMap.get(sid)).filter(Boolean);
@@ -3477,6 +3480,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         mode: t.value,
         target_planet_id: null,
       });
+    } else if (handleShipCutawayUiChange(t, getRoomAuth, () => renderCurrentTab(true))) {
+      return;
     }
   });
 

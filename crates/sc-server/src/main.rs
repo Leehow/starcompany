@@ -179,6 +179,7 @@ async fn v2_schema() -> impl IntoResponse {
             "room_rollback": "POST /api/room.rollback",
             "blueprint_preview": "POST /api/v2/blueprint.preview",
             "ship_layout_preview": "POST /api/v2/ship_layout.preview",
+            "ship_refit_preview": "POST /api/v2/ship_refit.preview",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
         "commands": sc_core::v2::types::SeatCommand::schema_catalog(),
@@ -408,6 +409,39 @@ async fn v2_ship_layout_preview(
 }
 
 #[derive(Debug, Deserialize)]
+struct ShipRefitPreviewReq {
+    room_id: String,
+    token: String,
+    ship_id: String,
+    #[serde(default)]
+    cell_fitouts: Option<std::collections::BTreeMap<u8, sc_core::v2::ship_blocks::FitOutKind>>,
+    #[serde(default)]
+    preset_id: Option<String>,
+}
+
+/// Authoritative Pure-Rust In-Port Interior FitOut Refit Auto-Calculator (`POST /api/v2/ship_refit.preview`).
+/// Authenticated for BOTH Lord and Corp seats (zero JS pricing or physics math!).
+async fn v2_ship_refit_preview(
+    State(st): State<ServerState>,
+    Json(req): Json<ShipRefitPreviewReq>,
+) -> Response {
+    match st
+        .rooms
+        .preview_ship_interior_refit(
+            &req.room_id,
+            &req.token,
+            req.ship_id,
+            req.cell_fitouts,
+            req.preset_id,
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error_zh": msg }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct OrderQuoteReq {
     room_id: String,
     token: String,
@@ -628,6 +662,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
         .route("/api/v2/component.preview", post(v2_component_preview))
         .route("/api/v2/ship_layout.preview", post(v2_ship_layout_preview))
+        .route("/api/v2/ship_refit.preview", post(v2_ship_refit_preview))
         .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))
         .route("/api/{method}", post(rpc_dispatch))

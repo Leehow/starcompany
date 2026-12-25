@@ -1199,7 +1199,29 @@ fn render_fleets(out: &mut String, view: &Value) {
     }
     if let Some(battles) = view.pointer("/military/active_battles").and_then(Value::as_array) {
         if !battles.is_empty() {
-            out.push_str(&format!("  Active Battles: {}\n", battles.len()));
+            out.push_str(&format!("  [ACTIVE SPACE BATTLES ({})]\n", battles.len()));
+            for b in battles {
+                out.push_str(&format!(
+                    "    {} @ {} ({}) round={} {}({} ships, hp={}%, fp={}k, lost={}) vs {}({} ships, hp={}%, fp={}k, lost={}) | {} | rec_aim={} ({})\n",
+                    s(b, "/id"),
+                    s(b, "/system_name"),
+                    s(b, "/system_id"),
+                    i(b, "/rounds"),
+                    s(b, "/attacker_name"),
+                    i(b, "/attacker_ship_count"),
+                    i(b, "/attacker_hp_pct"),
+                    i(b, "/attacker_firepower_k"),
+                    i(b, "/attacker_losses"),
+                    s(b, "/defender_name"),
+                    i(b, "/defender_ship_count"),
+                    i(b, "/defender_hp_pct"),
+                    i(b, "/defender_firepower_k"),
+                    i(b, "/defender_losses"),
+                    s(b, "/intel_mult_summary_zh"),
+                    s(b, "/recommended_aim_region"),
+                    s(b, "/recommended_aim_label_zh"),
+                ));
+            }
         }
     }
     // --- [peacetime-dual-use-ops] ---
@@ -1306,17 +1328,46 @@ fn render_fleets(out: &mut String, view: &Value) {
         if let Some(gars) = gw.get("garrisons").and_then(Value::as_array) {
             for g in gars.iter().take(8) {
                 out.push_str(&format!(
-                    "    garrison {} ({}) theater={} vacuum={} fort=Lv.{} heads={} [{}] training={} reserve={}\n",
+                    "    garrison {} ({}) theater={} W={} vacuum={} fort=Lv.{} heads={} [{}] readiness={} rec={}({}) training={} reserve={}\n",
                     s(g, "/planet_id"),
                     s(g, "/planet_name"),
                     s(g, "/theater"),
+                    i(g, "/frontage_limit"),
                     b(g, "/vacuum_toxic"),
                     i(g, "/fort_level"),
                     i(g, "/total_garrison_heads"),
                     s(g, "/units_summary_zh"),
+                    s(g, "/readiness_label_zh"),
+                    s(g, "/recommended_unit_kind"),
+                    fmt_bp(i(g, "/recommended_adapt_bp")),
                     i(g, "/training_count"),
                     i(g, "/free_reserve_persons"),
                 ));
+            }
+        }
+        if let Some(previews) = gw.get("invasion_previews").and_then(Value::as_array) {
+            if !previews.is_empty() {
+                out.push_str(&format!("    [INVASION TARGET PREVIEWS ({})]\n", previews.len()));
+                for pv in previews.iter().take(6) {
+                    out.push_str(&format!(
+                        "      target={} ({}) def={}({}) theater={} W={} vac={} def_heads={} fleet={} in_orbit={} emb={} win={} ({}) rec_counter={} can_launch={}\n",
+                        s(pv, "/planet_id"),
+                        s(pv, "/planet_name"),
+                        s(pv, "/defender_name"),
+                        s(pv, "/defender_polity"),
+                        s(pv, "/theater_label_zh"),
+                        i(pv, "/frontage_limit"),
+                        b(pv, "/vacuum_toxic"),
+                        i(pv, "/defender_heads"),
+                        s(pv, "/best_fleet_name"),
+                        b(pv, "/fleet_in_orbit"),
+                        i(pv, "/attacker_embarked_heads"),
+                        fmt_bp(i(pv, "/estimated_win_bp")),
+                        s(pv, "/win_verdict_zh"),
+                        s(pv, "/recommended_counter_branch"),
+                        b(pv, "/can_launch_now"),
+                    ));
+                }
             }
         }
         if let Some(camps) = gw.get("active_campaigns").and_then(Value::as_array) {

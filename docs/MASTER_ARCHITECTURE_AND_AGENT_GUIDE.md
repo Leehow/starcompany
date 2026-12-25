@@ -266,8 +266,8 @@ flowchart TB
 
 ### 6.3 前端 V2 全部 22 个原生 JS 模块（`web/js/`）
 - **通讯与无闪烁渲染底座**：`v2_client.js`、`dom_morph.js`、`galaxy_v2_map.js`
-- **领主侧 UI 与美术**：`lord_ui.js`、`lord_art.js`、`lord_tutorial.js`、`market_prices_panel.js`、`parliament_rebellion_ui.js`、`regional_shipyards_ui.js`、`void_swarm_ui.js`、`ground_wild_ui.js`（多兵种陆战/跳帮军团与 4 大野生阵营/熵蚀清剿共享视图）
-- **公司侧 UI、积木院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`corp_lego_ui.js`、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
+- **领主侧 UI 与美术**：`lord_ui.js`、`lord_art.js`、`lord_tutorial.js`、`market_prices_panel.js`、`parliament_rebellion_ui.js`、`regional_shipyards_ui.js`、`void_swarm_ui.js`、`ground_wild_ui.js`（实时太空会战狙击一键下令、多兵种陆战自动最优配兵与登陆胜算推演、4 大野生阵营/熵蚀清剿共享视图）
+- **公司侧 UI、积木院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`corp_lego_ui.js`（含总师自动决策摘要、`anti_swarm_thermal` 预设与停港内饰 5 预设/实时 `POST /api/v2/ship_refit.preview` 差量核价）、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`（领主/公司双端五页签舰船剖面台，含第 5 页签 `🔧 内饰改装（不动毛坯）`）、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
 
 ---
 
