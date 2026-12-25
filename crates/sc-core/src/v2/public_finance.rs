@@ -31,15 +31,15 @@ pub(super) fn settle_yard(
         price
     } else if let Some(materials) = prepaid {
         // The lot consumed paid stock. Its vendors were already credited.
-        let labor = Milli::from_int(specs.labor_hours as i64 * 2).min(proceeds-materials);
+        let labor = Milli(specs.labor_hours as i64 * 60).min(proceeds - materials);
         w.ledger.transfer(yard.clone(), households.clone(), labor, "长单总装与检验", None)?;
-        mobilization::withhold(w,id,labor)?;
-        labor+materials
+        mobilization::withhold(w, id, labor)?;
+        labor + materials
     } else {
         // The generic yard represents an integrated local industry. Its frozen
-        // tender cost includes labour at two credits per hour and local inputs.
+        // tender cost includes slow-tempo labour at 0.06 credits per hour and local inputs.
         let cost = specs.estimated_cost.min(proceeds);
-        let wages = Milli::from_int(specs.labor_hours as i64 * 2).min(cost);
+        let wages = Milli(specs.labor_hours as i64 * 60).min(cost);
         w.ledger.transfer(
             yard.clone(),
             AccountId::DomesticCorpPool(id.clone()),
@@ -113,7 +113,7 @@ fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
         let specs = &ship.specs;
         let supply = specs.supply_per_day_milli;
         energy += Milli((supply / 12).max(50));
-        food += Milli(3 * specs.crew_nominal as i64);
+        food += Milli(((specs.crew_nominal as i64 * 8) + 999) / 1_000);
         alloys += Milli(
             (supply * 10_000u32.saturating_sub(specs.reliability_bp) as i64 + 40_000) / 80_000,
         );

@@ -347,7 +347,7 @@ pub fn district_spec(kind: PlanetDistrictKind) -> DistrictSpec {
             cost_trade: 220,
             build_months: 2,
             jobs_persons: 240,
-            housing_persons: 12_000, // 1,200 pop units (12,000 residents)
+            housing_persons: 120_000_000, // 1,200 POP units = 1.2亿 residents per City district
             energy_upkeep: 3,
             primary_output_res: None,
             primary_output_units: 0,
@@ -357,7 +357,7 @@ pub fn district_spec(kind: PlanetDistrictKind) -> DistrictSpec {
             cost_trade: 180,
             build_months: 2,
             jobs_persons: 200,
-            housing_persons: 1_500,
+            housing_persons: 15_000_000, // 150 POP units = 1,500万 residents
             energy_upkeep: 2,
             primary_output_res: Some("minerals"),
             primary_output_units: 18,
@@ -367,7 +367,7 @@ pub fn district_spec(kind: PlanetDistrictKind) -> DistrictSpec {
             cost_trade: 180,
             build_months: 2,
             jobs_persons: 180,
-            housing_persons: 1_500,
+            housing_persons: 15_000_000, // 150 POP units = 1,500万 residents
             energy_upkeep: 0,
             primary_output_res: Some("energy"),
             primary_output_units: 22,
@@ -377,7 +377,7 @@ pub fn district_spec(kind: PlanetDistrictKind) -> DistrictSpec {
             cost_trade: 160,
             build_months: 2,
             jobs_persons: 200,
-            housing_persons: 2_000,
+            housing_persons: 20_000_000, // 200 POP units = 2,000万 residents
             energy_upkeep: 1,
             primary_output_res: Some("food"),
             primary_output_units: 20,

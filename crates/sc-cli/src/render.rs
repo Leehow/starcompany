@@ -25,6 +25,19 @@ fn fmt_bp(bp: i64) -> String {
     format!("{:.1}%", (bp as f64) / 100.0)
 }
 
+fn fmt_pop(persons: i64) -> String {
+    let a = persons.abs();
+    if a >= 100_000_000 {
+        format!("{:.2}亿", (persons as f64) / 100_000_000.0)
+    } else if a >= 10_000 {
+        format!("{:.1}万", (persons as f64) / 10_000.0)
+    } else if a >= 1_000 {
+        format!("{:.1}k", (persons as f64) / 1_000.0)
+    } else {
+        persons.to_string()
+    }
+}
+
 fn stage_str(stage: &Value) -> String {
     if let Some(st) = stage.as_str() {
         return st.to_string();
@@ -286,8 +299,8 @@ fn render_summary(out: &mut String, view: &Value, role: &str) {
             over_flag,
             i(pol, "/owned_system_count"),
             i(pol, "/operational_planet_count"),
-            i(pol, "/total_population") * 10,
-            i(pol, "/total_military_persons"),
+            fmt_pop(i(pol, "/total_population") * 100_000),
+            fmt_pop(i(pol, "/total_military_persons")),
             i(pol, "/warship_count"),
             f(view, "/fiscal/last_city_consumption_tax"),
             f(view, "/fiscal/last_domestic_corp_tax"),
@@ -645,7 +658,7 @@ fn render_planets(out: &mut String, view: &Value) {
             f(p, "/economy/city_consumption_tax"),
             f(p, "/economy/corporate_tax_total"),
             f(p, "/economy/monthly_gdp"),
-            i(p, "/population") * 10,
+            fmt_pop(i(p, "/population") * 100_000),
             fmt_bp(i(p, "/stability_bp")),
             civic_str.join(", "),
             p.get("civic_queue").and_then(Value::as_array).map_or(0, Vec::len),
@@ -1629,16 +1642,23 @@ fn render_contracts(out: &mut String, view: &Value) {
         }
         if let Some(rarr) = refits {
             for r in rarr {
+                let phase = if i(r, "/recall_transit_days_remaining") > 0 {
+                    format!("召回航行余{}d", i(r, "/recall_transit_days_remaining"))
+                } else {
+                    format!("船坞扣留改装 {}%", i(r, "/progress_pct"))
+                };
                 out.push_str(&format!(
-                    "    [REFIT] {} ship={}({}) -> {} price={:.1} progress={}% ({}/{} labor)\n",
+                    "    [REFIT] {} ship={}({}) -> {} price={:.1}(旧件抵扣-{:.1}) {} ({}/{} labor) vet_rel={}\n",
                     s(r, "/id"),
                     s(r, "/ship_name"),
                     s(r, "/ship_id"),
                     s(r, "/target_blueprint_name"),
                     f(r, "/contract_price"),
-                    i(r, "/progress_pct"),
+                    f(r, "/old_parts_salvage_credit"),
+                    phase,
                     i(r, "/completed_labor"),
                     i(r, "/total_labor"),
+                    fmt_bp(i(r, "/inherited_reliability_bp")),
                 ));
             }
         }
@@ -1669,7 +1689,7 @@ fn render_contracts(out: &mut String, view: &Value) {
                 ));
             }
             if !carr.is_empty() {
-                out.push_str("    cmd: accept_voyager_or_nomad_commission commission_id=<id> [blueprint_id=<bp_id>]\n");
+                out.push_str("    cmd: accept_voyager_or_nomad_commission commission_id=<id> [blueprint_id=<bp_id>] [existing_ship_id=<ship_id>]\n");
             }
         }
         if let Some(narr) = nomads {
@@ -2342,10 +2362,11 @@ fn render_corp_workshops(out: &mut String, view: &Value) {
             // --- [lego-ship-architect] ---
             if let Some(ev) = bp.get("block_eval").filter(|v| v.is_object()) {
                 out.push_str(&format!(
-                    "      [LEGO {} · {}] pop={} stress_max={} hop={}d/{}hops agility={} quotes=[navy:{:.0} merch:{:.0} voy:{:.0}]\n",
+                    "      [LEGO {} · {}] pop={} roi_idx={:.2}x stress_max={} hop={}d/{}hops agility={} quotes=[navy:{:.0} merch:{:.0} voy:{:.0}]\n",
                     s(ev, "/chassis"),
                     s(ev, "/dynamic_class_name"),
-                    i(ev, "/population_capacity_persons"),
+                    fmt_pop(i(ev, "/population_capacity_persons")),
+                    (i(ev, "/cost_efficiency_index_bp") as f64) / 10_000.0,
                     fmt_bp(i(ev, "/structural/max_edge_util_bp")),
                     i(ev, "/single_hop_days"),
                     i(ev, "/max_full_load_hops"),

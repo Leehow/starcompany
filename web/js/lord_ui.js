@@ -295,6 +295,15 @@ function fmt(v, digits = 0) {
   return n.toFixed(digits);
 }
 
+function fmtPop(v) {
+  const n = num(v, 0);
+  const a = Math.abs(n);
+  if (a >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (a >= 10_000) return `${Number((n / 10_000).toFixed(1))}万`;
+  if (a >= 1_000) return `${Number((n / 1_000).toFixed(1))}k`;
+  return String(Math.round(n));
+}
+
 function fmtBp(bp) {
   return `${(num(bp, 0) / 100).toFixed(1)}%`;
 }
@@ -606,8 +615,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     min_armor: 35,
     min_firepower: 28,
     min_delta_v: 2500,
-    max_crew_nominal: 40,
-    deadline_days: 120,
+    max_crew_nominal: 2000,
+    deadline_days: 300,
     price_cap_per_ship: 2800,
   };
   let charterDraft = null;
@@ -1256,11 +1265,11 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               })() : ''}
               ${num(sys.total_population_persons) > 0 ? (() => {
                 const st = getImperialMetricSpec('pop');
-                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('pop', 12)}<span>人口 ${fmt(sys.total_population_persons, 0)}</span></span>`;
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('pop', 12)}<span>人口 ${fmtPop(sys.total_population_persons)}</span></span>`;
               })() : ''}
               ${sys.military_persons != null ? (() => {
                 const st = getImperialMetricSpec('troops');
-                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('troops', 12)}<span>军队 ${fmt(sys.military_persons, 0)}</span></span>`;
+                return `<span class="v2-pill v2-res-pill v2-mono" style="border-color:${st.color}88;color:${st.textColor};background:${st.color}16">${imperialMetricIconSvg('troops', 12)}<span>军队 ${fmtPop(sys.military_persons)}</span></span>`;
               })() : ''}
               ${(() => {
                 const sc = num(sys.stationed_ship_count, sysFleets.reduce((s, f) => s + (f.ship_ids?.length || 0), 0));
@@ -1345,7 +1354,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                   </div>
                   <div class="v2-row v2-muted" style="font-size:11.5px;margin-top:3px">
                     <span>${escapeHtml(planetClassLabel(p.planet_class))}</span>
-                    <span>· 人口 <b class="v2-mono" style="color:var(--v2-ink)">${fmt(num(p.population) * 10)}</b></span>
+                    <span>· 人口 <b class="v2-mono" style="color:var(--v2-ink)">${fmtPop(num(p.population) * 100_000)}</b></span>
                     ${govInfo ? `<span>· ${escapeHtml(govInfo.label)}</span>` : ''}
                   </div>
                 </div>
@@ -2586,8 +2595,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           note: '征召新兵经 60 日结业入预备役，复员 30 日回流民口；主力舰需 ≥40% 小型舰护屏；单舰实战效能由后端 Rust 实时结算。',
           noteOpen: openHelpTabs.has('warroom'),
           kpisHtml: `
-            <span class="v2-pill v2-pill-gold">👥 人口 ${fmt(totCiv + totTrain + totRes + totDemob + totShip)}</span>
-            <span class="v2-pill v2-pill-cyan">⚓ 预备役 ${fmt(totRes)}</span>
+            <span class="v2-pill v2-pill-gold">👥 人口 ${fmtPop(totCiv + totTrain + totRes + totDemob + totShip)}</span>
+            <span class="v2-pill v2-pill-cyan">⚓ 预备役 ${fmtPop(totRes)}</span>
             <span class="${ctx.battles.length ? 'v2-wax-seal' : 'v2-pill v2-pill-good'}">${ctx.battles.length ? `⚔ 激战中 (${ctx.battles.length})` : '🛡 战线平息'}</span>
           `,
           bottomHtml: `
@@ -2600,18 +2609,18 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 const canDraft = isOp && isPlanetManageable(pGovRec, pGovInfo);
                 const pool = ctx.popPoolsMap.get(p.id) || {};
                 const res = num(pool.naval_reserve_persons, 0);
-                const maxDraft = num(pool.monthly_draft_cap, 30);
+                const maxDraft = num(pool.monthly_draft_cap, 10_000);
                 return `
                   <div class="v2-stage-glass v2-between ${canDraft ? '' : 'is-building'}">
                     <div class="v2-row" style="gap:9px">
                       ${planetOrbSvg(p.planet_class, p.id, 34)}
                       <div>
                         <strong style="font-size:13px">${escapeHtml(p.name)}</strong>
-                        <div class="v2-mono v2-muted" style="font-size:11px">${isOp ? `预备役 <b class="v2-good">${fmt(res)}</b> · 练兵 ${fmt(pool.training_persons)}` : `🚧 ${escapeHtml(stg.label)}`}</div>
+                        <div class="v2-mono v2-muted" style="font-size:11px">${isOp ? `预备役 <b class="v2-good">${fmtPop(res)}</b> · 练兵 ${fmtPop(pool.training_persons)}` : `🚧 ${escapeHtml(stg.label)}`}</div>
                       </div>
                     </div>
                     <form class="v2-row" data-form-draft="${escapeHtml(p.id)}" data-draft-ready="${canDraft ? '1' : '0'}">
-                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(120, Math.max(1, maxDraft))}" min="1" max="${Math.max(1, maxDraft)}" step="1" style="width:62px" ${canDraft ? '' : 'disabled'}>
+                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(10000, Math.max(1000, maxDraft))}" min="1000" max="${Math.max(1000, maxDraft)}" step="1000" style="width:76px" ${canDraft ? '' : 'disabled'}>
                       <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" ${canDraft ? '' : 'disabled'}>${!isOp ? '建城中' : canDraft ? '⚔ 征兵' : escapeHtml(delegatedLockLabel(pGovInfo))}</button>
                     </form>
                   </div>
@@ -2703,8 +2712,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                           <div><span class="v2-muted">补给</span><div class="v2-bar" style="margin-top:2px"><div class="v2-bar-fill is-gold" style="width:${supPct}%"></div></div></div>
                         </div>
                         <div class="v2-row" style="gap:6px;margin-top:2px">
-                          <span class="v2-mono v2-muted" style="font-size:11px" data-crew-val="${escapeHtml(sh.id)}">${curCrew}/${nom}</span>
-                          <input type="range" class="v2-range" style="flex:1" min="0" max="${nom}" value="${curCrew}" data-crew-slider="${escapeHtml(sh.id)}" data-nom="${nom}" ${isNoblePrivate ? 'disabled' : ''}>
+                          <span class="v2-mono v2-muted" style="font-size:11px" data-crew-val="${escapeHtml(sh.id)}">${fmtPop(curCrew)}/${fmtPop(nom)}</span>
+                          <input type="range" class="v2-range" style="flex:1" min="0" max="${nom}" step="1000" value="${curCrew}" data-crew-slider="${escapeHtml(sh.id)}" data-nom="${nom}" ${isNoblePrivate ? 'disabled' : ''}>
                           <button type="button" class="v2-btn v2-btn-sm" data-apply-crew="${escapeHtml(sh.id)}" ${isNoblePrivate ? 'disabled' : ''}>配员</button>
                         </div>
                       </div>
@@ -2736,12 +2745,12 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           </summary>
           <div class="v2-fold-body">
             <div class="v2-row" style="font-size:12px">
-              <span><b style="color:#94a3b8">■</b> 民口 ${fmt(freeCiv)}</span>
-              <span><b style="color:#38bdf8">■</b> 船坞豁免 ${fmt(reservedCorp)} (${fmtBp(reservedBp)})</span>
-              <span><b style="color:#f59e0b">■</b> 练兵 ${fmt(totTrain)}</span>
-              <span><b style="color:#34d399">■</b> 预备役 ${fmt(totRes)}</span>
-              <span><b style="color:#d4a84f">■</b> 在舰 ${fmt(totShip)}</span>
-              <span><b style="color:#a855f7">■</b> 复员 ${fmt(totDemob)}</span>
+              <span><b style="color:#94a3b8">■</b> 民口 ${fmtPop(freeCiv)}</span>
+              <span><b style="color:#38bdf8">■</b> 船坞豁免 ${fmtPop(reservedCorp)} (${fmtBp(reservedBp)})</span>
+              <span><b style="color:#f59e0b">■</b> 练兵 ${fmtPop(totTrain)}</span>
+              <span><b style="color:#34d399">■</b> 预备役 ${fmtPop(totRes)}</span>
+              <span><b style="color:#d4a84f">■</b> 在舰 ${fmtPop(totShip)}</span>
+              <span><b style="color:#a855f7">■</b> 复员 ${fmtPop(totDemob)}</span>
             </div>
             <div class="v2-grid-2">
               ${sortedDraftPlanets.map((p) => {
@@ -2751,7 +2760,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                   <div class="v2-between" style="padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--v2-border)">
                     <strong>${escapeHtml(p.name)}</strong>
                     <form class="v2-row" data-form-demob="${escapeHtml(p.id)}">
-                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(60, Math.max(1, res))}" min="1" step="1" style="width:68px" ${res <= 0 ? 'disabled' : ''}>
+                      <input class="v2-input v2-mono" name="persons" type="number" value="${Math.min(10000, Math.max(1000, res))}" min="1000" step="1000" style="width:76px" ${res <= 0 ? 'disabled' : ''}>
                       <button type="submit" class="v2-btn v2-btn-sm" ${res <= 0 ? 'disabled' : ''}>复员归民 (30日)</button>
                     </form>
                   </div>
@@ -2887,7 +2896,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
               <div class="v2-field" style="flex:2;min-width:180px"><label>标书标题</label><input class="v2-input" name="title" value="${escapeHtml(rfqDraft.title)}" required></div>
               <div class="v2-field" style="width:76px"><label>数量(艘)</label><input class="v2-input v2-mono" name="quantity" type="number" min="1" max="12" value="${rfqDraft.quantity}"></div>
               <div class="v2-field" style="width:104px"><label>单舰限价</label><input class="v2-input v2-mono" name="price_cap_per_ship" type="number" min="100" step="any" value="${rfqDraft.price_cap_per_ship}"></div>
-              <div class="v2-field" style="width:82px"><label>交期(日)</label><input class="v2-input v2-mono" name="deadline_days" type="number" min="30" max="360" value="${rfqDraft.deadline_days}"></div>
+              <div class="v2-field" style="width:82px"><label>交期(日)</label><input class="v2-input v2-mono" name="deadline_days" type="number" min="30" max="72000" value="${rfqDraft.deadline_days}"></div>
               <button type="submit" class="v2-btn v2-btn-primary">📣 发布军购招标</button>
             </div>
             <details style="margin-top:9px" data-fold-key="charter_rfq_adv" ${openFoldKeys.has('charter_rfq_adv') ? 'open' : ''}>
@@ -2896,7 +2905,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
                 <div class="v2-field"><label>最低装甲</label><input class="v2-input v2-mono" name="min_armor" type="number" min="0" step="1" value="${rfqDraft.min_armor}"></div>
                 <div class="v2-field"><label>最低火力</label><input class="v2-input v2-mono" name="min_firepower" type="number" min="0" step="1" value="${rfqDraft.min_firepower}"></div>
                 <div class="v2-field"><label>最低 Δv</label><input class="v2-input v2-mono" name="min_delta_v" type="number" min="500" step="100" value="${rfqDraft.min_delta_v}"></div>
-                <div class="v2-field"><label>舰员上限</label><input class="v2-input v2-mono" name="max_crew_nominal" type="number" min="15" max="500" step="1" value="${rfqDraft.max_crew_nominal}"></div>
+                <div class="v2-field"><label>舰员上限(0不限)</label><input class="v2-input v2-mono" name="max_crew_nominal" type="number" min="0" max="500000" step="1000" value="${rfqDraft.max_crew_nominal}"></div>
               </div>
             </details>
           </div>
@@ -3632,10 +3641,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     if (btn.dataset.pickRfqHull) {
       const h = btn.dataset.pickRfqHull;
       const presets = {
-        corvette: { title: '帝国边疆巡弋护卫舰招标', cap: 2800, arm: 35, fire: 28, crew: 40 },
-        destroyer: { title: '皇家护屏驱逐舰招标', cap: 4600, arm: 60, fire: 52, crew: 80 },
-        cruiser: { title: '帝国主力巡洋舰招标', cap: 9200, arm: 110, fire: 95, crew: 200 },
-        battleship: { title: '星区旗舰战列舰招标', cap: 18500, arm: 210, fire: 185, crew: 420 },
+        corvette: { title: '帝国边疆巡弋护卫舰招标', cap: 2800, arm: 35, fire: 28, crew: 2000, days: 300 },
+        destroyer: { title: '皇家护屏驱逐舰招标', cap: 4600, arm: 60, fire: 52, crew: 10000, days: 1800 },
+        cruiser: { title: '帝国主力巡洋舰招标', cap: 9200, arm: 110, fire: 95, crew: 18000, days: 2400 },
+        battleship: { title: '星区旗舰战列舰招标', cap: 18500, arm: 210, fire: 185, crew: 50000, days: 7200 },
       };
       const pr = presets[h] || presets.corvette;
       rfqDraft.hull_class = h;
@@ -3644,6 +3653,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       rfqDraft.min_armor = pr.arm;
       rfqDraft.min_firepower = pr.fire;
       rfqDraft.max_crew_nominal = pr.crew;
+      rfqDraft.deadline_days = pr.days;
       renderCurrentTab(true);
       return;
     }
@@ -4003,9 +4013,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       rfqDraft.min_armor = Math.max(0, num(fd.get('min_armor'), 35));
       rfqDraft.min_firepower = Math.max(0, num(fd.get('min_firepower'), 28));
       rfqDraft.min_delta_v = Math.max(500, num(fd.get('min_delta_v'), 2500));
-      rfqDraft.max_crew_nominal = Math.max(10, Math.round(num(fd.get('max_crew_nominal'), 40)));
+      rfqDraft.max_crew_nominal = Math.max(0, Math.round(num(fd.get('max_crew_nominal'), 2000)));
       rfqDraft.price_cap_per_ship = Math.max(200, num(fd.get('price_cap_per_ship'), 2500));
-      rfqDraft.deadline_days = Math.max(30, Math.round(num(fd.get('deadline_days'), 120)));
+      rfqDraft.deadline_days = Math.max(30, Math.round(num(fd.get('deadline_days'), 300)));
       sendCmd?.({
         type: 'publish_rfq',
         title: rfqDraft.title,

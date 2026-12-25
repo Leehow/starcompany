@@ -380,6 +380,21 @@ export function renderCorpVoyagerCommissionsHtml(view) {
                     ⚓ 签约收首付并入重坞排产
                   </button>
                 </div>
+                ${(() => {
+                  const readyShips = (Array.isArray(view?.corp?.corp_ships) ? view.corp.corp_ships : [])
+                    .filter((s) => s && s.capabilities?.can_voyage_flagship);
+                  if (readyShips.length === 0) return '';
+                  return `
+                    <div class="v2-row" style="margin-top:6px;gap:6px;flex-wrap:wrap">
+                      <select class="v2-select" data-vcomm-existing-ship="${escapeHtml(c.commission_id)}" style="flex:1;min-width:220px">
+                        ${readyShips.map((s) => `<option value="${escapeHtml(s.id)}">现船：${escapeHtml(s.name)} (${escapeHtml(s.block_eval?.dynamic_class_name || s.hull_class)} · 锁骨架改行商旗舰)</option>`).join('')}
+                      </select>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-sell-existing-voyager-comm="${escapeHtml(c.commission_id)}">
+                        🚢 现船转售并原骨架改装修启航
+                      </button>
+                    </div>
+                  `;
+                })()}
               </div>
             `;
           }).join('')}
@@ -464,7 +479,23 @@ export function handleVoyagerUiClick(btn, stageEl, sendCmd) {
       type: 'accept_voyager_or_nomad_commission',
       commission_id: commId,
       blueprint_id: bpVal,
+      existing_ship_id: null,
     });
+    return true;
+  }
+
+  if (btn.dataset.sellExistingVoyagerComm) {
+    const commId = btn.dataset.sellExistingVoyagerComm;
+    const sel = stageEl?.querySelector(`[data-vcomm-existing-ship="${CSS.escape(commId)}"]`);
+    const shipVal = sel && sel.value ? String(sel.value) : null;
+    if (shipVal) {
+      sendCmd?.({
+        type: 'accept_voyager_or_nomad_commission',
+        commission_id: commId,
+        blueprint_id: null,
+        existing_ship_id: shipVal,
+      });
+    }
     return true;
   }
 

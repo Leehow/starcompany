@@ -25,7 +25,7 @@ use crate::v2::planetary::{
 use crate::v2::types::{
     AccountId, ColonizationStage, DomesticFirm, EmpireWonderKind, ExternalTxKind, FirmOwnership,
     FirmSector, ImperialProjectKind, ItemKey, LocationId, OwnerId, PlanetGovernance,
-    PlanetResourceEndowment, WorldV2, PERSONS_PER_POP,
+    PlanetResourceEndowment, WorldV2, LABOR_PERSONS_PER_UNIT, PERSONS_PER_POP,
 };
 use crate::v2::vic3_economy;
 
@@ -2062,11 +2062,16 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             .and_then(|p| p.pop_pools.get(pid))
             .map(|pool| pool.civilian_persons)
             .unwrap_or(pl_snap.population * PERSONS_PER_POP);
-        // Strictly REAL civilian labor ceiling (ZERO fabricated workers — closes M6!)
-        let protected = world.polities.get(&owner_polity).and_then(|p|p.pop_pools.get(pid))
-            .map_or(0, |pool|pool.total_persons()/4);
-        let yard_hires=yard_jobs.min((civ_persons-protected).max(0));
-        let l_avail = (civ_persons-yard_hires).max(0);
+        // Strictly REAL civilian labor ceiling converted to macro industrial labor units
+        // (`1` unit = `LABOR_PERSONS_PER_UNIT` = 10k workers, preserving exact wage/output calibration at billion scale!)
+        let civ_labor_units = civ_persons / LABOR_PERSONS_PER_UNIT;
+        let protected_labor_units = world
+            .polities
+            .get(&owner_polity)
+            .and_then(|p| p.pop_pools.get(pid))
+            .map_or(0, |pool| (pool.total_persons() / 4) / LABOR_PERSONS_PER_UNIT);
+        let yard_hires = yard_jobs.min((civ_labor_units - protected_labor_units).max(0));
+        let l_avail = (civ_labor_units - yard_hires).max(0);
         planet_labor_avail.insert(pid.clone(), l_avail);
 
         // Compute demand-matched & margin-gated target labor `L_plan` across all 8 single-sector firms
@@ -3255,10 +3260,10 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             })
             .sum();
         let housing_cap = if built_district_housing > 0 {
-            built_district_housing + 8_000
+            built_district_housing + 80_000_000
         } else {
-            (pl_snap.population * PERSONS_PER_POP).max(12_000)
-                + (pl_snap.dev.max_districts as i64) * 3_200
+            (pl_snap.population * PERSONS_PER_POP).max(120_000_000)
+                + (pl_snap.dev.max_districts as i64) * 32_000_000
         };
         let acad_lv = civic_project_level(&pl_snap.dev, ImperialProjectKind::ImperialAcademy) as u32;
         let infra_gain = if is_bootstrap { 0 } else { acad_lv * 120 };
@@ -3282,11 +3287,11 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         } else if city_tax_bp >= 1_800 {
             growth_bp -= 15;
         }
-        if housing_headroom < 1_000 {
+        if housing_headroom < 10_000_000 {
             growth_bp = growth_bp.min(5);
         }
         let mut pop_delta = ((pl_snap.population as i128 * growth_bp as i128) / 10_000) as i64;
-        if growth_bp > 0 && pop_delta == 0 && housing_headroom >= 500 {
+        if growth_bp > 0 && pop_delta == 0 && housing_headroom >= 5_000_000 {
             pop_delta = 1;
         }
         let applied_pop_delta = if is_bootstrap { 0 } else { pop_delta };
@@ -3294,7 +3299,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         let dev_scale_bp =
             crate::v2::planetary::planet_governance_dev_scale_bp(world, &owner_polity, pid);
         let raw_pull_score = ((pl_snap.happiness_bp as i64)
-            + (housing_headroom / 20).clamp(0, 1_500)
+            + (housing_headroom / 200_000).clamp(0, 1_500)
             - city_tax_bp * 2)
             .max(0);
         let pull_score = mul_div_floor(raw_pull_score, dev_scale_bp, 10_000);
@@ -3335,8 +3340,9 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
         if applied_pop_delta != 0 {
             if let Some(pol) = world.polities.get_mut(&owner_polity) {
                 if let Some(pool) = pol.pop_pools.get_mut(pid) {
-                    pool.civilian_persons =
-                        (pool.civilian_persons + applied_pop_delta * PERSONS_PER_POP).max(100);
+                    pool.civilian_persons = (pool.civilian_persons
+                        + applied_pop_delta * PERSONS_PER_POP)
+                        .max(PERSONS_PER_POP);
                 }
             }
         }
@@ -3370,7 +3376,8 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 if let Some(pol) = world.polities.get_mut(&polity_id) {
                     let persons = migrants * PERSONS_PER_POP;
                     if let Some(spool) = pol.pop_pools.get_mut(src_id) {
-                        spool.civilian_persons = (spool.civilian_persons - persons).max(100);
+                        spool.civilian_persons =
+                            (spool.civilian_persons - persons).max(PERSONS_PER_POP);
                     }
                     if let Some(dpool) = pol.pop_pools.get_mut(dest_id) {
                         dpool.civilian_persons += persons;
@@ -4871,6 +4878,7 @@ mod tests {
         };
         let mut w = make_world("firm_finance");
         let id = w.player_polity_id.clone();
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         // Exercise an AI country's own integrated yard (matching commit fa6462a2).
         w.player_polity_id = "observer".into();
         let pid = w.polities[&id].capital_planet_id.clone();

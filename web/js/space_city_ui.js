@@ -35,8 +35,9 @@ function fmt(v, digits = 1) {
 
 function fmtPersons(v) {
   const n = Math.round(num(v, 0));
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} 百万`;
-  if (n >= 10_000) return `${(n / 10_000).toFixed(2)} 万`;
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)} 亿`;
+  if (n >= 10_000) return `${Number((n / 10_000).toFixed(1))} 万`;
+  if (n >= 1_000) return `${Number((n / 1_000).toFixed(1))}k`;
   return `${n.toLocaleString('en-US')} 人`;
 }
 

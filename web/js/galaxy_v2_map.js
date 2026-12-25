@@ -261,6 +261,8 @@ function drawGovernorSeal(ctx, cx, cy, size = 16.5, { danger = false, pulse = 0 
 function fmtCompactChipValue(val, isMoney = false) {
   const n = Number(val || 0);
   if (!Number.isFinite(n)) return '0';
+  if (!isMoney && n >= 100_000_000) return `${Number((n / 100_000_000).toFixed(2))}亿`;
+  if (!isMoney && n >= 10_000) return `${Number((n / 10_000).toFixed(1))}万`;
   if (n >= 1_000_000) return `${Number((n / 1_000_000).toFixed(1))}M`;
   if (n >= 10_000) return `${Math.round(n / 1000)}k`;
   if (n >= 1000) return `${Number((n / 1000).toFixed(1))}k`;

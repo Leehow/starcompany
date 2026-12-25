@@ -898,12 +898,12 @@ fn ensure_fleet_boarding_marines_ready(
         let cap = build_ship_topology(world, sid)
             .map(|t| {
                 if t.barracks_cells > 0 {
-                    t.eval.marine_capacity_persons.max(250)
+                    t.eval.marine_capacity_persons.max(1_000)
                 } else {
-                    (t.chassis.base_watch_crew() as i64).max(120)
+                    (t.eval.synthesized_specs.crew_nominal as i64).max(1_000)
                 }
             })
-            .unwrap_or(120);
+            .unwrap_or(1_000);
         let cur_m = count_ship_role_persons(world, sid, ShipCohortRole::Marine);
         let mut need = (cap - cur_m).max(0);
         for pl_id in &local_planets {
@@ -3678,7 +3678,7 @@ mod tests {
             "皇家陆战突击母舰",
             carrier_layout,
             100,
-            460,
+            35_000,
             45_000,
             0,
         );
@@ -3735,7 +3735,13 @@ mod tests {
                 break;
             }
         }
-        assert!(captured, "Assault Marines must capture the crippled Titan intact");
+        assert!(
+            captured,
+            "Assault Marines must capture the crippled Titan intact: board={:?} ship={:?} carrier={:?}",
+            w.assets.active_boardings.get("ship_enemy_titan"),
+            w.assets.ships.get("ship_enemy_titan").map(|s| (&s.owner, &s.location, s.hp_milli, s.crew_assigned)),
+            w.assets.ships.get("ship_royal_carrier").map(|s| (&s.owner, &s.location, s.hp_milli, s.crew_assigned))
+        );
 
         // Verify intact ownership transfer + crew_assigned == 0 + surviving enemy military converted to Prisoner!
         let titan = &w.assets.ships["ship_enemy_titan"];

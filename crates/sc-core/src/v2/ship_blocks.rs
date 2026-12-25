@@ -156,34 +156,51 @@ impl BlockChassisTier {
         }
     }
 
-    /// Natural-person capacity per `1×1` `CivilianHabitatCity` cell:
-    /// - `Capital` (`12` cells): `95,000` persons/cell -> `2..5` cells = `190k–475k` persons!
-    /// - `Titan` (`16` cells): `780,000` persons/cell -> `2..6` cells = `1.56M–5.2M+` persons!
+    /// Natural-person capacity per `1×1` `CivilianHabitatCity` grid cell (`1k` quantum):
+    /// - `Small` grid cell: `1,000` (`1k`) residents/cell
+    /// - `Medium` grid cell: `12,000` (`12k`) residents/cell -> `2..4` cells = `24k–48k` persons!
+    /// - `Capital` grid cell: `100,000` (`10万`) residents/cell -> `2..5` cells = `20万–50万` persons!
+    /// - `Titan` grid cell: `800,000` (`80万`) residents/cell -> `2..6` cells = `160万–500万+` persons!
     pub fn habitat_persons_per_cell(self) -> i64 {
         match self {
-            Self::Small => 750,
-            Self::Medium => 11_000,
-            Self::Capital => 95_000,
-            Self::Titan => 780_000,
+            Self::Small => 1_000,
+            Self::Medium => 12_000,
+            Self::Capital => 100_000,
+            Self::Titan => 800_000,
         }
     }
 
+    /// Embarked marine capacity per `1×1` `HeavyMarineBarracks` grid cell (`1k` military quantum):
+    /// - `Small`: `1k`/cell, `Medium`: `2k`/cell, `Capital`: `20k`/cell, `Titan`: `150k`/cell.
     pub fn marine_persons_per_cell(self) -> i64 {
         match self {
-            Self::Small => 120,
-            Self::Medium => 1_800,
-            Self::Capital => 18_000,
-            Self::Titan => 140_000,
+            Self::Small => 1_000,
+            Self::Medium => 2_000,
+            Self::Capital => 20_000,
+            Self::Titan => 150_000,
         }
     }
 
-    pub fn base_watch_crew(self) -> u32 {
+    /// Watch-crew staffing baseline per occupied `1×1` operational grid cell (multiplied by each
+    /// cell's `FitOutKind::watch_crew_weight_bp`, summed across installed cells, reduced by fire-control
+    /// automation, and quantized to `1k` military units):
+    /// - `Small` cell: `500` (`0.5k`/cell -> 4–6 cells ≈ `2k–3k` before automation)
+    /// - `Medium` cell: `2,000` (`2k`/cell -> 6–9 cells ≈ `10k–18k`)
+    /// - `Capital` cell: `5,000` (`5k`/cell -> 8–12 cells ≈ `30k–60k`)
+    /// - `Titan` cell: `20,000` (`20k`/cell -> 12–16 cells ≈ `180k–320k`)
+    pub fn watch_crew_per_cell(self) -> i64 {
         match self {
-            Self::Small => 36,
-            Self::Medium => 185,
-            Self::Capital => 460,
-            Self::Titan => 1_450,
+            Self::Small => 500,
+            Self::Medium => 2_000,
+            Self::Capital => 5_000,
+            Self::Titan => 20_000,
         }
+    }
+
+    /// Compatibility aggregate watch crew derived directly from per-cell staffing (`cell_count / 2` active cells).
+    pub fn base_watch_crew(self) -> u32 {
+        let raw = self.watch_crew_per_cell() * ((self.cell_count() as i64).max(2) / 2);
+        (((raw + 500) / 1_000).max(1) * 1_000) as u32
     }
 }
 
@@ -813,6 +830,28 @@ pub struct CustomerValuationQuotes {
     pub voyager_quote: BuyerQuoteBreakdown,
 }
 
+/// Module-driven operational capability profile derived strictly from installed `FitOutKind`
+/// & locked `HullShellKind` skeleton (with clean fallback to legacy `FrozenShipSpecs` for day-0 hulls).
+/// Roles (warship / boarding / freight / mining / colony / survey / voyager flagship) are NEVER
+/// hardcoded to fixed ship classes — swapping interior fit-outs in port dynamically shifts roles
+/// while the shipyard-welded `HullShell` skeleton remains permanently immutable!
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipCapabilities {
+    pub can_fight: bool,
+    pub can_board: bool,
+    pub can_haul: bool,
+    pub can_mine: bool,
+    pub can_colonize: bool,
+    pub can_survey: bool,
+    /// True if the immutable hull skeleton (`Medium`/`Capital`/`Titan`) has at least one `OpenMegaBay`
+    /// ("大肚子"通高巨舱) and one `HoneycombCellDeck` so a Noble Voyager House can buy this hull and
+    /// refit its interior into a Chartered Voyager Flagship without rebuilding the hull skeleton.
+    pub can_voyage_flagship: bool,
+    /// Hull skeleton (`HullShell` / `keel_material` / chassis grid) is permanently locked after launch.
+    pub skeleton_immutable: bool,
+    pub role_tags_zh: Vec<String>,
+}
+
 /// Complete authoritative pure-integer evaluation of a `MacroBlockLayout`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacroBlockEvaluation {
@@ -822,6 +861,8 @@ pub struct MacroBlockEvaluation {
     pub megadock_sections: u8,
     pub dynamic_class_name: String,
     pub role_archetype: String,
+    #[serde(default)]
+    pub capabilities: ShipCapabilities,
     pub empty_corridor_cells: Vec<u8>,
     pub population_capacity_persons: i64,
     pub civilian_capacity_persons: i64,
@@ -862,6 +903,14 @@ pub struct MacroBlockEvaluation {
     pub pirate_boarding_sim: ScenarioSimReport,
     pub leviathan_escape_sim: ScenarioSimReport,
     pub customer_quotes: CustomerValuationQuotes,
+    /// Performance-per-credit efficiency index relative to a Gen.1 Small escort baseline (`10_000 bp = 1.00x`).
+    /// Larger hulls naturally exceed `10_000 bp` via Square-Cube volume, Lawson confinement, long-nozzle Δv,
+    /// and km-scale accelerator/armor breakthroughs.
+    #[serde(default)]
+    pub cost_efficiency_index_bp: u32,
+    /// Human-readable summary of physical constraints broken by this hull scale.
+    #[serde(default)]
+    pub scale_breakthroughs: Vec<String>,
     pub synthesized_specs: FrozenShipSpecs,
 }
 
@@ -1687,6 +1736,7 @@ pub fn evaluate_macro_block_layout(
 
     let mut civilian_cap_persons: i64 = 0;
     let mut marine_cap_persons: i64 = 0;
+    let mut raw_watch_crew_persons: i128 = 0;
 
     for cell in &cells {
         match cell.shell {
@@ -1701,6 +1751,30 @@ pub fn evaluate_macro_block_layout(
             _ => 10_000,
         };
         if let Some(fo) = cell.fitout {
+            // Pure cell-driven watch-crew demand: heavy operational bays require 1.0x cell watch crew;
+            // passive/automated/commercial/cargo/residential bays require 0.5x ship-ops watch crew;
+            // empty corridors require 0 watch crew!
+            let watch_weight_bp: i128 = match fo {
+                FitOutKind::MagneticTorchEngine
+                | FitOutKind::FusionReactorCore
+                | FitOutKind::ArmoredCommandBridge
+                | FitOutKind::HeavyTurretOrSpinalMount
+                | FitOutKind::PointDefenseArray
+                | FitOutKind::AssaultShuttleHangar
+                | FitOutKind::ShipboardArmsFactory
+                | FitOutKind::ShipboardComponentWorkshop
+                | FitOutKind::HeavyOreSolarRefinery
+                | FitOutKind::FieldHospitalBioLab => 10_000,
+                FitOutKind::FireControlSupercomputer
+                | FitOutKind::ThermalRadiatorWing
+                | FitOutKind::BulkCargoRacks
+                | FitOutKind::StarCommercialPromenade
+                | FitOutKind::CivilianHabitatCity
+                | FitOutKind::HeavyMarineBarracks => 5_000,
+            };
+            raw_watch_crew_persons +=
+                ((chassis.watch_crew_per_cell() as i128) * watch_weight_bp) / 10_000;
+
             match fo {
                 FitOutKind::MagneticTorchEngine => {
                     engine_cells += 1;
@@ -1729,13 +1803,17 @@ pub fn evaluate_macro_block_layout(
                 FitOutKind::HeavyOreSolarRefinery => refinery_cells += 1,
                 FitOutKind::CivilianHabitatCity => {
                     habitat_cells += 1;
-                    let p = ((chassis.habitat_persons_per_cell() as i128) * span_mult_bp) / 10_000;
-                    civilian_cap_persons += p as i64;
+                    let p_raw =
+                        ((chassis.habitat_persons_per_cell() as i128) * span_mult_bp) / 10_000;
+                    let p_k = ((p_raw + 500) / 1_000).max(1) * 1_000;
+                    civilian_cap_persons += p_k as i64;
                 }
                 FitOutKind::HeavyMarineBarracks => {
                     marine_cells += 1;
-                    let m = ((chassis.marine_persons_per_cell() as i128) * span_mult_bp) / 10_000;
-                    marine_cap_persons += m as i64;
+                    let m_raw =
+                        ((chassis.marine_persons_per_cell() as i128) * span_mult_bp) / 10_000;
+                    let m_k = ((m_raw + 500) / 1_000).max(1) * 1_000;
+                    marine_cap_persons += m_k as i64;
                 }
                 FitOutKind::FireControlSupercomputer => firecontrol_cells += 1,
                 FitOutKind::FieldHospitalBioLab => hospital_cells += 1,
@@ -1980,13 +2058,27 @@ pub fn evaluate_macro_block_layout(
     let pd_w_delta_bp = (pd_weapon_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
     let cabin_delta_bp = (hab_cabin_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
 
-    // Power & Thermal Balance -> Honest Weapon Duty-Cycle Rotation (never blocks blueprint save!)
-    // Reactor power density rises nonlinearly on Capital/Titan vaults ("Larger = Faster" confinement scaling!)
+    // ==================== Cross-Scale Physics Breakthrough Multipliers ====================
+    // Bigger ships break small-hull physical constraints (Lawson fusion confinement, Stefan-Boltzmann
+    // high-temp radiator scaling, long magnetic nozzle exhaust velocity, km-scale railgun acceleration,
+    // multi-meter composite citadel armor, Square-Cube internal volume, and closed-loop supply efficiency):
     let reactor_scale_density_bp: i128 = match chassis {
         BlockChassisTier::Small => 10_000,
-        BlockChassisTier::Medium => 12_200,
-        BlockChassisTier::Capital => 15_000,
-        BlockChassisTier::Titan => 18_500,
+        BlockChassisTier::Medium => 13_500,
+        BlockChassisTier::Capital => 17_800,
+        BlockChassisTier::Titan => 24_000,
+    };
+    let reactor_waste_heat_scale_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 8_800,
+        BlockChassisTier::Capital => 7_600,
+        BlockChassisTier::Titan => 6_400,
+    };
+    let radiator_scale_eff_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 11_800,
+        BlockChassisTier::Capital => 14_200,
+        BlockChassisTier::Titan => 17_500,
     };
     let power_unit_milli =
         (((115_000 * mass_scale * reactor_scale_density_bp) / 10_000) * (10_000 + reactor_delta_bp))
@@ -2036,12 +2128,17 @@ pub fn evaluate_macro_block_layout(
 
     let passive_hull_cooling = (32_000 + (cells.len() as i128) * 5_000) * mass_scale;
     let radiator_unit_cooling =
-        (122_000 * mass_scale * (10_000 + (radiator_delta_bp * 115) / 100)) / 10_000;
+        (((122_000 * mass_scale * radiator_scale_eff_bp) / 10_000)
+            * (10_000 + (radiator_delta_bp * 115) / 100))
+            / 10_000;
     let heat_diss_milli =
         (passive_hull_cooling + radiator_cells * radiator_unit_cooling).clamp(1_000, i64::MAX as i128)
             as i64;
 
-    let reactor_heat_unit = (28_000 * (10_000 - (reactor_delta_bp * 35) / 100)) / 10_000;
+    let reactor_heat_unit =
+        (((28_000 * reactor_waste_heat_scale_bp) / 10_000)
+            * (10_000 - (reactor_delta_bp * 35) / 100))
+            / 10_000;
     let base_heat_gen_milli = ((6_000
         + reactor_cells * reactor_heat_unit
         + engine_cells * 24_000
@@ -2149,9 +2246,9 @@ pub fn evaluate_macro_block_layout(
     // Exhaust velocity v_e grows dramatically with magnetic nozzle length on larger hulls ("Larger = Faster"!)
     let base_ve_milli: i128 = match chassis {
         BlockChassisTier::Small => 16_500,
-        BlockChassisTier::Medium => 22_000,
-        BlockChassisTier::Capital => 28_500,
-        BlockChassisTier::Titan => 36_000,
+        BlockChassisTier::Medium => 24_000,
+        BlockChassisTier::Capital => 33_500,
+        BlockChassisTier::Titan => 45_000,
     };
     let exhaust_vel_milli = ((((base_ve_milli * (10_000 + engine_direct_feed_bonus_bp / 3))
         / 10_000)
@@ -2161,9 +2258,9 @@ pub fn evaluate_macro_block_layout(
     // Torch thrust per engine cell scales faster than hull mass on Capital/Titan when backed by fusion vaults
     let nozzle_scale_bonus_bp: i128 = match chassis {
         BlockChassisTier::Small => 10_000,
-        BlockChassisTier::Medium => 12_800,
-        BlockChassisTier::Capital => 16_400,
-        BlockChassisTier::Titan => 21_500,
+        BlockChassisTier::Medium => 13_800,
+        BlockChassisTier::Capital => 18_500,
+        BlockChassisTier::Titan => 25_000,
     };
     let raw_thrust_milli: i128 = if engine_cells == 0 {
         0
@@ -2305,8 +2402,9 @@ pub fn evaluate_macro_block_layout(
         ((firecontrol_cells * 1_100) as u32 + ctrl_auto_bonus_bp).min(5_600)
     };
     let total_watch_crew = {
-        let base_c = chassis.base_watch_crew() as i128;
-        ((base_c * (10_000 - effective_auto_cut_bp as i128)) / 10_000).max(6) as u32
+        let reduced = (raw_watch_crew_persons * (10_000 - effective_auto_cut_bp as i128)) / 10_000;
+        // Quantize ship watch crew cleanly in `1k` (`1,000`) military units (min `1k` per manned hull).
+        (((reduced + 500) / 1_000).max(1) * 1_000) as u32
     };
     let population_capacity_persons =
         civilian_cap_persons + marine_cap_persons + (total_watch_crew as i64);
@@ -2322,12 +2420,56 @@ pub fn evaluate_macro_block_layout(
     } else {
         10_000 + (heavy_w_delta_bp * 85) / 100
     };
-    let gun_fire_unit = 54_000 * mass_scale;
-    let pd_fire_unit = 20_000 * mass_scale;
+    // Cross-scale qualitative weapon, armor, cargo & closed-loop supply breakthroughs:
+    let weapon_scale_fp_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 12_800,
+        BlockChassisTier::Capital => 16_500,
+        BlockChassisTier::Titan => 22_000,
+    };
+    let weapon_scale_pen_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 13_500,
+        BlockChassisTier::Capital => 18_500,
+        BlockChassisTier::Titan => 26_000,
+    };
+    let armor_scale_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 13_000,
+        BlockChassisTier::Capital => 17_500,
+        BlockChassisTier::Titan => 24_000,
+    };
+    let hp_scale_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 12_500,
+        BlockChassisTier::Capital => 16_000,
+        BlockChassisTier::Titan => 22_000,
+    };
+    let resist_scale_bonus_bp: u32 = match chassis {
+        BlockChassisTier::Small => 0,
+        BlockChassisTier::Medium => 450,
+        BlockChassisTier::Capital => 1_100,
+        BlockChassisTier::Titan => 1_800,
+    };
+    let cargo_cube_scale_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 13_500,
+        BlockChassisTier::Capital => 18_500,
+        BlockChassisTier::Titan => 26_000,
+    };
+    let supply_economy_scale_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 8_400,
+        BlockChassisTier::Capital => 6_800,
+        BlockChassisTier::Titan => 5_200,
+    };
+
+    let gun_fire_unit = (54_000 * mass_scale * weapon_scale_fp_bp) / 10_000;
+    let pd_fire_unit = (20_000 * mass_scale * weapon_scale_fp_bp) / 10_000;
     let raw_peak_base = (heavy_gun_cells * gun_fire_unit
-        + spinal_supergun_cells * (26_000 * mass_scale)
+        + spinal_supergun_cells * ((32_000 * mass_scale * weapon_scale_fp_bp) / 10_000)
         + pd_cells * pd_fire_unit
-        + hangar_cells * (24_000 * mass_scale))
+        + hangar_cells * ((26_000 * mass_scale * weapon_scale_fp_bp) / 10_000))
         * (10_000 + weapon_direct_feed_bonus_bp)
         / 10_000;
     let raw_peak_firepower =
@@ -2349,34 +2491,41 @@ pub fn evaluate_macro_block_layout(
             (hull_delta_bp / 4) as u32,
         )
     };
-    let armor_milli = ((((22_000
+    let armor_milli = (((((22_000
         + citadel_shell_cells * 26_000
         + honeycomb_shell_cells * 14_000
         + (cells.len() as i128 - empty_corridor_cells.len() as i128) * 6_500)
         * mass_scale)
-        * armor_rd_bp)
+        * armor_scale_bp)
+        / 10_000)
+        * armor_rd_bp
         / 10_000)
         .clamp(10_000, i64::MAX as i128) as i64;
-    let max_hp_milli = ((((140_000
+    let max_hp_milli = (((((140_000
         + honeycomb_shell_cells * 95_000
         + citadel_shell_cells * 115_000
         + open_bay_shell_cells * 42_000
         + (cells.len() as i128 - empty_corridor_cells.len() as i128) * 32_000)
         * mass_scale)
-        * hp_rd_bp)
+        * hp_scale_bp)
+        / 10_000)
+        * hp_rd_bp
         / 10_000)
         .clamp(60_000, i64::MAX as i128) as i64;
 
-    let cargo_cap_milli = ((cargo_cells * 165_000
+    let cargo_cap_milli = ((((cargo_cells * 165_000
         + promenade_cells * 35_000
         + refinery_cells * 55_000
         + factory_cells * 30_000
         + comp_workshop_cells * 25_000)
         * mass_scale)
+        * cargo_cube_scale_bp)
+        / 10_000)
         .clamp(0, i64::MAX as i128) as i64;
 
     let commercial_income_per_port_milli =
-        (promenade_cells * 85_000 * mass_scale).clamp(0, i64::MAX as i128) as i64;
+        (((promenade_cells * 85_000 * mass_scale) * cargo_cube_scale_bp) / 10_000)
+            .clamp(0, i64::MAX as i128) as i64;
     let underway_ammo_repair_bp =
         ((factory_cells * 2_400 + comp_workshop_cells * 1_200 + refinery_cells * 900)
             * (10_000 + industrial_feed_bonus_bp)
@@ -2466,13 +2615,15 @@ pub fn evaluate_macro_block_layout(
     } else {
         10_000 + heavy_w_delta_bp
     };
-    let pen_milli = ((((45_000
+    let pen_milli = (((((45_000
         + heavy_gun_cells * 28_000
-        + spinal_supergun_cells * 48_000
+        + spinal_supergun_cells * 56_000
         + firecontrol_cells * 12_000)
         * isqrt_i128(mass_scale * 100)
         / 10)
-        * pen_rd_bp)
+        * weapon_scale_pen_bp)
+        / 10_000)
+        * pen_rd_bp
         / 10_000)
         .clamp(15_000, i64::MAX as i128) as i64;
     let pd_rd_bp: i128 = if pd_w_delta_bp == 0 {
@@ -2544,7 +2695,9 @@ pub fn evaluate_macro_block_layout(
     } else {
         (base_supply_save + cabin_supply_bonus_bp).min(6_500)
     };
-    let base_supply = (1_100 * mass_scale + (population_capacity_persons as i128) / 45)
+    let base_supply = (((1_100 * mass_scale + (population_capacity_persons as i128) / 45)
+        * supply_economy_scale_bp)
+        / 10_000)
         .clamp(450, 450_000) as i64;
     let supply_per_day_milli =
         ((base_supply as i128 * (10_000 - supply_save_bp as i128)) / 10_000).max(300) as i64;
@@ -2587,16 +2740,18 @@ pub fn evaluate_macro_block_layout(
     };
 
     let rad_thermal_res_bonus_bp = (radiator_delta_bp / 4) as u32;
-    let kin_res_cap = if hull_kin_res_bonus_bp == 0 {
+    let kin_res_cap = (if hull_kin_res_bonus_bp == 0 {
         4_800
     } else {
         5_650
-    };
-    let therm_res_cap = if rad_thermal_res_bonus_bp == 0 {
+    } + resist_scale_bonus_bp)
+        .min(6_800);
+    let therm_res_cap = (if rad_thermal_res_bonus_bp == 0 {
         4_500
     } else {
         5_400
-    };
+    } + resist_scale_bonus_bp)
+        .min(6_400);
     let ew_cap = if ctrl_ew_bonus_bp == 0 { 4_500 } else { 5_800 };
     let dc_cap = if cabin_dc_bonus_bp == 0 { 4_500 } else { 5_800 };
     let cmd_cap = if ctrl_cmd_bonus_bp == 0 { 2_400 } else { 3_300 };
@@ -2643,9 +2798,13 @@ pub fn evaluate_macro_block_layout(
         kinetic_resist_bp: (1_200
             + citadel_shell_cells as u32 * 550
             + honeycomb_shell_cells as u32 * 350
+            + resist_scale_bonus_bp
             + hull_kin_res_bonus_bp)
             .min(kin_res_cap),
-        thermal_resist_bp: (800 + radiator_cells as u32 * 550 + rad_thermal_res_bonus_bp)
+        thermal_resist_bp: (800
+            + radiator_cells as u32 * 550
+            + resist_scale_bonus_bp
+            + rad_thermal_res_bonus_bp)
             .min(therm_res_cap),
         evasion_bp: (angular_agility_bp / 4).clamp(120, 2_800),
         ew_power_bp: (firecontrol_cells as u32 * 1_650 + ctrl_ew_bonus_bp).min(ew_cap),
@@ -2671,6 +2830,91 @@ pub fn evaluate_macro_block_layout(
         supply_save_bp,
     };
 
+    let can_fight = (heavy_gun_cells + pd_cells + hangar_cells) > 0 || sustained_firepower >= 8_000;
+    let can_board = hangar_cells > 0 || marine_cells > 0 || marine_cap_persons >= 1_000;
+    let can_haul = cargo_cells > 0 || promenade_cells > 0 || cargo_cap_milli > 0;
+    let can_mine = refinery_cells > 0;
+    let can_colonize = habitat_cells > 0 && civilian_cap_persons >= 10_000;
+    let can_survey = firecontrol_cells > 0
+        || (bridge_cells > 0 && heavy_gun_cells == 0 && delta_v_milli >= 4_000);
+    let can_voyage_flagship = matches!(
+        chassis,
+        BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan
+    ) && open_bay_shell_cells >= 1
+        && honeycomb_shell_cells >= 1;
+    let mut role_tags_zh = Vec::new();
+    if can_fight {
+        role_tags_zh.push("武装作战".into());
+    }
+    if can_board {
+        role_tags_zh.push("跳帮突击".into());
+    }
+    if can_haul {
+        role_tags_zh.push("远洋货运".into());
+    }
+    if can_mine {
+        role_tags_zh.push("深空采掘".into());
+    }
+    if can_colonize {
+        role_tags_zh.push("客运殖民".into());
+    }
+    if can_survey {
+        role_tags_zh.push("深空勘探".into());
+    }
+    if can_voyage_flagship {
+        role_tags_zh.push("可改行商旗舰".into());
+    }
+    let capabilities = ShipCapabilities {
+        can_fight,
+        can_board,
+        can_haul,
+        can_mine,
+        can_colonize,
+        can_survey,
+        can_voyage_flagship,
+        skeleton_immutable: true,
+        role_tags_zh,
+    };
+
+    // Performance-per-credit efficiency index (`10_000 bp` = 1.00x Gen.1 Small escort baseline)
+    // combining combat output (firepower + armor/HP + penetration), cargo/city utility, and Δv reach:
+    let combat_out_units: i128 = sustained_firepower
+        + ((max_hp_milli as i128) / 8)
+        + ((armor_milli as i128) * 3 / 4)
+        + ((pen_milli as i128) / 2);
+    let utility_out_units: i128 = (cargo_cap_milli as i128) / 2
+        + (population_capacity_persons as i128) * 14
+        + (commercial_income_per_port_milli as i128) / 2;
+    let dv_reach_bp: i128 = (9_000 + (delta_v_milli as i128) / 8).clamp(8_500, 22_000);
+    let combined_output = ((combat_out_units + utility_out_units) * dv_reach_bp) / 10_000;
+    // Reference baseline: standard Gen.1 Small escort (~250k combined units / ~500_000 milli-Cr => ~0.50 units/milli-Cr)
+    let cost_efficiency_index_bp =
+        ((combined_output * 20_000) / estimated_cost.raw().max(1_000) as i128).clamp(2_000, 99_900)
+            as u32;
+
+    let scale_breakthroughs: Vec<String> = match chassis {
+        BlockChassisTier::Small => vec![
+            "高角敏捷近距机动（护航/快运/勘探基线）".into(),
+        ],
+        BlockChassisTier::Medium => vec![
+            "平方-立方容积经济：单位容积壳体料耗 -18% · 货舱容积 +35%".into(),
+            "劳森聚变磁约束与长喷管跃迁：发电密度 +35% · 废热 -12% · 巡航比冲 24k".into(),
+            "百米级导轨与复合装甲质变：火力 +28% · 穿甲 +35% · 装甲 +30%（小炮开始跳弹）".into(),
+        ],
+        BlockChassisTier::Capital => vec![
+            "平方-立方巨舰经济：单位容积壳体料耗 -34% · 货舱容积 +85% · 日补给 -32%".into(),
+            "大型磁约束聚变点燃：发电密度 +78% · 废热 -24% · 长喷管比冲 33.5k 跨区直航".into(),
+            "公里级脊柱重炮与厚重主装甲质变：火力 +65% · 穿甲 +85% · 轻炮触发重甲跳弹偏转".into(),
+            "突破微重力减振跨度：解锁随舰精密部件生产车间与十万级移动舰城生态".into(),
+        ],
+        BlockChassisTier::Titan => vec![
+            "泰坦级立方容积质变：单位容积壳体料耗 -48% · 货舱容积 +160% · 日补给 -48%".into(),
+            "星际聚变腔极限约束：发电密度 +140% · 废热 -36% · 超级磁喷管比冲 45k".into(),
+            "超重主脊柱炮与近不可摧龙骨：火力 +120% · 穿甲 +160% · 轻中型火力近乎全跳弹".into(),
+            "百万人口闭环移动都会：全自主工业制造 + 常规舰战龙骨摧毁率 <1%".into(),
+        ],
+    };
+
     MacroBlockEvaluation {
         chassis,
         mapped_hull_class,
@@ -2678,6 +2922,7 @@ pub fn evaluate_macro_block_layout(
         megadock_sections: chassis.megadock_sections(),
         dynamic_class_name,
         role_archetype,
+        capabilities,
         empty_corridor_cells,
         population_capacity_persons,
         civilian_capacity_persons: civilian_cap_persons,
@@ -2713,6 +2958,8 @@ pub fn evaluate_macro_block_layout(
         pirate_boarding_sim,
         leviathan_escape_sim,
         customer_quotes,
+        cost_efficiency_index_bp,
+        scale_breakthroughs,
         synthesized_specs,
     }
 }
@@ -3302,7 +3549,13 @@ fn run_frontline_battle_micro_sim(
         .saturating_sub(breach_pen + core_pen + struct_pen)
         .clamp(800, 9_900);
 
-    let ref_peer_dps = (125_000 * mass_scale).max(1);
+    let peer_scale_fp_bp: i128 = match chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 12_800,
+        BlockChassisTier::Capital => 16_500,
+        BlockChassisTier::Titan => 22_000,
+    };
+    let ref_peer_dps = ((125_000 * mass_scale * peer_scale_fp_bp) / 10_000).max(1);
     let dps_ratio_bp = ((effective_dps * 6_500) / ref_peer_dps).clamp(0, 8_500) as u32;
     let score_bp = ((survival_bp * 45 + dps_ratio_bp * 55) / 100).clamp(400, 10_000);
 
@@ -3752,11 +4005,22 @@ fn compute_layout_bom_and_cost(
     let mut sc_milli: i128 = 2_000 * mass_scale;
     let mut energy_milli: i128 = 6_000 * mass_scale;
     let mut consumer_milli: i128 = 0;
+    // Slow-tempo generational shipyard labor hours (`Small` 30h/d, `Medium` 26h/d, `Capital/Titan` 22h/d):
+    // - Small:   ~4,800–6,000 h  (~5.3–6.7 months; ~3.5–5 months under DedicatedFlowLine learning)
+    // - Medium:  ~44,000–56,000 h (~4.7–6.0 years)
+    // - Capital: ~120,000–145,000 h (~15.2–18.3 years)
+    // - Titan:   ~950,000–1,350,000 h (~120–170 years across 5–6 megadock sections)
     let mut labor_h: i128 = match layout.chassis {
-        BlockChassisTier::Small => 110,
-        BlockChassisTier::Medium => 720,
-        BlockChassisTier::Capital => 2_100,
-        BlockChassisTier::Titan => 14_500,
+        BlockChassisTier::Small => 3_600,
+        BlockChassisTier::Medium => 36_000,
+        BlockChassisTier::Capital => 104_000,
+        BlockChassisTier::Titan => 820_000,
+    };
+    let cell_labor_mult: i128 = match layout.chassis {
+        BlockChassisTier::Small => 3,
+        BlockChassisTier::Medium => 10,
+        BlockChassisTier::Capital => 12,
+        BlockChassisTier::Titan => 24,
     };
 
     for cell in cells {
@@ -3765,27 +4029,27 @@ fn compute_layout_bom_and_cost(
                 HullShellKind::OpenMegaBay => {
                     alloys_milli += 2_600 * mass_scale;
                     composites_milli += 1_800 * mass_scale;
-                    labor_h += 14 * isqrt_i128(mass_scale * 4);
+                    labor_h += 14 * isqrt_i128(mass_scale * 4) * cell_labor_mult;
                 }
                 HullShellKind::HoneycombCellDeck => {
                     alloys_milli += 3_600 * mass_scale;
                     composites_milli += 2_600 * mass_scale;
-                    labor_h += 22 * isqrt_i128(mass_scale * 4);
+                    labor_h += 22 * isqrt_i128(mass_scale * 4) * cell_labor_mult;
                 }
                 HullShellKind::ArmoredCitadelVault => {
                     alloys_milli += 4_200 * mass_scale;
                     armor_milli += 4_800 * mass_scale;
-                    labor_h += 26 * isqrt_i128(mass_scale * 4);
+                    labor_h += 26 * isqrt_i128(mass_scale * 4) * cell_labor_mult;
                 }
                 HullShellKind::ExteriorApertureBay => {
                     alloys_milli += 2_800 * mass_scale;
                     armor_milli += 2_000 * mass_scale;
-                    labor_h += 16 * isqrt_i128(mass_scale * 4);
+                    labor_h += 16 * isqrt_i128(mass_scale * 4) * cell_labor_mult;
                 }
                 HullShellKind::SternNozzleBay => {
                     alloys_milli += 3_400 * mass_scale;
                     composites_milli += 2_200 * mass_scale;
-                    labor_h += 20 * isqrt_i128(mass_scale * 4);
+                    labor_h += 20 * isqrt_i128(mass_scale * 4) * cell_labor_mult;
                 }
             }
         }
@@ -3797,7 +4061,7 @@ fn compute_layout_bom_and_cost(
             sc_milli += sc * mass_scale;
             energy_milli += en * mass_scale;
             consumer_milli += cg * mass_scale;
-            labor_h += lh * isqrt_i128(mass_scale * 4);
+            labor_h += lh * isqrt_i128(mass_scale * 4) * cell_labor_mult;
         }
     }
 
@@ -3812,8 +4076,20 @@ fn compute_layout_bom_and_cost(
     }
     alloys_milli = (alloys_milli * girder_alloy_bp) / 10_000;
 
+    // Square-Cube Hull-to-Volume Structural Economy:
+    // Hull plating/bulkheads scale as surface area L^2 while enclosed internal capacity scales as volume L^3,
+    // making larger ships strictly more material-efficient per unit combat/cargo output!
+    let hull_economy_cost_bp: i128 = match layout.chassis {
+        BlockChassisTier::Small => 10_000,
+        BlockChassisTier::Medium => 8_200,
+        BlockChassisTier::Capital => 6_600,
+        BlockChassisTier::Titan => 5_200,
+    };
+
     let scale_q = |raw: i128| -> Milli {
-        let v = (((raw * proc_cost_bp) / 10_000) * keel_mat_cost_bp) / 10_000;
+        let v = (((((raw * proc_cost_bp) / 10_000) * keel_mat_cost_bp) / 10_000)
+            * hull_economy_cost_bp)
+            / 10_000;
         Milli(v.clamp(1_000, i64::MAX as i128) as i64)
     };
 
@@ -3832,7 +4108,7 @@ fn compute_layout_bom_and_cost(
         bom.insert("consumer_goods".into(), scale_q(consumer_milli));
     }
 
-    let final_labor = ((labor_h * proc_cost_bp) / 10_000).clamp(60, 500_000) as u32;
+    let final_labor = ((labor_h * proc_cost_bp) / 10_000).clamp(60, 4_000_000) as u32;
     let cg_raw = bom
         .get("consumer_goods")
         .map(|m| m.raw() as i128)
@@ -3843,7 +4119,7 @@ fn compute_layout_bom_and_cost(
         + (sc_q.raw() as i128) * 14
         + (en_q.raw() as i128) * 2
         + cg_raw * 4;
-    let labor_cost_raw: i128 = (final_labor as i128) * 300;
+    let labor_cost_raw: i128 = (final_labor as i128) * 16;
     let estimated_cost = Milli((bom_cost_raw + labor_cost_raw).clamp(50_000, i64::MAX as i128) as i64);
 
     (bom, final_labor, estimated_cost)
@@ -3891,12 +4167,16 @@ fn compute_customer_valuation_quotes(
     escape: &ScenarioSimReport,
 ) -> CustomerValuationQuotes {
     let mass_scale = chassis.mass_scale();
-    // Monopoly shipyard premium scales naturally with chassis tier (Medium/Capital/Titan enjoy monopoly drydock power!)
+    let cell_scale_bp = ((chassis.cell_count() as i128) * 10_000) / 6;
+    // Independent physical-capability valuation anchor (NEVER proportional to bloated gun BOM!):
+    // Reflects both monopoly drydock scarcity AND the real cross-scale physics breakthrough surplus,
+    // so larger ships yield monotonically higher shipyard profit margins while still delivering
+    // monotonically higher buyer performance-per-credit!
     let monopoly_tier_mult_bp: i128 = match chassis {
-        BlockChassisTier::Small => 10_600,
-        BlockChassisTier::Medium => 12_800,
-        BlockChassisTier::Capital => 15_200,
-        BlockChassisTier::Titan => 17_500,
+        BlockChassisTier::Small => 12_800,
+        BlockChassisTier::Medium => 17_500,
+        BlockChassisTier::Capital => 21_500,
+        BlockChassisTier::Titan => 26_500,
     };
     let unsafe_mult_bp: i128 = if launch_safe { 10_000 } else { 4_500 };
 
@@ -3919,7 +4199,8 @@ fn compute_customer_valuation_quotes(
         - unpowered_gun_waste_pen_bp;
     let navy_rating_bp = navy_perf_bp.clamp(500, 14_500) as u32;
     // Value is anchored to independent physical capability benchmark (NOT proportional to bloated gun BOM cost!)
-    let navy_cap_anchor_raw = (360_000 * mass_scale * monopoly_tier_mult_bp) / 10_000;
+    let navy_cap_anchor_raw =
+        (((420_000 * mass_scale * cell_scale_bp) / 10_000) * monopoly_tier_mult_bp) / 10_000;
     let navy_wtp_raw = (((navy_cap_anchor_raw * (navy_rating_bp as i128)) / 6_200)
         * unsafe_mult_bp)
         / 10_000;
@@ -3962,7 +4243,8 @@ fn compute_customer_valuation_quotes(
         - unpowered_gun_waste_pen_bp / 2
         - habitat_heat_discomfort_bp / 3;
     let merch_rating_bp = merch_perf_bp.clamp(400, 14_500) as u32;
-    let merch_anchor_raw = (340_000 * mass_scale * monopoly_tier_mult_bp) / 10_000;
+    let merch_anchor_raw =
+        (((400_000 * mass_scale * cell_scale_bp) / 10_000) * monopoly_tier_mult_bp) / 10_000;
     let merch_wtp_raw = (((merch_anchor_raw * (merch_rating_bp as i128)) / 5_800)
         * unsafe_mult_bp)
         / 10_000;
@@ -3998,7 +4280,8 @@ fn compute_customer_valuation_quotes(
         - habitat_heat_discomfort_bp
         - unpowered_gun_waste_pen_bp / 2;
     let voy_rating_bp = voy_perf_bp.clamp(400, 14_500) as u32;
-    let voy_anchor_raw = (355_000 * mass_scale * monopoly_tier_mult_bp) / 10_000;
+    let voy_anchor_raw =
+        (((415_000 * mass_scale * cell_scale_bp) / 10_000) * monopoly_tier_mult_bp) / 10_000;
     let voy_wtp_raw =
         (((voy_anchor_raw * (voy_rating_bp as i128)) / 5_800) * unsafe_mult_bp) / 10_000;
     let voy_wtp = Milli(voy_wtp_raw.clamp(10_000, i64::MAX as i128) as i64);
@@ -4193,6 +4476,229 @@ pub fn design_macro_block_blueprint(
     ))
 }
 
+/// Resolve authoritative module-driven `ShipCapabilities` for any live `ShipInstance`.
+/// LEGO macro-block ships derive every capability directly from installed `FitOutKind` & locked `HullShell`;
+/// legacy day-0 starter hulls cleanly derive equivalent capabilities from their frozen `specs`.
+pub fn resolve_ship_capabilities(
+    world: &WorldV2,
+    ship: &crate::v2::types::ShipInstance,
+) -> ShipCapabilities {
+    if let Some((_, eval)) = resolve_ship_macro_state(world, &ship.id) {
+        if !eval.capabilities.role_tags_zh.is_empty() || eval.capabilities.skeleton_immutable {
+            return eval.capabilities;
+        }
+    }
+    let can_fight =
+        crate::v2::military::is_warship(ship.specs.hull_class) || ship.specs.firepower_milli >= 8_000;
+    let can_board = world
+        .assets
+        .ship_cohorts
+        .get(&ship.id)
+        .is_some_and(|cs| {
+            cs.iter()
+                .any(|c| c.role == crate::v2::ship_cohorts::ShipCohortRole::Marine && c.persons > 0)
+        });
+    let can_haul =
+        ship.specs.cargo_cap_milli > 0 || ship.specs.hull_class == HullClass::Freighter;
+    let can_mine =
+        ship.specs.mining_yield_bp > 0 || ship.specs.hull_class == HullClass::Mining;
+    let can_colonize =
+        ship.specs.colony_speed_bp > 0 || ship.specs.hull_class == HullClass::Colony;
+    let can_survey = ship.specs.hull_class == HullClass::Survey
+        || (ship.specs.delta_v_milli >= 5_500 && ship.specs.hull_class == HullClass::Corvette);
+    let can_voyage_flagship = matches!(
+        ship.specs.hull_class,
+        HullClass::Cruiser | HullClass::Battleship | HullClass::Colony
+    ) && ship.specs.cargo_cap_milli > 0;
+    let mut role_tags_zh = Vec::new();
+    if can_fight {
+        role_tags_zh.push("武装作战".into());
+    }
+    if can_board {
+        role_tags_zh.push("跳帮突击".into());
+    }
+    if can_haul {
+        role_tags_zh.push("远洋货运".into());
+    }
+    if can_mine {
+        role_tags_zh.push("深空采掘".into());
+    }
+    if can_colonize {
+        role_tags_zh.push("客运殖民".into());
+    }
+    if can_survey {
+        role_tags_zh.push("深空勘探".into());
+    }
+    if can_voyage_flagship {
+        role_tags_zh.push("可改行商旗舰".into());
+    }
+    ShipCapabilities {
+        can_fight,
+        can_board,
+        can_haul,
+        can_mine,
+        can_colonize,
+        can_survey,
+        can_voyage_flagship,
+        skeleton_immutable: true,
+        role_tags_zh,
+    }
+}
+
+/// Resolve authoritative module-driven `ShipCapabilities` for any `BlueprintV2`.
+pub fn blueprint_capabilities(bp: &BlueprintV2) -> ShipCapabilities {
+    if let Some(ev) = bp.block_eval.as_ref() {
+        if !ev.capabilities.role_tags_zh.is_empty() || ev.capabilities.skeleton_immutable {
+            return ev.capabilities.clone();
+        }
+    }
+    if let Some(layout) = bp.block_layout.as_ref() {
+        return evaluate_macro_block_layout(None, layout).capabilities;
+    }
+    let can_fight =
+        crate::v2::military::is_warship(bp.hull_class) || bp.specs.firepower_milli >= 8_000;
+    let can_haul = bp.specs.cargo_cap_milli > 0 || bp.hull_class == HullClass::Freighter;
+    let can_mine = bp.specs.mining_yield_bp > 0 || bp.hull_class == HullClass::Mining;
+    let can_colonize = bp.specs.colony_speed_bp > 0 || bp.hull_class == HullClass::Colony;
+    let can_survey = bp.hull_class == HullClass::Survey
+        || (bp.specs.delta_v_milli >= 5_500 && bp.hull_class == HullClass::Corvette);
+    let can_voyage_flagship = matches!(
+        bp.hull_class,
+        HullClass::Cruiser | HullClass::Battleship | HullClass::Colony
+    ) && bp.specs.cargo_cap_milli > 0;
+    let mut role_tags_zh = Vec::new();
+    if can_fight {
+        role_tags_zh.push("武装作战".into());
+    }
+    if can_haul {
+        role_tags_zh.push("远洋货运".into());
+    }
+    if can_mine {
+        role_tags_zh.push("深空采掘".into());
+    }
+    if can_colonize {
+        role_tags_zh.push("客运殖民".into());
+    }
+    if can_survey {
+        role_tags_zh.push("深空勘探".into());
+    }
+    if can_voyage_flagship {
+        role_tags_zh.push("可改行商旗舰".into());
+    }
+    ShipCapabilities {
+        can_fight,
+        can_board: false,
+        can_haul,
+        can_mine,
+        can_colonize,
+        can_survey,
+        can_voyage_flagship,
+        skeleton_immutable: true,
+        role_tags_zh,
+    }
+}
+
+/// Refit an existing docked ship's interior `FitOutKind` into a Chartered Voyager Merchant-Ark
+/// WITHOUT altering its permanently locked Layer-1 `HullShell` skeleton!
+/// - `OpenMegaBay` cells ("大肚子"巨舱) swap into `BulkCargoRacks` + `StarCommercialPromenade`.
+/// - `HoneycombCellDeck` cells swap into `CivilianHabitatCity` (preserving 1 `HeavyMarineBarracks` if >= 2 cells).
+/// - All `ArmoredCitadelVault`, `ExteriorApertureBay` weapons/radiators, `SternNozzleBay` engines, and `keel_material` remain intact!
+pub fn refit_existing_ship_to_voyager_interior(
+    world: &mut WorldV2,
+    ship_id: &str,
+) -> Result<(String, String), CoreError> {
+    let (base_layout, prev_eval) = resolve_ship_macro_state(world, ship_id).ok_or_else(|| {
+        CoreError::InvalidAction(format!(
+            "舰船 `{ship_id}` 缺少积木骨架档案，无法原地重装修为行商旗舰"
+        ))
+    })?;
+    let mut next_layout = base_layout.clone();
+    let mut open_bay_idx: usize = 0;
+    let honeycomb_total = next_layout
+        .blocks
+        .iter()
+        .filter(|b| b.shell == HullShellKind::HoneycombCellDeck)
+        .count();
+    let mut honeycomb_idx: usize = 0;
+    let mut new_fitout_map: BTreeMap<u8, FitOutKind> = BTreeMap::new();
+
+    for blk in &mut next_layout.blocks {
+        match blk.shell {
+            HullShellKind::OpenMegaBay => {
+                let target_fo = if open_bay_idx % 2 == 0 {
+                    FitOutKind::BulkCargoRacks
+                } else {
+                    FitOutKind::StarCommercialPromenade
+                };
+                open_bay_idx += 1;
+                blk.fitout = Some(target_fo);
+                if let Ok(cov) = blk.covered_cells(next_layout.chassis) {
+                    for cid in cov {
+                        new_fitout_map.insert(cid, target_fo);
+                    }
+                }
+            }
+            HullShellKind::HoneycombCellDeck => {
+                // Keep 1 marine barracks when >= 2 honeycomb blocks exist so the Noble House brings private marines!
+                let target_fo = if honeycomb_total >= 2 && honeycomb_idx == honeycomb_total - 1 {
+                    FitOutKind::HeavyMarineBarracks
+                } else {
+                    FitOutKind::CivilianHabitatCity
+                };
+                honeycomb_idx += 1;
+                blk.fitout = Some(target_fo);
+                if let Ok(cov) = blk.covered_cells(next_layout.chassis) {
+                    for cid in cov {
+                        new_fitout_map.insert(cid, target_fo);
+                    }
+                }
+            }
+            // Locked skeleton core/weapons/engines stay untouched!
+            HullShellKind::ArmoredCitadelVault
+            | HullShellKind::ExteriorApertureBay
+            | HullShellKind::SternNozzleBay => {}
+        }
+    }
+
+    let next_eval = evaluate_macro_block_layout(None, &next_layout);
+    if !next_eval.synthesized_specs.valid {
+        return Err(CoreError::InvalidAction(format!(
+            "原地重装修为行商旗舰后物理/龙骨校验未通过：{}",
+            next_eval.synthesized_specs.validation_errors.join("；")
+        )));
+    }
+
+    let overrides_entry = world
+        .assets
+        .ship_fitouts
+        .entry(ship_id.to_string())
+        .or_default();
+    for (cid, fo) in new_fitout_map {
+        overrides_entry.insert(cid, fo);
+    }
+    let old_class = prev_eval.dynamic_class_name;
+    let new_class = next_eval.dynamic_class_name.clone();
+    let new_specs = next_eval.synthesized_specs.clone();
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        let hp_ratio_bp =
+            ((sh.hp_milli as i128 * 10_000) / (sh.specs.max_hp_milli.max(1) as i128))
+                .clamp(1_000, 10_000);
+        sh.specs = new_specs;
+        sh.hp_milli = ((sh.specs.max_hp_milli as i128 * hp_ratio_bp) / 10_000) as i64;
+        sh.remaining_dv_milli = sh.remaining_dv_milli.min(sh.specs.delta_v_milli);
+    }
+    world
+        .assets
+        .ship_block_layouts
+        .insert(ship_id.to_string(), next_layout);
+    world
+        .assets
+        .ship_block_evals
+        .insert(ship_id.to_string(), next_eval);
+    crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
+    Ok((old_class, new_class))
+}
+
 /// Authoritative handler for `SeatCommand::RefitShipInteriorFitOut`.
 /// Swaps Layer 2 `FitOutKind` packages on an existing docked ship WITHOUT rebuilding Layer 1 `HullShell`,
 /// costing only 5%–15% of hull build cost/time and strictly conserving SFC ledger invariants!
@@ -4218,11 +4724,20 @@ pub fn refit_ship_interior_fitout(
             .ships
             .get(ship_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到在港舰船: {ship_id}")))?;
-        let allowed_owner = sh.owner == OwnerId::Corp(corp_id.to_string())
-            || sh.owner == OwnerId::Polity(host_pid.clone());
+        let allowed_owner = match &sh.owner {
+            OwnerId::Corp(cid) => cid == corp_id,
+            OwnerId::Polity(pid) => pid == &host_pid,
+            OwnerId::NobleHouse(hid) => world
+                .governance
+                .houses
+                .get(hid)
+                .is_some_and(|h| h.polity_id == host_pid),
+            OwnerId::NpcEco(_) => true,
+            _ => false,
+        };
         if !allowed_owner {
             return Err(CoreError::InvalidAction(
-                "仅可为本公司自营舰船或本国停泊舰船执行港口内部重装修".into(),
+                "仅可为本公司自营舰船、本国帝国舰队、本国受封/行商世家舰船或停泊游商船执行港口内部重装修".into(),
             ));
         }
         let sys_id = match &sh.location {
@@ -4357,33 +4872,78 @@ pub fn refit_ship_interior_fitout(
 
     // Pre-check balances BEFORE any ledger transfer or JIT procurement!
     let corp_acc = AccountId::Corp(corp_id.to_string());
-    if ship_owner == OwnerId::Polity(host_pid.clone()) {
-        // Imperial requisition/naval interior refit: Crown pays Corp a +28% turnkey refit fee first
-        let crown_fee = total_corp_outlay_est.mul_bp(12_800);
-        let pol_acc = AccountId::Polity(host_pid.clone());
-        if world.ledger.balance(&pol_acc) < crown_fee {
-            return Err(CoreError::InvalidAction(format!(
-                "帝国国库余额不足以支付港口内部快改费 {}",
-                fmt_milli(crown_fee)
-            )));
+    match &ship_owner {
+        OwnerId::Polity(pid) => {
+            // Imperial naval interior refit: Crown pays Corp a +28% turnkey refit fee first
+            let crown_fee = total_corp_outlay_est.mul_bp(12_800);
+            let pol_acc = AccountId::Polity(pid.clone());
+            if world.ledger.balance(&pol_acc) < crown_fee {
+                return Err(CoreError::InvalidAction(format!(
+                    "帝国国库余额不足以支付港口内部快改费 {}",
+                    fmt_milli(crown_fee)
+                )));
+            }
+            world.ledger.transfer(
+                pol_acc,
+                corp_acc.clone(),
+                crown_fee,
+                format!("舰船港口内部重装修合同款 ({ship_name})"),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.monthly_revenue_acc += crown_fee;
+                c.monthly_state_rev_acc += crown_fee;
+            }
         }
-        world.ledger.transfer(
-            pol_acc,
-            corp_acc.clone(),
-            crown_fee,
-            format!("舰船港口内部重装修合同款 ({ship_name})"),
-            None,
-        )?;
-        if let Some(c) = world.corps.get_mut(corp_id) {
-            c.monthly_revenue_acc += crown_fee;
-            c.monthly_state_rev_acc += crown_fee;
+        OwnerId::NobleHouse(hid) => {
+            let house_fee = total_corp_outlay_est.mul_bp(12_800);
+            let house_acc = AccountId::NobleHouse(hid.clone());
+            if world.ledger.balance(&house_acc) < house_fee {
+                return Err(CoreError::InvalidAction(format!(
+                    "贵族/行商世家资金不足以支付港口内部重装修费 {}",
+                    fmt_milli(house_fee)
+                )));
+            }
+            world.ledger.transfer(
+                house_acc,
+                corp_acc.clone(),
+                house_fee,
+                format!("世家舰船港口内部重装修合同款 ({ship_name})"),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.monthly_revenue_acc += house_fee;
+            }
         }
-    } else if world.ledger.balance(&corp_acc) < total_corp_outlay_est {
-        return Err(CoreError::InvalidAction(format!(
-            "公司现金不足以支付内部重装修物料与技工费 {}（当前余额 {}）",
-            fmt_milli(total_corp_outlay_est),
-            fmt_milli(world.ledger.balance(&corp_acc))
-        )));
+        OwnerId::NpcEco(gid) => {
+            let eco_fee = total_corp_outlay_est.mul_bp(12_800);
+            let eco_acc = AccountId::NpcEco(gid.clone());
+            if world.ledger.balance(&eco_acc) < eco_fee {
+                return Err(CoreError::InvalidAction(format!(
+                    "游商/航运账户资金不足以支付港口内部重装修费 {}",
+                    fmt_milli(eco_fee)
+                )));
+            }
+            world.ledger.transfer(
+                eco_acc,
+                corp_acc.clone(),
+                eco_fee,
+                format!("游商舰船港口内部重装修合同款 ({ship_name})"),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.monthly_revenue_acc += eco_fee;
+            }
+        }
+        _ => {
+            if world.ledger.balance(&corp_acc) < total_corp_outlay_est {
+                return Err(CoreError::InvalidAction(format!(
+                    "公司现金不足以支付内部重装修物料与技工费 {}（当前余额 {}）",
+                    fmt_milli(total_corp_outlay_est),
+                    fmt_milli(world.ledger.balance(&corp_acc))
+                )));
+            }
+        }
     }
 
     // 1. Procure remaining fast fit-out materials JIT (skipped completely when 100% covered by onboard component stock!)
@@ -5335,6 +5895,119 @@ mod tests {
                 && eval_ion.synthesized_specs.delta_v_milli
                     <= (base_eval.synthesized_specs.delta_v_milli * 135) / 100,
             "Subsystem R&D modifiers must stay strictly bounded (<= 1.35x), zero runaway inflation"
+        );
+    }
+
+    #[test]
+    fn larger_hulls_unlock_physics_breakthroughs_higher_cost_efficiency_and_higher_margins() {
+        let small = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Small, "escort"),
+        );
+        let medium = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Medium, "dreadnought"),
+        );
+        let capital = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought"),
+        );
+        let titan = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Titan, "dreadnought"),
+        );
+
+        for (label, ev) in [
+            ("Small", &small),
+            ("Medium", &medium),
+            ("Capital", &capital),
+            ("Titan", &titan),
+        ] {
+            assert!(
+                ev.synthesized_specs.valid,
+                "{label} preset must be valid: {:?}",
+                ev.synthesized_specs.validation_errors
+            );
+            assert!(
+                !ev.scale_breakthroughs.is_empty(),
+                "{label} must report its physical scale breakthroughs"
+            );
+        }
+
+        // 1. Performance-per-credit cost efficiency climbs monotonically: Small < Medium < Capital < Titan!
+        assert!(
+            small.cost_efficiency_index_bp < medium.cost_efficiency_index_bp
+                && medium.cost_efficiency_index_bp < capital.cost_efficiency_index_bp
+                && capital.cost_efficiency_index_bp < titan.cost_efficiency_index_bp,
+            "Cost-efficiency per credit must climb monotonically across scales: small={} < med={} < cap={} < titan={}",
+            small.cost_efficiency_index_bp,
+            medium.cost_efficiency_index_bp,
+            capital.cost_efficiency_index_bp,
+            titan.cost_efficiency_index_bp
+        );
+
+        // 2. Firepower per credit climbs monotonically via Square-Cube + Lawson confinement + long-rail breakthroughs!
+        let fp_per_cr = |ev: &MacroBlockEvaluation| -> i128 {
+            (ev.synthesized_specs.firepower_milli as i128 * 1_000_000)
+                / ev.synthesized_specs.estimated_cost.raw().max(1) as i128
+        };
+        assert!(
+            fp_per_cr(&small) < fp_per_cr(&medium)
+                && fp_per_cr(&medium) < fp_per_cr(&capital)
+                && fp_per_cr(&capital) < fp_per_cr(&titan),
+            "Firepower/Cr must rise with hull scale: small={} < med={} < cap={} < titan={}",
+            fp_per_cr(&small),
+            fp_per_cr(&medium),
+            fp_per_cr(&capital),
+            fp_per_cr(&titan)
+        );
+
+        // 3. Shipyard monopoly margin also rises monotonically with hull scale (surplus split: win-win for buyer & yard)!
+        assert!(
+            small.customer_quotes.navy_quote.projected_margin_bp
+                < medium.customer_quotes.navy_quote.projected_margin_bp
+                && medium.customer_quotes.navy_quote.projected_margin_bp
+                    < capital.customer_quotes.navy_quote.projected_margin_bp
+                && capital.customer_quotes.navy_quote.projected_margin_bp
+                    < titan.customer_quotes.navy_quote.projected_margin_bp,
+            "Navy margin must climb with hull scale: small={} < med={} < cap={} < titan={}",
+            small.customer_quotes.navy_quote.projected_margin_bp,
+            medium.customer_quotes.navy_quote.projected_margin_bp,
+            capital.customer_quotes.navy_quote.projected_margin_bp,
+            titan.customer_quotes.navy_quote.projected_margin_bp
+        );
+
+        // 4. Square-Cube cargo volume per credit on freighter / armed merchantman scales up dramatically!
+        let small_frt = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Small, "freighter"),
+        );
+        let cap_merch = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman"),
+        );
+        let cargo_per_cr = |ev: &MacroBlockEvaluation| -> i128 {
+            (ev.synthesized_specs.cargo_cap_milli as i128 * 1_000_000)
+                / ev.synthesized_specs.estimated_cost.raw().max(1) as i128
+        };
+        assert!(
+            cargo_per_cr(&cap_merch) > cargo_per_cr(&small_frt),
+            "Capital armed merchantman cargo/Cr ({}) must beat Small freighter cargo/Cr ({})",
+            cargo_per_cr(&cap_merch),
+            cargo_per_cr(&small_frt)
+        );
+
+        // 5. Heavy Armor Physical Deflection: equal-cost swarm of Small escorts cannot cheaply melt a Capital dreadnought!
+        let swarm_count = (capital.synthesized_specs.estimated_cost.raw()
+            / small.synthesized_specs.estimated_cost.raw().max(1))
+        .clamp(8, 30) as usize;
+        let small_swarm = vec![small.synthesized_specs.clone(); swarm_count];
+        let capital_solo = vec![capital.synthesized_specs.clone()];
+        let (cap_hp_left_bp, swarm_hp_left_bp, _rounds) =
+            crate::v2::military::simulate_fleet_duel_score(&capital_solo, &small_swarm, 12);
+        assert!(
+            cap_hp_left_bp > swarm_hp_left_bp,
+            "Equal-cost Capital dreadnought (hp_left={cap_hp_left_bp} bp) must decisively outperform {swarm_count} Small escorts (hp_left={swarm_hp_left_bp} bp) via heavy-armor deflection & scale breakthroughs!"
         );
     }
 }

@@ -3,7 +3,7 @@
 -- 所有数值均为确定性整数（bp = 万分比，10000 = 100%；milli = 千分比，1000 = 1.0）。
 
 return {
-  procurement_horizon_days = 360, -- 舰队采购比较期，含建造及往返时间
+  procurement_horizon_days = 360, -- 舰队采购财政规划期（12个月；战时紧急增援保底270天，中大型按服役年限自然延伸）
   merchant_capacity = 120, -- 初始民间商船队单航次总载量，0 表示无基础运力
   yard_pay_share_bp = 6500, -- 船坞与车间开支中工资占比
   bond_months = 24, -- 发行时锁定期限与月息
@@ -99,4 +99,6 @@ return {
   rd_specialist_ceiling_bp = 13400,
   -- 客观工程品质因数（FoM）达标定代线：跨过即分别认定为 Gen.2 / Gen.3 / Gen.4 / Gen.5 / Gen.6（路线不限）
   rd_gen_metric_thresholds_bp = { 10650, 11300, 11950, 12600, 13150 },
+  -- 真实慢节奏造船工期全局倍率（bp，10000 = 1.0x 基准慢节奏：小型数月~半年、中型 3-6 年、大型 14-18 年、泰坦 110-160 年）
+  ship_build_time_scale_bp = 10000,
 }

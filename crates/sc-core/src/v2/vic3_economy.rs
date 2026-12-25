@@ -2541,6 +2541,14 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         super::exchange::distribute(world,cid,gross_profit-rd_cur-tax_due-div_this_month,c_safe+wage_shortfall+next_div_payable)?;
         let cash_closing = world.ledger.balance(&corp_acc);
 
+        let bank_overdue = super::banking::view(
+            world,
+            &crate::v2::types::Seat::Corp {
+                corp_id: cid.clone(),
+            },
+        )
+        .map_or(Milli::ZERO, |v| v.overdue);
+
         if let Some(c) = world.corps.get_mut(cid) {
             c.rd_carryforward = next_rd_carry;
             c.wages_payable = wage_shortfall;
@@ -2557,6 +2565,18 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 }
             } else {
                 c.distress_months = 0;
+                // Self-healed solvent recovery: once all back wages & overdue loans are zeroed and
+                // cash covers >= 2 months of active fixed opex, cleanly lift receivership!
+                if c.receivership_active
+                    && bank_overdue == Milli::ZERO
+                    && cash_closing >= Milli(active_fixed.raw().saturating_mul(2))
+                {
+                    c.receivership_active = false;
+                    logs.push(format!(
+                        "公司 {} 已全额清偿历史欠薪与逾期债务并恢复现金安全垫，自动解除破产托管重整！",
+                        c.name
+                    ));
+                }
             }
             c.filings.push(CorpMonthlyFiling {
                 month: now_month,

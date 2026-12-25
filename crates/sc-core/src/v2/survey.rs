@@ -744,14 +744,15 @@ fn start_survey_build(
             )));
         }
         if bp.hull_class != offer.hull_class
+            && !crate::v2::ship_blocks::blueprint_capabilities(bp).can_survey
             && !matches!(
                 bp.hull_class,
                 HullClass::Survey | HullClass::Corvette | HullClass::Freighter | HullClass::Mining
             )
         {
             return Err(CoreError::InvalidAction(format!(
-                "蓝图「{}」船体级别 ({:?}) 不适用于探测船采购单（需 {:?} 或小型舰船体）",
-                bp.name, bp.hull_class, offer.hull_class
+                "蓝图「{}」缺少深空勘探模块或高 Δv 机动能力，不适用于探测船采购单",
+                bp.name
             )));
         }
         (bp.id.clone(), bp.hull_class)
@@ -759,7 +760,11 @@ fn start_survey_build(
         let existing = world.corps.get(corp_id).and_then(|c| {
             c.blueprints
                 .values()
-                .filter(|b| b.hull_class == offer.hull_class && b.specs.valid)
+                .filter(|b| {
+                    b.specs.valid
+                        && (b.hull_class == offer.hull_class
+                            || crate::v2::ship_blocks::blueprint_capabilities(b).can_survey)
+                })
                 .min_by(|a, b| {
                     a.specs
                         .estimated_cost
@@ -1212,6 +1217,7 @@ mod tests {
             sub: EscrowSubAccount::Retention,
         };
         // MegaCorp accepts the Survey Company's ship order!
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let r_accept = exec(
             &mut world,
             corp.clone(),

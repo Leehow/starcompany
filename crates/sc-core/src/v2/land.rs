@@ -54,14 +54,15 @@ pub(super) fn collect_to(world: &mut WorldV2, planet_id: &str, pid: &str, owner:
     let city_capacity = districts(PlanetDistrictKind::City)
         * district_spec(PlanetDistrictKind::City).housing_persons;
     let occupied = residents.min(city_capacity).min(e.housing_cap.max(0));
-    // 0.001 credits per occupied place, capped at 8% of the wage income
+    let occupied_units = occupied / crate::v2::types::LABOR_PERSONS_PER_UNIT;
+    // 0.001 credits per occupied macro-housing unit (10k residents), capped at 8% of the wage income
     // attributable to these tenants. Keep the common household cash reserve
     // and this month's pending city tax available for settlement.
     let wage_share = Milli(
         (i128::from(e.household_wage_income.raw()) * i128::from(occupied)
             / i128::from(residents.max(1))) as i64,
     );
-    let urban = Milli(occupied)
+    let urban = Milli(occupied_units)
         .min(wage_share.mul_bp_floor(800))
         .min(banking::surplus(world, pid) - e.city_consumption_tax)
         .max(Milli::ZERO);
@@ -177,7 +178,7 @@ mod tests {
         let dev = &mut pl.dev;
         dev.districts.insert(PlanetDistrictKind::City, 1);
         dev.districts.insert(PlanetDistrictKind::Agri, 2);
-        dev.economy.housing_cap = 12000;
+        dev.economy.housing_cap = 120_000_000;
         dev.economy.household_wage_income = Milli::from_int(100);
         dev.economy.city_consumption_spend = Milli::from_int(100);
         dev.economy.city_consumption_tax = Milli::from_int(10);

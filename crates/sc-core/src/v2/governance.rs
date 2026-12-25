@@ -4501,7 +4501,7 @@ mod tests {
             pl.stage = ColonizationStage::Operational;
             pl.population = 3_600;
             pl.dev.districts.insert(crate::v2::types::PlanetDistrictKind::City,3);
-            pl.dev.economy.housing_cap=36_000;
+            pl.dev.economy.housing_cap=360_000_000;
             pl.dev.economy.household_wage_income=Milli::from_int(400);
             pl.dev.economy.city_consumption_tax=Milli::from_int(24);
         }

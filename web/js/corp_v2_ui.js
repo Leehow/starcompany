@@ -261,6 +261,15 @@ function fmt(v, digits = 0) {
   return n.toFixed(digits);
 }
 
+function fmtPop(v) {
+  const n = num(v, 0);
+  const a = Math.abs(n);
+  if (a >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (a >= 10_000) return `${Number((n / 10_000).toFixed(1))}万`;
+  if (a >= 1_000) return `${Number((n / 1_000).toFixed(1))}k`;
+  return String(Math.round(n));
+}
+
 function fmtBp(bp) {
   return `${(num(bp, 0) / 100).toFixed(1)}%`;
 }
@@ -936,7 +945,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                   <strong>🌍 ${escapeHtml(pl.name)}</strong>
                   <span class="v2-pill">${escapeHtml(GOV_MODE_ZH[pl.governance_mode] || pl.governance_mode || '未建制')}</span>
                 </div>
-                <div class="v2-muted" style="font-size:11px">人口 ${fmt(num(pl.population) * 10)} 人 · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
+                <div class="v2-muted" style="font-size:11px">人口 ${fmtPop(num(pl.population) * 100_000)} · 稳定度 ${fmtBp(pl.stability_bp)} · 基建 ${fmtBp(pl.infra_score_bp)}</div>
                 ${(pl.deposits || []).map((d) => {
                   const st = getResourceSpec(d.resource_id);
                   return `
@@ -1966,7 +1975,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                     <span class="v2-pill" style="border-color:${sm.accent};color:${sm.accent}">${escapeHtml(bp.block_eval?.dynamic_class_name || sm.short)} · Block ${num(bp.block_number, 1)}</span>
                   </div>
                   <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
-                    ${escapeHtml(HULL_META[bp.hull_class]?.short || bp.hull_class)}${bp.block_eval ? ` · 舰城承载 <b class="v2-good">${fmt(bp.block_eval.population_capacity_persons, 0)}人</b> · 峰值应力 ${fmtBp(bp.block_eval.structural?.max_edge_util_bp)}` : ''} · 装甲 ${fmt(num(bp.armor_milli) / 1000, 1)} · 火力 ${fmt(num(bp.firepower_milli) / 1000, 1)} · Δv ${bp.delta_v_milli}<br>
+                    ${escapeHtml(HULL_META[bp.hull_class]?.short || bp.hull_class)}${bp.block_eval ? ` · 舰城承载 <b class="v2-good">${fmtPop(bp.block_eval.population_capacity_persons)}</b> · 峰值应力 ${fmtBp(bp.block_eval.structural?.max_edge_util_bp)}` : ''} · 装甲 ${fmt(num(bp.armor_milli) / 1000, 1)} · 火力 ${fmt(num(bp.firepower_milli) / 1000, 1)} · Δv ${bp.delta_v_milli}<br>
                     抗动/热 ${fmtBp(bp.kinetic_resist_bp)}/${fmtBp(bp.thermal_resist_bp)} · 闪避 ${fmtBp(bp.evasion_bp)} · 占空 ${fmtBp(bp.sustained_duty_bp ?? 10000)}<br>
                     已建 <b>${num(bp.built_count)}</b> 艘 · ${scale === 'small' ? (bp.prototype_tested ? `量产熟练度 <b class="v2-good">${fmtBp(bp.maturity_bp)}</b>` : '<b class="v2-warn">待首舰试航</b>') : '<b class="v2-purple">一舰一型·每艘独立基因</b>'}
                   </div>

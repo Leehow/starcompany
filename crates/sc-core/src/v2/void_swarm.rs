@@ -1793,8 +1793,8 @@ mod tests {
                 min_armor_milli: 10_000,
                 min_firepower_milli: 10_000,
                 min_delta_v_milli: 2_000,
-                max_crew_nominal: 120,
-                deadline_day: d0 + 120,
+                max_crew_nominal: 2_500,
+                deadline_day: d0 + 360,
                 price_cap_per_ship: Milli::from_int(1_400),
             },
         )
@@ -1872,8 +1872,8 @@ mod tests {
                 min_armor_milli: 20_000,
                 min_firepower_milli: 20_000,
                 min_delta_v_milli: 2_000,
-                max_crew_nominal: 300,
-                deadline_day: d1 + 180,
+                max_crew_nominal: 18_000,
+                deadline_day: d1 + 2_400,
                 price_cap_per_ship: Milli::from_int(3_800),
             },
         )

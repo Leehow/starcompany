@@ -45,7 +45,8 @@ pub const REGIONAL_YARD_UPGRADE_MEDIUM_CAPEX_CR: i64 = 900;
 pub const REGIONAL_YARD_UPGRADE_CAPITAL_CAPEX_CR: i64 = 2_100;
 pub const REGIONAL_YARD_ADD_BAY_CAPEX_CR: i64 = 420;
 
-const REGIONAL_TRAINING_COST_PER_PERSON_CR: i64 = 2;
+/// Local provincial/noble troop training cost per `1,000` (`1k`) recruits (`15.0 Cr / 1k`).
+const REGIONAL_TRAINING_COST_PER_1K_MILLI: i64 = 15_000;
 const REGIONAL_TRAINING_DAYS: u32 = 60;
 const SURVIVAL_WORKFORCE_FLOOR_BP: i64 = 2_500;
 const REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI: i64 = 1_200_000; // 1,200.000 R&D work points
@@ -1617,7 +1618,7 @@ pub fn synthesize_static_regional_baseline_specs(
         for (res, &qty) in &s.material_bom {
             bom_val += mul_milli(qty, local_or_domestic_price(world, &yard.polity_id, res));
         }
-        s.estimated_cost = bom_val + Milli::from_int((s.labor_hours as i64) * 2);
+        s.estimated_cost = bom_val + Milli((s.labor_hours as i64) * 30);
         s
     } else if let Some(rfq) = min_rfq {
         super::contracts::build_npc_anchor_quote(world, &yard.polity_id, rfq).specs
@@ -1794,13 +1795,15 @@ pub fn compute_regional_yard_bid(
         (RegionalYardSpecialization::HeavyCapitalShipbuilding, YardScale::Capital) => 8_800,
         _ => 10_000,
     };
-    let eff_labor_hours = (((specs.labor_hours as u64) * 8_200 / (prof_bp.max(4_000) as u64))
+    let raw_eff_labor_hours = (((specs.labor_hours as u64) * 8_200 / (prof_bp.max(4_000) as u64))
         * (spec_cost_mult_bp as u64)
         / 10_000)
         .max(40) as u32;
+    let time_scale_bp = (world.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
+    let eff_labor_hours = ((raw_eff_labor_hours as u64) * time_scale_bp / 10_000).max(40) as u32;
     specs.labor_hours = eff_labor_hours;
 
-    let wage_cost = Milli::from_int((eff_labor_hours as i64) * 2);
+    let wage_cost = Milli((raw_eff_labor_hours as i64) * 30);
     specs.estimated_cost = bom_cost + wage_cost;
 
     let margin_bp: i64 = match req_scale {
@@ -2009,9 +2012,11 @@ pub fn evaluate_rfq_competitive_bids(
                     .map(|j| j.total_labor.saturating_sub(j.completed_labor))
                     .sum();
                 let wait_days = backlog_labor / (daily_per_berth * berths).max(1);
-                let per_ship_days = bp
-                    .specs
-                    .labor_hours
+                let time_scale_bp =
+                    (world.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
+                let scaled_labor =
+                    ((bp.specs.labor_hours as u64) * time_scale_bp / 10_000).max(40) as u32;
+                let per_ship_days = scaled_labor
                     .div_ceil(daily_per_berth.max(1))
                     .max(4)
                     + wait_days / tender.spec.quantity.max(1);
@@ -2233,7 +2238,7 @@ pub fn settle_regional_yard_contract_lot_delivery(
     let rem_budget = (net_proceeds - mat_already_paid).min(world.ledger.balance(&yard_acc));
 
     let households = AccountId::Households(polity_id.clone());
-    let wages_target = Milli::from_int((specs.labor_hours as i64) * 2);
+    let wages_target = Milli((specs.labor_hours as i64) * 30);
 
     let total_cost_from_rem = if prepaid_materials.is_some() {
         let wages = wages_target.min(rem_budget);
@@ -2775,7 +2780,7 @@ pub fn run_autonomous_planet_troop_and_crew_training(
         PlanetGovernance::AppointedGov { .. } => (
             AccountId::LocalAdmin(planet_id.to_string()),
             Milli::from_int(110),
-            650_i64, // 6.5% of planet population in local troops & naval crew reserve
+            5_i64, // 0.05% of billion-scale planet population (~55k–180k standing provincial naval/marine reserve)
         ),
         PlanetGovernance::FeudalFief { house_id, .. } => {
             if crate::v2::voyagers::has_committed_voyage_charter(world, &house_id) {
@@ -2784,7 +2789,7 @@ pub fn run_autonomous_planet_troop_and_crew_training(
             (
                 AccountId::NobleHouse(house_id),
                 Milli::from_int(150),
-                850_i64, // 8.5% of planet population in feudal retinue marines & naval crew
+                8_i64, // 0.08% of billion-scale planet population (~88k–288k feudal retinue reserve)
             )
         }
         _ => return Ok(0),
@@ -2792,7 +2797,7 @@ pub fn run_autonomous_planet_troop_and_crew_training(
 
     let fortress_bonus_bp: i64 = if pl.dev.buildings.contains(&PlanetBuildingKind::PlanetaryFortress)
     {
-        300
+        3
     } else {
         0
     };
@@ -2825,36 +2830,42 @@ pub fn run_autonomous_planet_troop_and_crew_training(
     let protected_bp = (SURVIVAL_WORKFORCE_FLOOR_BP + reserved_bp).clamp(2_500, 9_200);
     let protected_floor = ((total_persons as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
     let draftable_civ = (civilian_persons - protected_floor).max(0);
-    if draftable_civ < 20 {
+    if draftable_civ < 1_000 {
         return Ok(0);
     }
 
     let desired_reserve =
         ((total_persons as i128 * (target_reserve_bp + fortress_bonus_bp) as i128) / 10_000) as i64;
     let gap = (desired_reserve - active_reserve_and_training).max(0);
-    if gap == 0 {
+    if gap < 1_000 {
         return Ok(0);
     }
 
     let monthly_cap = ((total_persons as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
         / 10_000) as i64;
     let rem_monthly_cap = (monthly_cap - monthly_drafted).max(0);
-    if rem_monthly_cap == 0 {
+    if rem_monthly_cap < 1_000 {
         return Ok(0);
     }
 
     let spendable = (world.ledger.balance(&sponsor_acc) - min_cash_buffer).max(Milli::ZERO);
-    let affordable_persons = spendable.raw() / (REGIONAL_TRAINING_COST_PER_PERSON_CR * 1_000);
-    let to_draft = gap
+    let affordable_persons =
+        ((spendable.raw() as i128 * 1_000) / REGIONAL_TRAINING_COST_PER_1K_MILLI as i128) as i64;
+    let raw_draft = gap
         .min(draftable_civ)
         .min(rem_monthly_cap)
         .min(affordable_persons)
-        .min(260);
-    if to_draft < 10 {
+        .min(10_000);
+    // Military conscription quantized in clean `1k` (`1,000`) units.
+    let to_draft = (raw_draft / 1_000) * 1_000;
+    if to_draft < 1_000 {
         return Ok(0);
     }
 
-    let wage_cost = Milli::from_int(to_draft * REGIONAL_TRAINING_COST_PER_PERSON_CR);
+    let wage_cost = Milli(
+        (((to_draft as i128 * REGIONAL_TRAINING_COST_PER_1K_MILLI as i128) + 999) / 1_000)
+            .clamp(1_000, i64::MAX as i128) as i64,
+    );
     world.ledger.transfer(
         sponsor_acc,
         AccountId::Households(polity_id.clone()),
@@ -2946,7 +2957,7 @@ pub fn staff_local_fleet_from_planet_reserve(
             .unwrap_or(0);
 
         let need_nav = (ship.specs.crew_nominal as i64 - cur_nav).max(0);
-        let target_marines = ((ship.specs.crew_nominal as i64) / 4).max(12);
+        let target_marines = ((((ship.specs.crew_nominal as i64) / 4) + 500) / 1_000).max(1) * 1_000;
         let need_marines = (target_marines - cur_marines).max(0);
 
         let take_nav = need_nav.min(avail_reserve);
@@ -3289,7 +3300,7 @@ pub fn try_place_autonomous_local_fleet_order(
         // 3. Yard immediately procures domestic materials & pays advance dockyard wages into local circulation.
         let net_after_royalty = (price - royalty_paid).max(Milli::ZERO);
         let est_cost = specs.estimated_cost.min(net_after_royalty);
-        let wages = Milli::from_int((specs.labor_hours as i64) * 2).min(est_cost);
+        let wages = Milli((specs.labor_hours as i64) * 30).min(est_cost);
         let mat_cost = (est_cost - wages).max(Milli::ZERO);
         if mat_cost > Milli::ZERO {
             world.ledger.transfer(
@@ -3311,7 +3322,8 @@ pub fn try_place_autonomous_local_fleet_order(
         }
 
         let ship_name = format!("{ship_prefix}·{}号", current_ships + pending_jobs + 1);
-        let total_labor = specs.labor_hours.max(80);
+        let time_scale_bp = (world.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
+        let total_labor = (((specs.labor_hours as u64) * time_scale_bp) / 10_000).max(80) as u32;
         if let Some(yard) = world.contracts.regional_shipyards.yards.get_mut(&yard_id) {
             yard.active_jobs.push(RegionalBuildJob {
                 job_id: job_id.clone(),
@@ -4443,7 +4455,7 @@ mod tests {
             pol.pop_pools.insert(
                 planet_id.clone(),
                 PlanetPopPool {
-                    civilian_persons: 18_000,
+                    civilian_persons: 1_800 * PERSONS_PER_POP,
                     ..Default::default()
                 },
             );
@@ -4503,6 +4515,7 @@ mod tests {
     #[test]
     fn test_1_autonomous_governor_and_noble_troop_training_and_local_fleets_zero_person_drift() {
         let mut world = make_p4b_world("p4b_troops_and_local_fleets");
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let gov_planet =
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, false, 6, 3_200);
         let noble_planet =
@@ -4765,6 +4778,7 @@ mod tests {
     #[test]
     fn test_4_exclusivity_450_days_and_exact_400_bp_bidirectional_statutory_royalty() {
         let mut world = make_p4b_world("p4b_2a_royalty_bidirectional");
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let noble_planet =
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 7, 3_500);
         settle_regional_shipyards_month(&mut world).expect("found noble regional yard");
@@ -4832,6 +4846,7 @@ mod tests {
 
         // At Day 460 (`10 + 450`), exclusivity unlocks! Regional Yard wins an RFQ using this shared
         // Imperial Corp design and automatically pays exact `400 bp` (`4.0%`) to `AccountId::Corp`!
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         world.clock.day = 460;
         diffuse_unlocked_shared_techs(&mut world);
         let rfq_id = publish_rfq(
@@ -4952,6 +4967,7 @@ mod tests {
     #[test]
     fn test_5_emergent_tier_stratification_healthy_imperial_corp_vs_small_regional_specialist() {
         let mut world = make_p4b_world("p4b_tier_stratification");
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let gov_planet =
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, false, 5, 1_800);
         // Remove HiTechFab so gov yard starts as a lean `Small` `EscortScreen` regional yard!
@@ -5055,6 +5071,7 @@ mod tests {
     #[test]
     fn test_6_imperial_shipyard_atrophy_when_corp_stagnates_and_specialist_noble_upgrades_to_capital() {
         let mut world = make_p4b_world("p4b_imperial_atrophy");
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         // Wealthy shipbuilding-specialist Noble fief with 8 districts, AlloyFoundry + HiTechFab, and rich treasury!
         let noble_planet =
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 8, 7_500);
@@ -5101,6 +5118,7 @@ mod tests {
 
         // Now Royal Navy opens a main-fleet `Battleship` (`Capital`) RFQ; stagnant Imperial Corp
         // quotes bloated Gen-1 price (`8,800 Cr`), while the specialist Noble Capital Shipyard competes!
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let d_bship = world.clock.day;
         let bship_rfq = publish_rfq(
             &mut world,
@@ -5157,6 +5175,7 @@ mod tests {
     #[test]
     fn test_7_regional_yard_rfq_full_delivery_lifecycle_and_projection_privacy() {
         let mut world = make_p4b_world("p4b_delivery_and_projection");
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let gov_planet =
             setup_industrial_delegated_planet(&mut world, "empire_0", 0, false, 6, 2_400);
         settle_regional_shipyards_month(&mut world).expect("found gov yard");

@@ -35,7 +35,7 @@ function header(planet, planets, in3D) {
   return `<div class="pv-title"><h2 id="pv-heading">${esc(planet.name)}</h2>
     ${planet.isCapital ? '<span class="pv-badge">首都</span>' : ''}</div>
     <div class="pv-meta"><span>${esc(planet.planetClassLabel)}</span>
-      <span title="${planet.populationUnitsFormatted} · 1 POP = 10 人">人口 <b>${planet.populationFormatted}</b></span>
+      <span title="${planet.populationUnitsFormatted} · 1 POP = 10 万人">人口 <b>${planet.populationFormatted}</b></span>
       <span>${esc(planet.governanceLabel)}</span></div>
     <select data-pv-planet-select aria-label="切换本国星球">${options}</select>
     ${in3D ? '<button type="button" data-pv-reset>复位视角</button>' : ''}

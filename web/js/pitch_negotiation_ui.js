@@ -137,15 +137,28 @@ function renderActiveRefitsHtml(refits) {
   return `
     <div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(6,78,59,0.22);border:1px solid rgba(52,211,153,0.35)">
       <div class="v2-between" style="margin-bottom:6px">
-        <strong style="color:#6ee7b7;font-size:12.5px">🔧 在坞现役主力舰跨代改装队列 (${refits.length} 艘 · 1/4~1/3 造价 · 5× 极速出坞)</strong>
+        <strong style="color:#6ee7b7;font-size:12.5px">🔧 在坞扣留改装队列 (${refits.length} 艘 · 差量换件叠加定价 · 自动旧件折价回收 · 继承老船可靠性)</strong>
       </div>
       <div class="v2-col" style="gap:6px">
-        ${refits.map((r) => `
-          <div class="v2-between v2-mono" data-morph-key="pitch-refit-${escapeHtml(r.id)}" style="font-size:11.5px;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.28)">
-            <span><b>${escapeHtml(r.ship_name)}</b> (${escapeHtml(hullZh(r.hull_class))}) → 换装 <b>${escapeHtml(r.target_blueprint_name)}</b></span>
-            <span>合同 ${fmt(r.contract_price, 1)} Cr · 进度 <b style="color:#7dd3fc">${num(r.progress_pct)}%</b> (${num(r.completed_labor)}/${num(r.total_labor)} 工时)</span>
-          </div>
-        `).join('')}
+        ${refits.map((r) => {
+          const recallDays = num(r.recall_transit_days_remaining, 0);
+          const phaseTxt = recallDays > 0
+            ? `<b style="color:#fbbf24">召回返坞航行余 ${recallDays} 日</b>`
+            : `扣留施工 <b style="color:#7dd3fc">${num(r.progress_pct)}%</b> (${num(r.completed_labor)}/${num(r.total_labor)}h)`;
+          const salvage = num(r.old_parts_salvage_credit, 0);
+          const diffParts = Array.isArray(r.changed_parts_summary) && r.changed_parts_summary.length > 0
+            ? r.changed_parts_summary.slice(0, 4).join(' · ')
+            : '';
+          return `
+            <div class="v2-col v2-mono" data-morph-key="pitch-refit-${escapeHtml(r.id)}" style="gap:3px;font-size:11.5px;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.28)">
+              <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                <span><b>${escapeHtml(r.ship_name)}</b> (${escapeHtml(hullZh(r.hull_class))}) → 换装 <b>${escapeHtml(r.target_blueprint_name)}</b></span>
+                <span>净合同 ${fmt(r.contract_price, 1)} Cr${salvage > 0 ? ` (旧件抵扣 -${fmt(salvage, 1)})` : ''} · ${phaseTxt} · 继承可靠性 <b class="v2-good">${fmtBp(num(r.inherited_reliability_bp, 9200))}</b></span>
+              </div>
+              ${diffParts ? `<div class="v2-muted" style="font-size:10.5px">变更明细：${escapeHtml(diffParts)}</div>` : ''}
+            </div>
+          `;
+        }).join('')}
       </div>
     </div>
   `;

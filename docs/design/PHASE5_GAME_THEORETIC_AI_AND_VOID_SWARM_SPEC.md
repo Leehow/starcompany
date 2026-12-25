@@ -1,5 +1,7 @@
 # StarCompany Phase 5 架构定稿：七文明多层博弈 AI 体系与「深空噬星虫潮」两百年演化规范
 
+> **最新权威入口**：本文档记录 Phase 5 博弈 AI 与虫潮初始设计规范（注：§2.5 中早期 `[1 + max(0, N-2)^2]` 研发罚款表述已被统一组织专注度天花板替代，且战后虫潮 `Purged` 已加入 `PRM+` 过期战报遗忘）。最新完整系统实现与接力开发请直接阅读 [**`docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md`**](../MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)。
+
 > **设计基石与理论来源**：
 > 1. **`socialsim`《设计宪法》（`DESIGN_CONSTITUTION` §1–§7）与《22 部专著历史社会逻辑三方会诊》（`LIT_SOCIAL_LOGIC_3WAY_AUDIT`）**：严格遵守 **`vtruth` 真值认知隔离**（AI 严禁读取隐藏随机数、未拟合真实物理甜点、未侦破地下同盟或未审计贪腐真值，仅凭公开战报遥测、市场价格、外交照会与已送达审计报告决策）、**统一边际得失单尺**、**二阶制度反噬**（过度皇室垄断庇护滋生帝国船厂退化或逼出总督议会制革命）与 **`B2` §2.2 非单调稳定集条件签押联盟求解器**（`D(n) ⊆ S ⊆ E(n)`）。
 > 2. **国际关系均势与战争讨价还价博弈论**：Stephen Walt (1987) *Origins of Alliances*（**威胁均势理论 Balance-of-Threat**：综合实力份额 × 地理跳数邻近度 × 进攻扩张姿态）、Niou & Ordeshook (1986, *APSR*) 国际体系均势博弈、Robert Powell (1999) *In the Shadow of Power* 战争讨价还价模型。

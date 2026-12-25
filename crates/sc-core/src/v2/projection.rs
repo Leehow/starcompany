@@ -839,6 +839,8 @@ pub struct ViewBlueprint {
     pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
     #[serde(default)]
     pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
+    #[serde(default)]
+    pub capabilities: crate::v2::ship_blocks::ShipCapabilities,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1034,6 +1036,8 @@ pub struct ViewCorpShip {
     pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
     #[serde(default)]
     pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
+    #[serde(default)]
+    pub capabilities: crate::v2::ship_blocks::ShipCapabilities,
     // --- [phase2-space-city] ---
     #[serde(default)]
     pub space_city: Option<crate::v2::space_city::ViewShipSpaceCity>,
@@ -1398,6 +1402,12 @@ pub struct ViewModernizationRefitJob {
     pub progress_pct: u32,
     pub started_day: u64,
     pub estimated_days: u32,
+    pub shipyard_system_id: String,
+    pub recall_transit_days_remaining: u32,
+    pub inherited_reliability_bp: u32,
+    pub changed_parts_summary: Vec<String>,
+    pub old_parts_salvage_credit: Milli,
+    pub rd_amortization_cost: Milli,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1453,6 +1463,8 @@ pub struct ViewShip {
     pub block_layout: Option<crate::v2::ship_blocks::MacroBlockLayout>,
     #[serde(default)]
     pub block_eval: Option<crate::v2::ship_blocks::MacroBlockEvaluation>,
+    #[serde(default)]
+    pub capabilities: crate::v2::ship_blocks::ShipCapabilities,
     // --- [phase0-clock-ledger] ---
     #[serde(default)]
     pub cohorts: Vec<crate::v2::types::ShipOriginCohort>,
@@ -3713,6 +3725,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
+                capabilities: crate::v2::ship_blocks::blueprint_capabilities(bp),
             })
             .collect();
 
@@ -4085,6 +4098,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         .map(|(l, _)| l),
                     block_eval: crate::v2::ship_blocks::resolve_ship_macro_state(world, &s.id)
                         .map(|(_, e)| e),
+                    capabilities: crate::v2::ship_blocks::resolve_ship_capabilities(world, s),
                     // --- [phase2-space-city] ---
                     space_city: crate::v2::space_city::project_ship_space_city_for_seat(
                         world, seat, &s.id,
@@ -4752,6 +4766,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     as u32,
                 started_day: r.started_day,
                 estimated_days: r.estimated_days,
+                shipyard_system_id: r.shipyard_system_id.clone(),
+                recall_transit_days_remaining: r.recall_transit_days_remaining,
+                inherited_reliability_bp: r.inherited_reliability_bp,
+                changed_parts_summary: r.quote_breakdown.changed_parts_summary.clone(),
+                old_parts_salvage_credit: r.quote_breakdown.old_parts_salvage_credit,
+                rd_amortization_cost: r.quote_breakdown.rd_amortization_cost,
             })
             .collect();
 
@@ -4926,6 +4946,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
+                capabilities: crate::v2::ship_blocks::resolve_ship_capabilities(world, s),
                 // --- [phase0-clock-ledger] ---
                 cohorts: world
                     .assets

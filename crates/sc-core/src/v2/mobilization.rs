@@ -247,10 +247,14 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
 // Divisible freight slots. Quantity is committed until the round trip ends.
 // Private company vessels remain dedicated to explicit warehouse convoys.
 pub fn capacity(w: &WorldV2, id: &str) -> Milli {
-    // --- [p3-blindbox-century] Filter HullClass::Freighter first before owner string matching ---
+    // Module-driven freight capacity: any unattached cargo-capable vessel (`can_haul` + `cargo_cap_milli > 0`)
+    // — including a big-belly warship refitted with `BulkCargoRacks` — adds real freight capacity!
     let mut extra_cap: i64 = 0;
     for s in w.assets.ships.values() {
-        if s.specs.hull_class != HullClass::Freighter || s.fleet_id.is_some() || s.hp_milli <= 0 {
+        if s.fleet_id.is_some()
+            || s.hp_milli <= 0
+            || !super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
+        {
             continue;
         }
         let owned = match &s.owner {

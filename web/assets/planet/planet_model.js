@@ -154,13 +154,15 @@ export function fmtMoney(x) {
 }
 
 /**
- * Format population in persons identically to `lord_ui.js` (`fmt(num(p.population) * 10)`):
- * 1 POP = 10 persons; >= 1e6 -> `X.XXM`, >= 1e4 -> `X.Xk`, else integer string.
+ * Format population in persons identically to `lord_ui.js` (`1 POP = 100,000 = 10万` residents):
+ * >= 1亿 -> `X.XX亿`, >= 1万 -> `X.X万`, >= 1k -> `Xk`, else integer string.
  */
 export function fmtPopPersons(popUnits) {
-  const persons = num(popUnits, 0) * 10;
-  if (Math.abs(persons) >= 1_000_000) return `${(persons / 1_000_000).toFixed(2)}M`;
-  if (Math.abs(persons) >= 10_000) return `${(persons / 1_000).toFixed(1)}k`;
+  const persons = num(popUnits, 0) * 100_000;
+  const a = Math.abs(persons);
+  if (a >= 100_000_000) return `${(persons / 100_000_000).toFixed(2)}亿`;
+  if (a >= 10_000) return `${Number((persons / 10_000).toFixed(1))}万`;
+  if (a >= 1_000) return `${Number((persons / 1_000).toFixed(1))}k`;
   return persons.toFixed(0);
 }
 
@@ -536,7 +538,7 @@ export function extractPlanetContext(view) {
         stage: stageInfo,
         rawStage: p.stage,
         population: popUnits,
-        populationPersons: popUnits * 10,
+        populationPersons: popUnits * 100_000,
         populationFormatted: fmtPopPersons(popUnits),
         populationUnitsFormatted: fmtPopUnits(popUnits),
         stability_bp: num(p.stability_bp, 0),

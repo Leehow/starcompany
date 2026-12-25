@@ -549,11 +549,13 @@ pub(super) fn advance_support(w: &mut WorldV2) {
                 )
                 && pl.population > 0
         }) {
+            let labor_units_per_pop =
+                (crate::v2::types::PERSONS_PER_POP / crate::v2::types::LABOR_PERSONS_PER_UNIT).max(1);
             let weight = i128::from(pl.population.max(0))
                 + pl.dev
                     .firms
                     .values()
-                    .map(|f| i128::from(f.labor_employed.max(0)) / i128::from(PERSONS_PER_POP))
+                    .map(|f| i128::from(f.labor_employed.max(0)) / i128::from(labor_units_per_pop))
                     .sum::<i128>();
             total += weight;
             if danger.contains(&pl.system_id) {
@@ -705,6 +707,9 @@ fn compute_planet_burden(
         .get(&p.id)
         .map_or(0, |pool| pool.monthly_drafted_persons);
     let pop_persons = (p.population * PERSONS_PER_POP).max(1);
+    // Military-age mobilization pool (`1%` of total planetary residents, e.g. 3.5M on a 3.5亿 world),
+    // keeping draft & combat casualty fatigue calibrated to `1k`-unit interstellar fleets!
+    let military_pool_base = (pop_persons / 100).max(1);
 
     let real_pp = compute_real_pp(w, id, p, payroll_tax_bp);
     let pp_loss_bp = if baseline_real_pp > 0 {
@@ -715,11 +720,16 @@ fn compute_planet_burden(
     };
     let pp_burden = ((pp_loss_bp as i128 * w.rules_cfg.policy_fatigue_pp_weight_bp as i128)
         / 10_000) as i64;
-    let draft_burden = drafted.saturating_mul(10_000) / pop_persons;
-    let casualty_burden = ((monthly_casualties.max(0) as i128
-        * w.rules_cfg.policy_fatigue_casualty_weight_bp as i128)
-        / pop_persons as i128)
-        .clamp(0, 4_000) as i64;
+    let draft_burden = drafted.saturating_mul(10_000) / military_pool_base;
+    let casualty_burden = if monthly_casualties > 0 {
+        (((monthly_casualties as i128 * w.rules_cfg.policy_fatigue_casualty_weight_bp as i128)
+            + military_pool_base as i128
+            - 1)
+            / military_pool_base as i128)
+            .clamp(1, 4_000) as i64
+    } else {
+        0
+    };
     let lack = p.dev.economy.shortage_tags.len().min(3) as i64;
     let mobilized = is_mobilized_posture(mode, payroll_tax_bp);
     let shortage_burden = if war || local || mobilized {
@@ -1418,15 +1428,15 @@ mod tests {
         let pid = w.polities[&a].capital_planet_id.clone();
         super::super::military::set_diplomacy(&mut w, &a, &b, "declare_war").unwrap();
         let base_sup = support_bp(&w, &a);
-        record_casualties(&mut w, &a, &pid, 1_200);
+        record_casualties(&mut w, &a, &pid, 120_000);
         w.clock.day += 1;
         advance_support(&mut w);
         let after_sup = support_bp(&w, &a);
         assert!(after_sup < base_sup, "casualties must drag war support down: {base_sup} -> {after_sup}");
         settle(&mut w).unwrap();
         let p = &report(&w, &a).state.planets[&pid];
-        assert_eq!(p.last_monthly_casualties, 1_200);
-        assert_eq!(p.cumulative_casualties, 1_200);
+        assert_eq!(p.last_monthly_casualties, 120_000);
+        assert_eq!(p.cumulative_casualties, 120_000);
         assert!(p.fatigue_bp > 0, "casualties must add planet fatigue");
         assert!(p.top_drivers.iter().any(|(k, _)| k.contains("伤亡")));
     }

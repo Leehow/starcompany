@@ -1,51 +1,62 @@
 # StarCompany · 星海皇权 × 轨道垄断巨企
 
-基于 **纯整数确定性多核 Rust 内核（`rayon`）+ Lua 5.4 热重载规则脚本 + SQLite 实时持久化 + 零构建原生 HTML/CSS/JS（支持 Web 与 Tauri 2 桌面端）+ 无头 CLI（`sc-cli`）** 构建的双人非对称星际大战略 × 硬核造船工业模拟引擎。
+基于 **纯整数确定性多核 Rust 内核（`rayon`）+ Lua 5.4 热重载规则脚本 + SQLite WAL 实时持久化 + 零构建原生 HTML/CSS/JS（支持 Web 与 Tauri 2 桌面端）+ 同源无头 CLI（`sc-cli`）** 构建的 **慢节奏非对称双人星际大战略 × 硬核造船工业与宏观经济模拟引擎**。
 
-> **核心特色**：同一片确定性生成的螺旋星海，两套完全不同的沉浸式核心玩法——**太空领主**执掌疆域拓荒、行星国内产业、封臣/总督/议会政治与星海战争，**国家垄断公司**深耕统一六大领域专注度研发（客观 `FoM` 达标定代）、毛坯×内装解耦积木造船、62% 快速原型海试与 Duane 可靠性爬坡、7 大组件车间零囤货 JIT 排产，以及全生命周期双层在役 SLA 维保。支持 7 文明 × 7 巨企多层博弈 AI、深空噬星虫潮、双人实时 WebSocket 联机，以及无头 `sc-cli` 与浏览器零刷新实时协同操控。
+> **核心特色**：同一片确定性生成的螺旋星海（标准 7 文明 × 7 大特许造船巨企 × 100 星系），两套完全不同但深度咬合的玩法——**太空领主**执掌疆域拓荒、行星国内产业、直辖/总督/世袭封臣/议会宪政、远洋行商皇状与星海均势战争；**特许造船巨企**深耕统一六大领域专注度研发（无硬编码科技树与数量罚款，按客观工程指标 `FoM` 达标定代）、毛坯×内装解耦积木造船、快造原型机与 Duane 可靠性爬坡、7 大组件车间零囤货 JIT 排产、以及全生命周期双层在役 SLA 维保。支持双人实时 WebSocket 联机、单人配多文明博弈 AI，以及无头 `sc-cli` 与打开的浏览器零刷新实时协同操控。
 >
-> **新开发者 / AI Agent 接力必读总纲**：[`docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md`](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)（完整覆盖项目定位、设计理念、实现架构、全模块地图、四步同构演进 SOP 与百年压测门禁）。
+> **新开发者 / AI Agent 接力必读总纲**：[**`docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md`**](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)（完整覆盖项目定位、核心设计理念、纯整数/SFC 架构红线、精确日跳/月结时序、全代码库模块地图、四步同构演进 SOP、百年压测门禁与历史踩坑黑名单）。
 
 ---
 
-## 一、V2.3 双人非对称模式核心玩法
+## 一、慢节奏三时钟、亿级星球人口与网格仓驱动载员（核心设定）
 
-### 1. 太空领主（Space Lord · 政治、国内产业与星海战争）
-- **螺旋星海勘探与战争迷雾**：单星开局、深空探测器勘探、星系宣称、行星殖民建城与有界 Voronoi 疆域渲染。
-- **硬核国内闭环企业经济与地方保护**：
-  - 每颗运营星球孕育 **8 大行业独立行星企业**（矿业、电网、农产、采气、重工冶金、精密高科、轻工民生、奢华精品），基于真实产能、成本与库存自由竞争出清，所有交易通过 `DomesticCorpPool` / `DomesticFirm` 账本闭环核算（严格守恒 `I1–I4`）。
-  - 领主可分行业调整税率与城市消费税、定向资助国内企业或国家垄断公司、修筑行星公共基建与**帝国星际奇观**，并制定单星地方保护政策（输入壁垒、本地配额、6 个月反恶意收购保护令）。
-- **外交星际互开市场条约门 & 共享实时物价行情板**：
-  - 开局默认纯国内产业闭环，仅在星图初接触其他文明并签署「互开市场条约（`open_market`）」后，才开启双边跨文明贸易与含税比价矩阵；领主与公司共享 10 种全产业链物资实时行情看板（环比涨跌、12 月走势折线、供需平衡与最低厂价）。
-- **世袭分封与流官治国**：直辖领地限额约束下的世袭贵族分封（动态忠诚度与领地再投资）与流官总督任免、滞后 1 月财务审计与反腐查抄。
-- **兵员守恒与军购博弈**：人口兵员严格守恒征募/复员，72 小时公开军购招标（RFQ）与多批次托管付款，双边协商《帝国特许宪章》（税率、利润分成、查账审计权、贵族军售许可）。
+StarCompany 采用慢节奏长周期大战略工业模拟（基准时钟 `1× = 1 秒 1 天`，`30` 天/月，`360` 天/年，支持多档倍速与 12 类关键帧自动降速）。**科技迭代显著快于巨舰建造**，因此造船厂生产线永不停歇，各国倾向于在现役主力舰上持续换代改装而非盲目新建。
 
-### 2. 国家垄断公司 V2.3（Chartered MegaCorp · 科研、产线与硬核造船）
-- **第一性原理科研（告别走格子科技树）**：
-  - 按月投入**基础科学**与**材料科学**经费，拟合 4 大宇宙物理定律与 4 大材料本构曲线（含真实置信误差带，隐藏宇宙真值严格零泄密）。
-  - 针对 **7 大类 30 种工程子构型**立项部件原型机，JIT 订购试件上高能试车台点火实测，依据台架诊断残差迭代调谐（Rev.N）直至定型（Certified），定型后冻结版本快照并可申请**开放授权（收版税）**或**独占保密**技术专利。
-- **弱化采购 · 严格零囤货实时核价下单（JIT）**：
-  - 全面禁止手动买料囤货（`MarketTrade(buy)` 与旧版仓库囤料队列已被内核硬拒绝，仅保留清仓变现自采矿功能）。
-  - 造船、试车、工装改造与战损大修均在确认瞬间由 Rust 权威端点 `POST /api/v2/order.quote`（CLI 对应 `sc-cli order-quote`）按当前实时市场价、特许矿自采抵扣、共享递减补贴池与不可绕过的硬进口禁运逐项核价并生成 `quote_hash`；提交 `StartShipBuild` 时校验 `expected_quote_hash` 锁价防漂移，取消自建订单仅按 45% 已付材料残值折现，绝不退料囤货。
-- **7 大专属组件车间 × 3 级按体量区分最终总装厂（附 10 张专属实景美术）**：
-  - **7 大组件车间** 1:1 对应 7 类部件（推进引擎 / 能源反应堆 / 船壳装甲 / 功能舱室 / 飞控航电 / 热控散热 / 重型武备），均具真实有限日产能与 FIFO 按单排队队列，可在三种产线模式间权衡切换：
-    - `DedicatedFlowLine`（专精流水线）：锁定本类已定型 SKU（上限 `Lv×2`），享受 0% 附加费、-30% 组件工时与 -10% 材料消耗，换线需 `120` 信用 + `15` 日换模期——最适合小船标准化量产。
-    - `FlexibleJobShop`（柔性定制工坊）：零换模承接本类任意定型部件（+8% 装夹、-10% 工时）——最适合中/巨型主力舰一舰一型迭代。
-    - `OemOutsource`（外部 OEM 协作）：大幅压缩车间固定运维、标准件直采绕开车间排队（+26% 溢价），自研独门件仍保持手工小批。
-  - **3 级最终总装厂**按船体尺度隔离泊位与工期：
-    - **小型滑道**（护卫舰/采矿船/货船，8–15 日/艘）：享有最高 -25% 同型量产学习曲线。
-    - **中型干船坞**（驱逐舰/巡洋舰/殖民船，42–95 日/艘）与 **巨构总装坞**（战列舰，165–195 日/艘）：0% 整舰量产折扣，下龙骨即冻结不可变单舰基因 `ShipOriginV2`（序列号、部件版本快照、建造周期），支持自定义舰名与 `CloneBlueprintBlock` 一键派生 `Block II/III` 谱系。
-- **无唯一最优解的 7 角色正交对抗**：
-  - 槽位级硬物理总装（强制 `hull_shell` 船壳、发电/功耗、散热/产热、湿重/承重平衡），覆盖 7 大任务角色（均衡、隐身吸热爆发突袭、脉冲激光猎手、镜面近防护航、陶钢重甲损管、饱和导弹齐射、自动减员远征）与纯整数战斗克制矩阵。
-- **上游矿权、国内企业股权并购与政商博弈**：竞拍外环矿权、组建自营货/采/殖商船队、参股或控股国内独立行业企业享月度分红与 40% 优先直供、应对总督回扣、游说贵族与发行企业扩产债。
+- **亿级星球人口 × `k` 级军事单位**：`1 POP = 10万` 居民（`PERSONS_PER_POP = 100_000`），新殖民星约 **`8,000万`**、开局主星 **`3.5亿～4.5亿`**、高度开发巨城可达 **`12亿`**；军队征召与舰员班底统一以 **`1k`（千人）** 为最小粒度（`MILITARY_PERSON_QUANTUM = 1_000`），UI 与 `sc-cli` 统一以 `k / 万 / 亿` 渲染。
+- **网格仓驱动载员 · 无硬编码职业船种 · 锁骨架换内舱**：不硬编码“某级船固定装多少人或固定当运输船/战舰/探索船”。整船人数由你拼装的每个网格仓（小格 / 中格 / 大格 / 泰坦巨格）加总而成，所有作战/跳帮/货运/采矿/殖民/勘探职能（`ShipCapabilities`）完全由内部模块决定；**船壳毛坯骨架（`HullShell`）在船坞下水后永久锁定不可变，但内部装修（`FitOut`）停泊即可重装**——同一艘“大肚子”巨舱战舰可随时切换跳帮母舰或重型运输船，亦可直接转售给贵族保留原骨架原地改作行商旗舰立即启航：
+
+| 船体底盘尺度 | 积木网格 | 基准新建工期（`v2_rules.lua` 默认 `1.0×`） | 单格容量（居住 / 兵营 / 执勤） | 典型整舰体量与经济特性 |
+|---|---|---:|---|---|
+| **小型船壳 (`Small`)** | `2×3`（6 格） | **数月 ~ 半年**（`~3–7` 月；学习曲线最高 `-25%`） | `1k / 1k / 0.5k` 每格 | 约 `1k–3k` 人；装炮护航、装货架货运、装精炼采矿、装超算勘探 |
+| **中型船壳 (`Medium`)** | `3×3`（9 格） | **数年**（`3–6` 年，如驱逐 `3` 年、巡洋/中商 `4.5–6` 年） | `12k / 2k / 2k` 每格 | 约 **数万人**（`1万–4.8万`）；0% 整舰折扣，支持分阶段托管 |
+| **大型主力 (`Capital`)** | `4×3`（12 格） | **十几年**（`14–19` 年） | `10万 / 2万 / 5k` 每格 | 约 **十几万 ~ 五十万人**；极难打爆，回坞大改仅需 `~1.4–1.8` 年 |
+| **超巨型泰坦 (`Titan`)** | `5×3+深核`（16 格） | **上百年**（`110–165` 年，分 6 巨型舱段串行合拢） | `80万 / 15万 / 2万` 每格 | 约 **数百万人口移动都会**（`160万–500万+`）；仅靠跳帮夺舰或断港困死终结 |
 
 ---
 
-## 二、统一权威接口与无头 CLI（`sc-cli`）
+## 二、双席位非对称核心玩法
 
-Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCommand`、`SeatView`、`RoomActor` 与持久化总线：你在 `sc-cli` 中执行的每条命令、推进天数、产线切换或核价下单都会实时通过 WebSocket 同步到已打开的浏览器界面，无需刷新。
+### 1. 太空领主（Space Lord · 疆域、产业、宪政与均势战争）
+- **螺旋星海与 8 行业国内闭环企业经济**：每颗运营星球孕育 **8 大行业独立行星企业**（矿业、电网、农产、采气、重工冶金、精密高科、轻工民生、奢华精品），基于真实产能与库存纯整数注水出清，严格遵守存量-流量守恒（`SFC I1–I4`，创世后 `External` 净流恒为 `0 mCr`）。签署「互开市场条约（`TradePact`）」后才开启跨国含税贸易与共享 10 种物资实时行情。
+- **直辖距离衰减 × 世袭贵族 × 流官总督 × 远洋行商世家**：
+  - 离首都越远的中央直辖星面临剧烈行政效率衰减与跨跳运费审批延迟；
+  - 委派流官总督（发展速度随收入留存缩放，滞后审计反腐）或分封世袭贵族（变产缴皇状特许金殖民深耕、家族代际传承），或批准富裕贵族**变卖首都家产、缴纳一次性皇状特许金，定制大型武装巨轮举家出海成为「特许远洋行商世家」**（100% 自负盈亏，跨航次抵亏净利贡税）；
+  - 地方留存充裕时可演化出**行星地方船厂**（静态底盘锚定 + T3 硬封顶，杜绝指数复利），过度压榨、关停地方船厂或驳回低支持度停战请愿可能引爆四支柱地下同盟起义、裂土独立甚至 **`1A` 议会共和宪政革命**（附议会法案提交与党鞭拉票）。
+- **七文明博弈 AI 与「深空噬星虫潮」**：AI 严格遵守 `vtruth` 真值认知隔离，基于威胁均势（`Balance-of-Threat`）、`socialsim B2` 反霸同盟、Olson 坐寇边际财政压榨与 Stackelberg 分而治之自然涌现多极攻伐、反霸遏制与危机全人类联防，共同对抗中期破界的**深空噬星虫潮**。
 
-常用 `sc-cli` 指令：
+### 2. 特许造船巨企（Chartered MegaCorp · 统一研发、积木造船与全寿命售后）
+- **统一六大领域研发 × 组织专注度天花板 × 客观指标达标定代**：
+  - 彻底告别走格子科技树与人为数量罚款（`org_multiplier = 1×`）。由**组织专注度份额 $s_i = B_i/\sum B_j$ + 边际投资 $\sqrt{B_i}$ + 试车/在役舰队/参股部件商民单/专利实证飞轮 $V_i$** 决定物理上限——6 线平摊全能大厂自然平台化在 `Gen.3`，高专注专精厂可冲至 `Gen.5–Gen.6`；
+  - 异构工程流派（如高比冲远航火炬 vs 高推重比磁箍缩；脉冲热能光束 vs 脊柱穿甲磁轨）按客观工程品质因数（`FoM`）跨线即定代，并将**真实定型/授权 SKU** 直接装入积木船与 7 大车间 `part_bom`；
+  - 与 **10 家上游独立部件商**共生竞合（`15%–45%` 少数股权分红与民船飞轮反哺 vs 吞并减速与反垄断税）并在星际专利交易所买卖授权。
+- **「毛坯空间 × 后期内装」解耦积木造船、跨尺度物理质变与重甲跳弹**：
+  - 废除死板船种模板，用 5 种毛坯舱（通高巨舱、多分隔蜂窝承重舱、重装甲核心井、外舷开口平台、尾部喷管井）与 10+ 种可随时进港重装的内部用途（货架、商业街、居住城、陆战队兵营、随舰军火/部件车间、超算火控、突击登陆艇机库等）自由搭积木；
+  - **船越大越破除物理约束，性价比与船厂利润双升**：平方-立方容积经济（大船单位容积壳体料耗 `-18% ~ -48%`、货舱立方容积 `+35% ~ +160%`）、劳森聚变磁约束（发电密度 `+35% ~ +140%`、废热 `-12% ~ -36%`）、百米/公里级长喷管与导轨炮破甲跃迁，并在海战中触发**重甲物理跳弹阈值（`armor > pen × 3`）**杜绝小船海刮痧巨舰；质变盈余由买卖双方共享，领主每信用点获得的战力/运力性价比与船企每船台日净利润均随尺度单调攀升；
+  - 后台纯整数 `StructuralGraph` 校验自引力/推力弯矩剪切应力、真空推重比、冷热邻接与 3 组微缩场景客户估价，前台零算术题提供一键破局建议；
+  - 尺度不变预测遗憾匹配（`PRM+`）驱动 5 大循环克制积木学说（脊柱穿甲风筝 / 蜂窝近防堡垒 / 跳帮夺舰母舰 / 抗虫热能清场 / 远洋工业方舟），虫群肃清（`Purged`）后即时遗忘过期危机记忆切回人类对抗。
+- **快造原型机（`62%` 工时）× 差量换件改装（零硬编码）× 老船可靠性沉淀与进坞扣船调度**：
+  - 主动向各国领主推销理论蓝图，批出 `62%` 工时原型舰，靠台架试车、海试校准、实战应力与在役件月沿 Duane 曲线提升可靠性、压低维保费率与实战故障率；
+  - **零硬编码差量换件改装**：不再写死“改装固定 30% 造价 / 1/10 工期”，而是逐项比对旧舰装舰部件与改型蓝图差异，按**新换件实时料费 + 拆装船坞时间运营成本 + 改造工装 + 科研摊销 + 利润 − 旧部件自动折价回收抵扣**叠加定价；未改动部件原地保留其服役月数与高可靠性，老船经年维保磨合出的可靠性天然高于新造舰；
+  - **真实进坞扣船与星区空间轮换平衡**：改装会真实将舰船从作战编队抽离、按星系跳数返航并在船坞扣留施工，领主 AI 会根据星区覆盖率与战备红线限制同时进坞比例，动态平衡“少造新船多升级”与“保证多星区防卫数量”；
+  - **双层在役维保闭环（100% SFC 守恒）**：买方势力按月向承建巨企支付整舰 SLA 维保费（形成巨企经常性现金流并天然限制领主舰队保有上限）；巨企按船上每一件在役零件向外部部件商或驻场班组支付零件维护费，**零件一旦在 5 大部位海战中被击毁（`Destroyed`）或进坞大修/改装换新退役（`Scrapped`）立即停费**；
+  - **零囤货 JIT 锁价 + 7 大车间 × 3 级船坞 + `RollingMilestone` 分期托管**：禁止买料囤货，所有订单经 `/api/v2/order.quote` 生成 `quote_hash` 实盘锁价；中/大型及泰坦订单支持多阶段滚动托管与断供 90 日轨道封存锚地（`LayupMooring`）。
+
+---
+
+## 三、统一权威接口与无头 CLI（`sc-cli`）
+
+Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCommand`、`SeatView`、`RoomActor` 与 SQLite 持久化总线：在 `sc-cli` 中执行的每条命令、推进天数、产线切换或核价下单都会实时通过 WebSocket 同步到已打开的浏览器界面，无需刷新。
+
 ```bash
 # 查看所有合法指令、字段与 JSON 示例（单一权威 Schema）
 ./target/release/sc-cli schema --seat corp
@@ -53,58 +64,48 @@ Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCo
 # 创建房间并直接以公司席位进入（领主由 AI 托管）
 ./target/release/sc-cli room create --role corp --lord-ai --name "工业实测局"
 
-# 查看七大组件车间、三级总装厂与蓝图状态
+# 查看七大组件车间、三级总装厂、统一研发与售后 SLA 状态
 ./target/release/sc-cli state --section workshops
 
-# 实时物价核价（返回逐项物料/车间排队与 quote_hash）
+# 实时物价核价（返回逐项物料/车间排队、真实工期与 quote_hash）
 ./target/release/sc-cli order-quote --blueprint bp_corvette_mk1
 
-# 配置推进车间为专精流水线并锁定指定部件 SKU
-./target/release/sc-cli cmd configure_production_line \
-  workshop_id=propulsion_shop line_mode=dedicated_flow_line \
-  specialized_process=proc_standard 'assigned_component_ids=["comp_gen0_thruster"]'
-
-# 协同附着到已打开的浏览器房间（不踢掉网页玩家）或只读观测
+# 协同附着到已打开的浏览器房间（loopback copilot，不踢掉网页玩家）或只读观测
 ./target/release/sc-cli room attach <room_id> --role corp
 ./target/release/sc-cli watch
 ```
 
 ---
 
-## 三、架构与工程不变量
+## 四、架构与工程不变量
 
-- **纯整数确定性内核**：`crates/sc-core` 全程使用定点数 `Milli(i64)` / `i128` / 基点 `bp` 与有序 `BTreeMap` / `BTreeSet`（零 `f64`、零 `HashMap`），`world.ledger.verify_invariants()` 保障账本严格守恒（`I1–I4`）。
-- **零前端玩法逻辑**：所有物理验算（`/api/v2/component.preview`、`/api/v2/blueprint.preview`）、实时 JIT 核价（`/api/v2/order.quote`）、经济出清、星图 Voronoi 几何与新手教学判定 100% 由 Rust 计算，前端仅做无闪烁 `morphHtml` 视图渲染。
-- **Rust 高频日跳 + Lua 5.4 月结热重载**：每日 tick 零 Lua 跨界；经济/AI 权重与月度叙事事件保留在 `scripts/rules/*.lua` 与 `scripts/events/*.lua`，支持运行期原子热重载。
-- **保留 Classic 单人兼容模式**：原有单人四层工业链、世界包解耦与 10 年无头压测底座完整保留，可在网页大厅一键切换。
+- **纯整数确定性多核内核**：`crates/sc-core/src/v2/` 全程采用 `Milli(i64)` / `i128` / `bp` 与有序 `BTreeMap` / `BTreeSet`（0 `HashMap`、仿真运算 0 浮点），`rayon` 只读并行求值 + 排序提交，`world.ledger.verify_invariants()` 与 `OriginCohort` 确保资金和自然人 100% 守恒。
+- **零前端玩法数学**：所有物理验算、JIT 核价、经济出清、星图 Voronoi 几何与新手教学判定 100% 由 Rust 计算，前端 21 个 V2 模块仅做无闪烁 `morphHtml` 渲染。
+- **Rust 高频 0-Lua 日跳 + Lua 5.4 热重载规则**：每日 tick 零 Lua 跨界；经济、治理、研发定代线、造船工期倍率（`ship_build_time_scale_bp`）与 AI 权重外置在 `scripts/rules/v2_rules.lua` 与 `scripts/ai/v2_ai.lua`，支持运行期热重载。
+- **保留 Classic 单人兼容模式**：原有单人四层工业链、世界包解耦与 10 年无头压测底座完整保留。
 
-### 设计文档索引
+### 设计与接力文档索引
 - **总架构设计、核心理念与 Agent 接力开发指南（首选必读）**：[docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)
 - 工程与 Agent 协作契约：[AGENTS.md](AGENTS.md)
-- 造船公司与太空移动舰城总设计定稿：[docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md](docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md)
-- Phase 5 七文明多层博弈 AI 与深空噬星虫潮规范：[docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md](docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md)
-- 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT × 抗唯一最优解）终稿设计：[docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md](docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md)
-- 领主侧硬核国内企业经济与星际互开市场终稿设计：[docs/design/hardcore-firm-economy/tri-party/06_final_design.md](docs/design/hardcore-firm-economy/tri-party/06_final_design.md)
-- Classic 单人飞船公司系统设计归档：[docs/SHIP_COMPANY_DESIGN.md](docs/SHIP_COMPANY_DESIGN.md)
+- 造船公司与太空移动舰城总设计定稿（历史归档）：[docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md](docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md)
+- Phase 5 七文明多层博弈 AI 与深空噬星虫潮规范（历史归档）：[docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md](docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md)
+- 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT）历史归档：[docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md](docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md)
+- 领主侧硬核国内企业经济与互开市场历史归档：[docs/design/hardcore-firm-economy/tri-party/06_final_design.md](docs/design/hardcore-firm-economy/tri-party/06_final_design.md)
 
 ---
 
-## 四、快速运行与验证
+## 五、快速运行与验证
 
-### 1. 运行全工作区测试（含 120 月稳态、24 月零作弊闭环与 SFC 账本守恒）
 ```bash
-cargo test --workspace
-```
+# 1. 运行全工作区测试（推荐使用共享 target 增量构建）
+CARGO_TARGET_DIR="$(pwd)/target" cargo test --release --workspace
 
-### 2. 编译并启动网页端服务器与无头 CLI
-```bash
-cargo build --release -p sc-server -p sc-cli
+# 2. 编译并启动网页端服务器与无头 CLI
+CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-server -p sc-cli
 ./target/release/sc-server --port 8765
 # 浏览器打开 http://127.0.0.1:8765/
-```
 
-### 3. 启动 Tauri 2 桌面端（需本机安装 Tauri 2 系统依赖与 `tauri-cli`）
-```bash
-cd src-tauri
-cargo tauri dev
+# 3. 运行 100 年（36,000 天）七文明 × 七巨企 + 深空噬星虫潮全自动基准压测
+CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_century_7civ_swarm_bench
+./target/release/examples/two_century_7civ_swarm_bench 100 45
 ```

@@ -996,14 +996,24 @@ mod tests {
         let mut w = make_cohort_world();
         verify_all_ship_cohorts_conserved(&w).unwrap();
 
-        // Simulate loading a legacy save that had `crew_assigned > 0` and `assigned_ship_persons > 0`
-        // across starter fleets, but empty `assets.ship_cohorts`.
+        // Simulate loading a legacy save where starter Polity warships had `crew_assigned > 0`
+        // and `assigned_ship_persons > 0` across starter fleets, but empty `assets.ship_cohorts`
+        // (preserving Phase-2 Nomad Guild multi-role civilian/marine cohorts).
         let before_pools: BTreeMap<String, (i64, i64)> = w.polities[&w.player_polity_id]
             .pop_pools
             .iter()
             .map(|(pid, p)| (pid.clone(), (p.assigned_ship_persons, p.total_persons())))
             .collect();
-        w.assets.ship_cohorts.clear();
+        let polity_ship_ids: Vec<String> = w
+            .assets
+            .ships
+            .values()
+            .filter(|s| matches!(s.owner, OwnerId::Polity(_)))
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in polity_ship_ids {
+            w.assets.ship_cohorts.remove(&sid);
+        }
         assert!(verify_all_ship_cohorts_conserved(&w).is_err());
 
         reconcile_or_migrate_ship_cohorts(&mut w);
@@ -1264,7 +1274,7 @@ mod tests {
         // and then topped up to `90` via `military::assign_ship_crew`.
         let specs =
             compute_frozen_blueprint_specs(HullClass::Destroyer, 1, 1, 1, 0, "proc_standard");
-        assert_eq!(specs.crew_nominal, 90);
+        assert_eq!(specs.crew_nominal, 8_000);
         w.assets
             .register_ship(ShipInstance {
                 id: "shp_729".into(),
@@ -1274,7 +1284,7 @@ mod tests {
                 hp_milli: specs.max_hp_milli,
                 remaining_dv_milli: specs.delta_v_milli,
                 specs,
-                crew_assigned: 55,
+                crew_assigned: 5_000,
                 training_bp: 10_000,
                 fuel_ratio_bp: 10_000,
                 supply_ratio_bp: 10_000,
@@ -1293,12 +1303,12 @@ mod tests {
         normalize_ship_cohorts_on_owner_change(&mut w, "shp_729", &pol_owner);
         assert_eq!(w.assets.ships["shp_729"].crew_assigned, 0);
 
-        crate::v2::military::assign_ship_crew(&mut w, &emp0, "shp_729", 90).unwrap();
-        assert_eq!(w.assets.ships["shp_729"].crew_assigned, 90);
+        crate::v2::military::assign_ship_crew(&mut w, &emp0, "shp_729", 8_000).unwrap();
+        assert_eq!(w.assets.ships["shp_729"].crew_assigned, 8_000);
         assert_eq!(
             naval_crew_persons(&w.assets.ship_cohorts["shp_729"]),
-            90,
-            "NavalCrew cohort total must match crew_assigned 1-for-1 (90 == 90)"
+            8_000,
+            "NavalCrew cohort total must match crew_assigned 1-for-1 (8000 == 8000)"
         );
         verify_all_ship_cohorts_conserved(&w).unwrap();
     }

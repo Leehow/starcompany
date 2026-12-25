@@ -11,10 +11,10 @@
 import { MATERIAL_META, PROCESS_META, resLabel } from './corp_art.js';
 
 const CHASSIS_TABS = [
-  { id: 'small', short: '小型船壳 (6格)', sub: '2×3 · 滑道快产', sections: '1 整段' },
-  { id: 'medium', short: '中型船壳 (9格)', sub: '3×3 · 轨道干坞', sections: '2 分段' },
-  { id: 'capital', short: '大型船壳 (12格)', sub: '4×3 · 15万-50万人', sections: '4 分段' },
-  { id: 'titan', short: '泰坦舰城 (16格)', sub: '5×3+深核 · 150万-500万+人', sections: '6 巨型分段' },
+  { id: 'small', short: '小型船壳 (6格)', sub: '2×3 · 小格 1k居/1k兵/0.5k执勤 · 数月', sections: '1 整段' },
+  { id: 'medium', short: '中型船壳 (9格)', sub: '3×3 · 中格 12k居/2k兵/2k执勤 · 数年', sections: '2 分段' },
+  { id: 'capital', short: '大型船壳 (12格)', sub: '4×3 · 大格 10万居/2万兵/5k执勤 · 十几年', sections: '4 分段' },
+  { id: 'titan', short: '泰坦舰城 (16格)', sub: '5×3+深核 · 巨格 80万居/15万兵/2万执勤 · 百年', sections: '6 巨型分段' },
 ];
 
 const LEGO_PRESETS = [
@@ -79,6 +79,15 @@ function fmt(v, digits = 0) {
   if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (Math.abs(n) >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
   return n.toFixed(digits);
+}
+
+function fmtPop(v) {
+  const n = num(v, 0);
+  const a = Math.abs(n);
+  if (a >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (a >= 10_000) return `${Number((n / 10_000).toFixed(1))}万`;
+  if (a >= 1_000) return `${Number((n / 1_000).toFixed(1))}k`;
+  return String(Math.round(n));
 }
 
 function fmtBp(bp) {
@@ -794,8 +803,12 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                   <strong class="v2-cyan">${esc(ev.dynamic_class_name)} · ${num(ev.megadock_sections)}段</strong>
                 </div>
                 <div class="v2-stat-box">
+                  <span>模块衍生职能 (下水锁骨架·内舱可换)</span>
+                  <strong class="v2-gold">${Array.isArray(ev.capabilities?.role_tags_zh) && ev.capabilities.role_tags_zh.length > 0 ? esc(ev.capabilities.role_tags_zh.join(' · ')) : '自由拼装'}</strong>
+                </div>
+                <div class="v2-stat-box">
                   <span>移动舰城承载人口</span>
-                  <strong class="v2-good">${fmt(ev.population_capacity_persons, 0)}人 (陆战${fmt(ev.marine_capacity_persons, 0)})</strong>
+                  <strong class="v2-good">${fmtPop(ev.population_capacity_persons)} (陆战${fmtPop(ev.marine_capacity_persons)})</strong>
                 </div>
                 <div class="v2-stat-box">
                   <span>龙骨峰值剪切率</span>
@@ -821,7 +834,18 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                   <span>参考造价 / 船台工时</span>
                   <strong class="v2-warn">~${fmt(ev.synthesized_specs?.estimated_cost, 0)} Cr · ${fmt(ev.synthesized_specs?.labor_hours, 0)}h</strong>
                 </div>
+                <div class="v2-stat-box">
+                  <span>跨尺度综合性价比指数</span>
+                  <strong class="v2-good">${(num(ev.cost_efficiency_index_bp, 10000) / 10000).toFixed(2)}× 基线</strong>
+                </div>
               </div>
+
+              ${Array.isArray(ev.scale_breakthroughs) && ev.scale_breakthroughs.length > 0 ? `
+                <div style="margin-top:7px;padding:6px 9px;border-radius:7px;background:rgba(16,185,129,0.09);border:1px solid rgba(52,211,153,0.30);font-size:11px;color:#d1fae5">
+                  <strong style="color:#6ee7b7">⚛ 尺度破除物理约束质变：</strong>
+                  ${ev.scale_breakthroughs.map((t) => `<div style="margin-top:2px">• ${esc(t)}</div>`).join('')}
+                </div>
+              ` : ''}
 
               ${Array.isArray(ev.adjacency_links) && ev.adjacency_links.length > 0 ? `
                 <details class="v2-fold" data-fold-key="lego-adj-links" style="margin-top:7px">
@@ -904,7 +928,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
                 <select class="v2-select" data-lego-refit-ship-sel style="width:auto;min-width:260px">
                   ${legoShips.map((sh) => `
                     <option value="${esc(sh.id)}" ${sh.id === state.refitShipId ? 'selected' : ''}>
-                      ${esc(sh.name)} (${esc(sh.block_eval?.dynamic_class_name || sh.hull_class)} · 承载 ${fmt(sh.block_eval?.population_capacity_persons, 0)} 人)
+                      ${esc(sh.name)} (${esc(sh.block_eval?.dynamic_class_name || sh.hull_class)} · 承载 ${fmtPop(sh.block_eval?.population_capacity_persons)})
                     </option>
                   `).join('')}
                 </select>

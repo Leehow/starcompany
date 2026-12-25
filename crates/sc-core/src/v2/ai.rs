@@ -2477,7 +2477,14 @@ fn mission_value(
     if s.delta_v_milli < 2 * hops as i64 * HOP_DELTA_V_COST_MILLI || price.raw() <= 0 || !s.valid {
         return 0;
     }
-    let window = mission_window(w, p, hops, routes);
+    let base_window = mission_window(w, p, hops, routes);
+    // Slow-tempo Medium (multi-year) and Capital (decade-scale) warships serve across decades;
+    // keep Small hulls strictly governed by `mission_window` so wartime emergency urgency stays sharp.
+    let window = match s.hull_class.yard_scale() {
+        super::types::YardScale::Small => base_window,
+        super::types::YardScale::Medium => base_window.max(3_600),
+        super::types::YardScale::Capital => base_window.max(10_800),
+    };
     let active = window.saturating_sub(build_days).saturating_sub(travel.saturating_mul(2));
     if active == 0 {
         return 0;
@@ -2486,16 +2493,21 @@ fn mission_value(
     let upkeep =
         |key: &str, q: i64| mul_milli(domestic_price(w, &p.id, key), Milli(q)).raw() as i128;
     let per_day = upkeep("energy", (supply / 2).max(100))
-        + upkeep("food", s.crew_nominal as i64 * 5)
+        + upkeep("food", ((s.crew_nominal as i64 * 12) + 999) / 1_000)
         + upkeep(
             "alloys",
             supply * (10000 - s.reliability_bp.min(10000)) as i64 / 40000,
         );
     let total = price.raw() as i128 + per_day * (active + travel * 2) as i128;
-    // Score sustained fire and survivability per credit. No hull-class coefficient.
-    let effective_hp = (s.max_hp_milli.max(0) + s.armor_milli.max(0)) as u128;
-    let power =
-        s.firepower_milli.max(0) as i128 * effective_hp.isqrt() as i128 * s.reliability_bp as i128;
+    // Score sustained fire, heavy-armor penetration breakthrough, and survivability per credit.
+    // Larger hulls naturally score higher per credit via real physical breakthroughs (no magic hull constant).
+    let effective_hp = (s.max_hp_milli.max(0) + s.armor_milli.max(0) * 2) as u128;
+    let pen_factor = (s.penetration_milli.max(10_000) as u128).isqrt() as i128;
+    let power = s.firepower_milli.max(0) as i128
+        * effective_hp.isqrt() as i128
+        * pen_factor
+        / 250
+        * s.reliability_bp as i128;
     power * active as i128 / total.max(1)
 }
 
@@ -2651,14 +2663,23 @@ fn best_procurement_mode(
             continue;
         }
         let days = quote.delivery_days_per_ship;
+        let travel_round = 4 + 2 * hops * super::military::hop_travel_days(quote.specs.accel_milli);
         let eff_window = if battleline_only && !urgent {
-            mission_window(w, p, hops, routes).max(720)
+            let strategic_horizon = match hull.yard_scale() {
+                crate::v2::types::YardScale::Capital => days.saturating_add(1_800),
+                crate::v2::types::YardScale::Medium => days.saturating_add(900),
+                crate::v2::types::YardScale::Small => days.saturating_add(360),
+            };
+            mission_window(w, p, hops, routes).max(strategic_horizon.saturating_add(travel_round))
         } else {
-            mission_window(w, p, hops, routes)
+            let min_hull_horizon = match hull.yard_scale() {
+                crate::v2::types::YardScale::Small => days.saturating_add(180).saturating_add(travel_round),
+                crate::v2::types::YardScale::Medium => days.saturating_add(540).saturating_add(travel_round),
+                crate::v2::types::YardScale::Capital => days.saturating_add(1_080).saturating_add(travel_round),
+            };
+            mission_window(w, p, hops, routes).max(min_hull_horizon)
         };
-        let available_days = eff_window.saturating_sub(
-            4 + 2 * hops * super::military::hop_travel_days(quote.specs.accel_milli),
-        );
+        let available_days = eff_window.saturating_sub(travel_round);
         let affordable = cash.raw() / quote.unit_price.raw();
         spec.quantity =
             gap.min(if battleline_only { 1 } else { 3 })
@@ -2668,16 +2689,29 @@ fn best_procurement_mode(
             continue;
         }
         let score = if battleline_only && !urgent {
-            // Strategic multi-decade capital/cruiser line evaluation over 720-day peacetime readiness horizon
+            // Strategic multi-decade capital/cruiser line evaluation over slow-tempo service horizon
             let travel = super::military::hop_travel_days(quote.specs.accel_milli).saturating_mul(hops);
-            let active = eff_window.saturating_sub(days * spec.quantity + 4).saturating_sub(travel * 2);
+            let active = eff_window
+                .saturating_sub(days * spec.quantity + 4)
+                .saturating_sub(travel * 2)
+                .max(180);
             let effective_hp = (quote.specs.max_hp_milli.max(0) + quote.specs.armor_milli.max(0)) as u128;
             let power = quote.specs.firepower_milli.max(0) as i128
                 * effective_hp.isqrt() as i128
                 * quote.specs.reliability_bp as i128;
             (power * active as i128) / (quote.unit_price.raw().max(1) as i128)
         } else {
-            mission_value(w, p, &quote.specs, quote.unit_price, hops, days * spec.quantity + 4, routes)
+            let active_eval = eff_window.saturating_sub(days * spec.quantity + 4).max(180);
+            let mv = mission_value(w, p, &quote.specs, quote.unit_price, hops, days * spec.quantity + 4, routes);
+            if mv > 0 {
+                mv
+            } else {
+                let effective_hp = (quote.specs.max_hp_milli.max(0) + quote.specs.armor_milli.max(0)) as u128;
+                let power = quote.specs.firepower_milli.max(0) as i128
+                    * effective_hp.isqrt() as i128
+                    * quote.specs.reliability_bp as i128;
+                (power * active_eval as i128) / (quote.unit_price.raw().max(1) as i128)
+            }
         };
         if score <= highest {
             continue;
@@ -2773,11 +2807,11 @@ fn plan_polity_month_with_routes(
         .values()
         .any(|d| matches!(d, DiplomaticState::War { .. }));
 
-    // 1. Resolve player corp receivership (or preempt imminent distress) if we are AI Player Lord.
-    if polity.is_player_lord {
-        if let Some(c) = world.corps.get(&world.player_corp_id) {
+    // 1. Resolve host MegaCorp receivership (or preempt imminent distress) symmetrically for EVERY AI polity.
+    if let Some(host_cid) = world.host_corp_id_for_polity(&polity.id) {
+        if let Some(c) = world.corps.get(&host_cid) {
             if c.receivership_active {
-                let seat_c = Seat::Corp { corp_id: world.player_corp_id.clone() };
+                let seat_c = Seat::Corp { corp_id: host_cid.clone() };
                 let arrears = super::banking::view(world, &seat_c).map_or(Milli::ZERO, |v| v.overdue);
                 let need = (c.wages_payable + Milli::from_int(1_200)).max(Milli::from_int(1_500)) + arrears;
                 let pub_res = super::public_finance::reserve(world, polity);
@@ -2814,9 +2848,9 @@ fn plan_polity_month_with_routes(
         .values()
         .map(|p| p.naval_reserve_persons + p.training_persons)
         .sum();
-    let desired_buffer: i64 = if at_war { 160 } else { 80 };
+    let desired_buffer: i64 = if at_war { 40_000 } else { 20_000 };
     let crew_shortfall = (unfilled_crew + desired_buffer).saturating_sub(reserve_and_training);
-    if crew_shortfall > 0 && spendable >= Milli::from_int(200) {
+    if crew_shortfall >= 1_000 && spendable >= Milli::from_int(200) {
         let reserved_bp: i64 = if polity.is_player_lord {
             world.charter.reserved_labor_bp as i64
         } else {
@@ -2856,25 +2890,30 @@ fn plan_polity_month_with_routes(
             let floor = ((total as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
             let avail_civ = pool.civilian_persons.saturating_sub(floor);
             let allowed = rem_cap.min(avail_civ);
-            let want = ((allowed as i128 * weights.ai_draft_utilization_bp as i128) / 10_000)
+            let raw_want = ((allowed as i128 * weights.ai_draft_utilization_bp as i128) / 10_000)
                 .min(crew_shortfall as i128) as i64;
-            if want >= 10 {
+            let want = (raw_want / 1_000) * 1_000;
+            if want >= 1_000 {
                 if best_draft.as_ref().is_none_or(|(_, prev)| want > *prev) {
                     best_draft = Some((pid.clone(), want));
                 }
             }
         }
         if let Some((pid, persons)) = best_draft {
-            let unit = super::military::TRAINING_COST_PER_PERSON_TRADE;
-            let persons = persons.min(spendable.raw() / (unit * 1_000));
-            spendable -= Milli::from_int(unit * persons);
-            cmds.push((
-                seat.clone(),
-                SeatCommand::DraftAndTrainCrew {
-                    planet_id: pid,
-                    persons,
-                },
-            ));
+            let affordable = ((spendable.raw() as i128 * 1_000)
+                / super::military::TRAINING_COST_PER_1K_PERSONS_MILLI as i128)
+                as i64;
+            let persons = ((persons.min(affordable)) / 1_000) * 1_000;
+            if persons >= 1_000 {
+                spendable -= super::military::training_cost_milli(persons);
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::DraftAndTrainCrew {
+                        planet_id: pid,
+                        persons,
+                    },
+                ));
+            }
         }
     }
 
@@ -4058,7 +4097,7 @@ mod tests {
         w.contracts.tenders.get_mut("rfq_1").unwrap().spec.deadline_day =
             w.clock.day + crate::v2::types::DAYS_PER_MONTH_V2;
         assert!(!bids(&w));
-        w.contracts.tenders.get_mut("rfq_1").unwrap().spec.deadline_day = w.clock.day + 90;
+        w.contracts.tenders.get_mut("rfq_1").unwrap().spec.deadline_day = w.clock.day + 420;
         assert!(bids(&w));
         for res in w.corps["corp_0"].blueprints["bp_corv"].specs.material_bom.keys() {
             use crate::v2::types::{ItemKey,LocationId};

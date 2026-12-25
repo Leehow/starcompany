@@ -234,9 +234,9 @@ fn main() {
                     let is_titan =
                         sc_core::v2::ship_pitch::is_ship_titan_chassis(&world, &sh.id, &sh.blueprint_id);
                     let (fp_cap, hp_cap) = if is_titan {
-                        (110_000_000, 450_000_000)
+                        (260_000_000, 750_000_000)
                     } else {
-                        (35_000_000, 95_000_000)
+                        (45_000_000, 140_000_000)
                     };
                     assert!(
                         sh.specs.firepower_milli <= fp_cap && sh.specs.max_hp_milli <= hp_cap,
@@ -251,11 +251,23 @@ fn main() {
             for book in world.contracts.regional_shipyards.tech_sharing_by_polity.values() {
                 for entry in book.entries.values() {
                     if let Some(ref sp) = entry.specs_snapshot {
+                        let is_titan = entry.creator_yard_id.is_none()
+                            && entry.diffused_corp_blueprint_id.as_deref().is_some_and(|bid| {
+                                sc_core::v2::ship_pitch::is_ship_titan_chassis(&world, "", bid)
+                            });
+                        let (fp_cap, hp_cap) = if is_titan {
+                            (260_000_000, 750_000_000)
+                        } else if entry.creator_yard_id.is_some() {
+                            (35_000_000, 95_000_000)
+                        } else {
+                            (45_000_000, 140_000_000)
+                        };
                         assert!(
-                            sp.firepower_milli <= 35_000_000 && sp.max_hp_milli <= 95_000_000,
-                            "Year {yr} regional shared tech {} ({:?}) compounded past T3 ceiling: fp={} hp={}",
+                            sp.firepower_milli <= fp_cap && sp.max_hp_milli <= hp_cap,
+                            "Year {yr} shared tech {} ({:?}, regional={}, titan={is_titan}) compounded past ceiling: fp={} hp={}",
                             entry.entry_id,
                             entry.hull_class,
+                            entry.creator_yard_id.is_some(),
                             sp.firepower_milli,
                             sp.max_hp_milli
                         );

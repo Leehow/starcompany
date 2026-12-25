@@ -45,6 +45,15 @@ function fmt(v, digits = 0) {
   return n.toFixed(digits);
 }
 
+function fmtPop(v) {
+  const n = num(v, 0);
+  const a = Math.abs(n);
+  if (a >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (a >= 10_000) return `${Number((n / 10_000).toFixed(1))}万`;
+  if (a >= 1_000) return `${Number((n / 1_000).toFixed(1))}k`;
+  return String(Math.round(n));
+}
+
 function formatSimDate(clockOrDay, startYear = 2200) {
   const day = typeof clockOrDay === 'object' ? num(clockOrDay?.day, 0) : num(clockOrDay, 0);
   const yr0 = typeof clockOrDay === 'object' ? num(clockOrDay?.start_year, startYear) : startYear;
@@ -642,7 +651,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         ? v.military.fleets.filter((f) => !myPol.id || f.owner_polity === myPol.id).length
         : (myPol.fleets ? Object.keys(myPol.fleets).length : 0);
       const myWarshipCount = num(myPol.warship_count, 0);
-      const myPopPersons = num(myPol.total_population, 0) * 10;
+      const myPopPersons = num(myPol.total_population, 0) * 100_000;
       const myMilitaryPersons = myPol.total_military_persons != null
         ? num(myPol.total_military_persons, 0)
         : (Array.isArray(v.military?.pop_pools)
@@ -655,8 +664,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       kpisHtml = `
         <div class="v2-kpi-chip"><span>皇家国库</span><strong class="v2-gold">${fmt(treasury, 1)}</strong></div>
         <div class="v2-kpi-chip" title="帝国每月净税入（含城市消费税、企业税、封臣贡赋与关税）"><span>月税收</span><strong class="v2-good">+${fmt(monthlyRev, 1)}</strong></div>
-        <div class="v2-kpi-chip" title="帝国总人口（实控 ${mySysCount} 星系）"><span>帝国人口</span><strong style="color:#86efac">${fmt(myPopPersons, 0)}</strong></div>
-        <div class="v2-kpi-chip" title="现役舰员 + 预备役 + 在训兵员总计"><span>军队兵员</span><strong style="color:#fca5a5">${fmt(myMilitaryPersons, 0)}</strong></div>
+        <div class="v2-kpi-chip" title="帝国总人口（实控 ${mySysCount} 星系 · 1 POP = 10万人）"><span>帝国人口</span><strong style="color:#86efac">${fmtPop(myPopPersons)}</strong></div>
+        <div class="v2-kpi-chip" title="现役舰员 + 预备役 + 在训兵员总计（最小单位 1k）"><span>军队兵员</span><strong style="color:#fca5a5">${fmtPop(myMilitaryPersons)}</strong></div>
         <div class="v2-kpi-chip" title="皇家舰船总数与编队数量"><span>舰船 / 舰队</span><strong class="v2-cyan">${myWarshipCount} 舰 · ${myFleetsCount} 支</strong></div>
         <div class="v2-kpi-chip" title="直辖超出上限将导致非首都星球税效暴跌与行政费飙升，请分封贵族或委派总督"><span>直辖领地</span><strong class="${overDom > 0 ? 'v2-danger' : 'v2-good'}">${overDom > 0 ? '⚠ ' : ''}${domUsed}/${domLimit}</strong></div>
       `;

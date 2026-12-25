@@ -446,6 +446,13 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         prev_line = clamped;
     }
 
+    let ship_build_time_scale_bp = read_opt_i64(
+        tbl,
+        "ship_build_time_scale_bp",
+        def.ship_build_time_scale_bp as i64,
+    )?
+    .clamp(500, 30_000) as u32;
+
     Ok(V2RulesConfig {
         procurement_horizon_days: read_opt_i64(tbl,"procurement_horizon_days",def.procurement_horizon_days as i64)?.clamp(1,3600) as u32,
         merchant_capacity: read_opt_i64(tbl, "merchant_capacity", def.merchant_capacity)?.clamp(0,1000000),
@@ -492,6 +499,7 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         rd_generalist_ceiling_bp,
         rd_specialist_ceiling_bp,
         rd_gen_metric_thresholds_bp,
+        ship_build_time_scale_bp,
         lua_revision: def.lua_revision,
     })
 }

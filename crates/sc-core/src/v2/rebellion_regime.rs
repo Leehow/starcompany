@@ -4313,8 +4313,8 @@ fn mobilize_dissatisfied_governor_defense(
             .get(polity_id)
             .and_then(|p| p.pop_pools.get(&pl_id))
             .is_some_and(|pool| {
-                (pool.naval_reserve_persons + pool.assigned_ship_persons) < 180
-                    && pool.civilian_persons >= 600
+                (pool.naval_reserve_persons + pool.assigned_ship_persons) < 4_000
+                    && pool.civilian_persons >= 10_000
             });
         if need_reserve && bal >= Milli::from_int(80) {
             world.ledger.transfer(
@@ -4330,7 +4330,7 @@ fn mobilize_dissatisfied_governor_defense(
                 .get_mut(polity_id)
                 .and_then(|p| p.pop_pools.get_mut(&pl_id))
             {
-                let drafted = 180.min(pool.civilian_persons - 400).max(0);
+                let drafted = 4_000.min(pool.civilian_persons - 4_000).max(0);
                 pool.civilian_persons -= drafted;
                 pool.naval_reserve_persons += drafted;
             }
@@ -5511,9 +5511,9 @@ mod tests {
                     min_delta_v_milli: 1_000,
                     min_firepower_milli: 100,
                     min_armor_milli: 0,
-                    max_crew_nominal: 200,
+                    max_crew_nominal: 2_500,
                     price_cap_per_ship: Milli::from_int(900),
-                    deadline_day: world.clock.day + 120,
+                    deadline_day: world.clock.day + 360,
                 },
                 created_day: world.clock.day,
                 matching_deadline_day: world.clock.day + 3,

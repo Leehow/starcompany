@@ -1,6 +1,6 @@
 # StarCompany 造船公司与太空移动舰城玩法总设计定稿（Master Specification）
 
-> **状态**：正式定稿（Final Frozen Design Spec）  
+> **状态**：Phase 1–3 历史设计定稿归档（注：§3.1 中早期 `1 + max(0, N-2)^2` 研发数量罚款已被最新「统一六大领域组织专注度天花板 + 客观 `FoM` 指标达标定代 + 双层 SLA 维保与 Duane 可靠性爬坡」体系替代，最新实装与接力开发请以 [**`docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md`**](../MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md) 为准）  
 > **联合设计**：制作人（Hao） × `Gemini Carbon` × `Codex 6.3 Astra`（历经多轮独立盲写、源码静态红队审查与交互式收敛，过程归档见 [`docs/design/shipyard-company-gameplay/tri-party/`](file:///Users/haoli/leehow/code2/star/docs/design/shipyard-company-gameplay/tri-party/)）  
 > **工程底线**：100% 遵守 [`AGENTS.md`](file:///Users/haoli/leehow/code2/star/AGENTS.md) —— Web UI 与无头 `sc-cli` 双端同源、零前端游戏数学、100% 纯整数定点确定性运算（`Milli(i64)` / `i128` / `bp`，零 `f64`、零 `HashMap`）、严格存量-流量资金守恒（SFC I1–I4，创世后 `External` 净流恒为 0）与全宇宙自然人级人口守恒。
 

@@ -32,20 +32,20 @@ use crate::v2::types::{
     AccountId, ColonizationStage, DiplomaticState, FirmSector, ImperialProjectKind, ItemKey,
     LocationId, OwnerId, PlanetBuildingKind, PlanetDistrictKind, PlanetGovernance, PlanetId,
     PlanetNode, PolityId, Seat, ShipId, ShipInstance, SystemId, WorldV2, DAYS_PER_MONTH_V2,
-    PERSONS_PER_POP,
+    LABOR_PERSONS_PER_UNIT, PERSONS_PER_POP,
 };
 use crate::v2::vic3_economy;
 
 // ============================= Pure-Integer Calibration Constants =============================
 
-/// Daily food consumption per `1,000` embarked natural persons (`68 Milli` = `0.068` food units/day,
-/// i.e. `2.04` food units per `1,000` persons per 30-day month — aligned with planetary households!).
-pub const DAILY_SHIP_FOOD_PER_1K_PERSONS_MILLI: i64 = 68;
-/// Daily consumer goods consumption per `1,000` effective non-prisoner embarked persons (`28 Milli`).
-pub const DAILY_SHIP_CG_PER_1K_PERSONS_MILLI: i64 = 28;
-/// Daily planetary civilian food subsistence per `1,000` residents (`68 Milli` -> 30d = `2.04` food/1k persons).
+/// Daily food consumption per `1,000` embarked natural persons (`8 Milli` = `0.008` food/day,
+/// i.e. `0.24` food/mo per `1k` persons -> a `200k` Capital consumes `~48` food/mo and a `2M` Titan consumes `~480` food/mo!).
+pub const DAILY_SHIP_FOOD_PER_1K_PERSONS_MILLI: i64 = 8;
+/// Daily consumer goods consumption per `1,000` effective non-prisoner embarked persons (`4 Milli`).
+pub const DAILY_SHIP_CG_PER_1K_PERSONS_MILLI: i64 = 4;
+/// Daily planetary civilian food subsistence per `1,000` macro labor-equivalent units (`68 Milli` -> 30d = `2.04` food/1k units).
 pub const DAILY_PLANET_FOOD_SUBSISTENCE_PER_1K_PERSONS_MILLI: i64 = 68;
-/// Daily planetary civilian consumer-goods subsistence per `1,000` residents (`50 Milli` -> 30d = `1.50` cg/1k persons).
+/// Daily planetary civilian consumer-goods subsistence per `1,000` macro labor-equivalent units (`50 Milli`).
 pub const DAILY_PLANET_CG_SUBSISTENCE_PER_1K_PERSONS_MILLI: i64 = 50;
 /// Subsistence protection horizon in days (`30` days local civilian food & consumer-goods floor).
 pub const PLANET_SUBSISTENCE_PROTECTION_DAYS: i64 = 30;
@@ -61,10 +61,10 @@ pub const STARPORT_ORBITAL_HUB_BONUS_PER_LV_MILLI: i64 = 240_000;
 pub const DEFAULT_PROMENADE_RENT_BP: u16 = 1_800;
 /// Maximum allowed shipboard promenade deck rent & sales tax rate (`5_000 bp` = `50.0%`).
 pub const MAX_PROMENADE_RENT_BP: u16 = 5_000;
-/// Monthly military stipend per `1,000` embarked `NavalCrew` / `Marine` personnel (`4.000 Cr`).
-pub const MONTHLY_MILITARY_STIPEND_PER_1K_PERSONS_MILLI: i64 = 4_000;
-/// Target monthly wage per `1,000` embarked `Civilian` commercial/workshop workers (`3.200 Cr`).
-pub const MONTHLY_CIVILIAN_WAGE_PER_1K_PERSONS_MILLI: i64 = 3_200;
+/// Monthly military stipend per `1,000` embarked `NavalCrew` / `Marine` personnel (`0.500 Cr`).
+pub const MONTHLY_MILITARY_STIPEND_PER_1K_PERSONS_MILLI: i64 = 500;
+/// Target monthly wage per `1,000` embarked `Civilian` commercial/workshop workers (`0.400 Cr`).
+pub const MONTHLY_CIVILIAN_WAGE_PER_1K_PERSONS_MILLI: i64 = 400;
 
 #[inline]
 fn milli_mul_floor(a: Milli, b: Milli) -> Milli {
@@ -743,7 +743,9 @@ pub fn compute_ship_daily_supply_needs(
 /// `PortCall` purchases from local `AgriFood` (`food`) and `LightConsumer` (`consumer_goods`) firms
 /// can NEVER dip into this protected 30-day floor!
 pub fn compute_planet_30d_subsistence_floor(planet_persons: i64, resource_id: &str) -> Milli {
-    let p = planet_persons.max(0) as i128;
+    // Normalize billion-scale residents into macro labor-equivalent units (`10k` residents = `1` unit)
+    // so 30-day subsistence aligns linearly with planetary `AgriFood`/`LightConsumer` output.
+    let p = (planet_persons.max(0) / LABOR_PERSONS_PER_UNIT).max(if planet_persons > 0 { 1 } else { 0 }) as i128;
     let daily_per_1k: i128 = match resource_id {
         "food" => DAILY_PLANET_FOOD_SUBSISTENCE_PER_1K_PERSONS_MILLI as i128,
         "consumer_goods" => DAILY_PLANET_CG_SUBSISTENCE_PER_1K_PERSONS_MILLI as i128,
@@ -2112,10 +2114,13 @@ fn settle_docked_promenade_day(
         .copied()
         .unwrap_or(0) as i64;
     let hub_lv = civic_project_level(&pl.dev, ImperialProjectKind::OrbitalTradeHub) as i64;
-    let planet_factor_bp = (6_000 + city_cnt * 1_100 + hub_lv * 2_500 + (planet_persons / 40))
+    let planet_factor_bp = (6_000
+        + city_cnt * 1_100
+        + hub_lv * 2_500
+        + (planet_persons / (40 * LABOR_PERSONS_PER_UNIT)))
         .clamp(6_000, 32_000);
     // Staffing factor: civilian retail workers boost promenade capacity (`7_500..=13_500 bp`).
-    let staff_factor_bp = (7_500 + (counts.2 / 50).min(6_000)).clamp(7_500, 13_500);
+    let staff_factor_bp = (7_500 + (counts.2 / 500).min(6_000)).clamp(7_500, 13_500);
     // Rent elasticity: excessive deck rent (>25%) makes shops raise prices and reduces visitor volume.
     let rent_elasticity_bp = (11_200 - (rent_bp as i64) / 3).clamp(5_500, 11_200);
 

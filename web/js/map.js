@@ -716,7 +716,7 @@ export function mountStarMap(container, rules, initialState, callbacks = {}) {
         'letter-spacing': '0.05em',
       }, wm);
       if (polity.id === 'player_core') {
-        sub.textContent = '行商浪人特许铸造区';
+        sub.textContent = '特许远洋铸造区';
       } else if (polity.faction_id) {
         const rep = state?.ship_company?.factions?.[polity.faction_id]?.reputation;
         sub.textContent = `帝国派系 · 关系 ${rep != null ? (rep >= 0 ? `+${rep}` : rep) : '中立'}`;

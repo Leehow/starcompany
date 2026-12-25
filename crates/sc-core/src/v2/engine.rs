@@ -154,7 +154,9 @@ pub fn new_world_v2(
         let mut fiscal = Vic3FiscalPolicy::default();
         for (pl_id, _sid, pop, ring) in &settled_planets {
             let total_persons = *pop * PERSONS_PER_POP;
-            let start_reserve = if *ring == 0 { 480 } else { 120 };
+            // Standing imperial reserve in clean `1k` military units (`2,000k = 200万` on capital, `500k = 50万` on frontier worlds).
+            let raw_reserve = if *ring == 0 { 2_000_000 } else { 500_000 };
+            let start_reserve = raw_reserve.min(((total_persons / 20) / 1_000) * 1_000);
             pop_pools.insert(
                 pl_id.clone(),
                 PlanetPopPool {
@@ -1342,17 +1344,33 @@ fn dispatch_command_inner(
             *voyage_due_bp,
         ),
         (
-            Seat::Corp { corp_id },
+            seat,
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id,
                 blueprint_id,
+                existing_ship_id,
             },
-        ) => super::voyagers::accept_voyager_or_nomad_commission(
-            world,
-            corp_id,
-            commission_id,
-            blueprint_id.as_deref(),
-        ),
+        ) => {
+            if let Some(sid) = existing_ship_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                super::voyagers::fulfill_voyager_commission_with_existing_ship(
+                    world,
+                    seat,
+                    commission_id,
+                    sid,
+                )
+            } else if let Seat::Corp { corp_id } = seat {
+                super::voyagers::accept_voyager_or_nomad_commission(
+                    world,
+                    corp_id,
+                    commission_id,
+                    blueprint_id.as_deref(),
+                )
+            } else {
+                Err(CoreError::InvalidAction(
+                    "领主席位响应远洋巨轮悬赏单须提供要出售改装的现役/闲置舰船 existing_ship_id（新建排产请由公司席位承接）".into(),
+                ))
+            }
+        }
         // --- [p4b-regional-yards] ---
         (
             Seat::Lord { polity_id },
@@ -1877,17 +1895,37 @@ fn dispatch_command_inner(
             Ok(msg)
         }
         (
-            Seat::Corp { corp_id },
+            seat,
             SeatCommand::RefitShipInteriorFitOut {
                 ship_id,
                 cell_fitouts,
             },
-        ) => crate::v2::ship_blocks::refit_ship_interior_fitout(
-            world,
-            corp_id,
-            ship_id,
-            cell_fitouts,
-        ),
+        ) => {
+            let refit_corp_id = match seat {
+                Seat::Corp { corp_id } => corp_id.clone(),
+                Seat::Lord { polity_id } => {
+                    let owns_or_vassal = world.assets.ships.get(ship_id).is_some_and(|sh| {
+                        sh.owner == OwnerId::Polity(polity_id.clone())
+                            || matches!(&sh.owner, OwnerId::NobleHouse(hid) if world.governance.houses.get(hid).is_some_and(|h| h.polity_id == *polity_id))
+                    });
+                    if !owns_or_vassal {
+                        return Err(CoreError::InvalidAction(
+                            "领主仅可为本国帝国舰船或本国贵族世家舰船申请港口内部重装修".into(),
+                        ));
+                    }
+                    world
+                        .host_corp_id_for_polity(polity_id)
+                        .unwrap_or_else(|| world.player_corp_id.clone())
+                }
+                Seat::System => return Err(CoreError::InvalidAction("系统席位不可执行舰船重装修".into())),
+            };
+            crate::v2::ship_blocks::refit_ship_interior_fitout(
+                world,
+                &refit_corp_id,
+                ship_id,
+                cell_fitouts,
+            )
+        }
         (
             Seat::Corp { corp_id },
             SeatCommand::UpdateCorpTutorial {
@@ -2826,8 +2864,9 @@ mod tests {
 
         // Stock this contract fixture's local exchange before ordering a cruiser.
         stock_yard_test_market(&mut world);
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         // Lord publishes RFQ -> Corp designs automated blueprint -> quotes -> Lord awards -> Corp builds -> delivers!
-        let rfq_deadline = world.clock.day + 120;
+        let rfq_deadline = world.clock.day + 180;
         let r_rfq = apply_command(
             &mut world,
             &CommandEnvelope {
@@ -2844,7 +2883,7 @@ mod tests {
                         min_armor_milli: 20_000,
                         min_firepower_milli: 20_000,
                         min_delta_v_milli: 4_000,
-                        max_crew_nominal: 180,
+                        max_crew_nominal: 18_000,
                         deadline_day: rfq_deadline,
                         price_cap_per_ship: Milli::from_int(1_500),
                     },
@@ -3586,6 +3625,7 @@ mod tests {
         }
 
         // 5. Build Hull #1 (Prototype Sea Trial) with L2 pre-stocked parts -> verify sea-trial law feedback & Hull #2 maturity reduction!
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         let law_fit_before_trial = world.corps[&world.player_corp_id].science.physics_laws
             [&PhysicsDomain::Magnetoplasma]
             .fit_precision_bp;
@@ -3767,6 +3807,7 @@ mod tests {
         }
 
         // 2. Save & build a corporate `Freighter` + corporate `Mining` vessel into `OwnerId::Corp`!
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         assert!(
             exec(
                 &mut world,
@@ -3904,6 +3945,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
+        world.rules_cfg.ship_build_time_scale_bp = 500;
         assert!(
             exec(
                 &mut world,
@@ -4414,6 +4456,7 @@ mod tests {
         let mut l2_jobs_queued = 0u32;
         let mut ships_started = 0u32;
         let mut batches = 0u32;
+        let mut science_throttled = false;
 
         // Day 0: Configure science budgets (moderate sustainable pace) & design a custom Thruster prototype
         let r0 = send(
@@ -4453,6 +4496,23 @@ mod tests {
             }
             if v.corp.wages_payable.unwrap_or(Milli::ZERO).raw() > 0 {
                 ever_wages_unpaid = true;
+            }
+
+            // Prudent public-SeatView cash discipline: once both custom patents are filed and cash dips
+            // below 1,600 Cr during slow-tempo deliveries, throttle monthly R&D burn to preserve payroll!
+            if component_patented && platform_patented && !science_throttled && cash.raw() < 1_600_000 {
+                let r_th = send(
+                    &mut world,
+                    SeatCommand::ConfigureScienceBudgets {
+                        basic_monthly_budget: Milli::from_int(30),
+                        materials_monthly_budget: Milli::from_int(30),
+                        physics_weights_bp: [5_500, 1_500, 1_500, 1_500],
+                        materials_weights_bp: [2_500, 3_500, 2_500, 1_500],
+                    },
+                );
+                if r_th.ok {
+                    science_throttled = true;
+                }
             }
 
             // Read ONLY public `v.corp.science` to drive Prototype -> Bench Test -> Iterate -> Certify -> Patent!
@@ -4716,7 +4776,7 @@ mod tests {
                         }
                     }
                 }
-                if !launched {
+                if !launched && cash.raw() > 2_000_000 {
                     let bp_pick = custom_bp_id
                         .clone()
                         .unwrap_or_else(|| "bp_corvette_mk1".to_string());
@@ -4849,11 +4909,19 @@ mod tests {
         assert!(l2_jobs_queued >= 1, "L2 subsystem workshop should produce custom component pre-stocks");
         assert!(royalties_total > 0, "Open-license patents should pay real monthly royalties");
         let total_galaxy_deliveries: u32 = world.corps.values().map(|c| c.total_deliveries).sum();
+        let total_galaxy_in_progress: u32 = world
+            .corps
+            .values()
+            .map(|c| c.shipyard_jobs.len() as u32)
+            .sum();
         assert!(
-            v_end.corp.total_deliveries >= 10 && total_galaxy_deliveries >= 15,
-            "Shipyard should maintain steady series production in 3-MegaCorp galaxy (corp_0={}, galaxy={})",
+            v_end.corp.total_deliveries >= 8
+                && total_galaxy_deliveries >= 11
+                && (total_galaxy_deliveries + total_galaxy_in_progress) >= 14,
+            "Shipyard should maintain steady slow-tempo series production + multi-year drydock keels in 3-MegaCorp galaxy (corp_0={}, galaxy_deliv={}, in_progress={})",
             v_end.corp.total_deliveries,
-            total_galaxy_deliveries
+            total_galaxy_deliveries,
+            total_galaxy_in_progress
         );
         assert!(!ever_distressed, "Healthy zero-cheat player company must NOT fall into receivership!");
         assert!(!ever_wages_unpaid, "Healthy zero-cheat player company must NOT miss payroll!");
@@ -5141,9 +5209,42 @@ mod tests {
             Some("export"),
             JitProcurementChannel::AutoCheapest,
         );
-        assert!(q_corv.estimated_build_days <= 22, "Corvette too slow: {}d", q_corv.estimated_build_days);
-        assert!(q_cruiser.estimated_build_days >= 65 && q_cruiser.estimated_build_days <= 125, "Cruiser duration out of band: {}d", q_cruiser.estimated_build_days);
-        assert!(q_bb.estimated_build_days >= 150 && q_bb.estimated_build_days <= 250, "Battleship duration out of band: {}d", q_bb.estimated_build_days);
+        assert!(
+            q_corv.estimated_build_days >= 90 && q_corv.estimated_build_days <= 260,
+            "Corvette slow-tempo duration out of band (3–8.5 months): {}d",
+            q_corv.estimated_build_days
+        );
+        assert!(
+            q_cruiser.estimated_build_days >= 1_400 && q_cruiser.estimated_build_days <= 2_400,
+            "Cruiser slow-tempo duration out of band (4–6.5 years): {}d",
+            q_cruiser.estimated_build_days
+        );
+        assert!(
+            q_bb.estimated_build_days >= 4_500 && q_bb.estimated_build_days <= 7_200,
+            "Battleship slow-tempo duration out of band (12.5–20 years): {}d",
+            q_bb.estimated_build_days
+        );
+        let titan_eval = crate::v2::ship_blocks::evaluate_macro_block_layout(
+            None,
+            &crate::v2::ship_blocks::synthesize_preset_layout(
+                crate::v2::ship_blocks::BlockChassisTier::Titan,
+                "space_city",
+            ),
+        );
+        let titan_days = titan_eval.synthesized_specs.labor_hours
+            / YardScale::Capital.base_daily_labor_per_berth();
+        assert!(
+            titan_days >= 36_000,
+            "Titan slow-tempo construction must span >= 100 years (>=36000d), got {}d",
+            titan_days
+        );
+        assert!(
+            titan_eval.population_capacity_persons >= 1_500_000,
+            "Titan must house >= 1.5M persons, got {}",
+            titan_eval.population_capacity_persons
+        );
+        // Compress build clock strictly for the downstream 28-day launch & ShipOriginV2 verification section
+        world.rules_cfg.ship_build_time_scale_bp = 500;
 
         // Small hulls get series learning discount; Medium/Capital get 0% whole-ship learning discount!
         let (_, small_l10, _) = corp_industry::blueprint_maturity_profile(HullClass::Corvette, true, 10);

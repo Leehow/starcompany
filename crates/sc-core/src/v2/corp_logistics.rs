@@ -97,19 +97,31 @@ pub fn dispatch_warehouse_haul(
         )));
     }
 
-    // Look for an idle corporate Freighter (`OwnerId::Corp(corp_id)`).
+    // Look for an idle corporate cargo-capable vessel (module-driven `can_haul`, NOT hardcoded HullClass!),
+    // excluding active mining-concession ships and preferring highest cargo capacity first!
+    let assigned_mining_ships: BTreeSet<String> = world
+        .corps
+        .get(corp_id)
+        .map(|c| c.mining_assignments.keys().cloned().collect())
+        .unwrap_or_default();
     let idle_freighter = world
         .assets
         .ships
         .values()
         .filter(|s| {
             s.owner == owner
-                && s.specs.hull_class == HullClass::Freighter
+                && crate::v2::ship_blocks::resolve_ship_capabilities(world, s).can_haul
                 && !busy_ships.contains(&s.id)
+                && !assigned_mining_ships.contains(&s.id)
                 && !world.ledger.offers.contains_key(&s.id)
                 && s.hp_milli > 0
         })
-        .min_by(|a, b| a.id.cmp(&b.id))
+        .max_by(|a, b| {
+            a.specs
+                .cargo_cap_milli
+                .cmp(&b.specs.cargo_cap_milli)
+                .then_with(|| b.id.cmp(&a.id))
+        })
         .map(|s| {
             let base_cap = (s.specs.cargo_cap_milli.max(120_000)) as i64;
             let cap_milli = if doctrine == CorpDoctrine::FreeTrader {
@@ -216,9 +228,10 @@ pub fn assign_mining_vessel(
             .ships
             .get(ship_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司舰船: {ship_id}")))?;
-        if sh.owner != owner || sh.specs.hull_class != HullClass::Mining || world.ledger.offers.contains_key(ship_id) {
+        let can_mine = crate::v2::ship_blocks::resolve_ship_capabilities(world, sh).can_mine;
+        if sh.owner != owner || !can_mine || world.ledger.offers.contains_key(ship_id) {
             return Err(CoreError::InvalidAction(
-                "仅公司自营的「深空采矿船 (Mining)」可派驻特许矿区".into(),
+                "仅公司自营且装配采掘/日冕精炼模块的舰船可派驻特许矿区".into(),
             ));
         }
         sh.name.clone()
@@ -275,7 +288,10 @@ pub fn concession_mining_ship_bonus_bp(world: &WorldV2, corp_id: &str, concessio
     for (sid, cid) in &corp.mining_assignments {
         if cid == concession_id {
             if let Some(sh) = world.assets.ships.get(sid) {
-                if sh.owner == owner && !world.ledger.offers.contains_key(sid) && sh.hp_milli > 0 && sh.specs.hull_class == HullClass::Mining
+                if sh.owner == owner
+                    && !world.ledger.offers.contains_key(sid)
+                    && sh.hp_milli > 0
+                    && crate::v2::ship_blocks::resolve_ship_capabilities(world, sh).can_mine
                 {
                     let rig = sh.specs.mining_yield_bp.max(2_000);
                     bonus = bonus.saturating_add(rig);
@@ -686,10 +702,46 @@ pub fn register_or_refresh_ship_maintenance_ledger(
         }
     }
 
-    let hull_rel_bp = compute_weighted_hull_reliability_bp(
+    let prev = world.assets.ship_maintenance.get(ship_id).cloned();
+    let ship_age_months = world
+        .assets
+        .ships
+        .get(ship_id)
+        .map(|s| s.age_months)
+        .unwrap_or(0);
+    // Veteran service-proven hull shake-down bonus:
+    // Mounting upgraded subsystems onto a long-maintained veteran hull avoids full-hull infant-mortality teething!
+    let veteran_shakedown_bonus_bp: u32 = if prev.is_some() || ship_age_months >= 6 {
+        (ship_age_months.saturating_mul(8)).min(520)
+    } else {
+        0
+    };
+    if veteran_shakedown_bonus_bp > 0 {
+        for part in &mut active_parts {
+            part.reliability_bp = part
+                .reliability_bp
+                .saturating_add(veteran_shakedown_bonus_bp / 2)
+                .clamp(5_000, 9_920);
+        }
+    }
+
+    let raw_hull_rel_bp = compute_weighted_hull_reliability_bp(
         &active_parts,
         ship_rel_bp.clamp(6_500, 9_920),
     );
+    let prev_hull_rel_floor = prev
+        .as_ref()
+        .map(|p| p.hull_reliability_bp)
+        .unwrap_or(0)
+        .max(ship_rel_bp);
+    let hull_rel_bp = if prev.is_some() || ship_age_months >= 6 {
+        raw_hull_rel_bp
+            .max(prev_hull_rel_floor)
+            .saturating_add(veteran_shakedown_bonus_bp / 3)
+            .clamp(6_500, 9_920)
+    } else {
+        raw_hull_rel_bp.clamp(6_500, 9_920)
+    };
     let parts_base_sum: i64 = active_parts
         .iter()
         .map(|p| {
@@ -702,7 +754,6 @@ pub fn register_or_refresh_ship_maintenance_ledger(
     let init_mult = reliability_upkeep_mult_bp(hull_rel_bp, 0);
     let expected_sla = base_sla.mul_bp(init_mult);
 
-    let prev = world.assets.ship_maintenance.get(ship_id).cloned();
     world.assets.ship_maintenance.insert(
         ship_id.to_string(),
         ShipMaintenanceLedgerRecord {
@@ -733,6 +784,201 @@ pub fn register_or_refresh_ship_maintenance_ledger(
         }
     }
 
+    refresh_corp_maintenance_inventory_counts(world);
+}
+
+/// Surgically update a ship's installed-part maintenance ledger after a component-diff modernization refit:
+/// - **Unchanged components** (same `component_id` still present in the modernized blueprint) stay installed
+///   in-place, preserving 100% of their accumulated `operating_months` and veteran `reliability_bp` (with wear reset to 0);
+/// - **Replaced / removed old components** are retired & salvaged immediately (`retired_parts_count += qty`),
+///   halting their legacy vendor upkeep billing;
+/// - **Newly installed upgraded components** inherit the veteran hull's wiring/crew shake-down bonus
+///   (`(age_months * 8).min(450)`), keeping modernized veterans strictly more reliable than green hulls!
+pub fn apply_surgical_modernization_refit_parts(
+    world: &mut WorldV2,
+    ship_id: &str,
+    builder_corp_id: &str,
+    inherited_hull_rel_bp: u32,
+) {
+    let Some(ship) = world.assets.ships.get(ship_id).cloned() else {
+        return;
+    };
+    let prev = match world.assets.ship_maintenance.get(ship_id).cloned() {
+        Some(p) => p,
+        None => {
+            register_or_refresh_ship_maintenance_ledger(world, ship_id, builder_corp_id);
+            if let Some(rec) = world.assets.ship_maintenance.get_mut(ship_id) {
+                rec.hull_reliability_bp = rec
+                    .hull_reliability_bp
+                    .max(inherited_hull_rel_bp)
+                    .clamp(6_500, 9_920);
+                if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+                    sh.specs.reliability_bp = rec.hull_reliability_bp;
+                }
+            }
+            return;
+        }
+    };
+
+    let desired_bom: BTreeMap<String, u32> = if !ship.specs.part_bom.is_empty() {
+        ship.specs.part_bom.clone()
+    } else {
+        // Legacy tier-based blueprint: synthesize representative subsystem SKU IDs by tier so
+        // unchanged axes retain their old veteran parts and upgraded axes swap cleanly!
+        let bp_opt = world
+            .corps
+            .get(builder_corp_id)
+            .and_then(|c| c.blueprints.get(&ship.blueprint_id));
+        let (t_thr, t_arm, t_wpn, t_auto) = bp_opt
+            .map(|b| (b.thruster_tier, b.armor_tier, b.weapon_tier, b.automation_tier))
+            .unwrap_or((1, 1, 1, 0));
+        let mut m = BTreeMap::new();
+        m.insert(format!("comp_tier{t_thr}_thruster"), 1);
+        m.insert(format!("comp_tier{t_arm}_hull_armor"), 1);
+        m.insert(format!("comp_tier{t_wpn}_weapon"), 1);
+        m.insert(format!("comp_tier{t_auto}_control"), 1);
+        m
+    };
+
+    let hull_shakedown_bonus = (ship.age_months.saturating_mul(8)).min(450);
+    let mut prev_by_comp: BTreeMap<String, Vec<ShipInstalledPartRecord>> = BTreeMap::new();
+    for p in prev.active_parts {
+        if p.condition.bills_monthly_upkeep() {
+            prev_by_comp.entry(p.component_id.clone()).or_default().push(p);
+        }
+    }
+
+    let mut next_parts: Vec<ShipInstalledPartRecord> = Vec::new();
+    let mut newly_retired: u32 = 0;
+
+    for (idx, (comp_id, &need_qty_raw)) in desired_bom.iter().enumerate() {
+        let need_qty = need_qty_raw.max(1);
+        let mut retained_qty = 0u32;
+        if let Some(mut existing_list) = prev_by_comp.remove(comp_id) {
+            for mut old_p in existing_list.drain(..) {
+                if retained_qty >= need_qty {
+                    newly_retired = newly_retired.saturating_add(old_p.quantity);
+                    continue;
+                }
+                let take = old_p.quantity.min(need_qty - retained_qty);
+                let excess = old_p.quantity.saturating_sub(take);
+                if excess > 0 {
+                    newly_retired = newly_retired.saturating_add(excess);
+                }
+                old_p.quantity = take;
+                old_p.wear_bp = 0;
+                old_p.condition = InstalledPartCondition::Active;
+                // Preserves 100% of `old_p.operating_months` and veteran `old_p.reliability_bp`!
+                next_parts.push(old_p);
+                retained_qty = retained_qty.saturating_add(take);
+            }
+        }
+
+        let add_qty = need_qty.saturating_sub(retained_qty);
+        if add_qty > 0 {
+            let (category, comp_name, subtype, revision, base_rel) = {
+                if let Some(corp) = world.corps.get(builder_corp_id) {
+                    if let Some(comp) = corp.science.components.get(comp_id) {
+                        let sp = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+                        let tele_rel = corp
+                            .science
+                            .reliability_telemetry
+                            .get(comp_id)
+                            .map(|t| t.current_matured_rel_bp)
+                            .unwrap_or(0);
+                        (
+                            comp.category,
+                            comp.name.clone(),
+                            comp.subtype.clone(),
+                            comp.revision.max(1),
+                            sp.reliability_bp.max(tele_rel).clamp(5_000, 9_920),
+                        )
+                    } else {
+                        let cat = infer_component_category_from_id(comp_id);
+                        (
+                            cat,
+                            comp_id.clone(),
+                            format!("{cat:?}").to_ascii_lowercase(),
+                            1,
+                            ship.specs.reliability_bp.max(8_800).clamp(5_000, 9_920),
+                        )
+                    }
+                } else {
+                    let cat = infer_component_category_from_id(comp_id);
+                    (
+                        cat,
+                        comp_id.clone(),
+                        format!("{cat:?}").to_ascii_lowercase(),
+                        1,
+                        ship.specs.reliability_bp.max(8_800).clamp(5_000, 9_920),
+                    )
+                }
+            };
+            let source_vendor_id = resolve_part_source_vendor_id(world, builder_corp_id, category);
+            next_parts.push(ShipInstalledPartRecord {
+                part_instance_id: format!("{ship_id}:refit{idx}:r{revision}"),
+                slot_or_region: format!("{category:?}"),
+                category,
+                component_id: comp_id.clone(),
+                component_name: comp_name,
+                subtype,
+                revision,
+                quantity: add_qty,
+                source_vendor_id,
+                reliability_bp: base_rel
+                    .saturating_add(hull_shakedown_bonus)
+                    .clamp(5_000, 9_920),
+                wear_bp: 0,
+                condition: InstalledPartCondition::Active,
+                operating_months: 0,
+                base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(category),
+                last_month_upkeep_paid: Milli::ZERO,
+            });
+        }
+    }
+
+    // Any remaining old parts not in `desired_bom` are stripped, salvaged, and retired from upkeep!
+    for leftover in prev_by_comp.values() {
+        for old_p in leftover {
+            newly_retired = newly_retired.saturating_add(old_p.quantity);
+        }
+    }
+
+    let is_titan = crate::v2::ship_pitch::is_ship_titan_chassis(world, ship_id, &ship.blueprint_id);
+    let hull_rel_bp = compute_weighted_hull_reliability_bp(&next_parts, inherited_hull_rel_bp)
+        .max(inherited_hull_rel_bp)
+        .clamp(6_500, 9_920);
+    let parts_base_sum: i64 = next_parts
+        .iter()
+        .map(|p| {
+            p.base_unit_upkeep_milli
+                .saturating_mul(i64::from(p.quantity.max(1)))
+        })
+        .sum();
+    let base_sla = base_hull_monthly_sla_milli(ship.specs.hull_class, is_titan)
+        .max(Milli(((parts_base_sum as i128 * 13_500) / 10_000) as i64));
+    let expected_sla = base_sla.mul_bp(reliability_upkeep_mult_bp(hull_rel_bp, 0));
+
+    world.assets.ship_maintenance.insert(
+        ship_id.to_string(),
+        ShipMaintenanceLedgerRecord {
+            ship_id: ship_id.to_string(),
+            builder_corp_id: builder_corp_id.to_string(),
+            hull_reliability_bp: hull_rel_bp,
+            base_hull_sla_fee: base_sla,
+            last_month_sla_due: expected_sla,
+            last_month_sla_paid: prev.last_month_sla_paid,
+            cumulative_sla_paid: prev.cumulative_sla_paid,
+            deferred_months: 0,
+            active_parts: next_parts,
+            retired_parts_count: prev.retired_parts_count.saturating_add(newly_retired),
+            destroyed_parts_count: prev.destroyed_parts_count,
+            combat_malfunctions_suffered: prev.combat_malfunctions_suffered,
+        },
+    );
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        sh.specs.reliability_bp = hull_rel_bp;
+    }
     refresh_corp_maintenance_inventory_counts(world);
 }
 
@@ -1116,7 +1362,11 @@ pub fn try_consume_corp_colony_ship_for_lord(
         .assets
         .ships
         .values()
-        .filter(|s| s.owner == corp_owner && !world.ledger.offers.contains_key(&s.id) && s.specs.hull_class == HullClass::Colony)
+        .filter(|s| {
+            s.owner == corp_owner
+                && !world.ledger.offers.contains_key(&s.id)
+                && crate::v2::ship_blocks::resolve_ship_capabilities(world, s).can_colonize
+        })
         .min_by(|a, b| a.id.cmp(&b.id))
         .map(|s| {
             (
@@ -1511,11 +1761,11 @@ pub fn step_corp_logistics_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     .collect();
 
                 let cash_now = world.ledger.balance(&AccountId::Corp(cid.clone()));
-                let has_freighter = world
-                    .assets
-                    .ships
-                    .values()
-                    .any(|s| s.owner == owner && !world.ledger.offers.contains_key(&s.id) && s.specs.hull_class == HullClass::Freighter);
+                let has_freighter = world.assets.ships.values().any(|s| {
+                    s.owner == owner
+                        && !world.ledger.offers.contains_key(&s.id)
+                        && crate::v2::ship_blocks::resolve_ship_capabilities(world, s).can_haul
+                });
 
                 for (from_sys, item_id, qty) in remote_batches.into_iter().take(2) {
                     if !has_freighter && cash_now < Milli::from_int(400) {
@@ -1973,14 +2223,34 @@ pub fn settle_fleet_and_component_maintenance_month(
                 {
                     if rec.deferred_months == 0 && part.condition == InstalledPartCondition::Active
                     {
-                        part.reliability_bp = part.reliability_bp.max(new_rel);
+                        // Continuous paid maintenance + real in-space operating months steadily shake out defects:
+                        // both telemetry-backed Duane curve AND per-hull operating maturation push reliability upward!
+                        let service_aged_rel = part.reliability_bp.saturating_add(14).min(9_920);
+                        part.reliability_bp = part.reliability_bp.max(new_rel).max(service_aged_rel);
                     }
                 }
             }
         }
 
-        rec.hull_reliability_bp =
+        let weighted_rel =
             compute_weighted_hull_reliability_bp(&rec.active_parts, rec.hull_reliability_bp);
+        let ship_age = world
+            .assets
+            .ships
+            .get(&ship_id)
+            .map(|s| s.age_months)
+            .unwrap_or(0);
+        // Active well-maintained veteran hulls accumulate service-proven integration reliability over years
+        // (lowering ongoing monthly SLA upkeep and making modernization refits strictly more reliable than green hulls!).
+        rec.hull_reliability_bp = if rec.deferred_months == 0 {
+            let veteran_floor = (8_950u32 + ship_age.saturating_mul(10).min(850)).min(9_920);
+            weighted_rel
+                .max(rec.hull_reliability_bp.saturating_add(8))
+                .max(veteran_floor.min(weighted_rel.saturating_add(160)))
+                .clamp(6_500, 9_920)
+        } else {
+            weighted_rel
+        };
         if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
             sh.specs.reliability_bp = rec.hull_reliability_bp;
         }

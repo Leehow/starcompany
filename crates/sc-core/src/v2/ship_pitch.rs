@@ -565,8 +565,32 @@ fn default_overrun_share_bp() -> u16 {
     5_000
 }
 
+/// Transparent, zero-hardcoding additive quote for upgrading a specific ship (or class baseline)
+/// to a modernized variant blueprint:
+/// `net_contract_price = new_parts_bom + dock_opex + conversion_overhead + rd_amortization + corp_profit - old_parts_salvage_credit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RefitQuoteBreakdown {
+    pub changed_parts_count: u32,
+    pub retained_parts_count: u32,
+    pub changed_subsystem_share_bp: u32,
+    pub changed_parts_summary: Vec<String>,
+    pub new_parts_bom_cost: Milli,
+    pub dock_opex_cost: Milli,
+    pub conversion_overhead_cost: Milli,
+    pub rd_amortization_cost: Milli,
+    pub corp_profit: Milli,
+    pub old_parts_salvage_credit: Milli,
+    pub net_contract_price: Milli,
+    pub direct_cost_after_salvage: Milli,
+    pub refit_labor_hours: u32,
+    pub refit_drydock_days: u32,
+    pub net_profit_per_slipway_day: Milli,
+    pub net_refit_bom: BTreeMap<String, Milli>,
+}
+
 /// Active drydock modernization refit upgrading an existing veteran fleet warship
-/// to a Certified Block I design (`25%–35%` of new build cost, `4x–6x` faster!).
+/// to a Certified Block I design (component-diff additive pricing minus automatic old-part salvage,
+/// real drydock detention + recall transit, and veteran reliability inheritance!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModernizationRefitJob {
     pub id: String,
@@ -587,6 +611,29 @@ pub struct ModernizationRefitJob {
     pub completed_labor: u32,
     pub started_day: u64,
     pub estimated_days: u32,
+    #[serde(default)]
+    pub previous_fleet_id: Option<String>,
+    #[serde(default)]
+    pub original_system_id: String,
+    #[serde(default)]
+    pub shipyard_system_id: String,
+    #[serde(default)]
+    pub recall_transit_days_remaining: u32,
+    #[serde(default)]
+    pub inherited_reliability_bp: u32,
+    #[serde(default)]
+    pub quote_breakdown: RefitQuoteBreakdown,
+}
+
+/// Returns `true` when `ship_id` is currently recalled or detained in shipyard drydock for a
+/// modernization refit (excluded from active combat fleets and crew teleports until undocking).
+pub fn is_ship_in_modernization_refit(world: &WorldV2, ship_id: &str) -> bool {
+    world
+        .contracts
+        .pitch_book
+        .refit_jobs
+        .values()
+        .any(|r| r.ship_id == ship_id)
 }
 
 /// Root persistent registry for Phase 1 Blueprint Pitches, Credibility, Family Uncertainties & Fleet Refits.
@@ -892,40 +939,40 @@ pub fn compute_program_build_schedule(
         bom_cost = bp.specs.estimated_cost.max(Milli::from_int(320));
     }
 
-    let prototype_drydock_days = bp
-        .specs
-        .labor_hours
-        .max(MIN_PROTOTYPE_DRYDOCK_LABOR)
+    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
+    let scaled_labor_hours = ((bp.specs.labor_hours as u64) * time_scale_bp / 10_000)
+        .max(240) as u32;
+    let is_titan = bp
+        .block_layout
+        .as_ref()
+        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+    let series_slipway_days = scaled_labor_hours
         .div_ceil(daily_labor)
         .max(match scale {
-            YardScale::Small => 18,
-            YardScale::Medium => 64,
-            YardScale::Capital => 145,
+            YardScale::Small => ((90 * time_scale_bp) / 10_000).max(12) as u32,
+            YardScale::Medium => ((900 * time_scale_bp) / 10_000).max(45) as u32,
+            YardScale::Capital => {
+                let base_d = if is_titan { 28_800 } else { 4_320 };
+                ((base_d * time_scale_bp) / 10_000).max(120) as u32
+            }
         });
 
-    let series_slipway_days = bp
-        .specs
-        .labor_hours
-        .max(240)
-        .div_ceil(daily_labor)
-        .max(match scale {
-            YardScale::Small => 18,
-            YardScale::Medium => 68,
-            YardScale::Capital => 150,
-        });
+    let prototype_drydock_days = ((scaled_labor_hours as u64 * 62) / 100)
+        .max(MIN_PROTOTYPE_DRYDOCK_LABOR as u64)
+        .div_ceil(daily_labor as u64)
+        .max(18) as u32;
 
-    // Three-clock slow-tempo full program construction horizon (Master Spec §1.1 & §2.1):
-    // Small: 6–18 months (180–540d), Medium: 4–8 years (1440–2520d), Capital: 14–24 years (5040–7560d).
-    let (structural_sections, slow_tempo_new_build_days): (u8, u32) = match scale {
-        YardScale::Small => (1, (series_slipway_days * 12).clamp(180, 540)),
-        YardScale::Medium => (3, (series_slipway_days * 22).clamp(1_440, 2_520)),
-        YardScale::Capital => (4, (series_slipway_days * 36).clamp(5_040, 7_560)),
+    // Three-clock slow-tempo full program construction horizon (now 1:1 with real drydock labor!):
+    // Small: ~4–8 months | Medium: ~3–6 years | Capital: ~14–19 years | Titan: ~110–165 years (6 sections).
+    let (structural_sections, slow_tempo_new_build_days): (u8, u32) = if is_titan {
+        (6, series_slipway_days)
+    } else {
+        match scale {
+            YardScale::Small => (1, series_slipway_days),
+            YardScale::Medium => (3, series_slipway_days),
+            YardScale::Capital => (4, series_slipway_days),
+        }
     };
-
-    // Modernization refit finishes 5x faster (within 4x–6x faster spec!) and costs 30% (within 25%–35% spec!)
-    let modernization_refit_days = (slow_tempo_new_build_days / 5).max(36);
-    let active_refit_slipway_days = (series_slipway_days / 5).max(6);
-    let modernization_refit_cost_bp: u16 = 3_000;
 
     // Daily slipway operating overhead (`monthly_opex_per_berth / 30` + direct wage integration)
     let daily_berth_opex =
@@ -934,10 +981,6 @@ pub fn compute_program_build_schedule(
     let slipway_opex_total = Milli(daily_berth_opex.raw() * (series_slipway_days as i64));
     let estimated_direct_cost = bom_cost + workshop_overhead + slipway_opex_total;
 
-    // Monopoly margin structure (Master Spec §1.2 #1 & #2):
-    // - Small hulls compete against civilian/general yards -> thin ~18%–22% margin over direct cost;
-    // - Medium & Capital certified Block I hulls require heavy orbital drydocks & proprietary integration
-    //   -> high monopoly margin yielding 2.5x–4.0x higher net profit per slipway-day than Small hulls!
     let cap_score = ship_capability_score(&bp.specs);
     let baseline_specs =
         compute_frozen_blueprint_specs(bp.hull_class, 1, 1, 1, 0, "proc_standard");
@@ -945,10 +988,19 @@ pub fn compute_program_build_schedule(
     let tech_premium_bp =
         (((cap_score - base_score).max(0) * 6_500) / base_score).clamp(0, 4_500) as i64;
 
-    let monopoly_markup_bp: i64 = match scale {
-        YardScale::Small => 12_200 + tech_premium_bp / 6,   // ~1.22x–1.28x thin competitive margin
-        YardScale::Medium => 13_800 + tech_premium_bp / 3,  // ~2.7x–3.4x net profit/slipway-day vs Small
-        YardScale::Capital => 14_400 + tech_premium_bp / 3, // ~3.2x–3.9x net profit/slipway-day vs Small
+    // Monopoly margin structure (Master Spec §1.2 #1 & #2 + Cross-Scale Physics Surplus):
+    // Bigger hulls unlock Square-Cube volume, Lawson fusion confinement, long-nozzle Δv, and heavy-armor
+    // breakthroughs; the resulting engineering surplus lets monopoly yards earn progressively higher margins
+    // AND profit/slipway-day (`Medium 3.2x–4.5x`, `Capital 4.8x–6.5x`, `Titan 6.5x–9.0x` Small) while buyers
+    // STILL receive strictly higher combat/cargo performance per credit spent!
+    let monopoly_markup_bp: i64 = if is_titan {
+        28_500 + (tech_premium_bp * 4) / 5
+    } else {
+        match scale {
+            YardScale::Small => 11_600 + tech_premium_bp / 10,
+            YardScale::Medium => 19_500 + tech_premium_bp / 2,
+            YardScale::Capital => 23_500 + (tech_premium_bp * 2) / 3,
+        }
     };
 
     let monopoly_series_unit_price = estimated_direct_cost
@@ -958,15 +1010,35 @@ pub fn compute_program_build_schedule(
     let net_profit_per_slipway_day =
         Milli(series_net_profit.raw() / (series_slipway_days.max(1) as i64));
 
-    let modernization_refit_unit_price =
-        monopoly_series_unit_price.mul_bp(modernization_refit_cost_bp as i64);
-    // Refit replaces subsystems (~22% BOM) without rebuilding the heavy hull keel, in 1/5th the slipway days!
-    let refit_direct_cost = bom_cost.mul_bp(2_200)
-        + Milli(daily_berth_opex.raw() * (active_refit_slipway_days as i64));
-    let refit_net_profit =
-        (modernization_refit_unit_price - refit_direct_cost).max(Milli::ZERO);
-    let refit_net_profit_per_slipway_day =
-        Milli(refit_net_profit.raw() / (active_refit_slipway_days.max(1) as i64));
+    // Derive modernization refit cost & schedule from FIRST-PRINCIPLES component diff against the polity's
+    // actual oldest veteran hull of this class (or Gen.1 class baseline if none exists yet) — ZERO hardcoded 30%/10%!
+    let sample_veteran = world
+        .assets
+        .ships
+        .values()
+        .filter(|s| {
+            s.owner == OwnerId::Polity(polity_id.to_string())
+                && s.hp_milli > 0
+                && s.specs.hull_class == bp.hull_class
+                && s.blueprint_id != bp.id
+        })
+        .max_by_key(|s| (s.age_months, s.id.clone()));
+    let refit_quote = compute_component_diff_refit_quote(
+        world,
+        corp_id,
+        polity_id,
+        sample_veteran,
+        bp,
+        monopoly_markup_bp,
+        tech_premium_bp,
+        daily_labor,
+    );
+    let modernization_refit_days = refit_quote.refit_drydock_days;
+    let modernization_refit_unit_price = refit_quote.net_contract_price;
+    let modernization_refit_cost_bp = (((modernization_refit_unit_price.raw() as i128 * 10_000)
+        / monopoly_series_unit_price.raw().max(1) as i128)
+        .clamp(500, 9_500)) as u16;
+    let refit_net_profit_per_slipway_day = refit_quote.net_profit_per_slipway_day;
 
     ProgramBuildSchedule {
         hull_class: Some(bp.hull_class),
@@ -985,6 +1057,286 @@ pub fn compute_program_build_schedule(
     }
 }
 
+/// Pure-integer first-principles component-diff modernization refit calculator (ZERO hardcoded 30% / 1/10 shortcuts!).
+/// Diffs `ship_opt`'s currently installed parts/subsystems against `target_bp`, prices ONLY the swapped parts
+/// using live domestic JIT prices, adds drydock berth opex + conversion tooling + R&D amortization + monopoly margin,
+/// and automatically deducts depreciated salvage value for stripped old parts!
+#[allow(clippy::too_many_arguments)]
+pub fn compute_component_diff_refit_quote(
+    world: &WorldV2,
+    corp_id: &str,
+    polity_id: &str,
+    ship_opt: Option<&ShipInstance>,
+    target_bp: &BlueprintV2,
+    monopoly_markup_bp: i64,
+    tech_premium_bp: i64,
+    daily_labor: u32,
+) -> RefitQuoteBreakdown {
+    let scale = target_bp.hull_class.yard_scale();
+    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
+    let scaled_hull_labor =
+        ((target_bp.specs.labor_hours as u64) * time_scale_bp / 10_000).max(240) as i128;
+
+    let mut changed_parts_count: u32 = 0;
+    let mut retained_parts_count: u32 = 0;
+    let mut changed_parts_summary: Vec<String> = Vec::new();
+    let old_bom_ref: BTreeMap<String, Milli>;
+    let mut avg_old_wear_bp: i128 = 0;
+
+    // Determine exact fraction of ship subsystems replaced (keel/hull shell ~30% is NEVER rebuilt!).
+    let changed_subsystem_share_bp: u32 = if let Some(sh) = ship_opt {
+        old_bom_ref = sh.specs.material_bom.clone();
+        if let Some(maint) = world.assets.ship_maintenance.get(&sh.id) {
+            let mut wear_sum = 0i128;
+            let mut qty_sum = 0i128;
+            for p in &maint.active_parts {
+                if p.condition.bills_monthly_upkeep() {
+                    let q = p.quantity.max(1) as i128;
+                    wear_sum += (p.wear_bp as i128) * q;
+                    qty_sum += q;
+                }
+            }
+            if qty_sum > 0 {
+                avg_old_wear_bp = wear_sum / qty_sum;
+            }
+        }
+
+        if !target_bp.specs.part_bom.is_empty() && !sh.specs.part_bom.is_empty() {
+            // Exact SKU-by-SKU component diff (`part_bom` + optional LEGO cell fit-out diff)!
+            let mut total_target_parts: u32 = 0;
+            for (cid, &new_qty) in &target_bp.specs.part_bom {
+                let nq = new_qty.max(1);
+                total_target_parts = total_target_parts.saturating_add(nq);
+                let old_qty = sh.specs.part_bom.get(cid).copied().unwrap_or(0);
+                let kept = old_qty.min(nq);
+                let added = nq.saturating_sub(kept);
+                retained_parts_count = retained_parts_count.saturating_add(kept);
+                if added > 0 {
+                    changed_parts_count = changed_parts_count.saturating_add(added);
+                    changed_parts_summary.push(format!("+{added}×{cid}"));
+                }
+            }
+            for (old_cid, &old_qty) in &sh.specs.part_bom {
+                let new_qty = target_bp.specs.part_bom.get(old_cid).copied().unwrap_or(0);
+                if old_qty > new_qty {
+                    changed_parts_summary
+                        .push(format!("回收{}×{old_cid}", old_qty - new_qty));
+                }
+            }
+            if total_target_parts == 0 {
+                1_500
+            } else {
+                // Non-keel modular subsystems represent ~70% of hull materials; scale proportionally to changed parts!
+                let ratio = ((changed_parts_count as i128 * 7_000) / total_target_parts as i128)
+                    .clamp(800, 7_200);
+                ratio as u32
+            }
+        } else {
+            // Subsystem-axis diff against the ship's current blueprint tiers (Thruster/Armor/Weapon/Automation/Process)
+            let old_bp_opt = world
+                .corps
+                .values()
+                .find_map(|c| c.blueprints.get(&sh.blueprint_id));
+            let (ot, oa, ow, oau, oproc) = old_bp_opt
+                .map(|b| {
+                    (
+                        b.thruster_tier,
+                        b.armor_tier,
+                        b.weapon_tier,
+                        b.automation_tier,
+                        b.process_id.as_str(),
+                    )
+                })
+                .unwrap_or((1, 1, 1, 0, "proc_standard"));
+            let mut share_bp: u32 = 0;
+            if target_bp.thruster_tier != ot
+                || (sh.specs.delta_v_milli * 105 < target_bp.specs.delta_v_milli * 100)
+            {
+                share_bp += 1_850;
+                changed_parts_count += 1;
+                changed_parts_summary
+                    .push(format!("推进 T{ot}→T{}", target_bp.thruster_tier));
+            } else {
+                retained_parts_count += 1;
+            }
+            if target_bp.weapon_tier != ow
+                || (sh.specs.firepower_milli * 105 < target_bp.specs.firepower_milli * 100)
+            {
+                share_bp += 1_850;
+                changed_parts_count += 1;
+                changed_parts_summary
+                    .push(format!("武备 T{ow}→T{}", target_bp.weapon_tier));
+            } else {
+                retained_parts_count += 1;
+            }
+            if target_bp.armor_tier != oa
+                || (sh.specs.armor_milli * 105 < target_bp.specs.armor_milli * 100)
+            {
+                share_bp += 1_400;
+                changed_parts_count += 1;
+                changed_parts_summary
+                    .push(format!("复合装甲 T{oa}→T{}", target_bp.armor_tier));
+            } else {
+                retained_parts_count += 1;
+            }
+            if target_bp.automation_tier != oau {
+                share_bp += 950;
+                changed_parts_count += 1;
+                changed_parts_summary
+                    .push(format!("火控/自动化 T{oau}→T{}", target_bp.automation_tier));
+            } else {
+                retained_parts_count += 1;
+            }
+            if target_bp.process_id != oproc {
+                share_bp += 550;
+                changed_parts_summary.push(format!("精工工艺→{}", target_bp.process_id));
+            }
+            share_bp.clamp(1_000, 6_800)
+        }
+    } else {
+        // No existing ship yet: benchmark against a Gen.1 baseline hull of the same class
+        let base_specs =
+            compute_frozen_blueprint_specs(target_bp.hull_class, 1, 1, 1, 0, "proc_standard");
+        old_bom_ref = base_specs.material_bom;
+        let mut share_bp: u32 = 0;
+        if target_bp.thruster_tier > 1
+            || target_bp.specs.delta_v_milli > base_specs.delta_v_milli * 105 / 100
+        {
+            share_bp += 1_850;
+            changed_parts_count += 1;
+            changed_parts_summary.push("推进换代".into());
+        } else {
+            retained_parts_count += 1;
+        }
+        if target_bp.weapon_tier > 1
+            || target_bp.specs.firepower_milli > base_specs.firepower_milli * 105 / 100
+        {
+            share_bp += 1_850;
+            changed_parts_count += 1;
+            changed_parts_summary.push("武备换代".into());
+        } else {
+            retained_parts_count += 1;
+        }
+        if target_bp.armor_tier > 1
+            || target_bp.specs.armor_milli > base_specs.armor_milli * 105 / 100
+        {
+            share_bp += 1_400;
+            changed_parts_count += 1;
+            changed_parts_summary.push("装甲换代".into());
+        } else {
+            retained_parts_count += 1;
+        }
+        if target_bp.automation_tier > 0 {
+            share_bp += 950;
+            changed_parts_count += 1;
+            changed_parts_summary.push("自动化火控升级".into());
+        } else {
+            retained_parts_count += 1;
+        }
+        if share_bp == 0 {
+            share_bp = 1_800;
+            changed_parts_count = 1;
+            changed_parts_summary.push("核心子系统模块化延寿换代".into());
+        }
+        share_bp.clamp(1_200, 6_600)
+    };
+
+    // 1. New swapped-part BOM & live JIT material cost + automatic depreciated salvage recovery of stripped old parts!
+    // Old stripped parts automatically trade in at ~42% of replacement value (discounted by accumulated wear),
+    // reducing BOTH the shipyard's JIT raw-material outlay AND the buyer's net invoice (100% SFC conserved!).
+    let salvage_rate_bp: i128 = ((4_200 * (10_000 - (avg_old_wear_bp / 2).clamp(0, 5_000)))
+        / 10_000)
+        .clamp(1_800, 4_200);
+    let mut new_parts_bom_cost = Milli::ZERO;
+    let mut old_parts_salvage_credit = Milli::ZERO;
+    let mut net_refit_bom = BTreeMap::new();
+    for (res, &full_new_qty) in &target_bp.specs.material_bom {
+        let p = vic3_economy::domestic_price(world, polity_id, res);
+        let raw_new_q = full_new_qty.mul_bp_floor(changed_subsystem_share_bp as i64);
+        new_parts_bom_cost += vic3_economy::mul_milli(raw_new_q, p);
+
+        let old_full_q = old_bom_ref.get(res).copied().unwrap_or(full_new_qty);
+        let stripped_old_q = old_full_q.mul_bp_floor(changed_subsystem_share_bp as i64);
+        let salvaged_q = stripped_old_q.mul_bp_floor(salvage_rate_bp as i64).min(raw_new_q);
+        old_parts_salvage_credit += vic3_economy::mul_milli(salvaged_q, p);
+
+        let net_q = (raw_new_q - salvaged_q).max(Milli::ZERO);
+        if net_q > Milli::ZERO {
+            net_refit_bom.insert(res.clone(), net_q);
+        }
+    }
+    if new_parts_bom_cost <= Milli::ZERO {
+        new_parts_bom_cost = target_bp
+            .specs
+            .estimated_cost
+            .mul_bp(changed_subsystem_share_bp as i64)
+            .max(Milli::from_int(80));
+        old_parts_salvage_credit = new_parts_bom_cost.mul_bp_floor(salvage_rate_bp as i64);
+    }
+
+    // 2. Drydock strip/install/calibration labor & time cost (non-keel subsystem work ~32% of full-hull welding!)
+    // Strip old parts (20%) + install & wire new parts (100%) on the changed share -> strictly proportional to diff!
+    let refit_labor_raw = ((scaled_hull_labor * 32 / 100) * (changed_subsystem_share_bp as i128)
+        / 10_000)
+        * 120
+        / 100;
+    let refit_labor_hours = refit_labor_raw.clamp(90, 450_000) as u32;
+    let refit_drydock_days = refit_labor_hours.div_ceil(daily_labor.max(1)).max(8);
+
+    let daily_berth_opex =
+        Milli((scale.monthly_opex_per_berth() * 1_000) / (DAYS_PER_MONTH_V2 as i64));
+    let dock_opex_cost = Milli(daily_berth_opex.raw() * (refit_drydock_days as i64));
+
+    // 3. Conversion engineering & tooling setup cost (cutting/re-welding bay interfaces + per-part calibration)
+    let conversion_overhead_cost =
+        new_parts_bom_cost.mul_bp(1_050) + Milli::from_int(14 * (changed_parts_count.max(1) as i64));
+
+    // 4. R&D amortization recovery (scales with genuine tech innovation leap & corp's active R&D footprint)
+    let active_frontiers = world
+        .contracts
+        .patent_ecosystem
+        .corp_rd_plans
+        .get(corp_id)
+        .map(|p| p.active_frontiers.len() as i64)
+        .unwrap_or(0);
+    let corp_rd_scale_bp =
+        (800 + (tech_premium_bp * 2) / 5 + active_frontiers * 120).clamp(600, 3_200);
+    let rd_amortization_cost = new_parts_bom_cost.mul_bp(corp_rd_scale_bp);
+
+    // 5. Additive total cost + same scale monopoly profit margin as shipbuilding, minus automatic old-part salvage!
+    let gross_cost_before_salvage =
+        new_parts_bom_cost + dock_opex_cost + conversion_overhead_cost + rd_amortization_cost;
+    let direct_cost_after_salvage =
+        (gross_cost_before_salvage - old_parts_salvage_credit).max(Milli::from_int(40));
+    let profit_margin_bp = (monopoly_markup_bp - 10_000).clamp(1_400, 22_000);
+    let corp_profit = gross_cost_before_salvage
+        .mul_bp(profit_margin_bp)
+        .max(Milli::from_int(45));
+    let net_contract_price =
+        (direct_cost_after_salvage + corp_profit).max(direct_cost_after_salvage + Milli::from_int(45));
+    let net_profit_per_slipway_day =
+        Milli(corp_profit.raw() / (refit_drydock_days.max(1) as i64));
+
+    RefitQuoteBreakdown {
+        changed_parts_count,
+        retained_parts_count,
+        changed_subsystem_share_bp,
+        changed_parts_summary,
+        new_parts_bom_cost,
+        dock_opex_cost,
+        conversion_overhead_cost,
+        rd_amortization_cost,
+        corp_profit,
+        old_parts_salvage_credit,
+        net_contract_price,
+        direct_cost_after_salvage,
+        refit_labor_hours,
+        refit_drydock_days,
+        net_profit_per_slipway_day,
+        net_refit_bom,
+    }
+}
+
 /// Compute comparative slipway-day net profit across `Small`, `Medium`, and `Capital` classes
 /// for UI / CLI decision support and quantitative verification (`Medium` & `Capital` >= `2.5x` `Small`).
 pub fn compute_slipway_economics_comparison(
@@ -1000,6 +1352,11 @@ pub fn compute_slipway_economics_comparison(
         {
             let mut b = existing.clone();
             if tier >= 2 && b.thruster_tier < 2 {
+                b.thruster_tier = tier;
+                b.armor_tier = tier;
+                b.weapon_tier = tier;
+                b.automation_tier = 1;
+                b.process_id = "proc_mil_spec".into();
                 b.specs = compute_frozen_blueprint_specs(hull, tier, tier, tier, 1, "proc_mil_spec");
             }
             return b;
@@ -1061,7 +1418,7 @@ pub fn compute_slipway_economics_comparison(
      -> SlipwayClassEconomics {
         let net = (sc.monopoly_series_unit_price - sc.estimated_direct_cost).max(Milli::ZERO);
         let active_days = (net.raw() / sc.net_profit_per_slipway_day.raw().max(1)).max(1) as u32;
-        let refit_days = (active_days / 5).max(6);
+        let refit_days = sc.modernization_refit_days.max(1);
         let refit_cost = (sc.modernization_refit_unit_price
             - Milli(sc.refit_net_profit_per_slipway_day.raw() * (refit_days as i64)))
         .max(Milli::ZERO);
@@ -2158,8 +2515,9 @@ fn approve_and_fund_prototype(
                 )?;
             }
             let jid = next.ids.alloc("sjob");
-            let raw_labor = proposal.frozen_blueprint.specs.labor_hours;
-            let total_labor = ((raw_labor as u64 * 62) / 100).max(16) as u32;
+            let time_scale_bp = next.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
+            let raw_labor = ((proposal.frozen_blueprint.specs.labor_hours as u64) * time_scale_bp) / 10_000;
+            let total_labor = ((raw_labor * 62) / 100).max(16) as u32;
             let now_day = next.clock.day;
             let year = next.clock.year();
             if let Some(c) = next.corps.get_mut(&proposal.corp_id) {
@@ -2311,13 +2669,27 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         }
     }
 
-    // 2. Advance active Fleet Modernization Refit jobs in drydock (4x–6x faster than new builds!)
+    // 2. Advance active Fleet Modernization Refit jobs:
+    //    First recall transit back to shipyard HQ -> then drydock detention labor -> then undock with
+    //    inherited veteran reliability & surgically swapped parts!
     let refit_ids: Vec<String> = world.contracts.pitch_book.refit_jobs.keys().cloned().collect();
     let mut completed_refits: Vec<ModernizationRefitJob> = Vec::new();
     for rid in refit_ids {
         let Some(rjob) = world.contracts.pitch_book.refit_jobs.get(&rid).cloned() else {
             continue;
         };
+        if rjob.recall_transit_days_remaining > 0 {
+            let next_days = rjob.recall_transit_days_remaining.saturating_sub(1);
+            if let Some(rm) = world.contracts.pitch_book.refit_jobs.get_mut(&rid) {
+                rm.recall_transit_days_remaining = next_days;
+            }
+            if next_days == 0 && !rjob.shipyard_system_id.is_empty() {
+                if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
+                    sh.location = LocationId::System(rjob.shipyard_system_id.clone());
+                }
+            }
+            continue;
+        }
         let daily_rate = world
             .corps
             .get(&rjob.corp_id)
@@ -2360,49 +2732,151 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             world.ledger.close_account(&esc_ret)?;
         }
 
+        let target_bp_pair = world
+            .corps
+            .get(&rjob.corp_id)
+            .and_then(|c| c.blueprints.get(&rjob.target_blueprint_id))
+            .map(|bp| (bp.block_layout.clone(), bp.block_eval.clone()));
+        let undock_sys = if !rjob.shipyard_system_id.is_empty() {
+            rjob.shipyard_system_id.clone()
+        } else {
+            world
+                .polities
+                .get(&rjob.polity_id)
+                .map(|p| p.capital_system_id.clone())
+                .unwrap_or_default()
+        };
+
+        let final_rel_bp = rjob
+            .certified_specs
+            .reliability_bp
+            .max(rjob.inherited_reliability_bp)
+            .clamp(6_500, 9_920);
+
         if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
             sh.blueprint_id = rjob.target_blueprint_id.clone();
-            sh.specs = rjob.certified_specs.clone();
+            let mut upgraded_specs = rjob.certified_specs.clone();
+            // Inherit service-proven veteran hull reliability (strictly superior to a brand-new green hull!)
+            upgraded_specs.reliability_bp = final_rel_bp;
+            sh.specs = upgraded_specs;
             sh.hp_milli = rjob.certified_specs.max_hp_milli;
             sh.remaining_dv_milli = rjob.certified_specs.delta_v_milli;
             sh.damage_remainder = 0;
-            sh.age_months = sh.age_months / 3;
+            // Preserve hull service lineage (`age_months` records seasoned hull service history!)
+            if !undock_sys.is_empty() {
+                sh.location = LocationId::System(undock_sys.clone());
+            }
             if let Some(ref mut orig) = sh.origin {
                 orig.block_label = format!("{}·跨代改装", rjob.target_blueprint_name);
             }
-            if let Some((bl, be)) = world
-                .corps
-                .get(&rjob.corp_id)
-                .and_then(|c| c.blueprints.get(&rjob.target_blueprint_id))
-                .map(|bp| (bp.block_layout.clone(), bp.block_eval.clone()))
-            {
-                if let Some(layout) = bl {
+            // Preserve immutable Layer-1 `HullShell` skeleton when upgrading a LEGO hull of matching chassis!
+            if let Some((Some(new_layout), Some(new_eval))) = target_bp_pair {
+                if let Some(existing_layout) = world.assets.ship_block_layouts.get(&rjob.ship_id).cloned() {
+                    if existing_layout.chassis == new_layout.chassis {
+                        let mut merged_layout = existing_layout.clone();
+                        for blk in &mut merged_layout.blocks {
+                            if let Some(t_blk) = new_layout
+                                .blocks
+                                .iter()
+                                .find(|nb| nb.anchor_cell == blk.anchor_cell)
+                            {
+                                if let Some(fo) = t_blk.fitout {
+                                    if fo.is_compatible_with(blk.shell) {
+                                        blk.fitout = Some(fo);
+                                    }
+                                }
+                            }
+                        }
+                        world
+                            .assets
+                            .ship_block_layouts
+                            .insert(rjob.ship_id.clone(), merged_layout);
+                    } else {
+                        world
+                            .assets
+                            .ship_block_layouts
+                            .insert(rjob.ship_id.clone(), new_layout);
+                    }
+                } else {
                     world
                         .assets
                         .ship_block_layouts
-                        .insert(rjob.ship_id.clone(), layout);
-                } else {
-                    world.assets.ship_block_layouts.remove(&rjob.ship_id);
+                        .insert(rjob.ship_id.clone(), new_layout);
                 }
-                if let Some(eval) = be {
-                    world
-                        .assets
-                        .ship_block_evals
-                        .insert(rjob.ship_id.clone(), eval);
-                } else {
-                    world.assets.ship_block_evals.remove(&rjob.ship_id);
-                }
+                world
+                    .assets
+                    .ship_block_evals
+                    .insert(rjob.ship_id.clone(), new_eval);
                 world.assets.ship_fitouts.remove(&rjob.ship_id);
             }
         }
-        crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+
+        // Surgically preserve unchanged veteran parts' operating months/reliability while retiring replaced old parts!
+        crate::v2::corp_logistics::apply_surgical_modernization_refit_parts(
             world,
             &rjob.ship_id,
             &rjob.corp_id,
+            final_rel_bp,
         );
+
+        // Undock ship cleanly back into its original fleet (if still at shipyard system) or a home royal fleet!
+        let reattach_fid: Option<String> = world.polities.get(&rjob.polity_id).and_then(|pol| {
+            if let Some(ref prev_fid) = rjob.previous_fleet_id {
+                if pol
+                    .fleets
+                    .get(prev_fid)
+                    .is_some_and(|f| f.owner_house.is_none() && f.system_id == undock_sys)
+                {
+                    return Some(prev_fid.clone());
+                }
+            }
+            pol.fleets
+                .values()
+                .find(|f| f.owner_house.is_none() && f.system_id == undock_sys)
+                .map(|f| f.id.clone())
+        });
+        let target_fid = match reattach_fid {
+            Some(fid) => fid,
+            None => {
+                let fid = world.ids.alloc("flt");
+                if let Some(pol) = world.polities.get_mut(&rjob.polity_id) {
+                    pol.fleets.insert(
+                        fid.clone(),
+                        crate::v2::types::FleetV2 {
+                            id: fid.clone(),
+                            name: format!("改装出坞编队·{}", rjob.ship_name),
+                            owner_polity: rjob.polity_id.clone(),
+                            owner_house: None,
+                            system_id: undock_sys.clone(),
+                            route: Vec::new(),
+                            travel_days_left: 0,
+                            ship_ids: Vec::new(),
+                            doctrine: crate::v2::types::FleetDoctrine::BattleLine,
+                            retreat_threshold_bp: 3_500,
+                        },
+                    );
+                }
+                fid
+            }
+        };
+        if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
+            sh.fleet_id = Some(target_fid.clone());
+        }
+        if let Some(pol) = world.polities.get_mut(&rjob.polity_id) {
+            if let Some(flt) = pol.fleets.get_mut(&target_fid) {
+                if !flt.ship_ids.contains(&rjob.ship_id) {
+                    flt.ship_ids.push(rjob.ship_id.clone());
+                }
+            }
+        }
+
         notes.push(format!(
-            "【现代化改装出坞】现役舰「{}」完成「{}」Block I 跨代换装与大修出坞，战力全面跃升！",
-            rjob.ship_name, rjob.target_blueprint_name
+            "【现代化改装出坞】现役舰「{}」完成「{}」换装大修出坞重新入列（老船继承可靠性 {}.{}% · 自动折价回收旧件 {} Cr）！",
+            rjob.ship_name,
+            rjob.target_blueprint_name,
+            final_rel_bp / 100,
+            (final_rel_bp % 100) / 10,
+            fmt_milli_int(rjob.quote_breakdown.old_parts_salvage_credit),
         ));
     }
 
@@ -3312,8 +3786,10 @@ fn certify_block_i_and_dispatch_orders(
     Ok(note)
 }
 
-/// Prefer modernization refits on existing veteran hulls (`~30%` cost, `5x` faster!) over spamming new hulls;
-/// only order a new Block I hull when below natural equilibrium (`Capital < 5`, `Medium < 20`) and no veteran ships remain!
+/// Prefer component-diff modernization refits on reachable veteran hulls (cheaper, faster, and higher
+/// service-proven reliability than green new builds!), while balancing spatial fleet coverage across star systems:
+/// detaining a hull in drydock removes it from active patrol duty, so Admiralty enforces a rotational drydock quota
+/// and supplements with new Block I hulls whenever spatial coverage is too thin!
 pub fn dispatch_block_i_modernization_and_follow_on(
     world: &mut WorldV2,
     pitch_id: &str,
@@ -3330,31 +3806,115 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .values()
         .map(|r| r.ship_id.clone())
         .collect();
+    let battle_systems: BTreeSet<String> = world
+        .battles
+        .iter()
+        .map(|b| b.system_id.clone())
+        .collect();
+    let yard_hq_sys = world
+        .corps
+        .get(corp_id)
+        .map(|c| c.hq_system_id.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| world.polities.get(polity_id).map(|p| p.capital_system_id.clone()))
+        .unwrap_or_default();
+
+    let at_war = world
+        .polities
+        .get(polity_id)
+        .is_some_and(|p| p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. })));
+    let owned_systems_count = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| s.owner_polity.as_deref() == Some(polity_id) && s.occupied_by.is_none())
+        .count() as u32;
 
     let cert_score = ship_capability_score(&certified_bp.specs);
-    let mut veteran_candidates: Vec<(String, String)> = Vec::new();
+    // Tuple: (hops_to_yard, reverse_age, ship_id, ship_name)
+    let mut veteran_candidates: Vec<(u32, u32, String, String)> = Vec::new();
     let mut class_total = 0u32;
-    let mut medium_total = 0u32;
-    let mut capital_total = 0u32;
+    let mut total_warships = 0u32;
+    let mut active_warships_on_station = 0u32;
+    let mut active_class_on_station = 0u32;
 
     for sh in world.assets.ships.values() {
         if sh.owner == owner && sh.hp_milli > 0 && is_warship(sh.specs.hull_class) {
-            match sh.specs.hull_class.yard_scale() {
-                YardScale::Medium => medium_total += 1,
-                YardScale::Capital => capital_total += 1,
-                YardScale::Small => {}
+            total_warships += 1;
+            let in_refit = already_in_refit.contains(&sh.id);
+            if !in_refit {
+                active_warships_on_station += 1;
             }
             if sh.specs.hull_class == certified_bp.hull_class {
                 class_total += 1;
+                if !in_refit {
+                    active_class_on_station += 1;
+                }
                 if sh.blueprint_id != certified_bp.id
-                    && !already_in_refit.contains(&sh.id)
+                    && !in_refit
+                    && !world.assets.active_boardings.contains_key(&sh.id)
                     && ship_capability_score(&sh.specs) * 10_800 < cert_score * 10_000
                 {
-                    veteran_candidates.push((sh.id.clone(), sh.name.clone()));
+                    // Ship must be safely recallable to the shipyard (not in battle, not trapped in hostile space!)
+                    let ship_sys = match &sh.location {
+                        LocationId::System(s) | LocationId::Depot(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    if let Some(sys_id) = ship_sys {
+                        if battle_systems.contains(&sys_id) {
+                            continue;
+                        }
+                        let hops_opt = if sys_id == yard_hq_sys {
+                            Some(0u32)
+                        } else {
+                            crate::v2::military::find_system_route(
+                                world,
+                                &sys_id,
+                                &yard_hq_sys,
+                                Some(polity_id),
+                            )
+                            .map(|r| r.len().saturating_sub(1) as u32)
+                        };
+                        if let Some(hops) = hops_opt {
+                            // Keep very distant frontier warships (`hops > 4`) on station unless near home!
+                            if hops <= 4 || !at_war {
+                                veteran_candidates.push((
+                                    hops,
+                                    u32::MAX.saturating_sub(sh.age_months),
+                                    sh.id.clone(),
+                                    sh.name.clone(),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    // Sort closest-to-shipyard & oldest-veteran first so near-home hulls cycle into drydock while
+    // distant deployed squadrons hold their frontier stations!
+    veteran_candidates.sort();
+
+    // Spatial Quantity-vs-Quality Rotational Drydock Quota:
+    // Because each refit physically detains the warship in drydock off active duty:
+    // - At war: keep >= 75% of warships active on station (`min_on_station`);
+    // - Peacetime: keep >= 50% of warships active AND spatial sector coverage, while allowing
+    //   at least 1 peaceful rotational slot if `active_class_on_station >= 1` and not at war.
+    let min_fleet_on_station = if at_war {
+        (total_warships * 3).div_ceil(4).max(2)
+    } else {
+        let half = total_warships / 2;
+        let sector_guard = owned_systems_count.div_ceil(3);
+        half.max(sector_guard).min(total_warships.saturating_sub(1))
+    };
+    let rotational_drydock_slots = active_warships_on_station
+        .saturating_sub(min_fleet_on_station)
+        .max(if !at_war && active_class_on_station >= 1 && already_in_refit.is_empty() {
+            1
+        } else {
+            0
+        })
+        .min(2) as usize;
 
     let pol_acc = AccountId::Polity(polity_id.to_string());
     let reserve_floor = world
@@ -3364,14 +3924,57 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .unwrap_or(Milli::from_int(800));
     let mut spendable = (world.ledger.balance(&pol_acc) - reserve_floor).max(Milli::ZERO);
 
+    let scale = certified_bp.hull_class.yard_scale();
+    let is_titan = certified_bp
+        .block_layout
+        .as_ref()
+        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+    let cap_score = ship_capability_score(&certified_bp.specs);
+    let baseline_specs =
+        compute_frozen_blueprint_specs(certified_bp.hull_class, 1, 1, 1, 0, "proc_standard");
+    let base_score = ship_capability_score(&baseline_specs).max(1);
+    let tech_premium_bp =
+        (((cap_score - base_score).max(0) * 6_500) / base_score).clamp(0, 4_500) as i64;
+    let monopoly_markup_bp: i64 = if is_titan {
+        28_500 + (tech_premium_bp * 4) / 5
+    } else {
+        match scale {
+            YardScale::Small => 11_600 + tech_premium_bp / 10,
+            YardScale::Medium => 19_500 + tech_premium_bp / 2,
+            YardScale::Capital => 23_500 + (tech_premium_bp * 2) / 3,
+        }
+    };
+    let daily_labor = world
+        .corps
+        .get(corp_id)
+        .map(|c| {
+            let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
+            corp_industry::yard_effective_daily_labor(c, scale, wf).max(16)
+        })
+        .unwrap_or(20);
+
     let mut total_budget_committed = Milli::ZERO;
     let mut refits_launched = 0u32;
-    let refit_price = schedule
-        .modernization_refit_unit_price
-        .max(Milli::from_int(250));
 
-    // 1. Launch up to 2 funded Fleet Modernization Refits immediately on veteran hulls!
-    for (vet_ship_id, vet_ship_name) in veteran_candidates.into_iter().take(2) {
+    // 1. Launch up to `rotational_drydock_slots` funded component-diff Modernization Refits!
+    for (hops_to_yard, _, vet_ship_id, vet_ship_name) in
+        veteran_candidates.into_iter().take(rotational_drydock_slots)
+    {
+        let ship_snap = match world.assets.ships.get(&vet_ship_id) {
+            Some(s) => s.clone(),
+            None => continue,
+        };
+        let quote = compute_component_diff_refit_quote(
+            world,
+            corp_id,
+            polity_id,
+            Some(&ship_snap),
+            certified_bp,
+            monopoly_markup_bp,
+            tech_premium_bp,
+            daily_labor,
+        );
+        let refit_price = quote.net_contract_price.max(Milli::from_int(150));
         if spendable < refit_price {
             break;
         }
@@ -3383,21 +3986,24 @@ pub fn dispatch_block_i_modernization_and_follow_on(
             &vet_ship_id,
             &vet_ship_name,
             certified_bp,
-            refit_price,
+            quote,
+            &yard_hq_sys,
+            hops_to_yard,
         )?;
         spendable -= refit_price;
         total_budget_committed += refit_price;
         refits_launched += 1;
     }
 
-    // 2. If no veteran hulls were left to refit (so 4.8x refit ROI has already upgraded all existing keels)
-    //    AND the polity's real recurring fiscal + `OriginCohort` demographic envelope can sustain an additional hull,
-    //    award 1 monopoly Block I follow-on contract! (Strictly ZERO hardcoded ship-count caps!)
-    let scale = certified_bp.hull_class.yard_scale();
-    let is_titan = certified_bp
-        .block_layout
-        .as_ref()
-        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan);
+    // 2. Balance Quantity vs Quality across space:
+    //    Order a new Block I hull when EITHER:
+    //    (a) no veteran hulls needed refit (`refits_launched == 0`), OR
+    //    (b) active on-station warships are too scarce to guard multi-sector space AND sustain drydock rotation
+    //        (`active_warships_on_station.saturating_sub(refits_launched) < min_spatial_coverage`),
+    //    subject to real recurring fiscal + `OriginCohort` demographic sustainability (zero hardcoded hull caps!).
+    let min_spatial_coverage = owned_systems_count.div_ceil(2).max(3);
+    let spatial_quantity_shortage =
+        active_warships_on_station.saturating_sub(refits_launched) < min_spatial_coverage;
     let can_sustain_follow_on = world
         .polities
         .get(polity_id)
@@ -3408,28 +4014,31 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                 YardScale::Medium | YardScale::Capital => s.can_sustain_additional_hull,
             }
         });
-    let _ = (medium_total, capital_total);
     let series_price = schedule
         .monopoly_series_unit_price
         .max(Milli::from_int(500));
 
-    if world.rules_cfg.rolling_milestone_capital_enabled && scale == YardScale::Capital {
+    if world.rules_cfg.rolling_milestone_capital_enabled
+        && matches!(scale, YardScale::Medium | YardScale::Capital)
+    {
         let stages = super::contracts::split_price_into_three_rolling_stages(series_price);
         let stage0 = stages[0].0 + stages[0].1;
         let has_active_rmc_in_flight = world.contracts.procurements.values().any(|pc| {
             pc.buyer_polity == polity_id
                 && pc.status == ProcurementStatus::Active
-                && pc.hull_class.yard_scale() == YardScale::Capital
+                && pc.hull_class.yard_scale() == scale
                 && pc.settlement_mode == crate::v2::types::SettlementMode::RollingMilestone
         });
-        if refits_launched == 0
+        if (refits_launched == 0 || spatial_quantity_shortage)
             && !has_active_rmc_in_flight
             && can_sustain_follow_on
             && spendable >= stage0
         {
             let ctr_id = world.ids.alloc("b1ord");
-            let deadline_day =
-                world.clock.day + (schedule.prototype_drydock_days as u64 * 3).max(180);
+            let deadline_day = world.clock.day
+                + (schedule.slow_tempo_new_build_days as u64 * 2)
+                    .max(schedule.prototype_drydock_days as u64 * 3)
+                    .max(360);
             super::contracts::award_rolling_milestone_contract_with_id(
                 world,
                 Some(&ctr_id),
@@ -3442,7 +4051,10 @@ pub fn dispatch_block_i_modernization_and_follow_on(
             )?;
             total_budget_committed += stage0;
         }
-    } else if refits_launched == 0 && can_sustain_follow_on && spendable >= series_price {
+    } else if (refits_launched == 0 || spatial_quantity_shortage)
+        && can_sustain_follow_on
+        && spendable >= series_price
+    {
         let ctr_id = world.ids.alloc("b1ord");
         let lot_id = world.ids.alloc("lot");
         world.ledger.transfer(
@@ -3459,7 +4071,10 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         if let Some(pol) = world.polities.get_mut(polity_id) {
             pol.last_monthly_expense += series_price;
         }
-        let deadline_day = world.clock.day + (schedule.prototype_drydock_days as u64 * 3).max(180);
+        let deadline_day = world.clock.day
+            + (schedule.slow_tempo_new_build_days as u64 * 2)
+                .max(schedule.prototype_drydock_days as u64 * 3)
+                .max(360);
         world.contracts.procurements.insert(
             ctr_id.clone(),
             ProcurementContract {
@@ -3504,8 +4119,11 @@ fn launch_single_modernization_refit(
     ship_id: &str,
     ship_name: &str,
     certified_bp: &BlueprintV2,
-    refit_price: Milli,
+    quote: RefitQuoteBreakdown,
+    yard_hq_sys: &str,
+    hops_to_yard: u32,
 ) -> Result<String, CoreError> {
+    let refit_price = quote.net_contract_price.max(Milli::from_int(150));
     let pol_acc = AccountId::Polity(polity_id.to_string());
     let corp_acc = AccountId::Corp(corp_id.to_string());
     let contract_id = world.ids.alloc("mrefit");
@@ -3541,7 +4159,7 @@ fn launch_single_modernization_refit(
         esc_adv.clone(),
         corp_acc.clone(),
         adv,
-        format!("现役舰现代化改装 {contract_id} 拨付开工备件款"),
+        format!("现役舰现代化改装 {contract_id} 拨付开工换件款"),
         None,
     )?;
     world.ledger.close_account(&esc_adv)?;
@@ -3554,58 +4172,98 @@ fn launch_single_modernization_refit(
         c.monthly_state_rev_acc += adv;
     }
 
-    // Purchase subsystem refit BOM (~22% of full hull BOM) via JIT or direct household labor/parts
-    let mut refit_bom: BTreeMap<String, Milli> = BTreeMap::new();
-    for (res, &qty) in &certified_bp.specs.material_bom {
-        let sub_q = qty.mul_bp_floor(2_200);
-        if sub_q > Milli::ZERO {
-            refit_bom.insert(res.clone(), sub_q);
-        }
-    }
+    // Purchase ONLY the net component-diff BOM (after automatic old-part salvage offset!) via JIT
     let host_pid = world
         .corps
         .get(corp_id)
         .map(|c| c.host_polity_id.clone())
         .unwrap_or_else(|| polity_id.to_string());
-    let direct_cost_paid = match vic3_economy::settle_jit(
-        world,
-        corp_id,
-        &refit_bom,
-        JitProcurementChannel::AutoCheapest,
-        None,
-        &format!("跨代改装部件包 {}", certified_bp.name),
-        vic3_economy::JitUse::Consume,
-    ) {
-        Ok((paid, _, _, _)) => paid,
-        Err(_) => {
-            let fallback = adv.mul_bp_floor(4_200).min(world.ledger.balance(&corp_acc));
-            if fallback > Milli::ZERO {
-                world.ledger.transfer(
-                    corp_acc,
-                    AccountId::Households(host_pid),
-                    fallback,
-                    format!("跨代改装 {contract_id} 子系统工料费"),
-                    None,
-                )?;
+    let direct_cost_paid = if quote.net_refit_bom.is_empty() {
+        Milli::ZERO
+    } else {
+        match vic3_economy::settle_jit(
+            world,
+            corp_id,
+            &quote.net_refit_bom,
+            JitProcurementChannel::AutoCheapest,
+            None,
+            &format!("跨代改装差量换件包 {}", certified_bp.name),
+            vic3_economy::JitUse::Consume,
+        ) {
+            Ok((paid, _, _, _)) => paid,
+            Err(_) => {
+                let fallback = adv.mul_bp_floor(4_200).min(world.ledger.balance(&corp_acc));
+                if fallback > Milli::ZERO {
+                    world.ledger.transfer(
+                        corp_acc,
+                        AccountId::Households(host_pid),
+                        fallback,
+                        format!("跨代改装 {contract_id} 换件工料费"),
+                        None,
+                    )?;
+                }
+                fallback
             }
-            fallback
         }
     };
     if let Some(c) = world.corps.get_mut(corp_id) {
         c.monthly_cogs_acc += direct_cost_paid;
     }
 
+    // Physically detach the veteran hull from its active fleet into drydock detention!
+    let (previous_fleet_id, original_system_id, ship_accel, veteran_rel_bp, ship_age_months) = {
+        let sh = world.assets.ships.get(ship_id);
+        let prev_fid = sh.and_then(|s| s.fleet_id.clone());
+        let orig_sys = sh
+            .map(|s| match &s.location {
+                LocationId::System(sid) | LocationId::Depot(sid) => sid.clone(),
+                LocationId::InTransit { from, .. } => from.clone(),
+                LocationId::TradeGate => yard_hq_sys.to_string(),
+            })
+            .unwrap_or_else(|| yard_hq_sys.to_string());
+        let accel = sh.map(|s| s.specs.accel_milli).unwrap_or(4_000);
+        let rel = sh.map(|s| s.specs.reliability_bp).unwrap_or(9_000);
+        let age = sh.map(|s| s.age_months).unwrap_or(0);
+        (prev_fid, orig_sys, accel, rel, age)
+    };
+    if let Some(ref fid) = previous_fleet_id {
+        if let Some(pol) = world.polities.get_mut(polity_id) {
+            if let Some(flt) = pol.fleets.get_mut(fid) {
+                flt.ship_ids.retain(|sid| sid != ship_id);
+            }
+        }
+    }
+    let recall_transit_days_remaining = if hops_to_yard == 0 {
+        0
+    } else {
+        hops_to_yard.saturating_mul(crate::v2::military::hop_travel_days(ship_accel))
+    };
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        sh.fleet_id = None;
+        if recall_transit_days_remaining == 0 && !yard_hq_sys.is_empty() {
+            sh.location = LocationId::System(yard_hq_sys.to_string());
+        }
+    }
+
+    // Inherit veteran hull service-proven reliability (maintenance-aged hull + wiring shake-down bonus):
+    // strictly superior to a fresh green ship of the same new blueprint!
+    let maint_rel = world
+        .assets
+        .ship_maintenance
+        .get(ship_id)
+        .map(|m| m.hull_reliability_bp)
+        .unwrap_or(veteran_rel_bp);
+    let veteran_shakedown_bonus = (120 + ship_age_months.saturating_mul(6)).min(480);
+    let inherited_reliability_bp = veteran_rel_bp
+        .max(maint_rel)
+        .saturating_add(veteran_shakedown_bonus)
+        .clamp(7_000, 9_920);
+
     let scale = certified_bp.hull_class.yard_scale();
-    let total_labor = (certified_bp.specs.labor_hours / 5).max(80);
-    let daily_rate = world
-        .corps
-        .get(corp_id)
-        .map(|c| {
-            let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
-            corp_industry::yard_effective_daily_labor(c, scale, wf).max(16)
-        })
-        .unwrap_or(20);
-    let estimated_days = total_labor.div_ceil(daily_rate);
+    let total_labor = quote.refit_labor_hours.max(90);
+    let estimated_days = quote
+        .refit_drydock_days
+        .saturating_add(recall_transit_days_remaining);
 
     world.contracts.pitch_book.refit_jobs.insert(
         refit_job_id.clone(),
@@ -3628,6 +4286,12 @@ fn launch_single_modernization_refit(
             completed_labor: 0,
             started_day: world.clock.day,
             estimated_days,
+            previous_fleet_id,
+            original_system_id,
+            shipyard_system_id: yard_hq_sys.to_string(),
+            recall_transit_days_remaining,
+            inherited_reliability_bp,
+            quote_breakdown: quote,
         },
     );
 
@@ -4584,6 +5248,7 @@ mod tests {
             .clone();
 
         let pol_bal_before = w.ledger.balance(&AccountId::Polity(polity_id.clone()));
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         exec_cmd(
             &mut w,
             31,
@@ -4933,6 +5598,7 @@ mod tests {
             .id
             .clone();
 
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         let sched_preview = compute_program_build_schedule(
             &w,
             &corp_id,
@@ -4985,7 +5651,8 @@ mod tests {
         );
 
         // Step through prototype build -> sea trial -> Block I certification & modernization refit on veteran starter Cruiser!
-        for _ in 0..180 {
+        w.rules_cfg.ship_build_time_scale_bp = 500;
+        for _ in 0..220 {
             step_day_v2(&mut w, &weights).unwrap();
             if let PitchStage::SeaTrialCompleted { outcome, .. } =
                 &w.contracts.pitch_book.proposals[&next_gen_pitch_id].stage
@@ -5168,5 +5835,168 @@ mod tests {
             ),
             "Closing a dangerous rival tech gap must be approved/countered even below +15% peacetime threshold: {dec:?}"
         );
+    }
+
+    #[test]
+    fn modernization_refit_component_diff_salvage_drydock_detention_and_veteran_reliability() {
+        let mut w = make_full_test_world("refit_diff_detention_seed_99", true, false);
+        w.rules_cfg.ship_build_time_scale_bp = 500;
+        let corp_id = w.player_corp_id.clone();
+        let polity_id = w.player_polity_id.clone();
+        let hq_sys = w.corps[&corp_id].hq_system_id.clone();
+
+        // Pick existing veteran cruiser and age it 60 months of steady paid maintenance -> high veteran reliability!
+        let vet_ship_id = w
+            .assets
+            .ships
+            .values()
+            .find(|s| {
+                s.owner == OwnerId::Polity(polity_id.clone())
+                    && s.specs.hull_class == HullClass::Cruiser
+            })
+            .unwrap()
+            .id
+            .clone();
+        if let Some(sh) = w.assets.ships.get_mut(&vet_ship_id) {
+            sh.age_months = 60;
+            sh.specs.reliability_bp = 9_450;
+            sh.location = LocationId::System(hq_sys.clone());
+        }
+        crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+            &mut w,
+            &vet_ship_id,
+            &corp_id,
+        );
+
+        // Compare small partial variant (weapon-only upgrade) vs major full overhaul (engines+armor+weapons+auto):
+        let mut partial_bp = w.corps[&corp_id].blueprints["bp_cruiser_mk1"].clone();
+        partial_bp.id = "bp_cruiser_gun_only".into();
+        partial_bp.name = "巡洋舰·火炮局部改型".into();
+        partial_bp.weapon_tier = 3;
+        partial_bp.specs =
+            compute_frozen_blueprint_specs(HullClass::Cruiser, 1, 1, 3, 0, "proc_standard");
+
+        let mut major_bp = w.corps[&corp_id].blueprints["bp_cruiser_mk1"].clone();
+        major_bp.id = "bp_cruiser_major_blk2".into();
+        major_bp.name = "巡洋舰·全系统跨代改型".into();
+        major_bp.thruster_tier = 3;
+        major_bp.armor_tier = 3;
+        major_bp.weapon_tier = 3;
+        major_bp.automation_tier = 1;
+        major_bp.process_id = "proc_mil_spec".into();
+        major_bp.specs =
+            compute_frozen_blueprint_specs(HullClass::Cruiser, 3, 3, 3, 1, "proc_mil_spec");
+        let green_new_build_rel = major_bp.specs.reliability_bp;
+
+        let vet_snap = w.assets.ships[&vet_ship_id].clone();
+        let q_partial = compute_component_diff_refit_quote(
+            &w,
+            &corp_id,
+            &polity_id,
+            Some(&vet_snap),
+            &partial_bp,
+            19_500,
+            2_200,
+            26,
+        );
+        let q_major = compute_component_diff_refit_quote(
+            &w,
+            &corp_id,
+            &polity_id,
+            Some(&vet_snap),
+            &major_bp,
+            19_500,
+            3_800,
+            26,
+        );
+        let new_sched = compute_program_build_schedule(
+            &w,
+            &corp_id,
+            &polity_id,
+            &major_bp,
+            PitchKind::NewHullProgram,
+        );
+
+        // 1. Component-diff pricing: partial swap is strictly cheaper & faster than major overhaul,
+        //    both credit automatic old-part salvage, and both beat brand-new hull build cost & time!
+        assert!(
+            q_partial.changed_subsystem_share_bp < q_major.changed_subsystem_share_bp
+                && q_partial.net_contract_price < q_major.net_contract_price
+                && q_partial.refit_drydock_days < q_major.refit_drydock_days,
+            "Partial refit ({:?} Cr, {}d) must be cheaper & faster than major overhaul ({:?} Cr, {}d)",
+            q_partial.net_contract_price,
+            q_partial.refit_drydock_days,
+            q_major.net_contract_price,
+            q_major.refit_drydock_days
+        );
+        assert!(
+            q_partial.old_parts_salvage_credit > Milli::ZERO
+                && q_major.old_parts_salvage_credit > q_partial.old_parts_salvage_credit,
+            "Stripped old parts must automatically deduct depreciated salvage credit"
+        );
+        assert!(
+            q_major.net_contract_price < new_sched.monopoly_series_unit_price
+                && q_major.refit_drydock_days < new_sched.slow_tempo_new_build_days,
+            "Modernization refit must stay cheaper & faster than welding a brand-new hull"
+        );
+
+        // 2. Real drydock detention: launching refit detaches ship from active combat fleet until completion,
+        //    and completing refit undocks it back into a fleet with higher veteran reliability than green build!
+        w.corps
+            .get_mut(&corp_id)
+            .unwrap()
+            .blueprints
+            .insert(major_bp.id.clone(), major_bp.clone());
+        let ship_name = w.assets.ships[&vet_ship_id].name.clone();
+        launch_single_modernization_refit(
+            &mut w,
+            "pitch_test_refit",
+            &corp_id,
+            &polity_id,
+            &vet_ship_id,
+            &ship_name,
+            &major_bp,
+            q_major,
+            &hq_sys,
+            0,
+        )
+        .unwrap();
+        assert!(
+            is_ship_in_modernization_refit(&w, &vet_ship_id),
+            "Ship must be marked detained in modernization drydock"
+        );
+        assert!(
+            w.assets.ships[&vet_ship_id].fleet_id.is_none(),
+            "Drydocked ship must be detached from active combat fleet while upgrading"
+        );
+        assert!(
+            crate::v2::military::assign_ship_crew(&mut w, &polity_id, &vet_ship_id, 1_000).is_err(),
+            "Detained drydock ship cannot be crew-manipulated remotely mid-refit"
+        );
+
+        // Step until drydock finishes -> ship undocks back into active fleet with veteran reliability > green build!
+        for _ in 0..80 {
+            let _ = step_ship_pitch_day(&mut w).unwrap();
+            if w.contracts.pitch_book.refit_jobs.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !is_ship_in_modernization_refit(&w, &vet_ship_id),
+            "Refit job must finish and undock ship"
+        );
+        let upgraded_ship = &w.assets.ships[&vet_ship_id];
+        assert_eq!(upgraded_ship.blueprint_id, major_bp.id);
+        assert!(
+            upgraded_ship.fleet_id.is_some(),
+            "Completed refit must undock ship back into an active fleet"
+        );
+        assert!(
+            upgraded_ship.specs.reliability_bp > green_new_build_rel,
+            "Modernized veteran hull reliability ({}) must exceed brand-new green hull ({})",
+            upgraded_ship.specs.reliability_bp,
+            green_new_build_rel
+        );
+        w.ledger.verify_invariants().unwrap();
     }
 }

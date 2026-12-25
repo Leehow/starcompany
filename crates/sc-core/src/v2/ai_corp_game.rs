@@ -1679,9 +1679,9 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
     };
-    if corp.receivership_active {
-        return cmds;
-    }
+    // Zero-cost `PRM+` counter-meta blueprint synthesis & Admiralty pitching remain active even during
+    // temporary receivership so a stressed yard can pitch counter-Swarm designs and earn its way back;
+    // cash-spending self-funded in-port refits remain gated below when `corp.receivership_active`.
 
     let (threat, prm) = evaluate_corp_prm_plus_from_world(world, corp);
     let d_star = prm.chosen_doctrine;
@@ -2198,6 +2198,7 @@ pub fn select_voyager_or_nomad_commission_command(
             return Some(SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: comm.commission_id.clone(),
                 blueprint_id: matching_bp.map(|b| b.id.clone()),
+                existing_ship_id: None,
             });
         }
     }
@@ -2215,6 +2216,9 @@ fn select_in_port_counter_fitout_refit(
     }
     let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
     if corp_cash < Milli::from_int(3_800) {
+        return None;
+    }
+    if corp.receivership_active {
         return None;
     }
     let corp_owner = OwnerId::Corp(corp.id.clone());

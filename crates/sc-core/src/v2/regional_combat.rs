@@ -2945,9 +2945,22 @@ mod tests {
         );
         assert!(rec2.ok, "{}", rec2.message);
 
-        for _ in 0..10 {
+        for _ in 0..18 {
             world.clock.day += 1;
             military::step_military_day(&mut world);
+            let o_br = world
+                .assets
+                .ship_damage_profiles
+                .get(&open_ship)
+                .is_some_and(|s| s.airlock_breached_for_boarding);
+            let h_br = world
+                .assets
+                .ship_damage_profiles
+                .get(&honey_ship)
+                .is_some_and(|s| s.airlock_breached_for_boarding);
+            if o_br && h_br {
+                break;
+            }
         }
 
         // Both Capital hulls MUST still exist (keel intact, immobilized for boarding instead of vaporized!)

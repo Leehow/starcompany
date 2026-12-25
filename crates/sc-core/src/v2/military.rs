@@ -21,7 +21,18 @@ use crate::v2::types::{
     DAYS_PER_MONTH_V2, PERSONS_PER_POP,
 };
 
-pub(super) const TRAINING_COST_PER_PERSON_TRADE: i64 = 2;
+/// Military conscription training cost per `1,000` (`1k`) recruits (`15.0 Cr / 1k` = `15 mCr/person`),
+/// so drafting `10k` soldiers costs `150 Cr` and `40k` capital watch crew costs `600 Cr`.
+pub(super) const TRAINING_COST_PER_1K_PERSONS_MILLI: i64 = 15_000;
+
+#[inline]
+pub(super) fn training_cost_milli(persons: i64) -> Milli {
+    if persons <= 0 {
+        return Milli::ZERO;
+    }
+    let raw = ((persons as i128 * TRAINING_COST_PER_1K_PERSONS_MILLI as i128) + 999) / 1_000;
+    Milli(raw.clamp(1_000, i64::MAX as i128) as i64)
+}
 const SYSTEM_SURVEY_COST_TRADE: i64 = 25;
 const SYSTEM_CLAIM_COST_TRADE: i64 = 150;
 const PLANET_COLONIZE_COST_TRADE: i64 = 350;
@@ -112,34 +123,35 @@ pub fn compute_frozen_blueprint_specs(
         base_sup,
     ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = match hull_class {
         HullClass::Corvette => (
-            180_000, 150_000, 3_900_000, 10_000, 280_000, 45_000, 40_000, 58_000, 65_000, 240,
+            180_000, 150_000, 3_900_000, 10_000, 280_000, 45_000, 40_000, 58_000, 65_000, 4_500,
             1_200,
         ),
         HullClass::Destroyer => (
-            420_000, 330_000, 6_200_000, 22_000, 640_000, 105_000, 82_000, 130_000, 120_000, 520,
-            2_600,
+            420_000, 330_000, 7_200_000, 22_000, 780_000, 125_000, 105_000, 160_000, 155_000,
+            28_080, 2_400,
         ),
         HullClass::Cruiser => (
-            1_150_000, 820_000, 11_800_000, 55_000, 1_650_000, 270_000, 170_000, 305_000, 215_000,
-            1_180, 6_000,
+            1_150_000, 820_000, 15_500_000, 55_000, 2_150_000, 340_000, 265_000, 430_000, 310_000,
+            46_800, 5_200,
         ),
         HullClass::Battleship => (
-            2_800_000, 1_750_000, 19_500_000, 125_000, 3_800_000, 620_000, 300_000, 660_000,
-            365_000, 2_400, 13_500,
+            2_800_000, 1_750_000, 31_000_000, 125_000, 5_800_000, 880_000, 580_000, 1_120_000,
+            680_000, 118_800, 10_500,
         ),
         HullClass::Mining => (
-            320_000, 200_000, 2_400_000, 15_000, 220_000, 25_000, 20_000, 8_000, 15_000, 280, 900,
+            320_000, 200_000, 2_400_000, 15_000, 220_000, 25_000, 20_000, 8_000, 15_000, 3_600,
+            900,
         ),
         HullClass::Freighter => (
-            480_000, 300_000, 3_400_000, 20_000, 260_000, 30_000, 22_000, 8_000, 15_000, 320,
+            480_000, 300_000, 3_400_000, 20_000, 260_000, 30_000, 22_000, 8_000, 15_000, 4_200,
             1_000,
         ),
         HullClass::Colony => (
-            900_000, 560_000, 5_600_000, 35_000, 450_000, 40_000, 30_000, 10_000, 15_000, 750,
-            1_600,
+            900_000, 560_000, 7_800_000, 35_000, 620_000, 65_000, 55_000, 18_000, 28_000, 33_800,
+            1_400,
         ),
         HullClass::Survey => (
-            80_000, 95_000, 1_800_000, 6_000, 110_000, 12_000, 10_000, 4_000, 10_000, 120, 450,
+            80_000, 95_000, 1_800_000, 6_000, 110_000, 12_000, 10_000, 4_000, 10_000, 2_100, 450,
         ),
     };
 
@@ -173,11 +185,21 @@ pub fn compute_frozen_blueprint_specs(
     let wet_mass_milli = dry_mass_milli + propellant_milli;
 
     // Pure-integer Tsiolkovsky Delta-v via fixed-point `ln_milli_ratio(wet, dry)`:
-    let exhaust_vel_milli: i64 = match t_thr {
-        1 => 14_500,
-        2 => 20_000,
-        _ => 26_500,
+    // Larger hulls accommodate longer superconducting magnetic nozzles -> higher exhaust velocity ("Larger = Faster"!).
+    let nozzle_scale_ve_bp: i64 = match hull_class {
+        HullClass::Battleship => 15_000,
+        HullClass::Cruiser | HullClass::Colony => 12_800,
+        HullClass::Destroyer => 11_400,
+        _ => 10_000,
     };
+    let exhaust_vel_milli: i64 = round_div_i128(
+        match t_thr {
+            1 => 14_500i128,
+            2 => 20_000,
+            _ => 26_500,
+        } * nozzle_scale_ve_bp as i128,
+        10_000,
+    ) as i64;
     let ln_ratio_milli = ln_milli_ratio(wet_mass_milli as u64, dry_mass_milli as u64);
     let delta_v_milli =
         round_div_i128(exhaust_vel_milli as i128 * ln_ratio_milli as i128, 1_000) as i64;
@@ -189,7 +211,11 @@ pub fn compute_frozen_blueprint_specs(
         _ => 16_800,
     };
     let installed_thrust = if combat_hull {
-        round_div_i128(3_900_000 * engine_space_bp as i128, 10_000)
+        round_div_i128(
+            round_div_i128(3_900_000 * engine_space_bp as i128, 10_000)
+                * nozzle_scale_ve_bp as i128,
+            10_000,
+        )
     } else {
         base_thrust as i128
     };
@@ -236,8 +262,8 @@ pub fn compute_frozen_blueprint_specs(
         _ => 4_500,
     };
     let base_crew = hull_class.base_crew_nominal() as i128;
-    let crew_nominal = (round_div_i128(base_crew * (10_000 - automation_bp as i128), 10_000) as u32)
-        .max(4);
+    let raw_crew = round_div_i128(base_crew * (10_000 - automation_bp as i128), 10_000);
+    let crew_nominal = (((raw_crew + 500) / 1_000).max(1) * 1_000) as u32;
     let crew_min = (crew_nominal + 1) / 2;
 
     // Daily supply (scales with hull, engine/weapon tier, and automation power load).
@@ -253,9 +279,20 @@ pub fn compute_frozen_blueprint_specs(
     ) as u32)
         .max(40);
 
-    // Pure-integer Material BOM (in Milli units):
+    // Pure-integer Material BOM (in Milli units) with Square-Cube surface-area-to-volume hull economy:
+    // Surface hull plating grows as L^2 while enclosed volume grows as L^3 -> lower structural BOM per unit output!
+    let hull_economy_cost_bp: i128 = match hull_class {
+        HullClass::Battleship => 6_600,
+        HullClass::Cruiser | HullClass::Colony => 8_000,
+        HullClass::Destroyer => 8_800,
+        _ => 10_000,
+    };
     let scale_bom = |raw_units_milli: i64| -> Milli {
-        let v = round_div_i128(raw_units_milli as i128 * proc_bom_bp as i128, 10_000) as i64;
+        let v = round_div_i128(
+            round_div_i128(raw_units_milli as i128 * proc_bom_bp as i128, 10_000)
+                * hull_economy_cost_bp,
+            10_000,
+        ) as i64;
         Milli(v.max(1_000))
     };
 
@@ -296,7 +333,7 @@ pub fn compute_frozen_blueprint_specs(
         + (comp_qty.raw() as i128) * 7
         + (sc_qty.raw() as i128) * 14
         + (energy_qty.raw() as i128) * 2;
-    let labor_cost_raw: i128 = (labor_hours as i128) * 300; // 0.300 trade per labor hour
+    let labor_cost_raw: i128 = (labor_hours as i128) * 16; // 0.016 trade per slow-tempo labor hour
     let estimated_cost = Milli((bom_cost_raw + labor_cost_raw) as i64);
 
     FrozenShipSpecs {
@@ -566,7 +603,7 @@ pub fn draft_and_train_crew(
     }
 
     // Pay training cost Polity -> Households before mutating pop pool.
-    let cost = Milli::from_int(persons * TRAINING_COST_PER_PERSON_TRADE);
+    let cost = training_cost_milli(persons);
     world.ledger.transfer(
         AccountId::Polity(polity_id.to_string()),
         AccountId::Households(polity_id.to_string()),
@@ -703,6 +740,19 @@ pub fn assign_ship_crew(
         return Ok(format!("{ship_name} 当前配员已是 {clamped_target}/{crew_nominal}"));
     }
 
+    // Never allow remote crew teleportation onto/off a ship actively engaged in boarding combat,
+    // detained in shipyard modernization drydock, or stranded inside a hostile / occupied / blockaded system!
+    if world.assets.active_boardings.contains_key(ship_id) {
+        return Err(CoreError::InvalidAction(format!(
+            "{ship_name} 正遭受跳帮接舷战，禁止远程增编或抽调舰员"
+        )));
+    }
+    if crate::v2::ship_pitch::is_ship_in_modernization_refit(world, ship_id) {
+        return Err(CoreError::InvalidAction(format!(
+            "{ship_name} 正处于船坞跨代改装扣留期，待出坞后再调整战备配员"
+        )));
+    }
+
     let capital_planet_id = world
         .polities
         .get(polity_id)
@@ -722,6 +772,27 @@ pub fn assign_ship_crew(
         })
     })
     .cloned();
+
+    if delta > 0 && local_planet_id.is_none() {
+        let hostile_or_blocked = ship_sys.as_ref().is_some_and(|sid| {
+            world.galaxy.systems.get(sid).is_some_and(|sys| {
+                sys.blockaded_days > 0
+                    || sys
+                        .occupied_by
+                        .as_deref()
+                        .is_some_and(|occ| occ != polity_id)
+                    || sys
+                        .owner_polity
+                        .as_deref()
+                        .is_some_and(|own| own != polity_id)
+            })
+        });
+        if hostile_or_blocked {
+            return Err(CoreError::InvalidAction(format!(
+                "{ship_name} 身处敌境或遭封锁星系且无己方港口，无法从首都远程补员"
+            )));
+        }
+    }
 
     if delta > 0 {
         // Pull strictly from local and/or capital naval_reserve_persons via conserved OriginCohorts.
@@ -2326,6 +2397,16 @@ fn compute_side_volley_submilli(
             let target_ev = (def.evasion_bp as i128).clamp(0, 6_500);
             let armor_j = def.armor_milli.max(0) as i128;
             let pen_den = (pen_i + armor_j).max(1);
+            // Qualitative Heavy-Armor Physical Deflection (跨尺度重甲跳弹阈):
+            // Sub-scale light cannons hitting multi-meter Capital/Titan citadel composite armor
+            // (`armor_j > pen_i * 3`) ricochet/ablate off the outer shell (floor 15% sensor/radiator abrasion);
+            // defeating heavy capital armor requires peer-scale spinal guns, missile saturation, or Marine boarding!
+            let heavy_armor_deflect_bp: i128 = if armor_j > pen_i * 3 {
+                round_div_i128(pen_i * 3 * 10_000, armor_j).clamp(1_500, 10_000)
+            } else {
+                10_000
+            };
+            let missile_deflect_bp: i128 = (heavy_armor_deflect_bp + 2_500).min(10_000);
             let dc_mult_bp = (10_000 - (def.damage_control_bp.min(2_500) as i128)).clamp(7_500, 10_000);
 
             let mut total_pair_sub: i128 = 0;
@@ -2334,9 +2415,12 @@ fn compute_side_volley_submilli(
             if kin_sub > 0 {
                 let hit_kin = (accel_hit_bp + att_cmd_aura_bp - (target_ev * 85) / 100 - net_ew_jam)
                     .clamp(1_400, 9_500);
-                let resist_mult = 10_000 - (def.kinetic_resist_bp.min(5_500) as i128);
+                let resist_mult = 10_000 - (def.kinetic_resist_bp.min(6_800) as i128);
                 let base_d = round_div_i128(kin_sub * w_ij * hit_kin, w_sum * 10_000);
-                let pen_d = round_div_i128(base_d * pen_i, pen_den);
+                let pen_d = round_div_i128(
+                    round_div_i128(base_d * pen_i, pen_den) * heavy_armor_deflect_bp,
+                    10_000,
+                );
                 let eff_d = round_div_i128(pen_d * resist_mult, 10_000);
                 total_pair_sub += eff_d;
             }
@@ -2346,9 +2430,12 @@ fn compute_side_volley_submilli(
                 let hit_thm =
                     (accel_hit_bp + 1_300 + att_cmd_aura_bp - (target_ev * 35) / 100 - net_ew_jam)
                         .clamp(2_200, 9_600);
-                let resist_mult = 10_000 - (def.thermal_resist_bp.min(5_500) as i128);
+                let resist_mult = 10_000 - (def.thermal_resist_bp.min(6_400) as i128);
                 let base_d = round_div_i128(thm_sub * w_ij * hit_thm, w_sum * 10_000);
-                let pen_d = round_div_i128(base_d * pen_i, pen_den);
+                let pen_d = round_div_i128(
+                    round_div_i128(base_d * pen_i, pen_den) * heavy_armor_deflect_bp,
+                    10_000,
+                );
                 let eff_d = round_div_i128(pen_d * resist_mult, 10_000);
                 total_pair_sub += eff_d;
             }
@@ -2359,7 +2446,10 @@ fn compute_side_volley_submilli(
                     (accel_hit_bp + 700 + att_cmd_aura_bp - (target_ev * 50) / 100 - net_ew_jam)
                         .clamp(1_800, 9_500);
                 let base_d = round_div_i128(mis_sub * w_ij * hit_mis, w_sum * 10_000);
-                let pen_d = round_div_i128(base_d * pen_i, pen_den);
+                let pen_d = round_div_i128(
+                    round_div_i128(base_d * pen_i, pen_den) * missile_deflect_bp,
+                    10_000,
+                );
                 total_pair_sub += pen_d;
             }
 
@@ -3037,9 +3127,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     Milli((sup_per_day / 2).max(100))
                 };
                 let food_need = if idle_friendly_port {
-                    Milli((crew_assigned as i64) * 3)
+                    Milli(((crew_assigned as i64 * 8) + 999) / 1_000)
                 } else {
-                    Milli((crew_assigned as i64) * 5)
+                    Milli(((crew_assigned as i64 * 12) + 999) / 1_000)
                 };
                 let wear_bp = 10_000u32.saturating_sub(rel_bp) as i64;
                 let alloy_need = Milli(round_div_i128(
@@ -4181,7 +4271,7 @@ mod tests {
         pop_pools0.insert(
             "pl_0".into(),
             PlanetPopPool {
-                civilian_persons: 24_000,
+                civilian_persons: 2_400 * PERSONS_PER_POP,
                 ..Default::default()
             },
         );
@@ -4379,11 +4469,11 @@ mod tests {
         let budget = compute_frozen_blueprint_specs(HullClass::Cruiser, 1, 1, 1, 0, "proc_budget_cast");
         let mil = compute_frozen_blueprint_specs(HullClass::Cruiser, 2, 2, 2, 1, "proc_mil_spec");
 
-        assert_eq!(std_c0.crew_nominal, 200);
-        assert_eq!(std_c0.crew_min, 100);
-        // Automation tier 3 cuts crew by 45%: 200 * 0.55 = 110
-        assert_eq!(std_c3.crew_nominal, 110);
-        assert_eq!(std_c3.crew_min, 55);
+        assert_eq!(std_c0.crew_nominal, 14_000);
+        assert_eq!(std_c0.crew_min, 7_000);
+        // Automation tier 3 cuts crew by 45%: 14,000 * 0.55 = 7,700 -> quantized to 8,000 (1k units)
+        assert_eq!(std_c3.crew_nominal, 8_000);
+        assert_eq!(std_c3.crew_min, 4_000);
         assert!(std_c3.material_bom["superconductors"] > std_c0.material_bom["superconductors"]);
         assert!(std_c3.estimated_cost > std_c0.estimated_cost);
 
@@ -4412,16 +4502,16 @@ mod tests {
     fn draft_train_assign_demob_conserves_total_persons() {
         let mut w = make_test_world();
         let initial_total = w.polities["emp_0"].pop_pools["pl_0"].total_persons();
-        assert_eq!(initial_total, 24_000);
+        assert_eq!(initial_total, 2_400 * PERSONS_PER_POP);
 
-        // Monthly cap = 150 bp * 24000 = 360; requesting 400 must fail.
-        assert!(draft_and_train_crew(&mut w, "emp_0", "pl_0", 400).is_err());
+        // Monthly cap = 150 bp * 240,000,000 = 3,600,000; requesting 4,000,000 must fail.
+        assert!(draft_and_train_crew(&mut w, "emp_0", "pl_0", 4_000_000).is_err());
 
-        // Draft 200 within monthly cap.
-        draft_and_train_crew(&mut w, "emp_0", "pl_0", 200).unwrap();
+        // Draft 10,000 (10k) within monthly cap.
+        draft_and_train_crew(&mut w, "emp_0", "pl_0", 10_000).unwrap();
         w.ledger.verify_invariants().unwrap();
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].total_persons(), initial_total);
-        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].training_persons, 200);
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].training_persons, 10_000);
 
         // Advance 60 days -> enters naval_reserve_persons.
         for _ in 0..60 {
@@ -4429,34 +4519,34 @@ mod tests {
             step_military_day(&mut w);
         }
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].training_persons, 0);
-        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].naval_reserve_persons, 200);
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].naval_reserve_persons, 10_000);
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].total_persons(), initial_total);
 
-        // Spawn uncrewed corvette, assign 40 crew -> clamps <= nominal, transfers to assigned_ship_persons.
+        // Spawn uncrewed corvette, assign 2,000 crew -> clamps <= nominal, transfers to assigned_ship_persons.
         let ship_id = spawn_ship(&mut w, "emp_0", "flt_0", "sys_0", HullClass::Corvette, 0, 10_000);
-        assign_ship_crew(&mut w, "emp_0", &ship_id, 999).unwrap();
-        assert_eq!(w.assets.ships[&ship_id].crew_assigned, 40);
-        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].naval_reserve_persons, 160);
-        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 40);
+        assign_ship_crew(&mut w, "emp_0", &ship_id, 999_999).unwrap();
+        assert_eq!(w.assets.ships[&ship_id].crew_assigned, 2_000);
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].naval_reserve_persons, 8_000);
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 2_000);
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].total_persons(), initial_total);
 
-        // Demobilize 100 reserve -> 30 days -> returns 100% to civilian_persons.
-        demobilize_crew(&mut w, "emp_0", "pl_0", 100).unwrap();
+        // Demobilize 3,000 reserve -> 30 days -> returns 100% to civilian_persons.
+        demobilize_crew(&mut w, "emp_0", "pl_0", 3_000).unwrap();
         for _ in 0..30 {
             w.clock.day += 1;
             step_military_day(&mut w);
         }
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].demob_persons, 0);
-        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].naval_reserve_persons, 60);
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].naval_reserve_persons, 5_000);
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].total_persons(), initial_total);
     }
 
     #[test]
     fn move_fleet_blocks_undercrewed_or_zero_fuel() {
         let mut w = make_test_world();
-        let s1 = spawn_ship(&mut w, "emp_0", "flt_low", "sys_0", HullClass::Corvette, 10, 10_000);
+        let s1 = spawn_ship(&mut w, "emp_0", "flt_low", "sys_0", HullClass::Corvette, 500, 10_000);
         assert!(move_fleet(&mut w, "emp_0", "flt_low", "sys_1").is_err());
-        w.assets.ships.get_mut(&s1).unwrap().crew_assigned = 40;
+        w.assets.ships.get_mut(&s1).unwrap().crew_assigned = 2_000;
         w.assets.ships.get_mut(&s1).unwrap().fuel_ratio_bp = 0;
         assert!(move_fleet(&mut w, "emp_0", "flt_low", "sys_1").is_err());
 
@@ -4524,10 +4614,10 @@ mod tests {
         assert!(dmg_unscreened["cap"] > dmg_screened["cap"]);
 
         // Now run live battle in sys_1: strong emp_0 fleet defeats 1 emp_1 corvette and captures starbase!
-        spawn_ship(&mut w, "emp_0", "f0", "sys_1", HullClass::Cruiser, 200, 10_000);
-        spawn_ship(&mut w, "emp_0", "f0", "sys_1", HullClass::Corvette, 40, 10_000);
-        spawn_ship(&mut w, "emp_0", "f0", "sys_1", HullClass::Corvette, 40, 10_000);
-        spawn_ship(&mut w, "emp_1", "f1", "sys_1", HullClass::Corvette, 40, 10_000);
+        spawn_ship(&mut w, "emp_0", "f0", "sys_1", HullClass::Cruiser, 14_000, 10_000);
+        spawn_ship(&mut w, "emp_0", "f0", "sys_1", HullClass::Corvette, 2_000, 10_000);
+        spawn_ship(&mut w, "emp_0", "f0", "sys_1", HullClass::Corvette, 2_000, 10_000);
+        spawn_ship(&mut w, "emp_1", "f1", "sys_1", HullClass::Corvette, 2_000, 10_000);
 
         for _ in 0..40 {
             w.clock.day += 1;
@@ -4837,7 +4927,7 @@ mod tests {
             min_firepower_milli: baseline.firepower_milli * 9 / 10,
             min_delta_v_milli: 1_100,
             max_crew_nominal: baseline.crew_nominal,
-            deadline_day: w.clock.day + 180,
+            deadline_day: w.clock.day + 360,
             price_cap_per_ship: Milli::from_int(2_000),
         };
         let cid = crate::v2::contracts::publish_rfq(&mut w, &def_id, "紧急护卫舰".into(), spec).unwrap();
@@ -4895,8 +4985,8 @@ mod tests {
         w.polities.get_mut("emp_1").unwrap().pop_pools.insert(
             "pl_1".into(),
             PlanetPopPool {
-                civilian_persons: 20_000,
-                naval_reserve_persons: 4_000,
+                civilian_persons: 200_000_000,
+                naval_reserve_persons: 40_000_000,
                 ..Default::default()
             },
         );
@@ -4906,34 +4996,37 @@ mod tests {
             .pop_pools
             .get_mut("pl_0")
             .unwrap()
-            .civilian_persons = 20_000;
+            .civilian_persons = 200_000_000;
         w.polities
             .get_mut("emp_0")
             .unwrap()
             .pop_pools
             .get_mut("pl_0")
             .unwrap()
-            .naval_reserve_persons = 4_000;
+            .naval_reserve_persons = 40_000_000;
 
         set_diplomacy(&mut w, "emp_1", "emp_0", "declare_war").unwrap();
 
-        // emp_0 fields 1 Cruiser (200 crew) in its home system sys_0 (actually give it sys_2 friendly retreat neighbor!).
+        // emp_0 fields 1 Cruiser (14k crew) in its home system sys_0 (actually give it sys_2 friendly retreat neighbor!).
         w.galaxy.systems.get_mut("sys_2").unwrap().owner_polity = Some("emp_0".into());
         w.galaxy.systems.get_mut("sys_0").unwrap().neighbors.push("sys_2".into());
         w.galaxy.systems.get_mut("sys_2").unwrap().neighbors = vec!["sys_0".into()];
 
         let def_cruiser = spawn_ship(&mut w, "emp_0", "flt_def", "sys_0", HullClass::Cruiser, 0, 10_000);
-        assign_ship_crew(&mut w, "emp_0", &def_cruiser, 200).unwrap();
+        assign_ship_crew(&mut w, "emp_0", &def_cruiser, 14_000).unwrap();
         let init_emp0_total = w.polities["emp_0"].pop_pools["pl_0"].total_persons();
-        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 200);
+        assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 14_000);
 
-        // emp_1 attacks sys_0 with 2 Cruisers so emp_0's single Cruiser drops <35% HP and retreats to sys_2!
-        let att_c1 = spawn_ship(&mut w, "emp_1", "flt_att", "sys_0", HullClass::Cruiser, 0, 10_000);
-        let att_c2 = spawn_ship(&mut w, "emp_1", "flt_att", "sys_0", HullClass::Cruiser, 0, 10_000);
-        assign_ship_crew(&mut w, "emp_1", &att_c1, 200).unwrap();
-        assign_ship_crew(&mut w, "emp_1", &att_c2, 200).unwrap();
+        // emp_1 crews 2 Cruisers at its home system sys_1, then deploys into sys_0 so emp_0's single Cruiser drops <35% HP and retreats to sys_2!
+        let att_c1 = spawn_ship(&mut w, "emp_1", "flt_att", "sys_1", HullClass::Cruiser, 0, 10_000);
+        let att_c2 = spawn_ship(&mut w, "emp_1", "flt_att", "sys_1", HullClass::Cruiser, 0, 10_000);
+        assign_ship_crew(&mut w, "emp_1", &att_c1, 14_000).unwrap();
+        assign_ship_crew(&mut w, "emp_1", &att_c2, 14_000).unwrap();
+        w.polities.get_mut("emp_1").unwrap().fleets.get_mut("flt_att").unwrap().system_id = "sys_0".into();
+        w.assets.ships.get_mut(&att_c1).unwrap().location = LocationId::System("sys_0".into());
+        w.assets.ships.get_mut(&att_c2).unwrap().location = LocationId::System("sys_0".into());
         let init_emp1_total = w.polities["emp_1"].pop_pools["pl_1"].total_persons();
-        assert_eq!(w.polities["emp_1"].pop_pools["pl_1"].assigned_ship_persons, 400);
+        assert_eq!(w.polities["emp_1"].pop_pools["pl_1"].assigned_ship_persons, 28_000);
 
         for _ in 0..25 {
             w.clock.day += 1;
@@ -4951,8 +5044,8 @@ mod tests {
         );
 
         let surviving_crew = w.assets.ships[&def_cruiser].crew_assigned as i64;
-        assert!(surviving_crew > 0 && surviving_crew < 200);
-        assert_eq!(surviving_crew + rep1.defender_crew_lost, 200);
+        assert!(surviving_crew > 0 && surviving_crew < 14_000);
+        assert_eq!(surviving_crew + rep1.defender_crew_lost, 14_000);
         assert_eq!(
             w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons,
             surviving_crew,
@@ -4967,7 +5060,7 @@ mod tests {
             .iter()
             .map(|sid| w.assets.ships[*sid].crew_assigned as i64)
             .sum();
-        assert_eq!(att_surviving_crew + rep1.attacker_crew_lost, 400);
+        assert_eq!(att_surviving_crew + rep1.attacker_crew_lost, 28_000);
         assert_eq!(
             w.polities["emp_1"].pop_pools["pl_1"].assigned_ship_persons,
             att_surviving_crew
@@ -4978,7 +5071,7 @@ mod tests {
         );
 
         // Phase 2: Pursue the wounded cruiser into sys_2 with 0 fuel (cannot retreat!) and destroy it;
-        // verify total casualties across BOTH battles equal exact initial 200 crew (ZERO double counting!).
+        // verify total casualties across BOTH battles equal exact initial 14,000 crew (ZERO double counting!).
         w.assets.ships.get_mut(&def_cruiser).unwrap().fuel_ratio_bp = 0;
         w.assets.ships.get_mut(&def_cruiser).unwrap().remaining_dv_milli = 0;
         move_fleet(&mut w, "emp_1", "flt_att", "sys_2").unwrap();
@@ -4999,18 +5092,18 @@ mod tests {
         };
         assert_eq!(
             rep1.defender_crew_lost + emp0_lost_b2,
-            200,
-            "sum of retreat casualties + final destruction casualties must equal exact 200 initial crew"
+            14_000,
+            "sum of retreat casualties + final destruction casualties must equal exact 14,000 initial crew"
         );
         assert_eq!(w.polities["emp_0"].pop_pools["pl_0"].assigned_ship_persons, 0);
         assert_eq!(
             w.polities["emp_0"].pop_pools["pl_0"].total_persons(),
-            init_emp0_total - 200
+            init_emp0_total - 14_000
         );
         let pol_rep = super::super::policy::report(&w, "emp_0");
         assert_eq!(
-            pol_rep.state.planets["pl_0"].cumulative_casualties, 200,
-            "policy casualty tracker must receive exact conserved 200 casualties"
+            pol_rep.state.planets["pl_0"].cumulative_casualties, 14_000,
+            "policy casualty tracker must receive exact conserved 14,000 casualties"
         );
         w.ledger.verify_invariants().unwrap();
     }

@@ -62,6 +62,7 @@ fn market_price_for(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
 }
 
 pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &RfqSpec) -> NpcShipyardQuote {
+    // Slow-tempo generational NPC anchor shipyard schedules (`Small` months, `Medium` 3.5–5.5 yrs, `Capital` 16 yrs)
     let (
         base_price_int,
         base_armor,
@@ -70,39 +71,45 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
         base_hp,
         base_dv,
         base_accel,
-        days_per_ship,
-        labor_hours,
+        raw_days_per_ship,
+        raw_labor_hours,
         alloys_q,
         energy_q,
         armor_q,
         comp_q,
     ) = match spec.hull_class {
         HullClass::Corvette => (
-            950, 35_000, 45_000, 32_000, 180_000, 4_800, 1_800, 18u32, 260u32, 45, 25, 20, 15,
+            950, 35_000, 45_000, 32_000, 180_000, 4_800, 1_800, 135u32, 4_050u32, 45, 25, 20, 15,
         ),
         HullClass::Destroyer => (
-            1_750, 60_000, 85_000, 52_000, 340_000, 4_200, 1_400, 52u32, 980u32, 85, 45, 40, 30,
+            2_100, 95_000, 130_000, 110_000, 620_000, 5_200, 1_650, 1_260u32, 32_760u32, 85, 45,
+            40, 30,
         ),
         HullClass::Cruiser => (
-            3_200, 105_000, 160_000, 88_000, 680_000, 3_800, 1_100, 95u32, 1_850u32, 160, 80, 75, 55,
+            4_400, 210_000, 340_000, 240_000, 1_680_000, 6_200, 1_500, 1_980u32, 51_480u32, 160,
+            80, 75, 55,
         ),
         HullClass::Battleship => (
-            6_200, 185_000, 310_000, 140_000, 1_350_000, 3_200, 850, 190u32, 3_400u32, 310, 150,
-            145, 110,
+            9_600, 460_000, 880_000, 520_000, 4_500_000, 7_800, 1_400, 5_760u32, 126_720u32, 310,
+            150, 145, 110,
         ),
         HullClass::Mining => (
-            650, 20_000, 10_000, 8_000, 140_000, 4_000, 1_100, 16u32, 240u32, 30, 20, 10, 10,
+            650, 20_000, 10_000, 8_000, 140_000, 4_000, 1_100, 135u32, 4_050u32, 30, 20, 10, 10,
         ),
         HullClass::Freighter => (
-            750, 22_000, 12_000, 10_000, 160_000, 4_500, 1_200, 18u32, 270u32, 35, 25, 12, 15,
+            750, 22_000, 12_000, 10_000, 160_000, 4_500, 1_200, 160u32, 4_800u32, 35, 25, 12, 15,
         ),
         HullClass::Colony => (
-            1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 64u32, 1_250u32, 70, 50, 20, 35,
+            1_500, 35_000, 15_000, 10_000, 300_000, 4_500, 1_000, 1_440u32, 37_440u32, 70, 50, 20,
+            35,
         ),
         HullClass::Survey => (
-            340, 10_000, 6_000, 6_000, 90_000, 6_500, 2_000, 8u32, 160u32, 14, 10, 4, 8,
+            340, 10_000, 6_000, 6_000, 90_000, 6_500, 2_000, 75u32, 2_250u32, 14, 10, 4, 8,
         ),
     };
+    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
+    let days_per_ship = ((raw_days_per_ship as u64) * time_scale_bp / 10_000).max(8) as u32;
+    let labor_hours = ((raw_labor_hours as u64) * time_scale_bp / 10_000).max(120) as u32;
 
     let eff_armor = base_armor.max(spec.min_armor_milli);
     let eff_fire = base_fire.max(spec.min_firepower_milli);
@@ -156,7 +163,7 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
     for (res, &qty) in &bom {
         bom_val += mul_milli(qty, market_price_for(world, polity_id, res));
     }
-    let labor_cost = Milli::from_int((labor_hours as i64) * 2);
+    let labor_cost = Milli((raw_labor_hours as i64).saturating_mul(60));
     let unit_price = Milli::from_int(base_price_int)
         .mul_bp(spec_mult_bp)
         .max((bom_val + labor_cost).mul_bp(12_000));
@@ -561,7 +568,10 @@ pub fn award_rfq(
     if to_corp
         && world.rules_cfg.rolling_milestone_capital_enabled
         && tender.spec.quantity == 1
-        && tender.spec.hull_class.yard_scale() == crate::v2::types::YardScale::Capital
+        && matches!(
+            tender.spec.hull_class.yard_scale(),
+            crate::v2::types::YardScale::Medium | crate::v2::types::YardScale::Capital
+        )
     {
         let buyer_bal = world
             .ledger
@@ -781,7 +791,7 @@ pub fn issue_requisition(
     for (res, &qty) in &specs_for_cost.material_bom {
         bom_cost += mul_milli(qty, market_price_for(world, polity_id, res));
     }
-    let direct_labor_wages = Milli::from_int((specs_for_cost.labor_hours as i64) * 2);
+    let direct_labor_wages = Milli((specs_for_cost.labor_hours as i64) * 60);
     let direct_base_unit = (bom_cost + direct_labor_wages).max(Milli::from_int(150));
     let fee_unit = direct_base_unit.mul_bp(800); // +8% processing fee
     let unit_price = direct_base_unit + fee_unit;
@@ -3136,13 +3146,14 @@ mod tests {
     #[test]
     fn npc_medium_lots_settle_only_delivered_costs_and_buy_existing_ship_once() {
         let (mut w, sys, _, _) = make_contract_world();
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         let spec = RfqSpec {
             hull_class: HullClass::Cruiser,
             quantity: 2,
             min_armor_milli: 0,
             min_firepower_milli: 0,
             min_delta_v_milli: 0,
-            max_crew_nominal: 1000,
+            max_crew_nominal: 20_000,
             deadline_day: 900,
             price_cap_per_ship: Milli::from_int(40_000),
         };
@@ -3349,6 +3360,7 @@ mod tests {
         w.ledger.verify_invariants().unwrap();
 
         // Now test NPC award after 72h window delivers real ships!
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         w.clock.day = 100;
         let npc_cid = publish_rfq(
             &mut w,
@@ -3356,6 +3368,7 @@ mod tests {
             "NPC外购护卫舰".into(),
             RfqSpec {
                 deadline_day: 200,
+                max_crew_nominal: 2_500,
                 price_cap_per_ship: Milli::from_int(40_000),
                 ..spec
             },

@@ -660,9 +660,10 @@ pub fn seed_nomad_guilds_at_genesis(world: &mut WorldV2) -> Result<(), CoreError
         )?;
 
         let ship_id = world.ids.alloc("shp");
-        let mut specs = eval.synthesized_specs.clone();
-        let crew_persons: i64 = 460;
-        specs.crew_nominal = crew_persons as u32;
+        let specs = eval.synthesized_specs.clone();
+        let crew_persons: i64 = i64::from(specs.crew_nominal).max(1_000);
+        let marine_persons: i64 = eval.marine_capacity_persons.min(20_000);
+        let civ_persons: i64 = eval.civilian_capacity_persons.min(120_000);
 
         world.assets.register_ship(ShipInstance {
             id: ship_id.clone(),
@@ -684,32 +685,55 @@ pub fn seed_nomad_guilds_at_genesis(world: &mut WorldV2) -> Result<(), CoreError
         })?;
         attach_ship_macro_state(world, &ship_id, layout.clone(), eval.clone());
 
-        // Induct `crew_persons` from local civilian workforce into naval reserve (keeping PlanetPopPool::total_persons
-        // 100% invariant and preserving starter royal military reserves), then embark into conserved OriginCohorts!
-        if let Some(pol) = world.polities.get_mut(start_pid) {
+        // Induct cell-driven crew + marines + civilians from local billion-scale civilian workforce
+        // (keeping PlanetPopPool::total_persons 100% invariant and protecting >=25% planetary floor)!
+        let (emb_crew, emb_marines, emb_civ) = if let Some(pol) = world.polities.get_mut(start_pid) {
             if let Some(pool) = pol.pop_pools.get_mut(&start_planet) {
-                let can_induct = (pool.civilian_persons - 12_000).max(0).min(crew_persons);
-                if can_induct > 0 {
-                    pool.civilian_persons -= can_induct;
-                    pool.naval_reserve_persons += can_induct;
+                let floor = (pool.total_persons() / 4).max(12_000);
+                let exportable_civ = (pool.civilian_persons - floor).max(0);
+                let mil_induct = exportable_civ.min(crew_persons + marine_persons);
+                if mil_induct > 0 {
+                    pool.civilian_persons -= mil_induct;
+                    pool.naval_reserve_persons += mil_induct;
                 }
+                let c_cnt = crew_persons.min(pool.naval_reserve_persons);
+                let m_cnt = marine_persons.min((pool.naval_reserve_persons - c_cnt).max(0));
+                let v_cnt = civ_persons.min((pool.civilian_persons - floor).max(0));
+                (c_cnt, m_cnt, v_cnt)
+            } else {
+                (0, 0, 0)
             }
-        }
-        let avail_res = world
-            .polities
-            .get(start_pid)
-            .and_then(|p| p.pop_pools.get(&start_planet))
-            .map(|pool| pool.naval_reserve_persons)
-            .unwrap_or(0)
-            .min(crew_persons);
-        if avail_res > 0 {
+        } else {
+            (0, 0, 0)
+        };
+        if emb_crew > 0 {
             embark_persons_to_ship(
                 world,
                 start_pid,
                 &start_planet,
                 &ship_id,
                 ShipCohortRole::NavalCrew,
-                avail_res,
+                emb_crew,
+            )?;
+        }
+        if emb_marines > 0 {
+            embark_persons_to_ship(
+                world,
+                start_pid,
+                &start_planet,
+                &ship_id,
+                ShipCohortRole::Marine,
+                emb_marines,
+            )?;
+        }
+        if emb_civ > 0 {
+            embark_persons_to_ship(
+                world,
+                start_pid,
+                &start_planet,
+                &ship_id,
+                ShipCohortRole::Civilian,
+                emb_civ,
             )?;
         }
 
@@ -1381,6 +1405,324 @@ fn ensure_capital_ark_blueprint(
     Ok(bp_id)
 }
 
+/// Fulfill an open Voyager House or Nomad Guild flagship commission by selling an EXISTING docked
+/// big-belly ship (`OpenMegaBay` + `HoneycombCellDeck` locked skeleton, e.g., a former boarding warship
+/// or heavy transport owned by the Corp or Crown) directly to the buyer and refitting its interior
+/// modules (`BulkCargoRacks` + `StarCommercialPromenade` + `CivilianHabitatCity`) WITHOUT rebuilding
+/// the immutable Layer-1 `HullShell` skeleton!
+pub fn fulfill_voyager_commission_with_existing_ship(
+    world: &mut WorldV2,
+    actor_seat: &Seat,
+    commission_id: &str,
+    existing_ship_id: &str,
+) -> Result<String, CoreError> {
+    let comm = world
+        .governance
+        .voyager_book
+        .open_commissions
+        .get(commission_id)
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::InvalidAction(format!("找不到开放中的远洋巨轮悬赏单: {commission_id}"))
+        })?;
+
+    if world.clock.day > comm.expires_day {
+        world
+            .governance
+            .voyager_book
+            .open_commissions
+            .remove(commission_id);
+        return Err(CoreError::InvalidAction("该远洋巨轮定制单已过有效期".into()));
+    }
+
+    let (seller_acc, seller_owner, seller_polity_id) = match actor_seat {
+        Seat::Corp { corp_id } => {
+            let host = world
+                .corps
+                .get(corp_id)
+                .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?
+                .host_polity_id
+                .clone();
+            (
+                AccountId::Corp(corp_id.clone()),
+                OwnerId::Corp(corp_id.clone()),
+                host,
+            )
+        }
+        Seat::Lord { polity_id } => {
+            if !world.polities.contains_key(polity_id) {
+                return Err(CoreError::InvalidAction(format!("找不到政权: {polity_id}")));
+            }
+            (
+                AccountId::Polity(polity_id.clone()),
+                OwnerId::Polity(polity_id.clone()),
+                polity_id.clone(),
+            )
+        }
+        Seat::System => {
+            return Err(CoreError::InvalidAction("系统席位不可直接售船".into()));
+        }
+    };
+
+    let (buyer_acc, new_owner, buyer_polity_opt) = match &comm.client {
+        VoyagerCommissionClient::VoyagerHouse {
+            house_id,
+            polity_id,
+        } => {
+            if seller_polity_id != *polity_id {
+                if let Seat::Corp { corp_id } = actor_seat {
+                    if !corp_can_serve_voyager_polity(world, corp_id, polity_id) {
+                        return Err(CoreError::InvalidAction(format!(
+                            "跨国向他国远洋世家「{}」售船需开启军贸出口且缔结通商条约 (TradePact)",
+                            comm.client_name
+                        )));
+                    }
+                } else {
+                    return Err(CoreError::InvalidAction(
+                        "仅可将本国在役/闲置舰船转售予本国特许远洋行商世家".into(),
+                    ));
+                }
+            }
+            (
+                AccountId::NobleHouse(house_id.clone()),
+                OwnerId::NobleHouse(house_id.clone()),
+                Some(polity_id.clone()),
+            )
+        }
+        VoyagerCommissionClient::NomadGuild { guild_id } => (
+            AccountId::NpcEco(guild_id.clone()),
+            OwnerId::NpcEco(guild_id.clone()),
+            None,
+        ),
+    };
+
+    let ship_snap = world
+        .assets
+        .ships
+        .get(existing_ship_id)
+        .cloned()
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到现役/展厅舰船: {existing_ship_id}")))?;
+    if ship_snap.owner != seller_owner {
+        return Err(CoreError::InvalidAction(format!(
+            "舰船「{}」不属于当前操作方，无法转售给行商世家",
+            ship_snap.name
+        )));
+    }
+    if ship_snap.hp_milli <= 0 {
+        return Err(CoreError::InvalidAction("受损沉没舰船无法转售改作行商旗舰".into()));
+    }
+    let ship_sys = match &ship_snap.location {
+        LocationId::System(s) | LocationId::Depot(s) => s.clone(),
+        _ => {
+            return Err(CoreError::InvalidAction(
+                "舰船正在深空航行途中，须停泊未封锁星港方可交割并重装修内部舱段".into(),
+            ));
+        }
+    };
+    if world
+        .galaxy
+        .systems
+        .get(&ship_sys)
+        .is_some_and(|s| s.blockaded_days > 0 || s.occupied_by.is_some())
+    {
+        return Err(CoreError::InvalidAction("舰船停泊星系正遭封锁，无法办理现船转售改装".into()));
+    }
+
+    let caps = crate::v2::ship_blocks::resolve_ship_capabilities(world, &ship_snap);
+    if !caps.can_voyage_flagship {
+        return Err(CoreError::InvalidAction(format!(
+            "舰船「{}」缺少通高巨舱 (OpenMegaBay) + 多分隔蜂窝舱 (HoneycombCellDeck) 骨架结构，无法原地重装修为行商旗舰",
+            ship_snap.name
+        )));
+    }
+    if comm.preferred_layout.chassis == BlockChassisTier::Titan {
+        let is_titan = resolve_ship_macro_state(world, existing_ship_id)
+            .is_some_and(|(l, _)| l.chassis == BlockChassisTier::Titan);
+        if !is_titan {
+            return Err(CoreError::InvalidAction(
+                "该悬赏单明确要求 16 格泰坦舰城骨架 (Titan)，所选舰船尺寸不足".into(),
+            ));
+        }
+    }
+
+    let buyer_bal = world.ledger.balance(&buyer_acc);
+    if comm.offered_price <= Milli::ZERO || buyer_bal < comm.offered_price {
+        return Err(CoreError::InvalidAction(format!(
+            "买方「{}」账户余额 ({}) 不足合同价 ({})",
+            comm.client_name,
+            fmt_milli_int(buyer_bal),
+            fmt_milli_int(comm.offered_price)
+        )));
+    }
+
+    // Execute atomically on a snapshot so any validation/conservation failure rolls back cleanly!
+    let mut next = world.clone();
+    next.ledger.transfer(
+        buyer_acc,
+        seller_acc.clone(),
+        comm.offered_price,
+        format!(
+            "现船购置并改装修为远洋旗舰：{} -> {} ({})",
+            ship_snap.name, comm.client_name, comm.commission_id
+        ),
+        None,
+    )?;
+    if let AccountId::Corp(ref cid) = seller_acc {
+        if let Some(c) = next.corps.get_mut(cid) {
+            c.monthly_revenue_acc += comm.offered_price;
+        }
+    } else if let AccountId::Polity(ref pid) = seller_acc {
+        if let Some(pol) = next.polities.get_mut(pid) {
+            pol.last_monthly_tax_revenue += comm.offered_price;
+        }
+    }
+
+    // Detach from showroom offers & any imperial fleet, and disembark any existing crew/marines cleanly!
+    next.ledger.offers.remove(existing_ship_id);
+    if let Some(fid) = ship_snap.fleet_id.clone() {
+        for pol in next.polities.values_mut() {
+            if let Some(fl) = pol.fleets.get_mut(&fid) {
+                fl.ship_ids.retain(|s| s != existing_ship_id);
+            }
+        }
+    }
+    if let Some(cohorts) = next.assets.ship_cohorts.get(existing_ship_id).cloned() {
+        for role in [
+            ShipCohortRole::NavalCrew,
+            ShipCohortRole::Marine,
+            ShipCohortRole::Civilian,
+            ShipCohortRole::Passenger,
+        ] {
+            let cnt: i64 = cohorts
+                .iter()
+                .filter(|c| c.role == role)
+                .map(|c| c.persons)
+                .sum();
+            if cnt > 0 {
+                let _ = disembark_persons_from_ship(&mut next, existing_ship_id, None, role, cnt, false);
+            }
+        }
+    }
+    // Clear legacy untracked crew if any
+    if let Some(sh) = next.assets.ships.get_mut(existing_ship_id) {
+        if sh.crew_assigned > 0 && next.assets.ship_cohorts.get(existing_ship_id).is_none_or(|v| v.is_empty()) {
+            let rem_c = sh.crew_assigned as i64;
+            sh.crew_assigned = 0;
+            if let Some(pid) = buyer_polity_opt.as_deref().or(Some(seller_polity_id.as_str())) {
+                if let Some(pol) = next.polities.get_mut(pid) {
+                    let cap_pl = pol.capital_planet_id.clone();
+                    if let Some(pool) = pol.pop_pools.get_mut(&cap_pl) {
+                        let back = rem_c.min(pool.assigned_ship_persons);
+                        pool.assigned_ship_persons -= back;
+                        pool.naval_reserve_persons += back;
+                    }
+                }
+            }
+        }
+        sh.fleet_id = None;
+        sh.owner = new_owner;
+        sh.name = comm.proposed_ship_name.clone();
+    }
+
+    // Refit ONLY Layer-2 interior modules on the permanently locked Layer-1 `HullShell` skeleton!
+    let (old_class, new_class) =
+        crate::v2::ship_blocks::refit_existing_ship_to_voyager_interior(&mut next, existing_ship_id)?;
+
+    let launch_note = match &comm.client {
+        VoyagerCommissionClient::VoyagerHouse { house_id, .. } => {
+            if let Some(rec) = next.governance.voyager_book.charters.get_mut(house_id) {
+                let already_operating = matches!(
+                    rec.state,
+                    VoyageCharterStage::Operating { .. } | VoyageCharterStage::Distressed { .. }
+                );
+                if already_operating {
+                    let old_fid = match &rec.state {
+                        VoyageCharterStage::Operating { flagship_id, .. }
+                        | VoyageCharterStage::Distressed { flagship_id, .. }
+                        | VoyageCharterStage::Embarking { flagship_id, .. } => {
+                            Some(flagship_id.clone())
+                        }
+                        _ => None,
+                    };
+                    match &mut rec.state {
+                        VoyageCharterStage::Operating { flagship_id, .. }
+                        | VoyageCharterStage::Distressed { flagship_id, .. } => {
+                            *flagship_id = existing_ship_id.to_string();
+                        }
+                        _ => {}
+                    }
+                    rec.active_titan_commission_id = None;
+                    rec.active_titan_build_job_id = None;
+                    rec.cumulative_capex_spent += comm.offered_price;
+                    rec.last_status_note = format!(
+                        "购入现成巨舰 `{existing_ship_id}` 并保留原毛坯骨架完成内部重装修（【{old_class}】→【{new_class}】），正式接替 {:?} 成为新旗舰",
+                        old_fid
+                    );
+                    rec.updated_day = next.clock.day;
+                    rec.last_status_note.clone()
+                } else {
+                    let due_bp = rec.state.voyage_due_bp().unwrap_or(DEFAULT_VOYAGE_DUE_BP);
+                    let fee_paid = match &rec.state {
+                        VoyageCharterStage::Shipbuilding {
+                            charter_fee_paid, ..
+                        }
+                        | VoyageCharterStage::Liquidating {
+                            charter_fee_paid, ..
+                        }
+                        | VoyageCharterStage::Approved {
+                            charter_fee_paid, ..
+                        } => *charter_fee_paid,
+                        _ => compute_voyage_charter_fee(due_bp),
+                    };
+                    rec.state = VoyageCharterStage::Embarking {
+                        voyage_due_bp: due_bp,
+                        charter_fee_paid: fee_paid,
+                        flagship_id: existing_ship_id.to_string(),
+                    };
+                    rec.cumulative_capex_spent += comm.offered_price;
+                    rec.updated_day = next.clock.day;
+                    complete_voyager_embarkation(&mut next, house_id)?
+                }
+            } else {
+                return Err(CoreError::InvalidAction(format!("找不到远洋世家记录: {house_id}")));
+            }
+        }
+        VoyagerCommissionClient::NomadGuild { guild_id } => {
+            if let Some(g) = next.governance.voyager_book.nomad_guilds.get_mut(guild_id) {
+                g.active_commission_id = None;
+                g.active_build_job_id = None;
+                if !g.ship_ids.contains(&existing_ship_id.to_string()) {
+                    g.ship_ids.push(existing_ship_id.to_string());
+                }
+                g.flagship_id = existing_ship_id.to_string();
+                g.commissions_completed = g.commissions_completed.saturating_add(1);
+                g.last_status_note = format!(
+                    "购得现成巨舱舰船 `{existing_ship_id}` 并原地改装修（【{old_class}】→【{new_class}】）纳入游商舰队"
+                );
+                g.last_status_note.clone()
+            } else {
+                return Err(CoreError::InvalidAction(format!("找不到游商船团: {guild_id}")));
+            }
+        }
+    };
+
+    next.governance
+        .voyager_book
+        .open_commissions
+        .remove(commission_id);
+    crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&next)?;
+    next.ledger.verify_invariants()?;
+    *world = next;
+
+    Ok(format!(
+        "现船转售改装成功！「{}」({}) 保留原锁定骨架并完成内部重装修（【{old_class}】→【{new_class}】），以 {} 信用售予「{}」：{launch_note}",
+        ship_snap.name,
+        existing_ship_id,
+        fmt_milli_int(comm.offered_price),
+        comm.client_name
+    ))
+}
+
 /// Authoritative handler for `SeatCommand::AcceptVoyagerOrNomadCommission` (Corp seat).
 /// Settles `75%` upfront advance (`Buyer -> Escrow(Advance) -> Corp`) + `25%` delivery retention
 /// (`Buyer -> Escrow(Retention)`), queues a real `YardScale::Capital` `ShipyardJobV2` with JIT materials,
@@ -1782,15 +2124,22 @@ pub fn complete_voyager_embarkation(
         )?;
     }
 
-    // Embark 100% conserved natural-person OriginCohorts (`NavalCrew`, `Marine`, `Civilian`) above survival floor!
+    // Embark 100% conserved natural-person OriginCohorts (`NavalCrew`, `Marine`, `Civilian`)
+    // sized directly from the flagship's LEGO grid-cell capacities!
+    let macro_caps = crate::v2::ship_blocks::resolve_ship_macro_state(world, &flagship_id)
+        .map(|(_, ev)| (ev.marine_capacity_persons, ev.civilian_capacity_persons));
     let target_crew = world
         .assets
         .ships
         .get(&flagship_id)
-        .map(|s| i64::from(s.specs.crew_nominal.max(240)))
-        .unwrap_or(460);
-    let target_marines: i64 = 320;
-    let target_civilians: i64 = 2_400;
+        .map(|s| i64::from(s.specs.crew_nominal.max(1_000)))
+        .unwrap_or(20_000);
+    let target_marines: i64 = macro_caps
+        .map(|(m, _)| m.max(10_000))
+        .unwrap_or(20_000);
+    let target_civilians: i64 = macro_caps
+        .map(|(_, c)| c.max(100_000))
+        .unwrap_or(150_000);
 
     if !world.polities.contains_key(&polity_id) {
         return Err(CoreError::InvalidAction(format!("未知政权: {polity_id}")));
@@ -1807,8 +2156,9 @@ pub fn complete_voyager_embarkation(
         if let Some(ref emb_pl) = embark_planet_opt {
             let pol = world.polities.get_mut(&polity_id).unwrap();
             let pool = pol.pop_pools.get_mut(emb_pl).unwrap();
-            // Protect >= 12,000 civilian workforce on planet.
-            let exportable_civ = (pool.civilian_persons - 12_000).max(0);
+            // Protect >= 25% of planetary population (and at least 12,000 on tiny test worlds).
+            let floor = (pool.total_persons() / 4).max(12_000);
+            let exportable_civ = (pool.civilian_persons - floor).max(0);
             let military_induct = exportable_civ.min(target_crew + target_marines);
             // Induct private mariners & house marines from willing civilians -> naval_reserve_persons (total_persons invariant!).
             pool.civilian_persons -= military_induct;
@@ -1817,7 +2167,7 @@ pub fn complete_voyager_embarkation(
             let c_cnt = target_crew.min(pool.naval_reserve_persons);
             let rem_res = pool.naval_reserve_persons - c_cnt;
             let m_cnt = target_marines.min(rem_res);
-            let rem_civ = (pool.civilian_persons - 12_000).max(0);
+            let rem_civ = (pool.civilian_persons - floor).max(0);
             let v_cnt = target_civilians.min(rem_civ);
             (c_cnt, m_cnt, v_cnt)
         } else {
@@ -2121,8 +2471,8 @@ pub fn complete_voyager_or_nomad_ship_delivery(
             .assets
             .ships
             .get(ship_id)
-            .map(|s| i64::from(s.specs.crew_nominal.max(240)))
-            .unwrap_or(460);
+            .map(|s| i64::from(s.specs.crew_nominal.max(1_000)))
+            .unwrap_or(20_000);
 
         if let Some(sh) = world.assets.ships.get_mut(ship_id) {
             sh.location = LocationId::System(nomad_sys);
@@ -2140,7 +2490,8 @@ pub fn complete_voyager_or_nomad_ship_delivery(
         let to_embark = if let Some(ref emb_pl) = nomad_embark_planet {
             let pol = world.polities.get_mut(&host_polity).unwrap();
             if let Some(pool) = pol.pop_pools.get_mut(emb_pl) {
-                let induct = (pool.civilian_persons - 12_000).max(0).min(crew_need);
+                let floor = (pool.total_persons() / 4).max(12_000);
+                let induct = (pool.civilian_persons - floor).max(0).min(crew_need);
                 pool.civilian_persons -= induct;
                 pool.naval_reserve_persons += induct;
                 crew_need.min(pool.naval_reserve_persons)
@@ -5650,6 +6001,7 @@ mod tests {
     }
 
     fn expand_corp_capital_berth(w: &mut WorldV2) {
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         let corp_id = w.player_corp_id.clone();
         let pid = w.player_polity_id.clone();
         // Fund Corp from Crown subsidy (100% conserved internal transfer) so it can open a Capital drydock berth.
@@ -5826,6 +6178,7 @@ mod tests {
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: comm_id,
                 blueprint_id: None,
+                existing_ship_id: None,
             },
         );
         assert!(
@@ -6410,6 +6763,7 @@ mod tests {
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: nomad_comm_id,
                 blueprint_id: None,
+                existing_ship_id: None,
             },
         );
         assert!(rec.ok, "Accept Nomad commission failed: {}", rec.message);
@@ -7082,6 +7436,7 @@ mod tests {
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: titan_comm_id,
                 blueprint_id: None,
+                existing_ship_id: None,
             },
         );
         assert!(
@@ -7126,6 +7481,165 @@ mod tests {
         assert!(total_shipboard_persons(&w, &new_titan_flagship_id) > 0);
 
         assert_eq!(w.ledger.cumulative_external_flow, money_supply);
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn big_belly_warship_refits_to_hauler_and_converts_to_voyager_flagship() {
+        use crate::v2::ship_blocks::{
+            evaluate_macro_block_layout, resolve_ship_capabilities, synthesize_preset_layout,
+            BlockChassisTier, FitOutKind, HullShellKind,
+        };
+        use crate::v2::types::{AccountId, LocationId, OwnerId, Seat, SeatCommand, ShipInstance};
+
+        let mut w = make_voyager_world();
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+
+        // 1. Construct a "大肚子" Capital Assault Carrier (OpenMegaBay + HoneycombCellDeck + Weapons) owned by Crown.
+        let layout = synthesize_preset_layout(BlockChassisTier::Capital, "assault_carrier");
+        let eval = evaluate_macro_block_layout(w.corps.get(&cid), &layout);
+        assert!(eval.synthesized_specs.valid, "{:?}", eval.synthesized_specs.validation_errors);
+        assert!(eval.capabilities.can_fight && eval.capabilities.can_board);
+        assert!(eval.capabilities.can_voyage_flagship);
+        assert!(eval.capabilities.skeleton_immutable);
+        // Verify cell-driven 1k-quantized watch crew & billion-scale capital population!
+        assert_eq!(eval.synthesized_specs.crew_nominal % 1_000, 0);
+        assert!(
+            w.galaxy.planets[&w.polities[&pid].capital_planet_id].population
+                * crate::v2::types::PERSONS_PER_POP
+                >= 100_000_000
+        );
+
+        let ship_id = w.ids.alloc("shp");
+        let orig_shells: Vec<(u8, HullShellKind)> = layout
+            .blocks
+            .iter()
+            .map(|b| (b.anchor_cell, b.shell))
+            .collect();
+        w.assets
+            .register_ship(ShipInstance {
+                id: ship_id.clone(),
+                name: "无畏大肚子突击舰".into(),
+                owner: OwnerId::Polity(pid.clone()),
+                blueprint_id: "bp_big_belly_test".into(),
+                hp_milli: eval.synthesized_specs.max_hp_milli,
+                remaining_dv_milli: eval.synthesized_specs.delta_v_milli,
+                specs: eval.synthesized_specs.clone(),
+                crew_assigned: 0,
+                training_bp: 10_000,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(cap_sys.clone()),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+        attach_ship_macro_state(&mut w, &ship_id, layout.clone(), eval.clone());
+
+        // 2. Lord refits the docked "大肚子" warship's OpenMegaBay interior -> BulkCargoRacks (hauler role!),
+        //    proving the hull skeleton stays immutable while interior swaps unlock heavy freight capability!
+        let open_bay_cells: Vec<u8> = layout
+            .blocks
+            .iter()
+            .filter(|b| b.shell == HullShellKind::OpenMegaBay)
+            .map(|b| b.anchor_cell)
+            .collect();
+        assert!(!open_bay_cells.is_empty());
+        let mut refit_map = BTreeMap::new();
+        for c in &open_bay_cells {
+            refit_map.insert(*c, FitOutKind::BulkCargoRacks);
+        }
+        // Also verify cross-shell illegal refit is REJECTED (skeleton immutable!).
+        let citadel_cell = layout
+            .blocks
+            .iter()
+            .find(|b| b.shell == HullShellKind::ArmoredCitadelVault)
+            .unwrap()
+            .anchor_cell;
+        let bad_refit = send_test_cmd(
+            &mut w,
+            Seat::Lord {
+                polity_id: pid.clone(),
+            },
+            SeatCommand::RefitShipInteriorFitOut {
+                ship_id: ship_id.clone(),
+                cell_fitouts: BTreeMap::from([(citadel_cell, FitOutKind::BulkCargoRacks)]),
+            },
+        );
+        assert!(!bad_refit.ok, "Locked skeleton must reject incompatible shell fitout");
+
+        let ok_refit = send_test_cmd(
+            &mut w,
+            Seat::Lord {
+                polity_id: pid.clone(),
+            },
+            SeatCommand::RefitShipInteriorFitOut {
+                ship_id: ship_id.clone(),
+                cell_fitouts: refit_map,
+            },
+        );
+        assert!(ok_refit.ok, "Lord interior refit failed: {}", ok_refit.message);
+        let caps_hauler = resolve_ship_capabilities(&w, &w.assets.ships[&ship_id]);
+        assert!(caps_hauler.can_haul, "Refitted big-belly warship must unlock can_haul");
+        assert!(w.assets.ships[&ship_id].specs.cargo_cap_milli > 0);
+        // Verify freight mobilization immediately recognizes this refitted big-belly hull!
+        assert!(crate::v2::mobilization::capacity(&w, &pid).raw() > 0);
+
+        // 3. Charter an unlanded Noble House and have the Lord SELL that exact docked big-belly hull
+        //    to auto-refit its interior into a Chartered Voyager Flagship (same immutable skeleton!)
+        let house_id = w.ledger.exchange.families.keys().next().unwrap().clone();
+        w.ledger
+            .transfer(
+                AccountId::Households(pid.clone()),
+                AccountId::NobleHouse(house_id.clone()),
+                Milli::from_int(14_000),
+                "test_noble_voyager_fund",
+                None,
+            )
+            .unwrap();
+        review_voyage_charter(&mut w, &pid, &house_id, true, 2_500).unwrap();
+        let comm_id = if let Some(cid_open) = w.governance.voyager_book.open_commissions.keys().next().cloned() {
+            cid_open
+        } else {
+            issue_voyager_house_commission(&mut w, &house_id, "测试行商世家", &pid, Milli::from_int(7_500))
+        };
+
+        let sell_rec = send_test_cmd(
+            &mut w,
+            Seat::Lord {
+                polity_id: pid.clone(),
+            },
+            SeatCommand::AcceptVoyagerOrNomadCommission {
+                commission_id: comm_id,
+                blueprint_id: None,
+                existing_ship_id: Some(ship_id.clone()),
+            },
+        );
+        assert!(sell_rec.ok, "Sell existing big-belly ship to Voyager House failed: {}", sell_rec.message);
+
+        // Verify ownership transferred to NobleHouse, skeleton IDENTICAL, launched into Operating immediately,
+        // and embarked real space-city cohorts (100k+ persons) with 0 SFC drift!
+        assert_eq!(w.assets.ships[&ship_id].owner, OwnerId::NobleHouse(house_id.clone()));
+        let final_shells: Vec<(u8, HullShellKind)> = w.assets.ship_block_layouts[&ship_id]
+            .blocks
+            .iter()
+            .map(|b| (b.anchor_cell, b.shell))
+            .collect();
+        assert_eq!(orig_shells, final_shells, "HullShell skeleton must remain 100% immutable across all refits!");
+        assert!(matches!(
+            w.governance.voyager_book.charters[&house_id].state,
+            VoyageCharterStage::Operating { ref flagship_id, .. } if flagship_id == &ship_id
+        ));
+        assert!(
+            total_shipboard_persons(&w, &ship_id) >= 100_000,
+            "Capital Voyager Ark should embark >=100k persons from billion-scale capital, got {}",
+            total_shipboard_persons(&w, &ship_id)
+        );
         verify_all_ship_cohorts_conserved(&w).unwrap();
         w.ledger.verify_invariants().unwrap();
     }

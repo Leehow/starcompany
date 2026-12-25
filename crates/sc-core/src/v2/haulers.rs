@@ -77,6 +77,7 @@ pub fn owner(id: &str) -> OwnerId {
 // leave neither a debit nor a partially funded job behind.
 fn commission(w: &mut WorldV2, id: &str, cid: &str, bp_id: &str, price: Milli) -> Option<String> {
     let mut next = w.clone();
+    let jobs_before = next.corps.get(cid)?.shipyard_jobs.len();
     next.ledger
         .transfer(
             account(id),
@@ -101,6 +102,11 @@ fn commission(w: &mut WorldV2, id: &str, cid: &str, bp_id: &str, price: Milli) -
     )
     .ok()?;
     let yard = next.corps.get_mut(cid)?;
+    // `start_ship_build_v2` may stage a component workshop batch (`can_stage`) without creating a new
+    // shipyard assembly job yet; never hijack a pre-existing unrelated job in `yard.shipyard_jobs`!
+    if yard.shipyard_jobs.len() <= jobs_before {
+        return None;
+    }
     let job = yard.shipyard_jobs.last_mut()?;
     job.deployment_mode = "carrier_prepaid".into();
     let key = job.id.clone();
@@ -117,11 +123,11 @@ fn resolve_player_freighter_quote(
     let bp = yard
         .blueprints
         .get("bp_freighter_mk1")
-        .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+        .filter(|b| b.specs.valid && super::ship_blocks::blueprint_capabilities(b).can_haul)
         .or_else(|| {
             yard.blueprints
                 .values()
-                .filter(|b| b.hull_class == HullClass::Freighter && b.specs.valid)
+                .filter(|b| b.specs.valid && super::ship_blocks::blueprint_capabilities(b).can_haul)
                 .min_by(|a, b| {
                     a.specs
                         .estimated_cost
@@ -149,11 +155,11 @@ fn resolve_player_freighter_quote(
         advance_probe,
     );
     let jit_due = q_auto.grand_total_cash_due.max(q_dom.grand_total_cash_due);
-    let labor = Milli(bp.specs.labor_hours as i64 * 300);
+    let labor = Milli(bp.specs.labor_hours as i64 * 16);
     let quote = (jit_due + labor)
         .mul_bp(12_000)
         .max(bp.specs.estimated_cost.mul_bp(11_800));
-    let yard_can_accept = quote > Milli::ZERO && (q_auto.valid || q_auto.can_stage);
+    let yard_can_accept = quote > Milli::ZERO && q_auto.valid;
     Some((
         yard.id.clone(),
         bp.id.clone(),
@@ -224,7 +230,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
         military::compute_frozen_blueprint_specs(HullClass::Freighter, 1, 1, 1, 0, "proc_standard");
     let yard_quote = resolve_player_freighter_quote(w, id);
     let quote = yard_quote.as_ref().map_or(Milli::ZERO, |q| q.3);
-    let labor = Milli(specs.labor_hours as i64 * 300);
+    let labor = Milli(specs.labor_hours as i64 * 16);
     let price = quote_assembly(w, id, &specs.material_bom, labor).max(specs.estimated_cost);
     let reserve = quote.max(price) + operating.mul_bp(30000);
     let dividend = (w.ledger.balance(&acc) - reserve).max(Milli::ZERO);
@@ -259,7 +265,7 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
                 w,
                 id,
                 &order.missing,
-                Milli(order.specs.labor_hours as i64 * 300),
+                Milli(order.specs.labor_hours as i64 * 16),
             );
             if cash < remaining {
                 return Ok(());
@@ -283,16 +289,21 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
             };
             if !w.corps.contains_key(cid)
                 || ship.hp_milli <= 0
-                || ship.specs.hull_class != HullClass::Freighter
-                || price + buyers::duty(w, cid, id, price, HullClass::Freighter) > cash
+                || !super::ship_blocks::resolve_ship_capabilities(w, ship).can_haul
+                || price + buyers::duty(w, cid, id, price, ship.specs.hull_class) > cash
                 || ship.fleet_id.is_some()
                 || ship.specs.cargo_cap_milli <= 0
                 || !buyers::reachable(w, cid, ship, id, &sys)
             {
                 return None;
             }
-            if !pays_back(w, id, profit, ship.specs.cargo_cap_milli, price + buyers::duty(w,cid,id,price,HullClass::Freighter))
-            {
+            if !pays_back(
+                w,
+                id,
+                profit,
+                ship.specs.cargo_cap_milli,
+                price + buyers::duty(w, cid, id, price, ship.specs.hull_class),
+            ) {
                 return None;
             }
             Some((price, sid.clone()))
@@ -432,7 +443,7 @@ pub(super) fn stage(
         return Ok(());
     };
     let acc = assembly_account(id);
-    let labor = Milli(order.specs.labor_hours as i64 * 300);
+    let labor = Milli(order.specs.labor_hours as i64 * 16);
     let result = (|| {
         if order.ready.is_some() || order.prepaid == Milli::ZERO {
             return Ok(());
@@ -461,8 +472,11 @@ pub(super) fn stage(
                     None,
                 )?;
                 mobilization::withhold(w, id, labor)?;
-                order.ready =
-                    Some(w.clock.day + (order.specs.labor_hours as u64).div_ceil(15).max(1));
+                let time_scale_bp =
+                    (w.rules_cfg.ship_build_time_scale_bp as u64).clamp(500, 30_000);
+                let scaled_labor =
+                    ((order.specs.labor_hours as u64) * time_scale_bp / 10_000).max(40);
+                order.ready = Some(w.clock.day + scaled_labor.div_ceil(15).max(1));
             }
         }
         Ok(())
@@ -533,6 +547,7 @@ mod tests {
     #[test]
     fn orders_require_sustained_paid_traffic_and_add_slots_only_after_delivery() {
         let mut w = seed();
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         let id = w
             .polities
             .keys()
@@ -594,6 +609,7 @@ mod tests {
     #[test]
     fn partial_cash_cannot_create_a_commission() {
         let mut w = seed();
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         let id = w
             .polities
             .keys()
@@ -684,8 +700,12 @@ mod tests {
         let mut w = seed();
         let home = w.player_polity_id.clone();
         let cid = w.player_corp_id.clone();
-        // Occupy all Medium drydock berths on the home player shipyard (or remove freighter blueprint).
-        w.corps.get_mut(&cid).unwrap().blueprints.remove("bp_freighter_mk1");
+        // Remove all cargo-capable (`can_haul`) blueprints on the home player shipyard to force contractor fallback.
+        w.corps
+            .get_mut(&cid)
+            .unwrap()
+            .blueprints
+            .retain(|_, b| !crate::v2::ship_blocks::blueprint_capabilities(b).can_haul);
         // Months 1..=3: waits for home player yard (`peak_months < 4`).
         for _ in 0..3 {
             cycle(&mut w, &home, true, 1_500);

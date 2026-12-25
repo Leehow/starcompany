@@ -16,7 +16,15 @@ pub use crate::v2::ship_cohorts::{ShipCohortRole, ShipOriginCohort};
 
 pub const V2_SCHEMA_VERSION: u32 = 2;
 pub const GALAXY_GEN_VERSION: u32 = 1;
-pub const PERSONS_PER_POP: i64 = 10;
+/// Interstellar macro population scale: `1 POP = 100,000` (`100k` / `10万`) residents.
+/// New colony (`800 POP`) = `80M` (`8,000万`), starting capital (`3,500–4,500 POP`) = `350M–450M` (`3.5亿–4.5亿`),
+/// developed metropolis (`12,000 POP`) = `1.2B` (`12亿`).
+pub const PERSONS_PER_POP: i64 = 100_000;
+/// Industrial macro labor unit (`1` unit = `10,000` workers, i.e. `10` labor units = `1 POP`),
+/// keeping planetary employment, wages, land rent, and subsistence baselines invariant at billion scale.
+pub const LABOR_PERSONS_PER_UNIT: i64 = 10_000;
+/// Military & shipboard watch-crew minimum quantization step (`1k` = `1,000` personnel).
+pub const MILITARY_PERSON_QUANTUM: i64 = 1_000;
 pub const BASELINE_COLONY_POP: i64 = 2000;
 pub const DAYS_PER_MONTH_V2: u64 = 30;
 
@@ -933,7 +941,7 @@ pub struct PlanetNode {
     pub habitable: bool,
     pub stage: ColonizationStage,
     pub owner_polity: Option<PolityId>,
-    /// Pop units (1 pop = `PERSONS_PER_POP` = 10 residents).
+    /// Pop units (`1 POP = PERSONS_PER_POP = 100,000` residents).
     pub population: i64,
     /// Planet infrastructure multiplier in bp (10000 = 1.0x, grows via Noble reinvestment or Academy).
     pub infra_score_bp: u32,
@@ -1406,15 +1414,17 @@ impl HullClass {
         matches!(self, HullClass::Cruiser | HullClass::Battleship)
     }
 
+    /// Standard watch-crew fallback derived from equivalent LEGO grid-cell staffing (`1k` units).
+    /// LEGO macro-block layouts compute exact crew cell-by-cell from placed modules instead.
     pub fn base_crew_nominal(self) -> u32 {
         match self {
-            HullClass::Corvette => 40,
-            HullClass::Destroyer => 90,
-            HullClass::Cruiser => 200,
-            HullClass::Battleship => 450,
-            HullClass::Mining | HullClass::Freighter => 20,
-            HullClass::Colony => 50,
-            HullClass::Survey => 8,
+            HullClass::Corvette => 2_000,
+            HullClass::Destroyer => 8_000,
+            HullClass::Cruiser => 14_000,
+            HullClass::Battleship => 40_000,
+            HullClass::Mining | HullClass::Freighter => 1_000,
+            HullClass::Colony => 10_000,
+            HullClass::Survey => 1_000,
         }
     }
 
@@ -3309,6 +3319,8 @@ pub struct V2RulesConfig {
     pub rd_specialist_ceiling_bp: i64,
     #[serde(default = "default_rd_gen_metric_thresholds_bp")]
     pub rd_gen_metric_thresholds_bp: [i64; 5],
+    #[serde(default = "default_ship_build_time_scale_bp")]
+    pub ship_build_time_scale_bp: u32,
     pub lua_revision: u64,
 }
 
@@ -3384,6 +3396,9 @@ fn default_rd_specialist_ceiling_bp() -> i64 {
 fn default_rd_gen_metric_thresholds_bp() -> [i64; 5] {
     [10_650, 11_300, 11_950, 12_600, 13_150]
 }
+fn default_ship_build_time_scale_bp() -> u32 {
+    10_000
+}
 
 impl Default for V2RulesConfig {
     fn default() -> Self {
@@ -3433,6 +3448,7 @@ impl Default for V2RulesConfig {
             rd_generalist_ceiling_bp: default_rd_generalist_ceiling_bp(),
             rd_specialist_ceiling_bp: default_rd_specialist_ceiling_bp(),
             rd_gen_metric_thresholds_bp: default_rd_gen_metric_thresholds_bp(),
+            ship_build_time_scale_bp: default_ship_build_time_scale_bp(),
             lua_revision: 1,
         }
     }
@@ -3911,6 +3927,10 @@ pub enum SeatCommand {
         commission_id: String,
         #[serde(default)]
         blueprint_id: Option<BlueprintId>,
+        /// Optional existing docked hull ("大肚子"巨舱船壳) sold directly to the Voyager House / Nomad Guild
+        /// and interior-refitted on its immutable `HullShell` skeleton for immediate flagship launch!
+        #[serde(default)]
+        existing_ship_id: Option<ShipId>,
     },
     // --- [p3-boarding-cutaway] Marine Corridor Boarding, Prisoners & Foreign Tech Reverse-Engineering ---
     LaunchMarineBoardingAssault {
@@ -4090,7 +4110,6 @@ impl SeatCommand {
             | SeatCommand::UpdateCorpTutorial { .. }
             // --- [lego-ship-architect] ---
             | SeatCommand::DesignMacroBlockBlueprint { .. }
-            | SeatCommand::RefitShipInteriorFitOut { .. }
             // --- [prototype-pitch-ai] ---
             | SeatCommand::PitchBlueprintToPolity { .. }
             | SeatCommand::ReplyPitchCounterOffer { .. }
@@ -4099,14 +4118,16 @@ impl SeatCommand {
             | SeatCommand::PublishPatentListing { .. }
             | SeatCommand::LicenseVendorPatent { .. }
             | SeatCommand::AcquireVendorEquity { .. }
-            | SeatCommand::ToggleVendorExportEmbargo { .. }
-            // --- [phase2-voyager-nomads] ---
-            | SeatCommand::AcceptVoyagerOrNomadCommission { .. } => matches!(seat, Seat::Corp { .. }),
+            | SeatCommand::ToggleVendorExportEmbargo { .. } => matches!(seat, Seat::Corp { .. }),
 
             SeatCommand::AcceptOffer { .. }
             | SeatCommand::BankAction { .. }
             | SeatCommand::ProposeCharter { .. }
             | SeatCommand::RespondCharterProposal { .. }
+            // --- [lego-ship-architect] Locked skeleton + swappable interior refit (both Corp & Lord!) ---
+            | SeatCommand::RefitShipInteriorFitOut { .. }
+            // --- [phase2-voyager-nomads] Corp new-build OR Corp/Lord existing big-belly ship sale & refit ---
+            | SeatCommand::AcceptVoyagerOrNomadCommission { .. }
             // --- [prototype-pitch-ai] ---
             | SeatCommand::SettleSeaTrialCalibration { .. }
             // --- [phase2-space-city] ---
@@ -4838,10 +4859,10 @@ impl SeatCommand {
                   f("blueprint_id", "string", false, "可选更新已有未量产蓝图 ID（留空则新建蓝图）"),
               ],
               r#"{"type":"design_macro_block_blueprint","name":"远洋天商号","layout":{"chassis":"small","blocks":[{"anchor_cell":0,"span_rows":1,"span_cols":1,"shell":"open_mega_bay","fitout":"bulk_cargo_racks"},{"anchor_cell":1,"span_rows":1,"span_cols":1,"shell":"armored_citadel_vault","fitout":"armored_command_bridge"},{"anchor_cell":2,"span_rows":1,"span_cols":1,"shell":"exterior_aperture_bay","fitout":"point_defense_array"},{"anchor_cell":3,"span_rows":1,"span_cols":1,"shell":"exterior_aperture_bay","fitout":"thermal_radiator_wing"},{"anchor_cell":4,"span_rows":1,"span_cols":1,"shell":"stern_nozzle_bay","fitout":"magnetic_torch_engine"},{"anchor_cell":5,"span_rows":1,"span_cols":1,"shell":"armored_citadel_vault","fitout":"fusion_reactor_core"}],"reinforce_steel_girders":false,"keel_material":"standard_steel","material_family":"superalloy","process_id":"proc_standard"},"blueprint_id":null}"#),
-            c("refit_ship_interior_fit_out", "corp", "shipyard", "对在港积木架构舰船执行快速内部重装修（不拆毛坯骨架，仅耗 5%–15% 造价与工时即可将商业街改军火工厂+突击艇机库）",
+            c("refit_ship_interior_fit_out", "shared", "shipyard", "对在港积木架构舰船执行快速内部重装修（下水后毛坯骨架永久锁定不可变，仅耗 5%–15% 造价与工时更换兼容内部模块，大肚子战舰可随港切换跳帮母舰/运输船/行商旗舰）",
               vec![
-                  f("ship_id", "string", true, "停泊星港的积木舰船 ID"),
-                  f("cell_fitouts", "map<u8,FitOutKind>", true, "舱格编号 -> 新内部装修用途包映射"),
+                  f("ship_id", "string", true, "停泊星港的积木舰船 ID（支持公司、帝国、世家与游商舰船）"),
+                  f("cell_fitouts", "map<u8,FitOutKind>", true, "舱格编号 -> 新内部装修用途包映射（仅换内舱，不改毛坯骨架 HullShell）"),
               ],
               r#"{"type":"refit_ship_interior_fit_out","ship_id":"shp_1","cell_fitouts":{"3":"assault_shuttle_hangar","4":"shipboard_arms_factory"}}"#),
 
@@ -4951,12 +4972,13 @@ impl SeatCommand {
                   f("voyage_due_bp", "u16(1500..5500)", true, "核定未来已实现净利皇室贡税率基点 (越低则当场缴纳的一次性星海皇状特许金越高)"),
               ],
               r#"{"type":"review_voyage_charter","house_id":"estate_empire_0_0","approve":true,"voyage_due_bp":2500}"#),
-            c("accept_voyager_or_nomad_commission", "corp", "contracts", "承接特许远洋行商世家或星海自由游商船团悬赏的「远洋特许巨轮」高毛利定制大单（75% 首付入账备料排产 + 25% 完工交舰托管尾款结清）",
+            c("accept_voyager_or_nomad_commission", "shared", "contracts", "承接特许远洋行商世家或星海自由游商船团悬赏的「远洋特许巨轮」大单：公司可新建龙骨排产（75%首付+25%尾款），公司或领主也可指定 existing_ship_id 将现役/展厅「大肚子」舰船直接卖给贵族并锁骨架原地重装修为行商旗舰立即启航",
               vec![
                   f("commission_id", "string", true, "远洋巨轮/游商定制悬赏单 ID (见 state --section contracts)"),
-                  f("blueprint_id", "string", false, "指定公司大型主力船壳 (Capital) 蓝图 ID（留空自动采用积木式远洋特许武装商船方舟构型）"),
+                  f("blueprint_id", "string", false, "新建模式指定公司大型主力船壳 (Capital) 蓝图 ID（留空自动选用积木方舟蓝图）"),
+                  f("existing_ship_id", "string", false, "现船转售改装模式：指定停泊在港且具备通高巨舱+蜂窝舱骨架的现有大船 ID，直接卖给贵族并原地改装修成行商旗舰"),
               ],
-              r#"{"type":"accept_voyager_or_nomad_commission","commission_id":"vcomm_1","blueprint_id":null}"#),
+              r#"{"type":"accept_voyager_or_nomad_commission","commission_id":"vcomm_1","blueprint_id":null,"existing_ship_id":null}"#),
             // --- [p3-boarding-cutaway] ---
             c("launch_marine_boarding_assault", "lord", "military", "向同一交战星系外层防御受损（HP ≤ 70% 或近防/推进瘫痪）的敌方主力巨舰投送舰载陆战队破舱登舰，沿积木走廊逐格推进夺取舰桥与聚变核心整舰俘获",
               vec![
@@ -5628,6 +5650,7 @@ mod schema_tests {
             SeatCommand::AcceptVoyagerOrNomadCommission {
                 commission_id: "vcomm_1".into(),
                 blueprint_id: None,
+                existing_ship_id: None,
             },
             // --- [p3-boarding-cutaway] ---
             SeatCommand::LaunchMarineBoardingAssault {

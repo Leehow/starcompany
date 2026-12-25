@@ -425,17 +425,19 @@ pub fn hull_slot_layout(hull_class: HullClass) -> Vec<HullSlotDefV2> {
 /// - Medium (`26h/d/berth`): Destroyer ~44-50d, Colony ~52-60d, Cruiser ~78-92d
 /// - Capital (`22h/d/berth`): Battleship ~170-195d
 fn hull_frame_constants(hull_class: HullClass) -> (i64, i64, i64, i64, i64, u32, i64) {
+    // Slow-tempo generational frame baselines (`Small` 30h/d, `Medium` 26h/d, `Capital` 22h/d):
+    // Small: ~2–6 months | Medium: ~3–5 years | Capital: ~15 years
     match hull_class {
-        HullClass::Corvette => (95_000, 520_000, 95_000, 190_000, 24_000, 240, 10_000),
-        HullClass::Destroyer => (220_000, 1_050_000, 210_000, 440_000, 48_000, 920, 16_000),
-        HullClass::Cruiser => (640_000, 2_550_000, 520_000, 1_150_000, 105_000, 1_680, 32_000),
+        HullClass::Corvette => (95_000, 520_000, 95_000, 190_000, 24_000, 4_500, 10_000),
+        HullClass::Destroyer => (220_000, 1_050_000, 210_000, 440_000, 48_000, 28_080, 16_000),
+        HullClass::Cruiser => (640_000, 2_550_000, 520_000, 1_150_000, 105_000, 46_800, 32_000),
         HullClass::Battleship => (
-            1_580_000, 5_800_000, 1_150_000, 2_650_000, 195_000, 3_050, 56_000,
+            1_580_000, 5_800_000, 1_150_000, 2_650_000, 195_000, 118_800, 56_000,
         ),
-        HullClass::Mining => (180_000, 740_000, 135_000, 180_000, 18_000, 230, 11_500),
-        HullClass::Freighter => (250_000, 1_260_000, 210_000, 220_000, 20_000, 260, 13_500),
-        HullClass::Colony => (520_000, 1_980_000, 410_000, 390_000, 28_000, 1_120, 22_000),
-        HullClass::Survey => (48_000, 360_000, 72_000, 90_000, 10_000, 110, 5_000),
+        HullClass::Mining => (180_000, 740_000, 135_000, 180_000, 18_000, 3_600, 11_500),
+        HullClass::Freighter => (250_000, 1_260_000, 210_000, 220_000, 20_000, 4_200, 13_500),
+        HullClass::Colony => (520_000, 1_980_000, 410_000, 390_000, 28_000, 33_800, 22_000),
+        HullClass::Survey => (48_000, 360_000, 72_000, 90_000, 10_000, 2_100, 5_000),
     }
 }
 
@@ -1029,9 +1031,8 @@ pub fn evaluate_modular_blueprint_specs(
     let reliability_bp = (avg_comp_rel + proc_rel_delta + weld_qa_bonus).clamp(5_500, 9_950) as u32;
 
     let base_crew = hull_class.base_crew_nominal() as i128;
-    let crew_nominal =
-        (round_div_i128(base_crew * (10_000 - crew_red_bp.min(5_500) as i128), 10_000) as u32)
-            .max(4);
+    let raw_crew = round_div_i128(base_crew * (10_000 - crew_red_bp.min(5_500) as i128), 10_000);
+    let crew_nominal = (((raw_crew + 500) / 1_000).max(1) * 1_000) as u32;
     let crew_min = crew_nominal.div_ceil(2);
 
     let raw_supply = (hull_class.command_size() as i64) * 550 + power_draw / 25;
@@ -1054,7 +1055,7 @@ pub fn evaluate_modular_blueprint_specs(
         };
         bom_cost_raw += (q.raw() as i128) * ref_p;
     }
-    let labor_cost_raw: i128 = (total_labor as i128) * 280;
+    let labor_cost_raw: i128 = (total_labor as i128) * 15;
     let estimated_cost = Milli((bom_cost_raw + labor_cost_raw) as i64);
 
     let weapon_doctrine = doctrine_counts
@@ -1279,7 +1280,9 @@ pub fn plan_feasible_build(
     let wf_eff = compute_corp_workforce_efficiency_bp(world, corp);
     let daily_h = yard_effective_daily_labor(corp, scale, wf_eff);
     let (_, _, _, _, _, base_labor, _) = hull_frame_constants(hull_class);
-    let est_single_days = ((base_labor + 120) / daily_h.max(1)).max(7) + 4;
+    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
+    let scaled_labor = ((base_labor as u64) * time_scale_bp / 10_000).max(60) as u32;
+    let est_single_days = ((scaled_labor + 120) / daily_h.max(1)).max(7) + 4;
     let waves = quantity.max(1).div_ceil(berths);
     let total_days = est_single_days * waves;
     let free_now = active_on_scale < berths;
@@ -2056,7 +2059,9 @@ pub(super) fn quote_with_advance(
     } else {
         10_000
     };
-    let net_base_labor = bp.specs.labor_hours.saturating_sub(total_labor_saved).max(40);
+    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as i128;
+    let scaled_bp_labor = round_div_i128((bp.specs.labor_hours as i128) * time_scale_bp, 10_000).max(40) as u32;
+    let net_base_labor = scaled_bp_labor.saturating_sub(total_labor_saved.min(scaled_bp_labor / 4)).max(40);
     let effective_labor_hours = (round_div_i128(
         round_div_i128(
             (net_base_labor as i128) * (series_learning_bp_i64 as i128),
@@ -3866,6 +3871,7 @@ mod staging_tests {
     #[test]
     fn house_order_is_paid_once_even_across_legacy_migration_and_delivery() {
         let mut w = world();
+        w.rules_cfg.ship_build_time_scale_bp = 500;
         let cid = w.player_corp_id.clone();
         let house = AccountId::NobleHouse("house".into());
         let yard = AccountId::Corp(cid.clone());
