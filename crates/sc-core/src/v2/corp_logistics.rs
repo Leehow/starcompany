@@ -690,7 +690,15 @@ pub fn register_or_refresh_ship_maintenance_ledger(
         &active_parts,
         ship_rel_bp.clamp(6_500, 9_920),
     );
-    let base_sla = base_hull_monthly_sla_milli(hull_class, is_titan);
+    let parts_base_sum: i64 = active_parts
+        .iter()
+        .map(|p| {
+            p.base_unit_upkeep_milli
+                .saturating_mul(i64::from(p.quantity.max(1)))
+        })
+        .sum();
+    let base_sla = base_hull_monthly_sla_milli(hull_class, is_titan)
+        .max(Milli(((parts_base_sum as i128 * 13_500) / 10_000) as i64));
     let init_mult = reliability_upkeep_mult_bp(hull_rel_bp, 0);
     let expected_sla = base_sla.mul_bp(init_mult);
 
@@ -1844,6 +1852,8 @@ pub fn settle_fleet_and_component_maintenance_month(
         }
 
         // --- Tier 2: Builder MegaCorp -> ComponentVendor / Households Per-Part Upkeep & Telemetry ---
+        let is_own_builder_hull =
+            matches!(&ship_owner, OwnerId::Corp(cid) if cid == &builder_corp_id);
         let op_gain: u32 = if matches!(ship_location, LocationId::InTransit { .. }) {
             2
         } else {
@@ -1871,6 +1881,10 @@ pub fn settle_fleet_and_component_maintenance_month(
                         .saturating_add(qty);
                 }
             }
+            if is_own_builder_hull {
+                part.last_month_upkeep_paid = Milli::ZERO;
+                continue;
+            }
 
             let p_mult_bp = (reliability_upkeep_mult_bp(part.reliability_bp, part.wear_bp)
                 * part.condition.condition_upkeep_mult_bp())
@@ -1881,7 +1895,20 @@ pub fn settle_fleet_and_component_maintenance_month(
             );
 
             let corp_acc = AccountId::Corp(builder_corp_id.clone());
-            let corp_avail = world.ledger.balance(&corp_acc).max(Milli::ZERO);
+            let opex_reserve = world
+                .corps
+                .get(&builder_corp_id)
+                .map(|c| {
+                    (Milli(
+                        crate::v2::vic3_economy::fixed_operating_costs(c, false)
+                            .2
+                            .raw()
+                            .saturating_mul(2),
+                    ) + c.wages_payable)
+                        .max(Milli::from_int(300))
+                })
+                .unwrap_or_else(|| Milli::from_int(300));
+            let corp_avail = (world.ledger.balance(&corp_acc) - opex_reserve).max(Milli::ZERO);
             let valid_vendor = part
                 .source_vendor_id
                 .as_ref()

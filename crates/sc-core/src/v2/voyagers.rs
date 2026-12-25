@@ -2904,6 +2904,7 @@ fn try_order_voyager_fitout_upgrade(
     let VoyageCharterStage::Operating {
         ref flagship_id,
         ref current_system_id,
+        ref cargo_lots_avg_cost,
         loss_carry,
         cumulative_profit,
         ..
@@ -2911,10 +2912,12 @@ fn try_order_voyager_fitout_upgrade(
     else {
         return Ok(None);
     };
+    let required_profit =
+        Milli::from_int(600 + i64::from(rec.fitout_upgrades_count).saturating_mul(900));
     if rec.fitout_upgrades_count >= 3
         || rec.tax_arrears.raw() > 0
         || loss_carry.raw() > 0
-        || cumulative_profit < Milli::from_int(600)
+        || cumulative_profit < required_profit
     {
         return Ok(None);
     }
@@ -2932,49 +2935,62 @@ fn try_order_voyager_fitout_upgrade(
 
     let house_acc = AccountId::NobleHouse(house_id.to_string());
     let cur_cash = world.ledger.balance(&house_acc);
+    let cargo_basis = cargo_lots_avg_cost
+        .values()
+        .fold(Milli::ZERO, |acc, lot| acc + lot.total_cost_basis);
     let refit_fee = Milli::from_int(480);
-    if cur_cash < Milli::from_int(3_200) {
+    if cur_cash < refit_fee + Milli::from_int(900)
+        || (cur_cash + cargo_basis) < Milli::from_int(2_600)
+    {
         return Ok(None);
     }
 
-    // Upgrade an `OpenMegaBay` cell (`#5` or `#3`) into a `StarCommercialPromenade` or `ShipboardArmsFactory`,
+    // Upgrade an `OpenMegaBay` cell (`#5`, `#3`, or `#4`) into a `StarCommercialPromenade` or `ShipboardArmsFactory`,
     // strictly preserving any installed `ShipboardComponentWorkshop`!
-    let target_cell_and_fitout = resolve_ship_macro_state(world, flagship_id).and_then(|(lay, _)| {
-        let candidates = [
-            (5u8, FitOutKind::StarCommercialPromenade),
-            (3u8, FitOutKind::ShipboardArmsFactory),
-            (5u8, FitOutKind::ShipboardArmsFactory),
-            (3u8, FitOutKind::StarCommercialPromenade),
-        ];
-        let start = (rec.fitout_upgrades_count as usize) % candidates.len();
-        for offset in 0..candidates.len() {
-            let pick = candidates[(start + offset) % candidates.len()];
-            let mut cand_lay = lay.clone();
-            let mut changed = false;
-            for blk in &mut cand_lay.blocks {
-                if blk.anchor_cell == pick.0
-                    && blk.shell == HullShellKind::OpenMegaBay
-                    && blk.fitout != Some(pick.1)
-                    && blk.fitout != Some(FitOutKind::ShipboardComponentWorkshop)
-                {
-                    blk.fitout = Some(pick.1);
-                    changed = true;
+    let eval_corp_ref = world.corps.get(&corp_id);
+    let target_cell_and_fitout =
+        resolve_ship_macro_state(world, flagship_id).and_then(|(lay, _)| {
+            let candidates = [
+                (5u8, FitOutKind::StarCommercialPromenade),
+                (3u8, FitOutKind::ShipboardArmsFactory),
+                (5u8, FitOutKind::ShipboardArmsFactory),
+                (3u8, FitOutKind::StarCommercialPromenade),
+                (4u8, FitOutKind::StarCommercialPromenade),
+                (4u8, FitOutKind::ShipboardArmsFactory),
+            ];
+            let start = (rec.fitout_upgrades_count as usize) % candidates.len();
+            for offset in 0..candidates.len() {
+                let pick = candidates[(start + offset) % candidates.len()];
+                let mut cand_lay = lay.clone();
+                let mut changed = false;
+                for blk in &mut cand_lay.blocks {
+                    if blk.anchor_cell == pick.0
+                        && blk.shell == HullShellKind::OpenMegaBay
+                        && blk.fitout != Some(pick.1)
+                        && blk.fitout != Some(FitOutKind::ShipboardComponentWorkshop)
+                    {
+                        blk.fitout = Some(pick.1);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    continue;
+                }
+                let mut ev = evaluate_macro_block_layout(eval_corp_ref, &cand_lay);
+                if !ev.synthesized_specs.valid && !cand_lay.reinforce_steel_girders {
+                    cand_lay.reinforce_steel_girders = true;
+                    ev = evaluate_macro_block_layout(eval_corp_ref, &cand_lay);
+                }
+                if ev.synthesized_specs.valid {
+                    return Some((cand_lay, ev, pick.1));
                 }
             }
-            if changed {
-                return Some((cand_lay, pick.1));
-            }
-        }
-        None
-    });
+            None
+        });
 
-    let Some((next_layout, upgraded_fo)) = target_cell_and_fitout else {
+    let Some((next_layout, next_eval, upgraded_fo)) = target_cell_and_fitout else {
         return Ok(None);
     };
-    let next_eval = evaluate_macro_block_layout(world.corps.get(&corp_id), &next_layout);
-    if !next_eval.synthesized_specs.valid {
-        return Ok(None);
-    }
 
     // Pay `NobleHouse -> Corp` (`refit_fee`), and Corp pays real workshop labor/materials (`Corp -> Households`).
     world.ledger.transfer(
@@ -6478,7 +6494,7 @@ mod tests {
             .transfer(
                 AccountId::Households(pid.clone()),
                 AccountId::NobleHouse(house_id.clone()),
-                Milli::from_int(9_500),
+                Milli::from_int(10_500),
                 "显赫远洋世家充裕本金",
                 None,
             )
@@ -6572,9 +6588,13 @@ mod tests {
             cum_trib
         );
 
-        // Dock at home shipyard with > 3,200 Cr cash & >= 600 Cr cumulative profit -> triggers paid FitOut upgrade (`NobleHouse -> Corp`)!
+        // Dock at home shipyard with healthy working capital & cumulative profit above milestone -> triggers paid FitOut upgrade (`NobleHouse -> Corp`)!
         {
             let r_mut = w.governance.voyager_book.charters.get_mut(&house_id).unwrap();
+            let req_prof = Milli::from_int(
+                600 + i64::from(r_mut.fitout_upgrades_count).saturating_mul(900) + 200,
+            );
+            r_mut.tax_arrears = Milli::ZERO;
             if let VoyageCharterStage::Operating {
                 current_system_id,
                 cumulative_profit,
@@ -6583,7 +6603,7 @@ mod tests {
             } = &mut r_mut.state
             {
                 *current_system_id = cap_sys.clone();
-                *cumulative_profit = (*cumulative_profit).max(Milli::from_int(800));
+                *cumulative_profit = (*cumulative_profit).max(req_prof);
                 *loss_carry = Milli::ZERO;
             }
         }

@@ -253,50 +253,65 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
         .filter(|j| !j.materials_due.is_empty())
         .map(|j| j.id.clone())
         .collect();
-    for job_id in &waiting_jobs {
-        locked_supply::ensure_purchase_orders_for_job(w, cid, job_id);
-    }
+    let has_active_po_work = !waiting_jobs.is_empty()
+        || w.ledger.material_orders.values().any(|po| {
+            po.corp_id == cid
+                && (po.receivable_balance > Milli::ZERO
+                    || (!po.cancellation_processed && po.pending_qty > Milli::ZERO)
+                    || po.in_transit_batches.iter().any(|b| {
+                        matches!(
+                            b.status,
+                            TransitBatchStatus::InTransit | TransitBatchStatus::DelayedBlockade
+                        )
+                    }))
+        });
 
-    // 2. Step independent in-transit batches (handles arrivals and temporary blockade delays).
-    locked_supply::step_in_transit_batches(w, Some(cid), notes)?;
+    if has_active_po_work {
+        for job_id in &waiting_jobs {
+            locked_supply::ensure_purchase_orders_for_job(w, cid, job_id);
+        }
 
-    // 3. Settle any unpaid refund receivables when real prepaid accounts hold surplus cash.
-    locked_supply::settle_receivables(w, cid, notes)?;
+        // 2. Step independent in-transit batches (handles arrivals and temporary blockade delays).
+        locked_supply::step_in_transit_batches(w, Some(cid), notes)?;
 
-    // 4. Overdue-first deterministic priority queue delivery per (supplier, resource).
-    let mut noop_record = |_: &str, _: Milli, _: &crate::v2::corporate_market::FillSummary| {};
-    locked_supply::deliver_priority_queue(
-        w,
-        &host_polity,
-        Some(cid),
-        false,
-        &mut noop_record,
-        notes,
-    )?;
+        // 3. Settle any unpaid refund receivables when real prepaid accounts hold surplus cash.
+        locked_supply::settle_receivables(w, cid, notes)?;
 
-    // 5. Partial cancellation & original-unit-price refund (or receivable) for halted/severed/expired POs.
-    locked_supply::evaluate_po_cancellations(w, cid, notes)?;
+        // 4. Overdue-first deterministic priority queue delivery per (supplier, resource).
+        let mut noop_record = |_: &str, _: Milli, _: &crate::v2::corporate_market::FillSummary| {};
+        locked_supply::deliver_priority_queue(
+            w,
+            &host_polity,
+            Some(cid),
+            false,
+            &mut noop_record,
+            notes,
+        )?;
 
-    // 6. Idempotent domestic + cross-border auto-replacement strictly for uncovered gaps.
-    locked_supply::auto_replace_missing_materials(
-        w,
-        cid,
-        replacement_cash_budget,
-        false,
-        &mut noop_record,
-        notes,
-    )?;
+        // 5. Partial cancellation & original-unit-price refund (or receivable) for halted/severed/expired POs.
+        locked_supply::evaluate_po_cancellations(w, cid, notes)?;
 
-    // 7. Close prepaid bill accounts cleanly once no active original POs or receivables remain,
-    // and emit completion notices for newly stocked jobs.
-    for job_id in &waiting_jobs {
-        locked_supply::maybe_close_job_bill(w, cid, job_id)?;
-        if w.corps[cid]
-            .shipyard_jobs
-            .iter()
-            .any(|j| j.id == *job_id && j.materials_due.is_empty())
-        {
-            notes.push(format!("工单 {job_id} 的材料已全部到齐"));
+        // 6. Idempotent domestic + cross-border auto-replacement strictly for uncovered gaps.
+        locked_supply::auto_replace_missing_materials(
+            w,
+            cid,
+            replacement_cash_budget,
+            false,
+            &mut noop_record,
+            notes,
+        )?;
+
+        // 7. Close prepaid bill accounts cleanly once no active original POs or receivables remain,
+        // and emit completion notices for newly stocked jobs.
+        for job_id in &waiting_jobs {
+            locked_supply::maybe_close_job_bill(w, cid, job_id)?;
+            if w.corps[cid]
+                .shipyard_jobs
+                .iter()
+                .any(|j| j.id == *job_id && j.materials_due.is_empty())
+            {
+                notes.push(format!("工单 {job_id} 的材料已全部到齐"));
+            }
         }
     }
 
@@ -327,17 +342,20 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
         })
         .filter(|(_, _, _, lots): &(_, _, _, Vec<String>)| !lots.is_empty())
         .collect();
-    for (ctr_id, buyer_polity, hull_class, queued_lots) in active_contracts {
-        let tender_spec = w.contracts.tenders.get(&ctr_id).map(|t| t.spec.clone());
+    if active_contracts.is_empty() {
+        return Ok(());
+    }
+    for (ctr_id, buyer_polity, hull_class, queued_lots) in &active_contracts {
+        let tender_spec = w.contracts.tenders.get(ctr_id).map(|t| t.spec.clone());
         for lot_id in queued_lots {
             let ready_ship_id = if let Some(ref spec) = tender_spec {
-                crate::v2::buyers::corp_ready_stock_for_rfq(w, cid, &buyer_polity, spec)
+                crate::v2::buyers::corp_ready_stock_for_rfq(w, cid, buyer_polity, spec)
                     .into_iter()
                     .next()
             } else {
                 let cap_sys = w
                     .polities
-                    .get(&buyer_polity)
+                    .get(buyer_polity)
                     .map(|p| p.capital_system_id.clone())
                     .unwrap_or_default();
                 w.ledger
@@ -348,8 +366,8 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
                             sh.owner == OwnerId::Corp(cid.to_string())
                                 && sh.hp_milli > 0
                                 && sh.fleet_id.is_none()
-                                && sh.specs.hull_class == hull_class
-                                && crate::v2::buyers::reachable(w, cid, sh, &buyer_polity, &cap_sys)
+                                && sh.specs.hull_class == *hull_class
+                                && crate::v2::buyers::reachable(w, cid, sh, buyer_polity, &cap_sys)
                         })
                     })
                     .cloned()
@@ -357,7 +375,7 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
             let Some(ship_id) = ready_ship_id else {
                 break;
             };
-            crate::v2::contracts::complete_lot_delivery(w, &ctr_id, &lot_id, ship_id.clone())?;
+            crate::v2::contracts::complete_lot_delivery(w, ctr_id, lot_id, ship_id.clone())?;
             w.ledger.offers.remove(&ship_id);
             let ship_name = w
                 .assets
@@ -365,7 +383,7 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
                 .get(&ship_id)
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| ship_id.clone());
-            if let Some(pol) = w.polities.get_mut(&buyer_polity) {
+            if let Some(pol) = w.polities.get_mut(buyer_polity) {
                 if let Some(s) = w.assets.ships.get_mut(&ship_id) {
                     s.location = LocationId::System(pol.capital_system_id.clone());
                 }
@@ -382,13 +400,62 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
         }
     }
 
+    // Fast pre-check: only run multi-planet JIT quotes for queued contract orders whose YardScale has >=1 free berth!
+    let mut free_berths_by_scale: BTreeMap<YardScale, u32> = BTreeMap::new();
+    {
+        let c = &w.corps[cid];
+        if c.receivership_active {
+            return Ok(());
+        }
+        for sc in YardScale::ALL {
+            let berths = c.assembly_yards.get(&sc).map(|y| y.berths).unwrap_or(0);
+            let busy = c
+                .shipyard_jobs
+                .iter()
+                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(sc) == sc)
+                .count() as u32;
+            free_berths_by_scale.insert(sc, berths.saturating_sub(busy));
+        }
+    }
+    let any_open_contract_scale = w.contracts.procurements.values().any(|p| {
+        p.seller_is_player_corp
+            && p.seller_id == cid
+            && p.status == ProcurementStatus::Active
+            && p.deadline_day >= w.clock.day
+            && free_berths_by_scale
+                .get(&p.hull_class.yard_scale())
+                .copied()
+                .unwrap_or(0)
+                > 0
+            && p.lots.iter().any(|l| {
+                l.status == DeliveryLotStatus::Queued
+                    && l.build_job_id.is_none()
+                    && l.delivered_ship_id.is_none()
+                    && l.advance_released
+            })
+    });
+    if !any_open_contract_scale {
+        return Ok(());
+    }
+
     let buyer = AccountId::Corp(cid.into());
+    let mut any_keel_laid = false;
     for order in backlog(w, &w.corps[cid]) {
+        let scale = order.quote.yard_scale;
+        if free_berths_by_scale.get(&scale).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut first_quote = (!any_keel_laid).then_some(order.quote);
         for lot in &order.lots {
-            // Requote after each keel, since each consumes real stock, cash
-            // and a berth. Payroll + fixed opex reserve is never offered to the supplier.
-            let quote =
-                quote_ship_build_jit(w, cid, &order.blueprint, Some(&order.id), None, DOMESTIC);
+            if free_berths_by_scale.get(&scale).copied().unwrap_or(0) == 0 {
+                break;
+            }
+            // Reuse `order.quote` only before any keel has been laid in this `stage` pass;
+            // once any keel starts, requote so stock, workshop backlog, and berths match `quote_hash`.
+            let quote = match first_quote.take() {
+                Some(q) => q,
+                None => quote_ship_build_jit(w, cid, &order.blueprint, Some(&order.id), None, DOMESTIC),
+            };
             let limit = committed_cash(w, &w.corps[cid]);
             if !(quote.valid || quote.can_stage) || quote.grand_total_cash_due > limit {
                 break;
@@ -407,6 +474,11 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
                 Some(limit),
                 Some(&quote.quote_hash),
             )?;
+            any_keel_laid = true;
+            if let Some(fb) = free_berths_by_scale.get_mut(&scale) {
+                *fb = fb.saturating_sub(1);
+            }
+            first_quote = None;
             let paid = before - w.ledger.balance(&buyer);
             if paid > Milli::ZERO {
                 let counter = w.ledger.yard_batches.entry(cid.into()).or_default();

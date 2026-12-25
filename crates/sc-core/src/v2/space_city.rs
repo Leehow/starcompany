@@ -1712,55 +1712,9 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
 
     let mut notes = Vec::new();
     let mut planet_daily_berth_used: BTreeMap<PlanetId, Milli> = BTreeMap::new();
-    // --- [p3-blindbox-century] Precompute planet daily starport berth caps & track exhausted ports once per day ---
-    let mut planet_berth_caps: BTreeMap<PlanetId, i64> = BTreeMap::new();
-    let mut planet_exhausted_today: std::collections::BTreeSet<PlanetId> =
-        std::collections::BTreeSet::new();
-    for (pid, pl) in &world.galaxy.planets {
-        if pl.stage == ColonizationStage::Operational {
-            let cap_raw = compute_planet_starport_daily_throughput_cap(pl).raw();
-            planet_berth_caps.insert(pid.clone(), cap_raw);
-            let persons = planet_resident_persons(world, pid);
-            let food_fl = compute_planet_30d_subsistence_floor(persons, "food").raw();
-            let cg_fl = compute_planet_30d_subsistence_floor(persons, "consumer_goods").raw();
-            let mut any_surplus = false;
-            for (sec, res, fl) in [
-                (FirmSector::AgriFood, "food", food_fl),
-                (FirmSector::EnergyGrid, "energy", 0),
-                (FirmSector::LightConsumer, "consumer_goods", cg_fl),
-                (FirmSector::HeavyAlloy, "alloys", 0),
-                (FirmSector::Mining, "minerals", 0),
-                (FirmSector::HiTech, "superconductors", 0),
-                (FirmSector::HiTech, "composites", 0),
-                (FirmSector::RareGas, "rare_gas", 0),
-            ] {
-                if let Some(firm) = pl.dev.firms.get(&sec) {
-                    let inv = firm.output_inventory.get(res).map_or(0, |m| m.raw());
-                    if inv > fl {
-                        any_surplus = true;
-                        break;
-                    }
-                } else if let Some(ref pol) = pl.owner_polity {
-                    let st = world
-                        .assets
-                        .stock(
-                            &OwnerId::Market(pol.clone()),
-                            &LocationId::System(pl.system_id.clone()),
-                            &ItemKey::resource(res),
-                            None,
-                        )
-                        .raw();
-                    if st > fl {
-                        any_surplus = true;
-                        break;
-                    }
-                }
-            }
-            if !any_surplus || cap_raw <= 0 {
-                planet_exhausted_today.insert(pid.clone());
-            }
-        }
-    }
+    // --- [p3-blindbox-century] Lazily precompute planet daily starport berth caps & exhausted ports only when >=1 ship makes a port call ---
+    let mut lazy_port_state: Option<(BTreeMap<PlanetId, i64>, std::collections::BTreeSet<PlanetId>)> =
+        None;
     let ship_ids: Vec<ShipId> = world
         .assets
         .ships
@@ -1793,17 +1747,11 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                     .ship_cohorts
                     .get(&sid)
                     .is_some_and(|v| !v.is_empty());
-                let is_ai_polity_or_market = match &sh.owner {
-                    OwnerId::Market(_) => true,
-                    OwnerId::Polity(pid) => world
-                        .polities
-                        .get(pid)
-                        .is_some_and(|p| matches!(p.controller, crate::v2::types::ControllerKind::Ai { .. })),
-                    _ => false,
-                };
+                let is_polity_or_market =
+                    matches!(&sh.owner, OwnerId::Market(_) | OwnerId::Polity(_));
                 if sh.crew_assigned == 0 && !has_cohorts {
                     (true, false)
-                } else if is_ai_polity_or_market
+                } else if is_polity_or_market
                     && matches!(sh.location, LocationId::System(_) | LocationId::Depot(_))
                     && sh.hp_milli >= sh.specs.max_hp_milli
                     && sh.fuel_ratio_bp >= 8_500
@@ -1870,6 +1818,59 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         // A. Port-Visit Resupply (`PortCall`) & Promenade Visitor Revenue
         // ---------------------------------------------------------------------
         if let Some(ref sys_id) = port_sys {
+            let (planet_berth_caps, planet_exhausted_today) =
+                lazy_port_state.get_or_insert_with(|| {
+                    let mut caps: BTreeMap<PlanetId, i64> = BTreeMap::new();
+                    let mut exh: std::collections::BTreeSet<PlanetId> =
+                        std::collections::BTreeSet::new();
+                    for (pid, pl) in &world.galaxy.planets {
+                        if pl.stage == ColonizationStage::Operational {
+                            let cap_raw = compute_planet_starport_daily_throughput_cap(pl).raw();
+                            caps.insert(pid.clone(), cap_raw);
+                            let persons = planet_resident_persons(world, pid);
+                            let food_fl = compute_planet_30d_subsistence_floor(persons, "food").raw();
+                            let cg_fl =
+                                compute_planet_30d_subsistence_floor(persons, "consumer_goods").raw();
+                            let mut any_surplus = false;
+                            for (sec, res, fl) in [
+                                (FirmSector::AgriFood, "food", food_fl),
+                                (FirmSector::EnergyGrid, "energy", 0),
+                                (FirmSector::LightConsumer, "consumer_goods", cg_fl),
+                                (FirmSector::HeavyAlloy, "alloys", 0),
+                                (FirmSector::Mining, "minerals", 0),
+                                (FirmSector::HiTech, "superconductors", 0),
+                                (FirmSector::HiTech, "composites", 0),
+                                (FirmSector::RareGas, "rare_gas", 0),
+                            ] {
+                                if let Some(firm) = pl.dev.firms.get(&sec) {
+                                    let inv = firm.output_inventory.get(res).map_or(0, |m| m.raw());
+                                    if inv > fl {
+                                        any_surplus = true;
+                                        break;
+                                    }
+                                } else if let Some(ref pol) = pl.owner_polity {
+                                    let st = world
+                                        .assets
+                                        .stock(
+                                            &OwnerId::Market(pol.clone()),
+                                            &LocationId::System(pl.system_id.clone()),
+                                            &ItemKey::resource(res),
+                                            None,
+                                        )
+                                        .raw();
+                                    if st > fl {
+                                        any_surplus = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !any_surplus || cap_raw <= 0 {
+                                exh.insert(pid.clone());
+                            }
+                        }
+                    }
+                    (caps, exh)
+                });
             // Candidate operational habitable planets in this system, ordered by largest starport berth cap DESC
             let mut open_planets: Vec<(PlanetId, i64)> = world
                 .galaxy

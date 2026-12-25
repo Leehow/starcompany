@@ -1342,6 +1342,17 @@ pub fn refresh_polity_pacts_checklist(world: &mut WorldV2, polity_id: &str) {
             let p = &world.governance.regime_book.underground_pacts[&pid];
             (p.member_planets.clone(), p.member_houses.clone())
         };
+        if planets.len() < 2 {
+            if let Some(p) = world
+                .governance
+                .regime_book
+                .underground_pacts
+                .get_mut(&pid)
+            {
+                p.stage = UndergroundPactStage::Dismantled;
+            }
+            continue;
+        }
         let status = evaluate_closed_loop_status(world, polity_id, &planets, &houses);
         if let Some(p) = world.governance.regime_book.underground_pacts.get_mut(&pid) {
             p.stage = if status.is_complete() {
@@ -1429,7 +1440,9 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         })
         .map(|(id, _)| id.clone());
 
-    if dissatisfied_planets.is_empty() {
+    // An UndergroundPact ("地下同盟") is strictly a multi-province / multi-fief coalition
+    // requiring at least 2 dissatisfied non-capital operational provinces/fiefs!
+    if dissatisfied_planets.len() < 2 {
         if let Some(eid) = existing_id {
             if let Some(p) = world.governance.regime_book.underground_pacts.get_mut(&eid) {
                 p.stage = UndergroundPactStage::Dismantled;
@@ -1483,7 +1496,7 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
                     .get(pl_id)
                     .copied()
                     .unwrap_or(0) as i64;
-                let w = pop + g;
+                let w = (pop * 3) / 2 + g + 1_200;
                 gov_total_weight += w;
                 if best_gov.as_ref().is_none_or(|(bw, _)| w > *bw) {
                     best_gov = Some((w, pl_id.clone()));
@@ -1732,6 +1745,17 @@ pub fn trigger_ready_underground_pacts(
                 p.leader_kind.clone(),
             )
         };
+        if planets.len() < 2 {
+            if let Some(p) = world
+                .governance
+                .regime_book
+                .underground_pacts
+                .get_mut(&pact_id)
+            {
+                p.stage = UndergroundPactStage::Dismantled;
+            }
+            continue;
+        }
         let status = evaluate_closed_loop_status(world, polity_id, &planets, &houses);
         if !status.is_complete() {
             if let Some(p) = world
@@ -4108,16 +4132,16 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
                                     .regional_shipyards
                                     .yard_by_planet
                                     .contains_key(&pl_id);
-                        p.population >= 850 && has_ind
+                        p.population >= 700 && has_ind
                     });
                 if is_industrial_burgher_prov {
                     if at_external_war {
-                        delta += 140;
+                        delta += 165;
                         if reason.is_empty() {
                             reason = "工业行省要求设立联省议会监督战时拨款";
                         }
-                    } else if local_retention_bp < 4_500 {
-                        delta += 75;
+                    } else if local_retention_bp < 4_800 {
+                        delta += 115;
                         if reason.is_empty() {
                             reason = "新兴工商行省立宪参政诉求";
                         }
@@ -4161,10 +4185,53 @@ fn mobilize_dissatisfied_governor_defense(
     world: &mut WorldV2,
     polity_id: &str,
 ) -> Result<(), CoreError> {
-    let cap_sys = match world.polities.get(polity_id) {
-        Some(p) => p.capital_system_id.clone(),
+    let (cap_sys, cap_planet) = match world.polities.get(polity_id) {
+        Some(p) => (p.capital_system_id.clone(), p.capital_planet_id.clone()),
         None => return Ok(()),
     };
+    let potential_coalition_members = world
+        .governance
+        .planets
+        .iter()
+        .filter(|(pl_id, rec)| {
+            if *pl_id == &cap_planet {
+                return false;
+            }
+            let is_op = world.galaxy.planets.get(*pl_id).is_some_and(|pl| {
+                pl.owner_polity.as_deref() == Some(polity_id)
+                    && pl.stage == ColonizationStage::Operational
+            });
+            if !is_op {
+                return false;
+            }
+            match &rec.governance {
+                PlanetGovernance::FeudalFief { house_id, .. } => {
+                    world
+                        .governance
+                        .regime_book
+                        .house_grievance_bp
+                        .get(house_id)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 3_500
+                }
+                PlanetGovernance::AppointedGov { .. } => {
+                    world
+                        .governance
+                        .regime_book
+                        .planet_grievance_bp
+                        .get(*pl_id)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 3_500
+                }
+                _ => false,
+            }
+        })
+        .count();
+    if potential_coalition_members < 2 {
+        return Ok(());
+    }
 
     let candidate_planets: Vec<(PlanetId, String, String)> = world
         .governance
@@ -5037,9 +5104,13 @@ mod tests {
     fn audit_planet_early_detection_exposes_pact_to_lord_with_zero_corp_leak() {
         let (mut world, pid, planets) = setup_multi_province_world();
         let p_gov = planets[1].clone();
-        let cand_id = world.governance.candidates[0].id.clone();
-        appoint_governor(&mut world, &pid, &p_gov, &cand_id, None).unwrap();
+        let p_gov_2 = planets[2].clone();
+        let c0 = world.governance.candidates[0].id.clone();
+        let c1 = world.governance.candidates[1].id.clone();
+        appoint_governor(&mut world, &pid, &p_gov, &c0, None).unwrap();
+        appoint_governor(&mut world, &pid, &p_gov_2, &c1, None).unwrap();
         bump_planet_grievance(&mut world, &p_gov, 6_200, "留存压榨");
+        bump_planet_grievance(&mut world, &p_gov_2, 5_800, "边疆重税压迫");
         update_underground_pacts_for_polity(&mut world, &pid);
 
         let lord_seat = Seat::Lord {
@@ -5208,6 +5279,7 @@ mod tests {
     fn noble_usurpation_crowns_new_dynasty_keeping_feudal_empire_and_no_game_over() {
         let (mut world, pid, planets) = setup_multi_province_world();
         let p_inner = planets[0].clone();
+        let p_ally = planets[1].clone();
         world
             .governance
             .planets
@@ -5221,7 +5293,16 @@ mod tests {
             &p_inner,
             "金狮大公氏族".to_string(),
             4_400,
-            Milli::from_int(600),
+            Milli::from_int(500),
+        )
+        .unwrap();
+        enfeoff_noble(
+            &mut world,
+            &pid,
+            &p_ally,
+            "银鹰伯爵氏族".to_string(),
+            4_200,
+            Milli::from_int(250),
         )
         .unwrap();
         {
@@ -5244,7 +5325,12 @@ mod tests {
             PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
             _ => unreachable!(),
         };
-        bump_house_grievance(&mut world, &house_id, 7_000, "皇室暴政削藩");
+        let ally_house_id = match &world.governance.planets[&p_ally].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            _ => unreachable!(),
+        };
+        bump_house_grievance(&mut world, &house_id, 7_800, "皇室暴政削藩");
+        bump_house_grievance(&mut world, &ally_house_id, 5_600, "边疆加派军赋");
 
         update_underground_pacts_for_polity(&mut world, &pid);
         let notes = trigger_ready_underground_pacts(&mut world, &pid).unwrap();
@@ -5577,6 +5663,7 @@ mod tests {
     fn civil_war_capital_capture_triggers_usurpation_reunification_without_game_over() {
         let (mut world, pid, planets) = setup_multi_province_world();
         let p_gov_inner = planets[0].clone();
+        let p_gov_ally = planets[1].clone();
         world
             .governance
             .planets
@@ -5585,7 +5672,9 @@ mod tests {
             .effective_hops = 1;
 
         let c0 = world.governance.candidates[0].id.clone();
+        let c1 = world.governance.candidates[1].id.clone();
         appoint_governor(&mut world, &pid, &p_gov_inner, &c0, None).unwrap();
+        appoint_governor(&mut world, &pid, &p_gov_ally, &c1, None).unwrap();
         world
             .ledger
             .transfer(
@@ -5606,6 +5695,7 @@ mod tests {
         }
 
         bump_planet_grievance(&mut world, &p_gov_inner, 7_000, "横征暴敛");
+        bump_planet_grievance(&mut world, &p_gov_ally, 5_800, "留存剥夺");
         // Let the dissatisfied industrial governor province mobilize 1 real paid provincial corvette
         // while the stronger 3-ship royal fleet stays at the capital (`cap_power > coalition_power`)!
         mobilize_dissatisfied_governor_defense(&mut world, &pid).unwrap();

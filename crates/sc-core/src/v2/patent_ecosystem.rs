@@ -260,10 +260,14 @@ impl TechFrontier {
                 }
             }
             Self::MagneticTorchPropulsion => {
-                if key.contains("helicon")
-                    || key.contains("mirror")
-                    || key.contains("ion")
-                {
+                let is_ion_lineage = key == "ion"
+                    || key.starts_with("ion")
+                    || key.contains("hallion")
+                    || (key.contains("ion")
+                        && !key.contains("fusion")
+                        && !key.contains("tion")
+                        && !key.contains("sion"));
+                if key.contains("helicon") || key.contains("mirror") || is_ion_lineage {
                     (
                         "helicon_mirror_drive",
                         "磁镜高比冲远航路线",
@@ -287,7 +291,8 @@ impl TechFrontier {
                 if key.contains("droplet")
                     || key.contains("microchannel")
                     || key.contains("heatsink")
-                    || key.contains("fin")
+                    || key.ends_with("fin")
+                    || key.contains("radiator")
                 {
                     (
                         "liquid_metal_droplet",
@@ -309,9 +314,14 @@ impl TechFrontier {
                 }
             }
             Self::FireControlSupercomputing => {
+                let is_ew_lineage = key.contains("ew")
+                    && !key.contains("crew")
+                    && !key.contains("new")
+                    && !key.contains("view")
+                    && !key.contains("skew");
                 if key.contains("neuromorphic")
                     || key.contains("radar")
-                    || key.contains("ew")
+                    || is_ew_lineage
                     || key.contains("manual")
                 {
                     (
@@ -4929,6 +4939,24 @@ mod tests {
             [&TechFrontier::MagneticTorchPropulsion];
         assert_eq!(fp_a.route_id, "helicon_mirror_drive");
         assert_eq!(fp_b.route_id, "z_pinch_torch");
+        for sub in ["fusion_torch", "plasma_pinch", "chemical_vector", "z_pinch_torch"] {
+            assert_eq!(
+                TechFrontier::MagneticTorchPropulsion
+                    .route_mapping_for_lineage(sub)
+                    .0,
+                "z_pinch_torch",
+                "subtype `{sub}` must map to z_pinch_torch"
+            );
+        }
+        for sub in ["ion_cruiser", "helicon_mirror_drive", "mirror_drive", "hall_ion"] {
+            assert_eq!(
+                TechFrontier::MagneticTorchPropulsion
+                    .route_mapping_for_lineage(sub)
+                    .0,
+                "helicon_mirror_drive",
+                "subtype `{sub}` must map to helicon_mirror_drive"
+            );
+        }
         assert!(
             fp_a.own_gen >= 3 && fp_b.own_gen >= 3,
             "Both distinct physical propulsion architectures must qualify for Gen.3+ via metric threshold: route_a=Gen.{}({}bp), route_b=Gen.{}({}bp)",

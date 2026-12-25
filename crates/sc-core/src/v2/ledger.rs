@@ -199,13 +199,72 @@ impl Ledger {
         Ok(())
     }
 
-    /// Execute a multi-posting atomic batch: validates all balances upfront before committing any leg.
+    /// Execute a multi-posting atomic batch: validates all balances upfront before committing any leg
+    /// using a lightweight touched-account overlay (zero full-ledger clone).
     pub fn commit_batch(&mut self, postings: Vec<Posting>) -> Result<(), CoreError> {
-        let mut scratch = self.clone();
-        for p in postings {
-            scratch.transfer(p.from, p.to, p.amount, p.reason, p.external_kind)?;
+        if postings.is_empty() {
+            return Ok(());
         }
-        *self = scratch;
+        let mut overlay: BTreeMap<AccountId, i64> = BTreeMap::new();
+        for p in &postings {
+            if p.amount.raw() == 0 {
+                continue;
+            }
+            if p.amount.raw() < 0 {
+                return Err(CoreError::InvalidAction("账本转账金额不能为负".into()));
+            }
+            if p.from == p.to {
+                continue;
+            }
+            let touches_external =
+                matches!(p.from, AccountId::External) || matches!(p.to, AccountId::External);
+            if touches_external && self.sealed_money.is_some() {
+                return Err(CoreError::InvalidAction(
+                    "开局结算完成，交易必须有内部付款方和收款方".into(),
+                ));
+            }
+            if touches_external && p.external_kind.is_none() {
+                return Err(CoreError::InvalidAction(
+                    "涉及 External 对冲户的交易必须声明白名单 ExternalTxKind".into(),
+                ));
+            }
+            if !touches_external && p.external_kind.is_some() {
+                return Err(CoreError::InvalidAction(
+                    "内部账户间转账不得标记 ExternalTxKind".into(),
+                ));
+            }
+            let from_have = overlay
+                .get(&p.from)
+                .copied()
+                .unwrap_or_else(|| self.balance(&p.from).raw());
+            if !matches!(p.from, AccountId::External) && from_have < p.amount.raw() {
+                return Err(CoreError::InvalidAction(format!(
+                    "账户余额不足: {:?} 仅有 {:.2}，需 {:.2}",
+                    p.from,
+                    Milli(from_have).to_f64(),
+                    p.amount.to_f64()
+                )));
+            }
+            let from_next = (from_have as i128)
+                .checked_sub(p.amount.raw() as i128)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| CoreError::InvalidAction("账本扣款溢出".into()))?;
+            overlay.insert(p.from.clone(), from_next);
+
+            let to_have = overlay
+                .get(&p.to)
+                .copied()
+                .unwrap_or_else(|| self.balance(&p.to).raw());
+            let to_next = (to_have as i128)
+                .checked_add(p.amount.raw() as i128)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
+            overlay.insert(p.to.clone(), to_next);
+        }
+
+        for p in postings {
+            self.transfer(p.from, p.to, p.amount, p.reason, p.external_kind)?;
+        }
         Ok(())
     }
 

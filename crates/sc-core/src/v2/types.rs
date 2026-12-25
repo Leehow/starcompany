@@ -2554,25 +2554,23 @@ pub fn base_hull_monthly_sla_milli(hull_class: HullClass, is_titan: bool) -> Mil
         return Milli::from_int(95);
     }
     match hull_class {
-        HullClass::Battleship => Milli::from_int(36),
-        HullClass::Cruiser => Milli::from_int(16),
-        HullClass::Destroyer => Milli::from_int(8),
-        HullClass::Corvette => Milli::from_int(4),
-        HullClass::Colony => Milli::from_int(6),
-        HullClass::Freighter | HullClass::Mining | HullClass::Survey => Milli::from_int(3),
+        HullClass::Battleship => Milli::from_int(38),
+        HullClass::Cruiser => Milli::from_int(18),
+        HullClass::Destroyer => Milli::from_int(10),
+        HullClass::Corvette => Milli::from_int(6),
+        HullClass::Colony => Milli::from_int(7),
+        HullClass::Freighter | HullClass::Mining | HullClass::Survey => Milli::from_int(4),
     }
 }
 
 #[inline]
 pub fn base_part_unit_monthly_upkeep_milli(category: ComponentCategory) -> i64 {
     match category {
-        ComponentCategory::Thruster | ComponentCategory::Reactor | ComponentCategory::Weapon => {
-            1_800
-        }
+        ComponentCategory::Thruster | ComponentCategory::Reactor | ComponentCategory::Weapon => 750,
         ComponentCategory::HullShell
         | ComponentCategory::Control
         | ComponentCategory::Radiator
-        | ComponentCategory::Cabin => 1_100,
+        | ComponentCategory::Cabin => 450,
     }
 }
 
@@ -4913,7 +4911,7 @@ impl SeatCommand {
               r#"{"type":"configure_shipboard_workshop","ship_id":"shp_1","target_component_kind":"propulsion_kit","enabled":true}"#),
 
             // --- [phase2-patent-ecosystem] Specialized Multi-Frontier R&D, PatentExchange & 3-Tier Supply Flywheel ---
-            c("set_active_rd_frontiers", "corp", "science", "配置专精前沿科研战线与单线基础月预算（主攻 1-2 项享 1x 黄金效率；超 2 项触发 [1+max(0,N-2)^2] 平方递增组织成本）",
+            c("set_active_rd_frontiers", "corp", "science", "配置六大核心工程领域统一研发预算（0 额外管理罚款；按组织专注度份额与实证样本飞轮决定稳态工程天花板，跨过客观物理 FoM 标尺自动定代）",
               vec![
                   f("frontiers", "array<enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)>", true, "当前激活的前沿科研战线列表 (建议专精 1-2 项)"),
                   f("monthly_budget_per_frontier", "number", true, "每条战线基础月度科研预算 (信用币，实付本国居民科研薪资)"),

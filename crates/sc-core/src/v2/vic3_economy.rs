@@ -2514,9 +2514,11 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .map(|bp| bp.specs.estimated_cost)
             .min()
             .unwrap_or(Milli::ZERO);
+        let rd_reserve = (Milli(sci_budget.raw().saturating_mul(4))
+            + Milli(frontier_rd_monthly.raw().saturating_mul(4)))
+        .max(Milli::from_int(420));
         let c_safe = Milli(active_fixed.raw().saturating_mul(6))
-            + Milli(sci_budget.raw().saturating_mul(4))
-            + Milli(frontier_rd_monthly.raw().saturating_mul(3))
+            + rd_reserve
             + min_keel_bom
             + queued_prepaid_bom;
         let cash_after_tax = world.ledger.balance(&corp_acc);

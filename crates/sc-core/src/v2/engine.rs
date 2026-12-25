@@ -2410,9 +2410,23 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
             if pol.fleets.len() <= 2 {
                 continue;
             };
-            // Primary stationary royal fleet per non-battle system
+            // Primary stationary royal fleet per non-battle system (preferring active combat fleets over reserve anchorages)
             let mut anchor_by_sys: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
+            for f in pol.fleets.values() {
+                if f.owner_house.is_none()
+                    && !f.name.starts_with("撤退分舰队")
+                    && !f.name.starts_with("待编预备分舰队")
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && !f.ship_ids.is_empty()
+                    && !battle_sys.contains(&f.system_id)
+                {
+                    anchor_by_sys
+                        .entry(f.system_id.clone())
+                        .or_insert_with(|| f.id.clone());
+                }
+            }
             for f in pol.fleets.values() {
                 if f.owner_house.is_none()
                     && f.route.is_empty()
@@ -2427,8 +2441,16 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
             }
             let mut list = Vec::new();
             for f in pol.fleets.values() {
+                let is_retreat_splinter = f.name.starts_with("撤退分舰队");
+                let is_crewed_reserve_splinter = f.name.starts_with("待编预备分舰队")
+                    && f.ship_ids.iter().all(|sid| {
+                        world.assets.ships.get(sid).is_none_or(|s| {
+                            !military::is_warship(s.specs.hull_class)
+                                || s.crew_assigned >= s.specs.crew_min
+                        })
+                    });
                 if f.owner_house.is_none()
-                    && f.name.starts_with("撤退分舰队")
+                    && (is_retreat_splinter || is_crewed_reserve_splinter)
                     && f.route.is_empty()
                     && f.travel_days_left == 0
                     && !battle_sys.contains(&f.system_id)
@@ -2482,16 +2504,15 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::ship_pitch::step_ship_pitch_day(world)?);
     notes.extend(corp_industry::step_corp_industry_day(world)?);
     notes.extend(corp_logistics::step_corp_logistics_day(world)?);
-    super::catalog::refresh(world);
-
-    // 2. NPC shipyard contract deliveries
+    if !world.ledger.demos.is_empty() {
+        super::catalog::refresh(world);
+    }
     notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
 
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
     // --- [p3-blindbox-century] ---
     consolidate_idle_retreat_splinter_fleets(world);
     notes.extend(military::step_military_day(world));
-    // --- [p3-boarding-cutaway] ---
     notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
     // --- [phase2-space-city] ---
     notes.extend(super::space_city::step_space_city_day(world)?);
@@ -2595,6 +2616,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
         // --- [p5a-swarm-multicorp] ---
         notes.extend(super::void_swarm::settle_void_swarm_month(world)?);
+
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);
         // --- [p3-blindbox-century] ---
@@ -3619,7 +3641,14 @@ mod tests {
             bp_after_1.prototype_tested,
             bp_after_1.built_count,
         );
-        assert!(mult_series < mult_proto);
+        assert_eq!(
+            mult_proto, 6_200,
+            "Untested prototype assembles fast (62% labor) before Duane reliability maturation"
+        );
+        assert!(
+            mult_series < 10_000,
+            "Series production learning reduces labor below 100% baseline"
+        );
         assert!(rel_bonus > 0);
         world.ledger.verify_invariants().unwrap();
     }

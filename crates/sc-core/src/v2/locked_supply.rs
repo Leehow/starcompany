@@ -1177,6 +1177,7 @@ pub(in crate::v2) fn deliver_priority_queue(
         }
     }
 
+    let mut route_cache: BTreeMap<(String, String, String), RouteState> = BTreeMap::new();
     for ((_, res), mut po_ids) in groups {
         po_ids.sort_by(|a, b| {
             let pa = &w.ledger.material_orders[a];
@@ -1197,7 +1198,7 @@ pub(in crate::v2) fn deliver_priority_queue(
         });
 
         for po_id in po_ids {
-            let (cid, job_id, supplier, pending, is_replacement, unit_price) = {
+            let (cid, job_id, supplier, supplier_key, pending, is_replacement, unit_price) = {
                 let Some(po) = w.ledger.material_orders.get(&po_id) else {
                     continue;
                 };
@@ -1208,13 +1209,23 @@ pub(in crate::v2) fn deliver_priority_queue(
                     po.corp_id.clone(),
                     po.job_id.clone(),
                     po.supplier.clone(),
+                    po.supplier_key.clone(),
                     po.pending_qty,
                     po.is_replacement,
                     po.unit_price,
                 )
             };
             let hq_sys = w.corps[&cid].hq_system_id.clone();
-            let (st, _) = supplier_route_state(w, polity_id, &hq_sys, &supplier, &res);
+            let cache_k = (hq_sys.clone(), supplier_key, res.clone());
+            let st = match route_cache.get(&cache_k).copied() {
+                Some(cached) => cached,
+                None => {
+                    let (computed, _) =
+                        supplier_route_state(w, polity_id, &hq_sys, &supplier, &res);
+                    route_cache.insert(cache_k, computed);
+                    computed
+                }
+            };
             match st {
                 RouteState::TemporarilyBlocked => {
                     // Retain exact queue rank; do NOT block subsequent deliverable orders!
@@ -1599,6 +1610,8 @@ pub(in crate::v2) fn evaluate_po_cancellations(
     let live_jobs: BTreeSet<String> = corp.shipyard_jobs.iter().map(|j| j.id.clone()).collect();
     let now_day = w.clock.day;
 
+    let mut cancel_route_cache: BTreeMap<(String, String), (RouteState, Option<&'static str>)> =
+        BTreeMap::new();
     let candidates: Vec<(String, Option<String>)> = w
         .ledger
         .material_orders
@@ -1610,8 +1623,21 @@ pub(in crate::v2) fn evaluate_po_cancellations(
                 && live_jobs.contains(&po.job_id)
         })
         .map(|po| {
-            let (st, sev_reason) =
-                supplier_route_state(w, &host_polity, &hq_sys, &po.supplier, &po.resource_id);
+            let ck = (po.supplier_key.clone(), po.resource_id.clone());
+            let (st, sev_reason) = match cancel_route_cache.get(&ck).copied() {
+                Some(cached) => cached,
+                None => {
+                    let computed = supplier_route_state(
+                        w,
+                        &host_polity,
+                        &hq_sys,
+                        &po.supplier,
+                        &po.resource_id,
+                    );
+                    cancel_route_cache.insert(ck, computed);
+                    computed
+                }
+            };
             let reason = if matches!(st, RouteState::PermanentlySevered) {
                 Some(sev_reason.unwrap_or("供应商停产或航路永久中断").to_string())
             } else if now_day >= po.staging_deadline_day {
@@ -1730,6 +1756,7 @@ pub fn compute_replacement_qty(w: &WorldV2, job: &ShipyardJobV2, res: &str) -> M
     (remaining_need - locked_unused - in_transit - valid_pending).max(Milli::ZERO)
 }
 
+#[allow(dead_code)]
 fn is_supplier_recovered(
     w: &WorldV2,
     host_polity: &str,
@@ -1823,6 +1850,7 @@ fn discover_replacement_candidates(
     let mut cands = Vec::new();
 
     // 1. Domestic candidates (allowed unless InternationalOnly)
+    let mut sys_route_cache: BTreeMap<String, RouteState> = BTreeMap::new();
     if job.procurement_channel != JitProcurementChannel::InternationalOnly {
         if let Some(sector) = corporate_market::sector_for_commodity(res) {
             let dom_p = market::domestic_price(w, host_polity, res).max(Milli(1));
@@ -1835,27 +1863,40 @@ fn discover_replacement_candidates(
                 let Some(f) = pl.dev.firms.get(&sector) else {
                     continue;
                 };
-                let supplier = MaterialSupplierKind::DomesticFirm {
-                    planet_id: pl.id.clone(),
-                    firm_id: f.id.clone(),
-                };
-                let key = supplier.key();
-                if failed_keys.contains(key.as_str())
-                    && !is_supplier_recovered(w, host_polity, hq_sys, &supplier, res)
-                {
-                    skipped_failed = true;
-                    continue;
-                }
                 if f.suspended {
                     continue;
                 }
                 let have = f.output_inventory.get(res).copied().unwrap_or_default();
                 if have <= Milli::ZERO {
+                    if !failed_keys.is_empty() {
+                        let key = (MaterialSupplierKind::DomesticFirm {
+                            planet_id: pl.id.clone(),
+                            firm_id: f.id.clone(),
+                        })
+                        .key();
+                        if failed_keys.contains(key.as_str()) {
+                            skipped_failed = true;
+                        }
+                    }
                     continue;
                 }
-                let RouteState::Open { hops } =
-                    route_state(w, host_polity, &pl.system_id, hq_sys)
-                else {
+                let supplier = MaterialSupplierKind::DomesticFirm {
+                    planet_id: pl.id.clone(),
+                    firm_id: f.id.clone(),
+                };
+                let key = supplier.key();
+                let st = match sys_route_cache.get(&pl.system_id).copied() {
+                    Some(cached) => cached,
+                    None => {
+                        let computed = route_state(w, host_polity, &pl.system_id, hq_sys);
+                        sys_route_cache.insert(pl.system_id.clone(), computed);
+                        computed
+                    }
+                };
+                let RouteState::Open { hops } = st else {
+                    if failed_keys.contains(key.as_str()) {
+                        skipped_failed = true;
+                    }
                     continue;
                 };
                 let avail = if hops > 0 {
@@ -1901,66 +1942,73 @@ fn discover_replacement_candidates(
         }
         // Domestic capital market stock
         if let Some(cap_sys) = w.polities.get(host_polity).map(|p| p.capital_system_id.clone()) {
+            let have = w.assets.stock(
+                &OwnerId::Market(host_polity.clone()),
+                &LocationId::System(cap_sys.clone()),
+                &ItemKey::resource(res),
+                None,
+            );
             let supplier = MaterialSupplierKind::DomesticMarket {
                 polity_id: host_polity.clone(),
             };
             let key = supplier.key();
-            let skip = failed_keys.contains(key.as_str())
-                && !is_supplier_recovered(w, host_polity, hq_sys, &supplier, res);
-            if skip {
-                skipped_failed = true;
+            if have <= Milli::ZERO {
+                if failed_keys.contains(key.as_str()) {
+                    skipped_failed = true;
+                }
             } else {
-                let have = w.assets.stock(
-                    &OwnerId::Market(host_polity.clone()),
-                    &LocationId::System(cap_sys.clone()),
-                    &ItemKey::resource(res),
-                    None,
-                );
-                if have > Milli::ZERO {
-                    if let RouteState::Open { hops } =
-                        route_state(w, host_polity, &cap_sys, hq_sys)
-                    {
-                        let avail = if hops > 0 {
-                            if freight_free <= Milli::ZERO {
-                                freight_limited = true;
-                                Milli::ZERO
-                            } else {
-                                have.min(freight_free)
-                            }
-                        } else {
-                            have
-                        };
-                        if avail > Milli::ZERO {
-                            let goods_unit = market::domestic_price(w, host_polity, res).max(Milli(1));
-                            let freight_unit = if hops > 0 {
-                                market::route_cost(w, host_polity, hops)
-                            } else {
-                                Milli::ZERO
-                            };
-                            let transit_days = u64::from(hops) * 8;
-                            let eta_day = now_day + transit_days;
-                            cands.push(ReplacementCandidate {
-                                supplier,
-                                supplier_key: key,
-                                origin_sys: cap_sys,
-                                hops,
-                                transit_days,
-                                eta_day,
-                                on_time: eta_day <= staging_deadline_day,
-                                available_qty: avail,
-                                goods_unit,
-                                freight_unit,
-                                tariff_unit: Milli::ZERO,
-                                landed_unit: (goods_unit + freight_unit).max(Milli(1)),
-                            });
-                        }
+                let st = match sys_route_cache.get(&cap_sys).copied() {
+                    Some(cached) => cached,
+                    None => {
+                        let computed = route_state(w, host_polity, &cap_sys, hq_sys);
+                        sys_route_cache.insert(cap_sys.clone(), computed);
+                        computed
                     }
+                };
+                if let RouteState::Open { hops } = st {
+                    let avail = if hops > 0 {
+                        if freight_free <= Milli::ZERO {
+                            freight_limited = true;
+                            Milli::ZERO
+                        } else {
+                            have.min(freight_free)
+                        }
+                    } else {
+                        have
+                    };
+                    if avail > Milli::ZERO {
+                        let goods_unit = market::domestic_price(w, host_polity, res).max(Milli(1));
+                        let freight_unit = if hops > 0 {
+                            market::route_cost(w, host_polity, hops)
+                        } else {
+                            Milli::ZERO
+                        };
+                        let transit_days = u64::from(hops) * 8;
+                        let eta_day = now_day + transit_days;
+                        cands.push(ReplacementCandidate {
+                            supplier,
+                            supplier_key: key,
+                            origin_sys: cap_sys,
+                            hops,
+                            transit_days,
+                            eta_day,
+                            on_time: eta_day <= staging_deadline_day,
+                            available_qty: avail,
+                            goods_unit,
+                            freight_unit,
+                            tariff_unit: Milli::ZERO,
+                            landed_unit: (goods_unit + freight_unit).max(Milli(1)),
+                        });
+                    }
+                } else if failed_keys.contains(key.as_str()) {
+                    skipped_failed = true;
                 }
             }
         }
     }
 
-    // 2. Cross-border candidates (allowed unless DomesticOnly or import_embargo)
+    // 2. Cross-border candidates (allowed unless DomesticOnly or import_embargo).
+    // Check partner exportable market stock FIRST (`O(log N)`) before running any galaxy BFS!
     let embargoed = w
         .polities
         .get(host_polity)
@@ -1977,44 +2025,78 @@ fn discover_replacement_candidates(
             SmugglingLevel::Discreet => 6_000,
             SmugglingLevel::Aggressive => 2_500,
         };
-        for partner in market::open_market_partners(w, host_polity) {
+        let pact_partners: Vec<String> = w
+            .polities
+            .get(host_polity)
+            .map(|pol| {
+                pol.diplomacy
+                    .iter()
+                    .filter_map(|(other, d)| {
+                        (matches!(d, DiplomaticState::TradePact)
+                            && w.polities.get(other).is_some_and(|p| !p.defeated))
+                        .then(|| other.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut cached_cap_to_hq: Option<RouteState> = None;
+        for partner in pact_partners {
+            let Some(p_cap) = w.polities.get(&partner).map(|p| p.capital_system_id.clone()) else {
+                continue;
+            };
             let supplier = MaterialSupplierKind::ForeignPartner {
                 polity_id: partner.clone(),
             };
             let key = supplier.key();
-            if failed_keys.contains(key.as_str())
-                && !is_supplier_recovered(w, host_polity, hq_sys, &supplier, res)
-            {
-                skipped_failed = true;
-                continue;
-            }
-            let Some(p_cap) = w.polities.get(&partner).map(|p| p.capital_system_id.clone()) else {
-                continue;
-            };
-            let Some(h1) = market::trade_hops(w, host_polity, &partner) else {
-                continue;
-            };
-            let RouteState::Open { hops: h2 } = route_state(w, host_polity, &host_cap, hq_sys) else {
-                continue;
-            };
-            let total_hops = h1 + h2;
             let raw_stock = w.assets.stock(
                 &OwnerId::Market(partner.clone()),
                 &LocationId::System(p_cap.clone()),
                 &ItemKey::resource(res),
                 None,
             );
-            let exportable = raw_stock.min(mobilization::exportable(w, &partner, res));
-            if exportable <= Milli::ZERO {
+            if raw_stock <= Milli::ZERO {
+                if failed_keys.contains(key.as_str()) {
+                    skipped_failed = true;
+                }
                 continue;
             }
+            let exportable = raw_stock.min(mobilization::exportable(w, &partner, res));
+            if exportable <= Milli::ZERO {
+                if failed_keys.contains(key.as_str()) {
+                    skipped_failed = true;
+                }
+                continue;
+            }
+            let Some(h1) = market::trade_hops(w, host_polity, &partner) else {
+                if failed_keys.contains(key.as_str()) {
+                    skipped_failed = true;
+                }
+                continue;
+            };
+            let cap_hq_st = *cached_cap_to_hq
+                .get_or_insert_with(|| route_state(w, host_polity, &host_cap, hq_sys));
+            let RouteState::Open { hops: h2 } = cap_hq_st else {
+                if failed_keys.contains(key.as_str()) {
+                    skipped_failed = true;
+                }
+                continue;
+            };
+            let total_hops = h1 + h2;
             if freight_free <= Milli::ZERO {
                 freight_limited = true;
                 continue;
             }
             let avail = exportable.min(freight_free);
-            let (base_landed, raw_tariff_unit, ship_intl_unit) =
-                market::partner_import_quote(w, host_polity, &partner, res);
+            let p_partner = market::domestic_price(w, &partner, res);
+            let import_bp = w
+                .polities
+                .get(host_polity)
+                .and_then(|p| p.fiscal.tariffs.get(res))
+                .map(|t| t.import_bp)
+                .unwrap_or(w.rules_cfg.tariff_import_bp[1]);
+            let raw_tariff_unit = p_partner.mul_bp(import_bp as i64);
+            let ship_intl_unit = market::route_cost(w, host_polity, h1.max(1));
+            let base_landed = (p_partner + raw_tariff_unit + ship_intl_unit).max(Milli(100));
             let goods_unit = (base_landed - ship_intl_unit - raw_tariff_unit).max(Milli(1));
             let local_hop_ship = if h2 > 0 {
                 market::route_cost(w, host_polity, h2)
@@ -2106,6 +2188,16 @@ pub(in crate::v2) fn auto_replace_missing_materials(
         })
         .unwrap_or_default();
 
+    if job_ids.is_empty() {
+        return Ok(());
+    }
+    let corp_host_polity = w.corps[cid].host_polity_id.clone();
+    let corp_hq_sys = w.corps[cid].hq_system_id.clone();
+    let hq_route_open = matches!(
+        route_state(w, &corp_host_polity, &corp_hq_sys, &corp_hq_sys),
+        RouteState::Open { .. }
+    );
+
     for job_id in job_ids {
         let Some(job) = w
             .corps
@@ -2115,8 +2207,8 @@ pub(in crate::v2) fn auto_replace_missing_materials(
         else {
             continue;
         };
-        let host_polity = w.corps[cid].host_polity_id.clone();
-        let hq_sys = w.corps[cid].hq_system_id.clone();
+        let host_polity = corp_host_polity.clone();
+        let hq_sys = corp_hq_sys.clone();
         let staging_deadline_day = if job.staging_deadline_day > 0 {
             job.staging_deadline_day
         } else {
@@ -2155,7 +2247,7 @@ pub(in crate::v2) fn auto_replace_missing_materials(
             }
 
             // HQ blockaded/occupied prevents replacement deliveries to HQ right now.
-            if !matches!(route_state(w, &host_polity, &hq_sys, &hq_sys), RouteState::Open { .. }) {
+            if !hq_route_open {
                 let est = market::mul_milli(repl_qty, market::domestic_price(w, &host_polity, &res));
                 let avail_cash = cash_available_fn(w, &w.corps[cid], &job);
                 w.ledger.material_gaps.insert(

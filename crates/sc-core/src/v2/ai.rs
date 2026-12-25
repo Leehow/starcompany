@@ -24,114 +24,23 @@ use crate::v2::types::{
 /// Precomputed all-pairs shortest-path table over `world.galaxy.systems` (built once per daily/monthly
 /// AI pass in `< 15us` for 48–96 systems), producing 100% bit-identical lexicographical tie-breaks
 /// to `military::find_system_route(world, from, to, None)` with ZERO per-query heap allocations.
-struct StaticGalaxyRoutes {
-    sys_ids: Vec<String>,
-    n: usize,
-    dist: Vec<u16>,
-    parent: Vec<u16>,
-}
+struct StaticGalaxyRoutes(std::sync::Arc<super::ai_sovereign_game::SovereignRouteTable>);
 
 impl StaticGalaxyRoutes {
     fn build(world: &WorldV2) -> Self {
-        let sys_ids: Vec<String> = world.galaxy.systems.keys().cloned().collect();
-        let n = sys_ids.len();
-        if n == 0 {
-            return Self {
-                sys_ids,
-                n: 0,
-                dist: Vec::new(),
-                parent: Vec::new(),
-            };
-        }
-        let idx_of = |id: &str| -> Option<u16> {
-            sys_ids
-                .binary_search_by(|s| s.as_str().cmp(id))
-                .ok()
-                .map(|i| i as u16)
-        };
-        let mut adj: Vec<Vec<u16>> = Vec::with_capacity(n);
-        for sid in &sys_ids {
-            let mut nbr_idx: Vec<u16> = world
-                .galaxy
-                .systems
-                .get(sid)
-                .map(|sys| sys.neighbors.iter().filter_map(|nb| idx_of(nb)).collect())
-                .unwrap_or_default();
-            // Sorted integer indices match lexicographical `nbrs.sort()` in `find_system_route`!
-            nbr_idx.sort_unstable();
-            nbr_idx.dedup();
-            adj.push(nbr_idx);
-        }
-
-        let mut dist = vec![u16::MAX; n * n];
-        let mut parent = vec![u16::MAX; n * n];
-        let mut queue: Vec<u16> = Vec::with_capacity(n);
-
-        for src in 0..n {
-            let row = src * n;
-            dist[row + src] = 0;
-            queue.clear();
-            queue.push(src as u16);
-            let mut head = 0usize;
-            while head < queue.len() {
-                let curr = queue[head] as usize;
-                head += 1;
-                let next_d = dist[row + curr].saturating_add(1);
-                for &nxt_u16 in &adj[curr] {
-                    let nxt = nxt_u16 as usize;
-                    if dist[row + nxt] == u16::MAX {
-                        dist[row + nxt] = next_d;
-                        parent[row + nxt] = curr as u16;
-                        queue.push(nxt_u16);
-                    }
-                }
-            }
-        }
-
-        Self {
-            sys_ids,
-            n,
-            dist,
-            parent,
-        }
-    }
-
-    #[inline]
-    fn idx(&self, id: &str) -> Option<usize> {
-        self.sys_ids
-            .binary_search_by(|s| s.as_str().cmp(id))
-            .ok()
+        Self(super::ai_sovereign_game::SovereignRouteTable::build_cached(
+            world,
+        ))
     }
 
     #[inline]
     fn hops(&self, from: &str, to: &str) -> Option<usize> {
-        let u = self.idx(from)?;
-        let v = self.idx(to)?;
-        let d = self.dist[u * self.n + v];
-        (d != u16::MAX).then_some(d as usize)
+        self.0.hops(from, to)
     }
 
+    #[inline]
     fn path<'a>(&'a self, from: &str, to: &str) -> Option<Vec<&'a str>> {
-        let u = self.idx(from)?;
-        let v = self.idx(to)?;
-        let d = self.dist[u * self.n + v];
-        if d == u16::MAX {
-            return None;
-        }
-        let mut out: Vec<&'a str> = Vec::with_capacity(d as usize + 1);
-        let mut cur = v;
-        out.push(self.sys_ids[cur].as_str());
-        let row = u * self.n;
-        while cur != u {
-            let p = self.parent[row + cur];
-            if p == u16::MAX {
-                return None;
-            }
-            cur = p as usize;
-            out.push(self.sys_ids[cur].as_str());
-        }
-        out.reverse();
-        Some(out)
+        self.0.path(from, to)
     }
 }
 
@@ -438,10 +347,32 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
             .iter()
             .any(|j| j.contract_id.is_some() && !j.materials_due.is_empty());
 
-        let matching_bp = corp
-            .blueprints
-            .values()
-            .filter(|bp| blueprint_matches_rfq(bp, &tender.spec))
+        let mut candidate_bps: Vec<&BlueprintV2> = Vec::new();
+        let mut shared_bps: Vec<&BlueprintV2> = Vec::new();
+        for bp in corp.blueprints.values() {
+            if !blueprint_matches_rfq(bp, &tender.spec) {
+                continue;
+            }
+            if bp.id.starts_with("bp_reg_shared_") {
+                shared_bps.push(bp);
+            } else {
+                candidate_bps.push(bp);
+            }
+        }
+        if shared_bps.len() > 4 {
+            shared_bps.sort_by(|a, b| {
+                a.specs
+                    .estimated_cost
+                    .cmp(&b.specs.estimated_cost)
+                    .then_with(|| b.created_day.cmp(&a.created_day))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            shared_bps.truncate(4);
+        }
+        candidate_bps.extend(shared_bps);
+
+        let matching_bp = candidate_bps
+            .into_iter()
             .filter_map(|bp| {
                 let quote = super::corp_industry::quote_with_advance(
                     world,
@@ -637,10 +568,9 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
 #[cfg(test)]
 fn react_polity_daily(world: &WorldV2, polity: &PolityState) -> Vec<(Seat, SeatCommand)> {
     let routes = StaticGalaxyRoutes::build(world);
-    let sov_routes = super::ai_sovereign_game::SovereignRouteTable::build(world);
     let geo_eval =
-        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &sov_routes);
-    react_polity_daily_with_routes(world, polity, &routes, &sov_routes, &geo_eval)
+        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
+    react_polity_daily_with_routes(world, polity, &routes, &routes.0, &geo_eval)
 }
 
 fn react_polity_daily_with_routes(
@@ -1034,13 +964,15 @@ fn react_polity_daily_with_routes(
         }
     }
 
-    // 3. Assign naval reserve crew to undercrewed ships (prioritizing warships below crew_min).
-    let mut avail_reserve: i64 = polity
+    // 3. Assign naval reserve crew to undercrewed ships strictly from local system + capital reserves
+    //    (matching `military::assign_ship_crew` so distant-colony reserves never emit rejected daily commands!).
+    let mut avail_by_planet: BTreeMap<String, i64> = polity
         .pop_pools
-        .values()
-        .map(|p| p.naval_reserve_persons)
-        .sum();
-    if avail_reserve > 0 {
+        .iter()
+        .filter(|(_, p)| p.naval_reserve_persons > 0)
+        .map(|(pid, p)| (pid.clone(), p.naval_reserve_persons))
+        .collect();
+    if !avail_by_planet.is_empty() {
         let owner = OwnerId::Polity(polity.id.clone());
         let mut undercrewed: Vec<(u8, &crate::v2::types::ShipInstance)> = world
             .assets
@@ -1061,13 +993,60 @@ fn react_polity_daily_with_routes(
         undercrewed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
 
         for (_, ship) in undercrewed {
-            if avail_reserve <= 0 {
+            if avail_by_planet.is_empty() {
                 break;
             }
+            let ship_sys: Option<&str> = match &ship.location {
+                LocationId::System(sid) | LocationId::Depot(sid) => Some(sid.as_str()),
+                LocationId::InTransit { from, .. } => Some(from.as_str()),
+                LocationId::TradeGate => None,
+            };
+            let local_pid: Option<&String> = ship_sys.and_then(|sid| {
+                world.galaxy.systems.get(sid).and_then(|sys| {
+                    sys.planet_ids.iter().find(|pid| {
+                        world.galaxy.planets.get(*pid).is_some_and(|p| {
+                            p.owner_polity.as_deref() == Some(polity.id.as_str())
+                                && p.stage == ColonizationStage::Operational
+                        })
+                    })
+                })
+            });
+
+            let mut candidate_pids: Vec<String> = Vec::with_capacity(2);
+            if let Some(lp) = local_pid {
+                if avail_by_planet.contains_key(lp) {
+                    candidate_pids.push(lp.clone());
+                }
+            }
+            if !candidate_pids.contains(&polity.capital_planet_id)
+                && avail_by_planet.contains_key(&polity.capital_planet_id)
+            {
+                candidate_pids.push(polity.capital_planet_id.clone());
+            }
+            let reachable_avail: i64 = candidate_pids
+                .iter()
+                .filter_map(|pid| avail_by_planet.get(pid).copied())
+                .sum();
+            if reachable_avail <= 0 {
+                continue;
+            }
             let need = (ship.specs.crew_nominal - ship.crew_assigned) as i64;
-            let add = need.min(avail_reserve);
+            let add = need.min(reachable_avail);
             if add > 0 {
-                avail_reserve -= add;
+                let mut rem = add;
+                for pid in candidate_pids {
+                    if rem == 0 {
+                        break;
+                    }
+                    if let Some(pool_avail) = avail_by_planet.get_mut(&pid) {
+                        let take = (*pool_avail).min(rem);
+                        *pool_avail -= take;
+                        rem -= take;
+                        if *pool_avail <= 0 {
+                            avail_by_planet.remove(&pid);
+                        }
+                    }
+                }
                 cmds.push((
                     seat.clone(),
                     SeatCommand::AssignShipCrew {
@@ -1350,8 +1329,9 @@ fn react_polity_daily_with_routes(
                 continue;
             }
         }
-        // Verify crew readiness & fuel/delta-v envelopes across all ships in the fleet.
-        let mut crew_ok = true;
+        // Verify crew readiness & fuel/delta-v envelopes across ready ships in the fleet
+        // (`move_fleet` automatically detaches any 0-crew newly-delivered hulls into port anchorage).
+        let mut ready_ship_count = 0usize;
         let mut any_zero_fuel = false;
         let mut low_fuel_or_hp = false;
         let mut critical_hp = false;
@@ -1360,13 +1340,12 @@ fn react_polity_daily_with_routes(
         let mut min_fuel_bp = 10_000u32;
         for sid in &fleet.ship_ids {
             let Some(ship) = world.assets.ships.get(sid) else {
-                crew_ok = false;
-                break;
+                continue;
             };
             if is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
-                crew_ok = false;
-                break;
-            };
+                continue;
+            }
+            ready_ship_count += 1;
             min_rem_dv = min_rem_dv.min(ship.remaining_dv_milli.max(0));
             min_max_dv = min_max_dv.min(ship.specs.delta_v_milli.max(0));
             min_fuel_bp = min_fuel_bp.min(ship.fuel_ratio_bp);
@@ -1380,7 +1359,7 @@ fn react_polity_daily_with_routes(
                 low_fuel_or_hp = true;
             }
         }
-        if !crew_ok {
+        if ready_ship_count == 0 {
             continue;
         }
         if min_rem_dv == i64::MAX {
@@ -1527,18 +1506,26 @@ fn react_polity_daily_with_routes(
                         total_hops.saturating_add(ret_hops) / 2 + 1
                     }
                 };
-                let round_trip_from_port_dv = (2 * (beyond_friendly_hops as i64) + 2) * hop_dv;
+                let round_trip_from_port_dv = if swarm_invasion_active {
+                    ((beyond_friendly_hops as i64) + 1).max(2) * hop_dv
+                } else {
+                    (2 * (beyond_friendly_hops as i64)).max(2) * hop_dv
+                };
+                let min_launch_fuel_bp = if swarm_invasion_active { 5_500 } else { 7_000 };
                 if round_trip_from_port_dv <= min_max_dv {
-                    let needed_now_dv =
-                        ((total_hops + beyond_friendly_hops) as i64 + 2) * hop_dv;
-                    if min_rem_dv >= needed_now_dv && min_fuel_bp >= 7_000 {
+                    let needed_now_dv = if swarm_invasion_active {
+                        ((total_hops as i64) + 1) * hop_dv
+                    } else {
+                        ((total_hops + beyond_friendly_hops) as i64) * hop_dv
+                    };
+                    if min_rem_dv >= needed_now_dv && min_fuel_bp >= min_launch_fuel_bp {
                         let cand = (*tier, path.len(), t.clone());
                         if best_direct.as_ref().is_none_or(|b| cand < *b) {
                             best_direct = Some(cand);
                         }
                     } else if let Some(fi) = last_friendly_idx {
                         if let Some(stage_i) = (1..=fi).rev().find(|&i| {
-                            is_friendly_port(path[i]) && ((i as i64) + 1) * hop_dv <= min_rem_dv
+                            is_friendly_port(path[i]) && (i as i64) * hop_dv <= min_rem_dv
                         }) {
                             let cand = (*tier, path.len(), path[stage_i].to_string());
                             if best_staging.as_ref().is_none_or(|b| cand < *b) {
@@ -1550,7 +1537,7 @@ fn react_polity_daily_with_routes(
                     // Enemy target is beyond round-trip fuel reach: stage forward hop-by-hop to the border port
                     // at full supply rather than stranding in deep neutral/enemy space at 0bp fuel!
                     if let Some(stage_i) = (1..=fi).rev().find(|&i| {
-                        is_friendly_port(path[i]) && ((i as i64) + 1) * hop_dv <= min_rem_dv
+                        is_friendly_port(path[i]) && (i as i64) * hop_dv <= min_rem_dv
                     }) {
                         let cand = (*tier + 2, path.len(), path[stage_i].to_string());
                         if best_staging.as_ref().is_none_or(|b| cand < *b) {
@@ -1635,9 +1622,8 @@ const PAR_MONTHLY_AI_THRESHOLD: usize = 6;
 /// always merging outputs in strictly deterministic sorted order.
 pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
     let routes = StaticGalaxyRoutes::build(world);
-    let sov_routes = super::ai_sovereign_game::SovereignRouteTable::build(world);
     let geo_eval =
-        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &sov_routes);
+        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
     let ai_corps: Vec<&CorpState> = world
         .corps
         .values()
@@ -1674,7 +1660,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
                                 world,
                                 p,
                                 &routes,
-                                &sov_routes,
+                                &routes.0,
                                 &geo_eval,
                             ),
                         )
@@ -1693,7 +1679,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
                 .map(|p| {
                     (
                         p.id.clone(),
-                        react_polity_daily_with_routes(world, p, &routes, &sov_routes, &geo_eval),
+                        react_polity_daily_with_routes(world, p, &routes, &routes.0, &geo_eval),
                     )
                 })
                 .collect(),
@@ -2754,10 +2740,9 @@ fn plan_polity_month(
     weights: &V2AiWeights,
 ) -> Vec<(Seat, SeatCommand)> {
     let routes = StaticGalaxyRoutes::build(world);
-    let sov_routes = super::ai_sovereign_game::SovereignRouteTable::build(world);
     let geo_eval =
-        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &sov_routes);
-    plan_polity_month_with_routes(world, polity, weights, &routes, &sov_routes, &geo_eval)
+        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
+    plan_polity_month_with_routes(world, polity, weights, &routes, &routes.0, &geo_eval)
 }
 
 fn plan_polity_month_with_routes(
@@ -3302,6 +3287,21 @@ fn plan_polity_month_with_routes(
     let is_feudal = super::rebellion_regime::polity_regime(world, &polity.id)
         == super::rebellion_regime::RegimeKind::FeudalEmpire;
     let mut enfeoffed_this_month = false;
+    let mut local_used_cands: BTreeSet<String> = cmds
+        .iter()
+        .filter_map(|(_, c)| match c {
+            SeatCommand::SettleSystem {
+                candidate_id: Some(cid),
+                ..
+            } => Some(cid.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut pol_seed: usize = 0x811c_9dc5;
+    for &b in polity.id.as_bytes() {
+        pol_seed ^= usize::from(b);
+        pol_seed = pol_seed.wrapping_mul(0x0100_0193);
+    }
     for (pid, rec) in &world.governance.planets {
         if *pid == polity.capital_planet_id {
             continue;
@@ -3317,16 +3317,20 @@ fn plan_polity_month_with_routes(
         if matches!(rec.governance, PlanetGovernance::DirectRule) {
             let need_delegate = domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops;
             let deficit_direct = rec.last_admin_cost > rec.last_tax_remitted;
-            let salary_cap = rec.last_tax_gross.max(Milli::from_int(55));
+            let salary_cap = if spendable >= Milli::from_int(200) {
+                rec.last_tax_gross.max(Milli::from_int(110))
+            } else {
+                rec.last_tax_gross.max(Milli::from_int(75))
+            };
             let prefer_gov_here = owned_houses_count >= 1
                 && rec.cached_hops <= 3
                 && weights.gov_vs_fief_bias_bp > 0
-                && spendable >= Milli::from_int(450)
+                && spendable >= Milli::from_int(200)
                 && world
                     .governance
                     .candidates
                     .iter()
-                    .any(|c| c.expected_salary <= salary_cap);
+                    .any(|c| !local_used_cands.contains(&c.id) && c.expected_salary <= salary_cap);
             let grant = rec.last_admin_cost.max(Milli::from_int(1)).min(Milli::from_int(200))
                 .min(spendable.max(Milli::ZERO));
             if is_feudal
@@ -3351,13 +3355,21 @@ fn plan_polity_month_with_routes(
             } else if (domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops)
                 && !world.governance.candidates.is_empty()
             {
-                if let Some(best_cand) = world
+                let mut eligible: Vec<&crate::v2::types::GovCandidate> = world
                     .governance
                     .candidates
                     .iter()
-                    .filter(|c| c.expected_salary <= salary_cap)
-                    .max_by(|a, b| a.ability_bp.cmp(&b.ability_bp).then_with(|| b.id.cmp(&a.id)))
-                {
+                    .filter(|c| !local_used_cands.contains(&c.id) && c.expected_salary <= salary_cap)
+                    .collect();
+                eligible.sort_by(|a, b| {
+                    b.ability_bp
+                        .cmp(&a.ability_bp)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                if !eligible.is_empty() {
+                    let pick_idx = pol_seed % eligible.len();
+                    let best_cand = eligible[pick_idx];
+                    local_used_cands.insert(best_cand.id.clone());
                     cmds.push((
                         seat.clone(),
                         SeatCommand::AppointGovernor {
@@ -3442,9 +3454,8 @@ fn plan_polity_month_with_routes(
 /// read-only `&WorldV2`, then merges in deterministic sorted order (100% bit-exact!).
 pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatCommand)> {
     let routes = StaticGalaxyRoutes::build(world);
-    let sov_routes = super::ai_sovereign_game::SovereignRouteTable::build(world);
     let geo_eval =
-        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &sov_routes);
+        super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
     let ai_corps: Vec<&CorpState> = world
         .corps
         .values()
@@ -3482,7 +3493,7 @@ pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatC
                                 p,
                                 weights,
                                 &routes,
-                                &sov_routes,
+                                &routes.0,
                                 &geo_eval,
                             ),
                         )
@@ -3506,7 +3517,7 @@ pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatC
                             p,
                             weights,
                             &routes,
-                            &sov_routes,
+                            &routes.0,
                             &geo_eval,
                         ),
                     )

@@ -1947,7 +1947,7 @@ fn approve_and_fund_prototype(
             let u = c
                 .shipyard_jobs
                 .iter()
-                .filter(|j| j.yard_scale.unwrap_or(scale) == scale)
+                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
                 .count() as u32;
             (b, u)
         })
@@ -1976,12 +1976,43 @@ fn approve_and_fund_prototype(
         )));
     }
 
+    let advance_amt = agreed_price.mul_bp_floor(3_500);
+
+    // Pre-check supply chain feasibility BEFORE `world.clone()` when planetary firms exist
+    // so temporary material/freight shortages fail fast without cloning the entire WorldV2!
+    let any_firms_pre = world
+        .galaxy
+        .planets
+        .values()
+        .any(|p| !p.dev.firms.is_empty());
+    if any_firms_pre
+        && world
+            .corps
+            .get(&proposal.corp_id)
+            .is_some_and(|c| c.blueprints.contains_key(&proposal.blueprint_id))
+    {
+        let pre_q = corp_industry::quote_with_advance(
+            world,
+            &proposal.corp_id,
+            &proposal.blueprint_id,
+            None,
+            Some("pitch_prototype"),
+            JitProcurementChannel::AutoCheapest,
+            advance_amt,
+        );
+        if !(pre_q.valid || pre_q.can_stage) {
+            return Err(CoreError::InvalidAction(format!(
+                "无法开造「{}」：{}",
+                proposal.blueprint_name,
+                pre_q.errors.join("；")
+            )));
+        }
+    }
+
     // Execute atomically on a cloned scratch state so any downstream build error rolls back 100%!
     let mut next = world.clone();
     let contract_id = next.ids.alloc("pprog");
     let corp_acc = AccountId::Corp(proposal.corp_id.clone());
-
-    let advance_amt = agreed_price.mul_bp_floor(3_500);
     let progress_amt = agreed_price.mul_bp_floor(3_500);
     let retention_amt = agreed_price - advance_amt - progress_amt;
 
@@ -2073,9 +2104,12 @@ fn approve_and_fund_prototype(
                 .ok_or_else(|| CoreError::InvalidAction("原型舰船台任务创建异常".into()))?;
             if let Some(corp) = next.corps.get_mut(&proposal.corp_id) {
                 if let Some(job) = corp.shipyard_jobs.iter_mut().find(|j| j.id == new_jid) {
+                    let already_proto_scaled = job.is_prototype_trial;
                     job.deployment_mode = "pitch_prototype".into();
                     job.is_prototype_trial = true;
-                    job.total_labor = ((job.total_labor as u64 * 62) / 100).max(16) as u32;
+                    if !already_proto_scaled {
+                        job.total_labor = ((job.total_labor as u64 * 62) / 100).max(16) as u32;
+                    }
                 }
                 for task in &mut corp.workshop_tasks {
                     if task.ship_job_id == new_jid {
@@ -3856,16 +3890,45 @@ pub fn plan_admiralty_daily_commands(
                         agreed_price,
                         reason,
                     } => {
-                        cmds.push((
-                            seat.clone(),
-                            SeatCommand::ReviewBlueprintPitch {
-                                pitch_id: proposal.id.clone(),
-                                decision: "approve_prototype".into(),
-                                counter_price: Some(agreed_price),
-                                overrun_share_bp: Some(proposal.cost_overrun_share_bp),
-                                reason: Some(reason),
-                            },
-                        ));
+                        let scale = proposal.hull_class.yard_scale();
+                        let berth_and_supply_ready = world.corps.get(&proposal.corp_id).is_some_and(|c| {
+                            let berths = c.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+                            let busy = c
+                                .shipyard_jobs
+                                .iter()
+                                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
+                                .count() as u32;
+                            if busy >= berths {
+                                return false;
+                            }
+                            let any_firms = world.galaxy.planets.values().any(|p| !p.dev.firms.is_empty());
+                            if any_firms && c.blueprints.contains_key(&proposal.blueprint_id) {
+                                let q = corp_industry::quote_with_advance(
+                                    world,
+                                    &proposal.corp_id,
+                                    &proposal.blueprint_id,
+                                    None,
+                                    Some("pitch_prototype"),
+                                    JitProcurementChannel::AutoCheapest,
+                                    agreed_price.mul_bp_floor(3_500),
+                                );
+                                q.valid || q.can_stage
+                            } else {
+                                true
+                            }
+                        });
+                        if berth_and_supply_ready {
+                            cmds.push((
+                                seat.clone(),
+                                SeatCommand::ReviewBlueprintPitch {
+                                    pitch_id: proposal.id.clone(),
+                                    decision: "approve_prototype".into(),
+                                    counter_price: Some(agreed_price),
+                                    overrun_share_bp: Some(proposal.cost_overrun_share_bp),
+                                    reason: Some(reason),
+                                },
+                            ));
+                        }
                     }
                     AdmiraltyPitchDecision::CounterOffer {
                         offer_price,

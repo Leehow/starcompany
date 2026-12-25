@@ -23,8 +23,9 @@
 //!      tows stalled `RollingMilestone` hulls into `LayupMooring` (`ForecloseLayupHull` at 1,080d)
 //!      so slipways never deadlock.
 //! 3. **7-MegaCorp Comparative-Advantage 2-Frontier R&D, Patent Exchange & Symbiotic Vendor Equity (`§2.5.2`)**:
-//!    - Focuses each AI Corp on its top 2 comparative-advantage `TechFrontier`s (`1x` org cost,
-//!      avoiding `[1 + max(0, N-2)^2]` quadratic escalation) so 7 MegaCorps diversify organically;
+//!    - Focuses each AI Corp on its top 2 comparative-advantage `TechFrontier`s (maximizing
+//!      organizational focus share & empirical FoM ceiling with `0` extra multi-frontier surcharge)
+//!      so 7 MegaCorps diversify organically;
 //!    - Publishes `Gen.2+` breakthroughs (`PublishPatentListing`) and cross-licenses complementary
 //!      higher-gen patents (`LicenseVendorPatent`) from `ComponentVendors` and `VoyagerHouse`s
 //!      whenever `royalty_cost < quadratic_self_rd_cost`;
@@ -3286,18 +3287,18 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     let avail_for_rd = corp_cash.saturating_sub(*reserved_cash);
     let mut chosen_two: Vec<TechFrontier> = Vec::new();
     let cur_m = world.clock.month_index();
-    let min_keep_rd = if cur_m < 25 {
-        Milli::from_int(1_150)
+    let min_keep_rd = if cur_m < 18 {
+        Milli::from_int(680)
     } else {
-        Milli::from_int(550)
+        Milli::from_int(380)
     };
-    let min_start_rd = if cur_m < 25 {
-        Milli::from_int(1_550)
+    let min_start_rd = if cur_m < 18 {
+        Milli::from_int(920)
     } else {
-        Milli::from_int(720)
+        Milli::from_int(520)
     };
     let desired_budget =
-        (avail_for_rd.mul_bp(135)).clamp(Milli::from_int(32), Milli::from_int(140));
+        (avail_for_rd.mul_bp(450)).clamp(Milli::from_int(36), Milli::from_int(145));
 
     if avail_for_rd < min_keep_rd {
         if plan_opt.is_some_and(|p| !p.active_frontiers.is_empty()) {

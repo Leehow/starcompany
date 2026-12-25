@@ -1421,6 +1421,43 @@ fn render_fleets(out: &mut String, view: &Value) {
             }
         }
     }
+    // --- [lifecycle-sla-maintenance] ---
+    if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
+        let maint_ships: Vec<&Value> = ships
+            .iter()
+            .filter(|sh| sh.get("maintenance").is_some_and(Value::is_object))
+            .collect();
+        if !maint_ships.is_empty() {
+            out.push_str(&format!(
+                "  [FLEET SLA & PART MAINTENANCE ({} hulls)]\n",
+                maint_ships.len()
+            ));
+            for sh in maint_ships {
+                if let Some(mt) = sh.get("maintenance").filter(|v| v.is_object()) {
+                    let parts_len = mt
+                        .get("parts")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    out.push_str(&format!(
+                        "    {} ({}) builder={} hull_rel={} mult={:.2}x sla_due={:.1}/m paid={:.1} (tot {:.1}) deferred={}m parts={} destroyed={} scrapped={} malfunctions={}\n",
+                        s(sh, "/id"),
+                        s(sh, "/name"),
+                        s(mt, "/builder_corp_id"),
+                        fmt_bp(i(mt, "/hull_reliability_bp")),
+                        i(mt, "/upkeep_mult_bp") as f64 / 10_000.0,
+                        f(mt, "/last_month_sla_due"),
+                        f(mt, "/last_month_sla_paid"),
+                        f(mt, "/cumulative_sla_paid"),
+                        i(mt, "/deferred_months"),
+                        parts_len,
+                        i(mt, "/destroyed_parts_count"),
+                        i(mt, "/retired_parts_count"),
+                        i(mt, "/combat_malfunctions_suffered"),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn render_contracts(out: &mut String, view: &Value) {
@@ -1846,16 +1883,17 @@ fn render_corp_science(out: &mut String, view: &Value) {
     ));
     if let Some(ms) = sci.get("maintenance_summary").filter(|v| v.is_object()) {
         out.push_str(&format!(
-            "  [AFTERMARKET FLEET SLA & PART UPKEEP] maintained_hulls={} active_parts={} (vendor_licensed={}) retired_or_destroyed_parts={} | sla_rev={:.1}/m (tot {:.1}) | vendor_part_upkeep={:.1}/m (tot {:.1}) | inhouse_service={:.1}/m\n",
+            "  [AFTERMARKET FLEET SLA & PART UPKEEP] maintained_hulls={} active_parts={} (vendor_licensed={}) destroyed_or_scrapped_parts={} | sla_rev={:.1}/m (tot {:.1}) | vendor_part_upkeep={:.1}/m (tot {:.1}) | inhouse_service={:.1}/m (tot {:.1})\n",
             i(ms, "/active_maintained_hulls"),
-            i(ms, "/active_installed_parts"),
-            i(ms, "/active_vendor_parts"),
-            i(ms, "/retired_or_destroyed_parts"),
+            i(ms, "/active_maintained_parts"),
+            i(ms, "/vendor_sourced_active_parts"),
+            i(ms, "/destroyed_or_scrapped_parts_total"),
             f(ms, "/last_month_sla_revenue"),
             f(ms, "/cumulative_sla_revenue"),
             f(ms, "/last_month_vendor_part_upkeep"),
             f(ms, "/cumulative_vendor_part_upkeep"),
             f(ms, "/last_month_inhouse_service_cost"),
+            f(ms, "/cumulative_inhouse_service_cost"),
         ));
     }
     if let Some(laws) = sci.get("physics_laws").and_then(Value::as_array) {

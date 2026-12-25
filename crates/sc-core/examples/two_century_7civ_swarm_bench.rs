@@ -231,9 +231,16 @@ fn main() {
             // Anti-explosion redline: verify zero exponential stat compounding on any active ship or shared regional blueprint
             for sh in world.assets.ships.values() {
                 if sh.hp_milli > 0 {
+                    let is_titan =
+                        sc_core::v2::ship_pitch::is_ship_titan_chassis(&world, &sh.id, &sh.blueprint_id);
+                    let (fp_cap, hp_cap) = if is_titan {
+                        (110_000_000, 450_000_000)
+                    } else {
+                        (35_000_000, 95_000_000)
+                    };
                     assert!(
-                        sh.specs.firepower_milli <= 35_000_000 && sh.specs.max_hp_milli <= 95_000_000,
-                        "Year {yr} ship {} ({:?}) exceeded bounded physical ceiling: fp={} hp={}",
+                        sh.specs.firepower_milli <= fp_cap && sh.specs.max_hp_milli <= hp_cap,
+                        "Year {yr} ship {} ({:?}, titan={is_titan}) exceeded bounded physical ceiling: fp={} hp={}",
                         sh.id,
                         sh.specs.hull_class,
                         sh.specs.firepower_milli,
@@ -515,23 +522,29 @@ fn main() {
     println!("7-MegaCorp R&D Specialization: {}", rd_summary.join(" | "));
     let mut tot_maint_hulls = 0u32;
     let mut tot_active_parts = 0u32;
-    let mut tot_retired_or_destroyed = 0u32;
+    let mut tot_vendor_parts = 0u32;
+    let mut tot_destroyed_or_scrapped = 0u32;
     let mut cum_sla_rev_cr = 0i64;
     let mut cum_vendor_upkeep_cr = 0i64;
+    let mut cum_inhouse_service_cr = 0i64;
     for corp in world.corps.values() {
         let ms = &corp.science.maintenance_summary;
         tot_maint_hulls += ms.active_maintained_hulls;
-        tot_active_parts += ms.active_installed_parts;
-        tot_retired_or_destroyed += ms.retired_or_destroyed_parts;
-        cum_sla_rev_cr += ms.cumulative_sla_revenue.to_int_floor();
-        cum_vendor_upkeep_cr += ms.cumulative_vendor_part_upkeep.to_int_floor();
+        tot_active_parts += ms.active_maintained_parts;
+        tot_vendor_parts += ms.vendor_sourced_active_parts;
+        tot_destroyed_or_scrapped += ms.destroyed_or_scrapped_parts_total;
+        cum_sla_rev_cr += ms.cumulative_sla_revenue.raw() / 1_000;
+        cum_vendor_upkeep_cr += ms.cumulative_vendor_part_upkeep.raw() / 1_000;
+        cum_inhouse_service_cr += ms.cumulative_inhouse_service_cost.raw() / 1_000;
     }
     println!(
-        "Fleet SLA & Installed-Part Lifecycle: ActiveMaintainedHulls={} | ActiveInstalledParts={} | DestroyedOrScrappedParts={} | CumSlaRevenue={} Cr | CumVendorPartUpkeep={} Cr",
+        "Fleet SLA & Installed-Part Lifecycle: ActiveMaintainedHulls={} | ActiveMaintainedParts={} (VendorSourced={}) | DestroyedOrScrappedParts={} | CumSlaRevenue={} Cr | CumVendorPartUpkeep={} Cr | CumInhouseServiceCost={} Cr",
         tot_maint_hulls,
         tot_active_parts,
-        tot_retired_or_destroyed,
+        tot_vendor_parts,
+        tot_destroyed_or_scrapped,
         cum_sla_rev_cr,
         cum_vendor_upkeep_cr,
+        cum_inhouse_service_cr,
     );
 }

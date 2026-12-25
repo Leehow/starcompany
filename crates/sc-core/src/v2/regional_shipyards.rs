@@ -1077,6 +1077,30 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                     entry.diffused_corp_blueprint_id.clone(),
                 ) {
                     clamp_regional_specs_to_t3_ceiling(world, hc, &mut specs);
+                    // Collect blueprint IDs actively referenced by contracts/tenders/demos/pitches so pruning never touches them.
+                    let mut protected_bps: BTreeSet<String> = BTreeSet::new();
+                    for pc in world.contracts.procurements.values() {
+                        if pc.status == crate::v2::types::ProcurementStatus::Active {
+                            if let Some(ref bid) = pc.blueprint_id {
+                                protected_bps.insert(bid.clone());
+                            }
+                        }
+                    }
+                    for td in world.contracts.tenders.values() {
+                        if matches!(td.status, RfqStatus::Open | RfqStatus::CorpQuoted) {
+                            if let Some(ref bid) = td.corp_quote_blueprint_id {
+                                protected_bps.insert(bid.clone());
+                            }
+                        }
+                    }
+                    for bid in world.ledger.demos.keys() {
+                        protected_bps.insert(bid.clone());
+                    }
+                    for pr in world.contracts.pitch_book.proposals.values() {
+                        if pr.stage.is_active_open() {
+                            protected_bps.insert(pr.blueprint_id.clone());
+                        }
+                    }
                     for cid in &host_corps {
                         if let Some(corp) = world.corps.get_mut(cid) {
                             if !corp.blueprints.contains_key(&bp_id) {
@@ -1107,6 +1131,32 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                                         block_eval: None,
                                     },
                                 );
+                                // Keep at most the 2 newest unbuilt `bp_reg_shared_*` designs per HullClass
+                                // in `corp.blueprints` so multi-century diffusion never bloats RFQ scans or clones!
+                                let job_bps: BTreeSet<String> = corp
+                                    .shipyard_jobs
+                                    .iter()
+                                    .map(|j| j.blueprint_id.clone())
+                                    .collect();
+                                let mut unbuilt_shared: Vec<(u64, u16, String)> = corp
+                                    .blueprints
+                                    .values()
+                                    .filter(|b| {
+                                        b.hull_class == hc
+                                            && b.built_count == 0
+                                            && b.id.starts_with("bp_reg_shared_")
+                                            && !job_bps.contains(&b.id)
+                                            && !protected_bps.contains(&b.id)
+                                    })
+                                    .map(|b| (b.created_day, b.block_number, b.id.clone()))
+                                    .collect();
+                                if unbuilt_shared.len() > 2 {
+                                    unbuilt_shared.sort();
+                                    let drop_n = unbuilt_shared.len() - 2;
+                                    for (_, _, old_bid) in unbuilt_shared.into_iter().take(drop_n) {
+                                        corp.blueprints.remove(&old_bid);
+                                    }
+                                }
                             }
                             // Boost Corp law fit precision slightly from regional empirical sharing!
                             for law in corp.science.physics_laws.values_mut() {

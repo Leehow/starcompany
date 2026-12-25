@@ -182,6 +182,35 @@ pub fn sync_legacy_shipyard_bays(corp: &mut CorpState) {
 /// - Ensures all 3 scaled assembly yards exist;
 /// - Migrates any legacy `Payload` components with `reactive_armor` into `HullShell`.
 pub fn migrate_corp_v23(corp: &mut CorpState, rng_secret: &str) {
+    let already_v23 = !corp.science.physics_laws.is_empty()
+        && corp.science.components.contains_key("comp_gen0_shell_stealth")
+        && corp.science.components.contains_key("comp_gen0_ew_control")
+        && !corp.science.components.values().any(|comp| {
+            comp.category == ComponentCategory::Cabin
+                && matches!(
+                    comp.subtype.as_str(),
+                    "reactive_armor"
+                        | "composite_ceramic"
+                        | "ablative_mirror"
+                        | "nanoweave_frame"
+                        | "stealth_ram"
+                )
+        })
+        && ComponentCategory::ALL.iter().all(|cat| {
+            corp.workshops
+                .get(cat.workshop_id())
+                .is_some_and(|w| w.category == Some(*cat) && !w.art_key.is_empty())
+        })
+        && !corp.assembly_yards.is_empty()
+        && corp
+            .blueprints
+            .values()
+            .any(|b| b.hull_class == HullClass::Survey && b.specs.valid);
+    if already_v23 {
+        sync_legacy_shipyard_bays(corp);
+        return;
+    }
+
     if corp.science.physics_laws.is_empty() || corp.science.components.is_empty() {
         corp.science = init_corp_science(rng_secret);
     } else {
@@ -1090,6 +1119,7 @@ pub fn evaluate_modular_blueprint_specs(
 
 /// Series Production Learning Curve (Small hulls ONLY! Medium/Capital = 0% whole-ship learning discount!):
 /// Returns `(maturity_bp, effective_labor_mult_bp, reliability_bonus_bp)`.
+/// - `!prototype_tested && series_index == 0`: `(0, 6_200, 0)` (62% fast prototype assembly; starts at teething `reliability_bp` and matures via sea-trial & Duane operating part-months).
 /// - `series_index` = `built_count + currently_queued_same_bp`.
 /// - Small hulls: `L(idx) = max(7500, 10000 - 250 * min(idx, 10))` (up to `-25%` labor & `+450bp` rel!).
 /// - Medium/Capital hulls: `10000 bp` (0% mass-production curve; bespoke one-off ships!).
@@ -1099,7 +1129,7 @@ pub fn blueprint_maturity_profile(
     series_index: u32,
 ) -> (u32, i64, u32) {
     if !prototype_tested && series_index == 0 {
-        return (0, 10_800, 0);
+        return (0, 6_200, 0);
     }
     if hull_class.yard_scale() != YardScale::Small {
         let maturity=series_index.min(10)*1000;
@@ -1791,13 +1821,26 @@ pub(super) fn quote_with_advance(
     let scale = bp.hull_class.yard_scale();
     let mut errors = Vec::new();
     if contract_id.is_none()
-        && !matches!(deployment_mode, Some("contract" | "house_deal" | "survey_ship"))
+        && !matches!(
+            deployment_mode,
+            Some("contract" | "house_deal" | "survey_ship" | "pitch_prototype" | "carrier_prepaid")
+        )
         && corp.shipyard_jobs.iter().any(|j| j.contract_id.is_none() && j.house_deal_id.is_none()
             && j.blueprint_id == blueprint_id && !j.materials_due.is_empty()) {
         errors.push("该型舰已全款锁价，正在自动收货".into());
     }
     if contract_id.is_none()
-        && !matches!(deployment_mode, Some("contract" | "corp_fleet" | "survey_ship" | "house_deal"))
+        && !matches!(
+            deployment_mode,
+            Some(
+                "contract"
+                    | "corp_fleet"
+                    | "survey_ship"
+                    | "house_deal"
+                    | "pitch_prototype"
+                    | "carrier_prepaid"
+            )
+        )
         && super::buyers::unsold(world, corp_id, bp.hull_class)
     {
         errors.push("同级成舰尚未售出，请等待买家或选择有合同的批次".into());

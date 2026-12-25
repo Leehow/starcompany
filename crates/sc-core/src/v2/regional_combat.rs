@@ -1145,7 +1145,9 @@ pub fn apply_round_regional_combat_damage(
         0
     };
 
-    let has_medium_escape_route = matches!(chassis, BlockChassisTier::Medium)
+    let is_alien_bio_swarm = crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner);
+    let has_medium_escape_route = !is_alien_bio_swarm
+        && matches!(chassis, BlockChassisTier::Medium)
         && fuel_bp > 0
         && find_limp_home_escape_route(world, &ship_snap, system_id).is_some();
 
@@ -1157,117 +1159,130 @@ pub fn apply_round_regional_combat_damage(
             .entry(ship_id.to_string())
             .or_default();
 
-        match chassis {
-            BlockChassisTier::Titan => {
-                // Master Spec §6.2: Titan structural keel destruction rate MUST be < 1% in conventional
-                // solo/small-fleet combat! Only overwhelming multi-fleet siege (`attacker_total_cmd >= 48`
-                // or `>= 4` enemy Capital warships pounding an exposed core) or catastrophic reactor cook-off
-                // under heavy siege can fracture a Titan's main load-bearing keel to 0!
-                let under_multi_fleet_siege =
-                    attacker_total_cmd >= 48 || attacker_capital_count >= 4;
-                let cookoff_detonation = reactor_citadel_breached
-                    && grid.has_cookoff_risk
-                    && state.region_bp(DamageRegion::ThermalPowerTrunk) == 0
-                    && attacker_total_cmd >= 28;
+        if is_alien_bio_swarm {
+            // Alien biological organisms cannot be boarded by human Marines and do not limp home
+            // to drydocks: carapace integrity wears down and shatters as soon as HP reaches 0.
+            let wear = ((raw_hp_dmg_bp * 85) / 100).max(40) as u16;
+            state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear);
+            if candidate_next_hp == 0 {
+                state.keel_integrity_bp = 0;
+                hull_destroyed = true;
+            }
+        } else {
+            match chassis {
+                BlockChassisTier::Titan => {
+                    // Master Spec §6.2: Titan structural keel destruction rate MUST be < 1% in conventional
+                    // solo/small-fleet combat! Only overwhelming multi-fleet siege (`attacker_total_cmd >= 48`
+                    // or `>= 4` enemy Capital warships pounding an exposed core) or catastrophic reactor cook-off
+                    // under heavy siege can fracture a Titan's main load-bearing keel to 0!
+                    let under_multi_fleet_siege =
+                        attacker_total_cmd >= 48 || attacker_capital_count >= 4;
+                    let cookoff_detonation = reactor_citadel_breached
+                        && grid.has_cookoff_risk
+                        && state.region_bp(DamageRegion::ThermalPowerTrunk) == 0
+                        && attacker_total_cmd >= 28;
 
-                let resist_div =
-                    ((28_000 + shear_stiff_bonus + girder_bonus_bp) * mat_keel_mult_bp) / 10_000;
-                let raw_keel_wear = ((raw_hp_dmg_bp * 1_200) / resist_div.max(1_000)).max(0);
+                    let resist_div =
+                        ((28_000 + shear_stiff_bonus + girder_bonus_bp) * mat_keel_mult_bp) / 10_000;
+                    let raw_keel_wear = ((raw_hp_dmg_bp * 1_200) / resist_div.max(1_000)).max(0);
 
-                if under_multi_fleet_siege || cookoff_detonation {
-                    let siege_wear = if cookoff_detonation {
-                        raw_keel_wear + 2_200
+                    if under_multi_fleet_siege || cookoff_detonation {
+                        let siege_wear = if cookoff_detonation {
+                            raw_keel_wear + 2_200
+                        } else {
+                            (raw_keel_wear * 4).max(180)
+                        };
+                        state.keel_integrity_bp =
+                            state.keel_integrity_bp.saturating_sub(siege_wear as u16);
                     } else {
-                        (raw_keel_wear * 4).max(180)
-                    };
-                    state.keel_integrity_bp =
-                        state.keel_integrity_bp.saturating_sub(siege_wear as u16);
-                } else {
-                    // Conventional solo/small-fleet gunfire strips outer blocks & subsystems,
-                    // while DeepCore #15 + Honeycomb/Citadel spine holds >= 6,500 bp!
-                    let next_k = state
-                        .keel_integrity_bp
-                        .saturating_sub((raw_keel_wear as u16).min(35))
-                        .max(6_500);
-                    state.keel_integrity_bp = next_k;
-                }
+                        // Conventional solo/small-fleet gunfire strips outer blocks & subsystems,
+                        // while DeepCore #15 + Honeycomb/Citadel spine holds >= 6,500 bp!
+                        let next_k = state
+                            .keel_integrity_bp
+                            .saturating_sub((raw_keel_wear as u16).min(35))
+                            .max(6_500);
+                        state.keel_integrity_bp = next_k;
+                    }
 
-                if state.keel_integrity_bp > 0 {
-                    let floor_hp =
-                        ((max_hp as i128 * structural_keel_hp_floor_bp(chassis)) / 10_000).max(1)
-                            as i64;
-                    candidate_next_hp = candidate_next_hp.max(floor_hp);
-                } else {
-                    candidate_next_hp = 0;
-                    hull_destroyed = true;
+                    if state.keel_integrity_bp > 0 {
+                        let floor_hp = ((max_hp as i128 * structural_keel_hp_floor_bp(chassis))
+                            / 10_000)
+                            .max(1) as i64;
+                        candidate_next_hp = candidate_next_hp.max(floor_hp);
+                    } else {
+                        candidate_next_hp = 0;
+                        hull_destroyed = true;
+                    }
                 }
-            }
-            BlockChassisTier::Capital => {
-                // Capital (`Battleship`) keel: absorbs heavy naval punishment so battered flagships
-                // either LimpHome (when thrusters > 1,200 bp) or survive immobilized for Marine boarding!
-                // Only sustained multi-fleet siege (`attacker_total_cmd >= 28` or 0-fuel cornered siege)
-                // or unbuffered reactor cook-off can shatter `keel_integrity_bp` to 0.
-                let resist_div =
-                    ((14_000 + shear_stiff_bonus + girder_bonus_bp) * mat_keel_mult_bp) / 10_000;
-                let base_wear = ((raw_hp_dmg_bp * 1_800) / resist_div.max(1_000)).max(8);
-                let cookoff = reactor_citadel_breached
-                    && grid.has_cookoff_risk
-                    && state.region_bp(DamageRegion::ThermalPowerTrunk) == 0;
-                let heavy_siege = attacker_total_cmd >= 28
-                    || (fuel_bp == 0 && candidate_next_hp == 0 && attacker_total_cmd >= 16);
+                BlockChassisTier::Capital => {
+                    // Capital (`Battleship`) keel: absorbs heavy naval punishment so battered flagships
+                    // either LimpHome (when thrusters > 1,200 bp) or survive immobilized for Marine boarding!
+                    // Only sustained multi-fleet siege (`attacker_total_cmd >= 28` or 0-fuel cornered siege)
+                    // or unbuffered reactor cook-off can shatter `keel_integrity_bp` to 0.
+                    let resist_div =
+                        ((14_000 + shear_stiff_bonus + girder_bonus_bp) * mat_keel_mult_bp) / 10_000;
+                    let base_wear = ((raw_hp_dmg_bp * 1_800) / resist_div.max(1_000)).max(8);
+                    let cookoff = reactor_citadel_breached
+                        && grid.has_cookoff_risk
+                        && state.region_bp(DamageRegion::ThermalPowerTrunk) == 0;
+                    let heavy_siege = attacker_total_cmd >= 28
+                        || (fuel_bp == 0 && candidate_next_hp == 0 && attacker_total_cmd >= 16);
 
-                if cookoff {
-                    state.keel_integrity_bp = state
-                        .keel_integrity_bp
-                        .saturating_sub((base_wear as u16).saturating_add(2_600));
-                } else if heavy_siege {
-                    state.keel_integrity_bp = state
-                        .keel_integrity_bp
-                        .saturating_sub((base_wear as u16).saturating_mul(3).max(450));
-                } else {
-                    // Normal engagement: keel holds above 3,200 bp so ship either Limps Home or awaits boarding!
-                    state.keel_integrity_bp = state
-                        .keel_integrity_bp
-                        .saturating_sub((base_wear as u16).min(140))
-                        .max(3_200);
-                }
+                    if cookoff {
+                        state.keel_integrity_bp = state
+                            .keel_integrity_bp
+                            .saturating_sub((base_wear as u16).saturating_add(2_600));
+                    } else if heavy_siege {
+                        state.keel_integrity_bp = state
+                            .keel_integrity_bp
+                            .saturating_sub((base_wear as u16).saturating_mul(3).max(450));
+                    } else {
+                        // Normal engagement: keel holds above 3,200 bp so ship either Limps Home or awaits boarding!
+                        state.keel_integrity_bp = state
+                            .keel_integrity_bp
+                            .saturating_sub((base_wear as u16).min(140))
+                            .max(3_200);
+                    }
 
-                if state.keel_integrity_bp > 0 {
-                    let floor_hp =
-                        ((max_hp as i128 * structural_keel_hp_floor_bp(chassis)) / 10_000).max(1)
-                            as i64;
-                    candidate_next_hp = candidate_next_hp.max(floor_hp);
-                } else {
-                    candidate_next_hp = 0;
-                    hull_destroyed = true;
+                    if state.keel_integrity_bp > 0 {
+                        let floor_hp = ((max_hp as i128 * structural_keel_hp_floor_bp(chassis))
+                            / 10_000)
+                            .max(1) as i64;
+                        candidate_next_hp = candidate_next_hp.max(floor_hp);
+                    } else {
+                        candidate_next_hp = 0;
+                        hull_destroyed = true;
+                    }
                 }
-            }
-            BlockChassisTier::Medium => {
-                // Medium (`Cruiser` / `Colony`): if it still has fuel & residual thrust (`> 1,200 bp`)
-                // and an escape route exists, its keel holds through the blow so it can disengage into `LimpHome`!
-                // If cornered with 0 fuel or immobilized, sustained gunfire fractures the keel to 0.
-                let can_escape_port = !state.immobilized_for_boarding && has_medium_escape_route;
-                let wear = ((raw_hp_dmg_bp * 45) / 100).max(25) as u16;
-                if can_escape_port {
-                    state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear).max(2_000);
-                    let floor_hp =
-                        ((max_hp as i128 * structural_keel_hp_floor_bp(chassis)) / 10_000).max(1)
-                            as i64;
-                    candidate_next_hp = candidate_next_hp.max(floor_hp);
-                } else {
-                    state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear.max(900));
+                BlockChassisTier::Medium => {
+                    // Medium (`Cruiser` / `Colony`): if it still has fuel & residual thrust (`> 1,200 bp`)
+                    // and an escape route exists, its keel holds through the blow so it can disengage into `LimpHome`!
+                    // If cornered with 0 fuel or immobilized, sustained gunfire fractures the keel to 0.
+                    let can_escape_port = !state.immobilized_for_boarding && has_medium_escape_route;
+                    let wear = ((raw_hp_dmg_bp * 45) / 100).max(25) as u16;
+                    if can_escape_port {
+                        state.keel_integrity_bp =
+                            state.keel_integrity_bp.saturating_sub(wear).max(2_000);
+                        let floor_hp = ((max_hp as i128 * structural_keel_hp_floor_bp(chassis))
+                            / 10_000)
+                            .max(1) as i64;
+                        candidate_next_hp = candidate_next_hp.max(floor_hp);
+                    } else {
+                        state.keel_integrity_bp =
+                            state.keel_integrity_bp.saturating_sub(wear.max(900));
+                        if candidate_next_hp == 0 {
+                            state.keel_integrity_bp = 0;
+                            hull_destroyed = true;
+                        }
+                    }
+                }
+                BlockChassisTier::Small => {
+                    let wear = ((raw_hp_dmg_bp * 85) / 100).max(40) as u16;
+                    state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear);
                     if candidate_next_hp == 0 {
                         state.keel_integrity_bp = 0;
                         hull_destroyed = true;
                     }
-                }
-            }
-            BlockChassisTier::Small => {
-                let wear = ((raw_hp_dmg_bp * 85) / 100).max(40) as u16;
-                state.keel_integrity_bp = state.keel_integrity_bp.saturating_sub(wear);
-                if candidate_next_hp == 0 {
-                    state.keel_integrity_bp = 0;
-                    hull_destroyed = true;
                 }
             }
         }
@@ -1278,9 +1293,15 @@ pub fn apply_round_regional_combat_damage(
         sh.hp_milli = candidate_next_hp;
     }
 
-    // Check Outcome 1 (`LimpHome` trigger) for surviving Medium / Capital / Titan hulls!
+    // Check Outcome 1 (`LimpHome` trigger) for surviving non-swarm Medium / Capital / Titan hulls!
     let mut entered_limp_home = false;
-    if !hull_destroyed && matches!(chassis, BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan) {
+    if !hull_destroyed
+        && !is_alien_bio_swarm
+        && matches!(
+            chassis,
+            BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan
+        )
+    {
         entered_limp_home = maybe_initiate_limp_home(world, ship_id, system_id);
     }
 

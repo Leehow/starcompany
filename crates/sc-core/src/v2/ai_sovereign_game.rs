@@ -117,6 +117,47 @@ pub struct SovereignRouteTable {
 }
 
 impl SovereignRouteTable {
+    fn topology_fingerprint(world: &WorldV2) -> (usize, u64) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for (sid, sys) in &world.galaxy.systems {
+            for &b in sid.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for nb in &sys.neighbors {
+                for &b in nb.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                h ^= 0xfe;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        (world.galaxy.systems.len(), h)
+    }
+
+    pub fn build_cached(world: &WorldV2) -> std::sync::Arc<Self> {
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        thread_local! {
+            static ROUTE_CACHE: RefCell<Option<((usize, u64), Arc<SovereignRouteTable>)>> =
+                const { RefCell::new(None) };
+        }
+        let fp = Self::topology_fingerprint(world);
+        ROUTE_CACHE.with(|slot| {
+            if let Some((cached_fp, ref arc)) = *slot.borrow() {
+                if cached_fp == fp {
+                    return Arc::clone(arc);
+                }
+            }
+            let built = Arc::new(Self::build(world));
+            *slot.borrow_mut() = Some((fp, Arc::clone(&built)));
+            built
+        })
+    }
+
     pub fn build(world: &WorldV2) -> Self {
         let sys_ids: Vec<String> = world.galaxy.systems.keys().cloned().collect();
         let n = sys_ids.len();
@@ -511,7 +552,7 @@ fn swarm_proximity_weight_bp(hops: Option<usize>) -> i64 {
 /// Evaluate global geopolitical power distribution, external Swarm threat $T_{i \leftarrow \text{Swarm}}$,
 /// Hegemon identification $H$, and the `socialsim B2` bounded stable-set containment coalition $S$.
 pub fn evaluate_geopolitical_system(world: &WorldV2) -> GeopoliticalSystemEvaluation {
-    let routes = SovereignRouteTable::build(world);
+    let routes = SovereignRouteTable::build_cached(world);
     evaluate_geopolitical_system_with_routes(world, &routes)
 }
 
@@ -1251,7 +1292,8 @@ pub fn choose_optimal_frontier_settlement_with_bias(
         })
         .fold(Milli::ZERO, |acc, (_, r)| acc + r.last_tax_gross.max(Milli::from_int(80)));
 
-    // Sort candidates strictly by observable `ability_bp` desc, `expected_salary` asc, `id` asc (NEVER `greed_bp`!).
+    // Sort candidates strictly by observable `ability_bp` desc, `expected_salary` asc, `id` asc (NEVER `greed_bp`!),
+    // then deterministically rotate by polity ID so 7 parallel AI polities do not all collide on `candidates[0]`!
     let mut best_gov_cand: Vec<&crate::v2::types::GovCandidate> =
         world.governance.candidates.iter().collect();
     best_gov_cand.sort_by(|a, b| {
@@ -1260,6 +1302,15 @@ pub fn choose_optimal_frontier_settlement_with_bias(
             .then_with(|| a.expected_salary.cmp(&b.expected_salary))
             .then_with(|| a.id.cmp(&b.id))
     });
+    if best_gov_cand.len() > 1 {
+        let mut ph: usize = 0x811c_9dc5;
+        for &b in polity.id.as_bytes() {
+            ph ^= usize::from(b);
+            ph = ph.wrapping_mul(0x0100_0193);
+        }
+        let rot = ph % best_gov_cand.len();
+        best_gov_cand.rotate_left(rot);
+    }
 
     let gov_bias_bp = gov_vs_fief_bias_bp.max(0);
 
@@ -2126,26 +2177,25 @@ pub fn plan_crisis_expeditionary_fleet_routing(
             continue;
         }
 
-        let mut crew_ok = true;
+        let mut ready_ship_count = 0usize;
         let mut min_rem_dv = i64::MAX;
         let mut min_fuel_bp = 10_000u32;
         let mut low_hp = false;
         for sid in &fleet.ship_ids {
             let Some(ship) = world.assets.ships.get(sid) else {
-                crew_ok = false;
-                break;
+                continue;
             };
             if is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
-                crew_ok = false;
-                break;
+                continue;
             }
+            ready_ship_count += 1;
             min_rem_dv = min_rem_dv.min(ship.remaining_dv_milli.max(0));
             min_fuel_bp = min_fuel_bp.min(ship.fuel_ratio_bp);
             if ship.hp_milli * 100 < ship.specs.max_hp_milli.max(1) * 45 {
                 low_hp = true;
             }
         }
-        if !crew_ok || low_hp || min_fuel_bp < 4_500 || min_rem_dv == i64::MAX {
+        if ready_ship_count == 0 || low_hp || min_fuel_bp < 4_500 || min_rem_dv == i64::MAX {
             continue;
         }
 
@@ -2159,7 +2209,12 @@ pub fn plan_crisis_expeditionary_fleet_routing(
             };
             let hops = path.len().saturating_sub(1);
             let needed_dv = ((hops as i64) + 1) * hop_dv;
-            if min_rem_dv >= needed_dv {
+            let one_way_dv = (hops as i64) * hop_dv;
+            if min_rem_dv >= needed_dv
+                || (is_friendly_or_allied_port(&fleet.system_id)
+                    && min_fuel_bp >= 9_000
+                    && min_rem_dv >= one_way_dv)
+            {
                 let cand = (*tier, hops, target_sys.clone());
                 if best_dest.as_ref().is_none_or(|b| cand < *b) {
                     best_dest = Some(cand);
@@ -3724,11 +3779,40 @@ pub fn plan_admiralty_counter_threat_pitches_daily(
                             .monopoly_series_unit_price
                             .mul_bp(11_500)
                             .min(spendable.mul_bp_floor(6_500));
+                        let scale = prop.hull_class.yard_scale();
+                        let berth_and_supply_ready = world.corps.get(&prop.corp_id).is_some_and(|c| {
+                            let berths = c.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+                            let busy = c
+                                .shipyard_jobs
+                                .iter()
+                                .filter(|j| !j.is_in_layup_mooring() && j.yard_scale.unwrap_or(scale) == scale)
+                                .count() as u32;
+                            if busy >= berths {
+                                return false;
+                            }
+                            let any_firms = world.galaxy.planets.values().any(|p| !p.dev.firms.is_empty());
+                            if any_firms && c.blueprints.contains_key(&prop.blueprint_id) {
+                                let q = crate::v2::corp_industry::quote_with_advance(
+                                    world,
+                                    &prop.corp_id,
+                                    &prop.blueprint_id,
+                                    None,
+                                    Some("pitch_prototype"),
+                                    crate::v2::types::JitProcurementChannel::AutoCheapest,
+                                    prop.current_ask_price.mul_bp_floor(3_500),
+                                );
+                                q.valid || q.can_stage
+                            } else {
+                                true
+                            }
+                        });
                         if max_val >= prop.current_ask_price && prop.current_ask_price.raw() > 0 {
-                            *decision = "approve_prototype".to_string();
-                            *counter_price = Some(prop.current_ask_price);
-                            *overrun_share_bp = Some(prop.cost_overrun_share_bp);
-                            *reason = Some("战时反制威胁急需，海军部特批原型立项".to_string());
+                            if berth_and_supply_ready {
+                                *decision = "approve_prototype".to_string();
+                                *counter_price = Some(prop.current_ask_price);
+                                *overrun_share_bp = Some(prop.cost_overrun_share_bp);
+                                *reason = Some("战时反制威胁急需，海军部特批原型立项".to_string());
+                            }
                         } else if max_val >= prop.schedule.estimated_direct_cost.mul_bp(11_200) {
                             *decision = "counter_offer".to_string();
                             *counter_price = Some(max_val);
