@@ -2147,6 +2147,25 @@ fn dispatch_command_inner(
             fleet_id,
             target_region,
         ),
+        // --- [peacetime-dual-use-ops] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetShipPeacetimeMode {
+                ship_id,
+                mode,
+                target_planet_id,
+            },
+        ) => super::peacetime_ops::set_ship_peacetime_mode(
+            world,
+            polity_id,
+            ship_id,
+            mode,
+            target_planet_id.clone(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::ApplyFleetPeacetimePreset { preset_id },
+        ) => super::peacetime_ops::apply_fleet_peacetime_preset(world, polity_id, preset_id),
         // --- [phase2-patent-ecosystem] ---
         (
             Seat::Corp { corp_id },
@@ -2556,6 +2575,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::space_city::step_space_city_day(world)?);
     // --- [p3-damage-limphome] ---
     notes.extend(super::regional_combat::step_regional_combat_day(world)?);
+    // --- [peacetime-dual-use-ops] ---
+    notes.extend(super::peacetime_ops::step_peacetime_ship_ops_day(world));
     super::policy::advance_support(world);
 
     // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
@@ -2621,6 +2642,9 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);
         notes.extend(contracts::settle_concessions_month(world)?);
+        // --- [peacetime-dual-use-ops] Settle commercial bay leases, armed merchant charter upkeep offsets,
+        // orbital mobile factory boosts, deep-space science R&D & royal inspection BEFORE monthly SLA billing! ---
+        notes.extend(super::peacetime_ops::settle_peacetime_ship_ops_month(world)?);
         notes.extend(corp_logistics::settle_corp_logistics_and_finance_month(world)?);
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
         // Settle planet war fatigue & unrest AFTER real planetary wages/prices clear this month,

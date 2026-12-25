@@ -277,7 +277,8 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
             }
         }
     }
-    Milli::from_int(w.rules_cfg.merchant_capacity) + Milli(extra_cap)
+    let charter_bonus = super::peacetime_ops::armed_merchant_charter_bonus_cargo_milli(w, id);
+    Milli::from_int(w.rules_cfg.merchant_capacity) + Milli(extra_cap.saturating_add(charter_bonus))
 }
 pub fn free(w: &WorldV2, id: &str) -> Milli {
     let cap = capacity(w, id);

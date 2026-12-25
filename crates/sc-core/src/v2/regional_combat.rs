@@ -651,11 +651,10 @@ pub fn compute_regional_combat_modifiers(
     let thm_bp = st.region_bp(DamageRegion::ThermalPowerTrunk) as u32;
     let cmd_bp = st.region_bp(DamageRegion::CommandBridgeSensors) as u32;
 
-    let firepower_scale_bp = if wpn_bp == 0 {
-        0
-    } else {
-        wpn_bp.clamp(800, 10_000)
-    };
+    // Even when primary turrets (`WeaponMounts == 0`) are wrecked, surviving hulls retain
+    // 12% emergency secondary/point-blank battery output (`1_200 bp`, matching the destroyed-part cap)
+    // so two battered fleets can NEVER lock into an eternal 0-damage zombie stalemate!
+    let firepower_scale_bp = wpn_bp.clamp(1_200, 10_000);
     let pd_scale_bp = pd_bp.clamp(0, 10_000);
     let accel_scale_bp = if st.immobilized_for_boarding || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP as u32 {
         1_000
@@ -684,6 +683,17 @@ pub fn compute_ship_combat_modifiers(
 ) -> RegionalCombatModifiers {
     let mut mods =
         compute_regional_combat_modifiers(world.assets.ship_damage_profiles.get(ship_id));
+    if world
+        .assets
+        .ships
+        .get(ship_id)
+        .is_some_and(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner))
+    {
+        // Alien bio-swarm organisms rapidly regrow mandibles & acid sacs in combat (cannot be rendered toothless zombies).
+        mods.firepower_scale_bp = mods.firepower_scale_bp.max(4_500);
+        mods.accel_scale_bp = mods.accel_scale_bp.max(5_000);
+        return mods;
+    }
     if let Some(maint) = world.assets.ship_maintenance.get(ship_id) {
         for reg in DamageRegion::ALL {
             let mut mapped_parts: u32 = 0;
@@ -1065,18 +1075,26 @@ pub fn apply_round_regional_combat_damage(
         }
 
         // Direct precision fire against exposed external nozzles / airlock turrets / sensor masts
-        // guarantees focused aiming doctrine degrades the targeted subsystem even on ships with minimal dedicated blocks!
-        if let Some(target_reg) = focused {
-            let direct_focus_loss = round_div_i128(raw_hp_dmg_bp * 33_000, 10_000).max(195);
-            *region_loss_acc.entry(target_reg).or_insert(0) += direct_focus_loss;
-        } else {
-            let spread = (raw_hp_dmg_bp / 4).max(5);
-            for r in [
-                DamageRegion::WeaponMounts,
-                DamageRegion::PointDefenseAirlocks,
-                DamageRegion::ThermalPowerTrunk,
-            ] {
-                *region_loss_acc.entry(r).or_insert(0) += spread;
+        // degrades the targeted subsystem proportional to actual penetrating hits (0-damage ricochets do not strip mounts!).
+        if raw_hp_dmg_bp > 0 {
+            if let Some(target_reg) = focused {
+                let min_focus = if raw_hp_dmg_bp >= 15 {
+                    195
+                } else {
+                    raw_hp_dmg_bp * 8
+                };
+                let direct_focus_loss =
+                    round_div_i128(raw_hp_dmg_bp * 33_000, 10_000).max(min_focus);
+                *region_loss_acc.entry(target_reg).or_insert(0) += direct_focus_loss;
+            } else {
+                let spread = (raw_hp_dmg_bp / 4).max(4);
+                for r in [
+                    DamageRegion::WeaponMounts,
+                    DamageRegion::PointDefenseAirlocks,
+                    DamageRegion::ThermalPowerTrunk,
+                ] {
+                    *region_loss_acc.entry(r).or_insert(0) += spread;
+                }
             }
         }
 
@@ -2343,8 +2361,29 @@ pub fn step_regional_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
         .retain(|sid, _| world.assets.ships.contains_key(sid));
 
     let mut notes = Vec::new();
+    let active_battle_sys: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
     let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
     for sid in ship_ids {
+        // Out-of-combat Void Bio-Swarm organisms organically regenerate damaged bio-regions without drydocks.
+        if let Some(sh) = world.assets.ships.get(&sid) {
+            if crate::v2::void_swarm::is_void_swarm_owner(&sh.owner) {
+                let in_battle = matches!(&sh.location, LocationId::System(s) if active_battle_sys.contains(s));
+                if !in_battle {
+                    if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
+                        for reg in DamageRegion::ALL {
+                            let cur = st.region_bp(reg);
+                            if cur < MAX_INTEGRITY_BP {
+                                st.region_integrity_bp
+                                    .insert(reg, cur.saturating_add(600).min(MAX_INTEGRITY_BP));
+                            }
+                        }
+                        st.refresh_threshold_flags();
+                    }
+                }
+                continue;
+            }
+        }
         if let Some(msg) = step_dockyard_regional_repairs_for_ship(world, &sid)? {
             notes.push(msg);
         }

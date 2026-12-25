@@ -31,9 +31,11 @@ pub const VOID_SWARM_COLOR: &str = "#e11d48";
 
 pub const DEFAULT_VOID_SWARM_TRIGGER_MONTH: u32 = 900; // Year 75
 pub const SUBSPACE_TREMOR_LEAD_MONTHS: u32 = 18; // 540 days before breach
-pub const BROOD_WAVE_BIOMASS_COST: i64 = 3_200;
-pub const MAX_ACTIVE_SWARM_SHIPS: usize = 92;
-pub const MAX_TOTAL_SWARM_WAVES: u32 = 7;
+/// Three-Act Void Bio-Swarm crisis pacing: faster biomass proliferation & higher wave ceiling so
+/// Act 1 ambush sweeps deep into the galaxy before mobilized, bio-autopsied Thermal+PD fleets counter-attack!
+pub const BROOD_WAVE_BIOMASS_COST: i64 = 2_300;
+pub const MAX_ACTIVE_SWARM_SHIPS: usize = 100;
+pub const MAX_TOTAL_SWARM_WAVES: u32 = 8;
 
 pub const BIO_CASTE_RIPPER_BP_ID: &str = "bio_caste_ripper";
 pub const BIO_CASTE_ACID_SPITTER_BP_ID: &str = "bio_caste_acid_spitter";
@@ -115,6 +117,16 @@ pub struct VoidSwarmBook {
     pub devoured_planet_ids: BTreeSet<PlanetId>,
     #[serde(default)]
     pub last_wave_spawn_day: u64,
+    // --- [spear-shield-combat-intel] 3-Act Bio-Autopsy & Peak Expansion Telemetry ---
+    /// Global galactic coalition bio-autopsy progress (`0..=10_000 bp`):
+    /// Act 1 (`0%`): conventional kinetic fire reduced to `38%`;
+    /// Act 3 (`100%`): Thermal bio-cauterizer beams surge to `165%` & incoming acid damage cut `-22%`!
+    #[serde(default)]
+    pub weakness_intel_bp: u32,
+    #[serde(default)]
+    pub wreckage_samples_collected: u32,
+    #[serde(default)]
+    pub peak_swarm_systems: u32,
 }
 
 impl Default for VoidSwarmBook {
@@ -133,6 +145,9 @@ impl Default for VoidSwarmBook {
             peak_swarm_power: 0,
             devoured_planet_ids: BTreeSet::new(),
             last_wave_spawn_day: 0,
+            weakness_intel_bp: 0,
+            wreckage_samples_collected: 0,
+            peak_swarm_systems: 0,
         }
     }
 }
@@ -454,19 +469,19 @@ fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
                 && military::is_warship(s.specs.hull_class)
                 && matches!(&s.owner, OwnerId::Polity(pid) if pid != VOID_SWARM_POLITY_ID && world.polities.get(pid).is_some_and(|p| !p.defeated))
         })
-        .map(|s| (ship_composite_power(&s.specs).min(4_500_000)) as i128)
+        .map(|s| (ship_composite_power(&s.specs).min(14_000_000)) as i128)
         .sum();
-    let civ_power = royal_expedition_power.max(900_000);
-    // Scale to expeditionary royal navy power using Lanchester square-root scaling (`isqrt`):
-    // since `build_bio_caste_specs` scales HP, firepower, armor, and penetration simultaneously,
-    // real Lanchester combat strength grows as `~(scale_bp / 10_000)^2.4`!
-    // Using `isqrt` keeps each 23-ship brood wave overwhelming for any lone empire (~3x one nation's
-    // expeditionary fleet, devouring outer colonies) while killable and purgeable by a united coalition!
-    let target_total = (((civ_power * 6_500) / 10_000) * intensity_bp) / 10_000;
+    let civ_power = royal_expedition_power.max(1_200_000);
+    // Three-Act Lanchester scaling (`isqrt`):
+    // Calibrated from 100-year 7-civ empirical brackets:
+    // - Act 1 (0% intel, 45% kinetic / 55% thermal): ~3.5x effective shock punches deep into 30–50% of galaxy!
+    // - Act 3 (100% intel, 185% Thermal cauterizer + -25% acid mitigation): 5.4x combat swing lets mobilized
+    //   counter-refitted coalition fleets hold the line and slowly push back to Purge the hives!
+    let target_total = (((civ_power * 6_400) / 10_000) * intensity_bp) / 10_000;
     let target_per_wave = target_total / (wave_divider.max(1) as i128);
-    let linear_ratio_bp = ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).max(400) as u128;
+    let linear_ratio_bp = ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).max(550) as u128;
     let lanchester_scale_bp = (linear_ratio_bp.saturating_mul(10_000)).isqrt() as i128;
-    lanchester_scale_bp.clamp(1_150, 4_200)
+    lanchester_scale_bp.clamp(1_200, 4_150)
 }
 
 /// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`
@@ -702,8 +717,8 @@ fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
     ensure_void_swarm_polity_and_war_state(world, &primary_hive);
 
     let intensity_bp = world.governance.void_swarm.intensity_bp as i128;
-    let init_biomass = ((((BROOD_WAVE_BIOMASS_COST as i128) * 3 / 4) * intensity_bp) / 10_000)
-        .clamp(600, BROOD_WAVE_BIOMASS_COST as i128 - 100) as i64;
+    let init_biomass = ((((BROOD_WAVE_BIOMASS_COST as i128) * 9 / 10) * intensity_bp) / 10_000)
+        .clamp(700, BROOD_WAVE_BIOMASS_COST as i128 - 80) as i64;
     world.governance.void_swarm.stage = VoidSwarmStage::BroodInvasion;
     world.governance.void_swarm.hive_biomass_units = init_biomass;
 
@@ -1142,7 +1157,13 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     if world.governance.void_swarm.stage != VoidSwarmStage::BroodInvasion {
         return Ok(notes);
     }
-    let cooldown = u64::from(world.rules_cfg.void_swarm_wave_cooldown_days);
+    let base_cooldown = u64::from(world.rules_cfg.void_swarm_wave_cooldown_days);
+    // Act 1 shock phase (<40% bio-autopsy): Swarm breeds 40% faster while unopposed on outer rim!
+    let cooldown = if world.governance.void_swarm.weakness_intel_bp < 4_000 {
+        (base_cooldown * 60) / 100
+    } else {
+        base_cooldown
+    };
     if world.governance.void_swarm.last_wave_spawn_day > 0
         && world.clock.day
             < world
@@ -1175,13 +1196,19 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
         return Ok(notes);
     }
 
-    let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().max(3));
-    // Spawn 1 replicated brood wave per cooldown cycle in deterministic round-robin across hive nodes
+    let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().clamp(2, 4));
+    // During Act 1–2 before coalition cracks 65% bio-autopsy, allow up to 2 synchronized brood waves
+    // per cooldown across distinct hives when biomass is plentiful!
+    let max_per_cycle: usize = if world.governance.void_swarm.weakness_intel_bp < 6_500 {
+        2
+    } else {
+        1
+    };
     let mut spawned = 0usize;
     while world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST
         && count_total_active_swarm_ships(world) < MAX_ACTIVE_SWARM_SHIPS
         && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
-        && spawned < 1
+        && spawned < max_per_cycle
     {
         let idx = (world.governance.void_swarm.brood_waves_spawned as usize) % hive_list.len();
         let spawn_sys = &hive_list[idx];
@@ -1314,6 +1341,10 @@ pub fn step_void_swarm_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         let cur_power = current_void_swarm_fleet_power(world);
         if cur_power > world.governance.void_swarm.peak_swarm_power {
             world.governance.void_swarm.peak_swarm_power = cur_power;
+        }
+        let cur_swarm_sys = world.governance.void_swarm.hive_system_ids.len() as u32;
+        if cur_swarm_sys > world.governance.void_swarm.peak_swarm_systems {
+            world.governance.void_swarm.peak_swarm_systems = cur_swarm_sys;
         }
     }
 
@@ -1505,6 +1536,18 @@ pub struct ViewVoidSwarmCrisis {
     pub peak_swarm_power: i64,
     pub planets_devoured: u32,
     pub brood_ships_destroyed_by_civs: u32,
+    #[serde(default)]
+    pub weakness_intel_bp: u32,
+    #[serde(default)]
+    pub wreckage_samples_collected: u32,
+    #[serde(default)]
+    pub peak_swarm_systems: u32,
+    #[serde(default)]
+    pub act_label_zh: String,
+    #[serde(default)]
+    pub effective_kinetic_mult_bp: i64,
+    #[serde(default)]
+    pub effective_thermal_mult_bp: i64,
     pub advisory_zh: String,
 }
 
@@ -1629,25 +1672,53 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
 
     let current_swarm_power = current_void_swarm_fleet_power(world);
     let civilized_galaxy_power = current_civilized_galaxy_fleet_power(world);
+    let viewer_intel_bp =
+        crate::v2::combat_intel::effective_swarm_weakness_intel_bp(world, viewer_polity_id);
+    let swarm_mods = crate::v2::combat_intel::compute_intel_volley_modifiers(
+        world,
+        viewer_polity_id,
+        VOID_SWARM_POLITY_ID,
+    );
+    let act_label_zh = match book.stage {
+        VoidSwarmStage::Dormant => "静默期".to_string(),
+        VoidSwarmStage::SubspaceTremors => "前兆预警".to_string(),
+        VoidSwarmStage::Purged => "全银河肃清".to_string(),
+        VoidSwarmStage::BroodInvasion => {
+            if viewer_intel_bp < 4_000 {
+                "第一幕·突袭失措期（生物再生未知·常规动能仅45%杀伤）".to_string()
+            } else if viewer_intel_bp < 8_000 {
+                "第二幕·总动员尸检期（热能烧灼弱点初现·巨企赶制抗虫改型）".to_string()
+            } else {
+                "第三幕·针对性反攻期（弱点破译完成·热能抗虫舰享2.00×杀伤）".to_string()
+            }
+        }
+    };
 
     let advisory_zh = match book.stage {
         VoidSwarmStage::Dormant => {
             "深空外环引力背景平稳，暂无生物母巢亚空间震颤信号。".to_string()
         }
         VoidSwarmStage::SubspaceTremors => format!(
-            "外环边缘已锁定 {} 处生物引力震颤突破口（距破界仅剩 {} 个月）！建议立即与邻邦停战缔结通商条约，研发高热能齐射与双重近防阵列抗虫舰型。",
+            "外环边缘已锁定 {} 处生物引力震颤突破口（距破界仅剩 {} 个月）！建议立即与邻邦停战缔结通商条约，筹备深空科研舰与抗虫改装预算。",
             book.tremor_system_ids.len(),
             months_until_breach
         ),
         VoidSwarmStage::BroodInvasion => format!(
-            "噬星母巢正在吞噬殖民星生物质增殖同构战群（活跃母巢 {} 处，生物质储备 {}/{}）！须集结多文明联军封锁咽喉星系并反攻焚毁全部母巢节点！",
+            "{} | 弱点破译 {}.{}%（残骸样本 {} 份 · 当前动能 {}% / 热能 {}%）· 活跃母巢 {} 处（峰值 {} 星系）",
+            act_label_zh,
+            viewer_intel_bp / 100,
+            (viewer_intel_bp % 100) / 10,
+            book.wreckage_samples_collected,
+            swarm_mods.kinetic_mult_bp / 100,
+            swarm_mods.thermal_mult_bp / 100,
             book.hive_system_ids.len(),
-            book.hive_biomass_units,
-            BROOD_WAVE_BIOMASS_COST
+            book.peak_swarm_systems,
         ),
         VoidSwarmStage::Purged => format!(
-            "深空噬星母巢已被全星区联军彻底焚毁肃清（累计歼灭虫群生物舰 {} 艘）。共同外部威胁解除，列强重回多极均势竞争。",
-            book.brood_ships_destroyed_by_civs
+            "深空噬星母巢已被全星区联军彻底焚毁肃清（峰值侵占 {} 星系 · 累计歼灭生物舰 {} 艘 · 弱点破译 {}%）。共同威胁解除，列强重回多极均势。",
+            book.peak_swarm_systems,
+            book.brood_ships_destroyed_by_civs,
+            viewer_intel_bp / 100,
         ),
     };
 
@@ -1677,6 +1748,12 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
         peak_swarm_power: book.peak_swarm_power,
         planets_devoured: book.planets_devoured,
         brood_ships_destroyed_by_civs: book.brood_ships_destroyed_by_civs,
+        weakness_intel_bp: viewer_intel_bp,
+        wreckage_samples_collected: book.wreckage_samples_collected,
+        peak_swarm_systems: book.peak_swarm_systems,
+        act_label_zh,
+        effective_kinetic_mult_bp: swarm_mods.kinetic_mult_bp as i64,
+        effective_thermal_mult_bp: swarm_mods.thermal_mult_bp as i64,
         advisory_zh,
     }
 }

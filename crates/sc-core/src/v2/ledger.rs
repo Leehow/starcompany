@@ -397,6 +397,10 @@ pub struct AssetRegistry {
     #[serde(default)]
     pub ship_maintenance:
         BTreeMap<ShipId, crate::v2::types::ShipMaintenanceLedgerRecord>,
+    // --- [peacetime-dual-use-ops] ---
+    #[serde(default)]
+    pub peacetime_ship_ops:
+        BTreeMap<ShipId, crate::v2::peacetime_ops::PeacetimeShipOpRecord>,
 }
 
 impl AssetRegistry {

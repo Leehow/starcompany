@@ -3478,6 +3478,10 @@ fn plan_polity_month_with_routes(
             ),
         );
     }
+    // --- [peacetime-dual-use-ops] Dynamic peacetime dual-use fleet preset & wartime recall ---
+    if let Some(pt_cmd) = super::peacetime_ops::plan_ai_lord_peacetime_ops_command(world, &polity.id) {
+        cmds.push(pt_cmd);
+    }
     cmds.extend(
         super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
             world,

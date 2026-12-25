@@ -588,9 +588,39 @@ pub struct RefitQuoteBreakdown {
     pub net_refit_bom: BTreeMap<String, Milli>,
 }
 
+/// Execution style for a modernization refit (non-keel sectional vs full drydock gutting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RefitExecutionStyle {
+    /// Non-keel partial / exterior sectional refit (`changed_subsystem_share_bp <= 4_500`):
+    /// work isolates to swapped external mounts or individual compartments (+25% sectional staging labor),
+    /// so the ship stays LIVE in port — commercial tenants keep operating (85% rent) & adjacent troops keep drilling!
+    RollingZoneExterior,
+    /// Full drydock structural/core overhaul (`changed_subsystem_share_bp > 4_500` or major reactor/propulsion gutting):
+    /// fastest 1.0x labor schedule, full drydock detention (`fleet_id = None`), pauses peacetime commercial leasing.
+    #[default]
+    FullDrydockOverhaul,
+}
+
+impl RefitExecutionStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RollingZoneExterior => "rolling_zone_exterior",
+            Self::FullDrydockOverhaul => "full_drydock_overhaul",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::RollingZoneExterior => "非龙骨局部/外部轮流改装（不停租·不停训）",
+            Self::FullDrydockOverhaul => "全舰干坞扣留大拆改装",
+        }
+    }
+}
+
 /// Active drydock modernization refit upgrading an existing veteran fleet warship
 /// to a Certified Block I design (component-diff additive pricing minus automatic old-part salvage,
-/// real drydock detention + recall transit, and veteran reliability inheritance!).
+/// rolling-zone non-keel coexistence OR full drydock detention, and veteran reliability inheritance!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModernizationRefitJob {
     pub id: String,
@@ -612,6 +642,8 @@ pub struct ModernizationRefitJob {
     pub started_day: u64,
     pub estimated_days: u32,
     #[serde(default)]
+    pub execution_style: RefitExecutionStyle,
+    #[serde(default)]
     pub previous_fleet_id: Option<String>,
     #[serde(default)]
     pub original_system_id: String,
@@ -625,8 +657,7 @@ pub struct ModernizationRefitJob {
     pub quote_breakdown: RefitQuoteBreakdown,
 }
 
-/// Returns `true` when `ship_id` is currently recalled or detained in shipyard drydock for a
-/// modernization refit (excluded from active combat fleets and crew teleports until undocking).
+/// Returns `true` when `ship_id` has ANY active modernization refit job (rolling-zone or full drydock).
 pub fn is_ship_in_modernization_refit(world: &WorldV2, ship_id: &str) -> bool {
     world
         .contracts
@@ -634,6 +665,22 @@ pub fn is_ship_in_modernization_refit(world: &WorldV2, ship_id: &str) -> bool {
         .refit_jobs
         .values()
         .any(|r| r.ship_id == ship_id)
+}
+
+/// Returns `true` when `ship_id` is undergoing a non-keel `RollingZoneExterior` refit
+/// (remains in port/fleet while commercial tenants keep operating & adjacent troops keep drilling!).
+pub fn is_ship_in_rolling_zone_refit(world: &WorldV2, ship_id: &str) -> bool {
+    world.contracts.pitch_book.refit_jobs.values().any(|r| {
+        r.ship_id == ship_id && r.execution_style == RefitExecutionStyle::RollingZoneExterior
+    })
+}
+
+/// Returns `true` when `ship_id` is physically detained in a `FullDrydockOverhaul`
+/// (detached from active fleet, commercial tenants paused, remote crew moves blocked until undocking).
+pub fn is_ship_in_full_drydock_refit(world: &WorldV2, ship_id: &str) -> bool {
+    world.contracts.pitch_book.refit_jobs.values().any(|r| {
+        r.ship_id == ship_id && r.execution_style == RefitExecutionStyle::FullDrydockOverhaul
+    })
 }
 
 /// Root persistent registry for Phase 1 Blueprint Pitches, Credibility, Family Uncertainties & Fleet Refits.
@@ -2819,59 +2866,68 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             final_rel_bp,
         );
 
-        // Undock ship cleanly back into its original fleet (if still at shipyard system) or a home royal fleet!
-        let reattach_fid: Option<String> = world.polities.get(&rjob.polity_id).and_then(|pol| {
-            if let Some(ref prev_fid) = rjob.previous_fleet_id {
-                if pol
-                    .fleets
-                    .get(prev_fid)
-                    .is_some_and(|f| f.owner_house.is_none() && f.system_id == undock_sys)
-                {
-                    return Some(prev_fid.clone());
+        // Undock ship cleanly back into its original fleet (for FullDrydockOverhaul; RollingZoneExterior
+        // stayed live in its garrison fleet the whole time so only reattach if detached!).
+        if world
+            .assets
+            .ships
+            .get(&rjob.ship_id)
+            .is_some_and(|s| s.fleet_id.is_none())
+        {
+            let reattach_fid: Option<String> = world.polities.get(&rjob.polity_id).and_then(|pol| {
+                if let Some(ref prev_fid) = rjob.previous_fleet_id {
+                    if pol
+                        .fleets
+                        .get(prev_fid)
+                        .is_some_and(|f| f.owner_house.is_none() && f.system_id == undock_sys)
+                    {
+                        return Some(prev_fid.clone());
+                    }
                 }
-            }
-            pol.fleets
-                .values()
-                .find(|f| f.owner_house.is_none() && f.system_id == undock_sys)
-                .map(|f| f.id.clone())
-        });
-        let target_fid = match reattach_fid {
-            Some(fid) => fid,
-            None => {
-                let fid = world.ids.alloc("flt");
-                if let Some(pol) = world.polities.get_mut(&rjob.polity_id) {
-                    pol.fleets.insert(
-                        fid.clone(),
-                        crate::v2::types::FleetV2 {
-                            id: fid.clone(),
-                            name: format!("改装出坞编队·{}", rjob.ship_name),
-                            owner_polity: rjob.polity_id.clone(),
-                            owner_house: None,
-                            system_id: undock_sys.clone(),
-                            route: Vec::new(),
-                            travel_days_left: 0,
-                            ship_ids: Vec::new(),
-                            doctrine: crate::v2::types::FleetDoctrine::BattleLine,
-                            retreat_threshold_bp: 3_500,
-                        },
-                    );
+                pol.fleets
+                    .values()
+                    .find(|f| f.owner_house.is_none() && f.system_id == undock_sys)
+                    .map(|f| f.id.clone())
+            });
+            let target_fid = match reattach_fid {
+                Some(fid) => fid,
+                None => {
+                    let fid = world.ids.alloc("flt");
+                    if let Some(pol) = world.polities.get_mut(&rjob.polity_id) {
+                        pol.fleets.insert(
+                            fid.clone(),
+                            crate::v2::types::FleetV2 {
+                                id: fid.clone(),
+                                name: format!("改装出坞编队·{}", rjob.ship_name),
+                                owner_polity: rjob.polity_id.clone(),
+                                owner_house: None,
+                                system_id: undock_sys.clone(),
+                                route: Vec::new(),
+                                travel_days_left: 0,
+                                ship_ids: Vec::new(),
+                                doctrine: crate::v2::types::FleetDoctrine::BattleLine,
+                                retreat_threshold_bp: 3_500,
+                            },
+                        );
+                    }
+                    fid
                 }
-                fid
+            };
+            if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
+                sh.fleet_id = Some(target_fid.clone());
             }
-        };
-        if let Some(sh) = world.assets.ships.get_mut(&rjob.ship_id) {
-            sh.fleet_id = Some(target_fid.clone());
-        }
-        if let Some(pol) = world.polities.get_mut(&rjob.polity_id) {
-            if let Some(flt) = pol.fleets.get_mut(&target_fid) {
-                if !flt.ship_ids.contains(&rjob.ship_id) {
-                    flt.ship_ids.push(rjob.ship_id.clone());
+            if let Some(pol) = world.polities.get_mut(&rjob.polity_id) {
+                if let Some(flt) = pol.fleets.get_mut(&target_fid) {
+                    if !flt.ship_ids.contains(&rjob.ship_id) {
+                        flt.ship_ids.push(rjob.ship_id.clone());
+                    }
                 }
             }
         }
 
         notes.push(format!(
-            "【现代化改装出坞】现役舰「{}」完成「{}」换装大修出坞重新入列（老船继承可靠性 {}.{}% · 自动折价回收旧件 {} Cr）！",
+            "【{}完工】现役舰「{}」完成「{}」换装（老船继承可靠性 {}.{}% · 自动折价回收旧件 {} Cr）！",
+            rjob.execution_style.label_zh(),
             rjob.ship_name,
             rjob.target_blueprint_name,
             final_rel_bp / 100,
@@ -4111,6 +4167,33 @@ pub fn dispatch_block_i_modernization_and_follow_on(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn launch_single_modernization_refit_pub(
+    world: &mut WorldV2,
+    pitch_id: &str,
+    corp_id: &str,
+    polity_id: &str,
+    ship_id: &str,
+    ship_name: &str,
+    certified_bp: &BlueprintV2,
+    quote: RefitQuoteBreakdown,
+    yard_hq_sys: &str,
+    hops_to_yard: u32,
+) -> Result<String, CoreError> {
+    launch_single_modernization_refit(
+        world,
+        pitch_id,
+        corp_id,
+        polity_id,
+        ship_id,
+        ship_name,
+        certified_bp,
+        quote,
+        yard_hq_sys,
+        hops_to_yard,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn launch_single_modernization_refit(
     world: &mut WorldV2,
     pitch_id: &str,
@@ -4210,7 +4293,16 @@ fn launch_single_modernization_refit(
         c.monthly_cogs_acc += direct_cost_paid;
     }
 
-    // Physically detach the veteran hull from its active fleet into drydock detention!
+    // Automatically choose execution style from actual engineering scope (ZERO hardcoding!):
+    // - Non-keel partial / exterior upgrades (`changed_subsystem_share_bp <= 4_500`): `RollingZoneExterior`
+    //   (+25% sectional isolation labor, ship stays LIVE in port so commercial tenants keep operating & adjacent troops keep drilling!);
+    // - Major core / propulsion / >45% full-ship overhaul: `FullDrydockOverhaul` (1.0x labor, full fleet detachment in drydock).
+    let execution_style = if quote.changed_subsystem_share_bp <= 4_500 {
+        RefitExecutionStyle::RollingZoneExterior
+    } else {
+        RefitExecutionStyle::FullDrydockOverhaul
+    };
+
     let (previous_fleet_id, original_system_id, ship_accel, veteran_rel_bp, ship_age_months) = {
         let sh = world.assets.ships.get(ship_id);
         let prev_fid = sh.and_then(|s| s.fleet_id.clone());
@@ -4226,22 +4318,27 @@ fn launch_single_modernization_refit(
         let age = sh.map(|s| s.age_months).unwrap_or(0);
         (prev_fid, orig_sys, accel, rel, age)
     };
-    if let Some(ref fid) = previous_fleet_id {
-        if let Some(pol) = world.polities.get_mut(polity_id) {
-            if let Some(flt) = pol.fleets.get_mut(fid) {
-                flt.ship_ids.retain(|sid| sid != ship_id);
-            }
-        }
-    }
     let recall_transit_days_remaining = if hops_to_yard == 0 {
         0
     } else {
         hops_to_yard.saturating_mul(crate::v2::military::hop_travel_days(ship_accel))
     };
-    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
-        sh.fleet_id = None;
-        if recall_transit_days_remaining == 0 && !yard_hq_sys.is_empty() {
-            sh.location = LocationId::System(yard_hq_sys.to_string());
+
+    // Only `FullDrydockOverhaul` physically detaches the hull out of its active fleet!
+    // `RollingZoneExterior` works zone-by-zone / externally while the ship stays live in port!
+    if execution_style == RefitExecutionStyle::FullDrydockOverhaul {
+        if let Some(ref fid) = previous_fleet_id {
+            if let Some(pol) = world.polities.get_mut(polity_id) {
+                if let Some(flt) = pol.fleets.get_mut(fid) {
+                    flt.ship_ids.retain(|sid| sid != ship_id);
+                }
+            }
+        }
+        if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+            sh.fleet_id = None;
+            if recall_transit_days_remaining == 0 && !yard_hq_sys.is_empty() {
+                sh.location = LocationId::System(yard_hq_sys.to_string());
+            }
         }
     }
 
@@ -4260,10 +4357,18 @@ fn launch_single_modernization_refit(
         .clamp(7_000, 9_920);
 
     let scale = certified_bp.hull_class.yard_scale();
-    let total_labor = quote.refit_labor_hours.max(90);
-    let estimated_days = quote
-        .refit_drydock_days
-        .saturating_add(recall_transit_days_remaining);
+    let base_labor = quote.refit_labor_hours.max(90);
+    let total_labor = if execution_style == RefitExecutionStyle::RollingZoneExterior {
+        ((base_labor as u64 * 125) / 100).max(90) as u32
+    } else {
+        base_labor
+    };
+    let est_work_days = if execution_style == RefitExecutionStyle::RollingZoneExterior {
+        ((quote.refit_drydock_days as u64 * 125) / 100).max(8) as u32
+    } else {
+        quote.refit_drydock_days
+    };
+    let estimated_days = est_work_days.saturating_add(recall_transit_days_remaining);
 
     world.contracts.pitch_book.refit_jobs.insert(
         refit_job_id.clone(),
@@ -4286,6 +4391,7 @@ fn launch_single_modernization_refit(
             completed_labor: 0,
             started_day: world.clock.day,
             estimated_days,
+            execution_style,
             previous_fleet_id,
             original_system_id,
             shipyard_system_id: yard_hq_sys.to_string(),

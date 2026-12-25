@@ -43,6 +43,10 @@ pub mod projection;
 pub mod ship_blocks;
 // --- [prototype-pitch-ai] ---
 pub mod ship_pitch;
+// --- [peacetime-dual-use-ops] ---
+pub mod peacetime_ops;
+// --- [spear-shield-combat-intel] ---
+pub mod combat_intel;
 // --- [phase2-space-city] ---
 pub mod space_city;
 // --- [phase2-patent-ecosystem] ---

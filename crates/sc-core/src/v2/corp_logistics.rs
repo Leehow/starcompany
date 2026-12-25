@@ -2008,7 +2008,12 @@ pub fn settle_fleet_and_component_maintenance_month(
         if has_degraded_part {
             avg_rel_mult_bp = (avg_rel_mult_bp * 11_800) / 10_000;
         }
-        let sla_due = rec.base_hull_sla_fee.mul_bp(avg_rel_mult_bp);
+        let peacetime_scale_bp =
+            crate::v2::peacetime_ops::ship_sla_upkeep_scale_bp(world, &ship_id);
+        let sla_due = rec
+            .base_hull_sla_fee
+            .mul_bp(avg_rel_mult_bp)
+            .mul_bp(peacetime_scale_bp);
 
         let buyer_acc: Option<AccountId> = match &ship_owner {
             OwnerId::Polity(pid)

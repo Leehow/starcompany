@@ -142,9 +142,13 @@ function renderActiveRefitsHtml(refits) {
       <div class="v2-col" style="gap:6px">
         ${refits.map((r) => {
           const recallDays = num(r.recall_transit_days_remaining, 0);
+          const isRolling = r.execution_style === 'rolling_zone_exterior';
+          const styleBadge = isRolling
+            ? '<span class="v2-pill v2-pill-good" style="font-size:10px">非龙骨局部轮流改装（不停租·不停训）</span>'
+            : '<span class="v2-pill v2-pill-warn" style="font-size:10px">全舰干坞大拆改装</span>';
           const phaseTxt = recallDays > 0
             ? `<b style="color:#fbbf24">召回返坞航行余 ${recallDays} 日</b>`
-            : `扣留施工 <b style="color:#7dd3fc">${num(r.progress_pct)}%</b> (${num(r.completed_labor)}/${num(r.total_labor)}h)`;
+            : `${isRolling ? '局部轮改' : '扣留施工'} <b style="color:#7dd3fc">${num(r.progress_pct)}%</b> (${num(r.completed_labor)}/${num(r.total_labor)}h)`;
           const salvage = num(r.old_parts_salvage_credit, 0);
           const diffParts = Array.isArray(r.changed_parts_summary) && r.changed_parts_summary.length > 0
             ? r.changed_parts_summary.slice(0, 4).join(' · ')
@@ -152,7 +156,7 @@ function renderActiveRefitsHtml(refits) {
           return `
             <div class="v2-col v2-mono" data-morph-key="pitch-refit-${escapeHtml(r.id)}" style="gap:3px;font-size:11.5px;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.28)">
               <div class="v2-between" style="flex-wrap:wrap;gap:6px">
-                <span><b>${escapeHtml(r.ship_name)}</b> (${escapeHtml(hullZh(r.hull_class))}) → 换装 <b>${escapeHtml(r.target_blueprint_name)}</b></span>
+                <span class="v2-row" style="gap:6px;flex-wrap:wrap"><b>${escapeHtml(r.ship_name)}</b> (${escapeHtml(hullZh(r.hull_class))}) → 换装 <b>${escapeHtml(r.target_blueprint_name)}</b> ${styleBadge}</span>
                 <span>净合同 ${fmt(r.contract_price, 1)} Cr${salvage > 0 ? ` (旧件抵扣 -${fmt(salvage, 1)})` : ''} · ${phaseTxt} · 继承可靠性 <b class="v2-good">${fmtBp(num(r.inherited_reliability_bp, 9200))}</b></span>
               </div>
               ${diffParts ? `<div class="v2-muted" style="font-size:10.5px">变更明细：${escapeHtml(diffParts)}</div>` : ''}

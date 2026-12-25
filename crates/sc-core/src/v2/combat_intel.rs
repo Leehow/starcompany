@@ -1,0 +1,557 @@
+//! Spear-vs-Shield Battle Telemetry, Wreckage Salvage Intel & 3-Act Void Bio-Swarm Weakness Autopsy.
+//!
+//! Hard Engineering Invariants:
+//! - 100% pure-integer fixed-point arithmetic (`i64` / `i128` / `bp`), ZERO `f64`/`f32`.
+//! - Deterministic `BTreeMap` / `BTreeSet` ONLY (ZERO `HashMap`/`HashSet`).
+//! - Zero credit creation (`0 mCr` SFC drift), zero hidden-truth cheating (`vtruth` respected:
+//!   nations ONLY learn an enemy's weapon/defense mix & Swarm weaknesses from real battles,
+//!   salvaged wreckage, TradePact allied intel sharing, and DeepSpaceScienceAndSurvey lab analysis!).
+
+use serde::{Deserialize, Serialize};
+
+use crate::v2::types::{DiplomaticState, PolityId, WorldV2};
+use crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
+
+/// Tactical counter recommendation derived strictly from observed enemy combat telemetry & wreckage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CounterStrategyTag {
+    #[default]
+    BalancedRecon,
+    /// Enemy relies on heavy Kinetic railguns + thick armor -> counter with Missile saturation, high kinetic resist & Boarding.
+    AntiKineticHeavy,
+    /// Enemy relies on high-tracking Thermal laser beams -> counter with Ablative Mirror thermal resist & heavy kinetic snipers.
+    AntiThermalBeam,
+    /// Enemy relies on Missile salvos -> counter with dense Point-Defense laser wall (`HoneycombPDWall`).
+    AntiMissileSwarm,
+    /// Enemy relies on Marine boarding carriers -> counter with Honeycomb blast doors & heavy Marine garrisons.
+    AntiBoardingAssault,
+    /// Enemy is Void Bio-Swarm -> counter with High-Thermal Bio-Cauterizer Beams + Dense PD Spore-Intercept!
+    AntiBioSwarmThermalPd,
+}
+
+impl CounterStrategyTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BalancedRecon => "balanced_recon",
+            Self::AntiKineticHeavy => "anti_kinetic_heavy",
+            Self::AntiThermalBeam => "anti_thermal_beam",
+            Self::AntiMissileSwarm => "anti_missile_swarm",
+            Self::AntiBoardingAssault => "anti_boarding_assault",
+            Self::AntiBioSwarmThermalPd => "anti_bio_swarm_thermal_pd",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::BalancedRecon => "常规侦察期（尚未积累足够敌舰残骸样本）",
+            Self::AntiKineticHeavy => "反重炮厚甲方案（高动能抗性复合甲 + 导弹饱和 / 跳帮绕甲）",
+            Self::AntiThermalBeam => "反热能光束方案（烧蚀镜面高热抗装甲 + 远程动能重炮）",
+            Self::AntiMissileSwarm => "反导弹集群方案（蜂窝密集近防激光阵列 `HoneycombPDWall`）",
+            Self::AntiBoardingAssault => "反跳帮突击方案（多层蜂窝气密隔舱 + 驻舰重装陆战队）",
+            Self::AntiBioSwarmThermalPd => "反噬星虫群方案（高能热能烧灼光束阻断再生 + 密集近防拦截孢子）",
+        }
+    }
+}
+
+/// Persistent enemy combat telemetry & salvaged wreckage dossier held by `observer_polity` on `enemy_polity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EnemyCombatIntel {
+    pub observer_polity: PolityId,
+    pub enemy_polity: PolityId,
+    /// `0..=10_000 bp`: cumulative analytical depth from real battles, wreckage autopsies & lab research.
+    pub intel_depth_bp: u32,
+    pub battles_analyzed: u32,
+    pub wreckage_samples: u32,
+    /// Exponentially smoothed observed enemy weapon shares (`0..=10_000 bp`, sum ~ 10_000).
+    pub observed_kinetic_bp: u32,
+    pub observed_thermal_bp: u32,
+    pub observed_missile_bp: u32,
+    /// Exponentially smoothed observed enemy defensive traits (`0..=10_000 bp`).
+    pub observed_kin_resist_bp: u32,
+    pub observed_thm_resist_bp: u32,
+    pub observed_pd_ratio_bp: u32,
+    pub observed_heavy_armor_bp: u32,
+    /// Current deterministic spear-and-shield counter recommendation derived from observed telemetry.
+    pub recommended_counter: CounterStrategyTag,
+    /// Highest milestone broadcast (`0`, `4000`, `7500`, `10000`) for narrative alerts.
+    #[serde(default)]
+    pub last_milestone_bp: u32,
+    #[serde(default)]
+    pub last_updated_day: u64,
+}
+
+/// Pure-integer volley multipliers applied during space battle resolution (`10_000 = 1.00x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombatIntelVolleyModifiers {
+    pub kinetic_mult_bp: i128,
+    pub thermal_mult_bp: i128,
+    pub missile_mult_bp: i128,
+    /// Incoming damage multiplier for this faction when defending against the analyzed enemy (`<= 10_000`).
+    pub incoming_mitigation_bp: i128,
+}
+
+impl Default for CombatIntelVolleyModifiers {
+    fn default() -> Self {
+        Self {
+            kinetic_mult_bp: 10_000,
+            thermal_mult_bp: 10_000,
+            missile_mult_bp: 10_000,
+            incoming_mitigation_bp: 10_000,
+        }
+    }
+}
+
+/// Projected view of an enemy intelligence dossier for `SeatView` / CLI / Web UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewEnemyCombatIntel {
+    pub enemy_polity: String,
+    pub enemy_name: String,
+    pub intel_depth_bp: u32,
+    pub battles_analyzed: u32,
+    pub wreckage_samples: u32,
+    pub observed_kinetic_bp: u32,
+    pub observed_thermal_bp: u32,
+    pub observed_missile_bp: u32,
+    pub observed_kin_resist_bp: u32,
+    pub observed_thm_resist_bp: u32,
+    pub observed_pd_ratio_bp: u32,
+    pub recommended_counter: String,
+    pub recommended_counter_zh: String,
+    pub is_void_swarm: bool,
+    /// Effective damage multipliers against this enemy (e.g. `3800` -> `16500` for Thermal vs Swarm!).
+    pub effective_kinetic_mult_bp: i64,
+    pub effective_thermal_mult_bp: i64,
+    pub effective_missile_mult_bp: i64,
+}
+
+/// Compute effective Swarm weakness autopsy progress (`0..=10_000 bp`) available to `polity_id`:
+/// combines own autopsy intel, `TradePact` coalition shared intel (90% efficiency), and global milestone floor.
+pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u32 {
+    let mut best = world.governance.void_swarm.weakness_intel_bp;
+    if let Some(own) = world
+        .governance
+        .combat_intel
+        .get(&(polity_id.to_string(), VOID_SWARM_POLITY_ID.to_string()))
+    {
+        best = best.max(own.intel_depth_bp);
+    }
+    if let Some(pol) = world.polities.get(polity_id) {
+        for (ally_pid, dip) in &pol.diplomacy {
+            if matches!(dip, DiplomaticState::TradePact) {
+                if let Some(ally_rec) = world
+                    .governance
+                    .combat_intel
+                    .get(&(ally_pid.clone(), VOID_SWARM_POLITY_ID.to_string()))
+                {
+                    best = best.max((ally_rec.intel_depth_bp * 9) / 10);
+                }
+            }
+        }
+    }
+    best.clamp(0, 10_000)
+}
+
+/// Pure-integer spear-vs-shield & 3-Act Void Bio-Swarm volley modifier lookup (read-only, Rayon-safe!).
+pub fn compute_intel_volley_modifiers(
+    world: &WorldV2,
+    attacker_polity: &str,
+    defender_polity: &str,
+) -> CombatIntelVolleyModifiers {
+    if attacker_polity == VOID_SWARM_POLITY_ID {
+        // Swarm bio-weapons adapt slightly only if human fleet has NOT deciphered their acid/spore spectrum.
+        let def_intel = effective_swarm_weakness_intel_bp(world, defender_polity) as i128;
+        // Once humans analyze Swarm bio-acid & spore vectors (0 -> 100%), they cut incoming Swarm damage by up to -30%!
+        let def_mitigation = (10_000 - (def_intel * 3_000) / 10_000).clamp(7_000, 10_000);
+        return CombatIntelVolleyModifiers {
+            kinetic_mult_bp: 10_000,
+            thermal_mult_bp: 10_000,
+            missile_mult_bp: 10_000,
+            incoming_mitigation_bp: def_mitigation,
+        };
+    }
+
+    if defender_polity == VOID_SWARM_POLITY_ID {
+        // ==================== 3-Act Void Bio-Swarm Weakness Exploitation Curve ====================
+        // Act 1 (0% intel · Ambush Shock): unknown alien bio-regeneration shrugs off 55% of conventional kinetic fire!
+        // Act 2–3 (40% -> 100% autopsy): incendiary ammunition lifts baseline kinetic to 1.25x so mobilized fleets hold
+        // the mid-galaxy front, while specialized high-energy Thermal cauterizers skyrocket to 2.00x to push back & purge!
+        let intel = effective_swarm_weakness_intel_bp(world, attacker_polity) as i128;
+        let kinetic_mult_bp = (4_500 + (intel * 8_000) / 10_000).clamp(4_500, 12_500);
+        let missile_mult_bp = (5_200 + (intel * 8_300) / 10_000).clamp(5_200, 13_500);
+        let thermal_mult_bp = if intel < 3_500 {
+            // Early ambush: thermal only modestly better (55% -> 90%) until bio-carapace weakness is cracked
+            5_500 + (intel * 3_500) / 3_500
+        } else {
+            // Post-breakthrough cauterization curve: rockets from 90% up to 200% (2.00x lethal Swarm killer!)
+            9_000 + ((intel - 3_500) * 11_000) / 6_500
+        }
+        .clamp(5_500, 20_000);
+        let incoming_mitigation_bp = (10_000 - (intel * 3_000) / 10_000).clamp(7_000, 10_000);
+        return CombatIntelVolleyModifiers {
+            kinetic_mult_bp,
+            thermal_mult_bp,
+            missile_mult_bp,
+            incoming_mitigation_bp,
+        };
+    }
+
+    // ==================== Inter-Human Spear-vs-Shield Wreckage Telemetry Bonus ====================
+    let Some(rec) = world
+        .governance
+        .combat_intel
+        .get(&(attacker_polity.to_string(), defender_polity.to_string()))
+    else {
+        return CombatIntelVolleyModifiers::default();
+    };
+    let depth = (rec.intel_depth_bp as i128).clamp(0, 10_000);
+    if depth < 500 {
+        return CombatIntelVolleyModifiers::default();
+    }
+
+    let mut kin_m: i128 = 10_000;
+    let mut thm_m: i128 = 10_000;
+    let mut mis_m: i128 = 10_000;
+
+    // Exploit the enemy's analyzed weakest shield channel!
+    if rec.observed_kin_resist_bp >= rec.observed_thm_resist_bp + 600 {
+        // Enemy stacked heavy kinetic armor -> Thermal beams & Missiles exploit lower thermal/saturation defense!
+        thm_m += (depth * 2_200) / 10_000;
+        mis_m += (depth * 1_600) / 10_000;
+    } else if rec.observed_thm_resist_bp >= rec.observed_kin_resist_bp + 600 {
+        // Enemy stacked mirror thermal armor -> Kinetic railguns punch cleanly through!
+        kin_m += (depth * 2_200) / 10_000;
+    } else {
+        // General tactical fire-control calibration from observed enemy maneuvering
+        kin_m += (depth * 1_000) / 10_000;
+        thm_m += (depth * 1_000) / 10_000;
+    }
+    if rec.observed_pd_ratio_bp < 1_500 {
+        // Enemy runs thin Point-Defense screens -> Missile saturation bonus!
+        mis_m += (depth * 2_000) / 10_000;
+    }
+    let incoming_mitigation_bp = (10_000 - (depth * 1_400) / 10_000).clamp(8_600, 10_000);
+
+    CombatIntelVolleyModifiers {
+        kinetic_mult_bp: kin_m.clamp(10_000, 12_800),
+        thermal_mult_bp: thm_m.clamp(10_000, 12_800),
+        missile_mult_bp: mis_m.clamp(10_000, 12_800),
+        incoming_mitigation_bp,
+    }
+}
+
+/// Summary snapshot of one side's observed weapon/shield makeup in a battle round.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObservedFleetProfile {
+    pub kin_bp: u32,
+    pub thm_bp: u32,
+    pub mis_bp: u32,
+    pub kin_resist_bp: u32,
+    pub thm_resist_bp: u32,
+    pub pd_ratio_bp: u32,
+    pub heavy_armor_bp: u32,
+}
+
+fn classify_counter_strategy(enemy_polity: &str, rec: &EnemyCombatIntel) -> CounterStrategyTag {
+    if enemy_polity == VOID_SWARM_POLITY_ID {
+        return CounterStrategyTag::AntiBioSwarmThermalPd;
+    }
+    if rec.intel_depth_bp < 1_200 {
+        return CounterStrategyTag::BalancedRecon;
+    }
+    if rec.observed_missile_bp >= 3_200 {
+        CounterStrategyTag::AntiMissileSwarm
+    } else if rec.observed_thermal_bp >= 3_500 {
+        CounterStrategyTag::AntiThermalBeam
+    } else if rec.observed_kinetic_bp >= 4_500 || rec.observed_heavy_armor_bp >= 4_000 {
+        CounterStrategyTag::AntiKineticHeavy
+    } else {
+        CounterStrategyTag::AntiBoardingAssault
+    }
+}
+
+#[inline]
+fn smooth_u32(old_val: u32, new_val: u32, battles: u32) -> u32 {
+    if battles <= 1 {
+        new_val
+    } else {
+        ((old_val as u64 * 65 + new_val as u64 * 35) / 100) as u32
+    }
+}
+
+/// Record live combat telemetry & salvaged hull wreckage after a fleet battle round.
+/// Updates BOTH opposing polities' intelligence dossiers, propagates Swarm bio-autopsy progress
+/// across the galactic coalition, and returns milestone alert strings!
+pub fn record_battle_round_wreckage_intel(
+    world: &mut WorldV2,
+    observer_polity: &str,
+    enemy_polity: &str,
+    enemy_profile: ObservedFleetProfile,
+    enemy_hulls_destroyed: u32,
+    own_hulls_lost: u32,
+) -> Vec<String> {
+    if observer_polity == enemy_polity || observer_polity == VOID_SWARM_POLITY_ID {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    let now_day = world.clock.day;
+    let is_swarm = enemy_polity == VOID_SWARM_POLITY_ID;
+
+    // Salvaged wreckage & combat telemetry gain:
+    // - Destroying enemy ships yields rich wreckage autopsies;
+    // - Even taking losses yields critical battle-damage forensic data (especially in Act 1 Swarm shock!).
+    let samples_added = 1 + enemy_hulls_destroyed.saturating_mul(2) + own_hulls_lost.min(2);
+    let depth_gain: u32 = if is_swarm {
+        // Multi-year dramatic galactic autopsy arc (~40-65 bloody combat rounds + lab ships to crack 100%)
+        (45 + enemy_hulls_destroyed.saturating_mul(55) + own_hulls_lost.saturating_mul(45)).min(360)
+    } else {
+        (160 + enemy_hulls_destroyed.saturating_mul(240) + own_hulls_lost.saturating_mul(90))
+            .min(1_200)
+    };
+
+    let key = (observer_polity.to_string(), enemy_polity.to_string());
+    let rec = world
+        .governance
+        .combat_intel
+        .entry(key)
+        .or_insert_with(|| EnemyCombatIntel {
+            observer_polity: observer_polity.to_string(),
+            enemy_polity: enemy_polity.to_string(),
+            ..Default::default()
+        });
+    rec.battles_analyzed = rec.battles_analyzed.saturating_add(1);
+    rec.wreckage_samples = rec.wreckage_samples.saturating_add(samples_added);
+    rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(depth_gain).min(10_000);
+    rec.observed_kinetic_bp = smooth_u32(rec.observed_kinetic_bp, enemy_profile.kin_bp, rec.battles_analyzed);
+    rec.observed_thermal_bp = smooth_u32(rec.observed_thermal_bp, enemy_profile.thm_bp, rec.battles_analyzed);
+    rec.observed_missile_bp = smooth_u32(rec.observed_missile_bp, enemy_profile.mis_bp, rec.battles_analyzed);
+    rec.observed_kin_resist_bp =
+        smooth_u32(rec.observed_kin_resist_bp, enemy_profile.kin_resist_bp, rec.battles_analyzed);
+    rec.observed_thm_resist_bp =
+        smooth_u32(rec.observed_thm_resist_bp, enemy_profile.thm_resist_bp, rec.battles_analyzed);
+    rec.observed_pd_ratio_bp =
+        smooth_u32(rec.observed_pd_ratio_bp, enemy_profile.pd_ratio_bp, rec.battles_analyzed);
+    rec.observed_heavy_armor_bp =
+        smooth_u32(rec.observed_heavy_armor_bp, enemy_profile.heavy_armor_bp, rec.battles_analyzed);
+    rec.recommended_counter = classify_counter_strategy(enemy_polity, rec);
+    rec.last_updated_day = now_day;
+
+    if is_swarm {
+        // Galactic coalition shares Swarm bio-autopsy data across allied scientists!
+        let prev_global = world.governance.void_swarm.weakness_intel_bp;
+        let global_gain = (depth_gain * 75) / 100;
+        let next_global = prev_global.saturating_add(global_gain.max(25)).min(10_000);
+        world.governance.void_swarm.weakness_intel_bp = next_global;
+        world.governance.void_swarm.wreckage_samples_collected = world
+            .governance
+            .void_swarm
+            .wreckage_samples_collected
+            .saturating_add(samples_added);
+
+        if prev_global < 4_000 && next_global >= 4_000 {
+            notes.push("【虫群尸检突破 40%】联军分析战场生物残骸，初步锁定噬星甲壳再生腺体的高能热能烧灼弱点，各大巨企已启动抗虫热能改型研发！".into());
+        } else if prev_global < 7_500 && next_global >= 7_500 {
+            notes.push("【虫群弱点破译 75%】全银河科研网络破译母巢突触频段！换装高热能烧灼光束与密集近防的抗虫战舰已可对虫群造成超额致命杀伤！".into());
+        } else if prev_global < 10_000 && next_global >= 10_000 {
+            notes.push("【虫群弱点 100% 全面破译】生物再生甲壳与强酸孢子机制彻底暴露（热能抗虫战舰杀伤率跃升至 2.00×，酸蚀损伤减免 -30%），全人类联军吹响反攻号角！".into());
+        }
+    }
+
+    notes
+}
+
+/// Monthly boost from `DeepSpaceScienceAndSurvey` lab ships & active `TradePact` intel exchange.
+pub fn advance_lab_and_allied_combat_intel_month(
+    world: &mut WorldV2,
+    polity_id: &str,
+    lab_boost_bp: u32,
+) {
+    if lab_boost_bp == 0 {
+        return;
+    }
+    let is_swarm_active = matches!(
+        world.governance.void_swarm.stage,
+        crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+    );
+    if is_swarm_active {
+        let key = (polity_id.to_string(), VOID_SWARM_POLITY_ID.to_string());
+        let rec = world
+            .governance
+            .combat_intel
+            .entry(key)
+            .or_insert_with(|| EnemyCombatIntel {
+                observer_polity: polity_id.to_string(),
+                enemy_polity: VOID_SWARM_POLITY_ID.to_string(),
+                recommended_counter: CounterStrategyTag::AntiBioSwarmThermalPd,
+                ..Default::default()
+            });
+        rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(lab_boost_bp).min(10_000);
+        world.governance.void_swarm.weakness_intel_bp = world
+            .governance
+            .void_swarm
+            .weakness_intel_bp
+            .saturating_add((lab_boost_bp * 75) / 100)
+            .min(10_000);
+    } else {
+        // Advance analysis on any active enemy dossiers with collected wreckage
+        for ((obs, _enemy), rec) in world.governance.combat_intel.iter_mut() {
+            if obs == polity_id && rec.wreckage_samples > 0 && rec.intel_depth_bp < 10_000 {
+                rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(lab_boost_bp).min(10_000);
+            }
+        }
+    }
+}
+
+/// Project all enemy combat intel dossiers visible to `viewer_polity_id` (zero JS calculation!).
+pub fn project_combat_intel_for_polity(
+    world: &WorldV2,
+    viewer_polity_id: &str,
+) -> Vec<ViewEnemyCombatIntel> {
+    let mut out = Vec::new();
+    for ((obs, enemy), rec) in &world.governance.combat_intel {
+        if obs != viewer_polity_id {
+            continue;
+        }
+        let enemy_name = if enemy == VOID_SWARM_POLITY_ID {
+            crate::v2::void_swarm::VOID_SWARM_NAME_ZH.to_string()
+        } else {
+            world
+                .polities
+                .get(enemy)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| enemy.clone())
+        };
+        let mods = compute_intel_volley_modifiers(world, viewer_polity_id, enemy);
+        let eff_depth = if enemy == VOID_SWARM_POLITY_ID {
+            effective_swarm_weakness_intel_bp(world, viewer_polity_id)
+        } else {
+            rec.intel_depth_bp
+        };
+        out.push(ViewEnemyCombatIntel {
+            enemy_polity: enemy.clone(),
+            enemy_name,
+            intel_depth_bp: eff_depth,
+            battles_analyzed: rec.battles_analyzed,
+            wreckage_samples: rec.wreckage_samples,
+            observed_kinetic_bp: rec.observed_kinetic_bp,
+            observed_thermal_bp: rec.observed_thermal_bp,
+            observed_missile_bp: rec.observed_missile_bp,
+            observed_kin_resist_bp: rec.observed_kin_resist_bp,
+            observed_thm_resist_bp: rec.observed_thm_resist_bp,
+            observed_pd_ratio_bp: rec.observed_pd_ratio_bp,
+            recommended_counter: rec.recommended_counter.as_str().to_string(),
+            recommended_counter_zh: rec.recommended_counter.label_zh().to_string(),
+            is_void_swarm: enemy == VOID_SWARM_POLITY_ID,
+            effective_kinetic_mult_bp: mods.kinetic_mult_bp as i64,
+            effective_thermal_mult_bp: mods.thermal_mult_bp as i64,
+            effective_missile_mult_bp: mods.missile_mult_bp as i64,
+        });
+    }
+    // Sort Void Swarm first, then highest intel depth
+    out.sort_by(|a, b| {
+        b.is_void_swarm
+            .cmp(&a.is_void_swarm)
+            .then_with(|| b.intel_depth_bp.cmp(&a.intel_depth_bp))
+            .then_with(|| a.enemy_polity.cmp(&b.enemy_polity))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::types::{GalaxySpec, V2RulesConfig};
+
+    #[test]
+    fn three_act_void_swarm_weakness_curve_and_inter_human_wreckage_counter_intel() {
+        let mut w = new_world_v2(
+            "intel_test_room".into(),
+            &GalaxySpec {
+                map_seed: "intel_seed_77".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "星穹皇室".into(),
+            "天枢巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+
+        // 1. Act 1 Ambush (0% Swarm intel): unknown alien biology shrugs off 55% of conventional kinetic fire!
+        let act1 = compute_intel_volley_modifiers(&w, &pid, VOID_SWARM_POLITY_ID);
+        assert_eq!(act1.kinetic_mult_bp, 4_500);
+        assert_eq!(act1.thermal_mult_bp, 5_500);
+        assert_eq!(act1.incoming_mitigation_bp, 10_000);
+
+        // 2. Act 2-3 Battle Wreckage Autopsy: bloody engagements + lab analysis push Swarm weakness intel -> 100%!
+        let swarm_prof = ObservedFleetProfile {
+            kin_bp: 3_500,
+            thm_bp: 3_000,
+            mis_bp: 3_500,
+            kin_resist_bp: 2_400,
+            thm_resist_bp: 400,
+            pd_ratio_bp: 1_200,
+            heavy_armor_bp: 4_500,
+        };
+        let mut saw_milestone = false;
+        for _ in 0..45 {
+            let notes = record_battle_round_wreckage_intel(
+                &mut w,
+                &pid,
+                VOID_SWARM_POLITY_ID,
+                swarm_prof,
+                4,
+                2,
+            );
+            if !notes.is_empty() {
+                saw_milestone = true;
+            }
+        }
+        assert!(saw_milestone, "Swarm autopsy milestones must emit alerts");
+        assert_eq!(effective_swarm_weakness_intel_bp(&w, &pid), 10_000);
+
+        let act3 = compute_intel_volley_modifiers(&w, &pid, VOID_SWARM_POLITY_ID);
+        assert_eq!(
+            act3.thermal_mult_bp, 20_000,
+            "Full Swarm bio-autopsy must unlock 2.00x Thermal cauterization weakness multiplier"
+        );
+        assert!(
+            act3.thermal_mult_bp > act3.kinetic_mult_bp * 15 / 10,
+            "Adapted Thermal sweepers ({}) must massively outperform Kinetic guns ({}) vs Swarm",
+            act3.thermal_mult_bp,
+            act3.kinetic_mult_bp
+        );
+        assert_eq!(act3.incoming_mitigation_bp, 7_000);
+
+        // 3. Inter-Human Spear-vs-Shield Wreckage Intel: fighting a Kinetic-heavy + high-kinetic-resist rival
+        //    collects wreckage samples and unlocks AntiKineticHeavy counter + Thermal/Missile weakness targeting!
+        let rival_prof = ObservedFleetProfile {
+            kin_bp: 7_200,
+            thm_bp: 1_500,
+            mis_bp: 1_300,
+            kin_resist_bp: 4_200,
+            thm_resist_bp: 900,
+            pd_ratio_bp: 900,
+            heavy_armor_bp: 6_500,
+        };
+        for _ in 0..10 {
+            record_battle_round_wreckage_intel(&mut w, &pid, "empire_1", rival_prof, 2, 1);
+        }
+        let rec = &w.governance.combat_intel[&(pid.clone(), "empire_1".to_string())];
+        assert_eq!(rec.recommended_counter, CounterStrategyTag::AntiKineticHeavy);
+        assert!(rec.wreckage_samples >= 50 && rec.intel_depth_bp >= 5_000);
+        let h_mods = compute_intel_volley_modifiers(&w, &pid, "empire_1");
+        assert!(
+            h_mods.thermal_mult_bp > 11_000 && h_mods.missile_mult_bp > 11_500,
+            "Wreckage intel on high-kinetic-resist low-PD rival must grant Thermal ({}) & Missile ({}) targeting bonus",
+            h_mods.thermal_mult_bp,
+            h_mods.missile_mult_bp
+        );
+        assert!(h_mods.incoming_mitigation_bp < 9_500);
+    }
+}

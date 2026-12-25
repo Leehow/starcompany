@@ -747,9 +747,9 @@ pub fn assign_ship_crew(
             "{ship_name} 正遭受跳帮接舷战，禁止远程增编或抽调舰员"
         )));
     }
-    if crate::v2::ship_pitch::is_ship_in_modernization_refit(world, ship_id) {
+    if crate::v2::ship_pitch::is_ship_in_full_drydock_refit(world, ship_id) {
         return Err(CoreError::InvalidAction(format!(
-            "{ship_name} 正处于船坞跨代改装扣留期，待出坞后再调整战备配员"
+            "{ship_name} 正处于全舰干坞大拆改装扣留期，待出坞后再调整战备配员"
         )));
     }
 
@@ -2147,8 +2147,12 @@ impl CombatShipSnap {
     ) -> Self {
         let mut snap = Self::from_ship(ship, fleet_id, doctrine);
         let mods = crate::v2::regional_combat::compute_ship_combat_modifiers(world, &ship.id);
-        let wpn_acc_bp = ((mods.firepower_scale_bp as i128)
+        let peacetime_ready_bp =
+            crate::v2::peacetime_ops::peacetime_combat_readiness_mult_bp(world, &ship.id);
+        let wpn_acc_bp = ((((mods.firepower_scale_bp as i128)
             * (mods.accuracy_and_cmd_scale_bp as i128))
+            / 10_000)
+            * peacetime_ready_bp)
             / 10_000;
         let scale_i64 = |v: i64, bp: i128| -> i64 {
             if v <= 0 || bp <= 0 {
@@ -2289,6 +2293,8 @@ fn compute_side_volley_submilli(
     defender_screened: bool,
     attackers_are_offensive: bool,
     battle_round: u32,
+    attacker_intel: crate::v2::combat_intel::CombatIntelVolleyModifiers,
+    defender_mitigation_bp: i128,
 ) -> BTreeMap<String, i128> {
     let mut dmg_map: BTreeMap<String, i128> = BTreeMap::new();
     if attackers.is_empty() || defenders.is_empty() {
@@ -2353,11 +2359,28 @@ fn compute_side_volley_submilli(
             continue;
         }
 
-        let kin_sub = round_div_i128((att.kinetic_firepower_milli.max(0) as i128) * readiness_bp * 1_000, 10_000);
-        let thm_sub = round_div_i128((att.thermal_firepower_milli.max(0) as i128) * readiness_bp * 1_000, 10_000);
+        let kin_sub = round_div_i128(
+            round_div_i128(
+                (att.kinetic_firepower_milli.max(0) as i128) * readiness_bp * 1_000,
+                10_000,
+            ) * attacker_intel.kinetic_mult_bp,
+            10_000,
+        );
+        let thm_sub = round_div_i128(
+            round_div_i128(
+                (att.thermal_firepower_milli.max(0) as i128) * readiness_bp * 1_000,
+                10_000,
+            ) * attacker_intel.thermal_mult_bp,
+            10_000,
+        );
         let mis_sub = round_div_i128(
-            round_div_i128((att.missile_firepower_milli.max(0) as i128) * readiness_bp * 1_000, 10_000)
-                * missile_leak_bp,
+            round_div_i128(
+                round_div_i128(
+                    (att.missile_firepower_milli.max(0) as i128) * readiness_bp * 1_000,
+                    10_000,
+                ) * missile_leak_bp,
+                10_000,
+            ) * attacker_intel.missile_mult_bp,
             10_000,
         );
         if kin_sub + thm_sub + mis_sub <= 0 {
@@ -2454,7 +2477,10 @@ fn compute_side_volley_submilli(
             }
 
             let final_dmg = round_div_i128(
-                round_div_i128(total_pair_sub * screen_mult_bp, 10_000) * dc_mult_bp,
+                round_div_i128(
+                    round_div_i128(total_pair_sub * screen_mult_bp, 10_000) * dc_mult_bp,
+                    10_000,
+                ) * defender_mitigation_bp.clamp(6_500, 10_000),
                 10_000,
             );
             if final_dmg > 0 {
@@ -2520,8 +2546,9 @@ pub fn simulate_fleet_duel_score(
         rounds = r;
         let (a_phi, a_scr) = compute_theater_modifiers(&a_snaps, 24);
         let (b_phi, b_scr) = compute_theater_modifiers(&b_snaps, 24);
-        let dmg_b = compute_side_volley_submilli(&a_snaps, &b_snaps, a_phi, b_scr, true, r);
-        let dmg_a = compute_side_volley_submilli(&b_snaps, &a_snaps, b_phi, a_scr, false, r);
+        let neutral_intel = crate::v2::combat_intel::CombatIntelVolleyModifiers::default();
+        let dmg_b = compute_side_volley_submilli(&a_snaps, &b_snaps, a_phi, b_scr, true, r, neutral_intel, 10_000);
+        let dmg_a = compute_side_volley_submilli(&b_snaps, &a_snaps, b_phi, a_scr, false, r, neutral_intel, 10_000);
 
         for (snap, hp, rem) in &mut a {
             if let Some(&sub) = dmg_a.get(&snap.ship_id) {
@@ -3257,6 +3284,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         def_factions: Vec<CombatFaction>,
         att_snaps: Vec<CombatShipSnap>,
         def_snaps: Vec<CombatShipSnap>,
+        att_intel: crate::v2::combat_intel::CombatIntelVolleyModifiers,
+        def_intel: crate::v2::combat_intel::CombatIntelVolleyModifiers,
     }
 
     struct BattleEvalResult {
@@ -3419,6 +3448,17 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             .map(|b| b.rounds + 1)
             .unwrap_or(1);
 
+        let att_intel = crate::v2::combat_intel::compute_intel_volley_modifiers(
+            world,
+            &attacker_fac.polity_id,
+            &defender_fac.polity_id,
+        );
+        let def_intel = crate::v2::combat_intel::compute_intel_volley_modifiers(
+            world,
+            &defender_fac.polity_id,
+            &attacker_fac.polity_id,
+        );
+
         eval_tasks.push(BattleEvalTask {
             battle_id,
             sys_id: sys_id.clone(),
@@ -3431,6 +3471,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             def_factions,
             att_snaps,
             def_snaps,
+            att_intel,
+            def_intel,
         });
     }
 
@@ -3449,6 +3491,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             def_screened,
             true,
             task.next_round,
+            task.att_intel,
+            task.def_intel.incoming_mitigation_bp,
         );
         let dmg_to_att = compute_side_volley_submilli(
             &task.def_snaps,
@@ -3457,6 +3501,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             att_screened,
             false,
             task.next_round,
+            task.def_intel,
+            task.att_intel.incoming_mitigation_bp,
         );
         BattleEvalResult {
             battle_id: task.battle_id.clone(),
@@ -3703,6 +3749,79 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             bat.defender_losses += def_destroyed.len() as u32;
             bat.attacker_crew_lost += att_crew_loss_round;
             bat.defender_crew_lost += def_crew_loss_round;
+        }
+
+        // --- [spear-shield-combat-intel] Salvage wreckage & record battle telemetry for BOTH sides ---
+        // Guard against 0-damage phantom rounds inflating wreckage samples when neither side could fire.
+        if !res.dmg_to_def.is_empty() || !res.dmg_to_att.is_empty() {
+            let summarize_profile =
+                |snaps: &[CombatShipSnap]| -> crate::v2::combat_intel::ObservedFleetProfile {
+                    let mut kin: i128 = 0;
+                    let mut thm: i128 = 0;
+                    let mut mis: i128 = 0;
+                    let mut pd: i128 = 0;
+                    let mut kres_sum: i128 = 0;
+                    let mut tres_sum: i128 = 0;
+                    let mut heavy_cnt: i128 = 0;
+                    let n = snaps.len().max(1) as i128;
+                    for s in snaps {
+                        kin += s.kinetic_firepower_milli.max(0) as i128;
+                        thm += s.thermal_firepower_milli.max(0) as i128;
+                        mis += s.missile_firepower_milli.max(0) as i128;
+                        pd += s.pd_intercept_milli.max(0) as i128;
+                        kres_sum += s.kinetic_resist_bp as i128;
+                        tres_sum += s.thermal_resist_bp as i128;
+                        if s.hull_class.is_capital() || s.armor_milli >= 80_000 {
+                            heavy_cnt += 1;
+                        }
+                    }
+                    let fp_tot = (kin + thm + mis).max(1);
+                    crate::v2::combat_intel::ObservedFleetProfile {
+                        kin_bp: ((kin * 10_000) / fp_tot).clamp(0, 10_000) as u32,
+                        thm_bp: ((thm * 10_000) / fp_tot).clamp(0, 10_000) as u32,
+                        mis_bp: ((mis * 10_000) / fp_tot).clamp(0, 10_000) as u32,
+                        kin_resist_bp: (kres_sum / n).clamp(0, 10_000) as u32,
+                        thm_resist_bp: (tres_sum / n).clamp(0, 10_000) as u32,
+                        pd_ratio_bp: ((pd * 10_000) / fp_tot).clamp(0, 10_000) as u32,
+                        heavy_armor_bp: ((heavy_cnt * 10_000) / n).clamp(0, 10_000) as u32,
+                    }
+                };
+            let att_prof = summarize_profile(&res.att_snaps);
+            let def_prof = summarize_profile(&res.def_snaps);
+            let att_pids: BTreeSet<String> = res
+                .att_factions
+                .iter()
+                .map(|f| f.polity_id.clone())
+                .collect();
+            let def_pids: BTreeSet<String> = res
+                .def_factions
+                .iter()
+                .map(|f| f.polity_id.clone())
+                .collect();
+            for apid in &att_pids {
+                events.extend(
+                    crate::v2::combat_intel::record_battle_round_wreckage_intel(
+                        world,
+                        apid,
+                        &res.defender_fac.polity_id,
+                        def_prof,
+                        def_destroyed.len() as u32,
+                        att_destroyed.len() as u32,
+                    ),
+                );
+            }
+            for dpid in &def_pids {
+                events.extend(
+                    crate::v2::combat_intel::record_battle_round_wreckage_intel(
+                        world,
+                        dpid,
+                        &res.attacker_fac.polity_id,
+                        att_prof,
+                        att_destroyed.len() as u32,
+                        def_destroyed.len() as u32,
+                    ),
+                );
+            }
         }
 
         // Attempt hop-by-hop retreat along friendly hyperlanes for surviving ships < 35% HP with fuel > 0!
@@ -4609,8 +4728,9 @@ mod tests {
         // Verify unscreened capital takes strictly more damage than screened capital!
         let att = vec![snap("att", HullClass::Corvette)];
         let def_cap = vec![snap("cap", HullClass::Cruiser)];
-        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true, 1);
-        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true, 1);
+        let neutral_intel = crate::v2::combat_intel::CombatIntelVolleyModifiers::default();
+        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true, 1, neutral_intel, 10_000);
+        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true, 1, neutral_intel, 10_000);
         assert!(dmg_unscreened["cap"] > dmg_screened["cap"]);
 
         // Now run live battle in sys_1: strong emp_0 fleet defeats 1 emp_1 corvette and captures starbase!

@@ -2728,6 +2728,118 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         ${renderLordSpaceCityInspectorHtml(ctx.raw)}
         ${renderLordShipCutawayTabsHtml(ctx.raw)}
 
+        ${(() => {
+          const po = ctx.raw?.military?.peacetime_ops;
+          if (!po || num(po.eligible_ship_count) <= 0) return '';
+          const presets = Array.isArray(po.presets) ? po.presets : [];
+          const pships = Array.isArray(po.ships) ? po.ships : [];
+          const modeOpts = [
+            ['combat_standby', '⚔ 全装战备待命 (0日转战)'],
+            ['port_lease_and_drill', '🏛 停港商用租舱+隔壁军训 (18日)'],
+            ['armed_merchant_charter', '🚢 武装商运带员外租 (35日)'],
+            ['deep_space_science_and_survey', '🔬 深空巡天与浮动科研母舰 (25日)'],
+            ['orbital_mobile_factory', '🏭 轨道移动工厂与边疆基建 (30日)'],
+            ['royal_circuit_inspection', '👑 皇家巡狩威慑与反腐 (10日)'],
+            ['orbital_mothball', '🧊 轨道封存减负 (75日)'],
+          ];
+          return `
+            <div class="v2-card" data-morph-key="lord-peacetime-ops" style="border-color:rgba(56,189,248,0.4)">
+              <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                <div>
+                  <strong class="v2-serif" style="font-size:15.5px;color:#bae6fd">⚓ 中大型舰和平期平战结合运营 · 一键推荐预设</strong>
+                  <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
+                    和平期可将中大型/泰坦舰的巨型弹药与物资舱外租娱乐/商贸、带员转租贸易公司或执行边疆基建/科研，兼顾租金冲抵维保、练兵与 Duane 可靠性爬坡；非龙骨局部改装可与在港租舱和军训并行运转。
+                  </div>
+                </div>
+                <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+                  <span class="v2-pill v2-pill-cyan v2-mono">在营 ${num(po.active_commercial_count)}/${num(po.eligible_ship_count)} 艘</span>
+                  <span class="v2-pill v2-pill-good v2-mono">上月维保冲抵 ${fmt(po.total_last_month_upkeep_offset, 1)} + 净租 ${fmt(po.total_last_month_rent, 1)} Cr</span>
+                  <span class="v2-pill v2-pill-gold v2-mono">累计收益 ${fmt(po.total_cumulative_benefit, 1)} Cr</span>
+                  ${num(po.rolling_refit_coexisting_count) > 0 ? `<span class="v2-pill v2-pill-good v2-mono">🔧 ${num(po.rolling_refit_coexisting_count)} 艘局部轮改不停租</span>` : ''}
+                </div>
+              </div>
+
+              <div class="v2-grid-2" style="gap:8px;margin-bottom:10px">
+                ${presets.map((pr) => `
+                  <div class="v2-stage-glass" data-morph-key="peacetime-preset-${escapeHtml(pr.preset_id)}" style="padding:10px;border:${pr.recommended ? '1px solid rgba(250,204,21,0.75)' : '1px solid var(--v2-border)'}">
+                    <div class="v2-between" style="gap:6px;flex-wrap:wrap">
+                      <strong style="font-size:13px;color:${pr.recommended ? '#fde047' : '#e2e8f0'}">${pr.recommended ? '★ ' : ''}${escapeHtml(pr.title_zh)}</strong>
+                      ${pr.recommended ? '<span class="v2-pill v2-pill-gold" style="font-size:10px">AI 局势推荐</span>' : ''}
+                    </div>
+                    <div class="v2-muted" style="font-size:11px;margin:5px 0;line-height:1.4">${escapeHtml(pr.reason_zh)}</div>
+                    <div class="v2-between v2-mono" style="font-size:11px;gap:6px;flex-wrap:wrap">
+                      <span>预估月收益 <b class="v2-good">+${fmt(pr.estimated_monthly_benefit, 1)} Cr</b> · 最长动员 ${num(pr.max_mobilization_days)}d</span>
+                      <button type="button" class="v2-btn v2-btn-sm ${pr.recommended ? 'v2-btn-primary' : ''}" data-apply-peacetime-preset="${escapeHtml(pr.preset_id)}">一键应用 (${num(pr.affected_ship_count)}艘)</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+
+              <details class="v2-fold" data-fold-key="lord_peacetime_ships" ${openFoldKeys.has('lord_peacetime_ships') ? 'open' : ''}>
+                <summary><span>🚢 单舰和平运营明细与非龙骨局部轮流改装共存态 (${pships.length} 艘中/大型/泰坦主力)</span><span class="v2-fold-chevron"></span></summary>
+                <div class="v2-fold-body v2-col" style="gap:6px">
+                  ${pships.map((sh) => `
+                    <div class="v2-between" data-morph-key="peacetime-ship-${escapeHtml(sh.ship_id)}" style="padding:7px 9px;border-radius:7px;background:rgba(15,23,42,0.55);border:1px solid var(--v2-border);flex-wrap:wrap;gap:8px">
+                      <div class="v2-col" style="gap:2px">
+                        <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+                          <strong>${escapeHtml(sh.ship_name)}</strong>
+                          <span class="v2-pill v2-mono" style="font-size:10px">${escapeHtml(sh.yard_scale)}</span>
+                          ${sh.rolling_refit_active ? '<span class="v2-pill v2-pill-good" style="font-size:10px">🔧 非龙骨局部轮改中（不停租·不停训）</span>' : ''}
+                          ${num(sh.conversion_days_left) > 0 ? `<span class="v2-pill v2-pill-warn v2-mono" style="font-size:10px">改舱中 → ${escapeHtml(sh.converting_to_mode || '')} 余${num(sh.conversion_days_left)}d</span>` : ''}
+                        </div>
+                        <div class="v2-mono v2-muted" style="font-size:11px">
+                          可靠性 <b class="v2-good">${fmtBp(sh.reliability_bp)}</b> · 训练 ${fmtBp(sh.training_bp)} · 动员延迟 ${num(sh.mobilization_days)}d · 累计收益 <b class="v2-gold">${fmt(sh.cumulative_benefit, 1)} Cr</b>
+                        </div>
+                      </div>
+                      <select class="v2-select" data-ship-peacetime-mode="${escapeHtml(sh.ship_id)}" style="font-size:11.5px;min-width:210px">
+                        ${modeOpts.map(([k, lbl]) => `<option value="${k}" ${sh.mode === k ? 'selected' : ''}>${lbl}</option>`).join('')}
+                      </select>
+                    </div>
+                  `).join('')}
+                </div>
+              </details>
+            </div>
+          `;
+        })()}
+
+        ${(() => {
+          const intel = Array.isArray(ctx.raw?.military?.combat_intel) ? ctx.raw.military.combat_intel : [];
+          if (intel.length === 0) return '';
+          return `
+            <div class="v2-card" data-morph-key="lord-combat-intel" style="border-color:rgba(167,139,250,0.45)">
+              <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+                <div>
+                  <strong class="v2-serif" style="font-size:15px;color:#ddd6fe">🧬 战场残骸取证与敌军矛/盾克制情报局</strong>
+                  <div class="v2-muted" style="font-size:11.5px;margin-top:2px">
+                    每次海战自动回收敌舰残骸并分析火力/护甲/近防配比，实时为舰队提供弱点打击加成并驱动国内巨企设计针对性反制改装蓝图。
+                  </div>
+                </div>
+                <span class="v2-pill v2-pill-purple v2-mono">${intel.length} 份敌军档案</span>
+              </div>
+              <div class="v2-col" style="gap:7px">
+                ${intel.map((ci) => `
+                  <div class="v2-stage-glass" data-morph-key="intel-${escapeHtml(ci.enemy_polity)}" style="padding:8px 10px">
+                    <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                      <div class="v2-row" style="gap:6px">
+                        <strong>${ci.is_void_swarm ? '☣' : '🎯'} ${escapeHtml(ci.enemy_name)}</strong>
+                        <span class="v2-pill ${ci.is_void_swarm ? 'v2-wax-seal' : 'v2-pill-cyan'} v2-mono">破译度 ${fmtBp(ci.intel_depth_bp)}</span>
+                        <span class="v2-mono v2-muted" style="font-size:11px">交战 ${num(ci.battles_analyzed)} 次 · 残骸 ${num(ci.wreckage_samples)} 份</span>
+                      </div>
+                      <span class="v2-mono" style="font-size:11.5px">
+                        我方杀伤倍率：动能 <b>${fmtBp(ci.effective_kinetic_mult_bp)}</b> · 热能 <b class="v2-good">${fmtBp(ci.effective_thermal_mult_bp)}</b> · 导弹 <b>${fmtBp(ci.effective_missile_mult_bp)}</b>
+                      </span>
+                    </div>
+                    <div class="v2-between v2-muted" style="font-size:11px;margin-top:4px;flex-wrap:wrap;gap:6px">
+                      <span>敌军武器谱：动能 ${fmtBp(ci.observed_kinetic_bp)} / 热能 ${fmtBp(ci.observed_thermal_bp)} / 导弹 ${fmtBp(ci.observed_missile_bp)}（近防比 ${fmtBp(ci.observed_pd_ratio_bp)}）</span>
+                      <strong style="color:#fde68a">推荐反制：${escapeHtml(ci.recommended_counter_zh)}</strong>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        })()}
+
         <!-- Collapsible Drawers: Population Conservation Ledger & Battle Chronicle -->
         <details class="v2-fold" data-fold-key="warroom_pop" ${openFoldKeys.has('warroom_pop') ? 'open' : ''}>
           <summary>
@@ -3348,6 +3460,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         doctrine: t.value,
         retreat_threshold_bp: num(t.dataset.retreat, 3500),
       });
+    } else if (t.matches('[data-ship-peacetime-mode]')) {
+      sendCmd?.({
+        type: 'set_ship_peacetime_mode',
+        ship_id: t.dataset.shipPeacetimeMode,
+        mode: t.value,
+        target_planet_id: null,
+      });
     }
   });
 
@@ -3368,6 +3487,13 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     if (!btn) return;
 
+    if (btn.dataset.applyPeacetimePreset) {
+      sendCmd?.({
+        type: 'apply_fleet_peacetime_preset',
+        preset_id: btn.dataset.applyPeacetimePreset,
+      });
+      return;
+    }
     if (btn.dataset.surveyTier) {
       const sysId = btn.dataset.sys;
       const d = surveyDrafts.get(sysId) || { budget_tier: 'standard', extra_funding: 0 };

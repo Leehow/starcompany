@@ -942,6 +942,48 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         }
     }
 
+    // 5. --- [spear-shield-combat-intel] Feed salvaged wreckage & Swarm bio-autopsy dossiers into PRM+! ---
+    // Shipyards pivot directly into tailored counter-doctrines & refits once clients analyze enemy wreckage.
+    for client_pid in &clients {
+        let swarm_intel_bp =
+            crate::v2::combat_intel::effective_swarm_weakness_intel_bp(world, client_pid);
+        if swarm_alive && !swarm_purged && swarm_intel_bp >= 3_500 {
+            // Post-breakthrough Swarm weakness discovered: surge AntiSwarmThermalSweeper (Thermal + PD) priority!
+            swarm_acc += (swarm_intel_bp as i128) * 24;
+        }
+        for ((obs, enemy), dossier) in &world.governance.combat_intel {
+            if obs != client_pid || enemy == VOID_SWARM_POLITY_ID || dossier.intel_depth_bp < 2_000
+            {
+                continue;
+            }
+            if world.polities.get(enemy).is_none_or(|p| p.defeated) {
+                continue;
+            }
+            let w = (dossier.intel_depth_bp as i128) * 3;
+            match dossier.recommended_counter {
+                crate::v2::combat_intel::CounterStrategyTag::AntiMissileSwarm => {
+                    wolf_acc += w;
+                }
+                crate::v2::combat_intel::CounterStrategyTag::AntiKineticHeavy => {
+                    armor_acc += w;
+                    kiter_acc += w / 2;
+                }
+                crate::v2::combat_intel::CounterStrategyTag::AntiThermalBeam => {
+                    thm_acc += w;
+                }
+                crate::v2::combat_intel::CounterStrategyTag::AntiBoardingAssault => {
+                    board_acc += w;
+                }
+                crate::v2::combat_intel::CounterStrategyTag::AntiBioSwarmThermalPd => {
+                    if !swarm_purged {
+                        swarm_acc += w * 2;
+                    }
+                }
+                crate::v2::combat_intel::CounterStrategyTag::BalancedRecon => {}
+            }
+        }
+    }
+
     let military_sum = armor_acc + board_acc + wolf_acc + hollow_acc + kiter_acc + thm_acc + swarm_acc;
     let open_commissions = world.governance.voyager_book.open_commissions.len() as i128;
     let trade_pacts = clients.len().saturating_sub(1) as i128;

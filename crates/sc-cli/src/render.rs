@@ -1202,6 +1202,96 @@ fn render_fleets(out: &mut String, view: &Value) {
             out.push_str(&format!("  Active Battles: {}\n", battles.len()));
         }
     }
+    // --- [peacetime-dual-use-ops] ---
+    if let Some(po) = view
+        .pointer("/military/peacetime_ops")
+        .filter(|v| v.is_object() && i(v, "/eligible_ship_count") > 0)
+    {
+        out.push_str(&format!(
+            "  [PEACETIME DUAL-USE OPS] eligible={} active_commercial={} rolling_refit_coexisting={} last_month=(rent={:.1}Cr offset={:.1}Cr) cum_benefit={:.1}Cr rec_preset={}\n",
+            i(po, "/eligible_ship_count"),
+            i(po, "/active_commercial_count"),
+            i(po, "/rolling_refit_coexisting_count"),
+            f(po, "/total_last_month_rent"),
+            f(po, "/total_last_month_upkeep_offset"),
+            f(po, "/total_cumulative_benefit"),
+            s(po, "/recommended_preset_id"),
+        ));
+        if let Some(presets) = po.get("presets").and_then(Value::as_array) {
+            for pr in presets {
+                let star = if b(pr, "/recommended") { "★推荐 " } else { "" };
+                out.push_str(&format!(
+                    "    [PRESET] {star}{} ({}) ships={} est_monthly=+{:.1}Cr max_mob={}d | {}\n",
+                    s(pr, "/preset_id"),
+                    s(pr, "/title_zh"),
+                    i(pr, "/affected_ship_count"),
+                    f(pr, "/estimated_monthly_benefit"),
+                    i(pr, "/max_mobilization_days"),
+                    s(pr, "/reason_zh"),
+                ));
+            }
+            out.push_str("    cmd: apply_fleet_peacetime_preset preset_id=<trade_finances_war|frontier_build_and_science|imperial_vigilance|full_war_mobilization>\n");
+        }
+        if let Some(pships) = po.get("ships").and_then(Value::as_array) {
+            for ps in pships {
+                let conv = if i(ps, "/conversion_days_left") > 0 {
+                    format!(
+                        " -> {}({}d)",
+                        s(ps, "/converting_to_mode"),
+                        i(ps, "/conversion_days_left")
+                    )
+                } else {
+                    String::new()
+                };
+                let roll = if b(ps, "/rolling_refit_active") {
+                    " [局部轮改中·不停租不停训]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "    [SHIP-OP] {} ({}, {}) mode={}({}){conv}{roll} mob={}d rel={} trn={} last_benefit={:.1}Cr\n",
+                    s(ps, "/ship_id"),
+                    s(ps, "/ship_name"),
+                    s(ps, "/yard_scale"),
+                    s(ps, "/mode"),
+                    s(ps, "/mode_label_zh"),
+                    i(ps, "/mobilization_days"),
+                    fmt_bp(i(ps, "/reliability_bp")),
+                    fmt_bp(i(ps, "/training_bp")),
+                    f(ps, "/last_month_rent_income") + f(ps, "/last_month_upkeep_offset"),
+                ));
+            }
+            out.push_str("    cmd: set_ship_peacetime_mode ship_id=<id> mode=<combat_standby|port_lease_and_drill|armed_merchant_charter|deep_space_science_and_survey|orbital_mobile_factory|royal_circuit_inspection|orbital_mothball>\n");
+        }
+    }
+    // --- [spear-shield-combat-intel] ---
+    if let Some(cintel) = view
+        .pointer("/military/combat_intel")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.push_str(&format!(
+            "  [COMBAT INTEL & WRECKAGE SALVAGE ({} enemies)]\n",
+            cintel.len()
+        ));
+        for ci in cintel {
+            out.push_str(&format!(
+                "    {} ({}) depth={} battles={} samples={} enemy_mix=[kin:{} thm:{} mis:{}] dmg_mult=[kin:{} thm:{} mis:{}] -> {}\n",
+                s(ci, "/enemy_polity"),
+                s(ci, "/enemy_name"),
+                fmt_bp(i(ci, "/intel_depth_bp")),
+                i(ci, "/battles_analyzed"),
+                i(ci, "/wreckage_samples"),
+                fmt_bp(i(ci, "/observed_kinetic_bp")),
+                fmt_bp(i(ci, "/observed_thermal_bp")),
+                fmt_bp(i(ci, "/observed_missile_bp")),
+                fmt_bp(i(ci, "/effective_kinetic_mult_bp")),
+                fmt_bp(i(ci, "/effective_thermal_mult_bp")),
+                fmt_bp(i(ci, "/effective_missile_mult_bp")),
+                s(ci, "/recommended_counter_zh"),
+            ));
+        }
+    }
     // --- [p3-boarding-cutaway] ---
     if let Some(targets) = view.pointer("/military/boarding_targets").and_then(Value::as_array) {
         if !targets.is_empty() {
@@ -1642,17 +1732,21 @@ fn render_contracts(out: &mut String, view: &Value) {
         }
         if let Some(rarr) = refits {
             for r in rarr {
+                let style = s(r, "/execution_style_zh");
                 let phase = if i(r, "/recall_transit_days_remaining") > 0 {
                     format!("召回航行余{}d", i(r, "/recall_transit_days_remaining"))
+                } else if s(r, "/execution_style") == "rolling_zone_exterior" {
+                    format!("局部轮流改装 {}%", i(r, "/progress_pct"))
                 } else {
                     format!("船坞扣留改装 {}%", i(r, "/progress_pct"))
                 };
                 out.push_str(&format!(
-                    "    [REFIT] {} ship={}({}) -> {} price={:.1}(旧件抵扣-{:.1}) {} ({}/{} labor) vet_rel={}\n",
+                    "    [REFIT] {} ship={}({}) -> {} [{}] price={:.1}(旧件抵扣-{:.1}) {} ({}/{} labor) vet_rel={}\n",
                     s(r, "/id"),
                     s(r, "/ship_name"),
                     s(r, "/ship_id"),
                     s(r, "/target_blueprint_name"),
+                    style,
                     f(r, "/contract_price"),
                     f(r, "/old_parts_salvage_credit"),
                     phase,
@@ -2641,14 +2735,19 @@ fn render_diplomacy(out: &mut String, view: &Value) {
     // --- [p5a-swarm-multicorp] ---
     if let Some(vs) = view.get("void_swarm").filter(|v| v.is_object() && b(v, "/enabled")) {
         out.push_str(&format!(
-            "  [VOID SWARM CRISIS] stage={} ({}) trigger_month={} threat={} hives={} ships={} kills={} | {}\n",
+            "  [VOID SWARM CRISIS] stage={} ({}) trigger_month={} threat={} hives={} peak_sys={} ships={} kills={} autopsy={} (samples={} kin={} thm={}) | {}\n",
             s(vs, "/stage_label_zh"),
             s(vs, "/stage"),
             i(vs, "/trigger_month"),
             fmt_bp(i(vs, "/viewer_threat_bp")),
             vs.get("hive_system_ids").and_then(Value::as_array).map_or(0, Vec::len),
+            i(vs, "/peak_swarm_systems"),
             i(vs, "/active_brood_ships"),
             i(vs, "/brood_ships_destroyed_by_civs"),
+            fmt_bp(i(vs, "/weakness_intel_bp")),
+            i(vs, "/wreckage_samples_collected"),
+            fmt_bp(i(vs, "/effective_kinetic_mult_bp")),
+            fmt_bp(i(vs, "/effective_thermal_mult_bp")),
             s(vs, "/advisory_zh"),
         ));
     }

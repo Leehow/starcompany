@@ -1378,6 +1378,9 @@ pub struct GovernanceBook {
     // --- [p5a-swarm-multicorp] ---
     #[serde(default)]
     pub void_swarm: crate::v2::void_swarm::VoidSwarmBook,
+    // --- [spear-shield-combat-intel] ---
+    #[serde(default, with = "crate::v2::types::map_as_vec")]
+    pub combat_intel: BTreeMap<(PolityId, PolityId), crate::v2::combat_intel::EnemyCombatIntel>,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -3951,6 +3954,16 @@ pub enum SeatCommand {
         fleet_id: String,
         target_region: String,
     },
+    // --- [peacetime-dual-use-ops] Medium/Capital/Titan Peacetime Dual-Use Operations & Presets ---
+    SetShipPeacetimeMode {
+        ship_id: String,
+        mode: String,
+        #[serde(default)]
+        target_planet_id: Option<PlanetId>,
+    },
+    ApplyFleetPeacetimePreset {
+        preset_id: String,
+    },
     // --- [p3-blindbox-century] Deep-Space Mystery BlindBoxEncounter & Relic R&D ---
     ResolveBlindBoxAnomaly {
         anomaly_id: String,
@@ -4063,7 +4076,10 @@ impl SeatCommand {
             // --- [p4c-rebellion-parliament] ---
             | SeatCommand::RespondPeacePetition { .. }
             | SeatCommand::ProposeParliamentBill { .. }
-            | SeatCommand::WhipParliamentVote { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::WhipParliamentVote { .. }
+            // --- [peacetime-dual-use-ops] ---
+            | SeatCommand::SetShipPeacetimeMode { .. }
+            | SeatCommand::ApplyFleetPeacetimePreset { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -4278,6 +4294,9 @@ impl SeatCommand {
             SeatCommand::SetFleetTargetRegionDoctrine { .. } => {
                 "set_fleet_target_region_doctrine"
             }
+            // --- [peacetime-dual-use-ops] ---
+            SeatCommand::SetShipPeacetimeMode { .. } => "set_ship_peacetime_mode",
+            SeatCommand::ApplyFleetPeacetimePreset { .. } => "apply_fleet_peacetime_preset",
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly { .. } => "resolve_blind_box_anomaly",
             SeatCommand::RedeemBlindBoxSampleForRd { .. } => "redeem_blind_box_sample_for_rd",
@@ -5046,6 +5065,19 @@ impl SeatCommand {
                   f("grant_amount", "number", true, "实拨地方基建经费总额 (信用币，由 Polity 划入各省 LocalAdmin)"),
               ],
               r#"{"type":"whip_parliament_vote","bill_id":"bill_1","tactic":"infra_grant","grant_amount":800}"#),
+            // --- [peacetime-dual-use-ops] ---
+            c("set_ship_peacetime_mode", "lord", "military", "为单艘中/大型/泰坦军舰切换和平期平战结合运营模式（停港商业租舱+隔壁军训 / 带员外租武装商运 / 深空科研实验母舰 / 边疆轨道移动基建工厂 / 皇家巡狩威慑反腐 / 轨道低耗封存 / 全装战备待命）",
+              vec![
+                  f("ship_id", "string", true, "本国直属中型/大型/泰坦军舰 ID"),
+                  f("mode", "enum(combat_standby|port_lease_and_drill|armed_merchant_charter|deep_space_science|orbital_mobile_factory|royal_circuit_inspection|orbital_mothball)", true, "目标和平期运营模式"),
+                  f("target_planet_id", "string", false, "可选驻泊/基建支援目标星球 ID"),
+              ],
+              r#"{"type":"set_ship_peacetime_mode","ship_id":"ship_cruiser_1","mode":"armed_merchant_charter","target_planet_id":null}"#),
+            c("apply_fleet_peacetime_preset", "lord", "military", "一键套用中大型舰和平期推荐运营预设（以商养战 / 拓荒科教 / 巡狩戒备 / 全军临战紧急清租召回）",
+              vec![
+                  f("preset_id", "enum(trade_finances_war|frontier_build_and_science|imperial_vigilance|full_war_mobilization)", true, "预设方案 ID"),
+              ],
+              r#"{"type":"apply_fleet_peacetime_preset","preset_id":"trade_finances_war"}"#),
         ]
     }
 }
@@ -5669,6 +5701,15 @@ mod schema_tests {
             SeatCommand::SetFleetTargetRegionDoctrine {
                 fleet_id: "flt_1".into(),
                 target_region: "thruster_nozzles".into(),
+            },
+            // --- [peacetime-dual-use-ops] ---
+            SeatCommand::SetShipPeacetimeMode {
+                ship_id: "ship_cruiser_1".into(),
+                mode: "port_lease_and_drill".into(),
+                target_planet_id: Some("pl_0".into()),
+            },
+            SeatCommand::ApplyFleetPeacetimePreset {
+                preset_id: "trade_finances_war".into(),
             },
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly {

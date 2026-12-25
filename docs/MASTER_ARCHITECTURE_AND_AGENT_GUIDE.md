@@ -81,9 +81,14 @@
 ### 理念 4：原型机快造 vs 漫长可靠性测试 + 差量换件改装与真实扣船轮换 + 双层在役维保闭环
 - **跨尺度物理质变（船越大，性价比与船企利润双升）**：大船不是小船的线性放大，而是破除小尺度物理约束产生质变——平方-立方容积经济（单位容积壳体料耗随尺度递减 `-18% ~ -48%`，货舱容积 `+35% ~ +160%`）、劳森聚变磁约束与废热回收（发电密度 `+35% ~ +140%`、废热 `-12% ~ -36%`）、长磁喷管比冲跃迁、公里级导轨炮破甲与厚重复合装甲**物理跳弹阈值（`armor > pen × 3`）**。物理盈余由买卖双方共享：领主单位信用点获得的综合战力/运力随船体增大单调提升，同时垄断大坞每船台日净利润达到小船台的 `3×–8×`。
 - **为什么原型机造得快、军规批产交付慢？老船为什么越用越可靠？** 原型舰总装工时仅占标准量产的 **`62%`**，但初产部件可靠性（`reliability_bp`）低（磨合期仅 `~6,800–7,500 bp`），不仅月度维保费倍率高昂，实战高负载下还会直接触发机械/热控故障（`Malfunctioning`）。必须依靠**台架耐久试车 + 实船海试 + 实战应力报告 + 持续缴纳月度维保的在役件月积累**，沿 **Duane 可靠性增长曲线** 与舰体服役磨合红利逐步成熟至军规级（`9,400–9,920 bp`）。
-- **零硬编码差量换件改装 + 真实进坞扣船与空间数量/质量博弈**：
+- **零硬编码差量换件改装 + 非龙骨局部轮流改装 + 真实进坞扣船轮换**：
   - 改装价格与工期不再硬编码 `30%` 或 `1/10`，而是由 `compute_component_diff_refit_quote` 逐项比对旧舰已装部件与目标改型蓝图的差异，按 **新换件实时 JIT 料费 + 船坞拆装工时与泊位运营费 + 改造成本与工装摊销 + 科研摊销 + 垄断利润 − 旧部件按磨损自动折价回收抵扣** 叠加计算；未改动的原装部件原地保留其全部服役月数与高可靠性，被拆旧件自动退役停费（100% SFC 守恒）；
-  - 改装在性价比、工期与老船磨合可靠性三方面均全面优于造新船，但**会真实将该舰从现役作战编队抽离、按星系跳数返航并扣留在船坞施工**；因此领主 AI 依据星区数量与战备状态实施轮换进坞比例上限（战时至少保留 `75%` 在编、平时保留 `50%` 及多星区巡逻覆盖），自然平衡“少造新船多升级”与“保持足够编队数量覆盖宇宙疆域”。
+  - **两档施工体制**：凡未改动龙骨/核心结构且变更子系统占比 `<= 45%` 的局部换装，自动采用**非龙骨局部轮流/外舷改装（`RollingZoneExterior`）**——仅多 `+25%` 分区隔离施工工时，**不将巨舰抽离驻防编队**，商业租户照常营业（`85%` 租金）且相邻军事区照常训练；超过阈值的龙骨/全舰大拆才走**全舰干坞大拆（`FullDrydockOverhaul`）**，按星系跳数返航扣留船坞，领主 AI 依据星区数量与战备状态实施轮换进坞比例上限（战时至少保留 `75%` 在编、平时保留 `50%`）。
+- **中大型舰和平期 7 模式平战结合运营与 4 套局势预设（`peacetime_ops.rs`）**：
+  - 中/大型及泰坦舰在和平期无需白交巨额维保费空耗在港：可在 **全装战备待命 / 停港商用租舱+隔壁军训 / 武装商运带员外租 / 深空巡天与浮动科研母舰 / 轨道移动工厂与边疆基建 / 皇家巡狩威慑与反腐 / 轨道封存减负** 7 种模式间按单舰或一键局势推荐预设自由切换（所有租金、维保冲抵、科研实验费、星港改舱工费均严格遵守 100% SFC 守恒）；同时用真实战时动员清租延迟（`10–75` 日）与平战改舱战斗惩罚（猝不及防遇袭仅发挥 `45%–70%` 战力）形成深层战略权衡。
+- **战场残骸矛/盾克制情报闭环 × 深空噬星虫潮三幕史诗危机（`combat_intel.rs` + `void_swarm.rs`）**：
+  - 每次人类列强内战与抗虫海战都会按真实敌方武器/护甲/近防配比回收残骸样本（`EnemyCombatIntel`），实时转化为针对敌方弱盾通道的打击加成与受击减免，并驱动母国及盟国巨企的 `PRM+` 蓝图与改装研发，自然涌现“交战收集残骸 → 研发针对性反制方案 → 改装舰队克制敌手”的矛与盾演化博弈；
+  - 噬星虫潮严格按**三幕史诗曲线**展开：第一幕突袭期未知生物再生使人类常规动能仅发挥 `45%` 杀伤（热能 `55%`），配合高强度多路虫群（最高 8 波 / 100 艘在场生物舰）深入席卷大片星海；第二幕联军总动员靠实战残骸、`TradePact` 情报共享与深空科研母舰推进生物弱点尸检（`40% / 75% / 100%` 节点）；第三幕巨企量产并改装抗虫热能+近防战舰，解锁 **`2.00×` 热能生物烧灼杀伤**与 `-30%` 强酸减免，顶住攻势后逐步反推焚毁全部母巢。
 - **双层在役维保现金流（PBL / SLA，100% SFC 守恒）**：
   - **第一层（买方势力/行商 → 承建巨企）**：在役舰船按月缴纳整舰维保 SLA 服务费（`base_hull_sla_fee >= 1.35×` 装舰零件基础维护之和），既成为造船巨企穿越订单周期的经常性现金流支柱，又构成领主常备舰队规模的天然财政天花板；
   - **第二层（承建巨企 → 外部部件商 / 内部驻场技工）**：每艘船按真实装舰零件清单（`InstalledPartLifecycleV2`）逐件按月计费（外购件付给 `ComponentVendor`，自产件付给 `Households`）；**一旦某零件在战斗中被击毁（`Destroyed`）或在进坞大修/改装换新退役（`Scrapped`），该零件维保费即刻归零！**
@@ -117,7 +122,7 @@
 | **路演推销、62% 原型机、Duane 可靠性与双层 SLA 维保** | [ship_pitch.rs](../crates/sc-core/src/v2/ship_pitch.rs), [corp_logistics.rs](../crates/sc-core/src/v2/corp_logistics.rs), [public_finance.rs](../crates/sc-core/src/v2/public_finance.rs) | `Draft -> Pitch -> 最多3轮议价 -> Prototype(62%工时) -> SeaTrial -> Block I`；Duane 曲线将试车/海试/实战/在役件月转化为 `reliability_bp`；月结执行 `Polity -> Corp` 整舰 SLA 维保与 `Corp -> Vendor/Households` 单零件维保（损毁/换装即停费）。 |
 | **部位战损、跳帮巷战与太空移动城市** | [military.rs](../crates/sc-core/src/v2/military.rs), [regional_combat.rs](../crates/sc-core/src/v2/regional_combat.rs), [boarding_combat.rs](../crates/sc-core/src/v2/boarding_combat.rs), [space_city.rs](../crates/sc-core/src/v2/space_city.rs), [ship_cohorts.rs](../crates/sc-core/src/v2/ship_cohorts.rs) | 5 大部位战损 + 零件级故障/损毁 + `LimpHome` 返港；`OriginCohort` 百万自然人守恒；逐格气密门跳帮战与俘虏转换；舰内商业街/随舰车间与过境星球实盘买补给（守口粮红线与星港吞吐上限）。 |
 | **封臣/总督/直辖治理、行商世家、地方船厂与 1A 议会革命** | [governance.rs](../crates/sc-core/src/v2/governance.rs), [voyagers.rs](../crates/sc-core/src/v2/voyagers.rs), [regional_shipyards.rs](../crates/sc-core/src/v2/regional_shipyards.rs), [rebellion_regime.rs](../crates/sc-core/src/v2/rebellion_regime.rs), [policy.rs](../crates/sc-core/src/v2/policy.rs) | 直辖距离效率衰减 $E(d,u)$ vs 驻地总督（按留存率缩放）/世袭贵族自主建设；贵族变产缴皇状特许金出海经商（跨航次抵亏净利贡税）；地方船厂静态底盘锚定 + T3 硬封顶；四支柱地下同盟起义、裂土独立与 `1A` 议会共和宪政转制及法案党鞭投票。 |
-| **七文明博弈 AI 与深空噬星虫潮** | [ai.rs](../crates/sc-core/src/v2/ai.rs), [ai_sovereign_game.rs](../crates/sc-core/src/v2/ai_sovereign_game.rs), [ai_corp_game.rs](../crates/sc-core/src/v2/ai_corp_game.rs), [void_swarm.rs](../crates/sc-core/src/v2/void_swarm.rs), [blind_box.rs](../crates/sc-core/src/v2/blind_box.rs) | 威胁均势、`B2` 反霸同盟、Olson 坐寇压榨、Stackelberg 拆解密约、`PRM+` 五系积木造船与虫群 `Purged` 后战报遗忘；虫潮 `Dormant -> SubspaceTremors -> VanguardBreach -> BroodInvasion -> Purged` 全周期与 `isqrt` 兰彻斯特波次缩放。 |
+| **和平期巨舰平战运营、战场残骸克制情报与虫潮三幕危机** | [peacetime_ops.rs](../crates/sc-core/src/v2/peacetime_ops.rs), [combat_intel.rs](../crates/sc-core/src/v2/combat_intel.rs), [void_swarm.rs](../crates/sc-core/src/v2/void_swarm.rs), [ai.rs](../crates/sc-core/src/v2/ai.rs), [ai_sovereign_game.rs](../crates/sc-core/src/v2/ai_sovereign_game.rs), [ai_corp_game.rs](../crates/sc-core/src/v2/ai_corp_game.rs), [blind_box.rs](../crates/sc-core/src/v2/blind_box.rs) | 7 种中/大型舰和平期平战结合模式与 4 套局势推荐预设（含非龙骨局部轮流改装不停租不停训共存）；战场残骸取证与矛/盾武器克制倍率（接入 `military.rs` 与 `PRM+` 针对性反制改装）；深空噬星虫潮三幕危机弧线（`45% -> 200%` 热能弱点破译曲线 + 最高 8 波/100 生物舰）与威胁均势/`B2` 反霸/坐寇压榨/议会党鞭 AI。 |
 
 ---
 
@@ -209,6 +214,7 @@ flowchart TB
    - `military::step_military_day`（Rayon 并行多星系海战、补给、训练、撤退）
    - `boarding_combat::step_boarding_combat_day`（陆战队逐格跳帮夺舰）
    - `space_city::step_space_city_day`（百万级移动舰城随舰车间/过境星港付费补给）
+   - `peacetime_ops::step_peacetime_ship_ops_day`（中大型舰星港平战改舱倒计时与状态切换）
    - `regional_combat::step_regional_combat_day`（五大部位修复、`LimpHome` 拖返与断港饿垮判定）
    - `policy::advance_support`（战争支持度日更）
 4. **深空生态与政治危机日推进**：
@@ -224,7 +230,7 @@ flowchart TB
 ### 5.2 月末 1 日宏观边界（`day % 30 == 0`）
 1. 重置各国月度财政累加器；全银河存活舰船 `age_months += 1`。
 2. `policy::apply_pending` → `corp_science::settle_science_and_patents_month` → `governance::refresh_capital_distances`。
-3. `contracts::settle_concessions_month` → `corp_logistics::settle_corp_logistics_and_finance_month`（**双层在役 SLA 整舰/单零件维保费在此按月结算**）。
+3. `contracts::settle_concessions_month` → `peacetime_ops::settle_peacetime_ship_ops_month`（**中大型舰和平期租舱租金/商运维保冲抵/边疆基建/深空科研残骸破译/巡狩反腐与非龙骨局部轮改共存月结**）→ `corp_logistics::settle_corp_logistics_and_finance_month`（**双层在役 SLA 整舰/单零件维保费在此按月结算，封存舰按 `22%` 计费**）。
 4. `planetary::settle_planetary_economy_month`（8 行业国内企业注水出清）→ `policy::settle`（真实购买力驱动星球疲劳与骚乱）→ `settle_colonies_and_rd_month` → `governance::settle_governance_month`（直辖/总督/贵族税收与审计）。
 5. 股权与资本市场：`exchange::tax` → `patrimony::invest` → `corporate_market::settle_post_tax_dividends_capex_and_ma` → `banking::rebalance` → `planetary::run_vassal_and_governor_planet_ai` → `vic3_economy::settle_monthly_markets_and_charter`（**`c_safe` 分红护栏与帝国宪章分成**）→ `banking::recover_month` → `dynasty::update` → `nobility::record`。
 6. 高阶系统月结：`ship_pitch::step_admiralty_modernization_month` → `space_city::settle_space_city_month` → `patent_ecosystem::settle_patent_ecosystem_month`（**统一 6 领域专注度天花板 `FoM` 演化与 10 部件商研发**）→ `voyagers::settle_voyagers_and_nomads_month` → `regional_shipyards::settle_regional_shipyards_month` → `rebellion_regime::settle_rebellion_and_parliament_month` → `void_swarm::settle_void_swarm_month`。
@@ -251,7 +257,7 @@ flowchart TB
 | **账本、金融与宏观经济** | `ledger.rs`、`vic3_economy.rs`、`planetary.rs`、`corporate_market.rs`、`exchange.rs`、`banking.rs`、`public_finance.rs`、`policy.rs` | SFC `I1–I4` 双账本、8 行业国内企业注水出清、贸易门与关税、股权市场、国债与公司债、民生购买力与战争疲劳 |
 | **统一研发、专利与部品** | `patent_ecosystem.rs` (5.5k)、`corp_science.rs` (2.9k) | 6 领域专注度天花板与 `FoM` 达标定代、10 部件商民单飞轮与共生股权、专利交易所、试车台与 Duane 可靠性爬坡 |
 | **积木造船、车间与 JIT** | `ship_blocks.rs` (5.3k)、`ship_pitch.rs` (5.2k)、`corp_industry.rs` (4.0k)、`locked_supply.rs` (3.8k)、`yard_orders.rs`、`contracts.rs` (4.5k)、`corp_logistics.rs` (2.0k) | 积木宏块 4 约束求解、主动路演与 62% 原型海试、7 车间 × 3 级船台、零囤货锁料报价、分阶段托管与双层 SLA 维保 |
-| **战争、部位损伤、跳帮与舰城** | `military.rs` (5.0k)、`regional_combat.rs` (3.7k)、`boarding_combat.rs` (4.0k)、`space_city.rs` (5.1k)、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战、集火与预备分舰队、5 部位战损与 `LimpHome`、逐格跳帮夺舰、百万人口舰城与过境买补给 |
+| **战争、和平运营、残骸克制与舰城** | `military.rs` (5.2k)、`combat_intel.rs` (0.6k)、`peacetime_ops.rs` (1.6k)、`regional_combat.rs` (3.7k)、`boarding_combat.rs` (4.0k)、`space_city.rs` (5.1k)、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战与残骸矛/盾克制采样、中大型舰和平期 7 模式平战运营与预设、5 部位战损与 `LimpHome`、逐格跳帮夺舰、百万人口舰城与过境买补给 |
 | **政体治理、行商、地方船厂与虫潮** | `governance.rs` (7.1k)、`voyagers.rs` (7.1k)、`rebellion_regime.rs` (5.9k)、`regional_shipyards.rs` (5.4k)、`blind_box.rs` (3.0k)、`void_swarm.rs` (2.3k)、`survey.rs`、`galaxy_gen.rs`、`territory_geom.rs` | 直辖/总督/贵族、世家传承、远洋行商世家与中立游商、地方船厂与静态底盘防复利、四支柱叛乱与 `1A` 议会共和、深空盲盒与噬星虫潮 |
 | **多层博弈 AI** | `ai.rs` (4.5k)、`ai_sovereign_game.rs` (5.6k)、`ai_corp_game.rs` (5.1k) | 日/月调度、静态星图路由缓存、威胁均势/`B2` 反霸/坐寇压榨/议会党鞭、`PRM+` 非传递积木造船师与多企研发专利博弈 |
 | **压测与基准示例** | `examples/two_century_7civ_swarm_bench.rs`、`examples/century_space_city_bench.rs`、`examples/closed_decade.rs` | 100/200 年 7 文明 × 7 巨企 + 虫群总压测、百年移动舰城压测、10 年闭环经济基准 |

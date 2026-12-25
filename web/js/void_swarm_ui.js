@@ -174,15 +174,22 @@ export function renderLordVoidSwarmCrisisHtml(view, myFleets = []) {
 
           <div class="v2-stage-glass" style="padding:10px">
             <div class="v2-between v2-mono" style="font-size:11.5px;margin-bottom:5px">
-              <span>活跃孢子母巢 (${fmtInt((vs.hive_system_ids || []).length)} 处) · 已吞噬行星 ${fmtInt(vs.planets_devoured)}</span>
+              <span>活跃母巢 (${fmtInt((vs.hive_system_ids || []).length)} / 峰值 ${fmtInt(vs.peak_swarm_systems)} 星系) · 吞噬行星 ${fmtInt(vs.planets_devoured)}</span>
               <span>生物质 ${fmtInt(vs.hive_biomass_units)}/${fmtInt(vs.next_wave_biomass_threshold)}</span>
             </div>
             <div style="height:8px;border-radius:4px;background:rgba(15,23,42,0.8);overflow:hidden">
               <div style="width:${pct}%;height:100%;background:linear-gradient(90deg,#fb7185,#e11d48)"></div>
             </div>
+            <div class="v2-between v2-mono" style="font-size:11px;margin-top:8px;margin-bottom:4px;color:#7dd3fc">
+              <span>🧬 虫群残骸弱点破译进度 (${fmtInt(vs.wreckage_samples_collected)} 份残骸样本)</span>
+              <strong>${fmtBpPct(vs.weakness_intel_bp)}</strong>
+            </div>
+            <div style="height:7px;border-radius:4px;background:rgba(15,23,42,0.8);overflow:hidden">
+              <div style="width:${Math.max(0, Math.min(100, Math.round(num(vs.weakness_intel_bp) / 100)))}%;height:100%;background:linear-gradient(90deg,#38bdf8,#34d399)"></div>
+            </div>
             <div class="v2-between v2-mono v2-muted" style="font-size:10.5px;margin-top:5px">
-              <span>虫潮总战力 ${fmtInt(Math.round(num(vs.current_swarm_power) / 1000))}k</span>
-              <span>全银河文明总战力 ${fmtInt(Math.round(num(vs.civilized_galaxy_power) / 1000))}k</span>
+              <span>当前对虫杀伤倍率：动能 <b style="color:#fbbf24">${fmtBpPct(vs.effective_kinetic_mult_bp || 3800)}</b> · 热能 <b style="color:#34d399">${fmtBpPct(vs.effective_thermal_mult_bp || 4800)}</b></span>
+              <span>虫潮 ${fmtInt(Math.round(num(vs.current_swarm_power) / 1000))}k vs 联军 ${fmtInt(Math.round(num(vs.civilized_galaxy_power) / 1000))}k</span>
             </div>
           </div>
         </div>

@@ -469,15 +469,39 @@ fn main() {
         post_swarm_human_war_months
     );
     let sw = &world.governance.void_swarm;
+    let peacetime_cum_rent: i64 = world
+        .assets
+        .peacetime_ship_ops
+        .values()
+        .map(|r| (r.cumulative_rent_income + r.cumulative_upkeep_offset).raw() / 1_000)
+        .sum();
+    let peacetime_active_ships = world.assets.peacetime_ship_ops.len();
+    let human_intel_dossiers = world
+        .governance
+        .combat_intel
+        .iter()
+        .filter(|((_, e), d)| e != VOID_SWARM_POLITY_ID && d.wreckage_samples > 0)
+        .count();
     println!(
-        "Void Bio-Swarm: FinalStage={:?} | WavesSpawned={} | BroodShipsKilledByCivs={} | PlanetsDevoured={} | PeakSwarmPower={} vs FinalCivPower={} (FinalSwarmPower={})",
+        "Void Bio-Swarm (3-Act Arc): FinalStage={:?} | PeakSwarmSystems={}/{} | WavesSpawned={} | BroodShipsKilledByCivs={} | PlanetsDevoured={} | WeaknessAutopsy={}.{}% (Samples={}) | PeakSwarmPower={} vs FinalCivPower={} (FinalSwarmPower={})",
         sw.stage,
+        sw.peak_swarm_systems,
+        world.galaxy.systems.len(),
         sw.brood_waves_spawned,
         sw.brood_ships_destroyed_by_civs,
         sw.planets_devoured,
+        sw.weakness_intel_bp / 100,
+        (sw.weakness_intel_bp % 100) / 10,
+        sw.wreckage_samples_collected,
         sw.peak_swarm_power,
         current_civilized_galaxy_fleet_power(&world),
         current_void_swarm_fleet_power(&world),
+    );
+    println!(
+        "Peacetime Dual-Use & Spear-vs-Shield Intel: TrackedShips={} | CumRentAndUpkeepOffset={} Cr | InterHumanWreckageDossiers={}",
+        peacetime_active_ships,
+        peacetime_cum_rent,
+        human_intel_dossiers,
     );
     println!(
         "Governance & Stationary-Bandit: TotalPolitiesEver={} | OperationalPlanets(Direct={} / Gov={} / Fief={}) | FoodEncourageTariff-PolityMonths={} | RegionalYards={} (SharedTechEntries={}) | Voyagers={} | TotalBattles={}",

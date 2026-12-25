@@ -1402,6 +1402,8 @@ pub struct ViewModernizationRefitJob {
     pub progress_pct: u32,
     pub started_day: u64,
     pub estimated_days: u32,
+    pub execution_style: String,
+    pub execution_style_zh: String,
     pub shipyard_system_id: String,
     pub recall_transit_days_remaining: u32,
     pub inherited_reliability_bp: u32,
@@ -1607,6 +1609,12 @@ pub struct ViewMilitary {
     pub active_boardings: Vec<crate::v2::boarding_combat::ViewBoardingCampaign>,
     #[serde(default)]
     pub boarding_targets: Vec<crate::v2::boarding_combat::ViewBoardingTargetOption>,
+    // --- [peacetime-dual-use-ops] ---
+    #[serde(default)]
+    pub peacetime_ops: crate::v2::peacetime_ops::ViewPeacetimeOpsSummary,
+    // --- [spear-shield-combat-intel] ---
+    #[serde(default)]
+    pub combat_intel: Vec<crate::v2::combat_intel::ViewEnemyCombatIntel>,
 }
 
 // ============================= Charter =============================
@@ -4766,6 +4774,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     as u32,
                 started_day: r.started_day,
                 estimated_days: r.estimated_days,
+                execution_style: r.execution_style.as_str().to_string(),
+                execution_style_zh: r.execution_style.label_zh().to_string(),
                 shipyard_system_id: r.shipyard_system_id.clone(),
                 recall_transit_days_remaining: r.recall_transit_days_remaining,
                 inherited_reliability_bp: r.inherited_reliability_bp,
@@ -5026,6 +5036,14 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         Vec::new()
     };
 
+    let peacetime_ops = if is_lord || is_system {
+        crate::v2::peacetime_ops::project_peacetime_ops_summary(world, viewer_polity_id)
+    } else {
+        crate::v2::peacetime_ops::ViewPeacetimeOpsSummary::default()
+    };
+    let combat_intel =
+        crate::v2::combat_intel::project_combat_intel_for_polity(world, viewer_polity_id);
+
     let military = ViewMilitary {
         pop_pools,
         fleets: fleets_view,
@@ -5035,6 +5053,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         // --- [p3-boarding-cutaway] ---
         active_boardings,
         boarding_targets,
+        // --- [peacetime-dual-use-ops] ---
+        peacetime_ops,
+        // --- [spear-shield-combat-intel] ---
+        combat_intel,
     };
 
     // 9. Imperial Charter View
