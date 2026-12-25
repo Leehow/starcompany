@@ -303,6 +303,8 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
     let _corp_owner = OwnerId::Corp(corp.id.clone());
 
     // 1. Auto-quote on open 72h RFQs for our host polity!
+    // --- [p5c-corp-regret-ai] Prefer compliant PRM+ counter-doctrine LEGO designs on open RFQs ---
+    let (_obs_threat, prm_daily) = super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, corp);
     let mut saved_bp_for_hull: BTreeSet<HullClass> = BTreeSet::new();
     for tender in world.contracts.tenders.values() {
         if tender.status != RfqStatus::Open
@@ -450,11 +452,16 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
                 }
             })
             .min_by(|(a, a_due), (b, b_due)| {
-                a.specs
-                    .estimated_cost
-                    .max(*a_due)
-                    .cmp(&b.specs.estimated_cost.max(*b_due))
-                    .then_with(|| a.id.cmp(&b.id))
+                super::ai_corp_game::rank_blueprint_for_rfq_score(
+                    a,
+                    *a_due,
+                    prm_daily.chosen_doctrine,
+                )
+                .cmp(&super::ai_corp_game::rank_blueprint_for_rfq_score(
+                    b,
+                    *b_due,
+                    prm_daily.chosen_doctrine,
+                ))
             });
 
         if let Some((bp, live_due)) = matching_bp {
@@ -592,6 +599,8 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
 
     // --- [prototype-pitch-ai] Daily Corp negotiation reply ---
     cmds.extend(super::ship_pitch::plan_corp_pitch_daily_commands(world, corp));
+    // --- [p5c-corp-regret-ai] Slipway anti-deadlock LayupMooring/Foreclosure & Sea-Trial settlement ---
+    cmds.extend(super::ai_corp_game::react_corp_game_daily(world, corp));
 
     cmds
 }
@@ -1705,315 +1714,37 @@ fn plan_corp_month(
         }
     }
 
-    // 3. Expand Size-Scaled Assembly Yards when well-capitalized (Small -> Medium -> Capital)!
+    // --- [p5c-corp-regret-ai] Phase 5C Production-Line Scheduling, Comparative-Advantage 2-Frontier R&D,
+    //     Patent Exchange / 15%-45% Symbiotic Vendor Equity, and PRM+ Non-Transitive LEGO Ship Architect ---
     let small_berths = corp
         .assembly_yards
         .get(&crate::v2::types::YardScale::Small)
         .map(|y| y.berths)
         .unwrap_or(0);
-    let med_berths = corp
-        .assembly_yards
-        .get(&crate::v2::types::YardScale::Medium)
-        .map(|y| y.berths)
-        .unwrap_or(0);
-    let cap_berths = corp
-        .assembly_yards
-        .get(&crate::v2::types::YardScale::Capital)
-        .map(|y| y.berths)
-        .unwrap_or(0);
-    if (corp_cash.raw() >= weights.corp_expand_cash_milli + 600_000
-        || (cur_m >= 12 && corp_cash >= Milli::from_int(9_200)))
-        && cap_berths == 0
-    {
-        cmds.push((
-            seat.clone(),
-            SeatCommand::ExpandAssemblyYard {
-                scale: crate::v2::types::YardScale::Capital,
-            },
-        ));
-    } else if (corp_cash.raw() >= weights.corp_expand_cash_milli
-        || (cur_m >= 6 && corp_cash >= Milli::from_int(5_200)))
-        && med_berths == 0
-    {
-        cmds.push((
-            seat.clone(),
-            SeatCommand::ExpandAssemblyYard {
-                scale: crate::v2::types::YardScale::Medium,
-            },
-        ));
-    } else if corp_cash.raw() >= weights.corp_expand_cash_milli
-        && small_berths < 4
-        && corp.shipyard_jobs.len() >= corp.shipyard_bays as usize
-    {
-        cmds.push((
-            seat.clone(),
-            SeatCommand::ExpandAssemblyYard {
-                scale: crate::v2::types::YardScale::Small,
-            },
-        ));
-    }
-
-    // --- [p3-blindbox-century] Multi-Decade Specialized 2-Frontier R&D & Next-Gen Blueprint Evolution ---
-    // Guarded to month >= 6 so Day-0 / Month-1 baseline AI tests remain 100% untouched!
+    let mut reserved_cash = Milli::ZERO;
+    cmds.extend(super::ai_corp_game::plan_corp_production_and_capacity_month(
+        world,
+        corp,
+        weights,
+        &mut reserved_cash,
+    ));
     let cur_month = world.clock.month_index();
-    if cur_month >= 6 {
-        if let Some(plan) = world.contracts.patent_ecosystem.corp_rd_plans.get(&corp.id) {
-            if !plan.active_frontiers.is_empty() && corp_cash < Milli::from_int(1_650) {
-                // Pause active frontier R&D temporarily to preserve >= 1.65k Cr shipyard JIT & export working capital!
-                cmds.push((
-                    seat.clone(),
-                    SeatCommand::SetActiveRdFrontiers {
-                        frontiers: Vec::new(),
-                        monthly_budget_per_frontier: Milli::ZERO,
-                    },
-                ));
-            } else {
-                let need_frontier_focus = plan.active_frontiers.is_empty()
-                    || plan
-                        .active_frontiers
-                        .iter()
-                        .all(|fr| plan.frontiers.get(fr).is_some_and(|p| p.own_gen >= 6));
-                if need_frontier_focus && corp_cash >= Milli::from_int(2_350) {
-                    // Prioritize KeelGravityMaterials & MagneticTorchPropulsion to Gen.3 first so
-                    // heavy CarbonNano/InertialGravityMesh keels & Capital/Titan frames unlock!
-                    let mut candidates: Vec<(u8, u8, crate::v2::patent_ecosystem::TechFrontier)> =
-                        crate::v2::patent_ecosystem::TechFrontier::ALL
-                            .into_iter()
-                            .filter_map(|fr| {
-                                let g = plan.frontiers.get(&fr).map_or(1, |p| p.own_gen);
-                                let prio = match fr {
-                                    crate::v2::patent_ecosystem::TechFrontier::KeelGravityMaterials
-                                    | crate::v2::patent_ecosystem::TechFrontier::MagneticTorchPropulsion
-                                        if g < 3 =>
-                                    {
-                                        0u8
-                                    }
-                                    crate::v2::patent_ecosystem::TechFrontier::HeavyNavalOrdnance
-                                        if g < 3 =>
-                                    {
-                                        1u8
-                                    }
-                                    _ => 2u8,
-                                };
-                                (g < 6).then_some((prio, g, fr))
-                            })
-                            .collect();
-                    candidates.sort_by(|a, b| {
-                        a.0.cmp(&b.0)
-                            .then_with(|| a.1.cmp(&b.1))
-                            .then_with(|| a.2.cmp(&b.2))
-                    });
-                    let pick: Vec<String> = candidates
-                        .into_iter()
-                        .take(2)
-                        .map(|(_, _, fr)| fr.as_str().to_string())
-                        .collect();
-                    if !pick.is_empty() {
-                        let budget =
-                            (corp_cash.mul_bp(70)).clamp(Milli::from_int(40), Milli::from_int(90));
-                        cmds.push((
-                            seat.clone(),
-                            SeatCommand::SetActiveRdFrontiers {
-                                frontiers: pick,
-                                monthly_budget_per_frontier: budget,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Every 6 months, if tech generation / tags unlocked a materially stronger Cruiser, Battleship,
-        // or (when a wealthy Hegemon polity can sustain one!) Titan than any un-pitched blueprint in catalog,
-        // draft a next-gen blueprint (`prototype_tested = false`) so the Admiralty prototype-sea-trial-refit loop turns!
-        if cur_month % 6 == 0 && corp.dividend_payable.raw() == 0 {
-            let has_untested = |hc: HullClass, want_titan: bool| -> bool {
-                corp.blueprints.values().any(|b| {
-                    !b.prototype_tested
-                        && b.specs.valid
-                        && b.hull_class == hc
-                        && (b
-                            .block_layout
-                            .as_ref()
-                            .is_some_and(|l| (l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan) == want_titan)
-                            || (!want_titan && b.block_layout.is_none()))
-                })
-            };
-            let eff_gen = |fr: crate::v2::patent_ecosystem::TechFrontier| -> u8 {
-                world
-                    .contracts
-                    .patent_ecosystem
-                    .effective_corp_frontier_gen(&corp.id, fr)
-            };
-            let t_tier = eff_gen(crate::v2::patent_ecosystem::TechFrontier::MagneticTorchPropulsion).clamp(1, 3);
-            let a_tier = eff_gen(crate::v2::patent_ecosystem::TechFrontier::KeelGravityMaterials).clamp(1, 3);
-            let w_tier = eff_gen(crate::v2::patent_ecosystem::TechFrontier::HeavyNavalOrdnance).clamp(1, 3);
-            let auto_tier = if corp.unlocked_tags.contains("automation_t3")
-                || eff_gen(crate::v2::patent_ecosystem::TechFrontier::FireControlSupercomputing) >= 2
-            {
-                2
-            } else {
-                1
-            };
-            let proc_id = if crate::v2::corp_science::is_process_unlocked(
-                &corp.science,
-                &corp.unlocked_tags,
-                "proc_mil_spec",
-            ) {
-                "proc_mil_spec"
-            } else {
-                "proc_standard"
-            };
-
-            let has_existing_titan_bp = corp.blueprints.values().any(|b| {
-                b.specs.valid
-                    && b.block_layout
-                        .as_ref()
-                        .is_some_and(|l| l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan)
-            });
-            let any_hegemon_for_titan = cap_berths > 0
-                && !has_existing_titan_bp
-                && eff_gen(crate::v2::patent_ecosystem::TechFrontier::KeelGravityMaterials) >= 3
-                && world.polities.values().any(|pol| {
-                    !pol.defeated
-                        && (pol.id == corp.host_polity_id
-                            || (world.charter.arms_export
-                                && world
-                                    .polities
-                                    .get(&corp.host_polity_id)
-                                    .and_then(|hp| hp.diplomacy.get(&pol.id))
-                                    .is_some_and(|d| matches!(d, DiplomaticState::TradePact))))
-                        && super::ship_pitch::evaluate_emergent_naval_sustainability(
-                            world,
-                            pol,
-                            crate::v2::types::YardScale::Capital,
-                            true,
-                        )
-                        .can_sustain_additional_hull
-                });
-
-            let mut drafted_next_gen = false;
-            if any_hegemon_for_titan && !has_untested(HullClass::Battleship, true) {
-                let mut layout = crate::v2::ship_blocks::synthesize_preset_layout(
-                    crate::v2::ship_blocks::BlockChassisTier::Titan,
-                    "dreadnought",
-                );
-                layout.keel_material =
-                    crate::v2::ship_blocks::KeelMaterialTier::InertialGravityMesh;
-                layout.reinforce_steel_girders = true;
-                layout.process_id = proc_id.to_string();
-                let eval = crate::v2::ship_blocks::evaluate_macro_block_layout(Some(corp), &layout);
-                if eval.synthesized_specs.valid {
-                    cmds.push((
-                        seat.clone(),
-                        SeatCommand::DesignMacroBlockBlueprint {
-                            name: format!("星穹泰坦舰城 Block-M{cur_month}"),
-                            layout,
-                            blueprint_id: None,
-                        },
-                    ));
-                    drafted_next_gen = true;
-                }
-            }
-            if !drafted_next_gen
-                && cap_berths > 0
-                && (t_tier >= 2 || a_tier >= 2 || w_tier >= 2)
-                && !has_untested(HullClass::Battleship, false)
-            {
-                let cand_specs = compute_frozen_blueprint_specs(
-                    HullClass::Battleship,
-                    t_tier,
-                    a_tier,
-                    w_tier,
-                    auto_tier,
-                    proc_id,
-                );
-                let best_existing = corp
-                    .blueprints
-                    .values()
-                    .filter(|b| {
-                        b.hull_class == HullClass::Battleship
-                            && b.specs.valid
-                            && !b.block_layout.as_ref().is_some_and(|l| {
-                                l.chassis == crate::v2::ship_blocks::BlockChassisTier::Titan
-                            })
-                    })
-                    .map(|b| super::ship_pitch::ship_capability_score(&b.specs))
-                    .max()
-                    .unwrap_or_else(|| {
-                        let base = compute_frozen_blueprint_specs(
-                            HullClass::Battleship,
-                            1,
-                            1,
-                            1,
-                            0,
-                            "proc_standard",
-                        );
-                        super::ship_pitch::ship_capability_score(&base)
-                    });
-                if super::ship_pitch::ship_capability_score(&cand_specs) * 10_000
-                    >= best_existing * 11_600
-                {
-                    cmds.push((
-                        seat.clone(),
-                        SeatCommand::SaveBlueprint {
-                            name: format!("神罚级主力战列舰 Mk-{t_tier}{a_tier}{w_tier}"),
-                            hull_class: HullClass::Battleship,
-                            thruster_tier: t_tier,
-                            armor_tier: a_tier,
-                            weapon_tier: w_tier,
-                            automation_tier: auto_tier,
-                            process_id: proc_id.to_string(),
-                            slots: None,
-                        },
-                    ));
-                    drafted_next_gen = true;
-                }
-            }
-            if !drafted_next_gen
-                && (t_tier >= 2 || a_tier >= 2 || w_tier >= 2)
-                && med_berths > 0
-                && !has_untested(HullClass::Cruiser, false)
-            {
-                let cand_specs = compute_frozen_blueprint_specs(
-                    HullClass::Cruiser,
-                    t_tier,
-                    a_tier,
-                    w_tier,
-                    auto_tier,
-                    proc_id,
-                );
-                let best_existing = corp
-                    .blueprints
-                    .values()
-                    .filter(|b| b.hull_class == HullClass::Cruiser && b.specs.valid)
-                    .map(|b| super::ship_pitch::ship_capability_score(&b.specs))
-                    .max()
-                    .unwrap_or(1);
-                if super::ship_pitch::ship_capability_score(&cand_specs) * 10_000
-                    >= best_existing * 11_600
-                {
-                    cmds.push((
-                        seat.clone(),
-                        SeatCommand::SaveBlueprint {
-                            name: format!("天枢跨代重巡 Mk-{t_tier}{a_tier}{w_tier}"),
-                            hull_class: HullClass::Cruiser,
-                            thruster_tier: t_tier,
-                            armor_tier: a_tier,
-                            weapon_tier: w_tier,
-                            automation_tier: auto_tier,
-                            process_id: proc_id.to_string(),
-                            slots: None,
-                        },
-                    ));
-                }
-            }
-        }
+    if cur_month >= 3 {
+        cmds.extend(super::ai_corp_game::plan_corp_rd_patents_and_vendors_month(
+            world,
+            corp,
+            &mut reserved_cash,
+        ));
     }
+    let game_ship_cmds =
+        super::ai_corp_game::plan_corp_prm_plus_ship_design_and_sales_month(world, corp);
+    let already_pitched = game_ship_cmds
+        .iter()
+        .any(|(_, c)| matches!(c, SeatCommand::PitchBlueprintToPolity { .. }));
+    cmds.extend(game_ship_cmds);
 
     // 4. Bid on open ConcessionAuctions if no dividend arrears and ample cash.
-    let mut reserved_cash = Milli::ZERO;
-    if corp.id == world.player_corp_id && corp.dividend_payable.raw() == 0 {
+    if corp.dividend_payable.raw() == 0 {
         for auc in world.contracts.auctions.values() {
             if auc.corp_bid.is_some() || auc.polity_id != corp.host_polity_id {
                 continue;
@@ -2130,13 +1861,12 @@ fn plan_corp_month(
             .values()
             .find(|b| b.hull_class == hull && b.specs.valid)
         {
-            let q = crate::v2::corp_industry::quote_ship_build_jit(
+            let (opt_channel, q) = super::ai_corp_game::choose_optimal_jit_channel(
                 world,
                 &corp.id,
                 &bp.id,
                 None,
                 Some("export"),
-                crate::v2::types::JitProcurementChannel::AutoCheapest,
             );
             let ask = super::buyers::ask(world, &corp.id, &bp.specs);
             let profitable_export =
@@ -2156,7 +1886,7 @@ fn plan_corp_month(
                         house_deal_id: None,
                         deployment_mode: Some("export".into()),
                         hull_custom_name: None,
-                        procurement_channel: Some(crate::v2::types::JitProcurementChannel::AutoCheapest),
+                        procurement_channel: Some(opt_channel),
                         max_quote_total: Some(ceiling),
                         expected_quote_hash: None,
                     },
@@ -2237,7 +1967,9 @@ fn plan_corp_month(
     }
 
     // --- [prototype-pitch-ai] Monthly proactive next-gen blueprint pitch ---
-    cmds.extend(super::ship_pitch::plan_corp_pitch_monthly_commands(world, corp));
+    if !already_pitched {
+        cmds.extend(super::ship_pitch::plan_corp_pitch_monthly_commands(world, corp));
+    }
 
     cmds
 }

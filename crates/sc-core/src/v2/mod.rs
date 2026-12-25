@@ -21,6 +21,8 @@ pub mod contracts;
 pub mod corp_industry;
 pub mod corp_logistics;
 pub mod corp_science;
+// --- [p5c-corp-regret-ai] ---
+pub mod ai_corp_game;
 pub mod corporate_market;
 pub mod engine;
 pub mod exchange;
