@@ -1833,6 +1833,21 @@ fn dispatch_command_inner(
             *promenade_rent_bp,
             onboard_factory_mode,
         ),
+        // --- [p4a-workshop-voyager] ---
+        (
+            seat,
+            SeatCommand::ConfigureShipboardWorkshop {
+                ship_id,
+                target_component_kind,
+                enabled,
+            },
+        ) => super::space_city::configure_shipboard_workshop(
+            world,
+            seat,
+            ship_id,
+            target_component_kind,
+            *enabled,
+        ),
         // --- [p3-damage-limphome] ---
         (
             seat,

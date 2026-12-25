@@ -3636,6 +3636,12 @@ pub enum SeatCommand {
         promenade_rent_bp: u16,
         onboard_factory_mode: String,
     },
+    // --- [p4a-workshop-voyager] Capital/Titan Onboard Precision Component Workshop ---
+    ConfigureShipboardWorkshop {
+        ship_id: ShipId,
+        target_component_kind: String,
+        enabled: bool,
+    },
 
     // --- [phase2-patent-ecosystem] Multi-Frontier R&D, PatentExchange & Vendor Equity ---
     SetActiveRdFrontiers {
@@ -3842,6 +3848,8 @@ impl SeatCommand {
             | SeatCommand::SettleSeaTrialCalibration { .. }
             // --- [phase2-space-city] ---
             | SeatCommand::ConfigureShipSpaceCity { .. }
+            // --- [p4a-workshop-voyager] ---
+            | SeatCommand::ConfigureShipboardWorkshop { .. }
             // --- [p3-boarding-cutaway] ---
             | SeatCommand::ManageShipPrisoners { .. }
             | SeatCommand::ReverseEngineerCapturedShip { .. }
@@ -3965,6 +3973,8 @@ impl SeatCommand {
             SeatCommand::SettleSeaTrialCalibration { .. } => "settle_sea_trial_calibration",
             // --- [phase2-space-city] ---
             SeatCommand::ConfigureShipSpaceCity { .. } => "configure_ship_space_city",
+            // --- [p4a-workshop-voyager] ---
+            SeatCommand::ConfigureShipboardWorkshop { .. } => "configure_shipboard_workshop",
             // --- [phase2-patent-ecosystem] ---
             SeatCommand::SetActiveRdFrontiers { .. } => "set_active_rd_frontiers",
             SeatCommand::PublishPatentListing { .. } => "publish_patent_listing",
@@ -4622,6 +4632,14 @@ impl SeatCommand {
                   f("onboard_factory_mode", "enum(auto|overdrive|conservation|standby)", true, "随舰军械与精炼工坊运行模式"),
               ],
               r#"{"type":"configure_ship_space_city","ship_id":"shp_1","resupply_policy":"standard","promenade_rent_bp":1800,"onboard_factory_mode":"auto"}"#),
+            // --- [p4a-workshop-voyager] ---
+            c("configure_shipboard_workshop", "shared", "military", "配置大型主力舰 (Capital) / 泰坦巨舰 (Titan) 随舰精密部件生产车间排产目标与启停（航行中消耗 industrial_hold 合金/超导/复合材/稀有气制造 Layer-2 功能部件以抵扣进坞快改与大修 BOM）",
+              vec![
+                  f("ship_id", "string", true, "目标大型舰/泰坦舰 ID"),
+                  f("target_component_kind", "enum(auto|propulsion_kit|fire_control_module|turret_assembly|specialty_hold_rig|comp_*)", true, "目标制造组件类别或已认证组件 ID"),
+                  f("enabled", "bool", true, "是否启用随舰精密部件车间排产"),
+              ],
+              r#"{"type":"configure_shipboard_workshop","ship_id":"shp_1","target_component_kind":"propulsion_kit","enabled":true}"#),
 
             // --- [phase2-patent-ecosystem] Specialized Multi-Frontier R&D, PatentExchange & 3-Tier Supply Flywheel ---
             c("set_active_rd_frontiers", "corp", "science", "配置专精前沿科研战线与单线基础月预算（主攻 1-2 项享 1x 黄金效率；超 2 项触发 [1+max(0,N-2)^2] 平方递增组织成本）",
@@ -5249,6 +5267,12 @@ mod schema_tests {
                 resupply_policy: "standard".into(),
                 promenade_rent_bp: 1_800,
                 onboard_factory_mode: "auto".into(),
+            },
+            // --- [p4a-workshop-voyager] ---
+            SeatCommand::ConfigureShipboardWorkshop {
+                ship_id: "shp_1".into(),
+                target_component_kind: "propulsion_kit".into(),
+                enabled: true,
             },
             // --- [phase2-patent-ecosystem] ---
             SeatCommand::SetActiveRdFrontiers {

@@ -87,6 +87,66 @@ function renderCargoLotsStripHtml(lots) {
     .join(' ');
 }
 
+function renderVoyagerRdAndUpgradeStripHtml(ch, role, licensedIdsSet) {
+  const gen = Math.max(1, num(ch.voyager_tech_gen, 1));
+  const rdPts = num(ch.voyager_rd_points, 0);
+  const rdReq = Math.max(1, num(ch.voyager_rd_threshold, 100));
+  const rdPct = Math.max(0, Math.min(100, Math.round((rdPts / rdReq) * 100)));
+  const blocksUp = num(ch.self_upgraded_blocks, 0);
+  const blkNum = Math.max(1, num(ch.flagship_block_number, 1));
+  const cellCnt = num(ch.flagship_cell_count, 0);
+  const isTitan = ch.flagship_chassis === 'titan' || cellCnt >= 16;
+  const patents = Array.isArray(ch.published_patent_ids) ? ch.published_patent_ids : [];
+  const customBps = Array.isArray(ch.custom_variant_blueprints) ? ch.custom_variant_blueprints : [];
+  const pendingComps = Object.entries(ch.pending_upgrade_components || {});
+
+  if (!ch.flagship_name && gen <= 1 && rdPts === 0 && blocksUp === 0 && patents.length === 0) {
+    return '';
+  }
+
+  return `
+    <div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid rgba(192,132,252,0.28)">
+      <div class="v2-between" style="flex-wrap:wrap;gap:6px;font-size:11px">
+        <div class="v2-row v2-mono" style="gap:6px;flex-wrap:wrap">
+          <span class="v2-pill v2-pill-cyan">🧬 世家实证代际 Gen.${gen}</span>
+          <span class="v2-pill ${blocksUp > 0 ? 'v2-pill-good' : ''}">Block ${blkNum} (自研进坞迭代 +${blocksUp})</span>
+          ${cellCnt > 0 ? `<span class="v2-pill">${cellCnt}格${isTitan ? '泰坦方舟' : '大型巨轮'} (3A船壳格数恒定)</span>` : ''}
+          ${ch.active_titan_commission_id ? `<span class="v2-pill v2-pill-gold">🏗 已发布16格泰坦整舰大单 ${escapeHtml(ch.active_titan_commission_id)}</span>` : ''}
+        </div>
+        <span class="v2-mono" style="color:#d8b4fe">深空研发积累 <b>${rdPts}</b> / ${rdReq} (${rdPct}%)</span>
+      </div>
+      <div class="v2-bar" style="height:5px;margin-top:4px">
+        <div class="v2-bar-fill" style="width:${rdPct}%;background:#c084fc"></div>
+      </div>
+      ${ch.pending_upgrade_title_zh ? `
+        <div class="v2-mono" style="font-size:10.8px;color:#e9d5ff;margin-top:4px">
+          🔬 待进坞改装方案：<b>${escapeHtml(ch.pending_upgrade_title_zh)}</b>
+          ${pendingComps.length > 0 ? ` · 随舰自造备件需求 ${pendingComps.map(([k, q]) => `${escapeHtml(k)}×${num(q, 0)}`).join(' + ')}` : ''}
+        </div>
+      ` : ''}
+      ${customBps.length > 0 ? `
+        <div class="v2-muted v2-mono" style="font-size:10.5px;margin-top:3px">
+          自研特化型号：${customBps.slice(-3).map((b) => escapeHtml(b)).join(' · ')}
+        </div>
+      ` : ''}
+      ${patents.length > 0 ? `
+        <div class="v2-row" style="gap:6px;flex-wrap:wrap;margin-top:5px;align-items:center">
+          <span class="v2-mono" style="font-size:10.8px;color:#fde68a">📜 世家挂牌深空专利：</span>
+          ${patents.map((pid) => {
+            const alreadyLicensed = licensedIdsSet && (licensedIdsSet.has(pid) || licensedIdsSet.has(`voyager:${ch.house_id}`));
+            if (role === 'corp') {
+              return alreadyLicensed
+                ? `<span class="v2-pill v2-pill-good v2-mono">${escapeHtml(pid)} · 本厂已签约</span>`
+                : `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-license-voyager-patent="${escapeHtml(pid)}">📜 签约引进世家深空专利 (${escapeHtml(pid)})</button>`;
+            }
+            return `<span class="v2-pill v2-pill-gold v2-mono">${escapeHtml(pid)}</span>`;
+          }).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
 /**
  * Render Space Lord Court Panel: Chartered Voyager Houses (`特许远洋行商世家 / 星海行商皇状`) & Nomad Guild Traffic.
  */
@@ -208,6 +268,7 @@ export function renderLordVoyagerChartersHtml(view) {
                     </span>
                   </div>
                 ` : ''}
+                ${renderVoyagerRdAndUpgradeStripHtml(ch, 'lord', null)}
                 <div class="v2-muted" style="font-size:11px;margin-top:4px">${escapeHtml(ch.last_status_note)}</div>
               </div>
             `;
@@ -224,6 +285,25 @@ export function renderLordVoyagerChartersHtml(view) {
           <span class="v2-fold-chevron"></span>
         </summary>
         <div class="v2-fold-body">
+          ${activeVoyagers.length > 0 ? `
+            <div class="v2-col" style="gap:8px;margin-bottom:10px">
+              ${activeVoyagers.map((ch) => `
+                <div class="v2-bay-card" data-morph-key="corp-voyager-vip-${escapeHtml(ch.house_id)}">
+                  <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                    <div>
+                      <strong style="color:#fde68a">👑 ${escapeHtml(ch.house_name)}</strong>
+                      <span class="v2-pill ${STAGE_PILL_CLS[ch.stage_kind] || ''}" style="margin-left:6px">${escapeHtml(ch.stage_label)}</span>
+                    </div>
+                    <span class="v2-mono" style="font-size:11.5px">
+                      ${ch.flagship_name ? `旗舰 <b>${escapeHtml(ch.flagship_name)}</b> · ` : ''}累计资本开支 <b class="v2-good">${fmt(ch.cumulative_capex_spent, 1)} Cr</b>
+                    </span>
+                  </div>
+                  ${renderVoyagerRdAndUpgradeStripHtml(ch, 'corp', licensedIdsSet)}
+                  <div class="v2-muted" style="font-size:11px;margin-top:4px">${escapeHtml(ch.last_status_note)}</div>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
           <div class="v2-grid-2">
             ${nomads.map((g) => `
               <div class="v2-bay-card" data-morph-key="lord-nomad-${escapeHtml(g.guild_id)}">
@@ -257,6 +337,17 @@ export function renderCorpVoyagerCommissionsHtml(view) {
   const bps = Array.isArray(view?.corp?.blueprints)
     ? view.corp.blueprints.filter((b) => b.valid !== false && b.hull_class === 'battleship')
     : [];
+  const licensedIdsSet = new Set(
+    (Array.isArray(view?.patent_ecosystem?.corp_vendor_licenses)
+      ? view.patent_ecosystem.corp_vendor_licenses
+      : []
+    )
+      .filter((l) => l && l.active)
+      .map((l) => String(l.vendor_id)),
+  );
+  const activeVoyagers = charters.filter(
+    (c) => c.stage_kind !== 'eligible' && c.stage_kind !== 'petitioned',
+  );
   const freeBerths = num(vb.capital_berths_free, 0);
   const totalBerths = num(vb.capital_berths_total, 0);
 
@@ -323,6 +414,25 @@ export function renderCorpVoyagerCommissionsHtml(view) {
           <span class="v2-fold-chevron"></span>
         </summary>
         <div class="v2-fold-body">
+          ${activeVoyagers.length > 0 ? `
+            <div class="v2-col" style="gap:8px;margin-bottom:10px">
+              ${activeVoyagers.map((ch) => `
+                <div class="v2-bay-card" data-morph-key="corp-voyager-vip-${escapeHtml(ch.house_id)}">
+                  <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                    <div>
+                      <strong style="color:#fde68a">👑 ${escapeHtml(ch.house_name)}</strong>
+                      <span class="v2-pill ${STAGE_PILL_CLS[ch.stage_kind] || ''}" style="margin-left:6px">${escapeHtml(ch.stage_label)}</span>
+                    </div>
+                    <span class="v2-mono" style="font-size:11.5px">
+                      ${ch.flagship_name ? `旗舰 <b>${escapeHtml(ch.flagship_name)}</b> · ` : ''}累计资本开支 <b class="v2-good">${fmt(ch.cumulative_capex_spent, 1)} Cr</b>
+                    </span>
+                  </div>
+                  ${renderVoyagerRdAndUpgradeStripHtml(ch, 'corp', licensedIdsSet)}
+                  <div class="v2-muted" style="font-size:11px;margin-top:4px">${escapeHtml(ch.last_status_note)}</div>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
           <div class="v2-grid-2">
             ${nomads.map((g) => `
               <div class="v2-bay-card" data-morph-key="corp-nomad-vip-${escapeHtml(g.guild_id)}">
@@ -373,6 +483,16 @@ export function handleVoyagerUiClick(btn, stageEl, sendCmd) {
       type: 'accept_voyager_or_nomad_commission',
       commission_id: commId,
       blueprint_id: bpVal,
+    });
+    return true;
+  }
+
+  if (btn.dataset.licenseVoyagerPatent) {
+    const patentId = btn.dataset.licenseVoyagerPatent;
+    sendCmd?.({
+      type: 'license_vendor_patent',
+      vendor_id: patentId,
+      license_mode: 'per_hull',
     });
     return true;
   }

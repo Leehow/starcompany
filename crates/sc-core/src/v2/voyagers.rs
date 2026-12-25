@@ -46,6 +46,85 @@ pub const VOYAGER_MONTHLY_OPEX_BASE_CR: i64 = 75;
 pub const VOYAGER_SEED_AND_6M_RESERVE_CR: i64 = 1_200;
 pub const VOYAGER_POST_ARK_MIN_RESERVE_CR: i64 = 650;
 pub const VOYAGER_DISTRESSED_DISSOLVE_MONTHS: u8 = 6;
+/// --- [p4a-workshop-voyager] Cash threshold at which an Operating Voyager House commissions a full `Capital (12) -> Titan (16)` hull build ---
+pub const VOYAGER_TITAN_COMMISSION_THRESHOLD_CR: i64 = 16_000;
+pub const VOYAGER_TITAN_WORKING_RESERVE_CR: i64 = 3_500;
+
+fn default_voyager_tech_gen() -> u16 {
+    1
+}
+
+/// Empirical R&D points threshold required to advance from `current_tech_gen` to `current_tech_gen + 1`.
+pub fn voyager_rd_threshold_for_gen(current_tech_gen: u16) -> u32 {
+    match current_tech_gen {
+        0 | 1 => 100,
+        2 => 180,
+        3 => 270,
+        _ => 380,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoyagerUpgradeFocus {
+    PropulsionDeltaV,
+    PointDefenseFirepower,
+    CargoAndHold,
+    DeepSpaceSensorBio,
+}
+
+impl VoyagerUpgradeFocus {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::PropulsionDeltaV => "长喷管高比冲远洋火炬改型",
+            Self::PointDefenseFirepower => "深空近防与重炮武备改型",
+            Self::CargoAndHold => "超引力特种重货舱改型",
+            Self::DeepSpaceSensorBio => "超算火控与异星防灾改型",
+        }
+    }
+
+    pub fn frontier(self) -> crate::v2::patent_ecosystem::TechFrontier {
+        use crate::v2::patent_ecosystem::TechFrontier;
+        match self {
+            Self::PropulsionDeltaV => TechFrontier::MagneticTorchPropulsion,
+            Self::PointDefenseFirepower => TechFrontier::HeavyNavalOrdnance,
+            Self::CargoAndHold => TechFrontier::KeelGravityMaterials,
+            Self::DeepSpaceSensorBio => TechFrontier::FireControlSupercomputing,
+        }
+    }
+
+    pub fn required_components(self) -> BTreeMap<String, u32> {
+        let mut m = BTreeMap::new();
+        match self {
+            Self::PropulsionDeltaV => {
+                m.insert("propulsion_kit".to_string(), 2);
+            }
+            Self::PointDefenseFirepower => {
+                m.insert("turret_assembly".to_string(), 1);
+                m.insert("fire_control_module".to_string(), 1);
+            }
+            Self::CargoAndHold => {
+                m.insert("specialty_hold_rig".to_string(), 2);
+            }
+            Self::DeepSpaceSensorBio => {
+                m.insert("fire_control_module".to_string(), 2);
+            }
+        }
+        m
+    }
+}
+
+/// Bespoke `Block II / III+` functional upgrade plan synthesized by an `Operating` Voyager House (`3A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoyagerUpgradePlan {
+    pub target_block_number: u16,
+    pub target_tech_gen: u16,
+    pub variant_code: String,
+    pub title_zh: String,
+    pub frontier: crate::v2::patent_ecosystem::TechFrontier,
+    pub focus: VoyagerUpgradeFocus,
+    pub required_components: BTreeMap<String, u32>,
+}
 
 const SPECIALTY_TRADE_GOODS: &[&str] = &[
     "rare_gas",
@@ -304,12 +383,71 @@ pub struct VoyageCharterRecord {
     pub cumulative_capex_spent: Milli,
     #[serde(default)]
     pub fitout_upgrades_count: u32,
+    // --- [p4a-workshop-voyager] Empirical Deep-Space R&D, Onboard Fabrication & 3A Iterative Block Upgrade State ---
+    #[serde(default)]
+    pub voyager_rd_points: u32,
+    #[serde(default = "default_voyager_tech_gen")]
+    pub voyager_tech_gen: u16,
+    #[serde(default)]
+    pub custom_variant_blueprints: Vec<String>,
+    #[serde(default)]
+    pub self_upgraded_blocks: u16,
+    #[serde(default)]
+    pub pending_upgrade_plan: Option<VoyagerUpgradePlan>,
+    #[serde(default)]
+    pub published_patent_ids: Vec<String>,
+    #[serde(default)]
+    pub active_titan_commission_id: Option<String>,
+    #[serde(default)]
+    pub active_titan_build_job_id: Option<String>,
     #[serde(default)]
     pub travel_days_left: u32,
     #[serde(default)]
     pub last_status_note: String,
     #[serde(default)]
     pub updated_day: u64,
+}
+
+impl VoyageCharterRecord {
+    pub fn new(
+        house_id: HouseId,
+        house_name: String,
+        polity_id: PolityId,
+        origin_planet_id: PlanetId,
+        state: VoyageCharterStage,
+        updated_day: u64,
+    ) -> Self {
+        Self {
+            house_id,
+            house_name,
+            polity_id,
+            origin_planet_id,
+            state,
+            refused_until_month: 0,
+            refusal_count: 0,
+            tax_arrears: Milli::ZERO,
+            month_sales_revenue: Milli::ZERO,
+            month_cogs_sold: Milli::ZERO,
+            month_opex: Milli::ZERO,
+            month_confirmed_cargo_loss: Milli::ZERO,
+            last_month_net_profit: Milli::ZERO,
+            last_month_taxable_profit: Milli::ZERO,
+            last_month_tribute_paid: Milli::ZERO,
+            cumulative_capex_spent: Milli::ZERO,
+            fitout_upgrades_count: 0,
+            voyager_rd_points: 0,
+            voyager_tech_gen: 1,
+            custom_variant_blueprints: Vec::new(),
+            self_upgraded_blocks: 0,
+            pending_upgrade_plan: None,
+            published_patent_ids: Vec::new(),
+            active_titan_commission_id: None,
+            active_titan_build_job_id: None,
+            travel_days_left: 0,
+            last_status_note: String::new(),
+            updated_day,
+        }
+    }
 }
 
 /// Independent Neutral Armed Mega-Merchant Fleet (`星海自由游商船团`, `AccountId::NpcEco("nomad:<id>")`).
@@ -409,6 +547,43 @@ pub fn synthesize_voyager_ark_layout() -> MacroBlockLayout {
         ],
         reinforce_steel_girders: false,
         keel_material: KeelMaterialTier::StandardSteel,
+        material_family: MaterialFamily::Superalloy,
+        process_id: "proc_standard".to_string(),
+        preferred_hull_class: Some(HullClass::Battleship),
+    }
+}
+
+/// --- [p4a-workshop-voyager] Synthesize a 16-cell `BlockChassisTier::Titan` Armed Space-City Voyager Ark (`3A` Whole-Ship Upgrade) ---
+pub fn synthesize_voyager_titan_ark_layout() -> MacroBlockLayout {
+    let b = |anchor_cell: u8, shell: HullShellKind, fitout: FitOutKind| MacroBlockPlacement {
+        anchor_cell,
+        span_rows: 1,
+        span_cols: 1,
+        shell,
+        fitout: Some(fitout),
+    };
+    MacroBlockLayout {
+        chassis: BlockChassisTier::Titan,
+        blocks: vec![
+            b(0, HullShellKind::ExteriorApertureBay, FitOutKind::HeavyTurretOrSpinalMount),
+            b(1, HullShellKind::ArmoredCitadelVault, FitOutKind::ArmoredCommandBridge),
+            b(2, HullShellKind::ExteriorApertureBay, FitOutKind::PointDefenseArray),
+            b(3, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(4, HullShellKind::OpenMegaBay, FitOutKind::ShipboardComponentWorkshop),
+            b(5, HullShellKind::HoneycombCellDeck, FitOutKind::CivilianHabitatCity),
+            b(6, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(7, HullShellKind::HoneycombCellDeck, FitOutKind::FieldHospitalBioLab),
+            b(8, HullShellKind::ExteriorApertureBay, FitOutKind::ThermalRadiatorWing),
+            b(9, HullShellKind::HoneycombCellDeck, FitOutKind::HeavyMarineBarracks),
+            b(10, HullShellKind::OpenMegaBay, FitOutKind::BulkCargoRacks),
+            b(11, HullShellKind::HoneycombCellDeck, FitOutKind::FireControlSupercomputer),
+            b(12, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(13, HullShellKind::OpenMegaBay, FitOutKind::StarCommercialPromenade),
+            b(14, HullShellKind::SternNozzleBay, FitOutKind::MagneticTorchEngine),
+            b(15, HullShellKind::ArmoredCitadelVault, FitOutKind::FusionReactorCore),
+        ],
+        reinforce_steel_girders: false,
+        keel_material: KeelMaterialTier::CarbonNanoKeel,
         material_family: MaterialFamily::Superalloy,
         process_id: "proc_standard".to_string(),
         preferred_hull_class: Some(HullClass::Battleship),
@@ -891,27 +1066,15 @@ pub fn review_voyage_charter(
             .voyager_book
             .charters
             .entry(house_id.to_string())
-            .or_insert_with(|| VoyageCharterRecord {
-                house_id: house_id.to_string(),
-                house_name: house_name.clone(),
-                polity_id: polity_id.to_string(),
-                origin_planet_id: cap_planet_id,
-                state: VoyageCharterStage::Eligible,
-                refused_until_month: 0,
-                refusal_count: 0,
-                tax_arrears: Milli::ZERO,
-                month_sales_revenue: Milli::ZERO,
-                month_cogs_sold: Milli::ZERO,
-                month_opex: Milli::ZERO,
-                month_confirmed_cargo_loss: Milli::ZERO,
-                last_month_net_profit: Milli::ZERO,
-                last_month_taxable_profit: Milli::ZERO,
-                last_month_tribute_paid: Milli::ZERO,
-                cumulative_capex_spent: Milli::ZERO,
-                fitout_upgrades_count: 0,
-                travel_days_left: 0,
-                last_status_note: String::new(),
-                updated_day: now_day,
+            .or_insert_with(|| {
+                VoyageCharterRecord::new(
+                    house_id.to_string(),
+                    house_name.clone(),
+                    polity_id.to_string(),
+                    cap_planet_id,
+                    VoyageCharterStage::Eligible,
+                    now_day,
+                )
             });
         rec.state = VoyageCharterStage::Eligible;
         rec.refused_until_month = now_month.saturating_add(6);
@@ -1026,30 +1189,18 @@ pub fn review_voyage_charter(
         .voyager_book
         .charters
         .entry(house_id.to_string())
-        .or_insert_with(|| VoyageCharterRecord {
-            house_id: house_id.to_string(),
-            house_name: house_name.clone(),
-            polity_id: polity_id.to_string(),
-            origin_planet_id: cap_planet_id,
-            state: VoyageCharterStage::Approved {
-                voyage_due_bp,
-                charter_fee_paid: charter_fee,
-            },
-            refused_until_month: 0,
-            refusal_count: 0,
-            tax_arrears: Milli::ZERO,
-            month_sales_revenue: Milli::ZERO,
-            month_cogs_sold: Milli::ZERO,
-            month_opex: Milli::ZERO,
-            month_confirmed_cargo_loss: Milli::ZERO,
-            last_month_net_profit: Milli::ZERO,
-            last_month_taxable_profit: Milli::ZERO,
-            last_month_tribute_paid: Milli::ZERO,
-            cumulative_capex_spent: Milli::ZERO,
-            fitout_upgrades_count: 0,
-            travel_days_left: 0,
-            last_status_note: String::new(),
-            updated_day: now_day,
+        .or_insert_with(|| {
+            VoyageCharterRecord::new(
+                house_id.to_string(),
+                house_name.clone(),
+                polity_id.to_string(),
+                cap_planet_id,
+                VoyageCharterStage::Approved {
+                    voyage_due_bp,
+                    charter_fee_paid: charter_fee,
+                },
+                now_day,
+            )
         });
     rec.state = next_state;
     rec.last_status_note = note_msg.clone();
@@ -1083,17 +1234,25 @@ fn ensure_capital_ark_blueprint(
                 bp.hull_class.yard_scale()
             )));
         }
+        if preferred_layout.chassis == BlockChassisTier::Titan
+            && bp.block_layout.as_ref().map(|l| l.chassis) != Some(BlockChassisTier::Titan)
+        {
+            return Err(CoreError::InvalidAction(format!(
+                "该悬赏单为 16 格泰坦远洋方舟整舰建造大单，蓝图「{}」不是泰坦底盘 (Titan)",
+                bp.name
+            )));
+        }
         return Ok(req_id.to_string());
     }
 
-    // Check if Corp already has a valid macro-block Capital Armed Merchant-Ark blueprint.
+    // Check if Corp already has a valid macro-block blueprint matching `preferred_layout.chassis` (`Capital` 12 vs `Titan` 16).
     if let Some(existing_id) = world.corps.get(corp_id).and_then(|c| {
         c.blueprints
             .values()
             .filter(|b| {
                 b.specs.valid
                     && b.hull_class.yard_scale() == YardScale::Capital
-                    && b.block_layout.is_some()
+                    && b.block_layout.as_ref().map(|l| l.chassis) == Some(preferred_layout.chassis)
             })
             .min_by(|a, b| a.specs.estimated_cost.cmp(&b.specs.estimated_cost))
             .map(|b| b.id.clone())
@@ -1101,8 +1260,8 @@ fn ensure_capital_ark_blueprint(
         return Ok(existing_id);
     }
 
-    // Synthesize a dedicated macro-block Capital Armed Merchant-Ark blueprint on the Corp
-    // using economy-calibrated modular Capital BOM/labor while preserving full 12-cell MacroBlockLayout!
+    // Synthesize a dedicated macro-block Armed Merchant-Ark (`Capital` 12 or `Titan` 16) blueprint on the Corp
+    // using economy-calibrated modular Capital BOM/labor while preserving full `preferred_layout`!
     let eval = evaluate_macro_block_layout(world.corps.get(corp_id), preferred_layout);
     let slots = crate::v2::corp_industry::synthesize_slots_for_role(
         world.corps.get(corp_id),
@@ -1118,15 +1277,24 @@ fn ensure_capital_ark_blueprint(
     specs.cargo_cap_milli = specs
         .cargo_cap_milli
         .max(eval.synthesized_specs.cargo_cap_milli);
+    if preferred_layout.chassis == BlockChassisTier::Titan {
+        specs.max_hp_milli = specs.max_hp_milli.max(eval.synthesized_specs.max_hp_milli);
+        specs.delta_v_milli = specs.delta_v_milli.max(eval.synthesized_specs.delta_v_milli);
+    }
     let bp_id = world.ids.alloc("bp");
     let now_day = world.clock.day;
+    let bp_name = if preferred_layout.chassis == BlockChassisTier::Titan {
+        "远洋特许泰坦移动都会方舟Ⅰ型".to_string()
+    } else {
+        "远洋特许武装商船方舟Ⅰ型".to_string()
+    };
     if let Some(corp) = world.corps.get_mut(corp_id) {
         corp.blueprints.insert(
             bp_id.clone(),
             BlueprintV2 {
                 id: bp_id.clone(),
                 owner_corp: corp_id.to_string(),
-                name: "远洋特许武装商船方舟Ⅰ型".to_string(),
+                name: bp_name,
                 hull_class: HullClass::Battleship,
                 thruster_tier: 1,
                 armor_tier: 1,
@@ -1299,34 +1467,50 @@ pub fn accept_voyager_or_nomad_commission(
     match &comm.client {
         VoyagerCommissionClient::VoyagerHouse { house_id, .. } => {
             if let Some(rec) = next.governance.voyager_book.charters.get_mut(house_id) {
-                let due_bp = rec.state.voyage_due_bp().unwrap_or(DEFAULT_VOYAGE_DUE_BP);
-                let fee_paid = match &rec.state {
-                    VoyageCharterStage::Shipbuilding {
-                        charter_fee_paid, ..
-                    }
-                    | VoyageCharterStage::Liquidating {
-                        charter_fee_paid, ..
-                    }
-                    | VoyageCharterStage::Approved {
-                        charter_fee_paid, ..
-                    } => *charter_fee_paid,
-                    _ => compute_voyage_charter_fee(due_bp),
-                };
-                rec.state = VoyageCharterStage::Shipbuilding {
-                    voyage_due_bp: due_bp,
-                    charter_fee_paid: fee_paid,
-                    order_corp_id: corp_id.to_string(),
-                    job_id_or_ship_id: new_job_id.clone(),
-                    commission_id: None,
-                    contracted_price: comm.offered_price,
-                };
-                // Ship construction capex is tracked separately and NEVER offsets trade profit tax base!
-                rec.cumulative_capex_spent += comm.offered_price;
-                rec.last_status_note = format!(
-                    "特许船厂已入坞排产远洋特许巨轮 `{new_job_id}`（合同总价 {} 信用）",
-                    fmt_milli_int(comm.offered_price)
+                let already_operating = matches!(
+                    rec.state,
+                    VoyageCharterStage::Operating { .. } | VoyageCharterStage::Distressed { .. }
                 );
-                rec.updated_day = next.clock.day;
+                if already_operating {
+                    // --- [p4a-workshop-voyager] `3A` Whole-Ship `Capital (12) -> Titan (16)` Replacement Build ---
+                    rec.active_titan_commission_id = None;
+                    rec.active_titan_build_job_id = Some(new_job_id.clone());
+                    rec.cumulative_capex_spent += comm.offered_price;
+                    rec.last_status_note = format!(
+                        "特许重工船厂已排产 16 格泰坦远洋方舟整舰大单 `{new_job_id}`（合同总价 {} 信用，现役 12 格旗舰继续巡航至新舰交割）",
+                        fmt_milli_int(comm.offered_price)
+                    );
+                    rec.updated_day = next.clock.day;
+                } else {
+                    let due_bp = rec.state.voyage_due_bp().unwrap_or(DEFAULT_VOYAGE_DUE_BP);
+                    let fee_paid = match &rec.state {
+                        VoyageCharterStage::Shipbuilding {
+                            charter_fee_paid, ..
+                        }
+                        | VoyageCharterStage::Liquidating {
+                            charter_fee_paid, ..
+                        }
+                        | VoyageCharterStage::Approved {
+                            charter_fee_paid, ..
+                        } => *charter_fee_paid,
+                        _ => compute_voyage_charter_fee(due_bp),
+                    };
+                    rec.state = VoyageCharterStage::Shipbuilding {
+                        voyage_due_bp: due_bp,
+                        charter_fee_paid: fee_paid,
+                        order_corp_id: corp_id.to_string(),
+                        job_id_or_ship_id: new_job_id.clone(),
+                        commission_id: None,
+                        contracted_price: comm.offered_price,
+                    };
+                    // Ship construction capex is tracked separately and NEVER offsets trade profit tax base!
+                    rec.cumulative_capex_spent += comm.offered_price;
+                    rec.last_status_note = format!(
+                        "特许船厂已入坞排产远洋特许巨轮 `{new_job_id}`（合同总价 {} 信用）",
+                        fmt_milli_int(comm.offered_price)
+                    );
+                    rec.updated_day = next.clock.day;
+                }
             }
         }
         VoyagerCommissionClient::NomadGuild { guild_id } => {
@@ -1680,6 +1864,106 @@ pub fn complete_voyager_or_nomad_ship_delivery(
         world
             .assets
             .transfer_ship_owner(ship_id, OwnerId::NobleHouse(client_id.to_string()))?;
+
+        // Check if this Voyager House is already Operating/Distressed (`3A` Capital 12 -> Titan 16 whole-ship replacement!)
+        let existing_operating_flagship = world
+            .governance
+            .voyager_book
+            .charters
+            .get(client_id)
+            .and_then(|r| match &r.state {
+                VoyageCharterStage::Operating {
+                    flagship_id,
+                    current_system_id,
+                    ..
+                }
+                | VoyageCharterStage::Distressed {
+                    flagship_id,
+                    current_system_id,
+                    ..
+                } => Some((flagship_id.clone(), current_system_id.clone(), r.house_name.clone())),
+                _ => None,
+            });
+
+        if let Some((old_flagship_id, cur_voy_sys, h_name)) = existing_operating_flagship {
+            if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+                sh.location = LocationId::System(cur_voy_sys.clone());
+                sh.fleet_id = None;
+            }
+            // 1. Transfer all conserved OriginCohorts 1:1 from `old_flagship_id` -> new `ship_id` (`0` person drift!)
+            if let Some(old_cohorts) = world.assets.ship_cohorts.remove(&old_flagship_id) {
+                let mut total_crew = 0u32;
+                for c in &old_cohorts {
+                    if c.role == ShipCohortRole::NavalCrew && c.persons > 0 {
+                        total_crew = total_crew.saturating_add(c.persons as u32);
+                    }
+                }
+                world
+                    .assets
+                    .ship_cohorts
+                    .insert(ship_id.to_string(), old_cohorts);
+                if let Some(old_sh) = world.assets.ships.get_mut(&old_flagship_id) {
+                    old_sh.crew_assigned = 0;
+                }
+                if let Some(new_sh) = world.assets.ships.get_mut(ship_id) {
+                    new_sh.crew_assigned = total_crew;
+                }
+            }
+            // 2. Move onboard component stock & industrial hold 1:1 from old flagship to new Titan flagship (no mass duplication)
+            crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
+            let moved_stocks = world
+                .assets
+                .space_cities
+                .get_mut(&old_flagship_id)
+                .map(|old_city| {
+                    (
+                        std::mem::take(&mut old_city.shipboard_component_stock),
+                        std::mem::take(&mut old_city.industrial_hold),
+                    )
+                });
+            if let Some((comp_stk, ind_stk)) = moved_stocks {
+                if let Some(new_city) = world.assets.space_cities.get_mut(ship_id) {
+                    for (k, v) in comp_stk {
+                        *new_city.shipboard_component_stock.entry(k).or_insert(0) += v;
+                    }
+                    for (k, v) in ind_stk {
+                        *new_city.industrial_hold.entry(k).or_insert(Milli::ZERO) += v;
+                    }
+                }
+            }
+            // 3. Retire old Capital hull cleanly into Crown reserve dock (`OwnerId::Polity(host_polity)`) so zero ships/accounts leak!
+            if world.assets.ships.contains_key(&old_flagship_id) {
+                let _ = world
+                    .assets
+                    .transfer_ship_owner(&old_flagship_id, OwnerId::Polity(host_polity.clone()));
+                if let Some(old_sh) = world.assets.ships.get_mut(&old_flagship_id) {
+                    old_sh.location = LocationId::System(cap_sys);
+                    old_sh.fleet_id = None;
+                }
+            }
+            if let Some(rec) = world.governance.voyager_book.charters.get_mut(client_id) {
+                rec.active_titan_commission_id = None;
+                rec.active_titan_build_job_id = None;
+                rec.self_upgraded_blocks = 0;
+                match &mut rec.state {
+                    VoyageCharterStage::Operating { flagship_id, .. }
+                    | VoyageCharterStage::Distressed { flagship_id, .. } => {
+                        *flagship_id = ship_id.to_string();
+                    }
+                    _ => {}
+                }
+                rec.last_status_note = format!(
+                    "16 格泰坦远洋方舟「{ship_name}」竣工入列！全族乘员已完成跨舰移驻，原 12 格旗舰退役移交皇家船坞封存"
+                );
+                rec.updated_day = world.clock.day;
+            }
+            crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(world)?;
+            world.ledger.verify_invariants()?;
+            return Ok(format!(
+                "特许远洋行商世家「{h_name}」16 格泰坦远洋方舟「{ship_name}」整舰竣工交割并结清托管尾款！"
+            ));
+        }
+
         if let Some(sh) = world.assets.ships.get_mut(ship_id) {
             sh.location = LocationId::System(cap_sys);
             sh.fleet_id = None;
@@ -2523,24 +2807,35 @@ fn try_order_voyager_fitout_upgrade(
         return Ok(None);
     }
 
-    // Upgrade an `OpenMegaBay` cell (`#5` or `#3`) into a `StarCommercialPromenade` or `ShipboardArmsFactory`!
-    let target_cell_and_fitout = resolve_ship_macro_state(world, flagship_id).and_then(|(mut lay, _)| {
-        let pick = if rec.fitout_upgrades_count % 2 == 0 {
-            (5u8, FitOutKind::StarCommercialPromenade)
-        } else {
-            (3u8, FitOutKind::ShipboardArmsFactory)
-        };
-        let mut changed = false;
-        for blk in &mut lay.blocks {
-            if blk.anchor_cell == pick.0
-                && blk.shell == HullShellKind::OpenMegaBay
-                && blk.fitout != Some(pick.1)
-            {
-                blk.fitout = Some(pick.1);
-                changed = true;
+    // Upgrade an `OpenMegaBay` cell (`#5` or `#3`) into a `StarCommercialPromenade` or `ShipboardArmsFactory`,
+    // strictly preserving any installed `ShipboardComponentWorkshop`!
+    let target_cell_and_fitout = resolve_ship_macro_state(world, flagship_id).and_then(|(lay, _)| {
+        let candidates = [
+            (5u8, FitOutKind::StarCommercialPromenade),
+            (3u8, FitOutKind::ShipboardArmsFactory),
+            (5u8, FitOutKind::ShipboardArmsFactory),
+            (3u8, FitOutKind::StarCommercialPromenade),
+        ];
+        let start = (rec.fitout_upgrades_count as usize) % candidates.len();
+        for offset in 0..candidates.len() {
+            let pick = candidates[(start + offset) % candidates.len()];
+            let mut cand_lay = lay.clone();
+            let mut changed = false;
+            for blk in &mut cand_lay.blocks {
+                if blk.anchor_cell == pick.0
+                    && blk.shell == HullShellKind::OpenMegaBay
+                    && blk.fitout != Some(pick.1)
+                    && blk.fitout != Some(FitOutKind::ShipboardComponentWorkshop)
+                {
+                    blk.fitout = Some(pick.1);
+                    changed = true;
+                }
+            }
+            if changed {
+                return Some((cand_lay, pick.1));
             }
         }
-        changed.then_some((lay, pick.1))
+        None
     });
 
     let Some((next_layout, upgraded_fo)) = target_cell_and_fitout else {
@@ -2856,6 +3151,8 @@ pub fn dissolve_distressed_voyager_house(
         )?;
     }
     super::exchange::retire(world, house_id);
+    // --- [p4a-workshop-voyager] Deactivate any `PatentExchange` listings before closing `NobleHouse` account (SFC I4) ---
+    crate::v2::patent_ecosystem::deactivate_voyager_house_patents(world, house_id);
     if world.ledger.balances.contains_key(&house_acc) && world.ledger.balance(&house_acc) == Milli::ZERO {
         world.ledger.close_account(&house_acc)?;
     }
@@ -2887,6 +3184,628 @@ pub fn dissolve_distressed_voyager_house(
         "【皇状注销拍卖】特许远洋行商世家「{}」破产清算：{}",
         rec_snap.house_name, reason
     ))
+}
+
+// ============================= 7B. [p4a-workshop-voyager] Confirmed Rule `3A` Voyager Self-R&D -> Onboard Fabrication -> Drydock Iterative Upgrade =============================
+
+/// Compute empirical R&D point multiplier (`10_000 bp = 1.00x`) for a Voyager flagship,
+/// boosted when the flagship carries intact `FireControlSupercomputer` (+35%/cell, cap +70%)
+/// and/or `FieldHospitalBioLab` (+30%/cell, cap +60%).
+pub fn compute_voyager_flagship_rd_mult_bp(world: &WorldV2, flagship_id: &str) -> u32 {
+    let Some((layout, _)) = resolve_ship_macro_state(world, flagship_id) else {
+        return 10_000;
+    };
+    let dmg_opt = world.assets.ship_damage_profiles.get(flagship_id);
+    let mut fc_cells: u32 = 0;
+    let mut bio_cells: u32 = 0;
+    for blk in &layout.blocks {
+        let intact = blk.covered_cells(layout.chassis).is_ok_and(|cov| {
+            cov.into_iter().all(|cid| {
+                !dmg_opt.is_some_and(|d| {
+                    d.breached_cells.contains(&cid)
+                        || d.depressurized_cells.contains(&cid)
+                        || d.cell_damage_bp.get(&cid).copied().unwrap_or(0) >= 7_000
+                })
+            })
+        });
+        if !intact {
+            continue;
+        }
+        match blk.fitout {
+            Some(FitOutKind::FireControlSupercomputer) => fc_cells += 1,
+            Some(FitOutKind::FieldHospitalBioLab) => bio_cells += 1,
+            _ => {}
+        }
+    }
+    10_000 + (fc_cells * 3_500).min(7_000) + (bio_cells * 3_000).min(6_000)
+}
+
+/// Award empirical R&D points from a resolved deep-space blind-box encounter (`blind_box.rs`).
+pub fn grant_voyager_blind_box_rd(
+    world: &mut WorldV2,
+    house_id: &str,
+    archetype: crate::v2::blind_box::BlindBoxArchetype,
+    relic_dropped: bool,
+) {
+    let flagship_opt = world
+        .governance
+        .voyager_book
+        .charters
+        .get(house_id)
+        .and_then(|r| match &r.state {
+            VoyageCharterStage::Operating { flagship_id, .. }
+            | VoyageCharterStage::Distressed { flagship_id, .. } => Some(flagship_id.clone()),
+            _ => None,
+        });
+    let Some(flagship_id) = flagship_opt else {
+        return;
+    };
+    let mult_bp = compute_voyager_flagship_rd_mult_bp(world, &flagship_id);
+    let mut base_pts: u32 = if relic_dropped { 75 } else { 45 };
+    if matches!(
+        archetype,
+        crate::v2::blind_box::BlindBoxArchetype::AncientDerelictGhostArk
+            | crate::v2::blind_box::BlindBoxArchetype::VoidLeviathanImpact
+    ) {
+        base_pts += 10;
+    }
+    let gained = ((u64::from(base_pts) * u64::from(mult_bp)) / 10_000).max(1) as u32;
+    if let Some(rec) = world.governance.voyager_book.charters.get_mut(house_id) {
+        rec.voyager_rd_points = rec.voyager_rd_points.saturating_add(gained);
+    }
+    let _ = try_synthesize_voyager_upgrade_plan(world, house_id);
+}
+
+fn find_friendly_shipyard_corp_at_system(
+    world: &WorldV2,
+    voyager_polity_id: &str,
+    system_id: &str,
+) -> Option<CorpId> {
+    let sys = world.galaxy.systems.get(system_id)?;
+    if sys.blockaded_days > 0 || sys.occupied_by.is_some() {
+        return None;
+    }
+    for (cid, corp) in &world.corps {
+        if corp.hq_system_id != system_id {
+            continue;
+        }
+        let friendly = corp.host_polity_id == voyager_polity_id
+            || world
+                .polities
+                .get(voyager_polity_id)
+                .and_then(|p| p.diplomacy.get(&corp.host_polity_id))
+                .is_some_and(|d| !matches!(d, crate::v2::types::DiplomaticState::War { .. }));
+        if friendly {
+            return Some(cid.clone());
+        }
+    }
+    None
+}
+
+/// When `voyager_rd_points` crosses threshold, synthesize a bespoke `Block II / III+` functional upgrade plan
+/// and (when `voyager_tech_gen >= 2`) publish the Voyager House's bespoke deep-space patent onto `PatentExchange`!
+pub fn try_synthesize_voyager_upgrade_plan(
+    world: &mut WorldV2,
+    house_id: &str,
+) -> Option<String> {
+    let (can_synth, house_name, next_gen, next_block, threshold) = {
+        let rec = world.governance.voyager_book.charters.get(house_id)?;
+        if !matches!(rec.state, VoyageCharterStage::Operating { .. })
+            || rec.pending_upgrade_plan.is_some()
+            || rec.voyager_tech_gen >= 6
+        {
+            return None;
+        }
+        let th = voyager_rd_threshold_for_gen(rec.voyager_tech_gen);
+        if rec.voyager_rd_points < th {
+            return None;
+        }
+        (
+            true,
+            rec.house_name.clone(),
+            rec.voyager_tech_gen + 1,
+            rec.self_upgraded_blocks + 2,
+            th,
+        )
+    };
+    if !can_synth {
+        return None;
+    }
+
+    let focus = match (next_block - 2) % 4 {
+        0 => VoyagerUpgradeFocus::PropulsionDeltaV,
+        1 => VoyagerUpgradeFocus::PointDefenseFirepower,
+        2 => VoyagerUpgradeFocus::CargoAndHold,
+        _ => VoyagerUpgradeFocus::DeepSpaceSensorBio,
+    };
+    let frontier = focus.frontier();
+    let req_parts = focus.required_components();
+    let block_roman = match next_block {
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        n => {
+            let _ = n;
+            "X"
+        }
+    };
+    let variant_code = format!("vbp_{}_blk{}_g{}", house_id, next_block, next_gen);
+    let title_zh = format!("{house_name}·{} Block {block_roman}", focus.label_zh());
+    let plan = VoyagerUpgradePlan {
+        target_block_number: next_block,
+        target_tech_gen: next_gen,
+        variant_code: variant_code.clone(),
+        title_zh: title_zh.clone(),
+        frontier,
+        focus,
+        required_components: req_parts,
+    };
+
+    let patent_id_opt = if next_gen >= 2 {
+        crate::v2::patent_ecosystem::publish_voyager_house_patent_listing(
+            world,
+            house_id,
+            &house_name,
+            &variant_code,
+            format!("{title_zh} 深空实测专利"),
+            frontier,
+            (next_gen.min(6)) as u8,
+        )
+    } else {
+        None
+    };
+
+    let note = format!(
+        "【行商自研突破】特许远洋世家「{house_name}」凭深空实测数据晋升 Gen.{next_gen}，定型专属改型蓝图「{title_zh}」{}",
+        match patent_id_opt.as_deref() {
+            Some(pid) => format!("，并已将独门远洋专利 `{pid}` 挂牌星际专利交易所！"),
+            None => "，正依托随舰精密部件车间自产升级组件！".to_string(),
+        }
+    );
+
+    if let Some(rec) = world.governance.voyager_book.charters.get_mut(house_id) {
+        rec.voyager_rd_points = rec.voyager_rd_points.saturating_sub(threshold);
+        rec.voyager_tech_gen = next_gen;
+        rec.custom_variant_blueprints
+            .push(format!("{variant_code}:{title_zh}"));
+        if let Some(pid) = patent_id_opt {
+            if !rec.published_patent_ids.contains(&pid) {
+                rec.published_patent_ids.push(pid);
+            }
+        }
+        rec.pending_upgrade_plan = Some(plan);
+        rec.last_status_note = note.clone();
+        rec.updated_day = world.clock.day;
+    }
+
+    Some(note)
+}
+
+/// Ensure a Voyager flagship has at least 1 `FitOutKind::ShipboardComponentWorkshop` on an `OpenMegaBay`
+/// (refitting an existing `OpenMegaBay` cargo/promenade cell when docked at a friendly shipyard for a real
+/// `NobleHouse -> Corp` fee, NEVER altering `HullShell` cell count `3A`!), stock `industrial_hold` inputs at ports,
+/// steer `workshop_target_component`, and execute the paid drydock iterative `Block II / III` upgrade once parts are ready!
+pub fn advance_voyager_autonomous_rd_and_upgrade_cycle(
+    world: &mut WorldV2,
+    house_id: &str,
+    current_sys: &str,
+) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+    if let Some(synth_note) = try_synthesize_voyager_upgrade_plan(world, house_id) {
+        notes.push(synth_note);
+    }
+
+    let Some(rec_snap) = world.governance.voyager_book.charters.get(house_id).cloned() else {
+        return Ok(notes);
+    };
+    let VoyageCharterStage::Operating {
+        ref flagship_id, ..
+    } = rec_snap.state
+    else {
+        return Ok(notes);
+    };
+    let Some(plan) = rec_snap.pending_upgrade_plan.clone() else {
+        return Ok(notes);
+    };
+    if !world.assets.ships.contains_key(flagship_id) {
+        return Ok(notes);
+    }
+
+    crate::v2::space_city::ensure_ship_space_city_initialized(world, flagship_id);
+    let friendly_yard_opt =
+        find_friendly_shipyard_corp_at_system(world, &rec_snap.polity_id, current_sys);
+
+    // 1. Check if flagship already carries an intact `ShipboardComponentWorkshop` on an `OpenMegaBay`.
+    let (orig_chassis, orig_cell_count, has_workshop) =
+        match resolve_ship_macro_state(world, flagship_id) {
+            Some((lay, _)) => {
+                let has_ws = lay.blocks.iter().any(|b| {
+                    b.shell == HullShellKind::OpenMegaBay
+                        && b.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+                });
+                (lay.chassis, lay.chassis.cell_count(), has_ws)
+            }
+            None => return Ok(notes),
+        };
+
+    // If lacking an onboard workshop, install `ShipboardComponentWorkshop` inside an existing `OpenMegaBay` cell
+    // when calling at a friendly shipyard (paying real refit fee `NobleHouse -> Corp`, STRICTLY keeping `chassis` & cell count immutable!).
+    if !has_workshop {
+        if let Some(ref yard_corp_id) = friendly_yard_opt {
+            let house_acc = AccountId::NobleHouse(house_id.to_string());
+            let ws_install_fee = Milli::from_int(140);
+            if world.ledger.balance(&house_acc) >= ws_install_fee + Milli::from_int(3_400) {
+                if let Some((base_lay, _)) = resolve_ship_macro_state(world, flagship_id) {
+                    // Prefer Spine cell #4 (`OpenMegaBay`), then #5 / #3 (`OpenMegaBay`), NEVER changing `chassis` or `HullShell`!
+                    let mut chosen_lay = None;
+                    for pref_anchor in [4u8, 5, 3, 10] {
+                        let mut cand = base_lay.clone();
+                        let mut hit = false;
+                        for blk in &mut cand.blocks {
+                            if blk.anchor_cell == pref_anchor
+                                && blk.shell == HullShellKind::OpenMegaBay
+                                && blk.fitout != Some(FitOutKind::ShipboardComponentWorkshop)
+                            {
+                                blk.fitout = Some(FitOutKind::ShipboardComponentWorkshop);
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if hit {
+                            let ev = evaluate_macro_block_layout(
+                                world.corps.get(yard_corp_id),
+                                &cand,
+                            );
+                            if ev.synthesized_specs.valid
+                                && cand.chassis == orig_chassis
+                                && cand.chassis.cell_count() == orig_cell_count
+                            {
+                                chosen_lay = Some((cand, ev));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some((ws_lay, ws_eval)) = chosen_lay {
+                        let yard_host_pid = world
+                            .corps
+                            .get(yard_corp_id)
+                            .map(|c| c.host_polity_id.clone())
+                            .unwrap_or_else(|| rec_snap.polity_id.clone());
+                        world.ledger.transfer(
+                            house_acc.clone(),
+                            AccountId::Corp(yard_corp_id.clone()),
+                            ws_install_fee,
+                            format!(
+                                "远洋世家「{}」进坞加装随舰精密部件生产车间",
+                                rec_snap.house_name
+                            ),
+                            None,
+                        )?;
+                        let labor_pay = ws_install_fee
+                            .mul_bp_floor(4_200)
+                            .min(world.ledger.balance(&AccountId::Corp(yard_corp_id.clone())));
+                        if labor_pay > Milli::ZERO {
+                            world.ledger.transfer(
+                                AccountId::Corp(yard_corp_id.clone()),
+                                AccountId::Households(yard_host_pid),
+                                labor_pay,
+                                "随舰精密部件车间改装技工薪资",
+                                None,
+                            )?;
+                        }
+                        if let Some(corp) = world.corps.get_mut(yard_corp_id) {
+                            corp.monthly_revenue_acc += ws_install_fee;
+                            corp.monthly_cogs_acc += labor_pay;
+                        }
+                        if let Some(sh) = world.assets.ships.get_mut(flagship_id) {
+                            sh.specs = ws_eval.synthesized_specs.clone();
+                            sh.hp_milli = sh.specs.max_hp_milli;
+                        }
+                        attach_ship_macro_state(world, flagship_id, ws_lay, ws_eval);
+                        crate::v2::space_city::ensure_ship_space_city_initialized(world, flagship_id);
+                        if let Some(r_mut) =
+                            world.governance.voyager_book.charters.get_mut(house_id)
+                        {
+                            r_mut.cumulative_capex_spent += ws_install_fee;
+                        }
+                        notes.push(format!(
+                            "特许远洋世家「{}」在船坞耗资 {} 信用为旗舰加装「随舰精密部件生产车间」（船壳维持 {} 格不变）",
+                            rec_snap.house_name,
+                            fmt_milli_int(ws_install_fee),
+                            orig_cell_count
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check which required component is still missing in `shipboard_component_stock`, steer workshop target,
+    //    and purchase `industrial_hold` feedstock (`alloys`, `superconductors`, `composites`, `rare_gas`) at open ports!
+    let missing_component_opt = world.assets.space_cities.get(flagship_id).and_then(|city| {
+        plan.required_components
+            .iter()
+            .find(|(k, &need_cnt)| {
+                city.shipboard_component_stock.get(*k).copied().unwrap_or(0) < need_cnt
+            })
+            .map(|(k, _)| k.clone())
+    });
+
+    if let Some(missing_kind) = missing_component_opt {
+        if let Some(city) = world.assets.space_cities.get_mut(flagship_id) {
+            city.workshop_enabled = true;
+            city.workshop_target_component = missing_kind.clone();
+        }
+        // Procure precision feedstock into `industrial_hold` from local port market / firms (`NobleHouse -> Seller`)
+        procure_voyager_workshop_inputs_at_port(
+            world,
+            house_id,
+            &rec_snap.house_name,
+            flagship_id,
+            current_sys,
+        )?;
+        return Ok(notes);
+    }
+
+    // 3. All required functional components have been fabricated onboard (`missing_component_opt == None`)!
+    //    Upon calling at a friendly system with a shipyard, pay drydock berth rental fee (`NobleHouse -> Corp`)
+    //    to iteratively upgrade flagship `specs` & `block_number` (`3A` strict chassis immutability!).
+    let Some(yard_corp_id) = friendly_yard_opt else {
+        return Ok(notes);
+    };
+
+    let berth_rental_fee = match orig_chassis {
+        BlockChassisTier::Titan => Milli::from_int(320),
+        _ => Milli::from_int(150),
+    };
+    let house_acc = AccountId::NobleHouse(house_id.to_string());
+    if world.ledger.balance(&house_acc) < berth_rental_fee + Milli::from_int(3_300) {
+        return Ok(notes);
+    }
+
+    // Consume the onboard-manufactured functional components from `shipboard_component_stock`
+    if let Some(city) = world.assets.space_cities.get_mut(flagship_id) {
+        for (comp_k, &need_cnt) in &plan.required_components {
+            if let Some(slot) = city.shipboard_component_stock.get_mut(comp_k) {
+                *slot = slot.saturating_sub(need_cnt);
+            }
+        }
+        city.shipboard_component_stock.retain(|_, &mut c| c > 0);
+        city.workshop_target_component = "auto".to_string();
+    }
+
+    // Settle drydock berth rental & calibration labor (`AccountId::NobleHouse -> AccountId::Corp -> Households`)
+    let yard_host_pid = world
+        .corps
+        .get(&yard_corp_id)
+        .map(|c| c.host_polity_id.clone())
+        .unwrap_or_else(|| rec_snap.polity_id.clone());
+    world.ledger.transfer(
+        house_acc,
+        AccountId::Corp(yard_corp_id.clone()),
+        berth_rental_fee,
+        format!(
+            "远洋世家「{}」自带随舰自产部件租用干坞泊位升级 ({})",
+            rec_snap.house_name, plan.title_zh
+        ),
+        None,
+    )?;
+    let dock_wage = berth_rental_fee
+        .mul_bp_floor(4_500)
+        .min(world.ledger.balance(&AccountId::Corp(yard_corp_id.clone())));
+    if dock_wage > Milli::ZERO {
+        world.ledger.transfer(
+            AccountId::Corp(yard_corp_id.clone()),
+            AccountId::Households(yard_host_pid),
+            dock_wage,
+            format!("远洋巨轮干坞校准合拢技工薪资 ({})", plan.title_zh),
+            None,
+        )?;
+    }
+    if let Some(corp) = world.corps.get_mut(&yard_corp_id) {
+        corp.monthly_revenue_acc += berth_rental_fee;
+        corp.monthly_cogs_acc += dock_wage;
+    }
+
+    // Iteratively upgrade flagship `specs` (pure-integer fixed-point scaling) while keeping `HullShell` cell count 100% immutable!
+    if let Some(sh) = world.assets.ships.get_mut(flagship_id) {
+        match plan.focus {
+            VoyagerUpgradeFocus::PropulsionDeltaV => {
+                sh.specs.delta_v_milli = ((sh.specs.delta_v_milli as i128 * 11_400) / 10_000) as i64;
+                sh.specs.accel_milli = ((sh.specs.accel_milli as i128 * 11_000) / 10_000) as i64;
+            }
+            VoyagerUpgradeFocus::PointDefenseFirepower => {
+                sh.specs.firepower_milli =
+                    ((sh.specs.firepower_milli as i128 * 11_600) / 10_000).max(sh.specs.firepower_milli as i128 + 8_000) as i64;
+                sh.specs.pd_intercept_milli =
+                    ((sh.specs.pd_intercept_milli as i128 * 11_800) / 10_000).max(sh.specs.pd_intercept_milli as i128 + 6_000) as i64;
+                sh.specs.ew_power_bp = (sh.specs.ew_power_bp + 350).min(4_900);
+            }
+            VoyagerUpgradeFocus::CargoAndHold => {
+                sh.specs.cargo_cap_milli =
+                    ((sh.specs.cargo_cap_milli as i128 * 11_500) / 10_000).max(sh.specs.cargo_cap_milli as i128 + 25_000) as i64;
+                sh.specs.reliability_bp = (sh.specs.reliability_bp + 180).min(9_950);
+            }
+            VoyagerUpgradeFocus::DeepSpaceSensorBio => {
+                sh.specs.delta_v_milli = ((sh.specs.delta_v_milli as i128 * 11_000) / 10_000) as i64;
+                sh.specs.ew_power_bp = (sh.specs.ew_power_bp + 500).min(4_950);
+                sh.specs.damage_control_bp = (sh.specs.damage_control_bp + 400).min(4_900);
+            }
+        }
+        sh.hp_milli = sh.specs.max_hp_milli;
+        sh.remaining_dv_milli = sh.specs.delta_v_milli;
+        let new_cargo_cap = Milli(sh.specs.cargo_cap_milli.max(0));
+        if let Some(city) = world.assets.space_cities.get_mut(flagship_id) {
+            city.trade_cargo_hold.capacity_milli = new_cargo_cap;
+        }
+    }
+
+    // Strict `3A` post-check: chassis & cell count MUST remain identical to `orig_chassis`!
+    if let Some((after_lay, _)) = resolve_ship_macro_state(world, flagship_id) {
+        debug_assert_eq!(after_lay.chassis, orig_chassis);
+        debug_assert_eq!(after_lay.chassis.cell_count(), orig_cell_count);
+    }
+
+    let finish_note = format!(
+        "【行商进坞迭代】特许远洋世家「{}」携随舰自产功能部件靠泊船坞，实付干坞泊位租金 {} 信用完成「{}」迭代升级（船壳维持 {} 格不变）！",
+        rec_snap.house_name,
+        fmt_milli_int(berth_rental_fee),
+        plan.title_zh,
+        orig_cell_count,
+    );
+    if let Some(r_mut) = world.governance.voyager_book.charters.get_mut(house_id) {
+        r_mut.cumulative_capex_spent += berth_rental_fee;
+        r_mut.self_upgraded_blocks = r_mut.self_upgraded_blocks.saturating_add(1);
+        r_mut.pending_upgrade_plan = None;
+        r_mut.last_status_note = finish_note.clone();
+        r_mut.updated_day = world.clock.day;
+    }
+    notes.push(finish_note);
+
+    Ok(notes)
+}
+
+fn procure_voyager_workshop_inputs_at_port(
+    world: &mut WorldV2,
+    house_id: &str,
+    house_name: &str,
+    flagship_id: &str,
+    system_id: &str,
+) -> Result<(), CoreError> {
+    let Some(port_polity) = world
+        .galaxy
+        .systems
+        .get(system_id)
+        .and_then(|s| s.owner_polity.clone())
+    else {
+        return Ok(());
+    };
+    let cap_sys = world.polities[&port_polity].capital_system_id.clone();
+    let house_acc = AccountId::NobleHouse(house_id.to_string());
+    let reserve = Milli::from_int(3_400);
+
+    for (res_id, sector, target_stock) in [
+        ("alloys", FirmSector::HeavyAlloy, Milli::from_int(6)),
+        ("superconductors", FirmSector::HiTech, Milli::from_int(5)),
+        ("composites", FirmSector::HiTech, Milli::from_int(5)),
+        ("rare_gas", FirmSector::RareGas, Milli::from_int(3)),
+    ] {
+        let cur_in_hold = world
+            .assets
+            .space_cities
+            .get(flagship_id)
+            .and_then(|c| c.industrial_hold.get(res_id).copied())
+            .unwrap_or(Milli::ZERO);
+        if cur_in_hold >= target_stock {
+            continue;
+        }
+        let want = target_stock - cur_in_hold;
+        let spendable = (world.ledger.balance(&house_acc) - reserve).max(Milli::ZERO);
+        if spendable < Milli::from_int(15) {
+            break;
+        }
+
+        // Try local DomesticFirm on an operational planet in `system_id` first, else `OwnerId::Market(port_polity)`
+        let firm_cand = world
+            .galaxy
+            .systems
+            .get(system_id)
+            .and_then(|s| {
+                s.planet_ids.iter().find_map(|pid| {
+                    let pl = world.galaxy.planets.get(pid)?;
+                    let fm = pl.dev.firms.get(&sector)?;
+                    if fm.suspended {
+                        return None;
+                    }
+                    let inv = fm.output_inventory.get(res_id).copied().unwrap_or(Milli::ZERO);
+                    let surplus = (inv - Milli::from_int(4)).max(Milli::ZERO);
+                    (surplus >= Milli::from_int(1)).then(|| {
+                        let p = vic3_economy::domestic_price(world, &port_polity, res_id).max(Milli(500));
+                        (pid.clone(), fm.id.clone(), surplus, p)
+                    })
+                })
+            });
+
+        if let Some((pid, fid, surplus, unit_p)) = firm_cand {
+            let max_by_cash =
+                Milli(((i128::from(spendable.raw()) * 1_000) / i128::from(unit_p.raw().max(1))) as i64);
+            let buy_qty = want.min(surplus).min(max_by_cash);
+            let cost =
+                Milli(((i128::from(buy_qty.raw()) * i128::from(unit_p.raw()) + 999) / 1_000) as i64)
+                    .min(spendable);
+            if buy_qty >= Milli(500) && cost > Milli::ZERO {
+                let seller_acc = AccountId::DomesticFirm(fid.clone());
+                if seller_acc != house_acc {
+                    world.ledger.transfer(
+                        house_acc.clone(),
+                        seller_acc.clone(),
+                        cost,
+                        format!("远洋世家「{house_name}」采购随舰车间精密原料 ({res_id})"),
+                        None,
+                    )?;
+                }
+                if let Some(pl) = world.galaxy.planets.get_mut(&pid) {
+                    if let Some(fm) = pl.dev.firms.get_mut(&sector) {
+                        if let Some(slot) = fm.output_inventory.get_mut(res_id) {
+                            *slot = (*slot - buy_qty).max(Milli::ZERO);
+                        }
+                        fm.cash = world.ledger.balance(&seller_acc);
+                    }
+                }
+                if let Some(city) = world.assets.space_cities.get_mut(flagship_id) {
+                    *city
+                        .industrial_hold
+                        .entry(res_id.to_string())
+                        .or_insert(Milli::ZERO) += buy_qty;
+                }
+                continue;
+            }
+        }
+
+        let mkt_owner = OwnerId::Market(port_polity.clone());
+        let mkt_loc = LocationId::System(cap_sys.clone());
+        let item = ItemKey::resource(res_id);
+        let stk = world.assets.stock(&mkt_owner, &mkt_loc, &item, None);
+        let surplus = (stk - Milli::from_int(8)).max(Milli::ZERO);
+        if surplus >= Milli(500) {
+            let unit_p = vic3_economy::domestic_price(world, &port_polity, res_id).max(Milli(500));
+            let max_by_cash =
+                Milli(((i128::from(spendable.raw()) * 1_000) / i128::from(unit_p.raw().max(1))) as i64);
+            let buy_qty = want.min(surplus).min(max_by_cash);
+            let cost =
+                Milli(((i128::from(buy_qty.raw()) * i128::from(unit_p.raw()) + 999) / 1_000) as i64)
+                    .min(spendable);
+            if buy_qty >= Milli(500) && cost > Milli::ZERO {
+                let pool_acc = AccountId::DomesticCorpPool(port_polity.clone());
+                let seller = if world.ledger.balances.contains_key(&pool_acc) {
+                    pool_acc
+                } else {
+                    AccountId::Households(port_polity.clone())
+                };
+                if seller != house_acc {
+                    world.ledger.transfer(
+                        house_acc.clone(),
+                        seller,
+                        cost,
+                        format!("远洋世家「{house_name}」市场采购随舰车间原料 ({res_id})"),
+                        None,
+                    )?;
+                }
+                world
+                    .assets
+                    .remove_stock(&mkt_owner, &mkt_loc, &item, None, buy_qty)?;
+                if let Some(city) = world.assets.space_cities.get_mut(flagship_id) {
+                    *city
+                        .industrial_hold
+                        .entry(res_id.to_string())
+                        .or_insert(Milli::ZERO) += buy_qty;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ============================= 8. Daily & Monthly Simulation Loops =============================
@@ -2983,19 +3902,32 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 false,
                 &format!("远洋世家「{house_name}」"),
             )?;
-            let (next_dest, next_days) =
+
+            // --- [p4a-workshop-voyager] Empirical R&D points from completed specialty trade run + 3A upgrade check ---
+            let is_operating = matches!(
+                world.governance.voyager_book.charters[&hid].state,
+                VoyageCharterStage::Operating { .. }
+            );
+            if is_operating {
+                let mult_bp = compute_voyager_flagship_rd_mult_bp(world, &flagship_id);
+                let base_trade_rd = 20u32 + ((rev.raw() / 35_000).clamp(0, 25) as u32);
+                let gained_rd =
+                    ((u64::from(base_trade_rd) * u64::from(mult_bp)) / 10_000).max(1) as u32;
+                if let Some(rec) = world.governance.voyager_book.charters.get_mut(&hid) {
+                    rec.voyager_rd_points = rec.voyager_rd_points.saturating_add(gained_rd);
+                }
+            }
+
+            let (mut next_dest, mut next_days) =
                 choose_arbitrage_destination(world, &arrived_sys, Some(&polity_id), &lots);
             if let Some(rec) = world.governance.voyager_book.charters.get_mut(&hid) {
                 rec.month_sales_revenue += rev;
                 rec.month_cogs_sold += cogs;
-                rec.travel_days_left = next_days;
                 if let VoyageCharterStage::Operating {
-                    dest_system_id,
                     cargo_lots_avg_cost,
                     ..
                 } = &mut rec.state
                 {
-                    *dest_system_id = next_dest;
                     *cargo_lots_avg_cost = lots;
                 } else if let VoyageCharterStage::Distressed {
                     cargo_lots_avg_cost,
@@ -3003,6 +3935,75 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 } = &mut rec.state
                 {
                     *cargo_lots_avg_cost = lots;
+                }
+            }
+
+            if is_operating {
+                let up_notes =
+                    advance_voyager_autonomous_rd_and_upgrade_cycle(world, &hid, &arrived_sys)?;
+                notes.extend(up_notes);
+
+                // Only steer back to the friendly shipyard system when EITHER:
+                // (a) the flagship still needs to install `ShipboardComponentWorkshop` (and has comfortable capex cash), OR
+                // (b) all required onboard functional parts for `pending_upgrade_plan` are ALREADY fabricated and ready for drydock installation!
+                // While manufacturing parts onboard in deep space, continue normal profitable cross-system trade runs!
+                let steer_to_yard = world
+                    .governance
+                    .voyager_book
+                    .charters
+                    .get(&hid)
+                    .and_then(|r| r.pending_upgrade_plan.as_ref())
+                    .is_some_and(|plan| {
+                        let has_ws = resolve_ship_macro_state(world, &flagship_id).is_some_and(
+                            |(lay, _)| {
+                                lay.blocks.iter().any(|b| {
+                                    b.shell == HullShellKind::OpenMegaBay
+                                        && b.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+                                })
+                            },
+                        );
+                        let all_parts_ready =
+                            world.assets.space_cities.get(&flagship_id).is_some_and(|city| {
+                                plan.required_components.iter().all(|(k, &need)| {
+                                    city.shipboard_component_stock.get(k).copied().unwrap_or(0)
+                                        >= need
+                                })
+                            });
+                        let enough_ws_cash = world.ledger.balance(&acc) >= Milli::from_int(3_400);
+                        (!has_ws && enough_ws_cash) || all_parts_ready
+                    })
+                    && find_friendly_shipyard_corp_at_system(world, &polity_id, &arrived_sys)
+                        .is_none();
+                if steer_to_yard {
+                    if let Some(hq_sys) = world
+                        .corps
+                        .get(&world.player_corp_id)
+                        .map(|c| c.hq_system_id.clone())
+                    {
+                        if hq_sys != arrived_sys
+                            && find_friendly_shipyard_corp_at_system(world, &polity_id, &hq_sys)
+                                .is_some()
+                        {
+                            let hops = crate::v2::military::find_system_route(
+                                world,
+                                &arrived_sys,
+                                &hq_sys,
+                                None,
+                            )
+                            .map(|p| p.len().saturating_sub(1) as u32)
+                            .unwrap_or(2)
+                            .max(1);
+                            next_dest = hq_sys;
+                            next_days = (hops * 5).max(3);
+                        }
+                    }
+                }
+            }
+
+            if let Some(rec) = world.governance.voyager_book.charters.get_mut(&hid) {
+                rec.travel_days_left = next_days;
+                if let VoyageCharterStage::Operating { dest_system_id, .. } = &mut rec.state {
+                    *dest_system_id = next_dest;
                 }
             }
         }
@@ -3107,10 +4108,19 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
         .collect();
     for cid in expired_ids {
         if let Some(comm) = world.governance.voyager_book.open_commissions.remove(&cid) {
-            if let VoyagerCommissionClient::NomadGuild { guild_id } = comm.client {
-                if let Some(g) = world.governance.voyager_book.nomad_guilds.get_mut(&guild_id) {
-                    if g.active_commission_id.as_deref() == Some(cid.as_str()) {
-                        g.active_commission_id = None;
+            match comm.client {
+                VoyagerCommissionClient::NomadGuild { guild_id } => {
+                    if let Some(g) = world.governance.voyager_book.nomad_guilds.get_mut(&guild_id) {
+                        if g.active_commission_id.as_deref() == Some(cid.as_str()) {
+                            g.active_commission_id = None;
+                        }
+                    }
+                }
+                VoyagerCommissionClient::VoyagerHouse { house_id, .. } => {
+                    if let Some(r) = world.governance.voyager_book.charters.get_mut(&house_id) {
+                        if r.active_titan_commission_id.as_deref() == Some(cid.as_str()) {
+                            r.active_titan_commission_id = None;
+                        }
                     }
                 }
             }
@@ -3178,27 +4188,15 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     .voyager_book
                     .charters
                     .entry(hid.clone())
-                    .or_insert_with(|| VoyageCharterRecord {
-                        house_id: hid.clone(),
-                        house_name: hname.clone(),
-                        polity_id: player_pid.clone(),
-                        origin_planet_id: cap_planet.clone(),
-                        state: VoyageCharterStage::Eligible,
-                        refused_until_month: 0,
-                        refusal_count: 0,
-                        tax_arrears: Milli::ZERO,
-                        month_sales_revenue: Milli::ZERO,
-                        month_cogs_sold: Milli::ZERO,
-                        month_opex: Milli::ZERO,
-                        month_confirmed_cargo_loss: Milli::ZERO,
-                        last_month_net_profit: Milli::ZERO,
-                        last_month_taxable_profit: Milli::ZERO,
-                        last_month_tribute_paid: Milli::ZERO,
-                        cumulative_capex_spent: Milli::ZERO,
-                        fitout_upgrades_count: 0,
-                        travel_days_left: 0,
-                        last_status_note: String::new(),
-                        updated_day: now_day,
+                    .or_insert_with(|| {
+                        VoyageCharterRecord::new(
+                            hid.clone(),
+                            hname.clone(),
+                            player_pid.clone(),
+                            cap_planet.clone(),
+                            VoyageCharterStage::Eligible,
+                            now_day,
+                        )
                     });
                 rec.state = VoyageCharterStage::Petitioned { proposed_due_bp };
                 rec.last_status_note = format!(
@@ -3398,8 +4396,85 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                             "现金枯竭无法足额支付远洋补给与军饷，进入财务困顿第 1 个月".to_string();
                         let _ = dest_system_id;
                     }
-                } else if let Some(up_note) = try_order_voyager_fitout_upgrade(world, &hid)? {
-                    notes.push(up_note);
+                } else {
+                    let cyc_notes = advance_voyager_autonomous_rd_and_upgrade_cycle(
+                        world,
+                        &hid,
+                        current_system_id,
+                    )?;
+                    notes.extend(cyc_notes);
+                    if let Some(up_note) = try_order_voyager_fitout_upgrade(world, &hid)? {
+                        notes.push(up_note);
+                    }
+
+                    // --- [p4a-workshop-voyager] `3A` Ultra-Wealthy Voyager House `Capital (12) -> Titan (16)` Whole-Ship Commission ---
+                    let cur_bal = world.ledger.balance(&AccountId::NobleHouse(hid.clone()));
+                    let cur_is_capital = resolve_ship_macro_state(world, flagship_id)
+                        .is_some_and(|(lay, _)| lay.chassis == BlockChassisTier::Capital);
+                    let can_commission_titan = cur_is_capital
+                        && has_capital_ark_capability(world)
+                        && cur_bal >= Milli::from_int(VOYAGER_TITAN_COMMISSION_THRESHOLD_CR)
+                        && world.governance.voyager_book.charters[&hid].tax_arrears == Milli::ZERO
+                        && world.governance.voyager_book.charters[&hid]
+                            .active_titan_commission_id
+                            .is_none()
+                        && world.governance.voyager_book.charters[&hid]
+                            .active_titan_build_job_id
+                            .is_none();
+
+                    if can_commission_titan {
+                        let max_offer = (cur_bal - Milli::from_int(VOYAGER_TITAN_WORKING_RESERVE_CR))
+                            .max(Milli::ZERO);
+                        let titan_price = max_offer
+                            .min(Milli::from_int(14_200))
+                            .max(Milli::from_int(11_500));
+                        if titan_price <= max_offer {
+                            let comm_id = world.ids.alloc("vcomm");
+                            let advance = titan_price.mul_bp_floor(7_500);
+                            let retention = titan_price - advance;
+                            let titan_name = format!("{}·星海皇状泰坦都会号", rec_snap.house_name);
+                            let title_zh = format!(
+                                "特许远洋行商世家「{}」跨代换装 16 格泰坦远洋方舟整舰建造大单",
+                                rec_snap.house_name
+                            );
+                            world.governance.voyager_book.open_commissions.insert(
+                                comm_id.clone(),
+                                VoyagerShipCommission {
+                                    commission_id: comm_id.clone(),
+                                    client: VoyagerCommissionClient::VoyagerHouse {
+                                        house_id: hid.clone(),
+                                        polity_id: rec_snap.polity_id.clone(),
+                                    },
+                                    client_name: rec_snap.house_name.clone(),
+                                    title_zh: title_zh.clone(),
+                                    proposed_ship_name: titan_name,
+                                    hull_class: HullClass::Battleship,
+                                    yard_scale: YardScale::Capital,
+                                    offered_price: titan_price,
+                                    advance_tranche: advance,
+                                    delivery_retention: retention,
+                                    preferred_layout: synthesize_voyager_titan_ark_layout(),
+                                    created_day: now_day,
+                                    expires_day: now_day + 36 * 30,
+                                },
+                            );
+                            if let Some(r_mut) =
+                                world.governance.voyager_book.charters.get_mut(&hid)
+                            {
+                                r_mut.active_titan_commission_id = Some(comm_id.clone());
+                                r_mut.last_status_note = format!(
+                                    "家族资本突破 {} 信用，已向重型船厂发布 16 格泰坦远洋方舟整舰建造大单 `{comm_id}`（报价 {} 信用）！",
+                                    VOYAGER_TITAN_COMMISSION_THRESHOLD_CR,
+                                    fmt_milli_int(titan_price)
+                                );
+                            }
+                            notes.push(format!(
+                                "【泰坦远洋巨单】{} `{comm_id}`（报价 {} 信用）！",
+                                title_zh,
+                                fmt_milli_int(titan_price)
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -3648,6 +4723,19 @@ pub struct ViewVoyageCharter {
     pub last_month_tribute_paid: Milli,
     pub cumulative_capex_spent: Milli,
     pub fitout_upgrades_count: u32,
+    // --- [p4a-workshop-voyager] Voyager Self-R&D & 3A Iterative Upgrade Projection ---
+    pub voyager_rd_points: u32,
+    pub voyager_rd_threshold: u32,
+    pub voyager_tech_gen: u16,
+    pub self_upgraded_blocks: u16,
+    pub flagship_block_number: u16,
+    pub flagship_chassis: Option<BlockChassisTier>,
+    pub flagship_cell_count: Option<u8>,
+    pub custom_variant_blueprints: Vec<String>,
+    pub pending_upgrade_title_zh: Option<String>,
+    pub pending_upgrade_components: BTreeMap<String, u32>,
+    pub published_patent_ids: Vec<String>,
+    pub active_titan_commission_id: Option<String>,
     pub months_distressed: u8,
     pub auction_buyer: Option<String>,
     pub auction_proceeds: Option<Milli>,
@@ -3922,6 +5010,22 @@ pub fn project_voyager_book(world: &WorldV2, seat: &Seat) -> ViewVoyagerBook {
                 .map(|sid| total_shipboard_persons(world, sid))
                 .unwrap_or(0);
 
+            let (flagship_chassis, flagship_cell_count) = flag_id
+                .as_ref()
+                .and_then(|sid| resolve_ship_macro_state(world, sid))
+                .map(|(lay, _)| (Some(lay.chassis), Some(lay.chassis.cell_count())))
+                .unwrap_or((None, None));
+            let rd_thresh = voyager_rd_threshold_for_gen(rec.voyager_tech_gen);
+            let pending_title = rec
+                .pending_upgrade_plan
+                .as_ref()
+                .map(|p| p.title_zh.clone());
+            let pending_comps = rec
+                .pending_upgrade_plan
+                .as_ref()
+                .map(|p| p.required_components.clone())
+                .unwrap_or_default();
+
             ViewVoyageCharter {
                 house_id: rec.house_id.clone(),
                 house_name: rec.house_name.clone(),
@@ -3955,6 +5059,18 @@ pub fn project_voyager_book(world: &WorldV2, seat: &Seat) -> ViewVoyagerBook {
                 last_month_tribute_paid: rec.last_month_tribute_paid,
                 cumulative_capex_spent: rec.cumulative_capex_spent,
                 fitout_upgrades_count: rec.fitout_upgrades_count,
+                voyager_rd_points: rec.voyager_rd_points,
+                voyager_rd_threshold: rd_thresh,
+                voyager_tech_gen: rec.voyager_tech_gen,
+                self_upgraded_blocks: rec.self_upgraded_blocks,
+                flagship_block_number: 1 + rec.self_upgraded_blocks,
+                flagship_chassis,
+                flagship_cell_count,
+                custom_variant_blueprints: rec.custom_variant_blueprints.clone(),
+                pending_upgrade_title_zh: pending_title,
+                pending_upgrade_components: pending_comps,
+                published_patent_ids: rec.published_patent_ids.clone(),
+                active_titan_commission_id: rec.active_titan_commission_id.clone(),
                 months_distressed: m_dist,
                 auction_buyer: auc_buyer,
                 auction_proceeds: auc_proc,
@@ -5083,6 +6199,486 @@ mod tests {
             corp_view.governance.voyager_book.charters[0].loss_carry.is_none(),
             "Corp seat must not see Lord-private noble loss_carry"
         );
+
+        assert_eq!(w.ledger.cumulative_external_flow, money_supply);
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn voyager_autonomous_rd_blind_box_boost_patent_licensing_and_paid_drydock_upgrade_loop() {
+        let mut w = make_voyager_world();
+        let money_supply = w.ledger.cumulative_external_flow;
+        expand_corp_capital_berth(&mut w);
+
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+
+        for res in [
+            "minerals",
+            "energy",
+            "alloys",
+            "composites",
+            "superconductors",
+            "armor_plate",
+            "rare_gas",
+        ] {
+            w.assets
+                .add_stock(
+                    OwnerId::Market(pid.clone()),
+                    LocationId::System(cap_sys.clone()),
+                    ItemKey::resource(res),
+                    None,
+                    Milli::from_int(2_500),
+                )
+                .unwrap();
+        }
+
+        let fam_ids: Vec<String> = w.ledger.exchange.families.keys().cloned().collect();
+        let house_id = fam_ids[0].clone();
+        w.ledger
+            .transfer(
+                AccountId::Households(pid.clone()),
+                AccountId::NobleHouse(house_id.clone()),
+                Milli::from_int(11_000),
+                "特许远洋世家深空研发测试本金",
+                None,
+            )
+            .unwrap();
+
+        review_voyage_charter(&mut w, &pid, &house_id, true, 2_500).unwrap();
+        let comm_id = w
+            .governance
+            .voyager_book
+            .open_commissions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        accept_voyager_or_nomad_commission(&mut w, &cid, &comm_id, None).unwrap();
+
+        let ai_w = V2AiWeights::default();
+        for _ in 0..420 {
+            step_day_v2(&mut w, &ai_w).unwrap();
+            if matches!(
+                w.governance.voyager_book.charters[&house_id].state,
+                VoyageCharterStage::Operating { .. }
+            ) {
+                break;
+            }
+        }
+        let flagship_id = match &w.governance.voyager_book.charters[&house_id].state {
+            VoyageCharterStage::Operating { flagship_id, .. } => flagship_id.clone(),
+            st => panic!("expected Operating, got {st:?}"),
+        };
+
+        // 1. Verify blind-box R&D point award + boost from `FireControlSupercomputer` & `FieldHospitalBioLab`!
+        {
+            let r_mut = w.governance.voyager_book.charters.get_mut(&house_id).unwrap();
+            r_mut.voyager_rd_points = 0;
+            r_mut.pending_upgrade_plan = None;
+        }
+        grant_voyager_blind_box_rd(
+            &mut w,
+            &house_id,
+            crate::v2::blind_box::BlindBoxArchetype::AncientDerelictGhostArk,
+            false,
+        );
+        let base_gain = w.governance.voyager_book.charters[&house_id].voyager_rd_points;
+        assert!(base_gain > 0);
+
+        // Fit `FireControlSupercomputer` & `FieldHospitalBioLab` on HoneycombCellDeck cells and verify boosted R&D gain!
+        {
+            let mut lay = w.assets.ship_block_layouts[&flagship_id].clone();
+            for blk in &mut lay.blocks {
+                if blk.anchor_cell == 7 {
+                    blk.shell = HullShellKind::HoneycombCellDeck;
+                    blk.fitout = Some(FitOutKind::FireControlSupercomputer);
+                }
+            }
+            let ev = evaluate_macro_block_layout(w.corps.get(&cid), &lay);
+            attach_ship_macro_state(&mut w, &flagship_id, lay, ev);
+            w.governance
+                .voyager_book
+                .charters
+                .get_mut(&house_id)
+                .unwrap()
+                .voyager_rd_points = 0;
+        }
+        grant_voyager_blind_box_rd(
+            &mut w,
+            &house_id,
+            crate::v2::blind_box::BlindBoxArchetype::AncientDerelictGhostArk,
+            false,
+        );
+        let boosted_gain = w.governance.voyager_book.charters[&house_id].voyager_rd_points;
+        assert!(
+            boosted_gain > base_gain,
+            "FireControlSupercomputer must boost deep-space blind-box R&D gain ({boosted_gain} > {base_gain})"
+        );
+
+        // 2. Push R&D over threshold -> synthesizes bespoke `Block II` upgrade plan (`voyager_tech_gen == 2`) & publishes PatentExchange listing!
+        w.governance
+            .voyager_book
+            .charters
+            .get_mut(&house_id)
+            .unwrap()
+            .voyager_rd_points += 200;
+        {
+            let r_mut = w.governance.voyager_book.charters.get_mut(&house_id).unwrap();
+            if let VoyageCharterStage::Operating {
+                current_system_id, ..
+            } = &mut r_mut.state
+            {
+                *current_system_id = cap_sys.clone();
+            }
+            w.assets.ships.get_mut(&flagship_id).unwrap().location =
+                LocationId::System(cap_sys.clone());
+        }
+
+        // First call at friendly shipyard synthesizes plan, publishes Gen.2 patent, installs onboard workshop & procures industrial_hold inputs!
+        let notes_1 =
+            advance_voyager_autonomous_rd_and_upgrade_cycle(&mut w, &house_id, &cap_sys).unwrap();
+        assert!(!notes_1.is_empty());
+        let rec_after_plan = w.governance.voyager_book.charters[&house_id].clone();
+        assert!(rec_after_plan.voyager_tech_gen >= 2);
+        assert!(!rec_after_plan.custom_variant_blueprints.is_empty());
+        assert!(rec_after_plan.pending_upgrade_plan.is_some());
+        assert!(
+            !rec_after_plan.published_patent_ids.is_empty(),
+            "High-gen Voyager House (Gen.2+) must publish bespoke deep-space patent onto PatentExchange"
+        );
+
+        // 3. Player Corp licenses the Voyager House's bespoke patent via `SeatCommand::LicenseVendorPatent` -> real royalties `Corp -> NobleHouse`!
+        let patent_id = rec_after_plan.published_patent_ids[0].clone();
+        let licensed_frontier = w.contracts.patent_ecosystem.listings[&patent_id].frontier;
+        let house_cash_pre_lic = w.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
+        let corp_cash_pre_lic = w.ledger.balance(&AccountId::Corp(cid.clone()));
+
+        let lic_rec = send_test_cmd(
+            &mut w,
+            Seat::Corp {
+                corp_id: cid.clone(),
+            },
+            SeatCommand::LicenseVendorPatent {
+                vendor_id: patent_id.clone(),
+                license_mode: "per_hull".into(),
+            },
+        );
+        assert!(
+            lic_rec.ok,
+            "Player Corp licensing Voyager patent failed: {}",
+            lic_rec.message
+        );
+        let house_royalty_received =
+            w.ledger.balance(&AccountId::NobleHouse(house_id.clone())) - house_cash_pre_lic;
+        let corp_royalty_paid = corp_cash_pre_lic - w.ledger.balance(&AccountId::Corp(cid.clone()));
+        assert!(house_royalty_received > Milli::ZERO);
+        assert_eq!(house_royalty_received, corp_royalty_paid);
+        assert!(
+            w.contracts
+                .patent_ecosystem
+                .effective_corp_frontier_gen(&cid, licensed_frontier)
+                >= 2,
+            "Licensing Voyager patent must raise Corp effective frontier gen to >= 2"
+        );
+
+        // 4. Step onboard `ShipboardComponentWorkshop` days so Voyager fabricates required components onboard, then docks & pays berth fee!
+        {
+            let city = w.assets.space_cities.get_mut(&flagship_id).unwrap();
+            for res in ["alloys", "superconductors", "composites", "rare_gas"] {
+                city.industrial_hold.insert(res.into(), Milli::from_int(40));
+            }
+        }
+        let specs_before = w.assets.ships[&flagship_id].specs.clone();
+        let corp_cash_pre_berth = w.ledger.balance(&AccountId::Corp(cid.clone()));
+        let house_cash_pre_berth = w.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
+
+        for _ in 0..30 {
+            crate::v2::space_city::step_space_city_day(&mut w).unwrap();
+            let _ = advance_voyager_autonomous_rd_and_upgrade_cycle(&mut w, &house_id, &cap_sys)
+                .unwrap();
+            if w.governance.voyager_book.charters[&house_id].self_upgraded_blocks >= 1 {
+                break;
+            }
+        }
+
+        let rec_upgraded = &w.governance.voyager_book.charters[&house_id];
+        assert_eq!(
+            rec_upgraded.self_upgraded_blocks, 1,
+            "Voyager must complete onboard fabrication and paid drydock Block II upgrade"
+        );
+        assert!(rec_upgraded.pending_upgrade_plan.is_none());
+        assert!(
+            w.ledger.balance(&AccountId::Corp(cid.clone())) > corp_cash_pre_berth
+                && w.ledger.balance(&AccountId::NobleHouse(house_id.clone())) < house_cash_pre_berth,
+            "Voyager House must pay real drydock berth rental fee NobleHouse -> Corp via ledger"
+        );
+        let specs_after = &w.assets.ships[&flagship_id].specs;
+        assert!(
+            specs_after.delta_v_milli > specs_before.delta_v_milli
+                || specs_after.cargo_cap_milli > specs_before.cargo_cap_milli
+                || specs_after.firepower_milli > specs_before.firepower_milli
+                || specs_after.max_hp_milli > specs_before.max_hp_milli,
+            "Iterative Block II upgrade must improve real flagship specs"
+        );
+
+        assert_eq!(w.ledger.cumulative_external_flow, money_supply);
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn voyager_strict_3a_chassis_immutability_and_ultra_wealthy_whole_ship_titan_commission() {
+        let mut w = make_voyager_world();
+        let money_supply = w.ledger.cumulative_external_flow;
+        expand_corp_capital_berth(&mut w);
+
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let cap_sys = w.polities[&pid].capital_system_id.clone();
+
+        for res in [
+            "minerals",
+            "energy",
+            "alloys",
+            "composites",
+            "superconductors",
+            "armor_plate",
+            "rare_gas",
+        ] {
+            w.assets
+                .add_stock(
+                    OwnerId::Market(pid.clone()),
+                    LocationId::System(cap_sys.clone()),
+                    ItemKey::resource(res),
+                    None,
+                    Milli::from_int(4_000),
+                )
+                .unwrap();
+        }
+
+        let fam_ids: Vec<String> = w.ledger.exchange.families.keys().cloned().collect();
+        let house_id = fam_ids[0].clone();
+        w.ledger
+            .transfer(
+                AccountId::Households(pid.clone()),
+                AccountId::NobleHouse(house_id.clone()),
+                Milli::from_int(11_500),
+                "特许远洋世家3A边界测试本金",
+                None,
+            )
+            .unwrap();
+
+        review_voyage_charter(&mut w, &pid, &house_id, true, 2_500).unwrap();
+        let comm_id = w
+            .governance
+            .voyager_book
+            .open_commissions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        accept_voyager_or_nomad_commission(&mut w, &cid, &comm_id, None).unwrap();
+
+        let ai_w = V2AiWeights::default();
+        for _ in 0..420 {
+            step_day_v2(&mut w, &ai_w).unwrap();
+            if matches!(
+                w.governance.voyager_book.charters[&house_id].state,
+                VoyageCharterStage::Operating { .. }
+            ) {
+                break;
+            }
+        }
+        let orig_flagship_id = match &w.governance.voyager_book.charters[&house_id].state {
+            VoyageCharterStage::Operating { flagship_id, .. } => flagship_id.clone(),
+            st => panic!("expected Operating, got {st:?}"),
+        };
+        assert_eq!(
+            w.assets.ship_block_layouts[&orig_flagship_id].chassis,
+            BlockChassisTier::Capital
+        );
+        assert_eq!(
+            w.assets.ship_block_layouts[&orig_flagship_id]
+                .chassis
+                .cell_count(),
+            12
+        );
+
+        // 1. Run TWO consecutive self-R&D -> onboard manufacturing -> drydock iterative upgrades (`Block II` & `Block III`):
+        //    Verify strict `3A` physical boundary: chassis cell count remains 12 (`BlockChassisTier::Capital`), NEVER expanding to 16 in space!
+        for target_blocks in 1..=2u16 {
+            w.governance
+                .voyager_book
+                .charters
+                .get_mut(&house_id)
+                .unwrap()
+                .voyager_rd_points += 400;
+            {
+                let r_mut = w.governance.voyager_book.charters.get_mut(&house_id).unwrap();
+                if let VoyageCharterStage::Operating {
+                    current_system_id, ..
+                } = &mut r_mut.state
+                {
+                    *current_system_id = cap_sys.clone();
+                }
+                w.assets.ships.get_mut(&orig_flagship_id).unwrap().location =
+                    LocationId::System(cap_sys.clone());
+            }
+            let _ =
+                advance_voyager_autonomous_rd_and_upgrade_cycle(&mut w, &house_id, &cap_sys)
+                    .unwrap();
+            {
+                let city = w.assets.space_cities.get_mut(&orig_flagship_id).unwrap();
+                for res in ["alloys", "superconductors", "composites", "rare_gas"] {
+                    city.industrial_hold.insert(res.into(), Milli::from_int(50));
+                }
+            }
+            for _ in 0..35 {
+                crate::v2::space_city::step_space_city_day(&mut w).unwrap();
+                let _ =
+                    advance_voyager_autonomous_rd_and_upgrade_cycle(&mut w, &house_id, &cap_sys)
+                        .unwrap();
+                if w.governance.voyager_book.charters[&house_id].self_upgraded_blocks
+                    >= target_blocks
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                w.governance.voyager_book.charters[&house_id].self_upgraded_blocks,
+                target_blocks
+            );
+            assert_eq!(
+                w.assets.ship_block_layouts[&orig_flagship_id].chassis,
+                BlockChassisTier::Capital,
+                "Strict 3A: onboard/drydock iterative Block upgrades must NEVER expand Capital (12) hull into Titan (16)"
+            );
+            assert_eq!(
+                w.assets.ship_block_layouts[&orig_flagship_id]
+                    .chassis
+                    .cell_count(),
+                12
+            );
+        }
+
+        // 2. Ultra-wealthy Voyager House (`cash >= VOYAGER_TITAN_COMMISSION_THRESHOLD_CR`) places a full whole-ship Titan (16-cell) commission!
+        let cur_house_bal = w.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
+        let need_top_up = (Milli::from_int(VOYAGER_TITAN_COMMISSION_THRESHOLD_CR + 2_500)
+            - cur_house_bal)
+            .max(Milli::ZERO);
+        if need_top_up > Milli::ZERO {
+            let from_emp1 =
+                need_top_up.min(w.ledger.balance(&AccountId::Households("empire_1".into())));
+            if from_emp1 > Milli::ZERO {
+                w.ledger
+                    .transfer(
+                        AccountId::Households("empire_1".into()),
+                        AccountId::NobleHouse(house_id.clone()),
+                        from_emp1,
+                        "跨星系奢华特产贸易累积巨额家族财富",
+                        None,
+                    )
+                    .unwrap();
+            }
+            let rem = need_top_up - from_emp1;
+            if rem > Milli::ZERO {
+                w.ledger
+                    .transfer(
+                        AccountId::Polity(pid.clone()),
+                        AccountId::NobleHouse(house_id.clone()),
+                        rem,
+                        "跨星系皇家专供贸易盈余",
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        w.governance
+            .voyager_book
+            .charters
+            .get_mut(&house_id)
+            .unwrap()
+            .tax_arrears = Milli::ZERO;
+
+        let m_notes = settle_voyagers_and_nomads_month(&mut w).unwrap();
+        assert!(
+            m_notes.iter().any(|n| n.contains("泰坦远洋巨单")),
+            "Ultra-wealthy Voyager House must issue whole-ship Titan commission, got {m_notes:?}"
+        );
+        let titan_comm_id = w.governance.voyager_book.charters[&house_id]
+            .active_titan_commission_id
+            .clone()
+            .expect("active_titan_commission_id must be set");
+        assert_eq!(
+            w.governance.voyager_book.open_commissions[&titan_comm_id]
+                .preferred_layout
+                .chassis,
+            BlockChassisTier::Titan
+        );
+        assert_eq!(
+            w.governance.voyager_book.open_commissions[&titan_comm_id]
+                .preferred_layout
+                .chassis
+                .cell_count(),
+            16
+        );
+
+        let embarked_before_titan = total_shipboard_persons(&w, &orig_flagship_id);
+        assert!(embarked_before_titan > 0);
+
+        let acc_titan = send_test_cmd(
+            &mut w,
+            Seat::Corp {
+                corp_id: cid.clone(),
+            },
+            SeatCommand::AcceptVoyagerOrNomadCommission {
+                commission_id: titan_comm_id,
+                blueprint_id: None,
+            },
+        );
+        assert!(
+            acc_titan.ok,
+            "Accept Titan whole-ship commission failed: {}",
+            acc_titan.message
+        );
+        assert!(
+            w.governance.voyager_book.charters[&house_id]
+                .active_titan_build_job_id
+                .is_some()
+        );
+
+        for _ in 0..420 {
+            step_day_v2(&mut w, &ai_w).unwrap();
+            let cur_fid = match &w.governance.voyager_book.charters[&house_id].state {
+                VoyageCharterStage::Operating { flagship_id, .. }
+                | VoyageCharterStage::Distressed { flagship_id, .. } => flagship_id.clone(),
+                _ => String::new(),
+            };
+            if !cur_fid.is_empty() && cur_fid != orig_flagship_id {
+                break;
+            }
+        }
+
+        let new_titan_flagship_id = match &w.governance.voyager_book.charters[&house_id].state {
+            VoyageCharterStage::Operating { flagship_id, .. }
+            | VoyageCharterStage::Distressed { flagship_id, .. } => flagship_id.clone(),
+            st => panic!("expected Operating/Distressed after Titan delivery, got {st:?}"),
+        };
+        assert_ne!(new_titan_flagship_id, orig_flagship_id);
+        assert_eq!(
+            w.assets.ship_block_layouts[&new_titan_flagship_id].chassis,
+            BlockChassisTier::Titan
+        );
+        assert_eq!(
+            w.assets.ship_block_layouts[&new_titan_flagship_id]
+                .chassis
+                .cell_count(),
+            16
+        );
+        assert!(total_shipboard_persons(&w, &new_titan_flagship_id) > 0);
 
         assert_eq!(w.ledger.cumulative_external_flow, money_supply);
         verify_all_ship_cohorts_conserved(&w).unwrap();

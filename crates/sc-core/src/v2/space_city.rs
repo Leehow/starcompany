@@ -213,6 +213,7 @@ impl OnboardFactoryMode {
 pub enum ShipboardFirmKind {
     StarCommercialPromenade,
     ShipboardArmsFactory,
+    ShipboardComponentWorkshop,
     HeavyOreSolarRefinery,
     CivilianHabitatCity,
 }
@@ -222,6 +223,7 @@ impl ShipboardFirmKind {
         match self {
             Self::StarCommercialPromenade => "星冕免税商业天街",
             Self::ShipboardArmsFactory => "随舰军械与损管备件厂",
+            Self::ShipboardComponentWorkshop => "随舰精密部件生产车间",
             Self::HeavyOreSolarRefinery => "日冕重矿熔炼精炼厂",
             Self::CivilianHabitatCity => "蜂窝生态市政居住区",
         }
@@ -310,12 +312,65 @@ fn default_morale_bp() -> u32 {
     9_000
 }
 
+fn default_workshop_target() -> String {
+    "auto".to_string()
+}
+
+fn default_workshop_enabled() -> bool {
+    true
+}
+
+/// Work required in `workshop_progress_milli` to complete `1` certified Layer-2 ship component.
+pub const WORKSHOP_COMPONENT_WORK_MILLI: i64 = 1_000;
+/// Maximum stored onboard components per kind so deep-space fabrication never hoards unboundedly.
+pub const MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND: u32 = 64;
+
+pub const CANONICAL_WORKSHOP_COMPONENTS: &[&str] = &[
+    "propulsion_kit",
+    "fire_control_module",
+    "turret_assembly",
+    "specialty_hold_rig",
+];
+
+pub fn workshop_component_label_zh(kind: &str) -> String {
+    match kind {
+        "auto" => "智能均衡排产 (四类功能件自动补齐)".to_string(),
+        "propulsion_kit" => "远洋聚变推进组件包 (propulsion_kit)".to_string(),
+        "fire_control_module" => "超算火控与传感模块 (fire_control_module)".to_string(),
+        "turret_assembly" => "重型武备与近防总成 (turret_assembly)".to_string(),
+        "specialty_hold_rig" => "特种货舱与舰城总成 (specialty_hold_rig)".to_string(),
+        other => format!("认证舰船专精组件 ({other})"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShipSpaceCityState {
     pub ship_id: ShipId,
     pub supply_hold: ShipSupplyHold,
     pub trade_cargo_hold: ShipTradeCargoHold,
     pub firms: BTreeMap<ShipboardFirmKind, ShipboardFirmEntry>,
+    // --- [p4a-workshop-voyager] Capital/Titan Onboard Component Workshop State ---
+    /// Dedicated industrial feedstock hold (`alloys`, `superconductors`, `composites`, `rare_gas`)
+    /// strictly isolated from commercial `trade_cargo_hold`.
+    #[serde(default)]
+    pub industrial_hold: BTreeMap<String, Milli>,
+    /// Fabricated certified Layer-2 ship functional components ready to offset drydock refit/overhaul BOM.
+    #[serde(default)]
+    pub shipboard_component_stock: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub workshop_progress_milli: i64,
+    #[serde(default = "default_workshop_target")]
+    pub workshop_target_component: String,
+    #[serde(default = "default_workshop_enabled")]
+    pub workshop_enabled: bool,
+    #[serde(default)]
+    pub cur_month_components_fabricated: u32,
+    #[serde(default)]
+    pub last_month_components_fabricated: u32,
+    #[serde(default)]
+    pub cumulative_components_fabricated: u32,
+    #[serde(default)]
+    pub cumulative_refit_bom_saved: Milli,
     #[serde(default)]
     pub resupply_policy: ResupplyPolicy,
     #[serde(default = "default_promenade_rent_bp")]
@@ -372,6 +427,15 @@ impl ShipSpaceCityState {
             supply_hold: ShipSupplyHold::default(),
             trade_cargo_hold: ShipTradeCargoHold::default(),
             firms: BTreeMap::new(),
+            industrial_hold: BTreeMap::new(),
+            shipboard_component_stock: BTreeMap::new(),
+            workshop_progress_milli: 0,
+            workshop_target_component: default_workshop_target(),
+            workshop_enabled: true,
+            cur_month_components_fabricated: 0,
+            last_month_components_fabricated: 0,
+            cumulative_components_fabricated: 0,
+            cumulative_refit_bom_saved: Milli::ZERO,
             resupply_policy: ResupplyPolicy::Standard,
             promenade_rent_bp: DEFAULT_PROMENADE_RENT_BP,
             onboard_factory_mode: OnboardFactoryMode::Auto,
@@ -445,6 +509,20 @@ pub struct ViewShipSpaceCity {
     pub subsistence_floor_hit: bool,
     pub cash_constrained: bool,
     pub status_note_zh: String,
+    // --- [p4a-workshop-voyager] Capital/Titan Onboard Component Workshop Projection ---
+    pub component_workshop_cells: u8,
+    pub intact_workshop_cells: u8,
+    pub workshop_enabled: bool,
+    pub workshop_target_component: String,
+    pub workshop_target_component_zh: String,
+    pub workshop_progress_milli: i64,
+    pub workshop_daily_fab_milli: i64,
+    pub industrial_hold: BTreeMap<String, Milli>,
+    pub industrial_hold_cap_per_res_milli: Milli,
+    pub shipboard_component_stock: BTreeMap<String, u32>,
+    pub monthly_components_fabricated: u32,
+    pub cumulative_components_fabricated: u32,
+    pub cumulative_refit_bom_saved: Milli,
 }
 
 // ============================= Helper Calculations (100% Pure Integer) =============================
@@ -542,14 +620,15 @@ pub fn role_breakdown_map(counts: (i64, i64, i64, i64, i64)) -> BTreeMap<String,
     m
 }
 
-/// Count fitted macro-block cells `(promenade, arms_factory, refinery, habitat, chassis_mass_scale)` on `ship_id`.
+/// Count fitted macro-block cells `(promenade, arms_factory, comp_workshop, refinery, habitat, chassis_mass_scale)` on `ship_id`.
 fn count_fitted_city_blocks(
     layout_eval: Option<&(MacroBlockLayout, MacroBlockEvaluation)>,
     civ_persons: i64,
-) -> (u8, u8, u8, u8, i64) {
+) -> (u8, u8, u8, u8, u8, i64) {
     if let Some((layout, _)) = layout_eval {
         let mut prom = 0u8;
         let mut arms = 0u8;
+        let mut comp_ws = 0u8;
         let mut refi = 0u8;
         let mut hab = 0u8;
         for blk in &layout.blocks {
@@ -564,16 +643,22 @@ fn count_fitted_city_blocks(
             match fo {
                 FitOutKind::StarCommercialPromenade => prom = prom.saturating_add(cells),
                 FitOutKind::ShipboardArmsFactory => arms = arms.saturating_add(cells),
+                FitOutKind::ShipboardComponentWorkshop
+                    if fo.is_chassis_compatible(layout.chassis)
+                        && blk.shell == ship_blocks::HullShellKind::OpenMegaBay =>
+                {
+                    comp_ws = comp_ws.saturating_add(cells);
+                }
                 FitOutKind::HeavyOreSolarRefinery => refi = refi.saturating_add(cells),
                 FitOutKind::CivilianHabitatCity => hab = hab.saturating_add(cells),
                 _ => {}
             }
         }
         let scale = layout.chassis.mass_scale().clamp(1, 200) as i64;
-        return (prom, arms, refi, hab, scale);
+        return (prom, arms, comp_ws, refi, hab, scale);
     }
     let fallback_hab = if civ_persons >= 1_000 { 1 } else { 0 };
-    (0, 0, 0, fallback_hab, 1)
+    (0, 0, 0, 0, fallback_hab, 1)
 }
 
 /// Compute daily operational supply needs for `ship_id` proportional to embarked `OriginCohort`
@@ -602,14 +687,15 @@ pub fn compute_ship_daily_supply_needs(
         .unwrap_or((180_000, 9_200, 10_000, 0));
 
     // --- [p3-blindbox-century] Skip macro-block layout lookup on already-initialized non-city hulls (`firms.is_empty()`) ---
-    let (arms_cells, refi_cells, mass_scale) = match world.assets.space_cities.get(ship_id) {
-        Some(city) if city.firms.is_empty() => (0u8, 0u8, 1i64),
-        _ => {
-            let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
-            let (_, a, r, _, ms) = count_fitted_city_blocks(macro_st.as_ref(), counts.2);
-            (a, r, ms)
-        }
-    };
+    let (arms_cells, comp_ws_cells, refi_cells, mass_scale) =
+        match world.assets.space_cities.get(ship_id) {
+            Some(city) if city.firms.is_empty() => (0u8, 0u8, 0u8, 1i64),
+            _ => {
+                let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
+                let (_, a, cw, r, _, ms) = count_fitted_city_blocks(macro_st.as_ref(), counts.2);
+                (a, cw, r, ms)
+            }
+        };
 
     let food_raw = if total_persons <= 0 {
         0
@@ -635,7 +721,7 @@ pub fn compute_ship_daily_supply_needs(
 
     let ord_cap_raw = ((firepower as i128 / 4) + (counts.1 as i128 * 250) / 1_000)
         .clamp(2_000, 2_500_000) as i64;
-    let ind_cells = (arms_cells as i64) + (refi_cells as i64);
+    let ind_cells = (arms_cells as i64) + (comp_ws_cells as i64) + (refi_cells as i64);
     let feed_cap_raw = if ind_cells > 0 {
         ind_cells * mass_scale * 2_400
     } else {
@@ -810,7 +896,7 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
     let owner_acc = ship_owner_account(world, &ship_snap);
     let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
     let counts = ship_role_person_counts(world, ship_id);
-    let (prom_cells, arms_cells, refi_cells, hab_cells, _) =
+    let (prom_cells, arms_cells, comp_ws_cells, refi_cells, hab_cells, _) =
         count_fitted_city_blocks(macro_st.as_ref(), counts.2);
     let needs = compute_ship_daily_supply_needs(world, ship_id, false);
     let cargo_cap = Milli(ship_snap.specs.cargo_cap_milli.max(0));
@@ -846,6 +932,7 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
     let desired = [
         (ShipboardFirmKind::StarCommercialPromenade, prom_cells),
         (ShipboardFirmKind::ShipboardArmsFactory, arms_cells),
+        (ShipboardFirmKind::ShipboardComponentWorkshop, comp_ws_cells),
         (ShipboardFirmKind::HeavyOreSolarRefinery, refi_cells),
         (ShipboardFirmKind::CivilianHabitatCity, hab_cells),
     ];
@@ -1059,7 +1146,56 @@ pub fn execute_ship_port_call_resupply(
         Milli::ZERO
     };
 
-    let total_wanted = want_food + want_cg + want_prop + want_spares + want_feedstock;
+    let (workshop_cells, workshop_enabled, cur_ind_hold, ind_cap_per_res) = {
+        let city = &world.assets.space_cities[ship_id];
+        let ws_cells = city
+            .firms
+            .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
+            .map(|f| f.fitted_cells)
+            .unwrap_or(0);
+        let mult = if policy == ResupplyPolicy::ExpeditionMax {
+            2
+        } else {
+            1
+        };
+        let cap_raw = if ws_cells > 0 {
+            (ws_cells as i64) * 14_000 * mult
+        } else {
+            0
+        };
+        (
+            ws_cells,
+            city.workshop_enabled,
+            city.industrial_hold.clone(),
+            Milli(cap_raw),
+        )
+    };
+
+    let want_ind_res = |res: &str| -> Milli {
+        if workshop_cells == 0
+            || !workshop_enabled
+            || factory_mode == OnboardFactoryMode::Standby
+            || ind_cap_per_res <= Milli::ZERO
+        {
+            return Milli::ZERO;
+        }
+        let have = cur_ind_hold.get(res).copied().unwrap_or(Milli::ZERO);
+        (ind_cap_per_res - have).max(Milli::ZERO)
+    };
+    let want_ws_alloys = want_ind_res("alloys");
+    let want_ws_sc = want_ind_res("superconductors");
+    let want_ws_comp = want_ind_res("composites");
+    let want_ws_gas = want_ind_res("rare_gas");
+
+    let total_wanted = want_food
+        + want_cg
+        + want_prop
+        + want_spares
+        + want_feedstock
+        + want_ws_alloys
+        + want_ws_sc
+        + want_ws_comp
+        + want_ws_gas;
     if total_wanted <= Milli::ZERO {
         if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
             city.last_port_call = Some(receipt.clone());
@@ -1084,31 +1220,62 @@ pub fn execute_ship_port_call_resupply(
         return Ok(receipt);
     }
 
-    // Priority order: life-critical Food -> Propellant -> Consumer Goods -> Repair Spares -> Factory Feedstock.
-    let shopping_list: [(&str, FirmSector, Milli, Milli); 5] = [
-        ("food", FirmSector::AgriFood, want_food, food_floor),
-        ("energy", FirmSector::EnergyGrid, want_prop, Milli::ZERO),
+    // Priority order: life-critical Food -> Propellant -> Consumer Goods -> Repair Spares -> Factory Feedstock -> Workshop Industrial Hold.
+    let shopping_list: [(&str, FirmSector, Milli, Milli, bool); 9] = [
+        ("food", FirmSector::AgriFood, want_food, food_floor, false),
+        ("energy", FirmSector::EnergyGrid, want_prop, Milli::ZERO, false),
         (
             "consumer_goods",
             FirmSector::LightConsumer,
             want_cg,
             cg_floor,
+            false,
         ),
         (
             "alloys",
             FirmSector::HeavyAlloy,
             want_spares,
             Milli::ZERO,
+            false,
         ),
         (
             "minerals",
             FirmSector::Mining,
             want_feedstock,
             Milli::ZERO,
+            false,
+        ),
+        (
+            "alloys",
+            FirmSector::HeavyAlloy,
+            want_ws_alloys,
+            Milli::ZERO,
+            true,
+        ),
+        (
+            "superconductors",
+            FirmSector::HiTech,
+            want_ws_sc,
+            Milli::ZERO,
+            true,
+        ),
+        (
+            "composites",
+            FirmSector::HiTech,
+            want_ws_comp,
+            Milli::ZERO,
+            true,
+        ),
+        (
+            "rare_gas",
+            FirmSector::RareGas,
+            want_ws_gas,
+            Milli::ZERO,
+            true,
         ),
     ];
 
-    for (res_id, sector, wanted, sub_floor) in shopping_list {
+    for (res_id, sector, wanted, sub_floor, into_industrial_hold) in shopping_list {
         if wanted <= Milli::ZERO {
             continue;
         }
@@ -1116,9 +1283,21 @@ pub fn execute_ship_port_call_resupply(
             receipt.starport_bottlenecked = true;
             break;
         }
-        if rem_cash <= Milli::ZERO {
-            receipt.cash_constrained = true;
-            break;
+        let ind_cash_floor = match &owner_acc {
+            AccountId::NobleHouse(_) => Milli::from_int(3_400),
+            _ => Milli::from_int(400),
+        };
+        let line_spendable_cash = if into_industrial_hold {
+            (rem_cash - ind_cash_floor).max(Milli::ZERO)
+        } else {
+            rem_cash
+        };
+        if line_spendable_cash <= Milli::ZERO {
+            if !into_industrial_hold {
+                receipt.cash_constrained = true;
+                break;
+            }
+            continue;
         }
 
         let charge_dues = owner_acc != ruler_acc && port_dues_bp > 0;
@@ -1279,15 +1458,15 @@ pub fn execute_ship_port_call_resupply(
                 if wanted.min(purchasable_surplus) > rem_berth {
                     receipt.starport_bottlenecked = true;
                 }
-                let afford_qty = milli_div_floor(rem_cash, landed_unit_price);
-                if afford_qty < max_by_berth {
+                let afford_qty = milli_div_floor(line_spendable_cash, landed_unit_price);
+                if afford_qty < max_by_berth && !into_industrial_hold {
                     receipt.cash_constrained = true;
                 }
                 let fill_qty = max_by_berth.min(afford_qty);
                 if fill_qty > Milli::ZERO {
-                    let firm_pay = milli_mul_ceil(fill_qty, ask_price).min(rem_cash);
+                    let firm_pay = milli_mul_ceil(fill_qty, ask_price).min(line_spendable_cash);
                     let dues_pay = if charge_dues {
-                        milli_mul_floor(fill_qty, unit_dues).min(rem_cash - firm_pay)
+                        milli_mul_floor(fill_qty, unit_dues).min(line_spendable_cash - firm_pay)
                     } else {
                         Milli::ZERO
                     };
@@ -1330,28 +1509,36 @@ pub fn execute_ship_port_call_resupply(
 
         if loaded_this_line > Milli::ZERO {
             if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
-                match res_id {
-                    "food" => {
-                        city.supply_hold.food_days_milli += loaded_this_line;
-                        receipt.food_loaded += loaded_this_line;
+                if into_industrial_hold {
+                    *city
+                        .industrial_hold
+                        .entry(res_id.to_string())
+                        .or_insert(Milli::ZERO) += loaded_this_line;
+                    receipt.feedstock_loaded += loaded_this_line;
+                } else {
+                    match res_id {
+                        "food" => {
+                            city.supply_hold.food_days_milli += loaded_this_line;
+                            receipt.food_loaded += loaded_this_line;
+                        }
+                        "consumer_goods" => {
+                            city.supply_hold.consumer_goods_milli += loaded_this_line;
+                            receipt.consumer_goods_loaded += loaded_this_line;
+                        }
+                        "energy" => {
+                            city.supply_hold.propellant_milli += loaded_this_line;
+                            receipt.propellant_loaded += loaded_this_line;
+                        }
+                        "alloys" => {
+                            city.supply_hold.repair_spares_milli += loaded_this_line;
+                            receipt.repair_spares_loaded += loaded_this_line;
+                        }
+                        "minerals" => {
+                            city.supply_hold.industrial_feedstock_milli += loaded_this_line;
+                            receipt.feedstock_loaded += loaded_this_line;
+                        }
+                        _ => {}
                     }
-                    "consumer_goods" => {
-                        city.supply_hold.consumer_goods_milli += loaded_this_line;
-                        receipt.consumer_goods_loaded += loaded_this_line;
-                    }
-                    "energy" => {
-                        city.supply_hold.propellant_milli += loaded_this_line;
-                        receipt.propellant_loaded += loaded_this_line;
-                    }
-                    "alloys" => {
-                        city.supply_hold.repair_spares_milli += loaded_this_line;
-                        receipt.repair_spares_loaded += loaded_this_line;
-                    }
-                    "minerals" => {
-                        city.supply_hold.industrial_feedstock_milli += loaded_this_line;
-                        receipt.feedstock_loaded += loaded_this_line;
-                    }
-                    _ => {}
                 }
             }
             receipt.total_tonnage_loaded += loaded_this_line;
@@ -1515,6 +1702,9 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 (FirmSector::LightConsumer, "consumer_goods", cg_fl),
                 (FirmSector::HeavyAlloy, "alloys", 0),
                 (FirmSector::Mining, "minerals", 0),
+                (FirmSector::HiTech, "superconductors", 0),
+                (FirmSector::HiTech, "composites", 0),
+                (FirmSector::RareGas, "rare_gas", 0),
             ] {
                 if let Some(firm) = pl.dev.firms.get(&sec) {
                     let inv = firm.output_inventory.get(res).map_or(0, |m| m.raw());
@@ -1712,10 +1902,11 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         }
 
         // ---------------------------------------------------------------------
-        // B. Onboard `ShipboardArmsFactory` & `HeavyOreSolarRefinery` Fabrication
-        //    & Deep-Space Hull Damage Repair
+        // B. Onboard `ShipboardArmsFactory`, `HeavyOreSolarRefinery`, and
+        //    Capital/Titan `ShipboardComponentWorkshop` Fabrication & Repairs
         // ---------------------------------------------------------------------
         step_onboard_factories_and_repairs_day(world, &sid, underway_deep_space)?;
+        step_onboard_component_workshop_day(world, &sid)?;
 
         // ---------------------------------------------------------------------
         // C. Daily `supply_hold` Consumption (Strictly Isolated from `trade_cargo_hold`!)
@@ -2251,12 +2442,17 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                         .get(&ShipboardFirmKind::ShipboardArmsFactory)
                         .map(|f| f.fitted_cells as i64)
                         .unwrap_or(0);
+                    let cw = ct
+                        .firms
+                        .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
+                        .map(|f| f.fitted_cells as i64)
+                        .unwrap_or(0);
                     let r = ct
                         .firms
                         .get(&ShipboardFirmKind::HeavyOreSolarRefinery)
                         .map(|f| f.fitted_cells as i64)
                         .unwrap_or(0);
-                    a + r
+                    a + cw + r
                 })
                 .unwrap_or(0);
             let total_wage_due = Milli(
@@ -2360,6 +2556,7 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             city.last_month_ordnance_output = city.cur_month_ordnance_output;
             city.last_month_propellant_output = city.cur_month_propellant_output;
             city.last_month_hp_repaired_milli = city.cur_month_hp_repaired_milli;
+            city.last_month_components_fabricated = city.cur_month_components_fabricated;
 
             let firm_count = city.firms.len().max(1) as i64;
             for f in city.firms.values_mut() {
@@ -2373,6 +2570,10 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     ShipboardFirmKind::ShipboardArmsFactory => {
                         f.last_monthly_spares_output = city.last_month_spares_output;
                         f.last_monthly_ordnance_output = city.last_month_ordnance_output;
+                    }
+                    ShipboardFirmKind::ShipboardComponentWorkshop => {
+                        f.last_monthly_spares_output =
+                            Milli::from_int(city.last_month_components_fabricated as i64);
                     }
                     ShipboardFirmKind::HeavyOreSolarRefinery => {
                         f.last_monthly_propellant_output = city.last_month_propellant_output;
@@ -2402,11 +2603,612 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             city.cur_month_ordnance_output = Milli::ZERO;
             city.cur_month_propellant_output = Milli::ZERO;
             city.cur_month_hp_repaired_milli = 0;
+            city.cur_month_components_fabricated = 0;
         }
     }
 
     let _ = DAYS_PER_MONTH_V2;
     Ok(notes)
+}
+
+// ============================= [p4a-workshop-voyager] Capital/Titan Onboard Component Workshop & BOM Offset =============================
+
+/// Return `(total_workshop_cells, intact_workshop_cells, daily_fab_milli)` for `ship_id`.
+/// Only valid `OpenMegaBay` `ShipboardComponentWorkshop` cells on `Capital` (12) / `Titan` (16)
+/// hulls that are not breached/depressurized/severely damaged (`< 7000 bp` cell damage) count as intact!
+pub fn inspect_ship_component_workshop_capacity(
+    world: &WorldV2,
+    ship_id: &str,
+) -> (u8, u8, i64) {
+    let Some(ship) = world.assets.ships.get(ship_id) else {
+        return (0, 0, 0);
+    };
+    if ship.hp_milli <= 0 {
+        return (0, 0, 0);
+    }
+    let Some((layout, eval)) = ship_blocks::resolve_ship_macro_state(world, ship_id) else {
+        return (0, 0, 0);
+    };
+    if !FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(layout.chassis) {
+        return (0, 0, 0);
+    }
+
+    let dmg_opt = world.assets.ship_damage_profiles.get(ship_id);
+    let mut total_cells: u8 = 0;
+    let mut intact_cells: u8 = 0;
+
+    for blk in &layout.blocks {
+        if blk.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+            && blk.shell == ship_blocks::HullShellKind::OpenMegaBay
+        {
+            if let Ok(covered) = blk.covered_cells(layout.chassis) {
+                for cid in covered {
+                    total_cells = total_cells.saturating_add(1);
+                    let cell_compromised = dmg_opt.is_some_and(|d| {
+                        d.breached_cells.contains(&cid)
+                            || d.depressurized_cells.contains(&cid)
+                            || d.cell_damage_bp.get(&cid).copied().unwrap_or(0) >= 7_000
+                    });
+                    if !cell_compromised {
+                        intact_cells = intact_cells.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    if total_cells == 0 || intact_cells == 0 {
+        return (total_cells, 0, 0);
+    }
+
+    let city_opt = world.assets.space_cities.get(ship_id);
+    let enabled = city_opt.map(|c| c.workshop_enabled).unwrap_or(true);
+    let mode = city_opt
+        .map(|c| c.onboard_factory_mode)
+        .unwrap_or(OnboardFactoryMode::Auto);
+    if !enabled || mode == OnboardFactoryMode::Standby {
+        return (total_cells, intact_cells, 0);
+    }
+
+    let mode_mult_bp: i64 = match mode {
+        OnboardFactoryMode::Overdrive => 16_000,
+        OnboardFactoryMode::Auto => 10_000,
+        OnboardFactoryMode::Conservation => 5_000,
+        OnboardFactoryMode::Standby => 0,
+    };
+
+    // Scale base layout fabrication rating by intact cell fraction, factory mode, and reactor power coverage!
+    let base_eval_fab = eval.daily_component_fab_rating_milli.max(0);
+    let intact_scaled = mul_div_floor(base_eval_fab, intact_cells as i64, total_cells as i64);
+    let power_cov_bp = if eval.power_gen_milli >= eval.base_power_draw_milli {
+        10_000
+    } else {
+        mul_div_floor(
+            eval.power_gen_milli.max(0),
+            10_000,
+            eval.base_power_draw_milli.max(1),
+        )
+        .clamp(2_000, 10_000)
+    };
+    let daily_fab = mul_div_floor(
+        mul_div_floor(intact_scaled, mode_mult_bp, 10_000),
+        power_cov_bp,
+        10_000,
+    )
+    .max(25);
+
+    (total_cells, intact_cells, daily_fab)
+}
+
+/// Map a Layer-2 `FitOutKind` to its canonical onboard functional component category.
+pub fn canonical_workshop_component_for_fitout(fo: FitOutKind) -> &'static str {
+    match fo {
+        FitOutKind::MagneticTorchEngine
+        | FitOutKind::FusionReactorCore
+        | FitOutKind::ThermalRadiatorWing => "propulsion_kit",
+
+        FitOutKind::FireControlSupercomputer
+        | FitOutKind::ArmoredCommandBridge
+        | FitOutKind::FieldHospitalBioLab => "fire_control_module",
+
+        FitOutKind::HeavyTurretOrSpinalMount
+        | FitOutKind::PointDefenseArray
+        | FitOutKind::AssaultShuttleHangar
+        | FitOutKind::HeavyMarineBarracks => "turret_assembly",
+
+        FitOutKind::BulkCargoRacks
+        | FitOutKind::StarCommercialPromenade
+        | FitOutKind::CivilianHabitatCity
+        | FitOutKind::ShipboardArmsFactory
+        | FitOutKind::ShipboardComponentWorkshop
+        | FitOutKind::HeavyOreSolarRefinery => "specialty_hold_rig",
+    }
+}
+
+/// Infer canonical functional family for a certified `component_id` (e.g. `comp_gen0_thruster` or custom `comp_*`).
+pub fn canonical_family_for_component_id(world: &WorldV2, comp_id: &str) -> Option<&'static str> {
+    if CANONICAL_WORKSHOP_COMPONENTS.contains(&comp_id) {
+        return CANONICAL_WORKSHOP_COMPONENTS
+            .iter()
+            .copied()
+            .find(|&k| k == comp_id);
+    }
+    for corp in world.corps.values() {
+        if let Some(design) = corp.science.components.get(comp_id) {
+            if design.stage != crate::v2::types::ComponentDevStage::Certified && !design.is_baseline_gen0 {
+                return None;
+            }
+            return Some(match design.category {
+                crate::v2::types::ComponentCategory::Thruster
+                | crate::v2::types::ComponentCategory::Reactor
+                | crate::v2::types::ComponentCategory::Radiator => "propulsion_kit",
+                crate::v2::types::ComponentCategory::Control => "fire_control_module",
+                crate::v2::types::ComponentCategory::Weapon
+                | crate::v2::types::ComponentCategory::HullShell => "turret_assembly",
+                crate::v2::types::ComponentCategory::Cabin => "specialty_hold_rig",
+            });
+        }
+    }
+    let lc = comp_id.to_ascii_lowercase();
+    if !lc.starts_with("comp_") {
+        return None;
+    }
+    if lc.contains("thruster") || lc.contains("reactor") || lc.contains("radiator") || lc.contains("torch") {
+        Some("propulsion_kit")
+    } else if lc.contains("avionics") || lc.contains("control") || lc.contains("fire") || lc.contains("cic") {
+        Some("fire_control_module")
+    } else if lc.contains("railgun")
+        || lc.contains("turret")
+        || lc.contains("pd")
+        || lc.contains("weapon")
+        || lc.contains("ordnance")
+        || lc.contains("shell")
+    {
+        Some("turret_assembly")
+    } else if lc.contains("cargo") || lc.contains("hab") || lc.contains("cabin") || lc.contains("biosphere") {
+        Some("specialty_hold_rig")
+    } else {
+        None
+    }
+}
+
+/// Pure-integer `industrial_hold` material recipe (`alloys`, `superconductors`, `composites`, `rare_gas`)
+/// consumed per `1` fabricated certified Layer-2 ship functional component.
+pub fn workshop_recipe_for_component(
+    world: &WorldV2,
+    component_kind: &str,
+) -> [(&'static str, Milli); 4] {
+    let family = canonical_family_for_component_id(world, component_kind)
+        .unwrap_or("propulsion_kit");
+    match family {
+        "propulsion_kit" => [
+            ("alloys", Milli(2_000)),
+            ("superconductors", Milli(1_500)),
+            ("composites", Milli::ZERO),
+            ("rare_gas", Milli(1_000)),
+        ],
+        "fire_control_module" => [
+            ("alloys", Milli::ZERO),
+            ("superconductors", Milli(2_000)),
+            ("composites", Milli(1_500)),
+            ("rare_gas", Milli(800)),
+        ],
+        "turret_assembly" => [
+            ("alloys", Milli(2_500)),
+            ("superconductors", Milli(1_000)),
+            ("composites", Milli(1_500)),
+            ("rare_gas", Milli::ZERO),
+        ],
+        _ => [
+            ("alloys", Milli(1_800)),
+            ("superconductors", Milli::ZERO),
+            ("composites", Milli(2_200)),
+            ("rare_gas", Milli(500)),
+        ],
+    }
+}
+
+fn workshop_inputs_available_for_one_unit(
+    world: &WorldV2,
+    ship: &ShipInstance,
+    city: &ShipSpaceCityState,
+    recipe: &[(&'static str, Milli); 4],
+) -> bool {
+    for &(res_id, need) in recipe {
+        if need <= Milli::ZERO {
+            continue;
+        }
+        let in_hold = city.industrial_hold.get(res_id).copied().unwrap_or(Milli::ZERO);
+        if in_hold >= need {
+            continue;
+        }
+        let rem = need - in_hold;
+        let owner_wh = world
+            .assets
+            .stock(&ship.owner, &ship.location, &ItemKey::resource(res_id), None);
+        if owner_wh < rem {
+            return false;
+        }
+    }
+    true
+}
+
+fn consume_workshop_inputs_for_one_unit(
+    world: &mut WorldV2,
+    ship_id: &str,
+    ship: &ShipInstance,
+    recipe: &[(&'static str, Milli); 4],
+) -> Result<(), CoreError> {
+    for &(res_id, need) in recipe {
+        if need <= Milli::ZERO {
+            continue;
+        }
+        let from_hold = world
+            .assets
+            .space_cities
+            .get(ship_id)
+            .and_then(|c| c.industrial_hold.get(res_id).copied())
+            .unwrap_or(Milli::ZERO)
+            .min(need);
+        if from_hold > Milli::ZERO {
+            if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+                if let Some(slot) = city.industrial_hold.get_mut(res_id) {
+                    *slot = (*slot - from_hold).max(Milli::ZERO);
+                }
+                city.industrial_hold.retain(|_, q| q.raw() > 0);
+            }
+        }
+        let rem = need - from_hold;
+        if rem > Milli::ZERO {
+            world.assets.remove_stock(
+                &ship.owner,
+                &ship.location,
+                &ItemKey::resource(res_id),
+                None,
+                rem,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Daily onboard component fabrication loop for Capital/Titan ships equipped with intact `ShipboardComponentWorkshop` cells.
+/// Consumes `industrial_hold` inputs (`alloys`, `superconductors`, `composites`, `rare_gas`) to manufacture
+/// real certified Layer-2 ship functional components into `shipboard_component_stock`.
+pub fn step_onboard_component_workshop_day(
+    world: &mut WorldV2,
+    ship_id: &str,
+) -> Result<(), CoreError> {
+    let (_, intact_cells, daily_fab_milli) =
+        inspect_ship_component_workshop_capacity(world, ship_id);
+    if intact_cells == 0 || daily_fab_milli <= 0 {
+        return Ok(());
+    }
+    let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
+        return Ok(());
+    };
+
+    // Resolve target component kind (`"auto"` picks the lowest-stocked canonical component whose inputs are available)
+    let configured_target = world
+        .assets
+        .space_cities
+        .get(ship_id)
+        .map(|c| c.workshop_target_component.clone())
+        .unwrap_or_else(default_workshop_target);
+
+    let chosen_target: Option<String> = if configured_target == "auto" || configured_target.is_empty() {
+        let city = &world.assets.space_cities[ship_id];
+        let mut candidates: Vec<(&str, u32)> = CANONICAL_WORKSHOP_COMPONENTS
+            .iter()
+            .copied()
+            .map(|k| (k, city.shipboard_component_stock.get(k).copied().unwrap_or(0)))
+            .filter(|(_, cnt)| *cnt < MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND)
+            .collect();
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        candidates
+            .into_iter()
+            .find(|(k, _)| {
+                let rec = workshop_recipe_for_component(world, k);
+                workshop_inputs_available_for_one_unit(world, &ship_snap, city, &rec)
+            })
+            .map(|(k, _)| k.to_string())
+    } else {
+        let city = &world.assets.space_cities[ship_id];
+        let cur_cnt = city
+            .shipboard_component_stock
+            .get(&configured_target)
+            .copied()
+            .unwrap_or(0);
+        let rec = workshop_recipe_for_component(world, &configured_target);
+        if cur_cnt < MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND
+            && workshop_inputs_available_for_one_unit(world, &ship_snap, city, &rec)
+        {
+            Some(configured_target)
+        } else {
+            None
+        }
+    };
+
+    let Some(target_kind) = chosen_target else {
+        return Ok(());
+    };
+    let recipe = workshop_recipe_for_component(world, &target_kind);
+
+    if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+        city.workshop_progress_milli = city.workshop_progress_milli.saturating_add(daily_fab_milli);
+    }
+
+    let mut units_minted_today = 0u32;
+    while units_minted_today < 4 {
+        let (prog, cur_cnt, can_pay_inputs) = {
+            let city = &world.assets.space_cities[ship_id];
+            let cnt = city
+                .shipboard_component_stock
+                .get(&target_kind)
+                .copied()
+                .unwrap_or(0);
+            (
+                city.workshop_progress_milli,
+                cnt,
+                workshop_inputs_available_for_one_unit(world, &ship_snap, city, &recipe),
+            )
+        };
+        if prog < WORKSHOP_COMPONENT_WORK_MILLI {
+            break;
+        }
+        if !can_pay_inputs || cur_cnt >= MAX_SHIPBOARD_COMPONENT_STOCK_PER_KIND {
+            if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+                city.workshop_progress_milli = WORKSHOP_COMPONENT_WORK_MILLI - 1;
+            }
+            break;
+        }
+        consume_workshop_inputs_for_one_unit(world, ship_id, &ship_snap, &recipe)?;
+        if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+            city.workshop_progress_milli -= WORKSHOP_COMPONENT_WORK_MILLI;
+            *city
+                .shipboard_component_stock
+                .entry(target_kind.clone())
+                .or_insert(0) += 1;
+            city.cur_month_components_fabricated =
+                city.cur_month_components_fabricated.saturating_add(1);
+            city.cumulative_components_fabricated =
+                city.cumulative_components_fabricated.saturating_add(1);
+            if let Some(f) = city.firms.get_mut(&ShipboardFirmKind::ShipboardComponentWorkshop) {
+                f.last_monthly_spares_output =
+                    Milli::from_int(city.cur_month_components_fabricated as i64);
+            }
+        }
+        units_minted_today += 1;
+    }
+
+    Ok(())
+}
+
+/// Consume matching onboard `shipboard_component_stock` during `RefitShipInteriorFitOut` to offset
+/// external material BOM demands (down to `0` when all changed cells are covered by onboard components!).
+pub fn consume_shipboard_components_for_fitout_refit(
+    world: &mut WorldV2,
+    ship_id: &str,
+    target_fitouts: &[FitOutKind],
+    refit_demands: &mut BTreeMap<String, Milli>,
+) -> u32 {
+    if target_fitouts.is_empty() || refit_demands.is_empty() {
+        return 0;
+    }
+    let Some(stock_snap) = world
+        .assets
+        .space_cities
+        .get(ship_id)
+        .map(|c| c.shipboard_component_stock.clone())
+    else {
+        return 0;
+    };
+    if stock_snap.values().all(|&v| v == 0) {
+        return 0;
+    }
+
+    // Pre-map all stocked keys to their canonical family before mutating `world`
+    let mut key_families: BTreeMap<String, &'static str> = BTreeMap::new();
+    for k in stock_snap.keys() {
+        if let Some(fam) = canonical_family_for_component_id(world, k) {
+            key_families.insert(k.clone(), fam);
+        }
+    }
+
+    let mut used = 0u32;
+    if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+        for &fo in target_fitouts {
+            let want_family = canonical_workshop_component_for_fitout(fo);
+            // 1. Exact canonical match first
+            let picked_key = if city
+                .shipboard_component_stock
+                .get(want_family)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                Some(want_family.to_string())
+            } else {
+                // 2. Certified `comp_*` stock belonging to the same functional family
+                city.shipboard_component_stock
+                    .iter()
+                    .find(|(k, &cnt)| {
+                        cnt > 0 && key_families.get(k.as_str()).copied() == Some(want_family)
+                    })
+                    .map(|(k, _)| k.clone())
+            };
+
+            if let Some(k) = picked_key {
+                if let Some(cnt) = city.shipboard_component_stock.get_mut(&k) {
+                    *cnt = cnt.saturating_sub(1);
+                    used += 1;
+                }
+            }
+        }
+        city.shipboard_component_stock.retain(|_, &mut cnt| cnt > 0);
+    }
+
+    let total_changed = target_fitouts.len() as u32;
+    if used >= total_changed {
+        refit_demands.clear();
+    } else if used > 0 {
+        let rem_num = (total_changed - used) as i64;
+        let den = total_changed as i64;
+        for qty in refit_demands.values_mut() {
+            *qty = Milli(mul_div_ceil(qty.raw(), rem_num, den));
+        }
+        refit_demands.retain(|_, q| q.raw() > 0);
+    }
+    used
+}
+
+/// Consume onboard `shipboard_component_stock` during `ServiceNavalOverhaul` to offset hull/weapon/propulsion
+/// overhaul `alloys` and `armor_plate` BOM demands (leaving only drydock berth labor fees when fully covered!).
+pub fn consume_shipboard_components_for_naval_overhaul(
+    world: &mut WorldV2,
+    ship_id: &str,
+    alloys_need: &mut Milli,
+    armor_need: &mut Milli,
+) -> u32 {
+    let Some(city) = world.assets.space_cities.get_mut(ship_id) else {
+        return 0;
+    };
+    if city.shipboard_component_stock.is_empty() {
+        return 0;
+    }
+
+    // Priority order for battle-damage overhaul: turret/structural -> propulsion -> hold/hull -> fire_control -> any certified `comp_*`
+    let mut ordered_keys: Vec<String> = Vec::new();
+    for pref in [
+        "turret_assembly",
+        "propulsion_kit",
+        "specialty_hold_rig",
+        "fire_control_module",
+    ] {
+        if city.shipboard_component_stock.get(pref).copied().unwrap_or(0) > 0 {
+            ordered_keys.push(pref.to_string());
+        }
+    }
+    for (k, &cnt) in &city.shipboard_component_stock {
+        if cnt > 0 && !ordered_keys.contains(k) {
+            ordered_keys.push(k.clone());
+        }
+    }
+
+    let mut used = 0u32;
+    for k in ordered_keys {
+        while alloys_need.raw() > 0 || armor_need.raw() > 0 {
+            let cnt = city.shipboard_component_stock.get(&k).copied().unwrap_or(0);
+            if cnt == 0 {
+                break;
+            }
+            if let Some(slot) = city.shipboard_component_stock.get_mut(&k) {
+                *slot = slot.saturating_sub(1);
+            }
+            *alloys_need = (*alloys_need - Milli::from_int(8)).max(Milli::ZERO);
+            *armor_need = (*armor_need - Milli::from_int(5)).max(Milli::ZERO);
+            used += 1;
+        }
+        if alloys_need.raw() == 0 && armor_need.raw() == 0 {
+            break;
+        }
+    }
+    city.shipboard_component_stock.retain(|_, &mut cnt| cnt > 0);
+    used
+}
+
+/// Authoritative handler for `SeatCommand::ConfigureShipboardWorkshop`.
+pub fn configure_shipboard_workshop(
+    world: &mut WorldV2,
+    seat: &Seat,
+    ship_id: &str,
+    target_component_kind: &str,
+    enabled: bool,
+) -> Result<String, CoreError> {
+    let clean_target = target_component_kind.trim();
+    let is_valid_target = clean_target == "auto"
+        || CANONICAL_WORKSHOP_COMPONENTS.contains(&clean_target)
+        || canonical_family_for_component_id(world, clean_target).is_some();
+    if !is_valid_target {
+        return Err(CoreError::InvalidAction(format!(
+            "无效的随舰车间目标部件 `{clean_target}`（可选: auto | propulsion_kit | fire_control_module | turret_assembly | specialty_hold_rig 或已认证的 comp_* 部件编号）"
+        )));
+    }
+
+    let ship = world
+        .assets
+        .ships
+        .get(ship_id)
+        .cloned()
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰船: {ship_id}")))?;
+
+    match seat {
+        Seat::Lord { polity_id } => {
+            if ship.owner != OwnerId::Polity(polity_id.clone()) {
+                return Err(CoreError::InvalidAction(
+                    "领主席位仅可配置本国皇家舰队直属巨舰的随舰精密部件车间".into(),
+                ));
+            }
+            if let Some(fid) = ship.fleet_id.as_deref() {
+                let is_private_house = world
+                    .polities
+                    .get(polity_id)
+                    .and_then(|p| p.fleets.get(fid))
+                    .is_some_and(|f| f.owner_house.is_some());
+                if is_private_house {
+                    return Err(CoreError::InvalidAction(
+                        "贵族私军舰船由封臣世家自主统辖，中央不可直接干预其随舰部件车间排产".into(),
+                    ));
+                }
+            }
+        }
+        Seat::Corp { corp_id } => {
+            if ship.owner != OwnerId::Corp(corp_id.clone()) {
+                return Err(CoreError::InvalidAction(
+                    "造船公司席位仅可配置本公司自营巨舰的随舰精密部件车间".into(),
+                ));
+            }
+        }
+        Seat::System => {}
+    }
+
+    let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
+    let (has_cap_titan, ws_cells) = match macro_st.as_ref() {
+        Some((lay, _)) => {
+            let ok_chassis =
+                FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(lay.chassis);
+            let cnt = lay
+                .blocks
+                .iter()
+                .filter(|b| {
+                    b.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+                        && b.shell == ship_blocks::HullShellKind::OpenMegaBay
+                })
+                .count();
+            (ok_chassis, cnt)
+        }
+        None => (false, 0),
+    };
+    if !has_cap_titan || ws_cells == 0 {
+        return Err(CoreError::InvalidAction(format!(
+            "舰船「{}」未在大型主力舰 (Capital) 或泰坦巨舰 (Titan) 的通高巨舱安装「随舰精密部件生产车间」",
+            ship.name
+        )));
+    }
+
+    ensure_ship_space_city_initialized(world, ship_id);
+    if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+        city.workshop_target_component = clean_target.to_string();
+        city.workshop_enabled = enabled;
+    }
+
+    let state_lbl = if enabled { "已启用排产" } else { "已停炉封存" };
+    Ok(format!(
+        "已更新巨舰「{}」随舰精密部件生产车间 ({ws_cells} 舱格)：{} · 目标组件【{}】",
+        ship.name,
+        state_lbl,
+        workshop_component_label_zh(clean_target)
+    ))
 }
 
 // ============================= SeatCommand Handler =============================
@@ -2669,6 +3471,42 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
         "舰用补给专仓与贸易货仓严格隔离，舰城生态运转正常".to_string()
     };
 
+    let (ws_total_cells, ws_intact_cells, ws_daily_fab_milli) =
+        inspect_ship_component_workshop_capacity(world, ship_id);
+    let ws_enabled = city_opt.map(|c| c.workshop_enabled).unwrap_or(true);
+    let ws_target = city_opt
+        .map(|c| c.workshop_target_component.clone())
+        .unwrap_or_else(default_workshop_target);
+    let ws_target_zh = workshop_component_label_zh(&ws_target);
+    let ws_prog = city_opt.map(|c| c.workshop_progress_milli).unwrap_or(0);
+    let ind_hold = city_opt
+        .map(|c| c.industrial_hold.clone())
+        .unwrap_or_default();
+    let ind_cap_mult = if policy == ResupplyPolicy::ExpeditionMax {
+        2
+    } else {
+        1
+    };
+    let ind_cap_per_res = Milli((ws_total_cells as i64) * 14_000 * ind_cap_mult);
+    let comp_stock = city_opt
+        .map(|c| c.shipboard_component_stock.clone())
+        .unwrap_or_default();
+    let monthly_comp_fab = city_opt
+        .map(|c| {
+            if c.cur_month_components_fabricated > 0 {
+                c.cur_month_components_fabricated
+            } else {
+                c.last_month_components_fabricated
+            }
+        })
+        .unwrap_or(0);
+    let cum_comp_fab = city_opt
+        .map(|c| c.cumulative_components_fabricated)
+        .unwrap_or(0);
+    let cum_refit_saved = city_opt
+        .map(|c| c.cumulative_refit_bom_saved)
+        .unwrap_or(Milli::ZERO);
+
     ViewShipSpaceCity {
         ship_id: ship_id.to_string(),
         city_tier_label_zh,
@@ -2712,6 +3550,19 @@ pub fn project_ship_space_city(world: &WorldV2, ship_id: &str) -> ViewShipSpaceC
         subsistence_floor_hit,
         cash_constrained,
         status_note_zh,
+        component_workshop_cells: ws_total_cells,
+        intact_workshop_cells: ws_intact_cells,
+        workshop_enabled: ws_enabled,
+        workshop_target_component: ws_target,
+        workshop_target_component_zh: ws_target_zh,
+        workshop_progress_milli: ws_prog,
+        workshop_daily_fab_milli: ws_daily_fab_milli,
+        industrial_hold: ind_hold,
+        industrial_hold_cap_per_res_milli: ind_cap_per_res,
+        shipboard_component_stock: comp_stock,
+        monthly_components_fabricated: monthly_comp_fab,
+        cumulative_components_fabricated: cum_comp_fab,
+        cumulative_refit_bom_saved: cum_refit_saved,
     }
 }
 
@@ -3759,5 +4610,394 @@ mod tests {
         assert_eq!(projected_med.total_persons, 30_000);
         assert!(!serde_json::to_string(&v_lord).unwrap().contains(&world.rng_secret));
         assert!(!serde_json::to_string(&v_corp).unwrap().contains(&world.rng_secret));
+    }
+
+    #[test]
+    fn onboard_component_workshop_consumes_industrial_hold_and_halts_when_breached() {
+        let mut world = make_space_city_test_world();
+        let pid = world.player_polity_id.clone();
+        let cap_planet_id = world.polities[&pid].capital_planet_id.clone();
+        let cap_sys_id = world.polities[&pid].capital_system_id.clone();
+        let corp_id = world.player_corp_id.clone();
+        let init_ext_flow = world.ledger.cumulative_external_flow;
+
+        let ship_id = spawn_populated_space_city_ship(
+            &mut world,
+            &pid,
+            &cap_planet_id,
+            OwnerId::Corp(corp_id.clone()),
+            LocationId::InTransit {
+                from: cap_sys_id.clone(),
+                to: "sys_1".into(),
+            },
+            BlockChassisTier::Capital,
+            1_800,
+            12_000,
+            180_000,
+            10_000,
+        );
+
+        // Fit 2 intact `ShipboardComponentWorkshop` cells on `OpenMegaBay` anchors of this Capital ship
+        let mut ws_cells = Vec::new();
+        {
+            let mut layout = world.assets.ship_block_layouts[&ship_id].clone();
+            for blk in &mut layout.blocks {
+                if blk.shell == HullShellKind::OpenMegaBay && ws_cells.len() < 2 {
+                    blk.fitout = Some(FitOutKind::ShipboardComponentWorkshop);
+                    ws_cells.push(blk.anchor_cell);
+                }
+            }
+            assert!(!ws_cells.is_empty(), "Capital ship must have OpenMegaBay cells for workshop");
+            let eval = evaluate_macro_block_layout(world.corps.get(&corp_id), &layout);
+            assert!(eval.synthesized_specs.valid);
+            let mut fit_map = BTreeMap::new();
+            for blk in &layout.blocks {
+                if let Some(fo) = blk.fitout {
+                    fit_map.insert(blk.anchor_cell, fo);
+                }
+            }
+            world.assets.ship_fitouts.insert(ship_id.clone(), fit_map);
+            world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
+            world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+        }
+        ensure_ship_space_city_initialized(&mut world, &ship_id);
+
+        // Stock `industrial_hold` AND `trade_cargo_hold` to prove strict hold isolation
+        {
+            let city = world.assets.space_cities.get_mut(&ship_id).unwrap();
+            city.industrial_hold.insert("alloys".into(), Milli::from_int(30));
+            city.industrial_hold
+                .insert("superconductors".into(), Milli::from_int(30));
+            city.industrial_hold
+                .insert("composites".into(), Milli::from_int(30));
+            city.industrial_hold
+                .insert("rare_gas".into(), Milli::from_int(30));
+            city.trade_cargo_hold
+                .commodities
+                .insert("alloys".into(), Milli::from_int(250));
+            city.trade_cargo_hold
+                .commodities
+                .insert("rare_gas".into(), Milli::from_int(120));
+        }
+
+        // Cross-role check: Lord cannot configure Corp's private shipboard workshop
+        let room_id = world.room_id.clone();
+        let bad_role = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id: room_id.clone(),
+                server_seq: 1,
+                seat: Seat::Lord {
+                    polity_id: pid.clone(),
+                },
+                nonce: 1,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::ConfigureShipboardWorkshop {
+                    ship_id: ship_id.clone(),
+                    target_component_kind: "propulsion_kit".into(),
+                    enabled: true,
+                },
+            },
+        );
+        assert!(!bad_role.ok, "Lord must not configure Corp's private onboard workshop");
+
+        // Authoritative Corp configuration command
+        let ok_cfg = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id,
+                server_seq: 2,
+                seat: Seat::Corp {
+                    corp_id: corp_id.clone(),
+                },
+                nonce: 2,
+                target_day: None,
+                cmd: crate::v2::types::SeatCommand::ConfigureShipboardWorkshop {
+                    ship_id: ship_id.clone(),
+                    target_component_kind: "propulsion_kit".into(),
+                    enabled: true,
+                },
+            },
+        );
+        assert!(ok_cfg.ok, "ConfigureShipboardWorkshop failed: {}", ok_cfg.message);
+
+        // Step 12 days in deep space -> manufactures real `propulsion_kit` units from `industrial_hold`!
+        for _ in 0..12 {
+            step_space_city_day(&mut world).unwrap();
+        }
+
+        let fabricated = world.assets.space_cities[&ship_id]
+            .shipboard_component_stock
+            .get("propulsion_kit")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            fabricated >= 2,
+            "Onboard workshop must fabricate >= 2 propulsion_kit units in 12 days, got {fabricated}"
+        );
+        let city_after = &world.assets.space_cities[&ship_id];
+        assert!(
+            city_after.industrial_hold["alloys"] < Milli::from_int(30)
+                && city_after.industrial_hold["superconductors"] < Milli::from_int(30)
+                && city_after.industrial_hold["rare_gas"] < Milli::from_int(30),
+            "Workshop must consume real alloys, superconductors & rare_gas from industrial_hold"
+        );
+        // Commercial trade cargo hold must remain 100% untouched!
+        assert_eq!(
+            city_after.trade_cargo_hold.commodities["alloys"],
+            Milli::from_int(250)
+        );
+        assert_eq!(
+            city_after.trade_cargo_hold.commodities["rare_gas"],
+            Milli::from_int(120)
+        );
+
+        let proj = project_ship_space_city(&world, &ship_id);
+        assert_eq!(proj.component_workshop_cells as usize, ws_cells.len());
+        assert_eq!(proj.intact_workshop_cells as usize, ws_cells.len());
+        assert!(proj.workshop_daily_fab_milli > 0);
+        assert_eq!(
+            proj.shipboard_component_stock
+                .get("propulsion_kit")
+                .copied()
+                .unwrap_or(0),
+            fabricated
+        );
+
+        // Breach/depressurize all workshop cells -> intact_workshop_cells drops to 0 and fabrication halts!
+        {
+            let prof = world
+                .assets
+                .ship_damage_profiles
+                .entry(ship_id.clone())
+                .or_default();
+            for &cid in &ws_cells {
+                prof.breached_cells.insert(cid);
+                prof.depressurized_cells.insert(cid);
+                prof.cell_damage_bp.insert(cid, 10_000);
+            }
+        }
+        let prog_before_breach = world.assets.space_cities[&ship_id].workshop_progress_milli;
+        for _ in 0..10 {
+            step_space_city_day(&mut world).unwrap();
+        }
+        let proj_breached = project_ship_space_city(&world, &ship_id);
+        assert_eq!(proj_breached.intact_workshop_cells, 0);
+        assert_eq!(
+            world.assets.space_cities[&ship_id]
+                .shipboard_component_stock
+                .get("propulsion_kit")
+                .copied()
+                .unwrap_or(0),
+            fabricated,
+            "Breached/depressurized workshop cells must halt component fabrication completely"
+        );
+        assert_eq!(
+            world.assets.space_cities[&ship_id].workshop_progress_milli,
+            prog_before_breach
+        );
+
+        assert_eq!(world.ledger.cumulative_external_flow, init_ext_flow);
+        world.ledger.verify_invariants().unwrap();
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+    }
+
+    #[test]
+    fn onboard_fabricated_components_offset_fitout_refit_and_naval_overhaul_bom_costs() {
+        let mut world = make_space_city_test_world();
+        let pid = world.player_polity_id.clone();
+        let cap_planet_id = world.polities[&pid].capital_planet_id.clone();
+        let cap_sys_id = world.polities[&pid].capital_system_id.clone();
+        let corp_id = world.player_corp_id.clone();
+        let corp_acc = AccountId::Corp(corp_id.clone());
+        let pol_acc = AccountId::Polity(pid.clone());
+        let init_ext_flow = world.ledger.cumulative_external_flow;
+
+        // Seed domestic market stocks and Corp working cash from Households (conserved internal transfer)
+        world
+            .ledger
+            .transfer(
+                AccountId::Households(pid.clone()),
+                corp_acc.clone(),
+                Milli::from_int(8_000),
+                "test_seed_refit_working_cash",
+                None,
+            )
+            .unwrap();
+        for res in [
+            "minerals",
+            "energy",
+            "alloys",
+            "composites",
+            "superconductors",
+            "armor_plate",
+            "rare_gas",
+        ] {
+            world
+                .assets
+                .add_stock(
+                    OwnerId::Market(pid.clone()),
+                    LocationId::System(cap_sys_id.clone()),
+                    ItemKey::resource(res),
+                    None,
+                    Milli::from_int(3_000),
+                )
+                .unwrap();
+        }
+
+        // ==================== PART A: Quantitative A/B on `RefitShipInteriorFitOut` ====================
+        let ship_no_parts = spawn_populated_space_city_ship(
+            &mut world,
+            &pid,
+            &cap_planet_id,
+            OwnerId::Corp(corp_id.clone()),
+            LocationId::System(cap_sys_id.clone()),
+            BlockChassisTier::Capital,
+            1_200,
+            6_000,
+            120_000,
+            0,
+        );
+        let ship_with_parts = spawn_populated_space_city_ship(
+            &mut world,
+            &pid,
+            &cap_planet_id,
+            OwnerId::Corp(corp_id.clone()),
+            LocationId::System(cap_sys_id.clone()),
+            BlockChassisTier::Capital,
+            1_200,
+            6_000,
+            120_000,
+            0,
+        );
+        // Stock onboard-fabricated `specialty_hold_rig` on `ship_with_parts`
+        world
+            .assets
+            .space_cities
+            .get_mut(&ship_with_parts)
+            .unwrap()
+            .shipboard_component_stock
+            .insert("specialty_hold_rig".into(), 2);
+
+        // Pick an OpenMegaBay cell not yet set to ShipboardComponentWorkshop and refit it on both ships
+        let open_cell = world.assets.ship_block_layouts[&ship_no_parts]
+            .blocks
+            .iter()
+            .find(|b| {
+                b.shell == HullShellKind::OpenMegaBay
+                    && b.fitout != Some(FitOutKind::ShipboardComponentWorkshop)
+            })
+            .map(|b| b.anchor_cell)
+            .unwrap();
+        let mut refit_map = BTreeMap::new();
+        refit_map.insert(open_cell, FitOutKind::ShipboardComponentWorkshop);
+
+        let cash_a0 = world.ledger.balance(&corp_acc);
+        crate::v2::ship_blocks::refit_ship_interior_fitout(
+            &mut world,
+            &corp_id,
+            &ship_no_parts,
+            &refit_map,
+        )
+        .unwrap();
+        let cash_a1 = world.ledger.balance(&corp_acc);
+        let cost_without_onboard_parts = cash_a0 - cash_a1;
+
+        crate::v2::ship_blocks::refit_ship_interior_fitout(
+            &mut world,
+            &corp_id,
+            &ship_with_parts,
+            &refit_map,
+        )
+        .unwrap();
+        let cash_a2 = world.ledger.balance(&corp_acc);
+        let cost_with_onboard_parts = cash_a1 - cash_a2;
+
+        assert!(
+            cost_with_onboard_parts < cost_without_onboard_parts,
+            "Onboard component stock must strictly reduce RefitShipInteriorFitOut cash outlay ({:?} < {:?})",
+            cost_with_onboard_parts,
+            cost_without_onboard_parts
+        );
+        assert_eq!(
+            world.assets.space_cities[&ship_with_parts]
+                .shipboard_component_stock
+                .get("specialty_hold_rig")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "Exactly 1 changed cell must consume 1 matching onboard component"
+        );
+        assert!(
+            world.assets.space_cities[&ship_with_parts].cumulative_refit_bom_saved > Milli::ZERO,
+            "cumulative_refit_bom_saved must record positive Credit savings"
+        );
+
+        // ==================== PART B: Quantitative A/B on `ServiceNavalOverhaul` ====================
+        let nav_no_parts = spawn_populated_space_city_ship(
+            &mut world,
+            &pid,
+            &cap_planet_id,
+            OwnerId::Polity(pid.clone()),
+            LocationId::System(cap_sys_id.clone()),
+            BlockChassisTier::Capital,
+            1_500,
+            8_000,
+            80_000,
+            0,
+        );
+        let nav_with_parts = spawn_populated_space_city_ship(
+            &mut world,
+            &pid,
+            &cap_planet_id,
+            OwnerId::Polity(pid.clone()),
+            LocationId::System(cap_sys_id.clone()),
+            BlockChassisTier::Capital,
+            1_500,
+            8_000,
+            80_000,
+            0,
+        );
+        // Damage both Royal Navy Capital ships to 50% HP
+        for sid in [&nav_no_parts, &nav_with_parts] {
+            let sh = world.assets.ships.get_mut(sid).unwrap();
+            sh.hp_milli = sh.specs.max_hp_milli / 2;
+        }
+        world
+            .assets
+            .space_cities
+            .get_mut(&nav_with_parts)
+            .unwrap()
+            .shipboard_component_stock
+            .insert("turret_assembly".into(), 6);
+
+        let pol_b0 = world.ledger.balance(&pol_acc);
+        crate::v2::corp_logistics::service_naval_overhaul(&mut world, &corp_id, &nav_no_parts)
+            .unwrap();
+        let pol_b1 = world.ledger.balance(&pol_acc);
+        let overhaul_fee_no_parts = pol_b0 - pol_b1;
+
+        crate::v2::corp_logistics::service_naval_overhaul(&mut world, &corp_id, &nav_with_parts)
+            .unwrap();
+        let pol_b2 = world.ledger.balance(&pol_acc);
+        let overhaul_fee_with_parts = pol_b1 - pol_b2;
+
+        assert!(
+            overhaul_fee_with_parts < overhaul_fee_no_parts,
+            "Onboard component stock must strictly reduce Naval Overhaul fee ({:?} < {:?})",
+            overhaul_fee_with_parts,
+            overhaul_fee_no_parts
+        );
+        assert_eq!(
+            world.assets.ships[&nav_with_parts].hp_milli,
+            world.assets.ships[&nav_with_parts].specs.max_hp_milli
+        );
+        assert!(
+            world.assets.space_cities[&nav_with_parts].cumulative_refit_bom_saved > Milli::ZERO
+        );
+
+        assert_eq!(world.ledger.cumulative_external_flow, init_ext_flow);
+        world.ledger.verify_invariants().unwrap();
+        verify_all_ship_cohorts_conserved(&world).unwrap();
     }
 }
