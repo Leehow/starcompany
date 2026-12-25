@@ -61,6 +61,8 @@ pub mod regional_shipyards;
 pub mod rebellion_regime;
 // --- [p5a-swarm-multicorp] ---
 pub mod void_swarm;
+// --- [p5b-sovereign-game-ai] ---
+pub mod ai_sovereign_game;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

@@ -4204,10 +4204,10 @@ mod tests {
             .contracts
             .pitch_book
             .proposals
-            .keys()
-            .find(|k| *k != &p1_id)
-            .unwrap()
-            .clone();
+            .iter()
+            .find(|(k, p)| *k != &p1_id && p.corp_id == corp_id && p.blueprint_id == next_gen_bp_id)
+            .map(|(k, _)| k.clone())
+            .unwrap();
         let unc_before = w.contracts.pitch_book.proposals[&p2_id].uncertainty_bp;
 
         exec_cmd(
@@ -4363,7 +4363,7 @@ mod tests {
             51,
             corp_seat.clone(),
             SeatCommand::PitchBlueprintToPolity {
-                blueprint_id: red_bp_id,
+                blueprint_id: red_bp_id.clone(),
                 target_polity_id: polity_id.clone(),
                 ask_prototype_price: Milli::from_int(900),
                 pitch_kind: "new_hull_program".into(),
@@ -4373,10 +4373,10 @@ mod tests {
             .contracts
             .pitch_book
             .proposals
-            .keys()
-            .find(|k| *k != &p1_id && *k != &p2_id)
-            .unwrap()
-            .clone();
+            .iter()
+            .find(|(_, p)| p.corp_id == corp_id && p.blueprint_id == red_bp_id)
+            .map(|(k, _)| k.clone())
+            .unwrap();
         exec_cmd(
             &mut w,
             52,
