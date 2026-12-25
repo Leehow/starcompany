@@ -2516,7 +2516,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .unwrap_or(Milli::ZERO);
         let rd_reserve = (Milli(sci_budget.raw().saturating_mul(4))
             + Milli(frontier_rd_monthly.raw().saturating_mul(4)))
-        .max(Milli::from_int(420));
+        .max(Milli::from_int(680));
         let c_safe = Milli(active_fixed.raw().saturating_mul(6))
             + rd_reserve
             + min_keel_bom

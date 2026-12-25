@@ -1779,7 +1779,11 @@ fn plan_corp_month(
     let rd_pause_cash = Milli(weights.corp_rd_pause_cash_milli.max(0));
     let rd_full_cash =
         Milli(weights.corp_rd_full_cash_milli.max(weights.corp_rd_pause_cash_milli.max(0)));
-    let desired_sci = if corp.dividend_payable.raw() > 0 || corp_cash < rd_full_cash {
+    // Once unified 6-domain R&D activates (`month >= 3`), `settle_corp_multi_frontier_rd_month`
+    // advances Physics Laws & Materials Characterization directly; zero out the legacy duplicate
+    // `ConfigureScienceBudgets` payroll so AI MegaCorps never double-spend on R&D.
+    let unified_rd_active = world.clock.month_index() >= 3;
+    let desired_sci = if unified_rd_active || corp.dividend_payable.raw() > 0 || corp_cash < rd_full_cash {
         Milli::ZERO
     } else if all_custom_certified {
         if corp_cash >= Milli::from_int(9_000) {

@@ -2,7 +2,9 @@
 
 基于 **纯整数确定性多核 Rust 内核（`rayon`）+ Lua 5.4 热重载规则脚本 + SQLite 实时持久化 + 零构建原生 HTML/CSS/JS（支持 Web 与 Tauri 2 桌面端）+ 无头 CLI（`sc-cli`）** 构建的双人非对称星际大战略 × 硬核造船工业模拟引擎。
 
-> **核心特色**：同一片确定性生成的螺旋星海，两套完全不同的沉浸式核心玩法——**太空领主**执掌疆域拓荒、行星国内产业、封臣政治与星海战争，**国家垄断公司**深耕基础物理/材料科研、原型机台架试车、7 大组件车间产线设计与按实时物价零囤货 JIT 造船。支持双人实时 WebSocket 联机、单人配 AI 搭档，以及通过无头 `sc-cli` 与打开的浏览器零刷新实时协同操控。
+> **核心特色**：同一片确定性生成的螺旋星海，两套完全不同的沉浸式核心玩法——**太空领主**执掌疆域拓荒、行星国内产业、封臣/总督/议会政治与星海战争，**国家垄断公司**深耕统一六大领域专注度研发（客观 `FoM` 达标定代）、毛坯×内装解耦积木造船、62% 快速原型海试与 Duane 可靠性爬坡、7 大组件车间零囤货 JIT 排产，以及全生命周期双层在役 SLA 维保。支持 7 文明 × 7 巨企多层博弈 AI、深空噬星虫潮、双人实时 WebSocket 联机，以及无头 `sc-cli` 与浏览器零刷新实时协同操控。
+>
+> **新开发者 / AI Agent 接力必读总纲**：[`docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md`](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)（完整覆盖项目定位、设计理念、实现架构、全模块地图、四步同构演进 SOP 与百年压测门禁）。
 
 ---
 
@@ -77,7 +79,10 @@ Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCo
 - **保留 Classic 单人兼容模式**：原有单人四层工业链、世界包解耦与 10 年无头压测底座完整保留，可在网页大厅一键切换。
 
 ### 设计文档索引
+- **总架构设计、核心理念与 Agent 接力开发指南（首选必读）**：[docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)
 - 工程与 Agent 协作契约：[AGENTS.md](AGENTS.md)
+- 造船公司与太空移动舰城总设计定稿：[docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md](docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md)
+- Phase 5 七文明多层博弈 AI 与深空噬星虫潮规范：[docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md](docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md)
 - 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT × 抗唯一最优解）终稿设计：[docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md](docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md)
 - 领主侧硬核国内企业经济与星际互开市场终稿设计：[docs/design/hardcore-firm-economy/tri-party/06_final_design.md](docs/design/hardcore-firm-economy/tri-party/06_final_design.md)
 - Classic 单人飞船公司系统设计归档：[docs/SHIP_COMPANY_DESIGN.md](docs/SHIP_COMPANY_DESIGN.md)

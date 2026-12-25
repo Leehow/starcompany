@@ -877,7 +877,18 @@ pub fn move_fleet(
         .galaxy
         .systems
         .get(destination)
-        .is_some_and(|s| s.owner_polity.as_deref() == Some(polity_id) && s.occupied_by.is_none());
+        .is_some_and(|s| {
+            s.occupied_by.is_none()
+                && s.owner_polity.as_deref().is_some_and(|op| {
+                    op == polity_id
+                        || (op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                            && world
+                                .polities
+                                .get(polity_id)
+                                .and_then(|p| p.diplomacy.get(op))
+                                .is_some_and(|d| matches!(d, DiplomaticState::TradePact)))
+                })
+        });
 
     let mut min_accel_milli = i64::MAX;
     let mut emergency_limp_home = false;

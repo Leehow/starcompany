@@ -788,15 +788,18 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         }
     }
 
-    let swarm_alive = world
-        .polities
-        .get(VOID_SWARM_POLITY_ID)
-        .is_some_and(|p| !p.defeated)
-        || world
-            .assets
-            .ships
-            .values()
-            .any(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(VOID_SWARM_POLITY_ID.into()));
+    let swarm_purged =
+        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::Purged;
+    let swarm_alive = !swarm_purged
+        && (world
+            .polities
+            .get(VOID_SWARM_POLITY_ID)
+            .is_some_and(|p| !p.defeated)
+            || world
+                .assets
+                .ships
+                .values()
+                .any(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(VOID_SWARM_POLITY_ID.into())));
     if swarm_alive {
         active_enemies.insert(VOID_SWARM_POLITY_ID.to_string());
     }
@@ -907,12 +910,14 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
         };
         let intensity = (client_ships_lost * 600 + (rep.rounds as i128) * 120 + 400) * recency_w;
 
-        if enemy_pid == VOID_SWARM_POLITY_ID
+        let is_swarm_report = enemy_pid == VOID_SWARM_POLITY_ID
             || rep.summary.contains("噬星")
             || rep.summary.contains("虫巢")
-            || rep.summary.contains("战虫")
-        {
-            swarm_acc += intensity * 4;
+            || rep.summary.contains("战虫");
+        if is_swarm_report {
+            if !swarm_purged {
+                swarm_acc += intensity * 4;
+            }
         } else if rep.summary.contains("跳帮") || rep.summary.contains("夺舰") || client_crew_lost > (client_ships_lost + 1) * 1_500 {
             board_acc += intensity * 3;
         } else if rep.summary.contains("导弹") || rep.summary.contains("狼群") || (rep.rounds <= 2 && client_ships_lost > 0) {
@@ -925,7 +930,7 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
     }
 
     // 4. Also inspect public logs for early SubspaceTremors bio-swarm pre-warning ("深空引力震颤")
-    if !swarm_alive {
+    if !swarm_alive && !swarm_purged {
         let tremor_warned = world
             .logs
             .iter()
@@ -988,11 +993,29 @@ pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (
         }
     }
 
-    // Fold up to the most recent 12 chronological battle reports involving client polities
+    // Fold up to the most recent 12 chronological battle reports involving client polities.
+    // Once the Void Bio-Swarm has been permanently `Purged`, discount extinct swarm battle logs
+    // so MegaCorps immediately pivot back to countering surviving human fleet doctrines!
+    let swarm_purged =
+        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::Purged;
     let relevant_reports: Vec<_> = world
         .battle_reports
         .iter()
-        .filter(|r| clients.contains(&r.attacker_polity) || clients.contains(&r.defender_polity))
+        .filter(|r| {
+            if !(clients.contains(&r.attacker_polity) || clients.contains(&r.defender_polity)) {
+                return false;
+            }
+            if swarm_purged
+                && (r.attacker_polity == VOID_SWARM_POLITY_ID
+                    || r.defender_polity == VOID_SWARM_POLITY_ID
+                    || r.summary.contains("噬星")
+                    || r.summary.contains("虫巢")
+                    || r.summary.contains("战虫"))
+            {
+                return false;
+            }
+            true
+        })
         .collect();
     let start_idx = relevant_reports.len().saturating_sub(12);
     for rep in &relevant_reports[start_idx..] {
@@ -1124,6 +1147,8 @@ pub fn auto_repair_macro_block_layout(
         }
     }
 
+    let orig_doctrine = classify_layout_doctrine(&layout);
+
     for _pass in 0..3 {
         let eval = evaluate_macro_block_layout(corp, &layout);
         if eval.synthesized_specs.valid
@@ -1133,15 +1158,46 @@ pub fn auto_repair_macro_block_layout(
             return (layout, eval);
         }
         if !eval.structural.fix_suggestions.is_empty() {
-            // Pick the first fix suggestion that results in a valid, launch-safe layout
+            // Pass A: Prefer a structural fix that achieves `valid && launch_safe` while PRESERVING
+            // the intended ship doctrine (so e.g. `AntiSwarmThermalSweeper` uses steel girder
+            // reinforcement instead of replacing radiators with Honeycomb walls!).
             let mut applied = false;
-            for sug in &eval.structural.fix_suggestions {
-                let cand = apply_structural_fix_suggestion(&layout, sug);
-                let cand_eval = evaluate_macro_block_layout(corp, &cand);
-                if cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe {
-                    layout = cand;
+            if !layout.reinforce_steel_girders {
+                let mut steel_cand = layout.clone();
+                steel_cand.reinforce_steel_girders = true;
+                let steel_eval = evaluate_macro_block_layout(corp, &steel_cand);
+                if steel_eval.synthesized_specs.valid
+                    && steel_eval.structural.launch_safe
+                    && classify_layout_doctrine(&steel_cand) == orig_doctrine
+                {
+                    layout = steel_cand;
                     applied = true;
-                    break;
+                }
+            }
+            if !applied {
+                for sug in &eval.structural.fix_suggestions {
+                    let cand = apply_structural_fix_suggestion(&layout, sug);
+                    if classify_layout_doctrine(&cand) != orig_doctrine {
+                        continue;
+                    }
+                    let cand_eval = evaluate_macro_block_layout(corp, &cand);
+                    if cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe {
+                        layout = cand;
+                        applied = true;
+                        break;
+                    }
+                }
+            }
+            // Pass B: Fall back to any `valid && launch_safe` suggestion if no doctrine-preserving fix suffices
+            if !applied {
+                for sug in &eval.structural.fix_suggestions {
+                    let cand = apply_structural_fix_suggestion(&layout, sug);
+                    let cand_eval = evaluate_macro_block_layout(corp, &cand);
+                    if cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe {
+                        layout = cand;
+                        applied = true;
+                        break;
+                    }
                 }
             }
             if !applied {
@@ -1813,11 +1869,14 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
 
     // 1b. During active Void Bio-Swarm crisis, ensure every MegaCorp fields at least one dedicated
     //     high-PD/thermal `AntiSwarmThermalSweeper` blueprint for coalition defense tenders & pitches!
-    let swarm_crisis_active = threat.bio_swarm_share_bp >= 800
-        || world
-            .polities
-            .get(VOID_SWARM_POLITY_ID)
-            .is_some_and(|p| !p.defeated && !p.fleets.is_empty());
+    let swarm_purged =
+        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::Purged;
+    let swarm_crisis_active = !swarm_purged
+        && (threat.bio_swarm_share_bp >= 800
+            || world
+                .polities
+                .get(VOID_SWARM_POLITY_ID)
+                .is_some_and(|p| !p.defeated && !p.fleets.is_empty()));
     let has_anti_swarm_bp = corp.blueprints.values().any(|b| {
         b.specs.valid
             && b.block_layout.is_some()
@@ -2756,7 +2815,7 @@ pub fn plan_corp_production_and_capacity_month(
     }
 
     let working_floor = Milli::from_int(1_850);
-    let mut line_retool_cash = (corp_cash - *reserved_cash - Milli::from_int(450)).max(Milli::ZERO);
+    let mut line_retool_cash = (corp_cash - *reserved_cash - Milli::from_int(620)).max(Milli::ZERO);
 
     // 2. Dynamic `DedicatedFlowLine` vs `FlexibleJobShop` mode switching across the 7 workshops
     //    (saves -30% labor & -10% BOM on active batch builds, so evaluated above heavy expansion floor)
@@ -3290,15 +3349,15 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     let min_keep_rd = if cur_m < 18 {
         Milli::from_int(680)
     } else {
-        Milli::from_int(380)
+        Milli::from_int(220)
     };
     let min_start_rd = if cur_m < 18 {
         Milli::from_int(920)
     } else {
-        Milli::from_int(520)
+        Milli::from_int(340)
     };
     let desired_budget =
-        (avail_for_rd.mul_bp(450)).clamp(Milli::from_int(36), Milli::from_int(145));
+        (avail_for_rd.mul_bp(520)).clamp(Milli::from_int(32), Milli::from_int(145));
 
     if avail_for_rd < min_keep_rd {
         if plan_opt.is_some_and(|p| !p.active_frontiers.is_empty()) {
@@ -4961,5 +5020,137 @@ mod tests {
                 "rayon::par_iter() across 7 AI MegaCorps must be 100% bit-exact!"
             );
         }
+    }
+
+    #[test]
+    fn post_swarm_purged_prm_plus_pivots_away_from_anti_swarm_to_human_counter() {
+        let mut world = make_7civ_7corp_world("post_swarm_prm_pivot_seed");
+        let host_pid = world.corps["corp_0"].host_polity_id.clone();
+        let rival_pid = world
+            .polities
+            .keys()
+            .find(|pid| pid.as_str() != host_pid.as_str())
+            .cloned()
+            .unwrap();
+        let host_cap = world.polities[&host_pid].capital_system_id.clone();
+
+        // Seed 12 historical Void Bio-Swarm battle reports during the crisis
+        for idx in 0..12u32 {
+            world.battle_reports.push(BattleReport {
+                id: format!("br_swarm_{idx}"),
+                day: 20_000 + idx as u64 * 10,
+                system_id: host_cap.clone(),
+                system_name: "核心星系".into(),
+                attacker_polity: host_pid.clone(),
+                defender_polity: VOID_SWARM_POLITY_ID.into(),
+                attacker_ships_lost: 1,
+                defender_ships_lost: 4,
+                attacker_crew_lost: 200,
+                defender_crew_lost: 0,
+                winner_polity: Some(host_pid.clone()),
+                rounds: 4,
+                summary: "噬星虫巢清剿战".into(),
+            });
+        }
+
+        // Rival human empire now fields heavy armor / PD battleships and declares post-swarm war
+        world
+            .polities
+            .get_mut(&host_pid)
+            .unwrap()
+            .diplomacy
+            .insert(rival_pid.clone(), DiplomaticState::War { war_score_bp: 0 });
+        world
+            .polities
+            .get_mut(&rival_pid)
+            .unwrap()
+            .diplomacy
+            .insert(host_pid.clone(), DiplomaticState::War { war_score_bp: 0 });
+        let (pd_layout, pd_eval) = synthesize_doctrine_macro_layout(
+            None,
+            None,
+            BlockChassisTier::Capital,
+            AiShipDoctrine::HoneycombPDWall,
+        );
+        for i in 0..4u32 {
+            let sid = format!("rival_pd_bb_{i}");
+            let mut specs = pd_eval.synthesized_specs.clone();
+            specs.hull_class = HullClass::Battleship;
+            world.assets.ships.insert(
+                sid.clone(),
+                ShipInstance {
+                    id: sid.clone(),
+                    name: format!("重甲堡垒舰 #{i}"),
+                    owner: OwnerId::Polity(rival_pid.clone()),
+                    blueprint_id: "bp_rival_pd".into(),
+                    specs: specs.clone(),
+                    hp_milli: specs.max_hp_milli,
+                    crew_assigned: 240,
+                    training_bp: 10_000,
+                    remaining_dv_milli: specs.delta_v_milli,
+                    fuel_ratio_bp: 10_000,
+                    supply_ratio_bp: 10_000,
+                    location: LocationId::System(host_cap.clone()),
+                    fleet_id: None,
+                    damage_remainder: 0,
+                    age_months: 12,
+                    origin: None,
+                },
+            );
+            world
+                .assets
+                .ship_block_layouts
+                .insert(sid.clone(), pd_layout.clone());
+            world
+                .assets
+                .ship_block_evals
+                .insert(sid, pd_eval.clone());
+        }
+
+        // Verify all 4 chassis tiers of AntiSwarmThermalSweeper synthesize cleanly & classify back to AntiSwarmThermalSweeper!
+        for tier in [
+            BlockChassisTier::Small,
+            BlockChassisTier::Medium,
+            BlockChassisTier::Capital,
+            BlockChassisTier::Titan,
+        ] {
+            let (lay, ev) = synthesize_doctrine_macro_layout(
+                Some(&world),
+                Some(&world.corps["corp_0"]),
+                tier,
+                AiShipDoctrine::AntiSwarmThermalSweeper,
+            );
+            let cls = classify_layout_doctrine(&lay);
+            assert!(
+                ev.synthesized_specs.valid
+                    && ev.structural.launch_safe
+                    && cls == AiShipDoctrine::AntiSwarmThermalSweeper,
+                "AntiSwarmThermalSweeper tier={tier:?} failed: valid={} launch_safe={} cls={cls:?} errs={:?} blocks={:?}",
+                ev.synthesized_specs.valid,
+                ev.structural.launch_safe,
+                ev.synthesized_specs.validation_errors,
+                lay.blocks
+            );
+        }
+
+        // Before Purged: historical Swarm reports still keep bio_swarm threat alive
+        world.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+        let (threat_during, _) = evaluate_corp_prm_plus_from_world(&world, &world.corps["corp_0"]);
+        assert!(threat_during.bio_swarm_share_bp > 0);
+
+        // Once Void Bio-Swarm is permanently Purged: extinct swarm logs are discounted,
+        // bio_swarm_share_bp drops to 0, and PRM+ immediately pivots away from AntiSwarmThermalSweeper!
+        world.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::Purged;
+        let (threat_post, prm_post) =
+            evaluate_corp_prm_plus_from_world(&world, &world.corps["corp_0"]);
+        assert_eq!(
+            threat_post.bio_swarm_share_bp, 0,
+            "purged void swarm must yield 0 live bio_swarm_share_bp"
+        );
+        assert_ne!(
+            prm_post.chosen_doctrine,
+            AiShipDoctrine::AntiSwarmThermalSweeper,
+            "post-swarm PRM+ must pivot away from AntiSwarmThermalSweeper toward countering surviving human fleets"
+        );
     }
 }

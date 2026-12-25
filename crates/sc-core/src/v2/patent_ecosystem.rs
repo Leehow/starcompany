@@ -2935,13 +2935,42 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
             continue;
         }
 
-        // Count galactic royalty hulls collected by this Corp's published patent listings per frontier
+        // Count galactic royalty hulls collected by this Corp's published patent listings per frontier,
+        // plus empirical field-service feedback from active hulls built by this Corp and civilian orders
+        // from symbiotic minority-equity ComponentVendors (15%..=45% partnership flywheel).
         let mut external_royalty_hulls: BTreeMap<TechFrontier, u32> = BTreeMap::new();
         for l in world.contracts.patent_ecosystem.listings.values() {
             if l.owner_corp_id == cid && l.hulls_royalty_collected > 0 {
                 let add = l.hulls_royalty_collected.min(50_000) as u32;
                 let cur = external_royalty_hulls.entry(l.frontier).or_insert(0);
                 *cur = cur.saturating_add(add);
+            }
+        }
+        let active_built_hulls: u32 = world
+            .corps
+            .get(&cid)
+            .map(|c| c.science.maintenance_summary.active_maintained_hulls.min(500))
+            .unwrap_or(0);
+        if active_built_hulls > 0 {
+            let service_samples = active_built_hulls.saturating_mul(2);
+            for f in TechFrontier::ALL {
+                let cur = external_royalty_hulls.entry(f).or_insert(0);
+                *cur = cur.saturating_add(service_samples);
+            }
+        }
+        for v in world.contracts.patent_ecosystem.vendors.values() {
+            if v.equity_holder_corp.as_deref() == Some(cid.as_str())
+                && v.corp_equity_bp >= 1_000
+                && !v.is_full_buyout()
+                && v.cumulative_civilian_orders > 0
+            {
+                let civ_samples = ((v.cumulative_civilian_orders / 6).min(10_000)) as u32;
+                let cur = external_royalty_hulls.entry(v.primary_frontier).or_insert(0);
+                *cur = cur.saturating_add(civ_samples);
+                if let Some(sec) = v.secondary_frontier {
+                    let cur_sec = external_royalty_hulls.entry(sec).or_insert(0);
+                    *cur_sec = cur_sec.saturating_add(civ_samples / 2);
+                }
             }
         }
 

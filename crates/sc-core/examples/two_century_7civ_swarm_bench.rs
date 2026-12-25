@@ -547,4 +547,82 @@ fn main() {
         cum_vendor_upkeep_cr,
         cum_inhouse_service_cr,
     );
+
+    if sw.stage != VoidSwarmStage::Purged {
+        println!("\n[DIAG] Void Bio-Swarm still active ({:?}):", sw.stage);
+        if let Some(sw_pol) = world.polities.get(VOID_SWARM_POLITY_ID) {
+            for flt in sw_pol.fleets.values() {
+                if flt.ship_ids.is_empty() {
+                    continue;
+                }
+                let sys = world.galaxy.systems.get(&flt.system_id);
+                let owner = sys.and_then(|s| s.owner_polity.as_deref()).unwrap_or("none");
+                let occ = sys.and_then(|s| s.occupied_by.as_deref()).unwrap_or("none");
+                let sb_hp = sys.map(|s| s.starbase_hp).unwrap_or(0);
+                println!(
+                    "  SwarmFleet {} @ {} (owner={owner}, occ={occ}, sb_hp={sb_hp}): ships={} route_len={}",
+                    flt.id, flt.system_id, flt.ship_ids.len(), flt.route.len()
+                );
+            }
+        }
+        for (pid, pol) in &world.polities {
+            if pol.defeated || pid == VOID_SWARM_POLITY_ID {
+                continue;
+            }
+            for flt in pol.fleets.values() {
+                if flt.owner_house.is_some() || flt.ship_ids.is_empty() {
+                    continue;
+                }
+                let mut ready = 0usize;
+                let mut low_hp = 0usize;
+                let mut min_fuel = 10_000u32;
+                let mut min_rem_dv = i64::MAX;
+                let mut min_max_dv = i64::MAX;
+                for sid in &flt.ship_ids {
+                    if let Some(sh) = world.assets.ships.get(sid) {
+                        if sh.crew_assigned < sh.specs.crew_min {
+                            continue;
+                        }
+                        ready += 1;
+                        if sh.hp_milli * 100 < sh.specs.max_hp_milli.max(1) * 45 {
+                            low_hp += 1;
+                        }
+                        min_fuel = min_fuel.min(sh.fuel_ratio_bp);
+                        min_rem_dv = min_rem_dv.min(sh.remaining_dv_milli);
+                        min_max_dv = min_max_dv.min(sh.specs.delta_v_milli);
+                    }
+                }
+                println!(
+                    "  CivFleet {pid}/{} @ {}: total={} ready={ready} low_hp={low_hp} min_fuel={min_fuel} min_rem_dv={min_rem_dv} min_max_dv={min_max_dv} route_len={}",
+                    flt.id, flt.system_id, flt.ship_ids.len(), flt.route.len()
+                );
+            }
+        }
+    }
+    if built_lego_by_doc[AiShipDoctrine::AntiSwarmThermalSweeper.index()] == 0 {
+        println!("\n[DIAG] AntiSwarmThermalSweeper SavedBlueprints=0:");
+        for (cid, corp) in &world.corps {
+            let (thr, prm) = evaluate_corp_prm_plus_from_world(&world, corp);
+            let cmds = sc_core::v2::ai_corp_game::plan_corp_prm_plus_ship_design_and_sales_month(&world, corp);
+            let design_cmds: Vec<_> = cmds
+                .iter()
+                .filter_map(|(_, c)| match c {
+                    sc_core::v2::types::SeatCommand::DesignMacroBlockBlueprint { name, layout, blueprint_id } => {
+                        Some((name.clone(), classify_layout_doctrine(layout), blueprint_id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let yards: Vec<_> = corp.assembly_yards.iter().map(|(k, y)| format!("{k:?}:{}", y.berths)).collect();
+            println!(
+                "  {cid}: recv={} div={} d_star={:?} bio_thr={} yards=[{}] design_cmds={:?}",
+                corp.receivership_active,
+                corp.dividend_payable.raw(),
+                prm.chosen_doctrine,
+                thr.bio_swarm_share_bp,
+                yards.join(","),
+                design_cmds
+            );
+        }
+    }
 }

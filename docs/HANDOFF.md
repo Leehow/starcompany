@@ -1,6 +1,9 @@
-# StarCompany 项目交接文档（Handoff · 2026-12-25）
+# StarCompany 项目交接文档（历史归档 · 2026-12-25 早期快照）
 
-本文档面向下一位接手开发的 AI 工程师，汇总当前 `main` 分支精确状态、已完成的 Phase 0–5 审阅修复、本轮 100 年（36,000 天）压测结果、5 项问题的精确代码级根因诊断（区分 `2d6b5ee` 已修复与仍待修复部分）、用户的**慢节奏防数值爆炸硬约束**，以及后续执行清单与验证门禁命令。
+> **最新接力必读总纲**：本文档中记录的 P0–P2 问题（地方船厂复利封顶、研发统一主干与专注度天花板、虫潮联军清剿至 `Purged`、双层 SLA 维保与 Duane 可靠性爬坡、本机 Mac 性能加速）**已全部落地闭环**。  
+> 后续开发者与 AI Agent 接手本项目，请直接阅读最新权威总文档：[**`docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md`**](MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)。
+
+本文档保留作为历史审阅与根因排查归档。
 
 > 开发前请务必先阅读仓库根目录 [`AGENTS.md`](../AGENTS.md) 与 [`.agents/rules/explicit-reasoning.md`](../.agents/rules/explicit-reasoning.md)：严格遵守 **纯整数定点（0 `f32`/`f64`）**、**确定性有序集合（0 `HashMap`/`HashSet`）**、**100% SFC 账本与自然人 `OriginCohort` 守恒**、**零 JS 玩法计算**、**Web UI 与 `sc-cli` 同步演进** 以及 **可见思考过程输出**。
 
