@@ -529,6 +529,8 @@ pub fn new_world_v2(
     crate::v2::voyagers::seed_nomad_guilds_at_genesis(&mut world)?;
     // --- [p3-blindbox-century] ---
     crate::v2::blind_box::init_blind_box_genesis(&mut world)?;
+    // --- [p4b-regional-yards] ---
+    crate::v2::regional_shipyards::init_regional_shipyards_genesis(&mut world);
     // --- [phase0-clock-ledger] ---
     crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(&mut world);
     crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved(&world)?;
@@ -1175,6 +1177,16 @@ fn dispatch_command_inner(
             commission_id,
             blueprint_id.as_deref(),
         ),
+        // --- [p4b-regional-yards] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetGovernorShipyardShutdown {
+                planet_id,
+                shutdown,
+            },
+        ) => super::regional_shipyards::set_governor_shipyard_shutdown(
+            world, polity_id, planet_id, *shutdown,
+        ),
         // --- [p4c-rebellion-parliament] ---
         (
             Seat::Lord { polity_id },
@@ -1325,6 +1337,10 @@ fn dispatch_command_inner(
                 .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
             corp.tutorial.blueprint_saved = true;
             corp.blueprints.insert(bp_id.clone(), bp);
+            // --- [p4b-regional-yards] Register new Corp blueprint into 2A 450-day sharing pool ---
+            let _ = crate::v2::regional_shipyards::register_imperial_corp_blueprint_for_sharing(
+                world, corp_id, &bp_id,
+            );
             Ok(format!(
                 "定型并冻结蓝图「{clean_name}」({bp_id} · 首艘入坞将执行原型试航拟合)"
             ))
@@ -1672,13 +1688,18 @@ fn dispatch_command_inner(
                 layout,
                 blueprint_id,
             },
-        ) => crate::v2::ship_blocks::design_macro_block_blueprint(
-            world,
-            corp_id,
-            name.clone(),
-            layout.clone(),
-            blueprint_id.clone(),
-        ),
+        ) => {
+            let msg = crate::v2::ship_blocks::design_macro_block_blueprint(
+                world,
+                corp_id,
+                name.clone(),
+                layout.clone(),
+                blueprint_id.clone(),
+            )?;
+            // --- [p4b-regional-yards] ---
+            crate::v2::regional_shipyards::sync_corp_innovations_to_sharing_pool(world);
+            Ok(msg)
+        }
         (
             Seat::Corp { corp_id },
             SeatCommand::RefitShipInteriorFitOut {
@@ -2290,6 +2311,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
     // --- [p3-blindbox-century] ---
     notes.extend(super::blind_box::step_blind_box_day(world)?);
+    // --- [p4b-regional-yards] ---
+    notes.extend(super::regional_shipyards::step_regional_shipyards_day(world)?);
     // --- [p4c-rebellion-parliament] ---
     notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
 
@@ -2365,6 +2388,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(crate::v2::patent_ecosystem::settle_patent_ecosystem_month(world)?);
         // --- [phase2-voyager-nomads] ---
         notes.extend(super::voyagers::settle_voyagers_and_nomads_month(world)?);
+        // --- [p4b-regional-yards] ---
+        notes.extend(super::regional_shipyards::settle_regional_shipyards_month(world)?);
         // --- [p4c-rebellion-parliament] ---
         notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)

@@ -83,9 +83,12 @@ fn plans(w: &WorldV2, id: &str) -> Vec<Plan> {
                 })
                 .collect();
             // The seller receives the full price at award. Materials already
-            // purchased for this lot may not consume its budget a second time.
+            // purchased for this lot (and any 2A statutory royalty) may not consume its budget a second time.
             let account = AccountId::NpcEco(p.seller_id.clone());
-            let cash = (l.unit_price - work.paid)
+            // --- [p4b-regional-yards] ---
+            let net_unit =
+                super::regional_shipyards::lot_net_budget_after_royalty(w, &p.id, &l.lot_id, l.unit_price);
+            let cash = (net_unit - work.paid)
                 .max(Milli::ZERO)
                 .min(w.ledger.balance(&account));
             result.push(Plan {

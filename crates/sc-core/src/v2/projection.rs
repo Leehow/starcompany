@@ -71,6 +71,9 @@ pub struct SeatView {
     // --- [p3-blindbox-century] ---
     #[serde(default)]
     pub blind_box: crate::v2::blind_box::ViewBlindBoxBook,
+    // --- [p4b-regional-yards] ---
+    #[serde(default)]
+    pub regional_shipyards: crate::v2::regional_shipyards::ViewRegionalShipyardsBook,
     // --- [p4c-rebellion-parliament] ---
     #[serde(default)]
     pub regime_and_parliament: crate::v2::rebellion_regime::ViewRegimeAndParliament,
@@ -4946,6 +4949,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         patent_ecosystem: crate::v2::patent_ecosystem::project_patent_ecosystem(world, seat),
         // --- [p3-blindbox-century] ---
         blind_box: blind_box_book,
+        // --- [p4b-regional-yards] ---
+        regional_shipyards: crate::v2::regional_shipyards::project_regional_shipyards_book(
+            world, seat,
+        ),
         // --- [p4c-rebellion-parliament] ---
         regime_and_parliament: crate::v2::rebellion_regime::project_regime_and_parliament(
             world, seat,
@@ -5013,6 +5020,10 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     }
     if prev.survey_agency != next.survey_agency {
         dirty.push("survey_agency".to_string());
+    }
+    // --- [p4b-regional-yards] ---
+    if prev.regional_shipyards != next.regional_shipyards {
+        dirty.push("regional_shipyards".to_string());
     }
     // --- [p4c-rebellion-parliament] ---
     if prev.regime_and_parliament != next.regime_and_parliament {

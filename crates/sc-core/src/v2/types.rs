@@ -2014,6 +2014,9 @@ pub struct ContractBook {
     // --- [p3-blindbox-century] ---
     #[serde(default)]
     pub blind_box_book: super::blind_box::BlindBoxBook,
+    // --- [p4b-regional-yards] ---
+    #[serde(default)]
+    pub regional_shipyards: super::regional_shipyards::RegionalShipyardsBook,
 }
 
 // ============================= Diplomacy, Polities & Corp =============================
@@ -3702,6 +3705,11 @@ pub enum SeatCommand {
         sample_id: String,
         target_frontier: String,
     },
+    // --- [p4b-regional-yards] Crown Shutdown / Reopen of Governor Regional Shipyard ---
+    SetGovernorShipyardShutdown {
+        planet_id: PlanetId,
+        shutdown: bool,
+    },
     // --- [p4c-rebellion-parliament] PeacePetition, Closed-Loop Rebellion & 1A Parliament ---
     RespondPeacePetition {
         petition_id: String,
@@ -3795,6 +3803,8 @@ impl SeatCommand {
             | SeatCommand::ReviewVoyageCharter { .. }
             // --- [p3-boarding-cutaway] ---
             | SeatCommand::LaunchMarineBoardingAssault { .. }
+            // --- [p4b-regional-yards] ---
+            | SeatCommand::SetGovernorShipyardShutdown { .. }
             // --- [p4c-rebellion-parliament] ---
             | SeatCommand::RespondPeacePetition { .. }
             | SeatCommand::ProposeParliamentBill { .. }
@@ -4011,6 +4021,8 @@ impl SeatCommand {
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly { .. } => "resolve_blind_box_anomaly",
             SeatCommand::RedeemBlindBoxSampleForRd { .. } => "redeem_blind_box_sample_for_rd",
+            // --- [p4b-regional-yards] ---
+            SeatCommand::SetGovernorShipyardShutdown { .. } => "set_governor_shipyard_shutdown",
             // --- [p4c-rebellion-parliament] ---
             SeatCommand::RespondPeacePetition { .. } => "respond_peace_petition",
             SeatCommand::ProposeParliamentBill { .. } => "propose_parliament_bill",
@@ -4737,6 +4749,13 @@ impl SeatCommand {
                   f("target_frontier", "enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)", true, "注入的目标专精科研战线（匹配样本推荐战线可获 1.35x 共振科研突破倍率）"),
               ],
               r#"{"type":"redeem_blind_box_sample_for_rd","sample_id":"relic_1","target_frontier":"ClosedLoopBiosphere"}"#),
+            // --- [p4b-regional-yards] ---
+            c("set_governor_shipyard_shutdown", "lord", "governance", "颁诏强制查封关停或启封重开流官总督辖区的官办地方船厂（关停可暂停其军购竞标与地方研发以保护帝国主船厂垄断，但将累积总督积怨并抬升当地治安动荡；世袭贵族特许船厂受封建特许状保护不可直接关停）",
+              vec![
+                  f("planet_id", "string", true, "流官总督管辖的目标星球 ID"),
+                  f("shutdown", "bool", true, "true = 强制查封关停，false = 准许启封复工"),
+              ],
+              r#"{"type":"set_governor_shipyard_shutdown","planet_id":"pl_1","shutdown":true}"#),
             // --- [p4c-rebellion-parliament] ---
             c("respond_peace_petition", "lord", "court", "批复贵族与总督在低战争支持度/高厌战下联名呈递的《停战请愿书》（准奏则推进停战并平抚不满 -1200bp；驳回则触发正统性危机并激起联署方 +2400bp 怨愤）",
               vec![
@@ -4874,6 +4893,19 @@ impl WorldV2 {
     #[inline]
     pub fn pitch_book_mut(&mut self) -> &mut super::ship_pitch::PitchBook {
         &mut self.contracts.pitch_book
+    }
+
+    // --- [p4b-regional-yards] ---
+    #[inline]
+    pub fn regional_shipyards(&self) -> &super::regional_shipyards::RegionalShipyardsBook {
+        &self.contracts.regional_shipyards
+    }
+
+    #[inline]
+    pub fn regional_shipyards_mut(
+        &mut self,
+    ) -> &mut super::regional_shipyards::RegionalShipyardsBook {
+        &mut self.contracts.regional_shipyards
     }
 }
 
@@ -5358,6 +5390,11 @@ mod schema_tests {
             SeatCommand::RedeemBlindBoxSampleForRd {
                 sample_id: "relic_1".into(),
                 target_frontier: "ClosedLoopBiosphere".into(),
+            },
+            // --- [p4b-regional-yards] ---
+            SeatCommand::SetGovernorShipyardShutdown {
+                planet_id: "pl_1".into(),
+                shutdown: true,
             },
             // --- [p4c-rebellion-parliament] ---
             SeatCommand::RespondPeacePetition {

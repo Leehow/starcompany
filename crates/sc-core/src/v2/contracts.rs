@@ -227,10 +227,18 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
 /// Publish a customized military/civilian RFQ tender with a real executable NPC anchor quote
 /// and a 72-hour (3-day) corporate Right-of-First-Refusal matching window.
 pub(super) fn producer(p: &ProcurementContract) -> &str {
+    // --- [p4b-regional-yards] ---
+    if p.seller_id.starts_with("regional_yard:") {
+        return &p.buyer_polity;
+    }
     p.seller_id.strip_prefix("partner_yard:").unwrap_or(&p.buyer_polity)
 }
 
 pub(super) fn eligible_yard(w: &WorldV2, t: &RfqTender) -> bool {
+    // --- [p4b-regional-yards] ---
+    if let Some(yard_id) = t.npc_anchor.npc_id.strip_prefix("regional_yard:") {
+        return super::regional_shipyards::is_regional_yard_eligible_for_rfq(w, yard_id, t);
+    }
     if t.buyer_polity != w.player_polity_id { return true; }
     t.npc_anchor.npc_id.strip_prefix("partner_yard:").is_some_and(|id|
         super::vic3_economy::open_market_partners(w, &t.buyer_polity).iter().any(|p|p == id))
@@ -273,7 +281,36 @@ pub fn publish_rfq(
             npc_anchor = bid;
         }
     }
+    // --- [p4b-regional-yards] Competing domestic RegionalShipyards bid on open RFQs ---
+    let reg_shared_entry_opt = if let Some((reg_bid, shared_eid)) =
+        super::regional_shipyards::best_domestic_regional_rfq_quote(
+            world,
+            polity_id,
+            &spec,
+            world.clock.day,
+        ) {
+        if !npc_anchor.npc_id.starts_with("partner_yard:")
+            || reg_bid.unit_price <= npc_anchor.unit_price
+        {
+            npc_anchor = reg_bid;
+            shared_eid
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let contract_id = world.ids.alloc("rfq");
+    if let Some(eid) = reg_shared_entry_opt {
+        world
+            .contracts
+            .regional_shipyards
+            .tech_sharing_by_polity
+            .entry(polity_id.to_string())
+            .or_default()
+            .tender_shared_entry_by_id
+            .insert(contract_id.clone(), eid);
+    }
     let now_day = world.clock.day;
     let now_month = world.clock.month_index();
 
@@ -517,10 +554,18 @@ pub fn award_rfq(
         world.contracts.consecutive_failed_tenders += 1;
     }
 
+    // --- [p4b-regional-yards] Settle 2A 4.0% statutory royalty & record competitive award telemetry ---
+    super::regional_shipyards::on_rfq_awarded_hook(world, polity_id, contract_id, to_corp)?;
 
     Ok(format!(
         "招标 {contract_id} 已授标给 {}：已全额支付 {}（{} 艘，签约锁定税率 {} bp）",
-        if to_corp { "玩家垄断公司" } else { "NPC通用船厂" },
+        if to_corp {
+            "玩家垄断公司"
+        } else if seller_id.starts_with("regional_yard:") {
+            "国内地方舰船公司"
+        } else {
+            "NPC通用船厂"
+        },
         fmt_milli(total_price),
         tender.spec.quantity,
         tax_bp_at_award
@@ -1233,6 +1278,28 @@ pub fn complete_lot_delivery(
         if let Some(c) = w.corps.get_mut(&pc.seller_id) {
             c.total_deliveries += 1;
         }
+        // --- [p4b-regional-yards] ---
+        let buyer_pid = pc.buyer_polity.clone();
+        let hc = pc.hull_class;
+        let seller_cid = pc.seller_id.clone();
+        let bp_opt = pc.blueprint_id.clone();
+        let lot_price = pc
+            .lots
+            .iter()
+            .find(|l| l.lot_id == lot_id)
+            .map(|l| l.unit_price)
+            .unwrap_or_default();
+        super::regional_shipyards::record_imperial_corp_delivery(w, &buyer_pid, hc);
+        if let Some(bp_id) = bp_opt {
+            let _ = super::regional_shipyards::settle_statutory_shared_tech_royalty(
+                w,
+                &buyer_pid,
+                AccountId::Corp(seller_cid),
+                &bp_id,
+                lot_price,
+                &format!("lot:{lot_id}"),
+            )?;
+        }
     }
     Ok(Milli::ZERO)
 }
@@ -1281,7 +1348,7 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                 let origin = producer(&pc);
                 let work = world.ledger.industry.get(origin)
                     .and_then(|book| book.lots.get(&lot.lot_id));
-                let offer = if work.is_none() {
+                let offer = if work.is_none() && !pc.seller_id.starts_with("regional_yard:") {
                     super::buyers::stock_offer(world, origin, &tender.npc_anchor.specs, budget)
                 } else { None };
                 let prepaid = if physical && offer.is_none() {
@@ -1326,9 +1393,21 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                     world.ledger.offers.remove(&ship_id);
                     world.assets.ships.get_mut(&ship_id).unwrap().location = LocationId::System(cap_sys.clone());
                 }
-                super::public_finance::settle_yard(
-                    world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
-                )?;
+                // --- [p4b-regional-yards] ---
+                if pc.seller_id.starts_with("regional_yard:") {
+                    super::regional_shipyards::settle_regional_yard_contract_lot_delivery(
+                        world,
+                        &pc,
+                        &lot.lot_id,
+                        &tender.npc_anchor.specs,
+                        lot.unit_price,
+                        prepaid,
+                    )?;
+                } else {
+                    super::public_finance::settle_yard(
+                        world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
+                    )?;
+                }
                 if prepaid.is_some() {
                     let book=world.ledger.industry.get_mut(origin).unwrap();
                     book.lots.remove(&lot.lot_id);
