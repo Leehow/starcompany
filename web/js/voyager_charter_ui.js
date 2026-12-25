@@ -285,25 +285,6 @@ export function renderLordVoyagerChartersHtml(view) {
           <span class="v2-fold-chevron"></span>
         </summary>
         <div class="v2-fold-body">
-          ${activeVoyagers.length > 0 ? `
-            <div class="v2-col" style="gap:8px;margin-bottom:10px">
-              ${activeVoyagers.map((ch) => `
-                <div class="v2-bay-card" data-morph-key="corp-voyager-vip-${escapeHtml(ch.house_id)}">
-                  <div class="v2-between" style="flex-wrap:wrap;gap:6px">
-                    <div>
-                      <strong style="color:#fde68a">👑 ${escapeHtml(ch.house_name)}</strong>
-                      <span class="v2-pill ${STAGE_PILL_CLS[ch.stage_kind] || ''}" style="margin-left:6px">${escapeHtml(ch.stage_label)}</span>
-                    </div>
-                    <span class="v2-mono" style="font-size:11.5px">
-                      ${ch.flagship_name ? `旗舰 <b>${escapeHtml(ch.flagship_name)}</b> · ` : ''}累计资本开支 <b class="v2-good">${fmt(ch.cumulative_capex_spent, 1)} Cr</b>
-                    </span>
-                  </div>
-                  ${renderVoyagerRdAndUpgradeStripHtml(ch, 'corp', licensedIdsSet)}
-                  <div class="v2-muted" style="font-size:11px;margin-top:4px">${escapeHtml(ch.last_status_note)}</div>
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
           <div class="v2-grid-2">
             ${nomads.map((g) => `
               <div class="v2-bay-card" data-morph-key="lord-nomad-${escapeHtml(g.guild_id)}">
