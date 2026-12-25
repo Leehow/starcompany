@@ -66,9 +66,20 @@ const RES_NAME_ZH = {
 const FIRM_KIND_META = {
   star_commercial_promenade: { icon: '🛍', badge: '靠港访客免税创收 · 缴舱位租金', color: '#fbbf24' },
   shipboard_arms_factory: { icon: '⚒', badge: '深空自造维修备件与弹药 · 远洋修船', color: '#38bdf8' },
+  shipboard_component_workshop: { icon: '🔬', badge: '消耗精密工业仓原料 · 随舰自造认证功能部件抵扣进坞改装工料', color: '#c084fc' },
   heavy_ore_solar_refinery: { icon: '☀', badge: '日冕采能与原矿熔炼 · 续航补工质', color: '#f97316' },
   civilian_habitat_city: { icon: '🏙', badge: '蜂窝承重市政社区 · 百万平民安居', color: '#34d399' },
 };
+
+const WORKSHOP_COMPONENT_LABELS = {
+  auto: '智能轮换紧缺部件',
+  propulsion_kit: '磁火炬推进与反应堆组件',
+  fire_control_module: '光子火控与战情超算模块',
+  turret_assembly: '重炮脊轴与近防炮塔总成',
+  specialty_hold_rig: '特种巨舱与生态维生桁架',
+};
+
+const WORKSHOP_INDUSTRIAL_INPUTS = ['alloys', 'superconductors', 'composites', 'rare_gas'];
 
 const RESUPPLY_POLICIES = [
   { id: 'standard', label: '标准远航补给 (30日满仓)' },
@@ -314,9 +325,11 @@ function renderSpaceCityInspectorCoreHtml(view, role) {
                       ? `<div>访客流水 <b class="v2-good">${fmt(fm.last_monthly_revenue, 1)} Cr</b></div><div class="v2-muted">缴租税 ${fmt(fm.last_monthly_rent_and_tax_paid, 1)} Cr</div>`
                       : fm.kind === 'shipboard_arms_factory'
                         ? `<div>备件 <b class="v2-cyan">${fmt(fm.last_monthly_spares_output, 1)}t</b></div><div class="v2-muted">弹药 ${fmt(fm.last_monthly_ordnance_output, 1)}t</div>`
-                        : fm.kind === 'heavy_ore_solar_refinery'
-                          ? `<div>精炼工质 <b class="v2-cyan">${fmt(fm.last_monthly_propellant_output, 1)}t</b></div>`
-                          : `<div>发薪 <b>${fmt(fm.last_monthly_wages_paid, 1)} Cr</b></div>`}
+                        : fm.kind === 'shipboard_component_workshop'
+                          ? `<div>成件 <b style="color:#c084fc">${Math.round(num(fm.last_monthly_spares_output, 0))} 件</b></div><div class="v2-muted">发薪 ${fmt(fm.last_monthly_wages_paid, 1)} Cr</div>`
+                          : fm.kind === 'heavy_ore_solar_refinery'
+                            ? `<div>精炼工质 <b class="v2-cyan">${fmt(fm.last_monthly_propellant_output, 1)}t</b></div>`
+                            : `<div>发薪 <b>${fmt(fm.last_monthly_wages_paid, 1)} Cr</b></div>`}
                   </div>
                 </div>
               `;
@@ -324,6 +337,8 @@ function renderSpaceCityInspectorCoreHtml(view, role) {
           </div>
         `}
       </div>
+
+      ${renderOnboardComponentWorkshopSectionHtml(view, ship, sc, canConfigure, role)}
 
       <form class="v2-row" data-form-space-city="${escapeHtml(ship.id)}" style="gap:10px;flex-wrap:wrap;align-items:flex-end;padding-top:6px;border-top:1px solid rgba(148,163,184,0.2)">
         <div class="v2-field" style="flex:1;min-width:185px">
@@ -350,6 +365,112 @@ function renderSpaceCityInspectorCoreHtml(view, role) {
   `;
 }
 
+function renderOnboardComponentWorkshopSectionHtml(view, ship, sc, canConfigure, role) {
+  const fittedCells = num(sc.component_workshop_cells, 0);
+  const intactCells = num(sc.intact_workshop_cells, 0);
+  const stockEntries = Object.entries(sc.shipboard_component_stock || {}).filter(([, c]) => num(c, 0) > 0);
+  const indHold = sc.industrial_hold || {};
+  const hasAnyWorkshopData =
+    fittedCells > 0 ||
+    stockEntries.length > 0 ||
+    num(sc.cumulative_components_fabricated, 0) > 0 ||
+    num(sc.cumulative_refit_bom_saved, 0) > 0;
+
+  if (!hasAnyWorkshopData) {
+    return '';
+  }
+
+  const progPct = barPct(sc.workshop_progress_milli, 1000);
+  const dailyRate = (num(sc.workshop_daily_fab_milli, 0) / 1000).toFixed(2);
+  const indCap = Math.max(1, num(sc.industrial_hold_cap_per_res_milli, 1));
+  const curTarget = String(sc.workshop_target_component || 'auto');
+  const certComps = role === 'corp' && Array.isArray(view?.corp?.components)
+    ? view.corp.components.filter((c) => c && (c.stage === 'certified' || c.is_baseline_gen0))
+    : [];
+
+  return `
+    <div data-morph-key="sc-workshop-panel-${escapeHtml(ship.id)}" style="padding:9px 11px;border-radius:8px;background:rgba(88,28,135,0.2);border:1px solid rgba(192,132,252,0.36);margin-bottom:10px">
+      <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:7px">
+        <div>
+          <strong style="font-size:12.5px;color:#e9d5ff">🔬 随舰精密部件生产车间 (仅限 12格大型/16格泰坦 · 大跨度通高巨舱)</strong>
+          <div class="v2-muted" style="font-size:11px;margin-top:2px">
+            深空消耗精密工业原料仓自造认证二级功能部件；返港进坞改装或大修时优先抵扣部件工料费，仅付船坞泊位人工费（严守 3A 物理边界：绝不在太空扩建船壳格数）。
+          </div>
+        </div>
+        <div class="v2-row v2-mono" style="gap:6px;flex-wrap:wrap;font-size:11px">
+          <span class="v2-pill ${intactCells > 0 && sc.workshop_enabled ? 'v2-pill-good' : 'v2-pill-warn'}">
+            完好车间 ${intactCells}/${fittedCells} 格 · ${sc.workshop_enabled ? '运转中' : '已封存'}
+          </span>
+          <span class="v2-pill v2-pill-cyan">日产能 ${dailyRate} 件/日</span>
+          <span class="v2-pill">累计成件 ${num(sc.cumulative_components_fabricated, 0)} 件</span>
+          <span class="v2-pill v2-pill-good">累计进坞抵扣省下 ${fmt(sc.cumulative_refit_bom_saved, 1)} Cr</span>
+        </div>
+      </div>
+
+      <div style="margin-bottom:8px">
+        <div class="v2-between v2-mono" style="font-size:11px;margin-bottom:3px">
+          <span>当前排产目标：<b style="color:#e9d5ff">${escapeHtml(sc.workshop_target_component_zh || WORKSHOP_COMPONENT_LABELS[curTarget] || curTarget)}</b></span>
+          <span>单件精密加工进度 <b>${progPct}%</b> (${Math.round(num(sc.workshop_progress_milli, 0))}/1000)</span>
+        </div>
+        <div class="v2-bar" style="height:6px">
+          <div class="v2-bar-fill" style="width:${progPct}%;background:#c084fc"></div>
+        </div>
+      </div>
+
+      <div class="v2-grid-2" style="gap:8px;margin-bottom:8px">
+        <div style="padding:7px 9px;border-radius:6px;background:rgba(15,23,42,0.52)">
+          <div style="font-size:11.5px;font-weight:600;color:#d8b4fe;margin-bottom:4px">🧪 随舰精密工业原料专仓 (IndustrialHold)</div>
+          <div class="v2-row v2-mono" style="gap:6px;flex-wrap:wrap;font-size:11px">
+            ${WORKSHOP_INDUSTRIAL_INPUTS.map((rk) => {
+              const q = num(indHold[rk], 0);
+              return `<span class="v2-pill">${escapeHtml(RES_NAME_ZH[rk] || rk)} <b>${fmt(q, 1)}</b>/${fmt(indCap, 0)}t</span>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div style="padding:7px 9px;border-radius:6px;background:rgba(15,23,42,0.52)">
+          <div style="font-size:11.5px;font-weight:600;color:#86efac;margin-bottom:4px">🔩 随舰已制成认证部件库 (进坞自动抵扣 BOM)</div>
+          ${stockEntries.length === 0 ? `
+            <div class="v2-muted" style="font-size:11px">当前库存为空，航行期间车间将按排产目标持续制造入库。</div>
+          ` : `
+            <div class="v2-row v2-mono" style="gap:6px;flex-wrap:wrap;font-size:11px">
+              ${stockEntries.map(([ck, cnt]) => `
+                <span class="v2-pill v2-pill-good">${escapeHtml(WORKSHOP_COMPONENT_LABELS[ck] || ck)} ×<b>${num(cnt, 0)}</b></span>
+              `).join('')}
+            </div>
+          `}
+        </div>
+      </div>
+
+      ${fittedCells > 0 ? `
+        <form class="v2-row" data-form-shipboard-workshop="${escapeHtml(ship.id)}" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
+          <div class="v2-field" style="flex:2;min-width:210px">
+            <label>随舰车间目标功能部件</label>
+            <select class="v2-select" name="target_component_kind" ${canConfigure ? '' : 'disabled'}>
+              ${Object.entries(WORKSHOP_COMPONENT_LABELS).map(([k, lbl]) => `
+                <option value="${escapeHtml(k)}" ${curTarget === k ? 'selected' : ''}>${escapeHtml(lbl)}</option>
+              `).join('')}
+              ${certComps.map((c) => `
+                <option value="${escapeHtml(c.id)}" ${curTarget === c.id ? 'selected' : ''}>[定型型号] ${escapeHtml(c.name || c.id)} (${escapeHtml(c.id)})</option>
+              `).join('')}
+            </select>
+          </div>
+          <div class="v2-field" style="width:140px">
+            <label>车间运行开关</label>
+            <select class="v2-select" name="workshop_enabled" ${canConfigure ? '' : 'disabled'}>
+              <option value="true" ${sc.workshop_enabled ? 'selected' : ''}>投入深空制造</option>
+              <option value="false" ${!sc.workshop_enabled ? 'selected' : ''}>暂停封存保料</option>
+            </select>
+          </div>
+          <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" ${canConfigure ? '' : 'disabled'}>
+            ${canConfigure ? '🔬 下达随舰排产令' : '只读检视'}
+          </button>
+        </form>
+      ` : ''}
+    </div>
+  `;
+}
+
 export function renderLordSpaceCityInspectorHtml(view) {
   return renderSpaceCityInspectorCoreHtml(view, 'lord');
 }
@@ -372,7 +493,21 @@ export function handleSpaceCityUiClick(btn, _stageEl, _sendCmd, onLocalRerender)
 }
 
 export function handleSpaceCityUiSubmit(form, sendCmd) {
-  if (!form || !form.dataset.formSpaceCity) return false;
+  if (!form) return false;
+  if (form.dataset.formShipboardWorkshop) {
+    const fd = new FormData(form);
+    const shipId = form.dataset.formShipboardWorkshop;
+    const targetKind = String(fd.get('target_component_kind') || 'auto');
+    const enabled = String(fd.get('workshop_enabled') || 'true') === 'true';
+    sendCmd?.({
+      type: 'configure_shipboard_workshop',
+      ship_id: shipId,
+      target_component_kind: targetKind,
+      enabled,
+    });
+    return true;
+  }
+  if (!form.dataset.formSpaceCity) return false;
   const fd = new FormData(form);
   const shipId = form.dataset.formSpaceCity;
   const policy = String(fd.get('resupply_policy') || 'standard');

@@ -556,6 +556,10 @@ impl VendorLicenseMode {
 pub struct PublishedPatentListing {
     pub id: String,
     pub owner_corp_id: String,
+    #[serde(default)]
+    pub owner_house_id: Option<String>,
+    #[serde(default)]
+    pub owner_display_name: Option<String>,
     pub source_id: String,
     pub title: String,
     pub frontier: TechFrontier,
@@ -1068,7 +1072,14 @@ pub fn recompute_galactic_frontier_and_public_pool(world: &mut WorldV2) -> Vec<S
                 .map(|f| f.own_gen)
                 .max()
                 .unwrap_or(1);
-            let gal_gen = max_vendor.max(max_corp).max(1);
+            let max_listing = book
+                .listings
+                .values()
+                .filter(|l| l.frontier == frontier)
+                .map(|l| l.tech_gen)
+                .max()
+                .unwrap_or(1);
+            let gal_gen = max_vendor.max(max_corp).max(max_listing).max(1);
             let pub_gen = gal_gen.saturating_sub(2).max(1);
             book.galactic_frontier_gen.insert(frontier, gal_gen);
             let prev_pub = book.public_pool_gen.insert(frontier, pub_gen).unwrap_or(1);
@@ -1454,16 +1465,23 @@ pub fn publish_patent_listing(
 
     // Replace any older active listing by the same corp on the same source/frontier
     for old in world.contracts.patent_ecosystem.listings.values_mut() {
-        if old.owner_corp_id == corp_id && old.frontier == frontier && old.active {
+        if old.owner_house_id.is_none()
+            && old.owner_corp_id == corp_id
+            && old.frontier == frontier
+            && old.active
+        {
             old.active = false;
         }
     }
 
     let listing_id = world.contracts.patent_ecosystem.alloc_id("plst");
     let now_day = world.clock.day;
+    let corp_disp = world.corps.get(corp_id).map(|c| c.name.clone());
     let mut listing = PublishedPatentListing {
         id: listing_id.clone(),
         owner_corp_id: corp_id.to_string(),
+        owner_house_id: None,
+        owner_display_name: corp_disp,
         source_id: frontier_or_patent_id.trim().to_string(),
         title: title.clone(),
         frontier,
@@ -1582,6 +1600,101 @@ pub fn publish_patent_listing(
     ))
 }
 
+/// --- [p4a-workshop-voyager] Publish a high-gen Chartered Voyager House's bespoke deep-space patent onto `PatentExchange` ---
+pub fn publish_voyager_house_patent_listing(
+    world: &mut WorldV2,
+    house_id: &str,
+    house_name: &str,
+    variant_code: &str,
+    title: String,
+    frontier: TechFrontier,
+    tech_gen: u8,
+) -> Option<String> {
+    ensure_patent_ecosystem_initialized(world);
+    let clamped_gen = tech_gen.clamp(2, MAX_TECH_GEN);
+    let pub_gen = world
+        .contracts
+        .patent_ecosystem
+        .public_pool_gen
+        .get(&frontier)
+        .copied()
+        .unwrap_or(1);
+    if clamped_gen <= pub_gen {
+        return None;
+    }
+
+    // Deactivate older active listing by the same Voyager House on the same frontier
+    for old in world.contracts.patent_ecosystem.listings.values_mut() {
+        if old.owner_house_id.as_deref() == Some(house_id) && old.frontier == frontier && old.active
+        {
+            old.active = false;
+        }
+    }
+
+    let listing_id = world.contracts.patent_ecosystem.alloc_id("plst");
+    let upfront_fee = Milli::from_int((clamped_gen as i64) * 140);
+    let per_hull_royalty = Milli::from_int((clamped_gen as i64) * 38);
+    let listing = PublishedPatentListing {
+        id: listing_id.clone(),
+        owner_corp_id: String::new(),
+        owner_house_id: Some(house_id.to_string()),
+        owner_display_name: Some(format!("特许远洋世家「{house_name}」")),
+        source_id: variant_code.to_string(),
+        title,
+        frontier,
+        tech_gen: clamped_gen,
+        mode: PatentListingMode::PerHull,
+        upfront_fee,
+        per_hull_royalty,
+        active: true,
+        in_public_pool: false,
+        bought_out_by: None,
+        regional_polity_id: None,
+        licensed_entities: BTreeSet::new(),
+        hulls_royalty_collected: 0,
+        last_month_royalties: Milli::ZERO,
+        total_upfront_earned: Milli::ZERO,
+        total_royalties_earned: Milli::ZERO,
+        created_day: world.clock.day,
+    };
+    world
+        .contracts
+        .patent_ecosystem
+        .listings
+        .insert(listing_id.clone(), listing);
+    let cur_gal = world
+        .contracts
+        .patent_ecosystem
+        .galactic_frontier_gen
+        .get(&frontier)
+        .copied()
+        .unwrap_or(1);
+    if clamped_gen > cur_gal {
+        world
+            .contracts
+            .patent_ecosystem
+            .galactic_frontier_gen
+            .insert(frontier, clamped_gen);
+    }
+    Some(listing_id)
+}
+
+/// Deactivate all active `PatentExchange` listings owned by `house_id` upon bankruptcy dissolution
+/// so closed `AccountId::NobleHouse(house_id)` accounts stay strictly closed (SFC I4).
+pub fn deactivate_voyager_house_patents(world: &mut WorldV2, house_id: &str) {
+    for l in world.contracts.patent_ecosystem.listings.values_mut() {
+        if l.owner_house_id.as_deref() == Some(house_id) {
+            l.active = false;
+        }
+    }
+    let prefix = format!("voyager:{house_id}:");
+    for lic in &mut world.contracts.patent_ecosystem.corp_vendor_licenses {
+        if lic.vendor_id.starts_with(&prefix) || lic.vendor_id == format!("voyager:{house_id}") {
+            lic.per_hull_royalty = Milli::ZERO;
+        }
+    }
+}
+
 pub fn license_vendor_patent(
     world: &mut WorldV2,
     corp_id: &str,
@@ -1589,12 +1702,144 @@ pub fn license_vendor_patent(
     license_mode: String,
 ) -> Result<String, CoreError> {
     ensure_patent_ecosystem_initialized(world);
-    let vid = normalize_vendor_id(&vendor_id);
     let mode = VendorLicenseMode::parse(&license_mode).ok_or_else(|| {
         CoreError::InvalidAction(format!(
             "无效部件商专利引进模式 `{license_mode}`（可选：single_hull, per_hull, exclusive）"
         ))
     })?;
+
+    // --- [p4a-workshop-voyager] Support licensing bespoke deep-space Voyager House patents on `PatentExchange` (`Corp -> NobleHouse`) ---
+    let trimmed_target = vendor_id.trim();
+    let voyager_listing_opt = if let Some(hid) = trimmed_target.strip_prefix("voyager:") {
+        let clean_hid = hid.split(':').next().unwrap_or(hid).trim();
+        world
+            .contracts
+            .patent_ecosystem
+            .listings
+            .values()
+            .filter(|l| l.active && !l.in_public_pool && l.owner_house_id.as_deref() == Some(clean_hid))
+            .max_by_key(|l| l.tech_gen)
+            .cloned()
+    } else {
+        world
+            .contracts
+            .patent_ecosystem
+            .listings
+            .get(trimmed_target)
+            .filter(|l| l.active && !l.in_public_pool && l.owner_house_id.is_some())
+            .cloned()
+    };
+
+    if let Some(v_listing) = voyager_listing_opt {
+        let house_id = v_listing.owner_house_id.clone().unwrap();
+        let house_alive = world
+            .governance
+            .voyager_book
+            .charters
+            .get(&house_id)
+            .is_some_and(|r| !matches!(r.state, crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }));
+        if !house_alive {
+            return Err(CoreError::InvalidAction(
+                "该特许远洋行商世家皇状已注销清算，对应专利不再接受新签约".into(),
+            ));
+        }
+        if !world.corps.contains_key(corp_id) {
+            return Err(CoreError::InvalidAction(format!("找不到企业: {corp_id}")));
+        }
+        let (upfront_fee, per_hull_royalty) = match mode {
+            VendorLicenseMode::SingleHull => (
+                v_listing.upfront_fee.mul_bp(7_000).max(Milli::from_int(60)),
+                Milli::ZERO,
+            ),
+            VendorLicenseMode::PerHull => (v_listing.upfront_fee, v_listing.per_hull_royalty),
+            VendorLicenseMode::Exclusive => (
+                Milli(v_listing.upfront_fee.raw().saturating_mul(3)),
+                Milli::ZERO,
+            ),
+        };
+        let corp_acc = AccountId::Corp(corp_id.to_string());
+        let house_acc = AccountId::NobleHouse(house_id.clone());
+        if upfront_fee.raw() > 0 {
+            let have = world.ledger.balance(&corp_acc);
+            if have < upfront_fee {
+                return Err(CoreError::InvalidAction(format!(
+                    "公司现金不足：引进远洋世家专利「{}」需首付 {}，当前现金 {}",
+                    v_listing.title,
+                    fmt_milli(upfront_fee),
+                    fmt_milli(have)
+                )));
+            }
+            world.ledger.transfer(
+                corp_acc,
+                house_acc,
+                upfront_fee,
+                format!("license_voyager_patent:{}:{house_id}", v_listing.id),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.monthly_rd_acc += upfront_fee;
+            }
+        }
+        if let Some(l_mut) = world
+            .contracts
+            .patent_ecosystem
+            .listings
+            .get_mut(&v_listing.id)
+        {
+            l_mut.licensed_entities.insert(format!("corp:{corp_id}"));
+            l_mut.total_upfront_earned += upfront_fee;
+            if mode == VendorLicenseMode::Exclusive {
+                l_mut.bought_out_by = world.corps.get(corp_id).map(|c| c.name.clone());
+                l_mut.active = false;
+            }
+        }
+        let v_key = format!("voyager:{house_id}:{}", v_listing.id);
+        for old in &mut world.contracts.patent_ecosystem.corp_vendor_licenses {
+            if old.corp_id == corp_id && old.vendor_id == v_key {
+                old.active = false;
+            }
+        }
+        let lic_id = world.contracts.patent_ecosystem.alloc_id("vlic");
+        let remaining_hulls = match mode {
+            VendorLicenseMode::SingleHull => Some(1),
+            VendorLicenseMode::PerHull | VendorLicenseMode::Exclusive => None,
+        };
+        let disp_name = v_listing
+            .owner_display_name
+            .clone()
+            .unwrap_or_else(|| format!("远洋世家({house_id})"));
+        world
+            .contracts
+            .patent_ecosystem
+            .corp_vendor_licenses
+            .push(CorpVendorLicense {
+                id: lic_id.clone(),
+                corp_id: corp_id.to_string(),
+                vendor_id: v_key,
+                vendor_name: disp_name.clone(),
+                frontiers: vec![v_listing.frontier],
+                licensed_gen: v_listing.tech_gen,
+                mode,
+                upfront_paid: upfront_fee,
+                per_hull_royalty,
+                remaining_hulls,
+                total_royalties_paid: Milli::ZERO,
+                active: true,
+                acquired_day: world.clock.day,
+            });
+        sync_corp_frontier_unlocks(world, corp_id);
+        return Ok(format!(
+            "成功向{}签约引进深空实测专利「{}」(Gen.{} · `{lic_id}` [{}]) · 实付首付版税 {}，单船版税 {}",
+            disp_name,
+            v_listing.title,
+            v_listing.tech_gen,
+            mode.label_zh(),
+            fmt_milli(upfront_fee),
+            fmt_milli(per_hull_royalty),
+        ));
+    }
+
+    let vid = normalize_vendor_id(&vendor_id);
 
     let host_polity = world
         .corps
@@ -2151,20 +2396,61 @@ fn settle_corp_vendor_license_hull_royalties(world: &mut WorldV2) -> Result<(), 
                     }
                 } else if mode == VendorLicenseMode::PerHull && royalty.raw() > 0 {
                     let corp_acc = AccountId::Corp(cid.clone());
-                    let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
-                    let pay = world.ledger.balance(&corp_acc).min(royalty);
-                    if pay.raw() > 0 {
-                        world.ledger.transfer(
-                            corp_acc,
-                            vacc,
-                            pay,
-                            format!("corp_per_hull_vendor_royalty:{vid}"),
-                            None,
-                        )?;
-                        world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
-                            .total_royalties_paid += pay;
-                        if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
-                            v.monthly_revenue_acc += pay;
+                    if let Some(rest) = vid.strip_prefix("voyager:") {
+                        let mut sp = rest.split(':');
+                        let hid = sp.next().unwrap_or("");
+                        let lid = sp.next().unwrap_or("");
+                        let house_alive = !hid.is_empty()
+                            && world
+                                .governance
+                                .voyager_book
+                                .charters
+                                .get(hid)
+                                .is_some_and(|r| {
+                                    !matches!(
+                                        r.state,
+                                        crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+                                    )
+                                });
+                        if house_alive {
+                            let pay = world.ledger.balance(&corp_acc).min(royalty);
+                            if pay.raw() > 0 {
+                                world.ledger.transfer(
+                                    corp_acc,
+                                    AccountId::NobleHouse(hid.to_string()),
+                                    pay,
+                                    format!("corp_per_hull_voyager_patent_royalty:{hid}:{lid}"),
+                                    None,
+                                )?;
+                                world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
+                                    .total_royalties_paid += pay;
+                                if let Some(l_mut) =
+                                    world.contracts.patent_ecosystem.listings.get_mut(lid)
+                                {
+                                    l_mut.hulls_royalty_collected += 1;
+                                    l_mut.last_month_royalties += pay;
+                                    l_mut.total_royalties_earned += pay;
+                                }
+                            }
+                        }
+                    } else {
+                        let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
+                        let pay = world.ledger.balance(&corp_acc).min(royalty);
+                        if pay.raw() > 0 {
+                            world.ledger.transfer(
+                                corp_acc,
+                                vacc,
+                                pay,
+                                format!("corp_per_hull_vendor_royalty:{vid}"),
+                                None,
+                            )?;
+                            world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
+                                .total_royalties_paid += pay;
+                            if let Some(v) =
+                                world.contracts.patent_ecosystem.vendors.get_mut(&vid)
+                            {
+                                v.monthly_revenue_acc += pay;
+                            }
                         }
                     }
                 }
@@ -2541,14 +2827,52 @@ fn settle_listing_royalty_on_hull_part(
         return Ok(());
     };
 
-    let (owner_corp_id, royalty) = {
+    let (owner_corp_id, owner_house_opt, royalty) = {
         let l = &world.contracts.patent_ecosystem.listings[&lid];
-        (l.owner_corp_id.clone(), l.per_hull_royalty)
+        (
+            l.owner_corp_id.clone(),
+            l.owner_house_id.clone(),
+            l.per_hull_royalty,
+        )
     };
 
     let v_bal = world.ledger.balance(vendor_acc);
     let pay = royalty.min((v_bal - Milli::from_int(120)).max(Milli::ZERO));
     if pay.raw() <= 0 {
+        return Ok(());
+    }
+
+    if let Some(hid) = owner_house_opt {
+        let house_alive = world
+            .governance
+            .voyager_book
+            .charters
+            .get(&hid)
+            .is_some_and(|r| {
+                !matches!(
+                    r.state,
+                    crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+                )
+            });
+        if !house_alive {
+            return Ok(());
+        }
+        world.ledger.transfer(
+            vendor_acc.clone(),
+            AccountId::NobleHouse(hid),
+            pay,
+            format!("voyager_patent_per_hull_royalty:{lid}:{vendor_id}"),
+            None,
+        )?;
+        if let Some(l) = world.contracts.patent_ecosystem.listings.get_mut(&lid) {
+            l.licensed_entities.insert(format!("vendor:{vendor_id}"));
+            l.hulls_royalty_collected += 1;
+            l.last_month_royalties += pay;
+            l.total_royalties_earned += pay;
+        }
+        if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(vendor_id) {
+            v.monthly_royalty_paid_acc += pay;
+        }
         return Ok(());
     }
 
@@ -2919,6 +3243,10 @@ pub struct ViewComponentVendor {
 pub struct ViewPublishedPatentListing {
     pub id: String,
     pub owner_corp_id: String,
+    #[serde(default)]
+    pub owner_house_id: Option<String>,
+    #[serde(default)]
+    pub owner_display_name: Option<String>,
     pub source_id: String,
     pub title: String,
     pub frontier: String,
@@ -3189,6 +3517,8 @@ pub fn project_patent_ecosystem(world: &WorldV2, _seat: &Seat) -> ViewPatentEcos
         .map(|l| ViewPublishedPatentListing {
             id: l.id.clone(),
             owner_corp_id: l.owner_corp_id.clone(),
+            owner_house_id: l.owner_house_id.clone(),
+            owner_display_name: l.owner_display_name.clone(),
             source_id: l.source_id.clone(),
             title: l.title.clone(),
             frontier: l.frontier.as_str().to_string(),

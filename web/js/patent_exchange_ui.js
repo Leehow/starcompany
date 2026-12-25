@@ -131,8 +131,13 @@ function renderBidirectionalExchangeHtml(pe, corpPatents) {
   const listableFrontiers = frontiers.filter(
     (f) => num(f.corp_own_gen, 1) >= 2 && num(f.corp_own_gen, 1) > num(f.public_pool_gen, 1),
   );
-  const listings = Array.isArray(pe.listings) ? pe.listings : [];
+  const allListings = Array.isArray(pe.listings) ? pe.listings : [];
+  const listings = allListings.filter((l) => !l.owner_house_id);
+  const voyagerListings = allListings.filter((l) => Boolean(l.owner_house_id));
   const vendorLicenses = Array.isArray(pe.corp_vendor_licenses) ? pe.corp_vendor_licenses : [];
+  const activeLicensedVendorIds = new Set(
+    vendorLicenses.filter((vl) => vl && vl.active).map((vl) => String(vl.vendor_id)),
+  );
 
   return `
     <div class="v2-card" data-morph-key="patent-eco-exchange">
@@ -227,6 +232,33 @@ function renderBidirectionalExchangeHtml(pe, corpPatents) {
               `).join('')}
             </div>
           `}
+          ${voyagerListings.length > 0 ? `
+            <div style="margin-top:10px">
+              <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:#e9d5ff">👑 特许远洋行商世家深空实证专利挂牌 (${voyagerListings.length} 项)</div>
+              <div class="v2-col">
+                ${voyagerListings.map((vl) => {
+                  const isLicensed =
+                    activeLicensedVendorIds.has(String(vl.id)) ||
+                    (vl.owner_house_id && activeLicensedVendorIds.has(`voyager:${vl.owner_house_id}`));
+                  return `
+                    <div class="v2-bay-card" data-morph-key="vplst-${escapeHtml(vl.id)}" style="border-color:rgba(192,132,252,0.38)">
+                      <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+                        <strong>${escapeHtml(vl.title)}</strong>
+                        ${isLicensed ? `<span class="v2-pill v2-pill-good">本厂已签约</span>` : vl.active && !vl.in_public_pool ? `
+                          <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-patent-license-vendor="${escapeHtml(vl.id)}" data-license-mode="per_hull">
+                            📜 签约引进 (${fmt(vl.upfront_fee, 0)}+${fmt(vl.per_hull_royalty, 0)}/艘)
+                          </button>
+                        ` : `<span class="v2-pill">${vl.in_public_pool ? '已入公共参照池' : '已停牌'}</span>`}
+                      </div>
+                      <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
+                        出品方：${escapeHtml(vl.owner_display_name || vl.owner_house_id || '-')} · ${escapeHtml(vl.frontier_zh)} Gen.${vl.tech_gen}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          ` : ''}
         </div>
       </div>
     </div>

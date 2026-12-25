@@ -352,6 +352,7 @@ pub enum FitOutKind {
     // --- Compatible with OpenMegaBay ---
     BulkCargoRacks,
     ShipboardArmsFactory,
+    ShipboardComponentWorkshop,
     StarCommercialPromenade,
     AssaultShuttleHangar,
     HeavyOreSolarRefinery,
@@ -370,9 +371,10 @@ pub enum FitOutKind {
 }
 
 impl FitOutKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::BulkCargoRacks,
         Self::ShipboardArmsFactory,
+        Self::ShipboardComponentWorkshop,
         Self::StarCommercialPromenade,
         Self::AssaultShuttleHangar,
         Self::HeavyOreSolarRefinery,
@@ -392,6 +394,7 @@ impl FitOutKind {
         match self {
             Self::BulkCargoRacks => "标准大宗货架/液货罐",
             Self::ShipboardArmsFactory => "随舰武器与备件制造工厂",
+            Self::ShipboardComponentWorkshop => "随舰精密部件生产车间",
             Self::StarCommercialPromenade => "繁华星际商业街/免税市场",
             Self::AssaultShuttleHangar => "突击登陆艇/无人机机库",
             Self::HeavyOreSolarRefinery => "重型矿石精炼/日冕转换厂",
@@ -412,6 +415,7 @@ impl FitOutKind {
         match self {
             Self::BulkCargoRacks
             | Self::ShipboardArmsFactory
+            | Self::ShipboardComponentWorkshop
             | Self::StarCommercialPromenade
             | Self::AssaultShuttleHangar
             | Self::HeavyOreSolarRefinery => &[HullShellKind::OpenMegaBay],
@@ -437,6 +441,19 @@ impl FitOutKind {
         }
     }
 
+    pub fn allowed_chassis_tiers(self) -> &'static [BlockChassisTier] {
+        match self {
+            Self::ShipboardComponentWorkshop => {
+                &[BlockChassisTier::Capital, BlockChassisTier::Titan]
+            }
+            _ => &BlockChassisTier::ALL,
+        }
+    }
+
+    pub fn is_chassis_compatible(self, chassis: BlockChassisTier) -> bool {
+        self.allowed_chassis_tiers().contains(&chassis)
+    }
+
     pub fn is_compatible_with(self, shell: HullShellKind) -> bool {
         self.compatible_shells().contains(&shell)
     }
@@ -456,6 +473,7 @@ impl FitOutKind {
         match self {
             Self::BulkCargoRacks => (20, 76),
             Self::ShipboardArmsFactory => (128, 28),
+            Self::ShipboardComponentWorkshop => (142, 32),
             Self::StarCommercialPromenade => (34, 18),
             Self::AssaultShuttleHangar => (48, 22),
             Self::HeavyOreSolarRefinery => (134, 26),
@@ -469,6 +487,62 @@ impl FitOutKind {
             Self::PointDefenseArray => (28, 6),
             Self::ThermalRadiatorWing => (20, 4),
             Self::MagneticTorchEngine => (54, 58),
+        }
+    }
+
+    /// Base continuous reactor power draw per cell before chassis `mass_scale` (`Milli`).
+    pub fn base_power_draw_unit_milli(self) -> i64 {
+        match self {
+            Self::BulkCargoRacks => 1_000,
+            Self::ShipboardArmsFactory => 24_000,
+            Self::ShipboardComponentWorkshop => 34_000,
+            Self::StarCommercialPromenade => 8_000,
+            Self::AssaultShuttleHangar => 10_000,
+            Self::HeavyOreSolarRefinery => 18_000,
+            Self::CivilianHabitatCity => 6_000,
+            Self::HeavyMarineBarracks => 5_000,
+            Self::FireControlSupercomputer => 22_000,
+            Self::FieldHospitalBioLab => 7_000,
+            Self::FusionReactorCore => 0,
+            Self::ArmoredCommandBridge => 8_000,
+            Self::HeavyTurretOrSpinalMount => 42_000,
+            Self::PointDefenseArray => 16_000,
+            Self::ThermalRadiatorWing => 3_000,
+            Self::MagneticTorchEngine => 20_000,
+        }
+    }
+
+    /// Base waste-heat generation per cell before chassis `mass_scale` (`Milli`).
+    pub fn base_heat_gen_unit_milli(self) -> i64 {
+        match self {
+            Self::BulkCargoRacks => 0,
+            Self::ShipboardArmsFactory => 20_000,
+            Self::ShipboardComponentWorkshop => 28_000,
+            Self::StarCommercialPromenade => 3_000,
+            Self::AssaultShuttleHangar => 4_000,
+            Self::HeavyOreSolarRefinery => 22_000,
+            Self::CivilianHabitatCity => 5_000,
+            Self::HeavyMarineBarracks => 2_000,
+            Self::FireControlSupercomputer => 26_000,
+            Self::FieldHospitalBioLab => 3_000,
+            Self::FusionReactorCore => 28_000,
+            Self::ArmoredCommandBridge => 3_000,
+            Self::HeavyTurretOrSpinalMount => 34_000,
+            Self::PointDefenseArray => 13_000,
+            Self::ThermalRadiatorWing => 0,
+            Self::MagneticTorchEngine => 24_000,
+        }
+    }
+
+    /// Base daily certified Layer-2 ship component fabrication progress per intact cell (`1_000 Milli = 1.000` component).
+    pub fn daily_component_fab_base_milli(self, chassis: BlockChassisTier) -> i64 {
+        if self != Self::ShipboardComponentWorkshop {
+            return 0;
+        }
+        match chassis {
+            BlockChassisTier::Capital => 250,
+            BlockChassisTier::Titan => 750,
+            BlockChassisTier::Small | BlockChassisTier::Medium => 0,
         }
     }
 }
@@ -651,6 +725,7 @@ pub enum StructuralFixKind {
     FreeLayoutSwap,
     ReinforceSteelGirders,
     UpgradeKeelMaterial,
+    ResolveWorkshopConstraint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,6 +740,10 @@ pub struct StructuralFixSuggestion {
     pub add_honeycomb_cell: Option<u8>,
     pub set_reinforce_steel: Option<bool>,
     pub set_keel_material: Option<KeelMaterialTier>,
+    #[serde(default)]
+    pub cell_shell_overrides: BTreeMap<u8, HullShellKind>,
+    #[serde(default)]
+    pub cell_fitout_overrides: BTreeMap<u8, FitOutKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +827,12 @@ pub struct MacroBlockEvaluation {
     pub marine_capacity_persons: i64,
     pub commercial_income_per_port_milli: i64,
     pub underway_ammo_repair_bp: u32,
+    // --- [p4a-workshop-voyager] Capital/Titan Onboard Component Workshop Telemetry ---
+    pub component_workshop_cells: u8,
+    pub workshop_power_draw_milli: i64,
+    pub workshop_heat_gen_milli: i64,
+    pub workshop_industrial_mass_milli: i64,
+    pub daily_component_fab_rating_milli: i64,
     // Constraint 1: StructuralGraph
     pub structural: StructuralGraphEval,
     // Constraint 2: Vacuum Kinematics
@@ -987,6 +1072,24 @@ pub fn apply_structural_fix_suggestion(
     }
     if let Some(mat) = fix.set_keel_material {
         next.keel_material = mat;
+    }
+    for (&cid, &sh) in &fix.cell_shell_overrides {
+        if let Some(b) = next.blocks.iter_mut().find(|b| {
+            b.anchor_cell == cid
+                || b.covered_cells(next.chassis)
+                    .is_ok_and(|cov| cov.contains(&cid))
+        }) {
+            b.shell = sh;
+        }
+    }
+    for (&cid, &fo) in &fix.cell_fitout_overrides {
+        if let Some(b) = next.blocks.iter_mut().find(|b| {
+            b.anchor_cell == cid
+                || b.covered_cells(next.chassis)
+                    .is_ok_and(|cov| cov.contains(&cid))
+        }) {
+            b.fitout = Some(fo);
+        }
     }
     if let (Some(src_c), Some(dst_c)) = (fix.swap_from_cell, fix.swap_to_cell) {
         let src_idx = next
@@ -1365,7 +1468,22 @@ fn resolve_cells_for_layout(
             ));
         }
         if let Some(fo) = blk.fitout {
-            if !fo.is_compatible_with(blk.shell) {
+            if fo == FitOutKind::ShipboardComponentWorkshop
+                && !fo.is_chassis_compatible(layout.chassis)
+            {
+                validation_errors.push(format!(
+                    "格子 #{} 的「随舰精密部件生产车间」受微重力减振与超导洁净跨度限制，仅限大型主力船壳 (Capital · 12格) 与泰坦船壳 (Titan · 16格) 安装，{:?} 底盘无法承载",
+                    blk.anchor_cell, layout.chassis
+                ));
+            } else if fo == FitOutKind::ShipboardComponentWorkshop
+                && blk.shell != HullShellKind::OpenMegaBay
+            {
+                validation_errors.push(format!(
+                    "格子 #{} 的「随舰精密部件生产车间」需无隔柱超大净空与重型天车导轨，仅兼容「大跨度通高巨舱 (OpenMegaBay)」，当前毛坯「{}」结构跨度不兼容",
+                    blk.anchor_cell,
+                    blk.shell.label_zh()
+                ));
+            } else if !fo.is_compatible_with(blk.shell) {
                 validation_errors.push(format!(
                     "格子 #{} 的内部装修「{}」与毛坯舱「{}」结构跨度/承重不兼容",
                     blk.anchor_cell,
@@ -1459,6 +1577,7 @@ pub fn evaluate_macro_block_layout(
     let mut pd_cells: i128 = 0;
     let mut cargo_cells: i128 = 0;
     let mut factory_cells: i128 = 0;
+    let mut comp_workshop_cells: i128 = 0;
     let mut promenade_cells: i128 = 0;
     let mut hangar_cells: i128 = 0;
     let mut refinery_cells: i128 = 0;
@@ -1512,6 +1631,7 @@ pub fn evaluate_macro_block_layout(
                 FitOutKind::PointDefenseArray => pd_cells += 1,
                 FitOutKind::BulkCargoRacks => cargo_cells += 1,
                 FitOutKind::ShipboardArmsFactory => factory_cells += 1,
+                FitOutKind::ShipboardComponentWorkshop => comp_workshop_cells += 1,
                 FitOutKind::StarCommercialPromenade => promenade_cells += 1,
                 FitOutKind::AssaultShuttleHangar => hangar_cells += 1,
                 FitOutKind::HeavyOreSolarRefinery => refinery_cells += 1,
@@ -1619,13 +1739,21 @@ pub fn evaluate_macro_block_layout(
         let is_ind_pair = matches!(
             (cu.fitout, cv.fitout),
             (
-                Some(FitOutKind::ShipboardArmsFactory),
-                Some(FitOutKind::BulkCargoRacks | FitOutKind::HeavyOreSolarRefinery)
+                Some(FitOutKind::ShipboardArmsFactory | FitOutKind::ShipboardComponentWorkshop),
+                Some(
+                    FitOutKind::BulkCargoRacks
+                        | FitOutKind::HeavyOreSolarRefinery
+                        | FitOutKind::ShipboardArmsFactory
+                )
             ) | (
-                Some(FitOutKind::BulkCargoRacks | FitOutKind::HeavyOreSolarRefinery),
-                Some(FitOutKind::ShipboardArmsFactory)
+                Some(
+                    FitOutKind::BulkCargoRacks
+                        | FitOutKind::HeavyOreSolarRefinery
+                        | FitOutKind::ShipboardArmsFactory
+                ),
+                Some(FitOutKind::ShipboardArmsFactory | FitOutKind::ShipboardComponentWorkshop)
             )
-        );
+        ) && cu.fitout != cv.fitout;
         if is_ind_pair {
             industrial_feed_bonus_bp = (industrial_feed_bonus_bp + 1_500).min(4_500);
             adjacency_links.push(ThermalPowerLink {
@@ -1635,7 +1763,7 @@ pub fn evaluate_macro_block_layout(
                 effect_bp: 1_500,
                 cookoff_warning: false,
                 note_zh: format!(
-                    "工业舱 #{u} ↔ #{v} 矿石合金直供流水线 (+15% 航行弹药与损管备件自造率)"
+                    "工业舱 #{u} ↔ #{v} 合金超导直供流水线 (+15% 随舰精密部件与损管备件自造率)"
                 ),
             });
         }
@@ -1656,6 +1784,7 @@ pub fn evaluate_macro_block_layout(
                 Some(
                     FitOutKind::FieldHospitalBioLab
                         | FitOutKind::ShipboardArmsFactory
+                        | FitOutKind::ShipboardComponentWorkshop
                         | FitOutKind::BulkCargoRacks
                         | FitOutKind::ThermalRadiatorWing
                         | FitOutKind::StarCommercialPromenade
@@ -1698,6 +1827,24 @@ pub fn evaluate_macro_block_layout(
         + refinery_cells * (22_000 * mass_scale))
         .clamp(0, i64::MAX as i128) as i64;
 
+    let workshop_power_draw_milli = (comp_workshop_cells * 34_000 * mass_scale)
+        .clamp(0, i64::MAX as i128) as i64;
+    let workshop_heat_gen_milli = (comp_workshop_cells * 28_000 * mass_scale)
+        .clamp(0, i64::MAX as i128) as i64;
+    let workshop_industrial_mass_milli = (comp_workshop_cells * (142 + 32) * mass_scale * 8_000)
+        .clamp(0, i64::MAX as i128) as i64;
+    let daily_component_fab_rating_milli = if FitOutKind::ShipboardComponentWorkshop
+        .is_chassis_compatible(chassis)
+    {
+        let base_fab = comp_workshop_cells
+            * (FitOutKind::ShipboardComponentWorkshop.daily_component_fab_base_milli(chassis)
+                as i128);
+        ((base_fab * (10_000 + industrial_feed_bonus_bp)) / 10_000).clamp(0, i64::MAX as i128)
+            as i64
+    } else {
+        0
+    };
+
     let base_power_draw_milli = ((8_000
         + engine_cells * 20_000
         + bridge_cells * 8_000
@@ -1705,6 +1852,7 @@ pub fn evaluate_macro_block_layout(
         + habitat_cells * 6_000
         + promenade_cells * 8_000
         + factory_cells * 24_000
+        + comp_workshop_cells * 34_000
         + refinery_cells * 18_000
         + hangar_cells * 10_000
         + hospital_cells * 7_000
@@ -1729,6 +1877,7 @@ pub fn evaluate_macro_block_layout(
         + engine_cells * 24_000
         + firecontrol_cells * 26_000
         + factory_cells * 20_000
+        + comp_workshop_cells * 28_000
         + refinery_cells * 22_000
         + habitat_cells * 5_000)
         * mass_scale)
@@ -1892,8 +2041,14 @@ pub fn evaluate_macro_block_layout(
             layout.keel_material,
             raw_thrust_graph_units,
         );
-    let launch_safe = max_edge_util_bp <= 10_000;
-    if !launch_safe {
+    let workshop_constraint_violated = layout.blocks.iter().any(|b| {
+        b.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+            && (!FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(chassis)
+                || b.shell != HullShellKind::OpenMegaBay)
+    });
+    let shear_safe = max_edge_util_bp <= 10_000;
+    let launch_safe = shear_safe && !workshop_constraint_violated;
+    if !shear_safe {
         if let Some((u, v)) = worst_edge {
             validation_errors.push(format!(
                 "主龙骨承力边 (#{u}—#{v}) 剪切应力达 {}.{}% (>100% 红线裂纹)，请采纳三选一破局方案后再定型出航",
@@ -1903,11 +2058,25 @@ pub fn evaluate_macro_block_layout(
         }
     }
 
-    let fix_suggestions = if max_edge_util_bp > 10_000 {
-        build_three_structural_fix_suggestions(layout, &cells, &edges_topo, raw_thrust_graph_units, corp)
-    } else {
-        Vec::new()
-    };
+    let mut fix_suggestions = Vec::new();
+    if workshop_constraint_violated {
+        fix_suggestions.push(build_workshop_constraint_fix_suggestion(
+            layout,
+            &coords,
+            &edges_topo,
+            raw_thrust_graph_units,
+            corp,
+        ));
+    }
+    if max_edge_util_bp > 10_000 {
+        fix_suggestions.extend(build_three_structural_fix_suggestions(
+            layout,
+            &cells,
+            &edges_topo,
+            raw_thrust_graph_units,
+            corp,
+        ));
+    }
 
     let structural = StructuralGraphEval {
         edges: edges_eval,
@@ -1956,16 +2125,18 @@ pub fn evaluate_macro_block_layout(
     let cargo_cap_milli = ((cargo_cells * 165_000
         + promenade_cells * 35_000
         + refinery_cells * 55_000
-        + factory_cells * 30_000)
+        + factory_cells * 30_000
+        + comp_workshop_cells * 25_000)
         * mass_scale)
         .clamp(0, i64::MAX as i128) as i64;
 
     let commercial_income_per_port_milli =
         (promenade_cells * 85_000 * mass_scale).clamp(0, i64::MAX as i128) as i64;
-    let underway_ammo_repair_bp = ((factory_cells * 2_400 + refinery_cells * 900)
-        * (10_000 + industrial_feed_bonus_bp)
-        / 10_000)
-        .clamp(0, 12_000) as u32;
+    let underway_ammo_repair_bp =
+        ((factory_cells * 2_400 + comp_workshop_cells * 1_200 + refinery_cells * 900)
+            * (10_000 + industrial_feed_bonus_bp)
+            / 10_000)
+            .clamp(0, 12_000) as u32;
 
     // Build Material BOM & Estimated Build Cost in Milli Credits
     let (material_bom, labor_hours, estimated_cost) =
@@ -2015,7 +2186,7 @@ pub fn evaluate_macro_block_layout(
         habitat_cells,
         hangar_cells,
         marine_cells,
-        factory_cells,
+        factory_cells + comp_workshop_cells,
         refinery_cells,
         heavy_gun_cells,
         pd_cells,
@@ -2167,6 +2338,7 @@ pub fn evaluate_macro_block_layout(
         ew_resist_bp: (1_200 + bridge_cells as u32 * 600 + firecontrol_cells as u32 * 900).min(4_500),
         damage_control_bp: (honeycomb_shell_cells as u32 * 450
             + factory_cells as u32 * 700
+            + comp_workshop_cells as u32 * 550
             + hospital_cells as u32 * 500)
             .min(4_500),
         fleet_cmd_bp: (bridge_cells as u32 * 450 + firecontrol_cells as u32 * 450).min(2_400),
@@ -2192,6 +2364,11 @@ pub fn evaluate_macro_block_layout(
         marine_capacity_persons: marine_cap_persons,
         commercial_income_per_port_milli,
         underway_ammo_repair_bp,
+        component_workshop_cells: (comp_workshop_cells.clamp(0, 255)) as u8,
+        workshop_power_draw_milli,
+        workshop_heat_gen_milli,
+        workshop_industrial_mass_milli,
+        daily_component_fab_rating_milli,
         structural,
         cruise_speed_milli,
         accel_milli,
@@ -2221,6 +2398,243 @@ pub fn evaluate_macro_block_layout(
 }
 
 // ============================= 6. 3-Option Structural Fix Advisor =============================
+
+/// Deterministic 1-click fix generator for `FitOutKind::ShipboardComponentWorkshop` chassis/shell violations:
+/// - On `Small` (6) / `Medium` (9) hulls: replaces `ShipboardComponentWorkshop` with `BulkCargoRacks` (switching
+///   non-critical shells to `OpenMegaBay`, or restoring essential `SternNozzleBay` / `ArmoredCitadelVault` default fitouts).
+/// - On `Capital` (12) / `Titan` (16) hulls with non-`OpenMegaBay` shell: switches the block's `HullShell` to
+///   `OpenMegaBay` (and relocates onto a spine cell or reinforces girders if an outer-wing mega-bay would exceed 100% shear).
+fn build_workshop_constraint_fix_suggestion(
+    layout: &MacroBlockLayout,
+    coords: &[MacroCellCoordDef],
+    edges_topo: &[(u8, u8)],
+    raw_thrust_units: i128,
+    corp: Option<&CorpState>,
+) -> StructuralFixSuggestion {
+    let mut shell_overrides = BTreeMap::new();
+    let mut fitout_overrides = BTreeMap::new();
+
+    if !FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible(layout.chassis) {
+        let total_engines = layout
+            .blocks
+            .iter()
+            .filter(|b| b.fitout == Some(FitOutKind::MagneticTorchEngine))
+            .count();
+        let total_reactors = layout
+            .blocks
+            .iter()
+            .filter(|b| b.fitout == Some(FitOutKind::FusionReactorCore))
+            .count();
+        let total_bridges = layout
+            .blocks
+            .iter()
+            .filter(|b| b.fitout == Some(FitOutKind::ArmoredCommandBridge))
+            .count();
+
+        for blk in &layout.blocks {
+            if blk.fitout == Some(FitOutKind::ShipboardComponentWorkshop) {
+                if blk.shell == HullShellKind::SternNozzleBay && total_engines == 0 {
+                    fitout_overrides.insert(blk.anchor_cell, FitOutKind::MagneticTorchEngine);
+                } else if blk.shell == HullShellKind::ArmoredCitadelVault && total_reactors == 0 {
+                    fitout_overrides.insert(blk.anchor_cell, FitOutKind::FusionReactorCore);
+                } else if blk.shell == HullShellKind::ArmoredCitadelVault && total_bridges == 0 {
+                    fitout_overrides.insert(blk.anchor_cell, FitOutKind::ArmoredCommandBridge);
+                } else {
+                    if blk.shell != HullShellKind::OpenMegaBay {
+                        shell_overrides.insert(blk.anchor_cell, HullShellKind::OpenMegaBay);
+                    }
+                    fitout_overrides.insert(blk.anchor_cell, FitOutKind::BulkCargoRacks);
+                }
+            }
+        }
+        let mut sug = StructuralFixSuggestion {
+            kind: StructuralFixKind::ResolveWorkshopConstraint,
+            title_zh: "① 一键适配中小型底盘：将随舰精密部件生产车间平替为「标准大宗货架」".into(),
+            detail_zh: "小型 (6格) 与中型 (9格) 船壳无法承载重型超导洁净部件车间，一键替换为大宗货架即可消除底盘跨度违规（若需装随舰精密部件生产车间请切至大型 12 格或泰坦 16 格底盘）".into(),
+            cost_tag_zh: "免费改配 · 适配中小型船壳".into(),
+            projected_max_util_bp: 0,
+            swap_from_cell: None,
+            swap_to_cell: None,
+            add_honeycomb_cell: None,
+            set_reinforce_steel: None,
+            set_keel_material: None,
+            cell_shell_overrides: shell_overrides,
+            cell_fitout_overrides: fitout_overrides,
+        };
+        let tl = apply_structural_fix_suggestion(layout, &sug);
+        let mut te = Vec::new();
+        let tc = resolve_cells_for_layout(&tl, coords, &mut te, corp);
+        let (_, u_bp, _, _, _) = compute_structural_graph_raw(
+            layout.chassis,
+            &tc,
+            edges_topo,
+            tl.reinforce_steel_girders,
+            tl.keel_material,
+            raw_thrust_units,
+        );
+        sug.projected_max_util_bp = u_bp;
+        return sug;
+    }
+
+    // Capital / Titan chassis where `ShipboardComponentWorkshop` was placed on a non-`OpenMegaBay` shell:
+    let mut first_workshop_cell = None;
+    let other_engines = layout
+        .blocks
+        .iter()
+        .filter(|b| b.fitout == Some(FitOutKind::MagneticTorchEngine))
+        .count();
+    let other_reactors = layout
+        .blocks
+        .iter()
+        .filter(|b| b.fitout == Some(FitOutKind::FusionReactorCore))
+        .count();
+    let other_bridges = layout
+        .blocks
+        .iter()
+        .filter(|b| b.fitout == Some(FitOutKind::ArmoredCommandBridge))
+        .count();
+
+    for blk in &layout.blocks {
+        if blk.fitout == Some(FitOutKind::ShipboardComponentWorkshop)
+            && blk.shell != HullShellKind::OpenMegaBay
+        {
+            if blk.shell == HullShellKind::SternNozzleBay && other_engines == 0 {
+                fitout_overrides.insert(blk.anchor_cell, FitOutKind::MagneticTorchEngine);
+            } else if blk.shell == HullShellKind::ArmoredCitadelVault && other_reactors == 0 {
+                fitout_overrides.insert(blk.anchor_cell, FitOutKind::FusionReactorCore);
+            } else if blk.shell == HullShellKind::ArmoredCitadelVault && other_bridges == 0 {
+                fitout_overrides.insert(blk.anchor_cell, FitOutKind::ArmoredCommandBridge);
+            } else {
+                shell_overrides.insert(blk.anchor_cell, HullShellKind::OpenMegaBay);
+                if first_workshop_cell.is_none() {
+                    first_workshop_cell = Some(blk.anchor_cell);
+                }
+            }
+        }
+    }
+
+    // If the user painted the ship's only engine/reactor/bridge with workshop, move workshop onto a safe non-critical midship cell!
+    if shell_overrides.is_empty() {
+        if let Some(target_blk) = layout.blocks.iter().find(|b| {
+            b.span_rows == 1
+                && b.span_cols == 1
+                && !matches!(
+                    b.fitout,
+                    Some(
+                        FitOutKind::MagneticTorchEngine
+                            | FitOutKind::FusionReactorCore
+                            | FitOutKind::ArmoredCommandBridge
+                    )
+                )
+        }) {
+            shell_overrides.insert(target_blk.anchor_cell, HullShellKind::OpenMegaBay);
+            fitout_overrides.insert(
+                target_blk.anchor_cell,
+                FitOutKind::ShipboardComponentWorkshop,
+            );
+            first_workshop_cell = Some(target_blk.anchor_cell);
+        }
+    }
+
+    let mut sug = StructuralFixSuggestion {
+        kind: StructuralFixKind::ResolveWorkshopConstraint,
+        title_zh: "① 一键切换毛坯为「大跨度通高巨舱 (OpenMegaBay)」".into(),
+        detail_zh: "将随舰精密部件生产车间所在舱段改焊为无隔柱大跨度通高巨舱，满足超导洁净产线与重型天车跨度需求".into(),
+        cost_tag_zh: "一键修复毛坯兼容性".into(),
+        projected_max_util_bp: 0,
+        swap_from_cell: None,
+        swap_to_cell: None,
+        add_honeycomb_cell: None,
+        set_reinforce_steel: None,
+        set_keel_material: None,
+        cell_shell_overrides: shell_overrides,
+        cell_fitout_overrides: fitout_overrides,
+    };
+
+    let tl = apply_structural_fix_suggestion(layout, &sug);
+    let mut te = Vec::new();
+    let tc = resolve_cells_for_layout(&tl, coords, &mut te, corp);
+    let (_, mut u_bp, _, _, _) = compute_structural_graph_raw(
+        layout.chassis,
+        &tc,
+        edges_topo,
+        tl.reinforce_steel_girders,
+        tl.keel_material,
+        raw_thrust_units,
+    );
+
+    // If converting an outer wing bay to OpenMegaBay + heavy workshop triggers >100% keel shear,
+    // automatically pair with a free swap onto a non-critical Spine cell (or girder reinforcement) so 1 click lands <= 100%!
+    if u_bp > 10_000 {
+        if let Some(src_c) = first_workshop_cell {
+            let mut swapped_ok = false;
+            for cand in &tl.blocks {
+                let c_def = &coords[cand.anchor_cell as usize];
+                if c_def.is_spine
+                    && !c_def.is_stern_row
+                    && cand.span_rows == 1
+                    && cand.span_cols == 1
+                    && !matches!(
+                        cand.fitout,
+                        Some(
+                            FitOutKind::FusionReactorCore
+                                | FitOutKind::ArmoredCommandBridge
+                                | FitOutKind::MagneticTorchEngine
+                        )
+                    )
+                    && !matches!(
+                        cand.shell,
+                        HullShellKind::ExteriorApertureBay | HullShellKind::SternNozzleBay
+                    )
+                {
+                    let mut trial = sug.clone();
+                    trial.swap_from_cell = Some(src_c);
+                    trial.swap_to_cell = Some(cand.anchor_cell);
+                    let tl2 = apply_structural_fix_suggestion(layout, &trial);
+                    let mut te2 = Vec::new();
+                    let tc2 = resolve_cells_for_layout(&tl2, coords, &mut te2, corp);
+                    if te2.is_empty() {
+                        let (_, u2, _, _, _) = compute_structural_graph_raw(
+                            layout.chassis,
+                            &tc2,
+                            edges_topo,
+                            tl2.reinforce_steel_girders,
+                            tl2.keel_material,
+                            raw_thrust_units,
+                        );
+                        if u2 <= 10_000 {
+                            sug = trial;
+                            sug.title_zh = format!(
+                                "① 一键改换「大跨度通高巨舱」并移入中轴龙骨 #{}",
+                                cand.anchor_cell
+                            );
+                            u_bp = u2;
+                            swapped_ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !swapped_ok {
+                sug.set_reinforce_steel = Some(true);
+                let tl3 = apply_structural_fix_suggestion(layout, &sug);
+                let mut te3 = Vec::new();
+                let tc3 = resolve_cells_for_layout(&tl3, coords, &mut te3, corp);
+                let (_, u3, _, _, _) = compute_structural_graph_raw(
+                    layout.chassis,
+                    &tc3,
+                    edges_topo,
+                    tl3.reinforce_steel_girders,
+                    tl3.keel_material,
+                    raw_thrust_units,
+                );
+                u_bp = u3;
+            }
+        }
+    }
+    sug.projected_max_util_bp = u_bp;
+    sug
+}
 
 fn build_three_structural_fix_suggestions(
     layout: &MacroBlockLayout,
@@ -2272,6 +2686,8 @@ fn build_three_structural_fix_suggestions(
                 add_honeycomb_cell: None,
                 set_reinforce_steel: None,
                 set_keel_material: None,
+                cell_shell_overrides: BTreeMap::new(),
+                cell_fitout_overrides: BTreeMap::new(),
             };
             let trial_layout = apply_structural_fix_suggestion(layout, &trial_sug);
             let mut trial_errs = Vec::new();
@@ -2333,6 +2749,8 @@ fn build_three_structural_fix_suggestions(
                 add_honeycomb_cell: Some(nb_c),
                 set_reinforce_steel: None,
                 set_keel_material: None,
+                cell_shell_overrides: BTreeMap::new(),
+                cell_fitout_overrides: BTreeMap::new(),
             };
             let trial_layout = apply_structural_fix_suggestion(layout, &trial_sug);
             let mut trial_errs = Vec::new();
@@ -2376,6 +2794,8 @@ fn build_three_structural_fix_suggestions(
             add_honeycomb_cell: Some(fallback_cell),
             set_reinforce_steel: None,
             set_keel_material: None,
+            cell_shell_overrides: BTreeMap::new(),
+            cell_fitout_overrides: BTreeMap::new(),
         };
         let tl = apply_structural_fix_suggestion(layout, &s);
         let tc = resolve_cells_for_layout(&tl, &coords, &mut dummy_errs, corp);
@@ -2403,6 +2823,8 @@ fn build_three_structural_fix_suggestions(
         add_honeycomb_cell: None,
         set_reinforce_steel: Some(true),
         set_keel_material: None,
+        cell_shell_overrides: BTreeMap::new(),
+        cell_fitout_overrides: BTreeMap::new(),
     };
     {
         let tl = apply_structural_fix_suggestion(layout, &fix2);
@@ -2436,6 +2858,8 @@ fn build_three_structural_fix_suggestions(
         add_honeycomb_cell: None,
         set_reinforce_steel: None,
         set_keel_material: Some(target_mat),
+        cell_shell_overrides: BTreeMap::new(),
+        cell_fitout_overrides: BTreeMap::new(),
     };
     {
         let tl = apply_structural_fix_suggestion(layout, &fix3);
@@ -3111,6 +3535,7 @@ pub fn fitout_bom_weights(fo: FitOutKind) -> (i128, i128, i128, i128, i128, i128
     match fo {
         FitOutKind::BulkCargoRacks => (900, 0, 1_400, 0, 200, 0, 3),
         FitOutKind::ShipboardArmsFactory => (2_800, 400, 1_600, 1_800, 1_200, 0, 8),
+        FitOutKind::ShipboardComponentWorkshop => (3_100, 500, 2_100, 2_800, 1_500, 0, 11),
         FitOutKind::StarCommercialPromenade => (800, 0, 1_800, 400, 600, 2_400, 6),
         FitOutKind::AssaultShuttleHangar => (2_200, 800, 1_800, 900, 800, 0, 7),
         FitOutKind::HeavyOreSolarRefinery => (2_600, 400, 1_500, 1_600, 1_000, 0, 8),
@@ -3510,8 +3935,16 @@ pub fn refit_ship_interior_fitout(
 
     let mut next_layout = base_layout.clone();
     let mut changed_blocks = BTreeSet::new();
+    let mut changed_target_fitouts = Vec::new();
 
     for (&cell_id, &new_fo) in cell_fitouts {
+        if !new_fo.is_chassis_compatible(base_layout.chassis) {
+            return Err(CoreError::InvalidAction(format!(
+                "舱格 #{cell_id} 不可安装「{}」：该重型精密车间仅限大型主力船壳 (Capital · 12格) 与泰坦船壳 (Titan · 16格) 安装，当前为 {:?}",
+                new_fo.label_zh(),
+                base_layout.chassis
+            )));
+        }
         let Some((b_idx, blk)) = next_layout
             .blocks
             .iter_mut()
@@ -3534,7 +3967,9 @@ pub fn refit_ship_interior_fitout(
         }
         if blk.fitout != Some(new_fo) {
             blk.fitout = Some(new_fo);
-            changed_blocks.insert(b_idx);
+            if changed_blocks.insert(b_idx) {
+                changed_target_fitouts.push(new_fo);
+            }
         }
     }
 
@@ -3565,13 +4000,34 @@ pub fn refit_ship_interior_fitout(
         refit_demands.insert(res.clone(), q);
     }
 
-    let (_, est_jit_mat_cost, _) = vic3_economy::jit_quote_materials_batch(
+    // --- [p4a-workshop-voyager] Consume matching onboard `shipboard_component_stock` first to offset refit BOM ---
+    let (_, baseline_jit_mat_cost, _) = vic3_economy::jit_quote_materials_batch(
         world,
         corp_id,
         &refit_demands,
         JitProcurementChannel::AutoCheapest,
         None,
     )?;
+    let onboard_parts_used = crate::v2::space_city::consume_shipboard_components_for_fitout_refit(
+        world,
+        ship_id,
+        &changed_target_fitouts,
+        &mut refit_demands,
+    );
+
+    let est_jit_mat_cost = if refit_demands.is_empty() {
+        Milli::ZERO
+    } else {
+        vic3_economy::jit_quote_materials_batch(
+            world,
+            corp_id,
+            &refit_demands,
+            JitProcurementChannel::AutoCheapest,
+            None,
+        )?
+        .1
+    };
+    let bom_credit_saved = (baseline_jit_mat_cost - est_jit_mat_cost).max(Milli::ZERO);
     let labor_wage_fee = next_eval
         .synthesized_specs
         .estimated_cost
@@ -3610,15 +4066,25 @@ pub fn refit_ship_interior_fitout(
         )));
     }
 
-    // 1. Procure fast fit-out materials JIT
-    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
-        world,
-        corp_id,
-        &refit_demands,
-        JitProcurementChannel::AutoCheapest,
-        None,
-        &format!("港口内部快改 {ship_id}"),
-    )?;
+    // 1. Procure remaining fast fit-out materials JIT (skipped completely when 100% covered by onboard component stock!)
+    let mat_paid = if refit_demands.is_empty() {
+        Milli::ZERO
+    } else {
+        vic3_economy::jit_procure_materials(
+            world,
+            corp_id,
+            &refit_demands,
+            JitProcurementChannel::AutoCheapest,
+            None,
+            &format!("港口内部快改 {ship_id}"),
+        )?
+        .0
+    };
+    if bom_credit_saved > Milli::ZERO {
+        if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+            city.cumulative_refit_bom_saved += bom_credit_saved;
+        }
+    }
     // 2. Pay dockyard interior fit-out technicians (`Corp -> Households`)
     world.ledger.transfer(
         corp_acc,
@@ -3662,8 +4128,16 @@ pub fn refit_ship_interior_fitout(
     // --- [p3-blindbox-century] Immediately re-sync onboard Space-City firms after in-port interior refit ---
     crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
 
+    let workshop_note = if onboard_parts_used > 0 {
+        format!(
+            "（抵扣随舰自产功能部件 {onboard_parts_used} 套，省料款 {} Cr，仅付干坞工时费！）",
+            fmt_milli(bom_credit_saved)
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "在港快速重装修完成！「{ship_name}」未动毛坯骨架，仅耗 {}.{}% 成本（料 {} + 工 {}）将 {} 处舱段改装完毕：【{old_class}】→【{new_class}】",
+        "在港快速重装修完成！「{ship_name}」未动毛坯骨架，仅耗 {}.{}% 成本（料 {} + 工 {}）{workshop_note}将 {} 处舱段改装完毕：【{old_class}】→【{new_class}】",
         refit_ratio_bp / 100,
         (refit_ratio_bp % 100) / 10,
         fmt_milli(mat_paid),
@@ -3688,6 +4162,14 @@ pub struct FitOutCatalogView {
     pub kind: FitOutKind,
     pub label_zh: String,
     pub compatible_shells: Vec<HullShellKind>,
+    pub allowed_chassis: Vec<BlockChassisTier>,
+    pub restrict_capital_titan_only: bool,
+    pub power_draw_unit_milli: i64,
+    pub heat_gen_unit_milli: i64,
+    pub industrial_dry_mass_units: i64,
+    pub payload_mass_units: i64,
+    pub daily_component_fab_milli_capital: i64,
+    pub daily_component_fab_milli_titan: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3728,10 +4210,23 @@ pub fn preview_ship_macro_layout(
         .collect();
     let fitout_catalog = FitOutKind::ALL
         .iter()
-        .map(|&f| FitOutCatalogView {
-            kind: f,
-            label_zh: f.label_zh().to_string(),
-            compatible_shells: f.compatible_shells().to_vec(),
+        .map(|&f| {
+            let (eq_dry, pay_m) = f.equip_and_payload_mass_units();
+            FitOutCatalogView {
+                kind: f,
+                label_zh: f.label_zh().to_string(),
+                compatible_shells: f.compatible_shells().to_vec(),
+                allowed_chassis: f.allowed_chassis_tiers().to_vec(),
+                restrict_capital_titan_only: f == FitOutKind::ShipboardComponentWorkshop,
+                power_draw_unit_milli: f.base_power_draw_unit_milli(),
+                heat_gen_unit_milli: f.base_heat_gen_unit_milli(),
+                industrial_dry_mass_units: eq_dry as i64,
+                payload_mass_units: pay_m as i64,
+                daily_component_fab_milli_capital: f
+                    .daily_component_fab_base_milli(BlockChassisTier::Capital),
+                daily_component_fab_milli_titan: f
+                    .daily_component_fab_base_milli(BlockChassisTier::Titan),
+            }
         })
         .collect();
     ShipLayoutPreviewResponse {
@@ -4192,5 +4687,186 @@ mod tests {
                 .any(|h| h.contains("留空骨架走廊")),
             "Empty bow cell must trigger unattenuated skeleton-corridor penetration highlight"
         );
+    }
+
+    #[test]
+    fn shipboard_component_workshop_capital_and_titan_open_megabay_gate_and_metrics() {
+        assert_eq!(
+            FitOutKind::ALL.len(),
+            16,
+            "FitOutKind::ALL must contain 16 packages including ShipboardComponentWorkshop"
+        );
+
+        let catalog_preview = preview_ship_macro_layout(
+            None,
+            synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman"),
+            None,
+        );
+        let ws_cat = catalog_preview
+            .fitout_catalog
+            .iter()
+            .find(|f| f.kind == FitOutKind::ShipboardComponentWorkshop)
+            .expect("FitOutCatalogView must expose ShipboardComponentWorkshop");
+        assert_eq!(ws_cat.compatible_shells, vec![HullShellKind::OpenMegaBay]);
+        assert_eq!(
+            ws_cat.allowed_chassis,
+            vec![BlockChassisTier::Capital, BlockChassisTier::Titan]
+        );
+        assert!(ws_cat.restrict_capital_titan_only);
+        assert!(ws_cat.power_draw_unit_milli > 0);
+        assert!(ws_cat.heat_gen_unit_milli > 0);
+        assert!(ws_cat.industrial_dry_mass_units > 0);
+        assert!(ws_cat.daily_component_fab_milli_capital > 0);
+        assert!(ws_cat.daily_component_fab_milli_titan > ws_cat.daily_component_fab_milli_capital);
+
+        // Capital (12 cells) OpenMegaBay workshop passes validation and exposes positive workshop metrics
+        let mut cap_layout = synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman");
+        let cap_open_anchor = cap_layout
+            .blocks
+            .iter()
+            .find(|b| b.shell == HullShellKind::OpenMegaBay)
+            .map(|b| b.anchor_cell)
+            .expect("Capital armed_merchantman must have an OpenMegaBay cell");
+        for b in &mut cap_layout.blocks {
+            if b.anchor_cell == cap_open_anchor {
+                b.fitout = Some(FitOutKind::ShipboardComponentWorkshop);
+            } else if b.fitout == Some(FitOutKind::ShipboardComponentWorkshop) {
+                b.fitout = Some(FitOutKind::BulkCargoRacks);
+            }
+        }
+        let cap_eval = evaluate_macro_block_layout(None, &cap_layout);
+        assert!(
+            cap_eval.synthesized_specs.valid && cap_eval.structural.launch_safe,
+            "Capital OpenMegaBay workshop must be valid & launch_safe: {:?}",
+            cap_eval.synthesized_specs.validation_errors
+        );
+        assert_eq!(cap_eval.component_workshop_cells, 1);
+        assert!(cap_eval.workshop_power_draw_milli > 0);
+        assert!(cap_eval.workshop_heat_gen_milli > 0);
+        assert!(cap_eval.workshop_industrial_mass_milli > 0);
+        assert!(cap_eval.daily_component_fab_rating_milli > 0);
+
+        // Titan (16 cells) OpenMegaBay workshop passes validation and achieves higher per-cell fabrication rating than Capital
+        let mut titan_layout = synthesize_preset_layout(BlockChassisTier::Titan, "space_city_titan");
+        let titan_open_anchor = titan_layout
+            .blocks
+            .iter()
+            .find(|b| b.shell == HullShellKind::OpenMegaBay)
+            .map(|b| b.anchor_cell)
+            .expect("Titan space_city_titan must have an OpenMegaBay cell");
+        for b in &mut titan_layout.blocks {
+            if b.anchor_cell == titan_open_anchor {
+                b.fitout = Some(FitOutKind::ShipboardComponentWorkshop);
+            } else if b.fitout == Some(FitOutKind::ShipboardComponentWorkshop) {
+                b.fitout = Some(FitOutKind::BulkCargoRacks);
+            }
+        }
+        let titan_eval = evaluate_macro_block_layout(None, &titan_layout);
+        assert!(
+            titan_eval.synthesized_specs.valid && titan_eval.structural.launch_safe,
+            "Titan OpenMegaBay workshop must be valid & launch_safe: {:?}",
+            titan_eval.synthesized_specs.validation_errors
+        );
+        assert_eq!(titan_eval.component_workshop_cells, 1);
+        assert!(
+            titan_eval.daily_component_fab_rating_milli > cap_eval.daily_component_fab_rating_milli,
+            "Titan single-cell workshop daily fab rating ({}) must exceed Capital ({})",
+            titan_eval.daily_component_fab_rating_milli,
+            cap_eval.daily_component_fab_rating_milli
+        );
+    }
+
+    #[test]
+    fn shipboard_component_workshop_rejects_small_medium_or_wrong_shell_and_one_click_fixes() {
+        // 1. Small (6 cells) and Medium (9 cells) hulls must reject ShipboardComponentWorkshop AND offer 1-click fix!
+        for tier in [BlockChassisTier::Small, BlockChassisTier::Medium] {
+            let mut bad_small_med = synthesize_preset_layout(tier, "armed_merchantman");
+            let open_blk = bad_small_med
+                .blocks
+                .iter_mut()
+                .find(|b| {
+                    !matches!(
+                        b.fitout,
+                        Some(
+                            FitOutKind::ArmoredCommandBridge
+                                | FitOutKind::FusionReactorCore
+                                | FitOutKind::MagneticTorchEngine
+                        )
+                    )
+                })
+                .expect("Small/Medium preset must have a non-critical bay cell");
+            let target_cell = open_blk.anchor_cell;
+            open_blk.shell = HullShellKind::OpenMegaBay;
+            open_blk.fitout = Some(FitOutKind::ShipboardComponentWorkshop);
+
+            let bad_eval = evaluate_macro_block_layout(None, &bad_small_med);
+            assert!(
+                !bad_eval.synthesized_specs.valid && !bad_eval.structural.launch_safe,
+                "{tier:?} hull with ShipboardComponentWorkshop must fail validation and launch_safe"
+            );
+            assert!(
+                bad_eval
+                    .synthesized_specs
+                    .validation_errors
+                    .iter()
+                    .any(|e| e.contains("随舰精密部件生产车间")),
+                "Validation error must explain workshop chassis gate, got {:?}",
+                bad_eval.synthesized_specs.validation_errors
+            );
+            let fix_idx = bad_eval
+                .structural
+                .fix_suggestions
+                .iter()
+                .position(|f| f.kind == StructuralFixKind::ResolveWorkshopConstraint)
+                .expect("Must provide 1-click ResolveWorkshopConstraint fix suggestion on Small/Medium");
+
+            let preview = preview_ship_macro_layout(None, bad_small_med, Some(fix_idx));
+            assert!(
+                preview.evaluation.synthesized_specs.valid,
+                "1-click fix on {tier:?} must restore valid specs, errors: {:?}",
+                preview.evaluation.synthesized_specs.validation_errors
+            );
+            let fixed_blk = preview
+                .layout
+                .blocks
+                .iter()
+                .find(|b| b.anchor_cell == target_cell)
+                .unwrap();
+            assert_eq!(fixed_blk.fitout, Some(FitOutKind::BulkCargoRacks));
+        }
+
+        // 2. Capital (12 cells) with non-OpenMegaBay shell (HoneycombCellDeck) must reject AND 1-click switch shell to OpenMegaBay!
+        let mut bad_shell_cap =
+            synthesize_preset_layout(BlockChassisTier::Capital, "armed_merchantman");
+        // Pick an interior cell (#4 on Capital 4x3) and set HoneycombCellDeck + ShipboardComponentWorkshop
+        if let Some(b4) = bad_shell_cap.blocks.iter_mut().find(|b| b.anchor_cell == 4) {
+            b4.shell = HullShellKind::HoneycombCellDeck;
+            b4.fitout = Some(FitOutKind::ShipboardComponentWorkshop);
+        }
+        let bad_shell_eval = evaluate_macro_block_layout(None, &bad_shell_cap);
+        assert!(
+            !bad_shell_eval.synthesized_specs.valid && !bad_shell_eval.structural.launch_safe,
+            "Capital workshop on HoneycombCellDeck must fail validation"
+        );
+        let shell_fix_idx = bad_shell_eval
+            .structural
+            .fix_suggestions
+            .iter()
+            .position(|f| f.kind == StructuralFixKind::ResolveWorkshopConstraint)
+            .expect("Must provide 1-click shell fix suggestion on Capital non-OpenMegaBay");
+        let fixed_cap = preview_ship_macro_layout(None, bad_shell_cap, Some(shell_fix_idx));
+        assert!(
+            fixed_cap.evaluation.synthesized_specs.valid && fixed_cap.evaluation.structural.launch_safe,
+            "1-click shell fix on Capital must switch shell to OpenMegaBay and pass validation: {:?}",
+            fixed_cap.evaluation.synthesized_specs.validation_errors
+        );
+        let b4_after = fixed_cap
+            .layout
+            .blocks
+            .iter()
+            .find(|b| b.anchor_cell == 4)
+            .unwrap();
+        assert_eq!(b4_after.shell, HullShellKind::OpenMegaBay);
+        assert_eq!(b4_after.fitout, Some(FitOutKind::ShipboardComponentWorkshop));
     }
 }

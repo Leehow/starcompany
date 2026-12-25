@@ -812,8 +812,24 @@ fn render_court(out: &mut String, view: &Value) {
         ));
         if let Some(arr) = charters {
             for ch in arr {
+                let patents_tag = ch
+                    .get("published_patent_ids")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        let ids: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                        format!(" patents=[{}]", ids.join(","))
+                    })
+                    .unwrap_or_default();
+                let chassis_tag = match (
+                    ch.get("flagship_chassis").and_then(Value::as_str),
+                    ch.get("flagship_cell_count").and_then(Value::as_u64),
+                ) {
+                    (Some(cs), Some(cc)) => format!("[{cs}:{cc}c·Blk{}]", i(ch, "/flagship_block_number").max(1)),
+                    _ => String::new(),
+                };
                 out.push_str(&format!(
-                    "    {} ({}) stage={}({}) due={} fee_paid={:.1} flagship={}({}p) sys={}->{}({}d) trib_paid={:.1} loss_carry={:.1} note=\"{}\"\n",
+                    "    {} ({}) stage={}({}) due={} fee_paid={:.1} flagship={}{}({}p) tech=Gen.{}(RD:{}/{} self_up={}) sys={}->{}({}d) trib_paid={:.1} loss_carry={:.1}{} note=\"{}\"\n",
                     s(ch, "/house_id"),
                     s(ch, "/house_name"),
                     s(ch, "/stage_kind"),
@@ -821,12 +837,18 @@ fn render_court(out: &mut String, view: &Value) {
                     fmt_bp(i(ch, "/voyage_due_bp")),
                     f(ch, "/charter_fee_paid"),
                     s(ch, "/flagship_name"),
+                    chassis_tag,
                     i(ch, "/embarked_persons"),
+                    i(ch, "/voyager_tech_gen").max(1),
+                    i(ch, "/voyager_rd_points"),
+                    i(ch, "/voyager_rd_threshold"),
+                    i(ch, "/self_upgraded_blocks"),
                     s(ch, "/current_system_name"),
                     s(ch, "/dest_system_name"),
                     i(ch, "/travel_days_left"),
                     f(ch, "/cumulative_tribute_paid"),
                     f(ch, "/loss_carry"),
+                    patents_tag,
                     s(ch, "/last_status_note"),
                 ));
             }
@@ -1338,6 +1360,39 @@ fn render_fleets(out: &mut String, view: &Value) {
                         s(sc, "/onboard_factory_mode"),
                         pc_tag,
                     ));
+                    // --- [p4a-workshop-voyager] ---
+                    let ws_cells = i(sc, "/component_workshop_cells");
+                    let has_comp_stock = sc
+                        .get("shipboard_component_stock")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    if ws_cells > 0 || has_comp_stock {
+                        let comp_str = sc
+                            .get("shipboard_component_stock")
+                            .and_then(Value::as_object)
+                            .map(|m| {
+                                m.iter()
+                                    .map(|(k, v)| format!("{k}:{}", v.as_u64().unwrap_or(0)))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "none".to_string());
+                        let fab_m = i(sc, "/workshop_daily_fab_milli").max(0);
+                        out.push_str(&format!(
+                            "      [ONBOARD-WORKSHOP] cells={}/{} enabled={} target={} fab_rate={}.{:02}/d prog={}/1000 stock=[{}] bom_saved={:.1}Cr | configure_shipboard_workshop ship_id={} target_component_kind=<auto|propulsion_kit|fire_control_module|turret_assembly|specialty_hold_rig> enabled=<true|false>\n",
+                            i(sc, "/intact_workshop_cells"),
+                            ws_cells,
+                            b(sc, "/workshop_enabled"),
+                            s(sc, "/workshop_target_component"),
+                            fab_m / 1000,
+                            (fab_m % 1000) / 10,
+                            i(sc, "/workshop_progress_milli"),
+                            comp_str,
+                            f(sc, "/cumulative_refit_bom_saved"),
+                            s(sh, "/id"),
+                        ));
+                    }
                 }
             }
         }
@@ -1573,6 +1628,31 @@ fn render_contracts(out: &mut String, view: &Value) {
                     f(g, "/cumulative_arbitrage_profit"),
                     f(g, "/cumulative_tariffs_and_dues_paid"),
                 ));
+            }
+        }
+        if let Some(ch_arr) = vb.get("charters").and_then(Value::as_array) {
+            for ch in ch_arr {
+                if i(ch, "/voyager_tech_gen") >= 1
+                    && matches!(s(ch, "/stage_kind"), "operating" | "distressed" | "shipbuilding")
+                {
+                    let pat_str = ch
+                        .get("published_patent_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))
+                        .filter(|x| !x.is_empty())
+                        .unwrap_or_else(|| "-".to_string());
+                    out.push_str(&format!(
+                        "    [VOYAGER-R&D] {} ({}) Gen.{} RD={}/{} self_upgraded_blocks={} Block={} patents=[{}]\n",
+                        s(ch, "/house_id"),
+                        s(ch, "/house_name"),
+                        i(ch, "/voyager_tech_gen").max(1),
+                        i(ch, "/voyager_rd_points"),
+                        i(ch, "/voyager_rd_threshold"),
+                        i(ch, "/self_upgraded_blocks"),
+                        i(ch, "/flagship_block_number").max(1),
+                        pat_str,
+                    ));
+                }
             }
         }
     }
@@ -2257,6 +2337,37 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                     b(sc, "/starport_bottlenecked"),
                     s(sh, "/id"),
                 ));
+                if i(sc, "/component_workshop_cells") > 0
+                    || sc
+                        .get("shipboard_component_stock")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty())
+                {
+                    let comp_str = sc
+                        .get("shipboard_component_stock")
+                        .and_then(Value::as_object)
+                        .map(|m| {
+                            m.iter()
+                                .map(|(k, v)| format!("{k}:{}", v.as_u64().unwrap_or(0)))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .filter(|x| !x.is_empty())
+                        .unwrap_or_else(|| "none".to_string());
+                    let fab_m = i(sc, "/workshop_daily_fab_milli").max(0);
+                    out.push_str(&format!(
+                        "      [WORKSHOP] cells={}/{} target={} fab={}.{:02}/d prog={}/1000 stock=[{}] saved={:.1}Cr | configure_shipboard_workshop ship_id={}\n",
+                        i(sc, "/intact_workshop_cells"),
+                        i(sc, "/component_workshop_cells"),
+                        s(sc, "/workshop_target_component"),
+                        fab_m / 1000,
+                        (fab_m % 1000) / 10,
+                        i(sc, "/workshop_progress_milli"),
+                        comp_str,
+                        f(sc, "/cumulative_refit_bom_saved"),
+                        s(sh, "/id"),
+                    ));
+                }
             }
             // --- [p3-boarding-cutaway] ---
             if let Some(cut) = sh.get("cutaway_summary").filter(|v| v.is_object()) {

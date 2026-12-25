@@ -535,9 +535,9 @@ pub fn build_profile_from_macro_layout(
             FitOutKind::FireControlSupercomputer => fire_control_cells += n,
             FitOutKind::FusionReactorCore => reactor_cells += n,
             FitOutKind::MagneticTorchEngine => torch_cells += n,
-            FitOutKind::ShipboardArmsFactory | FitOutKind::HeavyOreSolarRefinery => {
-                industrial_heat_cells += n
-            }
+            FitOutKind::ShipboardArmsFactory
+            | FitOutKind::ShipboardComponentWorkshop
+            | FitOutKind::HeavyOreSolarRefinery => industrial_heat_cells += n,
             FitOutKind::ArmoredCommandBridge => bridge_cells += n,
             FitOutKind::BulkCargoRacks
             | FitOutKind::StarCommercialPromenade
@@ -1986,6 +1986,25 @@ fn execute_resolve_blind_box_anomaly_internal(
         casualties_persons,
         loot_desc,
     );
+
+    // --- [p4a-workshop-voyager] Award empirical deep-space R&D points to Chartered Voyager Houses ---
+    if let TransitCarrierRef::VoyagerArk { ref house_id, .. } = anom.carrier {
+        crate::v2::voyagers::grant_voyager_blind_box_rd(
+            world,
+            house_id,
+            anom.hidden_archetype,
+            relic_dropped_id.is_some(),
+        );
+    } else if let OwnerId::NobleHouse(ref house_id) = anom.owner {
+        if world.governance.voyager_book.charters.contains_key(house_id) {
+            crate::v2::voyagers::grant_voyager_blind_box_rd(
+                world,
+                house_id,
+                anom.hidden_archetype,
+                relic_dropped_id.is_some(),
+            );
+        }
+    }
 
     push_resolved_report(
         world,

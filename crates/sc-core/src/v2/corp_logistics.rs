@@ -341,25 +341,63 @@ pub fn service_naval_overhaul(
     let dmg_ratio_bp =
         (((max_hp - cur_hp).max(1) as i128 * 10_000) / (max_hp.max(1) as i128)).clamp(500, 9_500)
             as i64;
-    let alloys_need = Milli::from_int(cmd_size * 8).mul_bp(dmg_ratio_bp).max(Milli::from_int(2));
-    let armor_need = Milli::from_int(cmd_size * 5).mul_bp(dmg_ratio_bp).max(Milli::from_int(1));
+    let orig_alloys_need =
+        Milli::from_int(cmd_size * 8).mul_bp(dmg_ratio_bp).max(Milli::from_int(2));
+    let orig_armor_need =
+        Milli::from_int(cmd_size * 5).mul_bp(dmg_ratio_bp).max(Milli::from_int(1));
 
-    // A5: Full JIT material ordering for Naval Overhaul (ZERO warehouse hoarding required!)
-    let mut demands = std::collections::BTreeMap::new();
-    demands.insert("alloys".to_string(), alloys_need);
-    demands.insert("armor_plate".to_string(), armor_need);
-    let (_, est_mat_cost, _) = vic3_economy::jit_quote_materials_batch(
+    let p_alloy = vic3_economy::domestic_price(world, &host_pid, "alloys");
+    let p_armor = vic3_economy::domestic_price(world, &host_pid, "armor_plate");
+    let mut baseline_demands = std::collections::BTreeMap::new();
+    baseline_demands.insert("alloys".to_string(), orig_alloys_need);
+    baseline_demands.insert("armor_plate".to_string(), orig_armor_need);
+    let (_, baseline_est_mat_cost, _) = vic3_economy::jit_quote_materials_batch(
         world,
         corp_id,
-        &demands,
+        &baseline_demands,
         crate::v2::types::JitProcurementChannel::AutoCheapest,
         None,
     )?;
-    let p_alloy = vic3_economy::domestic_price(world, &host_pid, "alloys");
-    let p_armor = vic3_economy::domestic_price(world, &host_pid, "armor_plate");
+    let baseline_ref_val = vic3_economy::mul_milli(orig_alloys_need, p_alloy)
+        + vic3_economy::mul_milli(orig_armor_need, p_armor);
+    let berth_labor_fee = Milli::from_int(cmd_size * 35);
+    let baseline_service_fee =
+        baseline_ref_val.max(baseline_est_mat_cost).mul_bp(13_800) + berth_labor_fee;
+
+    // --- [p4a-workshop-voyager] Offset Naval Overhaul BOM with onboard `shipboard_component_stock` first ---
+    let mut alloys_need = orig_alloys_need;
+    let mut armor_need = orig_armor_need;
+    let onboard_parts_used = crate::v2::space_city::consume_shipboard_components_for_naval_overhaul(
+        world,
+        ship_id,
+        &mut alloys_need,
+        &mut armor_need,
+    );
+
+    // A5: Full JIT material ordering for remaining Naval Overhaul demands (ZERO warehouse hoarding required!)
+    let mut demands = std::collections::BTreeMap::new();
+    if alloys_need > Milli::ZERO {
+        demands.insert("alloys".to_string(), alloys_need);
+    }
+    if armor_need > Milli::ZERO {
+        demands.insert("armor_plate".to_string(), armor_need);
+    }
+    let est_mat_cost = if demands.is_empty() {
+        Milli::ZERO
+    } else {
+        vic3_economy::jit_quote_materials_batch(
+            world,
+            corp_id,
+            &demands,
+            crate::v2::types::JitProcurementChannel::AutoCheapest,
+            None,
+        )?
+        .1
+    };
     let ref_mat_val =
         vic3_economy::mul_milli(alloys_need, p_alloy) + vic3_economy::mul_milli(armor_need, p_armor);
-    let service_fee = ref_mat_val.max(est_mat_cost).mul_bp(13_800) + Milli::from_int(cmd_size * 35);
+    let service_fee = ref_mat_val.max(est_mat_cost).mul_bp(13_800) + berth_labor_fee;
+    let bom_credit_saved = (baseline_service_fee - service_fee).max(Milli::ZERO);
 
     // Pre-verify Polity treasury can pay the overhaul fee BEFORE procuring JIT materials!
     let pol_acc = AccountId::Polity(host_pid.clone());
@@ -378,14 +416,36 @@ pub fn service_naval_overhaul(
         format!("海军战损舰船入坞大修结算 ({ship_name})"),
         None,
     )?;
-    let (mat_paid, _, _) = vic3_economy::jit_procure_materials(
-        world,
-        corp_id,
-        &demands,
-        crate::v2::types::JitProcurementChannel::AutoCheapest,
-        None,
-        &format!("海军战损大修 {ship_name}"),
-    )?;
+    let mat_paid = if demands.is_empty() {
+        Milli::ZERO
+    } else {
+        vic3_economy::jit_procure_materials(
+            world,
+            corp_id,
+            &demands,
+            crate::v2::types::JitProcurementChannel::AutoCheapest,
+            None,
+            &format!("海军战损大修 {ship_name}"),
+        )?
+        .0
+    };
+    let dockworker_wage = berth_labor_fee
+        .mul_bp(4_500)
+        .min(world.ledger.balance(&AccountId::Corp(corp_id.to_string())));
+    if onboard_parts_used > 0 && dockworker_wage > Milli::ZERO {
+        world.ledger.transfer(
+            AccountId::Corp(corp_id.to_string()),
+            AccountId::Households(host_pid.clone()),
+            dockworker_wage,
+            format!("海军巨舰自带随舰组件入坞安装工时薪资 ({ship_name})"),
+            None,
+        )?;
+    }
+    if bom_credit_saved > Milli::ZERO {
+        if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+            city.cumulative_refit_bom_saved += bom_credit_saved;
+        }
+    }
 
     if let Some(sh) = world.assets.ships.get_mut(ship_id) {
         sh.hp_milli = max_hp;
@@ -396,14 +456,27 @@ pub fn service_naval_overhaul(
         pol.last_monthly_expense += service_fee;
     }
     if let Some(corp) = world.corps.get_mut(corp_id) {
-        corp.monthly_cogs_acc += mat_paid;
+        corp.monthly_cogs_acc += mat_paid
+            + if onboard_parts_used > 0 {
+                dockworker_wage
+            } else {
+                Milli::ZERO
+            };
         corp.monthly_revenue_acc += service_fee;
         corp.monthly_state_rev_acc += service_fee;
     }
 
     let _ = hq_sys;
+    let offset_note = if onboard_parts_used > 0 {
+        format!(
+            "（抵扣随舰自产组件 {onboard_parts_used} 套，国库省修船款 {} Cr）",
+            fmt_milli(bom_credit_saved)
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "已完成「{ship_name}」战损结构大修（实时备件款 {}，实收海军维修款 {} 贸易额）",
+        "已完成「{ship_name}」战损结构大修（实时备件款 {}，实收海军维修款 {} 贸易额）{offset_note}",
         fmt_milli(mat_paid),
         fmt_milli(service_fee)
     ))
