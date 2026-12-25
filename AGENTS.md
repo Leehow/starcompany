@@ -45,3 +45,11 @@ node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_
 When modifying live gameplay commands, server sync, or V2 UI, additionally verify end-to-end against a running `sc-server` that:
 - `sc-cli schema` and `sc-cli cmd` execute cleanly on the modified feature, and
 - an open browser UI on the same room reflects `sc-cli` actions in real time without refreshing.
+
+## 5. Explicit Reasoning Output
+
+Always surface your reasoning in visible text responses (so CLI `stream-json` and remote logs capture the full thought process, not just final summaries):
+
+- **Before acting**: State your diagnosis, chosen approach (including key trade-offs), and step-by-step plan.
+- **During execution**: At each major step, note what you inspected or modified, what the output/test showed, and why you are moving to the next step.
+- **At completion**: Summarize root causes, key decisions, modified files, verification output, and any remaining risks.
