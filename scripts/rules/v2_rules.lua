@@ -90,7 +90,7 @@ return {
   -- 贵族/总督星球加入地下同盟的不满度阈值（bp，5000 = 50%）
   pact_join_grievance_bp = 5000,
   -- 虚空生物虫群靠生物质追加孵化战群的最小冷却间隔（日）
-  void_swarm_wave_cooldown_days = 120,
+  void_swarm_wave_cooldown_days = 360,
   -- 主力舰/泰坦级订单是否启用分阶段滚动托管结算（RollingMilestone）
   rolling_milestone_capital_enabled = true,
   -- 6 线平摊全能型大厂的渐近工程效率参考上限（bp，11450 = +14.5%，对应 Gen.3 成熟工业级）

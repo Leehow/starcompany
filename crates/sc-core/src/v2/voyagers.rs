@@ -2933,7 +2933,7 @@ fn try_order_voyager_fitout_upgrade(
     let house_acc = AccountId::NobleHouse(house_id.to_string());
     let cur_cash = world.ledger.balance(&house_acc);
     let refit_fee = Milli::from_int(480);
-    if cur_cash < Milli::from_int(3_200) {
+    if cur_cash < Milli::from_int(2_500) {
         return Ok(None);
     }
 
@@ -6590,7 +6590,16 @@ mod tests {
         let prev_upgrades = w.governance.voyager_book.charters[&house_id].fitout_upgrades_count;
         let corp_cash_pre = w.ledger.balance(&AccountId::Corp(cid.clone()));
         let up = try_order_voyager_fitout_upgrade(&mut w, &house_id).unwrap();
-        assert!(up.is_some(), "Wealthy profitable Voyager House must order paid FitOut upgrade");
+        let h_cash_dbg = w.ledger.balance(&AccountId::NobleHouse(house_id.clone()));
+        let rec_dbg = &w.governance.voyager_book.charters[&house_id];
+        assert!(
+            up.is_some(),
+            "Wealthy profitable Voyager House must order paid FitOut upgrade (cash={:?}, arrears={:?}, upgrades={}, state={:?})",
+            h_cash_dbg,
+            rec_dbg.tax_arrears,
+            rec_dbg.fitout_upgrades_count,
+            rec_dbg.state
+        );
         assert!(w.ledger.balance(&AccountId::Corp(cid)) > corp_cash_pre);
         assert_eq!(
             w.governance.voyager_book.charters[&house_id].fitout_upgrades_count,

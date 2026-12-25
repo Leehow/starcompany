@@ -1848,9 +1848,9 @@ fn render_corp_science(out: &mut String, view: &Value) {
         out.push_str(&format!(
             "  [AFTERMARKET FLEET SLA & PART UPKEEP] maintained_hulls={} active_parts={} (vendor_licensed={}) retired_or_destroyed_parts={} | sla_rev={:.1}/m (tot {:.1}) | vendor_part_upkeep={:.1}/m (tot {:.1}) | inhouse_service={:.1}/m\n",
             i(ms, "/active_maintained_hulls"),
-            i(ms, "/active_installed_parts"),
-            i(ms, "/active_vendor_parts"),
-            i(ms, "/retired_or_destroyed_parts"),
+            i(ms, "/active_maintained_parts"),
+            i(ms, "/vendor_sourced_active_parts"),
+            i(ms, "/destroyed_or_scrapped_parts_total"),
             f(ms, "/last_month_sla_revenue"),
             f(ms, "/cumulative_sla_revenue"),
             f(ms, "/last_month_vendor_part_upkeep"),

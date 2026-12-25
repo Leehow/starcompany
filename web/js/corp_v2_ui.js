@@ -1492,8 +1492,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               </div>
               <div class="v2-row v2-mono" style="gap:10px;flex-wrap:wrap;font-size:11.5px">
                 <span class="v2-pill v2-pill-cyan">在保舰艇 ${num(ms.active_maintained_hulls, 0)} 艘</span>
-                <span class="v2-pill">在役零件 ${num(ms.active_installed_parts, 0)} 件 (外部授权 ${num(ms.active_vendor_parts, 0)})</span>
-                ${num(ms.retired_or_destroyed_parts, 0) > 0 ? `<span class="v2-pill v2-pill-warn">战损/换新停计 ${num(ms.retired_or_destroyed_parts, 0)} 件</span>` : ''}
+                <span class="v2-pill">在役零件 ${num(ms.active_maintained_parts, 0)} 件 (外部授权 ${num(ms.vendor_sourced_active_parts, 0)})</span>
+                ${num(ms.destroyed_or_scrapped_parts_total, 0) > 0 ? `<span class="v2-pill v2-pill-warn">战损/换新停计 ${num(ms.destroyed_or_scrapped_parts_total, 0)} 件</span>` : ''}
                 <span class="v2-good">SLA月收 +${fmt(ms.last_month_sla_revenue, 1)} (累 ${fmt(ms.cumulative_sla_revenue, 0)})</span>
                 <span class="v2-warn">部件商维保 -${fmt(ms.last_month_vendor_part_upkeep, 1)}/月</span>
                 <span class="v2-muted">自研驻场 -${fmt(ms.last_month_inhouse_service_cost, 1)}/月</span>

@@ -2566,13 +2566,11 @@ pub fn base_hull_monthly_sla_milli(hull_class: HullClass, is_titan: bool) -> Mil
 #[inline]
 pub fn base_part_unit_monthly_upkeep_milli(category: ComponentCategory) -> i64 {
     match category {
-        ComponentCategory::Thruster | ComponentCategory::Reactor | ComponentCategory::Weapon => {
-            1_800
-        }
+        ComponentCategory::Thruster | ComponentCategory::Reactor | ComponentCategory::Weapon => 550,
         ComponentCategory::HullShell
         | ComponentCategory::Control
         | ComponentCategory::Radiator
-        | ComponentCategory::Cabin => 1_100,
+        | ComponentCategory::Cabin => 320,
     }
 }
 
@@ -3372,7 +3370,7 @@ fn default_pact_join_grievance_bp() -> u16 {
     5_000
 }
 fn default_void_swarm_wave_cooldown_days() -> u32 {
-    120
+    360
 }
 fn default_rolling_milestone_capital_enabled() -> bool {
     true
@@ -4913,7 +4911,7 @@ impl SeatCommand {
               r#"{"type":"configure_shipboard_workshop","ship_id":"shp_1","target_component_kind":"propulsion_kit","enabled":true}"#),
 
             // --- [phase2-patent-ecosystem] Specialized Multi-Frontier R&D, PatentExchange & 3-Tier Supply Flywheel ---
-            c("set_active_rd_frontiers", "corp", "science", "配置专精前沿科研战线与单线基础月预算（主攻 1-2 项享 1x 黄金效率；超 2 项触发 [1+max(0,N-2)^2] 平方递增组织成本）",
+            c("set_active_rd_frontiers", "corp", "science", "配置六大工程统一研发战线与单线基础月预算（无硬编码多开罚款，按组织专注度份额与实证样本自然决定最佳稳态性能天花板，跨过客观物理品质因数线即定代）",
               vec![
                   f("frontiers", "array<enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)>", true, "当前激活的前沿科研战线列表 (建议专精 1-2 项)"),
                   f("monthly_budget_per_frontier", "number", true, "每条战线基础月度科研预算 (信用币，实付本国居民科研薪资)"),

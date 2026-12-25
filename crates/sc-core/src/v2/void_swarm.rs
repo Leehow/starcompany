@@ -445,13 +445,12 @@ fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
     let unscaled_wave_power =
         base_r * (r_cnt as i128) + base_s * (s_cnt as i128) + base_l * (l_cnt as i128);
 
-    let civ_power = (current_civilized_galaxy_fleet_power(world) as i128).max(1_800_000);
-    // Combined breach waves scale to ~70% of total civilized galaxy fleet power at 10_000 bp,
-    // with per-organism linear stat scale capped at 13_500 bp (avoiding quadratic HP*firepower raid-boss inflation):
-    // overwhelming for any single empire alone (~4x one nation's navy), yet killable & purgeable by a united coalition!
-    let target_total = (((civ_power * 7_000) / 10_000) * intensity_bp) / 10_000;
+    let civ_power = (current_civilized_galaxy_fleet_power(world) as i128).max(350_000);
+    // Combined breach waves scale to ~55% of actual civilized galaxy fleet power at 10_000 bp,
+    // without an artificial 1.8M / 35% floor that would steamroll SLA-bounded T3 navies.
+    let target_total = (((civ_power * 5_500) / 10_000) * intensity_bp) / 10_000;
     let target_per_wave = target_total / (wave_divider.max(1) as i128);
-    ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).clamp(3_500, 13_500)
+    ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).clamp(900, 11_000)
 }
 
 /// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`

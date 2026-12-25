@@ -521,10 +521,10 @@ fn main() {
     for corp in world.corps.values() {
         let ms = &corp.science.maintenance_summary;
         tot_maint_hulls += ms.active_maintained_hulls;
-        tot_active_parts += ms.active_installed_parts;
-        tot_retired_or_destroyed += ms.retired_or_destroyed_parts;
-        cum_sla_rev_cr += ms.cumulative_sla_revenue.to_int_floor();
-        cum_vendor_upkeep_cr += ms.cumulative_vendor_part_upkeep.to_int_floor();
+        tot_active_parts += ms.active_maintained_parts;
+        tot_retired_or_destroyed += ms.destroyed_or_scrapped_parts_total;
+        cum_sla_rev_cr += ms.cumulative_sla_revenue.raw() / 1_000;
+        cum_vendor_upkeep_cr += ms.cumulative_vendor_part_upkeep.raw() / 1_000;
     }
     println!(
         "Fleet SLA & Installed-Part Lifecycle: ActiveMaintainedHulls={} | ActiveInstalledParts={} | DestroyedOrScrappedParts={} | CumSlaRevenue={} Cr | CumVendorPartUpkeep={} Cr",

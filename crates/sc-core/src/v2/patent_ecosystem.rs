@@ -262,7 +262,7 @@ impl TechFrontier {
             Self::MagneticTorchPropulsion => {
                 if key.contains("helicon")
                     || key.contains("mirror")
-                    || key.contains("ion")
+                    || key.starts_with("ion")
                 {
                     (
                         "helicon_mirror_drive",
