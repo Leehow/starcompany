@@ -1364,6 +1364,9 @@ pub struct GovernanceBook {
     // --- [phase2-voyager-nomads] ---
     #[serde(default)]
     pub voyager_book: crate::v2::voyagers::VoyagerBook,
+    // --- [p4c-rebellion-parliament] ---
+    #[serde(default)]
+    pub regime_book: crate::v2::rebellion_regime::RebellionRegimeBook,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -3699,6 +3702,23 @@ pub enum SeatCommand {
         sample_id: String,
         target_frontier: String,
     },
+    // --- [p4c-rebellion-parliament] PeacePetition, Closed-Loop Rebellion & 1A Parliament ---
+    RespondPeacePetition {
+        petition_id: String,
+        accept: bool,
+    },
+    ProposeParliamentBill {
+        bill_kind: String,
+        #[serde(default)]
+        target_id: Option<String>,
+        #[serde(default)]
+        param_bp: Option<u16>,
+    },
+    WhipParliamentVote {
+        bill_id: String,
+        tactic: String,
+        grant_amount: Milli,
+    },
 
     // --- Shared Bilateral Charter ---
     ProposeCharter {
@@ -3774,7 +3794,11 @@ impl SeatCommand {
             // --- [phase2-voyager-nomads] ---
             | SeatCommand::ReviewVoyageCharter { .. }
             // --- [p3-boarding-cutaway] ---
-            | SeatCommand::LaunchMarineBoardingAssault { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::LaunchMarineBoardingAssault { .. }
+            // --- [p4c-rebellion-parliament] ---
+            | SeatCommand::RespondPeacePetition { .. }
+            | SeatCommand::ProposeParliamentBill { .. }
+            | SeatCommand::WhipParliamentVote { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -3987,6 +4011,10 @@ impl SeatCommand {
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly { .. } => "resolve_blind_box_anomaly",
             SeatCommand::RedeemBlindBoxSampleForRd { .. } => "redeem_blind_box_sample_for_rd",
+            // --- [p4c-rebellion-parliament] ---
+            SeatCommand::RespondPeacePetition { .. } => "respond_peace_petition",
+            SeatCommand::ProposeParliamentBill { .. } => "propose_parliament_bill",
+            SeatCommand::WhipParliamentVote { .. } => "whip_parliament_vote",
             SeatCommand::ProposeCharter { .. } => "propose_charter",
             SeatCommand::RespondCharterProposal { .. } => "respond_charter_proposal",
             SeatCommand::SystemSwitchController { .. } => "system_switch_controller",
@@ -4709,6 +4737,27 @@ impl SeatCommand {
                   f("target_frontier", "enum(KeelGravityMaterials|MagneticTorchPropulsion|ThermalSuperconductors|FireControlSupercomputing|HeavyNavalOrdnance|ClosedLoopBiosphere)", true, "注入的目标专精科研战线（匹配样本推荐战线可获 1.35x 共振科研突破倍率）"),
               ],
               r#"{"type":"redeem_blind_box_sample_for_rd","sample_id":"relic_1","target_frontier":"ClosedLoopBiosphere"}"#),
+            // --- [p4c-rebellion-parliament] ---
+            c("respond_peace_petition", "lord", "court", "批复贵族与总督在低战争支持度/高厌战下联名呈递的《停战请愿书》（准奏则推进停战并平抚不满 -1200bp；驳回则触发正统性危机并激起联署方 +2400bp 怨愤）",
+              vec![
+                  f("petition_id", "string", true, "待批复的《停战请愿书》ID (如 pet_1)"),
+                  f("accept", "bool", true, "true=准奏停战降级冲突，false=强行驳回继续战争"),
+              ],
+              r#"{"type":"respond_peace_petition","petition_id":"pet_1","accept":true}"#),
+            c("propose_parliament_bill", "lord", "court", "（议会共和制 1A 专属）内阁首辅向联省议会提交重大宪制法案（宣战授权、加税改革、紧急国防战债、军工定向授标豁免），立即在各行星议员与四大产业党团间启动席位计票",
+              vec![
+                  f("bill_kind", "enum(declare_war|tax_reform|emergency_defense_budget|shipyard_regulation)", true, "议案类型"),
+                  f("target_id", "string", false, "宣战授权目标政权 ID（bill_kind=declare_war 时必填）"),
+                  f("param_bp", "u16", false, "目标税率上限、扩容比例或船厂偏好上限 bp（可选）"),
+              ],
+              r#"{"type":"propose_parliament_bill","bill_kind":"declare_war","target_id":"empire_1","param_bp":null}"#),
+            c("whip_parliament_vote", "lord", "court", "（议会共和制 1A 专属）内阁首辅从中央国库向摇摆/反对省份的 LocalAdmin 地方省库实拨地方基建补助经费，争取议员改投赞成票以推动法案过半通过",
+              vec![
+                  f("bill_id", "string", true, "院内审议中的议案 ID (如 bill_1)"),
+                  f("tactic", "enum(infra_grant|fiscal_concession|defense_pork)", true, "党鞭游说拨款名目"),
+                  f("grant_amount", "number", true, "实拨地方基建经费总额 (信用币，由 Polity 划入各省 LocalAdmin)"),
+              ],
+              r#"{"type":"whip_parliament_vote","bill_id":"bill_1","tactic":"infra_grant","grant_amount":800}"#),
         ]
     }
 }
@@ -5309,6 +5358,21 @@ mod schema_tests {
             SeatCommand::RedeemBlindBoxSampleForRd {
                 sample_id: "relic_1".into(),
                 target_frontier: "ClosedLoopBiosphere".into(),
+            },
+            // --- [p4c-rebellion-parliament] ---
+            SeatCommand::RespondPeacePetition {
+                petition_id: "pet_1".into(),
+                accept: true,
+            },
+            SeatCommand::ProposeParliamentBill {
+                bill_kind: "declare_war".into(),
+                target_id: Some("empire_1".into()),
+                param_bp: None,
+            },
+            SeatCommand::WhipParliamentVote {
+                bill_id: "bill_1".into(),
+                tactic: "infra_grant".into(),
+                grant_amount: Milli::from_int(800),
             },
         ];
         samples.iter().map(SeatCommand::kind_name).collect()

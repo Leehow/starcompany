@@ -640,12 +640,18 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
                         | SeatCommand::BuildPlanetDistrict { .. }
                         | SeatCommand::BuildPlanetBuilding { .. }
                         // --- [phase2-voyager-nomads] ---
-                        | SeatCommand::ReviewVoyageCharter { .. } => {
+                        | SeatCommand::ReviewVoyageCharter { .. }
+                        // --- [p4c-rebellion-parliament] ---
+                        | SeatCommand::RespondPeacePetition { .. }
+                        | SeatCommand::ProposeParliamentBill { .. }
+                        | SeatCommand::WhipParliamentVote { .. } => {
                             world.lord_tutorial.court_action_done = true;
                         }
                         _ => {}
                     }
                 }
+                // --- [p4c-rebellion-parliament] Reactive grievance drivers ---
+                super::rebellion_regime::on_lord_command_applied(world, polity_id, &env.cmd);
             }
             push_log(world, format!("{} · {}", world.clock.format_date(), msg));
             CommandReceipt {
@@ -671,6 +677,10 @@ fn dispatch_command_inner(
     seat: &Seat,
     cmd: &SeatCommand,
 ) -> Result<String, CoreError> {
+    // --- [p4c-rebellion-parliament] Constitutional command gate under ParliamentaryRepublic ---
+    if let Seat::Lord { polity_id } = seat {
+        super::rebellion_regime::enforce_parliament_command_gate(world, polity_id, cmd)?;
+    }
     match (seat, cmd) {
         (_, SeatCommand::AcceptOffer {quote}) => super::exchange::trade(world,seat,quote),
         (_, SeatCommand::BankAction {action,amount,days}) => super::banking::operate(world,seat,action,*amount,*days),
@@ -1164,6 +1174,47 @@ fn dispatch_command_inner(
             corp_id,
             commission_id,
             blueprint_id.as_deref(),
+        ),
+        // --- [p4c-rebellion-parliament] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::RespondPeacePetition {
+                petition_id,
+                accept,
+            },
+        ) => super::rebellion_regime::respond_peace_petition(
+            world,
+            polity_id,
+            petition_id,
+            *accept,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::ProposeParliamentBill {
+                bill_kind,
+                target_id,
+                param_bp,
+            },
+        ) => super::rebellion_regime::propose_parliament_bill(
+            world,
+            polity_id,
+            bill_kind,
+            target_id.clone(),
+            *param_bp,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::WhipParliamentVote {
+                bill_id,
+                tactic,
+                grant_amount,
+            },
+        ) => super::rebellion_regime::whip_parliament_vote(
+            world,
+            polity_id,
+            bill_id,
+            tactic,
+            *grant_amount,
         ),
 
         // =================== Corp Commands ===================
@@ -2239,6 +2290,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
     // --- [p3-blindbox-century] ---
     notes.extend(super::blind_box::step_blind_box_day(world)?);
+    // --- [p4c-rebellion-parliament] ---
+    notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
     let daily_ai_cmds = ai::react_daily(world);
@@ -2312,6 +2365,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(crate::v2::patent_ecosystem::settle_patent_ecosystem_month(world)?);
         // --- [phase2-voyager-nomads] ---
         notes.extend(super::voyagers::settle_voyagers_and_nomads_month(world)?);
+        // --- [p4c-rebellion-parliament] ---
+        notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);
         // --- [p3-blindbox-century] ---

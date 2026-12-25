@@ -53,6 +53,8 @@ pub mod boarding_combat;
 pub mod regional_combat;
 // --- [p3-blindbox-century] ---
 pub mod blind_box;
+// --- [p4c-rebellion-parliament] ---
+pub mod rebellion_regime;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;

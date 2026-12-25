@@ -2638,16 +2638,18 @@ pub fn audit_planet(
     if planet.owner_polity.as_deref() != Some(polity_id) {
         return Err(CoreError::InvalidAction("只能审计本国星球".into()));
     }
-    let gov_id = match world
+    let gov_opt = match world
         .governance
         .planets
         .get(planet_id)
         .map(|r| &r.governance)
     {
-        Some(PlanetGovernance::AppointedGov { gov_id, .. }) => gov_id.clone(),
+        Some(PlanetGovernance::AppointedGov { gov_id, .. }) => Some(gov_id.clone()),
+        // --- [p4c-rebellion-parliament] Allow royal secret-service audit on FeudalFief worlds to uncover UndergroundPacts! ---
+        Some(PlanetGovernance::FeudalFief { .. }) => None,
         _ => {
             return Err(CoreError::InvalidAction(
-                "仅可对流官总督治下的星球发动腐败审计".into(),
+                "仅可对流官总督或封藩治下的星球派遣钦差审计".into(),
             ));
         }
     };
@@ -2663,28 +2665,67 @@ pub fn audit_planet(
         p.last_monthly_expense += budget;
     }
 
-    let now_month = world.clock.month_index();
-    let gov = world
-        .governance
-        .governors
-        .get_mut(&gov_id)
-        .ok_or_else(|| CoreError::InvalidAction(format!("总督档案缺失: {gov_id}")))?;
+    if let Some(gov_id) = gov_opt {
+        let now_month = world.clock.month_index();
+        let gov_name = {
+            let gov = world
+                .governance
+                .governors
+                .get_mut(&gov_id)
+                .ok_or_else(|| CoreError::InvalidAction(format!("总督档案缺失: {gov_id}")))?;
 
-    // Pure-integer discovery rate proportional to budget (15%..80% of unproven skim)
-    let ratio_bp = ((budget.raw() as i128 * 10_000) / 200_000).clamp(1_500, 8_000) as i64;
-    let unproven = (gov.cumulative_skim - gov.proven_illicit).max(Milli::ZERO);
-    let mut newly_proven = unproven.mul_bp_floor(ratio_bp);
-    if newly_proven.raw() == 0 && unproven.raw() > 0 {
-        newly_proven = unproven.min(Milli::from_int(1));
+            // Pure-integer discovery rate proportional to budget (15%..80% of unproven skim)
+            let ratio_bp = ((budget.raw() as i128 * 10_000) / 200_000).clamp(1_500, 8_000) as i64;
+            let unproven = (gov.cumulative_skim - gov.proven_illicit).max(Milli::ZERO);
+            let mut newly_proven = unproven.mul_bp_floor(ratio_bp);
+            if newly_proven.raw() == 0 && unproven.raw() > 0 {
+                newly_proven = unproven.min(Milli::from_int(1));
+            }
+            gov.proven_illicit += newly_proven;
+            gov.audited_reveal_month = Some(now_month + 1);
+            gov.name.clone()
+        };
+
+        // --- [p4c-rebellion-parliament] ---
+        let mut msg = format!(
+            "已拨付 {} 派遣审计组核查星球 {planet_id}（总督 {}），详细结果将于下月揭晓",
+            fmt_milli(budget),
+            gov_name
+        );
+        if let Some(pact_alert) = crate::v2::rebellion_regime::on_audit_planet_for_pacts(
+            world, polity_id, planet_id, budget,
+        ) {
+            msg.push_str(" · ");
+            msg.push_str(&pact_alert);
+        }
+        Ok(msg)
+    } else {
+        // --- [p4c-rebellion-parliament] Feudal fief counter-espionage audit ---
+        if let Some(PlanetGovernance::FeudalFief { house_id, .. }) = world
+            .governance
+            .planets
+            .get(planet_id)
+            .map(|r| r.governance.clone())
+        {
+            crate::v2::rebellion_regime::bump_house_grievance(
+                world,
+                &house_id,
+                300,
+                "皇室密探强行入境核查封邑",
+            );
+        }
+        let mut msg = format!(
+            "已拨付 {} 派遣皇室密探核查封藩星球 {planet_id} 军工与同盟动向",
+            fmt_milli(budget)
+        );
+        if let Some(pact_alert) = crate::v2::rebellion_regime::on_audit_planet_for_pacts(
+            world, polity_id, planet_id, budget,
+        ) {
+            msg.push_str(" · ");
+            msg.push_str(&pact_alert);
+        }
+        Ok(msg)
     }
-    gov.proven_illicit += newly_proven;
-    gov.audited_reveal_month = Some(now_month + 1);
-
-    Ok(format!(
-        "已拨付 {} 派遣审计组核查星球 {planet_id}（总督 {}），详细结果将于下月揭晓",
-        fmt_milli(budget),
-        gov.name
-    ))
 }
 
 /// Purge a corrupt Governor once `proven_illicit > 0`.
