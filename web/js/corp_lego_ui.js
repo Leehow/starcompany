@@ -1,11 +1,11 @@
 /**
- * StarCompany Phase 1 · Macro-Block `HullShell × FitOut` LEGO Ship Designer & Port Refit UI
- * -----------------------------------------------------------------------------------------
+ * StarCompany Phase 1 & 4D · Macro-Block `HullShell × FitOut` LEGO Ship Designer & Port Refit UI
+ * ----------------------------------------------------------------------------------------------
  * Strict Engineering Invariants:
  *   1. ZERO gameplay, physics, stress-edge, thermal, kinematics, or buyer-valuation math in JS.
  *      100% of previews and 1-click structural fixes come verbatim from Rust `POST /api/v2/ship_layout.preview`.
  *   2. Zero-flicker DOM updates via `morphHtml` (called by `corp_v2_ui.js`).
- *   3. 100% in-universe StarCompany setting terminology.
+ *   3. 100% in-universe StarCompany setting terminology; zero HTML comments inside template literals.
  */
 
 import { MATERIAL_META, PROCESS_META, resLabel } from './corp_art.js';
@@ -43,6 +43,7 @@ const SHELL_VISUAL = {
 const FITOUT_ICON = {
   bulk_cargo_racks: '📦',
   shipboard_arms_factory: '⚙',
+  shipboard_component_workshop: '🏭',
   star_commercial_promenade: '🏮',
   assault_shuttle_hangar: '🚀',
   heavy_ore_solar_refinery: '⛏',
@@ -57,6 +58,8 @@ const FITOUT_ICON = {
   thermal_radiator_wing: '❄',
   magnetic_torch_engine: '🔥',
 };
+
+const COL_LABEL_ZH = ['左舷', '中轴脊柱', '右舷'];
 
 function esc(s) {
   return String(s ?? '')
@@ -82,6 +85,10 @@ function fmtBp(bp) {
   return `${(num(bp, 0) / 100).toFixed(1)}%`;
 }
 
+function chassisRowCount(chassis) {
+  return chassis === 'small' ? 2 : chassis === 'medium' ? 3 : chassis === 'capital' ? 4 : 5;
+}
+
 function cellPixelCenter(coord, rows) {
   if (coord.is_deep_core) {
     return { x: 430, y: 82 + Math.floor((rows * 78) / 2), w: 108, h: 76 };
@@ -102,7 +109,7 @@ function renderMacroCrossSectionSvg({
   activeScenarioId,
 }) {
   const chassis = layout?.chassis || 'capital';
-  const rows = chassis === 'small' ? 2 : chassis === 'medium' ? 3 : chassis === 'capital' ? 4 : 5;
+  const rows = chassisRowCount(chassis);
   const hasDeep = chassis === 'titan';
   const svgW = hasDeep ? 516 : 412;
   const svgH = 118 + rows * 78;
@@ -110,7 +117,6 @@ function renderMacroCrossSectionSvg({
   const coordMap = new Map((cellCatalog || []).map((c) => [num(c.cell_id), c]));
   const blocks = Array.isArray(layout?.blocks) ? layout.blocks : [];
 
-  // Map cell_id -> { block, blockIdx }
   const cellToBlock = new Map();
   blocks.forEach((blk, idx) => {
     const sr = Math.max(1, num(blk.span_rows, 1));
@@ -129,7 +135,6 @@ function renderMacroCrossSectionSvg({
     }
   });
 
-  // Scenario overlay highlights (breached / depressurized cells from Rust micro-sim)
   const simMap = {
     frontline_battle: evaluation?.frontline_battle_sim,
     pirate_boarding: evaluation?.pirate_boarding_sim,
@@ -140,12 +145,10 @@ function renderMacroCrossSectionSvg({
   const depressSet = new Set(activeSim?.depressurized_cells || []);
   const cookoffSet = new Set(evaluation?.cookoff_splash_cells || []);
 
-  // Hull outer contour
   const hullTopY = 20;
   const hullBotY = 42 + rows * 78;
   const hullOutline = `M 180 ${hullTopY} L 342 46 L 354 ${hullBotY} L 68 ${hullBotY} L 80 46 Z`;
 
-  // Render empty / skeleton cells first
   const cellRects = [];
   for (const coord of cellCatalog || []) {
     const cid = num(coord.cell_id);
@@ -156,8 +159,12 @@ function renderMacroCrossSectionSvg({
     if (!entry) {
       const isSel = cid === selectedCellId;
       const isBreach = breachedSet.has(cid);
+      const posDesc = coord.is_deep_core
+        ? '深层主龙骨核心格'
+        : `第 ${num(coord.row) + 1} 排${COL_LABEL_ZH[num(coord.col)] || ''}`;
+      const aria = `舱格 #${cid}（${posDesc}）：空置骨架走廊，按回车或空格涂刷当前积木，方向键移动焦点`;
       cellRects.push(`
-        <g data-lego-cell="${cid}" style="cursor:pointer">
+        <g data-lego-cell="${cid}" role="button" tabindex="0" aria-label="${esc(aria)}" style="cursor:pointer">
           <rect x="${left}" y="${top}" width="${pos.w}" height="${pos.h}" rx="7"
             fill="rgba(15,23,42,0.55)"
             stroke="${isSel ? '#facc15' : isBreach ? '#ef4444' : 'rgba(148,163,184,0.32)'}"
@@ -169,7 +176,6 @@ function renderMacroCrossSectionSvg({
     }
   }
 
-  // Render placed `1x1` and multi-cell macro-blocks
   blocks.forEach((blk) => {
     const anchor = num(blk.anchor_cell);
     const coord = coordMap.get(anchor);
@@ -189,7 +195,6 @@ function renderMacroCrossSectionSvg({
     const foMeta = blk.fitout ? fitoutCatalogMap.get(blk.fitout) : null;
     const foIcon = blk.fitout ? FITOUT_ICON[blk.fitout] || '🔧' : '○';
 
-    // Check if any covered cell is selected / breached / depressurized / cookoff
     let isSel = false;
     let isBreach = false;
     let isDepress = false;
@@ -210,17 +215,23 @@ function renderMacroCrossSectionSvg({
     }
 
     const spanTag = sr * sc > 1 ? ` [${sr}×${sc}]` : '';
+    const shLabel = shMeta?.label_zh || vis.badge;
+    const foLabel = foMeta?.label_zh || '未装修毛坯';
     const primaryTitle =
       activeLayer === 'shell'
-        ? `${vis.icon} ${shMeta?.label_zh || vis.badge}${spanTag}`
-        : `${foIcon} ${foMeta?.label_zh || '未装修毛坯'}`;
+        ? `${vis.icon} ${shLabel}${spanTag}`
+        : `${foIcon} ${foLabel}`;
     const subTitle =
       activeLayer === 'shell'
         ? `装修: ${foMeta?.label_zh || '空置'}`
         : `毛坯: ${vis.badge}${spanTag} (#${anchor})`;
+    const posDesc = coord.is_deep_core
+      ? '深层主龙骨核心格'
+      : `第 ${num(coord.row) + 1} 排${COL_LABEL_ZH[num(coord.col)] || ''}`;
+    const aria = `舱格 #${anchor}（${posDesc}，${sr}×${sc}）：毛坯 ${shLabel}，内部装修 ${foLabel}，按回车或空格涂刷，方向键移动焦点`;
 
     cellRects.push(`
-      <g data-lego-cell="${anchor}" draggable="true" style="cursor:pointer">
+      <g data-lego-cell="${anchor}" role="button" tabindex="0" aria-label="${esc(aria)}" style="cursor:pointer">
         <rect x="${left}" y="${top}" width="${width}" height="${height}" rx="8"
           fill="${isDepress ? 'rgba(239,68,68,0.30)' : vis.fill}"
           stroke="${isSel ? '#fde047' : isBreach ? '#ef4444' : vis.stroke}"
@@ -233,7 +244,6 @@ function renderMacroCrossSectionSvg({
     `);
   });
 
-  // Render StructuralGraph stress edges & crimson fracture cracks
   const edgeLines = [];
   for (const edge of evaluation?.structural?.edges || []) {
     const c1 = coordMap.get(num(edge.from_cell));
@@ -256,7 +266,7 @@ function renderMacroCrossSectionSvg({
     const isDeepStrut = c1.is_deep_core || c2.is_deep_core;
 
     edgeLines.push(`
-      <g>
+      <g pointer-events="none">
         <line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}"
           stroke="${color}" stroke-width="${width}"
           stroke-dasharray="${isDeepStrut ? '4,3' : 'none'}" opacity="${band === 'green' ? 0.55 : 0.92}"/>
@@ -272,7 +282,6 @@ function renderMacroCrossSectionSvg({
     `);
   }
 
-  // Render Thermal & Power Adjacency Conduits
   const linkLines = [];
   for (const lnk of evaluation?.adjacency_links || []) {
     const c1 = coordMap.get(num(lnk.from_cell));
@@ -289,32 +298,33 @@ function renderMacroCrossSectionSvg({
             ? '#22d3ee'
             : '#a3e635';
     linkLines.push(`
-      <line x1="${p1.x}" y1="${p1.y - 10}" x2="${p2.x}" y2="${p2.y - 10}"
+      <line pointer-events="none" x1="${p1.x}" y1="${p1.y - 10}" x2="${p2.x}" y2="${p2.y - 10}"
         stroke="${stroke}" stroke-width="2.4" stroke-dasharray="6,3" opacity="0.9"/>
     `);
   }
 
   return `
-    <svg viewBox="0 0 ${svgW} ${svgH}" width="100%" style="max-height:470px;display:block;background:radial-gradient(circle at 50% 35%, rgba(30,41,59,0.75), rgba(2,6,23,0.94));border-radius:10px;border:1px solid rgba(56,189,248,0.28)">
-      <path d="${hullOutline}" fill="rgba(15,23,42,0.72)" stroke="rgba(56,189,248,0.38)" stroke-width="2"/>
-      <text x="68" y="22" text-anchor="middle" fill="#64748b" font-size="10">左舷 PORT</text>
-      <text x="180" y="16" text-anchor="middle" fill="#38bdf8" font-size="10.5" font-weight="700">▲ 舰首中轴龙骨 SPINE</text>
-      <text x="292" y="22" text-anchor="middle" fill="#64748b" font-size="10">右舷 STBD</text>
-      ${hasDeep ? `<text x="430" y="34" text-anchor="middle" fill="#c084fc" font-size="10.5" font-weight="700">▼ 深层主龙骨核心层</text>` : ''}
+    <svg data-lego-svg viewBox="0 0 ${svgW} ${svgH}" width="100%"
+      style="max-height:386px;display:block;user-select:none;-webkit-user-select:none;touch-action:none;background:radial-gradient(circle at 50% 35%, rgba(30,41,59,0.75), rgba(2,6,23,0.94));border-radius:10px;border:1px solid rgba(56,189,248,0.28)">
+      <path pointer-events="none" d="${hullOutline}" fill="rgba(15,23,42,0.72)" stroke="rgba(56,189,248,0.38)" stroke-width="2"/>
+      <text pointer-events="none" x="68" y="22" text-anchor="middle" fill="#64748b" font-size="10">左舷 PORT</text>
+      <text pointer-events="none" x="180" y="16" text-anchor="middle" fill="#38bdf8" font-size="10.5" font-weight="700">▲ 舰首中轴龙骨 SPINE</text>
+      <text pointer-events="none" x="292" y="22" text-anchor="middle" fill="#64748b" font-size="10">右舷 STBD</text>
+      ${hasDeep ? `<text pointer-events="none" x="430" y="34" text-anchor="middle" fill="#c084fc" font-size="10.5" font-weight="700">▼ 深层主龙骨核心层</text>` : ''}
       ${edgeLines.join('')}
       ${cellRects.join('')}
       ${linkLines.join('')}
-      <text x="180" y="${svgH - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">▼ 舰尾磁喷管尾流区 · 边线颜色=龙骨剪切率 (&lt;70%绿 / 70-90%黄 / 90-100%橙 / &gt;100%红裂纹)</text>
+      <text pointer-events="none" x="180" y="${svgH - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">▼ 舰尾尾流区 · 按住拖拽连续涂刷 · 方向键+空格键盘拼装</text>
     </svg>
   `;
 }
 
-export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) {
+export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, onSaveAndPitch }) {
   const state = {
-    mode: 'lego', // 'lego' | 'classic_slots'
+    mode: 'lego',
     name: '天商级远洋武装巨轮 Mk-I',
     chassis: 'capital',
-    activeLayer: 'shell', // 'shell' | 'fitout'
+    activeLayer: 'shell',
     brushSpan: '1x1',
     brushShell: 'open_mega_bay',
     brushFitout: 'bulk_cargo_racks',
@@ -327,9 +337,13 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
     previewError: '',
     previewSeq: 0,
     dragSourceCell: null,
-    // In-port fast interior FitOut refit state
+    brushStrokeActive: false,
+    strokePaintedCells: new Set(),
+    strokeDirty: false,
+    suppressNextClick: false,
+    previewDebounceTimer: 0,
     refitShipId: '',
-    refitDraftMap: new Map(), // shipId -> Map<cellId, fitout>
+    refitDraftMap: new Map(),
   };
 
   function currentPreviewKey(extraTag = '') {
@@ -338,6 +352,10 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
   }
 
   async function fetchLayoutPreview({ preset = null, applyFixIndex = null, force = false } = {}) {
+    if (state.previewDebounceTimer) {
+      clearTimeout(state.previewDebounceTimer);
+      state.previewDebounceTimer = 0;
+    }
     const key = currentPreviewKey(`${preset || ''}:${applyFixIndex ?? ''}`);
     if (!force && !preset && applyFixIndex === null && key === state.previewKey && state.previewResp) {
       return;
@@ -385,6 +403,16 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
     }
   }
 
+  function scheduleDebouncedPreview(delayMs = 55) {
+    if (state.previewDebounceTimer) {
+      clearTimeout(state.previewDebounceTimer);
+    }
+    state.previewDebounceTimer = setTimeout(() => {
+      state.previewDebounceTimer = 0;
+      fetchLayoutPreview({ force: true });
+    }, delayMs);
+  }
+
   function findBlockCoveringCell(layout, cellId) {
     if (!layout || !Array.isArray(layout.blocks)) return null;
     const hasDeep = layout.chassis === 'titan';
@@ -408,9 +436,10 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
     return null;
   }
 
-  function applyBrushToCell(cellId) {
-    if (!state.layout) return;
-    const next = JSON.parse(JSON.stringify(state.layout));
+  function paintCellInState(cellId) {
+    if (!state.layout) return false;
+    const prevJson = JSON.stringify(state.layout);
+    const next = JSON.parse(prevJson);
     state.selectedCellId = cellId;
 
     if (state.activeLayer === 'shell') {
@@ -419,12 +448,11 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
         if (hit) next.blocks.splice(hit.idx, 1);
       } else {
         const [srRaw, scRaw] = state.brushSpan.split('x').map((x) => Number(x) || 1);
-        const rows = next.chassis === 'small' ? 2 : next.chassis === 'medium' ? 3 : next.chassis === 'capital' ? 4 : 5;
+        const rows = chassisRowCount(next.chassis);
         const isDeep = next.chassis === 'titan' && cellId === 15;
         const sr = isDeep ? 1 : Math.min(srRaw, rows - Math.floor(cellId / 3));
         const sc = isDeep ? 1 : Math.min(scRaw, 3 - (cellId % 3));
 
-        // Clear any existing blocks overlapping the new footprint
         const targetCells = new Set();
         if (isDeep) {
           targetCells.add(15);
@@ -461,35 +489,67 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
           fitout: shMeta?.default_fitout || null,
         });
       }
-      state.layout = next;
-      fetchLayoutPreview({ force: true });
-    } else {
-      // Layer 2 (`FitOut`) edit: swap interior FitOut without rebuilding HullShell
-      const hit = findBlockCoveringCell(next, cellId);
-      if (!hit) return;
-      const foCatalog = state.previewResp?.fitout_catalog || [];
-      const foMeta = foCatalog.find((f) => f.kind === state.brushFitout);
-      if (foMeta && Array.isArray(foMeta.compatible_shells) && foMeta.compatible_shells.includes(hit.blk.shell)) {
-        hit.blk.fitout = state.brushFitout;
-        state.layout = next;
-        fetchLayoutPreview({ force: true });
-      } else {
-        requestRender?.();
-      }
+      const changed = JSON.stringify(next) !== prevJson;
+      if (changed) state.layout = next;
+      return changed;
     }
+
+    const hit = findBlockCoveringCell(next, cellId);
+    if (!hit) return false;
+    const foCatalog = state.previewResp?.fitout_catalog || [];
+    const foMeta = foCatalog.find((f) => f.kind === state.brushFitout);
+    if (foMeta && Array.isArray(foMeta.compatible_shells) && foMeta.compatible_shells.includes(hit.blk.shell)) {
+      hit.blk.fitout = state.brushFitout;
+      const changed = JSON.stringify(next) !== prevJson;
+      if (changed) state.layout = next;
+      return changed;
+    }
+    return false;
+  }
+
+  function applyBrushToCell(cellId) {
+    const changed = paintCellInState(cellId);
+    requestRender?.();
+    if (changed) {
+      scheduleDebouncedPreview(45);
+    }
+  }
+
+  function finishBrushStroke() {
+    if (!state.brushStrokeActive) return false;
+    state.brushStrokeActive = false;
+    state.strokePaintedCells.clear();
+    if (state.strokeDirty) {
+      state.strokeDirty = false;
+      scheduleDebouncedPreview(35);
+    }
+    setTimeout(() => {
+      state.suppressNextClick = false;
+    }, 90);
+    return true;
+  }
+
+  const onWindowPointerUp = () => {
+    finishBrushStroke();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('mouseup', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerUp);
+    window.addEventListener('blur', onWindowPointerUp);
   }
 
   function renderModeToggleBar() {
     return `
-      <div class="v2-card" style="padding:10px 14px;margin-bottom:10px;border-color:rgba(56,189,248,0.42)" data-morph-key="lego-mode-bar">
-        <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+      <div class="v2-card" style="padding:5px 10px;margin-bottom:2px;border-color:rgba(56,189,248,0.42)" data-morph-key="lego-mode-bar">
+        <div class="v2-between" style="flex-wrap:wrap;gap:6px">
           <div>
-            <strong style="color:#7dd3fc;font-size:13.5px">🧱 造船总师设计架构切换</strong>
-            <span class="v2-muted" style="font-size:11.5px;margin-left:8px">支持「毛坯结构层 × 后期内部装修层」通用大积木造船与传统组件槽位 CAD 双模式同源定型</span>
+            <strong style="color:#7dd3fc;font-size:12.5px">🧱 造船总师设计架构切换</strong>
+            <span class="v2-muted" style="font-size:11px;margin-left:6px">通用双层积木剖面 vs 传统七角色槽位 CAD 同源定型</span>
           </div>
           <div class="v2-seg">
-            <button type="button" class="${state.mode === 'lego' ? 'is-active' : ''}" data-lego-set-mode="lego">🧱 积木毛坯×装修设计台 (6/9/12/16格)</button>
-            <button type="button" class="${state.mode === 'classic_slots' ? 'is-active' : ''}" data-lego-set-mode="classic_slots">🔩 传统七角色槽位级 CAD</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'lego' ? 'is-active' : ''}" data-lego-set-mode="lego">🧱 积木毛坯×装修设计台 (6/9/12/16格)</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'classic_slots' ? 'is-active' : ''}" data-lego-set-mode="classic_slots">🔩 传统七角色槽位级 CAD</button>
           </div>
         </div>
       </div>
@@ -514,7 +574,6 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
       ? fitoutCatalog.filter((f) => (f.compatible_shells || []).includes(selectedShell))
       : fitoutCatalog;
 
-    // Collect docked LEGO ships eligible for fast 5%-15% in-port FitOut refit
     const legoShips = [
       ...(ctx.corpShips || []),
       ...((ctx.raw?.military?.ships || []).filter((s) => s.block_layout && s.location_system_id)),
@@ -527,106 +586,94 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
     const maxUtil = num(ev?.structural?.max_edge_util_bp, 0);
     const launchSafe = ev ? Boolean(ev.structural?.launch_safe) : true;
     const specsValid = ev ? Boolean(ev.synthesized_specs?.valid) : false;
+    const navyWtp = ev?.customer_quotes?.navy_quote?.willingness_to_pay ?? ev?.synthesized_specs?.estimated_cost ?? 0;
 
     return `
       ${renderModeToggleBar()}
 
       <div class="v2-split-main" data-morph-key="lego-main-split">
-        <!-- LEFT: Chassis Scale, Presets, Two-Layer Palette & Interactive Cross-Section SVG -->
-        <form class="v2-card" data-form-lego-blueprint>
-          <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-            <div class="v2-card-title" style="margin:0"><span>1. 通用立体剖面积木底盘（废除死板船种模板 · 拼法决定定位）</span></div>
+        <form class="v2-card" style="padding:9px 12px" data-form-lego-blueprint>
+          <div class="v2-between" style="margin-bottom:4px;flex-wrap:wrap;gap:6px">
+            <div class="v2-card-title" style="margin:0;font-size:13.5px"><span>1. 通用立体剖面积木底盘（按住拖拽连续涂刷 · 拼法决定定位）</span></div>
             <span class="v2-pill v2-pill-cyan v2-mono">${esc(ev?.dynamic_class_name || '正在验算自动冠名...')}</span>
           </div>
 
-          <!-- 4 Universal Chassis Tiers -->
-          <div class="v2-grid-4" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:10px">
+          <div class="v2-grid-4" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:7px">
             ${CHASSIS_TABS.map((ch) => `
               <button type="button" class="v2-btn ${state.chassis === ch.id ? 'v2-btn-primary' : ''}"
-                style="flex-direction:column;align-items:flex-start;padding:7px 9px"
+                style="flex-direction:column;align-items:flex-start;padding:5px 8px"
                 data-lego-chassis="${ch.id}">
-                <strong>${esc(ch.short)}</strong>
-                <small style="opacity:.82;font-size:10px">${esc(ch.sub)} · ${esc(ch.sections)}</small>
+                <strong style="font-size:12px">${esc(ch.short)}</strong>
+                <small style="opacity:.82;font-size:9.8px">${esc(ch.sub)}</small>
               </button>
             `).join('')}
           </div>
 
-          <!-- 6 Archetype Starter Templates -->
-          <div class="v2-role-pills" style="margin-bottom:10px">
+          <div class="v2-role-pills" style="margin-bottom:7px;gap:5px">
             ${LEGO_PRESETS.map((p) => `
-              <button type="button" class="v2-btn v2-btn-sm" data-lego-preset="${p.id}" title="${esc(p.hint)}">${esc(p.label)}</button>
+              <button type="button" class="v2-btn v2-btn-sm" style="padding:3px 8px" data-lego-preset="${p.id}" title="${esc(p.hint)}">${esc(p.label)}</button>
             `).join('')}
           </div>
 
-          <div class="v2-form-grid" style="margin-bottom:10px">
-            <div class="v2-field">
-              <label>积木舰船型号名称</label>
-              <input class="v2-input v2-mono" name="lego_name" data-lego-name value="${esc(state.name)}" required>
-            </div>
-            <div class="v2-field">
-              <label>承力主龙骨材料族</label>
-              <select class="v2-select" data-lego-keel-mat>
-                ${KEEL_MATERIAL_OPTS.map((m) => `
-                  <option value="${m.id}" ${layout?.keel_material === m.id ? 'selected' : ''}>${esc(m.label)}</option>
-                `).join('')}
-              </select>
-            </div>
-            <div class="v2-field">
-              <label>整舰制造工艺</label>
-              <select class="v2-select" data-lego-proc>
-                ${PROCESS_META.map((p) => {
-                  const ok = ctx.unlockedProcesses.has(p.id);
-                  return `<option value="${p.id}" ${layout?.process_id === p.id ? 'selected' : ''} ${!ok ? 'disabled' : ''}>${ok ? '✓ ' : '🔒 '}${esc(p.label)}</option>`;
-                }).join('')}
-              </select>
-            </div>
-            <div class="v2-field">
-              <label>传统钢梁加粗加固</label>
-              <button type="button" class="v2-btn ${layout?.reinforce_steel_girders ? 'v2-btn-amber' : ''}" style="width:100%" data-lego-toggle-girders>
-                ${layout?.reinforce_steel_girders ? '✓ 已焊装加粗重型钢梁 (+48%承力 / +22%干重)' : '○ 标准轻量化梁架 (点击可加粗钢梁抗裂)'}
-              </button>
-            </div>
+          <div style="display:grid;grid-template-columns:1.1fr 1fr 1fr;gap:7px;margin-bottom:7px">
+            <select class="v2-select" style="padding:4px 8px;font-size:11.5px" data-lego-keel-mat aria-label="承力主龙骨材料族">
+              ${KEEL_MATERIAL_OPTS.map((m) => `
+                <option value="${m.id}" ${layout?.keel_material === m.id ? 'selected' : ''}>${esc(m.label)}</option>
+              `).join('')}
+            </select>
+            <select class="v2-select" style="padding:4px 8px;font-size:11.5px" data-lego-proc aria-label="整舰制造工艺">
+              ${PROCESS_META.map((p) => {
+                const ok = ctx.unlockedProcesses.has(p.id);
+                return `<option value="${p.id}" ${layout?.process_id === p.id ? 'selected' : ''} ${!ok ? 'disabled' : ''}>${ok ? '✓ ' : '🔒 '}${esc(p.label)}</option>`;
+              }).join('')}
+            </select>
+            <button type="button" class="v2-btn v2-btn-sm ${layout?.reinforce_steel_girders ? 'v2-btn-amber' : ''}" data-lego-toggle-girders>
+              ${layout?.reinforce_steel_girders ? '✓ 加粗重型钢梁 (+48%承力)' : '○ 标准轻量化梁架 (可加粗)'}
+            </button>
           </div>
 
-          <!-- Two-Layer Toggle (HullShell vs FitOut) + Multi-Cell Span Selector -->
-          <div style="padding:9px 11px;border-radius:8px;background:rgba(15,23,42,0.75);border:1px solid rgba(56,189,248,0.28);margin-bottom:10px">
-            <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+          <div style="padding:7px 10px;border-radius:8px;background:rgba(15,23,42,0.75);border:1px solid rgba(56,189,248,0.28);margin-bottom:8px">
+            <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
               <div class="v2-seg">
-                <button type="button" class="${state.activeLayer === 'shell' ? 'is-active' : ''}" data-lego-layer="shell">🏗 第一层：物理毛坯结构层 (定骨架)</button>
-                <button type="button" class="${state.activeLayer === 'fitout' ? 'is-active' : ''}" data-lego-layer="fitout">🛋 第二层：内部装修用途层 (可进港快改)</button>
+                <button type="button" class="${state.activeLayer === 'shell' ? 'is-active' : ''}" style="padding:4px 9px;font-size:11.5px" data-lego-layer="shell">🏗 第一层：物理毛坯结构层</button>
+                <button type="button" class="${state.activeLayer === 'fitout' ? 'is-active' : ''}" style="padding:4px 9px;font-size:11.5px" data-lego-layer="fitout">🛋 第二层：内部装修用途层</button>
               </div>
               ${state.activeLayer === 'shell' ? `
                 <div class="v2-row" style="gap:4px">
-                  <span class="v2-muted" style="font-size:11px">积木跨度:</span>
+                  <span class="v2-muted" style="font-size:10.5px">积木跨度:</span>
                   ${['1x1', '1x2', '2x1', '2x2'].map((sp) => `
                     <button type="button" class="v2-btn v2-btn-sm ${state.brushSpan === sp ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                      style="padding:2px 7px"
                       ${sp === '2x2' && state.chassis === 'small' ? 'disabled' : ''}
                       data-lego-span="${sp}">${sp.replace('x', '×')}</button>
                   `).join('')}
                 </div>
-              ` : '<span class="v2-pill v2-pill-good">点击下方装修包或直接点选舱格更换室内用途</span>'}
+              ` : '<span class="v2-pill v2-pill-good" style="font-size:10.5px">点选或按住扫过舱格即可更换室内用途</span>'}
             </div>
 
             ${state.activeLayer === 'shell' ? `
-              <div class="v2-row" style="flex-wrap:wrap;gap:5px">
+              <div class="v2-row" style="flex-wrap:wrap;gap:4px">
                 ${shellCatalog.map((sh) => {
                   const vis = SHELL_VISUAL[sh.kind] || SHELL_VISUAL.open_mega_bay;
                   return `
                     <button type="button" class="v2-btn v2-btn-sm ${state.brushShell === sh.kind ? 'v2-btn-primary' : ''}"
+                      style="padding:3px 8px;font-size:11px"
                       data-lego-brush-shell="${sh.kind}" title="${esc(sh.summary_zh)}">
-                      ${vis.icon} ${esc(sh.label_zh)} <small style="opacity:.75">(刚度${sh.stiffness})</small>
+                      ${vis.icon} ${esc(sh.label_zh)} <small style="opacity:.75">(刚${sh.stiffness})</small>
                     </button>
                   `;
                 }).join('')}
                 <button type="button" class="v2-btn v2-btn-sm ${state.brushShell === 'empty_corridor' ? 'v2-btn-amber' : 'v2-btn-ghost'}"
+                  style="padding:3px 8px;font-size:11px"
                   data-lego-brush-shell="empty_corridor" title="清空为无防护骨架走廊（减重省钱，但炮弹直穿、跳帮秒过）">
-                  ◌ 留空骨架走廊
+                  ◌ 留空走廊
                 </button>
               </div>
             ` : `
-              <div class="v2-row" style="flex-wrap:wrap;gap:5px">
+              <div class="v2-row" style="flex-wrap:wrap;gap:4px">
                 ${compatibleFitoutsForSelected.map((fo) => `
                   <button type="button" class="v2-btn v2-btn-sm ${state.brushFitout === fo.kind ? 'v2-btn-primary' : ''}"
+                    style="padding:3px 8px;font-size:11px"
                     data-lego-brush-fitout="${fo.kind}">
                     ${FITOUT_ICON[fo.kind] || '🔧'} ${esc(fo.label_zh)}
                   </button>
@@ -635,66 +682,84 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
             `}
           </div>
 
-          <!-- Interactive Top-Down Ship Cross-Section SVG -->
-          <div style="margin-bottom:10px">
-            ${renderMacroCrossSectionSvg({
-              layout,
-              evaluation: ev,
-              cellCatalog: resp?.cell_catalog || [],
-              shellCatalogMap: shellMap,
-              fitoutCatalogMap: fitoutMap,
-              activeLayer: state.activeLayer,
-              selectedCellId: state.selectedCellId,
-              activeScenarioId: state.activeScenarioId,
-            })}
-          </div>
+          <div class="v2-lego-canvas-workspace">
+            <div>
+              ${renderMacroCrossSectionSvg({
+                layout,
+                evaluation: ev,
+                cellCatalog: resp?.cell_catalog || [],
+                shellCatalogMap: shellMap,
+                fitoutCatalogMap: fitoutMap,
+                activeLayer: state.activeLayer,
+                selectedCellId: state.selectedCellId,
+                activeScenarioId: state.activeScenarioId,
+              })}
+            </div>
 
-          ${selectedEntry ? `
-            <div style="padding:8px 11px;border-radius:7px;background:rgba(0,0,0,0.34);border:1px solid rgba(56,189,248,0.22);margin-bottom:10px;font-size:12px">
-              <div class="v2-between" style="flex-wrap:wrap;gap:6px">
-                <span>选中舱段 <b>#${selectedEntry.blk.anchor_cell}</b> (${selectedEntry.blk.span_rows}×${selectedEntry.blk.span_cols}) · 毛坯：<b class="v2-cyan">${esc(shellMap.get(selectedEntry.blk.shell)?.label_zh || selectedEntry.blk.shell)}</b></span>
-                <label class="v2-row" style="gap:6px">
-                  <span class="v2-muted">更换该舱内部装修：</span>
-                  <select class="v2-select" data-lego-cell-fitout-sel="${selectedEntry.blk.anchor_cell}" style="width:auto">
+            <div class="v2-lego-sticky-rail" data-lego-sticky-actions>
+              <div class="v2-between" style="gap:4px">
+                <strong style="font-size:12px;color:#7dd3fc">⚓ 即时定型与推销台</strong>
+                <span class="v2-pill ${specsValid ? 'v2-pill-good' : 'v2-pill-danger'}" style="font-size:10px">
+                  ${specsValid ? '✓ 物理合格' : '⚠ 待解红线'}
+                </span>
+              </div>
+
+              <div class="v2-field" style="gap:3px">
+                <label style="font-size:10.5px">积木舰船型号名称</label>
+                <input class="v2-input v2-mono" style="padding:5px 8px;font-size:12px" name="lego_name" data-lego-name value="${esc(state.name)}" required>
+              </div>
+
+              <div class="v2-mono" style="font-size:10.5px;color:#cbd5e1;padding:3px 7px;border-radius:6px;background:rgba(0,0,0,0.34)">
+                造价 <b>~${fmt(ev?.synthesized_specs?.estimated_cost, 0)} Cr</b> · 海军估值 <b class="v2-good">${fmt(navyWtp, 0)} Cr</b>
+              </div>
+
+              <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary" style="width:100%;padding:5px 10px" data-lego-save-btn ${!specsValid ? 'disabled' : ''}>
+                💾 定型保存蓝图
+              </button>
+
+              <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" style="width:100%;padding:5px 10px" data-lego-save-and-pitch ${!specsValid ? 'disabled' : ''}
+                title="一键定型保存蓝图并以海军部建议估值递交原型首舰推销立项">
+                📨 定型并一键向领主推销
+              </button>
+
+              ${selectedEntry ? `
+                <div style="padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.34);border:1px solid rgba(56,189,248,0.22);font-size:11px">
+                  <div style="margin-bottom:4px">
+                    选中 <b>#${selectedEntry.blk.anchor_cell}</b> (${selectedEntry.blk.span_rows}×${selectedEntry.blk.span_cols}) · <b class="v2-cyan">${esc(shellMap.get(selectedEntry.blk.shell)?.label_zh || selectedEntry.blk.shell)}</b>
+                  </div>
+                  <select class="v2-select" style="width:100%;padding:4px 7px;font-size:11px" data-lego-cell-fitout-sel="${selectedEntry.blk.anchor_cell}" aria-label="更换选中舱格内部装修">
                     ${fitoutCatalog
                       .filter((f) => (f.compatible_shells || []).includes(selectedEntry.blk.shell))
                       .map((f) => `<option value="${f.kind}" ${selectedEntry.blk.fitout === f.kind ? 'selected' : ''}>${FITOUT_ICON[f.kind] || ''} ${esc(f.label_zh)}</option>`)
                       .join('')}
                   </select>
-                </label>
-              </div>
+                </div>
+              ` : `
+                <div class="v2-muted" style="font-size:10.5px;line-height:1.4">
+                  当前选中空走廊 <b>#${state.selectedCellId}</b>：点击、按住横扫或按空格键即可铺设积木。
+                </div>
+              `}
             </div>
-          ` : ''}
-
-          <div class="v2-between" style="flex-wrap:wrap;gap:8px">
-            <span class="v2-muted" style="font-size:11.5px">提示：在剖面图点击舱格即可涂刷当前积木，也可按住已有舱格拖拽至目标舱格互换空间位置！</span>
-            <button type="submit" class="v2-btn v2-btn-primary v2-btn-lg" ${!specsValid ? 'disabled' : ''}>
-              💾 定型冻结积木蓝图 (${esc(ev?.dynamic_class_name || '')})
-            </button>
           </div>
         </form>
 
-        <!-- RIGHT: 4-Constraint Telemetry, 3-Option Crack Fix Advisor & 3-Scenario Buyer Valuations -->
         <div class="v2-col">
           ${ev && !launchSafe && Array.isArray(ev.structural?.fix_suggestions) && ev.structural.fix_suggestions.length > 0 ? `
-            <div class="v2-card" style="border:1.5px solid #ef4444;background:rgba(127,29,29,0.28)">
-              <div class="v2-card-title" style="color:#fecaca">
+            <div class="v2-card" style="padding:11px 13px;border:1.5px solid #ef4444;background:rgba(127,29,29,0.28)">
+              <div class="v2-card-title" style="color:#fecaca;font-size:13px">
                 <span>🚨 龙骨剪切应力超限 (${fmtBp(maxUtil)} &gt; 100% 红线裂纹) · 一键三选一破局</span>
               </div>
-              <div class="v2-muted" style="font-size:11.5px;margin-bottom:8px;color:#fecdd3">
-                重型设备悬臂布置于低刚度外舷通高巨舱导致自引力与推力弯矩撕裂主龙骨！任选下方一种工程方案一键消除裂纹：
-              </div>
-              <div class="v2-col" style="gap:7px">
+              <div class="v2-col" style="gap:6px;margin-top:6px">
                 ${ev.structural.fix_suggestions.map((sug, idx) => `
-                  <div style="padding:8px 10px;border-radius:7px;background:rgba(0,0,0,0.42);border:1px solid rgba(248,113,113,0.42)">
+                  <div style="padding:7px 9px;border-radius:7px;background:rgba(0,0,0,0.42);border:1px solid rgba(248,113,113,0.42)">
                     <div class="v2-between" style="gap:6px;flex-wrap:wrap">
-                      <strong style="color:#fef08a;font-size:12.5px">${esc(sug.title_zh)}</strong>
-                      <span class="v2-pill ${sug.projected_max_util_bp <= 10000 ? 'v2-pill-good' : 'v2-pill-warn'} v2-mono">修复后峰值 ${fmtBp(sug.projected_max_util_bp)}</span>
+                      <strong style="color:#fef08a;font-size:12px">${esc(sug.title_zh)}</strong>
+                      <span class="v2-pill ${sug.projected_max_util_bp <= 10000 ? 'v2-pill-good' : 'v2-pill-warn'} v2-mono">修复后 ${fmtBp(sug.projected_max_util_bp)}</span>
                     </div>
-                    <div style="font-size:11.5px;color:#e2e8f0;margin:3px 0 6px">${esc(sug.detail_zh)}</div>
+                    <div style="font-size:11px;color:#e2e8f0;margin:3px 0 5px">${esc(sug.detail_zh)}</div>
                     <div class="v2-between">
                       <span class="v2-pill">${esc(sug.cost_tag_zh)}</span>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-lego-apply-fix="${idx}">⚡ 一键应用此破局方案</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-lego-apply-fix="${idx}">⚡ 一键应用破局方案</button>
                     </div>
                   </div>
                 `).join('')}
@@ -702,102 +767,96 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
             </div>
           ` : ''}
 
-          <div class="v2-card">
-            <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-              <div class="v2-card-title" style="margin:0"><span>⚡ 四重纯整数物理硬约束实时遥测</span></div>
+          <div class="v2-card" style="padding:11px 13px">
+            <div class="v2-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
+              <div class="v2-card-title" style="margin:0;font-size:13.5px"><span>⚡ 四重纯整数物理硬约束实时遥测</span></div>
               ${ev ? `<span class="v2-pill ${specsValid ? 'v2-pill-good' : 'v2-pill-danger'}">${specsValid ? '✓ 龙骨承力与动力闭环合格' : '⚠ 存在待解除工程红线'}</span>` : ''}
             </div>
 
             ${ev ? `
               ${!specsValid && Array.isArray(ev.synthesized_specs?.validation_errors) && ev.synthesized_specs.validation_errors.length > 0 ? `
-                <div class="v2-contraband-banner" style="margin-bottom:9px">
-                  <ul style="margin:0 0 0 16px;padding:0;font-size:11.5px">
+                <div class="v2-contraband-banner" style="margin-bottom:8px;padding:7px 10px">
+                  <ul style="margin:0 0 0 16px;padding:0;font-size:11px">
                     ${ev.synthesized_specs.validation_errors.map((e) => `<li>${esc(e)}</li>`).join('')}
                   </ul>
                 </div>
               ` : ''}
 
               ${ev.trim_note_zh ? `
-                <div style="padding:6px 10px;border-radius:6px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.45);font-size:11.5px;color:#fde68a;margin-bottom:8px">
+                <div style="padding:5px 9px;border-radius:6px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.45);font-size:11px;color:#fde68a;margin-bottom:7px">
                   🧭 ${esc(ev.trim_note_zh)}
                 </div>
               ` : ''}
 
               <div class="v2-stat-grid">
                 <div class="v2-stat-box">
-                  <span>自动定名 / 建造分段</span>
-                  <strong class="v2-cyan">${esc(ev.dynamic_class_name)} · ${num(ev.megadock_sections)} 分段</strong>
+                  <span>自动定名 / 分段</span>
+                  <strong class="v2-cyan">${esc(ev.dynamic_class_name)} · ${num(ev.megadock_sections)}段</strong>
                 </div>
                 <div class="v2-stat-box">
-                  <span>移动舰城承载总人口</span>
-                  <strong class="v2-good">${fmt(ev.population_capacity_persons, 0)} 人 (陆战队 ${fmt(ev.marine_capacity_persons, 0)})</strong>
+                  <span>移动舰城承载人口</span>
+                  <strong class="v2-good">${fmt(ev.population_capacity_persons, 0)}人 (陆战${fmt(ev.marine_capacity_persons, 0)})</strong>
                 </div>
                 <div class="v2-stat-box">
-                  <span>龙骨峰值剪切利用率</span>
-                  <strong class="${maxUtil > 10000 ? 'v2-danger' : maxUtil >= 9000 ? 'v2-warn' : 'v2-good'}">${fmtBp(maxUtil)} (${launchSafe ? '安全绿区' : '红线裂纹'})</strong>
+                  <span>龙骨峰值剪切率</span>
+                  <strong class="${maxUtil > 10000 ? 'v2-danger' : maxUtil >= 9000 ? 'v2-warn' : 'v2-good'}">${fmtBp(maxUtil)} (${launchSafe ? '安全' : '裂纹'})</strong>
                 </div>
                 <div class="v2-stat-box">
-                  <span>跨星系单跳 / 满仓可飞</span>
-                  <strong class="v2-cyan">${num(ev.single_hop_days)} 日/跳 · 满仓 ${num(ev.max_full_load_hops)} 跳 (Δv ${num(ev.delta_v_milli)})</strong>
+                  <span>单跳耗时 / 满仓航程</span>
+                  <strong class="v2-cyan">${num(ev.single_hop_days)}日/跳 · ${num(ev.max_full_load_hops)}跳 (Δv ${num(ev.delta_v_milli)})</strong>
                 </div>
                 <div class="v2-stat-box">
-                  <span>直线巡航指标 / 转向敏捷</span>
-                  <strong class="v2-purple">巡航 ${fmt(num(ev.cruise_speed_milli) / 1000, 2)} · 角敏捷 ${fmtBp(ev.angular_agility_bp)}</strong>
+                  <span>巡航指标 / 角敏捷</span>
+                  <strong class="v2-purple">巡航 ${fmt(num(ev.cruise_speed_milli) / 1000, 2)} · 敏捷 ${fmtBp(ev.angular_agility_bp)}</strong>
                 </div>
                 <div class="v2-stat-box">
                   <span>火炮持续充能占空比</span>
-                  <strong class="${num(ev.duty_cycle_bp) < 7500 ? 'v2-warn' : 'v2-good'}">${fmtBp(ev.duty_cycle_bp)} (${num(ev.duty_cycle_bp) < 9900 ? '轮流降频开火' : '满功率齐射'})</strong>
+                  <strong class="${num(ev.duty_cycle_bp) < 7500 ? 'v2-warn' : 'v2-good'}">${fmtBp(ev.duty_cycle_bp)}</strong>
                 </div>
                 <div class="v2-stat-box">
-                  <span>靠港商业创收 / 航行自造</span>
-                  <strong class="v2-warn">+${fmt(num(ev.commercial_income_per_port_milli) / 1000, 0)} Cr/港 · 备件+${fmtBp(ev.underway_ammo_repair_bp)}</strong>
+                  <span>靠港商业创收 / 自造</span>
+                  <strong class="v2-warn">+${fmt(num(ev.commercial_income_per_port_milli) / 1000, 0)} Cr/港 · +${fmtBp(ev.underway_ammo_repair_bp)}</strong>
                 </div>
                 <div class="v2-stat-box">
-                  <span>参考总造价 / 船台总工时</span>
+                  <span>参考造价 / 船台工时</span>
                   <strong class="v2-warn">~${fmt(ev.synthesized_specs?.estimated_cost, 0)} Cr · ${fmt(ev.synthesized_specs?.labor_hours, 0)}h</strong>
                 </div>
               </div>
 
               ${Array.isArray(ev.adjacency_links) && ev.adjacency_links.length > 0 ? `
-                <div style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(56,189,248,0.2);font-size:11.5px">
-                  <strong style="color:#fbbf24">🔥 相邻冷热与直连供能因果链 (${ev.adjacency_links.length} 条)：</strong>
-                  <div class="v2-col" style="gap:3px;margin-top:4px">
-                    ${ev.adjacency_links.slice(0, 5).map((l) => `<div>• ${esc(l.note_zh)}</div>`).join('')}
+                <details class="v2-fold" data-fold-key="lego-adj-links" style="margin-top:7px">
+                  <summary style="font-size:11.5px;color:#fbbf24"><span>🔥 相邻冷热与直连供能因果链 (${ev.adjacency_links.length} 条)</span><span class="v2-fold-chevron"></span></summary>
+                  <div class="v2-fold-body v2-col" style="gap:3px;font-size:11px">
+                    ${ev.adjacency_links.map((l) => `<div>• ${esc(l.note_zh)}</div>`).join('')}
                   </div>
-                </div>
+                </details>
               ` : ''}
             ` : `<div class="v2-empty">${state.previewError ? esc(state.previewError) : '⏳ 正在请求 Rust 纯整数承力拓扑与场景模拟...'}</div>`}
           </div>
 
-          <!-- 3-Scenario Micro-Simulation Cards & Explainable Customer Quotes -->
           ${ev ? `
-            <div class="v2-card">
-              <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-                <div class="v2-card-title" style="margin:0"><span>🎬 3 秒微缩场景试演与三方买家估值（点击卡片在左图高亮破舱点）</span></div>
-              </div>
+            <div class="v2-card" style="padding:11px 13px">
+              <div class="v2-card-title" style="margin-bottom:6px;font-size:13px"><span>🎬 3 秒微缩场景试演与三方买家估值（点击高亮左图破舱点）</span></div>
 
-              <div class="v2-grid-3" style="margin-bottom:10px">
+              <div class="v2-grid-3" style="margin-bottom:8px;gap:6px">
                 ${[ev.frontline_battle_sim, ev.pirate_boarding_sim, ev.leviathan_escape_sim].filter(Boolean).map((sim) => {
                   const isAct = state.activeScenarioId === sim.scenario_id;
                   return `
                     <div class="v2-bay-card" data-lego-sim-card="${esc(sim.scenario_id)}"
-                      style="cursor:pointer;border-color:${isAct ? '#38bdf8' : 'var(--v2-border)'};background:${isAct ? 'rgba(56,189,248,0.10)' : ''}">
+                      style="padding:7px 9px;cursor:pointer;border-color:${isAct ? '#38bdf8' : 'var(--v2-border)'};background:${isAct ? 'rgba(56,189,248,0.10)' : ''}">
                       <div class="v2-between">
-                        <strong>${esc(sim.title_zh)}</strong>
+                        <strong style="font-size:11.5px">${esc(sim.title_zh)}</strong>
                         <span class="v2-pill ${sim.score_bp >= 7000 ? 'v2-pill-good' : sim.score_bp >= 4800 ? 'v2-pill-warn' : 'v2-pill-danger'}">${fmtBp(sim.score_bp)}</span>
                       </div>
-                      <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
-                        保全率 <b>${fmtBp(sim.survival_bp)}</b> · ${sim.core_or_bridge_held ? '<span class="v2-good">核心稳固</span>' : '<span class="v2-danger">核心失守</span>'}
-                      </div>
-                      <div class="v2-muted" style="font-size:10.5px;margin-top:3px">
-                        ${esc((sim.highlights || [])[0] || '')}
+                      <div class="v2-mono" style="font-size:10.5px;color:#cbd5e1">
+                        保全 <b>${fmtBp(sim.survival_bp)}</b> · ${sim.core_or_bridge_held ? '<span class="v2-good">核心稳</span>' : '<span class="v2-danger">失守</span>'}
                       </div>
                     </div>
                   `;
                 }).join('')}
               </div>
 
-              <div class="v2-col" style="gap:7px">
+              <div class="v2-col" style="gap:5px">
                 ${[
                   ev.customer_quotes?.navy_quote,
                   ev.customer_quotes?.merchant_quote,
@@ -805,18 +864,18 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
                 ].filter(Boolean).map((q) => {
                   const marginGood = num(q.projected_margin_bp) >= 1500;
                   return `
-                    <div style="padding:8px 11px;border-radius:7px;background:rgba(0,0,0,0.32);border:1px solid var(--v2-border)">
+                    <div style="padding:6px 9px;border-radius:7px;background:rgba(0,0,0,0.32);border:1px solid var(--v2-border)">
                       <div class="v2-between" style="flex-wrap:wrap;gap:6px">
-                        <strong>🏛 ${esc(q.buyer_name_zh)}</strong>
-                        <div class="v2-row" style="gap:6px">
-                          <span class="v2-mono v2-good" style="font-size:13px">心理估值 <b>${fmt(q.willingness_to_pay, 0)} Cr</b></span>
+                        <strong style="font-size:12px">🏛 ${esc(q.buyer_name_zh)}</strong>
+                        <div class="v2-row" style="gap:5px">
+                          <span class="v2-mono v2-good" style="font-size:12px">估值 <b>${fmt(q.willingness_to_pay, 0)} Cr</b></span>
                           <span class="v2-pill ${marginGood ? 'v2-pill-good' : num(q.projected_margin_bp) >= 0 ? 'v2-pill-warn' : 'v2-pill-danger'}">
-                            预计毛利 ${num(q.projected_margin_bp) >= 0 ? '+' : ''}${fmtBp(q.projected_margin_bp)}
+                            毛利 ${num(q.projected_margin_bp) >= 0 ? '+' : ''}${fmtBp(q.projected_margin_bp)}
                           </span>
                         </div>
                       </div>
-                      <div class="v2-muted" style="font-size:11px;margin-top:3px">
-                        ${(q.reasons || []).map((r) => esc(r)).join(' · ')}
+                      <div class="v2-muted" style="font-size:10.5px;margin-top:2px">
+                        ${(q.reasons || []).slice(0, 2).map((r) => esc(r)).join(' · ')}
                       </div>
                     </div>
                   `;
@@ -827,61 +886,63 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
         </div>
       </div>
 
-      <!-- In-Port Fast Layer-2 Interior Fit-Out Refit Dock (RefitShipInteriorFitOut) -->
-      <div class="v2-card" data-morph-key="lego-port-refit">
-        <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
-          <div class="v2-card-title" style="margin:0">
-            <span>🔧 在港巨舰「不动毛坯 · 快速重搞室内装修」工坊（仅耗新建 5%–15% 造价与工期）</span>
+      <details class="v2-fold" data-fold-key="lego-port-refit-fold" data-morph-key="lego-port-refit" ${legoShips.length > 0 ? 'open' : ''}>
+        <summary>
+          <div class="v2-row" style="gap:8px;flex-wrap:wrap">
+            <strong>🔧 在港巨舰「不动毛坯 · 快速重搞室内装修」工坊（仅耗新建 5%–15% 造价与工期）</strong>
+            <span class="v2-pill ${legoShips.length > 0 ? 'v2-pill-good' : 'v2-pill-purple'}">${legoShips.length > 0 ? `在港可快改 ${legoShips.length} 艘` : '战时可将商业街秒改随舰军火厂'}</span>
           </div>
-          <span class="v2-pill v2-pill-purple">战时可将星际商业街秒改随舰军火厂 + 突击登陆艇机库</span>
-        </div>
-        ${legoShips.length === 0 ? `
-          <div class="v2-empty">当前尚无已建成的积木架构在港舰船。先用上方积木设计台定型蓝图并在船坞建造下水后，百年服役期内可随时进港扒掉内部装修换用途！</div>
-        ` : `
-          <div class="v2-col" style="gap:8px">
-            <div class="v2-row" style="gap:8px;flex-wrap:wrap">
-              <label>选择停泊舰船：</label>
-              <select class="v2-select" data-lego-refit-ship-sel style="width:auto;min-width:260px">
-                ${legoShips.map((sh) => `
-                  <option value="${esc(sh.id)}" ${sh.id === state.refitShipId ? 'selected' : ''}>
-                    ${esc(sh.name)} (${esc(sh.block_eval?.dynamic_class_name || sh.hull_class)} · 承载 ${fmt(sh.block_eval?.population_capacity_persons, 0)} 人)
-                  </option>
-                `).join('')}
-              </select>
-            </div>
-            ${activeRefitShip ? (() => {
-              const draft = state.refitDraftMap.get(activeRefitShip.id) || new Map();
-              const blks = activeRefitShip.block_layout?.blocks || [];
-              return `
-                <div class="v2-grid-3">
-                  ${blks.map((b) => {
-                    const cid = num(b.anchor_cell);
-                    const curFo = draft.get(cid) || b.fitout || '';
-                    const compat = fitoutCatalog.filter((f) => (f.compatible_shells || []).includes(b.shell));
-                    return `
-                      <div style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border);font-size:11.5px">
-                        <div class="v2-between" style="margin-bottom:4px">
-                          <strong>舱段 #${cid} (${b.span_rows}×${b.span_cols})</strong>
-                          <span class="v2-pill">${esc(shellMap.get(b.shell)?.label_zh || b.shell)}</span>
+          <span class="v2-fold-chevron"></span>
+        </summary>
+        <div class="v2-fold-body">
+          ${legoShips.length === 0 ? `
+            <div class="v2-empty" style="padding:10px">当前尚无已建成的积木架构在港舰船。定型蓝图并在船坞建造下水后，百年服役期内可随时进港更换内部装修用途！</div>
+          ` : `
+            <div class="v2-col" style="gap:8px">
+              <div class="v2-row" style="gap:8px;flex-wrap:wrap">
+                <label>选择停泊舰船：</label>
+                <select class="v2-select" data-lego-refit-ship-sel style="width:auto;min-width:260px">
+                  ${legoShips.map((sh) => `
+                    <option value="${esc(sh.id)}" ${sh.id === state.refitShipId ? 'selected' : ''}>
+                      ${esc(sh.name)} (${esc(sh.block_eval?.dynamic_class_name || sh.hull_class)} · 承载 ${fmt(sh.block_eval?.population_capacity_persons, 0)} 人)
+                    </option>
+                  `).join('')}
+                </select>
+              </div>
+              ${activeRefitShip ? (() => {
+                const draft = state.refitDraftMap.get(activeRefitShip.id) || new Map();
+                const blks = activeRefitShip.block_layout?.blocks || [];
+                return `
+                  <div class="v2-grid-3">
+                    ${blks.map((b) => {
+                      const cid = num(b.anchor_cell);
+                      const curFo = draft.get(cid) || b.fitout || '';
+                      const compat = fitoutCatalog.filter((f) => (f.compatible_shells || []).includes(b.shell));
+                      return `
+                        <div style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.28);border:1px solid var(--v2-border);font-size:11.5px">
+                          <div class="v2-between" style="margin-bottom:4px">
+                            <strong>舱段 #${cid} (${b.span_rows}×${b.span_cols})</strong>
+                            <span class="v2-pill">${esc(shellMap.get(b.shell)?.label_zh || b.shell)}</span>
+                          </div>
+                          <select class="v2-select" data-lego-refit-cell="${cid}" data-lego-refit-ship="${esc(activeRefitShip.id)}">
+                            ${compat.map((f) => `<option value="${f.kind}" ${curFo === f.kind ? 'selected' : ''}>${FITOUT_ICON[f.kind] || ''} ${esc(f.label_zh)}</option>`).join('')}
+                          </select>
                         </div>
-                        <select class="v2-select" data-lego-refit-cell="${cid}" data-lego-refit-ship="${esc(activeRefitShip.id)}">
-                          ${compat.map((f) => `<option value="${f.kind}" ${curFo === f.kind ? 'selected' : ''}>${FITOUT_ICON[f.kind] || ''} ${esc(f.label_zh)}</option>`).join('')}
-                        </select>
-                      </div>
-                    `;
-                  }).join('')}
-                </div>
-                <div class="v2-between" style="margin-top:4px">
-                  <span class="v2-muted" style="font-size:11.5px">已选改 ${draft.size} 处舱段装修（保留原有毛坯承力骨架，按实时物价 JIT 采购内装修物料）</span>
-                  <button type="button" class="v2-btn v2-btn-good" ${draft.size === 0 ? 'disabled' : ''} data-lego-exec-refit="${esc(activeRefitShip.id)}">
-                    ⚡ 立即执行港口快速重装修 (${draft.size} 舱段)
-                  </button>
-                </div>
-              `;
-            })() : ''}
-          </div>
-        `}
-      </div>
+                      `;
+                    }).join('')}
+                  </div>
+                  <div class="v2-between" style="margin-top:4px">
+                    <span class="v2-muted" style="font-size:11.5px">已选改 ${draft.size} 处舱段装修（保留原有毛坯承力骨架，按实时物价 JIT 采购内装修物料）</span>
+                    <button type="button" class="v2-btn v2-btn-good" ${draft.size === 0 ? 'disabled' : ''} data-lego-exec-refit="${esc(activeRefitShip.id)}">
+                      ⚡ 立即执行港口快速重装修 (${draft.size} 舱段)
+                    </button>
+                  </div>
+                `;
+              })() : ''}
+            </div>
+          `}
+        </div>
+      </details>
     `;
   }
 
@@ -934,6 +995,123 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
       }
       m.set(cid, t.value);
       requestRender?.();
+      return true;
+    }
+    return false;
+  }
+
+  function handlePointerDown(ev) {
+    if (ev.button !== undefined && ev.button !== 0) return false;
+    const cellNode = ev.target?.closest?.('[data-lego-cell]');
+    if (!cellNode || !state.layout) return false;
+    if (state.brushStrokeActive) return true;
+    const cid = Number(cellNode.dataset.legoCell);
+    state.brushStrokeActive = true;
+    state.strokePaintedCells = new Set([cid]);
+    state.suppressNextClick = true;
+    const changed = paintCellInState(cid);
+    state.strokeDirty = changed;
+    requestRender?.();
+    if (changed) {
+      scheduleDebouncedPreview(240);
+    }
+    return true;
+  }
+
+  function handlePointerOver(ev) {
+    if (!state.brushStrokeActive || !state.layout) return false;
+    let cellNode = ev.target?.closest?.('[data-lego-cell]') || null;
+    if (!cellNode && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+      cellNode = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('[data-lego-cell]') || null;
+    }
+    if (!cellNode) return false;
+    const cid = Number(cellNode.dataset.legoCell);
+    if (state.strokePaintedCells.has(cid)) return true;
+    state.strokePaintedCells.add(cid);
+    const changed = paintCellInState(cid);
+    if (changed) {
+      state.strokeDirty = true;
+      scheduleDebouncedPreview(240);
+    }
+    requestRender?.();
+    return true;
+  }
+
+  function resolveDomAnchorForCell(cellId) {
+    if (!state.layout) return cellId;
+    const hit = findBlockCoveringCell(state.layout, cellId);
+    return hit ? num(hit.blk.anchor_cell) : cellId;
+  }
+
+  function focusCellInContainer(containerEl, targetCellId) {
+    if (!containerEl) return;
+    const anchor = resolveDomAnchorForCell(targetCellId);
+    requestAnimationFrame(() => {
+      const node = containerEl.querySelector(`[data-lego-cell="${anchor}"]`);
+      node?.focus?.({ preventScroll: true });
+    });
+  }
+
+  function computeArrowNeighborCell(cid, key) {
+    const chassis = state.layout?.chassis || state.chassis || 'capital';
+    const rows = chassisRowCount(chassis);
+    const hasDeep = chassis === 'titan';
+    const midRow = Math.floor(rows / 2);
+
+    if (hasDeep && cid === 15) {
+      if (key === 'ArrowLeft') return midRow * 3 + 2;
+      if (key === 'ArrowUp') return Math.max(0, midRow - 1) * 3 + 2;
+      if (key === 'ArrowDown') return Math.min(rows - 1, midRow + 1) * 3 + 2;
+      return 15;
+    }
+
+    const hit = findBlockCoveringCell(state.layout, cid);
+    const anchor = hit ? num(hit.blk.anchor_cell) : cid;
+    const sr = hit ? Math.max(1, num(hit.blk.span_rows, 1)) : 1;
+    const sc = hit ? Math.max(1, num(hit.blk.span_cols, 1)) : 1;
+    const r = Math.floor(anchor / 3);
+    const c = anchor % 3;
+
+    if (key === 'ArrowLeft') {
+      return c > 0 ? r * 3 + (c - 1) : anchor;
+    }
+    if (key === 'ArrowRight') {
+      const nextCol = c + sc;
+      if (nextCol < 3) return r * 3 + nextCol;
+      if (hasDeep) return 15;
+      return anchor;
+    }
+    if (key === 'ArrowUp') {
+      return r > 0 ? (r - 1) * 3 + c : anchor;
+    }
+    if (key === 'ArrowDown') {
+      const nextRow = r + sr;
+      return nextRow < rows ? nextRow * 3 + c : anchor;
+    }
+    return anchor;
+  }
+
+  function handleKeyDown(ev, containerEl) {
+    const cellNode = ev.target?.closest?.('[data-lego-cell]');
+    if (!cellNode || !state.layout) return false;
+    const cid = Number(cellNode.dataset.legoCell);
+
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      const changed = paintCellInState(cid);
+      requestRender?.();
+      focusCellInContainer(containerEl, state.selectedCellId);
+      if (changed) scheduleDebouncedPreview(45);
+      return true;
+    }
+
+    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      const rawNext = computeArrowNeighborCell(cid, ev.key);
+      const nextAnchor = resolveDomAnchorForCell(rawNext);
+      state.selectedCellId = nextAnchor;
+      requestRender?.();
+      focusCellInContainer(containerEl, nextAnchor);
       return true;
     }
     return false;
@@ -1004,6 +1182,42 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
       requestRender?.();
       return true;
     }
+    const savePitchBtn = ev.target.closest('[data-lego-save-and-pitch]');
+    if (savePitchBtn) {
+      if (savePitchBtn.disabled || !state.layout) return true;
+      const form = savePitchBtn.closest('[data-form-lego-blueprint]');
+      const nameInp = form?.querySelector('[data-lego-name]');
+      if (nameInp && nameInp.value.trim()) {
+        state.name = nameInp.value.trim();
+      }
+      const cleanName = String(state.name || '').trim() || '积木定制巨轮';
+      const evData = state.previewResp?.evaluation;
+      const askPrice = Math.max(
+        100,
+        Math.round(
+          num(
+            evData?.customer_quotes?.navy_quote?.willingness_to_pay ??
+              evData?.synthesized_specs?.estimated_cost,
+            1500,
+          ),
+        ),
+      );
+      if (typeof onSaveAndPitch === 'function') {
+        onSaveAndPitch({
+          name: cleanName,
+          layout: state.layout,
+          askPrototypePrice: askPrice,
+        });
+      } else {
+        sendCmd?.({
+          type: 'design_macro_block_blueprint',
+          name: cleanName,
+          layout: state.layout,
+          blueprint_id: null,
+        });
+      }
+      return true;
+    }
     const refitBtn = ev.target.closest('[data-lego-exec-refit]');
     if (refitBtn) {
       const sid = refitBtn.dataset.legoExecRefit;
@@ -1025,6 +1239,10 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
     }
     const cellNode = ev.target.closest('[data-lego-cell]');
     if (cellNode) {
+      if (state.suppressNextClick) {
+        state.suppressNextClick = false;
+        return true;
+      }
       const cid = Number(cellNode.dataset.legoCell);
       applyBrushToCell(cid);
       return true;
@@ -1097,10 +1315,25 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender }) 
     },
     handleInput,
     handleChange,
+    handlePointerDown,
+    handlePointerOver,
+    handleKeyDown,
     handleClick,
     handleDragStart,
     handleDrop,
     handleSubmit,
+    destroy() {
+      if (state.previewDebounceTimer) {
+        clearTimeout(state.previewDebounceTimer);
+        state.previewDebounceTimer = 0;
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointerup', onWindowPointerUp);
+        window.removeEventListener('mouseup', onWindowPointerUp);
+        window.removeEventListener('pointercancel', onWindowPointerUp);
+        window.removeEventListener('blur', onWindowPointerUp);
+      }
+    },
     resLabel,
     MATERIAL_META,
   };

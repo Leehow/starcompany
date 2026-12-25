@@ -491,6 +491,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
     hudEl.addEventListener('click', (ev) => {
       const btn = ev.target.closest('button');
       if (!btn) return;
+      const opsMenu = btn.closest('details.v2-hud-ops-menu');
+      if (opsMenu) opsMenu.removeAttribute('open');
       if (btn.dataset.hudAction === 'toggle-play') {
         const myWantPaused = role === 'lord'
           ? Boolean(currentClock?.lord_want_paused ?? currentClock?.paused)
@@ -531,7 +533,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         sendReloadLua();
         showToast('已请求热重载 Lua 规则与 AI 脚本...', 'info', 2200);
       } else if (btn.dataset.hudAction === 'rollback') {
-        apiPost('/api/room.rollback', { room_id: roomId, token })
+        postApi('room.rollback', { room_id: roomId, token })
           .then((res) => showToast(res?.message || '已回滚至最近已验证月度快照', 'ok', 3200))
           .catch((err) => showToast(`回滚失败：${err?.message || err}`, 'err', 4200));
       } else if (btn.dataset.hudAction === 'open-other') {
@@ -729,9 +731,8 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
           <strong class="v2-hud-name">${escapeHtml(title)}</strong>
           <div class="v2-hud-sub">
             <span class="v2-ws-dot ${wsDotCls}" title="WS 状态: ${wsState}"></span>
-            <span class="v2-mono">${role === 'lord' ? '👑 太空领主' : '🏭 国家垄断公司'} · 房 ${escapeHtml(roomId)}</span>
+            <span class="v2-mono">${role === 'lord' ? '👑 领主' : '🏭 巨企'} · ${escapeHtml(roomId)}</span>
             ${partnerBadge}
-            <span class="v2-pill" style="padding:1px 6px;font-size:10px">Lua r${luaRev}</span>
           </div>
         </div>
       </div>
@@ -754,14 +755,19 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
         </div>
 
         ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm ${currentView?.lord_tutorial?.active ? 'v2-btn-amber' : ''}" data-hud-action="toggle-lord-tutorial" title="开启/隐藏太空领主 6 步新手引导">📖 教学</button>` : ''}
-        <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI中' : '🤖 AI'}</button>
         ${role === 'lord' ? `<button type="button" class="v2-btn v2-btn-sm" data-hud-action="nobles">家族名册</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="planet-view">星球视图</button>` : ''}
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="exchange">证券大厅</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="bank">国家银行</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="rollback" title="回滚当前房间至最近已验证月度快照 (对应 CLI rollback)">⏪ 回滚</button>
-        <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 邀请${partnerName}</button>
+        <details class="v2-hud-ops-menu" data-fold-key="hud-ops-menu">
+          <summary class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" title="AI托管、联机邀请、Lua热重载 (r${luaRev}) 与月度快照回滚">⚙ 运维与联机${aiEnabled ? '·AI' : ''} ▾</summary>
+          <div class="v2-hud-ops-popover">
+            <button type="button" class="v2-btn v2-btn-sm ${aiEnabled ? 'v2-btn-amber' : ''}" data-hud-action="toggle-ai" title="切换当前席位由确定性 AI 托管">${aiEnabled ? '🤖 AI托管中 (点击接管)' : '🤖 AI 席位托管'}</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="copy-invite" title="复制邀请链接发给${partnerName}直接加入">🔗 邀请${partnerName}</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="reload-lua" title="热重载 Lua 经济/治理/AI 脚本">🔥 Lua 热重载 (r${luaRev})</button>
+            <button type="button" class="v2-btn v2-btn-sm" data-hud-action="rollback" title="回滚当前房间至最近已验证月度快照 (对应 CLI rollback)">⏪ 回滚快照</button>
+          </div>
+        </details>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-hud-action="open-other" title="在新浏览器标签页同局操控另一角色">${otherLabel}</button>
         <button type="button" class="v2-btn v2-btn-sm" data-hud-action="toggle-chronicle" title="星区实时编年与事件流">📜 ${eventFeed.length}</button>
         <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-hud-action="back-lobby">大厅</button>
@@ -1332,12 +1338,27 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       sendClockVote(nextPaused, myWantSpeed || 1);
     } else if (ev.key >= '1' && ev.key <= '5') {
       sendClockVote(false, Number(ev.key));
-    } else if (ev.key === 'Escape' && chronicleOpen) {
-      chronicleOpen = false;
-      renderChronicleDrawer();
+    } else if (ev.key === 'Escape') {
+      const openOps = bodyEl.querySelector('details.v2-hud-ops-menu[open]');
+      if (openOps) {
+        openOps.removeAttribute('open');
+        return;
+      }
+      if (chronicleOpen) {
+        chronicleOpen = false;
+        renderChronicleDrawer();
+      }
+    }
+  }
+  function onDocPointerDown(ev) {
+    if (destroyed || mode !== 'room') return;
+    const openOps = bodyEl.querySelector('details.v2-hud-ops-menu[open]');
+    if (openOps && !openOps.contains(ev.target)) {
+      openOps.removeAttribute('open');
     }
   }
   window.addEventListener('keydown', onKeyDown);
+  document.addEventListener('pointerdown', onDocPointerDown);
 
   // ==================== BOOTSTRAP: AUTO-JOIN URL OR LOBBY ====================
   const params = new URLSearchParams(window.location.search);
@@ -1365,6 +1386,7 @@ export function initV2App(mountEl, { onReturnClassic } = {}) {
       destroyed = true;
       stopLobbyPoll();
       window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onDocPointerDown);
       closeWs();
       if (roleUi) {
         roleUi.destroy();

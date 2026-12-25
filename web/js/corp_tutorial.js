@@ -7,6 +7,8 @@
  *   state is authoritatively evaluated & persisted in Rust (`SeatView.corp.tutorial`).
  */
 
+import { morphHtml } from './dom_morph.js';
+
 function escapeHtml(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -34,12 +36,12 @@ function pickTarget(selectors) {
 }
 
 const STEP_SELECTORS = {
-  science_budget: ['[data-form-science-budget] button[type="submit"]', '[data-corp-dock] [data-tab="science"]'],
-  prototype_bench: ['[data-form-proto-design] button[type="submit"]', '[data-bench-test]', '[data-corp-dock] [data-tab="science"]'],
-  modular_blueprint: ['[data-form-blueprint] button[type="submit"]', '[data-corp-dock] [data-tab="blueprints"]'],
-  workshop_supply: ['[data-form-workshop-line] button[type="submit"]', '[data-upgrade-ws]', '[data-corp-dock] [data-tab="shipyard"]'],
-  drydock_launch: ['[data-confirm-jit-build]', '[data-open-quote]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
-  patent_or_mine: ['[data-file-patent]', '[data-form-bid] button[type="submit"]', '[data-corp-dock] [data-tab="concessions"]'],
+  science_budget: ['[data-form-science-budget] button[type="submit"]', '[data-corp-subtab="laws_bench"]', '[data-corp-dock] [data-tab="science"]'],
+  prototype_bench: ['[data-form-proto-design] button[type="submit"]', '[data-bench-test]', '[data-corp-subtab="laws_bench"]', '[data-corp-dock] [data-tab="science"]'],
+  modular_blueprint: ['[data-lego-save-btn]', '[data-form-lego-blueprint] button[type="submit"]', '[data-form-blueprint] button[type="submit"]', '[data-corp-dock] [data-tab="blueprints"]'],
+  workshop_supply: ['[data-form-workshop-line] button[type="submit"]', '[data-upgrade-ws]', '[data-corp-subtab="component_workshops"]', '[data-corp-dock] [data-tab="shipyard"]'],
+  drydock_launch: ['[data-confirm-jit-build]', '[data-build-ship]', '[data-open-quote]', '[data-form-quote] button[type="submit"]', '[data-corp-dock] [data-tab="shipyard"]'],
+  patent_or_mine: ['[data-file-patent]', '[data-form-bid] button[type="submit"]', '[data-corp-subtab="patents_vendors"]', '[data-corp-dock] [data-tab="concessions"]'],
 };
 
 const TAB_LABELS = {
@@ -48,35 +50,47 @@ const TAB_LABELS = {
   science: '物理与原型院',
   blueprints: '蓝图设计院',
   orders: '军购与商单',
-  supply: '物流与实时行情',
+  supply: '物流与并购',
+  prices: '物价行情',
   concessions: '矿权·政商·财报',
 };
 
 export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, setTab } = {}) {
+  const layerEl = document.createElement('div');
+  layerEl.className = 'v2-corp-tut-layer';
+  layerEl.style.cssText = 'position:fixed;inset:0;z-index:40;pointer-events:none;';
+
   const spotEl = document.createElement('div');
   spotEl.className = 'v2-corp-tut-spot';
+  spotEl.style.cssText = 'position:fixed;z-index:39;pointer-events:none;';
   spotEl.hidden = true;
 
   const coachEl = document.createElement('aside');
   coachEl.className = 'v2-corp-tut-coach';
   coachEl.setAttribute('aria-label', '国家垄断公司总师新手引导');
+  coachEl.style.cssText =
+    'position:fixed;right:18px;bottom:18px;left:auto;top:auto;max-width:340px;width:max-content;z-index:40;pointer-events:none;padding:0;background:transparent;border:0;box-shadow:none;';
   coachEl.hidden = true;
 
+  layerEl.appendChild(coachEl);
   mountRoot.appendChild(spotEl);
-  mountRoot.appendChild(coachEl);
+  mountRoot.appendChild(layerEl);
 
   let destroyed = false;
   let expandedList = false;
+  let minimized = false;
+  let wasActive = false;
   let lastView = null;
   let posRaf = 0;
 
   function hide() {
     spotEl.hidden = true;
     coachEl.hidden = true;
+    layerEl.hidden = true;
   }
 
   function updateSpotlight(stepId, targetTab) {
-    if (destroyed || coachEl.hidden) {
+    if (destroyed || coachEl.hidden || minimized) {
       spotEl.hidden = true;
       return;
     }
@@ -103,9 +117,14 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
     lastView = view;
     const tut = view?.corp?.tutorial;
     if (!tut || !tut.active || !Array.isArray(tut.steps) || tut.steps.length === 0) {
+      wasActive = false;
       hide();
       return;
     }
+    if (!wasActive) {
+      minimized = false;
+    }
+    wasActive = true;
 
     const total = tut.steps.length;
     const idx = Math.max(0, Math.min(total - 1, Number(tut.current_step || 0)));
@@ -114,38 +133,55 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
     const curTab = getActiveTab?.();
     const needJump = cur.target_tab && curTab !== cur.target_tab;
 
+    layerEl.hidden = false;
     coachEl.hidden = false;
-    coachEl.innerHTML = `
-      <div class="v2-between" style="align-items:flex-start;gap:8px">
-        <div>
-          <span class="v2-pill v2-pill-cyan" style="font-size:10px">⚙ 总师研修 · 第 ${idx + 1}/${total} 步</span>
-          <strong style="display:block;font-size:14.5px;color:#e0f2fe;margin-top:5px">${escapeHtml(cur.title)}</strong>
+
+    if (minimized) {
+      spotEl.hidden = true;
+      morphHtml(
+        coachEl,
+        `<button type="button" class="v2-corp-tut-min-pill" style="pointer-events:auto" data-ctut-expand title="点击展开总师新手引导">
+          <span>🎓 引导 (步 ${idx + 1}/${total})</span>
+        </button>`,
+      );
+      return;
+    }
+
+    morphHtml(
+      coachEl,
+      `<div class="v2-corp-tut-card" style="pointer-events:auto;max-width:340px">
+        <div class="v2-between" style="align-items:flex-start;gap:6px">
+          <div style="min-width:0;flex:1">
+            <span class="v2-pill v2-pill-cyan" style="font-size:10px">🎓 总师引导 · 步 ${idx + 1}/${total}</span>
+            <strong style="display:block;font-size:13.5px;color:#e0f2fe;margin-top:4px;line-height:1.3">${escapeHtml(cur.title)}</strong>
+          </div>
+          <div class="v2-row" style="gap:3px;flex-wrap:nowrap;flex-shrink:0">
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:3px 6px;font-size:10.5px" data-ctut-list title="查看全流程步骤清单">${expandedList ? '收起清单' : `${doneCount}/${total}`}</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:3px 6px;font-size:10.5px" data-ctut-minimize title="收起为右下角迷你角标">— 收起为角标</button>
+            <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="padding:3px 6px;font-size:10.5px" data-ctut-skip title="跳过并关闭总师新手引导">✕ 跳过引导</button>
+          </div>
         </div>
-        <div class="v2-row" style="gap:4px">
-          <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-ctut-list>${expandedList ? '收起' : `${doneCount}/${total}`}</button>
-          <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-ctut-skip>隐藏</button>
+        <div class="v2-bar" style="height:4px;margin:6px 0 8px"><div class="v2-bar-fill" style="width:${Math.round((doneCount / total) * 100)}%"></div></div>
+        <p style="margin:0 0 8px;font-size:11.5px;line-height:1.46;color:#cbd5e1">${escapeHtml(cur.hint)}</p>
+        ${expandedList ? `
+          <div class="v2-col" style="gap:4px;margin-bottom:8px">
+            ${tut.steps.map((s, i) => `
+              <button type="button" class="v2-between v2-btn v2-btn-sm ${s.done ? 'v2-btn-good' : i === idx ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-ctut-jump="${escapeHtml(s.target_tab)}" data-ctut-step="${escapeHtml(s.id)}">
+                <span>${s.done ? '✓' : `${i + 1}.`} ${escapeHtml(s.title)}</span>
+                <small style="opacity:.8">${escapeHtml(TAB_LABELS[s.target_tab] || s.target_tab)}</small>
+              </button>
+            `).join('')}
+          </div>
+        ` : ''}
+        <div class="v2-between" style="gap:6px">
+          <span class="v2-muted" style="font-size:10.5px">拟合→试车→定型→排产造船</span>
+          <div class="v2-row" style="gap:5px">
+            ${needJump || cur.id === 'workshop_supply' ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}" data-ctut-step="${escapeHtml(cur.id)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>` : ''}
+            ${tut.all_core_done && !tut.reward_claimed ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-ctut-claim>🏭 领取工业基金</button>' : ''}
+          </div>
         </div>
-      </div>
-      <div class="v2-bar" style="height:5px;margin:7px 0 9px"><div class="v2-bar-fill" style="width:${Math.round((doneCount / total) * 100)}%"></div></div>
-      <p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:#cbd5e1">${escapeHtml(cur.hint)}</p>
-      ${expandedList ? `
-        <div class="v2-col" style="gap:4px;margin-bottom:8px">
-          ${tut.steps.map((s, i) => `
-            <button type="button" class="v2-between v2-btn v2-btn-sm ${s.done ? 'v2-btn-good' : i === idx ? 'v2-btn-primary' : 'v2-btn-ghost'}" data-ctut-jump="${escapeHtml(s.target_tab)}">
-              <span>${s.done ? '✓' : `${i + 1}.`} ${escapeHtml(s.title)}</span>
-              <small style="opacity:.8">${escapeHtml(TAB_LABELS[s.target_tab] || s.target_tab)}</small>
-            </button>
-          `).join('')}
-        </div>
-      ` : ''}
-      <div class="v2-between" style="gap:8px">
-        <span class="v2-muted" style="font-size:11px">定律拟合→原型试车→产线设计→选舰建造，自动订料</span>
-        <div class="v2-row" style="gap:6px">
-          ${needJump ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-ctut-jump="${escapeHtml(cur.target_tab)}">前往「${escapeHtml(TAB_LABELS[cur.target_tab] || cur.target_tab)}」→</button>` : ''}
-          ${tut.all_core_done && !tut.reward_claimed ? '<button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-ctut-claim>🏭 领取 +500 工业基金</button>' : ''}
-        </div>
-      </div>
-    `;
+      </div>`,
+    );
 
     if (posRaf) cancelAnimationFrame(posRaf);
     posRaf = requestAnimationFrame(() => {
@@ -157,18 +193,28 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
   coachEl.addEventListener('click', (ev) => {
     const btn = ev.target.closest('button');
     if (!btn) return;
+    if (btn.dataset.ctutMinimize !== undefined) {
+      minimized = true;
+      render(lastView);
+      return;
+    }
+    if (btn.dataset.ctutExpand !== undefined) {
+      minimized = false;
+      render(lastView);
+      return;
+    }
     if (btn.dataset.ctutList !== undefined) {
       expandedList = !expandedList;
       render(lastView);
       return;
     }
     if (btn.dataset.ctutSkip !== undefined) {
-      sendCmd?.({ type: 'update_corp_tutorial', skipped: true });
+      sendCmd?.({ type: 'update_corp_tutorial', active: false, skipped: true });
       hide();
       return;
     }
     if (btn.dataset.ctutJump) {
-      setTab?.(btn.dataset.ctutJump);
+      setTab?.(btn.dataset.ctutJump, btn.dataset.ctutStep || '');
       setTimeout(() => render(lastView), 50);
       return;
     }
@@ -179,11 +225,15 @@ export function createCorpTutorialOverlay(mountRoot, { sendCmd, getActiveTab, se
 
   return {
     render,
+    expand() {
+      minimized = false;
+      if (lastView) render(lastView);
+    },
     destroy() {
       destroyed = true;
       if (posRaf) cancelAnimationFrame(posRaf);
       spotEl.remove();
-      coachEl.remove();
+      layerEl.remove();
     },
   };
 }
