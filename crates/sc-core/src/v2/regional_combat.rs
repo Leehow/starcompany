@@ -1834,19 +1834,67 @@ fn find_hostile_captor_in_system(
 
 fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
-    let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
+    // Precompute all polities that currently control at least one operational unoccupied non-revolt planet
+    // once per day (O(planets)) instead of rescanning all planets and cloning every ShipInstance per ship.
+    let mut polities_with_open_planet: BTreeSet<String> = BTreeSet::new();
+    for pl in world.galaxy.planets.values() {
+        let Some(polity_id) = pl.owner_polity.as_deref() else {
+            continue;
+        };
+        if !pl.habitable
+            || pl.stage != ColonizationStage::Operational
+            || polities_with_open_planet.contains(polity_id)
+        {
+            continue;
+        }
+        let sys_ok = world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
+            s.occupied_by.as_deref().is_none_or(|occ| occ == polity_id) && s.blockaded_days == 0
+        });
+        let in_revolt = world
+            .governance
+            .planets
+            .get(&pl.id)
+            .is_some_and(|g| matches!(g.governance, PlanetGovernance::Revolt { .. }));
+        if sys_ok && !in_revolt {
+            polities_with_open_planet.insert(polity_id.to_string());
+        }
+    }
 
-    for sid in ship_ids {
+    let mut reset_ids: Vec<ShipId> = Vec::new();
+    let mut portless_candidates: Vec<ShipId> = Vec::new();
+    for (sid, sh) in &world.assets.ships {
+        let OwnerId::Polity(ref pid) = sh.owner else {
+            continue;
+        };
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            continue;
+        }
+        if polities_with_open_planet.contains(pid) {
+            if world
+                .assets
+                .ship_damage_profiles
+                .get(sid)
+                .is_some_and(|st| st.starvation_zero_days > 0)
+            {
+                reset_ids.push(sid.clone());
+            }
+        } else {
+            portless_candidates.push(sid.clone());
+        }
+    }
+    for sid in reset_ids {
+        if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
+            st.starvation_zero_days = 0;
+        }
+    }
+
+    for sid in portless_candidates {
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
         };
         let OwnerId::Polity(ref pid) = ship_snap.owner else {
             continue;
         };
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
-            continue;
-        }
-
         if ship_has_accessible_open_supply_port(world, pid, &ship_snap) {
             if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {
                 st.starvation_zero_days = 0;

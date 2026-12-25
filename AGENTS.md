@@ -39,7 +39,7 @@ Every change is done only when all applicable checks pass:
 ```bash
 cargo test --workspace
 cargo build --release -p sc-server -p sc-cli
-node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js web/js/galaxy_v2_map.js web/js/lord_tutorial.js web/js/market_prices_panel.js
+node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js web/js/galaxy_v2_map.js web/js/lord_tutorial.js web/js/market_prices_panel.js web/js/corp_lego_ui.js web/js/pitch_negotiation_ui.js web/js/space_city_ui.js web/js/patent_exchange_ui.js web/js/voyager_charter_ui.js web/js/ship_cutaway_tabs_ui.js web/js/blind_box_ui.js web/js/regional_shipyards_ui.js web/js/parliament_rebellion_ui.js web/js/void_swarm_ui.js
 ```
 
 When modifying live gameplay commands, server sync, or V2 UI, additionally verify end-to-end against a running `sc-server` that:

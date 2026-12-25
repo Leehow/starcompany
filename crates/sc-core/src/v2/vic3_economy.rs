@@ -2620,7 +2620,16 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
 
         if let Some(msg) = defeat_msg {
             logs.push(msg.clone());
-            if pid == &world.player_polity_id && world.game_over_reason.is_none() {
+            let any_human_seat = world
+                .polities
+                .get(&world.player_polity_id)
+                .is_some_and(|p| matches!(p.controller, crate::v2::types::ControllerKind::Human { .. }))
+                || world
+                    .corps
+                    .get(&world.player_corp_id)
+                    .is_some_and(|c| matches!(c.controller, crate::v2::types::ControllerKind::Human { .. }));
+            if pid == &world.player_polity_id && any_human_seat && world.game_over_reason.is_none()
+            {
                 world.game_over_reason = Some(msg);
             }
         }

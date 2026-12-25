@@ -1598,6 +1598,7 @@ pub fn clone_blueprint_block(
     if let Some(c) = world.corps.get_mut(corp_id) {
         migrate_corp_v23(c, &rng_secret);
     }
+    let has_slot_overrides = !slot_overrides.is_empty();
     let (src_bp, merged_slots, next_block) = {
         let corp = world
             .corps
@@ -1629,18 +1630,35 @@ pub fn clone_blueprint_block(
         (src.clone(), ordered, src.block_number.saturating_add(1))
     };
 
-    let specs = evaluate_modular_blueprint_specs(
-        world.corps.get(corp_id),
-        src_bp.hull_class,
-        &merged_slots,
-        &src_bp.process_id,
-    );
-    if !specs.valid {
-        return Err(CoreError::InvalidAction(format!(
-            "改型蓝图物理校验未通过：{}",
-            specs.validation_errors.join("；")
-        )));
-    }
+    let (specs, next_block_layout, next_block_eval) =
+        if let (Some(ref bl), false) = (&src_bp.block_layout, has_slot_overrides) {
+            let eval = crate::v2::ship_blocks::evaluate_macro_block_layout(
+                world.corps.get(corp_id),
+                bl,
+            );
+            if !eval.synthesized_specs.valid {
+                return Err(CoreError::InvalidAction(format!(
+                    "积木改型蓝图物理校验未通过：{}",
+                    eval.synthesized_specs.validation_errors.join("；")
+                )));
+            }
+            (eval.synthesized_specs.clone(), Some(bl.clone()), Some(eval))
+        } else {
+            let sp = evaluate_modular_blueprint_specs(
+                world.corps.get(corp_id),
+                src_bp.hull_class,
+                &merged_slots,
+                &src_bp.process_id,
+            );
+            if !sp.valid {
+                return Err(CoreError::InvalidAction(format!(
+                    "改型蓝图物理校验未通过：{}",
+                    sp.validation_errors.join("；")
+                )));
+            }
+            // Slot-level override diverges from prior macro-block layout; clear stale block cache
+            (sp, None, None)
+        };
 
     let bp_id = world.ids.alloc("bp");
     let now_day = world.clock.day;
@@ -1668,8 +1686,8 @@ pub fn clone_blueprint_block(
             built_count: 0,
             created_day: now_day,
             // --- [lego-ship-architect] ---
-            block_layout: src_bp.block_layout.clone(),
-            block_eval: src_bp.block_eval.clone(),
+            block_layout: next_block_layout,
+            block_eval: next_block_eval,
         },
     );
 
@@ -2490,9 +2508,13 @@ pub fn cancel_ship_build(
     {
         return Err(CoreError::InvalidAction("订单已锁价，正在自动收货".into()));
     }
-    if job.deployment_mode == "carrier_prepaid" || job.contract_id.is_some() || job.house_deal_id.is_some() {
+    if job.deployment_mode == "carrier_prepaid"
+        || job.deployment_mode == "pitch_prototype"
+        || job.contract_id.is_some()
+        || job.house_deal_id.is_some()
+    {
         return Err(CoreError::InvalidAction(
-            "国家军购合同或已付款直单不可自行拆解取消".into(),
+            "国家军购合同、原型机托管合同或已付款直单不可自行拆解取消".into(),
         ));
     }
 
@@ -3281,6 +3303,13 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 age_months: 0,
                 origin: job.frozen_origin.clone(),
             })?;
+            if let Some(layout) = bp.block_layout.clone() {
+                world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
+            }
+            if let Some(eval) = bp.block_eval.clone() {
+                world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+            }
+            crate::v2::patent_ecosystem::settle_corp_job_vendor_royalties(world, &cid, &job.id)?;
 
             if was_proto {
                 notes.push(format!(

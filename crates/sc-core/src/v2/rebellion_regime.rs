@@ -1163,13 +1163,23 @@ pub fn evaluate_closed_loop_status(
         alloy_units += foundry_cnt + heavy_alloy_firm_lvl;
         precision_units += hitech_cnt + hitech_firm_lvl;
 
-        // Pillar 3: Non-shutdown local shipbuilding capacity!
+        // Pillar 3: Non-shutdown local shipbuilding capacity (prefer real RegionalShipyard registry!)
+        let reg_yards_on_planet: Vec<bool> = world
+            .contracts
+            .regional_shipyards
+            .yards
+            .values()
+            .filter(|y| y.planet_id == *pl_id)
+            .map(|y| y.is_shutdown_by_crown)
+            .collect();
         let is_shutdown = world
             .governance
             .regime_book
             .shutdown_governor_shipyards
-            .contains(pl_id);
+            .contains(pl_id)
+            || (!reg_yards_on_planet.is_empty() && reg_yards_on_planet.iter().all(|&s| s));
         if !is_shutdown {
+            let has_real_regional_yard = reg_yards_on_planet.iter().any(|&s| !s);
             let is_fief = matches!(
                 world.governance.planets.get(pl_id).map(|r| &r.governance),
                 Some(PlanetGovernance::FeudalFief { .. })
@@ -1178,7 +1188,7 @@ pub fn evaluate_closed_loop_status(
             let has_heavy_yard =
                 total_districts >= 6 && d_city >= 2 && foundry_cnt > 0 && hitech_cnt > 0;
             let has_fief_yard = is_fief && foundry_cnt > 0 && (d_city >= 2 || hub_lvl > 0);
-            if has_orbital_yard || has_heavy_yard || has_fief_yard {
+            if has_real_regional_yard || has_orbital_yard || has_heavy_yard || has_fief_yard {
                 active_shipyards += 1;
             }
         }
@@ -2638,6 +2648,11 @@ pub fn transition_polity_to_parliamentary_republic(
             .regime_book
             .shutdown_governor_shipyards
             .remove(&pl_id);
+        for yard in world.contracts.regional_shipyards.yards.values_mut() {
+            if yard.planet_id == pl_id && yard.is_shutdown_by_crown {
+                yard.is_shutdown_by_crown = false;
+            }
+        }
         world
             .governance
             .regime_book
@@ -3388,6 +3403,113 @@ pub fn enforce_parliament_command_gate(
                     world.charter.corp_tax_bp, new_tax_bp, new_tax_bp
                 )));
             }
+        }
+        SeatCommand::SetPlanetTax {
+            planet_id,
+            use_empire_default,
+            poll_tax_tier,
+            industry_tax_bp,
+            consumption_tax_goods,
+        } => {
+            if !*use_empire_default {
+                if let Some(pl) = world.galaxy.planets.get(planet_id) {
+                    let cur_poll_tier = if pl.tax.use_empire_default {
+                        world
+                            .polities
+                            .get(polity_id)
+                            .map(|p| p.fiscal.poll_tax_tier)
+                            .unwrap_or(PollTaxTier::Medium)
+                    } else {
+                        pl.tax.poll_tax_tier
+                    };
+                    let cur_poll_bp = poll_tax_rate_bp(&world.rules_cfg, cur_poll_tier);
+                    let new_poll_bp = poll_tax_rate_bp(&world.rules_cfg, *poll_tax_tier);
+                    let cur_ind_bp = if pl.tax.use_empire_default {
+                        1_500u16
+                    } else {
+                        pl.tax.industry_tax_bp
+                    };
+                    let new_ind_bp = (*industry_tax_bp).clamp(0, 4_500);
+                    let adds_cons_tax = consumption_tax_goods
+                        .iter()
+                        .any(|g| !pl.tax.consumption_tax_goods.contains(g));
+                    let target_bp = new_poll_bp.max(new_ind_bp);
+                    if new_poll_bp > cur_poll_bp || new_ind_bp > cur_ind_bp || adds_cons_tax {
+                        if try_consume_mandate(
+                            world,
+                            polity_id,
+                            "tax_reform",
+                            None,
+                            Some(target_bp),
+                        ) {
+                            return Ok(());
+                        }
+                        return Err(CoreError::InvalidAction(format!(
+                            "【议会宪制约束】上调行星 `{planet_id}` 地方税率或加征消费税须获议会《财政加税授权法案》批准！请先执行 propose_parliament_bill bill_kind=tax_reform param_bp={target_bp}。"
+                        )));
+                    }
+                }
+            }
+        }
+        SeatCommand::ToggleConsumptionTax {
+            resource_id,
+            enabled,
+        } if *enabled => {
+            let already_on = world
+                .polities
+                .get(polity_id)
+                .is_some_and(|p| p.fiscal.consumption_tax_goods.contains(resource_id));
+            if !already_on {
+                if try_consume_mandate(world, polity_id, "tax_reform", None, None) {
+                    return Ok(());
+                }
+                return Err(CoreError::InvalidAction(format!(
+                    "【议会宪制约束】全国加征 `{resource_id}` 消费税须获议会《财政加税授权法案》批准！请先执行 propose_parliament_bill bill_kind=tax_reform。"
+                )));
+            }
+        }
+        SeatCommand::SetGovernorRetention {
+            planet_id,
+            local_retention_bp,
+        } => {
+            let cur_ret = world
+                .governance
+                .planets
+                .get(planet_id)
+                .and_then(|rec| match rec.governance {
+                    PlanetGovernance::AppointedGov {
+                        local_retention_bp: r,
+                        ..
+                    } => Some(r),
+                    _ => None,
+                })
+                .unwrap_or(2_800);
+            if *local_retention_bp < cur_ret {
+                if try_consume_mandate(world, polity_id, "tax_reform", None, None) {
+                    return Ok(());
+                }
+                return Err(CoreError::InvalidAction(format!(
+                    "【议会宪制约束】议会共和制下削减行星省 `{planet_id}` 地方留存（{cur_ret} bp -> {local_retention_bp} bp）须获议会《财政税改法案》批准！"
+                )));
+            }
+        }
+        SeatCommand::SetGovernorShipyardShutdown {
+            planet_id,
+            shutdown,
+        } if *shutdown => {
+            if try_consume_mandate(world, polity_id, "shipyard_regulation", None, None) {
+                return Ok(());
+            }
+            return Err(CoreError::InvalidAction(format!(
+                "【议会宪制约束】议会共和制下内阁首辅无权单方查封行星省 `{planet_id}` 地方船厂！请先向议会提交《战略船厂管制法案》(propose_parliament_bill bill_kind=shipyard_regulation)。"
+            )));
+        }
+        SeatCommand::SettleSystem { mode, .. }
+            if mode.trim().eq_ignore_ascii_case("feudal_fief") =>
+        {
+            return Err(CoreError::InvalidAction(
+                "【议会宪制约束】议会共和制禁止以封建分封模式开拓殖民星；请改用省督委任 (appointed_gov) 或直辖模式。".into(),
+            ));
         }
         SeatCommand::RevokeHouse { .. } => {
             return Err(CoreError::InvalidAction(

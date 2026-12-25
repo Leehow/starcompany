@@ -1556,6 +1556,25 @@ fn choose_arbitrage_destination(
         .map(|(k, lot)| (k.as_str(), lot.unit_cost()))
         .collect();
 
+    // Single-source BFS from `current_sys` once (100x faster than N separate `find_system_route` calls!)
+    let mut hop_dist: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+    if let Some((k, _)) = world.galaxy.systems.get_key_value(current_sys) {
+        hop_dist.insert(k.as_str(), 0);
+        queue.push_back(k.as_str());
+    }
+    while let Some(u) = queue.pop_front() {
+        let du = hop_dist[u];
+        if let Some(sys) = world.galaxy.systems.get(u) {
+            for nb in &sys.neighbors {
+                if !hop_dist.contains_key(nb.as_str()) {
+                    hop_dist.insert(nb.as_str(), du + 1);
+                    queue.push_back(nb.as_str());
+                }
+            }
+        }
+    }
+
     for (sys_id, sys) in &world.galaxy.systems {
         if sys_id == current_sys || sys.blockaded_days > 0 || sys.occupied_by.is_some() {
             continue;
@@ -1588,9 +1607,7 @@ fn choose_arbitrage_destination(
             continue;
         }
 
-        let hops = crate::v2::military::find_system_route(world, current_sys, sys_id, None)
-            .map(|p| p.len().saturating_sub(1) as u32)
-            .unwrap_or(0);
+        let hops = hop_dist.get(sys_id.as_str()).copied().unwrap_or(0);
         if hops == 0 {
             continue;
         }
@@ -4061,27 +4078,52 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                     && find_friendly_shipyard_berth_at_system(world, &polity_id, &arrived_sys)
                         .is_none();
                 if steer_to_yard {
-                    if let Some(hq_sys) = world
+                    let mut candidate_yard_systems: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
+                    if let Some(host_cid) = world.host_corp_id_for_polity(&polity_id) {
+                        if let Some(hq) = world.corps.get(&host_cid).map(|c| c.hq_system_id.clone())
+                        {
+                            candidate_yard_systems.insert(hq);
+                        }
+                    }
+                    if let Some(hq) = world
                         .corps
                         .get(&world.player_corp_id)
                         .map(|c| c.hq_system_id.clone())
                     {
-                        if hq_sys != arrived_sys
-                            && find_friendly_shipyard_berth_at_system(world, &polity_id, &hq_sys)
-                                .is_some()
-                        {
-                            let hops = crate::v2::military::find_system_route(
-                                world,
-                                &arrived_sys,
-                                &hq_sys,
-                                None,
-                            )
-                            .map(|p| p.len().saturating_sub(1) as u32)
-                            .unwrap_or(2)
-                            .max(1);
-                            next_dest = hq_sys;
-                            next_days = (hops * 5).max(3);
+                        candidate_yard_systems.insert(hq);
+                    }
+                    for yard in world.contracts.regional_shipyards.yards.values() {
+                        if !yard.is_shutdown_by_crown {
+                            candidate_yard_systems.insert(yard.system_id.clone());
                         }
+                    }
+                    let mut best_target: Option<(u32, String)> = None;
+                    for cand_sys in candidate_yard_systems {
+                        if cand_sys == arrived_sys
+                            || find_friendly_shipyard_berth_at_system(world, &polity_id, &cand_sys)
+                                .is_none()
+                        {
+                            continue;
+                        }
+                        if let Some(path) = crate::v2::military::find_system_route(
+                            world,
+                            &arrived_sys,
+                            &cand_sys,
+                            None,
+                        ) {
+                            let hops = path.len().saturating_sub(1).max(1) as u32;
+                            if best_target
+                                .as_ref()
+                                .is_none_or(|(bh, bs)| (hops, &cand_sys) < (*bh, bs))
+                            {
+                                best_target = Some((hops, cand_sys));
+                            }
+                        }
+                    }
+                    if let Some((hops, target_sys)) = best_target {
+                        next_dest = target_sys;
+                        next_days = (hops * 5).max(3);
                     }
                 }
             }
@@ -4206,6 +4248,30 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     if let Some(r) = world.governance.voyager_book.charters.get_mut(&house_id) {
                         if r.active_titan_commission_id.as_deref() == Some(cid.as_str()) {
                             r.active_titan_commission_id = None;
+                        }
+                        if let VoyageCharterStage::Shipbuilding {
+                            voyage_due_bp,
+                            charter_fee_paid,
+                            commission_id: Some(ref cur_cid),
+                            contracted_price,
+                            ..
+                        } = r.state
+                        {
+                            if cur_cid == &cid {
+                                // Revert to finalized Liquidating stage so step 3 immediately re-issues
+                                // a fresh commission instead of soft-locking in Shipbuilding forever!
+                                r.state = VoyageCharterStage::Liquidating {
+                                    voyage_due_bp,
+                                    charter_fee_paid,
+                                    sold_proceeds: contracted_price,
+                                    target_ship_budget: contracted_price,
+                                    months_liquidating: 3,
+                                };
+                                r.last_status_note =
+                                    "原造舰委托超期无人接单，正在按现行市场价重新发布远洋巨轮悬赏"
+                                        .into();
+                                r.updated_day = now_day;
+                            }
                         }
                     }
                 }

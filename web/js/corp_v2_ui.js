@@ -63,6 +63,11 @@ import {
 import { renderCorpRegionalCompetitorsHtml } from './regional_shipyards_ui.js';
 // --- [p4c-rebellion-parliament] ---
 import { renderCorpRegimeBannerHtml } from './parliament_rebellion_ui.js';
+// --- [p5a-swarm-multicorp] ---
+import {
+  handleVoidSwarmUiClick,
+  renderVoidSwarmMapAlertHtml,
+} from './void_swarm_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -884,7 +889,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (!dosEl) return;
     const sys = ctx.systemsMap.get(selectedMapSystemId);
     if (!sys) {
-      morphHtml(dosEl, `${renderBlindBoxStarMapAlertsHtml(ctx.raw)}<div class="v2-card"><div class="v2-empty">点击左侧星图任意恒星系，勘查矿脉储量、自采矿仓库、封锁态势与分厂选址。</div></div>`);
+      morphHtml(dosEl, `${renderVoidSwarmMapAlertHtml(ctx.raw)}${renderBlindBoxStarMapAlertsHtml(ctx.raw)}<div class="v2-card"><div class="v2-empty">点击左侧星图任意恒星系，勘查矿脉储量、自采矿仓库、封锁态势与分厂选址。</div></div>`);
       return;
     }
 
@@ -896,6 +901,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     const blockaded = num(sys.blockaded_days) > 0 || Boolean(sys.occupied_by);
 
     morphHtml(dosEl, `
+      ${renderVoidSwarmMapAlertHtml(ctx.raw)}
       ${renderBlindBoxStarMapAlertsHtml(ctx.raw)}
       <div class="v2-card">
         <div class="v2-between">
@@ -1209,19 +1215,37 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                           const pct = Math.min(100, Math.round((num(job.completed_labor) / Math.max(1, num(job.total_labor))) * 100));
                           const stg = Math.min(3, Math.max(0, num(job.stage_index)));
                           const waiting = awaitingMaterials(job);
-                          const canCancel = !waiting && !job.contract_id && !job.house_deal_id;
+                          const isProto = job.deployment_mode === 'pitch_prototype';
+                          const ms = job.milestone_schedule || null;
+                          const inLayup = Boolean(ms?.in_layup_mooring);
+                          const fundingHold = Boolean(ms?.funding_hold);
+                          const holdDays = num(ms?.funding_hold_days, 0);
+                          const canLayup = Boolean(ms) && fundingHold && !inLayup && holdDays >= 90;
+                          const canResumeLayup = Boolean(ms) && inLayup;
+                          const canForeclose = Boolean(ms) && inLayup && holdDays >= 1080;
+                          const canCancel = !waiting && !isProto && !job.contract_id && !job.house_deal_id;
                           const label = job.hull_custom_name || bp?.name || job.blueprint_id;
+                          const badgeTxt = inLayup
+                            ? `轨道封存 (${holdDays}d)`
+                            : fundingHold
+                              ? `资金断供 (${holdDays}d)`
+                              : (waiting ? '已全款锁价 · 待料' : STAGE_BUILD_ZH[stg]);
                           return `
-                            <div style="padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.34);border:1px solid rgba(56,189,248,0.22)">
+                            <div style="padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.34);border:1px solid ${fundingHold || inLayup ? 'rgba(245,158,11,0.48)' : 'rgba(56,189,248,0.22)'}">
                               <div class="v2-between" style="font-size:11.5px">
                                 <strong>${escapeHtml(label)}</strong>
-                                <span class="v2-pill ${stg === 0 ? 'v2-pill-warn' : 'v2-pill-cyan'}" style="font-size:10px">${waiting ? '已全款锁价 · 待料' : STAGE_BUILD_ZH[stg]}</span>
+                                <span class="v2-pill ${fundingHold || inLayup || stg === 0 ? 'v2-pill-warn' : 'v2-pill-cyan'}" style="font-size:10px">${badgeTxt}</span>
                               </div>
                               ${materialStatus(job)}
                               <div class="v2-bar" style="margin:4px 0"><div class="v2-bar-fill" style="width:${pct}%"></div></div>
-                              <div class="v2-between v2-mono" style="font-size:10.5px;color:#94a3b8">
+                              <div class="v2-between v2-mono" style="font-size:10.5px;color:#94a3b8;gap:6px;flex-wrap:wrap">
                                 <span>${job.completed_labor}/${job.total_labor}h (${pct}%)${job.frozen_origin?.hull_serial ? ` · ${escapeHtml(job.frozen_origin.hull_serial)}` : ''}</span>
-                                ${canCancel ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" style="padding:1px 6px;font-size:10px" data-cancel-build="${escapeHtml(job.id)}" title="拆解取消仅按45%材料残值折现，严禁退料囤货">拆解取消(45%残值)</button>` : ''}
+                                <div class="v2-row" style="gap:4px">
+                                  ${canLayup ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" style="padding:1px 6px;font-size:10px" data-layup-job="${escapeHtml(job.id)}" data-resume-layup="false" title="断供超90天可拖入轨道封存锚地腾出主船坞">⚓ 拖入轨道封存</button>` : ''}
+                                  ${canResumeLayup ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-primary" style="padding:1px 6px;font-size:10px" data-layup-job="${escapeHtml(job.id)}" data-resume-layup="true" title="买方续资后拖回船坞复工">🔧 拖回船坞复工</button>` : ''}
+                                  ${canForeclose ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" style="padding:1px 6px;font-size:10px" data-foreclose-layup="${escapeHtml(job.id)}" title="断供超36个月依法结清托管并没收半成品船体转售">⚖ 依法法拍收船</button>` : ''}
+                                  ${canCancel ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-danger" style="padding:1px 6px;font-size:10px" data-cancel-build="${escapeHtml(job.id)}" title="拆解取消仅按45%材料残值折现，严禁退料囤货">拆解取消(45%残值)</button>` : ''}
+                                </div>
                               </div>
                             </div>
                           `;
@@ -1970,6 +1994,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         <span class="v2-pill ${armsAllowed ? 'v2-pill-good' : 'v2-pill-danger'}">宪章贵族军售：${armsAllowed ? '合法允许' : '严禁 (违者增走私热度并受审计重罚)'}</span>
       </div>
 
+      ${renderVoidSwarmMapAlertHtml(ctx.raw)}
       ${renderCorpRegimeBannerHtml(ctx.raw)}
       ${renderCorpPitchNegotiationHtml(ctx.raw)}
       ${renderCorpVoyagerCommissionsHtml(ctx.raw)}
@@ -2919,6 +2944,18 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       sendCmd?.({ type: 'cancel_ship_build', job_id: btn.dataset.cancelBuild });
       return;
     }
+    if (btn.dataset.layupJob) {
+      sendCmd?.({
+        type: 'move_build_job_to_layup_mooring',
+        job_id: btn.dataset.layupJob,
+        resume_to_slipway: btn.dataset.resumeLayup === 'true',
+      });
+      return;
+    }
+    if (btn.dataset.forecloseLayup) {
+      sendCmd?.({ type: 'foreclose_layup_hull', job_id: btn.dataset.forecloseLayup });
+      return;
+    }
     if (btn.dataset.toggleShift !== undefined) {
       sendCmd?.({ type: 'set_shift_policy', overtime: btn.dataset.toggleShift === 'true' });
       return;
@@ -3159,6 +3196,19 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     // --- [p3-blindbox-century] ---
     if (handleBlindBoxUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [p5a-swarm-multicorp] ---
+    if (handleVoidSwarmUiClick(btn, stageEl, sendCmd, (sysId) => {
+      selectedMapSystemId = sysId;
+      if (activeTab !== 'starmap') {
+        activeTab = 'starmap';
+        renderCurrentTab(true);
+      } else if (lastView) {
+        corpMap?.setSelected(sysId);
+        renderMapDossier(normalizeCorpView(lastView));
+      }
+    })) {
       return;
     }
   });

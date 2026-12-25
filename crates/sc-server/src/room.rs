@@ -95,13 +95,19 @@ pub fn speed_interval(speed: u8) -> Duration {
     }
 }
 
-pub const CRITICAL_KEYFRAME_TAGS: [&str; 6] = [
+pub const CRITICAL_KEYFRAME_TAGS: [&str; 12] = [
     "【海试揭晓】",
     "【封舱决策】",
     "【跳帮警报】",
     "【深空奇遇】",
     "【宣战】",
     "【资金断供】",
+    "【停战请愿书】",
+    "【靖难内战爆发】",
+    "【裂土独立】",
+    "【1A 宪政革命 · 议会共和制】",
+    "【深空引力震颤预警】",
+    "【深空噬星虫潮全面入侵】",
 ];
 
 pub fn event_triggers_keyframe_slowdown(event_text: &str) -> bool {
@@ -160,8 +166,13 @@ fn extract_dirty_sections(
     let obj = full_view.as_object()?;
     let mut map = Map::new();
     for key in dirty_sections {
-        if let Some(v) = obj.get(key) {
-            map.insert(key.clone(), v.clone());
+        let json_key = if key == "logs" {
+            "recent_logs"
+        } else {
+            key.as_str()
+        };
+        if let Some(v) = obj.get(json_key) {
+            map.insert(json_key.to_string(), v.clone());
         }
     }
     if map.is_empty() && !dirty_sections.is_empty() {
@@ -2387,7 +2398,18 @@ impl RoomActor {
             if let Ok(crossed_month) =
                 self.step_one_day_core(&mut lord_events, &mut corp_events)
             {
-                self.persist_live_state();
+                let (_, cur_eff_speed) = self.clock.effective(
+                    is_lord_ai(&self.world),
+                    is_corp_ai(&self.world),
+                    self.frozen_fault.is_some(),
+                    self.world.game_over_reason.is_some(),
+                );
+                // Persist immediately at slow/medium speeds (1x-5x) or on month boundaries;
+                // at high cruise speeds (20x/100x = 50ms/10ms per day), checkpoint every 15 sim-days
+                // to avoid 100 full WorldV2 JSON SQLite writes/sec choking the RoomActor thread.
+                if crossed_month || cur_eff_speed <= 3 || self.world.clock.day % 15 == 0 {
+                    self.persist_live_state();
+                }
                 self.broadcast_seat_updates_split(lord_events, corp_events, crossed_month);
             }
             if (self.clock.lord_want_speed, self.clock.corp_want_speed) != prev_want {

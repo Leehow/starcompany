@@ -877,7 +877,13 @@ pub fn reconcile_space_cities(world: &mut WorldV2) {
     // 2. Ensure every active ship has an initialized & layout-synced `ShipSpaceCityState`.
     // --- [p3-blindbox-century] Align periodic full sync with monthly boundary tick so daily ticks only sync new or civilian-populated hulls ---
     let full_sync_day = (world.clock.day + 1) % crate::v2::types::DAYS_PER_MONTH_V2 == 0;
-    let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
+    let ship_ids: Vec<ShipId> = world
+        .assets
+        .ships
+        .iter()
+        .filter(|(_, sh)| !crate::v2::void_swarm::is_void_swarm_owner(&sh.owner))
+        .map(|(sid, _)| sid.clone())
+        .collect();
     for sid in ship_ids {
         let has_civilians = world.assets.ship_cohorts.get(&sid).is_some_and(|cs| {
             cs.iter()
@@ -1042,6 +1048,11 @@ pub fn execute_ship_port_call_resupply(
         .get(ship_id)
         .cloned()
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰船: {ship_id}")))?;
+    if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner) {
+        return Err(CoreError::InvalidAction(
+            "虚空虫群生物单位不支持星港补给与空间城结算".into(),
+        ));
+    }
     let ship_pol = ship_affiliated_polity(world, &ship_snap);
     let (planet_name, planet_system_id, planet_polity_opt, starport_cap, port_dues_bp) = {
         let pl = world
@@ -1115,7 +1126,14 @@ pub fn execute_ship_port_call_resupply(
     }
 
     let needs = compute_ship_daily_supply_needs(world, ship_id, false);
-    let cur_hold = world.assets.space_cities[ship_id].supply_hold.clone();
+    let Some(cur_hold) = world
+        .assets
+        .space_cities
+        .get(ship_id)
+        .map(|c| c.supply_hold.clone())
+    else {
+        return Ok(receipt);
+    };
 
     // Extra repair spares deficit if ship hull is currently damaged!
     let missing_hp = (ship_snap.specs.max_hp_milli - ship_snap.hp_milli).max(0);
@@ -1150,7 +1168,9 @@ pub fn execute_ship_port_call_resupply(
     };
 
     let (workshop_cells, workshop_enabled, cur_ind_hold, ind_cap_per_res) = {
-        let city = &world.assets.space_cities[ship_id];
+        let Some(city) = world.assets.space_cities.get(ship_id) else {
+            return Ok(receipt);
+        };
         let ws_cells = city
             .firms
             .get(&ShipboardFirmKind::ShipboardComponentWorkshop)
@@ -1347,16 +1367,16 @@ pub fn execute_ship_port_call_resupply(
                 if wanted.min(purchasable_surplus) > rem_berth {
                     receipt.starport_bottlenecked = true;
                 }
-                let afford_qty = milli_div_floor(rem_cash, landed_unit_price);
-                if afford_qty < max_by_berth {
+                let afford_qty = milli_div_floor(line_spendable_cash, landed_unit_price);
+                if afford_qty < max_by_berth && !into_industrial_hold {
                     receipt.cash_constrained = true;
                 }
                 let fill_qty = max_by_berth.min(afford_qty);
 
                 if fill_qty > Milli::ZERO {
-                    let firm_pay = milli_mul_ceil(fill_qty, ask_price).min(rem_cash);
+                    let firm_pay = milli_mul_ceil(fill_qty, ask_price).min(line_spendable_cash);
                     let dues_pay = if charge_dues {
-                        milli_mul_floor(fill_qty, unit_dues).min(rem_cash - firm_pay)
+                        milli_mul_floor(fill_qty, unit_dues).min(line_spendable_cash - firm_pay)
                     } else {
                         Milli::ZERO
                     };
@@ -1496,6 +1516,11 @@ pub fn execute_ship_port_call_resupply(
                             format!("port_harbour_dues:{ship_id}:{planet_id}:{res_id}"),
                             None,
                         )?;
+                        if ruler_acc == AccountId::Polity(planet_polity.clone()) {
+                            if let Some(pol) = world.polities.get_mut(&planet_polity) {
+                                pol.current_month_tariff_acc += dues_pay;
+                            }
+                        }
                     }
                     world
                         .assets
@@ -1736,7 +1761,16 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             }
         }
     }
-    let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
+    let ship_ids: Vec<ShipId> = world
+        .assets
+        .ships
+        .iter()
+        .filter(|(sid, sh)| {
+            !crate::v2::void_swarm::is_void_swarm_owner(&sh.owner)
+                && world.assets.space_cities.contains_key(*sid)
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
 
     for sid in ship_ids {
         // --- [p3-blindbox-century] O(1) fast-paths for unmanned yard stock & well-provisioned docked non-city hulls ---
@@ -1812,6 +1846,9 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
         };
+        if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner) {
+            continue;
+        }
         let port_sys = active_port_system_for_ship(world, &ship_snap);
         if let Some(ref sys_id) = port_sys {
             if let Some(city) = world.assets.space_cities.get_mut(&sid) {
@@ -1853,7 +1890,12 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 } else {
                     let owner_acc = ship_owner_account(world, &ship_snap);
                     let needs_chk = compute_ship_daily_supply_needs(world, &sid, false);
-                    let cur_food = world.assets.space_cities[&sid].supply_hold.food_days_milli;
+                    let cur_food = world
+                        .assets
+                        .space_cities
+                        .get(&sid)
+                        .map(|c| c.supply_hold.food_days_milli)
+                        .unwrap_or(Milli::ZERO);
                     let ample_5d = cur_food.raw() >= needs_chk.food_milli.raw().saturating_mul(5);
                     match owner_acc {
                         Some(AccountId::NobleHouse(ref hid)) => {
@@ -1921,9 +1963,10 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
 
         // Optional explicit EmergencyCargoDraw ONLY if user set `ResupplyPolicy::EmergencyCargoDraw`
         // and food/propellant remaining in `supply_hold` < 2 days!
-        if world.assets.space_cities[&sid].resupply_policy == ResupplyPolicy::EmergencyCargoDraw {
-            let city = world.assets.space_cities.get_mut(&sid).unwrap();
-            if city.supply_hold.food_days_milli.raw() < needs.food_milli.raw().saturating_mul(2) {
+        if let Some(city) = world.assets.space_cities.get_mut(&sid) {
+            if city.resupply_policy == ResupplyPolicy::EmergencyCargoDraw
+                && city.supply_hold.food_days_milli.raw() < needs.food_milli.raw().saturating_mul(2)
+            {
                 let want = Milli(needs.food_milli.raw().saturating_mul(5));
                 if let Some(cargo_food) = city.trade_cargo_hold.commodities.get_mut("food") {
                     let take = (*cargo_food).min(want);
@@ -1937,7 +1980,9 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         }
 
         let (food_got_bp, cg_got_bp, prop_got_bp, spares_got_bp) = {
-            let city = world.assets.space_cities.get_mut(&sid).unwrap();
+            let Some(city) = world.assets.space_cities.get_mut(&sid) else {
+                continue;
+            };
             let take_ratio = |stock: &mut Milli, need: Milli| -> i64 {
                 if need.raw() <= 0 {
                     return 10_000;
@@ -2211,7 +2256,12 @@ fn step_onboard_factories_and_repairs_day(
     let mut prop_out = Milli::ZERO;
     if refi_cells > 0 {
         let prop_cap = Milli(needs.propellant_milli.raw().saturating_mul(45));
-        let cur_prop = world.assets.space_cities[ship_id].supply_hold.propellant_milli;
+        let cur_prop = world
+            .assets
+            .space_cities
+            .get(ship_id)
+            .map(|c| c.supply_hold.propellant_milli)
+            .unwrap_or(Milli::ZERO);
         if cur_prop < prop_cap {
             let max_refine =
                 Milli((refi_cells as i64) * mass_scale * 220).mul_bp_floor(mode_mult_bp);
@@ -2238,10 +2288,12 @@ fn step_onboard_factories_and_repairs_day(
     if arms_cells > 0 {
         let spares_cap = Milli(needs.repair_spares_milli.raw().saturating_mul(45).max(8_000));
         let ord_cap = needs.ordnance_cap_milli;
-        let (cur_spares, cur_ord) = {
-            let h = &world.assets.space_cities[ship_id].supply_hold;
-            (h.repair_spares_milli, h.ordnance_milli)
-        };
+        let (cur_spares, cur_ord) = world
+            .assets
+            .space_cities
+            .get(ship_id)
+            .map(|c| (c.supply_hold.repair_spares_milli, c.supply_hold.ordnance_milli))
+            .unwrap_or((Milli::ZERO, Milli::ZERO));
         let hp_damaged = ship_snap.hp_milli < ship_snap.specs.max_hp_milli;
         let should_run = match mode {
             OnboardFactoryMode::Overdrive | OnboardFactoryMode::Auto => {
@@ -2297,9 +2349,12 @@ fn step_onboard_factories_and_repairs_day(
     };
     if !in_active_battle && ship_snap.hp_milli > 0 && ship_snap.hp_milli < ship_snap.specs.max_hp_milli
     {
-        let avail_spares = world.assets.space_cities[ship_id]
-            .supply_hold
-            .repair_spares_milli;
+        let avail_spares = world
+            .assets
+            .space_cities
+            .get(ship_id)
+            .map(|c| c.supply_hold.repair_spares_milli)
+            .unwrap_or(Milli::ZERO);
         // Keep at least 2 days of baseline maintenance spares before spending excess on structural hull repair
         let reserve_spares = Milli(needs.repair_spares_milli.raw().saturating_mul(2));
         let usable_spares = (avail_spares - reserve_spares).max(Milli::ZERO);
@@ -2353,7 +2408,13 @@ fn step_onboard_factories_and_repairs_day(
 pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     reconcile_space_cities(world);
     let mut notes = Vec::new();
-    let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
+    let ship_ids: Vec<ShipId> = world
+        .assets
+        .ships
+        .iter()
+        .filter(|(_, sh)| !crate::v2::void_swarm::is_void_swarm_owner(&sh.owner))
+        .map(|(sid, _)| sid.clone())
+        .collect();
 
     for sid in ship_ids {
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
@@ -2900,7 +2961,9 @@ pub fn step_onboard_component_workshop_day(
         .unwrap_or_else(default_workshop_target);
 
     let chosen_target: Option<String> = if configured_target == "auto" || configured_target.is_empty() {
-        let city = &world.assets.space_cities[ship_id];
+        let Some(city) = world.assets.space_cities.get(ship_id) else {
+            return Ok(());
+        };
         let mut candidates: Vec<(&str, u32)> = CANONICAL_WORKSHOP_COMPONENTS
             .iter()
             .copied()
@@ -2916,7 +2979,9 @@ pub fn step_onboard_component_workshop_day(
             })
             .map(|(k, _)| k.to_string())
     } else {
-        let city = &world.assets.space_cities[ship_id];
+        let Some(city) = world.assets.space_cities.get(ship_id) else {
+            return Ok(());
+        };
         let cur_cnt = city
             .shipboard_component_stock
             .get(&configured_target)
@@ -2944,7 +3009,9 @@ pub fn step_onboard_component_workshop_day(
     let mut units_minted_today = 0u32;
     while units_minted_today < 4 {
         let (prog, cur_cnt, can_pay_inputs) = {
-            let city = &world.assets.space_cities[ship_id];
+            let Some(city) = world.assets.space_cities.get(ship_id) else {
+                break;
+            };
             let cnt = city
                 .shipboard_component_stock
                 .get(&target_kind)

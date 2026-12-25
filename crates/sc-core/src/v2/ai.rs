@@ -306,7 +306,7 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
 
     // 1. Auto-quote on open 72h RFQs for our host polity!
     // --- [p5c-corp-regret-ai] Prefer compliant PRM+ counter-doctrine LEGO designs on open RFQs ---
-    let (_obs_threat, prm_daily) = super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, corp);
+    let mut prm_daily_cache: Option<super::ai_corp_game::PrmPlusRegretState> = None;
     let mut saved_bp_for_hull: BTreeSet<HullClass> = BTreeSet::new();
     for tender in world.contracts.tenders.values() {
         if tender.status != RfqStatus::Open
@@ -316,6 +316,9 @@ fn react_corp_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, SeatCommand
         {
             continue;
         }
+        let prm_daily = prm_daily_cache.get_or_insert_with(|| {
+            super::ai_corp_game::evaluate_corp_prm_plus_from_world(world, corp).1
+        });
         // Find lowest-cost matching blueprint deterministically (BTreeMap order), accounting for
         // real drydock berth backlog (active jobs + queued contract lots + pending CorpQuoted tenders)
         // and live JIT material cost so AI Corp neither over-commits berths into default nor quotes at a loss.
@@ -1439,7 +1442,7 @@ fn react_polity_daily_with_routes(
 ///
 /// Minimum AI polity count before fanning out daily ticks to Rayon work-stealing
 /// (avoids 360x/year thread-unpark overhead on 7..20-polity galaxies).
-const PAR_AI_POLITY_THRESHOLD: usize = 28;
+const PAR_AI_POLITY_THRESHOLD: usize = 6;
 
 /// Evaluates AI Corps and AI Polities cleanly: sequential for small polity counts (zero Rayon
 /// barrier overhead), or parallel via `rayon::join` + `par_iter()` when scaling to large worlds,

@@ -2342,6 +2342,119 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
     Ok(notes)
 }
 
+/// Settle `SingleHull` decrement & `PerHull` vendor/Voyager patent royalties for one shipyard job.
+/// Idempotent via `processed_corp_job_ids` so it can be called on build completion (catching `<30d`
+/// fast hulls) as well as during monthly sweeps without double-charging.
+pub fn settle_corp_job_vendor_royalties(
+    world: &mut WorldV2,
+    cid: &str,
+    jid: &str,
+) -> Result<(), CoreError> {
+    if world
+        .contracts
+        .patent_ecosystem
+        .processed_corp_job_ids
+        .contains(jid)
+    {
+        return Ok(());
+    }
+    world
+        .contracts
+        .patent_ecosystem
+        .processed_corp_job_ids
+        .insert(jid.to_string());
+
+    let lic_indices: Vec<usize> = world
+        .contracts
+        .patent_ecosystem
+        .corp_vendor_licenses
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.corp_id == cid && l.active)
+        .map(|(i, _)| i)
+        .collect();
+
+    for idx in lic_indices {
+        let (vid, mode, royalty, rem) = {
+            let l = &world.contracts.patent_ecosystem.corp_vendor_licenses[idx];
+            (
+                l.vendor_id.clone(),
+                l.mode,
+                l.per_hull_royalty,
+                l.remaining_hulls,
+            )
+        };
+        if mode == VendorLicenseMode::SingleHull {
+            if let Some(r) = rem {
+                let next_r = r.saturating_sub(1);
+                let l = &mut world.contracts.patent_ecosystem.corp_vendor_licenses[idx];
+                l.remaining_hulls = Some(next_r);
+                if next_r == 0 {
+                    l.active = false;
+                }
+            }
+        } else if mode == VendorLicenseMode::PerHull && royalty.raw() > 0 {
+            let corp_acc = AccountId::Corp(cid.to_string());
+            if let Some(rest) = vid.strip_prefix("voyager:") {
+                let mut sp = rest.split(':');
+                let hid = sp.next().unwrap_or("");
+                let lid = sp.next().unwrap_or("");
+                let house_alive = !hid.is_empty()
+                    && world
+                        .governance
+                        .voyager_book
+                        .charters
+                        .get(hid)
+                        .is_some_and(|r| {
+                            !matches!(
+                                r.state,
+                                crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+                            )
+                        });
+                if house_alive {
+                    let pay = world.ledger.balance(&corp_acc).min(royalty);
+                    if pay.raw() > 0 {
+                        world.ledger.transfer(
+                            corp_acc,
+                            AccountId::NobleHouse(hid.to_string()),
+                            pay,
+                            format!("corp_per_hull_voyager_patent_royalty:{hid}:{lid}"),
+                            None,
+                        )?;
+                        world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
+                            .total_royalties_paid += pay;
+                        if let Some(l_mut) =
+                            world.contracts.patent_ecosystem.listings.get_mut(lid)
+                        {
+                            l_mut.hulls_royalty_collected += 1;
+                            l_mut.last_month_royalties += pay;
+                            l_mut.total_royalties_earned += pay;
+                        }
+                    }
+                }
+            } else {
+                let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
+                let pay = world.ledger.balance(&corp_acc).min(royalty);
+                if pay.raw() > 0 {
+                    world.ledger.transfer(
+                        corp_acc,
+                        vacc,
+                        pay,
+                        format!("corp_per_hull_vendor_royalty:{vid}"),
+                        None,
+                    )?;
+                    world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
+                        .total_royalties_paid += pay;
+                    if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
+                        v.monthly_revenue_acc += pay;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn settle_corp_vendor_license_hull_royalties(world: &mut WorldV2) -> Result<(), CoreError> {
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
     for cid in corp_ids {
@@ -2364,102 +2477,7 @@ fn settle_corp_vendor_license_hull_royalties(world: &mut WorldV2) -> Result<(), 
             .unwrap_or_default();
 
         for jid in new_job_ids {
-            world
-                .contracts
-                .patent_ecosystem
-                .processed_corp_job_ids
-                .insert(jid);
-
-            let lic_indices: Vec<usize> = world
-                .contracts
-                .patent_ecosystem
-                .corp_vendor_licenses
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.corp_id == cid && l.active)
-                .map(|(i, _)| i)
-                .collect();
-
-            for idx in lic_indices {
-                let (vid, mode, royalty, rem) = {
-                    let l = &world.contracts.patent_ecosystem.corp_vendor_licenses[idx];
-                    (
-                        l.vendor_id.clone(),
-                        l.mode,
-                        l.per_hull_royalty,
-                        l.remaining_hulls,
-                    )
-                };
-                if mode == VendorLicenseMode::SingleHull {
-                    if let Some(r) = rem {
-                        let next_r = r.saturating_sub(1);
-                        let l = &mut world.contracts.patent_ecosystem.corp_vendor_licenses[idx];
-                        l.remaining_hulls = Some(next_r);
-                        if next_r == 0 {
-                            l.active = false;
-                        }
-                    }
-                } else if mode == VendorLicenseMode::PerHull && royalty.raw() > 0 {
-                    let corp_acc = AccountId::Corp(cid.clone());
-                    if let Some(rest) = vid.strip_prefix("voyager:") {
-                        let mut sp = rest.split(':');
-                        let hid = sp.next().unwrap_or("");
-                        let lid = sp.next().unwrap_or("");
-                        let house_alive = !hid.is_empty()
-                            && world
-                                .governance
-                                .voyager_book
-                                .charters
-                                .get(hid)
-                                .is_some_and(|r| {
-                                    !matches!(
-                                        r.state,
-                                        crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
-                                    )
-                                });
-                        if house_alive {
-                            let pay = world.ledger.balance(&corp_acc).min(royalty);
-                            if pay.raw() > 0 {
-                                world.ledger.transfer(
-                                    corp_acc,
-                                    AccountId::NobleHouse(hid.to_string()),
-                                    pay,
-                                    format!("corp_per_hull_voyager_patent_royalty:{hid}:{lid}"),
-                                    None,
-                                )?;
-                                world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
-                                    .total_royalties_paid += pay;
-                                if let Some(l_mut) =
-                                    world.contracts.patent_ecosystem.listings.get_mut(lid)
-                                {
-                                    l_mut.hulls_royalty_collected += 1;
-                                    l_mut.last_month_royalties += pay;
-                                    l_mut.total_royalties_earned += pay;
-                                }
-                            }
-                        }
-                    } else {
-                        let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
-                        let pay = world.ledger.balance(&corp_acc).min(royalty);
-                        if pay.raw() > 0 {
-                            world.ledger.transfer(
-                                corp_acc,
-                                vacc,
-                                pay,
-                                format!("corp_per_hull_vendor_royalty:{vid}"),
-                                None,
-                            )?;
-                            world.contracts.patent_ecosystem.corp_vendor_licenses[idx]
-                                .total_royalties_paid += pay;
-                            if let Some(v) =
-                                world.contracts.patent_ecosystem.vendors.get_mut(&vid)
-                            {
-                                v.monthly_revenue_acc += pay;
-                            }
-                        }
-                    }
-                }
-            }
+            settle_corp_job_vendor_royalties(world, &cid, &jid)?;
         }
     }
     Ok(())

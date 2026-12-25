@@ -2553,6 +2553,11 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
             pol.last_monthly_tariff_revenue = pol.current_month_tariff_acc;
             pol.current_month_tariff_acc = Milli::ZERO;
         }
+        for ship in world.assets.ships.values_mut() {
+            if ship.hp_milli > 0 {
+                ship.age_months = ship.age_months.saturating_add(1);
+            }
+        }
         super::policy::apply_pending(world);
         notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);

@@ -650,6 +650,32 @@ pub fn extract_tech_lineage_signature(
         }
     }
 
+    if let Some(ref ml) = bp.block_layout {
+        let mut block_tokens: Vec<String> = ml
+            .blocks
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}:{}x{}:{:?}:{:?}",
+                    b.anchor_cell,
+                    b.span_rows,
+                    b.span_cols,
+                    b.shell,
+                    b.fitout
+                )
+            })
+            .collect();
+        block_tokens.sort();
+        comp_tokens.push(format!(
+            "macro:{:?}:{:?}:{}:{}",
+            ml.chassis,
+            ml.keel_material,
+            if ml.reinforce_steel_girders { 1 } else { 0 },
+            block_tokens.join(",")
+        ));
+        family_subtypes.insert(format!("macro:{:?}:{:?}", ml.chassis, ml.keel_material));
+    }
+
     comp_tokens.sort();
     let tech_lineage = if comp_tokens.is_empty() {
         format!(
@@ -666,7 +692,9 @@ pub fn extract_tech_lineage_signature(
         .map(|(fam, _)| *fam)
         .unwrap_or(MaterialFamily::Superalloy);
 
-    let material_family_sig = if mat_counts.is_empty() {
+    let material_family_sig = if let Some(ref ml) = bp.block_layout {
+        format!("keel:{:?}", ml.keel_material)
+    } else if mat_counts.is_empty() {
         format!("{:?}", dominant_mat)
     } else {
         mat_counts
@@ -682,8 +710,8 @@ pub fn extract_tech_lineage_signature(
         family_subtypes.into_iter().collect::<Vec<_>>().join(",")
     };
     let family_key = format!(
-        "{:?}|{:?}|{}|{}",
-        bp.hull_class, dominant_mat, bp.process_id, arch_tag
+        "{:?}|{}|{}|{}",
+        bp.hull_class, material_family_sig, bp.process_id, arch_tag
     );
 
     TechLineageSignature {
@@ -2287,6 +2315,30 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             if let Some(ref mut orig) = sh.origin {
                 orig.block_label = format!("{}·跨代改装", rjob.target_blueprint_name);
             }
+            if let Some((bl, be)) = world
+                .corps
+                .get(&rjob.corp_id)
+                .and_then(|c| c.blueprints.get(&rjob.target_blueprint_id))
+                .map(|bp| (bp.block_layout.clone(), bp.block_eval.clone()))
+            {
+                if let Some(layout) = bl {
+                    world
+                        .assets
+                        .ship_block_layouts
+                        .insert(rjob.ship_id.clone(), layout);
+                } else {
+                    world.assets.ship_block_layouts.remove(&rjob.ship_id);
+                }
+                if let Some(eval) = be {
+                    world
+                        .assets
+                        .ship_block_evals
+                        .insert(rjob.ship_id.clone(), eval);
+                } else {
+                    world.assets.ship_block_evals.remove(&rjob.ship_id);
+                }
+                world.assets.ship_fitouts.remove(&rjob.ship_id);
+            }
         }
         notes.push(format!(
             "【现代化改装出坞】现役舰「{}」完成「{}」Block I 跨代换装与大修出坞，战力全面跃升！",
@@ -2440,6 +2492,12 @@ fn complete_prototype_build_and_run_sea_trial(
         age_months: 0,
         origin,
     })?;
+    if let Some(layout) = proposal.frozen_blueprint.block_layout.clone() {
+        world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
+    }
+    if let Some(eval) = proposal.frozen_blueprint.block_eval.clone() {
+        world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+    }
 
     // Narrow `calibrated_family_uncertainties_bp` for this tech family by 50%!
     let unc_before = proposal.uncertainty_bp.max(MIN_FAMILY_UNCERTAINTY_BP);
@@ -2564,6 +2622,23 @@ pub fn settle_sea_trial_calibration(
         }
         Seat::Corp { corp_id } if corp_id != &proposal.corp_id => {
             return Err(CoreError::InvalidAction("无权结算其他船厂的海试方案".into()));
+        }
+        Seat::Corp { .. } => {
+            let target_is_human = world
+                .polities
+                .get(&proposal.target_polity_id)
+                .is_some_and(|p| matches!(p.controller, ControllerKind::Human { .. }));
+            let spends_lord_treasury = matches!(
+                action.trim(),
+                "certify_and_order_series"
+                    | "accept_adjusted_budget"
+                    | "fund_block_1a_rectification"
+            );
+            if target_is_human && spends_lord_treasury {
+                return Err(CoreError::InvalidAction(
+                    "目标政权为真人领主席位，定型列装、调价接装与国库注资整改须由领主本人批复确认".into(),
+                ));
+            }
         }
         Seat::System => {}
         _ => {}

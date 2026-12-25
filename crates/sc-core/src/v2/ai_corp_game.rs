@@ -2212,29 +2212,23 @@ pub fn react_corp_game_daily(world: &WorldV2, corp: &CorpState) -> Vec<(Seat, Se
                 ));
             }
             PitchStage::SeaTrialCompleted { outcome, .. } => {
-                // If target Lord is human-controlled and hasn't settled, Corp can settle eligible outcomes
+                // Only convert redline-failed hulls when target Lord is human; never unilaterally spend
+                // a Human Lord's treasury on Block I certification or adjusted-budget follow-on orders!
                 let lord_is_human = world
                     .polities
                     .get(&prop.target_polity_id)
                     .is_some_and(|p| matches!(p.controller, ControllerKind::Human { .. }));
-                if lord_is_human {
-                    let action = match outcome {
-                        SeaTrialOutcome::OnTargetOrExceeded => Some("certify_and_order_series"),
-                        SeaTrialOutcome::MinorShortfall => Some("accept_adjusted_budget"),
-                        SeaTrialOutcome::SafetyRedlineFailed if !prop.merchant_converted => {
-                            Some("convert_failed_hull_to_merchant")
-                        }
-                        _ => None,
-                    };
-                    if let Some(act) = action {
-                        cmds.push((
-                            seat.clone(),
-                            SeatCommand::SettleSeaTrialCalibration {
-                                pitch_id: prop.id.clone(),
-                                action: act.into(),
-                            },
-                        ));
-                    }
+                if lord_is_human
+                    && matches!(outcome, SeaTrialOutcome::SafetyRedlineFailed)
+                    && !prop.merchant_converted
+                {
+                    cmds.push((
+                        seat.clone(),
+                        SeatCommand::SettleSeaTrialCalibration {
+                            pitch_id: prop.id.clone(),
+                            action: "convert_failed_hull_to_merchant".into(),
+                        },
+                    ));
                 }
             }
             _ => {}

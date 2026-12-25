@@ -404,6 +404,22 @@ function extractNormalized(view) {
     polityColors.set(myPolity.id, myPolity.color || '#d4a84f');
   }
 
+  const voidSwarmNodes = Array.isArray(view?.void_swarm?.nodes) ? view.void_swarm.nodes : [];
+  const voidSwarmActive = Boolean(
+    view?.void_swarm?.enabled &&
+      (view?.void_swarm?.stage === 'subspace_tremors' ||
+        view?.void_swarm?.stage === 'brood_invasion'),
+  );
+  const blindBoxAnomalies = Array.isArray(view?.blind_box?.active_anomalies)
+    ? view.blind_box.active_anomalies
+    : [];
+  const regionalYardSystems = new Map();
+  for (const yd of toList(view?.regional_shipyards?.yards)) {
+    if (yd?.system_id && !yd.is_shutdown_by_crown) {
+      regionalYardSystems.set(yd.system_id, (regionalYardSystems.get(yd.system_id) || 0) + 1);
+    }
+  }
+
   return {
     seed: view?.map_seed || galaxy?.report?.map_seed || 'starcompany_v2',
     surveyCost: Number(galaxy.survey_cost ?? 25),
@@ -425,6 +441,10 @@ function extractNormalized(view) {
     edges,
     territories,
     polityColors,
+    voidSwarmNodes,
+    voidSwarmActive,
+    blindBoxAnomalies,
+    regionalYardSystems,
   };
 }
 
@@ -1899,6 +1919,85 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     ctx.restore();
   }
 
+  function drawPhaseOverlays() {
+    if (!data) return;
+    const pulse = 0.5 + 0.5 * Math.sin(animPhase * 0.14);
+    ctx.save();
+
+    // 1. Active RegionalShipyard orbital dock badges (teal hexagonal ring)
+    if (data.regionalYardSystems && data.regionalYardSystems.size > 0) {
+      for (const [sysId, cnt] of data.regionalYardSystems.entries()) {
+        const sys = data.systemsMap.get(sysId);
+        if (!sys || isUnexplored(sys)) continue;
+        const [sx, sy] = worldToScreen(sys.x, sys.y);
+        if (sx < -40 || sx > viewW + 40 || sy < -40 || sy > viewH + 40) continue;
+        const r = Math.max(9, Math.min(18, 125 * cam.scale));
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.78)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 4, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (cnt > 1 && cam.scale >= 0.06) {
+          ctx.fillStyle = '#5eead4';
+          ctx.font = '700 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(`⚓×${cnt}`, sx + r + 5, sy - r + 2);
+        }
+      }
+    }
+
+    // 2. Active BlindBox deep-space anomaly pulses (amber radar diamond)
+    if (Array.isArray(data.blindBoxAnomalies) && data.blindBoxAnomalies.length > 0) {
+      for (const an of data.blindBoxAnomalies) {
+        const sys = data.systemsMap.get(an.system_id || an.to_system_id || an.from_system_id);
+        if (!sys) continue;
+        const [sx, sy] = worldToScreen(sys.x, sys.y);
+        if (sx < -40 || sx > viewW + 40 || sy < -40 || sy > viewH + 40) continue;
+        const rad = 11 + pulse * 6;
+        ctx.strokeStyle = `rgba(251, 191, 36, ${(0.45 + 0.45 * pulse).toFixed(2)})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - rad);
+        ctx.lineTo(sx + rad, sy);
+        ctx.lineTo(sx, sy + rad);
+        ctx.lineTo(sx - rad, sy);
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+
+    // 3. Deep-Space Void Bio-Swarm hives & tremor breaches (pulsing crimson rings)
+    if (data.voidSwarmActive && Array.isArray(data.voidSwarmNodes)) {
+      for (const node of data.voidSwarmNodes) {
+        const sys = data.systemsMap.get(node.system_id);
+        if (!sys) continue;
+        const [sx, sy] = worldToScreen(sys.x, sys.y);
+        if (sx < -60 || sx > viewW + 60 || sy < -60 || sy > viewH + 60) continue;
+        const isHive = Boolean(node.is_active_hive);
+        const outerR = (isHive ? 18 : 14) + pulse * (isHive ? 12 : 8);
+        ctx.strokeStyle = isHive
+          ? `rgba(225, 29, 72, ${(0.55 + 0.4 * pulse).toFixed(2)})`
+          : `rgba(245, 158, 11, ${(0.45 + 0.4 * pulse).toFixed(2)})`;
+        ctx.lineWidth = isHive ? 2.4 : 1.7;
+        ctx.beginPath();
+        ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = isHive ? 'rgba(190, 18, 60, 0.22)' : 'rgba(217, 119, 6, 0.16)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, outerR * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = isHive ? '#fda4af' : '#fde68a';
+        ctx.font = '700 11px "Inter", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(isHive ? '☣' : '📡', sx, sy - outerR - 3);
+      }
+    }
+
+    ctx.restore();
+  }
+
   function draw() {
     if (destroyed) return;
     ctx.save();
@@ -1917,6 +2016,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     drawHyperlanes();
     const { obstacles } = drawSystemsAndCollectObstacles();
     drawFleetsAndBattles(obstacles);
+    drawPhaseOverlays();
     drawUnifiedLabels(obstacles);
     ctx.restore();
   }
@@ -1924,6 +2024,9 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
   function hasActiveAnimation() {
     if (!data) return false;
     if (data.battles.length > 0) return true;
+    if (data.voidSwarmActive || (data.blindBoxAnomalies && data.blindBoxAnomalies.length > 0)) {
+      return true;
+    }
     for (const sys of data.systemsMap.values()) {
       if (sys.blockaded_days > 0 || sys.visibility === 'sensor' || sys.survey_order) return true;
     }

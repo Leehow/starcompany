@@ -5058,6 +5058,14 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     if prev.survey_agency != next.survey_agency {
         dirty.push("survey_agency".to_string());
     }
+    // --- [phase2-patent-ecosystem] ---
+    if prev.patent_ecosystem != next.patent_ecosystem {
+        dirty.push("patent_ecosystem".to_string());
+    }
+    // --- [p3-blindbox-century] ---
+    if prev.blind_box != next.blind_box {
+        dirty.push("blind_box".to_string());
+    }
     // --- [p4b-regional-yards] ---
     if prev.regional_shipyards != next.regional_shipyards {
         dirty.push("regional_shipyards".to_string());
@@ -5467,6 +5475,13 @@ mod tests {
         w.logs.push("新宪章生效".into());
         let v3 = project_seat_view(&w, &lord_seat);
         assert_eq!(diff_seat_views(&v1, &v3), vec!["charter", "logs"]);
+
+        let mut v4 = v3.clone();
+        v4.patent_ecosystem.active_count += 1;
+        v4.blind_box.total_encounters_triggered += 1;
+        let d4 = diff_seat_views(&v3, &v4);
+        assert!(d4.contains(&"patent_ecosystem".to_string()), "dirty={d4:?}");
+        assert!(d4.contains(&"blind_box".to_string()), "dirty={d4:?}");
     }
 
     #[test]

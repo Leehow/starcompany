@@ -319,6 +319,12 @@ fn main() {
         }
     }
 
+    assert_eq!(
+        world.clock.day, total_days,
+        "Benchmark halted early at day {} / {} (game_over_reason={:?})",
+        world.clock.day, total_days, world.game_over_reason
+    );
+
     let wall_secs = t_sim.elapsed().as_secs_f64();
     let mut all_sorted = tick_latencies_us.clone();
     all_sorted.sort_unstable();

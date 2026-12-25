@@ -2188,5 +2188,42 @@ mod tests {
         verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();
     }
+
+    #[test]
+    fn void_swarm_brood_ships_do_not_panic_space_city_daily_or_monthly() {
+        let mut world = make_7civ_world("p5a_space_city_void_swarm_regression");
+        let emp0_cap = world.polities["empire_0"].capital_system_id.clone();
+        configure_void_swarm_crisis(&mut world, true, 0, 10_000);
+        world.governance.void_swarm.tremor_system_ids = vec![emp0_cap.clone()];
+        step_void_swarm_day(&mut world).unwrap();
+
+        let swarm_ids: Vec<String> = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| is_void_swarm_owner(&s.owner))
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(!swarm_ids.is_empty(), "expected spawned void_swarm brood ships");
+
+        // Place brood ships over an operational habitable planet & clear any battle lock so port-call path runs.
+        world.battles.clear();
+        for sid in &swarm_ids {
+            if let Some(sh) = world.assets.ships.get_mut(sid) {
+                sh.location = LocationId::System(emp0_cap.clone());
+            }
+        }
+        // Explicitly verify step_space_city_day and settle_space_city_month complete cleanly without panicking.
+        crate::v2::space_city::step_space_city_day(&mut world).unwrap();
+        crate::v2::space_city::settle_space_city_month(&mut world).unwrap();
+        for sid in &swarm_ids {
+            assert!(
+                !world.assets.space_cities.contains_key(sid),
+                "biological void_swarm ship {sid} must not be initialized as a human space city"
+            );
+        }
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
 }
 

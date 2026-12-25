@@ -1440,7 +1440,52 @@ fn plan_tactical_ai_boarding_launches(world: &WorldV2) -> Vec<(PolityId, FleetId
         world.assets.active_boardings.keys().cloned().collect();
 
     for (pid, pol) in &world.polities {
-        if pol.defeated || !matches!(pol.controller, ControllerKind::Ai { .. }) {
+        if pol.defeated
+            || !matches!(pol.controller, ControllerKind::Ai { .. })
+            || pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+        {
+            continue;
+        }
+        let war_enemies: BTreeSet<&str> = pol
+            .diplomacy
+            .iter()
+            .filter_map(|(oid, d)| {
+                (oid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                    && matches!(d, crate::v2::types::DiplomaticState::War { .. }))
+                .then_some(oid.as_str())
+            })
+            .collect();
+        if war_enemies.is_empty() {
+            continue;
+        }
+        // Only systems that currently hold at least one enemy ship can possibly have a boarding target!
+        let hostile_systems: BTreeSet<&str> = world
+            .assets
+            .ships
+            .values()
+            .filter_map(|sh| {
+                if sh.hp_milli <= 0 || already_targeted.contains(&sh.id) {
+                    return None;
+                }
+                let enemy_owned = match &sh.owner {
+                    OwnerId::Polity(op) => war_enemies.contains(op.as_str()),
+                    OwnerId::NobleHouse(hid) => world
+                        .governance
+                        .houses
+                        .get(hid)
+                        .is_some_and(|h| war_enemies.contains(h.polity_id.as_str())),
+                    _ => false,
+                };
+                if !enemy_owned {
+                    return None;
+                }
+                match &sh.location {
+                    LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
+                    _ => None,
+                }
+            })
+            .collect();
+        if hostile_systems.is_empty() {
             continue;
         }
         // Rank AI fleets so dedicated Marine / AssaultShuttleHangar fleets lead boarding assaults first!
@@ -1448,7 +1493,10 @@ fn plan_tactical_ai_boarding_launches(world: &WorldV2) -> Vec<(PolityId, FleetId
             .fleets
             .iter()
             .filter_map(|(fid, flt)| {
-                if flt.travel_days_left > 0 || flt.ship_ids.is_empty() {
+                if flt.travel_days_left > 0
+                    || flt.ship_ids.is_empty()
+                    || !hostile_systems.contains(flt.system_id.as_str())
+                {
                     return None;
                 }
                 let sys_id = &flt.system_id;
@@ -1985,6 +2033,11 @@ fn finalize_intact_ship_capture(
     let guard_detachment = (avail_att_marines / 5).clamp(0, 5_000);
     if guard_detachment > 0 {
         transfer_prize_marine_guard_detachment(world, carrier_ships, target_sid, guard_detachment);
+    }
+
+    // Clear any stale LimpHome route pointing to the ship's former owner's dockyard
+    if let Some(dmg) = world.assets.ship_damage_profiles.get_mut(target_sid) {
+        dmg.limp_home = None;
     }
 
     // Sync space-city owner account memo if present
