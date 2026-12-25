@@ -860,11 +860,46 @@ fn react_polity_daily_with_routes(
         // Use a preference in ranking only. No fictitious tax refund in the ledger.
         let strategic = matches!(t.spec.hull_class,HullClass::Cruiser | HullClass::Battleship);
         let domestic = polity.id == world.player_polity_id;
-        let bonus = if reinf_hops.is_some() { 0 }
-            else { i128::from(world.charter.corp_tax_bp) / if strategic { 1 } else { 2 } };
+        // --- [p4b-regional-yards] Apply regional vs imperial proficiency & imperial_yard_preference_bp ---
+        let req_scale = t.spec.hull_class.yard_scale();
+        let is_regional_competitor = npc.npc_id.starts_with("regional_yard:");
+        let eff_alternative = if let Some(yid) = npc.npc_id.strip_prefix("regional_yard:") {
+            let reg_prof = world
+                .contracts
+                .regional_shipyards
+                .yards
+                .get(yid)
+                .map(|y| y.proficiency_bp(req_scale) as i128)
+                .unwrap_or(10_000);
+            (alternative * reg_prof) / 10_000
+        } else {
+            alternative
+        };
+        let imp_prof = if is_regional_competitor {
+            super::regional_shipyards::imperial_corp_proficiency_bp(world, &polity.id, req_scale)
+                as i128
+        } else {
+            10_000
+        };
+        let bonus = if reinf_hops.is_some() {
+            0
+        } else if is_regional_competitor {
+            i128::from(super::regional_shipyards::polity_imperial_yard_preference_bp(
+                world,
+                &polity.id,
+            ))
+        } else {
+            i128::from(world.charter.corp_tax_bp) / if strategic { 1 } else { 2 }
+        };
         let (price, to_corp) = match offer {
-            Some((price, score)) if score > 0 && score * (10000 + if domestic {bonus} else {0}) >= alternative * (10000 + if domestic {0} else {bonus}) => (price, true),
-            _ if alternative > 0 => (npc.unit_price, false),
+            Some((price, score))
+                if score > 0
+                    && ((score * imp_prof) / 10_000) * (10000 + if domestic { bonus } else { 0 })
+                        >= eff_alternative * (10000 + if domestic { 0 } else { bonus }) =>
+            {
+                (price, true)
+            }
+            _ if eff_alternative > 0 => (npc.unit_price, false),
             _ => continue,
         };
         if to_corp {

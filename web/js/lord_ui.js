@@ -61,6 +61,11 @@ import {
   handleBlindBoxUiClick,
   renderBlindBoxStarMapAlertsHtml,
 } from './blind_box_ui.js';
+// --- [p4b-regional-yards] ---
+import {
+  handleRegionalShipyardsUiClick,
+  renderLordRegionalShipyardsHtml,
+} from './regional_shipyards_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -2972,6 +2977,8 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
             </div>
           </details>
         ` : ''}
+
+        ${renderLordRegionalShipyardsHtml(ctx.raw)}
       </div>
     `);
   }
@@ -3826,6 +3833,10 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
     }
     // --- [p3-blindbox-century] ---
     if (handleBlindBoxUiClick(btn, stageEl, sendCmd)) {
+      return;
+    }
+    // --- [p4b-regional-yards] ---
+    if (handleRegionalShipyardsUiClick(btn, stageEl, sendCmd)) {
       return;
     }
   });

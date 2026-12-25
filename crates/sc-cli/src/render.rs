@@ -820,6 +820,72 @@ fn render_court(out: &mut String, view: &Value) {
         }
         out.push_str("    cmd: review_voyage_charter house_id=<id> approve=<true|false> voyage_due_bp=<1500..5500>\n");
     }
+    // --- [p4b-regional-yards] Regional Shipyards, Local Fleets & 2A Tech Sharing (Lord View) ---
+    if let Some(rsb) = view.get("regional_shipyards").filter(|v| v.is_object()) {
+        let yards = rsb.get("yards").and_then(Value::as_array);
+        let forces = rsb.get("local_forces").and_then(Value::as_array);
+        out.push_str(&format!(
+            "  [地方舰船公司竞争 · 地方驻军舰队 · 帝国2A技术共享池] active_yards={} shutdown={} bays={} | imp_pref={} imp_atrophy={}({}) | shared_tech={} (entries={} unlocked={} excl={}) royalties(imp={:.1} / reg={:.1})\n",
+            i(rsb, "/active_regional_yard_count"),
+            i(rsb, "/shutdown_regional_yard_count"),
+            i(rsb, "/total_regional_slipway_bays"),
+            fmt_bp(i(rsb, "/imperial_yard_preference_bp")),
+            s(rsb, "/imperial_health/atrophy_stage"),
+            s(rsb, "/imperial_health/atrophy_label_zh"),
+            fmt_bp(i(rsb, "/tech_sharing/empire_shared_tech_level_bp")),
+            i(rsb, "/tech_sharing/total_shared_entries"),
+            i(rsb, "/tech_sharing/unlocked_shared_entries"),
+            i(rsb, "/tech_sharing/exclusive_window_entries"),
+            f(rsb, "/tech_sharing/cumulative_royalties_to_imperial_corp"),
+            f(rsb, "/tech_sharing/cumulative_royalties_to_regional_yards"),
+        ));
+        if let Some(yarr) = yards {
+            for y in yarr {
+                out.push_str(&format!(
+                    "    [REG_YARD] {} ({}) planet={}({}) sponsor={} scale={} bays={} jobs={} deliv={} prof(S/M/C)={}/{}/{} spec={} shutdown={} grievance={} rd_innov={} royalties(in={:.1}/out={:.1})\n",
+                    s(y, "/yard_id"),
+                    s(y, "/name_zh"),
+                    s(y, "/planet_name"),
+                    s(y, "/planet_id"),
+                    s(y, "/sponsor_kind"),
+                    s(y, "/max_yard_scale"),
+                    i(y, "/slipway_bays"),
+                    i(y, "/active_job_count"),
+                    i(y, "/completed_deliveries"),
+                    fmt_bp(i(y, "/small_proficiency_bp")),
+                    fmt_bp(i(y, "/medium_proficiency_bp")),
+                    fmt_bp(i(y, "/capital_proficiency_bp")),
+                    s(y, "/specialization"),
+                    b(y, "/is_shutdown_by_crown"),
+                    fmt_bp(i(y, "/shutdown_grievance_bp")),
+                    i(y, "/innovations_count"),
+                    f(y, "/royalties_earned"),
+                    f(y, "/royalties_paid"),
+                ));
+            }
+            if !yarr.is_empty() {
+                out.push_str("    cmd: set_governor_shipyard_shutdown planet_id=<pl_id> shutdown=<true|false>\n");
+            }
+        }
+        if let Some(farr) = forces {
+            for lf in farr {
+                out.push_str(&format!(
+                    "    [LOCAL_FORCE] planet={}({}) fleet={}({}) ships={} crew={}p marines={}p reserve={}p training={}p orders(reg={}/imp={})\n",
+                    s(lf, "/planet_name"),
+                    s(lf, "/planet_id"),
+                    s(lf, "/fleet_name"),
+                    s(lf, "/fleet_id"),
+                    i(lf, "/ship_count"),
+                    i(lf, "/embarked_crew_persons"),
+                    i(lf, "/embarked_marine_persons"),
+                    i(lf, "/local_trained_reserve_persons"),
+                    i(lf, "/local_training_persons"),
+                    i(lf, "/orders_placed_regional"),
+                    i(lf, "/orders_placed_imperial_corp"),
+                ));
+            }
+        }
+    }
 }
 
 fn render_markets(out: &mut String, view: &Value) {
@@ -1488,6 +1554,60 @@ fn render_contracts(out: &mut String, view: &Value) {
                         f(r, "/bounty_cash_awarded"),
                     ));
                 }
+            }
+        }
+    }
+    // --- [p4b-regional-yards] Competing Regional Shipyards, 2A Shared Techs & Imperial Atrophy (Corp View) ---
+    if let Some(rsb) = view.get("regional_shipyards").filter(|v| v.is_object()) {
+        let yards = rsb.get("yards").and_then(Value::as_array);
+        let shared = rsb
+            .pointer("/tech_sharing/entries")
+            .and_then(Value::as_array);
+        out.push_str(&format!(
+            "  [国内地方船厂竞争态势与2A法定技术共享池] active_regional_yards={} bays={} | imp_pref={} prof(S/M/C)={}/{}/{} stage={}({}) | royalties(earned={:.1} / paid_to_reg={:.1})\n",
+            i(rsb, "/active_regional_yard_count"),
+            i(rsb, "/total_regional_slipway_bays"),
+            fmt_bp(i(rsb, "/imperial_yard_preference_bp")),
+            fmt_bp(i(rsb, "/imperial_health/small_proficiency_bp")),
+            fmt_bp(i(rsb, "/imperial_health/medium_proficiency_bp")),
+            fmt_bp(i(rsb, "/imperial_health/capital_proficiency_bp")),
+            s(rsb, "/imperial_health/atrophy_stage"),
+            s(rsb, "/imperial_health/atrophy_label_zh"),
+            f(rsb, "/tech_sharing/cumulative_royalties_to_imperial_corp"),
+            f(rsb, "/tech_sharing/cumulative_royalties_to_regional_yards"),
+        ));
+        if let Some(yarr) = yards {
+            for y in yarr {
+                out.push_str(&format!(
+                    "    [COMPETITOR_YARD] {} ({}) planet={} scale={} bays={} prof(S/M/C)={}/{}/{} spec={} shutdown={} deliv={}\n",
+                    s(y, "/yard_id"),
+                    s(y, "/name_zh"),
+                    s(y, "/planet_name"),
+                    s(y, "/max_yard_scale"),
+                    i(y, "/slipway_bays"),
+                    fmt_bp(i(y, "/small_proficiency_bp")),
+                    fmt_bp(i(y, "/medium_proficiency_bp")),
+                    fmt_bp(i(y, "/capital_proficiency_bp")),
+                    s(y, "/specialization_label_zh"),
+                    b(y, "/is_shutdown_by_crown"),
+                    i(y, "/completed_deliveries"),
+                ));
+            }
+        }
+        if let Some(sarr) = shared {
+            for e in sarr.iter().take(6) {
+                out.push_str(&format!(
+                    "    [2A_SHARED] {} \"{}\" creator=\"{}\" unlocked={}(unlock=D{}) bp_id={} royalty={} uses={} paid={:.1}\n",
+                    s(e, "/entry_id"),
+                    s(e, "/title_zh"),
+                    s(e, "/creator_label_zh"),
+                    b(e, "/is_unlocked"),
+                    i(e, "/shared_unlock_day"),
+                    s(e, "/diffused_corp_blueprint_id"),
+                    fmt_bp(i(e, "/royalty_bp")),
+                    i(e, "/times_licensed_builds"),
+                    f(e, "/cumulative_royalties_paid"),
+                ));
             }
         }
     }

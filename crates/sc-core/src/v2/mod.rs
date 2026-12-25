@@ -53,6 +53,8 @@ pub mod boarding_combat;
 pub mod regional_combat;
 // --- [p3-blindbox-century] ---
 pub mod blind_box;
+// --- [p4b-regional-yards] ---
+pub mod regional_shipyards;
 pub mod survey;
 pub mod territory_geom;
 pub mod types;
