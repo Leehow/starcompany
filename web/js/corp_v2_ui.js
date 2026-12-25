@@ -59,6 +59,10 @@ import {
   handleBlindBoxUiClick,
   renderBlindBoxStarMapAlertsHtml,
 } from './blind_box_ui.js';
+// --- [p4b-regional-yards] ---
+import { renderCorpRegionalCompetitorsHtml } from './regional_shipyards_ui.js';
+// --- [p4c-rebellion-parliament] ---
+import { renderCorpRegimeBannerHtml } from './parliament_rebellion_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -1966,8 +1970,18 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         <span class="v2-pill ${armsAllowed ? 'v2-pill-good' : 'v2-pill-danger'}">宪章贵族军售：${armsAllowed ? '合法允许' : '严禁 (违者增走私热度并受审计重罚)'}</span>
       </div>
 
+      ${renderCorpRegimeBannerHtml(ctx.raw)}
       ${renderCorpPitchNegotiationHtml(ctx.raw)}
       ${renderCorpVoyagerCommissionsHtml(ctx.raw)}
+      <details class="v2-fold" data-morph-key="corp-regional-competitors-fold" style="margin-bottom:10px">
+        <summary>
+          <span>🏭 国内地方船厂竞争态势、嫡系偏好与 2A 法定 4.0% 技术分成账本</span>
+          <span class="v2-pill v2-pill-cyan v2-mono">地方同行 ${num(ctx.raw?.regional_shipyards?.active_regional_yard_count)} 家 · ${escapeHtml(ctx.raw?.regional_shipyards?.imperial_health?.atrophy_label_zh || '主力健全')}</span>
+        </summary>
+        <div class="v2-fold-body">
+          ${renderCorpRegionalCompetitorsHtml(ctx.raw)}
+        </div>
+      </details>
 
       <!-- Open 72h RFQs -->
       <div class="v2-card">
