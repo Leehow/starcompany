@@ -420,7 +420,12 @@ fn print_schema(specs: &[CommandSchemaSpec], seat_filter: Option<&str>, cmd_filt
         .iter()
         .filter(|sp| {
             seat_filter
-                .map(|sf| sp.seat.eq_ignore_ascii_case(sf))
+                .map(|sf| {
+                    sp.seat.eq_ignore_ascii_case(sf)
+                        || (sp.seat.eq_ignore_ascii_case("shared")
+                            && (sf.eq_ignore_ascii_case("lord")
+                                || sf.eq_ignore_ascii_case("corp")))
+                })
                 .unwrap_or(true)
         })
         .filter(|sp| cmd_filter.map(|cf| sp.command == cf).unwrap_or(true))

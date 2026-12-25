@@ -12,9 +12,7 @@ use sc_core::v2::ai::V2AiWeights;
 use sc_core::v2::ai_corp_game::{
     classify_layout_doctrine, evaluate_corp_prm_plus_from_world, AiShipDoctrine,
 };
-use sc_core::v2::ai_sovereign_game::{
-    evaluate_geopolitical_system, is_crisis_polity,
-};
+use sc_core::v2::ai_sovereign_game::evaluate_geopolitical_system;
 use sc_core::v2::engine::{new_world_v2, step_day_v2};
 use sc_core::v2::rebellion_regime::RegimeKind;
 use sc_core::v2::ship_cohorts::verify_all_ship_cohorts_conserved;
@@ -26,6 +24,7 @@ use sc_core::v2::void_swarm::{
     configure_void_swarm_crisis, current_civilized_galaxy_fleet_power,
     current_void_swarm_fleet_power, VoidSwarmStage, VOID_SWARM_POLITY_ID,
 };
+use sc_core::v2::wild_factions::is_non_civilized_polity;
 
 fn fmt_us_as_ms(us: u64) -> String {
     format!("{}.{:03}", us / 1_000, us % 1_000)
@@ -44,7 +43,7 @@ fn count_human_wars_and_pacts(world: &WorldV2) -> (u32, u32) {
     let ids: Vec<String> = world
         .polities
         .keys()
-        .filter(|pid| !is_crisis_polity(world, pid) && !world.polities[*pid].defeated)
+        .filter(|pid| !is_non_civilized_polity(pid) && !world.polities[*pid].defeated)
         .cloned()
         .collect();
     for i in 0..ids.len() {
@@ -180,7 +179,7 @@ fn main() {
             }
 
             for (pid, pol) in &world.polities {
-                if pol.defeated || is_crisis_polity(&world, pid) {
+                if pol.defeated || is_non_civilized_polity(pid) {
                     continue;
                 }
                 if pol
@@ -281,7 +280,7 @@ fn main() {
                 let living_civs = world
                     .polities
                     .iter()
-                    .filter(|(pid, p)| !p.defeated && !is_crisis_polity(&world, pid))
+                    .filter(|(pid, p)| !p.defeated && !is_non_civilized_polity(pid))
                     .count();
                 if living_civs >= 3 {
                     let max_share = geo
@@ -302,7 +301,7 @@ fn main() {
                     .filter(|s| {
                         s.owner_polity
                             .as_deref()
-                            .is_some_and(|o| o != VOID_SWARM_POLITY_ID)
+                            .is_some_and(|o| !is_non_civilized_polity(o))
                     })
                     .count();
                 let top_civ = geo
@@ -434,8 +433,7 @@ fn main() {
     let mut direct_planets = 0usize;
     for (pl_id, pl) in &world.galaxy.planets {
         if pl.stage != ColonizationStage::Operational
-            || pl.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID)
-            || pl.owner_polity.is_none()
+            || pl.owner_polity.as_deref().is_none_or(is_non_civilized_polity)
         {
             continue;
         }
@@ -502,6 +500,62 @@ fn main() {
         peacetime_active_ships,
         peacetime_cum_rent,
         human_intel_dossiers,
+    );
+    let gw = &world.governance.ground_warfare;
+    let total_ground_standing: i64 = gw
+        .planet_forces
+        .values()
+        .flat_map(|pf| pf.garrison_slices.iter())
+        .map(|s| s.heads)
+        .sum();
+    let total_ground_paladins: i64 = gw
+        .planet_forces
+        .values()
+        .flat_map(|pf| pf.garrison_slices.iter())
+        .chain(gw.ship_ground_slices.values().flat_map(|v| v.iter()))
+        .filter(|s| s.unit_kind == sc_core::v2::ground_warfare::GroundUnitKind::GenePaladin)
+        .map(|s| s.heads)
+        .sum();
+    let total_ground_embarked: i64 = gw
+        .ship_ground_slices
+        .values()
+        .flat_map(|v| v.iter())
+        .map(|s| s.heads)
+        .sum();
+    println!(
+        "Ground & Boarding Multi-Branch Corps: StandingHeads={} | EmbarkedMarineSlices={} | GenePaladins={} | CompletedPlanetaryInvasions={} | ActiveCampaigns={}",
+        total_ground_standing,
+        total_ground_embarked,
+        total_ground_paladins,
+        gw.completed_invasions_total,
+        gw.active_campaigns.len(),
+    );
+    let wf = &world.governance.wild_factions;
+    let wf_summary: Vec<String> = wf
+        .factions
+        .iter()
+        .map(|(fid, f)| {
+            let ships = world
+                .assets
+                .ships
+                .values()
+                .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(fid.clone()))
+                .count();
+            format!(
+                "{}(ships={},stock={},raids={},contracts={},purged={})",
+                fid, ships, f.ecological_stock, f.raids_launched, f.contracts_fulfilled, f.purged
+            )
+        })
+        .collect();
+    println!(
+        "Wild Deep-Space Factions (awakened={}, purges={}): {}",
+        wf.awakened,
+        wf.total_purges_performed,
+        if wf_summary.is_empty() {
+            "-".to_string()
+        } else {
+            wf_summary.join(" | ")
+        }
     );
     println!(
         "Governance & Stationary-Bandit: TotalPolitiesEver={} | OperationalPlanets(Direct={} / Gov={} / Fief={}) | FoodEncourageTariff-PolityMonths={} | RegionalYards={} (SharedTechEntries={}) | Voyagers={} | TotalBattles={}",
@@ -602,7 +656,7 @@ fn main() {
             }
         }
         for (pid, pol) in &world.polities {
-            if pol.defeated || pid == VOID_SWARM_POLITY_ID {
+            if pol.defeated || is_non_civilized_polity(pid) {
                 continue;
             }
             for flt in pol.fleets.values() {

@@ -35,6 +35,15 @@ StarCompany 采用慢节奏长周期大战略工业模拟（基准时钟 `1× = 
 - **中大型舰和平期平战结合运营（7 模式 × 4 套一键推荐预设）与非龙骨局部轮流改装**：
   - 面对中/大型及泰坦巨舰的漫长和平期与高额月度 SLA 维保，领主可按单舰或一键局势推荐预设（以商养战 / 边疆基建科研 / 皇威巡狩警戒 / 全军紧急总动员）将巨型弹药舱与物资舱**停港商用租舱娱乐+隔壁军事区照常军训**、**带员整船转租贸易公司作武装商船（代缴约 90% 维保 + 净租金 + 提升国运力 + 狂刷船员训练与 Duane 可靠性）**、改作**深空浮动科研母舰**（加速母国研发与敌舰残骸破译）、**轨道移动工厂**（加速新殖民星基建）、**皇家巡狩反腐威慑**或**轨道封存减负**，并在开战时按真实动员天数（`10–75` 日）清退改舱归队；AI 领主与玩家共用同一套预设命令自动运作；
   - 局部/外舷换装（非龙骨结构改动，变更子系统占比 `<= 45%`）自动进入**非龙骨局部轮流改装（`RollingZoneExterior`）**：不将舰船抽离在役驻防，船内商业租户照常营业（`85%` 租金）、相邻军事舱照常训练，仅需 `+25%` 分区施工脚手架工时；仅涉及龙骨/全舰大拆的重改才进全舰干坞扣留；
+- **多兵种陆战、舰内跳帮与极端地形相克（19 兵种 × 6 战区 × 真空毒瘴独立门禁）**：
+  - 领主可在已运营行星征募 **7 大人类兵种**——驻界步军、裂舱破壁突击队、岩盾重装装甲团、远震重炮兵团、穴城工兵旅、寂空极境游骑兵与超精锐**「曜髓基因禁卫」**（千人入炉淬炼出 100 名基因禁卫，900 名淘汰者零损耗回流自由预备役；月需超导稳定剂维护）；
+  - 战斗采用**有限战线宽度**（舰内狭廊 `W=6`、地下溶洞 `18`、酷热/极寒 `24/26`、都市 `30`、开阔平原 `40`）+ 独立真空/毒瘴生存门禁 + 非传递克制链：狭廊跳帮由曜髓基因禁卫与破壁突击队主宰（重装甲/重炮不可入舱），开阔平原则由等成本重装甲+重炮齐射反杀暴露的基因禁卫，地底坑道由穴城工兵伏击装甲，极寒/火山/真空毒域由全密封极境游骑兵碾压常规步兵；
+  - 所有征募、淘汰、登舰编入跳帮突击舱与战损均严格锚定原籍行星 `(origin_planet, unit_kind)`，保持 100% 自然人与资金守恒。
+- **四大原创深空野生阵营（第 3 年觉醒 · 非对称生态负反馈）**：
+  - **铁牙孢子战帮（`ironfang_holds`）**：专吃战后残骸与星港劫掠的废料孢子掠夺战帮（闲置内耗 `-8%/月` 防止无限滚雪球；可缴转向贡金签暂避契约，亦可出兵彻底清剿据点）；
+  - **织星古舟遗裔（`starweave_court`）**：搭乘残存古舟的星图遗民（保有有限且不可再生的古舟魂火库存；可重金购置深空星图或雇佣古舟护航舰队）；
+  - **硅枢铸炉修会（`silicant_concord`）**：盘踞矿脉据点的机械义体铸炉教团（受限于据点矿石产出；领主与造船巨企均可支付信用币进行「古遗物技术置换」加速研发突破）；
+  - **裂隙熵蚀战团（`inversewake_covenant`）**：以亚空间熵蚀缓慢渗透行星并散发恐惧光环（对常规部队 `-25%` 士气冲击，被曜髓基因禁卫免疫克制；领主需及时拨款「肃清裂隙熵蚀」或登陆摧毁其深空据点根除）。
 - **战场残骸取证、矛/盾克制与「深空噬星虫潮」三幕史诗危机**：
   - 全部星海战斗均按真实参战敌舰的武器/抗性/近防配比回收残骸样本（`combat_intel.rs`），实时生成矛/盾弱点打击倍率（如识破重动能厚甲后强化热能/导弹打击、识破薄近防后强化导弹饱和）并自动反馈给本国及盟国巨企的 `PRM+` 蓝图与改装推演，真正实现“交战收残骸 → 研发反制方案 → 改装针对性舰队”；
   - **三幕深空噬星虫潮**：第一幕突袭失措期，未知生物再生甲壳让人类常规动能仅发挥 `45%` 杀伤（热能 `55%`），多路高强度虫潮（上限 8 波 / 100 艘在场生物舰）横扫大片星海；第二幕总动员与尸检期，全银河联军通过血战残骸、`TradePact` 情报共享与深空科研母舰逐步跨过 `40% / 75% / 100%` 弱点破译节点；第三幕针对性反攻期，换装高能热能烧灼光束与密集近防的抗虫战舰解锁 **`2.00×` 热能弱点杀伤**与 `-30%` 强酸减伤，稳步顶住攻势并反推焚毁母巢。
@@ -85,7 +94,7 @@ Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCo
 ## 四、架构与工程不变量
 
 - **纯整数确定性多核内核**：`crates/sc-core/src/v2/` 全程采用 `Milli(i64)` / `i128` / `bp` 与有序 `BTreeMap` / `BTreeSet`（0 `HashMap`、仿真运算 0 浮点），`rayon` 只读并行求值 + 排序提交，`world.ledger.verify_invariants()` 与 `OriginCohort` 确保资金和自然人 100% 守恒。
-- **零前端玩法数学**：所有物理验算、JIT 核价、经济出清、星图 Voronoi 几何与新手教学判定 100% 由 Rust 计算，前端 21 个 V2 模块仅做无闪烁 `morphHtml` 渲染。
+- **零前端玩法数学**：所有物理验算、JIT 核价、经济出清、陆战/跳帮地形克制、星图 Voronoi 几何与新手教学判定 100% 由 Rust 计算，前端 22 个 V2 模块仅做无闪烁 `morphHtml` 渲染。
 - **Rust 高频 0-Lua 日跳 + Lua 5.4 热重载规则**：每日 tick 零 Lua 跨界；经济、治理、研发定代线、造船工期倍率（`ship_build_time_scale_bp`）与 AI 权重外置在 `scripts/rules/v2_rules.lua` 与 `scripts/ai/v2_ai.lua`，支持运行期热重载。
 - **保留 Classic 单人兼容模式**：原有单人四层工业链、世界包解耦与 10 年无头压测底座完整保留。
 
@@ -93,6 +102,7 @@ Web UI（`web/`）与无头 CLI（`crates/sc-cli`）共用同一套 Rust `SeatCo
 - **总架构设计、核心理念与 Agent 接力开发指南（首选必读）**：[docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md](docs/MASTER_ARCHITECTURE_AND_AGENT_GUIDE.md)
 - 工程与 Agent 协作契约：[AGENTS.md](AGENTS.md)
 - 造船公司与太空移动舰城总设计定稿（历史归档）：[docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md](docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md)
+- 陆战/跳帮多兵种与四大深空野生阵营设计定稿：[docs/design/ground-boarding-and-wild-factions/tri-party/06_final_design.md](docs/design/ground-boarding-and-wild-factions/tri-party/06_final_design.md)
 - Phase 5 七文明多层博弈 AI 与深空噬星虫潮规范（历史归档）：[docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md](docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md)
 - 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT）历史归档：[docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md](docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md)
 - 领主侧硬核国内企业经济与互开市场历史归档：[docs/design/hardcore-firm-economy/tri-party/06_final_design.md](docs/design/hardcore-firm-economy/tri-party/06_final_design.md)

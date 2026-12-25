@@ -1159,7 +1159,7 @@ fn react_polity_daily_with_routes(
         for sys in world.galaxy.systems.values() {
             if let Some(ref own) = sys.owner_polity {
                 if active_war_enemies.contains(own)
-                    && own != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                    && !crate::v2::wild_factions::is_non_civilized_polity(own)
                     && sys.occupied_by.as_deref() != Some(polity.id.as_str())
                 {
                     let is_cap = world
@@ -1184,7 +1184,7 @@ fn react_polity_daily_with_routes(
                     || swarm_fleet_systems.contains(&sys.id);
                 if is_swarm_occupied_other || is_active_hive || is_swarm_held_or_fleet {
                     let human_cap = sys.owner_polity.as_deref().is_some_and(|op| {
-                        op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                        !crate::v2::wild_factions::is_non_civilized_polity(op)
                             && world
                                 .polities
                                 .get(op)
@@ -1220,7 +1220,7 @@ fn react_polity_daily_with_routes(
                 && s.blockaded_days == 0
                 && s.owner_polity.as_deref().is_some_and(|owner_pid| {
                     owner_pid == polity.id
-                        || (owner_pid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                        || (!crate::v2::wild_factions::is_non_civilized_polity(owner_pid)
                             && polity
                                 .diplomacy
                                 .get(owner_pid)
@@ -1237,7 +1237,7 @@ fn react_polity_daily_with_routes(
     let sole_enemy_is_swarm = swarm_invasion_active
         && active_war_enemies
             .iter()
-            .all(|eid| eid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+            .all(|eid| crate::v2::wild_factions::is_non_civilized_polity(eid));
 
     // Detect enemy fleets approaching within <= 3 hops of owned territory so we hold at least
     // one homeland defense fleet ready to intercept rather than launching a mutual base-race
@@ -1635,6 +1635,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
         .filter(|p| {
             !p.defeated
                 && !super::ai_sovereign_game::is_crisis_polity(world, &p.id)
+                && !crate::v2::wild_factions::is_wild_faction_polity(&p.id)
                 && matches!(p.controller, ControllerKind::Ai { .. })
         })
         .collect();
@@ -2376,7 +2377,7 @@ fn mission_hops(w: &WorldV2, p: &PolityState, routes: &StaticGalaxyRoutes) -> Op
                     && s.blockaded_days == 0
                     && s.owner_polity.as_deref().is_some_and(|op| {
                         op == p.id
-                            || (op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                            || (!crate::v2::wild_factions::is_non_civilized_polity(op)
                                 && matches!(p.diplomacy.get(op), Some(DiplomaticState::TradePact)))
                     })
             })
@@ -3482,6 +3483,10 @@ fn plan_polity_month_with_routes(
     if let Some(pt_cmd) = super::peacetime_ops::plan_ai_lord_peacetime_ops_command(world, &polity.id) {
         cmds.push(pt_cmd);
     }
+    // --- [ground-boarding-multi-branch] Biome-adapted ground regiments, GenePaladin & embarkation ---
+    cmds.extend(super::ground_warfare::plan_ai_lord_ground_warfare_commands(world, &polity.id));
+    // --- [wild-deep-space-factions] Entropy corruption purges & Relic Forge exchanges ---
+    cmds.extend(super::wild_factions::plan_ai_wild_faction_commands(world, &polity.id));
     cmds.extend(
         super::ai_sovereign_game::plan_tactical_fleet_aim_and_boarding_commands(
             world,
@@ -3514,6 +3519,7 @@ pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatC
         .filter(|p| {
             !p.defeated
                 && !super::ai_sovereign_game::is_crisis_polity(world, &p.id)
+                && !crate::v2::wild_factions::is_wild_faction_polity(&p.id)
                 && matches!(p.controller, ControllerKind::Ai { .. })
         })
         .collect();

@@ -80,6 +80,9 @@ pub struct SeatView {
     // --- [p5a-swarm-multicorp] ---
     #[serde(default)]
     pub void_swarm: crate::v2::void_swarm::ViewVoidSwarmCrisis,
+    // --- [wild-deep-space-factions] ---
+    #[serde(default)]
+    pub wild_factions: crate::v2::wild_factions::ViewWildFactionsSummary,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
@@ -1615,6 +1618,9 @@ pub struct ViewMilitary {
     // --- [spear-shield-combat-intel] ---
     #[serde(default)]
     pub combat_intel: Vec<crate::v2::combat_intel::ViewEnemyCombatIntel>,
+    // --- [ground-boarding-multi-branch] ---
+    #[serde(default)]
+    pub ground_warfare: crate::v2::ground_warfare::ViewGroundWarfareSummary,
 }
 
 // ============================= Charter =============================
@@ -5043,6 +5049,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     };
     let combat_intel =
         crate::v2::combat_intel::project_combat_intel_for_polity(world, viewer_polity_id);
+    let ground_warfare = if is_lord || is_system {
+        crate::v2::ground_warfare::project_ground_warfare_summary(world, viewer_polity_id)
+    } else {
+        crate::v2::ground_warfare::ViewGroundWarfareSummary::default()
+    };
 
     let military = ViewMilitary {
         pop_pools,
@@ -5057,6 +5068,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         peacetime_ops,
         // --- [spear-shield-combat-intel] ---
         combat_intel,
+        // --- [ground-boarding-multi-branch] ---
+        ground_warfare,
     };
 
     // 9. Imperial Charter View
@@ -5238,6 +5251,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         ),
         // --- [p5a-swarm-multicorp] ---
         void_swarm: crate::v2::void_swarm::project_void_swarm_crisis(world, seat),
+        // --- [wild-deep-space-factions] ---
+        wild_factions: crate::v2::wild_factions::project_wild_factions_summary(world, viewer_polity_id),
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),
@@ -5321,6 +5336,10 @@ pub fn diff_seat_views(prev: &SeatView, next: &SeatView) -> Vec<String> {
     // --- [p5a-swarm-multicorp] ---
     if prev.void_swarm != next.void_swarm {
         dirty.push("void_swarm".to_string());
+    }
+    // --- [wild-deep-space-factions] ---
+    if prev.wild_factions != next.wild_factions {
+        dirty.push("wild_factions".to_string());
     }
     if prev.lord_tutorial != next.lord_tutorial {
         dirty.push("lord_tutorial".to_string());

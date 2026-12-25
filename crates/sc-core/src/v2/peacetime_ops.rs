@@ -280,7 +280,7 @@ pub fn is_ship_eligible_for_peacetime_ops(world: &WorldV2, ship: &ShipInstance) 
             ship.specs.hull_class.yard_scale(),
             YardScale::Medium | YardScale::Capital
         )
-        && !crate::v2::void_swarm::is_void_swarm_owner(&ship.owner)
+        && !crate::v2::wild_factions::is_non_civilized_owner(&ship.owner)
         && !world.assets.active_boardings.contains_key(&ship.id)
 }
 

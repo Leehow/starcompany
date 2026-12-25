@@ -139,7 +139,7 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
             .assets
             .ships
             .get(&sid)
-            .is_some_and(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner));
+            .is_some_and(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner));
         if !world.assets.ships.contains_key(&sid) || is_swarm_ship {
             world.assets.ship_cohorts.remove(&sid);
             continue;
@@ -163,7 +163,7 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
     // 3. For each polity, attribute any unattributed `assigned_ship_persons` onto legacy Polity ships.
     let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
     for pid in polity_ids {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(&pid) {
             continue;
         }
         let (cap_planet_id, mut unattributed): (PlanetId, BTreeMap<PlanetId, i64>) = {
@@ -424,7 +424,7 @@ pub fn normalize_ship_cohorts_on_owner_change(
     new_owner: &OwnerId,
 ) {
     if let OwnerId::Polity(pid) = new_owner {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             world.assets.ship_cohorts.remove(ship_id);
             if let Some(ship) = world.assets.ships.get_mut(ship_id) {
                 ship.crew_assigned = 0;
@@ -715,7 +715,7 @@ pub fn apply_cohort_casualties_by_origin(
         .assets
         .ships
         .get(ship_id)
-        .is_some_and(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner))
+        .is_some_and(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner))
     {
         world.assets.ship_cohorts.remove(ship_id);
         return Ok(BTreeMap::new());
@@ -901,7 +901,7 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
                 "在舰人口守恒失败：ship_cohorts 存在已销毁舰船 `{sid}` 的孤儿记录"
             )));
         };
-        if crate::v2::void_swarm::is_void_swarm_owner(&ship.owner) {
+        if crate::v2::wild_factions::is_non_civilized_owner(&ship.owner) {
             continue;
         }
         let mut nav_sum: i64 = 0;
@@ -933,7 +933,7 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
 
     let mut seen_pools: BTreeMap<PlanetId, i64> = BTreeMap::new();
     for (pid, pol) in &world.polities {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
         for (pl_id, pool) in &pol.pop_pools {

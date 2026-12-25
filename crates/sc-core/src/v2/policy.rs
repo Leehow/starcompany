@@ -473,7 +473,7 @@ pub(super) fn advance_support(w: &mut WorldV2) {
 
     let polity_ids: Vec<String> = w.polities.keys().cloned().collect();
     for id in polity_ids {
-        if id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(&id) {
             continue;
         }
         let Some(p) = w.polities.get(&id) else {
@@ -980,7 +980,8 @@ fn apply(w: &mut WorldV2, id: &str, plan: &Plan) {
 
 pub fn apply_pending(w: &mut WorldV2) {
     for id in w.ledger.mobilization.keys().cloned().collect::<Vec<_>>() {
-        if id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID || !w.polities.contains_key(&id) {
+        if crate::v2::wild_factions::is_non_civilized_polity(&id) || !w.polities.contains_key(&id)
+        {
             continue;
         }
         if let Some(plan) = w
@@ -1006,17 +1007,18 @@ pub fn settle(w: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let unrest_cooldown = w.rules_cfg.policy_unrest_cooldown_months.max(1);
 
     for id in w.ledger.mobilization.keys().cloned().collect::<Vec<_>>() {
-        if id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID || !w.polities.contains_key(&id) {
+        if crate::v2::wild_factions::is_non_civilized_polity(&id) || !w.polities.contains_key(&id)
+        {
             continue;
         }
         let book = &w.ledger.mobilization[&id];
         let tax = i64::from(book.tax_bp);
         let mut state = book.policy.clone();
         let support = support_bp(w, &id);
-        let war = w.polities[&id]
-            .diplomacy
-            .values()
-            .any(|d| matches!(d, DiplomaticState::War { .. }));
+        let war = w.polities[&id].diplomacy.iter().any(|(oid, d)| {
+            !crate::v2::wild_factions::is_wild_faction_polity(oid)
+                && matches!(d, DiplomaticState::War { .. })
+        });
         state.planets.retain(|key, _| {
             w.galaxy
                 .planets

@@ -168,6 +168,7 @@ pub fn new_world_v2(
                     training_cohorts: Vec::new(),
                     demob_cohorts: Vec::new(),
                     monthly_drafted_persons: 0,
+                    ..Default::default()
                 },
             );
             fiscal.planet_routing.insert(
@@ -2166,6 +2167,73 @@ fn dispatch_command_inner(
             Seat::Lord { polity_id },
             SeatCommand::ApplyFleetPeacetimePreset { preset_id },
         ) => super::peacetime_ops::apply_fleet_peacetime_preset(world, polity_id, preset_id),
+        // --- [ground-boarding-multi-branch] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::ConfigureGroundDoctrine {
+                training_rigor,
+                env_kit,
+                paladin_lineage,
+            },
+        ) => super::ground_warfare::configure_ground_doctrine(
+            world,
+            polity_id,
+            training_rigor,
+            env_kit,
+            paladin_lineage,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::RecruitGroundRegiment {
+                planet_id,
+                unit_kind,
+                count_k,
+            },
+        ) => super::ground_warfare::recruit_ground_regiment(
+            world, polity_id, planet_id, unit_kind, *count_k,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::EmbarkGroundForces {
+                planet_id,
+                ship_id,
+                unit_kind,
+                heads,
+            },
+        ) => super::ground_warfare::embark_ground_forces(
+            world, polity_id, planet_id, ship_id, unit_kind, *heads,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::LaunchPlanetaryInvasion {
+                planet_id,
+                attacker_fleet_id,
+            },
+        ) => super::ground_warfare::launch_planetary_invasion(
+            world,
+            polity_id,
+            planet_id,
+            attacker_fleet_id,
+        ),
+        // --- [wild-deep-space-factions] ---
+        (
+            seat @ (Seat::Lord { .. } | Seat::Corp { .. }),
+            SeatCommand::InteractWildFaction {
+                faction_id,
+                action,
+                target_polity_id,
+            },
+        ) => super::wild_factions::interact_wild_faction(
+            world,
+            seat,
+            faction_id,
+            action,
+            target_polity_id.as_deref(),
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::PurgeRiftCorruption { planet_id },
+        ) => super::wild_factions::purge_rift_corruption(world, polity_id, planet_id),
         // --- [phase2-patent-ecosystem] ---
         (
             Seat::Corp { corp_id },
@@ -2457,7 +2525,7 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
         world.battles.iter().map(|b| b.system_id.clone()).collect();
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     for pid in polity_ids {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(&pid) {
             continue;
         }
         let merges: Vec<(String, Option<String>, Vec<String>)> = {
@@ -2571,6 +2639,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     consolidate_idle_retreat_splinter_fleets(world);
     notes.extend(military::step_military_day(world));
     notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
+    // --- [ground-boarding-multi-branch] ---
+    notes.extend(super::ground_warfare::step_ground_warfare_day(world)?);
     // --- [phase2-space-city] ---
     notes.extend(super::space_city::step_space_city_day(world)?);
     // --- [p3-damage-limphome] ---
@@ -2591,6 +2661,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
     // --- [p5a-swarm-multicorp] ---
     notes.extend(super::void_swarm::step_void_swarm_day(world)?);
+    // --- [wild-deep-space-factions] ---
+    notes.extend(super::wild_factions::step_wild_factions_day(world)?);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
     let daily_ai_cmds = ai::react_daily(world);
@@ -2662,6 +2734,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
 
         super::banking::recover_month(world)?;
+        notes.extend(vic3_economy::lift_solvent_receivership_post_recovery(world));
         super::dynasty::update(world)?;
         super::nobility::record(world);
         // --- [prototype-pitch-ai] ---
@@ -2678,6 +2751,10 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
         // --- [p5a-swarm-multicorp] ---
         notes.extend(super::void_swarm::settle_void_swarm_month(world)?);
+        // --- [ground-boarding-multi-branch] ---
+        notes.extend(super::ground_warfare::settle_ground_warfare_month(world)?);
+        // --- [wild-deep-space-factions] ---
+        notes.extend(super::wild_factions::settle_wild_factions_month(world)?);
 
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);

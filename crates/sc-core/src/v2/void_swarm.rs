@@ -35,7 +35,7 @@ pub const SUBSPACE_TREMOR_LEAD_MONTHS: u32 = 18; // 540 days before breach
 /// Act 1 ambush sweeps deep into the galaxy before mobilized, bio-autopsied Thermal+PD fleets counter-attack!
 pub const BROOD_WAVE_BIOMASS_COST: i64 = 2_300;
 pub const MAX_ACTIVE_SWARM_SHIPS: usize = 100;
-pub const MAX_TOTAL_SWARM_WAVES: u32 = 8;
+pub const MAX_TOTAL_SWARM_WAVES: u32 = 7;
 
 pub const BIO_CASTE_RIPPER_BP_ID: &str = "bio_caste_ripper";
 pub const BIO_CASTE_ACID_SPITTER_BP_ID: &str = "bio_caste_acid_spitter";
@@ -207,7 +207,7 @@ pub fn current_civilized_galaxy_fleet_power(world: &WorldV2) -> i64 {
             }
             match &s.owner {
                 OwnerId::Polity(pid) => {
-                    pid != VOID_SWARM_POLITY_ID
+                    !crate::v2::wild_factions::is_non_civilized_polity(pid)
                         && world.polities.get(pid).is_some_and(|p| !p.defeated)
                 }
                 OwnerId::NobleHouse(hid) => world
@@ -467,21 +467,18 @@ fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
         .filter(|s| {
             s.hp_milli > 0
                 && military::is_warship(s.specs.hull_class)
-                && matches!(&s.owner, OwnerId::Polity(pid) if pid != VOID_SWARM_POLITY_ID && world.polities.get(pid).is_some_and(|p| !p.defeated))
+                && matches!(&s.owner, OwnerId::Polity(pid) if !crate::v2::wild_factions::is_non_civilized_polity(pid) && world.polities.get(pid).is_some_and(|p| !p.defeated))
         })
         .map(|s| (ship_composite_power(&s.specs).min(14_000_000)) as i128)
         .sum();
     let civ_power = royal_expedition_power.max(1_200_000);
-    // Three-Act Lanchester scaling (`isqrt`):
-    // Calibrated from 100-year 7-civ empirical brackets:
-    // - Act 1 (0% intel, 45% kinetic / 55% thermal): ~3.5x effective shock punches deep into 30–50% of galaxy!
-    // - Act 3 (100% intel, 185% Thermal cauterizer + -25% acid mitigation): 5.4x combat swing lets mobilized
-    //   counter-refitted coalition fleets hold the line and slowly push back to Purge the hives!
+    // Three-Act Lanchester scaling (`isqrt`), cap externalized via `v2_rules.lua::void_swarm_scale_cap_bp` (default 4_150):
     let target_total = (((civ_power * 6_400) / 10_000) * intensity_bp) / 10_000;
     let target_per_wave = target_total / (wave_divider.max(1) as i128);
     let linear_ratio_bp = ((target_per_wave * 10_000) / unscaled_wave_power.max(1)).max(550) as u128;
     let lanchester_scale_bp = (linear_ratio_bp.saturating_mul(10_000)).isqrt() as i128;
-    lanchester_scale_bp.clamp(1_200, 4_150)
+    let cap_bp = (world.rules_cfg.void_swarm_scale_cap_bp as i128).clamp(2_000, 12_000);
+    lanchester_scale_bp.clamp(1_200, cap_bp)
 }
 
 /// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`
@@ -536,7 +533,7 @@ fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primary_hive_sys:
     let other_pids: Vec<PolityId> = world
         .polities
         .values()
-        .filter(|p| p.id != VOID_SWARM_POLITY_ID)
+        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id))
         .map(|p| p.id.clone())
         .collect();
 
@@ -785,7 +782,7 @@ fn any_civilized_ships_in_system(world: &WorldV2, sys_id: &str) -> bool {
     world
         .polities
         .values()
-        .filter(|p| p.id != VOID_SWARM_POLITY_ID && !p.defeated)
+        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id) && !p.defeated)
         .flat_map(|p| p.fleets.values())
         .filter(|f| f.system_id == sys_id && f.travel_days_left == 0)
         .flat_map(|f| f.ship_ids.iter())
@@ -852,7 +849,9 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
         }
 
         // 1. Harvest real `food` and `minerals` stocks from local market / depot (0 mCr SFC mutation!).
-        if let Some(ref human_pid) = owner_opt.filter(|p| p != VOID_SWARM_POLITY_ID) {
+        if let Some(ref human_pid) =
+            owner_opt.filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(p))
+        {
             for res in ["food", "minerals"] {
                 let item = ItemKey::resource(res);
                 for (stk_owner, stk_loc) in [
@@ -1007,7 +1006,7 @@ fn find_nearest_swarm_target_system(
                     .owner_polity
                     .as_deref()
                     .is_some_and(|o| {
-                        o != VOID_SWARM_POLITY_ID
+                        !crate::v2::wild_factions::is_non_civilized_polity(o)
                             && world.polities.get(o).is_some_and(|p| !p.defeated)
                     });
                 let has_prey_planet = not_swarm_occupied
@@ -1017,7 +1016,7 @@ fn find_nearest_swarm_target_system(
                             pl.owner_polity
                                 .as_deref()
                                 .is_some_and(|o| {
-                                    o != VOID_SWARM_POLITY_ID
+                                    !crate::v2::wild_factions::is_non_civilized_polity(o)
                                         && world.polities.get(o).is_some_and(|p| !p.defeated)
                                 })
                                 && matches!(
@@ -1105,7 +1104,8 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
             .owner_polity
             .as_deref()
             .is_some_and(|o| {
-                o != VOID_SWARM_POLITY_ID && world.polities.get(o).is_some_and(|p| !p.defeated)
+                !crate::v2::wild_factions::is_non_civilized_polity(o)
+                    && world.polities.get(o).is_some_and(|p| !p.defeated)
             })
             && sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID);
         if needs_siege {
@@ -1119,7 +1119,7 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
                 let Some(ref own) = pl.owner_polity else {
                     return false;
                 };
-                if own == VOID_SWARM_POLITY_ID
+                if crate::v2::wild_factions::is_non_civilized_polity(own)
                     || world.polities.get(own).is_none_or(|p| p.defeated)
                 {
                     return false;
@@ -1189,8 +1189,10 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
         return Ok(notes);
     }
 
+    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
+    let wave_ships = (r_cnt + s_cnt + l_cnt) as usize;
     let active_ships = count_total_active_swarm_ships(world);
-    if active_ships >= MAX_ACTIVE_SWARM_SHIPS
+    if active_ships + wave_ships > MAX_ACTIVE_SWARM_SHIPS
         || world.governance.void_swarm.brood_waves_spawned >= MAX_TOTAL_SWARM_WAVES
     {
         return Ok(notes);
@@ -1206,7 +1208,7 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     };
     let mut spawned = 0usize;
     while world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST
-        && count_total_active_swarm_ships(world) < MAX_ACTIVE_SWARM_SHIPS
+        && count_total_active_swarm_ships(world) + wave_ships <= MAX_ACTIVE_SWARM_SHIPS
         && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
         && spawned < max_per_cycle
     {

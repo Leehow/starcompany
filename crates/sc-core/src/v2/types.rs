@@ -1381,6 +1381,12 @@ pub struct GovernanceBook {
     // --- [spear-shield-combat-intel] ---
     #[serde(default, with = "crate::v2::types::map_as_vec")]
     pub combat_intel: BTreeMap<(PolityId, PolityId), crate::v2::combat_intel::EnemyCombatIntel>,
+    // --- [ground-boarding-multi-branch] ---
+    #[serde(default)]
+    pub ground_warfare: crate::v2::ground_warfare::GroundWarfareBook,
+    // --- [wild-deep-space-factions] ---
+    #[serde(default)]
+    pub wild_factions: crate::v2::wild_factions::WildFactionsBook,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -1748,7 +1754,7 @@ pub struct DemobCohort {
     pub days_left: u32,
 }
 
-/// Strictly conserved population pool per planet (all in persons, 1 pop = 10 persons).
+/// Strictly conserved population pool per planet (all in persons, 1 pop = 100,000 persons).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanetPopPool {
     pub civilian_persons: i64,
@@ -1756,6 +1762,10 @@ pub struct PlanetPopPool {
     pub naval_reserve_persons: i64,
     pub demob_persons: i64,
     pub assigned_ship_persons: i64,
+    #[serde(default)]
+    pub ground_training_persons: i64,
+    #[serde(default)]
+    pub ground_garrison_persons: i64,
     pub training_cohorts: Vec<TrainingCohort>,
     pub demob_cohorts: Vec<DemobCohort>,
     pub monthly_drafted_persons: i64,
@@ -1768,6 +1778,8 @@ impl PlanetPopPool {
             + self.naval_reserve_persons
             + self.demob_persons
             + self.assigned_ship_persons
+            + self.ground_training_persons
+            + self.ground_garrison_persons
     }
 }
 
@@ -3314,6 +3326,8 @@ pub struct V2RulesConfig {
     pub pact_join_grievance_bp: u16,
     #[serde(default = "default_void_swarm_wave_cooldown_days")]
     pub void_swarm_wave_cooldown_days: u32,
+    #[serde(default = "default_void_swarm_scale_cap_bp")]
+    pub void_swarm_scale_cap_bp: u32,
     #[serde(default = "default_rolling_milestone_capital_enabled")]
     pub rolling_milestone_capital_enabled: bool,
     #[serde(default = "default_rd_generalist_ceiling_bp")]
@@ -3387,6 +3401,9 @@ fn default_pact_join_grievance_bp() -> u16 {
 fn default_void_swarm_wave_cooldown_days() -> u32 {
     360
 }
+fn default_void_swarm_scale_cap_bp() -> u32 {
+    3_550
+}
 fn default_rolling_milestone_capital_enabled() -> bool {
     true
 }
@@ -3447,6 +3464,7 @@ impl Default for V2RulesConfig {
             regional_yard_max_boost_bp: default_regional_yard_max_boost_bp(),
             pact_join_grievance_bp: default_pact_join_grievance_bp(),
             void_swarm_wave_cooldown_days: default_void_swarm_wave_cooldown_days(),
+            void_swarm_scale_cap_bp: default_void_swarm_scale_cap_bp(),
             rolling_milestone_capital_enabled: default_rolling_milestone_capital_enabled(),
             rd_generalist_ceiling_bp: default_rd_generalist_ceiling_bp(),
             rd_specialist_ceiling_bp: default_rd_specialist_ceiling_bp(),
@@ -3964,6 +3982,37 @@ pub enum SeatCommand {
     ApplyFleetPeacetimePreset {
         preset_id: String,
     },
+    // --- [ground-boarding-multi-branch] Multi-Branch Ground/Boarding Regiments & Planetary Invasion ---
+    ConfigureGroundDoctrine {
+        training_rigor: String,
+        env_kit: String,
+        paladin_lineage: String,
+    },
+    RecruitGroundRegiment {
+        planet_id: PlanetId,
+        unit_kind: String,
+        count_k: u32,
+    },
+    EmbarkGroundForces {
+        planet_id: PlanetId,
+        ship_id: ShipId,
+        unit_kind: String,
+        heads: i64,
+    },
+    LaunchPlanetaryInvasion {
+        planet_id: PlanetId,
+        attacker_fleet_id: FleetId,
+    },
+    // --- [wild-deep-space-factions] Four Original Deep-Space Wild Factions & Rift Corruption Purge ---
+    InteractWildFaction {
+        faction_id: String,
+        action: String,
+        #[serde(default)]
+        target_polity_id: Option<PolityId>,
+    },
+    PurgeRiftCorruption {
+        planet_id: PlanetId,
+    },
     // --- [p3-blindbox-century] Deep-Space Mystery BlindBoxEncounter & Relic R&D ---
     ResolveBlindBoxAnomaly {
         anomaly_id: String,
@@ -4079,7 +4128,14 @@ impl SeatCommand {
             | SeatCommand::WhipParliamentVote { .. }
             // --- [peacetime-dual-use-ops] ---
             | SeatCommand::SetShipPeacetimeMode { .. }
-            | SeatCommand::ApplyFleetPeacetimePreset { .. } => matches!(seat, Seat::Lord { .. }),
+            | SeatCommand::ApplyFleetPeacetimePreset { .. }
+            // --- [ground-boarding-multi-branch] ---
+            | SeatCommand::ConfigureGroundDoctrine { .. }
+            | SeatCommand::RecruitGroundRegiment { .. }
+            | SeatCommand::EmbarkGroundForces { .. }
+            | SeatCommand::LaunchPlanetaryInvasion { .. }
+            // --- [wild-deep-space-factions] ---
+            | SeatCommand::PurgeRiftCorruption { .. } => matches!(seat, Seat::Lord { .. }),
 
             SeatCommand::BuildDemonstrator { .. }
             | SeatCommand::ShowcaseBlueprint { .. }
@@ -4157,7 +4213,9 @@ impl SeatCommand {
             | SeatCommand::SetFleetTargetRegionDoctrine { .. }
             // --- [p3-blindbox-century] ---
             | SeatCommand::ResolveBlindBoxAnomaly { .. }
-            | SeatCommand::RedeemBlindBoxSampleForRd { .. } => {
+            | SeatCommand::RedeemBlindBoxSampleForRd { .. }
+            // --- [wild-deep-space-factions] ---
+            | SeatCommand::InteractWildFaction { .. } => {
                 matches!(seat, Seat::Lord { .. } | Seat::Corp { .. })
             }
 
@@ -4297,6 +4355,14 @@ impl SeatCommand {
             // --- [peacetime-dual-use-ops] ---
             SeatCommand::SetShipPeacetimeMode { .. } => "set_ship_peacetime_mode",
             SeatCommand::ApplyFleetPeacetimePreset { .. } => "apply_fleet_peacetime_preset",
+            // --- [ground-boarding-multi-branch] ---
+            SeatCommand::ConfigureGroundDoctrine { .. } => "configure_ground_doctrine",
+            SeatCommand::RecruitGroundRegiment { .. } => "recruit_ground_regiment",
+            SeatCommand::EmbarkGroundForces { .. } => "embark_ground_forces",
+            SeatCommand::LaunchPlanetaryInvasion { .. } => "launch_planetary_invasion",
+            // --- [wild-deep-space-factions] ---
+            SeatCommand::InteractWildFaction { .. } => "interact_wild_faction",
+            SeatCommand::PurgeRiftCorruption { .. } => "purge_rift_corruption",
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly { .. } => "resolve_blind_box_anomaly",
             SeatCommand::RedeemBlindBoxSampleForRd { .. } => "redeem_blind_box_sample_for_rd",
@@ -5078,6 +5144,48 @@ impl SeatCommand {
                   f("preset_id", "enum(trade_finances_war|frontier_build_and_science|imperial_vigilance|full_war_mobilization)", true, "预设方案 ID"),
               ],
               r#"{"type":"apply_fleet_peacetime_preset","preset_id":"trade_finances_war"}"#),
+            // --- [ground-boarding-multi-branch] ---
+            c("configure_ground_doctrine", "lord", "military", "配置陆战与跳帮军团军事教范（训练强度 / 环境装备倾向 / 曜髓基因禁卫谱系）",
+              vec![
+                  f("training_rigor", "enum(standard|hardened|crucible)", true, "训练强度"),
+                  f("env_kit", "enum(balanced|zero_g_boarding|cryo_thermal|subterranean_siege)", true, "环境装备适应倾向"),
+                  f("paladin_lineage", "enum(boarding_vanguard|relic_slayer|iron_bastion)", true, "曜髓基因禁卫谱系"),
+              ],
+              r#"{"type":"configure_ground_doctrine","training_rigor":"hardened","env_kit":"zero_g_boarding","paladin_lineage":"boarding_vanguard"}"#),
+            c("recruit_ground_regiment", "lord", "military", "在运营星球整编指定兵种陆战/跳帮军团（含曜髓基因禁卫千人淬炼百人修院）",
+              vec![
+                  f("planet_id", "string", true, "运营星球 ID"),
+                  f("unit_kind", "enum(line_infantry|void_breacher|mechanized_armor|siege_artillery|subterranean_sapper|exo_hazmat_ranger|gene_paladin)", true, "兵种标识"),
+                  f("count_k", "u32(1..=5)", true, "征编批次数（每批抽调 1k 自由预备役；基因禁卫固定 1 批产出 100 名禁卫+900 归预备役）"),
+              ],
+              r#"{"type":"recruit_ground_regiment","planet_id":"pl_0","unit_kind":"gene_paladin","count_k":1}"#),
+            c("embark_ground_forces", "lord", "military", "将星球常备陆战/跳帮分队登舰装载到停泊本国战舰（精确绑定原籍与兵种切片）",
+              vec![
+                  f("planet_id", "string", true, "驻防星球 ID"),
+                  f("ship_id", "string", true, "目标战舰 ID"),
+                  f("unit_kind", "string", true, "兵种标识"),
+                  f("heads", "i64(>0)", true, "登舰人数（如基因禁卫 100、常规兵种 1000）"),
+              ],
+              r#"{"type":"embark_ground_forces","planet_id":"pl_0","ship_id":"ship_cruiser_1","unit_kind":"gene_paladin","heads":100}"#),
+            c("launch_planetary_invasion", "lord", "military", "派遣轨道舰队搭载的陆战部队对敌对星球或野生阵营据点发动地表登陆入侵战役",
+              vec![
+                  f("planet_id", "string", true, "目标星球 ID"),
+                  f("attacker_fleet_id", "string", true, "停泊在该星系的进攻舰队 ID"),
+              ],
+              r#"{"type":"launch_planetary_invasion","planet_id":"pl_enemy_1","attacker_fleet_id":"flt_1"}"#),
+            // --- [wild-deep-space-factions] ---
+            c("interact_wild_faction", "shared", "diplomacy", "与四大星海野生阵营执行特许互动（购置织星古图 / 雇佣突击 / 硅枢铸炉技贸 / 铁牙转向贡金 / 发布清剿圣战）",
+              vec![
+                  f("faction_id", "enum(ironfang_holds|starweave_court|silicant_concord|inversewake_covenant)", true, "野生阵营 ID"),
+                  f("action", "enum(trade_charts|hire_escort|relic_forge_exchange|redirect_tribute|declare_crusade)", true, "交互动作"),
+                  f("target_polity_id", "string", false, "可选目标政权 ID（用于雇佣突击或铁牙转向贡金）"),
+              ],
+              r#"{"type":"interact_wild_faction","faction_id":"silicant_concord","action":"relic_forge_exchange","target_polity_id":null}"#),
+            c("purge_rift_corruption", "lord", "governance", "在受裂隙熵蚀腐化的本国星球执行异端净化清扫（需腐化 > 0%）",
+              vec![
+                  f("planet_id", "string", true, "目标星球 ID"),
+              ],
+              r#"{"type":"purge_rift_corruption","planet_id":"pl_0"}"#),
         ]
     }
 }
@@ -5710,6 +5818,36 @@ mod schema_tests {
             },
             SeatCommand::ApplyFleetPeacetimePreset {
                 preset_id: "trade_finances_war".into(),
+            },
+            // --- [ground-boarding-multi-branch] ---
+            SeatCommand::ConfigureGroundDoctrine {
+                training_rigor: "hardened".into(),
+                env_kit: "zero_g_boarding".into(),
+                paladin_lineage: "boarding_vanguard".into(),
+            },
+            SeatCommand::RecruitGroundRegiment {
+                planet_id: "pl_0".into(),
+                unit_kind: "gene_paladin".into(),
+                count_k: 1,
+            },
+            SeatCommand::EmbarkGroundForces {
+                planet_id: "pl_0".into(),
+                ship_id: "ship_cruiser_1".into(),
+                unit_kind: "gene_paladin".into(),
+                heads: 100,
+            },
+            SeatCommand::LaunchPlanetaryInvasion {
+                planet_id: "pl_enemy_1".into(),
+                attacker_fleet_id: "flt_1".into(),
+            },
+            // --- [wild-deep-space-factions] ---
+            SeatCommand::InteractWildFaction {
+                faction_id: "silicant_concord".into(),
+                action: "relic_forge_exchange".into(),
+                target_polity_id: None,
+            },
+            SeatCommand::PurgeRiftCorruption {
+                planet_id: "pl_0".into(),
             },
             // --- [p3-blindbox-century] ---
             SeatCommand::ResolveBlindBoxAnomaly {

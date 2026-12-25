@@ -212,7 +212,8 @@ flowchart TB
 3. **军事、部位战损、跳帮与太空城市日推进**：
    - `consolidate_idle_retreat_splinter_fleets`（闲置撤退/已满员预备分舰队自动归建主力舰队）
    - `military::step_military_day`（Rayon 并行多星系海战、补给、训练、撤退）
-   - `boarding_combat::step_boarding_combat_day`（陆战队逐格跳帮夺舰）
+   - `boarding_combat::step_boarding_combat_day`（陆战队逐格跳帮夺舰，挂载在舰多兵种/曜髓基因禁卫狭廊克制倍率）
+   - `ground_warfare::step_ground_warfare_day`（行星多兵种整编倒计时、`GenePaladin` 淬炼淘汰回流、6 战区 + 真空门禁有限战线登陆战日推）
    - `space_city::step_space_city_day`（百万级移动舰城随舰车间/过境星港付费补给）
    - `peacetime_ops::step_peacetime_ship_ops_day`（中大型舰星港平战改舱倒计时与状态切换）
    - `regional_combat::step_regional_combat_day`（五大部位修复、`LimpHome` 拖返与断港饿垮判定）
@@ -224,6 +225,7 @@ flowchart TB
    - `regional_shipyards::step_regional_shipyards_day`（地方船厂排产）
    - `rebellion_regime::step_rebellion_regime_day`（地下同盟起义、停战请愿、议会法案表决倒计时）
    - `void_swarm::step_void_swarm_day`（虫潮预警、破界、生物质吞噬与波次孵化）
+   - `wild_factions::step_wild_factions_day`（第 3 年 4 大深空野生阵营觉醒、战报残骸一次性打捞与据点状态推进）
 5. **纯 Rust 日级战术 AI（`ai::react_daily`）**：舰队机动、联军推进、接敌/撤退与船厂日级响应，通过标准 `apply_command` 执行。
 6. **日历推进与银行日结**：`world.clock.day += 1` → `banking::settle`。
 
@@ -232,8 +234,8 @@ flowchart TB
 2. `policy::apply_pending` → `corp_science::settle_science_and_patents_month` → `governance::refresh_capital_distances`。
 3. `contracts::settle_concessions_month` → `peacetime_ops::settle_peacetime_ship_ops_month`（**中大型舰和平期租舱租金/商运维保冲抵/边疆基建/深空科研残骸破译/巡狩反腐与非龙骨局部轮改共存月结**）→ `corp_logistics::settle_corp_logistics_and_finance_month`（**双层在役 SLA 整舰/单零件维保费在此按月结算，封存舰按 `22%` 计费**）。
 4. `planetary::settle_planetary_economy_month`（8 行业国内企业注水出清）→ `policy::settle`（真实购买力驱动星球疲劳与骚乱）→ `settle_colonies_and_rd_month` → `governance::settle_governance_month`（直辖/总督/贵族税收与审计）。
-5. 股权与资本市场：`exchange::tax` → `patrimony::invest` → `corporate_market::settle_post_tax_dividends_capex_and_ma` → `banking::rebalance` → `planetary::run_vassal_and_governor_planet_ai` → `vic3_economy::settle_monthly_markets_and_charter`（**`c_safe` 分红护栏与帝国宪章分成**）→ `banking::recover_month` → `dynasty::update` → `nobility::record`。
-6. 高阶系统月结：`ship_pitch::step_admiralty_modernization_month` → `space_city::settle_space_city_month` → `patent_ecosystem::settle_patent_ecosystem_month`（**统一 6 领域专注度天花板 `FoM` 演化与 10 部件商研发**）→ `voyagers::settle_voyagers_and_nomads_month` → `regional_shipyards::settle_regional_shipyards_month` → `rebellion_regime::settle_rebellion_and_parliament_month` → `void_swarm::settle_void_swarm_month`。
+5. 股权与资本市场：`exchange::tax` → `patrimony::invest` → `corporate_market::settle_post_tax_dividends_capex_and_ma` → `banking::rebalance` → `planetary::run_vassal_and_governor_planet_ai` → `vic3_economy::settle_monthly_markets_and_charter`（**`c_safe` 分红护栏与帝国宪章分成**）→ `banking::recover_month` → `vic3_economy::lift_solvent_receivership_post_recovery`（月结清偿逾期贷且恢复安全垫后自动解除托管）→ `dynasty::update` → `nobility::record`。
+6. 高阶系统月结：`ship_pitch::step_admiralty_modernization_month` → `space_city::settle_space_city_month` → `patent_ecosystem::settle_patent_ecosystem_month`（**统一 6 领域专注度天花板 `FoM` 演化与 10 部件商研发**）→ `voyagers::settle_voyagers_and_nomads_month` → `regional_shipyards::settle_regional_shipyards_month` → `rebellion_regime::settle_rebellion_and_parliament_month` → `void_swarm::settle_void_swarm_month` → `ground_warfare::settle_ground_warfare_month`（常备陆军/禁卫稳定剂月度维护）→ `wild_factions::settle_wild_factions_month`（4 大野生阵营非对称生态流、受限舰船补给与边缘劫掠）。
 7. **多文明 × 多巨企战略 AI 月度规划（Rayon 并行）**：`ai::plan_month_ai` + `blind_box::plan_ai_blind_box_sample_redemptions` → 按序通过 `apply_command` 提交。
 8. `world.ledger.flush_month_report(month)`（强制执行月度账本守恒校验）& `world.total_months_settled += 1`。
 
@@ -257,14 +259,14 @@ flowchart TB
 | **账本、金融与宏观经济** | `ledger.rs`、`vic3_economy.rs`、`planetary.rs`、`corporate_market.rs`、`exchange.rs`、`banking.rs`、`public_finance.rs`、`policy.rs` | SFC `I1–I4` 双账本、8 行业国内企业注水出清、贸易门与关税、股权市场、国债与公司债、民生购买力与战争疲劳 |
 | **统一研发、专利与部品** | `patent_ecosystem.rs` (5.5k)、`corp_science.rs` (2.9k) | 6 领域专注度天花板与 `FoM` 达标定代、10 部件商民单飞轮与共生股权、专利交易所、试车台与 Duane 可靠性爬坡 |
 | **积木造船、车间与 JIT** | `ship_blocks.rs` (5.3k)、`ship_pitch.rs` (5.2k)、`corp_industry.rs` (4.0k)、`locked_supply.rs` (3.8k)、`yard_orders.rs`、`contracts.rs` (4.5k)、`corp_logistics.rs` (2.0k) | 积木宏块 4 约束求解、主动路演与 62% 原型海试、7 车间 × 3 级船台、零囤货锁料报价、分阶段托管与双层 SLA 维保 |
-| **战争、和平运营、残骸克制与舰城** | `military.rs` (5.2k)、`combat_intel.rs` (0.6k)、`peacetime_ops.rs` (1.6k)、`regional_combat.rs` (3.7k)、`boarding_combat.rs` (4.0k)、`space_city.rs` (5.1k)、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战与残骸矛/盾克制采样、中大型舰和平期 7 模式平战运营与预设、5 部位战损与 `LimpHome`、逐格跳帮夺舰、百万人口舰城与过境买补给 |
-| **政体治理、行商、地方船厂与虫潮** | `governance.rs` (7.1k)、`voyagers.rs` (7.1k)、`rebellion_regime.rs` (5.9k)、`regional_shipyards.rs` (5.4k)、`blind_box.rs` (3.0k)、`void_swarm.rs` (2.3k)、`survey.rs`、`galaxy_gen.rs`、`territory_geom.rs` | 直辖/总督/贵族、世家传承、远洋行商世家与中立游商、地方船厂与静态底盘防复利、四支柱叛乱与 `1A` 议会共和、深空盲盒与噬星虫潮 |
+| **战争、陆战跳帮、和平运营、残骸克制与舰城** | `military.rs` (5.2k)、`ground_warfare.rs` (3.0k)、`combat_intel.rs` (0.6k)、`peacetime_ops.rs` (1.6k)、`regional_combat.rs` (3.7k)、`boarding_combat.rs` (4.0k)、`space_city.rs` (5.1k)、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战与残骸矛/盾克制采样、19 兵种 × 6 战区 × 真空门禁有限战线陆战与曜髓基因禁卫、中大型舰和平期 7 模式平战运营与预设、5 部位战损与 `LimpHome`、逐格跳帮夺舰、百万人口舰城与过境买补给 |
+| **政体治理、行商、地方船厂、野生阵营与虫潮** | `governance.rs` (7.1k)、`voyagers.rs` (7.1k)、`rebellion_regime.rs` (5.9k)、`regional_shipyards.rs` (5.4k)、`blind_box.rs` (3.0k)、`wild_factions.rs` (1.6k)、`void_swarm.rs` (2.3k)、`survey.rs`、`galaxy_gen.rs`、`territory_geom.rs` | 直辖/总督/贵族、世家传承、远洋行商世家与中立游商、地方船厂与静态底盘防复利、四支柱叛乱与 `1A` 议会共和、4 大原创深空野生阵营非对称生态与熵蚀清剿、深空盲盒与三幕噬星虫潮 |
 | **多层博弈 AI** | `ai.rs` (4.5k)、`ai_sovereign_game.rs` (5.6k)、`ai_corp_game.rs` (5.1k) | 日/月调度、静态星图路由缓存、威胁均势/`B2` 反霸/坐寇压榨/议会党鞭、`PRM+` 非传递积木造船师与多企研发专利博弈 |
 | **压测与基准示例** | `examples/two_century_7civ_swarm_bench.rs`、`examples/century_space_city_bench.rs`、`examples/closed_decade.rs` | 100/200 年 7 文明 × 7 巨企 + 虫群总压测、百年移动舰城压测、10 年闭环经济基准 |
 
-### 6.3 前端 V2 全部 21 个原生 JS 模块（`web/js/`）
+### 6.3 前端 V2 全部 22 个原生 JS 模块（`web/js/`）
 - **通讯与无闪烁渲染底座**：`v2_client.js`、`dom_morph.js`、`galaxy_v2_map.js`
-- **领主侧 UI 与美术**：`lord_ui.js`、`lord_art.js`、`lord_tutorial.js`、`market_prices_panel.js`、`parliament_rebellion_ui.js`、`regional_shipyards_ui.js`、`void_swarm_ui.js`
+- **领主侧 UI 与美术**：`lord_ui.js`、`lord_art.js`、`lord_tutorial.js`、`market_prices_panel.js`、`parliament_rebellion_ui.js`、`regional_shipyards_ui.js`、`void_swarm_ui.js`、`ground_wild_ui.js`（多兵种陆战/跳帮军团与 4 大野生阵营/熵蚀清剿共享视图）
 - **公司侧 UI、积木院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`corp_lego_ui.js`、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
 
 ---
@@ -348,7 +350,7 @@ rg -n "\b(HashMap|HashSet)\b" crates/sc-core/src/v2/ -g '!*.md' | rg -v "//"
 rg -n "\b(f32|f64)\b" crates/sc-core/src/v2/ -g '!galaxy_gen.rs' -g '!territory_geom.rs' | rg -v "//"
 ```
 
-### 门禁 2：全部 21 个 V2 前端 JS 模块语法校验
+### 门禁 2：全部 22 个 V2 前端 JS 模块语法校验
 ```bash
 node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js \
   web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js \
@@ -356,7 +358,7 @@ node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_
   web/js/corp_lego_ui.js web/js/pitch_negotiation_ui.js web/js/space_city_ui.js \
   web/js/patent_exchange_ui.js web/js/voyager_charter_ui.js web/js/ship_cutaway_tabs_ui.js \
   web/js/blind_box_ui.js web/js/regional_shipyards_ui.js web/js/parliament_rebellion_ui.js \
-  web/js/void_swarm_ui.js
+  web/js/void_swarm_ui.js web/js/ground_wild_ui.js
 ```
 
 ### 门禁 3：全工作区测试 + 发布二进制零警告构建
@@ -403,9 +405,9 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 ## 11. 当前成熟状态与后续推荐演进方向
 
 ### 当前已验证的成熟能力基线
-- 完整 7 文明 × 7 特许巨企 × 10 部件商 × 地方船厂 × 远洋行商世家 × 百万级移动舰城 × 深空盲盒 × 1A 议会共和 × 噬星虫潮全链路已闭环；
+- 完整 7 文明 × 7 特许巨企 × 10 部件商 × 地方船厂 × 远洋行商世家 × 百万级移动舰城 × 深空盲盒 × 1A 议会共和 × 19 兵种陆战/跳帮 × 4 大深空野生阵营 × 三幕噬星虫潮全链路已闭环；
 - 统一六大领域专注度研发 + 异构路线 `FoM` 达标定代 + 积木宏块真实 SKU 挂载 + 62% 快速原型机 + Duane 可靠性磨合 + 双层 SLA 维保与零件战损停费已全部贯通；
-- Web UI（21 个零计算 V2 模块）与无头 `sc-cli`（含 `copilot` / `watch`）100% 同源同步。
+- Web UI（22 个零计算 V2 模块）与无头 `sc-cli`（含 `copilot` / `watch`）100% 同源同步。
 
 ### 推荐下一阶段演进方向（供接力团队参考）
 1. **浏览器端高密度 UI/UX 精雕与视觉打磨**：在零前端数学约束下，为积木宏块拖拽编辑器增加实时龙骨剪切受力热力动画、船体剖面 5 部位战损与跳帮逐格战况回放，以及双层 SLA 维保收支趋势折线图。
@@ -422,5 +424,6 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 - 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT）设计定稿：[`docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md`](design/corp-v23-workshops-jit/tri-party/06_final_design.md)
 - 领主侧硬核国内企业经济与互开市场设计定稿：[`docs/design/hardcore-firm-economy/tri-party/06_final_design.md`](design/hardcore-firm-economy/tri-party/06_final_design.md)
 - 造船公司与太空移动舰城玩法总设计定稿：[`docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md`](design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md)
+- 陆战/跳帮多兵种与四大深空野生阵营设计定稿：[`docs/design/ground-boarding-and-wild-factions/tri-party/06_final_design.md`](design/ground-boarding-and-wild-factions/tri-party/06_final_design.md)
 - Phase 5 七文明多层博弈 AI 与深空噬星虫潮规范：[`docs/design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md`](design/PHASE5_GAME_THEORETIC_AI_AND_VOID_SWARM_SPEC.md)
 - 2026-12-25 历史阶段交接归档：[`docs/HANDOFF.md`](HANDOFF.md)

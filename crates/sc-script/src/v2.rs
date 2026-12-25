@@ -415,6 +415,12 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         def.void_swarm_wave_cooldown_days as i64,
     )?
     .clamp(15, 720) as u32;
+    let void_swarm_scale_cap_bp = read_opt_i64(
+        tbl,
+        "void_swarm_scale_cap_bp",
+        def.void_swarm_scale_cap_bp as i64,
+    )?
+    .clamp(2_000, 12_000) as u32;
     let rolling_milestone_capital_enabled = read_opt_bool(
         tbl,
         "rolling_milestone_capital_enabled",
@@ -495,6 +501,7 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         regional_yard_max_boost_bp,
         pact_join_grievance_bp,
         void_swarm_wave_cooldown_days,
+        void_swarm_scale_cap_bp,
         rolling_milestone_capital_enabled,
         rd_generalist_ceiling_bp,
         rd_specialist_ceiling_bp,

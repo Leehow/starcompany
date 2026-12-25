@@ -687,9 +687,9 @@ pub fn compute_ship_combat_modifiers(
         .assets
         .ships
         .get(ship_id)
-        .is_some_and(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner))
+        .is_some_and(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner))
     {
-        // Alien bio-swarm organisms rapidly regrow mandibles & acid sacs in combat (cannot be rendered toothless zombies).
+        // Non-civilized alien bio-swarm & wild deep-space craft maintain minimum field combat readiness (cannot deadlock at 0 firepower).
         mods.firepower_scale_bp = mods.firepower_scale_bp.max(4_500);
         mods.accel_scale_bp = mods.accel_scale_bp.max(5_000);
         return mods;
@@ -1163,7 +1163,7 @@ pub fn apply_round_regional_combat_damage(
         0
     };
 
-    let is_alien_bio_swarm = crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner);
+    let is_alien_bio_swarm = crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner);
     let has_medium_escape_route = !is_alien_bio_swarm
         && matches!(chassis, BlockChassisTier::Medium)
         && fuel_bp > 0
@@ -2053,7 +2053,7 @@ fn find_hostile_captor_in_system(
 ) -> Option<String> {
     // 1. Check enemy fleets physically present in `sys_id`
     for (other_pid, other_pol) in &world.polities {
-        if other_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(other_pid) {
             continue;
         }
         if !polities_at_war(world, polity_id, other_pid) {
@@ -2071,7 +2071,7 @@ fn find_hostile_captor_in_system(
     if let Some(sys) = world.galaxy.systems.get(sys_id) {
         if let Some(ctrl) = sys.occupied_by.as_deref().or(sys.owner_polity.as_deref()) {
             if ctrl != polity_id
-                && ctrl != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && !crate::v2::wild_factions::is_non_civilized_polity(ctrl)
                 && polities_at_war(world, polity_id, ctrl)
                 && sys.starbase_hp > 0
             {
@@ -2116,7 +2116,7 @@ fn step_portless_starvation_collapse_day(world: &mut WorldV2) -> Result<Vec<Stri
         let OwnerId::Polity(ref pid) = sh.owner else {
             continue;
         };
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
         if polities_with_open_planet.contains(pid) {
@@ -2365,9 +2365,9 @@ pub fn step_regional_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
         world.battles.iter().map(|b| b.system_id.clone()).collect();
     let ship_ids: Vec<ShipId> = world.assets.ships.keys().cloned().collect();
     for sid in ship_ids {
-        // Out-of-combat Void Bio-Swarm organisms organically regenerate damaged bio-regions without drydocks.
+        // Out-of-combat Void Bio-Swarm & wild deep-space craft field-regenerate damaged regions without human drydocks.
         if let Some(sh) = world.assets.ships.get(&sid) {
-            if crate::v2::void_swarm::is_void_swarm_owner(&sh.owner) {
+            if crate::v2::wild_factions::is_non_civilized_owner(&sh.owner) {
                 let in_battle = matches!(&sh.location, LocationId::System(s) if active_battle_sys.contains(s));
                 if !in_battle {
                     if let Some(st) = world.assets.ship_damage_profiles.get_mut(&sid) {

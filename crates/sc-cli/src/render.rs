@@ -1292,6 +1292,55 @@ fn render_fleets(out: &mut String, view: &Value) {
             ));
         }
     }
+    if let Some(gw) = view.pointer("/military/ground_warfare").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [GROUND WARFARE & BOARDING CORPS] doctrine=[rigor:{} env_kit:{} lineage:{}] paladin_supply_ok={} standing={} embarked={} gene_paladins={}\n",
+            s(gw, "/doctrine/training_rigor"),
+            s(gw, "/doctrine/env_kit"),
+            s(gw, "/doctrine/paladin_lineage"),
+            b(gw, "/paladin_supply_ok"),
+            i(gw, "/total_standing_heads"),
+            i(gw, "/total_embarked_heads"),
+            i(gw, "/total_gene_paladins"),
+        ));
+        if let Some(gars) = gw.get("garrisons").and_then(Value::as_array) {
+            for g in gars.iter().take(8) {
+                out.push_str(&format!(
+                    "    garrison {} ({}) theater={} vacuum={} fort=Lv.{} heads={} [{}] training={} reserve={}\n",
+                    s(g, "/planet_id"),
+                    s(g, "/planet_name"),
+                    s(g, "/theater"),
+                    b(g, "/vacuum_toxic"),
+                    i(g, "/fort_level"),
+                    i(g, "/total_garrison_heads"),
+                    s(g, "/units_summary_zh"),
+                    i(g, "/training_count"),
+                    i(g, "/free_reserve_persons"),
+                ));
+            }
+        }
+        if let Some(camps) = gw.get("active_campaigns").and_then(Value::as_array) {
+            for c in camps {
+                out.push_str(&format!(
+                    "    invasion {} planet={} ({}) {} vs {} theater={} vac={} day+{} progress={}% losses=[att:{} def:{}]\n",
+                    s(c, "/campaign_id"),
+                    s(c, "/planet_id"),
+                    s(c, "/planet_name"),
+                    s(c, "/attacker_polity"),
+                    s(c, "/defender_polity"),
+                    s(c, "/theater_label_zh"),
+                    b(c, "/vacuum_toxic"),
+                    i(c, "/days_elapsed"),
+                    i(c, "/occupation_progress_pct"),
+                    i(c, "/attacker_casualties"),
+                    i(c, "/defender_casualties"),
+                ));
+            }
+        }
+        out.push_str("    cmd: configure_ground_doctrine training_rigor=<standard|hardened|crucible> env_kit=<balanced|zero_g_boarding|cryo_thermal|subterranean_siege> paladin_lineage=<boarding_vanguard|relic_slayer|iron_bastion>\n");
+        out.push_str("    cmd: recruit_ground_regiment planet_id=<pid> unit_kind=<line_infantry|void_breacher|mechanized_armor|siege_artillery|subterranean_sapper|exo_hazmat_ranger|gene_paladin> count_k=<1..5>\n");
+        out.push_str("    cmd: embark_ground_forces planet_id=<pid> ship_id=<sid> unit_kind=<kind> heads=<100|1000> | launch_planetary_invasion attacker_fleet_id=<fid> planet_id=<pid>\n");
+    }
     // --- [p3-boarding-cutaway] ---
     if let Some(targets) = view.pointer("/military/boarding_targets").and_then(Value::as_array) {
         if !targets.is_empty() {
@@ -2750,6 +2799,51 @@ fn render_diplomacy(out: &mut String, view: &Value) {
             fmt_bp(i(vs, "/effective_thermal_mult_bp")),
             s(vs, "/advisory_zh"),
         ));
+    }
+    if let Some(wf) = view.get("wild_factions").filter(|v| v.is_object() && b(v, "/enabled")) {
+        out.push_str(&format!(
+            "  [WILD DEEP-SPACE FACTIONS] awakened={} wake_month={} purges={}\n",
+            b(wf, "/awakened"),
+            i(wf, "/wake_month"),
+            i(wf, "/total_purges_performed"),
+        ));
+        if let Some(fs) = wf.get("factions").and_then(Value::as_array) {
+            for f in fs {
+                out.push_str(&format!(
+                    "    {} ({}) enclave={} ({}) ships={} garrison={} [{}] stock={} raids={} contracts={} war={} purged={} primary_action={}\n",
+                    s(f, "/faction_id"),
+                    s(f, "/name_zh"),
+                    s(f, "/enclave_system_id"),
+                    s(f, "/enclave_planet_id"),
+                    i(f, "/active_ships"),
+                    i(f, "/garrison_heads"),
+                    s(f, "/garrison_summary_zh"),
+                    i(f, "/ecological_stock"),
+                    i(f, "/raids_launched"),
+                    i(f, "/contracts_fulfilled"),
+                    b(f, "/at_war_with_viewer"),
+                    b(f, "/purged"),
+                    s(f, "/primary_action"),
+                ));
+            }
+        }
+        if let Some(cps) = wf
+            .get("viewer_corrupted_planets")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            for cp in cps {
+                out.push_str(&format!(
+                    "    corrupted_planet {} ({}) corruption={} cooldown={}d | cmd: purge_rift_corruption planet_id={}\n",
+                    s(cp, "/planet_id"),
+                    s(cp, "/planet_name"),
+                    fmt_bp(i(cp, "/corruption_bp")),
+                    i(cp, "/cooldown_days_left"),
+                    s(cp, "/planet_id"),
+                ));
+            }
+        }
+        out.push_str("    cmd: interact_wild_faction faction_id=<ironfang_holds|starweave_court|silicant_concord|inversewake_covenant> action=<trade_charts|hire_escort|relic_forge_exchange|redirect_tribute|declare_crusade>\n");
     }
     if let Some(v) = view.pointer("/fiscal/vassal_of").filter(|v| v.is_object()) {
         out.push_str(&format!(

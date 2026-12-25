@@ -940,7 +940,7 @@ pub fn refresh_capital_distances(world: &mut WorldV2) {
     let polity_caps: Vec<(String, String)> = world
         .polities
         .iter()
-        .filter(|(pid, _)| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .filter(|(pid, _)| !crate::v2::wild_factions::is_non_civilized_polity(pid.as_str()))
         .map(|(pid, p)| (pid.clone(), p.capital_system_id.clone()))
         .collect();
 
@@ -3454,7 +3454,7 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let Some(pid) = planet.owner_polity.clone() else {
             continue;
         };
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(&pid) {
             continue;
         }
         let occupied = world

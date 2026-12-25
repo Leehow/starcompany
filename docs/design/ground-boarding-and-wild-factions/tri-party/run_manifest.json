@@ -1,0 +1,34 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-25T19:40:10.981303+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/ground-boarding-and-wild-factions/tri-party/01_draft_codex.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 148.67,
+      "output_bytes": 14753,
+      "stderr_tail": "七、MVP 分阶段落地与硬验收\n\n| 阶段 | 交付范围 | 通过门槛 |\n|---|---|---|\n| Phase 0 | 核查人口粒度、占领读取方、旧存档迁移；建立统一战斗快照与基准 | 旧 Marine 无损映射；10 万次征募、转移、伤亡、俘虏组合操作零漂移；相同种子逐日摘要一致 |\n| Phase 1 | 七兵种、装备训练、舰内与地表战役、轨道占领拆分、双端界面 | 六类环境×七兵种全部覆盖；至少三个有效克制闭环；曜髓等成本狭道胜率 ≥70%、开阔重火力对局 ≤40%；全部指令双端可达 |\n| Phase 2 | 四势力、十二专属兵种、合同、侵染、危机共存与长期平衡 | 30 个固定种子百年回归；每局 36,000 日，M1 Max 单局 <600 秒，P95 <20ms/day；零 panic、零资金及人口漂移 |\n\n补充长期验收：每个种子前二十年不得发生七帝国全灭；至少 90% 种子中，每个野生势力在二十年内完成至少三次产生实际资源、控制权或兵力变化的行动。记录危机前后各方存活率、战损、贸易额和领土分布，拒绝通过强制复活或无偿资源注入达到活跃目标。\n\n**首个可玩闭环应当是同一支军团完成征募、登舰、夺舰、运输、登陆、攻占、驻防与遣返，并且每一步都能追溯到原籍人口和实际支付。** 这条链路通过后，四个野生势力才有可靠的共同战场。\ntokens used\n20,738\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-25T19:45:21.160975+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/ground-boarding-and-wild-factions/tri-party/05_review_codex.md",
+      "attached_code_files": [],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 191.29,
+      "output_bytes": 12852,
+      "stderr_tail": "明分类，再评估共存。\n- **性能基线**：项目架构文档记录 M1 Max 百年约 3.7 分钟，`HANDOFF.md` 另载四核 Xeon VM 历史实测 1,210.10 秒。硬件和版本不同，不能互相替代，更不能证明新版达标。\n- **验收缺口**：现有 `two_century_7civ_swarm_bench` 固定地图种子，年度显式审计不足以发现日内重复分兵。建议至少采用 10 个固定种子，另设候选据点不足、混合籍贯、跨月夺舰和满负载登陆场景。逐种子记录 `36,000` 天、总耗时 `<600s`、`P95 <20ms`、零漂移、前20年文明存活及四派有效交战、合同、掠夺和净化次数。月结日单独报告延迟，并验证存档恢复与连续运行状态一致。\n\n合并稿声称保留全部 273 项测试，目前没有对应新版运行证据，应删除该保证。\n\n## 五、最值得保护的核心设计 Top 3\n\n1. **统一战斗内核与有限正面**。让不同兵种在舰内和行星战场共享可检验的结算规则，同时保留各自的战术目标。\n2. **籍贯人口守恒与真实工业供给**。超级兵的战略价值应来自稀缺训练能力、装备和不可逆伤亡，让每次投入都有长期代价。\n3. **四派非对称生存机制与真实灭亡**。废料增长、有限人口、矿物生产和腐化消耗能够形成不同的银河生态，也是本扩展最值得投入的原创内容。\ntokens used\n60,292\n",
+      "attempts": 1
+    }
+  ]
+}

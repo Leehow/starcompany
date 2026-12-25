@@ -91,6 +91,7 @@ return {
   pact_join_grievance_bp = 5000,
   -- 虚空生物虫群靠生物质追加孵化战群的最小冷却间隔（日）
   void_swarm_wave_cooldown_days = 120,
+  void_swarm_scale_cap_bp = 3550,
   -- 主力舰/泰坦级订单是否启用分阶段滚动托管结算（RollingMilestone）
   rolling_milestone_capital_enabled = true,
   -- 6 线平摊全能型大厂的渐近工程效率参考上限（bp，11450 = +14.5%，对应 Gen.3 成熟工业级）

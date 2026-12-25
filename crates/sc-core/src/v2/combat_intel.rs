@@ -290,7 +290,9 @@ pub fn record_battle_round_wreckage_intel(
     enemy_hulls_destroyed: u32,
     own_hulls_lost: u32,
 ) -> Vec<String> {
-    if observer_polity == enemy_polity || observer_polity == VOID_SWARM_POLITY_ID {
+    if observer_polity == enemy_polity
+        || crate::v2::wild_factions::is_non_civilized_polity(observer_polity)
+    {
         return Vec::new();
     }
     let mut notes = Vec::new();

@@ -1393,7 +1393,7 @@ fn populate_ecosystem_structures(world: &mut WorldV2) {
     let polity_ids: Vec<String> = world
         .polities
         .keys()
-        .filter(|pid| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid.as_str()))
         .cloned()
         .collect();
     let fallback_polity = world.player_polity_id.clone();

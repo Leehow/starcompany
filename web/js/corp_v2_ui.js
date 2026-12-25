@@ -68,6 +68,11 @@ import {
   handleVoidSwarmUiClick,
   renderVoidSwarmMapAlertHtml,
 } from './void_swarm_ui.js';
+// --- [ground-boarding-wild-factions] ---
+import {
+  handleGroundWildUiClick,
+  renderWildFactionsHtml,
+} from './ground_wild_ui.js';
 import {
   getResourceSpec,
   renderMapResourceLegendHtml,
@@ -2026,6 +2031,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
       </div>
 
       ${renderVoidSwarmMapAlertHtml(ctx.raw)}
+      ${renderWildFactionsHtml(ctx.raw, 'corp')}
       ${renderCorpRegimeBannerHtml(ctx.raw)}
       ${renderCorpPitchNegotiationHtml(ctx.raw)}
       ${renderCorpVoyagerCommissionsHtml(ctx.raw)}
@@ -2923,6 +2929,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     if (!btn) return;
 
     if (btn.dataset.jumpTab) { setTab(btn.dataset.jumpTab); return; }
+    if (handleGroundWildUiClick(btn, stageEl, sendCmd)) return;
     if (btn.dataset.pricesGoto) { setTab(btn.dataset.pricesGoto); return; }
     if (btn.dataset.pricesCat) {
       pricesCategoryFilter = btn.dataset.pricesCat;

@@ -883,7 +883,7 @@ pub fn reconcile_space_cities(world: &mut WorldV2) {
         .assets
         .ships
         .iter()
-        .filter(|(_, sh)| !crate::v2::void_swarm::is_void_swarm_owner(&sh.owner))
+        .filter(|(_, sh)| !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner))
         .map(|(sid, _)| sid.clone())
         .collect();
     for sid in ship_ids {
@@ -901,7 +901,7 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return;
     };
-    if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner) {
+    if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner) {
         return;
     }
     let owner_acc = ship_owner_account(world, &ship_snap);
@@ -1050,7 +1050,7 @@ pub fn execute_ship_port_call_resupply(
         .get(ship_id)
         .cloned()
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰船: {ship_id}")))?;
-    if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner) {
+    if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner) {
         return Err(CoreError::InvalidAction(
             "虚空虫群生物单位不支持星港补给与空间城结算".into(),
         ));
@@ -1722,7 +1722,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         .ships
         .iter()
         .filter(|(sid, sh)| {
-            !crate::v2::void_swarm::is_void_swarm_owner(&sh.owner)
+            !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner)
                 && world.assets.space_cities.contains_key(*sid)
         })
         .map(|(sid, _)| sid.clone())
@@ -1734,7 +1734,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 .assets
                 .ships
                 .get(&sid)
-                .is_none_or(|s| crate::v2::void_swarm::is_void_swarm_owner(&s.owner))
+                .is_none_or(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner))
         {
             continue;
         }
@@ -1805,7 +1805,7 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
         };
-        if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner) {
+        if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner) {
             continue;
         }
         let port_sys = active_port_system_for_ship(world, &ship_snap);
@@ -2427,7 +2427,7 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         .assets
         .ships
         .iter()
-        .filter(|(_, sh)| !crate::v2::void_swarm::is_void_swarm_owner(&sh.owner))
+        .filter(|(_, sh)| !crate::v2::wild_factions::is_non_civilized_owner(&sh.owner))
         .map(|(sid, _)| sid.clone())
         .collect();
 
@@ -2435,7 +2435,7 @@ pub fn settle_space_city_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         let Some(ship_snap) = world.assets.ships.get(&sid).cloned() else {
             continue;
         };
-        if crate::v2::void_swarm::is_void_swarm_owner(&ship_snap.owner)
+        if crate::v2::wild_factions::is_non_civilized_owner(&ship_snap.owner)
             || !world.assets.space_cities.contains_key(&sid)
         {
             continue;

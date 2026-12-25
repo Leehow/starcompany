@@ -927,6 +927,7 @@ pub fn jit_quote_materials_batch(
         if need.raw() <= 0 {
             continue;
         }
+        let subsidy_before = remaining_subsidy_budget;
         let mut line = jit_quote_material_line_with_budget(
             world,
             corp_id,
@@ -936,10 +937,53 @@ pub fn jit_quote_materials_batch(
             lien_contract_id,
             &mut remaining_subsidy_budget,
         );
-        let mut next=space;
-        match super::mobilization::plan(world,&host_pid,&world.corps[corp_id].hq_system_id,&line,&mut next){
-            Ok(_)=>space=next,
-            Err(note)=>{line.channel="blocked".into();line.note=note;}
+        let mut next = space;
+        match super::mobilization::plan(
+            world,
+            &host_pid,
+            &world.corps[corp_id].hq_system_id,
+            &line,
+            &mut next,
+        ) {
+            Ok(_) => space = next,
+            Err(note) => {
+                // If AutoCheapest picked an international route whose merchant capacity / partner stock
+                // is currently constrained, cleanly fall back to DomesticOnly before marking blocked!
+                if channel_pref == JitProcurementChannel::AutoCheapest
+                    && line.channel == "international"
+                {
+                    let mut dom_budget = subsidy_before;
+                    let dom_line = jit_quote_material_line_with_budget(
+                        world,
+                        corp_id,
+                        res,
+                        need,
+                        JitProcurementChannel::DomesticOnly,
+                        lien_contract_id,
+                        &mut dom_budget,
+                    );
+                    let mut dom_next = space;
+                    if super::mobilization::plan(
+                        world,
+                        &host_pid,
+                        &world.corps[corp_id].hq_system_id,
+                        &dom_line,
+                        &mut dom_next,
+                    )
+                    .is_ok()
+                    {
+                        line = dom_line;
+                        remaining_subsidy_budget = dom_budget;
+                        space = dom_next;
+                    } else {
+                        line.channel = "blocked".into();
+                        line.note = note;
+                    }
+                } else {
+                    line.channel = "blocked".into();
+                    line.note = note;
+                }
+            }
         }
         total_cash_due += line.subtotal;
         net_tariff_total += line.tariff_or_subsidy_total;
@@ -2141,7 +2185,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     // 3. Domestic population baseline demand, mood refresh & Vic3 targeted consumption taxes.
     let polity_ids: Vec<String> = world.polities.keys().cloned().collect();
     for pid in &polity_ids {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
         refresh_polity_planet_mood(world, pid);
@@ -2604,7 +2648,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
 
     // 6. Service household-held debt before new subscriptions.
     for pid in &polity_ids {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
         let Some(p) = world.polities.get_mut(pid) else { continue };
@@ -2661,7 +2705,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 .and_then(|s| s.occupied_by.clone())
                 .filter(|occ| {
                     occ != pid
-                        && occ != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                        && !crate::v2::wild_factions::is_non_civilized_polity(occ)
                         && world.polities.get(occ).is_some_and(|op| !op.defeated)
                 })
                 .or_else(|| {
@@ -2670,7 +2714,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                         .values()
                         .find(|op| {
                             op.id != *pid
-                                && op.id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                                && !crate::v2::wild_factions::is_non_civilized_polity(&op.id)
                                 && !op.defeated
                         })
                         .map(|op| op.id.clone())
@@ -2679,7 +2723,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 if oid == pid {
                     op.diplomacy
                         .retain(|k, _| k == crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
-                } else if oid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                } else if !crate::v2::wild_factions::is_non_civilized_polity(oid)
                     && matches!(op.diplomacy.get(pid), Some(DiplomaticState::War { .. }))
                 {
                     op.diplomacy.insert(pid.clone(), DiplomaticState::Peace);
@@ -2699,7 +2743,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     .get(pid)
                     .is_some_and(|p| matches!(p.controller, ControllerKind::Human { .. }));
             let all_civilizations_extinct = !world.polities.values().any(|p| {
-                p.id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID && !p.defeated
+                !crate::v2::wild_factions::is_non_civilized_polity(&p.id) && !p.defeated
             });
             if (human_lord_defeated || all_civilizations_extinct) && world.game_over_reason.is_none()
             {
@@ -2709,6 +2753,49 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
     }
 
     Ok(logs)
+}
+
+/// Post-recovery receivership check run immediately AFTER `banking::recover_month(world)` clears
+/// any overdue bank loans using month-end surplus cash (fixes ordering race without relaxing solvency policy).
+pub fn lift_solvent_receivership_post_recovery(world: &mut WorldV2) -> Vec<String> {
+    let mut notes = Vec::new();
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    for cid in corp_ids {
+        let is_recv = world
+            .corps
+            .get(&cid)
+            .is_some_and(|c| c.receivership_active && c.wages_payable == Milli::ZERO);
+        if !is_recv {
+            continue;
+        }
+        let bank_overdue = super::banking::view(
+            world,
+            &crate::v2::types::Seat::Corp {
+                corp_id: cid.clone(),
+            },
+        )
+        .map_or(Milli::ZERO, |v| v.overdue);
+        if bank_overdue != Milli::ZERO {
+            continue;
+        }
+        let cash_now = world.ledger.balance(&AccountId::Corp(cid.clone()));
+        let last_opex = world
+            .corps
+            .get(&cid)
+            .and_then(|c| c.filings.last())
+            .map(|f| f.wages_and_opex)
+            .unwrap_or(Milli::from_int(250));
+        if cash_now >= Milli(last_opex.raw().saturating_mul(2)) {
+            if let Some(c) = world.corps.get_mut(&cid) {
+                c.receivership_active = false;
+                notes.push(format!(
+                    "公司 {} 月末清偿银行逾期债务并恢复现金安全垫，自动解除破产托管重整！",
+                    c.name
+                ));
+            }
+        }
+    }
+    notes
 }
 
 #[cfg(test)]

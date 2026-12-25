@@ -47,6 +47,10 @@ pub mod ship_pitch;
 pub mod peacetime_ops;
 // --- [spear-shield-combat-intel] ---
 pub mod combat_intel;
+// --- [ground-boarding-multi-branch] ---
+pub mod ground_warfare;
+// --- [wild-deep-space-factions] ---
+pub mod wild_factions;
 // --- [phase2-space-city] ---
 pub mod space_city;
 // --- [phase2-patent-ecosystem] ---

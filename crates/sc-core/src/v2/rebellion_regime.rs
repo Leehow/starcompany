@@ -1533,7 +1533,7 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         .iter()
         .filter(|(pid, p)| {
             !p.defeated
-                && *pid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && !crate::v2::wild_factions::is_non_civilized_polity(pid)
                 && !world
                     .governance
                     .regime_book
@@ -3920,7 +3920,7 @@ pub fn settle_rebellion_and_parliament_month(world: &mut WorldV2) -> Result<Vec<
     let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
 
     for pid in polity_ids {
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+        if crate::v2::wild_factions::is_non_civilized_polity(&pid)
             || !world.polities.contains_key(&pid)
             || world.polities[&pid].defeated
         {
@@ -4871,6 +4871,7 @@ mod tests {
                     training_cohorts: Vec::new(),
                     demob_cohorts: Vec::new(),
                     monthly_drafted_persons: 0,
+                    ..Default::default()
                 },
             );
             world.governance.planets.insert(

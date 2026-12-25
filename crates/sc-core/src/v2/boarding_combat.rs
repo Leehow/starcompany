@@ -1173,6 +1173,13 @@ pub fn launch_marine_boarding_assault(
             "目标为深空噬星虫群有机生物母体，无人类气闸与廊道舱室，不可执行接舷跳帮夺舰".into(),
         ));
     }
+    if crate::v2::wild_factions::is_wild_faction_polity(attacker_polity)
+        || crate::v2::wild_factions::is_wild_faction_polity(&defender_polity)
+    {
+        return Err(CoreError::InvalidAction(
+            "目标为非制式深空野生阵营异构船体，无法接入帝国制式舱内夺舰接管流程，请以舰队火力歼灭或强攻其深空据点".into(),
+        ));
+    }
     if defender_polity == attacker_polity {
         return Err(CoreError::InvalidAction("不可对本国舰艇发起跳帮突击".into()));
     }
@@ -1442,7 +1449,7 @@ fn plan_tactical_ai_boarding_launches(world: &WorldV2) -> Vec<(PolityId, FleetId
     for (pid, pol) in &world.polities {
         if pol.defeated
             || !matches!(pol.controller, ControllerKind::Ai { .. })
-            || pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+            || crate::v2::wild_factions::is_non_civilized_polity(pid)
         {
             continue;
         }
@@ -1450,7 +1457,7 @@ fn plan_tactical_ai_boarding_launches(world: &WorldV2) -> Vec<(PolityId, FleetId
             .diplomacy
             .iter()
             .filter_map(|(oid, d)| {
-                (oid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                (!crate::v2::wild_factions::is_non_civilized_polity(oid)
                     && matches!(d, crate::v2::types::DiplomaticState::War { .. }))
                 .then_some(oid.as_str())
             })
@@ -1679,16 +1686,48 @@ fn advance_single_boarding_campaign_day(
         }
     }
 
-    // Effective corridor combat power:
-    // - Dedicated Marines = 100 pts/person; armed NavalCrew = 35 pts/person.
-    // - `AssaultShuttleHangar` accelerates perimeter wave insertion (`entry_breach_cells`),
-    //   while interior deck-to-deck firefights depend on true Marine strength & architectural cover!
-    let raw_att_power: i128 = (att_marines as i128) * 100;
+    // Effective corridor combat power (powered by unified multi-branch ground_warfare finite-frontage kernel,
+    // dividing fleet boarding units strictly across contested cells to eliminate multi-cell duplication!):
+    let attacker_fleet_ships: Vec<ShipId> = world
+        .polities
+        .get(&camp.attacker_polity)
+        .and_then(|p| p.fleets.get(&camp.attacker_fleet_id))
+        .map(|f| f.ship_ids.clone())
+        .unwrap_or_default();
+    let any_depress = !camp.depressurized_cells.is_empty();
+    let contested_cnt = camp.contested_cells.len().max(1);
+    let avg_cell_frontage: i64 = {
+        let sum_f: i64 = camp
+            .contested_cells
+            .iter()
+            .map(|&cid| match topo.cells.get(cid as usize).and_then(|c| c.shell) {
+                Some(HullShellKind::OpenMegaBay) => 24,
+                Some(HullShellKind::ArmoredCitadelVault) => 3,
+                _ => 6,
+            })
+            .sum();
+        (sum_f / (contested_cnt as i64)).max(3)
+    };
+    let (unit_att_mult_bp, unit_def_mult_bp) =
+        crate::v2::ground_warfare::evaluate_boarding_unit_multipliers(
+            world,
+            &camp.attacker_polity,
+            &attacker_fleet_ships,
+            &camp.defender_polity,
+            &camp.target_ship_id,
+            any_depress,
+            contested_cnt,
+            avg_cell_frontage,
+        );
+    let raw_att_power: i128 = round_div_i128((att_marines as i128) * 100 * unit_att_mult_bp, 10_000);
     let barracks_garrison_bonus_bp: i128 =
         10_000 + ((active_def_barracks.len() as i128) * 1_800).min(7_200);
-    let raw_def_base_power: i128 =
+    let raw_def_base_power: i128 = round_div_i128(
         (((def_marines as i128) * 100 + (def_crew as i128) * 35) * barracks_garrison_bonus_bp)
-            / 10_000;
+            / 10_000
+            * unit_def_mult_bp,
+        10_000,
+    );
 
     // BFS shortest-path distances to unseized Bridge & Reactor cells
     let dist_to_obj = bfs_distance_to_unseized_objectives(&topo, &camp.seized_cells);
@@ -3188,7 +3227,7 @@ pub fn project_boarding_target_options(
                 continue;
             };
             if def_pid == viewer_polity_id
-                || def_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                || crate::v2::wild_factions::is_non_civilized_polity(&def_pid)
                 || !polities_at_war(world, viewer_polity_id, &def_pid)
             {
                 continue;

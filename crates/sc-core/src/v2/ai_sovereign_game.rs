@@ -427,7 +427,7 @@ pub fn observable_polity_warship_power(world: &WorldV2, polity_id: &str) -> i64 
         if !belongs && ship.owner != royal_owner {
             continue;
         }
-        let crew_factor_bp: i128 = if polity_id == VOID_SWARM_POLITY_ID {
+        let crew_factor_bp: i128 = if crate::v2::wild_factions::is_non_civilized_polity(polity_id) {
             10_000
         } else if ship.crew_assigned < ship.specs.crew_min {
             2_000
@@ -564,7 +564,10 @@ pub fn evaluate_geopolitical_system_with_routes(
     let mut total_civilized_power: i64 = 0;
 
     for (pid, pol) in &world.polities {
-        if pol.defeated || is_crisis_polity(world, pid) {
+        if pol.defeated
+            || is_crisis_polity(world, pid)
+            || crate::v2::wild_factions::is_wild_faction_polity(pid)
+        {
             continue;
         }
         if world
@@ -1575,7 +1578,10 @@ pub fn plan_geopolitical_diplomacy_and_charter(
     war_strength_ratio_bp: u32,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
-    if polity.defeated || is_crisis_polity(world, &polity.id) {
+    if polity.defeated
+        || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
+    {
         return cmds;
     }
     let seat = Seat::Lord {
@@ -1664,6 +1670,7 @@ pub fn plan_geopolitical_diplomacy_and_charter(
             if *other_id == polity.id
                 || other_pol.defeated
                 || is_crisis_polity(world, other_id)
+                || crate::v2::wild_factions::is_wild_faction_polity(other_id)
                 || is_internal_civil_war_pair(world, &polity.id, other_id)
             {
                 continue;
@@ -1723,6 +1730,7 @@ pub fn plan_geopolitical_diplomacy_and_charter(
                         || *other_id == *hid
                         || other_pol.defeated
                         || is_crisis_polity(world, other_id)
+                        || crate::v2::wild_factions::is_wild_faction_polity(other_id)
                         || is_internal_civil_war_pair(world, &polity.id, other_id)
                     {
                         continue;
@@ -1826,12 +1834,18 @@ pub fn plan_geopolitical_diplomacy_and_charter(
 
     // Equilibrium 1 (or Hegemon's own perspective): Multipolar Predatory Expansion & War Bargaining!
     let at_war_human = polity.diplomacy.iter().any(|(oid, d)| {
-        matches!(d, DiplomaticState::War { .. }) && !is_crisis_polity(world, oid)
+        matches!(d, DiplomaticState::War { .. })
+            && !is_crisis_polity(world, oid)
+            && !crate::v2::wild_factions::is_wild_faction_polity(oid)
     });
 
     // First handle ongoing wars (`SetWarGoal` counter-offensive upgrade & `offer_peace` exit conditions).
     for (other_id, other_pol) in &world.polities {
-        if *other_id == polity.id || other_pol.defeated || is_crisis_polity(world, other_id) {
+        if *other_id == polity.id
+            || other_pol.defeated
+            || is_crisis_polity(world, other_id)
+            || crate::v2::wild_factions::is_wild_faction_polity(other_id)
+        {
             continue;
         }
         if let Some(DiplomaticState::War { war_score_bp }) = polity.diplomacy.get(other_id).copied()
@@ -1865,7 +1879,11 @@ pub fn plan_geopolitical_diplomacy_and_charter(
         });
         let mut best_war_target: Option<(i64, String)> = None;
         for (other_id, other_pol) in &world.polities {
-            if *other_id == polity.id || other_pol.defeated || is_crisis_polity(world, other_id) {
+            if *other_id == polity.id
+                || other_pol.defeated
+                || is_crisis_polity(world, other_id)
+                || crate::v2::wild_factions::is_wild_faction_polity(other_id)
+            {
                 continue;
             }
             let dip = polity
@@ -2081,6 +2099,7 @@ pub fn plan_crisis_expeditionary_fleet_routing(
     let mut cmds = Vec::new();
     if polity.defeated
         || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
         || classify_polity_equilibrium(eval, &polity.id)
             != GeopoliticalEquilibrium::PanGalacticAntiSwarmFront
     {
@@ -2109,7 +2128,11 @@ pub fn plan_crisis_expeditionary_fleet_routing(
         let is_allied_human = sys
             .owner_polity
             .as_deref()
-            .is_some_and(|op| op != polity.id && !is_crisis_polity(world, op));
+            .is_some_and(|op| {
+                op != polity.id
+                    && !is_crisis_polity(world, op)
+                    && !crate::v2::wild_factions::is_wild_faction_polity(op)
+            });
         let is_populated_human = is_allied_human
             && (world
                 .polities
@@ -2145,6 +2168,7 @@ pub fn plan_crisis_expeditionary_fleet_routing(
                 && s.owner_polity.as_deref().is_some_and(|op| {
                     op == polity.id
                         || (!is_crisis_polity(world, op)
+                            && !crate::v2::wild_factions::is_wild_faction_polity(op)
                             && matches!(
                                 polity.diplomacy.get(op),
                                 Some(DiplomaticState::TradePact)
@@ -2572,7 +2596,10 @@ pub fn plan_stackelberg_internal_governance(
     spendable: &mut Milli,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
-    if polity.defeated || is_crisis_polity(world, &polity.id) {
+    if polity.defeated
+        || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
+    {
         return cmds;
     }
     let seat = Seat::Lord {
@@ -3026,6 +3053,7 @@ pub fn plan_parliament_prime_minister_whip(
     let mut cmds = Vec::new();
     if polity.defeated
         || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
         || polity_regime(world, &polity.id) != RegimeKind::ParliamentaryRepublic
     {
         return cmds;
@@ -3364,7 +3392,10 @@ pub fn plan_stationary_bandit_extraction_commands(
     tariff_protect_ratio_bp: u32,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
-    if polity.defeated || is_crisis_polity(world, &polity.id) {
+    if polity.defeated
+        || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
+    {
         return cmds;
     }
     let seat = Seat::Lord {
@@ -3733,7 +3764,10 @@ pub fn plan_admiralty_counter_threat_pitches_daily(
     eval: &GeopoliticalSystemEvaluation,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut base_cmds = ship_pitch::plan_admiralty_daily_commands(world, polity);
-    if polity.defeated || is_crisis_polity(world, &polity.id) {
+    if polity.defeated
+        || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
+    {
         return Vec::new();
     }
 
@@ -3954,7 +3988,10 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
     allow_boarding_launch: bool,
 ) -> Vec<(Seat, SeatCommand)> {
     let mut cmds = Vec::new();
-    if polity.defeated || is_crisis_polity(world, &polity.id) {
+    if polity.defeated
+        || is_crisis_polity(world, &polity.id)
+        || crate::v2::wild_factions::is_wild_faction_polity(&polity.id)
+    {
         return cmds;
     }
     let seat = Seat::Lord {
@@ -4052,7 +4089,9 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
             enemy_evasion_sum += i128::from(ship.specs.evasion_bp);
             enemy_cnt += 1;
 
-            if ship_is_high_value_boarding_prize(world, ship) {
+            if !crate::v2::wild_factions::is_wild_faction_polity(ep)
+                && ship_is_high_value_boarding_prize(world, ship)
+            {
                 enemy_has_capital_prize = true;
                 if allow_boarding_launch
                     && can_board

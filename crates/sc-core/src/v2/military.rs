@@ -952,7 +952,7 @@ pub fn move_fleet(
             s.occupied_by.is_none()
                 && s.owner_polity.as_deref().is_some_and(|op| {
                     op == polity_id
-                        || (op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                        || (!crate::v2::wild_factions::is_non_civilized_polity(op)
                             && world
                                 .polities
                                 .get(polity_id)
@@ -2891,9 +2891,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // 3. Daily Logistics Consumption (Energy, Food, Reliability Wear Alloys)
     // -------------------------------------------------------------------------
     for pid in &polity_ids {
-        // --- [p5a-swarm-multicorp] Bio-swarm organisms sustain organically without Credit market draws ---
-        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
-            let swarm_sids: Vec<String> = world
+        // --- [p5a-swarm-multicorp] & [wild-deep-space-factions] Non-human zero-credit logistics ---
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            let wild_sids: Vec<String> = world
                 .polities
                 .get(pid)
                 .map(|p| {
@@ -2903,7 +2903,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            for sid in swarm_sids {
+            for sid in wild_sids {
                 if let Some(ship) = world.assets.ships.get_mut(&sid) {
                     ship.fuel_ratio_bp = 10_000;
                     ship.supply_ratio_bp = 10_000;
@@ -2951,7 +2951,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     s.occupied_by.is_none()
                         && s.owner_polity.as_deref().is_some_and(|op| {
                             op != pid
-                                && op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                                && !crate::v2::wild_factions::is_non_civilized_polity(op)
                                 && matches!(
                                     world.polities.get(pid).and_then(|p| p.diplomacy.get(op)),
                                     Some(DiplomaticState::TradePact)
@@ -3607,7 +3607,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         att_crew_loss_round += crew_killed as i64;
                         if let OwnerId::Polity(ref spid) = ship.owner {
-                            if spid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                            if !crate::v2::wild_factions::is_non_civilized_polity(spid) {
                                 *untracked_crew_loss_by_polity
                                     .entry(spid.clone())
                                     .or_insert(0) += crew_killed as i64;
@@ -3678,7 +3678,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         ship.crew_assigned = ship.crew_assigned.saturating_sub(crew_killed);
                         def_crew_loss_round += crew_killed as i64;
                         if let OwnerId::Polity(ref spid) = ship.owner {
-                            if spid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                            if !crate::v2::wild_factions::is_non_civilized_polity(spid) {
                                 *untracked_crew_loss_by_polity
                                     .entry(spid.clone())
                                     .or_insert(0) += crew_killed as i64;
@@ -3827,7 +3827,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         // Attempt hop-by-hop retreat along friendly hyperlanes for surviving ships < 35% HP with fuel > 0!
         for fac in res.att_factions.iter().chain(res.def_factions.iter()) {
             if fac.rebel_house.is_some()
-                || fac.polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                || crate::v2::wild_factions::is_non_civilized_polity(&fac.polity_id)
             {
                 continue;
             }

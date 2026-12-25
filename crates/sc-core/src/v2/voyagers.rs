@@ -4879,7 +4879,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
             .values()
             .filter(|pol| {
                 !pol.defeated
-                    && pol.id != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                    && !crate::v2::wild_factions::is_non_civilized_polity(&pol.id)
                     && matches!(pol.controller, ControllerKind::Ai { .. })
             })
             .map(|pol| pol.id.clone())

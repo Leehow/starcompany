@@ -519,7 +519,7 @@ pub fn init_regional_shipyards_genesis(world: &mut WorldV2) {
     let polity_ids: Vec<PolityId> = world
         .polities
         .keys()
-        .filter(|pid| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid.as_str()))
         .cloned()
         .collect();
     let baseline_corp_bps: BTreeSet<String> = world
@@ -3784,7 +3784,7 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
     let polity_ids: Vec<PolityId> = world
         .polities
         .keys()
-        .filter(|pid| pid.as_str() != crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid.as_str()))
         .cloned()
         .collect();
     for pid in &polity_ids {

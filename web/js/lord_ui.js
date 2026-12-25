@@ -78,6 +78,12 @@ import {
   renderLordVoidSwarmCrisisHtml,
   renderVoidSwarmMapAlertHtml,
 } from './void_swarm_ui.js';
+// --- [ground-boarding-wild-factions] ---
+import {
+  handleGroundWildUiClick,
+  renderLordGroundWarfareHtml,
+  renderWildFactionsHtml,
+} from './ground_wild_ui.js';
 import {
   getImperialMetricSpec,
   getResourceSpec,
@@ -2840,6 +2846,9 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
           `;
         })()}
 
+        <!-- Multi-Branch Ground Warfare & Boarding Corps -->
+        ${renderLordGroundWarfareHtml(ctx.raw, ctx.royalFleets, [...ctx.shipsMap.values()], openFoldKeys)}
+
         <!-- Collapsible Drawers: Population Conservation Ledger & Battle Chronicle -->
         <details class="v2-fold" data-fold-key="warroom_pop" ${openFoldKeys.has('warroom_pop') ? 'open' : ''}>
           <summary>
@@ -3161,6 +3170,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
         <!-- Center Visual Rival Empire Banner Gallery -->
         <div class="v2-choice-deck">
           ${/* --- [p5a-swarm-multicorp] --- */ renderLordVoidSwarmCrisisHtml(ctx.raw, ctx.myFleets)}
+          ${/* --- [ground-boarding-wild-factions] --- */ renderWildFactionsHtml(ctx.raw, 'lord')}
           <div class="v2-choice-section-title"><span>👑 星区列强纹章议席 (${others.length} 国)</span></div>
           ${others.length === 0 ? '<div class="v2-empty">当前星区暂无其他列强势力。</div>' : `
             <div class="v2-council-grid">
@@ -3494,6 +3504,7 @@ export function createLordUi(rootEl, { sendCmd, getView, onOpenOtherRole, onOpen
       });
       return;
     }
+    if (handleGroundWildUiClick(btn, stageEl, sendCmd)) return;
     if (btn.dataset.surveyTier) {
       const sysId = btn.dataset.sys;
       const d = surveyDrafts.get(sysId) || { budget_tier: 'standard', extra_funding: 0 };
