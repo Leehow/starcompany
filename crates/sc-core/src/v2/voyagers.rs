@@ -1933,9 +1933,15 @@ pub fn complete_voyager_or_nomad_ship_delivery(
             }
             // 3. Retire old Capital hull cleanly into Crown reserve dock (`OwnerId::Polity(host_polity)`) so zero ships/accounts leak!
             if world.assets.ships.contains_key(&old_flagship_id) {
+                let pol_owner = OwnerId::Polity(host_polity.clone());
                 let _ = world
                     .assets
-                    .transfer_ship_owner(&old_flagship_id, OwnerId::Polity(host_polity.clone()));
+                    .transfer_ship_owner(&old_flagship_id, pol_owner.clone());
+                crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                    world,
+                    &old_flagship_id,
+                    &pol_owner,
+                );
                 if let Some(old_sh) = world.assets.ships.get_mut(&old_flagship_id) {
                     old_sh.location = LocationId::System(cap_sys);
                     old_sh.fleet_id = None;
@@ -3100,9 +3106,15 @@ pub fn dissolve_distressed_voyager_house(
             (bid, label)
         } else {
             // Sovereign escheat in lieu of distress with zero ship deletion!
+            let pol_owner = OwnerId::Polity(polity_id.clone());
             world
                 .assets
-                .transfer_ship_owner(&flagship_id, OwnerId::Polity(polity_id.clone()))?;
+                .transfer_ship_owner(&flagship_id, pol_owner.clone())?;
+            crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                world,
+                &flagship_id,
+                &pol_owner,
+            );
             if let Some(pol) = world.polities.get_mut(&polity_id) {
                 if let Some(sh) = world.assets.ships.get_mut(&flagship_id) {
                     sh.location = LocationId::System(pol.capital_system_id.clone());

@@ -3454,6 +3454,7 @@ fn convert_redline_hull_to_merchant(
         Milli::ZERO
     };
 
+    crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
     if let Some(sh) = world.assets.ships.get_mut(ship_id) {
         let cmd_sz = sh.specs.hull_class.command_size().max(1) as i64;
         sh.name = format!("{}·改重型远洋商船", proposal.blueprint_name);

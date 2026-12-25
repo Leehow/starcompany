@@ -1,0 +1,453 @@
+//! Phase 5 Two-Century (200-Year / 72,000-Day) 7-Civilization × 7-MegaCorp Game-Theoretic AI
+//! & Void Bio-Swarm Invasion (`深空噬星虫潮`) Full-Autonomy Stress Benchmark.
+//!
+//! Usage:
+//!   CARGO_TARGET_DIR=/Users/haoli/leehow/code2/star/target \
+//!     cargo run --release -p sc-core --example two_century_7civ_swarm_bench -- 200
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use sc_core::v2::ai::V2AiWeights;
+use sc_core::v2::ai_corp_game::{
+    classify_layout_doctrine, evaluate_corp_prm_plus_from_world, AiShipDoctrine,
+};
+use sc_core::v2::ai_sovereign_game::{
+    evaluate_geopolitical_system, is_crisis_polity,
+};
+use sc_core::v2::engine::{new_world_v2, step_day_v2};
+use sc_core::v2::rebellion_regime::RegimeKind;
+use sc_core::v2::ship_cohorts::verify_all_ship_cohorts_conserved;
+use sc_core::v2::types::{
+    ColonizationStage, DiplomaticState, GalaxySpec, OwnerId, PlanetGovernance,
+    ProductionLineMode, TariffPolicy, V2RulesConfig, WorldV2, DAYS_PER_MONTH_V2,
+};
+use sc_core::v2::void_swarm::{
+    configure_void_swarm_crisis, current_civilized_galaxy_fleet_power,
+    current_void_swarm_fleet_power, VoidSwarmStage, VOID_SWARM_POLITY_ID,
+};
+
+fn fmt_us_as_ms(us: u64) -> String {
+    format!("{}.{:03}", us / 1_000, us % 1_000)
+}
+
+fn percentile_us(sorted_us: &[u64], num: usize, den: usize) -> u64 {
+    if sorted_us.is_empty() {
+        return 0;
+    }
+    sorted_us[((sorted_us.len() - 1) * num) / den]
+}
+
+fn count_human_wars_and_pacts(world: &WorldV2) -> (u32, u32) {
+    let mut wars = 0u32;
+    let mut pacts = 0u32;
+    let ids: Vec<String> = world
+        .polities
+        .keys()
+        .filter(|pid| !is_crisis_polity(world, pid) && !world.polities[*pid].defeated)
+        .cloned()
+        .collect();
+    for i in 0..ids.len() {
+        for j in (i + 1)..ids.len() {
+            if let Some(d) = world.polities[&ids[i]].diplomacy.get(&ids[j]) {
+                match d {
+                    DiplomaticState::War { .. } => wars += 1,
+                    DiplomaticState::TradePact => pacts += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (wars, pacts)
+}
+
+fn main() {
+    let years: u32 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(100)
+        .clamp(10, 400);
+    let default_swarm_year = if years <= 120 { 45 } else { 75 };
+    let swarm_year: u32 = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(default_swarm_year);
+
+    let spec = GalaxySpec {
+        map_seed: "phase5_7civ_200y_grand_game_v1".to_string(),
+        system_count: 100,
+        empire_count: 7,
+        use_static_test_map: false,
+    };
+
+    let t_boot = Instant::now();
+    let mut world = new_world_v2(
+        "bench_200y_7civ".to_string(),
+        &spec,
+        "星穹神圣帝国".to_string(),
+        "天工巨构总装集团".to_string(),
+        true,
+        true,
+        V2RulesConfig::default(),
+    )
+    .expect("7-civilization 100-system world boot must succeed");
+
+    configure_void_swarm_crisis(&mut world, true, swarm_year * 12, 10_000);
+    let genesis_external_flow = world.ledger.cumulative_external_flow;
+    let weights = V2AiWeights::default();
+
+    println!(
+        "=== StarCompany Phase 5 · {years}-Year ({} Days) 7-Civ × 7-MegaCorp + Void Bio-Swarm Benchmark ===",
+        u64::from(years) * DAYS_PER_MONTH_V2 * 12
+    );
+    println!(
+        "Booted in {:.1} ms: systems={} polities={} corps={} swarm_trigger_year=Y{}",
+        t_boot.elapsed().as_secs_f64() * 1000.0,
+        world.galaxy.systems.len(),
+        world.polities.len(),
+        world.corps.len(),
+        swarm_year
+    );
+
+    let days_per_year = DAYS_PER_MONTH_V2 * 12;
+    let total_days = u64::from(years) * days_per_year;
+    let mut tick_latencies_us: Vec<u64> = Vec::with_capacity(total_days as usize);
+
+    // Cumulative multi-epoch game-theoretic counters
+    let mut pre_swarm_human_war_months = 0u32;
+    let mut during_swarm_human_war_months = 0u32;
+    let mut during_swarm_trade_pact_pair_months = 0u32;
+    let mut post_swarm_human_war_months = 0u32;
+    let mut anti_hegemon_coalition_months = 0u32;
+    let mut anti_hegemon_containment_war_months = 0u32;
+    let mut swarm_invasion_months = 0u32;
+    let mut doctrine_choice_counts_pre: [u32; 5] = [0; 5];
+    let mut doctrine_choice_counts_swarm: [u32; 5] = [0; 5];
+    let mut doctrine_choice_counts_post: [u32; 5] = [0; 5];
+    let mut dedicated_flow_workshop_months = 0u64;
+    let mut flexible_shop_workshop_months = 0u64;
+    let mut food_encourage_polity_months = 0u64;
+    let mut seen_battle_ids = std::collections::BTreeSet::<String>::new();
+
+    println!(
+        "\nyear | civs | col_sys | hum_wars | pacts | top_civ(share%) | b2_coal | swarm_stage(ships/kill/devour) | reg_yards | parl_rep | lego_bps | flow_ws | p95_ms"
+    );
+    println!("{}", "-".repeat(148));
+
+    let t_sim = Instant::now();
+    for day_idx in 1..=total_days {
+        let t0 = Instant::now();
+        step_day_v2(&mut world, &weights).expect("step_day_v2 must never fail across 200 years");
+        tick_latencies_us.push(t0.elapsed().as_micros() as u64);
+        for br in &world.battle_reports {
+            seen_battle_ids.insert(br.id.clone());
+        }
+
+        // Monthly sampling
+        if day_idx % DAYS_PER_MONTH_V2 == 0 {
+            let geo = evaluate_geopolitical_system(&world);
+            let (hwars, hpacts) = count_human_wars_and_pacts(&world);
+            let sw_stage = world.governance.void_swarm.stage;
+
+            if geo.b2_coalition_ready_to_contain && !geo.b2_balancing_coalition.is_empty() {
+                anti_hegemon_coalition_months += 1;
+                if let Some(ref hid) = geo.hegemon_polity_id {
+                    let at_war_with_heg = geo.b2_balancing_coalition.iter().any(|cid| {
+                        world
+                            .polities
+                            .get(cid)
+                            .and_then(|p| p.diplomacy.get(hid))
+                            .is_some_and(|d| matches!(d, DiplomaticState::War { .. }))
+                    });
+                    if at_war_with_heg {
+                        anti_hegemon_containment_war_months += 1;
+                    }
+                }
+            }
+
+            match sw_stage {
+                VoidSwarmStage::Dormant | VoidSwarmStage::SubspaceTremors => {
+                    pre_swarm_human_war_months += hwars;
+                }
+                VoidSwarmStage::BroodInvasion => {
+                    swarm_invasion_months += 1;
+                    during_swarm_human_war_months += hwars;
+                    during_swarm_trade_pact_pair_months += hpacts;
+                }
+                VoidSwarmStage::Purged => {
+                    post_swarm_human_war_months += hwars;
+                }
+            }
+
+            for (pid, pol) in &world.polities {
+                if pol.defeated || is_crisis_polity(&world, pid) {
+                    continue;
+                }
+                if pol
+                    .fiscal
+                    .tariffs
+                    .get("food")
+                    .is_some_and(|t| t.import_policy == TariffPolicy::Encourage)
+                {
+                    food_encourage_polity_months += 1;
+                }
+            }
+
+            for corp in world.corps.values() {
+                let (_, prm) = evaluate_corp_prm_plus_from_world(&world, corp);
+                let didx = prm.chosen_doctrine.index();
+                match sw_stage {
+                    VoidSwarmStage::Dormant => doctrine_choice_counts_pre[didx] += 1,
+                    VoidSwarmStage::SubspaceTremors | VoidSwarmStage::BroodInvasion => {
+                        doctrine_choice_counts_swarm[didx] += 1
+                    }
+                    VoidSwarmStage::Purged => doctrine_choice_counts_post[didx] += 1,
+                }
+                for ws in corp.workshops.values() {
+                    match ws.line_mode {
+                        ProductionLineMode::DedicatedFlowLine => dedicated_flow_workshop_months += 1,
+                        ProductionLineMode::FlexibleJobShop => flexible_shop_workshop_months += 1,
+                        ProductionLineMode::OemOutsource => {}
+                    }
+                }
+            }
+        }
+
+        // Strict yearly conservation audit + 5-year milestone table row
+        if day_idx % days_per_year == 0 {
+            let yr = (day_idx / days_per_year) as u32;
+            world
+                .ledger
+                .verify_invariants()
+                .unwrap_or_else(|e| panic!("Year {yr} ledger invariant failed: {e}"));
+            let ext_drift = (world.ledger.cumulative_external_flow - genesis_external_flow).raw();
+            assert_eq!(
+                ext_drift, 0,
+                "Year {yr} post-genesis External SFC money drift must be 0 mCr, got {ext_drift}"
+            );
+            verify_all_ship_cohorts_conserved(&world)
+                .unwrap_or_else(|e| panic!("Year {yr} human natural-person conservation failed: {e}"));
+
+            if yr % 5 == 0 || yr == swarm_year || yr == swarm_year + 2 || yr == years {
+                let geo = evaluate_geopolitical_system(&world);
+                let (hwars, hpacts) = count_human_wars_and_pacts(&world);
+                let living_civs = world
+                    .polities
+                    .iter()
+                    .filter(|(pid, p)| !p.defeated && !is_crisis_polity(&world, pid))
+                    .count();
+                let colonized_sys = world
+                    .galaxy
+                    .systems
+                    .values()
+                    .filter(|s| {
+                        s.owner_polity
+                            .as_deref()
+                            .is_some_and(|o| o != VOID_SWARM_POLITY_ID)
+                    })
+                    .count();
+                let top_civ = geo
+                    .power_by_polity
+                    .values()
+                    .max_by_key(|p| p.power_share_bp)
+                    .map(|p| format!("{}({:.1}%)", p.polity_id, p.power_share_bp as f64 / 100.0))
+                    .unwrap_or_else(|| "-".to_string());
+                let sw = &world.governance.void_swarm;
+                let sw_ships = world
+                    .assets
+                    .ships
+                    .values()
+                    .filter(|s| {
+                        s.hp_milli > 0
+                            && s.owner == OwnerId::Polity(VOID_SWARM_POLITY_ID.to_string())
+                    })
+                    .count();
+                let reg_yards = world
+                    .contracts
+                    .regional_shipyards
+                    .yards
+                    .values()
+                    .filter(|y| !y.is_shutdown_by_crown)
+                    .count();
+                let parl_cnt = world
+                    .governance
+                    .regime_book
+                    .polities
+                    .values()
+                    .filter(|r| r.regime == RegimeKind::ParliamentaryRepublic)
+                    .count();
+                let lego_bps: usize = world
+                    .corps
+                    .values()
+                    .map(|c| c.blueprints.values().filter(|b| b.block_layout.is_some()).count())
+                    .sum();
+                let flow_ws: usize = world
+                    .corps
+                    .values()
+                    .map(|c| {
+                        c.workshops
+                            .values()
+                            .filter(|w| w.line_mode == ProductionLineMode::DedicatedFlowLine)
+                            .count()
+                    })
+                    .sum();
+                let slice_start = tick_latencies_us.len().saturating_sub(days_per_year as usize);
+                let mut yr_lat = tick_latencies_us[slice_start..].to_vec();
+                yr_lat.sort_unstable();
+                let p95 = percentile_us(&yr_lat, 95, 100);
+
+                println!(
+                    "Y{yr:03} | {:4} | {:7} | {:8} | {:5} | {:15} | {:2}({:3}m) | {:18}({:3}/{:4}/{:2}) | {:9} | {:8} | {:8} | {:7} | {}ms",
+                    living_civs,
+                    colonized_sys,
+                    hwars,
+                    hpacts,
+                    top_civ,
+                    geo.b2_balancing_coalition.len(),
+                    anti_hegemon_coalition_months,
+                    sw.stage.as_str(),
+                    sw_ships,
+                    sw.brood_ships_destroyed_by_civs,
+                    sw.planets_devoured,
+                    reg_yards,
+                    parl_cnt,
+                    lego_bps,
+                    flow_ws,
+                    fmt_us_as_ms(p95),
+                );
+            }
+        }
+    }
+
+    let wall_secs = t_sim.elapsed().as_secs_f64();
+    let mut all_sorted = tick_latencies_us.clone();
+    all_sorted.sort_unstable();
+    let p50 = percentile_us(&all_sorted, 50, 100);
+    let p95 = percentile_us(&all_sorted, 95, 100);
+    let p99 = percentile_us(&all_sorted, 99, 100);
+
+    // Count actual LEGO blueprints created across all 7 MegaCorps by classified doctrine
+    let mut built_lego_by_doc: [u32; 5] = [0; 5];
+    let mut frontier_pairs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (cid, corp) in &world.corps {
+        for bp in corp.blueprints.values() {
+            if let Some(ref lay) = bp.block_layout {
+                let doc = classify_layout_doctrine(lay);
+                built_lego_by_doc[doc.index()] += 1;
+            }
+        }
+        let act: Vec<String> = world
+            .contracts
+            .patent_ecosystem
+            .corp_rd_plans
+            .get(cid)
+            .map(|pl| pl.active_frontiers.iter().map(|f| format!("{f:?}")).collect())
+            .unwrap_or_default();
+        frontier_pairs.insert(cid.clone(), act);
+    }
+
+    // Governance & economy summary at Year 200
+    let mut fief_planets = 0usize;
+    let mut gov_planets = 0usize;
+    let mut direct_planets = 0usize;
+    for (pl_id, pl) in &world.galaxy.planets {
+        if pl.stage != ColonizationStage::Operational
+            || pl.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID)
+            || pl.owner_polity.is_none()
+        {
+            continue;
+        }
+        match world.governance.planets.get(pl_id).map(|g| &g.governance) {
+            Some(PlanetGovernance::FeudalFief { .. }) => fief_planets += 1,
+            Some(PlanetGovernance::AppointedGov { .. }) => gov_planets += 1,
+            _ => direct_planets += 1,
+        }
+    }
+
+    println!("\n=== 200-YEAR GRAND GAME-THEORY & VOID BIO-SWARM SUMMARY ===");
+    println!(
+        "Runtime: {:.2}s ({} days) | Daily Tick Latency: P50={}ms, P95={}ms, P99={}ms",
+        wall_secs,
+        total_days,
+        fmt_us_as_ms(p50),
+        fmt_us_as_ms(p95),
+        fmt_us_as_ms(p99)
+    );
+    println!(
+        "Conservation: Post-Genesis External Money Drift = 0 mCr | Human OriginCohort Drift = 0 persons"
+    );
+    println!(
+        "Geopolitics: Pre-Swarm War-Months={} | Anti-Hegemon Coalition-Months={} (Containment War-Months={}) | Swarm Invasion Months={} (During-Swarm Human War-Months={}, TradePact Pair-Months={}) | Post-Swarm War-Months={}",
+        pre_swarm_human_war_months,
+        anti_hegemon_coalition_months,
+        anti_hegemon_containment_war_months,
+        swarm_invasion_months,
+        during_swarm_human_war_months,
+        during_swarm_trade_pact_pair_months,
+        post_swarm_human_war_months
+    );
+    let sw = &world.governance.void_swarm;
+    println!(
+        "Void Bio-Swarm: FinalStage={:?} | WavesSpawned={} | BroodShipsKilledByCivs={} | PlanetsDevoured={} | PeakSwarmPower={} vs FinalCivPower={} (FinalSwarmPower={})",
+        sw.stage,
+        sw.brood_waves_spawned,
+        sw.brood_ships_destroyed_by_civs,
+        sw.planets_devoured,
+        sw.peak_swarm_power,
+        current_civilized_galaxy_fleet_power(&world),
+        current_void_swarm_fleet_power(&world),
+    );
+    println!(
+        "Governance & Stationary-Bandit: TotalPolitiesEver={} | OperationalPlanets(Direct={} / Gov={} / Fief={}) | FoodEncourageTariff-PolityMonths={} | RegionalYards={} (SharedTechEntries={}) | Voyagers={} | TotalBattles={}",
+        world.polities.len(),
+        direct_planets,
+        gov_planets,
+        fief_planets,
+        food_encourage_polity_months,
+        world.contracts.regional_shipyards.yards.len(),
+        world
+            .contracts
+            .regional_shipyards
+            .tech_sharing_by_polity
+            .values()
+            .map(|b| b.entries.len())
+            .sum::<usize>(),
+        world.governance.voyager_book.charters.len(),
+        seen_battle_ids.len(),
+    );
+    println!(
+        "Workshop Scheduling: DedicatedFlowLine Workshop-Months={} vs FlexibleJobShop Workshop-Months={}",
+        dedicated_flow_workshop_months, flexible_shop_workshop_months
+    );
+    println!("PRM+ Non-Transitive Ship Doctrine Choices (Pre-Swarm / Swarm-Crisis / Post-Swarm) & Saved LEGO Blueprints:");
+    for d in AiShipDoctrine::ALL {
+        let i = d.index();
+        println!(
+            "  - {:26} ({}): Pre={:4} | Swarm={:4} | Post={:4} | SavedBlueprints={}",
+            format!("{d:?}"),
+            d.label_zh(),
+            doctrine_choice_counts_pre[i],
+            doctrine_choice_counts_swarm[i],
+            doctrine_choice_counts_post[i],
+            built_lego_by_doc[i],
+        );
+    }
+    let vendor_stakes: Vec<String> = world
+        .contracts
+        .patent_ecosystem
+        .vendors
+        .values()
+        .map(|v| format!("{}:{}bp", v.id, v.corp_equity_bp))
+        .collect();
+    let rd_summary: Vec<String> = frontier_pairs
+        .iter()
+        .map(|(cid, fs)| format!("{cid}=>[{}]", fs.join(",")))
+        .collect();
+    println!(
+        "Patent & Vendor Ecosystem: PatentListings={} | Licenses={} | VendorEquity=[{}]",
+        world.contracts.patent_ecosystem.listings.len(),
+        world.contracts.patent_ecosystem.corp_vendor_licenses.len(),
+        vendor_stakes.join(", ")
+    );
+    println!("7-MegaCorp R&D Specialization: {}", rd_summary.join(" | "));
+}

@@ -655,6 +655,26 @@ pub fn assign_ship_crew(
     // --- [phase0-clock-ledger] ---
     crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(world);
 
+    // Ensure any legacy or unbacked non-cohort crew_assigned on a Polity ship is reconciled first
+    // so `embark_persons_to_ship` can never produce `NavalCrew != crew_assigned`.
+    let needs_cohort_reconcile = world
+        .assets
+        .ships
+        .get(ship_id)
+        .is_some_and(|s| {
+            s.owner == OwnerId::Polity(polity_id.to_string())
+                && s.crew_assigned > 0
+                && !world.assets.ship_cohorts.contains_key(ship_id)
+        });
+    if needs_cohort_reconcile {
+        crate::v2::ship_cohorts::reconcile_or_migrate_ship_cohorts(world);
+        if !world.assets.ship_cohorts.contains_key(ship_id) {
+            if let Some(s) = world.assets.ships.get_mut(ship_id) {
+                s.crew_assigned = 0;
+            }
+        }
+    }
+
     let (ship_name, current_crew, crew_nominal, ship_sys) = {
         let ship = world
             .assets

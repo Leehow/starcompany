@@ -91,17 +91,18 @@ use crate::v2::voyagers::{
 
 /// Canonical ID of the alien biological crisis faction (`深空噬星虫潮`).
 pub const VOID_SWARM_POLITY_ID: &str = "void_swarm";
-/// Base power-share threshold (`2_800 bp` = `28.0%`) at which a polity triggers Anti-Hegemon balancing
+/// Base power-share threshold (`2_350 bp` = `23.5%`) at which a polity triggers Anti-Hegemon balancing
 /// in multipolar (`>= 5`-polity) galaxies.
-pub const HEGEMON_POWER_SHARE_THRESHOLD_BP: i64 = 2_800;
+pub const HEGEMON_POWER_SHARE_THRESHOLD_BP: i64 = 2_350;
 /// `socialsim B2` coalition power sufficiency threshold (`8_500 bp` = `85.0%` of Hegemon power).
 pub const B2_COALITION_CONTAINMENT_RATIO_BP: i64 = 8_500;
 /// Maximum Swarm threat (`1_500 bp`) under which normal Multipolar Predatory Expansion operates.
 pub const SWARM_MULTIPOLAR_CEILING_BP: i64 = 1_500;
 /// Existential Swarm threat threshold (`2_200 bp`) activating Pan-Galactic Anti-Swarm Defense Front.
 pub const SWARM_UNITY_FRONT_THRESHOLD_BP: i64 = 2_200;
-/// Minimum domestic war support (`4_200 bp`) required to initiate an opportunistic predatory war.
-pub const MULTIPOLAR_WAR_SUPPORT_FLOOR_BP: i64 = 4_200;
+/// Minimum peacetime baseline public support (`1_650 bp`, where peacetime baseline is `stability_bp / 4`
+/// `~ 1_875..2_500 bp`) required to initiate an opportunistic predatory war.
+pub const MULTIPOLAR_WAR_SUPPORT_FLOOR_BP: i64 = 1_650;
 
 // ============================= 0. Deterministic All-Pairs Hyperlane BFS =============================
 
@@ -1036,12 +1037,27 @@ pub fn compute_war_bargaining_surplus_bp(
     let hops = min_border_hops(world, routes, attacker_id, target_id).unwrap_or(12);
     let dist_drag = (hops.saturating_sub(1) as i64) * 260;
     let containment_bonus = if is_containing_hegemon { 3_800 } else { 0 };
-    let v_border_bp = (3_200 + (border_planets * 750 + border_chokepoints * 450).min(3_200)
+    // Once open neutral frontier adjacent to `attacker_id` closes (`!has_open_frontier`),
+    // expansion becomes zero-sum across sovereign borders (`+1_650 bp` prize urgency).
+    let has_open_frontier = world.galaxy.systems.values().any(|s| {
+        s.owner_polity.is_none()
+            && s.neighbors.iter().any(|nb| {
+                world
+                    .galaxy
+                    .systems
+                    .get(nb)
+                    .is_some_and(|ns| ns.owner_polity.as_deref() == Some(attacker_id))
+            })
+    });
+    let closed_frontier_drive_bp = if has_open_frontier { 0 } else { 1_650 };
+    let v_border_bp = (3_200
+        + (border_planets * 750 + border_chokepoints * 450).min(3_200)
         + containment_bonus
+        + closed_frontier_drive_bp
         - dist_drag)
         .max(800);
 
-    // Domestic war-fatigue & fiscal cost C_fatigue(i):
+    // Domestic war-fatigue & fiscal cost C_fatigue(i) above peacetime Stationary-Bandit baseline (~2,800 bp):
     let rep = policy::report(world, attacker_id);
     let max_fat = rep
         .state
@@ -1051,15 +1067,17 @@ pub fn compute_war_bargaining_surplus_bp(
         .max()
         .unwrap_or(0);
     let treasury = world.ledger.balance(&AccountId::Polity(attacker_id.to_string()));
-    let low_cash_pen = if treasury < Milli::from_int(900) {
+    let low_cash_pen = if treasury < Milli::from_int(700) {
         950
     } else {
         0
     };
-    let c_fatigue_bp = 1_350 + (max_fat * 45) / 100 + low_cash_pen;
+    let excess_fat = (max_fat - 2_800).max(0);
+    let c_fatigue_bp = 1_100 + (excess_fat * 55) / 100 + low_cash_pen;
 
-    // Opportunistic 3rd-party exposed flank risk R_flank(i, j):
-    let mut r_flank_bp: i64 = 0;
+    // Opportunistic 3rd-party exposed flank risk R_flank(i, j): dominated by the strongest
+    // non-pact neighbor plus 12% of secondary flank (preventing 7-civ ring over-summation).
+    let mut flank_threats: Vec<i64> = Vec::new();
     for other_id in eval.power_by_polity.keys() {
         if other_id == attacker_id || other_id == target_id {
             continue;
@@ -1087,9 +1105,12 @@ pub fn compute_war_bargaining_surplus_bp(
         }
         if min_border_hops(world, routes, attacker_id, other_id).is_some_and(|h| h <= 3) {
             let t_m = compute_walt_threat_bp(world, eval, routes, attacker_id, other_id);
-            r_flank_bp += (t_m * 40) / 100;
+            flank_threats.push(t_m);
         }
     }
+    flank_threats.sort_unstable_by(|a, b| b.cmp(a));
+    let r_flank_bp: i64 = flank_threats.first().copied().unwrap_or(0) * 30 / 100
+        + flank_threats.get(1).copied().unwrap_or(0) * 12 / 100;
 
     // Hegemon Relative-Gain Penalty (-lambda_BoP * PowerShare_H) for non-hegemons fighting each other!
     let hegemon_penalty_bp = match &eval.hegemon_polity_id {
@@ -1722,7 +1743,17 @@ pub fn plan_geopolitical_diplomacy_and_charter(
     }
 
     // Next evaluate Powell war bargaining U_war(i -> j) across reachable peacetime targets (past Year-1 grace).
-    if !at_war_human && now_month >= 12 {
+    if !at_war_human && now_month >= 12 && max_fatigue < 4_600 {
+        let has_open_frontier = world.galaxy.systems.values().any(|s| {
+            s.owner_polity.is_none()
+                && s.neighbors.iter().any(|nb| {
+                    world
+                        .galaxy
+                        .systems
+                        .get(nb)
+                        .is_some_and(|ns| ns.owner_polity.as_deref() == Some(polity.id.as_str()))
+                })
+        });
         let mut best_war_target: Option<(i64, String)> = None;
         for (other_id, other_pol) in &world.polities {
             if *other_id == polity.id || other_pol.defeated || is_crisis_polity(world, other_id) {
@@ -1747,28 +1778,41 @@ pub fn plan_geopolitical_diplomacy_and_charter(
 
             let u_war_bp =
                 compute_war_bargaining_surplus_bp(world, eval, routes, &polity.id, other_id);
-            let target_power = observable_polity_warship_power(world, other_id).max(100_000);
+            let target_power = observable_polity_warship_power(world, other_id).max(80_000);
             let target_has_revolt = world
                 .governance
                 .houses
                 .values()
-                .any(|h| h.polity_id == *other_id && h.stance == HouseStance::Revolting);
+                .any(|h| h.polity_id == *other_id && h.stance == HouseStance::Revolting)
+                || world
+                    .governance
+                    .regime_book
+                    .active_civil_wars
+                    .values()
+                    .any(|cw| cw.parent_polity_id == *other_id);
             let target_distracted = other_pol
                 .diplomacy
                 .values()
                 .any(|d| matches!(d, DiplomaticState::War { .. }));
             let mut strength_thresh_bp = ((war_strength_ratio_bp as i128) * 10_000)
                 / (aggr_bp.max(1_000) as i128);
-            if target_has_revolt || target_distracted {
-                strength_thresh_bp = (strength_thresh_bp * 8_000) / 10_000;
+            if !has_open_frontier {
+                strength_thresh_bp = (strength_thresh_bp * 8_800) / 10_000;
             }
-            let fleet_ready = own_power >= 400_000
+            if target_has_revolt || target_distracted {
+                strength_thresh_bp = (strength_thresh_bp * 7_800) / 10_000;
+            }
+            let fleet_ready = own_power >= 200_000
                 && (own_power as i128) * 10_000 >= (target_power as i128) * strength_thresh_bp;
+            // Allow breaking a stale non-crisis peacetime `TradePact` (e.g. post-Swarm re-fracturing!)
+            // when predatory/revanchist bargaining surplus is strongly positive (`u_war_bp >= 750`).
+            let pact_allows_war =
+                !matches!(dip, DiplomaticState::TradePact) || (!has_open_frontier && u_war_bp >= 750);
 
             if u_war_bp > 0
                 && war_support_bp >= MULTIPOLAR_WAR_SUPPORT_FLOOR_BP
                 && fleet_ready
-                && !matches!(dip, DiplomaticState::TradePact)
+                && pact_allows_war
             {
                 let replace = best_war_target
                     .as_ref()
@@ -1777,7 +1821,7 @@ pub fn plan_geopolitical_diplomacy_and_charter(
                     best_war_target = Some((u_war_bp, other_id.clone()));
                 }
             } else if matches!(dip, DiplomaticState::Peace)
-                && (target_power as i128) * 10_000 > (own_power.max(1) as i128) * 14_000
+                && (target_power as i128) * 10_000 > (own_power.max(1) as i128) * 14_500
                 && now_month % 6 == 0
                 && polity_has_diplomatic_contact(world, &polity.id, other_id)
             {
@@ -2964,12 +3008,21 @@ pub fn compute_stationary_bandit_fiscal_plan(
     let mut total_sec_need = Milli::ZERO;
     let mut total_pop: i64 = 0;
     let mut total_consumption_spend: i64 = 0;
+    let mut delegated_provinces: usize = 0;
 
     for pl in world.galaxy.planets.values() {
         if pl.owner_polity.as_deref() != Some(polity.id.as_str())
             || pl.stage != ColonizationStage::Operational
         {
             continue;
+        }
+        if world.governance.planets.get(&pl.id).is_some_and(|r| {
+            matches!(
+                r.governance,
+                PlanetGovernance::FeudalFief { .. } | PlanetGovernance::AppointedGov { .. }
+            )
+        }) {
+            delegated_provinces += 1;
         }
         total_pop += pl.population.max(0);
         total_consumption_spend += pl.dev.economy.city_consumption_spend.raw().max(0);
@@ -3134,11 +3187,25 @@ pub fn compute_stationary_bandit_fiscal_plan(
         let unrest_and_birth_penalty =
             ((birth_loss_milli + strike_cliff_milli) * gamma_bp) / 10_000;
 
+        // Provincial elite rebellion-grievance hazard: in sprawling multi-province peacetime realms
+        // (`delegated_provinces >= 3`), PollTaxTier::High (+220 bp/mo) / VeryHigh (+500 bp/mo) risks
+        // pushing closed-loop provincial pacts past 5,200 bp unless wartime mobilization justifies it.
+        let elite_rebellion_hazard_milli: i128 =
+            if delegated_provinces >= 3 && !at_war && !existential_emergency {
+                match poll_tier {
+                    PollTaxTier::VeryHigh => (delegated_provinces as i128) * 180_000,
+                    PollTaxTier::High => (delegated_provinces as i128) * 75_000,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+
         let treasury_net_milli = (preview.projected_treasury_net.raw() as i128)
             + poll_delta_milli
             + city_delta_milli
             - (security.raw() as i128);
-        let obj = treasury_net_milli - unrest_and_birth_penalty;
+        let obj = treasury_net_milli - unrest_and_birth_penalty - elite_rebellion_hazard_milli;
 
         if obj > best_obj {
             best_obj = obj;

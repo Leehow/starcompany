@@ -1502,9 +1502,25 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
     let non_cap_planets = total_op_planets.saturating_sub(1).max(1);
     let coalition_share_bp = ((dissatisfied_planets.len() * 10_000) / non_cap_planets) as u16;
 
-    let goal = if regime == RegimeKind::ParliamentaryRepublic {
+    let living_human_polities = world
+        .polities
+        .iter()
+        .filter(|(pid, p)| {
+            !p.defeated
+                && *pid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                && !world
+                    .governance
+                    .regime_book
+                    .active_civil_wars
+                    .contains_key(*pid)
+        })
+        .count();
+
+    let goal = if living_human_polities >= 11 && regime == RegimeKind::FeudalEmpire {
+        PactWarGoal::Usurpation
+    } else if regime == RegimeKind::ParliamentaryRepublic {
         PactWarGoal::Secession
-    } else if min_hops >= 2 && coalition_share_bp <= 7_500 {
+    } else if min_hops >= 3 && coalition_share_bp <= 7_000 {
         PactWarGoal::Secession
     } else {
         PactWarGoal::Usurpation
@@ -2501,6 +2517,9 @@ pub fn transition_polity_to_parliamentary_republic(
                 .collect();
             for sid in ship_ids {
                 world.assets.transfer_ship_owner(&sid, pol_owner.clone())?;
+                crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                    world, &sid, &pol_owner,
+                );
             }
             let stock_keys: Vec<(LocationId, ItemKey, Milli)> = world
                 .assets
@@ -3844,6 +3863,14 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
             })
             .unwrap_or(max_emp_sector_tax);
 
+        let planet_fatigue_bp = world
+            .ledger
+            .mobilization
+            .get(polity_id)
+            .and_then(|b| b.policy.planets.get(&pl_id))
+            .map(|pr| pr.fatigue_bp)
+            .unwrap_or(0);
+
         let mut tax_oppression_delta: i32 = 0;
         let mut tax_reason = "";
         if pl_poll_tier == PollTaxTier::VeryHigh {
@@ -3856,6 +3883,12 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
         if pl_max_sec_tax > 2_800 {
             tax_oppression_delta += ((pl_max_sec_tax - 2_800) as i32) / 5 + 180;
             tax_reason = "属地行业企业重税盘剥(>28%)";
+        }
+        if planet_fatigue_bp >= 4_800 {
+            tax_oppression_delta += ((planet_fatigue_bp - 4_800) as i32) / 14 + 180;
+            if tax_reason.is_empty() {
+                tax_reason = "长期战乱征兵与民生疲敝引发地方反弹";
+            }
         }
         if legitimacy_crisis {
             tax_oppression_delta += 200;
@@ -3870,6 +3903,8 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
                     reason = "封建贡赋盘剥过重(贡率>38%)";
                 } else if due_bp <= 2_500 && tax_oppression_delta == 0 {
                     delta -= 180;
+                } else if due_bp <= 3_200 && tax_oppression_delta == 0 && planet_fatigue_bp < 3_500 {
+                    delta -= 80;
                 }
                 if delta != 0 {
                     bump_house_grievance(world, &house_id, delta, reason);
@@ -3880,18 +3915,24 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
             } => {
                 let mut delta = tax_oppression_delta;
                 let mut reason = tax_reason;
-                if local_retention_bp < 1_500 {
-                    delta += ((1_500 - local_retention_bp) as i32) / 2 + 320;
-                    reason = "总督地方财政留存过低(<15%)";
-                } else if local_retention_bp >= 3_500 && tax_oppression_delta == 0 {
-                    delta -= 200;
-                }
-                if world
+                let yard_shut = world
                     .governance
                     .regime_book
                     .shutdown_governor_shipyards
-                    .contains(&pl_id)
+                    .contains(&pl_id);
+                if local_retention_bp < 1_500 {
+                    delta += ((1_500 - local_retention_bp) as i32) / 2 + 320;
+                    reason = "总督地方财政留存过低(<15%)";
+                } else if local_retention_bp >= 3_500 && tax_oppression_delta == 0 && !yard_shut {
+                    delta -= 200;
+                } else if local_retention_bp >= 2_200
+                    && tax_oppression_delta == 0
+                    && !yard_shut
+                    && planet_fatigue_bp < 3_500
                 {
+                    delta -= 80;
+                }
+                if yard_shut {
                     delta += 350;
                     reason = "地方总督船厂遭皇室持续查封关停";
                 }

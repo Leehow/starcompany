@@ -212,6 +212,16 @@ pub fn new_world_v2(
                 age_months: 0,
                 origin: None,
             })?;
+            if crew > 0 {
+                assets.ship_cohorts.insert(
+                    ship_id.clone(),
+                    vec![super::ship_cohorts::ShipOriginCohort {
+                        origin_planet: cap_pid.clone(),
+                        role: super::ship_cohorts::ShipCohortRole::NavalCrew,
+                        persons: crew as i64,
+                    }],
+                );
+            }
             ship_ids.push(ship_id);
         }
         if let Some(pool) = pop_pools.get_mut(&cap_pid) {

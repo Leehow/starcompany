@@ -1437,8 +1437,9 @@ fn react_polity_daily_with_routes(
 
 /// Pure-Rust daily tactical reactor (0 Lua calls!).
 ///
-/// Minimum AI polity count before fanning out to Rayon work-stealing (avoids thread-sync overhead on small ticks).
-const PAR_AI_POLITY_THRESHOLD: usize = 12;
+/// Minimum AI polity count before fanning out daily ticks to Rayon work-stealing
+/// (avoids 360x/year thread-unpark overhead on 7..20-polity galaxies).
+const PAR_AI_POLITY_THRESHOLD: usize = 28;
 
 /// Evaluates AI Corps and AI Polities cleanly: sequential for small polity counts (zero Rayon
 /// barrier overhead), or parallel via `rayon::join` + `par_iter()` when scaling to large worlds,
@@ -2733,8 +2734,49 @@ fn plan_polity_month_with_routes(
         }
     }
 
-    // 4b. Claim an adjacent SURVEYED neutral system (prioritize contested frontier / chokepoints / habitable planets).
-    let claimed_sys_this_month: Option<String> = if spendable >= Milli::from_int(200) {
+    // 4b. Claim an adjacent SURVEYED neutral system once existing claimed habitable worlds are being digested
+    //     (organic frontier pacing so 100-star galaxies settle across ~20-30 years instead of 5 years).
+    let owned_sys_count = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| s.owner_polity.as_deref() == Some(polity.id.as_str()))
+        .count();
+    let unsettled_owned_habitable = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.habitable
+                && pl.owner_polity.is_none()
+                && matches!(
+                    pl.stage,
+                    ColonizationStage::Claimed | ColonizationStage::Unexplored
+                )
+                && world
+                    .galaxy
+                    .systems
+                    .get(&pl.system_id)
+                    .is_some_and(|s| s.owner_polity.as_deref() == Some(polity.id.as_str()))
+        })
+        .count();
+    let in_progress_colonies_pre = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|pl| {
+            pl.owner_polity.as_ref() == Some(&polity.id)
+                && matches!(pl.stage, ColonizationStage::Colony { .. })
+        })
+        .count();
+    let claim_cadence_ok = owned_sys_count < 4
+        || (in_progress_colonies_pre == 0
+            && unsettled_owned_habitable <= 1
+            && (world.clock.month_index() as usize + polity.id.bytes().map(usize::from).sum::<usize>())
+                % 3
+                == 0);
+    let claimed_sys_this_month: Option<String> =
+        if spendable >= Milli::from_int(200) && claim_cadence_ok {
         let mut best_claim: Option<(i64, String)> = None;
         for sys in world.galaxy.systems.values() {
             if sys.owner_polity.is_some() || !sys.surveyed_by.contains(&polity.id) {
@@ -2830,7 +2872,8 @@ fn plan_polity_month_with_routes(
                 .systems
                 .get(&choice.system_id)
                 .is_some_and(|s| s.owner_polity.as_deref() == Some(polity.id.as_str()));
-            if !sys_claimed_now && (sys_already_owned || claimed_sys_this_month.is_none()) {
+            let neutral_expand_ok = sys_already_owned || (in_progress_colonies == 0 && claim_cadence_ok);
+            if !sys_claimed_now && neutral_expand_ok && (sys_already_owned || claimed_sys_this_month.is_none()) {
                 if choice.mode == "feudal_fief" {
                     cmds.push((
                         seat.clone(),
@@ -2960,7 +3003,7 @@ fn plan_polity_month_with_routes(
                     SeatCommand::EnfeoffNoble {
                         planet_id: pid.clone(),
                         house_name: format!("{}领主府", pl.name),
-                        due_bp: 4_000,
+                        due_bp: crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP,
                         seed_grant: grant,
                     },
                 ));
@@ -2979,7 +3022,7 @@ fn plan_polity_month_with_routes(
                         SeatCommand::AppointGovernor {
                             planet_id: pid.clone(),
                             candidate_id: best_cand.id.clone(),
-                            local_retention_bp: None,
+                            local_retention_bp: Some(2_500),
                         },
                     ));
                 }

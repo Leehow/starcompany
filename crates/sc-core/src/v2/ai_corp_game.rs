@@ -2413,10 +2413,32 @@ pub fn plan_workshop_production_line_commands(
         }
         distinct_bps.insert(bp.id.clone());
         let mut touched_shops = BTreeSet::new();
-        // Inspect both `part_bom` AND `slots` so modular & LEGO blueprints both map cleanly to the 7 workshops
+        // Inspect both `part_bom` AND `slots` (plus baseline certified gen-0 components for legacy
+        // tier-slider hulls whose `part_bom` is empty) so modular, LEGO, and standard naval batches
+        // all map cleanly to the 7 workshops.
         let mut part_entries: BTreeMap<String, u32> = bp.specs.part_bom.clone();
         for sl in &bp.slots {
             *part_entries.entry(sl.component_id.clone()).or_insert(0) += 1;
+        }
+        if part_entries.is_empty() {
+            for base_cid in [
+                "comp_gen0_thruster",
+                "comp_gen0_reactor",
+                "comp_gen0_armor",
+                "comp_gen0_avionics",
+            ] {
+                if corp.science.components.contains_key(base_cid) {
+                    part_entries.insert(base_cid.to_string(), 1);
+                }
+            }
+            let role_cid = if is_warship(bp.hull_class) {
+                "comp_gen0_railgun"
+            } else {
+                "comp_gen0_cargo"
+            };
+            if corp.science.components.contains_key(role_cid) {
+                part_entries.insert(role_cid.to_string(), 1);
+            }
         }
         for comp_id in part_entries.keys() {
             let Some(comp) = corp.science.components.get(comp_id) else {
@@ -2573,9 +2595,9 @@ pub fn plan_workshop_production_line_commands(
             0
         };
 
-        let batch_dominates = max_single_sku_hulls >= 3
-            && total_hulls >= 3
-            && concentration_bp >= 7_000
+        let batch_dominates = max_single_sku_hulls >= 2
+            && total_hulls >= 2
+            && concentration_bp >= 6_500
             && top_cap_sum > bespoke_hulls.saturating_mul(2);
 
         if batch_dominates {
@@ -2620,7 +2642,7 @@ pub fn plan_workshop_production_line_commands(
                 .any(|(cid, cnt)| *cnt > 0 && !w.assigned_component_ids.contains(cid));
             let bespoke_dominates = (bespoke_hulls > 0 && bespoke_hulls >= max_single_sku_hulls)
                 || (ranked_skus.len() > cap && concentration_bp < 6_500)
-                || (has_unassigned_active && max_single_sku_hulls < 3);
+                || (has_unassigned_active && max_single_sku_hulls < 2);
 
             if bespoke_dominates {
                 let proc = if is_process_unlocked(&corp.science, &corp.unlocked_tags, &w.specialized_process) {
@@ -2665,16 +2687,18 @@ pub fn plan_corp_production_and_capacity_month(
     }
 
     let working_floor = Milli::from_int(1_850);
-    let mut avail_cash = (corp_cash - *reserved_cash - working_floor).max(Milli::ZERO);
+    let mut line_retool_cash = (corp_cash - *reserved_cash - Milli::from_int(450)).max(Milli::ZERO);
 
     // 2. Dynamic `DedicatedFlowLine` vs `FlexibleJobShop` mode switching across the 7 workshops
-    let before_line_cash = avail_cash;
+    //    (saves -30% labor & -10% BOM on active batch builds, so evaluated above heavy expansion floor)
+    let before_line_cash = line_retool_cash;
     cmds.extend(plan_workshop_production_line_commands(
         world,
         corp,
-        &mut avail_cash,
+        &mut line_retool_cash,
     ));
-    *reserved_cash += before_line_cash - avail_cash;
+    *reserved_cash += before_line_cash - line_retool_cash;
+    let mut avail_cash = (corp_cash - *reserved_cash - working_floor).max(Milli::ZERO);
 
     // 3. Expand Size-Scaled Assembly Yards (`Capital` / `Medium` / `Small`) when order demand & cash justify capex
     let cur_m = world.clock.month_index();

@@ -626,6 +626,9 @@ pub fn on_planet_conquered(
                             .collect();
                         for sid in sids {
                             let _ = world.assets.transfer_ship_owner(&sid, pol_owner.clone());
+                            crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                                world, &sid, &pol_owner,
+                            );
                         }
                         let stocks: Vec<(LocationId, ItemKey, Milli)> = world
                             .assets
@@ -707,6 +710,9 @@ pub fn on_planet_conquered(
                     .collect();
                 for sid in sids {
                     let _ = world.assets.transfer_ship_owner(&sid, new_owner.clone());
+                    crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(
+                        world, &sid, &new_owner,
+                    );
                 }
                 let stocks: Vec<(LocationId, ItemKey, Milli)> = world
                     .assets
@@ -3030,6 +3036,7 @@ pub fn conquer_revolting_house(world: &mut WorldV2, house_id: &str) -> Result<St
         .collect();
     for sid in ship_ids {
         world.assets.transfer_ship_owner(&sid, pol_owner.clone())?;
+        crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(world, &sid, &pol_owner);
     }
     let stock_keys: Vec<(LocationId, ItemKey, Milli)> = world
         .assets

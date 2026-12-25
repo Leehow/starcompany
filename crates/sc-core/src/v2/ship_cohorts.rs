@@ -241,7 +241,7 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
                 }
             }
 
-            let entry = world.assets.ship_cohorts.entry(sid).or_default();
+            let entry = world.assets.ship_cohorts.entry(sid.clone()).or_default();
             for pl_id in ordered_planets {
                 if need == 0 {
                     break;
@@ -260,6 +260,12 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
                 }
             }
             normalize_cohorts(entry);
+            let is_empty = entry.is_empty();
+            if is_empty {
+                world.assets.ship_cohorts.remove(&sid);
+            } else {
+                sync_ship_crew_assigned(world, &sid);
+            }
         }
     }
 
@@ -330,7 +336,7 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
                     ordered_planets.push(pl_id.clone());
                 }
             }
-            let entry = world.assets.ship_cohorts.entry(sid).or_default();
+            let entry = world.assets.ship_cohorts.entry(sid.clone()).or_default();
             for pl_id in ordered_planets {
                 if need == 0 {
                     break;
@@ -349,6 +355,86 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
                 }
             }
             normalize_cohorts(entry);
+            let is_empty = entry.is_empty();
+            if is_empty {
+                world.assets.ship_cohorts.remove(&sid);
+            } else {
+                sync_ship_crew_assigned(world, &sid);
+            }
+        }
+    }
+}
+
+/// Disembark all tracked `ShipOriginCohort` entries on `ship_id` back to their exact `origin_planet`
+/// `PlanetPopPool`s (`assigned_ship_persons -> naval_reserve_persons` or `civilian_persons`) and set
+/// `ship.crew_assigned = 0`. Used before converting a prototype/hull into a private non-pool vessel.
+pub fn disembark_all_cohorts_to_origin_pools(
+    world: &mut WorldV2,
+    ship_id: &str,
+) -> Result<(), CoreError> {
+    let Some(cohorts) = world.assets.ship_cohorts.remove(ship_id) else {
+        return Ok(());
+    };
+    for c in cohorts {
+        if c.persons <= 0 {
+            continue;
+        }
+        let pol_id = find_polity_for_origin_pool(world, &c.origin_planet).ok_or_else(|| {
+            CoreError::InvalidAction(format!(
+                "找不到来源星球 `{}` 对应的人口池政权",
+                c.origin_planet
+            ))
+        })?;
+        let pool = world
+            .polities
+            .get_mut(&pol_id)
+            .and_then(|p| p.pop_pools.get_mut(&c.origin_planet))
+            .ok_or_else(|| {
+                CoreError::InvalidAction(format!(
+                    "找不到来源星球 `{}` 的人口池",
+                    c.origin_planet
+                ))
+            })?;
+        let give = pool.assigned_ship_persons.min(c.persons);
+        pool.assigned_ship_persons -= give;
+        match c.role {
+            ShipCohortRole::NavalCrew | ShipCohortRole::Marine | ShipCohortRole::Prisoner => {
+                pool.naval_reserve_persons += give;
+            }
+            ShipCohortRole::Civilian | ShipCohortRole::Passenger => {
+                pool.civilian_persons += give;
+            }
+        }
+    }
+    if let Some(ship) = world.assets.ships.get_mut(ship_id) {
+        ship.crew_assigned = 0;
+    }
+    Ok(())
+}
+
+/// Synchronize `ship_cohorts` and `ship.crew_assigned` whenever a ship transfers into sovereign
+/// `OwnerId::Polity(_)` ownership:
+/// - If the ship already carries conserved `OriginCohort`s, `crew_assigned` is synced to `naval_crew_persons`.
+/// - If the ship carried private non-pool retainers (e.g. `NobleHouse` Marcher retainers not drawn from
+///   `PlanetPopPool::assigned_ship_persons`), those retainers stand down (`crew_assigned = 0`) so Royal
+///   `AssignShipCrew` staffs the hull cleanly from `PlanetPopPool::naval_reserve_persons` with zero drift.
+pub fn normalize_ship_cohorts_on_owner_change(
+    world: &mut WorldV2,
+    ship_id: &str,
+    new_owner: &OwnerId,
+) {
+    if let OwnerId::Polity(pid) = new_owner {
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            world.assets.ship_cohorts.remove(ship_id);
+            if let Some(ship) = world.assets.ships.get_mut(ship_id) {
+                ship.crew_assigned = 0;
+            }
+            return;
+        }
+        if world.assets.ship_cohorts.contains_key(ship_id) {
+            sync_ship_crew_assigned(world, ship_id);
+        } else if let Some(ship) = world.assets.ships.get_mut(ship_id) {
+            ship.crew_assigned = 0;
         }
     }
 }
@@ -1164,5 +1250,56 @@ mod tests {
             );
         }
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn confiscated_damaged_noble_ship_restaffed_by_polity_preserves_exact_cohort_conservation() {
+        let mut w = make_cohort_world();
+        let emp0 = w.player_polity_id.clone();
+        let cap_sys = w.polities[&emp0].capital_system_id.clone();
+
+        // Reproduce the exact Year-22 200y-stress-test bug (`shp_729`):
+        // A NobleHouse Destroyer (`crew_nominal = 90`, `crew_assigned = 55` after combat damage,
+        // private retainers with NO `ship_cohorts`) is confiscated/transferred to `OwnerId::Polity(emp0)`
+        // and then topped up to `90` via `military::assign_ship_crew`.
+        let specs =
+            compute_frozen_blueprint_specs(HullClass::Destroyer, 1, 1, 1, 0, "proc_standard");
+        assert_eq!(specs.crew_nominal, 90);
+        w.assets
+            .register_ship(ShipInstance {
+                id: "shp_729".into(),
+                name: "边疆私军驱逐舰".into(),
+                owner: OwnerId::NobleHouse("house_test_1".into()),
+                blueprint_id: "noble_marcher_destroyer".into(),
+                hp_milli: specs.max_hp_milli,
+                remaining_dv_milli: specs.delta_v_milli,
+                specs,
+                crew_assigned: 55,
+                training_bp: 10_000,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(cap_sys),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+
+        let pol_owner = OwnerId::Polity(emp0.clone());
+        w.assets
+            .transfer_ship_owner("shp_729", pol_owner.clone())
+            .unwrap();
+        normalize_ship_cohorts_on_owner_change(&mut w, "shp_729", &pol_owner);
+        assert_eq!(w.assets.ships["shp_729"].crew_assigned, 0);
+
+        crate::v2::military::assign_ship_crew(&mut w, &emp0, "shp_729", 90).unwrap();
+        assert_eq!(w.assets.ships["shp_729"].crew_assigned, 90);
+        assert_eq!(
+            naval_crew_persons(&w.assets.ship_cohorts["shp_729"]),
+            90,
+            "NavalCrew cohort total must match crew_assigned 1-for-1 (90 == 90)"
+        );
+        verify_all_ship_cohorts_conserved(&w).unwrap();
     }
 }

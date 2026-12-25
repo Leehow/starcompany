@@ -199,9 +199,11 @@ pub(super) fn deliver(
 }
 
 fn settle_title(w: &mut WorldV2, id: &str, cid: &str, owner: OwnerId, system: &str, price: Milli) {
+    let _ = crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(w, id);
     let ship = w.assets.ships.get_mut(id).unwrap();
-    ship.owner = owner;
+    ship.owner = owner.clone();
     ship.location = LocationId::System(system.into());
+    crate::v2::ship_cohorts::normalize_ship_cohorts_on_owner_change(w, id, &owner);
     w.ledger.offers.remove(id);
     let corp = w.corps.get_mut(cid).unwrap();
     corp.monthly_revenue_acc += price;

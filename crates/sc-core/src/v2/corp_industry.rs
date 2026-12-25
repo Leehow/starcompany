@@ -3379,6 +3379,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                             }
                             new_fid
                         };
+                        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(
+                            world, &ship_id,
+                        )?;
                         if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
                             sh.owner = OwnerId::NobleHouse(house_id.to_string());
                             sh.crew_assigned = sh.specs.crew_nominal;
@@ -3394,6 +3397,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                             "总装厂交付贵族私军舰「{ship_name}」予 {house_name}，订单已付清"
                         ));
                     } else {
+                        let _ = crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(
+                            world, &ship_id,
+                        );
                         world.assets.ships.remove(&ship_id);
                         world.assets.ship_cohorts.remove(&ship_id);
                         if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
@@ -3413,6 +3419,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 carrier.prepaid_job = None;
                 carrier.purchased += 1;
                 carrier.from_player += 1;
+                crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, &ship_id)?;
                 world.assets.transfer_ship_owner(&ship_id, super::haulers::owner(&home))?;
                 let sh = world.assets.ships.get_mut(&ship_id).unwrap();
                 sh.location = LocationId::System(world.polities[&home].capital_system_id.clone());
@@ -3425,6 +3432,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     HullClass::Freighter | HullClass::Mining | HullClass::Colony
                 )
             {
+                crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, &ship_id)?;
                 if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
                     sh.crew_assigned = sh.specs.crew_nominal;
                 }
