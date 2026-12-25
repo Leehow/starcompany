@@ -334,6 +334,10 @@ pub struct AssetRegistry {
     #[serde(default)]
     pub fleet_aim_doctrines:
         BTreeMap<crate::v2::types::FleetId, crate::v2::regional_combat::TargetRegionDoctrine>,
+    // --- [lifecycle-sla-maintenance] ---
+    #[serde(default)]
+    pub ship_maintenance:
+        BTreeMap<ShipId, crate::v2::types::ShipMaintenanceLedgerRecord>,
 }
 
 impl AssetRegistry {

@@ -558,6 +558,47 @@ pub fn award_rfq(
         )
     };
 
+    if to_corp
+        && world.rules_cfg.rolling_milestone_capital_enabled
+        && tender.spec.quantity == 1
+        && tender.spec.hull_class.yard_scale() == crate::v2::types::YardScale::Capital
+    {
+        let buyer_bal = world
+            .ledger
+            .balance(&AccountId::Polity(polity_id.to_string()));
+        let stages = split_price_into_three_rolling_stages(unit_price);
+        let stage0 = stages[0].0 + stages[0].1;
+        if buyer_bal < unit_price && buyer_bal >= stage0 {
+            let bp_id_ref = blueprint_id.as_deref().ok_or_else(|| {
+                CoreError::InvalidAction("公司分阶段军购报价缺少蓝图编号".into())
+            })?;
+            let tax_bp_at_award = world.charter.corp_tax_bp;
+            award_rolling_milestone_contract_with_id(
+                world,
+                Some(contract_id),
+                polity_id,
+                &seller_id,
+                bp_id_ref,
+                tender.spec.hull_class,
+                deadline_day,
+                &stages,
+            )?;
+            if let Some(t) = world.contracts.tenders.get_mut(contract_id) {
+                t.status = RfqStatus::AwardedToCorp;
+            }
+            if polity_id == world.player_polity_id {
+                world.contracts.consecutive_failed_tenders = 0;
+            }
+            super::regional_shipyards::on_rfq_awarded_hook(world, polity_id, contract_id, true)?;
+            return Ok(format!(
+                "招标 {contract_id} 已按三阶段滚动托管 (RollingMilestone) 授标给玩家垄断公司：首阶段托管 {} / 合同总价 {}（1 艘，签约锁定税率 {} bp）",
+                fmt_milli(stage0),
+                fmt_milli(unit_price),
+                tax_bp_at_award,
+            ));
+        }
+    }
+
     let total_price = pay_order(world, polity_id, contract_id, seller_acc, unit_price, tender.spec.quantity)?;
 
     let mut lots = Vec::with_capacity(tender.spec.quantity as usize);
@@ -950,11 +991,53 @@ pub fn build_rolling_milestone_schedule(
     })
 }
 
+/// Deterministically split `total_price` into 3 `RollingMilestone` stages (`35% / 35% / 30%`,
+/// with Stage 2 absorbing any integer remainder so `sum(M_k + S_k) == total_price` to the exact
+/// `1 mCr` for `total_price >= Milli(6)`), and split each stage `~70%` `material_pass_through`
+/// (`M_k > 0`) + `~30%` `service_fee` (`S_k > 0`).
+pub fn split_price_into_three_rolling_stages(total_price: Milli) -> [(Milli, Milli); 3] {
+    let tot = total_price.raw().max(6);
+    let st0_tot = ((((tot as i128) * 3_500) / 10_000) as i64).max(2);
+    let st1_tot = ((((tot as i128) * 3_500) / 10_000) as i64).max(2);
+    let st2_tot = (tot - st0_tot - st1_tot).max(2);
+    let split_ms = |st: i64| -> (Milli, Milli) {
+        let m = ((((st as i128) * 7_000) / 10_000) as i64).clamp(1, st - 1);
+        let s = st - m;
+        (Milli(m), Milli(s))
+    };
+    [split_ms(st0_tot), split_ms(st1_tot), split_ms(st2_tot)]
+}
+
 /// Award a single-hull `RollingMilestone` ($M_k / S_k$) procurement contract to `corp_id`,
 /// immediately funding Stage 0 (`M_0 + S_0`) from `AccountId::Polity(buyer_polity)` into
 /// `AccountId::Escrow` (without pre-locking multi-decade future stages on Day 0).
 pub fn award_rolling_milestone_contract(
     world: &mut WorldV2,
+    buyer_polity: &str,
+    corp_id: &str,
+    blueprint_id: &str,
+    hull_class: HullClass,
+    deadline_day: u64,
+    stages_ms: &[(Milli, Milli)],
+) -> Result<ContractId, CoreError> {
+    award_rolling_milestone_contract_with_id(
+        world,
+        None,
+        buyer_polity,
+        corp_id,
+        blueprint_id,
+        hull_class,
+        deadline_day,
+        stages_ms,
+    )
+}
+
+/// Award a single-hull `RollingMilestone` ($M_k / S_k$) procurement contract using an optional
+/// explicit `contract_id` (e.g. preserving an RFQ tender's `contract_id` or Block I `b1ord` ID).
+#[allow(clippy::too_many_arguments)]
+pub fn award_rolling_milestone_contract_with_id(
+    world: &mut WorldV2,
+    explicit_contract_id: Option<&str>,
     buyer_polity: &str,
     corp_id: &str,
     blueprint_id: &str,
@@ -989,14 +1072,21 @@ pub fn award_rolling_milestone_contract(
         )));
     }
 
-    let cid = world.ids.alloc("rmc");
+    let cid = match explicit_contract_id {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => world.ids.alloc("rmc"),
+    };
     let lot_id = world.ids.alloc("lot");
     let tax_bp_at_award = world.charter.corp_tax_bp;
+    // Mark `advance_released` for explicit/Capital orders once Stage 0 is funded into Escrow so
+    // `yard_orders::backlog` stages & lays the keel automatically, while preserving synthetic Small tests.
+    let stage0_ready_for_yard =
+        explicit_contract_id.is_some() || hull_class.yard_scale() == crate::v2::types::YardScale::Capital;
     let lot = DeliveryLot {
         lot_id,
         contract_id: cid.clone(),
         unit_price: total_price,
-        advance_released: false,
+        advance_released: stage0_ready_for_yard,
         progress_released: false,
         retention_released: false,
         build_job_id: None,

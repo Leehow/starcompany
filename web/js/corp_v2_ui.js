@@ -1458,9 +1458,9 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     paintBody(`
       ${corpHeroHtml({
         art: CORP_ART.science,
-        kicker: 'FIRST-PRINCIPLES R&D // PHYSICS LAW REGRESSION × MATERIALS GENOME × PATENT EXCHANGE',
-        title: '🔬 物理定律拟合院、七大类部件试车场与星际专利交易所',
-        desc: '配置基础与材料科学经费收敛四大宇宙物理定律与材料本构曲线，点火试车定型原型机；或切换至专利交易所与十大跨国部件商双向授权、参股共生！',
+        kicker: 'UNIFIED R&D TRUNK // FOCUS CEILING × METRIC-THRESHOLD GENERATIONS × TEST STAND',
+        title: '🔬 六大工程统一研发院、部件精调试车台与星际专利交易所',
+        desc: '六大工程领域统一研发同时驱动物理定律拟合、材料表征与乐高实船认证部件；摊大饼稳达工业成熟级，单点高专注叠实证飞轮冲刺世界顶尖，台架正交精调达标即跨代！',
       })}
 
       ${renderSubTabBarHtml(
@@ -1469,26 +1469,48 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
         [
           {
             id: 'laws_bench',
-            label: '🔬 定律拟合与部件试车台',
-            badge: `${customComps.length} 原型`,
+            label: '🔬 定律拟合与正交精调试车台',
+            badge: `${customComps.length} 认证/原型`,
           },
           {
             id: 'patents_vendors',
-            label: '🏛 专利交易所与十系部件商',
+            label: '🏛 统一研发与十系专利交易所',
             badge: `${licensedCount}/${openVendorCount || 10} 专利 · ${vendorList.length || 10} 商`,
           },
         ],
         `NPC 技术扩散 +${fmtBp(sci.npc_tech_diffusion_bp)}`,
       )}
 
+      ${(() => {
+        const ms = sci.maintenance_summary || {};
+        return `
+          <div class="v2-card" data-morph-key="sci-maint-sla-bar" style="padding:10px 14px;margin-bottom:10px;background:rgba(15,23,42,0.68);border:1px solid rgba(56,189,248,0.28)">
+            <div class="v2-between" style="flex-wrap:wrap;gap:10px">
+              <div>
+                <strong style="color:#7dd3fc;font-size:12.5px">⚓ 售后在保舰队 SLA 维保流与在役零件可靠性飞轮</strong>
+                <div class="v2-muted" style="font-size:11px;margin-top:2px">交付舰艇按月向承建船企支付 SLA 维保费；船企按在役零件向部件商/维护班组支付零件维保费（零件战损击毁或入坞换新报废后立即停计）。台架试车、海试与在役月数持续爬升可靠性并压降维保倍率！</div>
+              </div>
+              <div class="v2-row v2-mono" style="gap:10px;flex-wrap:wrap;font-size:11.5px">
+                <span class="v2-pill v2-pill-cyan">在保舰艇 ${num(ms.active_maintained_hulls, 0)} 艘</span>
+                <span class="v2-pill">在役零件 ${num(ms.active_installed_parts, 0)} 件 (外部授权 ${num(ms.active_vendor_parts, 0)})</span>
+                ${num(ms.retired_or_destroyed_parts, 0) > 0 ? `<span class="v2-pill v2-pill-warn">战损/换新停计 ${num(ms.retired_or_destroyed_parts, 0)} 件</span>` : ''}
+                <span class="v2-good">SLA月收 +${fmt(ms.last_month_sla_revenue, 1)} (累 ${fmt(ms.cumulative_sla_revenue, 0)})</span>
+                <span class="v2-warn">部件商维保 -${fmt(ms.last_month_vendor_part_upkeep, 1)}/月</span>
+                <span class="v2-muted">自研驻场 -${fmt(ms.last_month_inhouse_service_cost, 1)}/月</span>
+              </div>
+            </div>
+          </div>
+        `;
+      })()}
+
       ${curSub === 'laws_bench' ? `
         <div class="v2-col" data-morph-key="science-sub-laws-bench" style="gap:11px">
           <form class="v2-card" style="padding:12px 14px" data-form-science-budget>
             <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
-              <div class="v2-card-title" style="margin:0"><span>1. 基础科学与材料科学月度经费配置（经费 + 台架实测共同决定定律拟合收敛速度）</span></div>
+              <div class="v2-card-title" style="margin:0"><span>1. 基础定律与材料表征权重（启用统一工程领域研发时免收重复基础月费，试车实测同步反哺领域定代）</span></div>
               <div class="v2-row" style="gap:8px">
-                <label class="v2-row" style="font-size:12px">基础月经费 <input class="v2-input v2-mono" name="basic_budget" type="number" min="0" max="5000" step="20" value="${Math.round(num(sci.basic_monthly_budget, 120))}" style="width:82px"></label>
-                <label class="v2-row" style="font-size:12px">材料月经费 <input class="v2-input v2-mono" name="materials_budget" type="number" min="0" max="5000" step="20" value="${Math.round(num(sci.materials_monthly_budget, 120))}" style="width:82px"></label>
+                <label class="v2-row" style="font-size:12px">备用基础经费 <input class="v2-input v2-mono" name="basic_budget" type="number" min="0" max="5000" step="20" value="${Math.round(num(sci.basic_monthly_budget, 120))}" style="width:82px"></label>
+                <label class="v2-row" style="font-size:12px">备用材料经费 <input class="v2-input v2-mono" name="materials_budget" type="number" min="0" max="5000" step="20" value="${Math.round(num(sci.materials_monthly_budget, 120))}" style="width:82px"></label>
                 <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">💾 更新科学经费与权重</button>
               </div>
             </div>
@@ -1636,7 +1658,7 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                           <span class="v2-pill ${stMeta.cls}">${stMeta.label}${stKey === 'bench_testing' && c.stage?.days_left ? ` (剩${c.stage.days_left}日)` : ''}</span>
                         </div>
                         <div class="v2-mono" style="font-size:11px;color:#cbd5e1">
-                          强度 ${c.intensity_bp} bp · 调谐 ${c.tuning_bp} bp · 实测拟合 ${fmtBp(c.empirical_fit_bp)} · 创新 <b class="v2-cyan">${(num(specs.innovation_score_bp) / 10000).toFixed(2)}x</b> · 可靠 ${fmtBp(specs.reliability_bp)}
+                          强度 ${c.intensity_bp} bp · 调谐 ${c.tuning_bp} bp · 实测拟合 ${fmtBp(c.empirical_fit_bp)} · 创新 <b class="v2-cyan">${(num(specs.innovation_score_bp) / 10000).toFixed(2)}x</b> · 可靠 <b>${fmtBp(specs.reliability_bp)}</b> <span class="v2-muted">(初产 ${fmtBp(c.initial_teething_rel_bp || specs.reliability_bp)} → 成熟 ${fmtBp(c.target_mature_rel_bp || specs.reliability_bp)} · 维保倍率 <b class="${num(c.upkeep_mult_bp, 10000) <= 10500 ? 'v2-good' : 'v2-warn'}">${(num(c.upkeep_mult_bp, 10000) / 10000).toFixed(2)}x</b> · 台架${num(c.bench_test_cycles, 0)}/海试${num(c.sea_trial_cycles, 0)}/实战${num(c.combat_stress_cycles, 0)}/服役${num(c.fleet_operating_part_months, 0)}件月)</span>
                         </div>
                         ${rep ? `
                           <div style="padding:7px 9px;border-radius:6px;background:rgba(0,0,0,0.35);font-size:11.5px;border-left:3px solid ${rep.certified ? '#34d399' : '#f59e0b'}">
@@ -2177,15 +2199,19 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
                 const hpPct = Math.round((num(sh.hp_milli) / Math.max(1, num(sh.max_hp_milli))) * 100);
                 return `
                   <div class="v2-bay-card">
-                    <div class="v2-between">
+                    <div class="v2-between" style="flex-wrap:wrap;gap:4px">
                       <strong>⚓ ${escapeHtml(sh.name)} (${escapeHtml(HULL_META[sh.hull_class]?.short || sh.hull_class)})</strong>
-                      <span class="v2-pill v2-pill-danger">结构残余 ${hpPct}%</span>
+                      <div class="v2-row" style="gap:4px;flex-wrap:wrap">
+                        <span class="v2-pill ${hpPct < 100 ? 'v2-pill-danger' : 'v2-pill-warn'}">结构残余 ${hpPct}%</span>
+                        ${num(sh.damaged_parts_count, 0) > 0 ? `<span class="v2-pill v2-pill-warn">受损/故障件 ×${num(sh.damaged_parts_count, 0)}</span>` : ''}
+                        ${num(sh.destroyed_parts_count, 0) > 0 ? `<span class="v2-pill v2-pill-danger">击毁停费待换新 ×${num(sh.destroyed_parts_count, 0)}</span>` : ''}
+                      </div>
                     </div>
                     <div class="v2-mono v2-muted" style="font-size:11.5px">
-                      驻泊：${escapeHtml(ctx.systemsMap.get(sh.system_id)?.name || sh.system_id)} · JIT 备件估算：合金 ${fmt(sh.est_alloys_need, 1)} + 装甲板 ${fmt(sh.est_armor_need, 1)}
+                      驻泊：${escapeHtml(ctx.systemsMap.get(sh.system_id)?.name || sh.system_id)} · JIT 备件估算：合金 ${fmt(sh.est_alloys_need, 1)} + 装甲板 ${fmt(sh.est_armor_need, 1)}${num(sh.damaged_parts_count, 0) + num(sh.destroyed_parts_count, 0) > 0 ? ' + 报废部件换装最新认证型号' : ''}
                     </div>
                     <div style="text-align:right">
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-overhaul-ship="${escapeHtml(sh.id)}">🔧 JIT 承接大修并收款</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-good" data-overhaul-ship="${escapeHtml(sh.id)}">🔧 JIT 承接大修与换件收款</button>
                     </div>
                   </div>
                 `;

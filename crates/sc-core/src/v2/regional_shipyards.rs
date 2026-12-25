@@ -958,9 +958,10 @@ pub fn register_regional_yard_innovation(
     yard_id: &str,
     hull_class: HullClass,
     title_zh: String,
-    specs: FrozenShipSpecs,
+    mut specs: FrozenShipSpecs,
     quality_bonus_bp: u32,
 ) -> Result<String, CoreError> {
+    clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
     let (polity_id, yard_name, yard_acc, frontier, tech_gen) = {
         let yard = world
             .contracts
@@ -1070,11 +1071,12 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
 
         for entry in unlocked_to_diffuse {
             if entry.creator_yard_id.is_some() {
-                if let (Some(hc), Some(specs), Some(bp_id)) = (
+                if let (Some(hc), Some(mut specs), Some(bp_id)) = (
                     entry.hull_class,
                     entry.specs_snapshot.clone(),
                     entry.diffused_corp_blueprint_id.clone(),
                 ) {
+                    clamp_regional_specs_to_t3_ceiling(world, hc, &mut specs);
                     for cid in &host_corps {
                         if let Some(corp) = world.corps.get_mut(cid) {
                             if !corp.blueprints.contains_key(&bp_id) {
@@ -1398,9 +1400,103 @@ pub fn score_ship_bid_raw(
     (((norm_cap * price_eff_bp) / 10_000) * sched_eff_bp / 10_000) * prof_bp / 10_000
 }
 
-/// Select the best available tech/specs (`own innovation` OR `unlocked 2A shared tech`) for `yard`
-/// building `hull_class`, returning `(specs, Option<shared_entry_id>, tech_quality_bp)`.
-pub fn synthesize_regional_yard_specs_for_hull(
+/// Clamp regional shipyard `FrozenShipSpecs` strictly to the T3 standard reference ceiling
+/// (`world.rules_cfg.regional_yard_max_boost_bp`, clamped to `10_500..=24_000`, default `18_500` = `1.85x`;
+/// kinematics ceiling `max_kin_bp = 10_000 + ((max_boost_bp - 10_000) * 55) / 100`).
+pub fn clamp_regional_specs_to_t3_ceiling(
+    world: &WorldV2,
+    hull_class: HullClass,
+    specs: &mut FrozenShipSpecs,
+) {
+    let t3_ref = if military::is_warship(hull_class) {
+        military::compute_frozen_blueprint_specs(hull_class, 3, 3, 3, 0, "proc_standard")
+    } else {
+        let mut civ =
+            military::compute_frozen_blueprint_specs(hull_class, 2, 2, 2, 0, "proc_standard");
+        let (fl_armor, fl_fire, fl_pen, fl_hp, fl_dv, fl_acc) = match hull_class {
+            HullClass::Mining => (20_000, 10_000, 8_000, 140_000, 4_000, 1_100),
+            HullClass::Freighter => (22_000, 12_000, 10_000, 160_000, 4_500, 1_200),
+            HullClass::Colony => (35_000, 15_000, 10_000, 300_000, 4_500, 1_000),
+            HullClass::Survey => (10_000, 6_000, 6_000, 90_000, 6_500, 2_000),
+            _ => (10_000, 6_000, 6_000, 90_000, 4_000, 1_000),
+        };
+        civ.armor_milli = civ.armor_milli.max(fl_armor);
+        civ.firepower_milli = civ.firepower_milli.max(fl_fire);
+        civ.kinetic_firepower_milli = civ.firepower_milli;
+        civ.penetration_milli = civ.penetration_milli.max(fl_pen);
+        civ.max_hp_milli = civ.max_hp_milli.max(fl_hp);
+        civ.delta_v_milli = civ.delta_v_milli.max(fl_dv);
+        civ.accel_milli = civ.accel_milli.max(fl_acc);
+        civ
+    };
+
+    let max_boost_bp = world
+        .rules_cfg
+        .regional_yard_max_boost_bp
+        .clamp(10_500, 24_000);
+    let max_kin_bp = 10_000 + ((max_boost_bp - 10_000) * 55) / 100;
+
+    let scale_cap_bp = |ref_val: i64, boost_bp: i64| -> i64 {
+        (((ref_val.max(0) as i128) * (boost_bp as i128)) / 10_000)
+            .clamp(0, i64::MAX as i128) as i64
+    };
+
+    let max_armor = scale_cap_bp(t3_ref.armor_milli, max_boost_bp);
+    let max_fp = scale_cap_bp(t3_ref.firepower_milli, max_boost_bp);
+    let max_pen = scale_cap_bp(t3_ref.penetration_milli, max_boost_bp);
+    let max_hp = scale_cap_bp(t3_ref.max_hp_milli, max_boost_bp);
+    let ref_pd = if t3_ref.pd_intercept_milli > 0 {
+        t3_ref.pd_intercept_milli
+    } else {
+        (t3_ref.firepower_milli / 5).max(12_000)
+    };
+    let max_pd = scale_cap_bp(ref_pd, max_boost_bp);
+    let max_dv = scale_cap_bp(t3_ref.delta_v_milli, max_kin_bp);
+    let max_accel = scale_cap_bp(t3_ref.accel_milli, max_kin_bp);
+
+    specs.armor_milli = specs.armor_milli.min(max_armor);
+    specs.penetration_milli = specs.penetration_milli.min(max_pen);
+    specs.max_hp_milli = specs.max_hp_milli.min(max_hp);
+    specs.pd_intercept_milli = specs.pd_intercept_milli.min(max_pd);
+    specs.delta_v_milli = specs.delta_v_milli.min(max_dv);
+    specs.accel_milli = specs.accel_milli.min(max_accel);
+
+    specs.firepower_milli = specs.firepower_milli.min(max_fp);
+    let kin0 = specs.kinetic_firepower_milli.max(0) as i128;
+    let thm0 = specs.thermal_firepower_milli.max(0) as i128;
+    let mis0 = specs.missile_firepower_milli.max(0) as i128;
+    let axis_sum = kin0 + thm0 + mis0;
+    let target_fp = specs.firepower_milli.max(0) as i128;
+    if axis_sum > target_fp && axis_sum > 0 {
+        let mut n_kin = (kin0 * target_fp) / axis_sum;
+        let mut n_thm = (thm0 * target_fp) / axis_sum;
+        let mut n_mis = (mis0 * target_fp) / axis_sum;
+        let rem = (target_fp - (n_kin + n_thm + n_mis)).max(0);
+        if rem > 0 {
+            if kin0 >= thm0 && kin0 >= mis0 {
+                n_kin += rem;
+            } else if thm0 >= mis0 {
+                n_thm += rem;
+            } else {
+                n_mis += rem;
+            }
+        }
+        specs.kinetic_firepower_milli = (n_kin as i64).min(max_fp);
+        specs.thermal_firepower_milli = (n_thm as i64).min(max_fp);
+        specs.missile_firepower_milli = (n_mis as i64).min(max_fp);
+    } else {
+        specs.kinetic_firepower_milli = specs.kinetic_firepower_milli.min(max_fp);
+        specs.thermal_firepower_milli = specs.thermal_firepower_milli.min(max_fp);
+        specs.missile_firepower_milli = specs.missile_firepower_milli.min(max_fp);
+    }
+}
+
+/// Compute non-compounding static baseline specs for `yard` building `hull_class`:
+/// starts strictly from `military::compute_frozen_blueprint_specs` for warships or
+/// `contracts::build_npc_anchor_quote` for civilian hulls, plus bounded yard specialization,
+/// `local_tech_gen`, proficiency, and unlocked `SubsystemBreakthrough` bonus — NEVER reading
+/// `CertifiedBlueprint` `specs_snapshot`.
+pub fn synthesize_static_regional_baseline_specs(
     world: &WorldV2,
     yard: &RegionalShipyard,
     hull_class: HullClass,
@@ -1409,9 +1505,6 @@ pub fn synthesize_regional_yard_specs_for_hull(
     let now_day = world.clock.day;
     let req_scale = hull_class.yard_scale();
 
-    // 1. Check `ImperialTechSharingBook` for either `yard`'s own exclusive/shared designs OR
-    //    other domestic creators' unlocked (`now_day >= shared_unlock_day`) designs!
-    let mut best_shared: Option<SharedTechEntry> = None;
     let mut best_subsystem_bonus_bp: u32 = 0;
     let mut best_subsystem_entry_id: Option<String> = None;
 
@@ -1426,55 +1519,19 @@ pub fn synthesize_regional_yard_specs_for_hull(
             if !is_own && !entry.is_unlocked_at(now_day) {
                 continue;
             }
-            match entry.kind {
-                SharedTechKind::CertifiedBlueprint => {
-                    if entry.hull_class == Some(hull_class) {
-                        if let Some(ref sp) = entry.specs_snapshot {
-                            let meets_rfq = min_rfq.is_none_or(|r| {
-                                sp.armor_milli >= r.min_armor_milli
-                                    && sp.firepower_milli >= r.min_firepower_milli
-                                    && sp.delta_v_milli >= r.min_delta_v_milli
-                                    && (r.max_crew_nominal == 0
-                                        || sp.crew_nominal <= r.max_crew_nominal)
-                            });
-                            if meets_rfq
-                                && best_shared.as_ref().is_none_or(|prev| {
-                                    entry.quality_bonus_bp > prev.quality_bonus_bp
-                                        || (entry.quality_bonus_bp == prev.quality_bonus_bp
-                                            && is_own)
-                                })
-                            {
-                                best_shared = Some(entry.clone());
-                            }
-                        }
-                    }
-                }
-                SharedTechKind::SubsystemBreakthrough => {
-                    if entry.quality_bonus_bp > best_subsystem_bonus_bp {
-                        best_subsystem_bonus_bp = entry.quality_bonus_bp;
-                        best_subsystem_entry_id = if is_own {
-                            None
-                        } else {
-                            Some(entry.entry_id.clone())
-                        };
-                    }
-                }
+            if entry.kind == SharedTechKind::SubsystemBreakthrough
+                && entry.quality_bonus_bp > best_subsystem_bonus_bp
+            {
+                best_subsystem_bonus_bp = entry.quality_bonus_bp;
+                best_subsystem_entry_id = if is_own {
+                    None
+                } else {
+                    Some(entry.entry_id.clone())
+                };
             }
         }
     }
 
-    if let Some(shared) = best_shared {
-        let mut specs = shared.specs_snapshot.unwrap();
-        let prof_bp = yard.proficiency_bp(req_scale);
-        specs.reliability_bp = ((specs.reliability_bp as u64 * (9_200 + (prof_bp as u64) / 10))
-            / 10_000)
-            .clamp(7_800, 9_900) as u32;
-        let is_own = shared.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
-        let licensed_id = if is_own { None } else { Some(shared.entry_id) };
-        return (specs, licensed_id, shared.quality_bonus_bp);
-    }
-
-    // 2. Otherwise synthesize regional baseline + yard specialization + unlocked subsystem tech!
     let base_specs = if military::is_warship(hull_class) {
         let standard = |engine, armor, weapon| {
             military::compute_frozen_blueprint_specs(
@@ -1527,6 +1584,7 @@ pub fn synthesize_regional_yard_specs_for_hull(
         };
         super::contracts::build_npc_anchor_quote(world, &yard.polity_id, &dummy_rfq).specs
     };
+
     let mut specs = base_specs;
     let spec_fit_bp: i64 = match (yard.specialization, req_scale) {
         (RegionalYardSpecialization::EscortScreen, YardScale::Small) => 700,
@@ -1535,23 +1593,100 @@ pub fn synthesize_regional_yard_specs_for_hull(
         (RegionalYardSpecialization::MerchantLogistics, YardScale::Small) => 550,
         _ => 200,
     };
-    let own_gen_bp = ((yard.local_tech_gen.saturating_sub(1)) as i64) * 450;
+    let own_gen_bp = ((yard.local_tech_gen.min(8).saturating_sub(1)) as i64) * 450;
     let prof_bonus_bp = ((yard.proficiency_bp(req_scale) as i64) - 6_500).clamp(-800, 2_400) / 3;
-    let total_boost_bp = (10_000 + spec_fit_bp + own_gen_bp + prof_bonus_bp + best_subsystem_bonus_bp as i64)
-        .clamp(9_000, 18_500);
+    let total_boost_bp =
+        (10_000 + spec_fit_bp + own_gen_bp + prof_bonus_bp + best_subsystem_bonus_bp as i64)
+            .clamp(9_000, 18_500);
 
-    specs.armor_milli = (specs.armor_milli * total_boost_bp) / 10_000;
-    specs.firepower_milli = (specs.firepower_milli * total_boost_bp) / 10_000;
+    specs.armor_milli = ((specs.armor_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
+    specs.firepower_milli =
+        ((specs.firepower_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
     specs.kinetic_firepower_milli = specs.firepower_milli;
-    specs.penetration_milli = (specs.penetration_milli * total_boost_bp) / 10_000;
-    specs.max_hp_milli = (specs.max_hp_milli * total_boost_bp) / 10_000;
+    specs.penetration_milli =
+        ((specs.penetration_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
+    specs.max_hp_milli = ((specs.max_hp_milli as i128 * total_boost_bp as i128) / 10_000) as i64;
     specs.reliability_bp = (8_600 + (yard.proficiency_bp(req_scale) / 12)).clamp(8_000, 9_850);
+    clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
 
     (
         specs,
         best_subsystem_entry_id,
         (total_boost_bp - 10_000).max(0) as u32,
     )
+}
+
+/// Select the best available tech/specs (`own innovation` OR `unlocked 2A shared tech`) for `yard`
+/// building `hull_class`, returning `(specs, Option<shared_entry_id>, tech_quality_bp)`.
+pub fn synthesize_regional_yard_specs_for_hull(
+    world: &WorldV2,
+    yard: &RegionalShipyard,
+    hull_class: HullClass,
+    min_rfq: Option<&RfqSpec>,
+) -> (FrozenShipSpecs, Option<String>, u32) {
+    let now_day = world.clock.day;
+    let req_scale = hull_class.yard_scale();
+
+    // 1. Check `ImperialTechSharingBook` for either `yard`'s own exclusive/shared designs OR
+    //    other domestic creators' unlocked (`now_day >= shared_unlock_day`) designs!
+    let mut best_shared: Option<SharedTechEntry> = None;
+
+    if let Some(sb) = world
+        .contracts
+        .regional_shipyards
+        .tech_sharing_by_polity
+        .get(&yard.polity_id)
+    {
+        for entry in sb.entries.values() {
+            let is_own = entry.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
+            if !is_own && !entry.is_unlocked_at(now_day) {
+                continue;
+            }
+            if entry.kind == SharedTechKind::CertifiedBlueprint
+                && entry.hull_class == Some(hull_class)
+            {
+                if let Some(ref sp) = entry.specs_snapshot {
+                    let meets_rfq = min_rfq.is_none_or(|r| {
+                        sp.armor_milli >= r.min_armor_milli
+                            && sp.firepower_milli >= r.min_firepower_milli
+                            && sp.delta_v_milli >= r.min_delta_v_milli
+                            && (r.max_crew_nominal == 0 || sp.crew_nominal <= r.max_crew_nominal)
+                    });
+                    if meets_rfq
+                        && best_shared.as_ref().is_none_or(|prev| {
+                            let prev_is_own =
+                                prev.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
+                            entry.quality_bonus_bp > prev.quality_bonus_bp
+                                || (entry.quality_bonus_bp == prev.quality_bonus_bp
+                                    && ((is_own && !prev_is_own)
+                                        || (is_own == prev_is_own
+                                            && entry.created_day >= prev.created_day)))
+                        })
+                    {
+                        best_shared = Some(entry.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(shared) = best_shared {
+        let mut specs = shared.specs_snapshot.unwrap();
+        let prof_bp = yard.proficiency_bp(req_scale);
+        specs.reliability_bp = ((specs.reliability_bp as u64 * (9_200 + (prof_bp as u64) / 10))
+            / 10_000)
+            .clamp(7_800, 9_900) as u32;
+        clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
+        let is_own = shared.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
+        let licensed_id = if is_own { None } else { Some(shared.entry_id) };
+        return (specs, licensed_id, shared.quality_bonus_bp);
+    }
+
+    // 2. Otherwise synthesize non-compounding static regional baseline + yard specialization + unlocked subsystem tech!
+    let (mut specs, sub_id, bonus_bp) =
+        synthesize_static_regional_baseline_specs(world, yard, hull_class, min_rfq);
+    clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
+    (specs, sub_id, bonus_bp)
 }
 
 /// Compute a concrete `RegionalRfqBid` from an open `RegionalShipyard` on `rfq`.
@@ -3293,19 +3428,25 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
                 continue;
             };
             let (mut specs, _, _) =
-                synthesize_regional_yard_specs_for_hull(world, &y_now, target_hull, None);
-            let quality_bonus_bp = (450 + (next_gen as u32) * 280).min(3_600);
-            let mult_bp = 10_000 + quality_bonus_bp as i64 / 2;
-            specs.armor_milli = (specs.armor_milli * mult_bp) / 10_000;
-            specs.firepower_milli = (specs.firepower_milli * mult_bp) / 10_000;
+                synthesize_static_regional_baseline_specs(world, &y_now, target_hull, None);
+            let capped_gen = next_gen.min(8);
+            let quality_bonus_bp = (450 + (capped_gen as u32) * 280).min(3_200);
+            let mult_bp = 10_000 + (quality_bonus_bp as i64) / 2;
+            let dv_mult_bp = 10_000 + (quality_bonus_bp as i64) / 4;
+            specs.armor_milli = ((specs.armor_milli as i128 * mult_bp as i128) / 10_000) as i64;
+            specs.firepower_milli =
+                ((specs.firepower_milli as i128 * mult_bp as i128) / 10_000) as i64;
             specs.kinetic_firepower_milli = specs.firepower_milli;
-            specs.penetration_milli = (specs.penetration_milli * mult_bp) / 10_000;
-            specs.max_hp_milli = (specs.max_hp_milli * mult_bp) / 10_000;
-            specs.delta_v_milli = (specs.delta_v_milli * (10_000 + quality_bonus_bp as i64 / 4)) / 10_000;
+            specs.penetration_milli =
+                ((specs.penetration_milli as i128 * mult_bp as i128) / 10_000) as i64;
+            specs.max_hp_milli = ((specs.max_hp_milli as i128 * mult_bp as i128) / 10_000) as i64;
+            specs.delta_v_milli =
+                ((specs.delta_v_milli as i128 * dv_mult_bp as i128) / 10_000) as i64;
+            clamp_regional_specs_to_t3_ceiling(world, target_hull, &mut specs);
 
             let title = format!(
                 "{}·第{}代{:?}专精型",
-                y_now.name_zh, next_gen, target_hull
+                y_now.name_zh, capped_gen, target_hull
             );
             let _ = register_regional_yard_innovation(
                 world,
@@ -5037,6 +5178,174 @@ mod tests {
             world.contracts.regional_shipyards.yards[&gov_yid].completed_deliveries > prev_deliv,
             "Regional Shipyard completed_deliveries must increment on RFQ delivery"
         );
+        ship_cohorts::verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn regional_yard_25_consecutive_breakthroughs_never_compound_past_t3_ceiling() {
+        let mut world = make_p4b_world("p4b_25_consecutive_breakthroughs_no_compound");
+        let noble_planet =
+            setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 8, 7_500);
+        if let Some(pl) = world.galaxy.planets.get_mut(&noble_planet) {
+            pl.dev.buildings.push(PlanetBuildingKind::ResearchAcademy);
+        }
+
+        // Month 0: found the Noble RegionalShipyard (`HeavyCapitalShipbuilding`).
+        settle_regional_shipyards_month(&mut world).expect("found noble regional yard");
+        let noble_yid = world.contracts.regional_shipyards.yard_by_planet[&noble_planet].clone();
+
+        // Fund working capital and ensure Capital drydock scale so 25 consecutive monthly
+        // breakthroughs execute cleanly on `HullClass::Battleship`.
+        let yard_acc = RegionalShipyard::ledger_account_id(&noble_yid);
+        world
+            .ledger
+            .transfer(
+                AccountId::Polity("empire_0".into()),
+                yard_acc,
+                Milli::from_int(4_000),
+                "测试拨付地方船厂持续研发资本金",
+                None,
+            )
+            .expect("fund regional yard R&D working capital");
+        if let Some(y) = world.contracts.regional_shipyards.yards.get_mut(&noble_yid) {
+            y.max_yard_scale = YardScale::Capital;
+            y.specialization = RegionalYardSpecialization::HeavyCapitalShipbuilding;
+            y.proficiency_bp_by_scale.insert(YardScale::Capital, 11_800);
+            y.rd_progress_milli = 0;
+        }
+        assert_eq!(
+            world.contracts.regional_shipyards.yards[&noble_yid].innovations_count,
+            0
+        );
+
+        let t3_ref = military::compute_frozen_blueprint_specs(
+            HullClass::Battleship,
+            3,
+            3,
+            3,
+            0,
+            "proc_standard",
+        );
+        let max_boost_bp = world
+            .rules_cfg
+            .regional_yard_max_boost_bp
+            .clamp(10_500, 24_000);
+        let max_kin_bp = 10_000 + ((max_boost_bp - 10_000) * 55) / 100;
+        let max_fp = ((t3_ref.firepower_milli as i128 * max_boost_bp as i128) / 10_000) as i64;
+        let max_hp = ((t3_ref.max_hp_milli as i128 * max_boost_bp as i128) / 10_000) as i64;
+        let max_armor = ((t3_ref.armor_milli as i128 * max_boost_bp as i128) / 10_000) as i64;
+        let max_dv = ((t3_ref.delta_v_milli as i128 * max_kin_bp as i128) / 10_000) as i64;
+
+        let mut saturated_specs: Option<FrozenShipSpecs> = None;
+
+        for round in 1..=25_u32 {
+            let gen_before_round = {
+                let y = world
+                    .contracts
+                    .regional_shipyards
+                    .yards
+                    .get_mut(&noble_yid)
+                    .unwrap();
+                y.rd_progress_milli = REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI;
+                y.local_tech_gen
+            };
+
+            world.clock.day += 30;
+            settle_regional_shipyards_month(&mut world).expect("monthly regional settle");
+            step_regional_shipyards_day(&mut world).expect("daily regional step");
+
+            let yard_after = &world.contracts.regional_shipyards.yards[&noble_yid];
+            assert_eq!(
+                yard_after.innovations_count, round,
+                "Expected exact breakthrough #{round} on regional yard"
+            );
+
+            let (specs, _, _) = synthesize_regional_yard_specs_for_hull(
+                &world,
+                yard_after,
+                HullClass::Battleship,
+                None,
+            );
+
+            assert!(
+                specs.firepower_milli <= max_fp,
+                "Round {round}: firepower_milli {} exceeded T3 ceiling {max_fp}",
+                specs.firepower_milli
+            );
+            assert!(
+                specs.max_hp_milli <= max_hp,
+                "Round {round}: max_hp_milli {} exceeded T3 ceiling {max_hp}",
+                specs.max_hp_milli
+            );
+            assert!(
+                specs.armor_milli <= max_armor,
+                "Round {round}: armor_milli {} exceeded T3 ceiling {max_armor}",
+                specs.armor_milli
+            );
+            assert!(
+                specs.delta_v_milli <= max_dv,
+                "Round {round}: delta_v_milli {} exceeded T3 kinematics ceiling {max_dv}",
+                specs.delta_v_milli
+            );
+            assert_eq!(
+                specs.kinetic_firepower_milli
+                    + specs.thermal_firepower_milli
+                    + specs.missile_firepower_milli,
+                specs.firepower_milli,
+                "Round {round}: multi-axis firepower sum must equal firepower_milli"
+            );
+
+            if gen_before_round == 8 {
+                if let Some(ref sat) = saturated_specs {
+                    assert_eq!(
+                        specs.firepower_milli, sat.firepower_milli,
+                        "Round {round}: firepower_milli must stop growing once local_tech_gen saturates at 8"
+                    );
+                    assert_eq!(
+                        specs.max_hp_milli, sat.max_hp_milli,
+                        "Round {round}: max_hp_milli must stop growing once local_tech_gen saturates at 8"
+                    );
+                    assert_eq!(
+                        specs.armor_milli, sat.armor_milli,
+                        "Round {round}: armor_milli must stop growing once local_tech_gen saturates at 8"
+                    );
+                    assert_eq!(
+                        specs.delta_v_milli, sat.delta_v_milli,
+                        "Round {round}: delta_v_milli must stop growing once local_tech_gen saturates at 8"
+                    );
+                } else {
+                    saturated_specs = Some(specs);
+                }
+            }
+        }
+
+        assert!(
+            saturated_specs.is_some(),
+            "local_tech_gen must reach saturation (8) well before breakthrough #25"
+        );
+
+        // Verify direct multi-axis clamping on an inflated legacy snapshot (`3.55B` explosion scenario).
+        let mut legacy_inflated = t3_ref;
+        legacy_inflated.firepower_milli = 3_550_000_000;
+        legacy_inflated.kinetic_firepower_milli = 1_600_000_000;
+        legacy_inflated.thermal_firepower_milli = 1_200_000_000;
+        legacy_inflated.missile_firepower_milli = 750_000_000;
+        legacy_inflated.max_hp_milli = 3_550_000_000;
+        legacy_inflated.armor_milli = 3_550_000_000;
+        legacy_inflated.delta_v_milli = 500_000;
+        clamp_regional_specs_to_t3_ceiling(&world, HullClass::Battleship, &mut legacy_inflated);
+        assert_eq!(legacy_inflated.firepower_milli, max_fp);
+        assert_eq!(
+            legacy_inflated.kinetic_firepower_milli
+                + legacy_inflated.thermal_firepower_milli
+                + legacy_inflated.missile_firepower_milli,
+            legacy_inflated.firepower_milli
+        );
+        assert_eq!(legacy_inflated.max_hp_milli, max_hp);
+        assert_eq!(legacy_inflated.armor_milli, max_armor);
+        assert_eq!(legacy_inflated.delta_v_milli, max_dv);
+
         ship_cohorts::verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();
     }

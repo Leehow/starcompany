@@ -128,6 +128,7 @@ function collectCutawayEntries(view, role) {
       boarding: sh.boarding_campaign || null,
       spaceCity: sh.space_city || null,
       regionalDamage: sh.regional_damage || null,
+      maintenance: sh.maintenance || null,
       chronicles: Array.isArray(sh.ship_chronicle) ? sh.ship_chronicle : [],
     });
   }
@@ -432,6 +433,63 @@ function renderTab2RegionalDamageAndKeel(view, entry, role) {
           `;
         }).join('')}
       </div>
+
+      ${entry.maintenance ? (() => {
+        const mt = entry.maintenance;
+        const parts = Array.isArray(mt.parts) ? mt.parts : [];
+        return `
+          <div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.58);border:1px solid rgba(148,163,184,0.24)" data-morph-key="cut-maint-${role}-${escapeHtml(entry.id)}">
+            <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+              <div>
+                <strong style="color:#fde68a;font-size:12.5px">🔩 整舰 SLA 维保合约与在役零件可靠性/战损停费清单</strong>
+                <div class="v2-muted" style="font-size:11px;margin-top:2px">承建方：${escapeHtml(mt.builder_corp_name || mt.builder_corp_id)} · 综合可靠性 ${((num(mt.hull_reliability_bp, 9000)) / 100).toFixed(1)}% · 维保倍率 ${fmtMultFromBp(mt.upkeep_mult_bp)} · 零件击毁或入坞报废换新后立即停计该零件维保费</div>
+              </div>
+              <div class="v2-row v2-mono" style="gap:8px;flex-wrap:wrap;font-size:11px">
+                <span class="v2-pill v2-pill-cyan">月度 SLA ${fmtCr(mt.last_month_sla_due, 1)} Cr/月 (实付 ${fmtCr(mt.last_month_sla_paid, 1)})</span>
+                ${num(mt.deferred_months, 0) > 0 ? `<span class="v2-pill v2-pill-danger">欠保停保 ${num(mt.deferred_months, 0)} 月</span>` : ''}
+                ${num(mt.destroyed_parts_count, 0) > 0 ? `<span class="v2-pill v2-pill-danger">战损击毁停费 ${num(mt.destroyed_parts_count, 0)} 件</span>` : ''}
+                ${num(mt.retired_parts_count, 0) > 0 ? `<span class="v2-pill">已换新报废 ${num(mt.retired_parts_count, 0)} 件</span>` : ''}
+                ${num(mt.combat_malfunctions_suffered, 0) > 0 ? `<span class="v2-pill v2-pill-warn">实战故障 ×${num(mt.combat_malfunctions_suffered, 0)}</span>` : ''}
+              </div>
+            </div>
+            ${parts.length > 0 ? `
+              <div class="v2-table-wrap">
+                <table class="v2-table v2-mono" style="font-size:11px">
+                  <thead>
+                    <tr>
+                      <th style="padding:4px 6px">在役部件</th>
+                      <th style="padding:4px 6px">来源</th>
+                      <th style="padding:4px 6px">数量</th>
+                      <th style="padding:4px 6px">可靠 / 磨损</th>
+                      <th style="padding:4px 6px">状态</th>
+                      <th style="padding:4px 6px">维保倍率 / 上月实付</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${parts.map((pt) => {
+                      const pillCls = pt.condition === 'active'
+                        ? 'v2-pill-good'
+                        : (pt.condition === 'damaged' || pt.condition === 'malfunctioning')
+                          ? 'v2-pill-warn'
+                          : 'v2-pill-danger';
+                      return `
+                        <tr data-morph-key="cut-part-${escapeHtml(entry.id)}-${escapeHtml(pt.part_instance_id)}">
+                          <td style="padding:4px 6px"><b>${escapeHtml(pt.component_name)}</b> <span class="v2-muted">Rev.${num(pt.revision, 1)}</span></td>
+                          <td style="padding:4px 6px">${escapeHtml(pt.source_vendor_id || '自研产线')}</td>
+                          <td style="padding:4px 6px">×${num(pt.quantity, 1)}</td>
+                          <td style="padding:4px 6px">${(num(pt.reliability_bp, 9000) / 100).toFixed(1)}% / ${(num(pt.wear_bp, 0) / 100).toFixed(1)}%</td>
+                          <td style="padding:4px 6px"><span class="v2-pill ${pillCls}" style="font-size:10px">${escapeHtml(pt.condition_zh)}</span></td>
+                          <td style="padding:4px 6px">${pt.bills_upkeep ? `${fmtMultFromBp(pt.upkeep_mult_bp)} · ${fmtCr(pt.last_month_upkeep_paid, 2)} Cr/月` : '<span class="v2-muted">0 Cr/月 (已停计)</span>'}</td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            ` : ''}
+          </div>
+        `;
+      })() : ''}
     </div>
   `;
 }

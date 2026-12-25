@@ -129,6 +129,21 @@ fn read_opt_i64(tbl: &Table, key: &str, default: i64) -> Result<i64, ScriptHostE
     }
 }
 
+fn read_opt_bool(tbl: &Table, key: &str, default: bool) -> Result<bool, ScriptHostError> {
+    match tbl
+        .get::<Value>(key)
+        .map_err(|e| ScriptHostError::Lua(format!("读取 Lua 键 `{key}` 失败: {e}")))?
+    {
+        Value::Nil => Ok(default),
+        Value::Boolean(b) => Ok(b),
+        Value::Integer(v) => Ok(v != 0),
+        other => Err(ScriptHostError::Lua(format!(
+            "Lua 键 `{key}` 应为布尔值或 0/1，实际类型: {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn read_i64_array<const N: usize>(
     tbl: &Table,
     key: &str,
@@ -382,6 +397,55 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
     )?
     .clamp(0, 6_000);
 
+    let regional_yard_max_boost_bp = read_opt_i64(
+        tbl,
+        "regional_yard_max_boost_bp",
+        def.regional_yard_max_boost_bp,
+    )?
+    .clamp(10_500, 24_000);
+    let pact_join_grievance_bp = read_opt_i64(
+        tbl,
+        "pact_join_grievance_bp",
+        def.pact_join_grievance_bp as i64,
+    )?
+    .clamp(2_000, 9_500) as u16;
+    let void_swarm_wave_cooldown_days = read_opt_i64(
+        tbl,
+        "void_swarm_wave_cooldown_days",
+        def.void_swarm_wave_cooldown_days as i64,
+    )?
+    .clamp(15, 720) as u32;
+    let rolling_milestone_capital_enabled = read_opt_bool(
+        tbl,
+        "rolling_milestone_capital_enabled",
+        def.rolling_milestone_capital_enabled,
+    )?;
+    let rd_generalist_ceiling_bp = read_opt_i64(
+        tbl,
+        "rd_generalist_ceiling_bp",
+        def.rd_generalist_ceiling_bp,
+    )?
+    .clamp(10_500, 13_000);
+    let rd_specialist_ceiling_bp = read_opt_i64(
+        tbl,
+        "rd_specialist_ceiling_bp",
+        def.rd_specialist_ceiling_bp,
+    )?
+    .max(rd_generalist_ceiling_bp + 500)
+    .min(15_000);
+    let raw_gen_lines = read_i64_array(
+        tbl,
+        "rd_gen_metric_thresholds_bp",
+        def.rd_gen_metric_thresholds_bp,
+    )?;
+    let mut rd_gen_metric_thresholds_bp = [0i64; 5];
+    let mut prev_line = 10_100i64;
+    for i in 0..5 {
+        let clamped = raw_gen_lines[i].max(prev_line + 150).min(14_900);
+        rd_gen_metric_thresholds_bp[i] = clamped;
+        prev_line = clamped;
+    }
+
     Ok(V2RulesConfig {
         procurement_horizon_days: read_opt_i64(tbl,"procurement_horizon_days",def.procurement_horizon_days as i64)?.clamp(1,3600) as u32,
         merchant_capacity: read_opt_i64(tbl, "merchant_capacity", def.merchant_capacity)?.clamp(0,1000000),
@@ -421,6 +485,13 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         war_support_casualty_drag_bp,
         war_goal_switch_annex_shock_bp,
         war_goal_switch_vassalize_shock_bp,
+        regional_yard_max_boost_bp,
+        pact_join_grievance_bp,
+        void_swarm_wave_cooldown_days,
+        rolling_milestone_capital_enabled,
+        rd_generalist_ceiling_bp,
+        rd_specialist_ceiling_bp,
+        rd_gen_metric_thresholds_bp,
         lua_revision: def.lua_revision,
     })
 }
@@ -490,6 +561,24 @@ fn parse_v2_ai_table(tbl: &Table) -> Result<V2AiWeights, ScriptHostError> {
             def.ai_draft_utilization_bp as i64,
         )?
         .clamp(0, 10_000) as u32,
+        corp_rd_pause_cash_milli: read_opt_i64(
+            tbl,
+            "corp_rd_pause_cash_milli",
+            def.corp_rd_pause_cash_milli,
+        )?
+        .max(0),
+        corp_rd_full_cash_milli: read_opt_i64(
+            tbl,
+            "corp_rd_full_cash_milli",
+            def.corp_rd_full_cash_milli,
+        )?
+        .max(100_000),
+        gov_vs_fief_bias_bp: read_opt_i64(
+            tbl,
+            "gov_vs_fief_bias_bp",
+            def.gov_vs_fief_bias_bp,
+        )?
+        .clamp(-5_000, 10_000),
     })
 }
 

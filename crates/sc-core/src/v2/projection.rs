@@ -939,6 +939,20 @@ pub struct ViewComponentDesign {
     pub last_report: Option<ComponentTestReport>,
     pub patent_id: Option<String>,
     pub built_units: u32,
+    #[serde(default)]
+    pub initial_teething_rel_bp: u32,
+    #[serde(default)]
+    pub target_mature_rel_bp: u32,
+    #[serde(default)]
+    pub upkeep_mult_bp: i64,
+    #[serde(default)]
+    pub bench_test_cycles: u32,
+    #[serde(default)]
+    pub sea_trial_cycles: u32,
+    #[serde(default)]
+    pub combat_stress_cycles: u32,
+    #[serde(default)]
+    pub fleet_operating_part_months: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -951,6 +965,45 @@ pub struct ViewCorpScience {
     pub materials: Vec<ViewMaterialScience>,
     pub components: Vec<ViewComponentDesign>,
     pub patents: Vec<PatentRecordV2>,
+    #[serde(default)]
+    pub maintenance_summary: crate::v2::types::CorpMaintenanceSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewInstalledPartStatus {
+    pub part_instance_id: String,
+    pub category: ComponentCategory,
+    pub component_id: String,
+    pub component_name: String,
+    pub subtype: String,
+    pub revision: u16,
+    pub quantity: u32,
+    pub source_vendor_id: Option<String>,
+    pub reliability_bp: u32,
+    pub wear_bp: u16,
+    pub condition: String,
+    pub condition_zh: String,
+    pub bills_upkeep: bool,
+    pub upkeep_mult_bp: i64,
+    pub operating_months: u32,
+    pub last_month_upkeep_paid: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewShipMaintenanceStatus {
+    pub builder_corp_id: String,
+    pub builder_corp_name: String,
+    pub hull_reliability_bp: u32,
+    pub upkeep_mult_bp: i64,
+    pub base_hull_sla_fee: Milli,
+    pub last_month_sla_due: Milli,
+    pub last_month_sla_paid: Milli,
+    pub cumulative_sla_paid: Milli,
+    pub deferred_months: u16,
+    pub retired_parts_count: u32,
+    pub destroyed_parts_count: u32,
+    pub combat_malfunctions_suffered: u32,
+    pub parts: Vec<ViewInstalledPartStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,6 +1047,9 @@ pub struct ViewCorpShip {
     // --- [p3-damage-limphome] ---
     #[serde(default)]
     pub regional_damage: Option<crate::v2::regional_combat::ViewShipRegionalDamage>,
+    // --- [lifecycle-sla-maintenance] ---
+    #[serde(default)]
+    pub maintenance: Option<ViewShipMaintenanceStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1006,6 +1062,10 @@ pub struct ViewDamagedNavalShip {
     pub max_hp_milli: i64,
     pub est_alloys_need: Milli,
     pub est_armor_need: Milli,
+    #[serde(default)]
+    pub damaged_parts_count: u32,
+    #[serde(default)]
+    pub destroyed_parts_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1409,6 +1469,67 @@ pub struct ViewShip {
     // --- [p3-damage-limphome] ---
     #[serde(default)]
     pub regional_damage: Option<crate::v2::regional_combat::ViewShipRegionalDamage>,
+    // --- [lifecycle-sla-maintenance] ---
+    #[serde(default)]
+    pub maintenance: Option<ViewShipMaintenanceStatus>,
+}
+
+fn project_ship_maintenance_status(
+    world: &WorldV2,
+    ship_id: &str,
+) -> Option<ViewShipMaintenanceStatus> {
+    let rec = world.assets.ship_maintenance.get(ship_id)?;
+    let builder_name = world
+        .corps
+        .get(&rec.builder_corp_id)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| rec.builder_corp_id.clone());
+    let parts: Vec<ViewInstalledPartStatus> = rec
+        .active_parts
+        .iter()
+        .map(|p| {
+            let mult = if p.condition.bills_monthly_upkeep() {
+                (crate::v2::types::reliability_upkeep_mult_bp(p.reliability_bp, p.wear_bp)
+                    * p.condition.condition_upkeep_mult_bp())
+                    / 10_000
+            } else {
+                0
+            };
+            ViewInstalledPartStatus {
+                part_instance_id: p.part_instance_id.clone(),
+                category: p.category,
+                component_id: p.component_id.clone(),
+                component_name: p.component_name.clone(),
+                subtype: p.subtype.clone(),
+                revision: p.revision,
+                quantity: p.quantity,
+                source_vendor_id: p.source_vendor_id.clone(),
+                reliability_bp: p.reliability_bp,
+                wear_bp: p.wear_bp,
+                condition: p.condition.as_str().to_string(),
+                condition_zh: p.condition.label_zh().to_string(),
+                bills_upkeep: p.condition.bills_monthly_upkeep(),
+                upkeep_mult_bp: mult,
+                operating_months: p.operating_months,
+                last_month_upkeep_paid: p.last_month_upkeep_paid,
+            }
+        })
+        .collect();
+    Some(ViewShipMaintenanceStatus {
+        builder_corp_id: rec.builder_corp_id.clone(),
+        builder_corp_name: builder_name,
+        hull_reliability_bp: rec.hull_reliability_bp,
+        upkeep_mult_bp: crate::v2::types::reliability_upkeep_mult_bp(rec.hull_reliability_bp, 0),
+        base_hull_sla_fee: rec.base_hull_sla_fee,
+        last_month_sla_due: rec.last_month_sla_due,
+        last_month_sla_paid: rec.last_month_sla_paid,
+        cumulative_sla_paid: rec.cumulative_sla_paid,
+        deferred_months: rec.deferred_months,
+        retired_parts_count: rec.retired_parts_count,
+        destroyed_parts_count: rec.destroyed_parts_count,
+        combat_malfunctions_suffered: rec.combat_malfunctions_suffered,
+        parts,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3806,26 +3927,54 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .science
                 .components
                 .values()
-                .map(|d| ViewComponentDesign {
-                    id: d.id.clone(),
-                    name: d.name.clone(),
-                    category: d.category,
-                    allowed_zone: d.category.allowed_zone(&d.subtype).to_string(),
-                    subtype: d.subtype.clone(),
-                    material_family: d.material_family,
-                    process_id: d.process_id.clone(),
-                    intensity_bp: d.intensity_bp,
-                    tuning_bp: d.tuning_bp,
-                    is_baseline_gen0: d.is_baseline_gen0,
-                    stage: d.stage,
-                    revision: d.revision,
-                    tests_run: d.tests_run,
-                    empirical_fit_bp: d.empirical_fit_bp,
-                    predicted_specs: d.predicted_specs.clone(),
-                    measured_specs: d.measured_specs.clone(),
-                    last_report: d.last_report.clone(),
-                    patent_id: d.patent_id.clone(),
-                    built_units: d.built_units,
+                .map(|d| {
+                    let eff_rel = d
+                        .measured_specs
+                        .as_ref()
+                        .unwrap_or(&d.predicted_specs)
+                        .reliability_bp;
+                    let tel = c
+                        .science
+                        .reliability_telemetry
+                        .get(&d.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    ViewComponentDesign {
+                        id: d.id.clone(),
+                        name: d.name.clone(),
+                        category: d.category,
+                        allowed_zone: d.category.allowed_zone(&d.subtype).to_string(),
+                        subtype: d.subtype.clone(),
+                        material_family: d.material_family,
+                        process_id: d.process_id.clone(),
+                        intensity_bp: d.intensity_bp,
+                        tuning_bp: d.tuning_bp,
+                        is_baseline_gen0: d.is_baseline_gen0,
+                        stage: d.stage,
+                        revision: d.revision,
+                        tests_run: d.tests_run,
+                        empirical_fit_bp: d.empirical_fit_bp,
+                        predicted_specs: d.predicted_specs.clone(),
+                        measured_specs: d.measured_specs.clone(),
+                        last_report: d.last_report.clone(),
+                        patent_id: d.patent_id.clone(),
+                        built_units: d.built_units,
+                        initial_teething_rel_bp: if tel.initial_teething_rel_bp > 0 {
+                            tel.initial_teething_rel_bp
+                        } else {
+                            eff_rel
+                        },
+                        target_mature_rel_bp: if tel.target_mature_rel_bp > 0 {
+                            tel.target_mature_rel_bp
+                        } else {
+                            eff_rel
+                        },
+                        upkeep_mult_bp: crate::v2::types::reliability_upkeep_mult_bp(eff_rel, 0),
+                        bench_test_cycles: tel.bench_test_cycles.max(d.tests_run as u32),
+                        sea_trial_cycles: tel.sea_trial_cycles,
+                        combat_stress_cycles: tel.combat_stress_cycles,
+                        fleet_operating_part_months: tel.fleet_operating_part_months,
+                    }
                 })
                 .collect();
             let patents: Vec<PatentRecordV2> = c.science.patents.values().cloned().collect();
@@ -3838,6 +3987,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 materials,
                 components,
                 patents,
+                maintenance_summary: c.science.maintenance_summary.clone(),
             })
         } else {
             None
@@ -3953,6 +4103,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     regional_damage: crate::v2::regional_combat::project_ship_regional_damage(
                         world, &s.id,
                     ),
+                    // --- [lifecycle-sla-maintenance] ---
+                    maintenance: project_ship_maintenance_status(world, &s.id),
                 })
                 .collect();
 
@@ -3962,20 +4114,65 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .ships
                 .values()
                 .filter(|s| {
-                    s.owner == pol_owner
-                        && is_warship(s.specs.hull_class)
-                        && s.hp_milli > 0
-                        && s.hp_milli < s.specs.max_hp_milli
+                    if s.owner != pol_owner || !is_warship(s.specs.hull_class) || s.hp_milli <= 0 {
+                        return false;
+                    }
+                    let hp_damaged = s.hp_milli < s.specs.max_hp_milli;
+                    let reg_damaged = world
+                        .assets
+                        .ship_damage_profiles
+                        .get(&s.id)
+                        .is_some_and(|d| d.has_any_regional_damage());
+                    let part_damaged = world
+                        .assets
+                        .ship_maintenance
+                        .get(&s.id)
+                        .is_some_and(|m| {
+                            m.active_parts.iter().any(|p| {
+                                p.condition != crate::v2::types::InstalledPartCondition::Scrapped
+                                    && (p.condition
+                                        != crate::v2::types::InstalledPartCondition::Active
+                                        || p.wear_bp >= 2_500)
+                            })
+                        });
+                    hp_damaged || reg_damaged || part_damaged
                 })
                 .filter_map(|s| {
                     let sys_id = match &s.location {
                         LocationId::System(sid) | LocationId::Depot(sid) => sid.clone(),
                         _ => return None,
                     };
+                    let (damaged_parts_count, destroyed_parts_count) = world
+                        .assets
+                        .ship_maintenance
+                        .get(&s.id)
+                        .map(|m| {
+                            let mut dmg = 0u32;
+                            let mut dst = 0u32;
+                            for p in &m.active_parts {
+                                match p.condition {
+                                    crate::v2::types::InstalledPartCondition::Damaged
+                                    | crate::v2::types::InstalledPartCondition::Malfunctioning => {
+                                        dmg = dmg.saturating_add(p.quantity);
+                                    }
+                                    crate::v2::types::InstalledPartCondition::Active
+                                        if p.wear_bp >= 2_500 =>
+                                    {
+                                        dmg = dmg.saturating_add(p.quantity);
+                                    }
+                                    crate::v2::types::InstalledPartCondition::Destroyed => {
+                                        dst = dst.saturating_add(p.quantity);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            (dmg, dst)
+                        })
+                        .unwrap_or((0, 0));
                     let cmd = s.specs.hull_class.command_size() as i64;
-                    let dmg_bp = (((s.specs.max_hp_milli - s.hp_milli).max(1) as i128 * 10_000)
+                    let dmg_bp = (((s.specs.max_hp_milli - s.hp_milli).max(0) as i128 * 10_000)
                         / (s.specs.max_hp_milli.max(1) as i128))
-                    .clamp(500, 9_500) as i64;
+                    .clamp(800, 9_500) as i64;
                     Some(ViewDamagedNavalShip {
                         id: s.id.clone(),
                         name: s.name.clone(),
@@ -3989,6 +4186,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         est_armor_need: Milli::from_int(cmd * 5)
                             .mul_bp(dmg_bp)
                             .max(Milli::from_int(1)),
+                        damaged_parts_count,
+                        destroyed_parts_count,
                     })
                 })
                 .collect();
@@ -4750,6 +4949,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 regional_damage: crate::v2::regional_combat::project_ship_regional_damage(
                     world, &s.id,
                 ),
+                // --- [lifecycle-sla-maintenance] ---
+                maintenance: project_ship_maintenance_status(world, &s.id),
             }
         })
         .collect();

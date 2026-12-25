@@ -113,6 +113,8 @@ pub struct VoidSwarmBook {
     pub peak_swarm_power: i64,
     #[serde(default)]
     pub devoured_planet_ids: BTreeSet<PlanetId>,
+    #[serde(default)]
+    pub last_wave_spawn_day: u64,
 }
 
 impl Default for VoidSwarmBook {
@@ -130,6 +132,7 @@ impl Default for VoidSwarmBook {
             brood_ships_destroyed_by_civs: 0,
             peak_swarm_power: 0,
             devoured_planet_ids: BTreeSet::new(),
+            last_wave_spawn_day: 0,
         }
     }
 }
@@ -714,6 +717,7 @@ fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
         }
         spawn_homogeneous_brood_fleet(world, sid, scale_bp)?;
     }
+    world.governance.void_swarm.last_wave_spawn_day = world.clock.day;
 
     let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
     Ok(vec![format!(
@@ -1083,11 +1087,22 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
 }
 
 /// Spawn fresh homogeneous brood fleets at active `hive_system_ids` whenever harvested
-/// `hive_biomass_units >= BROOD_WAVE_BIOMASS_COST`.
+/// `hive_biomass_units >= BROOD_WAVE_BIOMASS_COST` and `void_swarm_wave_cooldown_days` has elapsed.
 fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     if world.governance.void_swarm.stage != VoidSwarmStage::BroodInvasion {
         return Ok(notes);
+    }
+    let cooldown = u64::from(world.rules_cfg.void_swarm_wave_cooldown_days);
+    if world.governance.void_swarm.last_wave_spawn_day > 0
+        && world.clock.day
+            < world
+                .governance
+                .void_swarm
+                .last_wave_spawn_day
+                .saturating_add(cooldown)
+    {
+        return Ok(Vec::new());
     }
     if world.governance.void_swarm.hive_biomass_units < BROOD_WAVE_BIOMASS_COST {
         return Ok(notes);
@@ -1112,12 +1127,12 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     }
 
     let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().max(3));
-    // Spawn up to 2 replicated brood waves per check in deterministic round-robin across hive nodes
+    // Spawn 1 replicated brood wave per cooldown cycle in deterministic round-robin across hive nodes
     let mut spawned = 0usize;
     while world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST
         && count_total_active_swarm_ships(world) < MAX_ACTIVE_SWARM_SHIPS
         && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
-        && spawned < 2
+        && spawned < 1
     {
         let idx = (world.governance.void_swarm.brood_waves_spawned as usize) % hive_list.len();
         let spawn_sys = &hive_list[idx];
@@ -1140,6 +1155,9 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
             "【母巢生物质增殖】噬星母巢在 {sname}({spawn_sys}) 消耗生物质孵化出「噬星第 {} 虫巢战群」！",
             world.governance.void_swarm.brood_waves_spawned
         ));
+    }
+    if spawned > 0 {
+        world.governance.void_swarm.last_wave_spawn_day = world.clock.day;
     }
 
     Ok(notes)

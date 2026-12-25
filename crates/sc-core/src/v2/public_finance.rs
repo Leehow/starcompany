@@ -121,7 +121,20 @@ fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
     let daily = mul_milli(food, domestic_price(w, &p.id, "food"))
         + mul_milli(energy, domestic_price(w, &p.id, "energy"))
         + mul_milli(alloys, domestic_price(w, &p.id, "alloys"));
-    Milli(daily.raw() * 30)
+    let sla_upkeep = w
+        .assets
+        .ship_maintenance
+        .iter()
+        .filter(|(sid, _)| {
+            w.assets
+                .ships
+                .get(*sid)
+                .is_some_and(|s| s.owner == owner && s.hp_milli > 0)
+        })
+        .fold(Milli::ZERO, |acc, (_, m)| {
+            acc + m.last_month_sla_due.max(m.base_hull_sla_fee)
+        });
+    Milli(daily.raw() * 30) + sla_upkeep
 }
 
 pub(super) fn recurring_expense(w: &WorldV2, p: &PolityState) -> Milli {

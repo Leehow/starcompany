@@ -1622,7 +1622,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
     let seat = Seat::Corp {
         corp_id: corp.id.clone(),
     };
-    if corp.receivership_active || corp.dividend_payable > Milli::ZERO {
+    if corp.receivership_active {
         return cmds;
     }
 
@@ -1709,7 +1709,7 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
         .collect();
 
     let mut designed_this_month = 0usize;
-    for tier in target_tiers {
+    for &tier in &target_tiers {
         let (cand_layout, cand_eval) =
             synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, d_star);
         if !cand_eval.synthesized_specs.valid || !cand_eval.structural.launch_safe {
@@ -1723,6 +1723,12 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
             &tech_bonuses,
         );
 
+        let has_any_same_doc_lego = corp.blueprints.values().any(|b| {
+            b.specs.valid
+                && b.block_layout.is_some()
+                && blueprint_chassis_tier(b) == tier
+                && blueprint_doctrine(b) == d_star
+        });
         let already_has_same_doc_lego = corp.blueprints.values().any(|b| {
             b.specs.valid
                 && b.block_layout.is_some()
@@ -1758,6 +1764,11 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
 
         let improves_counter_utility = match best_existing_lego_util {
             None => true,
+            Some(_prev_u)
+                if !has_any_same_doc_lego && d_star == AiShipDoctrine::AntiSwarmThermalSweeper =>
+            {
+                true
+            }
             Some(prev_u) => new_util >= prev_u + 450,
         };
         if !improves_counter_utility {
@@ -1799,6 +1810,63 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
         }
     }
 
+    // 1b. During active Void Bio-Swarm crisis, ensure every MegaCorp fields at least one dedicated
+    //     high-PD/thermal `AntiSwarmThermalSweeper` blueprint for coalition defense tenders & pitches!
+    let swarm_crisis_active = threat.bio_swarm_share_bp >= 800
+        || world
+            .polities
+            .get(VOID_SWARM_POLITY_ID)
+            .is_some_and(|p| !p.defeated && !p.fleets.is_empty());
+    let has_anti_swarm_bp = corp.blueprints.values().any(|b| {
+        b.specs.valid
+            && b.block_layout.is_some()
+            && blueprint_doctrine(b) == AiShipDoctrine::AntiSwarmThermalSweeper
+    });
+    if designed_this_month < 2
+        && swarm_crisis_active
+        && !has_anti_swarm_bp
+        && d_star != AiShipDoctrine::AntiSwarmThermalSweeper
+    {
+        let sweeper_tier = [
+            BlockChassisTier::Medium,
+            BlockChassisTier::Capital,
+            BlockChassisTier::Small,
+        ]
+        .into_iter()
+        .find(|t| target_tiers.contains(t));
+        if let Some(tier) = sweeper_tier {
+            let (sw_layout, sw_eval) = synthesize_doctrine_macro_layout(
+                Some(world),
+                Some(corp),
+                tier,
+                AiShipDoctrine::AntiSwarmThermalSweeper,
+            );
+            if sw_eval.synthesized_specs.valid && sw_eval.structural.launch_safe {
+                let tier_tag = match tier {
+                    BlockChassisTier::Small => "轻舰",
+                    BlockChassisTier::Medium => "巡洋",
+                    BlockChassisTier::Capital => "主力",
+                    BlockChassisTier::Titan => "泰坦",
+                };
+                let bp_name = format!(
+                    "{}·{}{} M{}",
+                    corp.name,
+                    AiShipDoctrine::AntiSwarmThermalSweeper.code_tag(),
+                    tier_tag,
+                    cur_month
+                );
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::DesignMacroBlockBlueprint {
+                        name: bp_name.chars().take(36).collect(),
+                        layout: sw_layout,
+                        blueprint_id: None,
+                    },
+                ));
+            }
+        }
+    }
+
     // 2. Proactive Admiralty Pitch (`PitchBlueprintToPolity`) prioritizing our counter-doctrine blueprints!
     let has_open_pitch = world
         .contracts
@@ -1821,8 +1889,10 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
 
     // 4. Optional fast in-port `RefitShipInteriorFitOut` on Corp-owned docked LEGO hulls when meta shifts
     //    between peacetime commercial trade and wartime combat/anti-swarm mobilization!
-    if let Some(refit_cmd) = select_in_port_counter_fitout_refit(world, corp, d_star, &threat) {
-        cmds.push((seat, refit_cmd));
+    if corp.dividend_payable == Milli::ZERO {
+        if let Some(refit_cmd) = select_in_port_counter_fitout_refit(world, corp, d_star, &threat) {
+            cmds.push((seat, refit_cmd));
+        }
     }
 
     cmds
@@ -3211,24 +3281,25 @@ pub fn plan_corp_rd_patents_and_vendors_month(
         return cmds;
     }
 
-    // 3. Comparative-Advantage 2-Frontier R&D Focus (`SetActiveRdFrontiers`)
+    // 3. Outcome-Constrained Comparative-Advantage Specialization (`SetActiveRdFrontiers`, 1–2 Core Domains)
     let ranked_frontiers = score_corp_comparative_advantage_frontiers(world, corp);
     let avail_for_rd = corp_cash.saturating_sub(*reserved_cash);
     let mut chosen_two: Vec<TechFrontier> = Vec::new();
     let cur_m = world.clock.month_index();
     let min_keep_rd = if cur_m < 25 {
-        Milli::from_int(1_650)
+        Milli::from_int(1_150)
     } else {
-        Milli::from_int(650)
+        Milli::from_int(550)
     };
     let min_start_rd = if cur_m < 25 {
-        Milli::from_int(2_200)
+        Milli::from_int(1_550)
     } else {
-        Milli::from_int(850)
+        Milli::from_int(720)
     };
-    let desired_budget = (avail_for_rd.mul_bp(135)).clamp(Milli::from_int(38), Milli::from_int(140));
+    let desired_budget =
+        (avail_for_rd.mul_bp(135)).clamp(Milli::from_int(32), Milli::from_int(140));
 
-    if avail_for_rd < min_keep_rd || corp.dividend_payable > Milli::ZERO {
+    if avail_for_rd < min_keep_rd {
         if plan_opt.is_some_and(|p| !p.active_frontiers.is_empty()) {
             cmds.push((
                 seat.clone(),
@@ -3241,8 +3312,26 @@ pub fn plan_corp_rd_patents_and_vendors_month(
         return cmds;
     }
 
+    let top1_own_gen = plan_opt
+        .and_then(|p| {
+            ranked_frontiers
+                .first()
+                .and_then(|(f, _)| p.frontiers.get(f))
+        })
+        .map(|fp| fp.own_gen)
+        .unwrap_or(1);
+    // Concentrate 100% organizational focus on 1 flagship domain when pushing past Gen.4 into
+    // World-Class Pinnacle (Gen.5–Gen.6) or when cash is in the lean 550..1,400 Cr band!
+    let target_focus_count = if cur_m >= 25
+        && (avail_for_rd < Milli::from_int(1_400) || top1_own_gen >= 4)
+    {
+        1usize
+    } else {
+        2usize
+    };
+
     for (f, sc) in &ranked_frontiers {
-        if *sc > -50_000 && chosen_two.len() < 2 {
+        if *sc > -50_000 && chosen_two.len() < target_focus_count {
             chosen_two.push(*f);
         }
     }
@@ -3253,7 +3342,7 @@ pub fn plan_corp_rd_patents_and_vendors_month(
     let cur_budget = plan_opt
         .map(|p| p.monthly_budget_per_frontier)
         .unwrap_or(Milli::ZERO);
-    // Avoid micro-jitter on budget if active pair is unchanged; always re-focus if active count > 2 or pair changed!
+    // Avoid micro-jitter on budget if active focus set is unchanged; re-focus if active set changed!
     let pair_changed = cur_active != chosen_two.as_slice();
     let budget_changed = (cur_budget - desired_budget).raw().abs() >= 25_000;
     if !chosen_two.is_empty() && avail_for_rd >= min_start_rd && (pair_changed || budget_changed) {

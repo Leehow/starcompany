@@ -15,8 +15,9 @@ use crate::milli::Milli;
 use crate::v2::military::{compute_frozen_blueprint_specs, is_warship};
 use crate::v2::types::{
     AccountId, BlueprintV2, ColonizationStage, ControllerKind, CorpState, DeliveryLotStatus,
-    DiplomaticState, HouseStance, HullClass, OwnerId, PlanetGovernance, PolityState,
-    ProcurementStatus, RfqSpec, RfqStatus, Seat, SeatCommand, WorldV2,
+    DiplomaticState, HouseStance, HullClass, InstalledPartCondition, LocationId, OwnerId,
+    PlanetGovernance, PolityState, ProcurementStatus, RfqSpec, RfqStatus, Seat, SeatCommand,
+    WorldV2,
 };
 
 // --- [p3-blindbox-century] Precomputed O(1) All-Pairs Static Hyperlane BFS Table ---
@@ -164,6 +165,25 @@ pub struct V2AiWeights {
     pub tariff_protect_ratio_bp: u32,
     /// Fraction of monthly draft cap an AI polity utilizes when short on crew (bp).
     pub ai_draft_utilization_bp: u32,
+    /// Cash reserve floor (Milli) below which AI Corp pauses R&D payroll.
+    #[serde(default = "default_corp_rd_pause_cash_milli")]
+    pub corp_rd_pause_cash_milli: i64,
+    /// Cash reserve threshold (Milli) above which AI Corp funds full specialized R&D intensity.
+    #[serde(default = "default_corp_rd_full_cash_milli")]
+    pub corp_rd_full_cash_milli: i64,
+    /// Sovereign valuation bias (bp) favoring bureaucratic appointed governors on core/mid-ring worlds (`hops <= 3`).
+    #[serde(default = "default_gov_vs_fief_bias_bp")]
+    pub gov_vs_fief_bias_bp: i64,
+}
+
+fn default_corp_rd_pause_cash_milli() -> i64 {
+    550_000
+}
+fn default_corp_rd_full_cash_milli() -> i64 {
+    1_400_000
+}
+fn default_gov_vs_fief_bias_bp() -> i64 {
+    1_800
 }
 
 impl Default for V2AiWeights {
@@ -182,6 +202,9 @@ impl Default for V2AiWeights {
             rival_expansion_bp: 11_000,
             tariff_protect_ratio_bp: 8_800,
             ai_draft_utilization_bp: 8_000,
+            corp_rd_pause_cash_milli: default_corp_rd_pause_cash_milli(),
+            corp_rd_full_cash_milli: default_corp_rd_full_cash_milli(),
+            gov_vs_fief_bias_bp: default_gov_vs_fief_bias_bp(),
         }
     }
 }
@@ -1125,13 +1148,39 @@ fn react_polity_daily_with_routes(
         }
     }
 
-    // Priority 2: counter-offensive / invasion targeting enemy populated worlds & capital FIRST
-    // (once homeland core worlds & active enemy incursions are cleared!).
+    let swarm_invasion_active = world.governance.void_swarm.enabled
+        && world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+    let swarm_fleet_systems: BTreeSet<String> = if swarm_invasion_active {
+        world
+            .polities
+            .get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+            .map(|sw| {
+                sw.fleets
+                    .values()
+                    .filter(|f| {
+                        !f.ship_ids.is_empty()
+                            && f.ship_ids.iter().any(|sid| {
+                                world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0)
+                            })
+                    })
+                    .map(|f| f.system_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+
+    // Priority 2: counter-offensive / invasion targeting enemy populated worlds, Void Swarm occupied
+    // allied worlds (tier 0), active Void Swarm hive nodes (tier 1), and other enemy/swarm systems (tier 2)
+    // once homeland core worlds & active enemy incursions are cleared!
     let mut offense_targets: Vec<(u8, String)> = Vec::new();
-    if urgent_defend_targets.is_empty() && !active_war_enemies.is_empty() {
+    if urgent_defend_targets.is_empty() && (!active_war_enemies.is_empty() || swarm_invasion_active) {
+        let mut offense_tier_by_sys: BTreeMap<String, u8> = BTreeMap::new();
         for sys in world.galaxy.systems.values() {
             if let Some(ref own) = sys.owner_polity {
                 if active_war_enemies.contains(own)
+                    && own != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
                     && sys.occupied_by.as_deref() != Some(polity.id.as_str())
                 {
                     let is_cap = world
@@ -1140,9 +1189,45 @@ fn react_polity_daily_with_routes(
                         .is_some_and(|ep| ep.capital_system_id == sys.id);
                     let populated = is_cap || system_has_operational_planet(&sys.id);
                     let tier = if populated { 0 } else { 2 };
-                    offense_targets.push((tier, sys.id.clone()));
+                    offense_tier_by_sys
+                        .entry(sys.id.clone())
+                        .and_modify(|t| *t = (*t).min(tier))
+                        .or_insert(tier);
                 }
             }
+
+            if swarm_invasion_active && sys.owner_polity.as_deref() != Some(polity.id.as_str()) {
+                let is_swarm_occupied_other = sys.occupied_by.as_deref()
+                    == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+                let is_active_hive = world.governance.void_swarm.hive_system_ids.contains(&sys.id);
+                let is_swarm_held_or_fleet = sys.owner_polity.as_deref()
+                    == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+                    || swarm_fleet_systems.contains(&sys.id);
+                if is_swarm_occupied_other || is_active_hive || is_swarm_held_or_fleet {
+                    let human_cap = sys.owner_polity.as_deref().is_some_and(|op| {
+                        op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                            && world
+                                .polities
+                                .get(op)
+                                .is_some_and(|ep| ep.capital_system_id == sys.id)
+                    });
+                    let populated = human_cap || system_has_operational_planet(&sys.id);
+                    let tier = if is_swarm_occupied_other && populated {
+                        0
+                    } else if is_active_hive {
+                        1
+                    } else {
+                        2
+                    };
+                    offense_tier_by_sys
+                        .entry(sys.id.clone())
+                        .and_modify(|t| *t = (*t).min(tier))
+                        .or_insert(tier);
+                }
+            }
+        }
+        for (sid, tier) in offense_tier_by_sys {
+            offense_targets.push((tier, sid));
         }
     }
     let urgent_target_set: BTreeSet<String> =
@@ -1152,16 +1237,35 @@ fn react_polity_daily_with_routes(
 
     let is_friendly_port = |sid: &str| -> bool {
         world.galaxy.systems.get(sid).is_some_and(|s| {
-            s.owner_polity.as_deref() == Some(polity.id.as_str())
-                && s.occupied_by.is_none()
+            s.occupied_by.is_none()
                 && s.blockaded_days == 0
+                && s.owner_polity.as_deref().is_some_and(|owner_pid| {
+                    owner_pid == polity.id
+                        || (owner_pid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                            && polity
+                                .diplomacy
+                                .get(owner_pid)
+                                .is_some_and(|d| matches!(d, DiplomaticState::TradePact)))
+                })
         })
     };
 
+    let operational_royal_fleets = polity
+        .fleets
+        .values()
+        .filter(|f| f.owner_house.is_none() && !f.ship_ids.is_empty())
+        .count();
+    let sole_enemy_is_swarm = swarm_invasion_active
+        && active_war_enemies
+            .iter()
+            .all(|eid| eid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+
     // Detect enemy fleets approaching within <= 3 hops of owned territory so we hold at least
-    // one homeland defense fleet ready to intercept rather than launching a mutual base-race.
+    // one homeland defense fleet ready to intercept rather than launching a mutual base-race
+    // (except when a single-fleet front-line coalition empire must strike an adjacent Void Swarm hive).
     let near_threat_guard_sys: Option<String> = if urgent_defend_targets.is_empty()
         && !enemy_fleet_systems.is_empty()
+        && !(sole_enemy_is_swarm && operational_royal_fleets <= 1)
     {
         world
             .galaxy
@@ -1198,7 +1302,7 @@ fn react_polity_daily_with_routes(
     let war_targets: Vec<(u8, String)> = if !urgent_defend_targets.is_empty() {
         urgent_defend_targets
     } else if !offense_targets.is_empty() {
-        // Prefer populated enemy worlds (tier 0) over border reclaim (tier 1) and empty enemy rocks (tier 2).
+        // Prefer populated enemy/swarm-occupied worlds (tier 0) and active swarm hives (tier 1) over empty rocks (tier 2).
         let mut combined = offense_targets;
         for (_, sid) in border_reclaim_targets {
             combined.push((1, sid));
@@ -1223,10 +1327,34 @@ fn react_polity_daily_with_routes(
         {
             continue;
         }
+        // Dissatisfied provincial governor local defense guards stay in their home province during non-Swarm wars.
+        if !swarm_invasion_active && fleet.name.ends_with("·总督辖区防卫舰队") {
+            let high_local_grievance = world
+                .galaxy
+                .systems
+                .get(&fleet.system_id)
+                .is_some_and(|s| {
+                    s.owner_polity.as_deref() == Some(polity.id.as_str())
+                        && s.planet_ids.iter().any(|pid| {
+                            world
+                                .governance
+                                .regime_book
+                                .planet_grievance_bp
+                                .get(pid)
+                                .copied()
+                                .unwrap_or(0)
+                                >= 4_000
+                        })
+                });
+            if high_local_grievance {
+                continue;
+            }
+        }
         // Verify crew readiness & fuel/delta-v envelopes across all ships in the fleet.
         let mut crew_ok = true;
         let mut any_zero_fuel = false;
         let mut low_fuel_or_hp = false;
+        let mut critical_hp = false;
         let mut min_rem_dv = i64::MAX;
         let mut min_max_dv = i64::MAX;
         let mut min_fuel_bp = 10_000u32;
@@ -1238,10 +1366,13 @@ fn react_polity_daily_with_routes(
             if is_warship(ship.specs.hull_class) && ship.crew_assigned < ship.specs.crew_min {
                 crew_ok = false;
                 break;
-            }
+            };
             min_rem_dv = min_rem_dv.min(ship.remaining_dv_milli.max(0));
             min_max_dv = min_max_dv.min(ship.specs.delta_v_milli.max(0));
             min_fuel_bp = min_fuel_bp.min(ship.fuel_ratio_bp);
+            if ship.hp_milli * 100 < ship.specs.max_hp_milli.max(1) * 35 {
+                critical_hp = true;
+            }
             if ship.fuel_ratio_bp == 0 {
                 any_zero_fuel = true;
                 low_fuel_or_hp = true;
@@ -1257,11 +1388,22 @@ fn react_polity_daily_with_routes(
             min_max_dv = 0;
         }
 
-        // Allow redirecting in-transit fleets ONLY when low on fuel/HP (not already heading to port)
-        // or when an urgent homeland defense emergency needs interception!
+        let hop_dv = super::military::HOP_DELTA_V_COST_MILLI.max(1);
+
+        // Allow redirecting in-transit fleets ONLY when low on fuel/HP (not already heading to port
+        // and unable to finish a remaining offense/hive push) or when an urgent homeland emergency arises!
         if !fleet.route.is_empty() {
             let cur_dest = fleet.route.last().map(String::as_str).unwrap_or("");
-            let need_abort_fuel = low_fuel_or_hp && !is_friendly_port(cur_dest);
+            let heading_to_offense_or_hive = offense_target_set.contains(cur_dest)
+                || (swarm_invasion_active
+                    && (world.governance.void_swarm.hive_system_ids.contains(cur_dest)
+                        || swarm_fleet_systems.contains(cur_dest)));
+            let can_finish_offense_push = heading_to_offense_or_hive
+                && !any_zero_fuel
+                && !critical_hp
+                && min_rem_dv >= ((fleet.route.len() as i64) + 1) * hop_dv;
+            let need_abort_fuel =
+                low_fuel_or_hp && !is_friendly_port(cur_dest) && !can_finish_offense_push;
             let need_urgent_recall =
                 !urgent_target_set.is_empty() && !urgent_target_set.contains(cur_dest);
             if !need_abort_fuel && !need_urgent_recall {
@@ -1269,8 +1411,25 @@ fn react_polity_daily_with_routes(
             }
         }
 
+        // If stationary inside an active unpurged Void Swarm hive/occupied target with >0 fuel, stay to clear it!
+        if fleet.route.is_empty()
+            && !any_zero_fuel
+            && !critical_hp
+            && swarm_invasion_active
+            && (world
+                .governance
+                .void_swarm
+                .hive_system_ids
+                .contains(&fleet.system_id)
+                || world.galaxy.systems.get(&fleet.system_id).is_some_and(|s| {
+                    s.occupied_by.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+                }))
+        {
+            continue;
+        }
+
         if low_fuel_or_hp && !is_friendly_port(&fleet.system_id) {
-            // Prefer nearest friendly unblockaded port (or capital) so low-fuel fleets resupply before stranding.
+            // Prefer nearest friendly/TradePact unblockaded port (or capital) so low-fuel fleets resupply before stranding.
             let recall_dest = world
                 .galaxy
                 .systems
@@ -1296,7 +1455,7 @@ fn react_polity_daily_with_routes(
             continue;
         }
         if any_zero_fuel || low_fuel_or_hp {
-            // Stay docked in friendly port to finish refueling/repairs.
+            // Stay docked in friendly/allied port to finish refueling/repairs.
             continue;
         }
 
@@ -1318,7 +1477,6 @@ fn react_polity_daily_with_routes(
         }
 
         if !war_targets.is_empty() {
-            let hop_dv = super::military::HOP_DELTA_V_COST_MILLI.max(1);
             let mut best_direct: Option<(u8, usize, String)> = None;
             let mut best_staging: Option<(u8, usize, String)> = None;
 
@@ -1351,8 +1509,9 @@ fn react_polity_daily_with_routes(
                     continue;
                 }
 
-                // Offensive target in enemy space: check round-trip delta-v reach beyond the last
-                // friendly unblockaded port so fleets NEVER launch 11-hop 0bp-fuel suicide marches!
+                // Offensive target in enemy/swarm space: check round-trip delta-v reach beyond the last
+                // friendly/TradePact unblockaded port so fleets stage hop-by-hop across allied ports
+                // without launching 11-hop 0bp-fuel suicide marches!
                 let last_friendly_idx = (0..path.len()).rev().find(|&i| is_friendly_port(path[i]));
                 let beyond_friendly_hops = match last_friendly_idx {
                     Some(fi) => total_hops.saturating_sub(fi),
@@ -1378,18 +1537,22 @@ fn react_polity_daily_with_routes(
                             best_direct = Some(cand);
                         }
                     } else if let Some(fi) = last_friendly_idx {
-                        if fi > 0 && min_rem_dv >= ((fi as i64) + 1) * hop_dv {
-                            let cand = (*tier, path.len(), path[fi].to_string());
+                        if let Some(stage_i) = (1..=fi).rev().find(|&i| {
+                            is_friendly_port(path[i]) && ((i as i64) + 1) * hop_dv <= min_rem_dv
+                        }) {
+                            let cand = (*tier, path.len(), path[stage_i].to_string());
                             if best_staging.as_ref().is_none_or(|b| cand < *b) {
                                 best_staging = Some(cand);
                             }
                         }
                     }
                 } else if let Some(fi) = last_friendly_idx {
-                    // Enemy target is beyond round-trip fuel reach: stage forward to our border port
+                    // Enemy target is beyond round-trip fuel reach: stage forward hop-by-hop to the border port
                     // at full supply rather than stranding in deep neutral/enemy space at 0bp fuel!
-                    if fi > 0 && min_rem_dv >= ((fi as i64) + 1) * hop_dv {
-                        let cand = (*tier + 2, path.len(), path[fi].to_string());
+                    if let Some(stage_i) = (1..=fi).rev().find(|&i| {
+                        is_friendly_port(path[i]) && ((i as i64) + 1) * hop_dv <= min_rem_dv
+                    }) {
+                        let cand = (*tier + 2, path.len(), path[stage_i].to_string());
                         if best_staging.as_ref().is_none_or(|b| cand < *b) {
                             best_staging = Some(cand);
                         }
@@ -1419,13 +1582,27 @@ fn react_polity_daily_with_routes(
         &mut daily_whip_budget,
     ));
     if geo_eval.swarm_active {
+        let already_routed_fleets: BTreeSet<String> = cmds
+            .iter()
+            .filter_map(|(_, c)| match c {
+                SeatCommand::MoveFleet { fleet_id, .. } => Some(fleet_id.clone()),
+                _ => None,
+            })
+            .collect();
         cmds.extend(
             super::ai_sovereign_game::plan_crisis_expeditionary_fleet_routing(
                 world,
                 polity,
                 geo_eval,
                 sov_routes,
-            ),
+            )
+            .into_iter()
+            .filter(|(_, c)| match c {
+                SeatCommand::MoveFleet { fleet_id, .. } => {
+                    !already_routed_fleets.contains(fleet_id)
+                }
+                _ => true,
+            }),
         );
     }
     cmds.extend(
@@ -1613,7 +1790,10 @@ fn plan_corp_month(
         && custom_components
             .iter()
             .all(|d| d.stage == crate::v2::types::ComponentDevStage::Certified);
-    let desired_sci = if corp.dividend_payable.raw() > 0 || corp_cash < Milli::from_int(1_600) {
+    let rd_pause_cash = Milli(weights.corp_rd_pause_cash_milli.max(0));
+    let rd_full_cash =
+        Milli(weights.corp_rd_full_cash_milli.max(weights.corp_rd_pause_cash_milli.max(0)));
+    let desired_sci = if corp.dividend_payable.raw() > 0 || corp_cash < rd_full_cash {
         Milli::ZERO
     } else if all_custom_certified {
         if corp_cash >= Milli::from_int(9_000) {
@@ -1641,7 +1821,7 @@ fn plan_corp_month(
         ));
     }
 
-    if corp.dividend_payable.raw() == 0 && corp_cash >= Milli::from_int(1_200) {
+    if corp.dividend_payable.raw() == 0 && corp_cash >= rd_pause_cash.max(Milli::from_int(1_200)) {
 
         let any_testing = corp
             .science
@@ -1773,7 +1953,7 @@ fn plan_corp_month(
         }
     }
 
-    // 2. Allocate idle R&D teams to incomplete R&D projects (pausing when cash < 1,500 Cr after Month 3 to preserve JIT working capital).
+    // 2. Allocate idle R&D teams to incomplete R&D projects (pausing when cash < rd_pause_cash after Month 3 to preserve JIT working capital).
     let cur_m = world.clock.month_index();
     let used_teams: u32 = corp
         .rd_projects
@@ -1781,7 +1961,7 @@ fn plan_corp_month(
         .filter(|p| !p.completed)
         .map(|p| p.assigned_teams)
         .sum();
-    if cur_m >= 3 && corp_cash < Milli::from_int(1_500) && used_teams > 0 {
+    if cur_m >= 3 && corp_cash < rd_pause_cash && used_teams > 0 {
         for proj in &corp.rd_projects {
             if !proj.completed && proj.assigned_teams > 0 {
                 cmds.push((
@@ -1797,7 +1977,7 @@ fn plan_corp_month(
     let mut free_teams = corp.rd_team_capacity.saturating_sub(used_teams);
     if free_teams > 0
         && corp.dividend_payable.raw() == 0
-        && (cur_m < 3 || corp_cash >= Milli::from_int(2_200))
+        && (cur_m < 3 || corp_cash >= rd_full_cash)
     {
         let mut pending: Vec<&crate::v2::types::CorpRdProject> =
             corp.rd_projects.iter().filter(|p| !p.completed).collect();
@@ -1853,6 +2033,95 @@ fn plan_corp_month(
         .iter()
         .any(|(_, c)| matches!(c, SeatCommand::PitchBlueprintToPolity { .. }));
     cmds.extend(game_ship_cmds);
+
+    // 3b. Autonomous Drydock Naval Overhaul & Battle-Destroyed Part Replacement (`ServiceNavalOverhaul`)
+    {
+        let mut overhaul_candidates: Vec<(u8, i64, u8, i64, String)> = Vec::new();
+        for sh in world.assets.ships.values() {
+            if !is_warship(sh.specs.hull_class) || sh.hp_milli <= 0 {
+                continue;
+            }
+            let OwnerId::Polity(ref ship_pid) = sh.owner else {
+                continue;
+            };
+            let is_domestic = ship_pid == &corp.host_polity_id;
+            let is_ally_eligible = !is_domestic
+                && world.charter.arms_export
+                && world.polities.get(ship_pid).is_some_and(|p| !p.defeated)
+                && world
+                    .polities
+                    .get(&corp.host_polity_id)
+                    .and_then(|p| p.diplomacy.get(ship_pid))
+                    .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
+            if !is_domestic && !is_ally_eligible {
+                continue;
+            }
+            let sys_id = match &sh.location {
+                LocationId::System(s) | LocationId::Depot(s) => s.as_str(),
+                _ => continue,
+            };
+            let sys_unblockaded = world
+                .galaxy
+                .systems
+                .get(sys_id)
+                .is_some_and(|s| s.blockaded_days == 0 && s.occupied_by.is_none())
+                && !world.battles.iter().any(|b| b.system_id == sys_id);
+            if !sys_unblockaded {
+                continue;
+            }
+
+            let hp_damaged = sh.hp_milli < sh.specs.max_hp_milli;
+            let reg_damaged = world
+                .assets
+                .ship_damage_profiles
+                .get(&sh.id)
+                .is_some_and(|d| d.has_any_regional_damage());
+            let mut destroyed_cnt: i64 = 0;
+            let mut part_needs_overhaul = false;
+            if let Some(m) = world.assets.ship_maintenance.get(&sh.id) {
+                for p in &m.active_parts {
+                    if matches!(
+                        p.condition,
+                        InstalledPartCondition::Destroyed
+                            | InstalledPartCondition::Damaged
+                            | InstalledPartCondition::Malfunctioning
+                    ) {
+                        part_needs_overhaul = true;
+                        if p.condition == InstalledPartCondition::Destroyed {
+                            destroyed_cnt += (p.quantity.max(1)) as i64;
+                        }
+                    }
+                }
+            }
+            if !(hp_damaged || reg_damaged || part_needs_overhaul) {
+                continue;
+            }
+
+            let pol_bal = world.ledger.balance(&AccountId::Polity(ship_pid.clone()));
+            if pol_bal < Milli::from_int(750) {
+                continue;
+            }
+
+            let max_hp = sh.specs.max_hp_milli.max(1) as i128;
+            let hp_ratio_bp = (((sh.hp_milli as i128) * 10_000) / max_hp) as i64;
+            let no_destroyed_flag = if destroyed_cnt > 0 { 0u8 } else { 1u8 };
+            let ally_flag = if is_domestic { 0u8 } else { 1u8 };
+            overhaul_candidates.push((
+                no_destroyed_flag,
+                -destroyed_cnt,
+                ally_flag,
+                hp_ratio_bp,
+                sh.id.clone(),
+            ));
+        }
+        overhaul_candidates.sort();
+        for (_, _, _, _, sid) in overhaul_candidates.into_iter().take(2) {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::ServiceNavalOverhaul { ship_id: sid },
+            ));
+        }
+    }
 
     // 4. Bid on open ConcessionAuctions if no dividend arrears and ample cash.
     if corp.dividend_payable.raw() == 0 {
@@ -2102,11 +2371,56 @@ fn mission_hops(w: &WorldV2, p: &PolityState, routes: &StaticGalaxyRoutes) -> Op
     }
     let war = p.diplomacy.values().any(|d| matches!(d, DiplomaticState::War { .. }));
     if war {
-        return w.galaxy.systems.values().filter(|s| {
-            s.owner_polity.as_deref().is_some_and(|id|
-                matches!(p.diplomacy.get(id), Some(DiplomaticState::War { .. }))
-                && s.occupied_by.as_deref() != Some(&p.id))
-        }).filter_map(|s| routes.hops(&p.capital_system_id, &s.id).map(|h| h as u32)).min();
+        let swarm_war = w.governance.void_swarm.enabled
+            && w.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+            && matches!(
+                p.diplomacy.get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID),
+                Some(DiplomaticState::War { .. })
+            );
+        let friendly_ports: Vec<&str> = w
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| {
+                s.occupied_by.is_none()
+                    && s.blockaded_days == 0
+                    && s.owner_polity.as_deref().is_some_and(|op| {
+                        op == p.id
+                            || (op != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                                && matches!(p.diplomacy.get(op), Some(DiplomaticState::TradePact)))
+                    })
+            })
+            .map(|s| s.id.as_str())
+            .collect();
+        return w
+            .galaxy
+            .systems
+            .values()
+            .filter(|s| {
+                let owner_enemy = s.owner_polity.as_deref().is_some_and(|id| {
+                    matches!(p.diplomacy.get(id), Some(DiplomaticState::War { .. }))
+                        && s.occupied_by.as_deref() != Some(&p.id)
+                });
+                let occ_enemy = s.occupied_by.as_deref().is_some_and(|occ| {
+                    occ != p.id
+                        && matches!(p.diplomacy.get(occ), Some(DiplomaticState::War { .. }))
+                });
+                let swarm_hive =
+                    swarm_war && w.governance.void_swarm.hive_system_ids.contains(&s.id);
+                owner_enemy || occ_enemy || swarm_hive
+            })
+            .filter_map(|s| {
+                if friendly_ports.is_empty() {
+                    routes.hops(&p.capital_system_id, &s.id).map(|h| h as u32)
+                } else {
+                    friendly_ports
+                        .iter()
+                        .filter_map(|fp| routes.hops(fp, &s.id).map(|h| h as u32))
+                        .min()
+                }
+            })
+            .min()
+            .map(|h| h.max(1));
     }
     // Peacetime fleets refuel at any friendly operational planet (military.rs:2450),
     // so patrol leg radius is measured from the nearest friendly operational base.
@@ -2875,8 +3189,12 @@ fn plan_polity_month_with_routes(
 
     let mut settled_planet_this_month = false;
     if in_progress_colonies < 2 && !has_vacant_operational {
-        if let Some(choice) = super::ai_sovereign_game::choose_optimal_frontier_settlement(
-            world, polity, sov_routes, spendable,
+        if let Some(choice) = super::ai_sovereign_game::choose_optimal_frontier_settlement_with_bias(
+            world,
+            polity,
+            sov_routes,
+            spendable,
+            weights.gov_vs_fief_bias_bp,
         ) {
             let sys_claimed_now = claimed_sys_this_month.as_deref() == Some(choice.system_id.as_str());
             let sys_already_owned = world
@@ -2999,10 +3317,21 @@ fn plan_polity_month_with_routes(
         if matches!(rec.governance, PlanetGovernance::DirectRule) {
             let need_delegate = domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops;
             let deficit_direct = rec.last_admin_cost > rec.last_tax_remitted;
+            let salary_cap = rec.last_tax_gross.max(Milli::from_int(55));
+            let prefer_gov_here = owned_houses_count >= 1
+                && rec.cached_hops <= 3
+                && weights.gov_vs_fief_bias_bp > 0
+                && spendable >= Milli::from_int(450)
+                && world
+                    .governance
+                    .candidates
+                    .iter()
+                    .any(|c| c.expected_salary <= salary_cap);
             let grant = rec.last_admin_cost.max(Milli::from_int(1)).min(Milli::from_int(200))
                 .min(spendable.max(Milli::ZERO));
             if is_feudal
                 && !enfeoffed_this_month
+                && !prefer_gov_here
                 && need_delegate
                 && pl.population >= 200
                 && (owned_houses_count < 2 || (deficit_direct && owned_houses_count < 4))
@@ -3022,7 +3351,6 @@ fn plan_polity_month_with_routes(
             } else if (domain_stats.over_domain > 0 || rec.cached_hops >= weights.lord_enfeoff_min_hops)
                 && !world.governance.candidates.is_empty()
             {
-                let salary_cap = rec.last_tax_gross.max(Milli::from_int(55));
                 if let Some(best_cand) = world
                     .governance
                     .candidates
@@ -3083,14 +3411,6 @@ fn plan_polity_month_with_routes(
             sov_routes,
             aggr_bp,
             weights.war_strength_ratio_bp,
-        ),
-    );
-    cmds.extend(
-        super::ai_sovereign_game::plan_crisis_expeditionary_fleet_routing(
-            world,
-            polity,
-            geo_eval,
-            sov_routes,
         ),
     );
     if geo_eval.swarm_active {

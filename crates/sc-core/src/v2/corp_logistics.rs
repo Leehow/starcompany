@@ -8,15 +8,18 @@
 //! - Physical stock moves strictly via `world.assets.transfer_stock` through `LocationId::InTransit`.
 //! - Every monetary flow routes strictly through `world.ledger` honoring SFC I1–I4.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::military::{hop_travel_days, is_warship};
 use crate::v2::types::{
-    AccountId, BranchFacilityKind, BranchFacilityV2, ColonizationStage, ConcessionStatus,
-    CorpDoctrine, HouseDealOffer, HouseStance, HullClass, ItemKey, LocationId, LogisticsConvoyV2,
-    OwnerId, WorldV2,
+    base_hull_monthly_sla_milli, base_part_unit_monthly_upkeep_milli,
+    reliability_upkeep_mult_bp, AccountId, BranchFacilityKind, BranchFacilityV2,
+    ColonizationStage, ComponentCategory, ComponentDevStage, ConcessionStatus, CorpDoctrine,
+    CorpState, DiplomaticState, HouseDealOffer, HouseStance, HullClass,
+    InstalledComponentSnapV2, InstalledPartCondition, ItemKey, LocationId, LogisticsConvoyV2,
+    OwnerId, ProductionLineMode, ShipInstalledPartRecord, ShipMaintenanceLedgerRecord, WorldV2,
 };
 use crate::v2::vic3_economy;
 
@@ -283,8 +286,451 @@ pub fn concession_mining_ship_bonus_bp(world: &WorldV2, corp_id: &str, concessio
     bonus.min(4_500) as i128
 }
 
-/// Service a Naval Battle-Damage Overhaul Order: repairs a damaged Lord warship in a friendly port,
-/// consuming real corporate HQ `alloys` + `armor_plate` and settling `Polity -> Corp` via `Ledger`!
+fn infer_component_category_from_id(comp_id: &str) -> ComponentCategory {
+    let low = comp_id.to_ascii_lowercase();
+    if low.contains("thruster") || low.contains("propulsion") {
+        ComponentCategory::Thruster
+    } else if low.contains("reactor") {
+        ComponentCategory::Reactor
+    } else if low.contains("radiator") || low.contains("thermal") {
+        ComponentCategory::Radiator
+    } else if low.contains("avionics") || low.contains("fire_control") {
+        ComponentCategory::Control
+    } else if low.contains("railgun") || low.contains("pd") || low.contains("ordnance") {
+        ComponentCategory::Weapon
+    } else if low.contains("cargo") || low.contains("hab") || low.contains("biosphere") {
+        ComponentCategory::Cabin
+    } else {
+        ComponentCategory::HullShell
+    }
+}
+
+fn resolve_part_source_vendor_id(
+    world: &WorldV2,
+    builder_corp_id: &str,
+    category: ComponentCategory,
+) -> Option<String> {
+    let corp = world.corps.get(builder_corp_id)?;
+    let frontier = crate::v2::patent_ecosystem::TechFrontier::from_component_category(category);
+    let own_gen = world
+        .contracts
+        .patent_ecosystem
+        .corp_rd_plans
+        .get(builder_corp_id)
+        .and_then(|p| p.frontiers.get(&frontier))
+        .map(|fp| fp.own_gen)
+        .unwrap_or(1);
+
+    let mut best_lic: Option<(u8, String)> = None;
+    for lic in &world.contracts.patent_ecosystem.corp_vendor_licenses {
+        if lic.corp_id == builder_corp_id
+            && lic.active
+            && lic.remaining_hulls.map_or(true, |r| r > 0)
+            && lic.frontiers.contains(&frontier)
+            && lic.licensed_gen >= 2
+            && lic.licensed_gen > own_gen
+            && world
+                .contracts
+                .patent_ecosystem
+                .vendors
+                .contains_key(&lic.vendor_id)
+        {
+            let replace = match &best_lic {
+                None => true,
+                Some((bg, bvid)) => {
+                    lic.licensed_gen > *bg
+                        || (lic.licensed_gen == *bg && lic.vendor_id < *bvid)
+                }
+            };
+            if replace {
+                best_lic = Some((lic.licensed_gen, lic.vendor_id.clone()));
+            }
+        }
+    }
+    if let Some((_, vid)) = best_lic {
+        return Some(vid);
+    }
+
+    let is_oem_workshop = corp.workshops.values().any(|ws| {
+        let ws_cat = ws
+            .category
+            .or_else(|| ComponentCategory::from_workshop_id(&ws.id));
+        ws_cat == Some(category) && ws.line_mode == ProductionLineMode::OemOutsource
+    });
+    if is_oem_workshop {
+        let now_month = world.clock.month_index();
+        let mut best_vendor: Option<(u8, i64, String)> = None;
+        for v in world.contracts.patent_ecosystem.vendors.values() {
+            if !v.serves_frontier(frontier) {
+                continue;
+            }
+            let corp_owns =
+                v.is_full_buyout() && v.equity_holder_corp.as_deref() == Some(builder_corp_id);
+            let is_foreign = v.home_polity_id != corp.host_polity_id;
+            let at_war = is_foreign
+                && matches!(
+                    world
+                        .polities
+                        .get(&corp.host_polity_id)
+                        .and_then(|p| p.diplomacy.get(&v.home_polity_id)),
+                    Some(DiplomaticState::War { .. })
+                );
+            let excl_blocked = v
+                .exclusive_licensee_corp
+                .as_deref()
+                .is_some_and(|h| h != builder_corp_id && now_month < v.exclusive_until_month);
+            if (!corp_owns && at_war)
+                || (!corp_owns && v.embargo_foreign && is_foreign)
+                || excl_blocked
+            {
+                continue;
+            }
+            let cand = (v.tech_gen, v.figure_of_merit_bp, v.id.clone());
+            let replace = match &best_vendor {
+                None => true,
+                Some((bg, bf, bid)) => {
+                    cand.0 > *bg
+                        || (cand.0 == *bg && cand.1 > *bf)
+                        || (cand.0 == *bg && cand.1 == *bf && cand.2 < *bid)
+                }
+            };
+            if replace {
+                best_vendor = Some(cand);
+            }
+        }
+        if let Some((_, _, vid)) = best_vendor {
+            return Some(vid);
+        }
+    }
+    None
+}
+
+fn select_latest_certified_component_for_category(
+    corp: &CorpState,
+    category: ComponentCategory,
+    fallback_id: &str,
+    fallback_name: &str,
+    fallback_subtype: &str,
+    fallback_rev: u16,
+    fallback_rel_bp: u32,
+) -> (String, String, String, u16, u32) {
+    let mut best: Option<((bool, u64, u16, u32, u32), (String, String, String, u16, u32))> = None;
+    for comp in corp.science.components.values() {
+        if comp.category != category || comp.stage != ComponentDevStage::Certified {
+            continue;
+        }
+        let sp = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+        let matured_rel = corp
+            .science
+            .reliability_telemetry
+            .get(&comp.id)
+            .map(|t| t.current_matured_rel_bp)
+            .unwrap_or(0);
+        let rel_bp = sp.reliability_bp.max(matured_rel).clamp(5_000, 9_920);
+        let rank = (
+            !comp.is_baseline_gen0,
+            comp.created_day,
+            comp.revision,
+            sp.innovation_score_bp,
+            rel_bp,
+        );
+        let replace = match &best {
+            None => true,
+            Some((br, (bid, _, _, _, _))) => {
+                rank > *br || (rank == *br && comp.id < *bid)
+            }
+        };
+        if replace {
+            best = Some((
+                rank,
+                (
+                    comp.id.clone(),
+                    comp.name.clone(),
+                    comp.subtype.clone(),
+                    comp.revision.max(1),
+                    rel_bp,
+                ),
+            ));
+        }
+    }
+    if let Some((_, picked)) = best {
+        picked
+    } else {
+        (
+            fallback_id.to_string(),
+            fallback_name.to_string(),
+            fallback_subtype.to_string(),
+            fallback_rev.max(1),
+            fallback_rel_bp.clamp(5_000, 9_920),
+        )
+    }
+}
+
+fn compute_weighted_hull_reliability_bp(
+    parts: &[ShipInstalledPartRecord],
+    fallback_rel_bp: u32,
+) -> u32 {
+    let mut num: u128 = 0;
+    let mut den: u128 = 0;
+    for p in parts {
+        if p.condition.bills_monthly_upkeep() {
+            let q = p.quantity.max(1) as u128;
+            let eff_rel = p
+                .reliability_bp
+                .saturating_sub((p.wear_bp / 3) as u32)
+                .clamp(5_000, 9_920);
+            num += (eff_rel as u128) * q;
+            den += q;
+        }
+    }
+    if den > 0 {
+        ((num / den) as u32).clamp(5_000, 9_920)
+    } else {
+        fallback_rel_bp.clamp(6_500, 9_920)
+    }
+}
+
+fn refresh_corp_maintenance_inventory_counts(world: &mut WorldV2) {
+    for corp in world.corps.values_mut() {
+        corp.science.maintenance_summary.active_maintained_hulls = 0;
+        corp.science.maintenance_summary.active_maintained_parts = 0;
+        corp.science.maintenance_summary.vendor_sourced_active_parts = 0;
+    }
+    let records: Vec<(String, String, u32, u32)> = world
+        .assets
+        .ship_maintenance
+        .iter()
+        .filter_map(|(sid, rec)| {
+            if world
+                .assets
+                .ships
+                .get(sid)
+                .is_none_or(|s| s.hp_milli <= 0)
+            {
+                return None;
+            }
+            let mut active_parts = 0u32;
+            let mut vendor_parts = 0u32;
+            for p in &rec.active_parts {
+                if p.condition.bills_monthly_upkeep() {
+                    let q = p.quantity.max(1);
+                    active_parts = active_parts.saturating_add(q);
+                    if p.source_vendor_id.is_some() {
+                        vendor_parts = vendor_parts.saturating_add(q);
+                    }
+                }
+            }
+            Some((
+                sid.clone(),
+                rec.builder_corp_id.clone(),
+                active_parts,
+                vendor_parts,
+            ))
+        })
+        .collect();
+    for (_sid, cid, active_parts, vendor_parts) in records {
+        if let Some(corp) = world.corps.get_mut(&cid) {
+            corp.science.maintenance_summary.active_maintained_hulls = corp
+                .science
+                .maintenance_summary
+                .active_maintained_hulls
+                .saturating_add(1);
+            corp.science.maintenance_summary.active_maintained_parts = corp
+                .science
+                .maintenance_summary
+                .active_maintained_parts
+                .saturating_add(active_parts);
+            corp.science
+                .maintenance_summary
+                .vendor_sourced_active_parts = corp
+                .science
+                .maintenance_summary
+                .vendor_sourced_active_parts
+                .saturating_add(vendor_parts);
+        }
+    }
+}
+
+/// Register or refresh a delivered/commissioned ship's `ShipMaintenanceLedgerRecord`,
+/// mapping every installed subsystem SKU to its matured reliability and vendor/in-house provenance.
+pub fn register_or_refresh_ship_maintenance_ledger(
+    world: &mut WorldV2,
+    ship_id: &str,
+    builder_corp_id: &str,
+) {
+    let (blueprint_id, hull_class, ship_rel_bp, raw_part_bom, origin_snaps) = {
+        let Some(ship) = world.assets.ships.get(ship_id) else {
+            return;
+        };
+        (
+            ship.blueprint_id.clone(),
+            ship.specs.hull_class,
+            ship.specs.reliability_bp,
+            ship.specs.part_bom.clone(),
+            ship.origin
+                .as_ref()
+                .map(|o| o.installed_components.clone())
+                .unwrap_or_default(),
+        )
+    };
+    if !world.corps.contains_key(builder_corp_id) {
+        return;
+    }
+
+    let is_titan = crate::v2::ship_pitch::is_ship_titan_chassis(world, ship_id, &blueprint_id);
+
+    let mut bom_map: BTreeMap<String, u32> = BTreeMap::new();
+    for (comp_id, &qty) in &raw_part_bom {
+        if qty > 0 {
+            *bom_map.entry(comp_id.clone()).or_insert(0) += qty;
+        }
+    }
+    if bom_map.is_empty() && !origin_snaps.is_empty() {
+        for snap in &origin_snaps {
+            if !snap.component_id.is_empty() {
+                *bom_map.entry(snap.component_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    if bom_map.is_empty() {
+        for def_id in [
+            "comp_gen0_thruster",
+            "comp_gen0_reactor",
+            "comp_gen0_shell_ceramic",
+            "comp_gen0_avionics",
+        ] {
+            bom_map.insert(def_id.to_string(), 1);
+        }
+    }
+
+    let mut active_parts: Vec<ShipInstalledPartRecord> = Vec::with_capacity(bom_map.len());
+    let mut provenance_snaps: Vec<InstalledComponentSnapV2> = Vec::new();
+
+    for (idx, (comp_id, &qty)) in bom_map.iter().enumerate() {
+        if qty == 0 {
+            continue;
+        }
+        let (category, comp_name, subtype, process_id, innov_bp, revision, rel_bp) = {
+            let corp = &world.corps[builder_corp_id];
+            if let Some(comp) = corp.science.components.get(comp_id) {
+                let sp = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+                let tele_rel = corp
+                    .science
+                    .reliability_telemetry
+                    .get(comp_id)
+                    .map(|t| t.current_matured_rel_bp)
+                    .unwrap_or(0);
+                (
+                    comp.category,
+                    comp.name.clone(),
+                    comp.subtype.clone(),
+                    comp.process_id.clone(),
+                    sp.innovation_score_bp,
+                    comp.revision.max(1),
+                    sp.reliability_bp.max(tele_rel).clamp(5_000, 9_920),
+                )
+            } else if let Some(snap) = origin_snaps.iter().find(|s| &s.component_id == comp_id) {
+                (
+                    snap.category,
+                    snap.component_name.clone(),
+                    snap.subtype.clone(),
+                    snap.process_id.clone(),
+                    snap.innovation_score_bp,
+                    snap.revision.max(1),
+                    ship_rel_bp.max(8_800).clamp(5_000, 9_920),
+                )
+            } else {
+                let cat = infer_component_category_from_id(comp_id);
+                (
+                    cat,
+                    comp_id.clone(),
+                    format!("{cat:?}").to_ascii_lowercase(),
+                    "proc_standard".to_string(),
+                    0,
+                    1,
+                    ship_rel_bp.max(8_800).clamp(5_000, 9_920),
+                )
+            }
+        };
+
+        let source_vendor_id = resolve_part_source_vendor_id(world, builder_corp_id, category);
+        active_parts.push(ShipInstalledPartRecord {
+            part_instance_id: format!("{ship_id}:p{idx}:r{revision}"),
+            slot_or_region: format!("{category:?}"),
+            category,
+            component_id: comp_id.clone(),
+            component_name: comp_name.clone(),
+            subtype: subtype.clone(),
+            revision,
+            quantity: qty,
+            source_vendor_id,
+            reliability_bp: rel_bp,
+            wear_bp: 0,
+            condition: InstalledPartCondition::Active,
+            operating_months: 0,
+            base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(category),
+            last_month_upkeep_paid: Milli::ZERO,
+        });
+
+        for unit_i in 0..qty {
+            provenance_snaps.push(InstalledComponentSnapV2 {
+                slot_id: format!("{category:?}_{idx}_{unit_i}"),
+                category,
+                component_id: comp_id.clone(),
+                component_name: comp_name.clone(),
+                revision,
+                subtype: subtype.clone(),
+                process_id: process_id.clone(),
+                innovation_score_bp: innov_bp,
+            });
+        }
+    }
+
+    let hull_rel_bp = compute_weighted_hull_reliability_bp(
+        &active_parts,
+        ship_rel_bp.clamp(6_500, 9_920),
+    );
+    let base_sla = base_hull_monthly_sla_milli(hull_class, is_titan);
+    let init_mult = reliability_upkeep_mult_bp(hull_rel_bp, 0);
+    let expected_sla = base_sla.mul_bp(init_mult);
+
+    let prev = world.assets.ship_maintenance.get(ship_id).cloned();
+    world.assets.ship_maintenance.insert(
+        ship_id.to_string(),
+        ShipMaintenanceLedgerRecord {
+            ship_id: ship_id.to_string(),
+            builder_corp_id: builder_corp_id.to_string(),
+            hull_reliability_bp: hull_rel_bp,
+            base_hull_sla_fee: base_sla,
+            last_month_sla_due: expected_sla,
+            last_month_sla_paid: prev.as_ref().map(|p| p.last_month_sla_paid).unwrap_or(Milli::ZERO),
+            cumulative_sla_paid: prev.as_ref().map(|p| p.cumulative_sla_paid).unwrap_or(Milli::ZERO),
+            deferred_months: prev.as_ref().map(|p| p.deferred_months).unwrap_or(0),
+            active_parts,
+            retired_parts_count: prev.as_ref().map(|p| p.retired_parts_count).unwrap_or(0),
+            destroyed_parts_count: prev.as_ref().map(|p| p.destroyed_parts_count).unwrap_or(0),
+            combat_malfunctions_suffered: prev
+                .as_ref()
+                .map(|p| p.combat_malfunctions_suffered)
+                .unwrap_or(0),
+        },
+    );
+
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        sh.specs.reliability_bp = hull_rel_bp;
+        if let Some(ref mut orig) = sh.origin {
+            if orig.installed_components.is_empty() {
+                orig.installed_components = provenance_snaps;
+            }
+        }
+    }
+
+    refresh_corp_maintenance_inventory_counts(world);
+}
+
+/// Service a Naval Battle-Damage & Component Overhaul Order: repairs a damaged/worn warship in a friendly port,
+/// replacing damaged/malfunctioning/destroyed/worn subsystems with the Corp's latest certified SKUs,
+/// consuming real corporate JIT `alloys` + `armor_plate`, and settling `Polity -> Corp` via `Ledger`!
 pub fn service_naval_overhaul(
     world: &mut WorldV2,
     corp_id: &str,
@@ -298,17 +744,61 @@ pub fn service_naval_overhaul(
         (corp.host_polity_id.clone(), corp.hq_system_id.clone())
     };
 
-    let (ship_name, cur_hp, max_hp, cmd_size, ship_sys) = {
+    let has_reg_dmg = world
+        .assets
+        .ship_damage_profiles
+        .get(ship_id)
+        .is_some_and(|d| d.has_any_regional_damage());
+    let replaced_units: u32 = world
+        .assets
+        .ship_maintenance
+        .get(ship_id)
+        .map(|m| {
+            m.active_parts
+                .iter()
+                .filter(|p| {
+                    p.condition != InstalledPartCondition::Scrapped
+                        && (p.condition != InstalledPartCondition::Active || p.wear_bp >= 2_500)
+                })
+                .map(|p| p.quantity.max(1))
+                .sum()
+        })
+        .unwrap_or(0);
+
+    let (owner_pid, ship_name, cur_hp, max_hp, cmd_size, ship_sys) = {
         let sh = world
             .assets
             .ships
             .get(ship_id)
             .ok_or_else(|| CoreError::InvalidAction(format!("找不到战损舰船: {ship_id}")))?;
-        if sh.owner != OwnerId::Polity(host_pid.clone()) || !is_warship(sh.specs.hull_class) {
-            return Err(CoreError::InvalidAction("仅可承修本国领主麾下的作战军舰".into()));
+        if !is_warship(sh.specs.hull_class) {
+            return Err(CoreError::InvalidAction("仅可承修正规作战军舰".into()));
         }
-        if sh.hp_milli >= sh.specs.max_hp_milli {
-            return Err(CoreError::InvalidAction("该军舰结构完好，无需入坞大修".into()));
+        let opid = match &sh.owner {
+            OwnerId::Polity(pid) if pid == &host_pid => pid.clone(),
+            OwnerId::Polity(pid)
+                if world.charter.arms_export
+                    && !world.polities.get(pid).is_none_or(|p| p.defeated)
+                    && matches!(
+                        world
+                            .polities
+                            .get(&host_pid)
+                            .and_then(|p| p.diplomacy.get(pid)),
+                        Some(DiplomaticState::TradePact)
+                    ) =>
+            {
+                pid.clone()
+            }
+            _ => {
+                return Err(CoreError::InvalidAction(
+                    "仅可承修本国领主（或开启军贸出口宪章下的通商盟友）麾下的作战军舰".into(),
+                ));
+            }
+        };
+        if sh.hp_milli >= sh.specs.max_hp_milli && !has_reg_dmg && replaced_units == 0 {
+            return Err(CoreError::InvalidAction(
+                "该军舰结构与在役子系统完好，无需入坞大修".into(),
+            ));
         }
         let sys_id = match &sh.location {
             LocationId::System(s) | LocationId::Depot(s) => s.clone(),
@@ -319,6 +809,7 @@ pub fn service_naval_overhaul(
             }
         };
         (
+            opid,
             sh.name.clone(),
             sh.hp_milli,
             sh.specs.max_hp_milli,
@@ -338,9 +829,12 @@ pub fn service_naval_overhaul(
         ));
     }
 
-    let dmg_ratio_bp =
-        (((max_hp - cur_hp).max(1) as i128 * 10_000) / (max_hp.max(1) as i128)).clamp(500, 9_500)
-            as i64;
+    let dmg_ratio_bp = if cur_hp >= max_hp {
+        800
+    } else {
+        (((max_hp - cur_hp).max(1) as i128 * 10_000) / (max_hp.max(1) as i128))
+            .clamp(500, 9_500) as i64
+    };
     let orig_alloys_need =
         Milli::from_int(cmd_size * 8).mul_bp(dmg_ratio_bp).max(Milli::from_int(2));
     let orig_armor_need =
@@ -361,8 +855,10 @@ pub fn service_naval_overhaul(
     let baseline_ref_val = vic3_economy::mul_milli(orig_alloys_need, p_alloy)
         + vic3_economy::mul_milli(orig_armor_need, p_armor);
     let berth_labor_fee = Milli::from_int(cmd_size * 35);
-    let baseline_service_fee =
-        baseline_ref_val.max(baseline_est_mat_cost).mul_bp(13_800) + berth_labor_fee;
+    let part_replacement_surcharge = Milli::from_int(replaced_units as i64 * 16);
+    let baseline_service_fee = baseline_ref_val.max(baseline_est_mat_cost).mul_bp(13_800)
+        + berth_labor_fee
+        + part_replacement_surcharge;
 
     // --- [p4a-workshop-voyager] Offset Naval Overhaul BOM with onboard `shipboard_component_stock` first ---
     let mut alloys_need = orig_alloys_need;
@@ -396,14 +892,17 @@ pub fn service_naval_overhaul(
     };
     let ref_mat_val =
         vic3_economy::mul_milli(alloys_need, p_alloy) + vic3_economy::mul_milli(armor_need, p_armor);
-    let service_fee = ref_mat_val.max(est_mat_cost).mul_bp(13_800) + berth_labor_fee;
+    let net_part_surcharge =
+        Milli::from_int(replaced_units.saturating_sub(onboard_parts_used) as i64 * 16);
+    let service_fee =
+        ref_mat_val.max(est_mat_cost).mul_bp(13_800) + berth_labor_fee + net_part_surcharge;
     let bom_credit_saved = (baseline_service_fee - service_fee).max(Milli::ZERO);
 
-    // Pre-verify Polity treasury can pay the overhaul fee BEFORE procuring JIT materials!
-    let pol_acc = AccountId::Polity(host_pid.clone());
+    // Pre-verify owner Polity treasury can pay the overhaul fee BEFORE procuring JIT materials!
+    let pol_acc = AccountId::Polity(owner_pid.clone());
     if world.ledger.balance(&pol_acc) < service_fee {
         return Err(CoreError::InvalidAction(format!(
-            "帝国国库余额不足以支付本次战损大修费 {}",
+            "舰船所属国库余额不足以支付本次战损大修费 {}",
             fmt_milli(service_fee)
         )));
     }
@@ -452,7 +951,108 @@ pub fn service_naval_overhaul(
         sh.fuel_ratio_bp = 10_000;
         sh.supply_ratio_bp = 10_000;
     }
-    if let Some(pol) = world.polities.get_mut(&host_pid) {
+    if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
+        for r in crate::v2::regional_combat::DamageRegion::ALL {
+            st.region_integrity_bp
+                .insert(r, crate::v2::regional_combat::MAX_INTEGRITY_BP);
+        }
+        st.keel_integrity_bp = crate::v2::regional_combat::MAX_INTEGRITY_BP;
+        st.breached_cells.clear();
+        st.depressurized_cells.clear();
+        st.cell_damage_bp.clear();
+        st.limp_home = None;
+        st.prime_for_modernization = true;
+        st.refresh_threshold_flags();
+    }
+
+    // Scrap & replace any Destroyed / Damaged / Malfunctioning / worn (`wear_bp >= 2_500`) parts
+    if let Some(mut rec) = world.assets.ship_maintenance.remove(ship_id) {
+        let mut new_parts: Vec<ShipInstalledPartRecord> = Vec::new();
+        let mut scrapped_total = 0u32;
+        let base_idx = rec.active_parts.len();
+        for part in &mut rec.active_parts {
+            if part.condition != InstalledPartCondition::Scrapped
+                && (part.condition != InstalledPartCondition::Active || part.wear_bp >= 2_500)
+            {
+                let qty = part.quantity.max(1);
+                part.condition = InstalledPartCondition::Scrapped;
+                part.last_month_upkeep_paid = Milli::ZERO;
+                rec.retired_parts_count = rec.retired_parts_count.saturating_add(qty);
+                scrapped_total = scrapped_total.saturating_add(qty);
+
+                let (new_cid, new_cname, new_sub, new_rev, new_rel) =
+                    if let Some(corp) = world.corps.get(corp_id) {
+                        select_latest_certified_component_for_category(
+                            corp,
+                            part.category,
+                            &part.component_id,
+                            &part.component_name,
+                            &part.subtype,
+                            part.revision,
+                            part.reliability_bp,
+                        )
+                    } else {
+                        (
+                            part.component_id.clone(),
+                            part.component_name.clone(),
+                            part.subtype.clone(),
+                            part.revision,
+                            part.reliability_bp,
+                        )
+                    };
+                let new_vendor = resolve_part_source_vendor_id(world, corp_id, part.category);
+                let next_idx = base_idx + new_parts.len();
+                new_parts.push(ShipInstalledPartRecord {
+                    part_instance_id: format!("{ship_id}:p{next_idx}:r{new_rev}"),
+                    slot_or_region: part.slot_or_region.clone(),
+                    category: part.category,
+                    component_id: new_cid,
+                    component_name: new_cname,
+                    subtype: new_sub,
+                    revision: new_rev,
+                    quantity: qty,
+                    source_vendor_id: new_vendor,
+                    reliability_bp: new_rel,
+                    wear_bp: 0,
+                    condition: InstalledPartCondition::Active,
+                    operating_months: 0,
+                    base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(part.category),
+                    last_month_upkeep_paid: Milli::ZERO,
+                });
+            }
+        }
+        rec.active_parts.extend(new_parts);
+        rec.deferred_months = 0;
+        rec.hull_reliability_bp =
+            compute_weighted_hull_reliability_bp(&rec.active_parts, rec.hull_reliability_bp);
+        let mult = reliability_upkeep_mult_bp(rec.hull_reliability_bp, 0);
+        rec.last_month_sla_due = rec.base_hull_sla_fee.mul_bp(mult);
+
+        let summary_cid = if world.corps.contains_key(&rec.builder_corp_id) {
+            rec.builder_corp_id.clone()
+        } else {
+            corp_id.to_string()
+        };
+        if scrapped_total > 0 {
+            if let Some(c) = world.corps.get_mut(&summary_cid) {
+                c.science.maintenance_summary.destroyed_or_scrapped_parts_total = c
+                    .science
+                    .maintenance_summary
+                    .destroyed_or_scrapped_parts_total
+                    .saturating_add(scrapped_total);
+            }
+        }
+        if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+            sh.specs.reliability_bp = rec.hull_reliability_bp;
+        }
+        world
+            .assets
+            .ship_maintenance
+            .insert(ship_id.to_string(), rec);
+        refresh_corp_maintenance_inventory_counts(world);
+    }
+
+    if let Some(pol) = world.polities.get_mut(&owner_pid) {
         pol.last_monthly_expense += service_fee;
     }
     if let Some(corp) = world.corps.get_mut(corp_id) {
@@ -463,10 +1063,17 @@ pub fn service_naval_overhaul(
                 Milli::ZERO
             };
         corp.monthly_revenue_acc += service_fee;
-        corp.monthly_state_rev_acc += service_fee;
+        if owner_pid == host_pid {
+            corp.monthly_state_rev_acc += service_fee;
+        }
     }
 
     let _ = hq_sys;
+    let part_note = if replaced_units > 0 {
+        format!("，报废并换装新部件 {replaced_units} 套")
+    } else {
+        String::new()
+    };
     let offset_note = if onboard_parts_used > 0 {
         format!(
             "（抵扣随舰自产组件 {onboard_parts_used} 套，国库省修船款 {} Cr）",
@@ -476,7 +1083,7 @@ pub fn service_naval_overhaul(
         String::new()
     };
     Ok(format!(
-        "已完成「{ship_name}」战损结构大修（实时备件款 {}，实收海军维修款 {} 贸易额）{offset_note}",
+        "已完成「{ship_name}」战损结构与部件大修（实时备件款 {}，实收海军维修款 {} 贸易额{part_note}）{offset_note}",
         fmt_milli(mat_paid),
         fmt_milli(service_fee)
     ))
@@ -534,6 +1141,7 @@ pub fn try_consume_corp_colony_ship_for_lord(
 
     world.assets.ships.remove(&ship_id);
     world.assets.ship_cohorts.remove(&ship_id);
+    world.assets.ship_maintenance.remove(&ship_id);
     if let Some(pol) = world.polities.get_mut(polity_id) {
         pol.last_monthly_expense += buy_price;
     }
@@ -1028,6 +1636,345 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
             } else if let Some(c) = world.corps.get_mut(&cid) {
                 c.smuggling_heat_bp = c.smuggling_heat_bp.saturating_sub(650);
             }
+        }
+    }
+
+    // 4. Two-Tier Fleet PBL Hull SLA & Per-Component Lifecycle Maintenance Settlement (100% closed-loop SFC)
+    notes.extend(settle_fleet_and_component_maintenance_month(world)?);
+
+    Ok(notes)
+}
+
+/// Settle monthly two-tier Stock-Flow Consistent fleet & component maintenance:
+/// - Tier 1 (`Buyer Polity/House/Corp -> Builder MegaCorp`): performance-based hull SLA fee scaled by reliability & wear;
+/// - Tier 2 (`Builder MegaCorp -> ComponentVendor / Households`): per-part SLA or in-house maintenance payroll
+///   (strictly `0 Cr/m` once a part is `Destroyed` or `Scrapped`), feeding service part-months back into Duane maturation.
+pub fn settle_fleet_and_component_maintenance_month(
+    world: &mut WorldV2,
+) -> Result<Vec<String>, CoreError> {
+    let mut notes = Vec::new();
+
+    // 1. Prune destroyed or decommissioned hulls (`hp_milli <= 0` or missing from `world.assets.ships`)
+    let dead_ship_ids: Vec<String> = world
+        .assets
+        .ship_maintenance
+        .keys()
+        .filter(|sid| world.assets.ships.get(*sid).is_none_or(|s| s.hp_milli <= 0))
+        .cloned()
+        .collect();
+    for sid in dead_ship_ids {
+        if let Some(rec) = world.assets.ship_maintenance.remove(&sid) {
+            let rem_active: u32 = rec
+                .active_parts
+                .iter()
+                .filter(|p| p.condition.bills_monthly_upkeep())
+                .map(|p| p.quantity.max(1))
+                .sum();
+            if rem_active > 0 {
+                if let Some(c) = world.corps.get_mut(&rec.builder_corp_id) {
+                    c.science.maintenance_summary.destroyed_or_scrapped_parts_total = c
+                        .science
+                        .maintenance_summary
+                        .destroyed_or_scrapped_parts_total
+                        .saturating_add(rem_active);
+                }
+            }
+        }
+    }
+
+    // 2. Reset monthly counters & active inventory gauges on every Corp's `maintenance_summary`
+    for corp in world.corps.values_mut() {
+        let summary = &mut corp.science.maintenance_summary;
+        summary.last_month_sla_revenue = Milli::ZERO;
+        summary.last_month_vendor_part_upkeep = Milli::ZERO;
+        summary.last_month_inhouse_service_cost = Milli::ZERO;
+        summary.active_maintained_hulls = 0;
+        summary.active_maintained_parts = 0;
+        summary.vendor_sourced_active_parts = 0;
+    }
+
+    // 3. Deterministic iteration across all surviving maintained ships
+    let ship_ids: Vec<String> = world.assets.ship_maintenance.keys().cloned().collect();
+    for ship_id in ship_ids {
+        let mut rec = match world.assets.ship_maintenance.get(&ship_id) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let builder_corp_id = rec.builder_corp_id.clone();
+        let Some(host_pid) = world
+            .corps
+            .get(&builder_corp_id)
+            .map(|c| c.host_polity_id.clone())
+        else {
+            continue;
+        };
+        let Some((ship_owner, ship_location)) = world
+            .assets
+            .ships
+            .get(&ship_id)
+            .map(|s| (s.owner.clone(), s.location.clone()))
+        else {
+            continue;
+        };
+
+        if let Some(c) = world.corps.get_mut(&builder_corp_id) {
+            c.science.maintenance_summary.active_maintained_hulls = c
+                .science
+                .maintenance_summary
+                .active_maintained_hulls
+                .saturating_add(1);
+        }
+
+        // --- Tier 1: Buyer -> Builder MegaCorp Hull SLA Upkeep ---
+        let mut mult_num: i128 = 0;
+        let mut qty_den: i128 = 0;
+        let mut has_degraded_part = false;
+        for p in &rec.active_parts {
+            if p.condition.bills_monthly_upkeep() {
+                let q = p.quantity.max(1) as i128;
+                mult_num += (reliability_upkeep_mult_bp(p.reliability_bp, p.wear_bp) as i128) * q;
+                qty_den += q;
+                if matches!(
+                    p.condition,
+                    InstalledPartCondition::Damaged | InstalledPartCondition::Malfunctioning
+                ) {
+                    has_degraded_part = true;
+                }
+            }
+        }
+        let mut avg_rel_mult_bp = if qty_den > 0 {
+            (mult_num / qty_den) as i64
+        } else {
+            reliability_upkeep_mult_bp(rec.hull_reliability_bp, 2_000)
+        };
+        if has_degraded_part {
+            avg_rel_mult_bp = (avg_rel_mult_bp * 11_800) / 10_000;
+        }
+        let sla_due = rec.base_hull_sla_fee.mul_bp(avg_rel_mult_bp);
+
+        let buyer_acc: Option<AccountId> = match &ship_owner {
+            OwnerId::Polity(pid)
+                if pid != "void_swarm"
+                    && !world.polities.get(pid).is_none_or(|p| p.defeated) =>
+            {
+                Some(AccountId::Polity(pid.clone()))
+            }
+            OwnerId::NobleHouse(hid) => {
+                let is_active_house = world.governance.houses.contains_key(hid);
+                let is_active_voyager = world
+                    .governance
+                    .voyager_book
+                    .charters
+                    .get(hid)
+                    .is_some_and(|ch| {
+                        !matches!(
+                            ch.state,
+                            crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+                        )
+                    });
+                let h_acc = AccountId::NobleHouse(hid.clone());
+                if (is_active_house || is_active_voyager)
+                    && world.ledger.balances.contains_key(&h_acc)
+                {
+                    Some(h_acc)
+                } else {
+                    None
+                }
+            }
+            OwnerId::Corp(other_cid)
+                if other_cid != &builder_corp_id && world.corps.contains_key(other_cid) =>
+            {
+                Some(AccountId::Corp(other_cid.clone()))
+            }
+            _ => None,
+        };
+
+        let mut sla_paid = Milli::ZERO;
+        if let Some(ref b_acc) = buyer_acc {
+            let buyer_avail = world.ledger.balance(b_acc).max(Milli::ZERO);
+            sla_paid = sla_due.min(buyer_avail);
+            if sla_paid > Milli::ZERO {
+                world.ledger.transfer(
+                    b_acc.clone(),
+                    AccountId::Corp(builder_corp_id.clone()),
+                    sla_paid,
+                    "fleet_pbl_monthly_sla_upkeep",
+                    None,
+                )?;
+                if let AccountId::Polity(ref pid) = b_acc {
+                    if let Some(pol) = world.polities.get_mut(pid) {
+                        pol.last_monthly_expense += sla_paid;
+                    }
+                } else if let AccountId::Corp(ref ocid) = b_acc {
+                    if let Some(oc) = world.corps.get_mut(ocid) {
+                        oc.monthly_cogs_acc += sla_paid;
+                    }
+                }
+                if let Some(c) = world.corps.get_mut(&builder_corp_id) {
+                    c.monthly_revenue_acc += sla_paid;
+                    if matches!(b_acc, AccountId::Polity(_)) {
+                        c.monthly_state_rev_acc += sla_paid;
+                    }
+                    c.science.maintenance_summary.last_month_sla_revenue += sla_paid;
+                    c.science.maintenance_summary.cumulative_sla_revenue += sla_paid;
+                }
+            }
+            rec.last_month_sla_due = sla_due;
+            rec.last_month_sla_paid = sla_paid;
+            rec.cumulative_sla_paid += sla_paid;
+        } else {
+            rec.last_month_sla_due = Milli::ZERO;
+            rec.last_month_sla_paid = Milli::ZERO;
+        }
+
+        if buyer_acc.is_some() && sla_paid < sla_due {
+            rec.deferred_months = rec.deferred_months.saturating_add(1);
+            for p in &mut rec.active_parts {
+                if p.condition.bills_monthly_upkeep() {
+                    p.wear_bp = (p.wear_bp + 1_100).min(9_500);
+                }
+            }
+        } else {
+            rec.deferred_months = 0;
+            for p in &mut rec.active_parts {
+                if p.condition == InstalledPartCondition::Active {
+                    p.wear_bp = p.wear_bp.saturating_sub(250);
+                }
+            }
+        }
+
+        // --- Tier 2: Builder MegaCorp -> ComponentVendor / Households Per-Part Upkeep & Telemetry ---
+        let op_gain: u32 = if matches!(ship_location, LocationId::InTransit { .. }) {
+            2
+        } else {
+            1
+        };
+        for part in &mut rec.active_parts {
+            if !part.condition.bills_monthly_upkeep() {
+                part.last_month_upkeep_paid = Milli::ZERO;
+                continue;
+            }
+            let qty = part.quantity.max(1);
+            if let Some(c) = world.corps.get_mut(&builder_corp_id) {
+                c.science.maintenance_summary.active_maintained_parts = c
+                    .science
+                    .maintenance_summary
+                    .active_maintained_parts
+                    .saturating_add(qty);
+                if part.source_vendor_id.is_some() {
+                    c.science
+                        .maintenance_summary
+                        .vendor_sourced_active_parts = c
+                        .science
+                        .maintenance_summary
+                        .vendor_sourced_active_parts
+                        .saturating_add(qty);
+                }
+            }
+
+            let p_mult_bp = (reliability_upkeep_mult_bp(part.reliability_bp, part.wear_bp)
+                * part.condition.condition_upkeep_mult_bp())
+                / 10_000;
+            let raw_fee = Milli(
+                ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128) / 10_000)
+                    as i64,
+            );
+
+            let corp_acc = AccountId::Corp(builder_corp_id.clone());
+            let corp_avail = world.ledger.balance(&corp_acc).max(Milli::ZERO);
+            let valid_vendor = part
+                .source_vendor_id
+                .as_ref()
+                .filter(|vid| world.contracts.patent_ecosystem.vendors.contains_key(*vid))
+                .cloned();
+
+            let paid = if let Some(vid) = valid_vendor {
+                let p = raw_fee.min(corp_avail);
+                if p > Milli::ZERO {
+                    world.ledger.transfer(
+                        corp_acc,
+                        AccountId::NpcEco(format!("vendor:{vid}")),
+                        p,
+                        "installed_part_vendor_sla_upkeep",
+                        None,
+                    )?;
+                    if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
+                        v.monthly_revenue_acc += p;
+                    }
+                    if let Some(c) = world.corps.get_mut(&builder_corp_id) {
+                        c.monthly_cogs_acc += p;
+                        c.science.maintenance_summary.last_month_vendor_part_upkeep += p;
+                        c.science.maintenance_summary.cumulative_vendor_part_upkeep += p;
+                    }
+                }
+                p
+            } else {
+                let inhouse_fee = raw_fee.mul_bp(4_500);
+                let p = inhouse_fee.min(corp_avail);
+                if p > Milli::ZERO {
+                    world.ledger.transfer(
+                        corp_acc,
+                        AccountId::Households(host_pid.clone()),
+                        p,
+                        "installed_part_inhouse_service_payroll",
+                        None,
+                    )?;
+                    if let Some(c) = world.corps.get_mut(&builder_corp_id) {
+                        c.monthly_cogs_acc += p;
+                        c.science.maintenance_summary.last_month_inhouse_service_cost += p;
+                        c.science
+                            .maintenance_summary
+                            .cumulative_inhouse_service_cost += p;
+                    }
+                }
+                p
+            };
+
+            part.last_month_upkeep_paid = paid;
+            part.operating_months = part.operating_months.saturating_add(op_gain);
+
+            let pm = (op_gain as u64) * (qty as u64);
+            if let Some(c) = world.corps.get_mut(&builder_corp_id) {
+                if let Some(new_rel) =
+                    crate::v2::corp_science::record_component_operating_telemetry(
+                        &mut c.science,
+                        &part.component_id,
+                        0,
+                        0,
+                        pm,
+                    )
+                {
+                    if rec.deferred_months == 0 && part.condition == InstalledPartCondition::Active
+                    {
+                        part.reliability_bp = part.reliability_bp.max(new_rel);
+                    }
+                }
+            }
+        }
+
+        rec.hull_reliability_bp =
+            compute_weighted_hull_reliability_bp(&rec.active_parts, rec.hull_reliability_bp);
+        if let Some(sh) = world.assets.ships.get_mut(&ship_id) {
+            sh.specs.reliability_bp = rec.hull_reliability_bp;
+        }
+        world.assets.ship_maintenance.insert(ship_id, rec);
+    }
+
+    let player_cid = world.player_corp_id.clone();
+    if let Some(c) = world.corps.get(&player_cid) {
+        let s = &c.science.maintenance_summary;
+        if s.last_month_sla_revenue > Milli::ZERO
+            || s.last_month_vendor_part_upkeep > Milli::ZERO
+            || s.last_month_inhouse_service_cost > Milli::ZERO
+        {
+            notes.push(format!(
+                "售后维保账本月结：在役维保舰 {} 艘（部件 {} 套）· 实收买方 SLA {} Cr · 外协部件分账 {} Cr / 自研维保薪资 {} Cr",
+                s.active_maintained_hulls,
+                s.active_maintained_parts,
+                fmt_milli(s.last_month_sla_revenue),
+                fmt_milli(s.last_month_vendor_part_upkeep),
+                fmt_milli(s.last_month_inhouse_service_cost),
+            ));
         }
     }
 

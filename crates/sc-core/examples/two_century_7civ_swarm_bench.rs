@@ -228,6 +228,34 @@ fn main() {
             verify_all_ship_cohorts_conserved(&world)
                 .unwrap_or_else(|e| panic!("Year {yr} human natural-person conservation failed: {e}"));
 
+            // Anti-explosion redline: verify zero exponential stat compounding on any active ship or shared regional blueprint
+            for sh in world.assets.ships.values() {
+                if sh.hp_milli > 0 {
+                    assert!(
+                        sh.specs.firepower_milli <= 35_000_000 && sh.specs.max_hp_milli <= 95_000_000,
+                        "Year {yr} ship {} ({:?}) exceeded bounded physical ceiling: fp={} hp={}",
+                        sh.id,
+                        sh.specs.hull_class,
+                        sh.specs.firepower_milli,
+                        sh.specs.max_hp_milli
+                    );
+                }
+            }
+            for book in world.contracts.regional_shipyards.tech_sharing_by_polity.values() {
+                for entry in book.entries.values() {
+                    if let Some(ref sp) = entry.specs_snapshot {
+                        assert!(
+                            sp.firepower_milli <= 35_000_000 && sp.max_hp_milli <= 95_000_000,
+                            "Year {yr} regional shared tech {} ({:?}) compounded past T3 ceiling: fp={} hp={}",
+                            entry.entry_id,
+                            entry.hull_class,
+                            sp.firepower_milli,
+                            sp.max_hp_milli
+                        );
+                    }
+                }
+            }
+
             if yr % 5 == 0 || yr == swarm_year || yr == swarm_year + 2 || yr == years {
                 let geo = evaluate_geopolitical_system(&world);
                 let (hwars, hpacts) = count_human_wars_and_pacts(&world);
@@ -236,6 +264,18 @@ fn main() {
                     .iter()
                     .filter(|(pid, p)| !p.defeated && !is_crisis_polity(&world, pid))
                     .count();
+                if living_civs >= 3 {
+                    let max_share = geo
+                        .power_by_polity
+                        .values()
+                        .map(|p| p.power_share_bp)
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        max_share <= 8_500,
+                        "Year {yr} runaway single-polity power monopoly ({max_share} bp > 85%) detected across {living_civs} living civs"
+                    );
+                }
                 let colonized_sys = world
                     .galaxy
                     .systems
@@ -351,12 +391,18 @@ fn main() {
                 let mut gens: Vec<_> = pl
                     .frontiers
                     .iter()
-                    .map(|(f, fp)| (*f, fp.own_gen))
+                    .map(|(f, fp)| (*f, fp.own_gen, fp.figure_of_merit_bp, fp.route_id.clone()))
                     .collect();
-                gens.sort_by(|a, b| b.1.cmp(&a.1));
+                gens.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
                 gens.into_iter()
                     .take(2)
-                    .map(|(f, g)| format!("{f:?}:G{g}"))
+                    .map(|(f, g, fom, rid)| {
+                        format!(
+                            "{f:?}:G{g}({}.{:02}x:{rid})",
+                            fom / 10_000,
+                            (fom % 10_000) / 100
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -467,4 +513,25 @@ fn main() {
         vendor_stakes.join(", ")
     );
     println!("7-MegaCorp R&D Specialization: {}", rd_summary.join(" | "));
+    let mut tot_maint_hulls = 0u32;
+    let mut tot_active_parts = 0u32;
+    let mut tot_retired_or_destroyed = 0u32;
+    let mut cum_sla_rev_cr = 0i64;
+    let mut cum_vendor_upkeep_cr = 0i64;
+    for corp in world.corps.values() {
+        let ms = &corp.science.maintenance_summary;
+        tot_maint_hulls += ms.active_maintained_hulls;
+        tot_active_parts += ms.active_installed_parts;
+        tot_retired_or_destroyed += ms.retired_or_destroyed_parts;
+        cum_sla_rev_cr += ms.cumulative_sla_revenue.to_int_floor();
+        cum_vendor_upkeep_cr += ms.cumulative_vendor_part_upkeep.to_int_floor();
+    }
+    println!(
+        "Fleet SLA & Installed-Part Lifecycle: ActiveMaintainedHulls={} | ActiveInstalledParts={} | DestroyedOrScrappedParts={} | CumSlaRevenue={} Cr | CumVendorPartUpkeep={} Cr",
+        tot_maint_hulls,
+        tot_active_parts,
+        tot_retired_or_destroyed,
+        cum_sla_rev_cr,
+        cum_vendor_upkeep_cr,
+    );
 }

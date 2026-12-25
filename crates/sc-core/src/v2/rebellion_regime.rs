@@ -644,6 +644,8 @@ pub fn on_lord_command_applied(world: &mut WorldV2, polity_id: &str, cmd: &SeatC
             if *local_retention_bp < 1_500 {
                 let bump = 700 + ((1_500 - *local_retention_bp) as i32) / 2;
                 bump_planet_grievance(world, planet_id, bump, "地方财政留存遭压榨(<15%)");
+            } else if *local_retention_bp >= 4_000 {
+                bump_planet_grievance(world, planet_id, -550, "");
             } else if *local_retention_bp >= 3_500 {
                 bump_planet_grievance(world, planet_id, -450, "");
             }
@@ -1381,6 +1383,7 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         {
             continue;
         }
+        let join_thresh_bp = world.rules_cfg.pact_join_grievance_bp;
         match &rec.governance {
             PlanetGovernance::FeudalFief { house_id, .. } => {
                 let g = world
@@ -1390,7 +1393,7 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
                     .get(house_id)
                     .copied()
                     .unwrap_or(0);
-                if g >= PACT_JOIN_GRIEVANCE_THRESHOLD_BP {
+                if g >= join_thresh_bp {
                     dissatisfied_planets.insert(pl_id.clone());
                     dissatisfied_houses.insert(house_id.clone());
                 }
@@ -1403,7 +1406,7 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
                     .get(pl_id)
                     .copied()
                     .unwrap_or(0);
-                if g >= PACT_JOIN_GRIEVANCE_THRESHOLD_BP {
+                if g >= join_thresh_bp {
                     dissatisfied_planets.insert(pl_id.clone());
                 }
             }
@@ -1751,7 +1754,16 @@ pub fn trigger_ready_underground_pacts(
             PactWarGoal::Usurpation => {
                 let (cap_power, coalition_power) =
                     compute_capital_vs_coalition_power(world, polity_id, &planets, &houses);
-                if coalition_power > cap_power {
+                let is_ai_feudal = world
+                    .polities
+                    .get(polity_id)
+                    .is_some_and(|p| matches!(p.controller, ControllerKind::Ai { .. }))
+                    && polity_regime(world, polity_id) == RegimeKind::FeudalEmpire;
+                let ai_constitutional_concession = is_ai_feudal
+                    && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_))
+                    && ((coalition_power as i128) * 10_000 >= (cap_power.max(1) as i128) * 6_000
+                        || planets.len() >= 2);
+                if coalition_power > cap_power || ai_constitutional_concession {
                     if let Some(p) = world
                         .governance
                         .regime_book
@@ -3927,6 +3939,7 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
         return;
     };
     let poll_tier = pol.fiscal.poll_tax_tier;
+    let pol_city_tax_bp = pol.fiscal.city_consumption_tax_bp;
     let max_emp_sector_tax = pol
         .fiscal
         .sector_tax_bp
@@ -3934,6 +3947,8 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
         .copied()
         .max()
         .unwrap_or(1_500);
+    let regime = polity_regime(world, polity_id);
+    let at_external_war = active_external_war_target(world, polity_id).is_some();
     let legitimacy_crisis = world
         .governance
         .regime_book
@@ -3984,6 +3999,18 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
                 }
             })
             .unwrap_or(max_emp_sector_tax);
+        let pl_city_tax = world
+            .galaxy
+            .planets
+            .get(&pl_id)
+            .map(|p| {
+                if p.tax.use_empire_default {
+                    pol_city_tax_bp
+                } else {
+                    p.tax.city_consumption_tax_bp
+                }
+            })
+            .unwrap_or(pol_city_tax_bp);
 
         let planet_fatigue_bp = world
             .ledger
@@ -4003,13 +4030,34 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
             tax_reason = "帝国高额人头税负压迫";
         }
         if pl_max_sec_tax > 2_800 {
-            tax_oppression_delta += ((pl_max_sec_tax - 2_800) as i32) / 5 + 180;
+            tax_oppression_delta += ((pl_max_sec_tax - 2_800) as i32) / 5 + 220;
             tax_reason = "属地行业企业重税盘剥(>28%)";
+        } else if pl_max_sec_tax > 1_850 && regime == RegimeKind::FeudalEmpire {
+            tax_oppression_delta += ((pl_max_sec_tax - 1_850) as i32) / 6 + 90;
+            if tax_reason.is_empty() {
+                tax_reason = "专制皇室加征属地行业企业重税";
+            }
+        }
+        if pl_city_tax > 1_300 && regime == RegimeKind::FeudalEmpire {
+            tax_oppression_delta += ((pl_city_tax - 1_300) as i32) / 5 + 85;
+            if tax_reason.is_empty() {
+                tax_reason = "无代议士加征城市消费苛税";
+            }
         }
         if planet_fatigue_bp >= 4_800 {
-            tax_oppression_delta += ((planet_fatigue_bp - 4_800) as i32) / 14 + 180;
+            tax_oppression_delta += ((planet_fatigue_bp - 4_800) as i32) / 14 + 220;
             if tax_reason.is_empty() {
                 tax_reason = "长期战乱征兵与民生疲敝引发地方反弹";
+            }
+        } else if at_external_war && planet_fatigue_bp >= 1_800 {
+            tax_oppression_delta += ((planet_fatigue_bp - 1_800) as i32) / 16 + 135;
+            if tax_reason.is_empty() {
+                tax_reason = "战时军费征调与兵役疲敝";
+            }
+        } else if planet_fatigue_bp >= 3_600 {
+            tax_oppression_delta += ((planet_fatigue_bp - 3_600) as i32) / 16 + 95;
+            if tax_reason.is_empty() {
+                tax_reason = "高压榨民生疲敝引发地方不满";
             }
         }
         if legitimacy_crisis {
@@ -4042,17 +4090,54 @@ fn settle_polity_monthly_grievances(world: &mut WorldV2, polity_id: &str) {
                     .regime_book
                     .shutdown_governor_shipyards
                     .contains(&pl_id);
+                let is_industrial_burgher_prov = regime == RegimeKind::FeudalEmpire
+                    && world.galaxy.planets.get(&pl_id).is_some_and(|p| {
+                        let has_ind =
+                            super::planetary::count_building(&p.dev, PlanetBuildingKind::AlloyFoundry) > 0
+                                || super::planetary::count_building(&p.dev, PlanetBuildingKind::HiTechFab) > 0
+                                || p.dev
+                                    .firms
+                                    .get(&FirmSector::HeavyAlloy)
+                                    .is_some_and(|f| !f.suspended && f.level >= 2)
+                                || p.dev
+                                    .firms
+                                    .get(&FirmSector::HiTech)
+                                    .is_some_and(|f| !f.suspended && f.level >= 2)
+                                || world
+                                    .contracts
+                                    .regional_shipyards
+                                    .yard_by_planet
+                                    .contains_key(&pl_id);
+                        p.population >= 850 && has_ind
+                    });
+                if is_industrial_burgher_prov {
+                    if at_external_war {
+                        delta += 140;
+                        if reason.is_empty() {
+                            reason = "工业行省要求设立联省议会监督战时拨款";
+                        }
+                    } else if local_retention_bp < 4_500 {
+                        delta += 75;
+                        if reason.is_empty() {
+                            reason = "新兴工商行省立宪参政诉求";
+                        }
+                    }
+                }
                 if local_retention_bp < 1_500 {
                     delta += ((1_500 - local_retention_bp) as i32) / 2 + 320;
                     reason = "总督地方财政留存过低(<15%)";
-                } else if local_retention_bp >= 3_500 && tax_oppression_delta == 0 && !yard_shut {
-                    delta -= 200;
-                } else if local_retention_bp >= 2_200
-                    && tax_oppression_delta == 0
+                } else if local_retention_bp >= 4_000
+                    && delta == 0
                     && !yard_shut
-                    && planet_fatigue_bp < 3_500
+                    && planet_fatigue_bp < 2_500
                 {
-                    delta -= 80;
+                    delta -= 120;
+                } else if local_retention_bp >= 2_500
+                    && delta == 0
+                    && !yard_shut
+                    && planet_fatigue_bp < 2_200
+                {
+                    delta -= 50;
                 }
                 if yard_shut {
                     delta += 350;
@@ -4112,9 +4197,38 @@ fn mobilize_dissatisfied_governor_defense(
             {
                 return None;
             }
-            let has_yard_infra = super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry) > 0
-                && (super::planetary::civic_project_level(&pl.dev, ImperialProjectKind::OrbitalTradeHub) > 0
-                    || super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab) > 0);
+            let has_open_reg_yard = world
+                .contracts
+                .regional_shipyards
+                .yards
+                .values()
+                .any(|y| y.planet_id == *pl_id && !y.is_shutdown_by_crown);
+            let has_alloy_cap =
+                super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry) > 0
+                    || pl
+                        .dev
+                        .firms
+                        .get(&FirmSector::HeavyAlloy)
+                        .is_some_and(|f| !f.suspended && f.level >= 2);
+            let has_prec_or_hub = super::planetary::civic_project_level(
+                &pl.dev,
+                ImperialProjectKind::OrbitalTradeHub,
+            ) > 0
+                || super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab) > 0
+                || pl
+                    .dev
+                    .firms
+                    .get(&FirmSector::HiTech)
+                    .is_some_and(|f| !f.suspended && f.level >= 2);
+            let has_built_yard_anchor =
+                super::planetary::count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry) > 0
+                    || super::planetary::count_building(&pl.dev, PlanetBuildingKind::HiTechFab) > 0
+                    || super::planetary::civic_project_level(
+                        &pl.dev,
+                        ImperialProjectKind::OrbitalTradeHub,
+                    ) > 0;
+            let has_yard_infra =
+                has_open_reg_yard || (has_built_yard_anchor && has_alloy_cap && has_prec_or_hub);
             if !has_yard_infra {
                 return None;
             }
@@ -4126,12 +4240,15 @@ fn mobilize_dissatisfied_governor_defense(
         let local_acc = AccountId::LocalAdmin(pl_id.clone());
         let mut bal = world.ledger.balance(&local_acc);
 
-        // Step A: Train up to 120 naval reserve personnel from real `civilian_persons` (`LocalAdmin -> Households`).
+        // Step A: Train up to 180 naval reserve personnel from real `civilian_persons` (`LocalAdmin -> Households`).
         let need_reserve = world
             .polities
             .get(polity_id)
             .and_then(|p| p.pop_pools.get(&pl_id))
-            .is_some_and(|pool| pool.naval_reserve_persons < 180 && pool.civilian_persons >= 600);
+            .is_some_and(|pool| {
+                (pool.naval_reserve_persons + pool.assigned_ship_persons) < 180
+                    && pool.civilian_persons >= 600
+            });
         if need_reserve && bal >= Milli::from_int(80) {
             world.ledger.transfer(
                 local_acc.clone(),
@@ -4146,7 +4263,7 @@ fn mobilize_dissatisfied_governor_defense(
                 .get_mut(polity_id)
                 .and_then(|p| p.pop_pools.get_mut(&pl_id))
             {
-                let drafted = 120.min(pool.civilian_persons - 400).max(0);
+                let drafted = 180.min(pool.civilian_persons - 400).max(0);
                 pool.civilian_persons -= drafted;
                 pool.naval_reserve_persons += drafted;
             }

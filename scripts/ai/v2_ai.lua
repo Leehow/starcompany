@@ -36,4 +36,12 @@ return {
   tariff_protect_ratio_bp = 8800,
   -- 兵员紧缺时 AI 动用当月征兵上限的比例（bp，8000 = 80%）
   ai_draft_utilization_bp = 8000,
+
+  -- ==================== Phase 4-5 专精研发安全线与流官/分封偏好 ====================
+  -- 公司 AI 暂停支付月度科研经费的最低现金警戒线（Milli，550000 = 550 贸易额）
+  corp_rd_pause_cash_milli = 550000,
+  -- 公司 AI 全额投入王牌专精领域的充裕现金线（Milli，1400000 = 1400 贸易额）
+  corp_rd_full_cash_milli = 1400000,
+  -- 主权 AI 在中近环（<=3跳）委派流官总督相对封建分封的治理估值偏置（bp）
+  gov_vs_fief_bias_bp = 1800,
 }

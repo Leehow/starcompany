@@ -1844,6 +1844,20 @@ fn render_corp_science(out: &mut String, view: &Value) {
         f(sci, "/materials_monthly_budget"),
         procs.join(","),
     ));
+    if let Some(ms) = sci.get("maintenance_summary").filter(|v| v.is_object()) {
+        out.push_str(&format!(
+            "  [AFTERMARKET FLEET SLA & PART UPKEEP] maintained_hulls={} active_parts={} (vendor_licensed={}) retired_or_destroyed_parts={} | sla_rev={:.1}/m (tot {:.1}) | vendor_part_upkeep={:.1}/m (tot {:.1}) | inhouse_service={:.1}/m\n",
+            i(ms, "/active_maintained_hulls"),
+            i(ms, "/active_installed_parts"),
+            i(ms, "/active_vendor_parts"),
+            i(ms, "/retired_or_destroyed_parts"),
+            f(ms, "/last_month_sla_revenue"),
+            f(ms, "/cumulative_sla_revenue"),
+            f(ms, "/last_month_vendor_part_upkeep"),
+            f(ms, "/cumulative_vendor_part_upkeep"),
+            f(ms, "/last_month_inhouse_service_cost"),
+        ));
+    }
     if let Some(laws) = sci.get("physics_laws").and_then(Value::as_array) {
         out.push_str("  Physics Laws (4):\n");
         for l in laws {
@@ -1890,7 +1904,7 @@ fn render_corp_science(out: &mut String, view: &Value) {
             let innov = specs.map(|sp| i(sp, "/innovation_score_bp")).unwrap_or(10_000);
             let rel = specs.map(|sp| i(sp, "/reliability_bp")).unwrap_or(9_000);
             out.push_str(&format!(
-                "    {} ({}) Rev.{} [{}:{}] mat={} proc={} inten={} tune={} stage={} innov={:.2}x rel={} pat={}\n",
+                "    {} ({}) Rev.{} [{}:{}] mat={} proc={} inten={} tune={} stage={} innov={:.2}x rel={} (teeth={}->target={} upkeep={:.2}x [bench={} trial={} combat={} pm={}]) pat={}\n",
                 s(c, "/id"),
                 s(c, "/name"),
                 i(c, "/revision"),
@@ -1903,6 +1917,13 @@ fn render_corp_science(out: &mut String, view: &Value) {
                 stg,
                 innov as f64 / 10_000.0,
                 fmt_bp(rel),
+                fmt_bp(i(c, "/initial_teething_rel_bp")),
+                fmt_bp(i(c, "/target_mature_rel_bp")),
+                i(c, "/upkeep_mult_bp") as f64 / 10_000.0,
+                i(c, "/bench_test_cycles"),
+                i(c, "/sea_trial_cycles"),
+                i(c, "/combat_stress_cycles"),
+                i(c, "/fleet_operating_part_months"),
                 c.get("patent_id").and_then(Value::as_str).unwrap_or("-"),
             ));
             if let Some(rep) = c.get("last_report").filter(|v| !v.is_null()) {
@@ -1943,7 +1964,7 @@ fn render_corp_science(out: &mut String, view: &Value) {
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         out.push_str(&format!(
-            "[PATENT EXCHANGE & 3-TIER SUPPLY] active_frontiers={} org_mult={}x budget_per_frontier={:.0}/m req_total={:.0}/m paid_last_m={:.0} keels=[{}] pat_royalties={:.1}/m (tot {:.1}) vendor_div={:.1}/m (tot {:.1}) anti_monopoly_levy={:.1}/m\n",
+            "[UNIFIED R&D, PATENT EXCHANGE & 3-TIER SUPPLY] active_frontiers={} org_mult={}x (zero artificial count fine) budget_per_frontier={:.0}/m req_total={:.0}/m paid_last_m={:.0} keels=[{}] pat_royalties={:.1}/m (tot {:.1}) vendor_div={:.1}/m (tot {:.1}) anti_monopoly_levy={:.1}/m\n",
             i(pe, "/active_count"),
             i(pe, "/org_cost_multiplier"),
             f(pe, "/monthly_budget_per_frontier"),
@@ -1957,20 +1978,25 @@ fn render_corp_science(out: &mut String, view: &Value) {
             f(pe, "/last_month_anti_monopoly_levy"),
         ));
         if let Some(fs) = pe.get("frontiers").and_then(Value::as_array) {
-            out.push_str("  Frontiers (6):\n");
+            out.push_str("  Frontiers (6 · Metric-Threshold Gen & Focus Ceiling):\n");
             for fr in fs {
                 out.push_str(&format!(
-                    "    {:<27} ({}) active={} own=Gen.{} eff=Gen.{} gal=Gen.{} pub_pool=Gen.{} prog={}% lineages={} fallback=\"{}\" stalled={}\n",
+                    "    {:<27} ({}) active={} focus={} own=Gen.{}({:.2}x) eff=Gen.{}({:.2}x) ceil={:.2}x(Gen.{}) next_th={:.2}x gal=Gen.{} pub_pool=Gen.{} samples={} route=\"{}\" stalled={}\n",
                     s(fr, "/id"),
                     s(fr, "/label_zh"),
                     b(fr, "/active"),
+                    fmt_bp(i(fr, "/focus_share_bp")),
                     i(fr, "/corp_own_gen"),
+                    i(fr, "/figure_of_merit_bp") as f64 / 10_000.0,
                     i(fr, "/corp_effective_gen"),
+                    i(fr, "/effective_fom_bp") as f64 / 10_000.0,
+                    i(fr, "/achievable_ceiling_bp") as f64 / 10_000.0,
+                    i(fr, "/achievable_ceiling_gen"),
+                    i(fr, "/next_gen_threshold_bp") as f64 / 10_000.0,
                     i(fr, "/galactic_frontier_gen"),
                     i(fr, "/public_pool_gen"),
-                    i(fr, "/progress_pct"),
-                    i(fr, "/independent_lineage_count"),
-                    s(fr, "/domestic_fallback_name_zh"),
+                    i(fr, "/empirical_samples"),
+                    s(fr, "/effective_route_zh"),
                     b(fr, "/stalled_last_month"),
                 ));
             }
@@ -1979,13 +2005,14 @@ fn render_corp_science(out: &mut String, view: &Value) {
             out.push_str(&format!("  Component Vendors ({}):\n", vs.len()));
             for v in vs {
                 out.push_str(&format!(
-                    "    {:<19} ({}) home={} domain={} lineage={} Gen.{} eq={}bp embargo={} learn={} civ_ord={}/m div={:.1}/m quotes[1hull={:.0}, per_hull={:.0}+{:.0}, excl={:.0}, eq30%={:.0}, eq100%={:.0}]\n",
+                    "    {:<19} ({}) home={} domain={} lineage={} Gen.{}({:.2}x) eq={}bp embargo={} learn={} civ_ord={}/m div={:.1}/m quotes[1hull={:.0}, per_hull={:.0}+{:.0}, excl={:.0}, eq30%={:.0}, eq100%={:.0}]\n",
                     s(v, "/id"),
                     s(v, "/name"),
                     s(v, "/home_polity_id"),
                     s(v, "/primary_frontier"),
-                    s(v, "/primary_lineage_id"),
+                    s(v, "/primary_lineage_zh"),
                     i(v, "/tech_gen"),
+                    i(v, "/figure_of_merit_bp") as f64 / 10_000.0,
                     i(v, "/corp_equity_bp"),
                     b(v, "/embargo_foreign"),
                     fmt_bp(i(v, "/volume_learning_mult_bp")),
@@ -2420,6 +2447,28 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                     b(rd, "/airlock_breached_for_boarding"),
                 ));
             }
+            // --- [lifecycle-sla-maintenance] ---
+            if let Some(mt) = sh.get("maintenance").filter(|v| v.is_object()) {
+                let parts_len = mt
+                    .get("parts")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                out.push_str(&format!(
+                    "      [SLA-MAINT] builder={} hull_rel={} mult={:.2}x sla_due={:.1}/m paid={:.1} (tot {:.1}) deferred={}m parts={} destroyed={} scrapped={} malfunctions={}\n",
+                    s(mt, "/builder_corp_id"),
+                    fmt_bp(i(mt, "/hull_reliability_bp")),
+                    i(mt, "/upkeep_mult_bp") as f64 / 10_000.0,
+                    f(mt, "/last_month_sla_due"),
+                    f(mt, "/last_month_sla_paid"),
+                    f(mt, "/cumulative_sla_paid"),
+                    i(mt, "/deferred_months"),
+                    parts_len,
+                    i(mt, "/destroyed_parts_count"),
+                    i(mt, "/retired_parts_count"),
+                    i(mt, "/combat_malfunctions_suffered"),
+                ));
+            }
         }
     }
     if let Some(convoys) = corp.get("convoys").and_then(Value::as_array) {
@@ -2460,14 +2509,17 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
             out.push_str(&format!("  Damaged Naval Ships For Overhaul ({}):\n", dmg.len()));
             for sh in dmg {
                 out.push_str(&format!(
-                    "    {} ({}) sys={} hp={}/{} need=alloys:{:.1},armor:{:.1}\n",
+                    "    {} ({}) sys={} hp={}/{} parts_dmg={} parts_destroyed={} need=alloys:{:.1},armor:{:.1} | service_naval_overhaul ship_id={}\n",
                     s(sh, "/id"),
                     s(sh, "/name"),
                     s(sh, "/system_id"),
                     i(sh, "/hp_milli") / 1000,
                     i(sh, "/max_hp_milli") / 1000,
+                    i(sh, "/damaged_parts_count"),
+                    i(sh, "/destroyed_parts_count"),
                     f(sh, "/est_alloys_need"),
                     f(sh, "/est_armor_need"),
+                    s(sh, "/id"),
                 ));
             }
         }

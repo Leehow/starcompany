@@ -2489,6 +2489,180 @@ pub struct PatentRecordV2 {
     pub filed_day: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InstalledPartCondition {
+    #[default]
+    Active,
+    Damaged,
+    Malfunctioning,
+    Destroyed,
+    Scrapped,
+}
+
+impl InstalledPartCondition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Damaged => "damaged",
+            Self::Malfunctioning => "malfunctioning",
+            Self::Destroyed => "destroyed",
+            Self::Scrapped => "scrapped",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Active => "在役正常",
+            Self::Damaged => "战损带伤",
+            Self::Malfunctioning => "故障限功率",
+            Self::Destroyed => "损毁停机",
+            Self::Scrapped => "已换装报废",
+        }
+    }
+
+    /// Destroyed or scrapped parts immediately cease monthly component maintenance billing (`0 Cr/m`).
+    #[inline]
+    pub fn bills_monthly_upkeep(self) -> bool {
+        matches!(self, Self::Active | Self::Damaged | Self::Malfunctioning)
+    }
+
+    #[inline]
+    pub fn condition_upkeep_mult_bp(self) -> i64 {
+        match self {
+            Self::Active => 10_000,
+            Self::Malfunctioning => 13_500,
+            Self::Damaged => 14_500,
+            Self::Destroyed | Self::Scrapped => 0,
+        }
+    }
+}
+
+/// Pure-integer reliability-to-maintenance cost multiplier (`bp`, `10_000 == 1.00x`).
+/// High matured reliability (`9,750 bp`) drops maintenance to `~0.82x`; unmatured teething
+/// prototypes (`7,600 bp`) or worn unmaintained parts pay `1.85x..2.80x` maintenance!
+#[inline]
+pub fn reliability_upkeep_mult_bp(reliability_bp: u32, wear_bp: u16) -> i64 {
+    let eff_rel = (reliability_bp as i64 - (wear_bp as i64) / 2).clamp(5_000, 9_950);
+    let u = 10_000 - eff_rel;
+    (7_400 + (u * 32) / 10 + (u * u) / 1_600).clamp(7_500, 28_000)
+}
+
+#[inline]
+pub fn base_hull_monthly_sla_milli(hull_class: HullClass, is_titan: bool) -> Milli {
+    if is_titan {
+        return Milli::from_int(95);
+    }
+    match hull_class {
+        HullClass::Battleship => Milli::from_int(36),
+        HullClass::Cruiser => Milli::from_int(16),
+        HullClass::Destroyer => Milli::from_int(8),
+        HullClass::Corvette => Milli::from_int(4),
+        HullClass::Colony => Milli::from_int(6),
+        HullClass::Freighter | HullClass::Mining | HullClass::Survey => Milli::from_int(3),
+    }
+}
+
+#[inline]
+pub fn base_part_unit_monthly_upkeep_milli(category: ComponentCategory) -> i64 {
+    match category {
+        ComponentCategory::Thruster | ComponentCategory::Reactor | ComponentCategory::Weapon => {
+            1_800
+        }
+        ComponentCategory::HullShell
+        | ComponentCategory::Control
+        | ComponentCategory::Radiator
+        | ComponentCategory::Cabin => 1_100,
+    }
+}
+
+/// Pure-integer Duane / Crow-AMSAA reliability growth curve (`bp`, `5_000..=9_920`).
+/// Prototypes can be fabricated quickly, while maturing `reliability_bp` toward `target_mature_rel_bp`
+/// requires bench endurance tests, sea-trial qualification cycles, combat stress telemetry, and fleet operating part-months.
+#[inline]
+pub fn compute_duane_matured_reliability_bp(
+    initial_rel_bp: u32,
+    target_mature_rel_bp: u32,
+    bench_cycles: u32,
+    sea_trial_cycles: u32,
+    combat_cycles: u32,
+    service_part_months: u64,
+) -> u32 {
+    let init = initial_rel_bp.clamp(5_000, 9_920) as i128;
+    let target = target_mature_rel_bp
+        .max(initial_rel_bp)
+        .clamp(5_500, 9_920) as i128;
+    if target <= init {
+        return init as u32;
+    }
+    let e: u128 = (bench_cycles as u128) * 18
+        + (sea_trial_cycles as u128) * 28
+        + (combat_cycles as u128) * 10
+        + (service_part_months.min(500_000) as u128);
+    let maturity_bp = ((((e * 100).isqrt() as i128) * 560) / 10).clamp(0, 10_000);
+    (init + ((target - init) * maturity_bp) / 10_000) as u32
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipInstalledPartRecord {
+    pub part_instance_id: String,
+    pub slot_or_region: String,
+    pub category: ComponentCategory,
+    pub component_id: String,
+    pub component_name: String,
+    pub subtype: String,
+    pub revision: u16,
+    pub quantity: u32,
+    pub source_vendor_id: Option<String>,
+    pub reliability_bp: u32,
+    pub wear_bp: u16,
+    pub condition: InstalledPartCondition,
+    pub operating_months: u32,
+    pub base_unit_upkeep_milli: i64,
+    pub last_month_upkeep_paid: Milli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ShipMaintenanceLedgerRecord {
+    pub ship_id: ShipId,
+    pub builder_corp_id: CorpId,
+    pub hull_reliability_bp: u32,
+    pub base_hull_sla_fee: Milli,
+    pub last_month_sla_due: Milli,
+    pub last_month_sla_paid: Milli,
+    pub cumulative_sla_paid: Milli,
+    pub deferred_months: u16,
+    pub active_parts: Vec<ShipInstalledPartRecord>,
+    pub retired_parts_count: u32,
+    pub destroyed_parts_count: u32,
+    pub combat_malfunctions_suffered: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ComponentReliabilityTelemetry {
+    pub initial_teething_rel_bp: u32,
+    pub target_mature_rel_bp: u32,
+    pub current_matured_rel_bp: u32,
+    pub bench_test_cycles: u32,
+    pub sea_trial_cycles: u32,
+    pub combat_stress_cycles: u32,
+    pub fleet_operating_part_months: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CorpMaintenanceSummary {
+    pub active_maintained_hulls: u32,
+    pub active_maintained_parts: u32,
+    pub vendor_sourced_active_parts: u32,
+    pub destroyed_or_scrapped_parts_total: u32,
+    pub last_month_sla_revenue: Milli,
+    pub last_month_vendor_part_upkeep: Milli,
+    pub last_month_inhouse_service_cost: Milli,
+    pub cumulative_sla_revenue: Milli,
+    pub cumulative_vendor_part_upkeep: Milli,
+    pub cumulative_inhouse_service_cost: Milli,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpScienceBook {
     #[serde(default)]
@@ -2507,6 +2681,12 @@ pub struct CorpScienceBook {
     /// Deduplication registry of `(hull_class, sorted_certified_component_revs)` already sea-trialed.
     #[serde(default)]
     pub sea_trialed_signatures: BTreeSet<String>,
+    /// Per-component Duane reliability maturation telemetry (bench tests + sea trials + combat + fleet part-months).
+    #[serde(default)]
+    pub reliability_telemetry: BTreeMap<String, ComponentReliabilityTelemetry>,
+    /// Recurring aftermarket PBL hull SLA revenue & installed component vendor/in-house maintenance summary.
+    #[serde(default)]
+    pub maintenance_summary: CorpMaintenanceSummary,
 }
 
 impl Default for CorpScienceBook {
@@ -2522,6 +2702,8 @@ impl Default for CorpScienceBook {
             npc_tech_diffusion_bp: 0,
             certified_snapshots: BTreeMap::new(),
             sea_trialed_signatures: BTreeSet::new(),
+            reliability_telemetry: BTreeMap::new(),
+            maintenance_summary: CorpMaintenanceSummary::default(),
         }
     }
 }
@@ -3114,6 +3296,21 @@ pub struct V2RulesConfig {
     pub war_goal_switch_annex_shock_bp: i64,
     #[serde(default = "default_war_goal_switch_vassalize_shock_bp")]
     pub war_goal_switch_vassalize_shock_bp: i64,
+    // --- Phase 4-5 Slow-Paced Bounds, Unified Focus R&D & Metric-Based Generations ---
+    #[serde(default = "default_regional_yard_max_boost_bp")]
+    pub regional_yard_max_boost_bp: i64,
+    #[serde(default = "default_pact_join_grievance_bp")]
+    pub pact_join_grievance_bp: u16,
+    #[serde(default = "default_void_swarm_wave_cooldown_days")]
+    pub void_swarm_wave_cooldown_days: u32,
+    #[serde(default = "default_rolling_milestone_capital_enabled")]
+    pub rolling_milestone_capital_enabled: bool,
+    #[serde(default = "default_rd_generalist_ceiling_bp")]
+    pub rd_generalist_ceiling_bp: i64,
+    #[serde(default = "default_rd_specialist_ceiling_bp")]
+    pub rd_specialist_ceiling_bp: i64,
+    #[serde(default = "default_rd_gen_metric_thresholds_bp")]
+    pub rd_gen_metric_thresholds_bp: [i64; 5],
     pub lua_revision: u64,
 }
 
@@ -3168,6 +3365,27 @@ fn default_war_goal_switch_annex_shock_bp() -> i64 {
 fn default_war_goal_switch_vassalize_shock_bp() -> i64 {
     1_200
 }
+fn default_regional_yard_max_boost_bp() -> i64 {
+    18_500
+}
+fn default_pact_join_grievance_bp() -> u16 {
+    5_000
+}
+fn default_void_swarm_wave_cooldown_days() -> u32 {
+    120
+}
+fn default_rolling_milestone_capital_enabled() -> bool {
+    true
+}
+fn default_rd_generalist_ceiling_bp() -> i64 {
+    11_450
+}
+fn default_rd_specialist_ceiling_bp() -> i64 {
+    13_400
+}
+fn default_rd_gen_metric_thresholds_bp() -> [i64; 5] {
+    [10_650, 11_300, 11_950, 12_600, 13_150]
+}
 
 impl Default for V2RulesConfig {
     fn default() -> Self {
@@ -3210,6 +3428,13 @@ impl Default for V2RulesConfig {
             war_support_casualty_drag_bp: default_war_support_casualty_drag_bp(),
             war_goal_switch_annex_shock_bp: default_war_goal_switch_annex_shock_bp(),
             war_goal_switch_vassalize_shock_bp: default_war_goal_switch_vassalize_shock_bp(),
+            regional_yard_max_boost_bp: default_regional_yard_max_boost_bp(),
+            pact_join_grievance_bp: default_pact_join_grievance_bp(),
+            void_swarm_wave_cooldown_days: default_void_swarm_wave_cooldown_days(),
+            rolling_milestone_capital_enabled: default_rolling_milestone_capital_enabled(),
+            rd_generalist_ceiling_bp: default_rd_generalist_ceiling_bp(),
+            rd_specialist_ceiling_bp: default_rd_specialist_ceiling_bp(),
+            rd_gen_metric_thresholds_bp: default_rd_gen_metric_thresholds_bp(),
             lua_revision: 1,
         }
     }

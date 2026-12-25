@@ -25,9 +25,9 @@ use crate::v2::ship_blocks::{
 use crate::v2::ship_cohorts;
 use crate::v2::space_city;
 use crate::v2::types::{
-    AccountId, ColonizationStage, DetRng, DiplomaticState, FleetV2, HouseStance,
-    HullClass, ItemKey, LocationId, OwnerId, PlanetGovernance, Seat, ShipId, ShipInstance,
-    SystemId, WorldV2,
+    AccountId, ColonizationStage, ComponentCategory, DetRng, DiplomaticState, FleetV2,
+    HouseStance, HullClass, InstalledPartCondition, ItemKey, LocationId, OwnerId,
+    PlanetGovernance, Seat, ShipId, ShipInstance, SystemId, WorldV2,
 };
 use crate::v2::voyagers::NomadGuildRecord;
 
@@ -612,6 +612,24 @@ pub struct RegionalCombatModifiers {
     pub in_limp_home: bool,
 }
 
+/// Map an installed ship component (`ComponentCategory` + `subtype`) onto one of the 5 `DamageRegion`s.
+pub fn map_part_to_damage_region(category: ComponentCategory, subtype: &str) -> DamageRegion {
+    match category {
+        ComponentCategory::Thruster => DamageRegion::ThrusterNozzles,
+        ComponentCategory::Weapon if subtype.contains("point_defense") || subtype == "pd" => {
+            DamageRegion::PointDefenseAirlocks
+        }
+        ComponentCategory::HullShell => DamageRegion::PointDefenseAirlocks,
+        ComponentCategory::Weapon => DamageRegion::WeaponMounts,
+        ComponentCategory::Reactor | ComponentCategory::Radiator => {
+            DamageRegion::ThermalPowerTrunk
+        }
+        ComponentCategory::Control | ComponentCategory::Cabin => {
+            DamageRegion::CommandBridgeSensors
+        }
+    }
+}
+
 pub fn compute_regional_combat_modifiers(
     state: Option<&ShipRegionalDamageState>,
 ) -> RegionalCombatModifiers {
@@ -656,6 +674,85 @@ pub fn compute_regional_combat_modifiers(
         immobilized: st.immobilized_for_boarding,
         in_limp_home: st.limp_home.is_some(),
     }
+}
+
+/// Authoritative ship combat modifier resolver combining 5-region structural damage (`ship_damage_profiles`)
+/// with installed component malfunction & battle-destruction status (`ship_maintenance`).
+pub fn compute_ship_combat_modifiers(
+    world: &WorldV2,
+    ship_id: &str,
+) -> RegionalCombatModifiers {
+    let mut mods =
+        compute_regional_combat_modifiers(world.assets.ship_damage_profiles.get(ship_id));
+    if let Some(maint) = world.assets.ship_maintenance.get(ship_id) {
+        for reg in DamageRegion::ALL {
+            let mut mapped_parts: u32 = 0;
+            let mut operational_parts: u32 = 0;
+            let mut any_malfunctioning = false;
+            for part in &maint.active_parts {
+                if map_part_to_damage_region(part.category, &part.subtype) != reg {
+                    continue;
+                }
+                mapped_parts += 1;
+                if !matches!(
+                    part.condition,
+                    InstalledPartCondition::Destroyed | InstalledPartCondition::Scrapped
+                ) {
+                    operational_parts += 1;
+                    if part.condition == InstalledPartCondition::Malfunctioning {
+                        any_malfunctioning = true;
+                    }
+                }
+            }
+
+            if mapped_parts >= 1 && operational_parts == 0 {
+                match reg {
+                    DamageRegion::WeaponMounts => {
+                        mods.firepower_scale_bp = mods.firepower_scale_bp.min(1_200);
+                    }
+                    DamageRegion::PointDefenseAirlocks => {
+                        mods.pd_scale_bp = mods.pd_scale_bp.min(800);
+                    }
+                    DamageRegion::ThrusterNozzles => {
+                        mods.accel_scale_bp = mods.accel_scale_bp.min(1_200);
+                        mods.immobilized = true;
+                    }
+                    DamageRegion::ThermalPowerTrunk => {
+                        mods.duty_cycle_scale_bp = mods.duty_cycle_scale_bp.min(4_200);
+                    }
+                    DamageRegion::CommandBridgeSensors => {
+                        mods.accuracy_and_cmd_scale_bp =
+                            mods.accuracy_and_cmd_scale_bp.min(4_800);
+                    }
+                }
+            } else if any_malfunctioning {
+                let cap_malfunction = |cur: u32, destroyed_floor: u32| -> u32 {
+                    cur.saturating_sub(1_800).max(destroyed_floor.min(cur))
+                };
+                match reg {
+                    DamageRegion::WeaponMounts => {
+                        mods.firepower_scale_bp =
+                            cap_malfunction(mods.firepower_scale_bp, 1_200);
+                    }
+                    DamageRegion::PointDefenseAirlocks => {
+                        mods.pd_scale_bp = cap_malfunction(mods.pd_scale_bp, 800);
+                    }
+                    DamageRegion::ThrusterNozzles => {
+                        mods.accel_scale_bp = cap_malfunction(mods.accel_scale_bp, 1_200);
+                    }
+                    DamageRegion::ThermalPowerTrunk => {
+                        mods.duty_cycle_scale_bp =
+                            cap_malfunction(mods.duty_cycle_scale_bp, 4_200);
+                    }
+                    DamageRegion::CommandBridgeSensors => {
+                        mods.accuracy_and_cmd_scale_bp =
+                            cap_malfunction(mods.accuracy_and_cmd_scale_bp, 4_800);
+                    }
+                }
+            }
+        }
+    }
+    mods
 }
 
 /// Resolve the dominant `TargetRegionDoctrine` across a side's participating fleets in a battle.
@@ -783,6 +880,66 @@ pub fn apply_round_regional_combat_damage(
             _ => BallisticArc::StarboardBroadside,
         },
     };
+
+    // --- 1. In-Combat Installed Component Reliability Stress & Malfunction (`ship_maintenance`) ---
+    let mut maint_builder_corp_id: Option<String> = None;
+    let mut telemetry_events: Vec<(String, u32)> = Vec::new();
+    let mut malfunction_regions: Vec<(DamageRegion, String, i64)> = Vec::new();
+
+    if let Some(maint) = world.assets.ship_maintenance.get_mut(ship_id) {
+        let builder_cid = maint.builder_corp_id.clone();
+        for part in &mut maint.active_parts {
+            if part.condition != InstalledPartCondition::Active {
+                continue;
+            }
+            if battle_round == 1 || battle_round % 4 == 0 {
+                telemetry_events.push((part.component_id.clone(), 1u32));
+            }
+            let eff_rel =
+                (part.reliability_bp as i64 - (part.wear_bp as i64) / 2).clamp(5_000, 9_950);
+            if eff_rel < 9_250 {
+                let hazard_bp = ((9_250 - eff_rel) / 6).clamp(20, 800) as u64;
+                if (rng.next_u64() % 10_000) < hazard_bp {
+                    part.condition = InstalledPartCondition::Malfunctioning;
+                    part.wear_bp = (part.wear_bp + 600).min(10_000);
+                    maint.combat_malfunctions_suffered += 1;
+                    telemetry_events.push((part.component_id.clone(), 2u32));
+                    malfunction_regions.push((
+                        map_part_to_damage_region(part.category, &part.subtype),
+                        part.component_name.clone(),
+                        eff_rel,
+                    ));
+                }
+            }
+        }
+        maint_builder_corp_id = Some(builder_cid);
+    }
+
+    if !malfunction_regions.is_empty() {
+        let state = world
+            .assets
+            .ship_damage_profiles
+            .entry(ship_id.to_string())
+            .or_default();
+        let mut names = Vec::with_capacity(malfunction_regions.len());
+        for (reg, comp_name, eff_rel) in &malfunction_regions {
+            let cur_reg_bp = state.region_bp(*reg);
+            state
+                .region_integrity_bp
+                .insert(*reg, cur_reg_bp.saturating_sub(2_100));
+            names.push(format!(
+                "{}({}.{}%)",
+                comp_name,
+                eff_rel / 100,
+                (eff_rel % 100).abs() / 10
+            ));
+        }
+        state.refresh_threshold_flags();
+        state.last_damage_note_zh = Some(format!(
+            "战时高热过载触发「{}」可靠性故障停机",
+            names.join("、")
+        ));
+    }
 
     let rays = build_directional_rays(chassis, arc);
     let ray_count = rays.len().max(1) as i128;
@@ -1125,6 +1282,60 @@ pub fn apply_round_regional_combat_damage(
     let mut entered_limp_home = false;
     if !hull_destroyed && matches!(chassis, BlockChassisTier::Medium | BlockChassisTier::Capital | BlockChassisTier::Titan) {
         entered_limp_home = maybe_initiate_limp_home(world, ship_id, system_id);
+    }
+
+    // --- 2. Battle Component Damage (`Active -> Damaged`) & Destruction (`-> Destroyed`, Ceasing Maintenance Billing!) ---
+    if let Some(ref builder_corp_id) = maint_builder_corp_id {
+        let mut cur_region_bps: BTreeMap<DamageRegion, u16> = BTreeMap::new();
+        {
+            let prof_opt = world.assets.ship_damage_profiles.get(ship_id);
+            for r in DamageRegion::ALL {
+                let bp = prof_opt
+                    .map(|st| st.region_bp(r))
+                    .unwrap_or(MAX_INTEGRITY_BP);
+                cur_region_bps.insert(r, bp);
+            }
+        }
+        if let Some(maint) = world.assets.ship_maintenance.get_mut(ship_id) {
+            if hull_destroyed {
+                for part in &mut maint.active_parts {
+                    if part.condition != InstalledPartCondition::Scrapped
+                        && part.condition != InstalledPartCondition::Destroyed
+                    {
+                        part.condition = InstalledPartCondition::Destroyed;
+                        part.last_month_upkeep_paid = Milli::ZERO;
+                        maint.destroyed_parts_count += part.quantity;
+                    }
+                }
+            } else {
+                for part in &mut maint.active_parts {
+                    if !part.condition.bills_monthly_upkeep() {
+                        continue;
+                    }
+                    let reg = map_part_to_damage_region(part.category, &part.subtype);
+                    let reg_bp = cur_region_bps[&reg];
+                    if reg_bp <= 1_800 {
+                        part.condition = InstalledPartCondition::Destroyed;
+                        part.last_month_upkeep_paid = Milli::ZERO;
+                        maint.destroyed_parts_count += part.quantity;
+                    } else if reg_bp <= 5_800 && part.condition == InstalledPartCondition::Active {
+                        part.condition = InstalledPartCondition::Damaged;
+                        part.wear_bp = (part.wear_bp + 350).min(10_000);
+                    }
+                }
+            }
+        }
+        if let Some(corp) = world.corps.get_mut(builder_corp_id) {
+            for (comp_id, add_combat) in telemetry_events {
+                crate::v2::corp_science::record_component_operating_telemetry(
+                    &mut corp.science,
+                    &comp_id,
+                    0,
+                    add_combat,
+                    0,
+                );
+            }
+        }
     }
 
     if hull_destroyed {
@@ -2238,7 +2449,7 @@ pub fn project_ship_regional_damage(
         .cloned()
         .unwrap_or_default();
     let grid = resolve_combat_block_grid(world, ship);
-    let mods = compute_regional_combat_modifiers(Some(&state));
+    let mods = compute_ship_combat_modifiers(world, ship_id);
 
     let mut mapped_by_reg: BTreeMap<DamageRegion, Vec<u8>> = BTreeMap::new();
     for c in &grid.cells {
@@ -2265,7 +2476,7 @@ pub fn project_ship_regional_damage(
 
         let effect_zh = match reg {
             DamageRegion::ThrusterNozzles => {
-                if state.immobilized_for_boarding || bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP {
+                if mods.immobilized || bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP {
                     "推进瘫痪·丧失战略撤退能力（断腿待擒）".to_string()
                 } else {
                     format!(
@@ -2342,7 +2553,7 @@ pub fn project_ship_regional_damage(
         regions: rows,
         breached_cells: state.breached_cells.iter().copied().collect(),
         depressurized_cells: state.depressurized_cells.iter().copied().collect(),
-        immobilized_for_boarding: state.immobilized_for_boarding,
+        immobilized_for_boarding: state.immobilized_for_boarding || mods.immobilized,
         airlock_breached_for_boarding: state.airlock_breached_for_boarding,
         limp_home,
         prime_for_modernization: state.prime_for_modernization,
@@ -3059,5 +3270,405 @@ mod tests {
         assert_eq!(w.ledger.cumulative_external_flow, initial_ext_flow);
         verify_all_ship_cohorts_conserved(&w).unwrap();
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn lifecycle_sla_upkeep_reliability_malfunction_battle_part_destruction_stops_vendor_fee_until_overhaul() {
+        use crate::v2::types::{
+            base_part_unit_monthly_upkeep_milli, InstalledComponentSnapV2,
+            ShipInstalledPartRecord, ShipOriginV2, YardScale,
+        };
+
+        let mut world = boot_two_empire_world("p5_lifecycle_sla_battle_maint");
+        let initial_ext = world.ledger.cumulative_external_flow;
+        let polity_id = world.player_polity_id.clone();
+        let corp_id = world.player_corp_id.clone();
+        let cap_sys = world.polities[&polity_id].capital_system_id.clone();
+
+        // Ensure ample zero-sum internal liquidity on Polity & Corp without touching External!
+        for npc in ["npc_mining_guild", "npc_energy_grid", "npc_shipyard_iron"] {
+            let npc_acc = AccountId::NpcEco(npc.into());
+            let bal = world.ledger.balance(&npc_acc);
+            let move_amt = (bal - Milli::from_int(500)).max(Milli::ZERO);
+            if move_amt > Milli::ZERO {
+                let half = Milli(move_amt.raw() / 2);
+                if half > Milli::ZERO {
+                    world
+                        .ledger
+                        .transfer(
+                            npc_acc.clone(),
+                            AccountId::Corp(corp_id.clone()),
+                            half,
+                            "test_internal_corp_liquidity",
+                            None,
+                        )
+                        .unwrap();
+                    world
+                        .ledger
+                        .transfer(
+                            npc_acc,
+                            AccountId::Polity(polity_id.clone()),
+                            move_amt - half,
+                            "test_internal_polity_liquidity",
+                            None,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+
+        // License external vendor `leiting_ordnance` (`HeavyNavalOrdnance` -> Weapon `comp_frontier_heavy_naval_ordnance_gen2`)
+        crate::v2::patent_ecosystem::license_vendor_patent(
+            &mut world,
+            &corp_id,
+            "leiting_ordnance".to_string(),
+            "per_hull".to_string(),
+        )
+        .unwrap();
+        let weapon_comp_id = "comp_frontier_heavy_naval_ordnance_gen2".to_string();
+        assert!(
+            world.corps[&corp_id]
+                .science
+                .components
+                .contains_key(&weapon_comp_id),
+            "licensing leiting_ordnance must materialize {weapon_comp_id}"
+        );
+
+        // Save a MegaCorp Battleship blueprint and equip its primary weapon mount(s) with `leiting_ordnance` ordnance
+        let room_id = world.room_id.clone();
+        let save_rec = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id,
+                server_seq: 1,
+                seat: Seat::Corp {
+                    corp_id: corp_id.clone(),
+                },
+                nonce: 1,
+                target_day: None,
+                cmd: SeatCommand::SaveBlueprint {
+                    name: "雷霆重炮主力战列舰".to_string(),
+                    hull_class: HullClass::Battleship,
+                    thruster_tier: 2,
+                    armor_tier: 2,
+                    weapon_tier: 2,
+                    automation_tier: 1,
+                    process_id: "proc_standard".to_string(),
+                    slots: None,
+                },
+            },
+        );
+        assert!(save_rec.ok, "{}", save_rec.message);
+        let bp_id = world.corps[&corp_id]
+            .blueprints
+            .values()
+            .find(|b| b.name == "雷霆重炮主力战列舰")
+            .unwrap()
+            .id
+            .clone();
+
+        let installed_snaps: Vec<InstalledComponentSnapV2> = {
+            let corp = world.corps.get_mut(&corp_id).unwrap();
+            let bp = corp.blueprints.get_mut(&bp_id).unwrap();
+            for sl in &mut bp.slots {
+                let is_main_wpn = corp
+                    .science
+                    .components
+                    .get(&sl.component_id)
+                    .is_some_and(|c| {
+                        map_part_to_damage_region(c.category, &c.subtype)
+                            == DamageRegion::WeaponMounts
+                    });
+                if is_main_wpn {
+                    sl.component_id = weapon_comp_id.clone();
+                }
+            }
+            let bp_slots = bp.slots.clone();
+            let mut snaps = Vec::with_capacity(bp_slots.len());
+            for sl in &bp_slots {
+                if let Some(comp) = corp.science.components.get(&sl.component_id) {
+                    let cs = comp.measured_specs.as_ref().unwrap_or(&comp.predicted_specs);
+                    snaps.push(InstalledComponentSnapV2 {
+                        slot_id: sl.slot_id.clone(),
+                        category: comp.category,
+                        component_id: comp.id.clone(),
+                        component_name: comp.name.clone(),
+                        revision: comp.revision,
+                        subtype: comp.subtype.clone(),
+                        process_id: comp.process_id.clone(),
+                        innovation_score_bp: cs.innovation_score_bp,
+                    });
+                }
+            }
+            snaps
+        };
+
+        let cap_layout = synthesize_preset_layout(BlockChassisTier::Capital, "dreadnought");
+        let ship_id = register_macro_block_ship(
+            &mut world,
+            &polity_id,
+            "flt_royal_bb",
+            &cap_sys,
+            "天罚级·雷霆一号",
+            cap_layout,
+            0,
+        );
+        {
+            let sh = world.assets.ships.get_mut(&ship_id).unwrap();
+            sh.blueprint_id = bp_id.clone();
+            sh.specs.hull_class = HullClass::Battleship;
+            sh.origin = Some(ShipOriginV2 {
+                hull_serial: "C-3000-01".to_string(),
+                block_label: "Block 1".to_string(),
+                keel_laid_day: 1,
+                commissioned_day: 1,
+                yard_scale: YardScale::Capital,
+                installed_components: installed_snaps,
+            });
+        }
+
+        let _ = crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+            &mut world,
+            &ship_id,
+            &corp_id,
+        );
+        assert!(
+            world.assets.ship_maintenance.contains_key(&ship_id),
+            "ship_maintenance ledger must contain registered Battleship"
+        );
+
+        // Isolate `leiting_ordnance` vendor billing strictly to `ship_id`'s WeaponMounts part(s)
+        for (sid, m) in &mut world.assets.ship_maintenance {
+            for p in &mut m.active_parts {
+                if sid == &ship_id
+                    && map_part_to_damage_region(p.category, &p.subtype)
+                        == DamageRegion::WeaponMounts
+                {
+                    p.component_id = weapon_comp_id.clone();
+                    p.source_vendor_id = Some("leiting_ordnance".to_string());
+                } else if p.source_vendor_id.as_deref() == Some("leiting_ordnance") {
+                    p.source_vendor_id = None;
+                }
+            }
+        }
+        {
+            let maint = world.assets.ship_maintenance.get_mut(&ship_id).unwrap();
+            let has_wpn = maint.active_parts.iter().any(|p| {
+                map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts
+            });
+            if !has_wpn {
+                maint.active_parts.push(ShipInstalledPartRecord {
+                    part_instance_id: format!("{ship_id}:part_wpn_0"),
+                    slot_or_region: "hardpoint_1".to_string(),
+                    category: ComponentCategory::Weapon,
+                    component_id: weapon_comp_id.clone(),
+                    component_name: "多级磁阻高穿甲重炮 (Gen.2)".to_string(),
+                    subtype: "railgun".to_string(),
+                    revision: 1,
+                    quantity: 2,
+                    source_vendor_id: Some("leiting_ordnance".to_string()),
+                    reliability_bp: 7_500,
+                    wear_bp: 0,
+                    condition: InstalledPartCondition::Active,
+                    operating_months: 0,
+                    base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(
+                        ComponentCategory::Weapon,
+                    ),
+                    last_month_upkeep_paid: Milli::ZERO,
+                });
+            }
+        }
+
+        // 1. Compare monthly SLA & vendor part upkeep at teething reliability (`7,500 bp`) vs matured reliability (`9,700 bp`)!
+        let mut w_low = world.clone();
+        let mut w_mature = world.clone();
+        {
+            let m_low = w_low.assets.ship_maintenance.get_mut(&ship_id).unwrap();
+            m_low.hull_reliability_bp = 7_500;
+            for p in &mut m_low.active_parts {
+                if map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts {
+                    p.reliability_bp = 7_500;
+                } else {
+                    p.reliability_bp = 9_500;
+                }
+            }
+            let m_mat = w_mature.assets.ship_maintenance.get_mut(&ship_id).unwrap();
+            m_mat.hull_reliability_bp = 9_700;
+            for p in &mut m_mat.active_parts {
+                if map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts {
+                    p.reliability_bp = 9_700;
+                } else {
+                    p.reliability_bp = 9_700;
+                }
+            }
+        }
+
+        let vendor_acc = AccountId::NpcEco("vendor:leiting_ordnance".to_string());
+        let pol_acc = AccountId::Polity(polity_id.clone());
+
+        let pol_before_low = w_low.ledger.balance(&pol_acc);
+        let vendor_before_low = w_low.ledger.balance(&vendor_acc);
+        crate::v2::corp_logistics::settle_corp_logistics_and_finance_month(&mut w_low).unwrap();
+        let sla_paid_low = w_low.assets.ship_maintenance[&ship_id].last_month_sla_paid;
+        let vendor_fee_low = w_low.ledger.balance(&vendor_acc) - vendor_before_low;
+        assert!(
+            sla_paid_low > Milli::ZERO && w_low.ledger.balance(&pol_acc) < pol_before_low,
+            "monthly settlement must transfer positive SLA fee Polity -> Corp (got {sla_paid_low:?})"
+        );
+        assert!(
+            vendor_fee_low > Milli::ZERO,
+            "monthly settlement must transfer positive vendor part fee Corp -> vendor:leiting_ordnance (got {vendor_fee_low:?})"
+        );
+
+        let vendor_before_mat = w_mature.ledger.balance(&vendor_acc);
+        crate::v2::corp_logistics::settle_corp_logistics_and_finance_month(&mut w_mature).unwrap();
+        let sla_paid_mat = w_mature.assets.ship_maintenance[&ship_id].last_month_sla_paid;
+        let vendor_fee_mat = w_mature.ledger.balance(&vendor_acc) - vendor_before_mat;
+        assert!(
+            vendor_fee_low > vendor_fee_mat && sla_paid_low >= sla_paid_mat,
+            "teething reliability (7,500 bp) must cost strictly higher monthly upkeep than matured reliability (9,700 bp): vendor {vendor_fee_low:?} vs {vendor_fee_mat:?}, sla {sla_paid_low:?} vs {sla_paid_mat:?}"
+        );
+
+        // Continue lifecycle on `world = w_low`
+        let mut world = w_low;
+        let combat_cycles_before = world.corps[&corp_id]
+            .science
+            .reliability_telemetry
+            .get(&weapon_comp_id)
+            .map(|t| t.combat_stress_cycles)
+            .unwrap_or(0);
+
+        // Hold ship docked at `cap_sys` during live-fire testing (`fuel_ratio_bp = 0` prevents LimpHome relocation while `attacker_cmd = 8` preserves Capital keel)
+        world.assets.ships.get_mut(&ship_id).unwrap().fuel_ratio_bp = 0;
+
+        // 2a. Verify low-reliability (`7,500 bp`) in-combat malfunction hazard triggers `InstalledPartCondition::Malfunctioning`!
+        let mut saw_malfunction = false;
+        for r in 1..=45u32 {
+            apply_round_regional_combat_damage(
+                &mut world,
+                &ship_id,
+                1_000,
+                TargetRegionDoctrine::ThrusterNozzles,
+                8,
+                1,
+                r,
+                &cap_sys,
+            );
+            let m = &world.assets.ship_maintenance[&ship_id];
+            if m.combat_malfunctions_suffered > 0
+                && m.active_parts
+                    .iter()
+                    .any(|p| p.condition == InstalledPartCondition::Malfunctioning)
+            {
+                saw_malfunction = true;
+                break;
+            }
+        }
+        assert!(
+            saw_malfunction,
+            "7,500 bp teething weapon must suffer in-combat reliability malfunction under sustained combat cycles"
+        );
+        assert!(
+            compute_ship_combat_modifiers(&world, &ship_id).firepower_scale_bp <= 8_200,
+            "malfunctioning weapon part must degrade firepower_scale_bp"
+        );
+
+        // 2b. Heavy precision fire on `WeaponMounts` until `WeaponMounts <= 1,800 bp` -> `InstalledPartCondition::Destroyed`!
+        let max_hp = world.assets.ships[&ship_id].specs.max_hp_milli;
+        let heavy_salvo_submilli = (max_hp as i128) * 180; // ~18% max_hp per round
+        for r in 1..=12u32 {
+            let out = apply_round_regional_combat_damage(
+                &mut world,
+                &ship_id,
+                heavy_salvo_submilli,
+                TargetRegionDoctrine::WeaponMounts,
+                8,
+                1,
+                r,
+                &cap_sys,
+            );
+            assert!(!out.hull_destroyed, "Capital keel must hold during subsystem bombardment");
+            let wpn_reg_bp = world.assets.ship_damage_profiles[&ship_id]
+                .region_bp(DamageRegion::WeaponMounts);
+            if wpn_reg_bp <= 1_800 {
+                break;
+            }
+        }
+        world.assets.ships.get_mut(&ship_id).unwrap().fuel_ratio_bp = 10_000;
+
+        let wpn_reg_bp =
+            world.assets.ship_damage_profiles[&ship_id].region_bp(DamageRegion::WeaponMounts);
+        assert!(
+            wpn_reg_bp <= 1_800,
+            "focused WeaponMounts fire must drive region integrity <= 1,800 bp, got {wpn_reg_bp}"
+        );
+        for p in &world.assets.ship_maintenance[&ship_id].active_parts {
+            if map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts {
+                assert_eq!(
+                    p.condition,
+                    InstalledPartCondition::Destroyed,
+                    "weapon part in gutted WeaponMounts region must transition to Destroyed"
+                );
+            }
+        }
+        assert!(
+            compute_ship_combat_modifiers(&world, &ship_id).firepower_scale_bp <= 1_200,
+            "0 remaining operational weapon parts must cap firepower_scale_bp <= 1,200"
+        );
+        let combat_cycles_after = world.corps[&corp_id]
+            .science
+            .reliability_telemetry
+            .get(&weapon_comp_id)
+            .map(|t| t.combat_stress_cycles)
+            .unwrap_or(0);
+        assert!(
+            combat_cycles_after > combat_cycles_before,
+            "combat stress telemetry must increment combat_stress_cycles on builder Corp ({combat_cycles_before} -> {combat_cycles_after})"
+        );
+
+        // 3. Monthly settlement with `Destroyed` vendor weapon part -> bills `0 mCr` to `vendor:leiting_ordnance`!
+        let vendor_before_destroyed = world.ledger.balance(&vendor_acc);
+        crate::v2::corp_logistics::settle_corp_logistics_and_finance_month(&mut world).unwrap();
+        let vendor_after_destroyed = world.ledger.balance(&vendor_acc);
+        assert_eq!(
+            vendor_after_destroyed - vendor_before_destroyed,
+            Milli::ZERO,
+            "Destroyed vendor weapon part must bill 0 mCr to vendor:leiting_ordnance!"
+        );
+
+        // 4. Drydock `service_naval_overhaul` -> scraps Destroyed part, installs Active replacement Weapon, restores 10,000 bp firepower!
+        crate::v2::corp_logistics::service_naval_overhaul(&mut world, &corp_id, &ship_id).unwrap();
+
+        let maint_after = &world.assets.ship_maintenance[&ship_id];
+        let has_scrapped_wpn = maint_after.active_parts.iter().any(|p| {
+            map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts
+                && p.condition == InstalledPartCondition::Scrapped
+        });
+        let has_active_wpn = maint_after.active_parts.iter().any(|p| {
+            map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts
+                && p.condition == InstalledPartCondition::Active
+        });
+        assert!(
+            has_scrapped_wpn,
+            "overhaul must mark previously Destroyed weapon part as Scrapped: {:?}",
+            maint_after.active_parts
+        );
+        assert!(
+            has_active_wpn,
+            "overhaul must install a new Active replacement weapon part: {:?}",
+            maint_after.active_parts
+        );
+        let mods_restored = compute_ship_combat_modifiers(&world, &ship_id);
+        assert_eq!(
+            mods_restored.firepower_scale_bp, 10_000,
+            "drydock overhaul & part replacement must restore 10,000 bp firepower"
+        );
+
+        assert_eq!(
+            world.ledger.cumulative_external_flow, initial_ext,
+            "post-genesis External flow drift must be strictly 0!"
+        );
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
     }
 }

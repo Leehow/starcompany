@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::types::{
-    AccountId, CertifiedComponentSnapshotV2, ComponentCategory, ComponentDesignV2,
-    ComponentDevStage, ComponentSpecsV2, ComponentTestReport, CorpDoctrine, CorpScienceBook,
-    CorpState, DetRng, EmpiricalSamplePoint, ItemKey, JitProcurementChannel, LocationId,
-    MaterialFamily, MaterialScienceState, OwnerId, PatentPolicy, PatentRecordV2, PhysicsDomain,
-    PhysicsLawState, WorldV2,
+    compute_duane_matured_reliability_bp, AccountId, CertifiedComponentSnapshotV2,
+    ComponentCategory, ComponentDesignV2, ComponentDevStage, ComponentReliabilityTelemetry,
+    ComponentSpecsV2, ComponentTestReport, CorpDoctrine, CorpScienceBook, CorpState, DetRng,
+    EmpiricalSamplePoint, ItemKey, JitProcurementChannel, LocationId, MaterialFamily,
+    MaterialScienceState, OwnerId, PatentPolicy, PatentRecordV2, PhysicsDomain, PhysicsLawState,
+    WorldV2,
 };
 use crate::v2::vic3_economy;
 
@@ -169,6 +170,8 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
         npc_tech_diffusion_bp: 0,
         certified_snapshots: BTreeMap::new(),
         sea_trialed_signatures: std::collections::BTreeSet::new(),
+        reliability_telemetry: BTreeMap::new(),
+        maintenance_summary: crate::v2::types::CorpMaintenanceSummary::default(),
     };
 
     // Seed Certified Gen-0 Baseline Off-the-Shelf Components across ALL 7 Categories with orthogonal mission trade-offs!
@@ -447,6 +450,18 @@ pub fn init_corp_science(rng_secret: &str) -> CorpScienceBook {
         );
         specs.innovation_score_bp = 10_000;
         specs.reliability_bp = specs.reliability_bp.max(9_100);
+        book.reliability_telemetry.insert(
+            cid.to_string(),
+            ComponentReliabilityTelemetry {
+                initial_teething_rel_bp: specs.reliability_bp,
+                target_mature_rel_bp: specs.reliability_bp,
+                current_matured_rel_bp: specs.reliability_bp,
+                bench_test_cycles: 0,
+                sea_trial_cycles: 0,
+                combat_stress_cycles: 0,
+                fleet_operating_part_months: 400,
+            },
+        );
         let rev_key = format!("{cid}@r1");
         book.certified_snapshots.insert(
             rev_key.clone(),
@@ -1071,6 +1086,122 @@ pub fn evaluate_component_specs(
     specs
 }
 
+/// Compute the objective physical Figure-of-Merit (`FoM`, in `bp` where `10_000 = 1.00x` Mk.0 baseline,
+/// asymptotically bounded to `8_500..=13_450 bp`) directly from a component's measured/synthesized
+/// physical parameters (`ComponentSpecsV2`).
+///
+/// Different technical routes (e.g. high-Isp mirror drive vs high-thrust pinch torch; ultra-light
+/// carbon lattice vs heavy prestressed citadel; kinetic spinal railgun vs coherent FEL beam/PD)
+/// each qualify on their own physical axis — crossing a generation metric threshold (`rd_gen_metric_thresholds_bp`)
+/// defines technological generation purely by achieved engineering performance.
+pub fn compute_component_physical_fom_bp(
+    specs: &ComponentSpecsV2,
+    category: ComponentCategory,
+) -> i64 {
+    let mass_t = (specs.mass_milli.max(2_000) as i128) / 1_000;
+    let raw_route_bp: i128 = match category {
+        ComponentCategory::Thruster => {
+            // Route A: High specific impulse (long expedition Δv / fuel efficiency)
+            let isp_idx = (specs.isp_milli.max(0) as i128 * 10_000) / 22_500;
+            // Route B: High thrust-to-dry-mass acceleration
+            let thrust_per_ton = (specs.thrust_milli.max(0) as i128) / mass_t.max(1);
+            let thrust_idx = (thrust_per_ton * 10_000) / 78_000;
+            let high_isp_route = (isp_idx * 72 + thrust_idx * 28) / 100;
+            let high_thrust_route = (thrust_idx * 72 + isp_idx * 28) / 100;
+            high_isp_route.max(high_thrust_route)
+        }
+        ComponentCategory::HullShell => {
+            // Route A: Specific structural stiffness-to-mass & lightweight maneuver frame
+            let stiff_idx = ((specs.struct_cap_bonus_milli.max(0) as i128
+                + (specs.hp_bonus_milli.max(0) as i128) * 2)
+                * 10_000)
+                / (mass_t.max(1) * 23_000);
+            // Route B: Heavy kinetic/thermal protection & hull toughness
+            let max_res = specs.kinetic_resist_bp.max(specs.thermal_resist_bp) as i128;
+            let tough_idx = (((specs.armor_milli.max(0) as i128) * 3
+                + (specs.hp_bonus_milli.max(0) as i128)
+                + max_res * 18)
+                * 10_000)
+                / 258_000;
+            stiff_idx.max(tough_idx)
+        }
+        ComponentCategory::Reactor => {
+            // Specific electrical generation density penalized by unmitigated waste heat
+            let net_pwr = ((specs.power_gen_milli.max(0) as i128) * 13
+                - (specs.heat_gen_milli.max(0) as i128) * 3
+                + (specs.burst_capacity_bp as i128) * 25)
+                .max(10_000);
+            (net_pwr * 10_000) / (mass_t.max(1) * 28_500)
+        }
+        ComponentCategory::Radiator => {
+            // Specific heat-rejection density per ton or closed heatsink burst capacity
+            let cooling_eff = (specs.heat_diss_milli.max(0) as i128)
+                + (specs.burst_capacity_bp as i128) * 6;
+            (cooling_eff * 10_000) / (mass_t.max(1) * 6_250)
+        }
+        ComponentCategory::Weapon => {
+            // Route A: High-penetration spinal kinetic / long-range missile lethality
+            let kin_idx = (((specs.firepower_milli.max(0) as i128)
+                + (specs.penetration_milli.max(0) as i128))
+                * 10_000)
+                / 131_000;
+            // Route B: Coherent thermal beam precision / high-density PD swarm intercept
+            let beam_pd_idx = (((specs.firepower_milli.max(0) as i128)
+                + (specs.pd_intercept_milli.max(0) as i128) * 2
+                + (specs.accuracy_bonus_bp.max(0) as i128) * 22)
+                * 10_000)
+                / 132_000;
+            kin_idx.max(beam_pd_idx)
+        }
+        ComponentCategory::Control => {
+            // Route A: Photonic automation crew-cut & tracking accuracy
+            let auto_idx = 10_000
+                + (((specs.crew_reduction_bp as i128) * 2
+                    + (specs.accuracy_bonus_bp.max(0) as i128) * 3
+                    - 8_200)
+                    .max(0)
+                    * 11)
+                    / 10;
+            // Route B: Hardened EW dominance & counter-jamming resilience
+            let ew_idx = 10_000
+                + (((specs.ew_power_bp as i128) * 2
+                    + (specs.ew_resist_bp.max(0) as i128) * 2
+                    - 4_200)
+                    .max(0)
+                    * 11)
+                    / 10;
+            auto_idx.max(ew_idx)
+        }
+        ComponentCategory::Cabin => {
+            // Route A: Closed-loop life-support supply recycling & expeditionary colony endurance
+            let bio_base = (specs.supply_save_bp as i128)
+                .max(((specs.colony_speed_bp as i128) * 72) / 100);
+            let bio_idx = 10_000 + ((bio_base - 3_100).max(0) * 28) / 10;
+            // Route B: Combat damage-control repair, flagship C2, or heavy bulk logistics
+            let dc_idx = 10_000
+                + (((specs.damage_control_bp as i128) * 2
+                    + (specs.fleet_cmd_bp as i128) * 3
+                    - 3_000)
+                    .max(0)
+                    * 19)
+                    / 10;
+            let cargo_idx = ((specs.cargo_cap_milli.max(0) as i128) * 10_000) / 140_000;
+            bio_idx.max(dc_idx).max(cargo_idx)
+        }
+    };
+
+    let rel_adj = ((specs.reliability_bp as i128) - 8_800).clamp(-1_200, 450) / 3;
+    let combined = (raw_route_bp + rel_adj).max(8_500);
+    if combined <= 10_000 {
+        combined as i64
+    } else {
+        // Concave physical asymptote mapping raw lab yield onto 10_000..=13_450 bp
+        let excess = combined - 10_000;
+        let mapped = 10_000 + (excess * 3_550) / (excess + 3_900);
+        mapped.clamp(10_000, 13_450) as i64
+    }
+}
+
 /// Pure-Rust preview helper for UI Component Workbench (`POST /api/v2/component.preview`).
 pub fn preview_component_design(
     corp: Option<&CorpState>,
@@ -1221,7 +1352,7 @@ pub fn design_component_prototype(
         )));
     }
 
-    let predicted = evaluate_component_specs(
+    let mut predicted = evaluate_component_specs(
         &corp.science,
         category,
         &subtype,
@@ -1231,6 +1362,32 @@ pub fn design_component_prototype(
         tune,
         false,
     );
+    let target_mature_rel_bp = predicted.reliability_bp.clamp(8_000, 9_880);
+    let initial_teething_rel_bp = predicted
+        .reliability_bp
+        .saturating_sub(950 + (inten.saturating_sub(4_500) as u32) / 5)
+        .clamp(6_800, 8_650)
+        .min(target_mature_rel_bp);
+    let matured = {
+        let tel = corp
+            .science
+            .reliability_telemetry
+            .entry(cid.clone())
+            .or_default();
+        tel.initial_teething_rel_bp = initial_teething_rel_bp;
+        tel.target_mature_rel_bp = target_mature_rel_bp;
+        let m = compute_duane_matured_reliability_bp(
+            tel.initial_teething_rel_bp,
+            tel.target_mature_rel_bp,
+            tel.bench_test_cycles,
+            tel.sea_trial_cycles,
+            tel.combat_stress_cycles,
+            tel.fleet_operating_part_months,
+        );
+        tel.current_matured_rel_bp = m;
+        m
+    };
+    predicted.reliability_bp = matured;
     let design = ComponentDesignV2 {
         id: cid.clone(),
         name: clean_name.chars().take(36).collect(),
@@ -1409,7 +1566,7 @@ pub fn iterate_component_prototype(
         )));
     }
 
-    let new_pred = evaluate_component_specs(
+    let mut new_pred = evaluate_component_specs(
         &corp.science,
         cat,
         &sub,
@@ -1419,6 +1576,33 @@ pub fn iterate_component_prototype(
         tune,
         false,
     );
+    let target_mature_rel_bp = new_pred.reliability_bp.clamp(8_000, 9_880);
+    let initial_teething_rel_bp = new_pred
+        .reliability_bp
+        .saturating_sub(950 + (inten.saturating_sub(4_500) as u32) / 5)
+        .clamp(6_800, 8_650)
+        .min(target_mature_rel_bp);
+    let matured = {
+        let tel = corp
+            .science
+            .reliability_telemetry
+            .entry(design_id.to_string())
+            .or_default();
+        tel.bench_test_cycles /= 2;
+        tel.initial_teething_rel_bp = initial_teething_rel_bp;
+        tel.target_mature_rel_bp = target_mature_rel_bp;
+        let m = compute_duane_matured_reliability_bp(
+            tel.initial_teething_rel_bp,
+            tel.target_mature_rel_bp,
+            tel.bench_test_cycles,
+            tel.sea_trial_cycles,
+            tel.combat_stress_cycles,
+            tel.fleet_operating_part_months,
+        );
+        tel.current_matured_rel_bp = m;
+        m
+    };
+    new_pred.reliability_bp = matured;
     let d = corp.science.components.get_mut(design_id).unwrap();
     d.intensity_bp = inten;
     d.tuning_bp = tune;
@@ -1441,6 +1625,8 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
     let mut notes = Vec::new();
     let now_day = world.clock.day;
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    let mut bench_feedback: Vec<(String, ComponentCategory, String, ComponentSpecsV2, bool)> =
+        Vec::new();
 
     for cid in corp_ids {
         let Some(corp) = world.corps.get_mut(&cid) else {
@@ -1542,7 +1728,7 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             sync_science_unlocked_tags(corp);
 
             // 3. Compute true measured subsystem specs & diagnostic guidance!
-            let measured = evaluate_component_specs(
+            let mut measured = evaluate_component_specs(
                 &corp.science,
                 snapshot.category,
                 &snapshot.subtype,
@@ -1552,6 +1738,7 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
                 snapshot.tuning_bp,
                 true,
             );
+            let measured_raw_true_ceiling = measured.reliability_bp;
             let law_fit_now = corp
                 .science
                 .physics_laws
@@ -1611,7 +1798,7 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             };
 
             let certified = failure_mode.is_none();
-            let refreshed_pred = evaluate_component_specs(
+            let mut refreshed_pred = evaluate_component_specs(
                 &corp.science,
                 snapshot.category,
                 &snapshot.subtype,
@@ -1621,6 +1808,59 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
                 snapshot.tuning_bp,
                 false,
             );
+
+            // 4. Advance Duane / Crow-AMSAA reliability growth curve from bench-test cycles!
+            let fallback_target = refreshed_pred.reliability_bp.clamp(8_000, 9_880);
+            let fallback_init = refreshed_pred
+                .reliability_bp
+                .saturating_sub(950 + (snapshot.intensity_bp.saturating_sub(4_500) as u32) / 5)
+                .clamp(6_800, 8_650)
+                .min(fallback_target);
+            let (init_rel, target_rel, matured) = {
+                let tel = corp
+                    .science
+                    .reliability_telemetry
+                    .entry(comp_id.clone())
+                    .or_insert_with(|| ComponentReliabilityTelemetry {
+                        initial_teething_rel_bp: fallback_init,
+                        target_mature_rel_bp: fallback_target,
+                        current_matured_rel_bp: fallback_init,
+                        ..ComponentReliabilityTelemetry::default()
+                    });
+                if stress_margin_bp >= 0 {
+                    tel.target_mature_rel_bp = tel
+                        .target_mature_rel_bp
+                        .max(refreshed_pred.reliability_bp.clamp(8_000, 9_880))
+                        .max(measured_raw_true_ceiling.clamp(8_000, 9_880));
+                }
+                tel.bench_test_cycles = tel
+                    .bench_test_cycles
+                    .saturating_add(if certified { 2 } else { 1 });
+                let m = compute_duane_matured_reliability_bp(
+                    tel.initial_teething_rel_bp,
+                    tel.target_mature_rel_bp,
+                    tel.bench_test_cycles,
+                    tel.sea_trial_cycles,
+                    tel.combat_stress_cycles,
+                    tel.fleet_operating_part_months,
+                );
+                tel.current_matured_rel_bp = m;
+                (tel.initial_teething_rel_bp, tel.target_mature_rel_bp, m)
+            };
+            if failure_mode.is_none() || measured_raw_true_ceiling >= init_rel {
+                if stress_margin_bp < 0 {
+                    measured.reliability_bp = matured.min(measured_raw_true_ceiling);
+                    refreshed_pred.reliability_bp =
+                        matured.min(refreshed_pred.reliability_bp.min(measured_raw_true_ceiling));
+                } else {
+                    let ceil = measured_raw_true_ceiling.max(target_rel);
+                    let applied = matured.min(ceil);
+                    measured.reliability_bp = applied;
+                    refreshed_pred.reliability_bp = applied;
+                }
+            } else {
+                refreshed_pred.reliability_bp = refreshed_pred.reliability_bp.min(matured);
+            }
 
             let report = ComponentTestReport {
                 revision_tested: snapshot.revision,
@@ -1670,6 +1910,14 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
                 );
             }
 
+            bench_feedback.push((
+                cid.clone(),
+                snapshot.category,
+                snapshot.subtype.clone(),
+                measured.clone(),
+                certified,
+            ));
+
             if certified {
                 notes.push(format!(
                     "原型机定型成功！「{}」(Rev.{}) 台架试车达标（创新指数 {}.{:02}x · 可靠度 {}.{}%），可批量投产、装舰与申请专利！",
@@ -1689,7 +1937,119 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
         }
     }
 
+    for (cid, category, subtype, measured, certified) in bench_feedback {
+        notes.extend(
+            crate::v2::patent_ecosystem::on_component_bench_test_measured(
+                world, &cid, category, &subtype, &measured, certified,
+            ),
+        );
+    }
+
     notes
+}
+
+/// Record field sea-trial qualification cycles, combat stress telemetry, and active fleet
+/// operating part-months against a component's Duane reliability growth curve.
+pub fn record_component_operating_telemetry(
+    science: &mut CorpScienceBook,
+    component_id: &str,
+    add_sea_trials: u32,
+    add_combat_cycles: u32,
+    add_service_part_months: u64,
+) -> Option<u32> {
+    if !science.components.contains_key(component_id) {
+        return None;
+    }
+    if !science.reliability_telemetry.contains_key(component_id) {
+        let comp = &science.components[component_id];
+        let cur_rel = comp
+            .measured_specs
+            .as_ref()
+            .unwrap_or(&comp.predicted_specs)
+            .reliability_bp;
+        let tel_seed = if comp.is_baseline_gen0 {
+            ComponentReliabilityTelemetry {
+                initial_teething_rel_bp: cur_rel,
+                target_mature_rel_bp: cur_rel,
+                current_matured_rel_bp: cur_rel,
+                bench_test_cycles: comp.tests_run as u32,
+                sea_trial_cycles: 0,
+                combat_stress_cycles: 0,
+                fleet_operating_part_months: 400,
+            }
+        } else {
+            let theo = evaluate_component_specs(
+                science,
+                comp.category,
+                &comp.subtype,
+                comp.material_family,
+                &comp.process_id,
+                comp.intensity_bp,
+                comp.tuning_bp,
+                false,
+            );
+            let target = theo
+                .reliability_bp
+                .clamp(8_000, 9_880)
+                .max(cur_rel.clamp(8_000, 9_880));
+            let init = cur_rel.min(target);
+            ComponentReliabilityTelemetry {
+                initial_teething_rel_bp: init,
+                target_mature_rel_bp: target,
+                current_matured_rel_bp: cur_rel,
+                bench_test_cycles: comp.tests_run as u32,
+                sea_trial_cycles: 0,
+                combat_stress_cycles: 0,
+                fleet_operating_part_months: 0,
+            }
+        };
+        science
+            .reliability_telemetry
+            .insert(component_id.to_string(), tel_seed);
+    }
+
+    let matured = {
+        let tel = science
+            .reliability_telemetry
+            .get_mut(component_id)
+            .expect("telemetry initialized above");
+        tel.sea_trial_cycles = tel.sea_trial_cycles.saturating_add(add_sea_trials);
+        tel.combat_stress_cycles = tel.combat_stress_cycles.saturating_add(add_combat_cycles);
+        tel.fleet_operating_part_months = tel
+            .fleet_operating_part_months
+            .saturating_add(add_service_part_months);
+        let m = compute_duane_matured_reliability_bp(
+            tel.initial_teething_rel_bp,
+            tel.target_mature_rel_bp,
+            tel.bench_test_cycles,
+            tel.sea_trial_cycles,
+            tel.combat_stress_cycles,
+            tel.fleet_operating_part_months,
+        );
+        tel.current_matured_rel_bp = m;
+        m
+    };
+
+    let (out_rel, rev_key) = {
+        let comp = science
+            .components
+            .get_mut(component_id)
+            .expect("component verified above");
+        comp.predicted_specs.reliability_bp = comp.predicted_specs.reliability_bp.max(matured);
+        if let Some(ref mut ms) = comp.measured_specs {
+            ms.reliability_bp = ms.reliability_bp.max(matured);
+        }
+        let rel = comp
+            .measured_specs
+            .as_ref()
+            .unwrap_or(&comp.predicted_specs)
+            .reliability_bp;
+        (rel, format!("{}@r{}", comp.id, comp.revision))
+    };
+    if let Some(snap) = science.certified_snapshots.get_mut(&rev_key) {
+        snap.specs.reliability_bp = snap.specs.reliability_bp.max(matured);
+    }
+    Some(out_rel)
 }
 
 fn material_grade_for_bp(bp: u32) -> u8 {
@@ -2018,7 +2378,14 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
 
     for cid in corp_ids {
-        let (host_pid, hq_sys, doctrine, dividend_blocked, want_basic, want_mat) = {
+        let unified_frontiers_active = world
+            .contracts
+            .patent_ecosystem
+            .corp_rd_plans
+            .get(&cid)
+            .is_some_and(|p| !p.active_frontiers.is_empty());
+
+        let (host_pid, hq_sys, doctrine, receivership, want_basic, want_mat) = {
             let Some(c) = world.corps.get_mut(&cid) else {
                 continue;
             };
@@ -2035,13 +2402,23 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                     .materials
                     .values()
                     .all(|m| m.characterization_bp >= 10_000);
+            // Unified R&D Trunk: when 6-domain R&D (`active_frontiers`) is configured, domain R&D
+            // payroll directly drives law & material characterization with ZERO duplicate billing!
             (
                 c.host_polity_id.clone(),
                 c.hq_system_id.clone(),
                 c.doctrine,
-                c.dividend_payable.raw() > 0,
-                if basic_done { Milli::ZERO } else { c.science.basic_monthly_budget },
-                if mat_done { Milli::ZERO } else { c.science.materials_monthly_budget },
+                c.receivership_active,
+                if basic_done || unified_frontiers_active {
+                    Milli::ZERO
+                } else {
+                    c.science.basic_monthly_budget
+                },
+                if mat_done || unified_frontiers_active {
+                    Milli::ZERO
+                } else {
+                    c.science.materials_monthly_budget
+                },
             )
         };
 
@@ -2050,18 +2427,16 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
         let corp_owner = OwnerId::Corp(cid.clone());
         let hq_loc = LocationId::System(hq_sys);
 
-        // Keep today's active payroll PLUS 5 months of active operating runway (~1,390 Cr closing)
-        // before spending discretionary monthly R&D budgets so long order lulls never starve payroll.
         let wage_reserve = world
             .corps
             .get(&cid)
             .map(|c| {
                 let active_opex = crate::v2::vic3_economy::fixed_operating_costs(c, false).2;
-                (Milli(active_opex.raw().saturating_mul(6)) + c.wages_payable)
+                (Milli(active_opex.raw().saturating_mul(4)) + c.wages_payable)
                     .max(Milli::from_int(250))
             })
             .unwrap_or_else(|| Milli::from_int(250));
-        let avail_for_sci = if dividend_blocked {
+        let avail_for_sci = if receivership {
             Milli::ZERO
         } else {
             (world.ledger.balance(&corp_acc) - wage_reserve).max(Milli::ZERO)
@@ -2210,7 +2585,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             let sci_clone = corp.science.clone();
             for d in corp.science.components.values_mut() {
                 if !d.is_baseline_gen0 && d.stage != ComponentDevStage::Certified {
-                    d.predicted_specs = evaluate_component_specs(
+                    let mut refreshed = evaluate_component_specs(
                         &sci_clone,
                         d.category,
                         &d.subtype,
@@ -2220,6 +2595,34 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                         d.tuning_bp,
                         false,
                     );
+                    let target_mature = refreshed.reliability_bp.clamp(8_000, 9_880);
+                    let teething_init = refreshed
+                        .reliability_bp
+                        .saturating_sub(950 + (d.intensity_bp.saturating_sub(4_500) as u32) / 5)
+                        .clamp(6_800, 8_650)
+                        .min(target_mature);
+                    let tel = corp
+                        .science
+                        .reliability_telemetry
+                        .entry(d.id.clone())
+                        .or_insert_with(|| ComponentReliabilityTelemetry {
+                            initial_teething_rel_bp: teething_init,
+                            target_mature_rel_bp: target_mature,
+                            current_matured_rel_bp: teething_init,
+                            ..ComponentReliabilityTelemetry::default()
+                        });
+                    tel.target_mature_rel_bp = tel.target_mature_rel_bp.max(target_mature);
+                    let matured = compute_duane_matured_reliability_bp(
+                        tel.initial_teething_rel_bp,
+                        tel.target_mature_rel_bp,
+                        tel.bench_test_cycles,
+                        tel.sea_trial_cycles,
+                        tel.combat_stress_cycles,
+                        tel.fleet_operating_part_months,
+                    );
+                    tel.current_matured_rel_bp = matured;
+                    refreshed.reliability_bp = matured;
+                    d.predicted_specs = refreshed;
                 }
             }
         }
@@ -2318,3 +2721,135 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
 
     Ok(notes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::types::{reliability_upkeep_mult_bp, GalaxySpec, V2RulesConfig};
+
+    #[test]
+    fn prototype_teething_reliability_matures_via_bench_sea_trial_and_fleet_service_cutting_upkeep() {
+        let spec = GalaxySpec {
+            map_seed: "duane_reliability_growth_seed".into(),
+            system_count: 24,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_duane_rel".into(),
+            &spec,
+            "星穹皇室".into(),
+            "天工实验动力厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .expect("new_world_v2 should succeed");
+        let initial_ext = world.ledger.cumulative_external_flow;
+        let cid = world.player_corp_id.clone();
+
+        // Baseline Gen-0 off-the-shelf components start field-matured (`fleet_operating_part_months == 400`).
+        let gen0_tel = &world.corps[&cid].science.reliability_telemetry["comp_gen0_thruster"];
+        assert_eq!(gen0_tel.fleet_operating_part_months, 400);
+        assert!(gen0_tel.current_matured_rel_bp >= 9_100);
+
+        // Unlock mil-spec Superalloy process so the prototype's mature physical asymptote is >= 9,700 bp.
+        if let Some(corp) = world.corps.get_mut(&cid) {
+            if let Some(mat) = corp.science.materials.get_mut(&MaterialFamily::Superalloy) {
+                mat.characterization_bp = 6_600;
+                mat.grade_unlocked = 2;
+            }
+            if let Some(law) = corp
+                .science
+                .physics_laws
+                .get_mut(&PhysicsDomain::Magnetoplasma)
+            {
+                law.fit_precision_bp = 6_200;
+            }
+            sync_science_unlocked_tags(corp);
+        }
+
+        design_component_prototype(
+            &mut world,
+            &cid,
+            "青鸾-II 磁等离子体原型机".into(),
+            ComponentCategory::Thruster,
+            "plasma_pinch".into(),
+            MaterialFamily::Superalloy,
+            "proc_mil_spec".into(),
+            6_000,
+            6_400,
+        )
+        .expect("design_component_prototype should succeed");
+
+        let comp_id = world.corps[&cid]
+            .science
+            .components
+            .values()
+            .find(|c| !c.is_baseline_gen0)
+            .expect("custom prototype present")
+            .id
+            .clone();
+
+        // (a) Newly drafted prototype has teething reliability (< 8,700 bp) and high maintenance mult (> 12,000 bp)
+        let rel_draft = world.corps[&cid].science.components[&comp_id]
+            .predicted_specs
+            .reliability_bp;
+        let upkeep_draft = reliability_upkeep_mult_bp(rel_draft, 0);
+        assert!(
+            rel_draft < 8_700,
+            "newly drafted teething prototype reliability should be < 8,700 bp, got {rel_draft}"
+        );
+        assert!(
+            upkeep_draft > 12_000,
+            "teething prototype maintenance multiplier should be > 12,000 bp, got {upkeep_draft}"
+        );
+
+        // (b) Bench test campaign -> sea-trial qualification -> fleet service part-months monotonically raise reliability
+        run_component_bench_test(&mut world, &cid, &comp_id)
+            .expect("first bench test should start");
+        for _ in 0..8 {
+            world.clock.day += 1;
+            let _ = step_science_bench_tests_day(&mut world);
+        }
+        let rel_after_bench = world.corps[&cid].science.components[&comp_id]
+            .measured_specs
+            .as_ref()
+            .expect("measured specs recorded")
+            .reliability_bp;
+        assert!(
+            rel_after_bench > rel_draft,
+            "bench test must raise reliability monotonically: {rel_draft} -> {rel_after_bench}"
+        );
+
+        let rel_after_sea_trial = {
+            let sci = &mut world.corps.get_mut(&cid).unwrap().science;
+            record_component_operating_telemetry(sci, &comp_id, 3, 2, 0)
+                .expect("component exists")
+        };
+        assert!(
+            rel_after_sea_trial > rel_after_bench,
+            "sea trials + combat stress telemetry must raise reliability: {rel_after_bench} -> {rel_after_sea_trial}"
+        );
+
+        let rel_after_service = {
+            let sci = &mut world.corps.get_mut(&cid).unwrap().science;
+            record_component_operating_telemetry(sci, &comp_id, 0, 0, 240)
+                .expect("component exists")
+        };
+        let upkeep_mature = reliability_upkeep_mult_bp(rel_after_service, 0);
+        assert!(
+            rel_after_service > rel_after_sea_trial && rel_after_service >= 9_300,
+            "fleet operating part-months must mature reliability >= 9,300 bp: {rel_after_sea_trial} -> {rel_after_service}"
+        );
+        assert!(
+            upkeep_mature < 10_200 && upkeep_mature < upkeep_draft,
+            "matured reliability must cut maintenance multiplier < 10,200 bp: {upkeep_draft} -> {upkeep_mature}"
+        );
+
+        assert_eq!(world.ledger.cumulative_external_flow, initial_ext);
+        world.ledger.verify_invariants().unwrap();
+    }
+}
+

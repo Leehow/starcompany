@@ -2462,6 +2462,14 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let active_fixed = fixed_operating_costs(&world.corps[cid], false).2;
         let sci_budget = world.corps[cid].science.basic_monthly_budget
             + world.corps[cid].science.materials_monthly_budget;
+        let frontier_rd_monthly = world
+            .contracts
+            .patent_ecosystem
+            .corp_rd_plans
+            .get(cid)
+            .map(|p| p.quote().total_monthly_required)
+            .unwrap_or(Milli::ZERO)
+            .min(Milli::from_int(420));
         let queued_prepaid_bom: Milli = world
             .contracts
             .procurements
@@ -2470,6 +2478,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 pc.seller_is_player_corp
                     && pc.seller_id == *cid
                     && pc.status == crate::v2::types::ProcurementStatus::Active
+                    && pc.settlement_mode != crate::v2::types::SettlementMode::RollingMilestone
             })
             .fold(Milli::ZERO, |acc, pc| {
                 let queued_lots = pc
@@ -2507,6 +2516,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .unwrap_or(Milli::ZERO);
         let c_safe = Milli(active_fixed.raw().saturating_mul(6))
             + Milli(sci_budget.raw().saturating_mul(4))
+            + Milli(frontier_rd_monthly.raw().saturating_mul(3))
             + min_keel_bom
             + queued_prepaid_bom;
         let cash_after_tax = world.ledger.balance(&corp_acc);

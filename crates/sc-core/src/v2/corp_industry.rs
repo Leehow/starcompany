@@ -3309,6 +3309,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
             if let Some(eval) = bp.block_eval.clone() {
                 world.assets.ship_block_evals.insert(ship_id.clone(), eval);
             }
+            crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+                world, &ship_id, &cid,
+            );
             crate::v2::patent_ecosystem::settle_corp_job_vendor_royalties(world, &cid, &job.id)?;
 
             if was_proto {
@@ -3431,6 +3434,7 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         );
                         world.assets.ships.remove(&ship_id);
                         world.assets.ship_cohorts.remove(&ship_id);
+                        world.assets.ship_maintenance.remove(&ship_id);
                         if let Some(pl) = world.galaxy.planets.get_mut(planet_id) {
                             pl.infra_score_bp = (pl.infra_score_bp + 550).min(22_000);
                         }
@@ -3782,6 +3786,15 @@ pub fn foreclose_layup_hull(
         age_months: 0,
         origin,
     })?;
+    if let Some(layout) = bp.block_layout.clone() {
+        world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
+    }
+    if let Some(eval) = bp.block_eval.clone() {
+        world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+    }
+    crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+        world, &ship_id, corp_id,
+    );
 
     world.ledger.verify_invariants()?;
 

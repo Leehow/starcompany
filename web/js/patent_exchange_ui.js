@@ -42,46 +42,49 @@ const FRONTIER_COLOR = {
   ClosedLoopBiosphere: '#34d399',
 };
 
+function fmtFom(bp) {
+  return `${(num(bp, 10000) / 10000).toFixed(2)}×`;
+}
+
 function renderFrontierSelectorHtml(pe) {
   const frontiers = Array.isArray(pe.frontiers) ? pe.frontiers : [];
   const ladder = Array.isArray(pe.multiplier_ladder) ? pe.multiplier_ladder : [];
   const stalled = Array.isArray(pe.stalled_frontiers_zh) ? pe.stalled_frontiers_zh : [];
   const keels = Array.isArray(pe.unlocked_keel_materials_zh) ? pe.unlocked_keel_materials_zh : [];
-  const mult = num(pe.org_cost_multiplier, 1);
   const activeCount = num(pe.active_count, 0);
-  const isGolden = activeCount <= 2;
+  const isHighFocus = activeCount > 0 && activeCount <= 2;
 
   return `
     <form class="v2-card" data-form-patent-frontiers data-morph-key="patent-eco-frontiers">
       <div class="v2-between" style="flex-wrap:wrap;gap:10px;margin-bottom:10px">
         <div>
           <div class="v2-card-title" style="margin:0">
-            <span>🏛️ 星际专精科研战线与平方递增组织成本控制台（主攻 1–2 项黄金效率区 · 短板靠专利交易补齐）</span>
+            <span>🏛️ 六大工程领域统一研发与组织专注度天花板控制台（0 额外罚款 · 客观工程指标达标定代 · 高专注冲刺世界顶尖）</span>
           </div>
           <div class="v2-muted" style="font-size:11.5px;margin-top:3px">
-            当前已解锁承力龙骨层级：
+            当前已达标解锁承力龙骨：
             ${keels.map((k) => `<span class="v2-pill v2-pill-cyan" style="margin-right:4px">${escapeHtml(k)}</span>`).join('')}
           </div>
         </div>
         <div class="v2-row" style="gap:10px;flex-wrap:wrap">
-          <span class="v2-pill ${isGolden ? 'v2-pill-good' : 'v2-pill-danger'} v2-mono">
-            已激活 ${activeCount} 线 · 组织倍率 ${mult}×
+          <span class="v2-pill ${isHighFocus ? 'v2-pill-good' : 'v2-pill-cyan'} v2-mono">
+            已投研 ${activeCount} 线 · 0 管理罚款 (按专注度定上限)
           </span>
           <label class="v2-row" style="font-size:12px">
-            单线基础月预算
+            单领域月经费
             <input class="v2-input v2-mono" name="monthly_budget_per_frontier" type="number" min="20" max="5000" step="20" value="${Math.round(num(pe.monthly_budget_per_frontier, 120))}" style="width:88px">
           </label>
-          <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">⚡ 应用专精科研编制</button>
+          <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">⚡ 应用研发专注配置</button>
         </div>
       </div>
 
       ${stalled.length > 0 ? `
         <div style="padding:8px 11px;border-radius:7px;background:rgba(127,29,29,0.42);border:1px solid rgba(248,113,113,0.45);color:#fecaca;font-size:12px;margin-bottom:10px">
-          ⚠ 跨战线组织协调费超出安全现金储备：本月 [${escapeHtml(stalled.join('、'))}] 经费不足暂停推进。请收敛至 1–2 个王牌专精方向，其余子系统直接向跨国部件商购买专利许可！
+          ⚠ 月度科研预算触及企业安全营运现金底线：本月 [${escapeHtml(stalled.join('、'))}] 暂缓拨款。建议调低单线预算或聚焦核心王牌领域，其余子系统向跨国部件商签约专利授权！
         </div>
       ` : ''}
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:8px;margin-bottom:10px">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:8px;margin-bottom:10px">
         ${frontiers.map((fr) => {
           const color = FRONTIER_COLOR[fr.id] || '#38bdf8';
           return `
@@ -95,13 +98,18 @@ function renderFrontierSelectorHtml(pe) {
                   有效 Gen.${fr.corp_effective_gen} (自研 Gen.${fr.corp_own_gen})
                 </span>
               </div>
+              <div class="v2-between v2-mono" style="font-size:10.5px;color:#e2e8f0">
+                <span>指标 ${fmtFom(fr.figure_of_merit_bp)} → 下代线 ${fmtFom(fr.next_gen_threshold_bp)}</span>
+                <span>专注 ${fmtBp(fr.focus_share_bp)} · 上限 Gen.${num(fr.achievable_ceiling_gen, 1)}(${fmtFom(fr.achievable_ceiling_bp)})</span>
+              </div>
               <div class="v2-bar"><div class="v2-bar-fill is-good" style="width:${num(fr.progress_pct, 0)}%"></div></div>
               <div class="v2-between v2-mono" style="font-size:10.5px;color:#cbd5e1">
-                <span>银河前沿 Gen.${fr.galactic_frontier_gen} · 公共池 Gen.${fr.public_pool_gen}</span>
-                <span>${fr.independent_lineage_count} 条独立流派</span>
+                <span>流派：${escapeHtml(fr.effective_route_zh || fr.route_zh || '-')}</span>
+                <span>实证 ${num(fr.empirical_samples, 0)} 样</span>
               </div>
-              <div class="v2-muted" style="font-size:10.5px">
-                保底：${escapeHtml(fr.domestic_fallback_name_zh)} (${fmtBp(fr.domestic_fallback_efficiency_bp)})
+              <div class="v2-between v2-muted" style="font-size:10.5px">
+                <span>银河前沿 Gen.${fr.galactic_frontier_gen} · 公共池 Gen.${fr.public_pool_gen}</span>
+                <span>保底：${escapeHtml(fr.domestic_fallback_name_zh)}</span>
               </div>
             </label>
           `;
@@ -110,14 +118,14 @@ function renderFrontierSelectorHtml(pe) {
 
       <div class="v2-between" style="padding:8px 10px;border-radius:7px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.2);flex-wrap:wrap;gap:8px;font-size:11.5px">
         <div class="v2-row v2-mono" style="gap:10px;flex-wrap:wrap">
-          <span>月度科研总需求：<b class="${isGolden ? 'v2-good' : 'v2-warn'}">${fmt(pe.total_monthly_required_cost, 0)} Cr/月</b></span>
-          <span class="v2-muted">（基础合计 ${fmt(pe.base_cost_sum, 0)} × ${mult} + 前沿维护 ${fmt(pe.frontier_maintenance_cost, 0)}）</span>
-          <span>上月实付科研薪资：<b>${fmt(pe.last_month_paid_rd_cost, 0)} Cr</b></span>
+          <span>月度统一科研预算：<b class="v2-good">${fmt(pe.total_monthly_required_cost, 0)} Cr/月</b></span>
+          <span class="v2-muted">（直投 ${fmt(pe.base_cost_sum, 0)} + 洁净室维持 ${fmt(pe.frontier_maintenance_cost, 0)} · 同步驱动定律与材料收敛）</span>
+          <span>上月实付：<b>${fmt(pe.last_month_paid_rd_cost, 0)} Cr</b></span>
         </div>
         <div class="v2-row" style="gap:5px;flex-wrap:wrap">
           ${ladder.map((t) => `
-            <span class="v2-pill ${t.is_current ? (t.is_golden_zone ? 'v2-pill-good' : 'v2-pill-warn') : ''} v2-mono" style="font-size:10.5px">
-              ${t.active_count}线:${t.org_multiplier}× (${fmt(t.projected_monthly_org_cost, 0)})
+            <span class="v2-pill ${t.is_current ? (t.is_golden_zone ? 'v2-pill-good' : 'v2-pill-cyan') : ''} v2-mono" style="font-size:10.5px">
+              ${t.active_count}线 (${fmtBp(t.focus_share_bp)}专注 → 封顶Gen.${num(t.achievable_ceiling_gen, 3)}/${fmtFom(t.achievable_ceiling_bp)})
             </span>
           `).join('')}
         </div>

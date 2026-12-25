@@ -83,4 +83,20 @@ return {
   -- 反攻阶段防守方改设战争目标的即时支持度冲击（bp）
   war_goal_switch_annex_shock_bp = 1800,
   war_goal_switch_vassalize_shock_bp = 1200,
+
+  -- ==================== Phase 4-5 慢节奏上限、专注度天花板与指标达标定代 ====================
+  -- 地方船厂相对同级 T3 标准底盘的绝对加成封顶（bp，18500 = 1.85x，严禁跨代递归复利）
+  regional_yard_max_boost_bp = 18500,
+  -- 贵族/总督星球加入地下同盟的不满度阈值（bp，5000 = 50%）
+  pact_join_grievance_bp = 5000,
+  -- 虚空生物虫群靠生物质追加孵化战群的最小冷却间隔（日）
+  void_swarm_wave_cooldown_days = 120,
+  -- 主力舰/泰坦级订单是否启用分阶段滚动托管结算（RollingMilestone）
+  rolling_milestone_capital_enabled = true,
+  -- 6 线平摊全能型大厂的渐近工程效率参考上限（bp，11450 = +14.5%，对应 Gen.3 成熟工业级）
+  rd_generalist_ceiling_bp = 11450,
+  -- 高专注 + 全银河实装飞轮的单点顶尖专精厂理论物理上限（bp，13400 = +34.0%，对应 Gen.6 极值）
+  rd_specialist_ceiling_bp = 13400,
+  -- 客观工程品质因数（FoM）达标定代线：跨过即分别认定为 Gen.2 / Gen.3 / Gen.4 / Gen.5 / Gen.6（路线不限）
+  rd_gen_metric_thresholds_bp = { 10650, 11300, 11950, 12600, 13150 },
 }

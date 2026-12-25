@@ -1982,8 +1982,7 @@ impl CombatShipSnap {
         doctrine: FleetDoctrine,
     ) -> Self {
         let mut snap = Self::from_ship(ship, fleet_id, doctrine);
-        let st = world.assets.ship_damage_profiles.get(&ship.id);
-        let mods = crate::v2::regional_combat::compute_regional_combat_modifiers(st);
+        let mods = crate::v2::regional_combat::compute_ship_combat_modifiers(world, &ship.id);
         let wpn_acc_bp = ((mods.firepower_scale_bp as i128)
             * (mods.accuracy_and_cmd_scale_bp as i128))
             / 10_000;
@@ -2508,11 +2507,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             }
             // --- [p3-damage-limphome] ---
             let any_immobilized = ship_ids.iter().any(|sid| {
-                world
-                    .assets
-                    .ship_damage_profiles
-                    .get(sid)
-                    .is_some_and(|st| st.immobilized_for_boarding)
+                crate::v2::regional_combat::compute_ship_combat_modifiers(world, sid).immobilized
             });
             if any_immobilized {
                 if let Some(f) = world
@@ -3470,11 +3465,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let mut retreating_ships: Vec<String> = Vec::new();
                 for sid in &ship_ids {
                     // --- [p3-damage-limphome] ---
-                    let retreat_blocked = world
-                        .assets
-                        .ship_damage_profiles
-                        .get(sid)
-                        .is_some_and(|st| st.immobilized_for_boarding || st.limp_home.is_some());
+                    let ship_mods =
+                        crate::v2::regional_combat::compute_ship_combat_modifiers(world, sid);
+                    let retreat_blocked = ship_mods.immobilized || ship_mods.in_limp_home;
                     if retreat_blocked {
                         continue;
                     }

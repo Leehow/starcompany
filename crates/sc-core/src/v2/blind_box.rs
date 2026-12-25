@@ -2103,6 +2103,9 @@ pub fn redeem_blind_box_sample_for_rd(
     };
 
     // Ensure `patent_ecosystem` frontier plan is initialized even on bare unit-test worlds
+    patent_ecosystem::ensure_patent_ecosystem_initialized(world);
+    let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
+    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
     let (gen_before, gen_after) = {
         let plan = world
             .contracts
@@ -2128,6 +2131,22 @@ pub fn redeem_blind_box_sample_for_rd(
                 break;
             }
         }
+        let add_fom_bp = ((effective_work.raw() / 1_000) * 18) / 10;
+        entry.figure_of_merit_bp =
+            (entry.figure_of_merit_bp.max(10_000) + add_fom_bp).min(spec_cap);
+        entry.empirical_samples = entry.empirical_samples.saturating_add(6);
+        let fom_gen =
+            patent_ecosystem::classify_gen_from_fom_bp(entry.figure_of_merit_bp, &thresholds);
+        if fom_gen > entry.own_gen {
+            entry.own_gen = fom_gen;
+            let cur_floor = if entry.own_gen <= 1 {
+                10_000
+            } else {
+                thresholds[(entry.own_gen - 2) as usize]
+            };
+            entry.progress = Milli((entry.figure_of_merit_bp - cur_floor).max(0) * 1_000);
+        }
+        entry.mil_spec_gen = entry.mil_spec_gen.max(entry.own_gen);
         (before, entry.own_gen)
     };
     let cur_gal = world
@@ -2144,6 +2163,7 @@ pub fn redeem_blind_box_sample_for_rd(
             .galactic_frontier_gen
             .insert(target_frontier, gen_after);
     }
+    patent_ecosystem::sync_corp_frontier_unlocks(world, &target_corp_id);
 
     // Also boost `corp_science` physical law fitting precision, material characterization,
     // unlocked keel/process tags, and any active R&D project!

@@ -175,9 +175,16 @@ pub fn evaluate_emergent_naval_sustainability(
             let s_scale = sh.specs.hull_class.yard_scale();
             let embarked = crate::v2::ship_cohorts::total_shipboard_persons(world, &sh.id);
             let (b_cost, demo_fp) = hull_monthly_burden_and_demo(s_scale, s_titan, embarked);
-            current_fleet_monthly_burden += b_cost;
+            let sla_cost = world
+                .assets
+                .ship_maintenance
+                .get(&sh.id)
+                .map(|m| m.last_month_sla_due.max(m.base_hull_sla_fee))
+                .unwrap_or(Milli::ZERO);
+            let hull_burden = b_cost + sla_cost;
+            current_fleet_monthly_burden += hull_burden;
             if (is_titan && s_titan) || (!is_titan && s_scale == scale) {
-                current_scale_monthly_burden += b_cost;
+                current_scale_monthly_burden += hull_burden;
                 current_scale_demographic_footprint += demo_fp;
             }
         }
@@ -196,7 +203,10 @@ pub fn evaluate_emergent_naval_sustainability(
                     is_ship_titan_chassis(world, "", bpid)
                 });
                 let p_scale = pc.hull_class.yard_scale();
-                let (b_cost, demo_fp) = hull_monthly_burden_and_demo(p_scale, p_titan, 0);
+                let (mut b_cost, demo_fp) = hull_monthly_burden_and_demo(p_scale, p_titan, 0);
+                if pc.seller_is_player_corp || world.corps.contains_key(&pc.seller_id) {
+                    b_cost += crate::v2::types::base_hull_monthly_sla_milli(pc.hull_class, p_titan);
+                }
                 let tot_b = Milli(b_cost.raw() * pending_lots);
                 current_fleet_monthly_burden += tot_b;
                 if (is_titan && p_titan) || (!is_titan && p_scale == scale) {
@@ -207,7 +217,18 @@ pub fn evaluate_emergent_naval_sustainability(
         }
     }
 
-    let (marginal_burden, marginal_demo) = hull_monthly_burden_and_demo(scale, is_titan, 0);
+    let rep_hull = if is_titan {
+        HullClass::Battleship
+    } else {
+        match scale {
+            YardScale::Capital => HullClass::Battleship,
+            YardScale::Medium => HullClass::Cruiser,
+            YardScale::Small => HullClass::Corvette,
+        }
+    };
+    let (raw_marginal_burden, marginal_demo) = hull_monthly_burden_and_demo(scale, is_titan, 0);
+    let marginal_burden =
+        raw_marginal_burden + crate::v2::types::base_hull_monthly_sla_milli(rep_hull, is_titan);
     let projected_fleet_burden = current_fleet_monthly_burden + marginal_burden;
     let projected_scale_monthly_burden = current_scale_monthly_burden + marginal_burden;
 
@@ -2050,14 +2071,17 @@ fn approve_and_fund_prototype(
                 .find(|j| !jobs_before.contains(&j.id))
                 .map(|j| j.id.clone())
                 .ok_or_else(|| CoreError::InvalidAction("原型舰船台任务创建异常".into()))?;
-            if let Some(job) = next
-                .corps
-                .get_mut(&proposal.corp_id)
-                .and_then(|c| c.shipyard_jobs.iter_mut().find(|j| j.id == new_jid))
-            {
-                job.deployment_mode = "pitch_prototype".into();
-                job.is_prototype_trial = true;
-                job.total_labor = job.total_labor.max(MIN_PROTOTYPE_DRYDOCK_LABOR);
+            if let Some(corp) = next.corps.get_mut(&proposal.corp_id) {
+                if let Some(job) = corp.shipyard_jobs.iter_mut().find(|j| j.id == new_jid) {
+                    job.deployment_mode = "pitch_prototype".into();
+                    job.is_prototype_trial = true;
+                    job.total_labor = ((job.total_labor as u64 * 62) / 100).max(16) as u32;
+                }
+                for task in &mut corp.workshop_tasks {
+                    if task.ship_job_id == new_jid {
+                        task.total_labor = ((task.total_labor as u64 * 62) / 100).max(4) as u32;
+                    }
+                }
             }
             new_jid
         }
@@ -2100,11 +2124,8 @@ fn approve_and_fund_prototype(
                 )?;
             }
             let jid = next.ids.alloc("sjob");
-            let total_labor = proposal
-                .frozen_blueprint
-                .specs
-                .labor_hours
-                .max(MIN_PROTOTYPE_DRYDOCK_LABOR);
+            let raw_labor = proposal.frozen_blueprint.specs.labor_hours;
+            let total_labor = ((raw_labor as u64 * 62) / 100).max(16) as u32;
             let now_day = next.clock.day;
             let year = next.clock.year();
             if let Some(c) = next.corps.get_mut(&proposal.corp_id) {
@@ -2340,6 +2361,11 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
                 world.assets.ship_fitouts.remove(&rjob.ship_id);
             }
         }
+        crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+            world,
+            &rjob.ship_id,
+            &rjob.corp_id,
+        );
         notes.push(format!(
             "【现代化改装出坞】现役舰「{}」完成「{}」Block I 跨代换装与大修出坞，战力全面跃升！",
             rjob.ship_name, rjob.target_blueprint_name
@@ -2347,6 +2373,83 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     }
 
     Ok(notes)
+}
+
+fn mature_blueprint_components_from_sea_trial(
+    world: &mut WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    frozen_bp: &BlueprintV2,
+    ship_id_opt: Option<&str>,
+) {
+    let mut part_bom: BTreeMap<String, u32> = BTreeMap::new();
+    for (cid, &q) in &frozen_bp.specs.part_bom {
+        if q > 0 {
+            part_bom.insert(cid.clone(), q);
+        }
+    }
+    if let Some(corp) = world.corps.get(corp_id) {
+        if let Some(bp) = corp.blueprints.get(blueprint_id) {
+            for (cid, &q) in &bp.specs.part_bom {
+                if q > 0 {
+                    part_bom.entry(cid.clone()).or_insert(q);
+                }
+            }
+        }
+    }
+    if part_bom.is_empty() {
+        for def_id in [
+            "comp_gen0_thruster",
+            "comp_gen0_reactor",
+            "comp_gen0_shell_ceramic",
+            "comp_gen0_avionics",
+        ] {
+            part_bom.insert(def_id.to_string(), 1);
+        }
+    }
+
+    let mut rel_num: u128 = 0;
+    let mut rel_den: u128 = 0;
+    if let Some(corp) = world.corps.get_mut(corp_id) {
+        for (comp_id, &qty) in &part_bom {
+            let matured = corp_science::record_component_operating_telemetry(
+                &mut corp.science,
+                comp_id,
+                2,
+                1,
+                14,
+            );
+            let r = matured.unwrap_or_else(|| {
+                corp.science
+                    .components
+                    .get(comp_id)
+                    .map(|c| {
+                        c.measured_specs
+                            .as_ref()
+                            .unwrap_or(&c.predicted_specs)
+                            .reliability_bp
+                    })
+                    .unwrap_or(8_800)
+            });
+            let q = qty.max(1) as u128;
+            rel_num += (r as u128) * q;
+            rel_den += q;
+        }
+        if rel_den > 0 {
+            let avg_rel = ((rel_num / rel_den) as u32).clamp(5_000, 9_920);
+            if let Some(bp) = corp.blueprints.get_mut(blueprint_id) {
+                bp.specs.reliability_bp = bp.specs.reliability_bp.max(avg_rel);
+            }
+        }
+    }
+
+    if let Some(sid) = ship_id_opt {
+        if world.assets.ships.contains_key(sid) {
+            crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+                world, sid, corp_id,
+            );
+        }
+    }
 }
 
 fn release_prototype_progress_escrow(
@@ -2497,6 +2600,16 @@ fn complete_prototype_build_and_run_sea_trial(
     }
     if let Some(eval) = proposal.frozen_blueprint.block_eval.clone() {
         world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+    }
+    mature_blueprint_components_from_sea_trial(
+        world,
+        &proposal.corp_id,
+        &proposal.blueprint_id,
+        &proposal.frozen_blueprint,
+        Some(&ship_id),
+    );
+    if let Some(sh) = world.assets.ships.get(&ship_id) {
+        measured.reliability_bp = sh.specs.reliability_bp;
     }
 
     // Narrow `calibrated_family_uncertainties_bp` for this tech family by 50%!
@@ -2670,12 +2783,24 @@ pub fn settle_sea_trial_calibration(
                     "仅海试达标/超预期 (OnTargetOrExceeded) 的方案可直接定型认证 Block I（偏差方案请走调价接装或 Block IA 整改）".into(),
                 ));
             }
+            mature_blueprint_components_from_sea_trial(
+                world,
+                &proposal.corp_id,
+                &proposal.blueprint_id,
+                &proposal.frozen_blueprint,
+                Some(&ship_id),
+            );
+            let mut matured_specs = report.measured_specs.clone();
+            if let Some(sh) = world.assets.ships.get(&ship_id) {
+                matured_specs.reliability_bp =
+                    matured_specs.reliability_bp.max(sh.specs.reliability_bp);
+            }
             certify_block_i_and_dispatch_orders(
                 world,
                 pitch_id,
                 &contract_id,
                 &ship_id,
-                &report.measured_specs,
+                &matured_specs,
                 proposal
                     .agreed_prototype_price
                     .unwrap_or(proposal.current_ask_price),
@@ -2702,12 +2827,24 @@ pub fn settle_sea_trial_calibration(
                 } => adjusted_ceiling_price,
                 _ => report.adjusted_ceiling_price,
             };
+            mature_blueprint_components_from_sea_trial(
+                world,
+                &proposal.corp_id,
+                &proposal.blueprint_id,
+                &proposal.frozen_blueprint,
+                Some(&ship_id),
+            );
+            let mut matured_specs = report.measured_specs.clone();
+            if let Some(sh) = world.assets.ships.get(&ship_id) {
+                matured_specs.reliability_bp =
+                    matured_specs.reliability_bp.max(sh.specs.reliability_bp);
+            }
             certify_block_i_and_dispatch_orders(
                 world,
                 pitch_id,
                 &contract_id,
                 &ship_id,
-                &report.measured_specs,
+                &matured_specs,
                 adj_price,
                 9_000,
             )
@@ -2727,6 +2864,13 @@ pub fn settle_sea_trial_calibration(
                     "当前状态不支持追加 Block IA 返坞整改（或船壳已改建为商船）".into(),
                 ));
             }
+            mature_blueprint_components_from_sea_trial(
+                world,
+                &proposal.corp_id,
+                &proposal.blueprint_id,
+                &proposal.frozen_blueprint,
+                Some(&ship_id),
+            );
             execute_block_1a_rectification(world, pitch_id, &contract_id, &ship_id, &report)
         }
         "convert_failed_hull_to_merchant" => {
@@ -2747,8 +2891,81 @@ pub fn settle_sea_trial_calibration(
             }
             convert_redline_hull_to_merchant(world, pitch_id, &contract_id, &ship_id)
         }
+        "retain_prototype" => {
+            if matches!(
+                proposal.stage,
+                PitchStage::SeaTrialCompleted {
+                    outcome: SeaTrialOutcome::SafetyRedlineFailed,
+                    ..
+                } | PitchStage::RedlineFailed { .. }
+            ) {
+                if proposal.merchant_converted {
+                    return Err(CoreError::InvalidAction("该原型船体已完成留用改建".into()));
+                }
+                return convert_redline_hull_to_merchant(world, pitch_id, &contract_id, &ship_id);
+            }
+            let valid_stage = matches!(
+                proposal.stage,
+                PitchStage::SeaTrialCompleted { .. } | PitchStage::RectificationOffered { .. }
+            );
+            if !valid_stage {
+                return Err(CoreError::InvalidAction(
+                    "当前状态不支持海试原型船体自留结算".into(),
+                ));
+            }
+            let agreed_total = proposal
+                .agreed_prototype_price
+                .unwrap_or(proposal.current_ask_price);
+            let esc_ret = AccountId::Escrow {
+                contract_id: contract_id.clone(),
+                sub: EscrowSubAccount::Retention,
+            };
+            let ret_bal = world.ledger.balance(&esc_ret);
+            let already_paid = (agreed_total - ret_bal).max(Milli::ZERO);
+            let (_to_corp, refunded) = close_all_pitch_escrows_settling_target(
+                world,
+                &contract_id,
+                &proposal.target_polity_id,
+                &proposal.corp_id,
+                agreed_total,
+                already_paid,
+            )?;
+            mature_blueprint_components_from_sea_trial(
+                world,
+                &proposal.corp_id,
+                &proposal.blueprint_id,
+                &proposal.frozen_blueprint,
+                Some(&ship_id),
+            );
+            let mut matured_specs = report.measured_specs.clone();
+            if let Some(sh) = world.assets.ships.get(&ship_id) {
+                matured_specs.reliability_bp =
+                    matured_specs.reliability_bp.max(sh.specs.reliability_bp);
+            }
+            if let Some(corp) = world.corps.get_mut(&proposal.corp_id) {
+                if let Some(bp) = corp.blueprints.get_mut(&proposal.blueprint_id) {
+                    bp.prototype_tested = true;
+                    bp.specs = matured_specs;
+                }
+            }
+            let now_day = world.clock.day;
+            let note = format!(
+                "原型首舰海试验证完成并留归船厂名下 ({pitch_id} / 船体 {ship_id})：退回国库尾款托管 {} Cr，子系统工况可靠性已熟化升级！",
+                fmt_milli_int(refunded)
+            );
+            if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
+                p.updated_day = now_day;
+                p.admiralty_notes.push(format!("D{now_day} {note}"));
+                p.stage = PitchStage::CertifiedBlockI {
+                    follow_on_budget: Milli::ZERO,
+                    modernization_refit_slots: 0,
+                };
+            }
+            world.ledger.verify_invariants()?;
+            Ok(note)
+        }
         other => Err(CoreError::InvalidAction(format!(
-            "未知海试结算动作 `{other}`（支持 certify_and_order_series / accept_adjusted_budget / fund_block_1a_rectification / convert_failed_hull_to_merchant）"
+            "未知海试结算动作 `{other}`（支持 certify_and_order_series / accept_adjusted_budget / fund_block_1a_rectification / convert_failed_hull_to_merchant / retain_prototype）"
         ))),
     }
 }
@@ -2919,6 +3136,9 @@ fn commission_prototype_ship_to_polity(
         if let Some(c) = world.corps.get_mut(corp_id) {
             c.total_deliveries += 1;
         }
+        crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
+            world, ship_id, corp_id,
+        );
     }
     Ok(())
 }
@@ -3159,7 +3379,36 @@ pub fn dispatch_block_i_modernization_and_follow_on(
         .monopoly_series_unit_price
         .max(Milli::from_int(500));
 
-    if refits_launched == 0 && can_sustain_follow_on && spendable >= series_price {
+    if world.rules_cfg.rolling_milestone_capital_enabled && scale == YardScale::Capital {
+        let stages = super::contracts::split_price_into_three_rolling_stages(series_price);
+        let stage0 = stages[0].0 + stages[0].1;
+        let has_active_rmc_in_flight = world.contracts.procurements.values().any(|pc| {
+            pc.buyer_polity == polity_id
+                && pc.status == ProcurementStatus::Active
+                && pc.hull_class.yard_scale() == YardScale::Capital
+                && pc.settlement_mode == crate::v2::types::SettlementMode::RollingMilestone
+        });
+        if refits_launched == 0
+            && !has_active_rmc_in_flight
+            && can_sustain_follow_on
+            && spendable >= stage0
+        {
+            let ctr_id = world.ids.alloc("b1ord");
+            let deadline_day =
+                world.clock.day + (schedule.prototype_drydock_days as u64 * 3).max(180);
+            super::contracts::award_rolling_milestone_contract_with_id(
+                world,
+                Some(&ctr_id),
+                polity_id,
+                corp_id,
+                &certified_bp.id,
+                certified_bp.hull_class,
+                deadline_day,
+                &stages,
+            )?;
+            total_budget_committed += stage0;
+        }
+    } else if refits_launched == 0 && can_sustain_follow_on && spendable >= series_price {
         let ctr_id = world.ids.alloc("b1ord");
         let lot_id = world.ids.alloc("lot");
         world.ledger.transfer(
@@ -3543,6 +3792,13 @@ fn convert_redline_hull_to_merchant(
             sh.owner = OwnerId::Corp(proposal.corp_id.clone());
         }
     }
+    mature_blueprint_components_from_sea_trial(
+        world,
+        &proposal.corp_id,
+        &proposal.blueprint_id,
+        &proposal.frozen_blueprint,
+        Some(ship_id),
+    );
 
     let now_day = world.clock.day;
     let note = format!(

@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
 use crate::milli::{ln_milli_ratio, Milli};
-use crate::v2::corp_science::is_process_unlocked;
+use crate::v2::corp_science::{compute_component_physical_fom_bp, is_process_unlocked};
 use crate::v2::military::{hop_travel_days, HOP_DELTA_V_COST_MILLI};
 use crate::v2::types::{
-    AccountId, BlueprintSlotInstallV2, BlueprintV2, CorpState, FrozenShipSpecs, HullClass,
-    JitProcurementChannel, LocationId, MaterialFamily, OwnerId, WorldV2, YardScale,
+    AccountId, BlueprintSlotInstallV2, BlueprintV2, ComponentCategory, ComponentDevStage,
+    CorpState, FrozenShipSpecs, HullClass, JitProcurementChannel, LocationId, MaterialFamily,
+    OwnerId, WorldV2, YardScale,
 };
 use crate::v2::vic3_economy;
 
@@ -1392,6 +1393,72 @@ fn compute_structural_graph_raw(
     )
 }
 
+#[derive(Debug, Clone)]
+struct SelectedSubsystemSku {
+    id: String,
+    subtype: String,
+    fom_bp: i64,
+}
+
+/// Resolve the Corp's best certified non-baseline component SKU for `category` (from unified 6-domain
+/// R&D, vendor patent licenses, 100% vendor ownership, public pool diffusion, or Test-Stand prototypes).
+/// Falls back to `fallback_gen0_id` at `10_000 bp` (exact `1.00x` Day-0 baseline) when none is certified.
+fn select_best_certified_component(
+    corp: Option<&CorpState>,
+    category: ComponentCategory,
+    preferred_subtypes: &[&str],
+    fallback_gen0_id: &str,
+) -> SelectedSubsystemSku {
+    let Some(c) = corp else {
+        return SelectedSubsystemSku {
+            id: fallback_gen0_id.to_string(),
+            subtype: String::new(),
+            fom_bp: 10_000,
+        };
+    };
+    let mut best: Option<(i64, SelectedSubsystemSku)> = None;
+    for comp in c.science.components.values() {
+        if comp.category != category
+            || comp.stage != ComponentDevStage::Certified
+            || comp.is_baseline_gen0
+        {
+            continue;
+        }
+        let specs = comp
+            .measured_specs
+            .as_ref()
+            .unwrap_or(&comp.predicted_specs);
+        let fom_bp = (specs.innovation_score_bp as i64)
+            .max(compute_component_physical_fom_bp(specs, category))
+            .clamp(10_000, 13_500);
+        let role_tie_bonus = if preferred_subtypes
+            .iter()
+            .any(|p| comp.subtype.contains(p))
+        {
+            180
+        } else {
+            0
+        };
+        let rank_score = fom_bp + role_tie_bonus;
+        let cand = SelectedSubsystemSku {
+            id: comp.id.clone(),
+            subtype: comp.subtype.clone(),
+            fom_bp,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(prev_rank, prev_sku)| (rank_score, &cand.id) > (*prev_rank, &prev_sku.id))
+        {
+            best = Some((rank_score, cand));
+        }
+    }
+    best.map(|(_, sku)| sku).unwrap_or_else(|| SelectedSubsystemSku {
+        id: fallback_gen0_id.to_string(),
+        subtype: String::new(),
+        fom_bp: 10_000,
+    })
+}
+
 fn resolve_cells_for_layout(
     layout: &MacroBlockLayout,
     coords: &[MacroCellCoordDef],
@@ -1410,6 +1477,28 @@ fn resolve_cells_for_layout(
         "proc_mil_spec" => 10_400,
         "proc_cryo_thermal" => 9_300,
         _ => 10_000,
+    };
+    let hull_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::HullShell,
+        &["nanoweave", "ceramic", "reactive", "mirror"],
+        "comp_gen0_shell_ceramic",
+    );
+    let hull_delta_bp = (hull_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let (hull_frame_mass_bp, hull_stiff_bp): (i128, i128) = if hull_delta_bp == 0 {
+        (10_000, 10_000)
+    } else if hull_sku.subtype.contains("nanoweave") {
+        // Carbon-lattice ultra-light specific-stiffness route: lighter structural framing + higher shear stiffness
+        (
+            10_000 - (hull_delta_bp * 55) / 100,
+            10_000 + (hull_delta_bp * 90) / 100,
+        )
+    } else {
+        // Gravimetric prestress heavy citadel route: modest mass trim + moderate structural shear stiffness
+        (
+            10_000 - (hull_delta_bp * 15) / 100,
+            10_000 + (hull_delta_bp * 50) / 100,
+        )
     };
 
     let mut resolved: Vec<CellResolved> = coords
@@ -1509,9 +1598,11 @@ fn resolve_cells_for_layout(
         }
 
         let raw_frame = blk.shell.frame_mass_units();
-        let adj_frame =
-            ((((raw_frame * frame_mat_bp) / 10_000) * girder_frame_bp) / 10_000 * proc_mass_bp)
-                / 10_000;
+        let adj_frame = (((((raw_frame * frame_mat_bp) / 10_000) * girder_frame_bp) / 10_000
+            * proc_mass_bp)
+            / 10_000
+            * hull_frame_mass_bp)
+            / 10_000;
         let (eq_dry, payload_m) = blk
             .fitout
             .map(FitOutKind::equip_and_payload_mass_units)
@@ -1533,7 +1624,8 @@ fn resolve_cells_for_layout(
             slot.dry_mass_units = (adj_frame + eq_dry).max(12);
             slot.wet_mass_units = (adj_frame + eq_dry + payload_m).max(12);
             slot.cantilever_equip_units = eq_dry;
-            slot.stiffness_units = blk.shell.shear_stiffness_units() + stiff_bonus;
+            slot.stiffness_units =
+                ((blk.shell.shear_stiffness_units() + stiff_bonus) * hull_stiff_bp) / 10_000;
         }
     }
 
@@ -1814,6 +1906,80 @@ pub fn evaluate_macro_block_layout(
         }
     }
 
+    // Resolve researched / licensed / bench-certified subsystem SKUs (`10_000 bp` exact Gen.1 baseline when unresearched)
+    let thruster_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Thruster,
+        &["fusion", "plasma", "ion", "chemical"],
+        "comp_gen0_thruster",
+    );
+    let reactor_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Reactor,
+        &["fusion", "fission", "antimatter"],
+        "comp_gen0_fusion_reactor",
+    );
+    let hull_sku = if honeycomb_shell_cells >= open_bay_shell_cells {
+        select_best_certified_component(
+            corp,
+            ComponentCategory::HullShell,
+            &["ceramic", "reactive", "mirror", "nanoweave"],
+            "comp_gen0_shell_ceramic",
+        )
+    } else {
+        select_best_certified_component(
+            corp,
+            ComponentCategory::HullShell,
+            &["nanoweave", "ceramic"],
+            "comp_gen0_shell_nanoweave",
+        )
+    };
+    let radiator_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Radiator,
+        &["microchannel", "droplet", "fin", "heatsink"],
+        "comp_gen0_radiator",
+    );
+    let control_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Control,
+        &["neural", "quantum", "ew", "manual"],
+        "comp_gen0_avionics",
+    );
+    let heavy_weapon_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Weapon,
+        &["railgun", "missile", "laser"],
+        "comp_gen0_railgun",
+    );
+    let pd_weapon_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Weapon,
+        &["point_defense", "pd", "laser"],
+        "comp_gen0_pd",
+    );
+    let hab_cabin_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Cabin,
+        &["crew_habitat", "colony", "damage_control"],
+        "comp_gen0_crew_hab",
+    );
+    let cargo_cabin_sku = select_best_certified_component(
+        corp,
+        ComponentCategory::Cabin,
+        &["cargo", "crew_habitat"],
+        "comp_gen0_cargo",
+    );
+
+    let thruster_delta_bp = (thruster_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let reactor_delta_bp = (reactor_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let hull_delta_bp = (hull_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let radiator_delta_bp = (radiator_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let control_delta_bp = (control_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let heavy_w_delta_bp = (heavy_weapon_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let pd_w_delta_bp = (pd_weapon_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+    let cabin_delta_bp = (hab_cabin_sku.fom_bp - 10_000).clamp(0, 3_500) as i128;
+
     // Power & Thermal Balance -> Honest Weapon Duty-Cycle Rotation (never blocks blueprint save!)
     // Reactor power density rises nonlinearly on Capital/Titan vaults ("Larger = Faster" confinement scaling!)
     let reactor_scale_density_bp: i128 = match chassis {
@@ -1822,7 +1988,9 @@ pub fn evaluate_macro_block_layout(
         BlockChassisTier::Capital => 15_000,
         BlockChassisTier::Titan => 18_500,
     };
-    let power_unit_milli = (115_000 * mass_scale * reactor_scale_density_bp) / 10_000;
+    let power_unit_milli =
+        (((115_000 * mass_scale * reactor_scale_density_bp) / 10_000) * (10_000 + reactor_delta_bp))
+            / 10_000;
     let power_gen_milli = (reactor_cells * power_unit_milli
         + refinery_cells * (22_000 * mass_scale))
         .clamp(0, i64::MAX as i128) as i64;
@@ -1867,13 +2035,15 @@ pub fn evaluate_macro_block_layout(
             .clamp(0, i64::MAX as i128) as i64;
 
     let passive_hull_cooling = (32_000 + (cells.len() as i128) * 5_000) * mass_scale;
-    let radiator_unit_cooling = 122_000 * mass_scale;
+    let radiator_unit_cooling =
+        (122_000 * mass_scale * (10_000 + (radiator_delta_bp * 115) / 100)) / 10_000;
     let heat_diss_milli =
         (passive_hull_cooling + radiator_cells * radiator_unit_cooling).clamp(1_000, i64::MAX as i128)
             as i64;
 
+    let reactor_heat_unit = (28_000 * (10_000 - (reactor_delta_bp * 35) / 100)) / 10_000;
     let base_heat_gen_milli = ((6_000
-        + reactor_cells * 28_000
+        + reactor_cells * reactor_heat_unit
         + engine_cells * 24_000
         + firecontrol_cells * 26_000
         + factory_cells * 20_000
@@ -1961,6 +2131,21 @@ pub fn evaluate_macro_block_layout(
     let engine_power_cov_bp =
         ((power_gen_milli.max(0) as i128 * 10_000) / engine_power_need).clamp(1_500, 11_500);
 
+    // Route-specific propulsion divergence (`helicon_mirror_drive`/`ion` high-Isp vs `z_pinch_torch` high-thrust)
+    let (ve_rd_bp, thrust_rd_bp): (i128, i128) = if thruster_delta_bp == 0 {
+        (10_000, 10_000)
+    } else if thruster_sku.subtype == "ion_cruiser" || thruster_sku.subtype.starts_with("ion") {
+        (
+            10_000 + thruster_delta_bp,
+            10_000 + (thruster_delta_bp * 40) / 100,
+        )
+    } else {
+        (
+            10_000 + (thruster_delta_bp * 45) / 100,
+            10_000 + thruster_delta_bp,
+        )
+    };
+
     // Exhaust velocity v_e grows dramatically with magnetic nozzle length on larger hulls ("Larger = Faster"!)
     let base_ve_milli: i128 = match chassis {
         BlockChassisTier::Small => 16_500,
@@ -1968,8 +2153,10 @@ pub fn evaluate_macro_block_layout(
         BlockChassisTier::Capital => 28_500,
         BlockChassisTier::Titan => 36_000,
     };
-    let exhaust_vel_milli =
-        ((base_ve_milli * (10_000 + engine_direct_feed_bonus_bp / 3)) / 10_000) as i64;
+    let exhaust_vel_milli = ((((base_ve_milli * (10_000 + engine_direct_feed_bonus_bp / 3))
+        / 10_000)
+        * ve_rd_bp)
+        / 10_000) as i64;
 
     // Torch thrust per engine cell scales faster than hull mass on Capital/Titan when backed by fusion vaults
     let nozzle_scale_bonus_bp: i128 = match chassis {
@@ -1984,7 +2171,8 @@ pub fn evaluate_macro_block_layout(
         let base_t = raw_engine_units * mass_scale * 3_150;
         let pwr_scaled = (base_t * engine_power_cov_bp) / 10_000;
         let size_scaled = (pwr_scaled * nozzle_scale_bonus_bp) / 10_000;
-        (size_scaled * (10_000 + engine_direct_feed_bonus_bp)) / 10_000
+        let feed_scaled = (size_scaled * (10_000 + engine_direct_feed_bonus_bp)) / 10_000;
+        (feed_scaled * thrust_rd_bp) / 10_000
     };
     let eff_thrust_milli = (raw_thrust_milli * (10_000 - trim_loss_bp as i128)) / 10_000;
 
@@ -2089,37 +2277,94 @@ pub fn evaluate_macro_block_layout(
     };
 
     // ==================== Constraint 4: 3-Scenario Micro-Sims & Dynamic Valuation ====================
+    let (ctrl_auto_bonus_bp, ctrl_ew_bonus_bp, ctrl_cmd_bonus_bp, ctrl_fire_acc_bp): (
+        u32,
+        u32,
+        u32,
+        i128,
+    ) = if control_delta_bp == 0 {
+        (0, 0, 0, 10_000)
+    } else if control_sku.subtype.contains("ew") || control_sku.subtype.contains("manual") {
+        (
+            ((control_delta_bp * 20) / 100) as u32,
+            ((control_delta_bp * 45) / 100) as u32,
+            (control_delta_bp / 4) as u32,
+            10_000 + (control_delta_bp * 20) / 100,
+        )
+    } else {
+        (
+            ((control_delta_bp * 55) / 100) as u32,
+            (control_delta_bp / 4) as u32,
+            (control_delta_bp / 8) as u32,
+            10_000 + (control_delta_bp * 30) / 100,
+        )
+    };
+    let effective_auto_cut_bp = if ctrl_auto_bonus_bp == 0 {
+        (firecontrol_cells * 1_100).min(3_800) as u32
+    } else {
+        ((firecontrol_cells * 1_100) as u32 + ctrl_auto_bonus_bp).min(5_600)
+    };
     let total_watch_crew = {
-        let auto_cut_bp = (firecontrol_cells * 1_100).min(3_800) as u32;
         let base_c = chassis.base_watch_crew() as i128;
-        ((base_c * (10_000 - auto_cut_bp as i128)) / 10_000).max(6) as u32
+        ((base_c * (10_000 - effective_auto_cut_bp as i128)) / 10_000).max(6) as u32
     };
     let population_capacity_persons =
         civilian_cap_persons + marine_cap_persons + (total_watch_crew as i64);
 
     // Aggregate raw combat, defense, cargo & industrial capabilities
+    let is_thermal_beam_route = heavy_w_delta_bp > 0
+        && (heavy_weapon_sku.subtype.contains("laser")
+            || heavy_weapon_sku.subtype.contains("point_defense"));
+    let weapon_rd_fp_bp: i128 = if heavy_w_delta_bp == 0 {
+        10_000
+    } else if is_thermal_beam_route {
+        10_000 + (heavy_w_delta_bp * 75) / 100
+    } else {
+        10_000 + (heavy_w_delta_bp * 85) / 100
+    };
     let gun_fire_unit = 54_000 * mass_scale;
     let pd_fire_unit = 20_000 * mass_scale;
-    let raw_peak_firepower = (heavy_gun_cells * gun_fire_unit
+    let raw_peak_base = (heavy_gun_cells * gun_fire_unit
         + spinal_supergun_cells * (26_000 * mass_scale)
         + pd_cells * pd_fire_unit
         + hangar_cells * (24_000 * mass_scale))
         * (10_000 + weapon_direct_feed_bonus_bp)
         / 10_000;
+    let raw_peak_firepower =
+        (((raw_peak_base * weapon_rd_fp_bp) / 10_000) * ctrl_fire_acc_bp) / 10_000;
     let sustained_firepower = (raw_peak_firepower * (duty_cycle_bp as i128)) / 10_000;
 
-    let armor_milli = ((22_000
+    let (armor_rd_bp, hp_rd_bp, hull_kin_res_bonus_bp): (i128, i128, u32) = if hull_delta_bp == 0 {
+        (10_000, 10_000, 0)
+    } else if hull_sku.subtype.contains("nanoweave") {
+        (
+            10_000 + (hull_delta_bp * 35) / 100,
+            10_000 + (hull_delta_bp * 40) / 100,
+            (hull_delta_bp / 8) as u32,
+        )
+    } else {
+        (
+            10_000 + hull_delta_bp,
+            10_000 + (hull_delta_bp * 85) / 100,
+            (hull_delta_bp / 4) as u32,
+        )
+    };
+    let armor_milli = ((((22_000
         + citadel_shell_cells * 26_000
         + honeycomb_shell_cells * 14_000
         + (cells.len() as i128 - empty_corridor_cells.len() as i128) * 6_500)
         * mass_scale)
+        * armor_rd_bp)
+        / 10_000)
         .clamp(10_000, i64::MAX as i128) as i64;
-    let max_hp_milli = ((140_000
+    let max_hp_milli = ((((140_000
         + honeycomb_shell_cells * 95_000
         + citadel_shell_cells * 115_000
         + open_bay_shell_cells * 42_000
         + (cells.len() as i128 - empty_corridor_cells.len() as i128) * 32_000)
         * mass_scale)
+        * hp_rd_bp)
+        / 10_000)
         .clamp(60_000, i64::MAX as i128) as i64;
 
     let cargo_cap_milli = ((cargo_cells * 165_000
@@ -2214,19 +2459,69 @@ pub fn evaluate_macro_block_layout(
 
     // Synthesize authoritative `FrozenShipSpecs` so every downstream shipyard, fleet, combat,
     // catalog, and Admiralty pitch system works seamlessly with LEGO blueprints!
-    let pen_milli = ((45_000
+    let pen_rd_bp: i128 = if heavy_w_delta_bp == 0 {
+        10_000
+    } else if is_thermal_beam_route {
+        10_000 + (heavy_w_delta_bp * 40) / 100
+    } else {
+        10_000 + heavy_w_delta_bp
+    };
+    let pen_milli = ((((45_000
         + heavy_gun_cells * 28_000
         + spinal_supergun_cells * 48_000
         + firecontrol_cells * 12_000)
         * isqrt_i128(mass_scale * 100)
         / 10)
+        * pen_rd_bp)
+        / 10_000)
         .clamp(15_000, i64::MAX as i128) as i64;
-    let pd_intercept_milli =
-        (pd_cells * 42_000 * mass_scale + hangar_cells * 18_000 * mass_scale) as i64;
-    let kinetic_fp = ((sustained_firepower * 65) / 100).clamp(0, i64::MAX as i128) as i64;
-    let thermal_fp = ((sustained_firepower * 20) / 100).clamp(0, i64::MAX as i128) as i64;
+    let pd_rd_bp: i128 = if pd_w_delta_bp == 0 {
+        10_000
+    } else if pd_weapon_sku.subtype.contains("laser")
+        || pd_weapon_sku.subtype.contains("point_defense")
+    {
+        10_000 + (pd_w_delta_bp * 115) / 100
+    } else {
+        10_000 + (pd_w_delta_bp * 50) / 100
+    };
+    let pd_intercept_milli = (((pd_cells * 42_000 * mass_scale
+        + hangar_cells * 18_000 * mass_scale)
+        * pd_rd_bp)
+        / 10_000) as i64;
+    let (kin_share, therm_share): (i128, i128) = if is_thermal_beam_route {
+        (45, 40)
+    } else {
+        (65, 20)
+    };
+    let kinetic_fp =
+        ((sustained_firepower * kin_share) / 100).clamp(0, i64::MAX as i128) as i64;
+    let thermal_fp =
+        ((sustained_firepower * therm_share) / 100).clamp(0, i64::MAX as i128) as i64;
     let missile_fp = (sustained_firepower - kinetic_fp as i128 - thermal_fp as i128)
         .clamp(0, i64::MAX as i128) as i64;
+
+    let (cabin_dc_bonus_bp, cabin_rel_bonus_bp, cabin_supply_bonus_bp, cabin_colony_bonus_bp): (
+        u32,
+        u32,
+        u32,
+        u32,
+    ) = if cabin_delta_bp == 0 {
+        (0, 0, 0, 0)
+    } else if hab_cabin_sku.subtype.contains("damage") {
+        (
+            ((cabin_delta_bp * 50) / 100) as u32,
+            (cabin_delta_bp / 10) as u32,
+            (cabin_delta_bp / 4) as u32,
+            (cabin_delta_bp / 5) as u32,
+        )
+    } else {
+        (
+            (cabin_delta_bp / 6) as u32,
+            (cabin_delta_bp / 16) as u32,
+            ((cabin_delta_bp * 65) / 100) as u32,
+            ((cabin_delta_bp * 55) / 100) as u32,
+        )
+    };
 
     let over_stress_pen = (max_edge_util_bp.saturating_sub(8_500) / 5).min(2_500);
     let brownout_rel_pen = if power_gen_milli < base_power_draw_milli {
@@ -2237,54 +2532,50 @@ pub fn evaluate_macro_block_layout(
     let reliability_bp = (9_350u32
         .saturating_sub(over_stress_pen)
         .saturating_sub(brownout_rel_pen)
-        + (hospital_cells as u32 * 80).min(250))
-    .clamp(5_200, 9_920);
+        + (hospital_cells as u32 * 80).min(250)
+        + cabin_rel_bonus_bp)
+        .clamp(5_200, 9_920);
 
-    let supply_save_bp = ((habitat_heating_bonus_bp as u32 / 2)
+    let base_supply_save = (habitat_heating_bonus_bp as u32 / 2)
         + (underway_ammo_repair_bp / 4)
-        + (hospital_cells as u32 * 400))
-        .min(4_800);
+        + (hospital_cells as u32 * 400);
+    let supply_save_bp = if cabin_supply_bonus_bp == 0 {
+        base_supply_save.min(4_800)
+    } else {
+        (base_supply_save + cabin_supply_bonus_bp).min(6_500)
+    };
     let base_supply = (1_100 * mass_scale + (population_capacity_persons as i128) / 45)
         .clamp(450, 450_000) as i64;
     let supply_per_day_milli =
         ((base_supply as i128 * (10_000 - supply_save_bp as i128)) / 10_000).max(300) as i64;
 
-    // Synthesize representative V2.3 component part_bom counts for workshop integration
+    // Bind actual researched / licensed / bench-certified component SKUs into `part_bom`
+    // so the 7 Component Workshops (`DedicatedFlowLine` / `FlexibleJobShop`) fabricate real researched parts!
     let mut part_bom = BTreeMap::new();
     if engine_cells > 0 {
-        part_bom.insert("comp_gen0_thruster".into(), (engine_cells as u32).max(1));
+        *part_bom.entry(thruster_sku.id).or_insert(0) += (engine_cells as u32).max(1);
     }
     if reactor_cells > 0 {
-        part_bom.insert(
-            "comp_gen0_fusion_reactor".into(),
-            (reactor_cells as u32).max(1),
-        );
+        *part_bom.entry(reactor_sku.id).or_insert(0) += (reactor_cells as u32).max(1);
     }
-    part_bom.insert(
-        if honeycomb_shell_cells >= open_bay_shell_cells {
-            "comp_gen0_shell_ceramic".into()
-        } else {
-            "comp_gen0_shell_nanoweave".into()
-        },
-        1,
-    );
+    *part_bom.entry(hull_sku.id).or_insert(0) += 1;
     if bridge_cells > 0 {
-        part_bom.insert("comp_gen0_avionics".into(), 1);
+        *part_bom.entry(control_sku.id).or_insert(0) += 1;
     }
     if radiator_cells > 0 {
-        part_bom.insert("comp_gen0_radiator".into(), radiator_cells as u32);
+        *part_bom.entry(radiator_sku.id).or_insert(0) += radiator_cells as u32;
     }
     if heavy_gun_cells > 0 {
-        part_bom.insert("comp_gen0_railgun".into(), heavy_gun_cells as u32);
+        *part_bom.entry(heavy_weapon_sku.id).or_insert(0) += heavy_gun_cells as u32;
     }
     if pd_cells > 0 {
-        part_bom.insert("comp_gen0_pd".into(), pd_cells as u32);
+        *part_bom.entry(pd_weapon_sku.id).or_insert(0) += pd_cells as u32;
     }
     if cargo_cells > 0 {
-        part_bom.insert("comp_gen0_cargo".into(), cargo_cells as u32);
+        *part_bom.entry(cargo_cabin_sku.id).or_insert(0) += cargo_cells as u32;
     }
     if habitat_cells > 0 {
-        part_bom.insert("comp_gen0_crew_hab".into(), habitat_cells as u32);
+        *part_bom.entry(hab_cabin_sku.id).or_insert(0) += habitat_cells as u32;
     }
 
     let valid = validation_errors.is_empty();
@@ -2294,6 +2585,21 @@ pub fn evaluate_macro_block_layout(
         ((wet_mass_milli as i128 * 10_000) / (max_edge_util_bp.max(1) as i128))
             .clamp(wet_mass_milli as i128 / 2, i64::MAX as i128) as i64
     };
+
+    let rad_thermal_res_bonus_bp = (radiator_delta_bp / 4) as u32;
+    let kin_res_cap = if hull_kin_res_bonus_bp == 0 {
+        4_800
+    } else {
+        5_650
+    };
+    let therm_res_cap = if rad_thermal_res_bonus_bp == 0 {
+        4_500
+    } else {
+        5_400
+    };
+    let ew_cap = if ctrl_ew_bonus_bp == 0 { 4_500 } else { 5_800 };
+    let dc_cap = if cabin_dc_bonus_bp == 0 { 4_500 } else { 5_800 };
+    let cmd_cap = if ctrl_cmd_bonus_bp == 0 { 2_400 } else { 3_300 };
 
     let synthesized_specs = FrozenShipSpecs {
         hull_class: mapped_hull_class,
@@ -2308,7 +2614,7 @@ pub fn evaluate_macro_block_layout(
         reliability_bp,
         crew_nominal: total_watch_crew,
         crew_min: (total_watch_crew + 1) / 2,
-        automation_bp: ((firecontrol_cells * 1_100).min(3_800)) as u32,
+        automation_bp: effective_auto_cut_bp,
         supply_per_day_milli,
         labor_hours,
         material_bom,
@@ -2320,7 +2626,11 @@ pub fn evaluate_macro_block_layout(
         heat_diss_milli,
         cargo_cap_milli,
         mining_yield_bp: (refinery_cells as u32 * 2_200).min(8_800),
-        colony_speed_bp: (habitat_cells as u32 * 2_400).min(9_600),
+        colony_speed_bp: if habitat_cells > 0 {
+            (habitat_cells as u32 * 2_400 + cabin_colony_bonus_bp).min(9_900)
+        } else {
+            0
+        },
         screen_bonus_bp: (pd_cells as u32 * 1_400).min(5_600),
         weapon_doctrine: role_archetype.clone(),
         part_bom,
@@ -2330,18 +2640,28 @@ pub fn evaluate_macro_block_layout(
         thermal_firepower_milli: thermal_fp,
         missile_firepower_milli: missile_fp,
         pd_intercept_milli,
-        kinetic_resist_bp: (1_200 + citadel_shell_cells as u32 * 550 + honeycomb_shell_cells as u32 * 350)
-            .min(4_800),
-        thermal_resist_bp: (800 + radiator_cells as u32 * 550).min(4_500),
+        kinetic_resist_bp: (1_200
+            + citadel_shell_cells as u32 * 550
+            + honeycomb_shell_cells as u32 * 350
+            + hull_kin_res_bonus_bp)
+            .min(kin_res_cap),
+        thermal_resist_bp: (800 + radiator_cells as u32 * 550 + rad_thermal_res_bonus_bp)
+            .min(therm_res_cap),
         evasion_bp: (angular_agility_bp / 4).clamp(120, 2_800),
-        ew_power_bp: (firecontrol_cells as u32 * 1_650).min(4_500),
-        ew_resist_bp: (1_200 + bridge_cells as u32 * 600 + firecontrol_cells as u32 * 900).min(4_500),
+        ew_power_bp: (firecontrol_cells as u32 * 1_650 + ctrl_ew_bonus_bp).min(ew_cap),
+        ew_resist_bp: (1_200
+            + bridge_cells as u32 * 600
+            + firecontrol_cells as u32 * 900
+            + ctrl_ew_bonus_bp)
+            .min(ew_cap),
         damage_control_bp: (honeycomb_shell_cells as u32 * 450
             + factory_cells as u32 * 700
             + comp_workshop_cells as u32 * 550
-            + hospital_cells as u32 * 500)
-            .min(4_500),
-        fleet_cmd_bp: (bridge_cells as u32 * 450 + firecontrol_cells as u32 * 450).min(2_400),
+            + hospital_cells as u32 * 500
+            + cabin_dc_bonus_bp)
+            .min(dc_cap),
+        fleet_cmd_bp: (bridge_cells as u32 * 450 + firecontrol_cells as u32 * 450 + ctrl_cmd_bonus_bp)
+            .min(cmd_cap),
         burst_rounds: if reactor_cells >= 2 || duty_cycle_bp >= 9_500 {
             2
         } else {
@@ -4868,5 +5188,153 @@ mod tests {
             .unwrap();
         assert_eq!(b4_after.shell, HullShellKind::OpenMegaBay);
         assert_eq!(b4_after.fitout, Some(FitOutKind::ShipboardComponentWorkshop));
+    }
+
+    #[test]
+    fn researched_subsystem_routes_bind_real_part_bom_and_diverge_us_vs_soviet_specs() {
+        use crate::v2::engine::new_world_v2;
+        use crate::v2::patent_ecosystem::{sync_corp_frontier_unlocks, TechFrontier};
+        use crate::v2::types::{GalaxySpec, V2RulesConfig};
+
+        let spec = GalaxySpec {
+            map_seed: "lego_rd_route_divergence_seed".into(),
+            system_count: 24,
+            empire_count: 2,
+            use_static_test_map: false,
+        };
+        let mut world_ion = new_world_v2(
+            "room_ion".into(),
+            &spec,
+            "星穹皇室".into(),
+            "磁镜远航造船厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let mut world_torch = world_ion.clone();
+        let cid = world_ion.player_corp_id.clone();
+
+        let layout = synthesize_preset_layout(BlockChassisTier::Capital, "line_cruiser");
+        let base_eval = evaluate_macro_block_layout(Some(&world_ion.corps[&cid]), &layout);
+        assert!(base_eval.synthesized_specs.valid);
+        assert_eq!(
+            base_eval
+                .synthesized_specs
+                .part_bom
+                .get("comp_gen0_thruster")
+                .copied()
+                .unwrap_or(0),
+            2
+        );
+
+        // Both Corps achieve the exact same Gen.4 objective propulsion FoM (`12_300 bp`),
+        // AND Gen.4 ordnance FoM (`12_300 bp`), via two different physical engineering routes:
+        // - `world_ion`: `helicon_mirror_drive` (high-Isp) + `thermal_fel_lance` (coherent beam & high-PD)
+        // - `world_torch`: `z_pinch_torch` (high-thrust) + `coilgun_spinal` (armor-piercing kinetic)
+        for (w, prop_route, prop_zh, weap_route, weap_zh) in [
+            (
+                &mut world_ion,
+                "helicon_mirror_drive",
+                "磁镜高比冲远航路线",
+                "thermal_fel_lance",
+                "自由电子束与高密近防路线",
+            ),
+            (
+                &mut world_torch,
+                "z_pinch_torch",
+                "轴向磁箍缩大推重比路线",
+                "coilgun_spinal",
+                "多级磁阻高穿甲重炮路线",
+            ),
+        ] {
+            let plan = w
+                .contracts
+                .patent_ecosystem
+                .corp_rd_plans
+                .get_mut(&cid)
+                .unwrap();
+            let fp_p = plan
+                .frontiers
+                .get_mut(&TechFrontier::MagneticTorchPropulsion)
+                .unwrap();
+            fp_p.own_gen = 4;
+            fp_p.mil_spec_gen = 4;
+            fp_p.figure_of_merit_bp = 12_300;
+            fp_p.route_id = prop_route.into();
+            fp_p.route_zh = prop_zh.into();
+
+            let fp_w = plan
+                .frontiers
+                .get_mut(&TechFrontier::HeavyNavalOrdnance)
+                .unwrap();
+            fp_w.own_gen = 4;
+            fp_w.mil_spec_gen = 4;
+            fp_w.figure_of_merit_bp = 12_300;
+            fp_w.route_id = weap_route.into();
+            fp_w.route_zh = weap_zh.into();
+
+            sync_corp_frontier_unlocks(w, &cid);
+        }
+
+        let eval_ion = evaluate_macro_block_layout(Some(&world_ion.corps[&cid]), &layout);
+        let eval_torch = evaluate_macro_block_layout(Some(&world_torch.corps[&cid]), &layout);
+
+        // 1) Both ships replace `comp_gen0_thruster` and `comp_gen0_railgun` in `part_bom` with real Gen.4 frontier SKUs!
+        assert!(
+            eval_ion
+                .synthesized_specs
+                .part_bom
+                .contains_key("comp_frontier_magnetic_torch_propulsion_gen4"),
+            "Researched Gen.4 thruster SKU must bind into LEGO ship part_bom: {:?}",
+            eval_ion.synthesized_specs.part_bom
+        );
+        assert!(
+            eval_torch
+                .synthesized_specs
+                .part_bom
+                .contains_key("comp_frontier_heavy_naval_ordnance_gen4"),
+            "Researched Gen.4 ordnance SKU must bind into LEGO ship part_bom: {:?}",
+            eval_torch.synthesized_specs.part_bom
+        );
+
+        // 2) Route divergence on identical hull layout:
+        //    - Helicon Mirror achieves higher Δv range (`delta_v_milli`);
+        //    - Z-Pinch Torch achieves higher combat acceleration (`accel_milli`);
+        //    - FEL Lance achieves higher thermal beam & PD swarm intercept (`thermal_firepower_milli`, `pd_intercept_milli`);
+        //    - Spinal Coilgun achieves higher armor penetration (`penetration_milli`).
+        assert!(
+            eval_ion.synthesized_specs.delta_v_milli > eval_torch.synthesized_specs.delta_v_milli,
+            "High-Isp mirror route Δv ({}) must exceed pinch-torch Δv ({})",
+            eval_ion.synthesized_specs.delta_v_milli,
+            eval_torch.synthesized_specs.delta_v_milli
+        );
+        assert!(
+            eval_torch.synthesized_specs.accel_milli > eval_ion.synthesized_specs.accel_milli,
+            "High-thrust pinch-torch accel ({}) must exceed mirror route accel ({})",
+            eval_torch.synthesized_specs.accel_milli,
+            eval_ion.synthesized_specs.accel_milli
+        );
+        assert!(
+            eval_ion.synthesized_specs.pd_intercept_milli
+                > eval_torch.synthesized_specs.pd_intercept_milli
+                && eval_ion.synthesized_specs.thermal_firepower_milli
+                    > eval_torch.synthesized_specs.thermal_firepower_milli,
+            "FEL/PD route must yield higher thermal beam & point-defense swarm intercept"
+        );
+        assert!(
+            eval_torch.synthesized_specs.penetration_milli
+                > eval_ion.synthesized_specs.penetration_milli,
+            "Spinal coilgun route must yield higher armor penetration"
+        );
+
+        // 3) Strict slow-paced anti-explosion bound: Gen.4 subsystem improvement never exceeds 1.35x baseline!
+        assert!(
+            eval_torch.synthesized_specs.firepower_milli
+                <= (base_eval.synthesized_specs.firepower_milli * 135) / 100
+                && eval_ion.synthesized_specs.delta_v_milli
+                    <= (base_eval.synthesized_specs.delta_v_milli * 135) / 100,
+            "Subsystem R&D modifiers must stay strictly bounded (<= 1.35x), zero runaway inflation"
+        );
     }
 }

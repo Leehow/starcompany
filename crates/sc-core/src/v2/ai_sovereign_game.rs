@@ -63,7 +63,7 @@ use crate::v2::planetary::{
 use crate::v2::policy::{self, Plan, UnrestStage};
 use crate::v2::rebellion_regime::{
     evaluate_closed_loop_status, polity_regime, ParliamentBill, ParliamentBillStatus,
-    PeacePetitionStatus, RegimeKind, UndergroundPactStage, PACT_JOIN_GRIEVANCE_THRESHOLD_BP,
+    PeacePetitionStatus, RegimeKind, UndergroundPactStage,
 };
 use crate::v2::regional_combat::TargetRegionDoctrine;
 use crate::v2::regional_shipyards::{
@@ -607,6 +607,15 @@ pub fn evaluate_geopolitical_system_with_routes(
             }
         }
         if sp > 0 {
+            swarm_has_active_presence = true;
+        }
+    }
+    if world.governance.void_swarm.enabled
+        && world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+    {
+        for hsid in &world.governance.void_swarm.hive_system_ids {
+            swarm_systems.insert(hsid.clone());
+            swarm_total_power = swarm_total_power.saturating_add(85_000);
             swarm_has_active_presence = true;
         }
     }
@@ -1167,6 +1176,22 @@ pub fn choose_optimal_frontier_settlement(
     routes: &SovereignRouteTable,
     spendable: Milli,
 ) -> Option<FrontierSettlementChoice> {
+    choose_optimal_frontier_settlement_with_bias(
+        world,
+        polity,
+        routes,
+        spendable,
+        crate::v2::ai::V2AiWeights::default().gov_vs_fief_bias_bp,
+    )
+}
+
+pub fn choose_optimal_frontier_settlement_with_bias(
+    world: &WorldV2,
+    polity: &PolityState,
+    routes: &SovereignRouteTable,
+    spendable: Milli,
+    gov_vs_fief_bias_bp: i64,
+) -> Option<FrontierSettlementChoice> {
     let regime = polity_regime(world, &polity.id);
     let domain_stats = compute_polity_domain_stats(world, &polity.id);
     let owned_houses_count = world
@@ -1236,6 +1261,8 @@ pub fn choose_optimal_frontier_settlement(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let gov_bias_bp = gov_vs_fief_bias_bp.max(0);
+
     for (_prio, hops, pid, sys_id, is_owned) in target_planets {
         let claim_cost = if is_owned {
             Milli::ZERO
@@ -1250,6 +1277,33 @@ pub fn choose_optimal_frontier_settlement(
         // evaluated over a 72-month (6-year operational) Stationary-Bandit discounting horizon.
         let base_monthly_gross = Milli::from_int(95);
         let op_months: i64 = 72;
+
+        let due_bp: u16 = DEFAULT_NEW_FIEF_DUE_BP; // 3_000 bp (30% tribute + zero grievance)
+        let charter_fee = compute_feudal_charter_fee(claim_cost, due_bp);
+        let required_startup = charter_fee + reclamation_cost + freight_cost;
+        let funded_legacy_family: Option<String> = if regime == RegimeKind::FeudalEmpire
+            && owned_houses_count < 6
+            && polity.id == world.player_polity_id
+        {
+            world
+                .ledger
+                .exchange
+                .families
+                .keys()
+                .filter(|fid| !crate::v2::voyagers::has_committed_voyage_charter(world, fid))
+                .filter_map(|fid| {
+                    let bal = world.ledger.balance(&AccountId::NobleHouse(fid.clone()));
+                    if bal >= required_startup {
+                        Some((bal, fid.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+                .map(|(_, fid)| fid)
+        } else {
+            None
+        };
 
         let mut best_mode: Option<FrontierSettlementChoice> = None;
 
@@ -1297,7 +1351,35 @@ pub fn choose_optimal_frontier_settlement(
                     .mul_bp_floor(ability_eff_bp);
                 let remitted = grown_gross.mul_bp_floor(10_000 - i64::from(retention_bp))
                     - cand.expected_salary;
-                let net_horizon = Milli(remitted.raw().saturating_mul(op_months)) - crown_outlay;
+                // Sovereign centralization & revocable Crown asset ownership bonus on inner/mid-ring
+                // worlds (`hops <= 3`) once direct domain is filled, >= 1 noble house exists, and
+                // Crown cash comfortably covers startup + salary reserve + 450 Cr buffer.
+                let centralization_bonus = if hops <= 3
+                    && domain_stats.direct_used >= domain_stats.direct_limit
+                    && owned_houses_count >= 1
+                    && funded_legacy_family.is_none()
+                    && gov_bias_bp > 0
+                    && spendable >= crown_outlay + salary_reserve + Milli::from_int(450)
+                {
+                    let revocable_asset_val = crown_outlay.mul_bp_floor(5_500);
+                    let local_admin_reinvest_val = Milli(
+                        grown_gross
+                            .mul_bp_floor((i64::from(retention_bp) * gov_bias_bp) / 3_600)
+                            .raw()
+                            .saturating_mul(op_months),
+                    );
+                    let tax_growth_bias = Milli(
+                        base_monthly_gross
+                            .mul_bp_floor(gov_bias_bp)
+                            .raw()
+                            .saturating_mul(op_months),
+                    );
+                    revocable_asset_val + local_admin_reinvest_val + tax_growth_bias
+                } else {
+                    Milli::ZERO
+                };
+                let net_horizon = Milli(remitted.raw().saturating_mul(op_months)) - crown_outlay
+                    + centralization_bonus;
                 let replace = best_mode
                     .as_ref()
                     .is_none_or(|b| net_horizon > b.expected_net_sovereign_36m);
@@ -1318,31 +1400,6 @@ pub fn choose_optimal_frontier_settlement(
 
         // Option 3: `"feudal_fief"` (strictly under `FeudalEmpire`; prohibited under `ParliamentaryRepublic`!)
         if regime == RegimeKind::FeudalEmpire && owned_houses_count < 6 {
-            let due_bp: u16 = DEFAULT_NEW_FIEF_DUE_BP; // 3_000 bp (30% tribute + zero grievance)
-            let charter_fee = compute_feudal_charter_fee(claim_cost, due_bp);
-            let required_startup = charter_fee + reclamation_cost + freight_cost;
-
-            let funded_legacy_family: Option<String> = if polity.id == world.player_polity_id {
-                world
-                    .ledger
-                    .exchange
-                    .families
-                    .keys()
-                    .filter(|fid| !crate::v2::voyagers::has_committed_voyage_charter(world, fid))
-                    .filter_map(|fid| {
-                        let bal = world.ledger.balance(&AccountId::NobleHouse(fid.clone()));
-                        if bal >= required_startup {
-                            Some((bal, fid.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-                    .map(|(_, fid)| fid)
-            } else {
-                None
-            };
-
             let can_seed_new_house = world.clock.month_index() >= 6
                 && domain_stats.direct_used >= domain_stats.direct_limit
                 && (owned_houses_count < 3 || spendable < crown_outlay + Milli::from_int(150))
@@ -1363,8 +1420,8 @@ pub fn choose_optimal_frontier_settlement(
             if funded_legacy_family.is_some() || can_seed_new_house {
                 // Noble pays `0 Cr` from Crown treasury AND remits `+charter_fee` upfront into Crown treasury,
                 // plus 92% local tax efficiency * `due_bp` tribute + private retinue defense value
-                // minus hereditary autonomy agency drag; Liquidity bonus when Crown treasury is tight
-                // or relocating an unlanded capital family!
+                // minus hereditary autonomy agency drag; Liquidity bonus ONLY when Crown treasury is tight
+                // (`spendable < crown_outlay + 600 Cr`) or relocating an unlanded capital family!
                 let fief_monthly_tribute = base_monthly_gross
                     .mul_bp_floor(11_500)
                     .mul_bp_floor(9_200)
@@ -1377,7 +1434,7 @@ pub fn choose_optimal_frontier_settlement(
                 {
                     Milli::from_int(1_550)
                 } else if funded_legacy_family.is_some()
-                    || spendable < crown_outlay + Milli::from_int(900)
+                    || spendable < crown_outlay + Milli::from_int(600)
                 {
                     Milli::from_int(650)
                 } else {
@@ -1988,51 +2045,41 @@ pub fn plan_crisis_expeditionary_fleet_routing(
         .map(|b| b.system_id.as_str())
         .collect();
 
-    // Rank Swarm interception targets:
-    // Tier 0: Own systems occupied/entered by Swarm or adjacent chokepoints
-    // Tier 1: Allied/human populated worlds & chokepoints within <= 2 hops of Swarm broods
-    // Tier 2: Infested Swarm hive systems & active Swarm brood fleet locations
+    // Rank Swarm interception & hive-purge targets directly (avoiding non-swarm neighbor ping-pong!):
+    // Tier 0: Own systems occupied/entered by Swarm, or populated allied/human worlds occupied by Swarm
+    // Tier 1: Active Void Swarm hive nodes (`hive_system_ids`) and Swarm-occupied allied systems
+    // Tier 2: Other active Swarm brood fleet systems
     let mut swarm_targets: Vec<(u8, String)> = Vec::new();
     for sid in &eval.swarm_systems {
         let Some(sys) = world.galaxy.systems.get(sid) else {
             continue;
         };
         let is_own = sys.owner_polity.as_deref() == Some(polity.id.as_str());
-        let is_choke = sys.is_chokepoint;
         let is_allied_human = sys
             .owner_polity
             .as_deref()
             .is_some_and(|op| op != polity.id && !is_crisis_polity(world, op));
-        let tier = if is_own {
+        let is_populated_human = is_allied_human
+            && (world
+                .polities
+                .get(sys.owner_polity.as_deref().unwrap_or(""))
+                .is_some_and(|ep| ep.capital_system_id == sys.id)
+                || sys.planet_ids.iter().any(|pid| {
+                    world
+                        .galaxy
+                        .planets
+                        .get(pid)
+                        .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
+                }));
+        let is_active_hive = world.governance.void_swarm.hive_system_ids.contains(sid);
+        let tier = if is_own || is_populated_human {
             0
-        } else if is_choke || is_allied_human {
+        } else if is_active_hive || is_allied_human || sys.is_chokepoint {
             1
         } else {
             2
         };
         swarm_targets.push((tier, sid.clone()));
-
-        // Threatened adjacent chokepoints / allied border worlds bordering the Swarm brood:
-        for nbr in &sys.neighbors {
-            if eval.swarm_systems.contains(nbr) {
-                continue;
-            }
-            if let Some(ns) = world.galaxy.systems.get(nbr) {
-                if ns.owner_polity.as_deref() == Some(polity.id.as_str()) {
-                    swarm_targets.push((0, ns.id.clone()));
-                } else if ns.is_chokepoint
-                    || ns.planet_ids.iter().any(|pid| {
-                        world
-                            .galaxy
-                            .planets
-                            .get(pid)
-                            .is_some_and(|pl| pl.stage == ColonizationStage::Operational)
-                    })
-                {
-                    swarm_targets.push((1, ns.id.clone()));
-                }
-            }
-        }
     }
     swarm_targets.sort();
     swarm_targets.dedup_by(|a, b| a.1 == b.1);
@@ -2068,7 +2115,10 @@ pub fn plan_crisis_expeditionary_fleet_routing(
     let mut kept_cap_guard = !swarm_near_cap || royal_fleets.len() <= 1;
 
     for fleet in royal_fleets {
-        if in_battle_sys.contains(fleet.system_id.as_str()) || !fleet.route.is_empty() {
+        if in_battle_sys.contains(fleet.system_id.as_str())
+            || !fleet.route.is_empty()
+            || eval.swarm_systems.contains(&fleet.system_id)
+        {
             continue;
         }
         if !kept_cap_guard && fleet.system_id == polity.capital_system_id {
@@ -2384,9 +2434,11 @@ pub fn compute_bottleneck_divide_and_rule(
                         .copied()
                         .unwrap_or(0);
                     // In `rebellion_regime::on_lord_command_applied`, `relief = ((gift_cr / 100) * 250).clamp(350, 1_600)`.
-                    // Compute exact gift to drop grievance safely below `PACT_JOIN_GRIEVANCE_THRESHOLD_BP` (`5,200 bp`)!
-                    let needed_drop =
-                        (i32::from(g) - i32::from(PACT_JOIN_GRIEVANCE_THRESHOLD_BP) + 350).max(350);
+                    // Compute exact gift to drop grievance safely below `world.rules_cfg.pact_join_grievance_bp`!
+                    let needed_drop = (i32::from(g)
+                        - i32::from(world.rules_cfg.pact_join_grievance_bp)
+                        + 350)
+                        .max(350);
                     let needed_hundreds = ((needed_drop + 249) / 250).clamp(2, 7) as i64;
                     let ideal_gift = Milli::from_int(needed_hundreds * 100);
                     let gift = if spendable >= ideal_gift {
@@ -2829,7 +2881,7 @@ pub fn plan_stackelberg_internal_governance(
                 .copied()
                 .unwrap_or(0);
             // Shutdown adds +1,800 bp grievance: only shut down if it stays safely controllable or Crown dominates!
-            if cur_griev + 1_800 < PACT_JOIN_GRIEVANCE_THRESHOLD_BP + 800 {
+            if cur_griev + 1_800 < world.rules_cfg.pact_join_grievance_bp.saturating_add(800) {
                 cmds.push((
                     seat.clone(),
                     SeatCommand::SetGovernorShipyardShutdown {
@@ -3406,7 +3458,7 @@ pub fn plan_stationary_bandit_extraction_commands(
     let want_poll_bp = poll_tax_rate_bp(&world.rules_cfg, plan.poll_tax_tier);
     let grievance_blocks_hike = regime == RegimeKind::FeudalEmpire
         && !existential_emergency
-        && max_prov_grievance >= PACT_JOIN_GRIEVANCE_THRESHOLD_BP.saturating_sub(500)
+        && max_prov_grievance >= world.rules_cfg.pact_join_grievance_bp.saturating_sub(500)
         && want_poll_bp > cur_poll_bp;
 
     let mut proposed_tax_bill = false;
