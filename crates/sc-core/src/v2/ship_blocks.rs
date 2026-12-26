@@ -4533,6 +4533,11 @@ pub fn design_multi_deck_blueprint(
     if clean_name.is_empty() {
         return Err(CoreError::InvalidAction("多甲板舰船蓝图名称不能为空".into()));
     }
+    if deck_layout.alien.is_some() {
+        return Err(CoreError::InvalidAction(
+            "人类造船巨企禁止提交或伪造非人异族/生物舰体拓扑结构".into(),
+        ));
+    }
     let deck_eval = crate::v2::ship::evaluate_deck_layout(&deck_layout);
     if !deck_eval.valid {
         return Err(CoreError::InvalidAction(format!(

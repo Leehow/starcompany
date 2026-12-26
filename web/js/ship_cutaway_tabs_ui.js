@@ -165,6 +165,7 @@ const CELL_VISUAL_STYLE = {
 
 const MISSION_PLAN_OPTIONS = [
   { key: 'capture_hull', label: '🏴 夺舰强占', payload: { plan: 'capture_hull' } },
+  { key: 'sabotage_sample', label: '🧬 活体采样/圣柜', payload: { plan: 'sabotage_special', target: 'visceral_sample' } },
   { key: 'sabotage_engine', label: '🔥 破袭·断动力', payload: { plan: 'sabotage_special', target: 'engine_room' } },
   { key: 'sabotage_energy', label: '⚡ 破袭·断电网', payload: { plan: 'sabotage_special', target: 'energy_pool' } },
   { key: 'sabotage_magazine', label: '💣 破袭·炸弹药', payload: { plan: 'sabotage_special', target: 'ordnance_magazine' } },
@@ -248,7 +249,7 @@ function renderTab1SpaceCityAndPrisoners(entry, role) {
       <div class="v2-bay-card" data-morph-key="cut-t1-enemy-${role}-${escapeHtml(entry.id)}" style="background:rgba(15,23,42,0.58)">
         <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
           <strong style="color:#fca5a5;font-size:13px">⚔ 敌方目标舰在舰兵力与平民侦测 (${escapeHtml(entry.name)})</strong>
-          <span class="v2-pill v2-pill-danger">交战敌舰 · 夺占舰桥与核心后可整舰接管</span>
+          <span class="v2-pill v2-pill-danger">${bc.can_capture_hull === false ? '非人异星/活体目标 · 不可夺舰（仅限特种采样/破袭/毁舰）' : '交战敌舰 · 夺占舰桥与核心后可整舰接管'}</span>
         </div>
         <div class="v2-row v2-mono" style="gap:14px;font-size:12px;flex-wrap:wrap">
           <span>登舰我军陆战队：<b style="color:#f87171">${fmtPersons(bc.active_attacker_marines)}</b></span>
@@ -704,11 +705,20 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
             <span class="v2-pill v2-pill-danger">大舰难毁 · 破舱夺舰 / 破袭要害 / 战前渗透</span>
           </div>
           <div class="v2-col" style="gap:6px">
-            ${boardingTargets.map((t) => `
+            ${boardingTargets.map((t) => {
+              const isAlienTgt = t.architecture_style && t.architecture_style !== 'imperial_modular';
+              const launchLabel = t.default_mission_plan === 'sabotage_sample'
+                ? '🧬 活体采样跳帮'
+                : t.default_mission_plan === 'destroy_ship'
+                  ? '💥 破袭装药跳帮'
+                  : '⚔ 破舱跳帮';
+              return `
               <div class="v2-between" data-morph-key="board-tgt-${escapeHtml(t.attacker_fleet_id)}-${escapeHtml(t.target_ship_id)}" style="padding:6px 9px;border-radius:6px;background:rgba(0,0,0,0.32);flex-wrap:wrap;gap:8px">
                 <div style="font-size:11.5px">
                   <strong style="color:#fef2f2">${escapeHtml(t.system_name)} · 敌舰「${escapeHtml(t.target_ship_name)}」</strong>
                   <span class="v2-muted"> (${escapeHtml(t.target_polity_name)} · 残余HP ${num(t.target_hp_pct)}%)</span>
+                  ${isAlienTgt ? `<span class="v2-pill v2-pill-amber" style="font-size:9.5px;margin-left:4px">${escapeHtml(t.style_label_zh || t.architecture_style)}</span>` : ''}
+                  ${t.can_capture_hull === false ? '<span class="v2-pill v2-pill-danger" style="font-size:9.5px;margin-left:4px">⛔不可夺舰</span>' : ''}
                   <div class="v2-mono v2-muted" style="font-size:10.5px">
                     ${escapeHtml(t.breach_reason_zh)} · 我方「${escapeHtml(t.attacker_fleet_name)}」可投送陆战队 ${fmtPersons(t.attacker_marines_available)} (突击机库 ×${num(t.shuttle_hangar_count)})
                   </div>
@@ -728,11 +738,12 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
                     data-launch-boarding-fleet="${escapeHtml(t.attacker_fleet_id)}"
                     data-launch-boarding-target="${escapeHtml(t.target_ship_id)}"
                   >
-                    ⚔ 破舱跳帮
+                    ${launchLabel}
                   </button>
                 </div>
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
         </div>
       ` : ''}
@@ -744,11 +755,17 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
               ⚔ 【跳帮第 ${num(bc.days_elapsed)}/${num(bc.max_duration_days, 35)} 日 · ${escapeHtml(bc.phase || 'established')}】${escapeHtml(bc.attacker_polity_name)} ➔ ${escapeHtml(bc.defender_polity_name)}「${escapeHtml(bc.target_ship_name)}」
             </strong>
             <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+              ${bc.architecture_style && bc.architecture_style !== 'imperial_modular' ? `<span class="v2-pill v2-pill-amber">${escapeHtml(bc.style_label_zh || bc.architecture_style)}</span>` : ''}
+              ${bc.can_capture_hull === false ? '<span class="v2-pill v2-pill-danger">⛔不可夺舰</span>' : ''}
               <span class="v2-pill v2-pill-gold">🎯 ${escapeHtml(bc.mission_plan_label_zh || '夺舰强占')}</span>
               <span class="v2-pill v2-pill-cyan v2-mono">👁 情报 ${num(bc.intel_coverage_pct, 100)}%</span>
               <span class="v2-pill v2-pill-danger v2-mono">已夺 ${num(bc.seized_cell_count)}/${num(bc.total_cells)} 舱</span>
-              <span class="v2-pill ${bc.bridge_captured ? 'v2-pill-danger' : 'v2-pill-good'}">舰桥:${bc.bridge_captured ? '失守' : '固守'}</span>
-              <span class="v2-pill ${bc.reactor_captured ? 'v2-pill-danger' : 'v2-pill-good'}">核心:${bc.reactor_captured ? '失守' : '固守'}</span>
+              <span class="v2-pill ${bc.bridge_captured ? 'v2-pill-danger' : 'v2-pill-good'}">主核:${bc.bridge_captured ? '失守' : '固守'}</span>
+              <span class="v2-pill ${bc.reactor_captured ? 'v2-pill-danger' : 'v2-pill-good'}">供能:${bc.reactor_captured ? '失守' : '固守'}</span>
+              ${bc.architecture_style === 'void_organism' ? `<span class="v2-pill v2-pill-warn v2-mono">🦠 免疫警报 ${num(bc.immune_escalation_pct)}%</span>` : ''}
+              ${bc.rift_phase_index != null ? `<span class="v2-pill" style="border-color:#c084fc;color:#f3e8ff">🌀 裂隙相位 P${num(bc.rift_phase_index)} (${num(bc.rift_phase_days_left)}日后换相)</span>` : ''}
+              ${bc.sample_carrier_cell != null ? `<span class="v2-pill v2-pill-gold">🧬 样本携行中 (#${num(bc.sample_carrier_cell)}舱)</span>` : bc.sample_extracted ? '<span class="v2-pill v2-pill-good">🧬 样本已提取</span>' : ''}
+              ${bc.pending_demo_detonation_day != null ? `<span class="v2-pill v2-wax-seal">💣 神经/毁舰炸药已起爆计时 (第${num(bc.pending_demo_detonation_day)}日)</span>` : ''}
               ${bc.scuttle_fuse_days != null ? `<span class="v2-pill v2-wax-seal">☠ 自毁倒计时 ${num(bc.scuttle_fuse_days)} 日</span>` : ''}
             </div>
           </div>
@@ -766,7 +783,7 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
               <div class="v2-stage-glass" style="padding:8px 10px;border:1px solid rgba(248,113,113,0.4)">
                 <div style="font-size:11.5px;color:#fecaca;font-weight:700;margin-bottom:5px">🎯 跳帮进攻计划（随时切目标）</div>
                 <div class="v2-row" style="gap:4px;flex-wrap:wrap">
-                  ${MISSION_PLAN_OPTIONS.map((mp) => `
+                  ${MISSION_PLAN_OPTIONS.filter((mp) => !Array.isArray(bc.allowed_plans) || bc.allowed_plans.length === 0 || bc.allowed_plans.includes(mp.key)).map((mp) => `
                     <button type="button"
                       class="v2-btn v2-btn-sm ${bc.mission_plan === mp.key ? 'v2-btn-danger' : 'v2-btn-ghost'}"
                       style="padding:3px 7px;font-size:10.5px"
@@ -957,6 +974,9 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
               <span>守军掩体战力倍率：<b class="v2-good">${fmtMultFromBp(activeCell.defender_combat_mult_bp)}</b></span>
               ${activeCell.is_hospital ? '<span class="v2-pill v2-pill-good">战地医院 -40% 死亡率</span>' : ''}
               ${activeCell.is_depressurized ? '<span class="v2-pill v2-pill-danger">整舱破口失压</span>' : ''}
+              ${activeCell.hazard_label_zh ? `<span class="v2-pill v2-pill-warn">☣ 环境伤害：${escapeHtml(activeCell.hazard_label_zh)} (${(num(activeCell.hazard_loss_bp) / 100).toFixed(1)}%/日)</span>` : ''}
+              ${activeCell.breach_openness_pct != null ? `<span class="v2-pill ${num(activeCell.breach_openness_pct) > 0 ? 'v2-pill-good' : 'v2-pill-danger'}">⚡ 体壁破口开度 ${num(activeCell.breach_openness_pct)}%</span>` : ''}
+              ${activeCell.has_sample_carrier ? '<span class="v2-pill v2-pill-gold">🧬 活体/圣柜样本携行中</span>' : ''}
             </div>
           </div>
         </div>

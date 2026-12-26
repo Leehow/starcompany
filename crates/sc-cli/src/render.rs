@@ -1412,16 +1412,30 @@ fn render_fleets(out: &mut String, view: &Value) {
                 targets.len()
             ));
             for t in targets {
+                let allowed_str = t
+                    .get("allowed_plans")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "    fleet={} ({}) -> target={} ({}, hp={}%, sys={}) marines={} shuttles={} reason={}\n",
+                    "    fleet={} ({}) -> target={} ({}, style={}, capture={}, default_plan={}, hp={}%, sys={}) marines={} shuttles={} allowed=[{}] reason={}\n",
                     s(t, "/attacker_fleet_id"),
                     s(t, "/attacker_fleet_name"),
                     s(t, "/target_ship_id"),
                     s(t, "/target_ship_name"),
+                    s(t, "/architecture_style"),
+                    b(t, "/can_capture_hull"),
+                    s(t, "/default_mission_plan"),
                     i(t, "/target_hp_pct"),
                     s(t, "/system_name"),
                     i(t, "/attacker_marines_available"),
                     i(t, "/shuttle_hangar_count"),
+                    allowed_str,
                     s(t, "/breach_reason_zh"),
                 ));
             }
@@ -1434,14 +1448,28 @@ fn render_fleets(out: &mut String, view: &Value) {
                 boardings.len()
             ));
             for bc in boardings {
+                let style_str = s(bc, "/architecture_style");
+                let allowed_str = bc
+                    .get("allowed_plans")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "    {} target={} ({}) sys={} phase={} plan={} intel={}% day+{}/{} 3d={} att_mar={} def=[mar:{},crew:{},civ:{}] cells={}/{} (contested={}) bridge_cap={} reactor_cap={} waves=[att:{},def:{},pending:{}] losses=[att:{},def_mil:{},civ:{}]\n",
+                    "    {} target={} ({}, style={}, capture={}) sys={} phase={} plan={} allowed=[{}] intel={}% day+{}/{} 3d={} att_mar={} def=[mar:{},crew:{},civ:{}] cells={}/{} (contested={}) bridge_cap={} reactor_cap={} waves=[att:{},def:{},pending:{}] losses=[att:{},def_mil:{},civ:{}]\n",
                     s(bc, "/campaign_id"),
                     s(bc, "/target_ship_id"),
                     s(bc, "/target_ship_name"),
+                    style_str,
+                    b(bc, "/can_capture_hull"),
                     s(bc, "/system_name"),
                     s(bc, "/phase"),
                     s(bc, "/mission_plan"),
+                    allowed_str,
                     i(bc, "/intel_coverage_pct"),
                     i(bc, "/days_elapsed"),
                     i(bc, "/max_duration_days"),
@@ -1462,6 +1490,30 @@ fn render_fleets(out: &mut String, view: &Value) {
                     i(bc, "/defender_military_casualties_total"),
                     i(bc, "/defender_civilian_casualties_total"),
                 ));
+                if style_str != "imperial_modular" && !style_str.is_empty() {
+                    let blocked_cnt = bc
+                        .get("visible_blocked_edges")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let rift_cnt = bc
+                        .get("visible_rift_fold_edges")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    out.push_str(&format!(
+                        "      [ALIEN-ARCH] style={} immune={}% sample_cell={:?} sample_extracted={} demo_day={:?} rift_phase={:?}(days_left={:?}) blocked_edges={} rift_fold_edges={}\n",
+                        s(bc, "/style_label_zh"),
+                        i(bc, "/immune_escalation_pct"),
+                        bc.get("sample_carrier_cell").and_then(Value::as_u64),
+                        b(bc, "/sample_extracted"),
+                        bc.get("pending_demo_detonation_day").and_then(Value::as_u64),
+                        bc.get("rift_phase_index").and_then(Value::as_u64),
+                        bc.get("rift_phase_days_left").and_then(Value::as_u64),
+                        blocked_cnt,
+                        rift_cnt,
+                    ));
+                }
                 if let Some(rfs) = bc
                     .get("available_reinforcement_fleets")
                     .and_then(Value::as_array)

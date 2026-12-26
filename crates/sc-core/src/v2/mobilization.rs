@@ -251,10 +251,7 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
     // — including a big-belly warship refitted with `BulkCargoRacks` — adds real freight capacity!
     let mut extra_cap: i64 = 0;
     for s in w.assets.ships.values() {
-        if s.fleet_id.is_some()
-            || s.hp_milli <= 0
-            || !super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
-        {
+        if s.fleet_id.is_some() || s.hp_milli <= 0 || s.specs.cargo_cap_milli <= 0 {
             continue;
         }
         let owned = match &s.owner {
@@ -272,8 +269,9 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
                 .systems
                 .get(sys)
                 .is_some_and(|x| x.blockaded_days == 0 && x.occupied_by.is_none())
+                && super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
             {
-                extra_cap += s.specs.cargo_cap_milli.max(0);
+                extra_cap += s.specs.cargo_cap_milli;
             }
         }
     }

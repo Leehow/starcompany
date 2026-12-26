@@ -120,6 +120,7 @@ pub fn init_ship_deck_runtime_state(
         mobility: MobilityState::default(),
         system_groups: Vec::new(),
         recent_hit_events: Vec::new(),
+        alien_runtime: None,
     };
     recompute_end_of_round_systems(&mut state);
     state

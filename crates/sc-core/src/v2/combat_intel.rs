@@ -79,6 +79,9 @@ pub struct EnemyCombatIntel {
     pub last_milestone_bp: u32,
     #[serde(default)]
     pub last_updated_day: u64,
+    /// Cumulative Void Bio-Swarm `VisceralSample` bio-excision bonus granted to this polity (`<= 2_400 bp`, closes Codex M2!).
+    #[serde(default)]
+    pub bio_excision_bonus_bp: u32,
 }
 
 /// Pure-integer volley multipliers applied during space battle resolution (`10_000 = 1.00x`).
@@ -150,6 +153,93 @@ pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u3
         }
     }
     best.clamp(0, 10_000)
+}
+
+/// Commit an extracted Void Bio-Swarm `VisceralSample` into the polity's & galaxy's 3-Act Weakness Autopsy ledger.
+/// Strict 3-way cap (`06_final_design.md §3.2`, closes Codex M2!):
+/// - Raw: `Cruiser = 550 bp`, `Battleship = 1_050 bp`
+/// - Per-polity crisis cap: `2_400 bp`
+/// - Galactic crisis cumulative cap: `3_600 bp`
+/// - Act ceiling: Act 1 (`< 4_000`) -> `4_500`, Act 2 (`< 8_000`) -> `8_200`, Act 3 (`>= 8_000`) -> `0`
+/// Returns `(applied_gain_bp, new_effective_intel_bp)`.
+pub fn record_bio_excision_sample(
+    world: &mut WorldV2,
+    polity_id: &str,
+    hull_class: crate::v2::types::HullClass,
+) -> (u32, u32) {
+    let raw: u32 = match hull_class {
+        crate::v2::types::HullClass::Battleship => 1_050,
+        _ => 550,
+    };
+    const POLITY_BIO_CAP_BP: u32 = 2_400;
+    const GALAXY_BIO_CAP_BP: u32 = 3_600;
+
+    let eff_before = effective_swarm_weakness_intel_bp(world, polity_id);
+    let rem_act: u32 = if eff_before < 4_000 {
+        4_500u32.saturating_sub(eff_before)
+    } else if eff_before < 8_000 {
+        8_200u32.saturating_sub(eff_before)
+    } else {
+        0
+    };
+    let rem_galaxy = GALAXY_BIO_CAP_BP
+        .saturating_sub(world.governance.void_swarm.galaxy_bio_excision_bonus_bp);
+    let polity_used = world
+        .governance
+        .combat_intel
+        .get(&(polity_id.to_string(), VOID_SWARM_POLITY_ID.to_string()))
+        .map(|r| r.bio_excision_bonus_bp)
+        .unwrap_or(0);
+    let rem_polity = POLITY_BIO_CAP_BP.saturating_sub(polity_used);
+
+    let gain = raw.min(rem_polity).min(rem_galaxy).min(rem_act);
+    let now_day = world.clock.day;
+
+    world.governance.void_swarm.bio_excision_samples_extracted = world
+        .governance
+        .void_swarm
+        .bio_excision_samples_extracted
+        .saturating_add(1);
+    world.governance.void_swarm.wreckage_samples_collected = world
+        .governance
+        .void_swarm
+        .wreckage_samples_collected
+        .saturating_add(1);
+
+    if gain > 0 {
+        world.governance.void_swarm.galaxy_bio_excision_bonus_bp = world
+            .governance
+            .void_swarm
+            .galaxy_bio_excision_bonus_bp
+            .saturating_add(gain);
+        let rec = world
+            .governance
+            .combat_intel
+            .entry((polity_id.to_string(), VOID_SWARM_POLITY_ID.to_string()))
+            .or_insert_with(|| EnemyCombatIntel {
+                observer_polity: polity_id.to_string(),
+                enemy_polity: VOID_SWARM_POLITY_ID.to_string(),
+                recommended_counter: CounterStrategyTag::AntiBioSwarmThermalPd,
+                ..Default::default()
+            });
+        rec.bio_excision_bonus_bp = rec.bio_excision_bonus_bp.saturating_add(gain);
+        rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(gain).min(10_000);
+        rec.wreckage_samples = rec.wreckage_samples.saturating_add(1);
+        rec.recommended_counter = CounterStrategyTag::AntiBioSwarmThermalPd;
+        rec.last_updated_day = now_day;
+
+        // Propagate global floor cleanly so coalition telemetry reflects real autopsy progress
+        let global_step = (gain * 7) / 10;
+        world.governance.void_swarm.weakness_intel_bp = world
+            .governance
+            .void_swarm
+            .weakness_intel_bp
+            .saturating_add(global_step)
+            .min(10_000);
+    }
+
+    let eff_after = effective_swarm_weakness_intel_bp(world, polity_id);
+    (gain, eff_after)
 }
 
 /// Pure-integer spear-vs-shield & 3-Act Void Bio-Swarm volley modifier lookup (read-only, Rayon-safe!).

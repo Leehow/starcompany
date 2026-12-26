@@ -2960,6 +2960,60 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 )
             })
             .collect();
+        if fleet_entries.is_empty() {
+            continue;
+        }
+        // Single-source reverse BFS from `cap_sys` per polity (100% mathematically identical to calling
+        // `find_system_route(world, &sys_id, &cap_sys, Some(pid)).is_some()` per fleet, O(1) per fleet!).
+        let need_supply_bfs = fleet_entries.iter().any(|(_, s, _, _, _)| s != &cap_sys);
+        let supply_good_core: BTreeSet<String> = if need_supply_bfs {
+            let hostile_blocked = hostile_fleet_systems_for(world, pid);
+            let mut core = BTreeSet::new();
+            if world.galaxy.systems.contains_key(&cap_sys)
+                && is_friendly_system(world, &cap_sys, pid)
+                && !hostile_blocked.contains(&cap_sys)
+            {
+                let mut q = VecDeque::new();
+                core.insert(cap_sys.clone());
+                q.push_back(cap_sys.clone());
+                while let Some(curr) = q.pop_front() {
+                    if let Some(sys) = world.galaxy.systems.get(&curr) {
+                        for nxt in &sys.neighbors {
+                            if !core.contains(nxt)
+                                && is_friendly_system(world, nxt, pid)
+                                && !hostile_blocked.contains(nxt)
+                            {
+                                core.insert(nxt.clone());
+                                q.push_back(nxt.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            core
+        } else {
+            BTreeSet::new()
+        };
+        let fighting_void_swarm = matches!(
+            world
+                .polities
+                .get(pid)
+                .and_then(|p| p.diplomacy.get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)),
+            Some(DiplomaticState::War { .. })
+        );
+        let has_victory_monument = crate::v2::planetary::has_completed_wonder(
+            world,
+            pid,
+            crate::v2::types::EmpireWonderKind::VictoryMonument,
+        );
+        let pol_cap_planet_id = world
+            .polities
+            .get(pid)
+            .map(|p| p.capital_planet_id.clone())
+            .unwrap_or_default();
+        // Per-polity daily exhaustion cache: once `(planet_id, res)` yields 0 fill with ample budget (>= 50 Cr),
+        // domestic inventory for `res` is genuinely 0 today -> skip repeated 100-planet fallback scans (100% bit-exact!).
+        let mut dom_res_empty_today: BTreeSet<(String, &'static str)> = BTreeSet::new();
 
         for (_fid, sys_id, owner_house, ship_ids, is_in_transit) in fleet_entries {
             let supply_owner = match owner_house {
@@ -2971,14 +3025,11 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 None => AccountId::Polity(pid.clone()),
             };
             let has_supply_line = sys_id == cap_sys
-                || find_system_route(world, &sys_id, &cap_sys, Some(pid)).is_some();
-            let fighting_void_swarm = matches!(
-                world
-                    .polities
-                    .get(pid)
-                    .and_then(|p| p.diplomacy.get(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)),
-                Some(DiplomaticState::War { .. })
-            );
+                || world
+                    .galaxy
+                    .systems
+                    .get(&sys_id)
+                    .is_some_and(|s| s.neighbors.iter().any(|nb| supply_good_core.contains(nb)));
             let in_allied_coalition_port = fighting_void_swarm
                 && world.galaxy.systems.get(&sys_id).is_some_and(|s| {
                     s.occupied_by.is_none()
@@ -3036,24 +3087,13 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             // Helper: procure fleet fuel/food/alloys in pure Credits directly from real domestic firms'
             // finished inventory (`execute_domestic_fill`, with fallback to any existing depot or Market buffer).
             // VictoryMonument reduces royal fleet resupply expenditure by -15%!
-            let has_victory_monument = crate::v2::planetary::has_completed_wonder(
-                world,
-                pid,
-                crate::v2::types::EmpireWonderKind::VictoryMonument,
-            );
             // --- [gov-charter-dev] ---
             let resupply_planet_id = owner_house
                 .as_ref()
                 .and_then(|hid| world.governance.houses.get(hid))
                 .map(|h| h.planet_id.clone())
                 .filter(|pl_id| world.galaxy.planets.contains_key(pl_id))
-                .unwrap_or_else(|| {
-                    world
-                        .polities
-                        .get(pid)
-                        .map(|p| p.capital_planet_id.clone())
-                        .unwrap_or_default()
-                });
+                .unwrap_or_else(|| pol_cap_planet_id.clone());
             let allied_port_polity_and_planet: Option<(String, String)> = if in_allied_coalition_port {
                 world
                     .galaxy
@@ -3070,9 +3110,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             } else {
                 None
             };
-            let draw_or_procure = |world: &mut WorldV2,
-                                   res: &str,
-                                   need: Milli|
+            let mut draw_or_procure = |world: &mut WorldV2,
+                                       res: &'static str,
+                                       need: Milli|
              -> u32 {
                 if need.raw() <= 0 {
                     return 10_000;
@@ -3091,7 +3131,9 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let shortfall = eff_need - got_depot;
                 if shortfall.raw() > 0 && can_market_resupply {
                     let avail_cash = world.ledger.balance(&payer_account) - protected_cash;
-                    if avail_cash.raw() > 0 {
+                    if avail_cash.raw() > 0
+                        && !dom_res_empty_today.contains(&(resupply_planet_id.clone(), res))
+                    {
                         if let Ok(fill) = crate::v2::corporate_market::execute_domestic_fill(
                             world,
                             pid,
@@ -3116,6 +3158,10 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                                     }
                                 }
                                 total_got += fill.qty_filled;
+                            } else if fill.qty_filled.raw() == 0
+                                && avail_cash >= Milli::from_int(50)
+                            {
+                                dom_res_empty_today.insert((resupply_planet_id.clone(), res));
                             }
                         }
                     }
@@ -3259,43 +3305,79 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // -------------------------------------------------------------------------
     // 4. Simultaneous Daily Auto-Combat (Read-Snapshot -> Rayon par_iter -> Sorted Commit)
     // -------------------------------------------------------------------------
-    // Group all active ships by system and CombatFaction using BTreeMap for strict determinism.
-    let mut sys_factions: BTreeMap<String, BTreeMap<CombatFaction, Vec<CombatShipSnap>>> =
-        BTreeMap::new();
-
+    // First lightweight pre-pass: identify systems with >= 2 distinct active factions so we NEVER
+    // allocate `CombatShipSnap` / query `compute_ship_combat_modifiers` on peaceful single-faction systems!
+    let mut sys_faction_set: BTreeMap<&str, BTreeSet<(&str, Option<&str>)>> = BTreeMap::new();
     for pid in &polity_ids {
         for fleet in world.polities[pid].fleets.values() {
             if fleet.ship_ids.is_empty() {
                 continue;
             }
-            let rebel_house = fleet.owner_house.as_ref().and_then(|hid| {
+            let has_alive = fleet
+                .ship_ids
+                .iter()
+                .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0));
+            if !has_alive {
+                continue;
+            }
+            let rebel_house = fleet.owner_house.as_deref().filter(|hid| {
                 world
                     .governance
                     .houses
-                    .get(hid)
-                    .filter(|h| h.stance == HouseStance::Revolting)
-                    .map(|_| hid.clone())
+                    .get(*hid)
+                    .is_some_and(|h| h.stance == HouseStance::Revolting)
             });
-            let faction = CombatFaction {
-                polity_id: pid.clone(),
-                rebel_house,
-            };
-            let entry = sys_factions
-                .entry(fleet.system_id.clone())
+            sys_faction_set
+                .entry(fleet.system_id.as_str())
                 .or_default()
-                .entry(faction)
-                .or_default();
+                .insert((pid.as_str(), rebel_house));
+        }
+    }
+    let multi_faction_systems: BTreeSet<String> = sys_faction_set
+        .into_iter()
+        .filter(|(_, facs)| facs.len() >= 2)
+        .map(|(sid, _)| sid.to_string())
+        .collect();
 
-            for sid in &fleet.ship_ids {
-                if let Some(ship) = world.assets.ships.get(sid) {
-                    if ship.hp_milli > 0 {
-                        // --- [p3-damage-limphome] ---
-                        entry.push(CombatShipSnap::from_ship_with_regional(
-                            world,
-                            ship,
-                            fleet.id.clone(),
-                            fleet.doctrine,
-                        ));
+    // Group active ships ONLY in multi-faction systems using BTreeMap for strict determinism.
+    let mut sys_factions: BTreeMap<String, BTreeMap<CombatFaction, Vec<CombatShipSnap>>> =
+        BTreeMap::new();
+
+    if !multi_faction_systems.is_empty() {
+        for pid in &polity_ids {
+            for fleet in world.polities[pid].fleets.values() {
+                if fleet.ship_ids.is_empty() || !multi_faction_systems.contains(&fleet.system_id) {
+                    continue;
+                }
+                let rebel_house = fleet.owner_house.as_ref().and_then(|hid| {
+                    world
+                        .governance
+                        .houses
+                        .get(hid)
+                        .filter(|h| h.stance == HouseStance::Revolting)
+                        .map(|_| hid.clone())
+                });
+                let faction = CombatFaction {
+                    polity_id: pid.clone(),
+                    rebel_house,
+                };
+                let entry = sys_factions
+                    .entry(fleet.system_id.clone())
+                    .or_default()
+                    .entry(faction)
+                    .or_default();
+
+                for sid in &fleet.ship_ids {
+                    if let Some(ship) = world.assets.ships.get(sid) {
+                        if ship.hp_milli > 0 {
+                            // --- [p3-damage-limphome] ---
+                            entry.push(CombatShipSnap::from_ship_with_regional(
+                                world,
+                                ship,
+                                fleet.id.clone(),
+                                fleet.doctrine,
+                            ));
+                        }
                     }
                 }
             }

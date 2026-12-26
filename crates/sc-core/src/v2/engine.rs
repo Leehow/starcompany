@@ -2771,15 +2771,72 @@ fn consolidate_idle_retreat_splinter_fleets(world: &mut WorldV2) {
     }
 }
 /// Pure-Rust daily tick (STRICTLY 0 Lua calls!) + Monthly 1st macro settlement.
+/// Optional zero-state-impact micro-phase wall-clock breakdown (in microseconds) for benchmark profiling.
+#[derive(Debug, Default, Clone)]
+pub struct StepDayPhaseTimings {
+    pub corp_us: u64,
+    pub military_us: u64,
+    pub boarding_us: u64,
+    pub ground_us: u64,
+    pub space_city_us: u64,
+    pub regional_combat_us: u64,
+    pub peacetime_policy_us: u64,
+    pub world_systems_us: u64,
+    pub wild_swarm_us: u64,
+    pub ai_react_us: u64,
+    pub ai_ground_us: u64,
+    pub ai_apply_us: u64,
+    pub banking_us: u64,
+    pub month_boundary_us: u64,
+    pub days_profiled: u64,
+}
+
 pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<String>, CoreError> {
+    step_day_v2_inner(world, ai_weights, None)
+}
+
+pub fn step_day_v2_profiled(
+    world: &mut WorldV2,
+    ai_weights: &V2AiWeights,
+    timings: &mut StepDayPhaseTimings,
+) -> Result<Vec<String>, CoreError> {
+    step_day_v2_inner(world, ai_weights, Some(timings))
+}
+
+fn step_day_v2_inner(
+    world: &mut WorldV2,
+    ai_weights: &V2AiWeights,
+    mut prof: Option<&mut StepDayPhaseTimings>,
+) -> Result<Vec<String>, CoreError> {
+    macro_rules! prof_mark {
+        () => {
+            if prof.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            }
+        };
+    }
+    macro_rules! prof_add {
+        ($t0:expr, $field:ident) => {
+            if let (Some(p), Some(t0)) = (prof.as_deref_mut(), $t0) {
+                p.$field += t0.elapsed().as_micros() as u64;
+            }
+        };
+    }
+
     world.ledger.seal();
     settle_legacy_orders(world)?;
     if world.game_over_reason.is_some() {
         return Ok(Vec::new());
     }
+    if let Some(p) = prof.as_deref_mut() {
+        p.days_profiled += 1;
+    }
     let mut notes = Vec::new();
 
     // 1. Corp daily test-stand firing, prototype sea-trial calibration, 4-workshop manufacturing, drydock builds & physical logistics convoys!
+    let t0 = prof_mark!();
     notes.extend(corp_science::step_science_bench_tests_day(world));
     // --- [prototype-pitch-ai] ---
     notes.extend(super::ship_pitch::step_ship_pitch_day(world)?);
@@ -2789,23 +2846,37 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         super::catalog::refresh(world);
     }
     notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
+    prof_add!(t0, corp_us);
 
     // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
     // --- [p3-blindbox-century] ---
+    let t0 = prof_mark!();
     consolidate_idle_retreat_splinter_fleets(world);
     notes.extend(military::step_military_day(world));
+    prof_add!(t0, military_us);
+    let t0 = prof_mark!();
     notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
+    prof_add!(t0, boarding_us);
     // --- [ground-boarding-multi-branch] ---
+    let t0 = prof_mark!();
     notes.extend(super::ground_warfare::step_ground_warfare_day(world)?);
+    prof_add!(t0, ground_us);
     // --- [phase2-space-city] ---
+    let t0 = prof_mark!();
     notes.extend(super::space_city::step_space_city_day(world)?);
+    prof_add!(t0, space_city_us);
     // --- [p3-damage-limphome] ---
+    let t0 = prof_mark!();
     notes.extend(super::regional_combat::step_regional_combat_day(world)?);
+    prof_add!(t0, regional_combat_us);
     // --- [peacetime-dual-use-ops] ---
+    let t0 = prof_mark!();
     notes.extend(super::peacetime_ops::step_peacetime_ship_ops_day(world));
     super::policy::advance_support(world);
+    prof_add!(t0, peacetime_policy_us);
 
     // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
+    let t0 = prof_mark!();
     notes.extend(survey::tick_survey_agencies_day(world)?);
     // --- [phase2-voyager-nomads] ---
     notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
@@ -2815,14 +2886,22 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::regional_shipyards::step_regional_shipyards_day(world)?);
     // --- [p4c-rebellion-parliament] ---
     notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
+    prof_add!(t0, world_systems_us);
     // --- [p5a-swarm-multicorp] ---
+    let t0 = prof_mark!();
     notes.extend(super::void_swarm::step_void_swarm_day(world)?);
     // --- [wild-deep-space-factions] ---
     notes.extend(super::wild_factions::step_wild_factions_day(world)?);
+    prof_add!(t0, wild_swarm_us);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
+    let t0 = prof_mark!();
     let mut daily_ai_cmds = ai::react_daily(world);
+    prof_add!(t0, ai_react_us);
+    let t0 = prof_mark!();
     daily_ai_cmds.extend(super::ground_warfare::step_ai_daily_ground_invasions(world));
+    prof_add!(t0, ai_ground_us);
+    let t0 = prof_mark!();
     for (seat, cmd) in daily_ai_cmds {
         let seq = world.last_applied_seq + 1;
         let env = CommandEnvelope {
@@ -2846,12 +2925,16 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
             eprintln!("[ai-daily] rejected seq={seq}: {}", rec.message);
         }
     }
+    prof_add!(t0, ai_apply_us);
 
     // 5. Advance calendar day
+    let t0 = prof_mark!();
     world.clock.day += 1;
     notes.extend(super::banking::settle(world)?);
+    prof_add!(t0, banking_us);
 
     // 6. Monthly 1st Macro Boundary
+    let t0_month = prof_mark!();
     if world.clock.day % DAYS_PER_MONTH_V2 == 0 {
         let month = world.clock.month_index();
         // Reset per-month fiscal accumulators so HUD & war-bond cap reflect genuine monthly flows,
@@ -2940,6 +3023,7 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
         world.ledger.flush_month_report(month)?;
         world.total_months_settled += 1;
     }
+    prof_add!(t0_month, month_boundary_us);
 
     for n in &notes {
         push_log(world, format!("{} · {}", world.clock.format_date(), n));

@@ -132,18 +132,40 @@ fn sync_ship_crew_assigned(world: &mut WorldV2, ship_id: &str) {
 /// Seamlessly migrate any legacy ship with `crew_assigned > 0` and missing/incomplete `ship_cohorts`
 /// by attributing `NavalCrew` cohorts to the owning polity's unattributed `assigned_ship_persons` planets.
 pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
-    // 1. Prune orphan ship IDs, alien Void Bio-Swarm organisms, and normalize existing cohort lists.
-    let valid_ships: Vec<ShipId> = world.assets.ship_cohorts.keys().cloned().collect();
-    for sid in valid_ships {
-        let is_swarm_ship = world
-            .assets
-            .ships
-            .get(&sid)
-            .is_some_and(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner));
-        if !world.assets.ships.contains_key(&sid) || is_swarm_ship {
-            world.assets.ship_cohorts.remove(&sid);
+    // 1. Prune orphan ship IDs, alien Void Bio-Swarm organisms, and normalize ONLY dirty lists (zero-alloc steady-state!).
+    let mut dirty_remove: Vec<ShipId> = Vec::new();
+    let mut dirty_norm: Vec<ShipId> = Vec::new();
+    for (sid, list) in &world.assets.ship_cohorts {
+        let remove = match world.assets.ships.get(sid) {
+            None => true,
+            Some(s) => crate::v2::wild_factions::is_non_civilized_owner(&s.owner) || list.is_empty(),
+        };
+        if remove {
+            dirty_remove.push(sid.clone());
             continue;
         }
+        let mut needs_norm = false;
+        for i in 0..list.len() {
+            if list[i].persons <= 0 {
+                needs_norm = true;
+                break;
+            }
+            if i > 0
+                && (&list[i - 1].origin_planet, list[i - 1].role)
+                    >= (&list[i].origin_planet, list[i].role)
+            {
+                needs_norm = true;
+                break;
+            }
+        }
+        if needs_norm {
+            dirty_norm.push(sid.clone());
+        }
+    }
+    for sid in dirty_remove {
+        world.assets.ship_cohorts.remove(&sid);
+    }
+    for sid in dirty_norm {
         if let Some(list) = world.assets.ship_cohorts.get_mut(&sid) {
             normalize_cohorts(list);
             if list.is_empty() {
@@ -152,54 +174,55 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
         }
     }
 
-    // 2. Tally already-tracked persons per origin_planet across all ships AND detached active boarding waves/interior!
-    let mut tracked_by_planet: BTreeMap<PlanetId, i64> = BTreeMap::new();
+    // 2. Tally already-tracked persons per origin_planet using borrowed `&str` keys (ZERO `String` clones on steady state!).
+    let mut tracked_by_planet: BTreeMap<&str, i64> = BTreeMap::new();
     for list in world.assets.ship_cohorts.values() {
         for c in list {
-            *tracked_by_planet.entry(c.origin_planet.clone()).or_insert(0) += c.persons;
+            *tracked_by_planet.entry(c.origin_planet.as_str()).or_insert(0) += c.persons;
         }
     }
     for camp in world.assets.active_boardings.values() {
         for wave in &camp.pending_waves {
             for sl in &wave.slices {
                 if !sl.is_non_human && sl.heads > 0 {
-                    *tracked_by_planet.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                    *tracked_by_planet.entry(sl.origin_planet.as_str()).or_insert(0) += sl.heads;
                 }
             }
         }
         for slices in camp.attacker_by_cell.values() {
             for sl in slices {
                 if !sl.is_non_human && sl.heads > 0 {
-                    *tracked_by_planet.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                    *tracked_by_planet.entry(sl.origin_planet.as_str()).or_insert(0) += sl.heads;
                 }
             }
         }
     }
 
-    // 3. For each polity, attribute any unattributed `assigned_ship_persons` onto legacy Polity ships.
-    let polity_ids: Vec<PolityId> = world.polities.keys().cloned().collect();
-    for pid in polity_ids {
-        if crate::v2::wild_factions::is_non_civilized_polity(&pid) {
+    // Fast check: collect ONLY polities that actually have unattributed `assigned_ship_persons > tracked`!
+    let mut work_polities: Vec<(PolityId, PlanetId, BTreeMap<PlanetId, i64>)> = Vec::new();
+    for (pid, pol) in &world.polities {
+        if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
-        let (cap_planet_id, mut unattributed): (PlanetId, BTreeMap<PlanetId, i64>) = {
-            let Some(pol) = world.polities.get(&pid) else {
-                continue;
-            };
-            let mut map = BTreeMap::new();
-            for (pl_id, pool) in &pol.pop_pools {
-                let tracked = tracked_by_planet.get(pl_id).copied().unwrap_or(0);
-                let rem = pool.assigned_ship_persons.saturating_sub(tracked);
-                if rem > 0 {
-                    map.insert(pl_id.clone(), rem);
-                }
+        let mut map: Option<BTreeMap<PlanetId, i64>> = None;
+        for (pl_id, pool) in &pol.pop_pools {
+            let tracked = tracked_by_planet.get(pl_id.as_str()).copied().unwrap_or(0);
+            let rem = pool.assigned_ship_persons.saturating_sub(tracked);
+            if rem > 0 {
+                map.get_or_insert_with(BTreeMap::new).insert(pl_id.clone(), rem);
             }
-            (pol.capital_planet_id.clone(), map)
-        };
-
-        if unattributed.is_empty() {
-            continue;
         }
+        if let Some(m) = map {
+            work_polities.push((pid.clone(), pol.capital_planet_id.clone(), m));
+        }
+    }
+    drop(tracked_by_planet);
+    if work_polities.is_empty() {
+        return;
+    }
+
+    // 3. For each polity with unattributed persons, attribute onto legacy Polity ships.
+    for (pid, cap_planet_id, mut unattributed) in work_polities {
 
         // Collect ships owned by `OwnerId::Polity(pid)` whose tracked NavalCrew < ship.crew_assigned.
         let candidate_ships: Vec<(ShipId, Option<String>, i64)> = world

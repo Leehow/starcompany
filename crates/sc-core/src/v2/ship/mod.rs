@@ -5,6 +5,7 @@
 //! - Connected-Component Bootstrap-First Power/Thermal Networks & Two-Stage 7-Step Penetration Combat Damage.
 //! - Idempotent `LegacyTopologyV1` Migration preserving all 278 existing tests & old saves with 0 drift.
 
+pub mod alien_hulls;
 pub mod boarding_graph;
 pub mod damage;
 pub mod diagnose;
@@ -17,6 +18,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use alien_hulls::{
+    compile_alien_deck_layout, init_alien_ship_deck_runtime, verify_alien_layout_invariants,
+};
 pub use boarding_graph::{
     build_boarding_graph_from_deck_layout, canonical_edge, count_intact_external_mounts,
     deck_outer_pd_stats, effective_defense, BoardingGraph, CellEffectiveDefense,
@@ -38,9 +42,10 @@ pub use geometry::{
     DeckLevelDef,
 };
 pub use layout::{
-    BlockId, CellId, DeckBlockPlacement, DeckHitTelemetryEvent, DeckLayout, Dir6,
-    ExternalMountKind, FaceId, FixedCompartment, MobilityState, PowerHeatGear,
-    ShipDeckRuntimeState, SpaceBayShell, SurfaceMountKind, SystemGroupMountHealth,
+    AlienCellKind, AlienLayout, AlienRuntime, BlockId, CellId, DeckBlockPlacement,
+    DeckHitTelemetryEvent, DeckLayout, Dir6, ExternalMountKind, FaceId, FixedCompartment,
+    HullArchitectureStyle, MobilityState, PhaseEdge, PowerHeatGear, ShipDeckRuntimeState,
+    SpaceBayShell, SurfaceMountKind, SystemGroupMountHealth,
 };
 pub use networks::{evaluate_ship_networks, NetworkEvaluation};
 pub use physics::{
@@ -604,6 +609,7 @@ pub fn synthesize_multideck_preset(chassis: BlockChassisTier, preset: &str) -> D
         },
         material_family: MaterialFamily::Superalloy,
         process_id: "proc_standard".to_string(),
+        alien: None,
     }
 }
 
@@ -731,6 +737,7 @@ pub fn deck_layout_from_legacy(legacy: &MacroBlockLayout) -> DeckLayout {
         keel_material: legacy.keel_material,
         material_family: legacy.material_family,
         process_id: legacy.process_id.clone(),
+        alien: None,
     }
 }
 

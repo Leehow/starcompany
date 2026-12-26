@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::v2::ship_blocks::{BlockChassisTier, FitOutKind, KeelMaterialTier};
 use crate::v2::ship_cohorts::ShipOriginCohort;
-use crate::v2::types::{ComponentCategory, MaterialFamily};
+use crate::v2::types::{ComponentCategory, MaterialFamily, PolityId};
 
 /// Atomic cell identifier (`0..60` across 1/2/3/4 decks; preserves `z=0` legacy IDs and Titan `#15`).
 pub type CellId = u8;
@@ -739,6 +739,413 @@ fn default_schema_v2() -> u8 {
     2
 }
 
+fn default_alien_gen_rev() -> u16 {
+    1
+}
+
+/// Top-level hull architectural family distinguishing human modular warships from
+/// the 4 asymmetric Wild Factions and living Void Bio-Swarm Leviathans (`06_final_design.md §2.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HullArchitectureStyle {
+    #[default]
+    ImperialModular,
+    IronfangScrap,
+    StarweaveCrystal,
+    SilicantForge,
+    InversewakeRift,
+    VoidOrganism,
+}
+
+impl HullArchitectureStyle {
+    pub const ALIEN_STYLES: [Self; 5] = [
+        Self::IronfangScrap,
+        Self::StarweaveCrystal,
+        Self::SilicantForge,
+        Self::InversewakeRift,
+        Self::VoidOrganism,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ImperialModular => "imperial_modular",
+            Self::IronfangScrap => "ironfang_scrap",
+            Self::StarweaveCrystal => "starweave_crystal",
+            Self::SilicantForge => "silicant_forge",
+            Self::InversewakeRift => "inversewake_rift",
+            Self::VoidOrganism => "void_organism",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::ImperialModular => "帝国制式模块化舰体",
+            Self::IronfangScrap => "铁牙废土拼铁窝棚舰",
+            Self::StarweaveCrystal => "织星晶骨共鸣古舟",
+            Self::SilicantForge => "硅枢无氧熔炉圣殿",
+            Self::InversewakeRift => "裂隙亚空间畸变战舰",
+            Self::VoidOrganism => "噬星活体生物巨兽",
+        }
+    }
+
+    pub fn backdrop_asset(self) -> Option<&'static str> {
+        match self {
+            Self::ImperialModular => None,
+            Self::IronfangScrap => Some("/assets/ship_designer/alien/bg_ironfang_hulk.webp"),
+            Self::StarweaveCrystal => Some("/assets/ship_designer/alien/bg_starweave_ark.webp"),
+            Self::SilicantForge => Some("/assets/ship_designer/alien/bg_silicant_forge.webp"),
+            Self::InversewakeRift => Some("/assets/ship_designer/alien/bg_inversewake_rift.webp"),
+            Self::VoidOrganism => Some("/assets/ship_designer/alien/bg_voidswarm_bio.webp"),
+        }
+    }
+
+    pub fn can_capture_hull(self) -> bool {
+        !matches!(self, Self::InversewakeRift | Self::VoidOrganism)
+    }
+
+    pub fn allows_class_intel(self) -> bool {
+        !matches!(self, Self::IronfangScrap | Self::VoidOrganism)
+    }
+
+    pub fn deck_layer_labels_zh(self, chassis: BlockChassisTier) -> Vec<String> {
+        match (self, chassis) {
+            (Self::VoidOrganism, BlockChassisTier::Medium) => vec![
+                "表皮甲壳层 (外皮破口)".to_string(),
+                "体腔脏器层 (免疫结/主神经节)".to_string(),
+            ],
+            (Self::VoidOrganism, BlockChassisTier::Capital) => vec![
+                "表皮甲壳层 (外皮破口/背甲)".to_string(),
+                "体腔脏器层 (心脏/深核神经节)".to_string(),
+                "腹腔脉管层 (消化胃囊/免疫防线)".to_string(),
+            ],
+            (Self::IronfangScrap, BlockChassisTier::Small) => vec!["拼焊主窝棚层".to_string()],
+            (Self::IronfangScrap, BlockChassisTier::Medium) => vec![
+                "上层铁皮棚户区".to_string(),
+                "底层沸渣锅炉与菌槽".to_string(),
+            ],
+            (Self::IronfangScrap, BlockChassisTier::Capital) => vec![
+                "顶层铆钉废料炮棚".to_string(),
+                "中层酋长王座与焊墙迷宫".to_string(),
+                "底舱沸渣炉与孢子菌槽".to_string(),
+            ],
+            (Self::StarweaveCrystal, BlockChassisTier::Small) => vec!["晶骨星帆主廊".to_string()],
+            (Self::StarweaveCrystal, BlockChassisTier::Medium) => vec![
+                "上层共鸣晶廊".to_string(),
+                "下层魂火圣殿与星帆根核".to_string(),
+            ],
+            (Self::StarweaveCrystal, BlockChassisTier::Capital) => vec![
+                "穹顶共鸣尖塔层".to_string(),
+                "中核魂火与折光棱柱层".to_string(),
+                "底层星帆聚能根脉层".to_string(),
+            ],
+            (Self::SilicantForge, BlockChassisTier::Small) => vec!["无氧工坊主甲板".to_string()],
+            (Self::SilicantForge, BlockChassisTier::Medium) => vec![
+                "上层无氧锻造与冷管层".to_string(),
+                "下层感应熔炉与圣柜层".to_string(),
+            ],
+            (Self::SilicantForge, BlockChassisTier::Capital) => vec![
+                "上层真空导轨哨戒层".to_string(),
+                "中核圣铸逻辑与圣柜层".to_string(),
+                "底层感应熔炉反应轴".to_string(),
+            ],
+            (Self::InversewakeRift, BlockChassisTier::Small) => vec!["裂隙畸变回廊".to_string()],
+            (Self::InversewakeRift, BlockChassisTier::Medium) => vec![
+                "上层折叠相位门层".to_string(),
+                "下层低语骨骸与裂隙井".to_string(),
+            ],
+            (Self::InversewakeRift, BlockChassisTier::Capital) => vec![
+                "上层裂隙熵蚀回廊".to_string(),
+                "中核三相位折叠与骨坛".to_string(),
+                "底层低语骨骸舰桥层".to_string(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn from_polity_id(polity_id: &str) -> Self {
+        match polity_id {
+            "ironfang_holds" => Self::IronfangScrap,
+            "starweave_court" => Self::StarweaveCrystal,
+            "silicant_concord" => Self::SilicantForge,
+            "inversewake_covenant" => Self::InversewakeRift,
+            "void_swarm" => Self::VoidOrganism,
+            _ => Self::ImperialModular,
+        }
+    }
+}
+
+/// 27 distinct non-human compartment & living-organ cell semantics (`06_final_design.md §2.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlienCellKind {
+    // IronfangScrap (5)
+    IronfangShantyWarren,
+    IronfangJunkBarricade,
+    IronfangSlagBoiler,
+    IronfangFungalBilge,
+    IronfangWarbossThrone,
+    // StarweaveCrystal (5)
+    StarweaveCrystalGallery,
+    StarweaveResonancePrism,
+    StarweaveSoulSanctum,
+    StarweaveSailHeart,
+    StarweaveSpireBridge,
+    // SilicantForge (5)
+    SilicantVacuumFoundry,
+    SilicantInductionFurnace,
+    SilicantCoolantConduit,
+    SilicantRelicVault,
+    SilicantCogNexus,
+    // InversewakeRift (5)
+    InversewakeEntropyHall,
+    InversewakePhaseGate,
+    InversewakeBoneAltar,
+    InversewakeRiftWell,
+    InversewakeWhisperHelm,
+    // VoidOrganism (7)
+    SwarmChitinWall,
+    SwarmVascularArtery,
+    SwarmDigestiveCavity,
+    SwarmAcidSac,
+    SwarmImmuneNode,
+    SwarmBioPlasmaHeart,
+    SwarmSynapticNucleus,
+}
+
+impl AlienCellKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IronfangShantyWarren => "ironfang_shanty_warren",
+            Self::IronfangJunkBarricade => "ironfang_junk_barricade",
+            Self::IronfangSlagBoiler => "ironfang_slag_boiler",
+            Self::IronfangFungalBilge => "ironfang_fungal_bilge",
+            Self::IronfangWarbossThrone => "ironfang_warboss_throne",
+            Self::StarweaveCrystalGallery => "starweave_crystal_gallery",
+            Self::StarweaveResonancePrism => "starweave_resonance_prism",
+            Self::StarweaveSoulSanctum => "starweave_soul_sanctum",
+            Self::StarweaveSailHeart => "starweave_sail_heart",
+            Self::StarweaveSpireBridge => "starweave_spire_bridge",
+            Self::SilicantVacuumFoundry => "silicant_vacuum_foundry",
+            Self::SilicantInductionFurnace => "silicant_induction_furnace",
+            Self::SilicantCoolantConduit => "silicant_coolant_conduit",
+            Self::SilicantRelicVault => "silicant_relic_vault",
+            Self::SilicantCogNexus => "silicant_cog_nexus",
+            Self::InversewakeEntropyHall => "inversewake_entropy_hall",
+            Self::InversewakePhaseGate => "inversewake_phase_gate",
+            Self::InversewakeBoneAltar => "inversewake_bone_altar",
+            Self::InversewakeRiftWell => "inversewake_rift_well",
+            Self::InversewakeWhisperHelm => "inversewake_whisper_helm",
+            Self::SwarmChitinWall => "swarm_chitin_wall",
+            Self::SwarmVascularArtery => "swarm_vascular_artery",
+            Self::SwarmDigestiveCavity => "swarm_digestive_cavity",
+            Self::SwarmAcidSac => "swarm_acid_sac",
+            Self::SwarmImmuneNode => "swarm_immune_node",
+            Self::SwarmBioPlasmaHeart => "swarm_bio_plasma_heart",
+            Self::SwarmSynapticNucleus => "swarm_synaptic_nucleus",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::IronfangShantyWarren => "乱搭铁皮窝棚",
+            Self::IronfangJunkBarricade => "焊死废料障巷",
+            Self::IronfangSlagBoiler => "土法沸渣锅炉",
+            Self::IronfangFungalBilge => "底舱孢子菌槽",
+            Self::IronfangWarbossThrone => "酋长废铁王座",
+            Self::StarweaveCrystalGallery => "晶骨折光曲廊",
+            Self::StarweaveResonancePrism => "共鸣棱柱中枢",
+            Self::StarweaveSoulSanctum => "魂火圣殿",
+            Self::StarweaveSailHeart => "星帆聚能根核",
+            Self::StarweaveSpireBridge => "共鸣尖塔舰桥",
+            Self::SilicantVacuumFoundry => "无氧锻造工坊",
+            Self::SilicantInductionFurnace => "感应熔炉能源轴",
+            Self::SilicantCoolantConduit => "熔融钠冷管廊",
+            Self::SilicantRelicVault => "古纪元蓝图圣柜",
+            Self::SilicantCogNexus => "圣铸逻辑中枢",
+            Self::InversewakeEntropyHall => "裂隙熵蚀回廊",
+            Self::InversewakePhaseGate => "三相位折叠门舱",
+            Self::InversewakeBoneAltar => "哀嚎骨坛核心",
+            Self::InversewakeRiftWell => "畸变裂隙井",
+            Self::InversewakeWhisperHelm => "低语骨骸舰桥",
+            Self::SwarmChitinWall => "穿孔甲壳体壁",
+            Self::SwarmVascularArtery => "搏动大动脉",
+            Self::SwarmDigestiveCavity => "强酸消化胃囊",
+            Self::SwarmAcidSac => "高压喷酸生物囊",
+            Self::SwarmImmuneNode => "活体免疫吞噬结",
+            Self::SwarmBioPlasmaHeart => "生物等离子搏动心脏",
+            Self::SwarmSynapticNucleus => "深核生物电主神经节",
+        }
+    }
+
+    pub fn short_zh(self) -> &'static str {
+        match self {
+            Self::IronfangShantyWarren => "窝棚",
+            Self::IronfangJunkBarricade => "废墙",
+            Self::IronfangSlagBoiler => "渣炉",
+            Self::IronfangFungalBilge => "菌槽",
+            Self::IronfangWarbossThrone => "王座",
+            Self::StarweaveCrystalGallery => "晶廊",
+            Self::StarweaveResonancePrism => "棱柱",
+            Self::StarweaveSoulSanctum => "魂殿",
+            Self::StarweaveSailHeart => "帆核",
+            Self::StarweaveSpireBridge => "尖塔",
+            Self::SilicantVacuumFoundry => "工坊",
+            Self::SilicantInductionFurnace => "熔炉",
+            Self::SilicantCoolantConduit => "冷管",
+            Self::SilicantRelicVault => "圣柜",
+            Self::SilicantCogNexus => "中枢",
+            Self::InversewakeEntropyHall => "熵廊",
+            Self::InversewakePhaseGate => "相门",
+            Self::InversewakeBoneAltar => "骨坛",
+            Self::InversewakeRiftWell => "裂井",
+            Self::InversewakeWhisperHelm => "骨桥",
+            Self::SwarmChitinWall => "甲壁",
+            Self::SwarmVascularArtery => "动脉",
+            Self::SwarmDigestiveCavity => "胃囊",
+            Self::SwarmAcidSac => "酸囊",
+            Self::SwarmImmuneNode => "免疫",
+            Self::SwarmBioPlasmaHeart => "心脏",
+            Self::SwarmSynapticNucleus => "神核",
+        }
+    }
+
+    /// Exact 21-tile offline `.webp` asset mapping (`06_final_design.md §4.1`, distinct Heart vs Nucleus!).
+    pub fn art_asset(self) -> &'static str {
+        match self {
+            Self::IronfangShantyWarren => "/assets/ship_designer/alien/tile_ironfang_shanty.webp",
+            Self::IronfangJunkBarricade => "/assets/ship_designer/alien/tile_ironfang_barricade.webp",
+            Self::IronfangSlagBoiler => "/assets/ship_designer/alien/tile_ironfang_boiler.webp",
+            Self::IronfangFungalBilge | Self::IronfangWarbossThrone => {
+                "/assets/ship_designer/alien/tile_ironfang_throne.webp"
+            }
+            Self::StarweaveCrystalGallery => {
+                "/assets/ship_designer/alien/tile_starweave_gallery.webp"
+            }
+            Self::StarweaveResonancePrism => "/assets/ship_designer/alien/tile_starweave_prism.webp",
+            Self::StarweaveSoulSanctum | Self::StarweaveSailHeart => {
+                "/assets/ship_designer/alien/tile_starweave_sanctum.webp"
+            }
+            Self::StarweaveSpireBridge => "/assets/ship_designer/alien/tile_starweave_spire.webp",
+            Self::SilicantVacuumFoundry | Self::SilicantCoolantConduit => {
+                "/assets/ship_designer/alien/tile_silicant_foundry.webp"
+            }
+            Self::SilicantInductionFurnace => {
+                "/assets/ship_designer/alien/tile_silicant_furnace.webp"
+            }
+            Self::SilicantRelicVault => "/assets/ship_designer/alien/tile_silicant_vault.webp",
+            Self::SilicantCogNexus => "/assets/ship_designer/alien/tile_silicant_nexus.webp",
+            Self::InversewakeEntropyHall | Self::InversewakeRiftWell => {
+                "/assets/ship_designer/alien/tile_inversewake_hall.webp"
+            }
+            Self::InversewakePhaseGate => "/assets/ship_designer/alien/tile_inversewake_gate.webp",
+            Self::InversewakeBoneAltar => "/assets/ship_designer/alien/tile_inversewake_altar.webp",
+            Self::InversewakeWhisperHelm => "/assets/ship_designer/alien/tile_inversewake_helm.webp",
+            Self::SwarmChitinWall | Self::SwarmVascularArtery => {
+                "/assets/ship_designer/alien/tile_swarm_chitin.webp"
+            }
+            Self::SwarmDigestiveCavity | Self::SwarmAcidSac => {
+                "/assets/ship_designer/alien/tile_swarm_stomach.webp"
+            }
+            Self::SwarmImmuneNode => "/assets/ship_designer/alien/tile_swarm_immune_node.webp",
+            Self::SwarmBioPlasmaHeart => "/assets/ship_designer/alien/tile_swarm_bio_heart.webp",
+            Self::SwarmSynapticNucleus => {
+                "/assets/ship_designer/alien/tile_swarm_synaptic_nucleus.webp"
+            }
+        }
+    }
+
+    /// Engineering compatibility role for existing human-hull machinery without match-arm churn.
+    pub fn compat_fixed_compartment(self) -> FixedCompartment {
+        match self {
+            Self::IronfangWarbossThrone
+            | Self::StarweaveSpireBridge
+            | Self::SilicantCogNexus
+            | Self::InversewakeWhisperHelm
+            | Self::SwarmSynapticNucleus => FixedCompartment::CitadelBridge,
+            Self::IronfangSlagBoiler
+            | Self::StarweaveSailHeart
+            | Self::SilicantInductionFurnace
+            | Self::InversewakeRiftWell
+            | Self::SwarmBioPlasmaHeart => FixedCompartment::EnergyPool,
+            Self::SilicantCoolantConduit
+            | Self::InversewakePhaseGate
+            | Self::SwarmVascularArtery => FixedCompartment::ServiceTrunk,
+            Self::IronfangFungalBilge
+            | Self::StarweaveSoulSanctum
+            | Self::SilicantRelicVault
+            | Self::InversewakeBoneAltar
+            | Self::SwarmImmuneNode => FixedCompartment::EngineRoom {
+                is_auxiliary_backup: false,
+            },
+            Self::SwarmDigestiveCavity | Self::SwarmAcidSac => FixedCompartment::ThermalChamber,
+            _ => FixedCompartment::SpaceBay {
+                shell: SpaceBayShell::HoneycombCellDeck,
+                fitout: Some(FitOutKind::HeavyMarineBarracks),
+                spin_grav_ring: false,
+            },
+        }
+    }
+}
+
+/// Additive 3-phase Rift shortcut edge layered strictly on top of the permanent spanning tree `T`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PhaseEdge {
+    pub a: CellId,
+    pub b: CellId,
+    /// Active when `((day + phase_offset as u64) / 3) % 3 == open_phase as u64`.
+    pub open_phase: u8,
+}
+
+/// Persistent semantic & topological overlay for non-human Wild Faction & Void Bio-Swarm hulls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlienLayout {
+    pub style: HullArchitectureStyle,
+    #[serde(default = "default_alien_gen_rev")]
+    pub generator_rev: u16,
+    /// Exact length = `chassis.cell_count()` (`6 / 18 / 36 / 60`), indexed by `CellId as usize`.
+    pub cells: Vec<AlienCellKind>,
+    /// Canonical undirected `(min(a,b), max(a,b))` base infantry-passable corridors (spanning tree `T` + style edges).
+    #[serde(default)]
+    pub base_edges: Vec<(CellId, CellId)>,
+    /// Canonical undirected `(min(a,b), max(a,b))` destructible scrap barricades (strictly disjoint from `T`).
+    #[serde(default)]
+    pub blocked_edges: Vec<(CellId, CellId)>,
+    /// Additive 3-phase Rift fold edges layered strictly on top of `base_edges`.
+    #[serde(default)]
+    pub phase_edges: Vec<PhaseEdge>,
+    /// Deterministic phase offset `0..=2`.
+    #[serde(default)]
+    pub phase_offset: u8,
+    /// Bitmask of valid exterior boarding entry cells (`⊆ exposed_cells_mask`).
+    #[serde(default)]
+    pub boarding_entry_mask: u64,
+}
+
+/// Persistent per-ship alien runtime state (single truth for Starweave souls, Swarm immune reserves & armed charges).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlienRuntime {
+    /// True once this hull's lifetime `VisceralSample` / `RelicVault` extraction has been claimed (anti-replay!).
+    #[serde(default)]
+    pub sample_extracted: bool,
+    /// Finite remaining living immune organism reserve (`VoidOrganism` ONLY: Medium=3_600, Capital=7_200).
+    #[serde(default)]
+    pub internal_reserve_heads: i64,
+    /// Single authoritative remaining Starweave soul balance (`500/800/1_100/2_200` initial; read by `reconcile_starweave_souls`!).
+    #[serde(default)]
+    pub starweave_soul_quota: i64,
+    /// `IronfangSlagBoiler` cells that have already triggered their one-shot explosion.
+    #[serde(default)]
+    pub detonated_boilers: Vec<CellId>,
+    /// Armed `DestroyShip`/`NeuralKill` absolute detonation day (persists even after squads extract cleanly!).
+    #[serde(default)]
+    pub pending_demo_detonation_day: Option<u64>,
+    #[serde(default)]
+    pub pending_demo_owner: Option<PolityId>,
+    /// Pre-registered non-minting salvage stock recorded at wild ship spawn.
+    #[serde(default, with = "crate::v2::types::map_as_vec")]
+    pub registered_salvage_bom: BTreeMap<String, i64>,
+}
+
 /// Authoritative multi-deck 3D ship blueprint layout (`schema_version = 2`).
 /// All struct-keyed maps use `crate::v2::types::map_as_vec` for lossless `serde_json` persistence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +1171,9 @@ pub struct DeckLayout {
     pub material_family: MaterialFamily,
     #[serde(default = "default_process_std")]
     pub process_id: String,
+    /// Non-human semantic & topological overlay (`None` for 100% human `ImperialModular` ships).
+    #[serde(default)]
+    pub alien: Option<AlienLayout>,
 }
 
 impl Default for DeckLayout {
@@ -779,6 +1189,7 @@ impl Default for DeckLayout {
             keel_material: KeelMaterialTier::StandardSteel,
             material_family: MaterialFamily::Superalloy,
             process_id: default_process_std(),
+            alien: None,
         }
     }
 }
@@ -934,6 +1345,9 @@ pub struct ShipDeckRuntimeState {
     /// Last combat damage log entries anchored to specific `(deck, cell_id)` for click-to-deck battle replay UI.
     #[serde(default)]
     pub recent_hit_events: Vec<DeckHitTelemetryEvent>,
+    /// Non-human runtime overlay (`None` for 100% human `ImperialModular` ships).
+    #[serde(default)]
+    pub alien_runtime: Option<AlienRuntime>,
 }
 
 /// Clickable combat hit record allowing the UI battle log to jump directly to the struck deck & cell.

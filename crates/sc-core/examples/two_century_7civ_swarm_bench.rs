@@ -13,7 +13,7 @@ use sc_core::v2::ai_corp_game::{
     classify_layout_doctrine, evaluate_corp_prm_plus_from_world, AiShipDoctrine,
 };
 use sc_core::v2::ai_sovereign_game::evaluate_geopolitical_system;
-use sc_core::v2::engine::{new_world_v2, step_day_v2};
+use sc_core::v2::engine::{new_world_v2, step_day_v2, step_day_v2_profiled, StepDayPhaseTimings};
 use sc_core::v2::rebellion_regime::RegimeKind;
 use sc_core::v2::ship_cohorts::verify_all_ship_cohorts_conserved;
 use sc_core::v2::types::{
@@ -132,6 +132,10 @@ fn main() {
     let mut seen_battle_ids = std::collections::BTreeSet::<String>::new();
     // Non-gameable boarding campaign tracker: campaign_id -> (uses_3d, max_ext_att, max_ext_def, max_mid_battle)
     let mut seen_boardings = BTreeMap::<String, (bool, u16, u16, u16)>::new();
+    let mut seen_swarm_boardings = std::collections::BTreeSet::<String>::new();
+    let mut seen_wild_boardings = std::collections::BTreeSet::<String>::new();
+    let mut seen_eligible_swarm_hulls = std::collections::BTreeSet::<String>::new();
+    let mut seen_wild_flagships = std::collections::BTreeSet::<String>::new();
     let mut boarding_captures = 0u32;
     let mut boarding_sabotages = 0u32;
     let mut boarding_destructions = 0u32;
@@ -142,11 +146,18 @@ fn main() {
     );
     println!("{}", "-".repeat(148));
 
+    let profile_phases = std::env::var_os("SC_PROFILE_PHASES").is_some();
+    let mut phase_timings = StepDayPhaseTimings::default();
+
     let t_sim = Instant::now();
     for day_idx in 1..=total_days {
         let t0 = Instant::now();
-        let day_notes = step_day_v2(&mut world, &weights)
-            .expect("step_day_v2 must never fail across 200 years");
+        let day_notes = if profile_phases {
+            step_day_v2_profiled(&mut world, &weights, &mut phase_timings)
+        } else {
+            step_day_v2(&mut world, &weights)
+        }
+        .expect("step_day_v2 must never fail across 200 years");
         tick_latencies_us.push(t0.elapsed().as_micros() as u64);
         for br in &world.battle_reports {
             seen_battle_ids.insert(br.id.clone());
@@ -159,6 +170,33 @@ fn main() {
             e.1 = e.1.max(camp.ext_waves_landed_att);
             e.2 = e.2.max(camp.ext_waves_landed_def);
             e.3 = e.3.max(camp.mid_battle_arrival_waves);
+            if camp.defender_polity == VOID_SWARM_POLITY_ID {
+                seen_swarm_boardings.insert(camp.campaign_id.clone());
+            } else if is_non_civilized_polity(&camp.defender_polity) {
+                seen_wild_boardings.insert(camp.campaign_id.clone());
+            }
+        }
+        if day_idx % 10 == 0 {
+            for (sid, sh) in &world.assets.ships {
+                if sh.hp_milli <= 0 {
+                    continue;
+                }
+                if sh.owner == OwnerId::Polity(VOID_SWARM_POLITY_ID.to_string())
+                    && matches!(
+                        sh.specs.hull_class,
+                        sc_core::v2::types::HullClass::Cruiser
+                            | sc_core::v2::types::HullClass::Battleship
+                    )
+                {
+                    seen_eligible_swarm_hulls.insert(sid.clone());
+                } else if let OwnerId::Polity(ref pid) = sh.owner {
+                    if is_non_civilized_polity(pid)
+                        && sh.specs.hull_class == sc_core::v2::types::HullClass::Battleship
+                    {
+                        seen_wild_flagships.insert(sid.clone());
+                    }
+                }
+            }
         }
         for note in &day_notes {
             if note.contains("【跳帮夺舰") {
@@ -584,6 +622,26 @@ fn main() {
         boarding_destructions,
         boarding_repels,
     );
+    let sw_soul_ledger = world
+        .governance
+        .wild_factions
+        .factions
+        .get("starweave_court")
+        .map(|f| (f.ecological_stock, f.starweave_souls_committed, f.starweave_souls_lost))
+        .unwrap_or((0, 0, 0));
+    println!(
+        "Alien & Living Bio-Ship Telemetry: EligibleSwarmTargets={} | SwarmBoardingLaunches={} | WildAlienBoardings={} | BioSamplesExtracted={} | GalaxyBioExcisionBonusBp={} | WildFlagshipsSeen={} | StarweaveSouls(free={} + committed={} + lost={} = {})",
+        seen_eligible_swarm_hulls.len(),
+        seen_swarm_boardings.len(),
+        seen_wild_boardings.len(),
+        world.governance.void_swarm.bio_excision_samples_extracted,
+        world.governance.void_swarm.galaxy_bio_excision_bonus_bp,
+        seen_wild_flagships.len(),
+        sw_soul_ledger.0,
+        sw_soul_ledger.1,
+        sw_soul_ledger.2,
+        sw_soul_ledger.0 + sw_soul_ledger.1 + sw_soul_ledger.2,
+    );
     let wf = &world.governance.wild_factions;
     let wf_summary: Vec<String> = wf
         .factions
@@ -701,6 +759,28 @@ fn main() {
         cum_vendor_upkeep_cr,
         cum_inhouse_service_cr,
     );
+
+    if profile_phases {
+        let d = phase_timings.days_profiled.max(1);
+        println!(
+            "\n[PHASE_PROFILE] days={} | corp={:.2}s({}us/d) | mil={:.2}s({}us/d) | board={:.2}s({}us/d) | ground={:.2}s({}us/d) | scity={:.2}s({}us/d) | reg_cmb={:.2}s({}us/d) | peace={:.2}s({}us/d) | wsys={:.2}s({}us/d) | wild_sw={:.2}s({}us/d) | ai_react={:.2}s({}us/d) | ai_gnd={:.2}s({}us/d) | ai_apply={:.2}s({}us/d) | bank={:.2}s({}us/d) | month={:.2}s",
+            d,
+            phase_timings.corp_us as f64 / 1e6, phase_timings.corp_us / d,
+            phase_timings.military_us as f64 / 1e6, phase_timings.military_us / d,
+            phase_timings.boarding_us as f64 / 1e6, phase_timings.boarding_us / d,
+            phase_timings.ground_us as f64 / 1e6, phase_timings.ground_us / d,
+            phase_timings.space_city_us as f64 / 1e6, phase_timings.space_city_us / d,
+            phase_timings.regional_combat_us as f64 / 1e6, phase_timings.regional_combat_us / d,
+            phase_timings.peacetime_policy_us as f64 / 1e6, phase_timings.peacetime_policy_us / d,
+            phase_timings.world_systems_us as f64 / 1e6, phase_timings.world_systems_us / d,
+            phase_timings.wild_swarm_us as f64 / 1e6, phase_timings.wild_swarm_us / d,
+            phase_timings.ai_react_us as f64 / 1e6, phase_timings.ai_react_us / d,
+            phase_timings.ai_ground_us as f64 / 1e6, phase_timings.ai_ground_us / d,
+            phase_timings.ai_apply_us as f64 / 1e6, phase_timings.ai_apply_us / d,
+            phase_timings.banking_us as f64 / 1e6, phase_timings.banking_us / d,
+            phase_timings.month_boundary_us as f64 / 1e6,
+        );
+    }
 
     if sw.stage != VoidSwarmStage::Purged {
         println!("\n[DIAG] Void Bio-Swarm still active ({:?}):", sw.stage);

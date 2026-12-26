@@ -154,11 +154,24 @@ const ELITE_WARBAND_ICON = {
   ironfang_juggernaut: { glyph: '🐗', short: '铁牙' },
   ironfang_warboss: { glyph: '🐗', short: '铁牙' },
   starweave_crystal: { glyph: '💎', short: '织星' },
+  starweave_crystal_guard: { glyph: '💎', short: '织星' },
   starweave_aspect: { glyph: '💎', short: '织星' },
   silicant_guard: { glyph: '⚙', short: '硅枢' },
+  silicant_anvil_walker: { glyph: '⚙', short: '硅枢' },
   silicant_adept: { glyph: '⚙', short: '硅枢' },
   inverse_bone: { glyph: '☠', short: '裂隙' },
+  inverse_bone_guard: { glyph: '☠', short: '裂隙' },
   inverse_stalker: { glyph: '☠', short: '裂隙' },
+  swarm_antibody: { glyph: '🦷', short: '抗体' },
+  swarm_phagocyte: { glyph: '🦠', short: '白胞' },
+};
+
+const ALIEN_STYLE_FRAME = {
+  ironfang_scrap: 'rgba(249,115,22,0.72)',
+  starweave_crystal: 'rgba(34,211,238,0.72)',
+  silicant_forge: 'rgba(251,146,60,0.72)',
+  inversewake_rift: 'rgba(192,132,252,0.78)',
+  void_organism: 'rgba(132,204,22,0.78)',
 };
 
 const DEFENSE_BADGE_ICON = {
@@ -170,6 +183,15 @@ const DEFENSE_BADGE_ICON = {
   heavy_corridor_cannon: '💣',
   vent_valve: '💨',
   sealed_core: '🔒',
+  scrap_junk_barricade: '🧱',
+  jury_rigged_flak_nest: '💥',
+  hardlight_prism_wall: '🔷',
+  harmonic_disruptor_node: '🎵',
+  magnetic_forge_seal: '🧲',
+  rail_servo_sentry: '⚙',
+  wailing_bone_ward: '💀',
+  muscular_sphincter_valve: '🫀',
+  acid_spore_polyp: '🧪',
 };
 
 function renderTroopDotCluster(startX, startY, count, colorHex, alignRight = false) {
@@ -234,8 +256,15 @@ function renderBoardingCellOverlay({ cdef, bcCell, x, y, w, h, idPrefix }) {
       ${isStale ? 'stroke-dasharray="5,3"' : ''}/>
   `);
 
-  // Corner tactical indicators (breach entry / stale intel / depressurized / contested)
-  if (bcCell.is_breach_entry) {
+  // Corner tactical indicators (breach entry + VoidOrganism openness gauge / stale intel / depressurized / contested)
+  if (bcCell.breach_openness_pct != null) {
+    const bpPct = Math.max(0, Math.min(100, Math.round(num(bcCell.breach_openness_pct, 0))));
+    const closed = bpPct <= 0;
+    parts.push(`
+      <rect x="${x + 4}" y="${y + 4}" width="48" height="14" rx="4" fill="${closed ? 'rgba(127,29,29,0.94)' : 'rgba(22,101,52,0.92)'}" stroke="${closed ? '#f87171' : '#84cc16'}" stroke-width="1"/>
+      <text x="${x + 28}" y="${y + 14}" text-anchor="middle" fill="#f8fafc" font-size="8.2" font-weight="800">${closed ? '⚠已愈合' : `⚡口${bpPct}%`}</text>
+    `);
+  } else if (bcCell.is_breach_entry) {
     parts.push(`
       <rect x="${x + 5}" y="${y + 4}" width="38" height="14" rx="4" fill="rgba(220,38,38,0.92)"/>
       <text x="${x + 24}" y="${y + 14}" text-anchor="middle" fill="#fff" font-size="8.5" font-weight="800">⚡破口</text>
@@ -246,7 +275,12 @@ function renderBoardingCellOverlay({ cdef, bcCell, x, y, w, h, idPrefix }) {
       <text x="${x + 27}" y="${y + 14}" text-anchor="middle" fill="#fef3c7" font-size="8.5" font-weight="700">⚠旧情报</text>
     `);
   }
-  if (bcCell.is_depressurized) {
+  if (bcCell.has_sample_carrier) {
+    parts.push(`
+      <rect x="${x + w - 46}" y="${y + 4}" width="42" height="14" rx="4" fill="rgba(180,83,9,0.96)" stroke="#fde047" stroke-width="1.2"/>
+      <text x="${x + w - 25}" y="${y + 14}" text-anchor="middle" fill="#fef08a" font-size="8.2" font-weight="900">🧬携样</text>
+    `);
+  } else if (bcCell.is_depressurized) {
     parts.push(`
       <rect x="${x + w - 41}" y="${y + 4}" width="36" height="14" rx="4" fill="rgba(126,34,206,0.90)"/>
       <text x="${x + w - 23}" y="${y + 14}" text-anchor="middle" fill="#f3e8ff" font-size="8.5" font-weight="700">失压</text>
@@ -258,16 +292,26 @@ function renderBoardingCellOverlay({ cdef, bcCell, x, y, w, h, idPrefix }) {
     `);
   }
 
+  // Alien Environmental Hazard Strip (placed below troop dots at y+33 so dots never overlap hazard text!)
+  const hasHazard = Boolean(bcCell.hazard_label_zh);
+  if (hasHazard) {
+    parts.push(`
+      <rect x="${x + 6}" y="${y + 33}" width="${w - 12}" height="12" rx="3" fill="rgba(88,28,135,0.88)" stroke="rgba(244,114,182,0.78)" stroke-width="0.9"/>
+      <text x="${x + w / 2}" y="${y + 41.8}" text-anchor="middle" fill="#fde68a" font-size="7.6" font-weight="700">☣ ${esc(bcCell.hazard_label_zh)}</text>
+    `);
+  }
+
   // Colored regular troop dots (attacker upper-left, defender upper-right)
   const attDots = num(bcCell.att_dots, 0);
   const defDots = num(bcCell.def_dots, 0);
   if (attDots > 0 || defDots > 0) {
     const attCol = bcCell.att_color_hex || '#ef4444';
     const defCol = bcCell.def_color_hex || '#38bdf8';
+    const dotY = hasHazard ? y + 23 : y + 25;
     parts.push(`
       <g opacity="${bcCell.visible_now ? '1' : '0.45'}">
-        ${attDots > 0 ? renderTroopDotCluster(x + 11, y + 25, attDots, attCol, false) : ''}
-        ${defDots > 0 ? renderTroopDotCluster(x + w - 11, y + 25, defDots, defCol, true) : ''}
+        ${attDots > 0 ? renderTroopDotCluster(x + 11, dotY, attDots, attCol, false) : ''}
+        ${defDots > 0 ? renderTroopDotCluster(x + w - 11, dotY, defDots, defCol, true) : ''}
       </g>
     `);
   } else if (!bcCell.visible_now) {
@@ -284,7 +328,7 @@ function renderBoardingCellOverlay({ cdef, bcCell, x, y, w, h, idPrefix }) {
     const gap = 3;
     const totalW = elites.length * badgeW + (elites.length - 1) * gap;
     const startBx = x + (w - totalW) / 2;
-    const by = y + Math.max(38, Math.round(h * 0.44));
+    const by = hasHazard ? y + 47 : y + Math.max(38, Math.round(h * 0.44));
     elites.forEach((eb, idx) => {
       const bx = startBx + idx * (badgeW + gap);
       const meta = ELITE_WARBAND_ICON[eb.icon_key] || { glyph: '★', short: '精锐' };
@@ -294,10 +338,10 @@ function renderBoardingCellOverlay({ cdef, bcCell, x, y, w, h, idPrefix }) {
         : String(Math.round(num(eb.heads, 0)));
       parts.push(`
         <g>
-          <rect x="${bx}" y="${by}" width="${badgeW}" height="18" rx="5"
-            fill="rgba(2,6,23,0.92)" stroke="${esc(borderCol)}" stroke-width="1.6"/>
-          <text x="${bx + 10}" y="${by + 12.5}" text-anchor="middle" font-size="10.5">${meta.glyph}</text>
-          <text x="${bx + 25}" y="${by + 12}" text-anchor="middle" fill="#f8fafc" font-size="8.5" font-weight="700">${esc(cntTxt)}</text>
+          <rect x="${bx}" y="${by}" width="${badgeW}" height="16" rx="5"
+            fill="rgba(2,6,23,0.92)" stroke="${esc(borderCol)}" stroke-width="1.5"/>
+          <text x="${bx + 10}" y="${by + 11.5}" text-anchor="middle" font-size="10">${meta.glyph}</text>
+          <text x="${bx + 25}" y="${by + 11}" text-anchor="middle" fill="#f8fafc" font-size="8.2" font-weight="700">${esc(cntTxt)}</text>
         </g>
       `);
     });
@@ -310,7 +354,7 @@ function renderBoardingCellOverlay({ cdef, bcCell, x, y, w, h, idPrefix }) {
     const dgap = 3;
     const totalDw = defs.length * dw + (defs.length - 1) * dgap;
     const startDx = x + (w - totalDw) / 2;
-    const dy = y + h - 38;
+    const dy = hasHazard && elites.length > 0 ? y + h - 34 : y + h - 38;
     defs.forEach((df, idx) => {
       const dx = startDx + idx * (dw + dgap);
       const glyph = DEFENSE_BADGE_ICON[df.kind] || '🛡';
@@ -399,16 +443,21 @@ export function renderMultiDeckBlueprintSvg({
     centerDir = 'ventral';
   }
 
-  const deckFrameStroke = deckDef?.is_core_deck
-    ? 'rgba(245,158,11,0.52)'
-    : deckDef?.has_dorsal_exposure
-      ? 'rgba(56,189,248,0.52)'
-      : 'rgba(129,140,248,0.52)';
+  const alienStyle = boarding?.architecture_style && boarding.architecture_style !== 'imperial_modular'
+    ? boarding.architecture_style
+    : null;
+  const deckFrameStroke = (alienStyle && ALIEN_STYLE_FRAME[alienStyle])
+    || (deckDef?.is_core_deck
+      ? 'rgba(245,158,11,0.52)'
+      : deckDef?.has_dorsal_exposure
+        ? 'rgba(56,189,248,0.52)'
+        : 'rgba(129,140,248,0.52)');
 
   const clipDefs = [];
   const artLayer = [];
   const overlayLayer = [];
   const hitLayer = [];
+  const cellRectById = new Map();
 
   for (const cdef of deckCells) {
     const cid = num(cdef.cell_id);
@@ -416,16 +465,29 @@ export function renderMultiDeckBlueprintSvg({
     const y = num(cdef.svg_y);
     const w = num(cdef.svg_w);
     const h = num(cdef.svg_h);
+    cellRectById.set(cid, { x, y, w, h, cx: x + w / 2, cy: y + h / 2 });
     const blk = blockByCell.get(cid);
     const bcCell = boardingByCell.get(cid) || null;
     const isFogUnknown = Boolean(bcCell && bcCell.fog_state === 'fog_unknown');
     const comp = isFogUnknown ? null : (blk?.compartment || null);
     let vis = describeCompartmentVisual(comp);
-    if (!comp && bcCell && !isFogUnknown) {
+    if (!isFogUnknown && bcCell && bcCell.art_asset) {
+      vis = {
+        short: bcCell.alien_kind_label_zh || bcCell.fitout_label_zh || vis.short,
+        img: bcCell.art_asset,
+        glyph: alienStyle === 'void_organism' ? '🧬' : alienStyle === 'ironfang_scrap' ? '⚙' : '✦',
+        fixed: true,
+        accent: deckFrameStroke,
+        isSpaceBay: false,
+      };
+    } else if (!comp && bcCell && !isFogUnknown) {
       const fo = FITOUT_VISUAL[bcCell.fitout_kind] || COMP_VISUAL[bcCell.fitout_kind];
       vis = fo
         ? { ...fo, isSpaceBay: Boolean(FITOUT_VISUAL[bcCell.fitout_kind]) }
         : { short: bcCell.fitout_label_zh || '舱室', img: '', glyph: '■', fixed: false, accent: '#64748b', isSpaceBay: false };
+    }
+    if (isFogUnknown) {
+      vis = { short: '? 未侦明', img: '', glyph: '?', fixed: false, accent: '#475569', isSpaceBay: false };
     }
     const exposedDirs = Array.isArray(cdef.exposed_dirs) ? cdef.exposed_dirs : [];
     const isCoreLocked = Boolean(cdef.is_enclosed_core);
@@ -684,6 +746,57 @@ export function renderMultiDeckBlueprintSvg({
     }
   }
 
+  // Alien Topological Edge Overlays (Ironfang rust-orange blocked barricades & Inversewake violet Rift phase folds)
+  if (activeFilter === 'boarding' && boarding) {
+    const blockedEdges = Array.isArray(boarding.visible_blocked_edges) ? boarding.visible_blocked_edges : [];
+    for (const pair of blockedEdges) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const ra = cellRectById.get(num(pair[0]));
+      const rb = cellRectById.get(num(pair[1]));
+      if (!ra || !rb) continue;
+      const mx = (ra.cx + rb.cx) / 2;
+      const my = (ra.cy + rb.cy) / 2;
+      const horiz = Math.abs(ra.cx - rb.cx) >= Math.abs(ra.cy - rb.cy);
+      overlayLayer.push(`
+        <g>
+          ${horiz
+            ? `<line x1="${mx}" y1="${my - 26}" x2="${mx}" y2="${my + 26}" stroke="#f97316" stroke-width="6" stroke-linecap="round"/>
+               <line x1="${mx}" y1="${my - 26}" x2="${mx}" y2="${my + 26}" stroke="#431407" stroke-width="2" stroke-dasharray="4,4"/>`
+            : `<line x1="${mx - 26}" y1="${my}" x2="${mx + 26}" y2="${my}" stroke="#f97316" stroke-width="6" stroke-linecap="round"/>
+               <line x1="${mx - 26}" y1="${my}" x2="${mx + 26}" y2="${my}" stroke="#431407" stroke-width="2" stroke-dasharray="4,4"/>`}
+          <circle cx="${mx}" cy="${my}" r="10" fill="#431407" stroke="#fb923c" stroke-width="1.5"/>
+          <text x="${mx}" y="${my + 3.5}" text-anchor="middle" font-size="10">🧱</text>
+        </g>
+      `);
+    }
+    const riftEdges = Array.isArray(boarding.visible_rift_fold_edges) ? boarding.visible_rift_fold_edges : [];
+    for (const pair of riftEdges) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const ra = cellRectById.get(num(pair[0]));
+      const rb = cellRectById.get(num(pair[1]));
+      if (ra && rb) {
+        const mx = (ra.cx + rb.cx) / 2;
+        const my = (ra.cy + rb.cy) / 2;
+        overlayLayer.push(`
+          <g>
+            <line x1="${ra.cx}" y1="${ra.cy}" x2="${rb.cx}" y2="${rb.cy}"
+              stroke="#c084fc" stroke-width="3" stroke-dasharray="7,4" opacity="0.88"/>
+            <circle cx="${mx}" cy="${my}" r="10" fill="rgba(59,7,100,0.92)" stroke="#e9d5ff" stroke-width="1.3"/>
+            <text x="${mx}" y="${my + 3.5}" text-anchor="middle" font-size="10">🌀</text>
+          </g>
+        `);
+      } else if (ra || rb) {
+        const r = ra || rb;
+        overlayLayer.push(`
+          <g>
+            <rect x="${r.x + r.w - 38}" y="${r.y + r.h - 36}" width="34" height="13" rx="4" fill="rgba(88,28,135,0.92)" stroke="#c084fc" stroke-width="1"/>
+            <text x="${r.x + r.w - 21}" y="${r.y + r.h - 26.5}" text-anchor="middle" fill="#f3e8ff" font-size="7.8" font-weight="700">🌀折跃</text>
+          </g>
+        `);
+      }
+    }
+  }
+
   // Center-of-Mass Crosshair in Gravity filter
   if (activeFilter === 'gravity' && evaluation && deckCells.length > 0) {
     const first = deckCells[0];
@@ -709,20 +822,26 @@ export function renderMultiDeckBlueprintSvg({
   const fogPattern = `<pattern id="${idPrefix}-fog-hatch" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="12" stroke="rgba(148,163,184,0.35)" stroke-width="2.5"/></pattern>`;
   const pendingWaves = num(boarding?.pending_waves_count, 0);
   const intelPct = boarding ? num(boarding.intel_coverage_pct, 100) : null;
+  const resolvedBackdrop = boarding?.backdrop_asset || deckDef?.backdrop_asset || geometry.backdrop_asset;
+  const deckIdx = (geometry.decks || []).findIndex((d) => num(d.z) === deckZ);
+  const customDeckLbl = Array.isArray(boarding?.deck_layer_labels_zh) && deckIdx >= 0
+    ? boarding.deck_layer_labels_zh[deckIdx]
+    : null;
+  const deckTitleText = customDeckLbl || deckDef?.label_zh || '';
 
   return `
     <svg data-multideck-svg viewBox="0 0 ${vw} ${vh}" width="100%"
       style="max-height:560px;display:block;user-select:none;-webkit-user-select:none;border-radius:12px;border:1.5px solid ${deckFrameStroke};background:#060c18;box-shadow:0 10px 30px rgba(0,0,0,0.5)">
       <defs>${fogPattern}${clipDefs.join('')}</defs>
       <g pointer-events="none">
-        <image href="${esc(deckDef?.backdrop_asset || geometry.backdrop_asset)}" x="0" y="0" width="${vw}" height="${vh}" preserveAspectRatio="xMidYMid slice" opacity="0.88"/>
+        <image href="${esc(resolvedBackdrop)}" x="0" y="0" width="${vw}" height="${vh}" preserveAspectRatio="xMidYMid slice" opacity="0.88"/>
         <rect x="0" y="0" width="${vw}" height="${vh}" fill="${deckDef?.is_core_deck ? 'rgba(15,23,42,0.44)' : 'rgba(6,12,24,0.28)'}"/>
-        <rect x="16" y="14" width="210" height="26" rx="7" fill="rgba(2,6,23,0.82)" stroke="${deckFrameStroke}" stroke-width="1"/>
-        <text x="28" y="31" fill="#e2e8f0" font-size="11.5" font-weight="700">▲ 舰首 · ${esc(deckDef?.code || 'D0')} ${esc(deckDef?.label_zh || '')}</text>
+        <rect x="16" y="14" width="236" height="26" rx="7" fill="rgba(2,6,23,0.84)" stroke="${deckFrameStroke}" stroke-width="1"/>
+        <text x="28" y="31" fill="#e2e8f0" font-size="11.2" font-weight="700">▲ ${esc(deckDef?.code || 'D0')} · ${esc(deckTitleText)}</text>
         ${boarding ? `
-          <rect x="${vw - 236}" y="14" width="220" height="26" rx="7" fill="rgba(2,6,23,0.86)" stroke="${pendingWaves > 0 ? '#f59e0b' : 'rgba(56,189,248,0.55)'}" stroke-width="1.2"/>
-          <text x="${vw - 126}" y="31" text-anchor="middle" fill="${pendingWaves > 0 ? '#fde68a' : '#bae6fd'}" font-size="11" font-weight="700">
-            ${pendingWaves > 0 ? `🚀 外舰增援波次突入中 ×${pendingWaves}` : `👁 结构情报 ${intelPct}% · ${esc(boarding.mission_plan_label_zh || '跳帮作战')}`}
+          <rect x="${vw - 266}" y="14" width="252" height="26" rx="7" fill="rgba(2,6,23,0.88)" stroke="${pendingWaves > 0 ? '#f59e0b' : 'rgba(56,189,248,0.55)'}" stroke-width="1.2"/>
+          <text x="${vw - 140}" y="31" text-anchor="middle" fill="${pendingWaves > 0 ? '#fde68a' : '#bae6fd'}" font-size="10.2" font-weight="700">
+            ${pendingWaves > 0 ? `🚀 外舰增援波次突入中 ×${pendingWaves}` : `👁 情报 ${intelPct}% · ${esc(boarding.mission_plan_label_zh || '跳帮作战')}`}
           </text>
         ` : ''}
         ${artLayer.join('')}
@@ -761,13 +880,16 @@ export function renderDeckElevatorHtml({
         <span>🛗 分层甲板</span>
         <span class="v2-mono">${geometry.deck_count}层 · ${geometry.cell_count}格</span>
       </div>
-      ${geometry.decks.map((d) => {
+      ${geometry.decks.map((d, idx) => {
         const dz = num(d.z);
         const isAct = dz === num(activeDeckZ);
         const hasHit = hitDecks.has(dz);
         const hasFight = contestedDecks.has(dz);
         const hasSeized = seizedDecks.has(dz);
-        const tag = d.is_core_deck ? '🔒夹心' : d.has_dorsal_exposure && d.has_ventral_exposure ? '全露' : d.has_dorsal_exposure ? '背甲' : '腹甲';
+        const customLbl = Array.isArray(boarding?.deck_layer_labels_zh) && boarding.deck_layer_labels_zh[idx]
+          ? boarding.deck_layer_labels_zh[idx].split(' ')[0]
+          : null;
+        const tag = customLbl || (d.is_core_deck ? '🔒夹心' : d.has_dorsal_exposure && d.has_ventral_exposure ? '全露' : d.has_dorsal_exposure ? '背甲' : '腹甲');
         return `
           <button type="button"
             class="v2-btn v2-btn-sm ${isAct ? 'v2-btn-primary' : 'v2-btn-ghost'}"
@@ -775,7 +897,7 @@ export function renderDeckElevatorHtml({
             data-deck-select-z="${d.z}"
             data-deck-role="${roleTag}">
             <span class="v2-mono" style="font-weight:700">${esc(d.code)}</span>
-            <span style="font-size:10.5px;opacity:0.9">${tag}${hasFight ? ' ⚔' : hasSeized ? ' 🔴' : hasHit ? ' 🔥' : ''}</span>
+            <span style="font-size:10.5px;opacity:0.9">${esc(tag)}${hasFight ? ' ⚔' : hasSeized ? ' 🔴' : hasHit ? ' 🔥' : ''}</span>
           </button>
         `;
       }).join('')}

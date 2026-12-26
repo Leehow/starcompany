@@ -331,7 +331,11 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => {
+                let mut world: WorldV2 = serde_json::from_str(&json)?;
+                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
+                Ok(Some(world))
+            }
             None => Ok(None),
         }
     }
@@ -392,7 +396,11 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => {
+                let mut world: WorldV2 = serde_json::from_str(&json)?;
+                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
+                Ok(Some(world))
+            }
             None => Ok(None),
         }
     }
@@ -413,7 +421,11 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => {
+                let mut world: WorldV2 = serde_json::from_str(&json)?;
+                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
+                Ok(Some(world))
+            }
             None => Ok(None),
         }
     }

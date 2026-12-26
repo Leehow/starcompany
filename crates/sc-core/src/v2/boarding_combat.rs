@@ -25,13 +25,13 @@ use crate::v2::patent_ecosystem::{
 };
 use crate::v2::ship::boarding_graph::{
     build_boarding_graph_from_deck_layout, canonical_edge, count_intact_external_mounts,
-    deck_outer_pd_stats, effective_defense, BoardingGraph,
+    deck_outer_pd_stats, effective_defense_with_snap, BoardingGraph, DailyAlienBattleSnap,
 };
 use crate::v2::ship::damage::recompute_end_of_round_systems;
 use crate::v2::ship::geometry::{build_3d_structural_edges, build_deck_geometry};
 use crate::v2::ship::layout::{
-    DeckHitTelemetryEvent, Dir6, ExternalMountKind, FaceId, FixedCompartment, PowerHeatGear,
-    SpaceBayShell,
+    DeckHitTelemetryEvent, Dir6, ExternalMountKind, FaceId, FixedCompartment,
+    HullArchitectureStyle, PowerHeatGear, SpaceBayShell,
 };
 use crate::v2::ship_blocks::{
     chassis_cell_catalog, chassis_structural_edges, evaluate_macro_block_layout,
@@ -118,6 +118,8 @@ pub enum SabotageTarget {
     EnergyPool,
     OrdnanceMagazine,
     CitadelBridge,
+    /// Living Void Bio-Swarm organ excision (`SwarmBioPlasmaHeart` / `SwarmImmuneNode`) or Silicant `RelicVault` heist.
+    VisceralSample,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
@@ -149,6 +151,9 @@ impl BoardingMissionPlan {
             Self::SabotageSpecial {
                 target: SabotageTarget::CitadelBridge,
             } => "sabotage_bridge",
+            Self::SabotageSpecial {
+                target: SabotageTarget::VisceralSample,
+            } => "sabotage_sample",
             Self::DestroyShip => "destroy_ship",
             Self::DelayPinning => "delay_pinning",
         }
@@ -169,10 +174,141 @@ impl BoardingMissionPlan {
             Self::SabotageSpecial {
                 target: SabotageTarget::CitadelBridge,
             } => "特种破袭·瘫舰桥",
-            Self::DestroyShip => "装药毁舰",
+            Self::SabotageSpecial {
+                target: SabotageTarget::VisceralSample,
+            } => "特种采样·活体器官/圣柜",
+            Self::DestroyShip => "装药毁舰/深核斩首",
             Self::DelayPinning => "牵制锁船",
         }
     }
+}
+
+/// Authoritative boarding permission decision returned by `boarding_policy()` (`06_final_design.md §3.1`, closes Codex M1!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardingPolicyDecision {
+    pub style: HullArchitectureStyle,
+    pub allowed_plans: Vec<BoardingMissionPlan>,
+    pub can_capture_hull: bool,
+}
+
+/// SINGLE authoritative boarding permission & allowed-mission gate shared by commands, AI, and `SeatView`!
+pub fn boarding_policy(
+    world: &WorldV2,
+    attacker_polity: &str,
+    target_ship_id: &str,
+    requested_plan: Option<BoardingMissionPlan>,
+) -> Result<BoardingPolicyDecision, CoreError> {
+    let Some(target) = world.assets.ships.get(target_ship_id) else {
+        return Err(CoreError::InvalidAction(format!(
+            "找不到目标舰船: {target_ship_id}"
+        )));
+    };
+    let Some(defender_polity) = ship_affiliated_polity(world, target_ship_id) else {
+        return Err(CoreError::InvalidAction("目标船只无主权归属".into()));
+    };
+    let att_caps = faction_combat_capabilities(attacker_polity);
+    let def_caps = faction_combat_capabilities(&defender_polity);
+    if !att_caps.can_board || !def_caps.can_be_boarded {
+        return Err(CoreError::InvalidAction(
+            "当前阵营或目标舰体不可执行接舷跳帮".into(),
+        ));
+    }
+
+    let style = world
+        .assets
+        .ship_deck_states
+        .get(target_ship_id)
+        .and_then(|rt| rt.layout.alien.as_ref())
+        .map(|a| a.style)
+        .unwrap_or_else(|| HullArchitectureStyle::from_polity_id(&defender_polity));
+
+    let allowed_plans = match style {
+        HullArchitectureStyle::VoidOrganism => {
+            if !matches!(target.specs.hull_class, HullClass::Cruiser | HullClass::Battleship) {
+                return Err(CoreError::InvalidAction(
+                    "小型虫舰（护卫级撕裂战虫）无可供渗透的体腔器官，仅中型酸蚀巨虫与大型母巢巨兽允许特种跳帮"
+                        .into(),
+                ));
+            }
+            if crate::v2::wild_factions::is_non_civilized_polity(attacker_polity) {
+                return Err(CoreError::InvalidAction(
+                    "野生阵营不会对噬星虫潮生物巨兽执行活体跳帮采样".into(),
+                ));
+            }
+            vec![
+                BoardingMissionPlan::SabotageSpecial {
+                    target: SabotageTarget::VisceralSample,
+                },
+                BoardingMissionPlan::DestroyShip,
+            ]
+        }
+        HullArchitectureStyle::InversewakeRift => vec![
+            BoardingMissionPlan::DestroyShip,
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::EngineRoom,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::EnergyPool,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::CitadelBridge,
+            },
+            BoardingMissionPlan::DelayPinning,
+        ],
+        HullArchitectureStyle::SilicantForge => vec![
+            BoardingMissionPlan::CaptureHull,
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::VisceralSample,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::EngineRoom,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::EnergyPool,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::CitadelBridge,
+            },
+            BoardingMissionPlan::DestroyShip,
+            BoardingMissionPlan::DelayPinning,
+        ],
+        HullArchitectureStyle::IronfangScrap
+        | HullArchitectureStyle::StarweaveCrystal
+        | HullArchitectureStyle::ImperialModular => vec![
+            BoardingMissionPlan::CaptureHull,
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::EngineRoom,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::EnergyPool,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::OrdnanceMagazine,
+            },
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::CitadelBridge,
+            },
+            BoardingMissionPlan::DestroyShip,
+            BoardingMissionPlan::DelayPinning,
+        ],
+    };
+
+    let can_capture_hull = style.can_capture_hull() && def_caps.can_capture_hull;
+    if let Some(plan) = requested_plan {
+        if !allowed_plans.contains(&plan) {
+            return Err(CoreError::InvalidAction(format!(
+                "目标「{}」不支持「{}」跳帮任务计划",
+                style.label_zh(),
+                plan.label_zh()
+            )));
+        }
+    }
+
+    Ok(BoardingPolicyDecision {
+        style,
+        allowed_plans,
+        can_capture_hull,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
@@ -367,6 +503,25 @@ pub struct ShipBoardingCampaign {
     pub att_cell_rem: BTreeMap<u8, BTreeMap<String, i64>>,
     #[serde(default, with = "crate::v2::types::u8_str_key_map")]
     pub def_cell_rem: BTreeMap<u8, BTreeMap<String, i64>>,
+    // --- [alien-bio-ship-v1] Asymmetric Non-Human & Living Bio-Ship Campaign State (100% JSON-safe!) ---
+    /// Progressive VoidOrganism exterior breach openness (`10_000 -> 0`; `0` = healed shut).
+    #[serde(default, with = "crate::v2::types::u8_str_key_map")]
+    pub breach_openness_bp: BTreeMap<u8, u16>,
+    /// Remaining HP of Ironfang destructible `blocked_edges` (`10_000 -> 0`; `0` moves edge into `breached_blocked_edges`).
+    #[serde(default, with = "crate::v2::types::map_as_vec")]
+    pub blocked_edge_hp_bp: BTreeMap<(u8, u8), u16>,
+    /// Ironfang blocked edges already blasted open during this battle.
+    #[serde(default)]
+    pub breached_blocked_edges: Vec<(u8, u8)>,
+    /// Current VoidOrganism immune escalation (`0..=10_000 bp`).
+    #[serde(default)]
+    pub immune_escalation_bp: u16,
+    /// Current Inversewake 3-phase corridor state (`0..=2`).
+    #[serde(default)]
+    pub current_rift_phase: u8,
+    /// Stable per-slice environmental hazard attrition remainders (`map_as_vec`, preserves remainders across moves!).
+    #[serde(default, with = "crate::v2::types::map_as_vec")]
+    pub unit_hazard_rem: BTreeMap<(PolityId, GroundUnitKind, bool), u32>,
 }
 
 // ============================= 2. Projected View Types (Zero JS Math) =============================
@@ -443,6 +598,21 @@ pub struct ViewCutawayCell {
     pub elite_badges: Vec<ViewBoardingEliteBadge>,
     #[serde(default)]
     pub defenses: Vec<ViewCellDefenseBadge>,
+    // --- [alien-bio-ship-architecture] Fog-Safe Alien / Bio-Organism Cell Semantics (strictly None/0/false under FogUnknown!) ---
+    #[serde(default)]
+    pub art_asset: Option<String>,
+    #[serde(default)]
+    pub alien_kind: Option<String>,
+    #[serde(default)]
+    pub alien_kind_label_zh: Option<String>,
+    #[serde(default)]
+    pub hazard_label_zh: Option<String>,
+    #[serde(default)]
+    pub hazard_loss_bp: u32,
+    #[serde(default)]
+    pub breach_openness_pct: Option<u8>,
+    #[serde(default)]
+    pub has_sample_carrier: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +702,35 @@ pub struct ViewBoardingCampaign {
     pub vent_cooldown_days: u8,
     #[serde(default)]
     pub seal_cooldown_days: u8,
+    // --- [alien-bio-ship-architecture] Asymmetric Non-Human & Living Bio-Ship Projection ---
+    #[serde(default)]
+    pub architecture_style: String,
+    #[serde(default)]
+    pub style_label_zh: String,
+    #[serde(default)]
+    pub backdrop_asset: Option<String>,
+    #[serde(default)]
+    pub deck_layer_labels_zh: Vec<String>,
+    #[serde(default)]
+    pub allowed_plans: Vec<String>,
+    #[serde(default)]
+    pub can_capture_hull: bool,
+    #[serde(default)]
+    pub immune_escalation_pct: u8,
+    #[serde(default)]
+    pub rift_phase_index: Option<u8>,
+    #[serde(default)]
+    pub rift_phase_days_left: Option<u8>,
+    #[serde(default)]
+    pub visible_blocked_edges: Vec<(u8, u8)>,
+    #[serde(default)]
+    pub visible_rift_fold_edges: Vec<(u8, u8)>,
+    #[serde(default)]
+    pub sample_carrier_cell: Option<u8>,
+    #[serde(default)]
+    pub sample_extracted: bool,
+    #[serde(default)]
+    pub pending_demo_detonation_day: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +748,16 @@ pub struct ViewBoardingTargetOption {
     pub attacker_marines_available: i64,
     pub shuttle_hangar_count: u8,
     pub breach_reason_zh: String,
+    #[serde(default)]
+    pub architecture_style: String,
+    #[serde(default)]
+    pub style_label_zh: String,
+    #[serde(default)]
+    pub allowed_plans: Vec<String>,
+    #[serde(default)]
+    pub can_capture_hull: bool,
+    #[serde(default)]
+    pub default_mission_plan: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -947,7 +1156,12 @@ fn recompute_contested_frontline_graph(
     }
     if next_contested.is_empty() {
         for &s_cid in &campaign.seized_cells {
-            let mut m = graph.neighbors_mask(s_cid, false) & graph.valid_cells_mask;
+            let mut m = graph.active_neighbors(
+                s_cid,
+                campaign.current_rift_phase,
+                &campaign.breached_blocked_edges,
+                false,
+            ) & graph.valid_cells_mask;
             while m != 0 {
                 let nb = m.trailing_zeros() as u8;
                 m &= m - 1;
@@ -1120,9 +1334,11 @@ fn build_boarding_graph_from_legacy_topology(topo: &ResolvedShipTopology) -> Boa
     BoardingGraph {
         chassis: topo.chassis,
         legacy_topology_v1: true,
+        architecture_style: HullArchitectureStyle::ImperialModular,
         cell_count,
         valid_cells_mask,
         enclosed_core_mask,
+        boarding_entry_mask: valid_cells_mask & !enclosed_core_mask,
         face_list,
         face_to_idx,
         cell_faces,
@@ -1130,6 +1346,10 @@ fn build_boarding_graph_from_legacy_topology(topo: &ResolvedShipTopology) -> Boa
         adj_same_deck,
         adj_service_shaft,
         adj_bulkhead_vertical,
+        adj_alien_base: [0u64; 64],
+        blocked_edges: Vec::new(),
+        phase_edges: Vec::new(),
+        phase_offset: 0,
         citadel_mask,
         engine_mask,
         energy_pool_mask,
@@ -1143,7 +1363,19 @@ fn build_boarding_graph_from_legacy_topology(topo: &ResolvedShipTopology) -> Boa
         civilian_accessible_mask,
         space_bay_mask,
         ventable_mask,
+        warboss_throne_mask: 0,
+        slag_boiler_mask: 0,
+        resonance_prism_mask: 0,
+        sail_heart_mask: 0,
+        induction_furnace_mask: 0,
+        relic_vault_mask: 0,
+        swarm_chitin_mask: 0,
+        swarm_artery_mask: 0,
+        swarm_immune_mask: 0,
+        swarm_heart_mask: 0,
+        swarm_nucleus_mask: 0,
         cell_compartments,
+        alien_cells: Vec::new(),
     }
 }
 
@@ -1245,6 +1477,7 @@ fn wild_boarding_wave_slices_from_ships(
                 unit_kind: uk,
                 heads: h,
                 is_non_human: true,
+                carrying_sample: false,
             });
         }
     } else {
@@ -1264,6 +1497,7 @@ fn wild_boarding_wave_slices_from_ships(
                     unit_kind: *uk,
                     heads: scaled,
                     is_non_human: true,
+                    carrying_sample: false,
                 });
             }
         }
@@ -1475,6 +1709,16 @@ fn distribute_slices_across_weighted_cells(
         if sl.heads <= 0 {
             continue;
         }
+        // Sample-carrying slice NEVER splits across multiple cells (closes Codex B5 / PA-B2!).
+        if sl.carrying_sample {
+            let best_cid = weighted_cells
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|&(c, _)| c)
+                .unwrap_or(weighted_cells[0].0);
+            out.entry(best_cid).or_default().push(sl);
+            continue;
+        }
         let mut assigned = 0i64;
         let mut allocs: Vec<(u8, i64, i128)> = Vec::with_capacity(weighted_cells.len());
         for &(cid, w) in weighted_cells {
@@ -1501,6 +1745,7 @@ fn distribute_slices_across_weighted_cells(
                     unit_kind: sl.unit_kind,
                     heads: h,
                     is_non_human: sl.is_non_human,
+                    carrying_sample: false,
                 });
             }
         }
@@ -1538,6 +1783,7 @@ fn populate_initial_defender_by_cell(
                         unit_kind: sl.unit_kind,
                         heads: sl.heads,
                         is_non_human: false,
+                        carrying_sample: false,
                     });
                 }
             }
@@ -1551,9 +1797,37 @@ fn populate_initial_defender_by_cell(
                         unit_kind: GroundUnitKind::LineInfantry,
                         heads: c.persons,
                         is_non_human: false,
+                        carrying_sample: false,
                     });
                 }
             }
+        }
+    } else if defender_polity == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+        // Seed initial living immune phagocytes directly from the Bio-Leviathan's finite `internal_reserve_heads`!
+        let want = match graph.chassis {
+            BlockChassisTier::Capital | BlockChassisTier::Titan => 800i64,
+            _ => 400i64,
+        };
+        let drawn = world
+            .assets
+            .ship_deck_states
+            .get_mut(target_ship_id)
+            .and_then(|rt| rt.alien_runtime.as_mut())
+            .map(|ar| {
+                let take = ar.internal_reserve_heads.min(want);
+                ar.internal_reserve_heads -= take;
+                take
+            })
+            .unwrap_or(0);
+        if drawn > 0 {
+            def_slices.push(OwnedGroundSlice {
+                owner_polity: defender_polity.to_string(),
+                origin_planet: "void_swarm_organism".to_string(),
+                unit_kind: GroundUnitKind::SwarmPhagocyteSwarm,
+                heads: drawn,
+                is_non_human: true,
+                carrying_sample: false,
+            });
         }
     } else if let Ok(wkind) = WildFactionKind::parse_id(defender_polity) {
         let hull_class = world
@@ -1564,14 +1838,29 @@ fn populate_initial_defender_by_cell(
             .unwrap_or(HullClass::Cruiser);
         let garrison = crate::v2::wild_factions::wild_ship_garrison_units(wkind, hull_class);
         let orig = format!("wild_enclave_{defender_polity}");
+        // Cap Starweave ship initial boarding garrison strictly by `alien_runtime.starweave_soul_quota` (closes Codex B1!).
+        let starweave_cap = if wkind == WildFactionKind::StarweaveCourt {
+            world
+                .assets
+                .ship_deck_states
+                .get(target_ship_id)
+                .and_then(|rt| rt.alien_runtime.as_ref())
+                .map(|ar| ar.starweave_soul_quota.max(0))
+        } else {
+            None
+        };
+        let mut rem_cap = starweave_cap.unwrap_or(i64::MAX);
         for (uk, h) in garrison {
-            if h > 0 {
+            let eff_h = h.min(rem_cap);
+            if eff_h > 0 {
+                rem_cap = rem_cap.saturating_sub(eff_h);
                 def_slices.push(OwnedGroundSlice {
                     owner_polity: defender_polity.to_string(),
                     origin_planet: orig.clone(),
                     unit_kind: uk,
-                    heads: h,
+                    heads: eff_h,
                     is_non_human: true,
+                    carrying_sample: false,
                 });
             }
         }
@@ -1650,6 +1939,24 @@ fn deduct_defender_cell_casualties(
         }
     }
     force_transfer::normalize_owned_slices(cell_slices);
+
+    // Single-source Starweave soul deduction on boarding defender deaths (`committed -> lost` once, closes Codex B1 / PA-B3!).
+    if total_dead > 0
+        && world.assets.ships.get(target_ship_id).is_some_and(|s| {
+            s.owner == OwnerId::Polity(crate::v2::wild_factions::WILD_STARWEAVE_ID.to_string())
+        })
+    {
+        if let Some(ar) = world
+            .assets
+            .ship_deck_states
+            .get_mut(target_ship_id)
+            .and_then(|rt| rt.alien_runtime.as_mut())
+        {
+            let soul_loss = total_dead.min(ar.starweave_soul_quota.max(0));
+            ar.starweave_soul_quota = ar.starweave_soul_quota.saturating_sub(soul_loss);
+        }
+        crate::v2::wild_factions::reconcile_starweave_souls(world);
+    }
 
     if !human_origin_dead.is_empty() {
         let mut deducted_by_origin: BTreeMap<PlanetId, i64> = BTreeMap::new();
@@ -1762,6 +2069,7 @@ fn return_allied_defender_relief_slices(world: &mut WorldV2, camp: &ShipBoarding
                     unit_kind: sl.unit_kind,
                     heads: taken,
                     is_non_human: false,
+                    carrying_sample: false,
                 });
             }
         }
@@ -2235,11 +2543,20 @@ pub fn boarding_suppression_modifiers(
         .unwrap_or(12);
     let seized_pct = (camp.seized_cells.len() as i128 * 100) / total_cells;
 
-    // Friendly auto-suppression strictly gated: >= 500 interior heads AND (seized >= 15% OR SuppressAndDock) AND < 10 days!
-    let auto_suppress = camp.attacker_polity == attacker_polity
+    // Friendly auto-suppression strictly gated: >= 500 interior heads AND (seized >= 15% OR SuppressAndDock)
+    // AND < 10 days (capped at < 6 days for VoidOrganism coalition protection, closing PA-M1 without inventing a parallel rule!).
+    let is_swarm_target = camp.defender_polity == crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
+    let is_coalition_ally = is_swarm_target
+        && world
+            .polities
+            .get(attacker_polity)
+            .and_then(|p| p.diplomacy.get(&camp.attacker_polity))
+            .is_some_and(|d| matches!(d, DiplomaticState::TradePact));
+    let max_suppress_days = if is_swarm_target { 6 } else { 10 };
+    let auto_suppress = (camp.attacker_polity == attacker_polity || is_coalition_ally)
         && att_interior_heads >= 500
         && (seized_pct >= 15 || camp.doctrine.ext_offense == BoardingExtOffense::SuppressAndDock)
-        && camp.suppression_days_used < 10;
+        && camp.suppression_days_used < max_suppress_days;
 
     let (hull_dmg_bp, pd_eng_bp) = if auto_suppress {
         (3_500i128, 18_000i128)
@@ -2629,6 +2946,7 @@ fn choose_graph_breach_entries(
         let bit = BoardingGraph::cell_bit(cid);
         if (graph.valid_cells_mask & bit) == 0
             || (graph.enclosed_core_mask & bit) != 0
+            || (graph.boarding_entry_mask & bit) == 0
             || graph.cell_faces[cid as usize].is_empty()
         {
             continue;
@@ -2677,12 +2995,28 @@ pub fn launch_marine_boarding_assault(
     target_ship_id: &str,
     enforce_lord_house_guard: bool,
 ) -> Result<String, CoreError> {
+    let policy = boarding_policy(world, attacker_polity, target_ship_id, None)?;
+    let already_sampled = world
+        .assets
+        .ship_deck_states
+        .get(target_ship_id)
+        .and_then(|rt| rt.alien_runtime.as_ref())
+        .is_some_and(|ar| ar.sample_extracted);
+    let default_plan = if policy.style == HullArchitectureStyle::VoidOrganism && already_sampled {
+        BoardingMissionPlan::DestroyShip
+    } else {
+        policy
+            .allowed_plans
+            .first()
+            .copied()
+            .unwrap_or(BoardingMissionPlan::CaptureHull)
+    };
     launch_boarding_assault_with_plan(
         world,
         attacker_polity,
         attacker_fleet_id,
         target_ship_id,
-        BoardingMissionPlan::CaptureHull,
+        default_plan,
         enforce_lord_house_guard,
     )
 }
@@ -2755,11 +3089,7 @@ pub fn launch_boarding_assault_with_plan(
 
     let att_caps = faction_combat_capabilities(attacker_polity);
     let def_caps = faction_combat_capabilities(&defender_polity);
-    if !att_caps.can_board || !def_caps.can_be_boarded {
-        return Err(CoreError::InvalidAction(
-            "目标为深空噬星虫群有机生物母体或不可登舰实体，无人类气闸与廊道舱室，不可执行接舷跳帮".into(),
-        ));
-    }
+    let _policy = boarding_policy(world, attacker_polity, target_ship_id, Some(mission_plan))?;
     if defender_polity == attacker_polity {
         return Err(CoreError::InvalidAction("不可对本国舰艇发起跳帮突击".into()));
     }
@@ -2952,11 +3282,16 @@ pub fn launch_boarding_assault_with_plan(
         .map(|s| s.heads.max(0))
         .sum();
 
-    // Record initial breach discovery in ship interior intel (strictly entry + 1-hop same-deck!)
+    // Record initial breach discovery in ship interior intel (strictly entry + 1-hop active neighbors!)
+    let (init_rift_phase, _) = graph.rift_phase_at_day(world.clock.day);
     let mut init_disc = 0u64;
     for &cid in &entry_cells {
-        init_disc |= BoardingGraph::cell_bit(cid)
-            | (graph.adj_same_deck[cid as usize] & graph.valid_cells_mask);
+        let nbrs = if graph.architecture_style == HullArchitectureStyle::ImperialModular {
+            graph.adj_same_deck[cid as usize]
+        } else {
+            graph.active_neighbors(cid, init_rift_phase, &[], false)
+        };
+        init_disc |= BoardingGraph::cell_bit(cid) | (nbrs & graph.valid_cells_mask);
     }
     ship_intel::record_combat_cell_discovery(world, attacker_polity, target_ship_id, init_disc);
 
@@ -2964,6 +3299,18 @@ pub fn launch_boarding_assault_with_plan(
         BoardingGraph::mask_to_cells(graph.citadel_mask).into_iter().collect();
     let reactor_objective_cells: BTreeSet<u8> =
         BoardingGraph::mask_to_cells(graph.power_engine_mask()).into_iter().collect();
+
+    let mut init_breach_openness_bp = BTreeMap::new();
+    if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+        for &cid in &entry_cells {
+            init_breach_openness_bp.insert(cid, 10_000u16);
+        }
+    }
+    let mut init_blocked_edge_hp = BTreeMap::new();
+    for &edge in &graph.blocked_edges {
+        init_blocked_edge_hp.insert(edge, 10_000u16);
+    }
+    let (init_rift_phase, _) = graph.rift_phase_at_day(world.clock.day);
 
     let campaign_id = world.ids.alloc("board");
     let mut campaign = ShipBoardingCampaign {
@@ -3018,6 +3365,12 @@ pub fn launch_boarding_assault_with_plan(
         uses_3d_multideck: world.assets.ship_deck_states.contains_key(target_ship_id),
         att_cell_rem: BTreeMap::new(),
         def_cell_rem: BTreeMap::new(),
+        breach_openness_bp: init_breach_openness_bp,
+        blocked_edge_hp_bp: init_blocked_edge_hp,
+        breached_blocked_edges: Vec::new(),
+        immune_escalation_bp: 0,
+        current_rift_phase: init_rift_phase,
+        unit_hazard_rem: BTreeMap::new(),
     };
     recompute_contested_frontline_graph(&graph, &mut campaign);
 
@@ -3452,8 +3805,12 @@ pub fn dispatch_boarding_wave(
                             && !camp_snap.contested_cells.contains(&cid)
                         {
                             // Prefer intact friendly airlock adjacent to contested frontline!
-                            let adj_front = (graph.neighbors_mask(cid, false)
-                                & mask_from_cell_set(&camp_snap.contested_cells))
+                            let adj_front = (graph.active_neighbors(
+                                cid,
+                                camp_snap.current_rift_phase,
+                                &camp_snap.breached_blocked_edges,
+                                false,
+                            ) & mask_from_cell_set(&camp_snap.contested_cells))
                                 != 0;
                             if adj_front { 1_050 } else { 850 }
                         } else {
@@ -3714,25 +4071,35 @@ pub fn set_boarding_mission_plan(
     target_ship_id: &str,
     mission_plan: BoardingMissionPlan,
 ) -> Result<String, CoreError> {
+    {
+        let camp = world
+            .assets
+            .active_boardings
+            .get(target_ship_id)
+            .ok_or_else(|| {
+                CoreError::InvalidAction(format!("目标舰 {target_ship_id} 无活跃跳帮战"))
+            })?;
+        if camp.campaign_id != campaign_id {
+            return Err(CoreError::InvalidAction(format!(
+                "跳帮战役编号不匹配: 期望 {}，收到 {campaign_id}",
+                camp.campaign_id
+            )));
+        }
+        if camp.phase == BoardingPhase::Closed {
+            return Err(CoreError::InvalidAction("该跳帮战役已结束".into()));
+        }
+        if camp.attacker_polity != polity_id {
+            return Err(CoreError::InvalidAction(
+                "仅主攻方政权可切换跳帮任务计划".into(),
+            ));
+        }
+    }
+    let _ = boarding_policy(world, polity_id, target_ship_id, Some(mission_plan))?;
     let camp = world
         .assets
         .active_boardings
         .get_mut(target_ship_id)
         .ok_or_else(|| CoreError::InvalidAction(format!("目标舰 {target_ship_id} 无活跃跳帮战")))?;
-    if camp.campaign_id != campaign_id {
-        return Err(CoreError::InvalidAction(format!(
-            "跳帮战役编号不匹配: 期望 {}，收到 {campaign_id}",
-            camp.campaign_id
-        )));
-    }
-    if camp.phase == BoardingPhase::Closed {
-        return Err(CoreError::InvalidAction("该跳帮战役已结束".into()));
-    }
-    if camp.attacker_polity != polity_id {
-        return Err(CoreError::InvalidAction(
-            "仅主攻方政权可切换跳帮任务计划".into(),
-        ));
-    }
     camp.mission_plan = mission_plan;
     camp.recent_corridor_events.push(format!(
         "第{}日 · 【切换任务计划】攻方调整跳帮作战目标为「{}」",
@@ -3884,8 +4251,59 @@ fn destroy_boarded_ship_cleanly(
 /// Daily Phase 3 boarding corridor resolution, mutual human<->wild AI auto-boarding, and live external reinforcements.
 pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes: Vec<String> = Vec::new();
+    let today = world.clock.day;
 
-    // 1. Tactical AI auto-boarding (mutual Human <-> Wild via `faction_combat_capabilities`, NEVER Void Swarm!)
+    // 0. Detonate any persisted armed `DestroyShip` / `NeuralKill` charges whose `pending_demo_detonation_day <= today`!
+    //    Guarantees early squad extraction NEVER cancels an armed demolition charge (closes Codex B6!).
+    let due_demos: Vec<(ShipId, Option<PolityId>)> = world
+        .assets
+        .ship_deck_states
+        .iter()
+        .filter_map(|(sid, rt)| {
+            let ar = rt.alien_runtime.as_ref()?;
+            let det_day = ar.pending_demo_detonation_day?;
+            (det_day <= today).then(|| (sid.clone(), ar.pending_demo_owner.clone()))
+        })
+        .collect();
+    for (sid, owner_opt) in due_demos {
+        let ship_info = world
+            .assets
+            .ships
+            .get(&sid)
+            .map(|s| (s.name.clone(), s.owner.clone(), s.hp_milli > 0));
+        if let Some((sname, owner, alive)) = ship_info {
+            if alive {
+                let is_swarm = matches!(&owner, OwnerId::Polity(p) if p == crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+                let msg = format!(
+                    "【深核神经斩首起爆】预设引信在「{sname}」核心引爆，目标巨舰从内部彻底解体沉没！"
+                );
+                if let Some(camp) = world.assets.active_boardings.remove(&sid) {
+                    let _ = destroy_boarded_ship_cleanly(world, camp, &msg);
+                } else {
+                    force_transfer::finalize_ship_removal(world, &sid, &msg);
+                    for pol in world.polities.values_mut() {
+                        for flt in pol.fleets.values_mut() {
+                            flt.ship_ids.retain(|x| x != &sid);
+                        }
+                    }
+                    world.assets.ships.remove(&sid);
+                }
+                if is_swarm {
+                    world.governance.void_swarm.brood_ships_destroyed_by_civs = world
+                        .governance
+                        .void_swarm
+                        .brood_ships_destroyed_by_civs
+                        .saturating_add(1);
+                }
+                if let Some(opid) = owner_opt {
+                    let _ = opid;
+                }
+                notes.push(msg);
+            }
+        }
+    }
+
+    // 1. Tactical AI auto-boarding (Human <-> Human/Wild + Human -> VoidSwarm Cruiser/Battleship via `boarding_policy`!)
     let auto_launches = plan_tactical_ai_boarding_launches(world);
     for (att_pid, att_fid, target_sid, plan) in auto_launches {
         let res = if is_wild_faction_polity(&att_pid) {
@@ -3902,7 +4320,6 @@ pub fn step_boarding_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
     }
 
     // 2. Build shared per-system per-day escort PD pool LAZILY only when waves arrive today (0 cost on 99.5% of days!)
-    let today = world.clock.day;
     let any_arriving_waves = world
         .assets
         .active_boardings
@@ -4367,7 +4784,14 @@ fn plan_tactical_ai_boarding_launches(
                 }
 
                 // Pure-integer AI utility gate (never peeking at hidden interior cells!)
-                let def_est = if faction_combat_capabilities(&def_pid).uses_human_population {
+                let is_swarm_target = def_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
+                let def_est = if is_swarm_target {
+                    match ship.specs.hull_class {
+                        HullClass::Battleship => 1_800,
+                        HullClass::Cruiser => 900,
+                        _ => 99_999,
+                    }
+                } else if faction_combat_capabilities(&def_pid).uses_human_population {
                     count_ship_role_persons(world, sid, ShipCohortRole::Marine)
                         + (count_ship_role_persons(world, sid, ShipCohortRole::NavalCrew) / 2)
                 } else {
@@ -4377,7 +4801,10 @@ fn plan_tactical_ai_boarding_launches(
                         _ => 1_200,
                     }
                 };
-                if avail_marines * 3 < def_est * 2 {
+                if !is_swarm_target && avail_marines * 3 < def_est * 2 {
+                    continue;
+                }
+                if is_swarm_target && (is_wild_att || avail_marines < 400) {
                     continue;
                 }
 
@@ -4394,7 +4821,33 @@ fn plan_tactical_ai_boarding_launches(
                         .is_some_and(|rt| matches!(rt.weapon_gear, PowerHeatGear::Offline0))
                     || ship.training_bp <= 3_500;
 
-                let plan = if let Ok(wk) = WildFactionKind::parse_id(pid) {
+                let plan_opt = if is_swarm_target {
+                    if !matches!(ship.specs.hull_class, HullClass::Cruiser | HullClass::Battleship) {
+                        None
+                    } else {
+                        let sample_done = world
+                            .assets
+                            .ship_deck_states
+                            .get(sid)
+                            .and_then(|rt| rt.alien_runtime.as_ref())
+                            .is_some_and(|ar| ar.sample_extracted);
+                        let eff_intel = crate::v2::combat_intel::effective_swarm_weakness_intel_bp(world, pid);
+                        if !sample_done
+                            && eff_intel < 8_000
+                            && world.governance.void_swarm.galaxy_bio_excision_bonus_bp < 3_600
+                        {
+                            Some(BoardingMissionPlan::SabotageSpecial {
+                                target: SabotageTarget::VisceralSample,
+                            })
+                        } else if matches!(ship.specs.hull_class, HullClass::Battleship)
+                            && avail_marines >= 1_200
+                        {
+                            Some(BoardingMissionPlan::DestroyShip)
+                        } else {
+                            None
+                        }
+                    }
+                } else if let Ok(wk) = WildFactionKind::parse_id(pid) {
                     let base = crate::v2::wild_factions::choose_wild_boarding_mission(
                         wk,
                         ship.specs.hull_class,
@@ -4406,23 +4859,32 @@ fn plan_tactical_ai_boarding_launches(
                         && already_sabotaged
                     {
                         if wk == WildFactionKind::StarweaveCourt {
-                            continue; // Starweave already crippled target; avoid repetitive spam!
-                        }
-                        if avail_marines >= def_est {
-                            BoardingMissionPlan::CaptureHull
+                            None // Starweave already crippled target; avoid repetitive spam!
+                        } else if avail_marines >= def_est
+                            && faction_combat_capabilities(&def_pid).can_capture_hull
+                        {
+                            Some(BoardingMissionPlan::CaptureHull)
                         } else {
-                            BoardingMissionPlan::DestroyShip
+                            Some(BoardingMissionPlan::DestroyShip)
                         }
                     } else {
-                        base
+                        Some(base)
+                    }
+                } else if !faction_combat_capabilities(&def_pid).can_capture_hull {
+                    if !already_sabotaged && avail_marines < def_est * 2 {
+                        Some(BoardingMissionPlan::SabotageSpecial {
+                            target: SabotageTarget::EnergyPool,
+                        })
+                    } else {
+                        Some(BoardingMissionPlan::DestroyShip)
                     }
                 } else if is_gunfire_stalled_for_boarding(world, sid)
                     && !already_sabotaged
                     && avail_marines < def_est * 2
                 {
-                    BoardingMissionPlan::SabotageSpecial {
+                    Some(BoardingMissionPlan::SabotageSpecial {
                         target: SabotageTarget::EnergyPool,
-                    }
+                    })
                 } else if already_sabotaged
                     && avail_marines < (def_est * 3) / 2
                     && matches!(
@@ -4430,13 +4892,31 @@ fn plan_tactical_ai_boarding_launches(
                         HullClass::Cruiser | HullClass::Battleship
                     )
                 {
-                    BoardingMissionPlan::DestroyShip
+                    Some(BoardingMissionPlan::DestroyShip)
                 } else {
-                    BoardingMissionPlan::CaptureHull
+                    Some(BoardingMissionPlan::CaptureHull)
                 };
+                let Some(plan) = plan_opt else {
+                    continue;
+                };
+                if boarding_policy(world, pid, sid, Some(plan)).is_err() {
+                    continue;
+                }
                 let prio = (ship.specs.hull_class.command_size() as i64) * 10_000
                     - ((ship.hp_milli * 1_000) / ship.specs.max_hp_milli.max(1))
-                    + if compromised { 2_500 } else { 0 };
+                    + if compromised { 2_500 } else { 0 }
+                    + if is_swarm_target
+                        && matches!(
+                            plan,
+                            BoardingMissionPlan::SabotageSpecial {
+                                target: SabotageTarget::VisceralSample
+                            }
+                        )
+                    {
+                        16_000
+                    } else {
+                        0
+                    };
                 if best_target.as_ref().is_none_or(|(bp, _, _)| prio > *bp) {
                     best_target = Some((prio, sid.clone(), plan));
                 }
@@ -4468,13 +4948,16 @@ fn slices_can_vertical_drill(slices: &[OwnedGroundSlice]) -> bool {
     })
 }
 
-/// `vtruth`-safe neighbor mask for attacker AI pathfinding: NEVER leaks unrevealed `ServiceTrunk` shafts!
+/// `vtruth`-safe neighbor mask for attacker AI pathfinding using unified `active_neighbors` (closes Codex B3!):
+/// NEVER leaks unrevealed `ServiceTrunk` shafts on human hulls and honors alien `base_edges`/phases/`blocked_edges`!
 fn attacker_vtruth_bfs_next_hop(
     graph: &BoardingGraph,
     from: u8,
     target_mask: u64,
     blocked_mask: u64,
     known_mask: u64,
+    rift_phase: u8,
+    breached_blocked_edges: &[(u8, u8)],
     allow_vertical_drill: bool,
 ) -> Option<u8> {
     let start_bit = BoardingGraph::cell_bit(from);
@@ -4488,6 +4971,9 @@ fn attacker_vtruth_bfs_next_hop(
         let idx = c as usize;
         if idx >= 64 {
             return 0;
+        }
+        if graph.architecture_style != HullArchitectureStyle::ImperialModular {
+            return graph.active_neighbors(c, rift_phase, breached_blocked_edges, allow_vertical_drill);
         }
         let mut m = graph.adj_same_deck[idx];
         // Vertical ServiceTrunk is only navigable as a fast shaft once either endpoint is known!
@@ -4557,11 +5043,19 @@ fn attacker_vtruth_bfs_next_hop(
 }
 
 fn sabotage_target_mask(graph: &BoardingGraph, target: SabotageTarget) -> u64 {
+    if target == SabotageTarget::VisceralSample {
+        return match graph.architecture_style {
+            HullArchitectureStyle::VoidOrganism => graph.swarm_heart_mask | graph.swarm_immune_mask,
+            HullArchitectureStyle::SilicantForge => graph.relic_vault_mask,
+            _ => 0, // Strictly NO fallback to EnergyPool on human/other hulls (closes Codex M1!)
+        };
+    }
     let raw = match target {
         SabotageTarget::EngineRoom => graph.engine_mask,
         SabotageTarget::EnergyPool => graph.energy_pool_mask,
         SabotageTarget::OrdnanceMagazine => graph.magazine_mask,
         SabotageTarget::CitadelBridge => graph.citadel_mask,
+        SabotageTarget::VisceralSample => unreachable!(),
     };
     if raw != 0 {
         raw
@@ -4652,6 +5146,13 @@ fn execute_sabotage_payload(
             }
             format!("成功瘫痪 #{sabotaged_cell} 中央舰桥火控超算核心，敌舰火控效率重挫！")
         }
+        SabotageTarget::VisceralSample => {
+            if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+                format!("成功切取 #{sabotaged_cell} 活体生物核心器官样本，携样突击小队立即沿体壁破口撤回母舰！")
+            } else {
+                format!("成功破译窃取 #{sabotaged_cell} 古纪元圣柜核心残片，携样小队立即撤回母舰！")
+            }
+        }
     };
     (detail, ship_destroyed)
 }
@@ -4725,7 +5226,10 @@ fn advance_single_boarding_campaign_day(
             camp.attacker_by_cell = distribute_slices_across_weighted_cells(migrated, &entry_w);
         }
     }
-    if camp.defender_by_cell.is_empty() && camp.days_elapsed == 0 {
+    if camp.phase == BoardingPhase::Established
+        && camp.defender_by_cell.is_empty()
+        && camp.days_elapsed == 0
+    {
         camp.defender_by_cell = populate_initial_defender_by_cell(
             world,
             target_ship_id,
@@ -4841,17 +5345,182 @@ fn advance_single_boarding_campaign_day(
     let (att_known_mask_before, _) =
         ship_intel::visible_structure_masks(world, &camp.attacker_polity, target_ship_id, &graph);
 
+    // --- Freeze Immutable `DailyAlienBattleSnap` ONCE per campaign tick (closes Codex M3!) ---
+    let (rift_phase, rift_days_left) = graph.rift_phase_at_day(today);
+    camp.current_rift_phase = rift_phase;
+    let seized_mask_start = mask_from_cell_set(&camp.seized_cells);
+    let silicant_power_ratio_bp: u32 = if graph.architecture_style == HullArchitectureStyle::SilicantForge {
+        let powered = world
+            .assets
+            .ship_deck_states
+            .get(target_ship_id)
+            .map(|rt| !matches!(rt.weapon_gear, PowerHeatGear::Offline0))
+            .unwrap_or(true);
+        if !powered {
+            0
+        } else {
+            let total_f = graph.induction_furnace_mask.count_ones().max(1);
+            let alive_f = (graph.induction_furnace_mask & !seized_mask_start).count_ones();
+            (alive_f * 10_000) / total_f
+        }
+    } else {
+        10_000
+    };
+    let immune_escalation_bp: u16 = if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+        let organ_mask =
+            graph.swarm_immune_mask | graph.swarm_heart_mask | graph.swarm_nucleus_mask;
+        let damaged_organs = (seized_mask_start & organ_mask).count_ones();
+        (350u32
+            .saturating_mul(camp.days_elapsed)
+            .saturating_add(900u32.saturating_mul(damaged_organs)))
+        .min(10_000) as u16
+    } else {
+        0
+    };
+    camp.immune_escalation_bp = immune_escalation_bp;
+    let alien_snap = DailyAlienBattleSnap {
+        rift_phase,
+        rift_phase_days_left: rift_days_left,
+        silicant_power_ratio_bp,
+        immune_escalation_bp,
+        alive_prism_mask: graph.resonance_prism_mask & !seized_mask_start,
+        starweave_sail_powered: (graph.sail_heart_mask & !seized_mask_start) != 0,
+        breached_blocked_edges: camp.breached_blocked_edges.clone(),
+    };
+
+    // --- VoidOrganism Progressive Breach Healing & Finite Living Immune Spawning ---
+    if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+        let heal_bp = (900u32 + (900u32 * immune_escalation_bp as u32) / 10_000) as u16;
+        for (&cid, open_bp) in camp.breach_openness_bp.iter_mut() {
+            if *open_bp == 0 {
+                continue;
+            }
+            let att_present = camp
+                .attacker_by_cell
+                .get(&cid)
+                .is_some_and(|v| v.iter().any(|s| s.heads > 0));
+            let drain = if att_present { heal_bp / 2 } else { heal_bp };
+            let prev = *open_bp;
+            *open_bp = prev.saturating_sub(drain);
+            if prev > 0 && *open_bp == 0 {
+                camp.recent_corridor_events.push(format!(
+                    "第{}日 · 【破口自愈闭合】生物巨兽甲壳组织完全封死 #{cid} 外部切口！",
+                    camp.days_elapsed
+                ));
+            }
+        }
+        // Every 2 days, intact unseized `SwarmImmuneNode`s draw from finite `internal_reserve_heads`!
+        if camp.days_elapsed % 2 == 0 {
+            let alive_nodes = BoardingGraph::mask_to_cells(graph.swarm_immune_mask & !seized_mask_start);
+            for nid in alive_nodes {
+                let mut spawned_phago = 0i64;
+                let mut spawned_stalk = 0i64;
+                if let Some(ar) = world
+                    .assets
+                    .ship_deck_states
+                    .get_mut(target_ship_id)
+                    .and_then(|rt| rt.alien_runtime.as_mut())
+                {
+                    if ar.internal_reserve_heads > 0 {
+                        if immune_escalation_bp < 4_000 {
+                            spawned_phago = ar.internal_reserve_heads.min(450);
+                            ar.internal_reserve_heads -= spawned_phago;
+                        } else {
+                            spawned_stalk = ar.internal_reserve_heads.min(220);
+                            ar.internal_reserve_heads -= spawned_stalk;
+                            spawned_phago = ar.internal_reserve_heads.min(250);
+                            ar.internal_reserve_heads -= spawned_phago;
+                        }
+                    }
+                }
+                if spawned_phago > 0 || spawned_stalk > 0 {
+                    let dst = camp.defender_by_cell.entry(nid).or_default();
+                    if spawned_phago > 0 {
+                        dst.push(OwnedGroundSlice {
+                            owner_polity: camp.defender_polity.clone(),
+                            origin_planet: "void_swarm_organism".to_string(),
+                            unit_kind: GroundUnitKind::SwarmPhagocyteSwarm,
+                            heads: spawned_phago,
+                            is_non_human: true,
+                            carrying_sample: false,
+                        });
+                    }
+                    if spawned_stalk > 0 {
+                        dst.push(OwnedGroundSlice {
+                            owner_polity: camp.defender_polity.clone(),
+                            origin_planet: "void_swarm_organism".to_string(),
+                            unit_kind: GroundUnitKind::SwarmAntibodyStalker,
+                            heads: spawned_stalk,
+                            is_non_human: true,
+                            carrying_sample: false,
+                        });
+                    }
+                    force_transfer::normalize_owned_slices(dst);
+                }
+            }
+        }
+    }
+
+    // --- Ironfang Destructible `blocked_edges` Breaching (2_500/day base, 5_000/day w/ Breachers/Sappers) ---
+    if graph.architecture_style == HullArchitectureStyle::IronfangScrap && !camp.blocked_edge_hp_bp.is_empty() {
+        let mut newly_opened = Vec::new();
+        for (&(u, v), hp) in camp.blocked_edge_hp_bp.iter_mut() {
+            if *hp == 0 {
+                continue;
+            }
+            let att_u = camp.attacker_by_cell.get(&u).filter(|s| s.iter().any(|x| x.heads > 0));
+            let att_v = camp.attacker_by_cell.get(&v).filter(|s| s.iter().any(|x| x.heads > 0));
+            if att_u.is_none() && att_v.is_none() {
+                continue;
+            }
+            let has_sapper = att_u
+                .into_iter()
+                .chain(att_v)
+                .flat_map(|s| s.iter())
+                .any(|x| {
+                    x.heads > 0
+                        && matches!(
+                            x.unit_kind,
+                            GroundUnitKind::VoidBreacher | GroundUnitKind::SubterraneanSapper
+                        )
+                });
+            let chip = if has_sapper { 5_000u16 } else { 2_500u16 };
+            *hp = hp.saturating_sub(chip);
+            if *hp == 0 {
+                newly_opened.push((u, v));
+            }
+        }
+        for e in newly_opened {
+            if !camp.breached_blocked_edges.contains(&e) {
+                camp.breached_blocked_edges.push(e);
+                camp.breached_blocked_edges.sort();
+                camp.recent_corridor_events.push(format!(
+                    "第{}日 · 【焊墙破拆】突击工兵炸开 #{}↔#{} 铁牙废料封堵墙！",
+                    camp.days_elapsed, e.0, e.1
+                ));
+            }
+        }
+    }
+
     // --- Phase 1: Spatial Movement along `BoardingGraph` (STRICTLY 1 hop/day, ZERO teleport, `vtruth` zero-cheat!) ---
     let mut probing_unknown_cells: BTreeSet<u8> = BTreeSet::new();
 
     if camp.phase == BoardingPhase::Extracting {
-        // Extracting mode: attackers move 1 hop/day toward controlled exposed exit cells and board friendly ships!
+        // Unified open-exit mask: for `VoidOrganism`, strictly breaches with `breach_openness_bp > 0` (closes Codex B6!).
         let mut exit_mask = 0u64;
-        for &c in camp.seized_cells.iter().chain(camp.entry_breach_cells.iter()) {
-            if !graph.cell_faces[c as usize].is_empty()
-                && (graph.enclosed_core_mask & BoardingGraph::cell_bit(c)) == 0
-            {
-                exit_mask |= BoardingGraph::cell_bit(c);
+        if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+            for (&c, &open_bp) in &camp.breach_openness_bp {
+                if open_bp > 0 {
+                    exit_mask |= BoardingGraph::cell_bit(c);
+                }
+            }
+        } else {
+            for &c in camp.seized_cells.iter().chain(camp.entry_breach_cells.iter()) {
+                if !graph.cell_faces[c as usize].is_empty()
+                    && (graph.enclosed_core_mask & BoardingGraph::cell_bit(c)) == 0
+                {
+                    exit_mask |= BoardingGraph::cell_bit(c);
+                }
             }
         }
         let att_cells_snap: Vec<u8> = camp.attacker_by_cell.keys().copied().collect();
@@ -4876,7 +5545,7 @@ fn advance_single_boarding_campaign_day(
             if (exit_mask & bit) != 0 && has_friendly_pickup {
                 if let Some(extracted) = camp.attacker_by_cell.remove(&cid) {
                     let h: i64 = extracted.iter().map(|s| s.heads.max(0)).sum();
-                    force_transfer::return_detached_slices_safely(
+                    let delivery = force_transfer::return_detached_slices_with_report(
                         world,
                         &cur_target_sys,
                         carrier_ships.first().map(|s| s.as_str()),
@@ -4887,6 +5556,55 @@ fn advance_single_boarding_campaign_day(
                         "第{}日 · 【特种撤离】{h} 名突击队员经 #{cid} 破口撤回友方母舰！",
                         camp.days_elapsed
                     ));
+                    // Commit physical sample reward strictly ONCE when `carrying_sample` boards a live friendly ship (closes Codex B5!).
+                    if delivery.sample_delivered_to_ship {
+                        let already_done = world
+                            .assets
+                            .ship_deck_states
+                            .get(target_ship_id)
+                            .and_then(|rt| rt.alien_runtime.as_ref())
+                            .is_some_and(|ar| ar.sample_extracted);
+                        if !already_done {
+                            if let Some(ar) = world
+                                .assets
+                                .ship_deck_states
+                                .get_mut(target_ship_id)
+                                .and_then(|rt| rt.alien_runtime.as_mut())
+                            {
+                                ar.sample_extracted = true;
+                            }
+                            let owner_pid = delivery
+                                .sample_owner_polity
+                                .unwrap_or_else(|| camp.attacker_polity.clone());
+                            if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+                                let hc = world
+                                    .assets
+                                    .ships
+                                    .get(target_ship_id)
+                                    .map(|s| s.specs.hull_class)
+                                    .unwrap_or(HullClass::Cruiser);
+                                let (gain_bp, new_eff) =
+                                    crate::v2::combat_intel::record_bio_excision_sample(
+                                        world,
+                                        &owner_pid,
+                                        hc,
+                                    );
+                                camp.recent_corridor_events.push(format!(
+                                    "第{}日 · 【活体样本回收成功】样本安全登舰！噬星弱点尸检进度 +{}.{}%（当前有效深度 {}.{}%）！",
+                                    camp.days_elapsed,
+                                    gain_bp / 100,
+                                    (gain_bp % 100) / 10,
+                                    new_eff / 100,
+                                    (new_eff % 100) / 10
+                                ));
+                            } else if graph.architecture_style == HullArchitectureStyle::SilicantForge {
+                                camp.recent_corridor_events.push(format!(
+                                    "第{}日 · 【圣柜残片回收】突击队安全携回硅枢古纪元蓝图圣柜数据！",
+                                    camp.days_elapsed
+                                ));
+                            }
+                        }
+                    }
                 }
             } else if exit_mask != 0 {
                 let can_drill = camp
@@ -4899,6 +5617,8 @@ fn advance_single_boarding_campaign_day(
                     exit_mask,
                     sealed_mask,
                     att_known_mask_before,
+                    rift_phase,
+                    &camp.breached_blocked_edges,
                     can_drill,
                 ) {
                     if nb != cid {
@@ -4906,6 +5626,49 @@ fn advance_single_boarding_campaign_day(
                             let dst = camp.attacker_by_cell.entry(nb).or_default();
                             dst.extend(moving);
                             force_transfer::normalize_owned_slices(dst);
+                        }
+                    }
+                }
+            } else if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+                // All exterior breaches healed shut (`open_exit_mask == 0`): pathfind to nearest `SwarmChitinWall`,
+                // then execute 1-day `15%` emergency cut-out reopening `openness = 4_500` (closes Codex B6!).
+                let chitin_mask = graph.swarm_chitin_mask & graph.boarding_entry_mask;
+                if (chitin_mask & bit) != 0 {
+                    if let Some(slices) = camp.attacker_by_cell.get_mut(&cid) {
+                        let cur_h: i64 = slices.iter().map(|s| s.heads.max(0)).sum();
+                        let toll = ((cur_h * 15) / 100).max(if cur_h > 1 { 1 } else { 0 });
+                        let dead = force_transfer::apply_batch_casualties_largest_remainder(
+                            world, slices, toll, false,
+                        );
+                        camp.attacker_casualties_total += dead;
+                        camp.breach_openness_bp.insert(cid, 4_500);
+                        camp.entry_breach_cells.insert(cid);
+                        camp.recent_corridor_events.push(format!(
+                            "第{}日 · 【内壁强切逃生】突击队付出 {dead} 人伤亡从 #{cid} 体壁强行切开应急逃生口！",
+                            camp.days_elapsed
+                        ));
+                    }
+                } else if chitin_mask != 0 {
+                    let can_drill = camp
+                        .attacker_by_cell
+                        .get(&cid)
+                        .is_some_and(|v| slices_can_vertical_drill(v));
+                    if let Some(nb) = attacker_vtruth_bfs_next_hop(
+                        &graph,
+                        cid,
+                        chitin_mask,
+                        sealed_mask,
+                        att_known_mask_before,
+                        rift_phase,
+                        &camp.breached_blocked_edges,
+                        can_drill,
+                    ) {
+                        if nb != cid {
+                            if let Some(moving) = camp.attacker_by_cell.remove(&cid) {
+                                let dst = camp.attacker_by_cell.entry(nb).or_default();
+                                dst.extend(moving);
+                                force_transfer::normalize_owned_slices(dst);
+                            }
                         }
                     }
                 }
@@ -4920,8 +5683,18 @@ fn advance_single_boarding_campaign_day(
                 sabotage_target_mask(&graph, target) & att_known_mask_before
             }
             BoardingMissionPlan::DestroyShip => {
-                (graph.engine_mask | graph.energy_pool_mask | graph.magazine_mask)
-                    & att_known_mask_before
+                if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+                    let need_immune = graph.chassis == BlockChassisTier::Medium
+                        && (seized_mask & graph.swarm_immune_mask) == 0;
+                    if need_immune {
+                        (graph.swarm_immune_mask | graph.swarm_nucleus_mask) & att_known_mask_before
+                    } else {
+                        graph.swarm_nucleus_mask & att_known_mask_before
+                    }
+                } else {
+                    (graph.engine_mask | graph.energy_pool_mask | graph.magazine_mask)
+                        & att_known_mask_before
+                }
             }
             BoardingMissionPlan::DelayPinning => {
                 (graph.engine_mask | graph.citadel_mask) & att_known_mask_before & unseized_mask
@@ -4971,8 +5744,12 @@ fn advance_single_boarding_campaign_day(
                     (sabotage_target_mask(&graph, target) & bit) != 0
                 }
                 BoardingMissionPlan::DestroyShip => {
-                    ((graph.engine_mask | graph.energy_pool_mask | graph.magazine_mask) & bit) != 0
-                        && camp.sabotage_rig_days < 2
+                    let demo_mask = if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+                        graph.swarm_nucleus_mask
+                    } else {
+                        graph.engine_mask | graph.energy_pool_mask | graph.magazine_mask
+                    };
+                    (demo_mask & bit) != 0 && camp.sabotage_rig_days < 2
                 }
                 _ => false,
             };
@@ -5019,6 +5796,8 @@ fn advance_single_boarding_campaign_day(
                     bridge_t,
                     sealed_mask,
                     att_known_mask_before,
+                    rift_phase,
+                    &camp.breached_blocked_edges,
                     can_drill,
                 ) {
                     if nb1 != cid {
@@ -5031,6 +5810,8 @@ fn advance_single_boarding_campaign_day(
                     power_t,
                     sealed_mask,
                     att_known_mask_before,
+                    rift_phase,
+                    &camp.breached_blocked_edges,
                     can_drill,
                 ) {
                     if nb2 != cid && !next_hops.contains(&nb2) {
@@ -5045,6 +5826,8 @@ fn advance_single_boarding_campaign_day(
                     target_mask,
                     sealed_mask,
                     att_known_mask_before,
+                    rift_phase,
+                    &camp.breached_blocked_edges,
                     can_drill,
                 ) {
                     if nb != cid {
@@ -5075,6 +5858,7 @@ fn advance_single_boarding_campaign_day(
                             unit_kind: sl.unit_kind,
                             heads: hold,
                             is_non_human: sl.is_non_human,
+                            carrying_sample: false,
                         });
                     }
                 }
@@ -5165,7 +5949,14 @@ fn advance_single_boarding_campaign_day(
             } else {
                 def_target_mask
             };
-            if let Some(nb) = graph.bfs_next_hop(cid, eff_def_target, 0, false) {
+            if let Some(nb) = graph.bfs_next_hop_active(
+                cid,
+                eff_def_target,
+                0,
+                rift_phase,
+                &camp.breached_blocked_edges,
+                false,
+            ) {
                 if nb != cid {
                     if let Some(mut cur) = camp.defender_by_cell.remove(&cid) {
                         let is_obj = ((graph.citadel_mask | graph.power_engine_mask()) & bit) != 0;
@@ -5193,6 +5984,7 @@ fn advance_single_boarding_campaign_day(
                                         unit_kind: sl.unit_kind,
                                         heads: keep,
                                         is_non_human: sl.is_non_human,
+                                        carrying_sample: false,
                                     });
                                 }
                             }
@@ -5278,7 +6070,9 @@ fn advance_single_boarding_campaign_day(
             .unwrap_or(0);
 
         if att_heads > 0 {
-            newly_discovered_mask |= bit | (graph.adj_same_deck[cid as usize] & graph.valid_cells_mask);
+            newly_discovered_mask |= bit
+                | (graph.active_neighbors(cid, rift_phase, &camp.breached_blocked_edges, false)
+                    & graph.valid_cells_mask);
             // Whole-bay OpenMegaBay depressurization on breach/entry
             if (graph.open_bay_mask & bit) != 0 {
                 if let Some(ref topo) = legacy_topo {
@@ -5288,6 +6082,92 @@ fn advance_single_boarding_campaign_day(
                 }
                 if (graph.civilian_accessible_mask & bit) != 0 {
                     any_open_bay_collateral = true;
+                }
+            }
+
+            // --- Alien Environmental Hazard Attrition (Silicant Vacuum/Thermal, Inversewake Entropy, Swarm Acid) ---
+            if graph.architecture_style != HullArchitectureStyle::ImperialModular {
+                let deck_rt_h = world.assets.ship_deck_states.get(target_ship_id);
+                let def_st_h = world
+                    .assets
+                    .ship_internal_defenses
+                    .get(target_ship_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let haz_eval = effective_defense_with_snap(
+                    &graph,
+                    deck_rt_h,
+                    &def_st_h,
+                    cid,
+                    sealed_mask,
+                    mask_from_cell_set(&camp.seized_cells),
+                    Some(&alien_snap),
+                );
+                if haz_eval.hazard_loss_bp > 0 {
+                    if let Some(slices) = camp.attacker_by_cell.get_mut(&cid) {
+                        let cell_has_paladin = slices
+                            .iter()
+                            .any(|s| s.heads > 0 && s.unit_kind == GroundUnitKind::GenePaladin);
+                        let mut sample_lost_now = false;
+                        let mut haz_dead_cell = 0i64;
+                        let mut orig_dead: BTreeMap<PlanetId, i64> = BTreeMap::new();
+                        for sl in slices.iter_mut() {
+                            if sl.heads <= 0 || sl.is_non_human {
+                                continue;
+                            }
+                            let eff_bp: u32 = match (graph.architecture_style, sl.unit_kind) {
+                                (
+                                    HullArchitectureStyle::SilicantForge
+                                    | HullArchitectureStyle::VoidOrganism,
+                                    GroundUnitKind::ExoHazmatRanger,
+                                ) => haz_eval.hazard_loss_bp / 4,
+                                (
+                                    HullArchitectureStyle::SilicantForge
+                                    | HullArchitectureStyle::VoidOrganism,
+                                    GroundUnitKind::GenePaladin,
+                                ) => haz_eval.hazard_loss_bp / 3,
+                                (HullArchitectureStyle::InversewakeRift, _) if cell_has_paladin => {
+                                    200
+                                }
+                                _ => haz_eval.hazard_loss_bp,
+                            };
+                            if eff_bp == 0 {
+                                continue;
+                            }
+                            let key = (sl.owner_polity.clone(), sl.unit_kind, sl.carrying_sample);
+                            let prev_rem = camp.unit_hazard_rem.get(&key).copied().unwrap_or(0) as u128;
+                            let total_num = prev_rem + (sl.heads as u128) * (eff_bp as u128);
+                            let dead = ((total_num / 10_000) as i64).min(sl.heads);
+                            let next_rem = (total_num % 10_000) as u32;
+                            camp.unit_hazard_rem.insert(key, next_rem);
+                            if dead > 0 {
+                                sl.heads -= dead;
+                                haz_dead_cell += dead;
+                                *orig_dead.entry(sl.origin_planet.clone()).or_insert(0) += dead;
+                                if sl.carrying_sample && sl.heads == 0 {
+                                    sample_lost_now = true;
+                                }
+                            }
+                        }
+                        force_transfer::normalize_owned_slices(slices);
+                        for (opl, d) in orig_dead {
+                            force_transfer::deduct_origin_pool_casualties(world, &opl, d, false);
+                        }
+                        camp.attacker_casualties_total += haz_dead_cell;
+                        if sample_lost_now {
+                            camp.recent_corridor_events.push(format!(
+                                "第{}日 · 【活体样本毁损】携样突击小队在 #{cid} 舱遭「{}」全灭，样本损毁！",
+                                camp.days_elapsed, haz_eval.hazard_label_zh
+                            ));
+                        }
+                    }
+                    if camp
+                        .attacker_by_cell
+                        .get(&cid)
+                        .is_some_and(|v| v.iter().all(|s| s.heads <= 0))
+                    {
+                        camp.attacker_by_cell.remove(&cid);
+                    }
                 }
             }
         }
@@ -5346,13 +6226,14 @@ fn advance_single_boarding_campaign_day(
             .get(target_ship_id)
             .cloned()
             .unwrap_or_default();
-        let def_eval = effective_defense(
+        let def_eval = effective_defense_with_snap(
             &graph,
             deck_rt_opt,
             &def_state,
             cid,
             sealed_mask,
             mask_from_cell_set(&camp.seized_cells),
+            Some(&alien_snap),
         );
 
         let is_depressurized = camp.depressurized_cells.contains(&cid);
@@ -5613,6 +6494,69 @@ fn advance_single_boarding_campaign_day(
         }
         camp.cell_progress_bp.insert(cid, next_prog as u16);
 
+        // Ironfang `SlagBoiler` One-Shot Explosion when contested & damaged (`cell_hp_bp <= 3_000` or progress >= 5_000)!
+        if graph.architecture_style == HullArchitectureStyle::IronfangScrap
+            && (graph.slag_boiler_mask & bit) != 0
+            && (next_prog >= 5_000
+                || world
+                    .assets
+                    .ship_deck_states
+                    .get(target_ship_id)
+                    .and_then(|rt| rt.cell_hp_bp.get(cid as usize).copied())
+                    .unwrap_or(10_000)
+                    <= 3_000)
+        {
+            let not_detonated = world
+                .assets
+                .ship_deck_states
+                .get(target_ship_id)
+                .and_then(|rt| rt.alien_runtime.as_ref())
+                .is_some_and(|ar| !ar.detonated_boilers.contains(&cid));
+            if not_detonated {
+                if let Some(rt) = world.assets.ship_deck_states.get_mut(target_ship_id) {
+                    if let Some(ar) = rt.alien_runtime.as_mut() {
+                        ar.detonated_boilers.push(cid);
+                    }
+                    if (cid as usize) < rt.cell_hp_bp.len() {
+                        rt.cell_hp_bp[cid as usize] = 0;
+                    }
+                    rt.mobility.effective_thrust_bp = rt.mobility.effective_thrust_bp.min(3_500);
+                }
+                let mut blast_dead_att = 0i64;
+                if let Some(att_sl) = camp.attacker_by_cell.get_mut(&cid) {
+                    let h: i64 = att_sl.iter().map(|s| s.heads.max(0)).sum();
+                    let has_haz = att_sl
+                        .iter()
+                        .any(|s| s.heads > 0 && s.unit_kind == GroundUnitKind::ExoHazmatRanger);
+                    let pct = if has_haz { 800 } else { 1_600 };
+                    let want = ((h * pct) / 10_000).max(if h > 0 { 1 } else { 0 });
+                    blast_dead_att += force_transfer::apply_batch_casualties_largest_remainder(
+                        world, att_sl, want, false,
+                    );
+                }
+                let mut nb_m =
+                    graph.active_neighbors(cid, rift_phase, &camp.breached_blocked_edges, false);
+                while nb_m != 0 {
+                    let nb = nb_m.trailing_zeros() as u8;
+                    nb_m &= nb_m - 1;
+                    if let Some(nb_sl) = camp.attacker_by_cell.get_mut(&nb) {
+                        let h: i64 = nb_sl.iter().map(|s| s.heads.max(0)).sum();
+                        let want = (h * 500) / 10_000;
+                        if want > 0 {
+                            blast_dead_att += force_transfer::apply_batch_casualties_largest_remainder(
+                                world, nb_sl, want, false,
+                            );
+                        }
+                    }
+                }
+                camp.attacker_casualties_total += blast_dead_att;
+                camp.recent_corridor_events.push(format!(
+                    "第{}日 · 【土法锅炉炸膛】#{cid} 铁牙沸渣锅炉剧烈爆裂！攻方受波及伤亡 {blast_dead_att} 人，敌舰推进跌至 ≤35%！",
+                    camp.days_elapsed
+                ));
+            }
+        }
+
         if next_prog >= 10_000 && alive_att_c > 0 {
             if camp.seized_cells.insert(cid) {
                 let tag = if (graph.citadel_mask & bit) != 0 {
@@ -5649,7 +6593,12 @@ fn advance_single_boarding_campaign_day(
                     }
                 }
                 let mut fallback_nb: Option<u8> = None;
-                let mut nbr_m = graph.neighbors_mask(cid, false) & graph.valid_cells_mask;
+                let mut nbr_m = graph.active_neighbors(
+                    cid,
+                    rift_phase,
+                    &camp.breached_blocked_edges,
+                    false,
+                ) & graph.valid_cells_mask;
                 while nbr_m != 0 {
                     let nb = nbr_m.trailing_zeros() as u8;
                     nbr_m &= nbr_m - 1;
@@ -5694,7 +6643,12 @@ fn advance_single_boarding_campaign_day(
             let wear: u16 = if has_breachers { 2_400 } else { 1_200 };
             let bit = BoardingGraph::cell_bit(cid);
             if (graph.honeycomb_mask & bit) != 0 || (graph.citadel_mask & bit) != 0 {
-                let mut m = graph.neighbors_mask(cid, false);
+                let mut m = graph.active_neighbors(
+                    cid,
+                    rift_phase,
+                    &camp.breached_blocked_edges,
+                    false,
+                );
                 while m != 0 {
                     let nb = m.trailing_zeros() as u8;
                     m &= m - 1;
@@ -5803,7 +6757,23 @@ fn advance_single_boarding_campaign_day(
                 if let Some(t_cid) = uncontested_target {
                     camp.sabotage_rig_days = camp.sabotage_rig_days.saturating_add(1);
                     progress_made = true;
-                    if camp.sabotage_rig_days >= 1 {
+                    let req_days: u8 = if target == SabotageTarget::VisceralSample { 2 } else { 1 };
+                    if camp.sabotage_rig_days >= req_days {
+                        if target == SabotageTarget::VisceralSample {
+                            // Bind physical specimen strictly onto ONE surviving attacker slice in `t_cid` (closes Codex B5!).
+                            if let Some(slices) = camp.attacker_by_cell.get_mut(&t_cid) {
+                                let carrier_idx = slices
+                                    .iter()
+                                    .position(|s| {
+                                        s.heads > 0 && s.owner_polity == camp.attacker_polity
+                                    })
+                                    .or_else(|| slices.iter().position(|s| s.heads > 0));
+                                if let Some(ci) = carrier_idx {
+                                    slices[ci].carrying_sample = true;
+                                }
+                                force_transfer::normalize_owned_slices(slices);
+                            }
+                        }
                         let (note, destroyed) =
                             execute_sabotage_payload(world, target_ship_id, &graph, target, t_cid);
                         sabotage_destroyed_ship = destroyed;
@@ -5818,38 +6788,82 @@ fn advance_single_boarding_campaign_day(
                 }
             }
             BoardingMissionPlan::DestroyShip => {
-                let eng_mask = graph.engine_mask | graph.energy_pool_mask | graph.magazine_mask;
-                let req = if matches!(graph.chassis, BlockChassisTier::Small | BlockChassisTier::Medium) {
-                    1usize
-                } else {
-                    2usize
-                };
-                let held_eng = BoardingGraph::mask_to_cells(eng_mask)
-                    .into_iter()
-                    .filter(|&c| {
-                        camp.seized_cells.contains(&c)
-                            && camp
-                                .defender_by_cell
-                                .get(&c)
-                                .map(|v| v.iter().map(|s| s.heads.max(0)).sum::<i64>())
-                                .unwrap_or(0)
-                                == 0
-                    })
-                    .count();
-                if camp.demo_fuse_days.is_none() {
-                    if held_eng >= req {
-                        camp.sabotage_rig_days = camp.sabotage_rig_days.saturating_add(1);
-                        progress_made = true;
-                        if camp.sabotage_rig_days >= 2 {
-                            camp.demo_fuse_days = Some(1);
-                            camp.phase = BoardingPhase::Extracting;
-                            camp.recent_corridor_events.push(format!(
-                                "第{}日 · 【装药完成】毁舰爆破引信已设定（1日倒计时），突击队紧急撤离！",
-                                camp.days_elapsed
-                            ));
+                if graph.architecture_style == HullArchitectureStyle::VoidOrganism {
+                    // VoidOrganism NeuralKill: Medium requires >= 1 SwarmImmuneNode cleared first (closes Codex B4/§3.2!).
+                    let immune_gate_ok = graph.chassis != BlockChassisTier::Medium
+                        || (seized_mask & graph.swarm_immune_mask) != 0;
+                    let held_nuc = BoardingGraph::mask_to_cells(graph.swarm_nucleus_mask)
+                        .into_iter()
+                        .any(|c| {
+                            camp.seized_cells.contains(&c)
+                                && camp
+                                    .defender_by_cell
+                                    .get(&c)
+                                    .map(|v| v.iter().map(|s| s.heads.max(0)).sum::<i64>())
+                                    .unwrap_or(0)
+                                    == 0
+                        });
+                    if camp.demo_fuse_days.is_none() {
+                        if immune_gate_ok && held_nuc {
+                            camp.sabotage_rig_days = camp.sabotage_rig_days.saturating_add(1);
+                            progress_made = true;
+                            if camp.sabotage_rig_days >= 2 {
+                                camp.demo_fuse_days = Some(2);
+                                // Persist absolute detonation day on ShipDeckRuntimeState so early extraction NEVER cancels detonation!
+                                if let Some(ar) = world
+                                    .assets
+                                    .ship_deck_states
+                                    .get_mut(target_ship_id)
+                                    .and_then(|rt| rt.alien_runtime.as_mut())
+                                {
+                                    ar.pending_demo_detonation_day = Some(today + 2);
+                                    ar.pending_demo_owner = Some(camp.attacker_polity.clone());
+                                }
+                                camp.phase = BoardingPhase::Extracting;
+                                camp.recent_corridor_events.push(format!(
+                                    "第{}日 · 【深核装药就绪】神经斩首引信锁定第 {} 日起爆，突击队立即全速撤离！",
+                                    camp.days_elapsed,
+                                    today + 2
+                                ));
+                            }
+                        } else {
+                            camp.sabotage_rig_days = 0;
                         }
+                    }
+                } else {
+                    let eng_mask = graph.engine_mask | graph.energy_pool_mask | graph.magazine_mask;
+                    let req = if matches!(graph.chassis, BlockChassisTier::Small | BlockChassisTier::Medium) {
+                        1usize
                     } else {
-                        camp.sabotage_rig_days = 0;
+                        2usize
+                    };
+                    let held_eng = BoardingGraph::mask_to_cells(eng_mask)
+                        .into_iter()
+                        .filter(|&c| {
+                            camp.seized_cells.contains(&c)
+                                && camp
+                                    .defender_by_cell
+                                    .get(&c)
+                                    .map(|v| v.iter().map(|s| s.heads.max(0)).sum::<i64>())
+                                    .unwrap_or(0)
+                                    == 0
+                        })
+                        .count();
+                    if camp.demo_fuse_days.is_none() {
+                        if held_eng >= req {
+                            camp.sabotage_rig_days = camp.sabotage_rig_days.saturating_add(1);
+                            progress_made = true;
+                            if camp.sabotage_rig_days >= 2 {
+                                camp.demo_fuse_days = Some(1);
+                                camp.phase = BoardingPhase::Extracting;
+                                camp.recent_corridor_events.push(format!(
+                                    "第{}日 · 【装药完成】毁舰爆破引信已设定（1日倒计时），突击队紧急撤离！",
+                                    camp.days_elapsed
+                                ));
+                            }
+                        } else {
+                            camp.sabotage_rig_days = 0;
+                        }
                     }
                 }
             }
@@ -5943,14 +6957,22 @@ fn advance_single_boarding_campaign_day(
         return Ok(Some(msg));
     }
 
-    // Terminal 3: Captured (`CaptureHull` only! Never auto-surrender while friendly defender relief is in flight!)
+    // Terminal 3: Captured (`CaptureHull` only, strictly honoring `can_capture_hull`! Ironfang Warboss Throne = 1-day rout!)
     let rem_def_pending = camp_pending_side_heads(&camp, BoardingSide::Defend);
-    let hold_days_req = if graph.open_bay_mask.count_ones() >= 5 && graph.honeycomb_mask == 0 {
+    let can_capture_this_hull = graph.architecture_style.can_capture_hull()
+        && faction_combat_capabilities(&camp.defender_polity).can_capture_hull;
+    let ironfang_throne_held = graph.architecture_style == HullArchitectureStyle::IronfangScrap
+        && graph.warboss_throne_mask != 0
+        && (seized_mask & graph.warboss_throne_mask) == graph.warboss_throne_mask;
+    let hold_days_req = if ironfang_throne_held {
+        1
+    } else if graph.open_bay_mask.count_ones() >= 5 && graph.honeycomb_mask == 0 {
         2
     } else {
         3
     };
     if matches!(camp.mission_plan, BoardingMissionPlan::CaptureHull)
+        && can_capture_this_hull
         && rem_att_interior > 0
         && (camp.hold_objectives_days >= hold_days_req
             || (rem_def_armed == 0 && rem_def_pending == 0 && seized_any_objective))
@@ -6035,10 +7057,15 @@ fn advance_single_boarding_campaign_day(
         let def_pid_clone = camp.defender_polity.clone();
         let can_seal = camp.seal_cooldown_days_left == 0 && camp.seal_core_days_left == 0;
         let can_vent = camp.vent_cooldown_days_left == 0;
-        let core_threatened = camp
-            .contested_cells
-            .iter()
-            .any(|&c| (graph.neighbors_mask(c, false) & (graph.citadel_mask | graph.enclosed_core_mask)) != 0);
+        let core_threatened = camp.contested_cells.iter().any(|&c| {
+            (graph.active_neighbors(
+                c,
+                camp.current_rift_phase,
+                &camp.breached_blocked_edges,
+                false,
+            ) & (graph.citadel_mask | graph.enclosed_core_mask))
+                != 0
+        });
         world
             .assets
             .active_boardings
@@ -6181,6 +7208,18 @@ fn finalize_intact_ship_capture(
             ship.fleet_id = None;
             ship.crew_assigned = 0;
         }
+        // If capturing a Starweave Crystal Ark, zero its remaining soul quota and reconcile (`committed -> lost` once!).
+        if camp.defender_polity == crate::v2::wild_factions::WILD_STARWEAVE_ID {
+            if let Some(ar) = world
+                .assets
+                .ship_deck_states
+                .get_mut(&target_sid)
+                .and_then(|rt| rt.alien_runtime.as_mut())
+            {
+                ar.starweave_soul_quota = 0;
+            }
+            crate::v2::wild_factions::reconcile_starweave_souls(world);
+        }
         0
     };
 
@@ -6243,6 +7282,7 @@ fn finalize_intact_ship_capture(
                 unit_kind: sl.unit_kind,
                 heads: take_g,
                 is_non_human: false,
+                carrying_sample: false,
             });
         }
         if sl.heads > 0 {
@@ -6799,9 +7839,11 @@ fn elite_unit_badge_meta(kind: GroundUnitKind) -> Option<(u8, &'static str, &'st
     match kind {
         GroundUnitKind::GenePaladin => Some((100, "gene_paladin", "#f59e0b")),
         GroundUnitKind::InverseBoneGuard => Some((95, "inverse_bone_guard", "#9333ea")),
+        GroundUnitKind::SwarmAntibodyStalker => Some((92, "swarm_antibody", "#ec4899")),
         GroundUnitKind::StarweaveCrystalGuard => Some((90, "starweave_crystal_guard", "#22d3ee")),
         GroundUnitKind::SilicantAnvilWalker => Some((88, "silicant_anvil_walker", "#f97316")),
         GroundUnitKind::IronfangJuggernaut => Some((85, "ironfang_juggernaut", "#65a30d")),
+        GroundUnitKind::SwarmPhagocyteSwarm => Some((78, "swarm_phagocyte", "#84cc16")),
         GroundUnitKind::ExoHazmatRanger => Some((75, "exo_hazmat_ranger", "#10b981")),
         GroundUnitKind::VoidBreacher => Some((70, "void_breacher", "#38bdf8")),
         _ => None,
@@ -6893,14 +7935,65 @@ fn compute_viewer_intel_and_vision_masks(
             while iter != 0 {
                 let c = iter.trailing_zeros() as u8;
                 iter &= iter - 1;
-                // Strictly 1-hop same-deck vision (never leaking unrevealed ServiceTrunk!)
-                visible_now |= graph.adj_same_deck[c as usize] & graph.valid_cells_mask;
+                // Strictly 1-hop live vision: human hulls use same-deck corridors (never leaking unrevealed ServiceTrunk);
+                // non-human hulls follow active_neighbors (respecting Ironfang barricades & Rift phase edges!).
+                if graph.architecture_style == HullArchitectureStyle::ImperialModular {
+                    visible_now |= graph.adj_same_deck[c as usize] & graph.valid_cells_mask;
+                } else {
+                    visible_now |= graph.active_neighbors(
+                        c,
+                        cm.current_rift_phase,
+                        &cm.breached_blocked_edges,
+                        false,
+                    ) & graph.valid_cells_mask;
+                }
             }
         }
     }
     let known = (known_hist | visible_now) & graph.valid_cells_mask;
     let stale = (stale_hist & !known) & graph.valid_cells_mask;
     (known, stale, visible_now & graph.valid_cells_mask, true)
+}
+
+fn build_alien_battle_snap_for_view(
+    world: &WorldV2,
+    ship_id: &str,
+    graph: &BoardingGraph,
+    camp: Option<&ShipBoardingCampaign>,
+) -> Option<DailyAlienBattleSnap> {
+    if graph.architecture_style == HullArchitectureStyle::ImperialModular {
+        return None;
+    }
+    let (rift_phase, rift_days_left) = graph.rift_phase_at_day(world.clock.day);
+    let seized_mask = camp.map(|c| mask_from_cell_set(&c.seized_cells)).unwrap_or(0);
+    let silicant_power_ratio_bp: u32 = if graph.architecture_style == HullArchitectureStyle::SilicantForge {
+        let powered = world
+            .assets
+            .ship_deck_states
+            .get(ship_id)
+            .map(|rt| !matches!(rt.weapon_gear, PowerHeatGear::Offline0))
+            .unwrap_or(true);
+        if !powered {
+            0
+        } else {
+            let total_f = graph.induction_furnace_mask.count_ones().max(1);
+            let alive_f = (graph.induction_furnace_mask & !seized_mask).count_ones();
+            (alive_f * 10_000) / total_f
+        }
+    } else {
+        10_000
+    };
+    Some(DailyAlienBattleSnap {
+        rift_phase: camp.map(|c| c.current_rift_phase).unwrap_or(rift_phase),
+        rift_phase_days_left: rift_days_left,
+        silicant_power_ratio_bp,
+        immune_escalation_bp: camp.map(|c| c.immune_escalation_bp).unwrap_or(0),
+        alive_prism_mask: graph.resonance_prism_mask & !seized_mask,
+        starweave_sail_powered: (graph.sail_heart_mask & !seized_mask) != 0,
+        breached_blocked_edges: camp
+            .map(|c| c.breached_blocked_edges.clone())
+            .unwrap_or_default(),
+    })
 }
 
 fn build_view_cutaway_cells_for_ship(
@@ -6923,6 +8016,13 @@ fn build_view_cutaway_cells_for_ship(
         .unwrap_or_default();
     let sealed_mask = camp.map(|c| mask_from_cell_set(&c.sealed_cells)).unwrap_or(0);
     let seized_mask = camp.map(|c| mask_from_cell_set(&c.seized_cells)).unwrap_or(0);
+    let alien_snap = build_alien_battle_snap_for_view(world, ship_id, graph, camp);
+    let viewer_sees_att_secret = viewer_polity.is_none()
+        || camp.is_some_and(|cm| {
+            let vp = viewer_polity.unwrap_or("");
+            cm.attacker_polity == vp
+                || can_polity_join_boarding_side(world, vp, cm, BoardingSide::Attack)
+        });
 
     let att_color_hex = camp
         .map(|c| polity_tactical_color_hex(world, &c.attacker_polity, true))
@@ -6961,7 +8061,7 @@ fn build_view_cutaway_cells_for_ship(
         };
         let visible_now = !is_rival || (visible_now_mask & bit) != 0;
 
-        // STRICT `vtruth` ZERO-LEAK MASKING for `fog_unknown`: omit all compartment, troop & defense internals!
+        // STRICT `vtruth` ZERO-LEAK MASKING for `fog_unknown`: omit all compartment, art URL, hazard, troop & defense internals!
         if fog_enum == CellIntelFogState::FogUnknown {
             return ViewCutawayCell {
                 cell_id: cid,
@@ -6996,8 +8096,39 @@ fn build_view_cutaway_cells_for_ship(
                 def_color_hex: def_color_hex.clone(),
                 elite_badges: Vec::new(),
                 defenses: Vec::new(),
+                art_asset: None,
+                alien_kind: None,
+                alien_kind_label_zh: None,
+                hazard_label_zh: None,
+                hazard_loss_bp: 0,
+                breach_openness_pct: None,
+                has_sample_carrier: false,
             };
         }
+
+        let alien_cell_opt = graph.alien_cells.get(cid as usize).copied();
+        let (shell_kind, shell_label_zh, fitout_kind, fitout_label_zh, art_asset, alien_kind, alien_kind_label_zh) =
+            if let Some(ak) = alien_cell_opt {
+                (
+                    ak.as_str().to_string(),
+                    ak.label_zh().to_string(),
+                    ak.as_str().to_string(),
+                    ak.label_zh().to_string(),
+                    Some(ak.art_asset().to_string()),
+                    Some(ak.as_str().to_string()),
+                    Some(ak.label_zh().to_string()),
+                )
+            } else {
+                (
+                    shell_kind,
+                    shell_label_zh,
+                    fitout_kind,
+                    fitout_label_zh,
+                    None,
+                    None,
+                    None,
+                )
+            };
 
         let is_seized = camp.is_some_and(|cm| cm.seized_cells.contains(&cid));
         let is_contested = !is_seized && camp.is_some_and(|cm| cm.contested_cells.contains(&cid));
@@ -7038,14 +8169,15 @@ fn build_view_cutaway_cells_for_ship(
         }
         .to_string();
 
-        // Unified `effective_defense()` call shared with combat kernel!
-        let def_eval = effective_defense(
+        // Unified `effective_defense_with_snap()` call shared with combat kernel!
+        let def_eval = effective_defense_with_snap(
             graph,
             deck_rt_opt,
             &def_state,
             cid,
             sealed_mask,
             seized_mask,
+            alien_snap.as_ref(),
         );
         let defenses: Vec<ViewCellDefenseBadge> = def_eval
             .badges
@@ -7092,6 +8224,26 @@ fn build_view_cutaway_cells_for_ship(
         } else {
             base_def
         };
+        let hazard_label_zh = if visible_now && !def_eval.hazard_label_zh.is_empty() {
+            Some(def_eval.hazard_label_zh.to_string())
+        } else {
+            None
+        };
+        let hazard_loss_bp = if visible_now {
+            def_eval.hazard_loss_bp
+        } else {
+            0
+        };
+        let breach_openness_pct = if graph.architecture_style == HullArchitectureStyle::VoidOrganism
+            && (visible_now || is_breach_entry)
+        {
+            camp.and_then(|cm| cm.breach_openness_bp.get(&cid).copied())
+                .map(|bp| (bp / 100).min(100) as u8)
+        } else {
+            None
+        };
+        let has_sample_carrier = (viewer_sees_att_secret || visible_now)
+            && att_slices_opt.is_some_and(|sl| sl.iter().any(|s| s.heads > 0 && s.carrying_sample));
 
         ViewCutawayCell {
             cell_id: cid,
@@ -7126,6 +8278,13 @@ fn build_view_cutaway_cells_for_ship(
             def_color_hex: def_color_hex.clone(),
             elite_badges,
             defenses,
+            art_asset,
+            alien_kind,
+            alien_kind_label_zh,
+            hazard_label_zh,
+            hazard_loss_bp,
+            breach_openness_pct,
+            has_sample_carrier,
         }
     };
 
@@ -7490,7 +8649,35 @@ pub fn project_ship_boarding_campaign_for_viewer(
         viewer_polity,
         use_3d,
     );
-    let edges: Vec<(u8, u8)> = if use_3d {
+    let edges: Vec<(u8, u8)> = if graph.architecture_style != HullArchitectureStyle::ImperialModular {
+        // Fog-safe alien graph edges: emit ONLY currently passable edges whose BOTH endpoints are revealed!
+        let mut out_e = Vec::new();
+        let edge_mask = if is_rival {
+            known_mask
+        } else {
+            graph.valid_cells_mask
+        };
+        for u in 0..graph.cell_count {
+            let bu = BoardingGraph::cell_bit(u);
+            if (edge_mask & bu) == 0 {
+                continue;
+            }
+            let mut m = graph.active_neighbors(
+                u,
+                camp.current_rift_phase,
+                &camp.breached_blocked_edges,
+                false,
+            ) & edge_mask;
+            while m != 0 {
+                let v = m.trailing_zeros() as u8;
+                m &= m - 1;
+                if u < v {
+                    out_e.push((u, v));
+                }
+            }
+        }
+        out_e
+    } else if use_3d {
         build_3d_structural_edges(graph.chassis, graph.legacy_topology_v1)
             .into_iter()
             .map(|(u, v, _)| (u, v))
@@ -7498,6 +8685,81 @@ pub fn project_ship_boarding_campaign_for_viewer(
     } else {
         topo.edges
     };
+
+    let policy_opt = boarding_policy(world, &camp.attacker_polity, ship_id, None).ok();
+    let allowed_plans: Vec<String> = policy_opt
+        .as_ref()
+        .map(|p| p.allowed_plans.iter().map(|m| m.as_str().to_string()).collect())
+        .unwrap_or_else(|| vec![camp.mission_plan.as_str().to_string()]);
+    let can_capture_hull = policy_opt
+        .as_ref()
+        .map(|p| p.can_capture_hull)
+        .unwrap_or_else(|| graph.architecture_style.can_capture_hull());
+    let edge_vis_mask = if is_rival {
+        known_mask
+    } else {
+        graph.valid_cells_mask
+    };
+    let visible_blocked_edges: Vec<(u8, u8)> = if graph.architecture_style == HullArchitectureStyle::IronfangScrap {
+        graph
+            .blocked_edges
+            .iter()
+            .copied()
+            .filter(|e| {
+                !camp.breached_blocked_edges.contains(e)
+                    && (edge_vis_mask & BoardingGraph::cell_bit(e.0)) != 0
+                    && (edge_vis_mask & BoardingGraph::cell_bit(e.1)) != 0
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (rift_phase_index, rift_phase_days_left, visible_rift_fold_edges) =
+        if graph.architecture_style == HullArchitectureStyle::InversewakeRift {
+            let (rp, dl) = graph.rift_phase_at_day(world.clock.day);
+            let active_folds: Vec<(u8, u8)> = graph
+                .phase_edges
+                .iter()
+                .filter(|pe| {
+                    pe.open_phase == rp
+                        && (edge_vis_mask & BoardingGraph::cell_bit(pe.a)) != 0
+                        && (edge_vis_mask & BoardingGraph::cell_bit(pe.b)) != 0
+                })
+                .map(|pe| canonical_edge(pe.a, pe.b))
+                .collect();
+            (Some(rp), Some(dl), active_folds)
+        } else {
+            (None, None, Vec::new())
+        };
+    let viewer_is_att_or_sys = viewer_polity.is_none()
+        || viewer_polity.is_some_and(|vp| {
+            camp.attacker_polity == vp
+                || can_polity_join_boarding_side(world, vp, camp, BoardingSide::Attack)
+        });
+    let sample_carrier_cell = if viewer_is_att_or_sys {
+        camp.attacker_by_cell.iter().find_map(|(&cid, sl)| {
+            if sl.iter().any(|s| s.heads > 0 && s.carrying_sample) {
+                Some(cid)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let alien_rt_opt = world
+        .assets
+        .ship_deck_states
+        .get(ship_id)
+        .and_then(|rt| rt.alien_runtime.as_ref());
+    let sample_extracted = alien_rt_opt.is_some_and(|ar| ar.sample_extracted);
+    let pending_demo_detonation_day = alien_rt_opt.and_then(|ar| {
+        let day = ar.pending_demo_detonation_day?;
+        let allowed_see = viewer_polity.is_none()
+            || ar.pending_demo_owner.as_deref() == viewer_polity
+            || viewer_is_att_or_sys;
+        if allowed_see { Some(day) } else { None }
+    });
 
     let chassis_tier = serde_json::to_value(graph.chassis)
         .ok()
@@ -7591,6 +8853,25 @@ pub fn project_ship_boarding_campaign_for_viewer(
         can_scuttle,
         vent_cooldown_days: camp.vent_cooldown_days_left,
         seal_cooldown_days: camp.seal_cooldown_days_left,
+        architecture_style: graph.architecture_style.as_str().to_string(),
+        style_label_zh: graph.architecture_style.label_zh().to_string(),
+        backdrop_asset: graph
+            .architecture_style
+            .backdrop_asset()
+            .map(str::to_string),
+        deck_layer_labels_zh: graph
+            .architecture_style
+            .deck_layer_labels_zh(graph.chassis),
+        allowed_plans,
+        can_capture_hull,
+        immune_escalation_pct: ((camp.immune_escalation_bp as u32) / 100).min(100) as u8,
+        rift_phase_index,
+        rift_phase_days_left,
+        visible_blocked_edges,
+        visible_rift_fold_edges,
+        sample_carrier_cell,
+        sample_extracted,
+        pending_demo_detonation_day,
     })
 }
 
@@ -8033,12 +9314,12 @@ pub fn project_boarding_target_options(
             let Some(def_pid) = ship_affiliated_polity(world, sid) else {
                 continue;
             };
-            if def_pid == viewer_polity_id
-                || !faction_combat_capabilities(&def_pid).can_be_boarded
-                || !polities_at_war(world, viewer_polity_id, &def_pid)
-            {
+            if def_pid == viewer_polity_id || !polities_at_war(world, viewer_polity_id, &def_pid) {
                 continue;
             }
+            let Ok(policy) = boarding_policy(world, viewer_polity_id, sid, None) else {
+                continue;
+            };
             let Some(reason) = check_target_compromised_for_boarding(world, sid)
                 .or_else(|| force_entry_reason.clone())
             else {
@@ -8051,6 +9332,11 @@ pub fn project_boarding_target_options(
                 .unwrap_or_else(|| def_pid.clone());
             let hp_pct = (((ship.hp_milli as i128) * 100) / (ship.specs.max_hp_milli.max(1) as i128))
                 .clamp(0, 100) as u8;
+            let default_mission_plan = policy
+                .allowed_plans
+                .first()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "capture_hull".to_string());
             out.push(ViewBoardingTargetOption {
                 attacker_fleet_id: fid.clone(),
                 attacker_fleet_name: flt.name.clone(),
@@ -8065,6 +9351,15 @@ pub fn project_boarding_target_options(
                 attacker_marines_available: avail_marines,
                 shuttle_hangar_count: hangars,
                 breach_reason_zh: reason,
+                architecture_style: policy.style.as_str().to_string(),
+                style_label_zh: policy.style.label_zh().to_string(),
+                allowed_plans: policy
+                    .allowed_plans
+                    .iter()
+                    .map(|m| m.as_str().to_string())
+                    .collect(),
+                can_capture_hull: policy.can_capture_hull,
+                default_mission_plan,
             });
         }
     }
@@ -8077,6 +9372,7 @@ pub fn project_boarding_target_options(
 mod tests {
     use super::*;
     use crate::v2::ai::V2AiWeights;
+    use crate::v2::ship::boarding_graph::effective_defense;
     use crate::v2::engine::{apply_command, new_world_v2, step_day_v2};
     use crate::v2::ship_blocks::MacroBlockPlacement;
     use crate::v2::ship_cohorts::verify_all_ship_cohorts_conserved;
@@ -9473,6 +10769,7 @@ mod tests {
                         unit_kind: GroundUnitKind::GenePaladin,
                         heads: 9_999,
                         is_non_human: true,
+                        carrying_sample: false,
                     }],
                 );
             }
@@ -9809,5 +11106,843 @@ mod tests {
         assert!(!w.assets.active_boardings.contains_key("ship_m2_target"));
         verify_all_ship_cohorts_conserved(&w).unwrap();
         w.ledger.verify_invariants().unwrap();
+    }
+
+    fn spawn_alien_test_ship(
+        w: &mut WorldV2,
+        polity_id: &str,
+        fleet_id: &str,
+        sys_id: &str,
+        ship_id: &str,
+        name: &str,
+        hull_class: HullClass,
+        hp_pct: i64,
+    ) {
+        let max_hp = match hull_class {
+            HullClass::Battleship => 240_000,
+            HullClass::Cruiser => 110_000,
+            _ => 42_000,
+        };
+        let tier = match hull_class {
+            HullClass::Battleship => BlockChassisTier::Capital,
+            HullClass::Cruiser => BlockChassisTier::Medium,
+            _ => BlockChassisTier::Small,
+        };
+        let mut specs = evaluate_macro_block_layout(
+            None,
+            &synthesize_preset_layout(tier, "dreadnought"),
+        )
+        .synthesized_specs;
+        specs.hull_class = hull_class;
+        specs.max_hp_milli = max_hp;
+        specs.firepower_milli = 28_000;
+        specs.armor_milli = 14_000;
+        specs.delta_v_milli = 2_600;
+        specs.crew_min = 100;
+        specs.cargo_cap_milli = 10_000;
+        let ship = ShipInstance {
+            id: ship_id.to_string(),
+            name: name.to_string(),
+            owner: OwnerId::Polity(polity_id.to_string()),
+            blueprint_id: format!("bp_{ship_id}"),
+            specs,
+            hp_milli: (max_hp * hp_pct) / 100,
+            crew_assigned: 400,
+            training_bp: 9_000,
+            remaining_dv_milli: 2_600,
+            fuel_ratio_bp: 10_000,
+            supply_ratio_bp: 10_000,
+            location: LocationId::System(sys_id.to_string()),
+            fleet_id: Some(fleet_id.to_string()),
+            damage_remainder: 0,
+            age_months: 6,
+            origin: None,
+        };
+        w.assets.ships.insert(ship_id.to_string(), ship);
+        let pol = w.polities.get_mut(polity_id).unwrap();
+        pol.fleets
+            .entry(fleet_id.to_string())
+            .or_insert_with(|| FleetV2 {
+                id: fleet_id.to_string(),
+                name: format!("Fleet {fleet_id}"),
+                owner_polity: polity_id.to_string(),
+                owner_house: None,
+                system_id: sys_id.to_string(),
+                ship_ids: Vec::new(),
+                route: Vec::new(),
+                travel_days_left: 0,
+                doctrine: FleetDoctrine::BattleLine,
+                retreat_threshold_bp: 2_500,
+            })
+            .ship_ids
+            .push(ship_id.to_string());
+        if polity_id == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            if matches!(hull_class, HullClass::Cruiser | HullClass::Battleship) {
+                let tier = if hull_class == HullClass::Battleship {
+                    BlockChassisTier::Capital
+                } else {
+                    BlockChassisTier::Medium
+                };
+                let seed = crate::v2::ship::alien_hulls::alien_hull_seed(
+                    &w.map_seed,
+                    ship_id,
+                    HullArchitectureStyle::VoidOrganism,
+                );
+                let rt = crate::v2::ship::alien_hulls::init_alien_ship_deck_runtime(
+                    HullArchitectureStyle::VoidOrganism,
+                    tier,
+                    seed,
+                    0,
+                    BTreeMap::new(),
+                );
+                w.assets.ship_deck_states.insert(ship_id.to_string(), rt);
+            }
+        } else if let Ok(kind) = crate::v2::wild_factions::WildFactionKind::parse_id(polity_id) {
+            crate::v2::wild_factions::register_wild_ship_alien_runtime(w, ship_id, kind, hull_class);
+        }
+    }
+
+    #[test]
+    fn alien_void_swarm_policy_blueprint_reject_and_visceral_sample_caps_and_loss() {
+        let mut w = make_boarding_test_world();
+        let emp0 = "empire_0";
+        let sys = w.polities[emp0].capital_system_id.clone();
+
+        // Ensure void_swarm polity exists & is at war with emp0
+        crate::v2::void_swarm::ensure_void_swarm_polity_and_war_state(&mut w, &sys);
+        w.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+        declare_mutual_war(&mut w, emp0, crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+
+        // 1. DesignMultiDeckBlueprint MUST reject `alien.is_some()`
+        let mut alien_bp = crate::v2::ship::alien_hulls::compile_alien_deck_layout(
+            HullArchitectureStyle::IronfangScrap,
+            BlockChassisTier::Medium,
+            777,
+        );
+        let corp0 = w.player_corp_id.clone();
+        assert!(
+            crate::v2::ship_blocks::design_multi_deck_blueprint(
+                &mut w,
+                &corp0,
+                "非法异星蓝图".into(),
+                alien_bp.clone(),
+                None,
+            )
+            .is_err(),
+            "Human blueprint designer must strictly reject alien layouts!"
+        );
+        alien_bp.alien = None;
+
+        // 2. Spawn attacker carrier fleet with ExoHazmatRangers + GenePaladins + VoidBreachers
+        let carrier_layout = synthesize_preset_layout(BlockChassisTier::Capital, "assault_carrier");
+        spawn_custom_capital_ship(
+            &mut w,
+            emp0,
+            "flt_sw_hunter",
+            &sys,
+            "ship_sw_hunter",
+            "猎虫登陆母舰",
+            carrier_layout,
+            100,
+            460,
+            9_000,
+            0,
+        );
+        let home_pl = w.galaxy.planets.keys().next().cloned().unwrap();
+        // Also seed a human hull to verify human hull rejects VisceralSample
+        spawn_3d_multideck_ship(
+            &mut w,
+            "empire_1",
+            "flt_hum_def",
+            &sys,
+            "ship_hum_def",
+            "人族战列舰",
+            BlockChassisTier::Capital,
+            "dreadnought",
+            45,
+            6_000,
+            2_000,
+            0,
+        );
+        declare_mutual_war(&mut w, emp0, "empire_1");
+        assert!(
+            boarding_policy(
+                &w,
+                emp0,
+                "ship_hum_def",
+                Some(BoardingMissionPlan::SabotageSpecial {
+                    target: SabotageTarget::VisceralSample
+                })
+            )
+            .is_err(),
+            "Human hull must reject SabotageTarget::VisceralSample!"
+        );
+
+        // 3. VoidSwarm Corvette MUST be unboardable; Cruiser & Battleship accept ONLY VisceralSample & DestroyShip!
+        spawn_alien_test_ship(
+            &mut w,
+            crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+            "flt_sw_bio",
+            &sys,
+            "sw_corv_1",
+            "噬星撕裂战虫",
+            HullClass::Corvette,
+            40,
+        );
+        spawn_alien_test_ship(
+            &mut w,
+            crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+            "flt_sw_bio",
+            &sys,
+            "sw_cruiser_1",
+            "酸蚀巨虫母体",
+            HullClass::Cruiser,
+            50,
+        );
+        spawn_alien_test_ship(
+            &mut w,
+            crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+            "flt_sw_bio",
+            &sys,
+            "sw_bship_1",
+            "噬星母巢巨兽",
+            HullClass::Battleship,
+            50,
+        );
+
+        assert!(
+            boarding_policy(&w, emp0, "sw_corv_1", None).is_err(),
+            "VoidSwarm Corvette must be strictly unboardable!"
+        );
+        assert!(
+            launch_marine_boarding_assault(&mut w, emp0, "flt_sw_hunter", "sw_corv_1", true)
+                .is_err()
+        );
+        let pol_cr = boarding_policy(&w, emp0, "sw_cruiser_1", None).unwrap();
+        assert!(!pol_cr.can_capture_hull);
+        assert_eq!(
+            pol_cr.allowed_plans,
+            vec![
+                BoardingMissionPlan::SabotageSpecial {
+                    target: SabotageTarget::VisceralSample
+                },
+                BoardingMissionPlan::DestroyShip
+            ]
+        );
+        assert!(
+            boarding_policy(&w, emp0, "sw_cruiser_1", Some(BoardingMissionPlan::CaptureHull))
+                .is_err(),
+            "VoidSwarm must reject CaptureHull!"
+        );
+
+        // Verify ViewBoardingTargetOption filters out Corvette & includes Cruiser/Battleship with default sabotage_sample
+        let tgts = project_boarding_target_options(&w, emp0);
+        assert!(!tgts.iter().any(|t| t.target_ship_id == "sw_corv_1"));
+        let cr_tgt = tgts
+            .iter()
+            .find(|t| t.target_ship_id == "sw_cruiser_1")
+            .expect("Cruiser must appear in boarding_targets");
+        assert_eq!(cr_tgt.default_mission_plan, "sabotage_sample");
+        assert!(!cr_tgt.can_capture_hull);
+
+        // 4. Launch VisceralSample boarding on Cruiser -> carrier extracts back to friendly ship -> +550 bp!
+        launch_marine_boarding_assault(&mut w, emp0, "flt_sw_hunter", "sw_cruiser_1", true).unwrap();
+        let g_cr = resolve_ship_boarding_graph(&w, "sw_cruiser_1").unwrap();
+        let entry_c = g_cr.boarding_entry_mask.trailing_zeros() as u8;
+        {
+            let camp = w.assets.active_boardings.get_mut("sw_cruiser_1").unwrap();
+            assert_eq!(
+                camp.mission_plan,
+                BoardingMissionPlan::SabotageSpecial {
+                    target: SabotageTarget::VisceralSample
+                }
+            );
+            camp.phase = BoardingPhase::Extracting;
+            camp.breach_openness_bp.insert(entry_c, 8_000);
+            camp.entry_breach_cells.insert(entry_c);
+            camp.defender_by_cell.clear();
+            let mut all_att: Vec<OwnedGroundSlice> =
+                camp.attacker_by_cell.values().flatten().cloned().collect();
+            camp.attacker_by_cell.clear();
+            if let Some(first) = all_att.first_mut() {
+                first.carrying_sample = true;
+            }
+            camp.attacker_by_cell.insert(entry_c, all_att);
+            camp.seized_cells.insert(entry_c);
+        }
+        w.clock.day += 1;
+        let _ = step_boarding_combat_day(&mut w).unwrap();
+        assert!(!w.assets.active_boardings.contains_key("sw_cruiser_1"));
+        assert!(
+            w.assets.ship_deck_states["sw_cruiser_1"]
+                .alien_runtime
+                .as_ref()
+                .unwrap()
+                .sample_extracted,
+            "Successful ship-return extraction must mark sample_extracted = true!"
+        );
+        assert_eq!(w.governance.void_swarm.bio_excision_samples_extracted, 1);
+        assert_eq!(w.governance.void_swarm.galaxy_bio_excision_bonus_bp, 550);
+        assert_eq!(
+            w.governance
+                .combat_intel
+                .get(&(
+                    emp0.to_string(),
+                    crate::v2::void_swarm::VOID_SWARM_POLITY_ID.to_string()
+                ))
+                .map(|d| d.bio_excision_bonus_bp)
+                .unwrap_or(0),
+            550
+        );
+
+        // 5. Anti-replay: second extraction on SAME Cruiser grants ZERO extra bonus!
+        launch_boarding_assault_with_plan(
+            &mut w,
+            emp0,
+            "flt_sw_hunter",
+            "sw_cruiser_1",
+            BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::VisceralSample,
+            },
+            true,
+        )
+        .unwrap();
+        {
+            let camp = w.assets.active_boardings.get_mut("sw_cruiser_1").unwrap();
+            camp.phase = BoardingPhase::Extracting;
+            camp.breach_openness_bp.insert(entry_c, 8_000);
+            camp.entry_breach_cells.insert(entry_c);
+            camp.defender_by_cell.clear();
+            let mut all_att: Vec<OwnedGroundSlice> =
+                camp.attacker_by_cell.values().flatten().cloned().collect();
+            camp.attacker_by_cell.clear();
+            if let Some(first) = all_att.first_mut() {
+                first.carrying_sample = true;
+            }
+            camp.attacker_by_cell.insert(entry_c, all_att);
+            camp.seized_cells.insert(entry_c);
+        }
+        w.clock.day += 1;
+        let _ = step_boarding_combat_day(&mut w).unwrap();
+        assert_eq!(
+            w.governance.void_swarm.bio_excision_samples_extracted, 1,
+            "Same Swarm hull must NEVER grant double sample bonus!"
+        );
+        assert_eq!(w.governance.void_swarm.galaxy_bio_excision_bonus_bp, 550);
+
+        // 6. Planet-fallback denial: if carrier ship is absent when extracting from Battleship, NO sample bonus!
+        spawn_alien_test_ship(
+            &mut w,
+            crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+            "flt_sw_bio",
+            &sys,
+            "sw_bship_fb",
+            "噬星母巢巨兽·兜底测",
+            HullClass::Battleship,
+            50,
+        );
+        launch_marine_boarding_assault(&mut w, emp0, "flt_sw_hunter", "sw_bship_fb", true).unwrap();
+        let g_bs = resolve_ship_boarding_graph(&w, "sw_bship_fb").unwrap();
+        let bs_entry = g_bs.boarding_entry_mask.trailing_zeros() as u8;
+        // Move ALL `emp0` ships out of `sys` so extracting/repatriating squad MUST fall back to planet (NO ship pickup)!
+        let other_sys = w
+            .galaxy
+            .systems
+            .keys()
+            .find(|k| *k != &sys)
+            .cloned()
+            .unwrap();
+        for flt in w.polities.get_mut(emp0).unwrap().fleets.values_mut() {
+            if flt.system_id == sys {
+                flt.system_id = other_sys.clone();
+            }
+        }
+        for sh in w.assets.ships.values_mut() {
+            if sh.owner == OwnerId::Polity(emp0.to_string()) {
+                sh.location = LocationId::System(other_sys.clone());
+            }
+        }
+        {
+            let camp = w.assets.active_boardings.get_mut("sw_bship_fb").unwrap();
+            camp.phase = BoardingPhase::Extracting;
+            camp.breach_openness_bp.insert(bs_entry, 8_000);
+            camp.entry_breach_cells.insert(bs_entry);
+            camp.defender_by_cell.clear();
+            let mut all_att: Vec<OwnedGroundSlice> =
+                camp.attacker_by_cell.values().flatten().cloned().collect();
+            camp.attacker_by_cell.clear();
+            if let Some(first) = all_att.first_mut() {
+                first.carrying_sample = true;
+            }
+            camp.attacker_by_cell.insert(bs_entry, all_att);
+            camp.seized_cells.insert(bs_entry);
+        }
+        // Directly verify both no-pickup step AND forced repatriation to planet deny sample reward!
+        w.clock.day += 1;
+        let _ = step_boarding_combat_day(&mut w).unwrap();
+        conclude_boardings_for_war_pair(&mut w, emp0, crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+        assert_eq!(
+            w.governance.void_swarm.bio_excision_samples_extracted, 1,
+            "Planet fallback extraction must NOT award bio-excision bonus!"
+        );
+        assert!(
+            !w.assets.ship_deck_states["sw_bship_fb"]
+                .alien_runtime
+                .as_ref()
+                .unwrap()
+                .sample_extracted
+        );
+        let _ = home_pl;
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+    }
+
+    #[test]
+    fn alien_void_swarm_breach_heal_cutout_immune_cap_and_persisted_neural_kill() {
+        let mut w = make_boarding_test_world();
+        let emp0 = "empire_0";
+        let sys = w.polities[emp0].capital_system_id.clone();
+        crate::v2::void_swarm::ensure_void_swarm_polity_and_war_state(&mut w, &sys);
+        declare_mutual_war(&mut w, emp0, crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+
+        let carrier_layout = synthesize_preset_layout(BlockChassisTier::Capital, "assault_carrier");
+        spawn_custom_capital_ship(
+            &mut w,
+            emp0,
+            "flt_nk",
+            &sys,
+            "ship_nk_att",
+            "深核斩首母舰",
+            carrier_layout,
+            100,
+            460,
+            8_000,
+            0,
+        );
+        spawn_alien_test_ship(
+            &mut w,
+            crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+            "flt_sw_nk",
+            &sys,
+            "sw_nk_cruiser",
+            "酸蚀巨虫母体",
+            HullClass::Cruiser,
+            50,
+        );
+
+        launch_marine_boarding_assault(&mut w, emp0, "flt_nk", "sw_nk_cruiser", true).unwrap();
+        let g = resolve_ship_boarding_graph(&w, "sw_nk_cruiser").unwrap();
+        let entry_c = g.boarding_entry_mask.trailing_zeros() as u8;
+
+        // 1. Progressive breach healing to 0 -> Extracting squad on SwarmChitinWall cuts open 4_500 with 15% toll!
+        {
+            let camp = w.assets.active_boardings.get_mut("sw_nk_cruiser").unwrap();
+            camp.phase = BoardingPhase::Extracting;
+            camp.breach_openness_bp.clear();
+            camp.breach_openness_bp.insert(entry_c, 0);
+            camp.defender_by_cell.clear();
+            let all_att: Vec<OwnedGroundSlice> =
+                camp.attacker_by_cell.values().flatten().cloned().collect();
+            camp.attacker_by_cell.clear();
+            camp.attacker_by_cell.insert(entry_c, all_att);
+            camp.seized_cells.insert(entry_c);
+        }
+        // Drain immune reserve to 0 to test finite cap too
+        w.assets
+            .ship_deck_states
+            .get_mut("sw_nk_cruiser")
+            .unwrap()
+            .alien_runtime
+            .as_mut()
+            .unwrap()
+            .internal_reserve_heads = 0;
+
+        let cas_before = w.assets.active_boardings["sw_nk_cruiser"].attacker_casualties_total;
+        w.clock.day += 1;
+        let _ = step_boarding_combat_day(&mut w).unwrap();
+        let camp_after_cut = w.assets.active_boardings.get("sw_nk_cruiser").unwrap();
+        assert!(
+            camp_after_cut.breach_openness_bp.get(&entry_c).copied().unwrap_or(0) >= 3_500,
+            "Emergency chitin cut-out must reopen exit breach!"
+        );
+        assert!(
+            camp_after_cut.attacker_casualties_total > cas_before,
+            "Emergency cut-out must impose 15% casualty toll!"
+        );
+        assert_eq!(
+            camp_total_defender_interior_heads(camp_after_cut),
+            0,
+            "Zero internal_reserve_heads must spawn ZERO new immune organisms!"
+        );
+
+        // 2. Persisted `pending_demo_detonation_day` explodes on schedule even AFTER attackers extract!
+        let fire_day = w.clock.day + 2;
+        {
+            let ar = w
+                .assets
+                .ship_deck_states
+                .get_mut("sw_nk_cruiser")
+                .unwrap()
+                .alien_runtime
+                .as_mut()
+                .unwrap();
+            ar.pending_demo_detonation_day = Some(fire_day);
+            ar.pending_demo_owner = Some(emp0.to_string());
+        }
+        // Let squad finish extracting cleanly before fire_day
+        w.clock.day += 1;
+        let _ = step_boarding_combat_day(&mut w).unwrap();
+        assert!(
+            !w.assets.active_boardings.contains_key("sw_nk_cruiser"),
+            "Squad should have extracted cleanly before detonation day"
+        );
+        assert!(
+            w.assets.ships.contains_key("sw_nk_cruiser"),
+            "Swarm hull must still be alive before fire_day"
+        );
+        // Step to fire_day -> persisted NeuralKill charge MUST detonate & kill the Swarm hull!
+        w.clock.day = fire_day;
+        let notes = step_boarding_combat_day(&mut w).unwrap();
+        assert!(
+            !w.assets.ships.contains_key("sw_nk_cruiser"),
+            "Persisted NeuralKill charge must destroy the Swarm hull on fire_day even after campaign ended!"
+        );
+        assert!(notes.iter().any(|n| n.contains("引爆") || n.contains("斩首") || n.contains("毁舰")));
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+    }
+
+    #[test]
+    fn alien_ironfang_no_class_intel_barricade_breach_and_starweave_soul_conservation() {
+        let mut w = make_boarding_test_world();
+        let emp0 = "empire_0";
+        let sys = w.polities[emp0].capital_system_id.clone();
+
+        // Awaken wild factions so ironfang_holds & starweave_court exist cleanly
+        crate::v2::wild_factions::spawn_wild_factions_now(&mut w).unwrap();
+        declare_mutual_war(&mut w, emp0, "ironfang_holds");
+        declare_mutual_war(&mut w, emp0, "starweave_court");
+
+        // 1. Ironfang: class_intel disabled on BOTH read AND write (infiltrating Hulk A reveals 0 cells on Hulk B!)
+        spawn_alien_test_ship(
+            &mut w,
+            "ironfang_holds",
+            "flt_iron_test",
+            &sys,
+            "iron_hulk_a",
+            "铁牙拼焊巨舰A",
+            HullClass::Battleship,
+            50,
+        );
+        spawn_alien_test_ship(
+            &mut w,
+            "ironfang_holds",
+            "flt_iron_test",
+            &sys,
+            "iron_hulk_b",
+            "铁牙拼焊巨舰B",
+            HullClass::Battleship,
+            50,
+        );
+        let bp_shared = w.assets.ships["iron_hulk_a"].blueprint_id.clone();
+        w.assets.ships.get_mut("iron_hulk_b").unwrap().blueprint_id = bp_shared;
+
+        let g_b = resolve_ship_boarding_graph(&w, "iron_hulk_b").unwrap();
+        crate::v2::ship_intel::record_combat_cell_discovery(&mut w, emp0, "iron_hulk_a", 0xFFFF);
+        let (known_b, stale_b) =
+            crate::v2::ship_intel::visible_structure_masks(&w, emp0, "iron_hulk_b", &g_b);
+        assert_eq!(known_b, 0, "Ironfang class_intel must NEVER leak across hulls!");
+        assert_eq!(stale_b, 0);
+
+        // 2. Starweave single-source soul conservation across spawn -> casualty -> destruction!
+        let total_souls = |world: &WorldV2| -> i64 {
+            let f = &world.governance.wild_factions.factions["starweave_court"];
+            f.ecological_stock + f.starweave_souls_committed + f.starweave_souls_lost
+        };
+        crate::v2::wild_factions::reconcile_starweave_souls(&mut w);
+        let baseline_souls = total_souls(&w);
+        assert_eq!(baseline_souls, 18_000, "Starweave soul bank must start at exactly 18,000!");
+
+        // Commit 1_100 souls into a fresh Cruiser
+        {
+            let f = w
+                .governance
+                .wild_factions
+                .factions
+                .get_mut("starweave_court")
+                .unwrap();
+            f.ecological_stock -= 1_100;
+            f.starweave_souls_committed += 1_100;
+        }
+        spawn_alien_test_ship(
+            &mut w,
+            "starweave_court",
+            "flt_sw_soul",
+            &sys,
+            "sw_soul_cruiser",
+            "织星魂舟",
+            HullClass::Cruiser,
+            50,
+        );
+        crate::v2::wild_factions::reconcile_starweave_souls(&mut w);
+        assert_eq!(total_souls(&w), 18_000, "Conservation after spawn!");
+
+        // Simulate 300 soul casualties during boarding (deducts quota; reconcile moves 300 committed -> lost!)
+        {
+            let ar = w
+                .assets
+                .ship_deck_states
+                .get_mut("sw_soul_cruiser")
+                .unwrap()
+                .alien_runtime
+                .as_mut()
+                .unwrap();
+            ar.starweave_soul_quota -= 300;
+        }
+        crate::v2::wild_factions::reconcile_starweave_souls(&mut w);
+        assert_eq!(total_souls(&w), 18_000, "Conservation after boarding soul casualties!");
+
+        // Destroy ship via `finalize_ship_removal` -> remaining 800 souls transfer to `souls_lost_permanently`!
+        crate::v2::force_transfer::finalize_ship_removal(
+            &mut w,
+            "sw_soul_cruiser",
+            "combat_destroyed",
+        );
+        crate::v2::wild_factions::reconcile_starweave_souls(&mut w);
+        assert_eq!(
+            total_souls(&w),
+            18_000,
+            "Starweave soul ledger must remain strictly 18,000 after destruction!"
+        );
+    }
+
+    #[test]
+    fn alien_space_gunfire_equivalence_and_fog_of_war_byte_identical_seat_view() {
+        let mut w_alien = make_boarding_test_world();
+        let emp0 = "empire_0";
+        let sys = w_alien.polities[emp0].capital_system_id.clone();
+        crate::v2::wild_factions::spawn_wild_factions_now(&mut w_alien).unwrap();
+        declare_mutual_war(&mut w_alien, emp0, "ironfang_holds");
+        declare_mutual_war(&mut w_alien, emp0, "inversewake_covenant");
+
+        // 1. Space gunfire equivalence: attaching AlienLayout MUST NOT alter space gunfire damage!
+        spawn_alien_test_ship(
+            &mut w_alien,
+            "ironfang_holds",
+            "flt_eq",
+            &sys,
+            "ship_eq_alien",
+            "异星舰A",
+            HullClass::Cruiser,
+            100,
+        );
+        let mut w_plain = w_alien.clone();
+        w_plain.assets.ship_deck_states.remove("ship_eq_alien");
+        let hp_before = w_alien.assets.ships["ship_eq_alien"].hp_milli;
+        let out_a = crate::v2::regional_combat::apply_round_regional_combat_damage(
+            &mut w_alien,
+            "ship_eq_alien",
+            18_000_000,
+            crate::v2::regional_combat::TargetRegionDoctrine::Balanced,
+            40,
+            2,
+            1,
+            &sys,
+        );
+        let out_p = crate::v2::regional_combat::apply_round_regional_combat_damage(
+            &mut w_plain,
+            "ship_eq_alien",
+            18_000_000,
+            crate::v2::regional_combat::TargetRegionDoctrine::Balanced,
+            40,
+            2,
+            1,
+            &sys,
+        );
+        assert_eq!(
+            out_a.effective_next_hp_milli,
+            out_p.effective_next_hp_milli,
+            "AlienLayout must NEVER change space-battle gunfire damage!"
+        );
+        assert!(out_a.effective_next_hp_milli <= hp_before);
+
+        // 2. InversewakeRift can_capture_hull == false
+        spawn_alien_test_ship(
+            &mut w_alien,
+            "inversewake_covenant",
+            "flt_inv",
+            &sys,
+            "ship_inv_cap",
+            "裂隙古舰",
+            HullClass::Battleship,
+            50,
+        );
+        let pol_inv = boarding_policy(&w_alien, emp0, "ship_inv_cap", None).unwrap();
+        assert!(!pol_inv.can_capture_hull);
+        assert!(boarding_policy(&w_alien, emp0, "ship_inv_cap", Some(BoardingMissionPlan::CaptureHull)).is_err());
+
+        // 3. TWO-WORLD BYTE-IDENTICAL FOG-OF-WAR TEST on Ironfang Capital ship (Codex B8!)
+        let carrier_layout = synthesize_preset_layout(BlockChassisTier::Capital, "assault_carrier");
+        spawn_custom_capital_ship(
+            &mut w_alien,
+            emp0,
+            "flt_fog_att",
+            &sys,
+            "ship_fog_att",
+            "侦察破舱母舰",
+            carrier_layout,
+            100,
+            460,
+            6_000,
+            0,
+        );
+        spawn_alien_test_ship(
+            &mut w_alien,
+            "ironfang_holds",
+            "flt_fog_iron",
+            &sys,
+            "ship_fog_iron",
+            "迷雾铁牙巨舰",
+            HullClass::Battleship,
+            50,
+        );
+        launch_marine_boarding_assault(&mut w_alien, emp0, "flt_fog_att", "ship_fog_iron", true).unwrap();
+
+        let mut w_alt = w_alien.clone();
+        // Mutate a strictly FOG-UNKNOWN cell in `w_alt` (different AlienCellKind + different defenders)
+        let view_a = project_ship_boarding_campaign_for_viewer(&w_alien, "ship_fog_iron", Some(emp0)).unwrap();
+        let fog_cell = view_a
+            .cells
+            .iter()
+            .find(|c| c.fog_state == "fog_unknown")
+            .expect("Capital Ironfang hull must have fog_unknown cells at assault start!");
+        let hidden_cid = fog_cell.cell_id;
+        assert!(fog_cell.art_asset.is_none(), "FogUnknown cell must NEVER expose art_asset URL!");
+        assert!(fog_cell.alien_kind.is_none(), "FogUnknown cell must NEVER expose alien_kind!");
+        assert!(fog_cell.hazard_label_zh.is_none(), "FogUnknown cell must NEVER expose hazard!");
+
+        // Change hidden cell kind & defender heads in `w_alt`
+        {
+            let alien_alt = w_alt
+                .assets
+                .ship_deck_states
+                .get_mut("ship_fog_iron")
+                .unwrap()
+                .layout
+                .alien
+                .as_mut()
+                .unwrap();
+            alien_alt.cells[hidden_cid as usize] = if alien_alt.cells[hidden_cid as usize]
+                == crate::v2::ship::layout::AlienCellKind::IronfangSlagBoiler
+            {
+                crate::v2::ship::layout::AlienCellKind::IronfangFungalBilge
+            } else {
+                crate::v2::ship::layout::AlienCellKind::IronfangSlagBoiler
+            };
+            let camp_alt = w_alt.assets.active_boardings.get_mut("ship_fog_iron").unwrap();
+            camp_alt.defender_by_cell.insert(
+                hidden_cid,
+                vec![OwnedGroundSlice {
+                    owner_polity: "ironfang_holds".to_string(),
+                    origin_planet: "ironfang_holds".to_string(),
+                    unit_kind: GroundUnitKind::IronfangJuggernaut,
+                    heads: 9_999,
+                    is_non_human: true,
+                    carrying_sample: false,
+                }],
+            );
+        }
+        let view_b = project_ship_boarding_campaign_for_viewer(&w_alt, "ship_fog_iron", Some(emp0)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&view_a).unwrap(),
+            serde_json::to_string(&view_b).unwrap(),
+            "Attacker ViewBoardingCampaign MUST be byte-identical regardless of hidden fog_unknown compartments & defenders!"
+        );
+
+        // Also test full SeatView + diff_seat_views byte-identity!
+        let seat = Seat::Lord {
+            polity_id: emp0.to_string(),
+        };
+        let sv_a = crate::v2::projection::project_seat_view(&w_alien, &seat);
+        let sv_b = crate::v2::projection::project_seat_view(&w_alt, &seat);
+        assert_eq!(
+            serde_json::to_string(&sv_a.military.active_boardings).unwrap(),
+            serde_json::to_string(&sv_b.military.active_boardings).unwrap(),
+            "SeatView active_boardings must be 100% fog-leak-free!"
+        );
+        let diff_ops = crate::v2::projection::diff_seat_views(&sv_a, &sv_b);
+        assert!(
+            !diff_ops.iter().any(|op| format!("{op:?}").contains("active_boardings")),
+            "diff_seat_views must emit ZERO diff ops on hidden alien cells!"
+        );
+    }
+
+    #[test]
+    fn alien_boarding_non_empty_json_roundtrip_and_idempotent_migration() {
+        let mut w = make_boarding_test_world();
+        let emp0 = "empire_0";
+        let sys = w.polities[emp0].capital_system_id.clone();
+        crate::v2::void_swarm::ensure_void_swarm_polity_and_war_state(&mut w, &sys);
+        declare_mutual_war(&mut w, emp0, crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+
+        let carrier_layout = synthesize_preset_layout(BlockChassisTier::Capital, "assault_carrier");
+        spawn_custom_capital_ship(
+            &mut w,
+            emp0,
+            "flt_rt_att",
+            &sys,
+            "ship_rt_att",
+            "往返母舰",
+            carrier_layout,
+            100,
+            460,
+            4_000,
+            0,
+        );
+        spawn_alien_test_ship(
+            &mut w,
+            crate::v2::void_swarm::VOID_SWARM_POLITY_ID,
+            "flt_rt_sw",
+            &sys,
+            "sw_rt_cruiser",
+            "往返巨虫",
+            HullClass::Cruiser,
+            50,
+        );
+        launch_marine_boarding_assault(&mut w, emp0, "flt_rt_att", "sw_rt_cruiser", true).unwrap();
+        {
+            let camp = w.assets.active_boardings.get_mut("sw_rt_cruiser").unwrap();
+            camp.unit_hazard_rem
+                .insert(("pl_0".to_string(), GroundUnitKind::VoidBreacher, true), 4_321);
+            camp.blocked_edge_hp_bp.insert((1, 2), 7_500);
+            camp.breach_openness_bp.insert(0, 6_400);
+            if let Some(first_vec) = camp.attacker_by_cell.values_mut().next() {
+                if let Some(sl) = first_vec.first_mut() {
+                    sl.carrying_sample = true;
+                }
+            }
+        }
+        w.assets
+            .ship_deck_states
+            .get_mut("sw_rt_cruiser")
+            .unwrap()
+            .alien_runtime
+            .as_mut()
+            .unwrap()
+            .pending_demo_detonation_day = Some(999);
+
+        let json = serde_json::to_string(&w).expect("serialize full WorldV2 with non-empty alien maps");
+        let mut decoded: WorldV2 = serde_json::from_str(&json).expect("deserialize WorldV2");
+        assert_eq!(
+            decoded.assets.active_boardings["sw_rt_cruiser"].unit_hazard_rem,
+            w.assets.active_boardings["sw_rt_cruiser"].unit_hazard_rem
+        );
+        assert_eq!(
+            decoded.assets.active_boardings["sw_rt_cruiser"].blocked_edge_hp_bp,
+            w.assets.active_boardings["sw_rt_cruiser"].blocked_edge_hp_bp
+        );
+
+        // Migration MUST be idempotent and MUST NOT overwrite an existing ship_deck_states or active legacy boarding!
+        let snap_before = decoded.assets.ship_deck_states["sw_rt_cruiser"].clone();
+        crate::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut decoded);
+        assert_eq!(decoded.assets.ship_deck_states["sw_rt_cruiser"], snap_before);
     }
 }

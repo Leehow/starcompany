@@ -76,6 +76,9 @@ pub enum GroundUnitKind {
     InverseHushZealot,
     InverseRiftStalker,
     InverseBoneGuard,
+    // --- 2 Void Bio-Swarm (深空噬星虫潮) Living Immune Organisms (corridor-only, non-human) ---
+    SwarmPhagocyteSwarm,
+    SwarmAntibodyStalker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +125,7 @@ impl GroundUnitKind {
         Self::GenePaladin,
     ];
 
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::LineInfantry,
         Self::VoidBreacher,
         Self::MechanizedArmor,
@@ -142,6 +145,8 @@ impl GroundUnitKind {
         Self::InverseHushZealot,
         Self::InverseRiftStalker,
         Self::InverseBoneGuard,
+        Self::SwarmPhagocyteSwarm,
+        Self::SwarmAntibodyStalker,
     ];
 
     #[inline]
@@ -170,6 +175,8 @@ impl GroundUnitKind {
             Self::InverseHushZealot => "inverse_hush_zealot",
             Self::InverseRiftStalker => "inverse_rift_stalker",
             Self::InverseBoneGuard => "inverse_bone_guard",
+            Self::SwarmPhagocyteSwarm => "swarm_phagocyte_swarm",
+            Self::SwarmAntibodyStalker => "swarm_antibody_stalker",
         }
     }
 
@@ -550,6 +557,45 @@ impl GroundUnitKind {
                 batch_bom: (0, 0, 0, 0),
                 role_summary_zh: "亚空间畸变重甲冠军，舰舱与巷战极难啃，唯曜髓基因禁卫可凭纯净基因免疫恐惧并精准反杀",
             },
+            // --- Void Bio-Swarm Living Immune Organisms (ship-interior only, non-human) ---
+            Self::SwarmPhagocyteSwarm => GroundUnitSpec {
+                kind: self,
+                label_zh: "溶蚀白胞虫群",
+                faction_tag: "void_swarm",
+                is_human_recruitable: false,
+                attack_per_100: 12,
+                defense_per_100: 10,
+                control_per_100: 0,
+                frontage_per_100: 1,
+                train_days: 0,
+                recruit_cost_mcr: 0,
+                monthly_upkeep_mcr_per_100: 0,
+                vacuum_sealed: true,
+                entropy_immune: true,
+                inflicts_entropy_dread: false,
+                corridor_deployable: true,
+                batch_bom: (0, 0, 0, 0),
+                role_summary_zh: "生物巨兽早期体液免疫群，沿胃囊与体腔蜂拥吞噬异物入侵者",
+            },
+            Self::SwarmAntibodyStalker => GroundUnitSpec {
+                kind: self,
+                label_zh: "骨刃抗体猎手",
+                faction_tag: "void_swarm",
+                is_human_recruitable: false,
+                attack_per_100: 28,
+                defense_per_100: 22,
+                control_per_100: 0,
+                frontage_per_100: 2,
+                train_days: 0,
+                recruit_cost_mcr: 0,
+                monthly_upkeep_mcr_per_100: 0,
+                vacuum_sealed: true,
+                entropy_immune: true,
+                inflicts_entropy_dread: false,
+                corridor_deployable: true,
+                batch_bom: (0, 0, 0, 0),
+                role_summary_zh: "生物巨兽高危期沿搏动大动脉高速围猎携样特战队的特化免疫掠食兽",
+            },
         }
     }
 }
@@ -800,6 +846,12 @@ pub fn theater_adaptability_bp(unit: GroundUnitKind, theater: CombatTheater) -> 
         (InverseBoneGuard, ExtremeCold) => 11_000,
         (InverseBoneGuard, ExtremeHeatVolcanic) => 11_500,
         (InverseBoneGuard, SubterraneanCavern) => 13_000,
+
+        // Void Bio-Swarm Living Immune Organisms (adapted purely to organic interior cavities)
+        (SwarmPhagocyteSwarm, ShipCorridorZeroG) => 12_000,
+        (SwarmPhagocyteSwarm, _) => 6_000,
+        (SwarmAntibodyStalker, ShipCorridorZeroG) => 14_500,
+        (SwarmAntibodyStalker, _) => 7_000,
     }
 }
 
@@ -854,6 +906,19 @@ pub fn counter_mult_bp(att: GroundUnitKind, def: GroundUnitKind, theater: Combat
 
         // Starweave VoidStrands & Silicant SearAdepts excel vs regular infantry in ship corridors
         (StarweaveVoidStrand | SilicantSearAdept, LineInfantry | IronfangMob)
+            if theater == ShipCorridorZeroG =>
+        {
+            15_000
+        }
+
+        // Hazmat Rangers & Gene Paladins counter Void Bio-Swarm living immune organisms inside bio-leviathans
+        (ExoHazmatRanger, SwarmPhagocyteSwarm) if theater == ShipCorridorZeroG => 16_500,
+        (GenePaladin, SwarmPhagocyteSwarm | SwarmAntibodyStalker)
+            if theater == ShipCorridorZeroG =>
+        {
+            17_000
+        }
+        (SwarmAntibodyStalker, LineInfantry | VoidBreacher | SubterraneanSapper)
             if theater == ShipCorridorZeroG =>
         {
             15_000
@@ -2393,6 +2458,7 @@ pub fn launch_wild_planetary_invasion(
             unit_kind,
             heads,
             is_non_human: true,
+            carrying_sample: false,
         })
         .collect();
     crate::v2::force_transfer::normalize_owned_slices(&mut attacker_slices);
@@ -2898,6 +2964,7 @@ fn repatriate_orphaned_occupier_garrisons(
                         unit_kind: sl.unit_kind,
                         heads: sl.heads,
                         is_non_human: false,
+                        carrying_sample: false,
                     });
                 } else {
                     keep.push(sl);
@@ -6050,6 +6117,7 @@ mod tests {
                     unit_kind: GroundUnitKind::MechanizedArmor,
                     heads: 500,
                     is_non_human: true,
+                    carrying_sample: false,
                 }],
                 is_wild_attacker: false,
                 is_domestic_uprising: false,

@@ -1,0 +1,50 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-26T14:04:46.513074+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/alien-bio-ship-architecture/tri-party/01_draft_codex.md",
+      "attached_code_files": [
+        "crates/sc-core/src/v2/ship/layout.rs:L475-L795",
+        "crates/sc-core/src/v2/ship/boarding_graph.rs:L1-L225",
+        "crates/sc-core/src/v2/wild_factions.rs:L65-L140",
+        "crates/sc-core/src/v2/wild_factions.rs:L695-L820",
+        "crates/sc-core/src/v2/void_swarm.rs:L325-L440",
+        "crates/sc-core/src/v2/combat_intel.rs:L1-L140",
+        "web/js/ship_deck_svg.js:L1-L165"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 187.3,
+      "output_bytes": 15569,
+      "stderr_tail": "核；紫黑 |\n| 虫潮 | 甲壳、血管、消化腔、酸囊、免疫结、搏动囊、神经核、愈合膜；暗红荧绿 |\n\n正交俯视、统一光向、无烘焙文字，舱图建议 `512×512`，舰壳 `1024×1024`。中央区域降低纹理对比度，为部队圆点和精锐图标留白。\n\nRust 投影 `style / art_asset / visible_edges / hazards / defenses / closure / objective / spoils`，同步更新 `diff_seat_views`、`sc-cli/src/render.rs`、`ship_deck_svg.js`、`ship_cutaway_tabs_ui.js`。SVG 保持三层隔离、`decoding=\"sync\"`、`morphHtml`，未知格不输出真实图片地址。\n\n最终在同一 M1 Max、相同种子及 `--release` 条件下执行三轮百年配对压测。**每轮 ≤420s，P95 ≤12.0ms，峰值 RSS 增幅 ≤5%，静默日新增舰船遍历为零。**\n\n现有基线仅剩 `2.49s` 总余量，且 P95 已高于目标 `0.490ms`。因此 Phase 0 必须先建立分段计时，Phase 2 必须实际消除热点。不能以算法复杂度推断性能达标，也不能凭新增功能测试通过宣告百年验收完成。\ntokens used\n40,348\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-26T14:11:34.419150+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/alien-bio-ship-architecture/tri-party/05_review_codex.md",
+      "attached_code_files": [
+        "crates/sc-core/src/v2/ship/layout.rs:L475-L795",
+        "crates/sc-core/src/v2/ship/boarding_graph.rs:L1-L260",
+        "crates/sc-core/src/v2/boarding_combat.rs:L3899-L4120",
+        "crates/sc-core/src/v2/wild_factions.rs:L65-L145",
+        "crates/sc-core/src/v2/wild_factions.rs:L695-L820",
+        "crates/sc-core/src/v2/void_swarm.rs:L325-L445",
+        "crates/sc-core/src/v2/combat_intel.rs:L1-L140"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 252.92,
+      "output_bytes": 12659,
+      "stderr_tail": "500人在舰、满足占领或战术条件且抑制不足10天。200人不能直接触发该自动抑制。应验证盟军误射、任务切换及反复重登，避免另造保护机制。\n2. **现成伤亡分配**。复用 `apply_batch_casualties_largest_remainder`，增加分兵、合兵、换格及重新排序的伤亡一致性测试。\n3. **真实 AI 可达性**。现有 AI 默认可能选择 `CaptureHull`，没有采样决策。百年验收必须记录符合资格的目标数、发起次数、成功撤样次数、损失人数及各幕日期。零次实际采样的压测不能证明功能成立。\n\n建议按**持久化与守恒 → 铁牙拓扑 → 虫潮完整闭环 → 其余三族与旗舰 → 美术及双端验收**推进。每阶段保持原303项测试通过，增加单线程与多线程状态一致性、零资金漂移和零人口漂移断言。\n\n# 五、最值得保护的核心设计 Top 3\n\n1. **`DeckLayout.alien` 语义覆盖层**。保留人类工程模型，将异质舰的战术语义独立表达，同时明确太空战边界。\n2. **永久连通骨架与可预测动态边**。可以兼顾布局差异、玩家预判和确定性寻路，前提是所有消费者共享同一张有效图。\n3. **必须活着撤出的实体采样任务**。将侵入、深入、携样和逃生连成完整风险链，是虫潮最值得投入的原创玩法，也是本规格最应该优先验证的部分。\ntokens used\n84,680\n",
+      "attempts": 1
+    }
+  ]
+}

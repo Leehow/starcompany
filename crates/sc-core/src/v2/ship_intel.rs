@@ -148,15 +148,18 @@ pub fn record_combat_cell_discovery(
         return;
     };
     let bp_id = ship.blueprint_id.clone();
-    let fixed_mask = world
+    let (fixed_mask, allows_class_intel) = world
         .assets
         .ship_deck_states
         .get(ship_id)
         .map(|rt| {
             let g = build_boarding_graph_from_deck_layout(&rt.layout);
-            g.valid_cells_mask & !g.space_bay_mask
+            (
+                g.valid_cells_mask & !g.space_bay_mask,
+                g.architecture_style.allows_class_intel(),
+            )
         })
-        .unwrap_or(0);
+        .unwrap_or((0, true));
     let cur_rev = world
         .governance
         .ship_intel
@@ -180,7 +183,8 @@ pub fn record_combat_cell_discovery(
     delta.fitout_rev = cur_rev;
 
     let fixed_hits = discovered_mask & fixed_mask;
-    if fixed_hits != 0 {
+    // Per-hull randomized/organic ships (`IronfangScrap` & `VoidOrganism`) NEVER share `class_intel` (closes Codex B8!).
+    if fixed_hits != 0 && allows_class_intel {
         world
             .governance
             .ship_intel
@@ -222,12 +226,16 @@ pub fn visible_structure_masks(
 
     let book = &world.governance.ship_intel;
     let pub_m = book.public_civilian_masks.get(ship_id).copied().unwrap_or(0);
-    let class_m = book
-        .class_intel
-        .get(&(viewer_polity.to_string(), ship.blueprint_id.clone()))
-        .copied()
-        .unwrap_or(0)
-        & !graph.space_bay_mask; // Class intel applies strictly to immutable fixed engineering structure!
+    // Disable BOTH read AND write of `class_intel` for per-hull unique alien/bio hulls (closes Codex B8!).
+    let class_m = if graph.architecture_style.allows_class_intel() {
+        book.class_intel
+            .get(&(viewer_polity.to_string(), ship.blueprint_id.clone()))
+            .copied()
+            .unwrap_or(0)
+            & !graph.space_bay_mask
+    } else {
+        0
+    };
     let (delta_m, stale_m) = book
         .ship_deltas
         .get(&(viewer_polity.to_string(), ship_id.to_string()))

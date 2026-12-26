@@ -258,8 +258,8 @@ flowchart TB
 | **数据结构与指令契约** | `types.rs` (5.7k)、`projection.rs` (5.9k)、`engine.rs` (5.3k) | `WorldV2`、`SeatCommand` + 穷举 Schema 注册表、`SeatView` 席位隔离投影与脏段 Diff、主命令分发与日/月主循环 |
 | **账本、金融与宏观经济** | `ledger.rs`、`vic3_economy.rs`、`planetary.rs`、`corporate_market.rs`、`exchange.rs`、`banking.rs`、`public_finance.rs`、`policy.rs` | SFC `I1–I4` 双账本、8 行业国内企业注水出清、贸易门与关税、股权市场、国债与公司债、民生购买力与战争疲劳 |
 | **统一研发、专利与部品** | `patent_ecosystem.rs` (5.5k)、`corp_science.rs` (2.9k) | 6 领域专注度天花板与 `FoM` 达标定代、10 部件商民单飞轮与共生股权、专利交易所、试车台与 Duane 可靠性爬坡 |
-| **三维多甲板造船、积木、车间与 JIT** | `ship/{mod,layout,geometry,physics,networks,damage,diagnose}.rs` (3.2k)、`ship_blocks.rs` (6.8k)、`ship_pitch.rs` (5.2k)、`corp_industry.rs` (4.0k)、`locked_supply.rs` (3.8k)、`yard_orders.rs`、`contracts.rs` (4.5k)、`corp_logistics.rs` (2.0k) | 1–4 层 `6/18/36/60` 格三域多甲板架构、双通道重力/截面应力与 7 步逐舱室穿透战损、积木宏块 4 约束求解、主动路演与 62% 原型海试、7 车间 × 3 级船台、零囤货锁料报价、分阶段托管与双层 SLA 维保 |
-| **战争、陆战跳帮、和平运营、残骸克制与舰城** | `military.rs`、`occupation.rs`、`force_transfer.rs`、`ship/boarding_graph.rs`、`ship_intel.rs`、`ground_warfare.rs`、`combat_intel.rs`、`peacetime_ops.rs`、`regional_combat.rs`、`boarding_combat.rs`、`space_city.rs`、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战与残骸矛/盾克制采样；单源 `orbital_control_by`/`occupied_by` 占领推导与原子兵力转移；三维多甲板逐格跳帮、合并防空外舰驰援、4 跳帮任务计划、舰内情报迷雾与统一防御评估；19 兵种 × 6 战区强制陆战征服与日级 `InvasionTask`；中大型舰和平期 7 模式运营、5 部位战损与百万人口舰城 |
+| **三维多甲板造船、异星/活体舰内构、积木、车间与 JIT** | `ship/{mod,layout,geometry,physics,networks,damage,diagnose,alien_hulls}.rs` (4.3k)、`ship_blocks.rs` (6.8k)、`ship_pitch.rs` (5.2k)、`corp_industry.rs` (4.0k)、`locked_supply.rs` (3.8k)、`yard_orders.rs`、`contracts.rs` (4.5k)、`corp_logistics.rs` (2.0k) | 1–4 层 `6/18/36/60` 格三域多甲板架构、双通道重力/截面应力与 7 步逐舱室穿透战损；5 族异星/活体虫舰确定性 SplitMix64 内构生成器（`IronfangScrap`/`StarweaveCrystal`/`SilicantForge`/`InversewakeRift`/`VoidOrganism`，27 种舱室语义与 26 张离线 `.webp` 素材）；积木宏块 4 约束求解、主动路演与 62% 原型海试、7 车间 × 3 级船台、零囤货锁料报价、分阶段托管与双层 SLA 维保 |
+| **战争、陆战跳帮、和平运营、残骸克制与舰城** | `military.rs`、`occupation.rs`、`force_transfer.rs`、`ship/boarding_graph.rs`、`ship_intel.rs`、`ground_warfare.rs`、`combat_intel.rs`、`peacetime_ops.rs`、`regional_combat.rs`、`boarding_combat.rs`、`space_city.rs`、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战与残骸矛/盾克制采样（含活体器官采样 `bio_excision_bonus_bp` 幕次/国家/银河三层封顶）；单源 `orbital_control_by`/`occupied_by` 占领推导与原子兵力转移（含 `carrying_sample` 不可合并携样切片）；三维多甲板逐格跳帮、统一 `active_neighbors` + `effective_defense_with_snap`（13 类工事 + 环境伤害 + 裂隙 3 相位 + 铁牙封堵墙 + 虫舰破口自愈/强切/深核定时斩首）、合并防空外舰驰援、舰内情报迷雾（双世界字节一致零泄漏）；21 兵种 × 6 战区强制陆战征服与日级 `InvasionTask`；中大型舰和平期 7 模式运营、5 部位战损与百万人口舰城 |
 | **政体治理、行商、地方船厂、野生入侵与虫潮** | `governance.rs`、`voyagers.rs`、`rebellion_regime.rs`、`regional_shipyards.rs`、`blind_box.rs`、`wild_factions.rs`、`crisis_budget.rs`、`void_swarm.rs`、`survey.rs`、`galaxy_gen.rs`、`territory_geom.rs` | 直辖/总督/贵族、世家传承、远洋行商世家与中立游商、地方船厂与静态底盘防复利、四支柱叛乱与 `1A` 议会共和；4 大深空野生阵营不对称大入侵（`SporeCrusade`/`RiftIncursion`/`RelicCrusade`/`ProphecyStrike`）+ 4 半槽位 `CrisisDirector` + Y045 末星提交时守卫；深空盲盒与三幕噬星虫潮 |
 | **多层博弈 AI** | `ai.rs` (4.5k)、`ai_sovereign_game.rs` (5.6k)、`ai_corp_game.rs` (5.1k) | 日/月调度、静态星图路由缓存、威胁均势/`B2` 反霸/坐寇压榨/议会党鞭、`PRM+` 非传递积木造船师与多企研发专利博弈 |
 | **压测与基准示例** | `examples/two_century_7civ_swarm_bench.rs`、`examples/century_space_city_bench.rs`、`examples/closed_decade.rs` | 100/200 年 7 文明 × 7 巨企 + 虫群总压测、百年移动舰城压测、10 年闭环经济基准 |
@@ -267,28 +267,31 @@ flowchart TB
 ### 6.3 前端 V2 全部 24 个原生 JS 模块（`web/js/`）与原创蓝图素材（`web/assets/ship_designer/`）
 - **通讯与无闪烁渲染底座**：`v2_client.js`、`dom_morph.js`、`galaxy_v2_map.js`
 - **领主侧 UI 与美术**：`lord_ui.js`、`lord_art.js`、`lord_tutorial.js`、`market_prices_panel.js`、`parliament_rebellion_ui.js`、`regional_shipyards_ui.js`、`void_swarm_ui.js`、`ground_wild_ui.js`（实时太空会战狙击一键下令、多兵种陆战自动最优配兵与登陆胜算推演、4 大野生阵营/熵蚀清剿共享视图）
-- **公司侧 UI、三维多甲板设计院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`ship_deck_svg.js`（共享三层多甲板 SVG 渲染器 + 电梯层切换器 + 4 种视觉滤镜，加载 `web/assets/ship_designer/` 下 28 张 `.webp` 船壳底图/舱室贴图/外挂图标）、`ship_multideck_designer_ui.js`（三栏少字多图三维多甲板蓝图工作室，调用 `POST /api/v2/ship_deck.preview`）、`corp_lego_ui.js`（三维多甲板默认入口 + 2D 积木快拼 + 总师自动决策摘要与停港内饰 5 预设/实时 `POST /api/v2/ship_refit.preview` 差量核价）、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`（领主/公司双端五页签舰船剖面台，Tab 2 集成实时多甲板损伤总图与点击定位战报，Tab 5 集成停港 `🔧 内饰改装（不动毛坯）`）、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
+- **公司侧 UI、三维多甲板设计院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`ship_deck_svg.js`（共享三层多甲板 SVG 渲染器 + 电梯层切换器 + 4 种视觉滤镜，加载 `web/assets/ship_designer/` 下 28 张人族 `.webp` + `alien/` 下 26 张五族异星/活体虫舰 `.webp` 底图与脏器/舱室贴图，叠加铁牙封堵墙、裂隙折跃边、破口愈合度、环境危害与携样金标）、`ship_multideck_designer_ui.js`（三栏少字多图三维多甲板蓝图工作室，调用 `POST /api/v2/ship_deck.preview`）、`corp_lego_ui.js`（三维多甲板默认入口 + 2D 积木快拼 + 总师自动决策摘要与停港内饰 5 预设/实时 `POST /api/v2/ship_refit.preview` 差量核价）、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`（领主/公司双端五页签舰船剖面台，按 `allowed_plans` 自动显隐夺舰/活体采样/装药毁舰按钮并展示异星风格/免疫警报/裂隙相位倒计时）、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
 
 ---
 
 ## 7. 性能工程经验与热点防劣化指南
 
-本引擎在 Apple M1 Max 本机上已将 **100 年（`36,000` 天）7 文明 × 7 巨企 + 虫群全量仿真** 优化至 **`~3.7 分钟`**（`P50 ≈ 4.9ms/天`，`P95 ≈ 6.5ms/天`）。后续开发者写代码时务必严守以下 6 条性能纪律，防止引入 `O(N²)` 或内存拷贝退化：
+本引擎在 Apple M1 Max 本机上已将 **100 年（`36,000` 天）7 文明 × 7 巨企 + 4 大野生阵营（含旗舰与异星内构）+ 噬星虫潮（含活体跳帮采样）全量仿真** 优化至 **`166.74 秒`（`2.78 分钟`）**（`P50 = 2.899ms/天`，`P95 = 5.073ms/天`，`P99 = 58.430ms/天`，其中跳帮系统本身仅 `1.09s / 30us/d`）。后续开发者写代码时务必严守以下 7 条性能纪律，防止引入 `O(N²)` 或内存拷贝退化：
 
 1. **绝不在每日循环中整对象 `.clone()` `WorldV2` 或 `Ledger`**：
    - `Ledger::commit_batch`（[ledger.rs](../crates/sc-core/src/v2/ledger.rs#L202-L265)）已改为仅记录受影响账户的微型 `BTreeMap<AccountId, i64>` 预校验叠加层，严禁恢复 `self.clone()`。
    - `ship_pitch::approve_and_fund_prototype` 等预演路径必须先做廉价材料/现金可行性预检，确认可行再做局部模拟。
 2. **先做 `O(log N)` 非零库存/空队列拦截，再跑跨星系 BFS**：
    - 教训：`locked_supply::auto_replace_missing_materials` 曾因每天对空仓库做全星图航路 BFS 吃掉 `82.7%` CPU。现已改为先查库存 `> 0` 且在同日调用内复用 `BTreeMap` 路由缓存。
+   - `military::step_military_day` 每政权用单源反向 BFS（`supply_good_core`）取代逐舰队全图寻路，并用单日空市缓存避免同国数十艘舰重复 100 星兜底扫描；仅对含 `>= 2` 派系的星系构建 `CombatShipSnap`。
    - `yard_orders::stage` 在无待料工单/无活跃采购单时必须 `O(1)` 早退；满船台时严禁调用跨星系 JIT 核价。
-   - `space_city::step_space_city_day` 仅在当日真有船只进港补给时才惰性构建 `planet_berth_caps`。
-3. **每日迁移/兼容函数必须 `O(1)` 幂等早退**：
-   - 如 `corp_industry::migrate_corp_v23` 若每天被扫描调用，首行即判断“已迁移完成”直接 `return`，避免重复构造默认表（曾占 `11.2%` CPU）。
-4. **静态星图航路使用线程局部拓扑指纹缓存**：
+   - `space_city::step_space_city_day` 仅对当日实际靠港的星系惰性初始化 `planet_port_checked` 泊位上限。
+3. **每日迁移/兼容函数必须 `O(1)` 零拷贝早退**：
+   - 如 `corp_industry::migrate_corp_v23` 与 `ship_cohorts::reconcile_or_migrate_ship_cohorts` 必须先做零堆分配只读检查，无脏数据时直接 `return`（曾合计吃掉 >15% CPU）。
+4. **高频全局函数严禁 `O(fleets × all_ships)` 或在过滤所有权前解码能力**：
+   - 教训：`mobilization::capacity` 曾先调用 `resolve_ship_capabilities` 再检查 `owned` / `cargo_cap_milli > 0`，`plan_tactical_fleet_aim_and_boarding_commands` 曾嵌套遍历 `fleets × ships`；将其改为按星系单趟聚合与前置廉价过滤后，100 年仿真从 `438s / P95 12.26ms` 比特等价直降至 **`166.74s / P95 5.073ms`**（2.63× 提速）。
+5. **静态星图航路使用线程局部拓扑指纹缓存**：
    - 参考 `ai::StaticGalaxyRoutes` 与 `ai_sovereign_game::SovereignRouteTable::build_cached`，按星系拓扑与关键所有权哈希缓存全对最短跳数，不要在 7 国日循环里反复重算 BFS。
-5. **防止百年蓝图目录/日志无限膨胀**：
+6. **防止百年蓝图目录/日志无限膨胀**：
    - 地方船厂共享池扩散（`regional_shipyards::diffuse_unlocked_shared_techs`）和 AI 积木蓝图设计（`ai_corp_game.rs`）均限制未建造、未被引用的旧草稿槽位数量，防止 100 年后 `corp.blueprints` 膨胀到上千份拖慢全表遍历。
-6. **Rust 构建缓存管理（mandatory）**：
+7. **Rust 构建缓存管理（mandatory）**：
    - 固定使用仓库根目录共享 `CARGO_TARGET_DIR=<repo>/target` 与 `--release` 增量编译；**严禁无故 `cargo clean`**；如使用多 worktree，全部指向同一个 `CARGO_TARGET_DIR`。
 
 ---
@@ -410,7 +413,7 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 - 完整 7 文明 × 7 特许巨企 × 10 部件商 × 地方船厂 × 远洋行商世家 × 百万级移动舰城 × 深空盲盒 × 1A 议会共和 × 19 兵种陆战/跳帮 × 4 大深空野生阵营 × 三幕噬星虫潮全链路已闭环；
 - 统一六大领域专注度研发 + 异构路线 `FoM` 达标定代 + 积木宏块真实 SKU 挂载 + 62% 快速原型机 + Duane 可靠性磨合 + 双层 SLA 维保与零件战损停费已全部贯通；
 - 三维多甲板分层造船（1–4 层 `6/18/36/60` 格、表面/外挂/内舱三域分离、封闭深核锁、双通道微重力与表观重力、7 步逐舱室穿透战损与 28 张离线 `.webp` 原创蓝图美术）已完整落盘，并无缝接入公司设计院、领主/公司五页签剖面台与 Day-0 开局三舰；
-- 强制地面征服（`occupation.rs` + 轨道封锁轰炸 + 持久化 `InvasionTask`）、高频三维多甲板跳帮（`ship/boarding_graph.rs` + 拆波不变合并防空外舰驰援 + 4 跳帮计划 + 舰内情报迷雾/间谍渗透/改装过期诱饵 + 统一 `effective_defense()` + 沉浸式红蓝点/精锐图标/工事重武器 SVG 战术视图）与四大深空野生阵营不对称大入侵（`SporeCrusade` / `RiftIncursion` + 6,500 腐化本土暴动 / `RelicCrusade` + `relic_tribute_truce` / `ProphecyStrike` + 18,000 三态魂火守恒 + 4 半槽位 `CrisisDirector`）已全部落盘并经 303 项全仓单测、单线程/多核逐比特确定性校验、100 年压测及实机 `sc-server` / `sc-cli` / `ego-browser` 双向同步验证；
+- **非人野生势力与活体虫舰差异化内构体系（`ship/alien_hulls.rs` + 26 张原创 `.webp`）**：5 大异星/生物架构（铁牙随机拼焊窝棚/可拆封堵墙/不吃电土炮/易爆锅炉/1日王座溃散、织星 2 跳共鸣棱柱/18,000 单账本魂火守恒、硅枢永久真空熔炉热害/圣柜窃取、裂隙 3 相位折叠捷径/禁卫压制熵蚀/不可夺舰、噬星活体生物巨兽仅中大型可跳帮/体壁破口自愈与 15% 应急强切/有限活体免疫部队/活体采样送舰加解剖弱点/深核定时引爆）已全部落盘并通过 **312 项全仓单测**、单线程/多核逐比特确定性校验、**100 年 7 文明压测（`166.74s / P95 5.073ms`，`SwarmBoardingLaunches=37`，`WildAlienBoardings=18`，`BioSamplesExtracted=8`，`WildFlagshipsSeen=4`，`StarweaveSouls=18000` 零漂移）** 及实机 `sc-server` / `sc-cli` / `ego-browser` 双向视觉验收；
 - Web UI（24 个零计算 V2 模块）与无头 `sc-cli`（含 `copilot` / `watch`）100% 同源同步。
 
 ### 推荐下一阶段演进方向（供接力团队参考）
@@ -425,6 +428,7 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 > 注：以下归档记录了各阶段三方盲写与演进决策过程；若早期设计稿中的某项旧规则（例如早期 `1 + max(0, N-2)^2` 研发数量罚款）与本文档及当前源码不一致，**一律以本文档及最新源码为准**。
 
 - 工程契约与门禁清单：[`AGENTS.md`](../AGENTS.md)
+- 非人野生势力与活体虫舰差异化内构设计定稿：[`docs/design/alien-bio-ship-architecture/tri-party/06_final_design.md`](design/alien-bio-ship-architecture/tri-party/06_final_design.md)
 - 三维多甲板跳帮、舰内情报迷雾、强制陆战征服与四大野生阵营不对称入侵设计定稿：[`docs/design/boarding-ground-wild-invasions/tri-party/06_final_design.md`](design/boarding-ground-wild-invasions/tri-party/06_final_design.md)
 - 三维多甲板分层造船、双通道重力与逐舱室战损设计定稿：[`docs/design/multideck-ship-architecture/tri-party/06_final_design.md`](design/multideck-ship-architecture/tri-party/06_final_design.md)
 - 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT）设计定稿：[`docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md`](design/corp-v23-workshops-jit/tri-party/06_final_design.md)

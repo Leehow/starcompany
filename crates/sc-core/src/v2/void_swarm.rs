@@ -127,6 +127,12 @@ pub struct VoidSwarmBook {
     pub wreckage_samples_collected: u32,
     #[serde(default)]
     pub peak_swarm_systems: u32,
+    /// Cumulative galactic bio-excision autopsy bonus applied across all polities (`<= 3_600 bp`, closes Codex M2!).
+    #[serde(default)]
+    pub galaxy_bio_excision_bonus_bp: u32,
+    /// Total live `VisceralSample` organs extracted from living Bio-Leviathans & delivered to friendly ships.
+    #[serde(default)]
+    pub bio_excision_samples_extracted: u32,
 }
 
 impl Default for VoidSwarmBook {
@@ -148,6 +154,8 @@ impl Default for VoidSwarmBook {
             weakness_intel_bp: 0,
             wreckage_samples_collected: 0,
             peak_swarm_systems: 0,
+            galaxy_bio_excision_bonus_bp: 0,
+            bio_excision_samples_extracted: 0,
         }
     }
 }
@@ -483,7 +491,7 @@ fn compute_brood_wave_scale_bp(world: &WorldV2, wave_divider: usize) -> i128 {
 
 /// Ensure `"void_swarm"` exists in `world.polities` and stays permanently at `DiplomaticState::War`
 /// with every living civilized polity during `BroodInvasion`.
-fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primary_hive_sys: &str) {
+pub(crate) fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primary_hive_sys: &str) {
     let cap_planet = world
         .galaxy
         .systems
@@ -616,6 +624,27 @@ pub fn spawn_homogeneous_brood_fleet(
                 age_months: 0,
                 origin: None,
             })?;
+            // Register living 3D anatomical cutaway state strictly on Cruiser (Medium 18c) & Battleship (Capital 36c) Bio-Leviathans!
+            // Small Ripper Corvettes remain unboardable (`0` overhead).
+            if let Some(chassis) = match specs.hull_class {
+                HullClass::Cruiser => Some(crate::v2::ship_blocks::BlockChassisTier::Medium),
+                HullClass::Battleship => Some(crate::v2::ship_blocks::BlockChassisTier::Capital),
+                _ => None,
+            } {
+                let seed = crate::v2::ship::alien_hulls::alien_hull_seed(
+                    &world.map_seed,
+                    &ship_id,
+                    crate::v2::ship::HullArchitectureStyle::VoidOrganism,
+                );
+                let rt = crate::v2::ship::init_alien_ship_deck_runtime(
+                    crate::v2::ship::HullArchitectureStyle::VoidOrganism,
+                    chassis,
+                    seed,
+                    0,
+                    BTreeMap::new(),
+                );
+                world.assets.ship_deck_states.insert(ship_id.clone(), rt);
+            }
             ship_ids.push(ship_id);
         }
     }
@@ -2316,26 +2345,48 @@ mod tests {
         assert!(v_inv.void_swarm.active_brood_ships >= 17);
         assert!(v_inv.void_swarm.viewer_threat_bp >= 2_500);
 
-        // Attempt to launch a human marine boarding assault against an alien bio-organism -> MUST reject!
-        let swarm_ship_id = world
+        // Attempt to launch a human marine boarding assault against a small Ripper Corvette -> MUST reject!
+        let swarm_corv_id = world
             .assets
             .ships
             .values()
-            .find(|s| is_void_swarm_owner(&s.owner))
+            .find(|s| is_void_swarm_owner(&s.owner) && s.specs.hull_class == HullClass::Corvette)
             .unwrap()
             .id
             .clone();
-        world.assets.ships.get_mut(&swarm_ship_id).unwrap().hp_milli = 10_000;
-        let board_res = launch_marine_boarding_assault(
+        world.assets.ships.get_mut(&swarm_corv_id).unwrap().hp_milli = 10_000;
+        let board_corv_res = launch_marine_boarding_assault(
             &mut world,
             "empire_0",
             &emp0_fid,
-            &swarm_ship_id,
+            &swarm_corv_id,
+            true,
+        );
+        assert!(
+            board_corv_res.is_err(),
+            "Small Void Bio-Swarm Ripper Corvettes must remain unboardable"
+        );
+        // Attempt `CaptureHull` against a large Bio-Leviathan -> MUST reject (`can_capture_hull == false`)!
+        let swarm_levi_id = world
+            .assets
+            .ships
+            .values()
+            .find(|s| is_void_swarm_owner(&s.owner) && s.specs.hull_class == HullClass::Battleship)
+            .unwrap()
+            .id
+            .clone();
+        world.assets.ships.get_mut(&swarm_levi_id).unwrap().hp_milli = 10_000;
+        let board_res = crate::v2::boarding_combat::launch_boarding_assault_with_plan(
+            &mut world,
+            "empire_0",
+            &emp0_fid,
+            &swarm_levi_id,
+            crate::v2::boarding_combat::BoardingMissionPlan::CaptureHull,
             true,
         );
         assert!(
             board_res.is_err(),
-            "human marines must never board/capture alien bio-swarm organisms into human cohorts"
+            "human marines must never CaptureHull alien bio-swarm organisms into human cohorts"
         );
         verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();

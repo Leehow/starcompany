@@ -446,6 +446,7 @@ pub fn observable_polity_warship_power(world: &WorldV2, polity_id: &str) -> i64 
 }
 
 /// Compute observable planetary industrial output capacity of `polity_id`.
+#[allow(dead_code)]
 fn observable_polity_industrial_power(world: &WorldV2, polity_id: &str) -> i64 {
     let mut ind: i64 = 0;
     for pl in world.galaxy.planets.values() {
@@ -487,6 +488,7 @@ fn observable_polity_industrial_power(world: &WorldV2, polity_id: &str) -> i64 {
 }
 
 /// Compute observable active slipway capacity (Chartered MegaCorps + open RegionalShipyards).
+#[allow(dead_code)]
 fn observable_polity_slipway_power(world: &WorldV2, polity_id: &str) -> i64 {
     let mut slip: i64 = 0;
     for corp in world.corps.values() {
@@ -563,6 +565,116 @@ pub fn evaluate_geopolitical_system_with_routes(
     let mut power_by_polity: BTreeMap<String, PolityCompositePower> = BTreeMap::new();
     let mut total_civilized_power: i64 = 0;
 
+    // Single-pass aggregation of warship, industrial & slipway power across all polities (100% bit-exact!)
+    let mut house_to_loyal_polity: BTreeMap<&str, &str> = BTreeMap::new();
+    for (hid, h) in &world.governance.houses {
+        if h.stance != HouseStance::Revolting {
+            house_to_loyal_polity.insert(hid.as_str(), h.polity_id.as_str());
+        }
+    }
+    let mut warship_power_map: BTreeMap<&str, i64> = BTreeMap::new();
+    for ship in world.assets.ships.values() {
+        if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
+            continue;
+        }
+        let owner_pid: Option<&str> = match &ship.owner {
+            OwnerId::Polity(pid) => Some(pid.as_str()),
+            OwnerId::NobleHouse(hid) => house_to_loyal_polity.get(hid.as_str()).copied(),
+            _ => None,
+        };
+        let Some(pid) = owner_pid else {
+            continue;
+        };
+        let crew_factor_bp: i128 = if crate::v2::wild_factions::is_non_civilized_polity(pid) {
+            10_000
+        } else if ship.crew_assigned < ship.specs.crew_min {
+            2_000
+        } else if ship.specs.crew_nominal > 0 {
+            ((ship.crew_assigned.min(ship.specs.crew_nominal) as i128) * 10_000)
+                / (ship.specs.crew_nominal as i128)
+        } else {
+            10_000
+        };
+        let base = (ship.specs.firepower_milli.max(0) as i128)
+            + (ship.specs.max_hp_milli.max(0) as i128) / 5
+            + (ship.specs.armor_milli.max(0) as i128) / 4;
+        let p = warship_power_map.entry(pid).or_insert(0);
+        *p = p.saturating_add(((base * crew_factor_bp) / 10_000) as i64);
+    }
+    let mut ind_power_map: BTreeMap<&str, i64> = BTreeMap::new();
+    for pl in world.galaxy.planets.values() {
+        let Some(pid) = pl.owner_polity.as_deref() else {
+            continue;
+        };
+        if pl.stage != ColonizationStage::Operational {
+            continue;
+        }
+        let occupied_hostile = world
+            .galaxy
+            .systems
+            .get(&pl.system_id)
+            .and_then(|s| s.occupied_by.as_deref())
+            .is_some_and(|occ| occ != pid);
+        if occupied_hostile {
+            continue;
+        }
+        let districts: i64 = pl
+            .dev
+            .districts
+            .values()
+            .map(|&v| i64::from(v))
+            .sum::<i64>()
+            .max(1);
+        let foundries = i64::from(count_building(&pl.dev, PlanetBuildingKind::AlloyFoundry));
+        let hitech = i64::from(count_building(&pl.dev, PlanetBuildingKind::HiTechFab));
+        let fortresses = i64::from(count_building(&pl.dev, PlanetBuildingKind::PlanetaryFortress));
+        let gdp_term = (pl.dev.economy.monthly_gdp.raw().max(0)) / 8;
+        let pop_term = pl.population.max(0) * 18;
+        let raw_planet = districts * 16_000
+            + (foundries + hitech) * 48_000
+            + fortresses * 24_000
+            + gdp_term
+            + pop_term;
+        let infra_bp = i128::from(pl.infra_score_bp.clamp(3_000, 14_000));
+        let ind = ind_power_map.entry(pid).or_insert(0);
+        *ind = ind.saturating_add(((raw_planet as i128 * infra_bp) / 10_000) as i64);
+    }
+    let mut slip_power_map: BTreeMap<&str, i64> = BTreeMap::new();
+    for corp in world.corps.values() {
+        if corp.receivership_active {
+            continue;
+        }
+        let slip = slip_power_map.entry(corp.host_polity_id.as_str()).or_insert(0);
+        for (scale, yard) in &corp.assembly_yards {
+            let per_berth: i64 = match scale {
+                YardScale::Small => 32_000,
+                YardScale::Medium => 78_000,
+                YardScale::Capital => 165_000,
+            };
+            *slip = slip.saturating_add(per_berth * i64::from(yard.berths));
+        }
+    }
+    for yard in world.contracts.regional_shipyards.yards.values() {
+        if yard.is_shutdown_by_crown
+            || world
+                .governance
+                .regime_book
+                .shutdown_governor_shipyards
+                .contains(&yard.planet_id)
+        {
+            continue;
+        }
+        let base_bay: i64 = match yard.max_yard_scale {
+            YardScale::Small => 24_000,
+            YardScale::Medium => 58_000,
+            YardScale::Capital => 125_000,
+        };
+        let prof_bp = i128::from(yard.proficiency_bp(yard.max_yard_scale).clamp(3_000, 13_000));
+        let term = ((base_bay as i128 * i128::from(yard.slipway_bays.max(1))) * prof_bp) / 10_000;
+        let slip = slip_power_map.entry(yard.polity_id.as_str()).or_insert(0);
+        *slip = slip.saturating_add(term as i64);
+    }
+
     for (pid, pol) in &world.polities {
         if pol.defeated
             || is_crisis_polity(world, pid)
@@ -578,9 +690,9 @@ pub fn evaluate_geopolitical_system_with_routes(
         {
             continue;
         }
-        let warship_power = observable_polity_warship_power(world, pid);
-        let industrial_power = observable_polity_industrial_power(world, pid);
-        let slipway_power = observable_polity_slipway_power(world, pid);
+        let warship_power = warship_power_map.get(pid.as_str()).copied().unwrap_or(0);
+        let industrial_power = ind_power_map.get(pid.as_str()).copied().unwrap_or(0);
+        let slipway_power = slip_power_map.get(pid.as_str()).copied().unwrap_or(0);
         let total_power = (warship_power + industrial_power + slipway_power).max(1);
         total_civilized_power = total_civilized_power.saturating_add(total_power);
         power_by_polity.insert(
@@ -4020,6 +4132,62 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
     let mut claimed_boarding_targets: BTreeSet<String> =
         world.assets.active_boardings.keys().cloned().collect();
 
+    // Pre-aggregate hostile warships ONCE per system (O(ships + fleets * hostile_systems), 100% bit-exact!).
+    struct HostileSysAgg<'a> {
+        has_swarm: bool,
+        enemy_accel_sum: i128,
+        enemy_evasion_sum: i128,
+        enemy_cnt: i128,
+        has_capital_prize: bool,
+        prize_ships: Vec<(&'a str, i64, &'a str)>, // (ship_id, val, owner_polity)
+    }
+    let mut hostile_by_sys: BTreeMap<&str, HostileSysAgg<'_>> = BTreeMap::new();
+    for ship in world.assets.ships.values() {
+        if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
+            continue;
+        }
+        let OwnerId::Polity(ref ep) = ship.owner else {
+            continue;
+        };
+        let is_crisis = is_crisis_polity(world, ep);
+        let is_war_enemy = active_war_enemies.contains(ep.as_str());
+        let is_hostile =
+            is_war_enemy || (t_swarm >= SWARM_UNITY_FRONT_THRESHOLD_BP && is_crisis);
+        if !is_hostile {
+            continue;
+        }
+        let Some(ship_sys) = (match &ship.location {
+            LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let agg = hostile_by_sys.entry(ship_sys).or_insert_with(|| HostileSysAgg {
+            has_swarm: false,
+            enemy_accel_sum: 0,
+            enemy_evasion_sum: 0,
+            enemy_cnt: 0,
+            has_capital_prize: false,
+            prize_ships: Vec::new(),
+        });
+        if is_crisis {
+            agg.has_swarm = true;
+            continue;
+        }
+        agg.enemy_accel_sum += ship.specs.accel_milli.max(1) as i128;
+        agg.enemy_evasion_sum += i128::from(ship.specs.evasion_bp);
+        agg.enemy_cnt += 1;
+        if !crate::v2::wild_factions::is_wild_faction_polity(ep)
+            && ship_is_high_value_boarding_prize(world, ship)
+        {
+            agg.has_capital_prize = true;
+            if allow_boarding_launch && is_war_enemy {
+                let val = ship.specs.max_hp_milli + ship.specs.firepower_milli * 4;
+                agg.prize_ships.push((ship.id.as_str(), val, ep.as_str()));
+            }
+        }
+    }
+
     for fleet in polity.fleets.values() {
         if fleet.owner_house.is_some() || fleet.ship_ids.is_empty() {
             continue;
@@ -4051,7 +4219,7 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
             .any(|sid| world.assets.active_boardings.contains_key(sid));
         let can_board = !any_own_ship_being_boarded && fleet_has_boarding_capability(world, fleet);
 
-        // Inspect visible hostile warships in `fleet.system_id`, `focus_sys`, or within <= 2 hops of `focus_sys`.
+        // Inspect pre-aggregated hostile systems within <= 2 hops of `focus_sys` (100% bit-exact!).
         let mut facing_swarm = eval.swarm_systems.contains(focus_sys)
             || eval.swarm_systems.contains(&fleet.system_id);
         let mut enemy_has_capital_prize = false;
@@ -4060,58 +4228,37 @@ pub fn plan_tactical_fleet_aim_and_boarding_commands(
         let mut enemy_cnt: i128 = 0;
         let mut same_sys_compromised_prize: Option<(i64, String)> = None;
 
-        for ship in world.assets.ships.values() {
-            if ship.hp_milli <= 0 || !is_warship(ship.specs.hull_class) {
-                continue;
-            }
-            let OwnerId::Polity(ref ep) = ship.owner else {
-                continue;
-            };
-            let is_hostile = active_war_enemies.contains(ep.as_str())
-                || (t_swarm >= SWARM_UNITY_FRONT_THRESHOLD_BP && is_crisis_polity(world, ep));
-            if !is_hostile {
-                continue;
-            }
-            let Some(ship_sys) = (match &ship.location {
-                LocationId::System(s) | LocationId::Depot(s) => Some(s.as_str()),
-                _ => None,
-            }) else {
-                continue;
-            };
+        for (&ship_sys, agg) in &hostile_by_sys {
             let near = ship_sys == fleet.system_id
                 || ship_sys == focus_sys
                 || routes.hops(focus_sys, ship_sys).is_some_and(|h| h <= 2);
             if !near {
                 continue;
             }
-
-            if is_crisis_polity(world, ep) {
+            if agg.has_swarm {
                 facing_swarm = true;
-                continue;
             }
-
-            enemy_accel_sum += ship.specs.accel_milli.max(1) as i128;
-            enemy_evasion_sum += i128::from(ship.specs.evasion_bp);
-            enemy_cnt += 1;
-
-            if !crate::v2::wild_factions::is_wild_faction_polity(ep)
-                && ship_is_high_value_boarding_prize(world, ship)
-            {
+            enemy_accel_sum += agg.enemy_accel_sum;
+            enemy_evasion_sum += agg.enemy_evasion_sum;
+            enemy_cnt += agg.enemy_cnt;
+            if agg.has_capital_prize {
                 enemy_has_capital_prize = true;
                 if allow_boarding_launch
                     && can_board
                     && fleet.travel_days_left == 0
                     && ship_sys == fleet.system_id
-                    && active_war_enemies.contains(ep.as_str())
-                    && !claimed_boarding_targets.contains(&ship.id)
-                    && check_target_compromised_for_boarding(world, &ship.id).is_some()
                 {
-                    let val = ship.specs.max_hp_milli + ship.specs.firepower_milli * 4;
-                    if same_sys_compromised_prize
-                        .as_ref()
-                        .is_none_or(|(bv, _)| val > *bv)
-                    {
-                        same_sys_compromised_prize = Some((val, ship.id.clone()));
+                    for &(ship_id, val, _ep) in &agg.prize_ships {
+                        if !claimed_boarding_targets.contains(ship_id)
+                            && check_target_compromised_for_boarding(world, ship_id).is_some()
+                        {
+                            if same_sys_compromised_prize
+                                .as_ref()
+                                .is_none_or(|(bv, _)| val > *bv)
+                            {
+                                same_sys_compromised_prize = Some((val, ship_id.to_string()));
+                            }
+                        }
                     }
                 }
             }

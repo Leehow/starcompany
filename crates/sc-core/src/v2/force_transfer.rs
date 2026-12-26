@@ -31,6 +31,10 @@ pub struct OwnedGroundSlice {
     /// True if drawn from non-human wild faction reserves (`uses_human_population == false`).
     #[serde(default)]
     pub is_non_human: bool,
+    /// True if this exact slice physically carries an extracted `VisceralSample` / `RelicVault` specimen!
+    /// NEVER merged with `carrying_sample == false` slices during normalization (closes Codex B5!).
+    #[serde(default)]
+    pub carrying_sample: bool,
 }
 
 pub fn normalize_owned_slices(slices: &mut Vec<OwnedGroundSlice>) {
@@ -41,6 +45,7 @@ pub fn normalize_owned_slices(slices: &mut Vec<OwnedGroundSlice>) {
             .then_with(|| a.origin_planet.cmp(&b.origin_planet))
             .then_with(|| a.unit_kind.cmp(&b.unit_kind))
             .then_with(|| a.is_non_human.cmp(&b.is_non_human))
+            .then_with(|| a.carrying_sample.cmp(&b.carrying_sample))
     });
     let mut merged: Vec<OwnedGroundSlice> = Vec::with_capacity(slices.len());
     for s in slices.drain(..) {
@@ -49,6 +54,7 @@ pub fn normalize_owned_slices(slices: &mut Vec<OwnedGroundSlice>) {
                 && last.origin_planet == s.origin_planet
                 && last.unit_kind == s.unit_kind
                 && last.is_non_human == s.is_non_human
+                && last.carrying_sample == s.carrying_sample
             {
                 last.heads = last.heads.saturating_add(s.heads);
                 continue;
@@ -231,6 +237,7 @@ pub fn detach_fleet_slices_for_landing(
                         unit_kind: sl.unit_kind,
                         heads: take,
                         is_non_human: false,
+                        carrying_sample: false,
                     });
                     per_origin_taken.push((sl.origin_planet.clone(), take));
                 }
@@ -333,6 +340,7 @@ pub fn detach_ship_slices_for_boarding(
                         unit_kind: sl.unit_kind,
                         heads: take,
                         is_non_human: false,
+                        carrying_sample: false,
                     });
                     per_origin_taken.push((sl.origin_planet.clone(), take));
                 }
@@ -404,6 +412,7 @@ pub fn detach_ship_slices_for_boarding(
                             unit_kind: GroundUnitKind::LineInfantry,
                             heads: d,
                             is_non_human: false,
+                            carrying_sample: false,
                         });
                     }
                 }
@@ -568,21 +577,35 @@ pub fn deposit_slices_onto_ship(
     }
 }
 
-/// Return surviving detached `OwnedGroundSlice`s safely back to:
-/// 1) A preferred/same-system surviving ship owned by `sl.owner_polity`, OR
-/// 2) A same-system friendly planet garrison, OR
-/// 3) Their exact `origin_planet`'s `PlanetPopPool` (`naval_reserve_persons`), guaranteeing `0 persons` drift!
-pub fn return_detached_slices_safely(
+/// Explicit delivery confirmation returned by `return_detached_slices_with_report` (closes Codex B5!).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReturnSliceDelivery {
+    pub to_ship_heads: i64,
+    pub to_planet_heads: i64,
+    pub to_pool_heads: i64,
+    /// Strictly true ONLY when a `carrying_sample == true` slice actually boarded a live friendly ship!
+    pub sample_delivered_to_ship: bool,
+    pub sample_owner_polity: Option<PolityId>,
+}
+
+/// Return surviving detached `OwnedGroundSlice`s safely back to a surviving friendly ship, planet, or origin pool,
+/// returning an explicit `ReturnSliceDelivery` confirmation report.
+pub fn return_detached_slices_with_report(
     world: &mut WorldV2,
     system_id: &str,
     preferred_ship_id: Option<&str>,
     slices: Vec<OwnedGroundSlice>,
     from_ground_bucket: bool,
-) {
+) -> ReturnSliceDelivery {
+    let mut report = ReturnSliceDelivery::default();
     for sl in slices {
         if sl.heads <= 0 || sl.is_non_human {
             continue;
         }
+        let carrying = sl.carrying_sample;
+        let owner_pid = sl.owner_polity.clone();
+        let heads = sl.heads;
+
         // 1. Try preferred ship if alive and in system and owned by `sl.owner_polity`
         let target_ship: Option<ShipId> = preferred_ship_id
             .and_then(|sid| world.assets.ships.get(sid))
@@ -608,10 +631,15 @@ pub fn return_detached_slices_safely(
 
         if let Some(sid) = target_ship {
             deposit_slices_onto_ship(world, &sid, vec![sl], from_ground_bucket);
+            report.to_ship_heads = report.to_ship_heads.saturating_add(heads);
+            if carrying {
+                report.sample_delivered_to_ship = true;
+                report.sample_owner_polity = Some(owner_pid);
+            }
             continue;
         }
 
-        // 2. Try friendly planet in `system_id`
+        // 2. Try friendly planet in `system_id` (NOTE: planet fallback does NOT deliver bio-excision ship samples!)
         let friendly_planet = world.galaxy.systems.get(system_id).and_then(|sys| {
             sys.planet_ids
                 .iter()
@@ -643,6 +671,7 @@ pub fn return_detached_slices_safely(
                 heads: sl.heads,
             });
             normalize_ground_slices(&mut pf.garrison_slices);
+            report.to_planet_heads = report.to_planet_heads.saturating_add(heads);
             continue;
         }
 
@@ -664,7 +693,29 @@ pub fn return_detached_slices_safely(
                 }
             }
         }
+        report.to_pool_heads = report.to_pool_heads.saturating_add(heads);
     }
+    report
+}
+
+/// Return surviving detached `OwnedGroundSlice`s safely back to:
+/// 1) A preferred/same-system surviving ship owned by `sl.owner_polity`, OR
+/// 2) A same-system friendly planet garrison, OR
+/// 3) Their exact `origin_planet`'s `PlanetPopPool` (`naval_reserve_persons`), guaranteeing `0 persons` drift!
+pub fn return_detached_slices_safely(
+    world: &mut WorldV2,
+    system_id: &str,
+    preferred_ship_id: Option<&str>,
+    slices: Vec<OwnedGroundSlice>,
+    from_ground_bucket: bool,
+) {
+    let _ = return_detached_slices_with_report(
+        world,
+        system_id,
+        preferred_ship_id,
+        slices,
+        from_ground_bucket,
+    );
 }
 
 /// Atomically retire ALL human troops in a detached slice list (e.g., ship destroyed / scuttled).
@@ -783,6 +834,33 @@ pub fn finalize_ship_removal(world: &mut WorldV2, ship_id: &str, reason: &str) {
         for c in cohorts {
             if c.persons > 0 {
                 deduct_origin_pool_casualties(world, &c.origin_planet, c.persons, false);
+            }
+        }
+    }
+
+    // 3b. Extract remaining Starweave soul quota before dropping `ship_deck_states` (closes Codex B1/B2!).
+    let is_starweave_ship = world
+        .assets
+        .ships
+        .get(ship_id)
+        .is_some_and(|s| s.owner == OwnerId::Polity(crate::v2::wild_factions::WILD_STARWEAVE_ID.to_string()));
+    if is_starweave_ship {
+        if let Some(rt) = world.assets.ship_deck_states.get_mut(ship_id) {
+            if let Some(ar) = rt.alien_runtime.as_mut() {
+                let rem_souls = ar.starweave_soul_quota;
+                ar.starweave_soul_quota = 0;
+                if rem_souls > 0 {
+                    if let Some(sw) = world
+                        .governance
+                        .wild_factions
+                        .factions
+                        .get_mut(crate::v2::wild_factions::WILD_STARWEAVE_ID)
+                    {
+                        let mv = rem_souls.min(sw.starweave_souls_committed);
+                        sw.starweave_souls_committed -= mv;
+                        sw.starweave_souls_lost = sw.starweave_souls_lost.saturating_add(mv);
+                    }
+                }
             }
         }
     }

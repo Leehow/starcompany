@@ -69,10 +69,19 @@ pub fn is_non_civilized_owner(owner: &OwnerId) -> bool {
 
 pub fn faction_combat_capabilities(polity_id: &str) -> FactionCombatCapabilities {
     if polity_id == VOID_SWARM_POLITY_ID {
+        // Void Bio-Swarm Cruiser & Battleship Leviathans support special-ops boarding ONLY (`VisceralSample` / `DestroyShip`),
+        // strictly gated by `boarding_combat::boarding_policy` (`Corvette` denied, `can_capture_hull == false`!).
         FactionCombatCapabilities {
             uses_human_population: false,
             can_board: false,
-            can_be_boarded: false,
+            can_be_boarded: true,
+            can_capture_hull: false,
+        }
+    } else if polity_id == WILD_INVERSEWAKE_ID {
+        FactionCombatCapabilities {
+            uses_human_population: false,
+            can_board: true,
+            can_be_boarded: true,
             can_capture_hull: false,
         }
     } else if is_wild_faction_polity(polity_id) {
@@ -411,14 +420,23 @@ fn starweave_ship_soul_cost(hull_class: HullClass) -> i64 {
 }
 
 /// Reconcile Starweave's strict soul conservation invariant (`free + committed + lost == 18_000`, ZERO free growth!).
-/// Moves any ship/garrison losses cleanly from `starweave_souls_committed` -> `starweave_souls_lost` once.
-fn reconcile_starweave_souls(world: &mut WorldV2) {
+/// Reads `alien_runtime.starweave_soul_quota` as the SINGLE authoritative per-ship balance (closes Codex B1 / PA-B3!).
+/// Moves any ship/boarding/garrison losses cleanly from `starweave_souls_committed` -> `starweave_souls_lost` once.
+pub fn reconcile_starweave_souls(world: &mut WorldV2) {
     let live_ship_souls: i64 = world
         .assets
         .ships
         .values()
         .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(WILD_STARWEAVE_ID.to_string()))
-        .map(|s| starweave_ship_soul_cost(s.specs.hull_class))
+        .map(|s| {
+            world
+                .assets
+                .ship_deck_states
+                .get(&s.id)
+                .and_then(|rt| rt.alien_runtime.as_ref())
+                .map(|ar| ar.starweave_soul_quota.max(0))
+                .unwrap_or_else(|| starweave_ship_soul_cost(s.specs.hull_class))
+        })
         .sum();
     let Some(f) = world
         .governance
@@ -695,12 +713,131 @@ pub fn on_enclave_surface_captured(
 
 // ============================= 3. Deterministic Spawning & Fleet Specs =============================
 
-fn build_wild_ship_specs(kind: WildFactionKind, is_cruiser: bool) -> FrozenShipSpecs {
-    let hull_class = if is_cruiser {
-        HullClass::Cruiser
-    } else {
-        HullClass::Corvette
+fn wild_hull_architecture_style(kind: WildFactionKind) -> crate::v2::ship::HullArchitectureStyle {
+    match kind {
+        WildFactionKind::IronfangHolds => crate::v2::ship::HullArchitectureStyle::IronfangScrap,
+        WildFactionKind::StarweaveCourt => crate::v2::ship::HullArchitectureStyle::StarweaveCrystal,
+        WildFactionKind::SilicantConcord => crate::v2::ship::HullArchitectureStyle::SilicantForge,
+        WildFactionKind::InversewakeCovenant => crate::v2::ship::HullArchitectureStyle::InversewakeRift,
+    }
+}
+
+fn wild_flagship_title_zh(kind: WildFactionKind) -> &'static str {
+    match kind {
+        WildFactionKind::IronfangHolds => "废土拼铁巨无霸",
+        WildFactionKind::StarweaveCourt => "星辉古舟圣舰",
+        WildFactionKind::SilicantConcord => "圣铸移动矿母",
+        WildFactionKind::InversewakeCovenant => "熵蚀裂隙巨舰",
+    }
+}
+
+fn build_wild_salvage_bom(kind: WildFactionKind, hull_class: HullClass) -> BTreeMap<String, i64> {
+    let scale: i64 = match hull_class {
+        HullClass::Battleship => 3,
+        HullClass::Cruiser => 2,
+        _ => 1,
     };
+    let mut bom = BTreeMap::new();
+    match kind {
+        WildFactionKind::IronfangHolds => {
+            bom.insert("alloys".to_string(), 14 * scale);
+            bom.insert("minerals".to_string(), 10 * scale);
+        }
+        WildFactionKind::StarweaveCourt => {
+            bom.insert("superconductors".to_string(), 8 * scale);
+            bom.insert("composites".to_string(), 8 * scale);
+        }
+        WildFactionKind::SilicantConcord => {
+            bom.insert("alloys".to_string(), 12 * scale);
+            bom.insert("superconductors".to_string(), 10 * scale);
+        }
+        WildFactionKind::InversewakeCovenant => {
+            bom.insert("rare_gas".to_string(), 8 * scale);
+            bom.insert("composites".to_string(), 8 * scale);
+        }
+    }
+    bom
+}
+
+pub(crate) fn register_wild_ship_alien_runtime(
+    world: &mut WorldV2,
+    ship_id: &str,
+    kind: WildFactionKind,
+    hull_class: HullClass,
+) {
+    let style = wild_hull_architecture_style(kind);
+    let chassis = match hull_class {
+        HullClass::Battleship => crate::v2::ship_blocks::BlockChassisTier::Capital,
+        HullClass::Cruiser | HullClass::Destroyer => crate::v2::ship_blocks::BlockChassisTier::Medium,
+        _ => crate::v2::ship_blocks::BlockChassisTier::Small,
+    };
+    let seed = crate::v2::ship::alien_hulls::alien_hull_seed(&world.map_seed, ship_id, style);
+    let sw_quota = if kind == WildFactionKind::StarweaveCourt {
+        starweave_ship_soul_cost(hull_class)
+    } else {
+        0
+    };
+    let salvage_bom = build_wild_salvage_bom(kind, hull_class);
+    let rt = crate::v2::ship::init_alien_ship_deck_runtime(
+        style,
+        chassis,
+        seed,
+        sw_quota,
+        salvage_bom,
+    );
+    world.assets.ship_deck_states.insert(ship_id.to_string(), rt);
+}
+
+/// Idempotent load-time migration attaching `AlienLayout` + `AlienRuntime` to legacy wild/swarm ships,
+/// strictly SKIPPING any ship currently engaged in an active legacy boarding campaign (closes Codex B7!).
+pub fn ensure_alien_ship_deck_states_migrated(world: &mut WorldV2) {
+    let candidates: Vec<(String, OwnerId, HullClass)> = world
+        .assets
+        .ships
+        .values()
+        .filter(|s| {
+            s.hp_milli > 0
+                && is_non_civilized_owner(&s.owner)
+                && !world.assets.ship_deck_states.contains_key(&s.id)
+                && !world.assets.active_boardings.contains_key(&s.id)
+        })
+        .map(|s| (s.id.clone(), s.owner.clone(), s.specs.hull_class))
+        .collect();
+
+    for (sid, owner, hc) in candidates {
+        let OwnerId::Polity(pid) = owner else {
+            continue;
+        };
+        if pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+            let chassis = match hc {
+                HullClass::Cruiser => Some(crate::v2::ship_blocks::BlockChassisTier::Medium),
+                HullClass::Battleship => Some(crate::v2::ship_blocks::BlockChassisTier::Capital),
+                _ => None,
+            };
+            if let Some(ch) = chassis {
+                let seed = crate::v2::ship::alien_hulls::alien_hull_seed(
+                    &world.map_seed,
+                    &sid,
+                    crate::v2::ship::HullArchitectureStyle::VoidOrganism,
+                );
+                let rt = crate::v2::ship::init_alien_ship_deck_runtime(
+                    crate::v2::ship::HullArchitectureStyle::VoidOrganism,
+                    ch,
+                    seed,
+                    0,
+                    BTreeMap::new(),
+                );
+                world.assets.ship_deck_states.insert(sid, rt);
+            }
+        } else if let Ok(kind) = WildFactionKind::parse_id(&pid) {
+            register_wild_ship_alien_runtime(world, &sid, kind, hc);
+        }
+    }
+}
+
+fn build_wild_ship_specs(kind: WildFactionKind, hull_class: HullClass) -> FrozenShipSpecs {
+    let is_cruiser = !matches!(hull_class, HullClass::Corvette);
+    let is_battleship = matches!(hull_class, HullClass::Battleship);
     let (armor, kin, thm, mis, pd, pen, hp, accel, ev, kres, tres, ew, doc) = match (kind, is_cruiser)
     {
         // Ironfang: heavy hull HP + kinetic ramming / slag barrage, low evasion
@@ -716,29 +853,49 @@ fn build_wild_ship_specs(kind: WildFactionKind, is_cruiser: bool) -> FrozenShipS
         (WildFactionKind::InversewakeCovenant, false) => (20_000, 12_000, 20_000, 16_000, 8_000, 28_000, 118_000, 2_500, 1_900, 1_200, 1_200, 2_200, "missile"),
         (WildFactionKind::InversewakeCovenant, true) => (64_000, 36_000, 66_000, 52_000, 20_000, 78_000, 365_000, 1_950, 1_200, 1_600, 1_600, 2_400, "missile"),
     };
+    let scale = |v: i64| -> i64 {
+        if is_battleship {
+            ((v as i128 * 18_500) / 10_000) as i64
+        } else {
+            v
+        }
+    };
+    let eff_armor = scale(armor);
+    let eff_kin = scale(kin);
+    let eff_thm = scale(thm);
+    let eff_mis = scale(mis);
+    let eff_pd = scale(pd);
+    let eff_pen = if is_battleship { ((pen as i128 * 14_500) / 10_000) as i64 } else { pen };
+    let eff_hp = scale(hp);
+    let eff_accel = if is_battleship { ((accel as i128 * 7_500) / 10_000) as i64 } else { accel };
+    let eff_ev = if is_battleship { (ev * 65) / 100 } else { ev };
+
     FrozenShipSpecs {
         hull_class,
-        dry_mass_milli: if is_cruiser { 180_000 } else { 55_000 },
-        wet_mass_milli: if is_cruiser { 220_000 } else { 68_000 },
-        accel_milli: accel,
+        dry_mass_milli: if is_battleship { 360_000 } else if is_cruiser { 180_000 } else { 55_000 },
+        wet_mass_milli: if is_battleship { 440_000 } else if is_cruiser { 220_000 } else { 68_000 },
+        accel_milli: eff_accel,
         delta_v_milli: 9_000,
-        armor_milli: armor,
-        firepower_milli: kin + thm + mis,
-        penetration_milli: pen,
-        max_hp_milli: hp,
+        armor_milli: eff_armor,
+        firepower_milli: eff_kin + eff_thm + eff_mis,
+        penetration_milli: eff_pen,
+        max_hp_milli: eff_hp,
         reliability_bp: 9_400,
         crew_nominal: 0, // Non-human wild entity: ZERO human cohorts!
         crew_min: 0,
         automation_bp: 10_000,
         supply_per_day_milli: 0,
         labor_hours: 0,
-        material_bom: BTreeMap::new(),
+        material_bom: build_wild_salvage_bom(kind, hull_class)
+            .into_iter()
+            .map(|(k, v)| (k, Milli::from_int(v)))
+            .collect(),
         estimated_cost: Milli::ZERO,
-        max_structural_mass_milli: 280_000,
-        power_gen_milli: 80_000,
-        power_draw_milli: 60_000,
-        heat_gen_milli: 40_000,
-        heat_diss_milli: 65_000,
+        max_structural_mass_milli: if is_battleship { 560_000 } else { 280_000 },
+        power_gen_milli: if is_battleship { 160_000 } else { 80_000 },
+        power_draw_milli: if is_battleship { 120_000 } else { 60_000 },
+        heat_gen_milli: if is_battleship { 80_000 } else { 40_000 },
+        heat_diss_milli: if is_battleship { 130_000 } else { 65_000 },
         cargo_cap_milli: 0,
         mining_yield_bp: 0,
         colony_speed_bp: 0,
@@ -747,17 +904,17 @@ fn build_wild_ship_specs(kind: WildFactionKind, is_cruiser: bool) -> FrozenShipS
         part_bom: BTreeMap::new(),
         valid: true,
         validation_errors: Vec::new(),
-        kinetic_firepower_milli: kin,
-        thermal_firepower_milli: thm,
-        missile_firepower_milli: mis,
-        pd_intercept_milli: pd,
+        kinetic_firepower_milli: eff_kin,
+        thermal_firepower_milli: eff_thm,
+        missile_firepower_milli: eff_mis,
+        pd_intercept_milli: eff_pd,
         kinetic_resist_bp: kres,
         thermal_resist_bp: tres,
-        evasion_bp: ev,
+        evasion_bp: eff_ev,
         ew_power_bp: ew,
         ew_resist_bp: 2_000,
         damage_control_bp: 1_800,
-        fleet_cmd_bp: if is_cruiser { 1_200 } else { 0 },
+        fleet_cmd_bp: if is_battleship { 2_400 } else if is_cruiser { 1_200 } else { 0 },
         burst_rounds: 3,
         sustained_duty_bp: 9_200,
         supply_save_bp: 10_000,
@@ -771,22 +928,42 @@ fn spawn_wild_fleet(
     corvettes: u32,
     cruisers: u32,
 ) -> Result<String, CoreError> {
+    spawn_wild_fleet_with_flagship(world, kind, sys_id, corvettes, cruisers, 0)
+}
+
+fn spawn_wild_fleet_with_flagship(
+    world: &mut WorldV2,
+    kind: WildFactionKind,
+    sys_id: &str,
+    corvettes: u32,
+    cruisers: u32,
+    battleships: u32,
+) -> Result<String, CoreError> {
     let pid = kind.polity_id();
     let flt_id = world.ids.alloc("wflt");
     let mut ship_ids = Vec::new();
 
-    for (cnt, is_c, tag) in [
-        (corvettes, false, "突袭艇"),
-        (cruisers, true, "战巡"),
+    for (cnt, hc, tag, bp_suffix) in [
+        (corvettes, HullClass::Corvette, "突袭艇", "corvette"),
+        (cruisers, HullClass::Cruiser, "战巡", "cruiser"),
+        (battleships, HullClass::Battleship, wild_flagship_title_zh(kind), "flagship"),
     ] {
-        let specs = build_wild_ship_specs(kind, is_c);
+        if cnt == 0 {
+            continue;
+        }
+        let specs = build_wild_ship_specs(kind, hc);
         for idx in 1..=cnt {
             let sid = world.ids.alloc("wshp");
+            let name = if hc == HullClass::Battleship {
+                format!("{}·{tag}", kind.name_zh())
+            } else {
+                format!("{}·{tag}{idx:02}", kind.name_zh())
+            };
             world.assets.register_ship(ShipInstance {
                 id: sid.clone(),
-                name: format!("{}·{tag}{idx:02}", kind.name_zh()),
+                name,
                 owner: OwnerId::Polity(pid.to_string()),
-                blueprint_id: format!("wild_{}_{}", pid, if is_c { "cruiser" } else { "corvette" }),
+                blueprint_id: format!("wild_{pid}_{bp_suffix}"),
                 hp_milli: specs.max_hp_milli,
                 remaining_dv_milli: specs.delta_v_milli,
                 specs: specs.clone(),
@@ -800,6 +977,7 @@ fn spawn_wild_fleet(
                 age_months: 0,
                 origin: None,
             })?;
+            register_wild_ship_alien_runtime(world, &sid, kind, hc);
             ship_ids.push(sid);
         }
     }
@@ -1518,7 +1696,8 @@ fn spawn_wild_reinforcement_ship(
     });
 
     if let Some(flt_id) = existing_enclave_flt {
-        let specs = build_wild_ship_specs(kind, is_cruiser);
+        let hc = if is_cruiser { HullClass::Cruiser } else { HullClass::Corvette };
+        let specs = build_wild_ship_specs(kind, hc);
         let sid = world.ids.alloc("wshp");
         let tag = if is_cruiser { "增援战巡" } else { "增援突袭艇" };
         world.assets.register_ship(ShipInstance {
@@ -1539,6 +1718,7 @@ fn spawn_wild_reinforcement_ship(
             age_months: 0,
             origin: None,
         })?;
+        register_wild_ship_alien_runtime(world, &sid, kind, hc);
         if let Some(flt) = world
             .polities
             .get_mut(fid)
@@ -2592,6 +2772,41 @@ pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, Co
                     .get(&target_pid)
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| target_pid.clone());
+                // Spawn 1 iconic 3-deck 36-cell Capital Flagship if none alive & ecological_stock affords 2x cruiser cost (exact 2_200 souls for Starweave!).
+                let has_live_flagship = world.assets.ships.values().any(|s| {
+                    s.hp_milli > 0
+                        && s.owner == OwnerId::Polity(fid.clone())
+                        && matches!(s.specs.hull_class, HullClass::Battleship)
+                });
+                let flagship_cost = if f_cur.kind == WildFactionKind::StarweaveCourt {
+                    starweave_ship_soul_cost(HullClass::Battleship)
+                } else {
+                    cruis_cost.saturating_mul(2)
+                };
+                let cur_stock_now = world
+                    .governance
+                    .wild_factions
+                    .factions
+                    .get(&fid)
+                    .map(|f| f.ecological_stock)
+                    .unwrap_or(0);
+                if !has_live_flagship && cur_stock_now >= flagship_cost {
+                    if let Some(f) = world.governance.wild_factions.factions.get_mut(&fid) {
+                        f.ecological_stock -= flagship_cost;
+                        if f.kind == WildFactionKind::StarweaveCourt {
+                            f.starweave_souls_committed =
+                                f.starweave_souls_committed.saturating_add(flagship_cost);
+                        }
+                    }
+                    let _ = spawn_wild_fleet_with_flagship(
+                        world,
+                        f_cur.kind,
+                        &f_cur.enclave_system_id,
+                        0,
+                        0,
+                        1,
+                    );
+                }
                 notes.push(format!(
                     "【{op_label_zh}爆发】「{}」集结主力战群，向人类政权「{target_name}」发起深空大举进犯！",
                     f_cur.kind.name_zh()
