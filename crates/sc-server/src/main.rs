@@ -179,6 +179,7 @@ async fn v2_schema() -> impl IntoResponse {
             "room_rollback": "POST /api/room.rollback",
             "blueprint_preview": "POST /api/v2/blueprint.preview",
             "ship_layout_preview": "POST /api/v2/ship_layout.preview",
+            "ship_deck_preview": "POST /api/v2/ship_deck.preview",
             "ship_refit_preview": "POST /api/v2/ship_refit.preview",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
@@ -406,6 +407,64 @@ async fn v2_ship_layout_preview(
         req.apply_fix_index,
     );
     Json(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct ShipDeckPreviewReq {
+    #[serde(default)]
+    chassis: Option<sc_core::v2::ship_blocks::BlockChassisTier>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    deck_layout: Option<sc_core::v2::ship::DeckLayout>,
+    #[serde(default)]
+    apply_repair_index: Option<usize>,
+}
+
+/// Authoritative Pure-Rust 3D Multi-Deck Preview (`POST /api/v2/ship_deck.preview`):
+/// Zero JS physics, gravity, armor, or coordinate math!
+async fn v2_ship_deck_preview(Json(req): Json<ShipDeckPreviewReq>) -> impl IntoResponse {
+    let target_chassis = req
+        .chassis
+        .or_else(|| req.deck_layout.as_ref().map(|l| l.chassis))
+        .unwrap_or(sc_core::v2::ship_blocks::BlockChassisTier::Capital);
+    let mut layout = if let Some(preset) = req.preset.as_deref() {
+        sc_core::v2::ship::synthesize_multideck_preset(target_chassis, preset)
+    } else if let Some(mut custom) = req.deck_layout {
+        if let Some(ch) = req.chassis {
+            if custom.chassis != ch {
+                custom = sc_core::v2::ship::synthesize_multideck_preset(ch, "dreadnought");
+            }
+        }
+        custom
+    } else {
+        sc_core::v2::ship::synthesize_multideck_preset(target_chassis, "dreadnought")
+    };
+
+    if let Some(fix_idx) = req.apply_repair_index {
+        let plans = sc_core::v2::ship::suggest_deck_repairs(&layout);
+        if let Some(chosen) = plans.get(fix_idx) {
+            layout = chosen.patched_layout.clone();
+        }
+    }
+
+    let geometry = sc_core::v2::ship::build_deck_geometry(layout.chassis);
+    let evaluation = sc_core::v2::ship::evaluate_deck_layout(&layout);
+    let repairs = if evaluation.valid {
+        Vec::new()
+    } else {
+        sc_core::v2::ship::suggest_deck_repairs(&layout)
+    };
+    let catalog = sc_core::v2::ship::build_deck_module_catalog();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "geometry": geometry,
+        "layout": layout,
+        "evaluation": evaluation,
+        "repairs": repairs,
+        "catalog": catalog,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -662,6 +721,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
         .route("/api/v2/blueprint.preview", post(v2_blueprint_preview))
         .route("/api/v2/component.preview", post(v2_component_preview))
         .route("/api/v2/ship_layout.preview", post(v2_ship_layout_preview))
+        .route("/api/v2/ship_deck.preview", post(v2_ship_deck_preview))
         .route("/api/v2/ship_refit.preview", post(v2_ship_refit_preview))
         .route("/api/v2/order.quote", post(v2_order_quote))
         .route("/ws/rooms/{room_id}", get(ws_room_route))

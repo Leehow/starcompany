@@ -54,12 +54,12 @@
   2. **舰队回坞大改时钟（`~5 月 – 1.8 年`）**：现役主力舰返坞现代化升级（`CommissionFleetModernization`）仅需新建工期的 `~1/10`（中型 ~5 月、大型 ~1.5 年），性价比碾压盲目新建空壳，使普通国家在经济最优解下自然收敛在“主力舰 ≤ 5 艘、中型舰 ≤ 20 艘”，唯极富霸权能供养泰坦；
   3. **船体骨架寿命与真实新建工期（`ship_blocks.rs` / `corp_industry.rs` / `military.rs` / `contracts.rs` 统一实装）**：
 
-| 船体底盘尺度 | 积木格数 | 真实新建工期（默认 `1.0×`） | 单格容量（居住 / 兵营 / 执勤，按格加总 · `1k` 对齐） | 原型机（`62%` 工时） | 现代化大改（`~1/10`） |
+| 船体底盘尺度 | 三维多甲板立体网格（层 / 格 / 深核 / 暴露面） | 真实新建工期（默认 `1.0×`） | 单格容量（居住 / 兵营 / 执勤，按格加总 · `1k` 对齐） | 原型机（`62%` 工时） | 现代化大改（`~1/10`） |
 |---|---:|---:|---|---:|---:|
-| **小型 (`Small`)** | `6` 格 (`2×3`) | **数月 ~ 半年**（`~120–210` 日；流水线学习曲线最高 `-25%`） | `1k / 1k / 0.5k` 每格（整舰约 `1k–3k`） | `~3–4` 月 | `~20–30` 日 |
-| **中型 (`Medium`)** | `9` 格 (`3×3`) | **数年**（`3–6` 年：`1,080–2,160` 日） | `12k / 2k / 2k` 每格（整舰约 `1万–4.8万`） | `~2.5–3.7` 年 | `~5–7` 月 |
-| **大型 (`Capital`)** | `12` 格 (`4×3`) | **十几年**（`14–19` 年：`5,040–6,840` 日） | `10万 / 2万 / 5k` 每格（整舰约 `15万–50万`） | `~9–11` 年 | `~1.4–1.8` 年 |
-| **超巨型泰坦 (`Titan`)** | `16` 格 (`5×3+深核`) | **上百年**（`110–165` 年：`39,600–59,400` 日，6 巨型舱段串行合拢） | `80万 / 15万 / 2万` 每格（整舰 `160万–500万+`） | 分段海试 | 局部舱段大改 `~1.5` 年 |
+| **小型 (`Small`)** | **1 层**（`6` 格 · `0` 深核 · `22` 面） | **数月 ~ 半年**（`~120–210` 日；流水线学习曲线最高 `-25%`） | `1k / 1k / 0.5k` 每格（整舰约 `1k–3k`） | `~3–4` 月 | `~20–30` 日 |
+| **中型 (`Medium`)** | **2 层**（`18` 格 · `0` 深核 · `42` 面） | **数年**（`3–6` 年：`1,080–2,160` 日） | `12k / 2k / 2k` 每格（整舰约 `1万–4.8万`） | `~2.5–3.7` 年 | `~5–7` 月 |
+| **大型 (`Capital`)** | **3 层**（`36` 格 · `2` 深核 · `66` 面） | **十几年**（`14–19` 年：`5,040–6,840` 日） | `10万 / 2万 / 5k` 每格（整舰约 `15万–50万`） | `~9–11` 年 | `~1.4–1.8` 年 |
+| **超巨型泰坦 (`Titan`)** | **4 层**（`60` 格 · `6` 深核 · `94` 面） | **上百年**（`110–165` 年：`39,600–59,400` 日，6 巨型舱段串行合拢） | `80万 / 15万 / 2万` 每格（整舰 `160万–500万+`） | 分段海试 | 局部舱段大改 `~1.5` 年 |
 
 - **亿级星球人口与 `k` 级军事粒度**：`PERSONS_PER_POP = 100_000`（`1 POP = 10万` 居民，新殖民星 `8,000万`、开局主星 `3.5亿–4.5亿`、发达巨城 `12亿`），`LABOR_PERSONS_PER_UNIT = 10_000` 保持宏观就业/工资/地租/本地粮食底线数学等价且零额外计算开销；军事征召、地方募兵与舰员班底均以 `MILITARY_PERSON_QUANTUM = 1_000`（`1k`）为最小粒度。
 - **防数值爆炸红线**：**绝对禁止任何“读取前代产物/共享池快照 → 再乘系数 → 写回共享池”的递归复利链路！** 所有科技/工艺/地方船厂创新加成必须锚定在静态底盘基线上单次计算并有硬封顶（如地方船厂相对同级 T3 底盘硬封顶 `18,500 bp = 1.85x`），绝不允许百年压测中出现单国战力短期翻倍或单舰属性失控暴涨。
@@ -117,7 +117,7 @@
 | **闭环双账本（SFC `I1–I4`）** | [ledger.rs](../crates/sc-core/src/v2/ledger.rs) | 仅创世（`seal()` 前）允许 `External` 注入；之后任意账户转账严格零和（`I1` 总额守恒、`I2` 非负约束、`I3` 托管与债务对平、`I4` 终结单托管归零）。支持原子批次 `commit_batch`（微型增量 `BTreeMap` 预校验，零全账本深拷贝）。 |
 | **8 行业国内企业经济与出清** | [planetary.rs](../crates/sc-core/src/v2/planetary.rs), [corporate_market.rs](../crates/sc-core/src/v2/corporate_market.rs), [vic3_economy.rs](../crates/sc-core/src/v2/vic3_economy.rs) | 每颗运营星球孕育 8 行业独立 `DomesticFirm`，通过纯整数注水出清（water-filling）决定产量、就业、工资与市场价格；开局纯国内闭环，签署 `TradePact` 互开市场条约后接入含跨跳运费与双边关税的星际行情；`c_safe` 安全垫保留 6 月固定费 + `rd_reserve`（下限 `680 Cr`）+ 最小龙骨料款 + 排队预付料款。 |
 | **统一六大领域研发 × 10 部件商 × 专利交易所** | [patent_ecosystem.rs](../crates/sc-core/src/v2/patent_ecosystem.rs), [corp_science.rs](../crates/sc-core/src/v2/corp_science.rs) | 6 大领域（龙骨引力材料 / 火炬推进 / 超导排热 / 火控超算 / 脊柱重炮近防 / 闭环生态穹顶）；`SetActiveRdFrontiers` 同步推进领域 `FoM` 与底层物理定律/材料表征；10 家 `ComponentVendor` 吃民船单自研，支持 `15%–45%` 共生参股与战时断供/抗虫解禁。 |
-| **积木宏块总装与物理验算** | [ship_blocks.rs](../crates/sc-core/src/v2/ship_blocks.rs) | `evaluate_macro_block_layout`：4 级底盘、5 种毛坯舱、10+ 种可随时换装的 `FitOut`、`1×2 / 2×1 / 2×2` 跨格宏块；直接挂载公司已定型/获授权真实部件 SKU 与真实 7 车间 `part_bom`；纯整数 `StructuralGraph` 校验自引力与推进弯矩、推重比、冷热邻接、3 场景微缩试演自动定级估价。 |
+| **三维多甲板分层造船、双通道重力与逐舱室战损** | [ship/mod.rs](../crates/sc-core/src/v2/ship/mod.rs) (`layout` / `geometry` / `physics` / `networks` / `damage` / `diagnose`), [ship_blocks.rs](../crates/sc-core/src/v2/ship_blocks.rs) | 1/2/3/4 层立体甲板（`6/18/36/60` 格）；**表面装甲护盾 × 外部武备小艇挂载 × 内部固定工程舱与可换毛坯空间舱**三域解耦；大型/泰坦封闭深核格（`2/6` 格）硬禁外挂；纯整数牛顿自引力/潮汐梯度 + 三态表观重力 + 质心偏航 + 三轴截面应力；7 步逐舱室穿透战损、弹药库直扣与 `<= 3500 bp` 殉爆封顶、连通分量电力/散热降载阶梯与 5 部位只读投影；支持 `DesignMultiDeckBlueprint` 命令与 `/api/v2/ship_deck.preview` 实时预演。 |
 | **7 大车间 × 3 级船坞 × 零囤货 JIT 锁料** | [corp_industry.rs](../crates/sc-core/src/v2/corp_industry.rs), [locked_supply.rs](../crates/sc-core/src/v2/locked_supply.rs), [yard_orders.rs](../crates/sc-core/src/v2/yard_orders.rs) | 严禁囤货买料；`/api/v2/order.quote` 与 `StartShipBuild` 通过 `quote_hash` 锁价；7 车间支持 `DedicatedFlowLine`（-30% 工时/-10% 料耗）/ `FlexibleJobShop` / `OemOutsource`；3 级船台隔离小/中/大型与泰坦工期；`RollingMilestone` 三期托管 + 断供 `LayupMooring` 轨道封存。 |
 | **路演推销、62% 原型机、Duane 可靠性与双层 SLA 维保** | [ship_pitch.rs](../crates/sc-core/src/v2/ship_pitch.rs), [corp_logistics.rs](../crates/sc-core/src/v2/corp_logistics.rs), [public_finance.rs](../crates/sc-core/src/v2/public_finance.rs) | `Draft -> Pitch -> 最多3轮议价 -> Prototype(62%工时) -> SeaTrial -> Block I`；Duane 曲线将试车/海试/实战/在役件月转化为 `reliability_bp`；月结执行 `Polity -> Corp` 整舰 SLA 维保与 `Corp -> Vendor/Households` 单零件维保（损毁/换装即停费）。 |
 | **部位战损、跳帮巷战与太空移动城市** | [military.rs](../crates/sc-core/src/v2/military.rs), [regional_combat.rs](../crates/sc-core/src/v2/regional_combat.rs), [boarding_combat.rs](../crates/sc-core/src/v2/boarding_combat.rs), [space_city.rs](../crates/sc-core/src/v2/space_city.rs), [ship_cohorts.rs](../crates/sc-core/src/v2/ship_cohorts.rs) | 5 大部位战损 + 零件级故障/损毁 + `LimpHome` 返港；`OriginCohort` 百万自然人守恒；逐格气密门跳帮战与俘虏转换；舰内商业街/随舰车间与过境星球实盘买补给（守口粮红线与星港吞吐上限）。 |
@@ -133,7 +133,7 @@
 ```mermaid
 flowchart TB
     subgraph Clients["双端同源客户端 (零玩法数学)"]
-        WebUI["Web / Tauri 2 界面<br/>web/js/*.js (21 V2 模块 + morphHtml)"]
+        WebUI["Web / Tauri 2 界面<br/>web/js/*.js (24 V2 模块 + 28 张多甲板美术 + morphHtml)"]
         CLI["无头终端 / Agent 客户端<br/>crates/sc-cli (schema / state / cmd / watch)"]
     end
 
@@ -192,7 +192,7 @@ flowchart TB
    - 经济税档、治理常数、研发天花板/定代线、AI 战略权重与月度叙事事件外置在 `scripts/rules/v2_rules.lua`、`scripts/ai/v2_ai.lua` 与 `scripts/events/v2_events.lua`，支持运行期原子 `sc-cli lua-reload`（所有新增 `V2RulesConfig` / `V2AiWeights` 字段必须加 `#[serde(default = "...")]` 保持旧 SQLite 存档 100% 兼容）。
 
 5. **铁律五：零前端玩法数学 + 无闪烁 `morphHtml` DOM 补丁**
-   - 前端 `web/js/` 严禁重复任何物理验算、报价、税率、GDP、Voronoi 几何或教学判定逻辑（预览全部走 Rust 端点 `/api/v2/component.preview`、`/api/v2/blueprint.preview`、`/api/v2/order.quote`）。
+   - 前端 `web/js/` 严禁重复任何物理验算、报价、税率、GDP、Voronoi 几何或教学判定逻辑（预览全部走 Rust 端点 `/api/v2/component.preview`、`/api/v2/blueprint.preview`、`/api/v2/ship_deck.preview`、`/api/v2/ship_refit.preview`、`/api/v2/order.quote`）。
    - 活跃 V2 面板必须通过 [`morphHtml`](../web/js/dom_morph.js) 做差量 DOM 补丁（禁止对主容器整块 `innerHTML` 导致闪烁和滚动条重置），美术底图使用 `decoding="sync"`，次级详情折叠进 `<details class="v2-fold">`。
 
 ---
@@ -258,16 +258,16 @@ flowchart TB
 | **数据结构与指令契约** | `types.rs` (5.7k)、`projection.rs` (5.9k)、`engine.rs` (5.3k) | `WorldV2`、`SeatCommand` + 穷举 Schema 注册表、`SeatView` 席位隔离投影与脏段 Diff、主命令分发与日/月主循环 |
 | **账本、金融与宏观经济** | `ledger.rs`、`vic3_economy.rs`、`planetary.rs`、`corporate_market.rs`、`exchange.rs`、`banking.rs`、`public_finance.rs`、`policy.rs` | SFC `I1–I4` 双账本、8 行业国内企业注水出清、贸易门与关税、股权市场、国债与公司债、民生购买力与战争疲劳 |
 | **统一研发、专利与部品** | `patent_ecosystem.rs` (5.5k)、`corp_science.rs` (2.9k) | 6 领域专注度天花板与 `FoM` 达标定代、10 部件商民单飞轮与共生股权、专利交易所、试车台与 Duane 可靠性爬坡 |
-| **积木造船、车间与 JIT** | `ship_blocks.rs` (5.3k)、`ship_pitch.rs` (5.2k)、`corp_industry.rs` (4.0k)、`locked_supply.rs` (3.8k)、`yard_orders.rs`、`contracts.rs` (4.5k)、`corp_logistics.rs` (2.0k) | 积木宏块 4 约束求解、主动路演与 62% 原型海试、7 车间 × 3 级船台、零囤货锁料报价、分阶段托管与双层 SLA 维保 |
+| **三维多甲板造船、积木、车间与 JIT** | `ship/{mod,layout,geometry,physics,networks,damage,diagnose}.rs` (3.2k)、`ship_blocks.rs` (6.8k)、`ship_pitch.rs` (5.2k)、`corp_industry.rs` (4.0k)、`locked_supply.rs` (3.8k)、`yard_orders.rs`、`contracts.rs` (4.5k)、`corp_logistics.rs` (2.0k) | 1–4 层 `6/18/36/60` 格三域多甲板架构、双通道重力/截面应力与 7 步逐舱室穿透战损、积木宏块 4 约束求解、主动路演与 62% 原型海试、7 车间 × 3 级船台、零囤货锁料报价、分阶段托管与双层 SLA 维保 |
 | **战争、陆战跳帮、和平运营、残骸克制与舰城** | `military.rs` (5.2k)、`ground_warfare.rs` (3.0k)、`combat_intel.rs` (0.6k)、`peacetime_ops.rs` (1.6k)、`regional_combat.rs` (3.7k)、`boarding_combat.rs` (4.0k)、`space_city.rs` (5.1k)、`ship_cohorts.rs`、`mobilization.rs` | 多星系并行海战与残骸矛/盾克制采样、19 兵种 × 6 战区 × 真空门禁有限战线陆战与曜髓基因禁卫、中大型舰和平期 7 模式平战运营与预设、5 部位战损与 `LimpHome`、逐格跳帮夺舰、百万人口舰城与过境买补给 |
 | **政体治理、行商、地方船厂、野生阵营与虫潮** | `governance.rs` (7.1k)、`voyagers.rs` (7.1k)、`rebellion_regime.rs` (5.9k)、`regional_shipyards.rs` (5.4k)、`blind_box.rs` (3.0k)、`wild_factions.rs` (1.6k)、`void_swarm.rs` (2.3k)、`survey.rs`、`galaxy_gen.rs`、`territory_geom.rs` | 直辖/总督/贵族、世家传承、远洋行商世家与中立游商、地方船厂与静态底盘防复利、四支柱叛乱与 `1A` 议会共和、4 大原创深空野生阵营非对称生态与熵蚀清剿、深空盲盒与三幕噬星虫潮 |
 | **多层博弈 AI** | `ai.rs` (4.5k)、`ai_sovereign_game.rs` (5.6k)、`ai_corp_game.rs` (5.1k) | 日/月调度、静态星图路由缓存、威胁均势/`B2` 反霸/坐寇压榨/议会党鞭、`PRM+` 非传递积木造船师与多企研发专利博弈 |
 | **压测与基准示例** | `examples/two_century_7civ_swarm_bench.rs`、`examples/century_space_city_bench.rs`、`examples/closed_decade.rs` | 100/200 年 7 文明 × 7 巨企 + 虫群总压测、百年移动舰城压测、10 年闭环经济基准 |
 
-### 6.3 前端 V2 全部 22 个原生 JS 模块（`web/js/`）
+### 6.3 前端 V2 全部 24 个原生 JS 模块（`web/js/`）与原创蓝图素材（`web/assets/ship_designer/`）
 - **通讯与无闪烁渲染底座**：`v2_client.js`、`dom_morph.js`、`galaxy_v2_map.js`
 - **领主侧 UI 与美术**：`lord_ui.js`、`lord_art.js`、`lord_tutorial.js`、`market_prices_panel.js`、`parliament_rebellion_ui.js`、`regional_shipyards_ui.js`、`void_swarm_ui.js`、`ground_wild_ui.js`（实时太空会战狙击一键下令、多兵种陆战自动最优配兵与登陆胜算推演、4 大野生阵营/熵蚀清剿共享视图）
-- **公司侧 UI、积木院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`corp_lego_ui.js`（含总师自动决策摘要、`anti_swarm_thermal` 预设与停港内饰 5 预设/实时 `POST /api/v2/ship_refit.preview` 差量核价）、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`（领主/公司双端五页签舰船剖面台，含第 5 页签 `🔧 内饰改装（不动毛坯）`）、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
+- **公司侧 UI、三维多甲板设计院与美术**：`corp_v2_ui.js`、`corp_art.js`、`corp_v2_scene.js`、`corp_tutorial.js`、`ship_deck_svg.js`（共享三层多甲板 SVG 渲染器 + 电梯层切换器 + 4 种视觉滤镜，加载 `web/assets/ship_designer/` 下 28 张 `.webp` 船壳底图/舱室贴图/外挂图标）、`ship_multideck_designer_ui.js`（三栏少字多图三维多甲板蓝图工作室，调用 `POST /api/v2/ship_deck.preview`）、`corp_lego_ui.js`（三维多甲板默认入口 + 2D 积木快拼 + 总师自动决策摘要与停港内饰 5 预设/实时 `POST /api/v2/ship_refit.preview` 差量核价）、`pitch_negotiation_ui.js`、`patent_exchange_ui.js`、`ship_cutaway_tabs_ui.js`（领主/公司双端五页签舰船剖面台，Tab 2 集成实时多甲板损伤总图与点击定位战报，Tab 5 集成停港 `🔧 内饰改装（不动毛坯）`）、`space_city_ui.js`、`voyager_charter_ui.js`、`blind_box_ui.js`
 
 ---
 
@@ -350,7 +350,7 @@ rg -n "\b(HashMap|HashSet)\b" crates/sc-core/src/v2/ -g '!*.md' | rg -v "//"
 rg -n "\b(f32|f64)\b" crates/sc-core/src/v2/ -g '!galaxy_gen.rs' -g '!territory_geom.rs' | rg -v "//"
 ```
 
-### 门禁 2：全部 22 个 V2 前端 JS 模块语法校验
+### 门禁 2：全部 24 个 V2 前端 JS 模块语法校验
 ```bash
 node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js \
   web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js \
@@ -358,7 +358,8 @@ node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_
   web/js/corp_lego_ui.js web/js/pitch_negotiation_ui.js web/js/space_city_ui.js \
   web/js/patent_exchange_ui.js web/js/voyager_charter_ui.js web/js/ship_cutaway_tabs_ui.js \
   web/js/blind_box_ui.js web/js/regional_shipyards_ui.js web/js/parliament_rebellion_ui.js \
-  web/js/void_swarm_ui.js web/js/ground_wild_ui.js
+  web/js/void_swarm_ui.js web/js/ground_wild_ui.js web/js/ship_deck_svg.js \
+  web/js/ship_multideck_designer_ui.js
 ```
 
 ### 门禁 3：全工作区测试 + 发布二进制零警告构建
@@ -399,6 +400,7 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 8. **AI 玩家战败触发单人 `world.game_over_reason`**：全 AI 基准仿真中仅人类操控国灭亡才应终止游戏，绝不能让 AI 国家灭亡冻结后续几十年模拟；战败国必须立即清理外交关系并迁移驻地巨企。
 9. **把虫群 `Purged` 后的历史对虫战报继续喂给 `PRM+`**：会导致战后几十年公司 AI 一直造抗虫热能船，忘记反制人类重甲/跳帮舰队。
 10. **无视 `any_keel_laid` 复用过期 JIT 报价**：同一 `stage` 循环里铺了第一艘龙骨后本地库存与泊位已变，后续订单必须重新核价，否则触发 `QuoteStale`。
+11. **共享 `NpcEco` 账户多批次余额快照过期与半途 `physical` 降级漏扣 `work.paid`**：`industrial_orders::stage()` 在逐批扣款时必须实时用 `w.ledger.balance(&p.account)` 重截断；若某个已预付部分料款的长单批次因首都企业清空导致 `physical` 转 `false`，`contracts.rs` 与 `public_finance::settle_yard()` 仍必须继承 `work.paid` 并以实时余额封顶结算，防止 `NpcEco("npc_shipyard_general")` 透支报错。
 
 ---
 
@@ -407,7 +409,8 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 ### 当前已验证的成熟能力基线
 - 完整 7 文明 × 7 特许巨企 × 10 部件商 × 地方船厂 × 远洋行商世家 × 百万级移动舰城 × 深空盲盒 × 1A 议会共和 × 19 兵种陆战/跳帮 × 4 大深空野生阵营 × 三幕噬星虫潮全链路已闭环；
 - 统一六大领域专注度研发 + 异构路线 `FoM` 达标定代 + 积木宏块真实 SKU 挂载 + 62% 快速原型机 + Duane 可靠性磨合 + 双层 SLA 维保与零件战损停费已全部贯通；
-- Web UI（22 个零计算 V2 模块）与无头 `sc-cli`（含 `copilot` / `watch`）100% 同源同步。
+- 三维多甲板分层造船（1–4 层 `6/18/36/60` 格、表面/外挂/内舱三域分离、封闭深核锁、双通道微重力与表观重力、7 步逐舱室穿透战损与 28 张离线 `.webp` 原创蓝图美术）已完整落盘，并无缝接入公司设计院、领主/公司五页签剖面台与 Day-0 开局三舰；
+- Web UI（24 个零计算 V2 模块）与无头 `sc-cli`（含 `copilot` / `watch`）100% 同源同步。
 
 ### 推荐下一阶段演进方向（供接力团队参考）
 1. **浏览器端高密度 UI/UX 精雕与视觉打磨**：在零前端数学约束下，为积木宏块拖拽编辑器增加实时龙骨剪切受力热力动画、船体剖面 5 部位战损与跳帮逐格战况回放，以及双层 SLA 维保收支趋势折线图。
@@ -421,6 +424,7 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 > 注：以下归档记录了各阶段三方盲写与演进决策过程；若早期设计稿中的某项旧规则（例如早期 `1 + max(0, N-2)^2` 研发数量罚款）与本文档及当前源码不一致，**一律以本文档及最新源码为准**。
 
 - 工程契约与门禁清单：[`AGENTS.md`](../AGENTS.md)
+- 三维多甲板分层造船、双通道重力与逐舱室战损设计定稿：[`docs/design/multideck-ship-architecture/tri-party/06_final_design.md`](design/multideck-ship-architecture/tri-party/06_final_design.md)
 - 公司侧 V2.3（7 车间 × 3 级总装厂 × 零囤货 JIT）设计定稿：[`docs/design/corp-v23-workshops-jit/tri-party/06_final_design.md`](design/corp-v23-workshops-jit/tri-party/06_final_design.md)
 - 领主侧硬核国内企业经济与互开市场设计定稿：[`docs/design/hardcore-firm-economy/tri-party/06_final_design.md`](design/hardcore-firm-economy/tri-party/06_final_design.md)
 - 造船公司与太空移动舰城玩法总设计定稿：[`docs/design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md`](design/SHIPYARD_COMPANY_AND_SPACE_CITY_MASTER_SPEC.md)

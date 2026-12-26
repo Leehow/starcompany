@@ -1,0 +1,555 @@
+/**
+ * StarCompany · Visual-First Multi-Deck 3D Starship Blueprint & Live Battle-Damage Renderer
+ * -----------------------------------------------------------------------------------------
+ * Shared by BOTH:
+ *   1. MegaCorp Multi-Deck Blueprint Designer (`corp_lego_ui.js`)
+ *   2. Lord & Corp Five-Tab Ship Cutaway Workbench (`ship_cutaway_tabs_ui.js`)
+ *
+ * Strict Engineering Invariants:
+ *   - ZERO gameplay, physics, gravity, armor, or geometry math in JS. Every cell rect,
+ *     viewBox, exposure dir, gravity zone, and HP readout comes verbatim from Rust.
+ *   - Three-Layer SVG isolation:
+ *       Layer 1 (pointer-events="none"): Orthographic hull backdrop + clipped module artwork tiles
+ *       Layer 2 (pointer-events="none"): Surface armor bands, shield arcs, protruding external mount art, filters
+ *       Layer 3 (interactive): Crisp outer edge strips (18px) + cell center targets (<= 2px accuracy)
+ *   - 100% original StarCompany copy; zero HTML comments inside template literals.
+ */
+
+const SURFACE_VISUAL = {
+  bare_reinforced_hull: { label: '裸壳', color: '#475569', glow: 'none' },
+  composite_kinetic_armor: { label: '动能甲', color: '#cbd5e1', glow: 'rgba(203,213,225,0.45)' },
+  ablative_thermal_armor: { label: '热能甲', color: '#f59e0b', glow: 'rgba(245,158,11,0.55)' },
+  deflector_shield_emitter: { label: '护盾阵', color: '#38bdf8', glow: 'rgba(56,189,248,0.75)' },
+  stealth_ecm_skin: { label: '隐身皮', color: '#a855f7', glow: 'rgba(168,85,247,0.55)' },
+  reactive_spall_liner: { label: '防壁甲', color: '#34d399', glow: 'rgba(52,211,153,0.50)' },
+};
+
+const EXT_ASSET = {
+  heavy_rail_turret: { short: '重磁炮', img: '/assets/ship_designer/ext_heavy_rail_turret.webp', icon: '💥' },
+  spinal_emitter: { short: '脊柱炮', img: '/assets/ship_designer/ext_spinal_emitter.webp', icon: '⚡' },
+  thermal_lance_battery: { short: '热能炮', img: '/assets/ship_designer/ext_thermal_lance.webp', icon: '🔥' },
+  missile_salvo_pod: { short: '导弹荚', img: '/assets/ship_designer/ext_missile_pod.webp', icon: '🚀' },
+  point_defense_cluster: { short: '近防阵', img: '/assets/ship_designer/ext_point_defense.webp', icon: '🛡' },
+  external_craft_dock_rack: { short: '小艇坞', img: '/assets/ship_designer/ext_craft_dock_rack.webp', icon: '✈' },
+  deployable_radiator_fin: { short: '散热鳍', img: '/assets/ship_designer/ext_radiator_fin.webp', icon: '❄' },
+  light_recon_pd_pod: { short: '侦察荚', img: '/assets/ship_designer/ext_recon_pd_pod.webp', icon: '📡' },
+};
+
+const COMP_VISUAL = {
+  engine_room: { short: '动力室', img: '/assets/ship_designer/mod_engine_room.webp', glyph: '🔥', fixed: true, accent: '#38bdf8' },
+  aux_engine_room: { short: '备动力', img: '/assets/ship_designer/mod_engine_room.webp', glyph: '🛟', fixed: true, accent: '#0ea5e9' },
+  energy_pool: { short: '能量池', img: '/assets/ship_designer/mod_energy_pool.webp', glyph: '☀', fixed: true, accent: '#f59e0b' },
+  thermal_chamber: { short: '散热室', img: '/assets/ship_designer/mod_thermal_chamber.webp', glyph: '❄', fixed: true, accent: '#fb923c' },
+  ordnance_magazine: { short: '弹药库', img: '/assets/ship_designer/mod_ordnance_magazine.webp', glyph: '💣', fixed: true, accent: '#ef4444' },
+  citadel_bridge: { short: '主舰桥', img: '/assets/ship_designer/mod_citadel_bridge.webp', glyph: '🧭', fixed: true, accent: '#a855f7' },
+  service_trunk: { short: '主竖井', img: '/assets/ship_designer/mod_service_trunk.webp', glyph: '↕', fixed: true, accent: '#22d3ee' },
+  sealed_legacy_void: { short: '封存腔', img: '', glyph: '◌', fixed: true, accent: '#334155' },
+};
+
+const FITOUT_VISUAL = {
+  bulk_cargo_racks: { short: '大货舱', img: '/assets/ship_designer/mod_cargo_racks.webp', glyph: '📦', accent: '#f59e0b' },
+  shipboard_arms_factory: { short: '兵工厂', img: '/assets/ship_designer/mod_arms_factory.webp', glyph: '⚙', accent: '#fb923c' },
+  shipboard_component_workshop: { short: '精工坊', img: '/assets/ship_designer/mod_comp_workshop.webp', glyph: '🏭', accent: '#38bdf8' },
+  star_commercial_promenade: { short: '商业街', img: '/assets/ship_designer/mod_commercial_promenade.webp', glyph: '🏮', accent: '#fbbf24' },
+  assault_shuttle_hangar: { short: '登陆坞', img: '/assets/ship_designer/mod_shuttle_hangar.webp', glyph: '🚀', accent: '#f43f5e' },
+  heavy_ore_solar_refinery: { short: '精炼厂', img: '/assets/ship_designer/mod_ore_refinery.webp', glyph: '⛏', accent: '#f97316' },
+  civilian_habitat_city: { short: '居住城', img: '/assets/ship_designer/mod_habitat_city.webp', glyph: '🏙', accent: '#34d399' },
+  heavy_marine_barracks: { short: '陆战营', img: '/assets/ship_designer/mod_marine_barracks.webp', glyph: '⚔', accent: '#ef4444' },
+  fire_control_supercomputer: { short: '超算室', img: '/assets/ship_designer/mod_fire_control.webp', glyph: '🧠', accent: '#38bdf8' },
+  field_hospital_bio_lab: { short: '战地医', img: '/assets/ship_designer/mod_bio_lab.webp', glyph: '✚', accent: '#10b981' },
+};
+
+function esc(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function num(v, fb = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fb;
+}
+
+export function faceKey(cellId, dir) {
+  return `${cellId}:${dir}`;
+}
+
+/**
+ * Normalize Rust `map_as_vec` serialized array `[[{cell, dir}, val], ...]` into a lookup Map keyed by `"cell:dir"`.
+ */
+export function indexFaceMap(entries) {
+  const map = new Map();
+  if (!Array.isArray(entries)) return map;
+  for (const pair of entries) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const k = pair[0];
+    const v = pair[1];
+    if (k && k.cell !== undefined && k.dir) {
+      map.set(faceKey(k.cell, k.dir), v);
+    }
+  }
+  return map;
+}
+
+export function describeCompartmentVisual(comp) {
+  if (!comp || typeof comp !== 'object') {
+    return { short: '空舱', img: '', glyph: '◌', fixed: false, accent: '#475569', isSpaceBay: false };
+  }
+  if (comp.kind === 'engine_room') {
+    return comp.is_auxiliary_backup ? COMP_VISUAL.aux_engine_room : COMP_VISUAL.engine_room;
+  }
+  if (comp.kind === 'space_bay') {
+    const fo = comp.fitout && FITOUT_VISUAL[comp.fitout];
+    if (fo) {
+      return {
+        ...fo,
+        fixed: false,
+        isSpaceBay: true,
+        shell: comp.shell,
+        spinGravRing: Boolean(comp.spin_grav_ring),
+      };
+    }
+    const isHoney = comp.shell === 'honeycomb_cell_deck';
+    return {
+      short: isHoney ? '蜂窝舱' : '大舱',
+      img: isHoney ? '/assets/ship_designer/mod_habitat_city.webp' : '/assets/ship_designer/mod_cargo_racks.webp',
+      glyph: isHoney ? '⬡' : '📦',
+      fixed: false,
+      isSpaceBay: true,
+      shell: comp.shell,
+      accent: isHoney ? '#34d399' : '#f59e0b',
+      spinGravRing: Boolean(comp.spin_grav_ring),
+    };
+  }
+  const base = COMP_VISUAL[comp.kind] || { short: comp.kind, img: '', glyph: '■', fixed: true, accent: '#64748b' };
+  return { ...base, isSpaceBay: false };
+}
+
+/**
+ * Render the immersive orthographic multi-deck SVG blueprint canvas.
+ *
+ * Options:
+ *   geometry: Rust DeckGeometryCanvas
+ *   layout: Rust DeckLayout
+ *   evaluation: Optional Rust DeckEvaluation (for gravity/power filters in Designer)
+ *   runtime: Optional Rust ShipDeckRuntimeState (for live battle damage & HP bars in Cutaway)
+ *   activeDeckZ: integer z of currently displayed deck
+ *   activeDomain: 'surface' | 'external' | 'internal' | 'inspect' | 'refit'
+ *   activeFacePlane: 'dorsal' | 'ventral' (used when clicking cell center in surface/external mode)
+ *   activeFilter: 'assemble' | 'gravity' | 'power' | 'damage'
+ *   selectedCellId: number | null
+ *   selectedFaceKey: string | null
+ *   interactive: boolean (false for read-only inspection)
+ *   idPrefix: unique SVG defs clipPath prefix
+ */
+export function renderMultiDeckBlueprintSvg({
+  geometry,
+  layout,
+  evaluation = null,
+  runtime = null,
+  activeDeckZ = 0,
+  activeDomain = 'internal',
+  activeFacePlane = 'dorsal',
+  activeFilter = 'assemble',
+  selectedCellId = null,
+  selectedFaceKey = null,
+  interactive = true,
+  idPrefix = 'md',
+}) {
+  if (!geometry || !Array.isArray(geometry.cells) || !layout) {
+    return '<div class="v2-empty" style="padding:20px">正在装载三维多甲板工程蓝图...</div>';
+  }
+
+  const vw = num(geometry.viewbox_w, 600);
+  const vh = num(geometry.viewbox_h, 800);
+  const deckDef = (geometry.decks || []).find((d) => num(d.z) === num(activeDeckZ)) || geometry.decks?.[0];
+  const deckZ = deckDef ? num(deckDef.z) : 0;
+  const deckCells = geometry.cells.filter((c) => num(c.z) === deckZ);
+
+  const blockByCell = new Map();
+  for (const blk of layout.blocks || []) {
+    blockByCell.set(num(blk.anchor_cell), blk);
+  }
+  const surfaceMap = indexFaceMap(layout.surface_mounts);
+  const externalMap = indexFaceMap(layout.external_mounts);
+  const faceHpMap = runtime ? indexFaceMap(runtime.face_hp_bp) : new Map();
+  const mountHpMap = runtime ? indexFaceMap(runtime.mount_hp_bp) : new Map();
+  const cellHpArr = Array.isArray(runtime?.cell_hp_bp) ? runtime.cell_hp_bp : null;
+  const breachedSet = new Set(Array.isArray(runtime?.breached_entry_cells) ? runtime.breached_entry_cells : []);
+  const cookedSet = new Set(Array.isArray(runtime?.cooked_off_cells) ? runtime.cooked_off_cells : []);
+
+  const physByCell = new Map();
+  for (const cp of evaluation?.cell_physics || []) {
+    physByCell.set(num(cp.cell_id), cp);
+  }
+  const disconnSet = new Set(
+    (evaluation?.network_eval?.disconnected_weapons || []).map((f) => faceKey(f.cell, f.dir)),
+  );
+  const heatWarnSet = new Set(evaluation?.network_eval?.magazine_heat_warnings || []);
+
+  // Determine active top/belly plane for cell-center surface/external clicks
+  let centerDir = null;
+  if (deckDef?.has_dorsal_exposure && deckDef?.has_ventral_exposure) {
+    centerDir = activeFacePlane === 'ventral' ? 'ventral' : 'dorsal';
+  } else if (deckDef?.has_dorsal_exposure) {
+    centerDir = 'dorsal';
+  } else if (deckDef?.has_ventral_exposure) {
+    centerDir = 'ventral';
+  }
+
+  const deckFrameStroke = deckDef?.is_core_deck
+    ? 'rgba(245,158,11,0.52)'
+    : deckDef?.has_dorsal_exposure
+      ? 'rgba(56,189,248,0.52)'
+      : 'rgba(129,140,248,0.52)';
+
+  const clipDefs = [];
+  const artLayer = [];
+  const overlayLayer = [];
+  const hitLayer = [];
+
+  for (const cdef of deckCells) {
+    const cid = num(cdef.cell_id);
+    const x = num(cdef.svg_x);
+    const y = num(cdef.svg_y);
+    const w = num(cdef.svg_w);
+    const h = num(cdef.svg_h);
+    const blk = blockByCell.get(cid);
+    const comp = blk?.compartment || null;
+    const vis = describeCompartmentVisual(comp);
+    const exposedDirs = Array.isArray(cdef.exposed_dirs) ? cdef.exposed_dirs : [];
+    const isCoreLocked = Boolean(cdef.is_enclosed_core);
+    const isSelCell = selectedCellId !== null && num(selectedCellId) === cid;
+
+    const clipId = `${idPrefix}-clip-${cid}`;
+    clipDefs.push(`<clipPath id="${clipId}"><rect x="${x + 4}" y="${y + 4}" width="${w - 8}" height="${h - 8}" rx="6"/></clipPath>`);
+
+    // Cell base socket + centered high-res module tile artwork
+    const borderStroke = isSelCell
+      ? '#fde047'
+      : activeDomain === 'refit' && vis.isSpaceBay
+        ? '#38bdf8'
+        : vis.fixed
+          ? 'rgba(148,163,184,0.65)'
+          : vis.accent || 'rgba(56,189,248,0.55)';
+    const borderDash = vis.isSpaceBay ? '5,3' : 'none';
+    const tileOpacity = activeDomain === 'refit' && !vis.isSpaceBay ? '0.36' : '0.94';
+
+    artLayer.push(`
+      <g opacity="${tileOpacity}">
+        <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8"
+          fill="rgba(10,17,30,0.86)" stroke="${borderStroke}" stroke-width="${isSelCell ? 2.6 : 1.5}"
+          stroke-dasharray="${borderDash}"/>
+        <text x="${x + w / 2}" y="${y + h / 2 + 6}" text-anchor="middle" font-size="24" fill="rgba(148,163,184,0.45)">${vis.glyph}</text>
+        ${vis.img ? `
+          <image href="${vis.img}" x="${x + 4}" y="${y + 4}" width="${w - 8}" height="${h - 8}"
+            preserveAspectRatio="xMidYMid slice" clip-path="url(#${clipId})"/>
+        ` : ''}
+        <rect x="${x + 4}" y="${y + h - 22}" width="${w - 8}" height="18" rx="4" fill="rgba(2,6,23,0.78)"/>
+        <text x="${x + w / 2}" y="${y + h - 9}" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">${esc(vis.short)}</text>
+        <text x="${x + 9}" y="${y + 15}" fill="${vis.fixed ? '#cbd5e1' : '#7dd3fc'}" font-size="9.5" font-weight="700">${vis.fixed ? '🔩' : vis.spinGravRing ? '🌀' : '🛋'}</text>
+        <text x="${x + w - 8}" y="${y + 15}" text-anchor="end" fill="rgba(203,213,225,0.62)" font-size="8.5">#${cid}</text>
+      </g>
+    `);
+
+    // Visual Filter Overlays (Gravity / Power / Battle Damage)
+    const cp = physByCell.get(cid);
+    const cellHp = cellHpArr ? num(cellHpArr[cid], 10000) : 10000;
+
+    if (activeFilter === 'gravity' && cp) {
+      const gColor = cp.zone_tag === 'micro_gravity_gold'
+        ? 'rgba(56,189,248,0.34)'
+        : cp.zone_tag === 'comfort_gold'
+          ? 'rgba(52,211,153,0.34)'
+          : cp.zone_tag === 'high_stress_warn'
+            ? 'rgba(249,115,22,0.40)'
+            : 'rgba(148,163,184,0.16)';
+      const gTxt = `${(num(cp.cruise_app_milli_g) / 1000).toFixed(2)}g`;
+      const gSub = cp.zone_tag === 'micro_gravity_gold'
+        ? '微重+15%'
+        : cp.zone_tag === 'comfort_gold'
+          ? '舒适+12%'
+          : cp.zone_tag === 'high_stress_warn'
+            ? '噪振/过载'
+            : '常规带';
+      overlayLayer.push(`
+        <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7" fill="${gColor}" stroke="rgba(255,255,255,0.35)" stroke-width="1"/>
+        <rect x="${x + 12}" y="${y + 24}" width="${w - 24}" height="32" rx="6" fill="rgba(2,6,23,0.84)"/>
+        <text x="${x + w / 2}" y="${y + 39}" text-anchor="middle" fill="#fef08a" font-size="11.5" font-weight="700">${gTxt}</text>
+        <text x="${x + w / 2}" y="${y + 52}" text-anchor="middle" fill="#e2e8f0" font-size="9">${gSub}</text>
+      `);
+    } else if (activeFilter === 'power') {
+      const isSrc = comp?.kind === 'energy_pool';
+      const isCool = comp?.kind === 'thermal_chamber';
+      const isTrunk = comp?.kind === 'service_trunk';
+      const isWarn = heatWarnSet.has(cid);
+      if (isSrc || isCool || isTrunk || isWarn) {
+        const pCol = isWarn ? 'rgba(239,68,68,0.42)' : isSrc ? 'rgba(245,158,11,0.35)' : isCool ? 'rgba(56,189,248,0.32)' : 'rgba(34,211,238,0.30)';
+        const pLbl = isWarn ? '⚠ 殉爆热险' : isSrc ? '⚡ 能源核' : isCool ? '❄ 散热核' : '↕ 无损竖井';
+        overlayLayer.push(`
+          <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7" fill="${pCol}"/>
+          <rect x="${x + 10}" y="${y + 28}" width="${w - 20}" height="20" rx="5" fill="rgba(2,6,23,0.84)"/>
+          <text x="${x + w / 2}" y="${y + 42}" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">${pLbl}</text>
+        `);
+      }
+    } else if (activeFilter === 'damage' || (runtime && cellHp < 10000)) {
+      const pct = Math.round(cellHp / 100);
+      if (pct < 100 || breachedSet.has(cid) || cookedSet.has(cid)) {
+        const dmgFill = cookedSet.has(cid) || pct === 0
+          ? 'rgba(127,29,29,0.68)'
+          : pct < 45
+            ? 'rgba(220,38,38,0.46)'
+            : 'rgba(245,158,11,0.30)';
+        const barCol = pct >= 70 ? '#34d399' : pct >= 35 ? '#f59e0b' : '#ef4444';
+        overlayLayer.push(`
+          <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7" fill="${dmgFill}"/>
+          <rect x="${x + 8}" y="${y + 24}" width="${w - 16}" height="6" rx="3" fill="rgba(0,0,0,0.75)"/>
+          <rect x="${x + 8}" y="${y + 24}" width="${Math.round(((w - 16) * pct) / 100)}" height="6" rx="3" fill="${barCol}"/>
+          <text x="${x + w / 2}" y="${y + 44}" text-anchor="middle" fill="#fef2f2" font-size="11" font-weight="700">
+            ${cookedSet.has(cid) ? '💥 殉爆毁损' : breachedSet.has(cid) ? `⚠ 破口 ${pct}%` : `完好 ${pct}%`}
+          </text>
+        `);
+      }
+    }
+
+    // Enclosed Core Lock Overlay when player selects Surface or External brush!
+    if ((activeDomain === 'surface' || activeDomain === 'external') && (isCoreLocked || !centerDir)) {
+      if (isCoreLocked) {
+        overlayLayer.push(`
+          <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7" fill="rgba(2,6,23,0.74)" stroke="rgba(248,113,113,0.45)" stroke-dasharray="4,3"/>
+          <text x="${x + w / 2}" y="${y + h / 2 - 2}" text-anchor="middle" fill="#fca5a5" font-size="18">🔒</text>
+          <text x="${x + w / 2}" y="${y + h / 2 + 14}" text-anchor="middle" fill="#fecaca" font-size="9.5" font-weight="600">封闭核心</text>
+        `);
+      } else if (!centerDir) {
+        overlayLayer.push(`
+          <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7" fill="rgba(2,6,23,0.46)"/>
+        `);
+      }
+    }
+
+    // Top/Bottom (Dorsal/Ventral) Surface & External Mount visual badges on center face
+    if (centerDir && exposedDirs.includes(centerDir)) {
+      const fKey = faceKey(cid, centerDir);
+      const skin = surfaceMap.get(fKey);
+      const ext = externalMap.get(fKey);
+      if (skin && skin !== 'bare_reinforced_hull') {
+        const sv = SURFACE_VISUAL[skin] || SURFACE_VISUAL.composite_kinetic_armor;
+        const shp = faceHpMap.has(fKey) ? num(faceHpMap.get(fKey), 10000) : 10000;
+        overlayLayer.push(`
+          <rect x="${x + 3}" y="${y + 3}" width="${w - 6}" height="${h - 6}" rx="7"
+            fill="none" stroke="${sv.color}" stroke-width="${skin === 'deflector_shield_emitter' ? 3 : 2.2}"
+            stroke-dasharray="${skin === 'deflector_shield_emitter' ? '8,4' : 'none'}"
+            opacity="${shp < 3000 ? 0.35 : 0.88}"/>
+        `);
+      }
+      if (ext && EXT_ASSET[ext]) {
+        const ev = EXT_ASSET[ext];
+        const mhp = mountHpMap.has(fKey) ? num(mountHpMap.get(fKey), 10000) : 10000;
+        const broken = mhp < 2500;
+        const bx = x + w - 34;
+        const by = y + 20;
+        const mClip = `${idPrefix}-mc-${cid}-${centerDir}`;
+        clipDefs.push(`<clipPath id="${mClip}"><circle cx="${bx + 15}" cy="${by + 15}" r="14"/></clipPath>`);
+        overlayLayer.push(`
+          <g opacity="${broken ? 0.42 : 1}">
+            <circle cx="${bx + 15}" cy="${by + 15}" r="16" fill="#020617" stroke="${broken ? '#ef4444' : '#38bdf8'}" stroke-width="1.8"/>
+            <image href="${ev.img}" x="${bx + 1}" y="${by + 1}" width="28" height="28" clip-path="url(#${mClip})"/>
+            ${broken ? `<text x="${bx + 15}" y="${by + 19}" text-anchor="middle" fill="#ef4444" font-size="12" font-weight="800">✕</text>` : ''}
+          </g>
+        `);
+      }
+    }
+
+    // Perimeter Exposed Side Faces (Port / Starboard / Fore / Aft): 14px Armor Bands + Protruding External Hardpoints!
+    const sideDirs = ['port', 'starboard', 'fore', 'aft'];
+    for (const dir of sideDirs) {
+      if (!exposedDirs.includes(dir)) continue;
+      const fKey = faceKey(cid, dir);
+      const skin = surfaceMap.get(fKey) || 'bare_reinforced_hull';
+      const sv = SURFACE_VISUAL[skin] || SURFACE_VISUAL.bare_reinforced_hull;
+      const ext = externalMap.get(fKey);
+      const shp = faceHpMap.has(fKey) ? num(faceHpMap.get(fKey), 10000) : 10000;
+      const isSelFace = selectedFaceKey === fKey;
+      const eligibleGlow = activeDomain === 'surface' || activeDomain === 'external';
+
+      // Strip rect + external mount protruding badge position
+      let sx = x;
+      let sy = y;
+      let sw = 12;
+      let sh = h;
+      let mx = x;
+      let my = y;
+      if (dir === 'port') {
+        sx = x - 16; sy = y + 6; sw = 12; sh = h - 12;
+        mx = x - 62; my = y + h / 2 - 20;
+      } else if (dir === 'starboard') {
+        sx = x + w + 4; sy = y + 6; sw = 12; sh = h - 12;
+        mx = x + w + 22; my = y + h / 2 - 20;
+      } else if (dir === 'fore') {
+        sx = x + 6; sy = y - 16; sw = w - 12; sh = 12;
+        mx = x + w / 2 - 20; my = y - 62;
+      } else {
+        sx = x + 6; sy = y + h + 4; sw = w - 12; sh = 12;
+        mx = x + w / 2 - 20; my = y + h + 22;
+      }
+
+      // Layer 2: Armor Band Visual
+      overlayLayer.push(`
+        <rect x="${sx}" y="${sy}" width="${sw}" height="${sh}" rx="4"
+          fill="${skin === 'bare_reinforced_hull' ? 'rgba(71,85,105,0.42)' : sv.color}"
+          stroke="${isSelFace ? '#fde047' : eligibleGlow ? '#7dd3fc' : 'rgba(15,23,42,0.85)'}"
+          stroke-width="${isSelFace ? 2.2 : eligibleGlow ? 1.4 : 1}"
+          opacity="${shp < 3000 ? 0.35 : 0.92}"/>
+      `);
+
+      // Layer 2: Protruding External Hardpoint Illustration Badge!
+      if (ext && EXT_ASSET[ext]) {
+        const ev = EXT_ASSET[ext];
+        const mhp = mountHpMap.has(fKey) ? num(mountHpMap.get(fKey), 10000) : 10000;
+        const broken = mhp < 2500;
+        const disconn = disconnSet.has(fKey);
+        const mClip = `${idPrefix}-ext-${cid}-${dir}`;
+        clipDefs.push(`<clipPath id="${mClip}"><rect x="${mx + 2}" y="${my + 2}" width="36" height="36" rx="8"/></clipPath>`);
+        // Structural mount strut connecting hull strip to protruding hardpoint
+        const lineX1 = dir === 'port' ? x - 14 : dir === 'starboard' ? x + w + 14 : x + w / 2;
+        const lineY1 = dir === 'fore' ? y - 14 : dir === 'aft' ? y + h + 14 : y + h / 2;
+        const lineX2 = mx + 20;
+        const lineY2 = my + 20;
+        overlayLayer.push(`
+          <g opacity="${broken ? 0.42 : 1}">
+            <line x1="${lineX1}" y1="${lineY1}" x2="${lineX2}" y2="${lineY2}" stroke="${broken ? '#ef4444' : '#38bdf8'}" stroke-width="3"/>
+            <rect x="${mx}" y="${my}" width="40" height="40" rx="9" fill="#020617"
+              stroke="${broken || disconn ? '#ef4444' : isSelFace ? '#fde047' : '#38bdf8'}" stroke-width="2"/>
+            <image href="${ev.img}" x="${mx + 2}" y="${my + 2}" width="36" height="36" clip-path="url(#${mClip})"/>
+            <rect x="${mx + 1}" y="${my + 29}" width="38" height="11" rx="3" fill="rgba(2,6,23,0.84)"/>
+            <text x="${mx + 20}" y="${my + 37.5}" text-anchor="middle" fill="#e0f2fe" font-size="8" font-weight="700">${esc(ev.short)}</text>
+            ${broken ? `<text x="${mx + 20}" y="${my + 22}" text-anchor="middle" fill="#ef4444" font-size="14" font-weight="900">✕</text>` : ''}
+            ${disconn && !broken ? `<text x="${mx + 34}" y="${my + 11}" text-anchor="middle" fill="#fde047" font-size="10">⚠</text>` : ''}
+          </g>
+        `);
+      }
+
+      // Layer 3: Interactive 18px Side Strip + Protruding Mount Hit Target (zero ambiguity!)
+      if (interactive) {
+        const hitTitle = `${cdef.label_zh} · ${dir.toUpperCase()} 外露面 (${sv.label}${ext ? ` + ${EXT_ASSET[ext]?.short || ext}` : ''})`;
+        hitLayer.push(`
+          <rect x="${sx - 3}" y="${sy - 2}" width="${sw + 6}" height="${sh + 4}" rx="5"
+            fill="transparent" style="cursor:pointer"
+            data-deck-face-cell="${cid}" data-deck-face-dir="${dir}">
+            <title>${esc(hitTitle)}</title>
+          </rect>
+        `);
+        if (ext) {
+          hitLayer.push(`
+            <rect x="${mx}" y="${my}" width="40" height="40" rx="9"
+              fill="transparent" style="cursor:pointer"
+              data-deck-face-cell="${cid}" data-deck-face-dir="${dir}">
+              <title>${esc(hitTitle)}</title>
+            </rect>
+          `);
+        }
+      }
+    }
+
+    // Layer 3: Cell Center Hit Target
+    if (interactive) {
+      const hoverHint = activeDomain === 'surface' || activeDomain === 'external'
+        ? (isCoreLocked
+            ? `${cdef.label_zh}：中夹全封闭核心格（严禁贴装表面/外挂）`
+            : centerDir
+              ? `${cdef.label_zh}：点击贴装 ${centerDir === 'dorsal' ? '背甲顶盖' : '腹甲底板'}`
+              : `${cdef.label_zh}：中层仅外圈 18px 侧舷边带面向太空`)
+        : `${cdef.label_zh}：${vis.short}${cp ? ` · ${cp.zone_note_zh}` : ''}`;
+
+      hitLayer.push(`
+        <rect x="${x + 2}" y="${y + 2}" width="${w - 4}" height="${h - 4}" rx="7"
+          fill="transparent" style="cursor:${(activeDomain === 'surface' || activeDomain === 'external') && isCoreLocked ? 'not-allowed' : 'pointer'}"
+          data-deck-cell="${cid}"
+          ${centerDir ? `data-deck-center-dir="${centerDir}"` : ''}>
+          <title>${esc(hoverHint)}</title>
+        </rect>
+      `);
+    }
+  }
+
+  // Center-of-Mass Crosshair in Gravity filter
+  if (activeFilter === 'gravity' && evaluation && deckCells.length > 0) {
+    const first = deckCells[0];
+    const last = deckCells[deckCells.length - 1];
+    const minX = Math.min(...deckCells.map((c) => num(c.svg_x)));
+    const maxX = Math.max(...deckCells.map((c) => num(c.svg_x) + num(c.svg_w)));
+    const minY = num(first.svg_y);
+    const maxY = num(last.svg_y) + num(last.svg_h);
+    const comPxX = Math.round(minX + ((maxX - minX) * num(evaluation.com_y_milli, 1000)) / 2000);
+    const rowsDen = Math.max(1, (num(geometry.rows, 3) - 1) * 1000);
+    const comPxY = Math.round(minY + ((maxY - minY) * num(evaluation.com_x_milli, 1000)) / rowsDen);
+    const yawWarn = num(evaluation.thrust_yaw_offset_bp) > 1500;
+    overlayLayer.push(`
+      <g>
+        <circle cx="${comPxX}" cy="${comPxY}" r="14" fill="rgba(2,6,23,0.72)" stroke="${yawWarn ? '#f97316' : '#34d399'}" stroke-width="2.2"/>
+        <line x1="${comPxX - 18}" y1="${comPxY}" x2="${comPxX + 18}" y2="${comPxY}" stroke="${yawWarn ? '#f97316' : '#34d399'}" stroke-width="1.6"/>
+        <line x1="${comPxX}" y1="${comPxY - 18}" x2="${comPxX}" y2="${comPxY + 18}" stroke="${yawWarn ? '#f97316' : '#34d399'}" stroke-width="1.6"/>
+        <text x="${comPxX + 20}" y="${comPxY + 4}" fill="${yawWarn ? '#fdba74' : '#6ee7b7'}" font-size="10" font-weight="700">⊕ 质心</text>
+      </g>
+    `);
+  }
+
+  return `
+    <svg data-multideck-svg viewBox="0 0 ${vw} ${vh}" width="100%"
+      style="max-height:560px;display:block;user-select:none;-webkit-user-select:none;border-radius:12px;border:1.5px solid ${deckFrameStroke};background:#060c18;box-shadow:0 10px 30px rgba(0,0,0,0.5)">
+      <defs>${clipDefs.join('')}</defs>
+      <g pointer-events="none">
+        <image href="${esc(deckDef?.backdrop_asset || geometry.backdrop_asset)}" x="0" y="0" width="${vw}" height="${vh}" preserveAspectRatio="xMidYMid slice" opacity="0.88"/>
+        <rect x="0" y="0" width="${vw}" height="${vh}" fill="${deckDef?.is_core_deck ? 'rgba(15,23,42,0.44)' : 'rgba(6,12,24,0.28)'}"/>
+        <rect x="16" y="14" width="210" height="26" rx="7" fill="rgba(2,6,23,0.82)" stroke="${deckFrameStroke}" stroke-width="1"/>
+        <text x="28" y="31" fill="#e2e8f0" font-size="11.5" font-weight="700">▲ 舰首 · ${esc(deckDef?.code || 'D0')} ${esc(deckDef?.label_zh || '')}</text>
+        ${artLayer.join('')}
+      </g>
+      <g pointer-events="none">
+        ${overlayLayer.join('')}
+      </g>
+      <g>
+        ${hitLayer.join('')}
+      </g>
+    </svg>
+  `;
+}
+
+/**
+ * Render the compact vertical elevator-style Deck Switcher + Mini Side-Profile Indicator.
+ */
+export function renderDeckElevatorHtml({
+  geometry,
+  activeDeckZ,
+  runtime = null,
+  roleTag = 'designer',
+}) {
+  if (!geometry || !Array.isArray(geometry.decks)) return '';
+  const hitDecks = new Set((runtime?.recent_hit_events || []).map((e) => num(e.deck_z)));
+  return `
+    <div class="v2-col" style="gap:5px" data-morph-key="deck-elev-${roleTag}-${geometry.chassis}">
+      <div class="v2-between" style="font-size:11px;color:#94a3b8">
+        <span>🛗 分层甲板</span>
+        <span class="v2-mono">${geometry.deck_count}层 · ${geometry.cell_count}格</span>
+      </div>
+      ${geometry.decks.map((d) => {
+        const isAct = num(d.z) === num(activeDeckZ);
+        const hasHit = hitDecks.has(num(d.z));
+        const tag = d.is_core_deck ? '🔒夹心' : d.has_dorsal_exposure && d.has_ventral_exposure ? '全露' : d.has_dorsal_exposure ? '背甲' : '腹甲';
+        return `
+          <button type="button"
+            class="v2-btn v2-btn-sm ${isAct ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+            style="justify-content:space-between;padding:6px 8px;width:100%"
+            data-deck-select-z="${d.z}"
+            data-deck-role="${roleTag}">
+            <span class="v2-mono" style="font-weight:700">${esc(d.code)}</span>
+            <span style="font-size:10.5px;opacity:0.9">${tag}${hasHit ? ' 🔥' : ''}</span>
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `;
+}

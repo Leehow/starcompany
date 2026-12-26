@@ -27,9 +27,9 @@ pub(super) fn physical(w: &WorldV2, p: &ProcurementContract) -> bool {
             .tenders
             .get(&p.id)
             .is_some_and(|t| t.npc_anchor.delivery_days_per_ship as u64 > DAYS_PER_MONTH_V2)
-        && w.galaxy
-            .planets
-            .get(&w.polities[super::contracts::producer(p)].capital_planet_id)
+        && w.polities
+            .get(super::contracts::producer(p))
+            .and_then(|pol| w.galaxy.planets.get(&pol.capital_planet_id))
             .is_some_and(|pl| !pl.dev.firms.is_empty())
 }
 
@@ -133,11 +133,14 @@ pub(super) fn stage(
     id: &str,
     mut record: impl FnMut(&str, Milli, &FillSummary),
 ) -> Result<(), CoreError> {
-    let dest = w.polities[id].capital_planet_id.clone();
+    let Some(dest) = w.polities.get(id).map(|pol| pol.capital_planet_id.clone()) else {
+        return Ok(());
+    };
     for p in plans(w, id) {
-        let mut cash = p.cash;
+        let mut cash = p.cash.min(w.ledger.balance(&p.account));
         let mut batch = Milli::ZERO;
         for (r, q) in p.missing {
+            cash = cash.min(w.ledger.balance(&p.account));
             if cash <= Milli::ZERO {
                 break;
             }

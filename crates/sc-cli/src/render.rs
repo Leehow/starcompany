@@ -1587,6 +1587,35 @@ fn render_fleets(out: &mut String, view: &Value) {
                         s(sc, "/onboard_factory_mode"),
                         pc_tag,
                     ));
+                    if let Some(drt) = sh.get("deck_runtime").filter(|v| v.is_object()) {
+                        let ch = s(drt, "/layout/chassis");
+                        let n_blocks = drt
+                            .get("layout")
+                            .and_then(|l| l.get("blocks"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let n_surf = drt
+                            .get("layout")
+                            .and_then(|l| l.get("surface_mounts"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let n_ext = drt
+                            .get("layout")
+                            .and_then(|l| l.get("external_mounts"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let shield_cur = f(drt, "/shield_pool_milli");
+                        let shield_max = f(drt, "/max_shield_pool_milli");
+                        let thrust_bp = i(drt, "/mobility/effective_thrust_bp");
+                        let gear = s(drt, "/weapon_gear");
+                        out.push_str(&format!(
+                            "      [MULTI-DECK] chassis={ch} cells={n_blocks} armor_faces={n_surf} ext_mounts={n_ext} shield={shield_cur:.0}/{shield_max:.0} thrust={} gear={gear}\n",
+                            fmt_bp(thrust_bp),
+                        ));
+                    }
                     // --- [p4a-workshop-voyager] ---
                     let ws_cells = i(sc, "/component_workshop_cells");
                     let has_comp_stock = sc

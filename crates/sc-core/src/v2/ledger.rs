@@ -401,6 +401,11 @@ pub struct AssetRegistry {
     #[serde(default)]
     pub peacetime_ship_ops:
         BTreeMap<ShipId, crate::v2::peacetime_ops::PeacetimeShipOpRecord>,
+    // --- [multideck-ship-v2] ---
+    #[serde(default)]
+    pub blueprint_deck_layouts: BTreeMap<crate::v2::types::BlueprintId, crate::v2::ship::DeckLayout>,
+    #[serde(default)]
+    pub ship_deck_states: BTreeMap<ShipId, crate::v2::ship::ShipDeckRuntimeState>,
 }
 
 impl AssetRegistry {

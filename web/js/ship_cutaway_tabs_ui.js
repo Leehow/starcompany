@@ -9,9 +9,14 @@
  *   - Strictly in-universe StarCompany setting copy only; zero HTML comments inside templates.
  */
 
+import {
+  renderDeckElevatorHtml,
+  renderMultiDeckBlueprintSvg,
+} from './ship_deck_svg.js';
+
 const uiState = {
-  lord: { shipId: '', tab: 'boarding', cellId: -1, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
-  corp: { shipId: '', tab: 'city', cellId: -1, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
+  lord: { shipId: '', tab: 'damage', cellId: -1, deckZ: 0, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
+  corp: { shipId: '', tab: 'city', cellId: -1, deckZ: 0, refitDraft: new Map(), refitPreview: null, refitPreviewLoading: false },
 };
 
 async function fetchCutawayRefitPreview(role, shipId, draftMap, getRoomAuth, onLocalRerender) {
@@ -172,6 +177,7 @@ function collectCutawayEntries(view, role) {
       regionalDamage: sh.regional_damage || null,
       maintenance: sh.maintenance || null,
       interiorRefit: sh.interior_refit || null,
+      deckRuntime: sh.deck_runtime || null,
       chronicles: Array.isArray(sh.ship_chronicle) ? sh.ship_chronicle : [],
     });
   }
@@ -405,8 +411,64 @@ function renderTab2RegionalDamageAndKeel(view, entry, role) {
     role === 'lord' && shipFleet && !shipFleet.owner_house && shipFleet.target_region_doctrine != null,
   );
 
+  const st = uiState[role] || uiState.lord;
+  const deckRt = entry.deckRuntime;
+  const deckGeo = deckRt?.layout?.chassis ? view?.deck_geometries?.[deckRt.layout.chassis] : null;
+  const deckEvents = Array.isArray(deckRt?.recent_hit_events) ? deckRt.recent_hit_events : [];
+  if (deckGeo && !deckGeo.decks?.some((d) => num(d.z) === num(st.deckZ))) {
+    st.deckZ = deckGeo.decks?.[0]?.z ?? 0;
+  }
+
   return `
     <div data-morph-key="cut-t2-${role}-${escapeHtml(entry.id)}">
+      ${deckRt && deckGeo ? `
+        <div style="display:grid;grid-template-columns:minmax(260px,1fr) 235px;gap:10px;margin-bottom:10px;padding:10px;border-radius:10px;background:rgba(9,14,26,0.72);border:1px solid rgba(56,189,248,0.34)">
+          <div>
+            ${renderMultiDeckBlueprintSvg({
+              geometry: deckGeo,
+              layout: deckRt.layout,
+              evaluation: null,
+              runtime: deckRt,
+              activeDeckZ: st.deckZ,
+              activeDomain: 'inspect',
+              activeFilter: 'damage',
+              selectedCellId: st.cellId >= 0 ? st.cellId : null,
+              interactive: false,
+              idPrefix: `cut-${role}`,
+            })}
+          </div>
+          <div class="v2-col" style="gap:8px">
+            ${renderDeckElevatorHtml({
+              geometry: deckGeo,
+              activeDeckZ: st.deckZ,
+              runtime: deckRt,
+              roleTag: `cutaway-${role}`,
+            })}
+            <div class="v2-card" style="padding:8px;background:rgba(15,23,42,0.7)">
+              <div class="v2-mono" style="font-size:11px;display:grid;gap:4px">
+                <div>💠 表层护盾：<b>${Math.round(num(deckRt.shield_pool_milli) / 1000)} / ${Math.round(num(deckRt.max_shield_pool_milli) / 1000)}</b></div>
+                <div>🚀 有效推力：<b>${Math.round(num(deckRt.mobility?.effective_thrust_bp, 10000) / 100)}%</b>${num(deckRt.mobility?.yaw_penalty_bp) > 0 ? ` <span class="v2-warn">(偏航-${Math.round(num(deckRt.mobility.yaw_penalty_bp) / 100)}%)</span>` : ''}</div>
+                <div>⚡ 供能 / 排热：<b>${Math.round(num(deckRt.power_available_bp, 10000) / 100)}% / ${Math.round(num(deckRt.cooling_available_bp, 10000) / 100)}%</b></div>
+                <div>🎯 武器档位：<b>${escapeHtml(deckRt.weapon_gear || 'full100')}</b></div>
+              </div>
+            </div>
+            <div class="v2-card" style="padding:8px;background:rgba(15,23,42,0.7);max-height:220px;overflow-y:auto">
+              <strong style="font-size:11.5px;color:#fca5a5">💥 逐舱战损定位记录 (${deckEvents.length})</strong>
+              ${deckEvents.length === 0 ? '<div class="v2-muted" style="font-size:11px;margin-top:4px">舰体各层甲板与外挂完好，暂无战损命中记录。</div>' : `
+                <div class="v2-col" style="gap:4px;margin-top:5px">
+                  ${deckEvents.slice(-8).reverse().map((ev) => `
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost"
+                      style="text-align:left;justify-content:flex-start;padding:4px 6px;font-size:10.5px;white-space:normal"
+                      data-deck-select-z="${ev.deck_z}" data-deck-role="cutaway-${role}" data-cutaway-focus-cell="${ev.cell_id}">
+                      <span>D${ev.deck_z >= 0 ? `+${ev.deck_z}` : ev.deck_z} · ${escapeHtml(ev.summary_zh)}</span>
+                    </button>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+        </div>
+      ` : ''}
       <div style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.62);border:1px solid rgba(56,189,248,0.28);margin-bottom:10px">
         <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:6px">
           <div>
@@ -1050,6 +1112,17 @@ export function renderCorpShipCutawayTabsHtml(view) {
 
 export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender) {
   if (!btn) return false;
+
+  if (btn.dataset.deckSelectZ !== undefined && btn.dataset.deckRole?.startsWith('cutaway-')) {
+    const role = btn.dataset.deckRole.replace('cutaway-', '') || 'lord';
+    const st = uiState[role] || uiState.lord;
+    st.deckZ = Number(btn.dataset.deckSelectZ);
+    if (btn.dataset.cutawayFocusCell !== undefined) {
+      st.cellId = Number(btn.dataset.cutawayFocusCell);
+    }
+    onLocalRerender?.();
+    return true;
+  }
 
   if (btn.dataset.cutawayShip) {
     const role = btn.dataset.cutawayRole || 'lord';

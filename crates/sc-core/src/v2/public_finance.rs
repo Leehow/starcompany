@@ -17,64 +17,84 @@ pub(super) fn settle_yard(
     let id = &super::contracts::producer(contract).to_owned();
     let yard = AccountId::NpcEco(contract.seller_id.clone());
     let households = AccountId::Households(id.clone());
-    let cost = if let Some((OwnerId::Corp(cid), price)) = supplier {
-        w.ledger.transfer(
-            yard.clone(),
-            AccountId::Corp(cid.clone()),
-            price,
-            "总包船厂采购现舰",
-            None,
-        )?;
-        let c = w.corps.get_mut(&cid).unwrap();
-        c.monthly_revenue_acc += price;
-        c.total_deliveries += 1;
-        price
+    let avail_yard = w.ledger.balance(&yard);
+    let (rem_proceeds, cost) = if let Some((OwnerId::Corp(cid), price)) = supplier {
+        let pay_price = price.min(avail_yard);
+        let rem = proceeds.min(avail_yard).max(pay_price);
+        if pay_price > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                AccountId::Corp(cid.clone()),
+                pay_price,
+                "总包船厂采购现舰",
+                None,
+            )?;
+        }
+        if let Some(c) = w.corps.get_mut(&cid) {
+            c.monthly_revenue_acc += pay_price;
+            c.total_deliveries += 1;
+        }
+        (rem, pay_price)
     } else if let Some(materials) = prepaid {
         // The lot consumed paid stock. Its vendors were already credited.
-        let labor = Milli(specs.labor_hours as i64 * 60).min(proceeds - materials);
-        w.ledger.transfer(yard.clone(), households.clone(), labor, "长单总装与检验", None)?;
-        mobilization::withhold(w, id, labor)?;
-        labor + materials
+        let mat_paid = materials.min(proceeds);
+        let rem = (proceeds - mat_paid).max(Milli::ZERO).min(avail_yard);
+        let labor = Milli(specs.labor_hours as i64 * 60).min(rem);
+        if labor > Milli::ZERO {
+            w.ledger.transfer(yard.clone(), households.clone(), labor, "长单总装与检验", None)?;
+            mobilization::withhold(w, id, labor)?;
+        }
+        (rem, labor)
     } else {
         // The generic yard represents an integrated local industry. Its frozen
         // tender cost includes slow-tempo labour at 0.06 credits per hour and local inputs.
-        let cost = specs.estimated_cost.min(proceeds);
+        let rem = proceeds.min(avail_yard);
+        let cost = specs.estimated_cost.min(rem);
         let wages = Milli(specs.labor_hours as i64 * 60).min(cost);
-        w.ledger.transfer(
-            yard.clone(),
-            AccountId::DomesticCorpPool(id.clone()),
-            cost - wages,
-            "总包船厂本地配套采购",
-            None,
-        )?;
-        w.ledger.transfer(
-            yard.clone(),
-            households.clone(),
-            wages,
-            "总包船厂装配人工",
-            None,
-        )?;
-        mobilization::withhold(w, id, wages)?;
-        cost
+        let local_parts = (cost - wages).max(Milli::ZERO);
+        if local_parts > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                AccountId::DomesticCorpPool(id.clone()),
+                local_parts,
+                "总包船厂本地配套采购",
+                None,
+            )?;
+        }
+        if wages > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                households.clone(),
+                wages,
+                "总包船厂装配人工",
+                None,
+            )?;
+            mobilization::withhold(w, id, wages)?;
+        }
+        (rem, cost)
     };
-    let profit = proceeds - cost;
+    let profit = (rem_proceeds - cost).max(Milli::ZERO);
     let sector = FirmSector::HeavyAlloy;
-    let rate = w.polities[id]
-        .fiscal
-        .sector_tax_bp
-        .get(&sector)
-        .copied()
+    let rate = w
+        .polities
+        .get(id)
+        .and_then(|p| p.fiscal.sector_tax_bp.get(&sector).copied())
         .unwrap_or_else(|| sector.default_tax_bp());
     let tax = profit.mul_bp_floor(rate as i64);
-    w.ledger.transfer(
-        yard.clone(),
-        AccountId::NpcEco(format!("yard_profit_tax:{id}")),
-        tax,
-        "总包船厂已交付批次利润税",
-        None,
-    )?;
-    w.ledger
-        .transfer(yard, households, profit - tax, "总包船厂税后分红", None)?;
+    if tax > Milli::ZERO {
+        w.ledger.transfer(
+            yard.clone(),
+            AccountId::NpcEco(format!("yard_profit_tax:{id}")),
+            tax,
+            "总包船厂已交付批次利润税",
+            None,
+        )?;
+    }
+    let dividend = (profit - tax).max(Milli::ZERO);
+    if dividend > Milli::ZERO {
+        w.ledger
+            .transfer(yard, households, dividend, "总包船厂税后分红", None)?;
+    }
     Ok(())
 }
 

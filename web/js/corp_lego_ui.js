@@ -9,6 +9,7 @@
  */
 
 import { MATERIAL_META, PROCESS_META, resLabel } from './corp_art.js';
+import { createMultiDeckDesigner } from './ship_multideck_designer_ui.js';
 
 const CHASSIS_TABS = [
   { id: 'small', short: '小型船壳 (6格)', sub: '2×3 · 1k居/1k兵 · 数月', sections: '1 整段' },
@@ -330,8 +331,10 @@ function renderMacroCrossSectionSvg({
 }
 
 export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, onSaveAndPitch }) {
+  const multiDeck = createMultiDeckDesigner({ sendCmd, requestRender, onSaveAndPitch });
   const state = {
     mode: 'lego',
+    viewKind: 'multideck', // 'multideck' | 'lego2d'
     name: '天商级远洋武装巨轮 Mk-I',
     chassis: 'capital',
     activeLayer: 'shell',
@@ -593,16 +596,19 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
   }
 
   function renderModeToggleBar() {
+    const isMd = state.mode === 'lego' && state.viewKind === 'multideck';
+    const is2d = state.mode === 'lego' && state.viewKind === 'lego2d';
     return `
-      <div class="v2-card" style="padding:5px 10px;margin-bottom:2px;border-color:rgba(56,189,248,0.42)" data-morph-key="lego-mode-bar">
+      <div class="v2-card" style="padding:5px 10px;margin-bottom:4px;border-color:rgba(56,189,248,0.42)" data-morph-key="lego-mode-bar">
         <div class="v2-between" style="flex-wrap:wrap;gap:6px">
           <div>
-            <strong style="color:#7dd3fc;font-size:12.5px">🧱 造船总师设计架构切换</strong>
-            <span class="v2-muted" style="font-size:11px;margin-left:6px">通用双层积木剖面 vs 传统七角色槽位 CAD 同源定型</span>
+            <strong style="color:#7dd3fc;font-size:12.5px">🏛 舰船总师蓝图设计院</strong>
+            <span class="v2-muted" style="font-size:11px;margin-left:6px">表面装甲护盾 × 外挂武备小艇 × 内部固定舱与可换内饰</span>
           </div>
           <div class="v2-seg">
-            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'lego' ? 'is-active' : ''}" data-lego-set-mode="lego">🧱 积木毛坯×装修设计台 (6/9/12/16格)</button>
-            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'classic_slots' ? 'is-active' : ''}" data-lego-set-mode="classic_slots">🔩 传统七角色槽位级 CAD</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${isMd ? 'is-active' : ''}" data-lego-set-mode="multideck">🏛 三维多甲板蓝图 (1–4层)</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${is2d ? 'is-active' : ''}" data-lego-set-mode="lego">🧱 2D 积木快拼</button>
+            <button type="button" style="padding:3px 9px;font-size:11.5px" class="${state.mode === 'classic_slots' ? 'is-active' : ''}" data-lego-set-mode="classic_slots">🔩 传统七角色 CAD</button>
           </div>
         </div>
       </div>
@@ -635,6 +641,13 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
       state.refitShipId = legoShips[0].id;
     }
     const activeRefitShip = legoShips.find((s) => s.id === state.refitShipId) || null;
+
+    if (state.viewKind === 'multideck') {
+      return `
+        ${renderModeToggleBar()}
+        ${multiDeck.renderHtml()}
+      `;
+    }
 
     const maxUtil = num(ev?.structural?.max_edge_util_bp, 0);
     const launchSafe = ev ? Boolean(ev.structural?.launch_safe) : true;
@@ -1107,6 +1120,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
   }
 
   function handleInput(ev) {
+    if (state.viewKind === 'multideck' && multiDeck.handleInput(ev)) return true;
     const t = ev.target;
     if (t.dataset.legoName !== undefined) {
       state.name = t.value;
@@ -1116,6 +1130,7 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
   }
 
   function handleChange(ev) {
+    if (state.viewKind === 'multideck' && multiDeck.handleChange(ev)) return true;
     const t = ev.target;
     if (t.dataset.legoKeelMat !== undefined) {
       if (state.layout) {
@@ -1281,8 +1296,20 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
   function handleClick(ev) {
     const modeBtn = ev.target.closest('[data-lego-set-mode]');
     if (modeBtn) {
-      state.mode = modeBtn.dataset.legoSetMode;
+      const target = modeBtn.dataset.legoSetMode;
+      if (target === 'multideck') {
+        state.mode = 'lego';
+        state.viewKind = 'multideck';
+      } else if (target === 'lego') {
+        state.mode = 'lego';
+        state.viewKind = 'lego2d';
+      } else {
+        state.mode = target;
+      }
       requestRender?.();
+      return true;
+    }
+    if (state.mode === 'lego' && state.viewKind === 'multideck' && multiDeck.handleClick(ev)) {
       return true;
     }
     const chBtn = ev.target.closest('[data-lego-chassis]');
@@ -1468,6 +1495,9 @@ export function createCorpLegoDesigner({ sendCmd, getRoomAuth, requestRender, on
   }
 
   function handleSubmit(ev) {
+    if (state.mode === 'lego' && state.viewKind === 'multideck' && multiDeck.handleSubmit(ev)) {
+      return true;
+    }
     const form = ev.target;
     if (!form.matches?.('[data-form-lego-blueprint]')) return false;
     ev.preventDefault();

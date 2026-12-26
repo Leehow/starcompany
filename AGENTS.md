@@ -21,7 +21,7 @@ When adding or modifying any gameplay command, rule, resource, or panel, complet
 
 ## 2. Core Simulation & Performance Invariants
 
-- **Zero JS gameplay math**: Frontend JS (`web/js/`) is a pure view and input layer. Compute all physics, component & ship specs (`/api/v2/component.preview`, `/api/v2/blueprint.preview`), live JIT build quotes (`/api/v2/order.quote`, `sc-cli order-quote`), costs, recipes, GDP, tax efficiency, tariffs, Voronoi territory geometry, and tutorial completion in Rust.
+- **Zero JS gameplay math**: Frontend JS (`web/js/`) is a pure view and input layer. Compute all physics, component & ship specs (`/api/v2/component.preview`, `/api/v2/blueprint.preview`, `/api/v2/ship_deck.preview`, `/api/v2/ship_refit.preview`), live JIT build quotes (`/api/v2/order.quote`, `sc-cli order-quote`), costs, recipes, GDP, tax efficiency, tariffs, Voronoi territory geometry, and tutorial completion in Rust.
 - **Deterministic multi-core Rust**: Use pure-integer fixed-point `Milli(i64)` / `i128` / basis points (`bp`) and ordered `BTreeMap` / `BTreeSet` in `sc-core`. Parallelize independent workloads across CPU cores via `rayon`, committing results back in deterministic sorted ID order. Keep `world.ledger.verify_invariants()` passing after every command and monthly tick.
 - **Rust core + Lua hot-reload split**: High-frequency daily ticks run in pure Rust with zero Lua calls. Keep tunable economy/governance/AI weights and monthly narrative events in `scripts/rules/*.lua` and `scripts/events/*.lua` so `sc-cli lua-reload` / UI hot-reload applies atomically.
 - **Live persistence**: Persist live world state and `v2_cmd_log` continuously in SQLite (`crates/sc-storage`) so server restarts restore mid-month state cleanly.
@@ -40,7 +40,7 @@ Every change is done only when all applicable checks pass:
 rg -n "\b(HashMap|HashSet)\b" crates/sc-core/src/v2/ | rg -v "//"   # must return 0 matches (0 floats in sim logic; only galaxy_gen/territory_geom/log-format may use f64)
 cargo test --release --workspace
 cargo build --release -p sc-server -p sc-cli
-node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js web/js/galaxy_v2_map.js web/js/lord_tutorial.js web/js/market_prices_panel.js web/js/corp_lego_ui.js web/js/pitch_negotiation_ui.js web/js/space_city_ui.js web/js/patent_exchange_ui.js web/js/voyager_charter_ui.js web/js/ship_cutaway_tabs_ui.js web/js/blind_box_ui.js web/js/regional_shipyards_ui.js web/js/parliament_rebellion_ui.js web/js/void_swarm_ui.js web/js/ground_wild_ui.js
+node --check web/js/dom_morph.js web/js/lord_art.js web/js/lord_ui.js web/js/v2_client.js web/js/corp_v2_ui.js web/js/corp_art.js web/js/corp_v2_scene.js web/js/corp_tutorial.js web/js/galaxy_v2_map.js web/js/lord_tutorial.js web/js/market_prices_panel.js web/js/corp_lego_ui.js web/js/pitch_negotiation_ui.js web/js/space_city_ui.js web/js/patent_exchange_ui.js web/js/voyager_charter_ui.js web/js/ship_cutaway_tabs_ui.js web/js/blind_box_ui.js web/js/regional_shipyards_ui.js web/js/parliament_rebellion_ui.js web/js/void_swarm_ui.js web/js/ground_wild_ui.js web/js/ship_deck_svg.js web/js/ship_multideck_designer_ui.js
 # For balance / AI / economy / combat / R&D changes, also run the 100-year 7-civ benchmark:
 cargo build --release -p sc-core --example two_century_7civ_swarm_bench && ./target/release/examples/two_century_7civ_swarm_bench 100 45
 ```

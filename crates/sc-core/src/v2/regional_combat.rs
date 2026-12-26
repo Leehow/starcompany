@@ -1377,8 +1377,51 @@ pub fn apply_round_regional_combat_damage(
         }
     }
 
+    // --- [multideck-ship-v2] Per-compartment 7-step penetration & single-deduction ordnance sync ---
+    if !hull_destroyed {
+        let mut ord_destroyed = 0i64;
+        if let Some(deck_rt) = world.assets.ship_deck_states.get_mut(ship_id) {
+            let mut sec_accum = BTreeMap::new();
+            let det_seed = world.clock.day.wrapping_mul(1_000_003)
+                ^ (raw_dmg_submilli as u64)
+                ^ (ship_id.bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)));
+            let channel = match attacker_aim {
+                TargetRegionDoctrine::ThermalPowerTrunk => crate::v2::ship::WeaponChannel::Thermal,
+                TargetRegionDoctrine::PointDefenseAirlocks => crate::v2::ship::WeaponChannel::Missile,
+                _ => crate::v2::ship::WeaponChannel::Kinetic,
+            };
+            let delta = crate::v2::ship::resolve_hit_packet(
+                deck_rt,
+                crate::v2::ship::HitPacket {
+                    day: world.clock.day,
+                    channel,
+                    pen_milli: (max_hp / 4).max(20_000),
+                    energy_submilli: raw_dmg_submilli,
+                    aim_doctrine: attacker_aim,
+                    det_seed,
+                },
+                &mut sec_accum,
+            );
+            ord_destroyed = delta.ordnance_destroyed_milli;
+            if deck_rt.dirty_networks {
+                crate::v2::ship::recompute_end_of_round_systems(deck_rt);
+            }
+            if let Some(prof) = world.assets.ship_damage_profiles.get_mut(ship_id) {
+                crate::v2::ship::project_to_five_region_damage(deck_rt, prof);
+                prof.refresh_threshold_flags();
+            }
+        }
+        if ord_destroyed > 0 {
+            if let Some(sc) = world.assets.space_cities.get_mut(ship_id) {
+                sc.supply_hold.ordnance_milli =
+                    (sc.supply_hold.ordnance_milli - Milli(ord_destroyed)).max(Milli::ZERO);
+            }
+        }
+    }
+
     if hull_destroyed {
         world.assets.ship_damage_profiles.remove(ship_id);
+        world.assets.ship_deck_states.remove(ship_id);
     }
 
     RoundRegionalDamageOutcome {
@@ -1932,6 +1975,10 @@ fn step_dockyard_regional_repairs_for_ship(
         sh.hp_milli = (sh.hp_milli + hp_add).min(sh.specs.max_hp_milli);
     }
 
+    if let Some(deck_rt) = world.assets.ship_deck_states.get_mut(ship_id) {
+        crate::v2::ship::apply_dockyard_deck_repair_step(deck_rt, repair_bp);
+    }
+
     let mut completed_limp_overhaul = false;
     if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
         for r in DamageRegion::ALL {
@@ -2358,6 +2405,10 @@ pub fn step_regional_combat_day(world: &mut WorldV2) -> Result<Vec<String>, Core
     world
         .assets
         .ship_damage_profiles
+        .retain(|sid, _| world.assets.ships.contains_key(sid));
+    world
+        .assets
+        .ship_deck_states
         .retain(|sid, _| world.assets.ships.contains_key(sid));
 
     let mut notes = Vec::new();

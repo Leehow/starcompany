@@ -3867,6 +3867,12 @@ pub enum SeatCommand {
         #[serde(default)]
         blueprint_id: Option<BlueprintId>,
     },
+    DesignMultiDeckBlueprint {
+        name: String,
+        deck_layout: crate::v2::ship::DeckLayout,
+        #[serde(default)]
+        blueprint_id: Option<BlueprintId>,
+    },
     RefitShipInteriorFitOut {
         ship_id: String,
         #[serde(with = "u8_str_key_map")]
@@ -4182,6 +4188,7 @@ impl SeatCommand {
             | SeatCommand::UpdateCorpTutorial { .. }
             // --- [lego-ship-architect] ---
             | SeatCommand::DesignMacroBlockBlueprint { .. }
+            | SeatCommand::DesignMultiDeckBlueprint { .. }
             // --- [prototype-pitch-ai] ---
             | SeatCommand::PitchBlueprintToPolity { .. }
             | SeatCommand::ReplyPitchCounterOffer { .. }
@@ -4323,6 +4330,7 @@ impl SeatCommand {
             SeatCommand::UpdateCorpTutorial { .. } => "update_corp_tutorial",
             // --- [lego-ship-architect] ---
             SeatCommand::DesignMacroBlockBlueprint { .. } => "design_macro_block_blueprint",
+            SeatCommand::DesignMultiDeckBlueprint { .. } => "design_multi_deck_blueprint",
             SeatCommand::RefitShipInteriorFitOut { .. } => "refit_ship_interior_fit_out",
             // --- [prototype-pitch-ai] ---
             SeatCommand::PitchBlueprintToPolity { .. } => "pitch_blueprint_to_polity",
@@ -4944,6 +4952,13 @@ impl SeatCommand {
                   f("blueprint_id", "string", false, "可选更新已有未量产蓝图 ID（留空则新建蓝图）"),
               ],
               r#"{"type":"design_macro_block_blueprint","name":"远洋天商号","layout":{"chassis":"small","blocks":[{"anchor_cell":0,"span_rows":1,"span_cols":1,"shell":"open_mega_bay","fitout":"bulk_cargo_racks"},{"anchor_cell":1,"span_rows":1,"span_cols":1,"shell":"armored_citadel_vault","fitout":"armored_command_bridge"},{"anchor_cell":2,"span_rows":1,"span_cols":1,"shell":"exterior_aperture_bay","fitout":"point_defense_array"},{"anchor_cell":3,"span_rows":1,"span_cols":1,"shell":"exterior_aperture_bay","fitout":"thermal_radiator_wing"},{"anchor_cell":4,"span_rows":1,"span_cols":1,"shell":"stern_nozzle_bay","fitout":"magnetic_torch_engine"},{"anchor_cell":5,"span_rows":1,"span_cols":1,"shell":"armored_citadel_vault","fitout":"fusion_reactor_core"}],"reinforce_steel_girders":false,"keel_material":"standard_steel","material_family":"superalloy","process_id":"proc_standard"},"blueprint_id":null}"#),
+            c("design_multi_deck_blueprint", "corp", "blueprints", "按三维多甲板「表面装甲护盾 × 外挂武备小艇 × 内部固定舱与可换内饰」设计或更新舰船蓝图（1/2/3/4 层立体甲板 + 双通道微重力与三轴截面校核）",
+              vec![
+                  f("name", "string", true, "多甲板舰船蓝图名称"),
+                  f("deck_layout", "object(DeckLayout)", true, "三维多甲板三域布局 JSON（chassis/blocks/surface_mounts/external_mounts）"),
+                  f("blueprint_id", "string", false, "可选更新已有未量产蓝图 ID（留空则新建蓝图）"),
+              ],
+              r#"{"type":"design_multi_deck_blueprint","name":"天枢三甲板战列舰","deck_layout":{"schema_version":2,"chassis":"small","legacy_topology_v1":false,"blocks":[{"block_id":0,"anchor_cell":0,"span_rows":1,"span_cols":1,"compartment":{"kind":"space_bay","shell":"open_mega_bay","fitout":"bulk_cargo_racks","spin_grav_ring":false}},{"block_id":1,"anchor_cell":1,"span_rows":1,"span_cols":1,"compartment":{"kind":"citadel_bridge"}},{"block_id":2,"anchor_cell":2,"span_rows":1,"span_cols":1,"compartment":{"kind":"ordnance_magazine"}},{"block_id":3,"anchor_cell":3,"span_rows":1,"span_cols":1,"compartment":{"kind":"thermal_chamber"}},{"block_id":4,"anchor_cell":4,"span_rows":1,"span_cols":1,"compartment":{"kind":"engine_room","is_auxiliary_backup":false}},{"block_id":5,"anchor_cell":5,"span_rows":1,"span_cols":1,"compartment":{"kind":"energy_pool"}}],"surface_mounts":[],"external_mounts":[],"reinforce_steel_girders":false,"keel_material":"standard_steel","material_family":"superalloy","process_id":"proc_standard"},"blueprint_id":null}"#),
             c("refit_ship_interior_fit_out", "shared", "shipyard", "对在港积木架构舰船执行快速内部重装修（下水后毛坯骨架永久锁定不可变，仅耗 5%–15% 造价与工时更换兼容内部模块，大肚子战舰可随港切换跳帮母舰/运输船/行商旗舰）",
               vec![
                   f("ship_id", "string", true, "停泊星港的积木舰船 ID（支持公司、帝国、世家与游商舰船）"),
@@ -5704,6 +5719,14 @@ mod schema_tests {
                 layout: crate::v2::ship_blocks::synthesize_preset_layout(
                     crate::v2::ship_blocks::BlockChassisTier::Small,
                     "armed_merchantman",
+                ),
+                blueprint_id: None,
+            },
+            SeatCommand::DesignMultiDeckBlueprint {
+                name: "天枢三甲板战列舰".into(),
+                deck_layout: crate::v2::ship::synthesize_multideck_preset(
+                    crate::v2::ship_blocks::BlockChassisTier::Small,
+                    "dreadnought",
                 ),
                 blueprint_id: None,
             },

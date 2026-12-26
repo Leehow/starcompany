@@ -83,6 +83,9 @@ pub struct SeatView {
     // --- [wild-deep-space-factions] ---
     #[serde(default)]
     pub wild_factions: crate::v2::wild_factions::ViewWildFactionsSummary,
+    // --- [multideck-ship-v2] Shared static chassis deck geometries (sent ONCE per SeatView, zero fleet duplication!) ---
+    #[serde(default)]
+    pub deck_geometries: BTreeMap<String, crate::v2::ship::DeckGeometryCanvas>,
     pub lord_tutorial: ViewLordTutorial,
     pub recent_logs: Vec<String>,
     pub view_hash: String,
@@ -1060,6 +1063,9 @@ pub struct ViewCorpShip {
     // --- [interior-fitout-refit-ui] ---
     #[serde(default)]
     pub interior_refit: Option<crate::v2::ship_blocks::ViewShipInteriorRefitSummary>,
+    // --- [multideck-ship-v2] ---
+    #[serde(default)]
+    pub deck_runtime: Option<crate::v2::ship::ShipDeckRuntimeState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1495,6 +1501,9 @@ pub struct ViewShip {
     // --- [interior-fitout-refit-ui] ---
     #[serde(default)]
     pub interior_refit: Option<crate::v2::ship_blocks::ViewShipInteriorRefitSummary>,
+    // --- [multideck-ship-v2] ---
+    #[serde(default)]
+    pub deck_runtime: Option<crate::v2::ship::ShipDeckRuntimeState>,
 }
 
 fn project_ship_maintenance_status(
@@ -4173,6 +4182,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     interior_refit: crate::v2::ship_blocks::project_ship_interior_refit_summary(
                         world, seat, &s.id,
                     ),
+                    // --- [multideck-ship-v2] ---
+                    deck_runtime: world.assets.ship_deck_states.get(&s.id).cloned(),
                 })
                 .collect();
 
@@ -5039,6 +5050,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
+                // --- [multideck-ship-v2] Seat-isolated: NEVER leak enemy internal decks! ---
+                deck_runtime: if can_see_corp_bom || is_owned_by_viewer {
+                    world.assets.ship_deck_states.get(&s.id).cloned()
+                } else {
+                    None
+                },
             }
         })
         .collect();
@@ -5449,6 +5466,25 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         void_swarm: crate::v2::void_swarm::project_void_swarm_crisis(world, seat),
         // --- [wild-deep-space-factions] ---
         wild_factions: crate::v2::wild_factions::project_wild_factions_summary(world, viewer_polity_id),
+        // --- [multideck-ship-v2] ---
+        deck_geometries: BTreeMap::from([
+            (
+                "small".to_string(),
+                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Small),
+            ),
+            (
+                "medium".to_string(),
+                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Medium),
+            ),
+            (
+                "capital".to_string(),
+                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Capital),
+            ),
+            (
+                "titan".to_string(),
+                crate::v2::ship::build_deck_geometry(crate::v2::ship_blocks::BlockChassisTier::Titan),
+            ),
+        ]),
         lord_tutorial,
         recent_logs,
         view_hash: String::new(),

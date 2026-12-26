@@ -225,6 +225,30 @@ pub fn new_world_v2(
                     }],
                 );
             }
+            // Option 2A: Upgrade Day-0 starter ships to genuine Multi-Deck 3D layouts (Small 1-deck / Medium 2-deck)
+            // while strictly preserving exact starter `specs` & `OriginCohort` conservation!
+            let (starter_tier, starter_preset) = match hc {
+                HullClass::Cruiser => (
+                    crate::v2::ship_blocks::BlockChassisTier::Medium,
+                    "dreadnought",
+                ),
+                _ => (
+                    crate::v2::ship_blocks::BlockChassisTier::Small,
+                    "armed_merchantman",
+                ),
+            };
+            let starter_deck = crate::v2::ship::synthesize_multideck_preset(starter_tier, starter_preset);
+            let starter_macro = crate::v2::ship_blocks::synthesize_preset_layout(starter_tier, starter_preset);
+            let starter_eval = crate::v2::ship_blocks::evaluate_macro_block_layout(None, &starter_macro);
+            let cohorts_snap = assets.ship_cohorts.get(&ship_id).cloned().unwrap_or_default();
+            let starter_rt = crate::v2::ship::init_ship_deck_runtime_state(
+                starter_deck,
+                if hc == HullClass::Cruiser { 85_000 } else { 22_000 },
+                &cohorts_snap,
+            );
+            assets.ship_block_layouts.insert(ship_id.clone(), starter_macro);
+            assets.ship_block_evals.insert(ship_id.clone(), starter_eval);
+            assets.ship_deck_states.insert(ship_id.clone(), starter_rt);
             ship_ids.push(ship_id);
         }
         if let Some(pool) = pop_pools.get_mut(&cap_pid) {
@@ -1889,6 +1913,25 @@ fn dispatch_command_inner(
                 corp_id,
                 name.clone(),
                 layout.clone(),
+                blueprint_id.clone(),
+            )?;
+            // --- [p4b-regional-yards] ---
+            crate::v2::regional_shipyards::sync_corp_innovations_to_sharing_pool(world);
+            Ok(msg)
+        }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::DesignMultiDeckBlueprint {
+                name,
+                deck_layout,
+                blueprint_id,
+            },
+        ) => {
+            let msg = crate::v2::ship_blocks::design_multi_deck_blueprint(
+                world,
+                corp_id,
+                name.clone(),
+                deck_layout.clone(),
                 blueprint_id.clone(),
             )?;
             // --- [p4b-regional-yards] ---

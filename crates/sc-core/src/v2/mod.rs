@@ -40,6 +40,7 @@ pub mod planet_surface;
 pub mod planetary;
 pub mod projection;
 // --- [lego-ship-architect] ---
+pub mod ship;
 pub mod ship_blocks;
 // --- [prototype-pitch-ai] ---
 pub mod ship_pitch;

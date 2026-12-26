@@ -1510,14 +1510,25 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                 let origin = producer(&pc);
                 let work = world.ledger.industry.get(origin)
                     .and_then(|book| book.lots.get(&lot.lot_id));
+                let had_work = work.is_some();
+                let yard_bal = world
+                    .ledger
+                    .balance(&AccountId::NpcEco(pc.seller_id.clone()));
                 let offer = if work.is_none() && !pc.seller_id.starts_with("regional_yard:") {
-                    super::buyers::stock_offer(world, origin, &tender.npc_anchor.specs, budget)
+                    super::buyers::stock_offer(
+                        world,
+                        origin,
+                        &tender.npc_anchor.specs,
+                        budget.min(yard_bal),
+                    )
                 } else { None };
                 let prepaid = if physical && offer.is_none() {
                     let Some(work) = work else { continue };
                     if tender.npc_anchor.specs.material_bom.iter().any(|(r,qty)|
                         work.stock.get(r).copied().unwrap_or_default() < *qty) { continue; }
                     Some(work.paid)
+                } else if offer.is_none() {
+                    work.map(|w_lot| w_lot.paid)
                 } else { None };
                 let ship_id = if let Some((id, _)) = &offer {
                     id.clone()
@@ -1570,10 +1581,11 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                         world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
                     )?;
                 }
-                if prepaid.is_some() {
-                    let book=world.ledger.industry.get_mut(origin).unwrap();
-                    book.lots.remove(&lot.lot_id);
-                    book.delivered+=1;
+                if had_work {
+                    if let Some(book) = world.ledger.industry.get_mut(origin) {
+                        book.lots.remove(&lot.lot_id);
+                        book.delivered += 1;
+                    }
                 }
 
                 // Attach delivered ship to Lord's fleet at capital (creating home fleet if none exists).

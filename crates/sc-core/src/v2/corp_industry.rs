@@ -3352,6 +3352,14 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                 origin: job.frozen_origin.clone(),
             })?;
             if let Some(layout) = bp.block_layout.clone() {
+                let deck_l = world
+                    .assets
+                    .blueprint_deck_layouts
+                    .get(&bp.id)
+                    .cloned()
+                    .unwrap_or_else(|| crate::v2::ship::deck_layout_from_legacy(&layout));
+                let rt = crate::v2::ship::init_ship_deck_runtime_state(deck_l, 45_000, &[]);
+                world.assets.ship_deck_states.insert(ship_id.clone(), rt);
                 world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
             }
             if let Some(eval) = bp.block_eval.clone() {
@@ -3835,6 +3843,14 @@ pub fn foreclose_layup_hull(
         origin,
     })?;
     if let Some(layout) = bp.block_layout.clone() {
+        let deck_l = world
+            .assets
+            .blueprint_deck_layouts
+            .get(&bp.id)
+            .cloned()
+            .unwrap_or_else(|| crate::v2::ship::deck_layout_from_legacy(&layout));
+        let rt = crate::v2::ship::init_ship_deck_runtime_state(deck_l, 45_000, &[]);
+        world.assets.ship_deck_states.insert(ship_id.clone(), rt);
         world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
     }
     if let Some(eval) = bp.block_eval.clone() {

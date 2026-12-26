@@ -4519,6 +4519,138 @@ pub fn design_macro_block_blueprint(
     ))
 }
 
+/// Authoritative handler for `SeatCommand::DesignMultiDeckBlueprint` (`schema_version = 2` 3D multi-deck).
+/// Evaluates the 3-domain multi-deck layout strictly in Rust, synthesizes backward-compatible `BlueprintV2`
+/// stats & projected macro layout, and stores the authoritative `DeckLayout` in `AssetRegistry::blueprint_deck_layouts`.
+pub fn design_multi_deck_blueprint(
+    world: &mut WorldV2,
+    corp_id: &str,
+    name: String,
+    deck_layout: crate::v2::ship::DeckLayout,
+    blueprint_id: Option<String>,
+) -> Result<String, CoreError> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(CoreError::InvalidAction("多甲板舰船蓝图名称不能为空".into()));
+    }
+    let deck_eval = crate::v2::ship::evaluate_deck_layout(&deck_layout);
+    if !deck_eval.valid {
+        return Err(CoreError::InvalidAction(format!(
+            "多甲板蓝图物理校验未通过：{}",
+            deck_eval.violations.join("；")
+        )));
+    }
+
+    let proj_legacy = crate::v2::ship::project_deck_to_legacy_macro_layout(&deck_layout);
+    let legacy_eval = {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        evaluate_macro_block_layout(Some(corp), &proj_legacy)
+    };
+
+    let target_bp_id = if let Some(existing_id) = blueprint_id {
+        let corp = world
+            .corps
+            .get(corp_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+        let existing = corp
+            .blueprints
+            .get(&existing_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到待更新的蓝图: {existing_id}")))?;
+        if existing.built_count > 0 {
+            return Err(CoreError::InvalidAction(
+                "该蓝图已有建成服役舰船，不可覆盖篡改原图纸；请新建新改型".into(),
+            ));
+        }
+        existing_id
+    } else {
+        world.ids.alloc("bp")
+    };
+
+    let hull_class = match deck_layout.chassis {
+        BlockChassisTier::Small => {
+            if deck_eval.cargo_capacity_milli >= 200_000 {
+                HullClass::Freighter
+            } else {
+                HullClass::Corvette
+            }
+        }
+        BlockChassisTier::Medium => HullClass::Cruiser,
+        BlockChassisTier::Capital | BlockChassisTier::Titan => HullClass::Battleship,
+    };
+    let mut specs = legacy_eval.synthesized_specs.clone();
+    specs.valid = true;
+    specs.validation_errors.clear();
+    specs.hull_class = hull_class;
+    specs.armor_milli = deck_eval
+        .surface_summary
+        .total_armor_milli
+        .max(specs.armor_milli);
+    specs.firepower_milli = deck_eval
+        .surface_summary
+        .total_firepower_milli
+        .max(specs.firepower_milli);
+    specs.kinetic_resist_bp = deck_eval.surface_summary.kinetic_resist_bp as u32;
+    specs.thermal_resist_bp = deck_eval.surface_summary.thermal_resist_bp as u32;
+    specs.evasion_bp = (specs.evasion_bp + deck_eval.surface_summary.stealth_evasion_bonus_bp as u32)
+        .min(6_500);
+    specs.delta_v_milli = deck_eval.delta_v_milli;
+    specs.cargo_cap_milli = deck_eval.cargo_capacity_milli;
+    specs.crew_nominal = deck_eval.watch_crew_nominal;
+    specs.crew_min = (deck_eval.watch_crew_nominal / 2).max(1_000);
+    specs.estimated_cost = Milli(deck_eval.estimated_cost_milli);
+    specs.labor_hours = deck_eval.build_labor_hours.clamp(1_200, u32::MAX as i64) as u32;
+
+    let synth_slots: Vec<BlueprintSlotInstallV2> = crate::v2::corp_industry::synthesize_slots_for_role(
+        world.corps.get(corp_id),
+        hull_class,
+        "balanced",
+    );
+
+    let now_day = world.clock.day;
+    let bp = BlueprintV2 {
+        id: target_bp_id.clone(),
+        owner_corp: corp_id.to_string(),
+        name: clean_name.chars().take(36).collect(),
+        hull_class,
+        thruster_tier: 2,
+        armor_tier: 2,
+        weapon_tier: 2,
+        automation_tier: (specs.automation_bp / 1_200).min(3) as u8,
+        process_id: deck_layout.process_id.clone(),
+        slots: synth_slots,
+        parent_blueprint_id: None,
+        block_number: 1,
+        prototype_tested: false,
+        maturity_bp: 0,
+        patent_id: None,
+        specs,
+        built_count: 0,
+        created_day: now_day,
+        block_layout: Some(proj_legacy),
+        block_eval: Some(legacy_eval),
+    };
+
+    world
+        .assets
+        .blueprint_deck_layouts
+        .insert(target_bp_id.clone(), deck_layout);
+    let corp = world.corps.get_mut(corp_id).unwrap();
+    corp.tutorial.blueprint_saved = true;
+    corp.blueprints.insert(target_bp_id.clone(), bp);
+
+    Ok(format!(
+        "定型多甲板三维蓝图「{clean_name}」({target_bp_id} · 【{}】· {} 层 {} 面装甲/护盾 · 龙骨峰值 {}.{}%)",
+        deck_eval.dynamic_class_name,
+        crate::v2::ship::chassis_deck_count(deck_eval.chassis),
+        deck_eval.surface_summary.armored_faces_count,
+        deck_eval.max_section_util_bp / 100,
+        (deck_eval.max_section_util_bp % 100) / 10
+    ))
+}
+
 /// Resolve authoritative module-driven `ShipCapabilities` for any live `ShipInstance`.
 /// LEGO macro-block ships derive every capability directly from installed `FitOutKind` & locked `HullShell`;
 /// legacy day-0 starter hulls cleanly derive equivalent capabilities from their frozen `specs`.
@@ -4716,7 +4848,7 @@ pub fn refit_existing_ship_to_voyager_interior(
         .ship_fitouts
         .entry(ship_id.to_string())
         .or_default();
-    for (cid, fo) in new_fitout_map {
+    for (&cid, &fo) in &new_fitout_map {
         overrides_entry.insert(cid, fo);
     }
     let old_class = prev_eval.dynamic_class_name;
@@ -4738,6 +4870,14 @@ pub fn refit_existing_ship_to_voyager_interior(
         .assets
         .ship_block_evals
         .insert(ship_id.to_string(), next_eval);
+    if let Some(rt) = world.assets.ship_deck_states.get_mut(ship_id) {
+        if let Ok(updated_deck) =
+            crate::v2::ship::validate_deck_interior_refit_delta(&rt.layout, &new_fitout_map)
+        {
+            rt.layout = updated_deck;
+            crate::v2::ship::recompute_end_of_round_systems(rt);
+        }
+    }
     crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
     Ok((old_class, new_class))
 }
