@@ -551,22 +551,28 @@ export function renderWildFactionsHtml(view, seatRole = 'lord') {
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px">
         ${factions.map((f) => `
           <div class="v2-stage-glass" data-morph-key="wild-card-${escapeHtml(f.faction_id)}" style="padding:10px 12px;border:1px solid ${escapeHtml(f.color_hex || '#a855f7')}66;opacity:${f.purged ? '0.62' : '1'}">
-            <div class="v2-between" style="gap:6px">
+            <div class="v2-between" style="gap:6px;flex-wrap:wrap">
               <strong class="v2-serif" style="font-size:15px;color:${escapeHtml(f.color_hex || '#e9d5ff')}">${escapeHtml(f.name_zh)}</strong>
-              ${f.purged
-                ? '<span class="v2-pill v2-pill-good">已彻底肃清</span>'
-                : f.at_war_with_viewer
-                  ? '<span class="v2-pill v2-pill-danger">⚔ 交战中</span>'
-                  : f.truce_until_month
-                    ? `<span class="v2-pill v2-pill-gold">📜 契约至月 ${num(f.truce_until_month)}</span>`
-                    : '<span class="v2-pill">边缘活跃</span>'}
+              <div class="v2-row" style="gap:4px;flex-wrap:wrap">
+                ${f.invasion_phase_label_zh ? `<span class="v2-pill ${f.invasion_phase === 'active_crusade' || f.invasion_phase === 'active_strike' || f.invasion_phase === 'incursion' ? 'v2-pill-danger' : f.invasion_phase === 'purged' ? 'v2-pill-good' : 'v2-pill-gold'}">${escapeHtml(f.invasion_phase_label_zh)}</span>` : ''}
+                ${f.purged
+                  ? '<span class="v2-pill v2-pill-good">已彻底肃清</span>'
+                  : f.at_war_with_viewer
+                    ? '<span class="v2-pill v2-pill-danger">⚔ 交战中</span>'
+                    : f.truce_until_month
+                      ? `<span class="v2-pill v2-pill-gold">📜 契约至月 ${num(f.truce_until_month)}</span>`
+                      : '<span class="v2-pill">边缘活跃</span>'}
+              </div>
             </div>
             <div class="v2-muted" style="font-size:11.5px;margin-top:4px">${escapeHtml(f.archetype_summary_zh)}</div>
             <div class="v2-row v2-mono" style="gap:5px;margin-top:6px;flex-wrap:wrap;font-size:11px">
               <span class="v2-pill">🌌 据点 ${escapeHtml(f.enclave_system_name)}</span>
               <span class="v2-pill">⚓ 舰队 ${num(f.active_ships)} 艘</span>
               <span class="v2-pill">⚡ 生态存量 ${fmtInt(f.ecological_stock)}</span>
-              <span class="v2-pill">⚔ 劫掠 ${num(f.raids_launched)} · 履约 ${num(f.contracts_fulfilled)}</span>
+              ${num(f.held_planets_count) > 0 ? `<span class="v2-pill v2-pill-danger">🚩 占星 ${num(f.held_planets_count)} 颗</span>` : ''}
+              <span class="v2-pill">⚔ 远征 ${num(f.crusades_launched)} · 劫掠 ${num(f.raids_launched)} · 履约 ${num(f.contracts_fulfilled)}</span>
+              ${f.crusade_target_name ? `<span class="v2-pill v2-pill-warn">🎯 矛头：${escapeHtml(f.crusade_target_name)}</span>` : ''}
+              ${f.faction_id === 'starweave_court' ? `<span class="v2-pill v2-pill-purple">💎 魂石 闲${fmtInt(f.ecological_stock)} / 战${fmtInt(f.starweave_souls_committed)} / 陨${fmtInt(f.starweave_souls_lost)}</span>` : ''}
             </div>
             <div class="v2-muted" style="font-size:11px;margin-top:5px">
               据点守军（${fmtInt(f.garrison_heads)}）：${escapeHtml(f.garrison_summary_zh || '无')}
@@ -578,6 +584,9 @@ export function renderWildFactionsHtml(view, seatRole = 'lord') {
                 ` : ''}
                 ${f.faction_id === 'starweave_court' ? `
                   <button type="button" class="v2-btn v2-btn-sm" data-wild-interact="hire_escort" data-wild-faction="starweave_court">🛡 雇佣古舟护航 (900 Cr)</button>
+                ` : ''}
+                ${f.faction_id === 'silicant_concord' ? `
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-wild-interact="relic_tribute_truce" data-wild-faction="silicant_concord">⚙ 缴古遗物贡品换 48 月停战 (850 Cr)</button>
                 ` : ''}
                 ${!f.at_war_with_viewer ? `
                   <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-wild-interact="declare_crusade" data-wild-faction="${escapeHtml(f.faction_id)}">⚔ 宣战清剿据点</button>

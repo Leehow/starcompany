@@ -53,7 +53,7 @@ pub struct ShipOriginCohort {
 
 /// Normalize a cohort slice in-place: drop `<= 0` entries, sort by `(origin_planet, role)`,
 /// and merge adjacent identical `(origin_planet, role)` rows.
-fn normalize_cohorts(cohorts: &mut Vec<ShipOriginCohort>) {
+pub(crate) fn normalize_cohorts(cohorts: &mut Vec<ShipOriginCohort>) {
     cohorts.retain(|c| c.persons > 0);
     cohorts.sort_by(|a, b| {
         a.origin_planet
@@ -152,11 +152,27 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
         }
     }
 
-    // 2. Tally already-tracked persons per origin_planet across all ships.
+    // 2. Tally already-tracked persons per origin_planet across all ships AND detached active boarding waves/interior!
     let mut tracked_by_planet: BTreeMap<PlanetId, i64> = BTreeMap::new();
     for list in world.assets.ship_cohorts.values() {
         for c in list {
             *tracked_by_planet.entry(c.origin_planet.clone()).or_insert(0) += c.persons;
+        }
+    }
+    for camp in world.assets.active_boardings.values() {
+        for wave in &camp.pending_waves {
+            for sl in &wave.slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *tracked_by_planet.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                }
+            }
+        }
+        for slices in camp.attacker_by_cell.values() {
+            for sl in slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *tracked_by_planet.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                }
+            }
         }
     }
 
@@ -276,6 +292,22 @@ pub fn reconcile_or_migrate_ship_cohorts(world: &mut WorldV2) {
     for list in world.assets.ship_cohorts.values() {
         for c in list {
             *tracked_after.entry(c.origin_planet.clone()).or_insert(0) += c.persons;
+        }
+    }
+    for camp in world.assets.active_boardings.values() {
+        for wave in &camp.pending_waves {
+            for sl in &wave.slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *tracked_after.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                }
+            }
+        }
+        for slices in camp.attacker_by_cell.values() {
+            for sl in slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *tracked_after.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                }
+            }
         }
     }
     let mut global_unattributed: BTreeMap<PlanetId, i64> = BTreeMap::new();
@@ -847,7 +879,9 @@ pub fn convert_captured_cohorts_to_prisoners(
     ship_id: &str,
     new_owner: OwnerId,
 ) -> Result<i64, CoreError> {
-    reconcile_or_migrate_ship_cohorts(world);
+    // NEVER invoke global `reconcile_or_migrate_ship_cohorts(world)` here because boarding capture
+    // holds detached attacking slices in a local `ShipBoardingCampaign` outside `active_boardings`!
+    // Target ship cohorts are already reconciled at boarding launch.
 
     let old_owner = world
         .assets
@@ -928,6 +962,24 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
                 "在舰人口守恒失败：舰船 `{sid}` 的 NavalCrew 队列合计 ({nav_sum}) != crew_assigned ({})",
                 ship.crew_assigned
             )));
+        }
+    }
+
+    // Also include human troops actively detached in boarding waves & boarding interiors (Codex B1 zero-mirror accounting!).
+    for camp in world.assets.active_boardings.values() {
+        for wave in &camp.pending_waves {
+            for sl in &wave.slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *tracked_by_planet.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                }
+            }
+        }
+        for slices in camp.attacker_by_cell.values() {
+            for sl in slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *tracked_by_planet.entry(sl.origin_planet.clone()).or_insert(0) += sl.heads;
+                }
+            }
         }
     }
 

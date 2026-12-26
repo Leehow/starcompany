@@ -357,6 +357,10 @@ pub struct ViewSystem {
     pub neighbors: Vec<String>,
     pub owner_polity: Option<String>,
     pub occupied_by: Option<String>,
+    #[serde(default)]
+    pub orbital_control_by: Option<String>,
+    #[serde(default)]
+    pub orbital_stance: Option<String>,
     pub starbase_hp: i64,
     pub starbase_max_hp: i64,
     pub is_chokepoint: bool,
@@ -2564,6 +2568,21 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             } else {
                 None
             },
+            orbital_control_by: if reveal_owner {
+                sys.orbital_control_by.clone()
+            } else {
+                None
+            },
+            orbital_stance: if reveal_owner && sys.orbital_control_by.is_some() {
+                world
+                    .governance
+                    .occupation
+                    .orbital_stances
+                    .get(&sys.id)
+                    .map(|st| st.as_str().to_string())
+            } else {
+                None
+            },
             starbase_hp: if reveal_owner { sys.starbase_hp } else { 0 },
             starbase_max_hp: if reveal_owner { sys.starbase_max_hp } else { 0 },
             is_chokepoint: is_surveyed && sys.is_chokepoint,
@@ -4163,9 +4182,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         world, seat, &s.id,
                     ),
                     // --- [p3-boarding-cutaway] ---
-                    boarding_campaign: crate::v2::boarding_combat::project_ship_boarding_campaign(
-                        world, &s.id,
-                    ),
+                    boarding_campaign:
+                        crate::v2::boarding_combat::project_ship_boarding_campaign_for_viewer(
+                            world,
+                            &s.id,
+                            if is_system { None } else { Some(viewer_polity_id) },
+                        ),
                     ship_chronicle: crate::v2::boarding_combat::project_ship_chronicle(
                         world, &s.id,
                     ),
@@ -5028,9 +5050,12 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     world, seat, &s.id,
                 ),
                 // --- [p3-boarding-cutaway] ---
-                boarding_campaign: crate::v2::boarding_combat::project_ship_boarding_campaign(
-                    world, &s.id,
-                ),
+                boarding_campaign:
+                    crate::v2::boarding_combat::project_ship_boarding_campaign_for_viewer(
+                        world,
+                        &s.id,
+                        if is_system { None } else { Some(viewer_polity_id) },
+                    ),
                 ship_chronicle: crate::v2::boarding_combat::project_ship_chronicle(world, &s.id),
                 cutaway_summary: crate::v2::boarding_combat::project_ship_cutaway_summary(
                     world, seat, &s.id,

@@ -2073,9 +2073,14 @@ fn maybe_push_active_war_goal_or_peace(
         });
     let war_stalemated = war_score_bp.abs() <= 2_500;
     let fatigue_peace = max_fatigue >= 8_500 && (pair_homeland_secure || war_stalemated);
-    if war_score_bp >= 4_500
-        || (war_score_bp <= -4_500 && own_power < 150_000)
-        || fatigue_peace
+    let has_active_invasion_lock =
+        crate::v2::ground_warfare::polity_has_active_invasion_lock(world, &polity.id, other_id);
+    let emergency_collapse = war_score_bp <= -6_000 && own_power < 80_000;
+    if emergency_collapse
+        || (!has_active_invasion_lock
+            && (war_score_bp >= 4_500
+                || (war_score_bp <= -4_500 && own_power < 150_000)
+                || fatigue_peace))
     {
         cmds.push((
             seat.clone(),

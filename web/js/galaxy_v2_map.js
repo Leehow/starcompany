@@ -722,6 +722,9 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
     } else {
       const owner = sys.owner_polity ? data.politiesMap.get(sys.owner_polity) : null;
       const occ = sys.occupied_by ? data.politiesMap.get(sys.occupied_by) : null;
+      const orb = !occ && sys.orbital_control_by && sys.orbital_control_by !== sys.owner_polity
+        ? data.politiesMap.get(sys.orbital_control_by)
+        : null;
       const hop = sys.capital_hops;
       const effPct = sys.direct_rule_eff_bp != null ? Math.round(sys.direct_rule_eff_bp / 100) : null;
       const planets = (sys.planet_ids || []).map((pid) => data.planetsMap.get(pid)).filter(Boolean);
@@ -785,7 +788,7 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
           <span class="v2-mono v2-muted" style="font-size:11px">${escapeHtml(starClassLabel(sys.star_class))}</span>
         </div>
         <div style="font-size:11.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px">
-          <div>归属：<strong>${escapeHtml(owner?.name || (sys.owner_polity ? sys.owner_polity : '中立无主'))}</strong>${occ ? ` <span class="v2-danger">(被 ${escapeHtml(occ.name || sys.occupied_by)} 占领)</span>` : ''}</div>
+          <div>归属：<strong>${escapeHtml(owner?.name || (sys.owner_polity ? sys.owner_polity : '中立无主'))}</strong>${occ ? ` <span class="v2-danger">(🚩 被 ${escapeHtml(occ.name || sys.occupied_by)} 占领)</span>` : orb ? ` <span style="color:#fbbf24">(🛰 ${escapeHtml(orb.name || sys.orbital_control_by)} 制空·待登星)</span>` : ''}</div>
           ${hop != null ? `<div>距首都：<strong>${hop} 跳</strong>${effPct != null ? ` · 直辖效率 ${effPct}%` : ''}</div>` : ''}
           ${govModes.length ? `<div>治理：<strong>${govModes.map(govModeLabel).join(' / ')}</strong></div>` : ''}
           <div>行星：${planets.length} 颗 (宜居 ${sys.habitable_planet_count ?? 0} 颗)${sys.owner_polity ? ` · 星堡 <span class="v2-mono">${Math.round((sys.starbase_hp ?? 0) / 1000)}/${Math.round((sys.starbase_max_hp ?? 0) / 1000)}</span>` : ''}</div>
@@ -1432,6 +1435,15 @@ export function createGalaxyV2Map(canvasEl, opts = {}) {
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.arc(sx, sy, r + 7, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (sys.orbital_control_by && sys.orbital_control_by !== sys.owner_polity) {
+        const orbCol = data.polityColors.get(sys.orbital_control_by) || '#fbbf24';
+        ctx.strokeStyle = orbCol;
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 7.5, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
       }

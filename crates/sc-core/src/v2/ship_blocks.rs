@@ -5190,6 +5190,8 @@ pub fn refit_ship_interior_fitout(
         .insert(ship_id.to_string(), next_eval);
     // --- [p3-blindbox-century] Immediately re-sync onboard Space-City firms after in-port interior refit ---
     crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
+    // --- [ship-intel] Wartime refit deception: mark rival SpaceBay intel stale upon interior refit! ---
+    crate::v2::ship_intel::on_ship_interior_refitted(world, ship_id);
 
     let workshop_note = if onboard_parts_used > 0 {
         format!(

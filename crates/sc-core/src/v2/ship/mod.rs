@@ -5,6 +5,7 @@
 //! - Connected-Component Bootstrap-First Power/Thermal Networks & Two-Stage 7-Step Penetration Combat Damage.
 //! - Idempotent `LegacyTopologyV1` Migration preserving all 278 existing tests & old saves with 0 drift.
 
+pub mod boarding_graph;
 pub mod damage;
 pub mod diagnose;
 pub mod geometry;
@@ -16,6 +17,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use boarding_graph::{
+    build_boarding_graph_from_deck_layout, canonical_edge, count_intact_external_mounts,
+    deck_outer_pd_stats, effective_defense, BoardingGraph, CellEffectiveDefense,
+    DefenseOperationalState, EffectiveDefenseBadge, InternalDefenseKind,
+    ShipInternalDefenseState,
+};
 pub use damage::{
     apply_dockyard_deck_repair_step, distribute_cohorts_to_cells, distribute_ordnance_to_cells,
     init_ship_deck_runtime_state, project_to_five_region_damage, recompute_end_of_round_systems,

@@ -970,6 +970,8 @@ pub struct SystemNode {
     pub neighbors: Vec<SystemId>,
     pub owner_polity: Option<PolityId>,
     pub occupied_by: Option<PolityId>,
+    #[serde(default)]
+    pub orbital_control_by: Option<PolityId>,
     pub starbase_hp: i64,
     pub starbase_max_hp: i64,
     pub is_chokepoint: bool,
@@ -1387,6 +1389,11 @@ pub struct GovernanceBook {
     // --- [wild-deep-space-factions] ---
     #[serde(default)]
     pub wild_factions: crate::v2::wild_factions::WildFactionsBook,
+    // --- [occupation-and-ship-intel] ---
+    #[serde(default)]
+    pub occupation: crate::v2::occupation::OccupationBook,
+    #[serde(default)]
+    pub ship_intel: crate::v2::ship_intel::ShipInteriorIntelBook,
 }
 
 // ============================= Military, Ships & Blueprints =============================
@@ -3338,6 +3345,15 @@ pub struct V2RulesConfig {
     pub rd_gen_metric_thresholds_bp: [i64; 5],
     #[serde(default = "default_ship_build_time_scale_bp")]
     pub ship_build_time_scale_bp: u32,
+    // --- Ground Conquest, Multi-Deck Boarding & Multi-Crisis Director ---
+    #[serde(default = "default_require_ground_invasion")]
+    pub require_ground_invasion_for_operational_planets: bool,
+    #[serde(default = "default_crisis_mode")]
+    pub crisis_mode: String,
+    #[serde(default = "default_max_crisis_half_slots")]
+    pub max_crisis_half_slots: u8,
+    #[serde(default = "default_wild_expedition_start_month")]
+    pub wild_expedition_start_month: u32,
     pub lua_revision: u64,
 }
 
@@ -3419,6 +3435,18 @@ fn default_rd_gen_metric_thresholds_bp() -> [i64; 5] {
 fn default_ship_build_time_scale_bp() -> u32 {
     10_000
 }
+fn default_require_ground_invasion() -> bool {
+    true
+}
+fn default_crisis_mode() -> String {
+    "staggered".to_string()
+}
+fn default_max_crisis_half_slots() -> u8 {
+    4
+}
+fn default_wild_expedition_start_month() -> u32 {
+    96
+}
 
 impl Default for V2RulesConfig {
     fn default() -> Self {
@@ -3470,6 +3498,10 @@ impl Default for V2RulesConfig {
             rd_specialist_ceiling_bp: default_rd_specialist_ceiling_bp(),
             rd_gen_metric_thresholds_bp: default_rd_gen_metric_thresholds_bp(),
             ship_build_time_scale_bp: default_ship_build_time_scale_bp(),
+            require_ground_invasion_for_operational_planets: default_require_ground_invasion(),
+            crisis_mode: default_crisis_mode(),
+            max_crisis_half_slots: default_max_crisis_half_slots(),
+            wild_expedition_start_month: default_wild_expedition_start_month(),
             lua_revision: 1,
         }
     }
@@ -3964,6 +3996,61 @@ pub enum SeatCommand {
         attacker_fleet_id: String,
         target_ship_id: String,
     },
+    SetShipBoardingDoctrine {
+        #[serde(default)]
+        fleet_id: Option<FleetId>,
+        #[serde(default)]
+        ship_id: Option<ShipId>,
+        #[serde(default)]
+        ext_offense: crate::v2::boarding_combat::BoardingExtOffense,
+        #[serde(default)]
+        int_offense: crate::v2::boarding_combat::BoardingIntOffense,
+        #[serde(default)]
+        ext_defense: crate::v2::boarding_combat::BoardingExtDefense,
+        #[serde(default)]
+        int_defense: crate::v2::boarding_combat::BoardingIntDefense,
+    },
+    RequestBoardingSupport {
+        campaign_id: String,
+        target_ship_id: ShipId,
+        side: crate::v2::boarding_combat::BoardingSide,
+        desired_heads: i64,
+        expiry_day: u64,
+    },
+    DispatchBoardingWave {
+        campaign_id: String,
+        target_ship_id: ShipId,
+        source_fleet_id: FleetId,
+        #[serde(default)]
+        source_ship_id: Option<ShipId>,
+        side: crate::v2::boarding_combat::BoardingSide,
+        #[serde(default)]
+        unit_kind: Option<String>,
+        heads: i64,
+        #[serde(default)]
+        entry_face_idx: Option<u8>,
+    },
+    TriggerBoardingEmergency {
+        campaign_id: String,
+        target_ship_id: ShipId,
+        action: crate::v2::boarding_combat::BoardingEmergencyAction,
+        #[serde(default)]
+        deck_z: Option<i8>,
+    },
+    SetBoardingMissionPlan {
+        campaign_id: String,
+        target_ship_id: ShipId,
+        mission_plan: crate::v2::boarding_combat::BoardingMissionPlan,
+    },
+    InfiltrateShipIntel {
+        target_ship_id: ShipId,
+        #[serde(default)]
+        deep_core_probe: bool,
+    },
+    SetOrbitalOperation {
+        system_id: SystemId,
+        stance: crate::v2::occupation::OrbitalStance,
+    },
     ManageShipPrisoners {
         ship_id: String,
         action: String,
@@ -4126,6 +4213,13 @@ impl SeatCommand {
             | SeatCommand::ReviewVoyageCharter { .. }
             // --- [p3-boarding-cutaway] ---
             | SeatCommand::LaunchMarineBoardingAssault { .. }
+            | SeatCommand::SetShipBoardingDoctrine { .. }
+            | SeatCommand::RequestBoardingSupport { .. }
+            | SeatCommand::DispatchBoardingWave { .. }
+            | SeatCommand::TriggerBoardingEmergency { .. }
+            | SeatCommand::SetBoardingMissionPlan { .. }
+            | SeatCommand::InfiltrateShipIntel { .. }
+            | SeatCommand::SetOrbitalOperation { .. }
             // --- [p4b-regional-yards] ---
             | SeatCommand::SetGovernorShipyardShutdown { .. }
             // --- [p4c-rebellion-parliament] ---
@@ -4354,6 +4448,13 @@ impl SeatCommand {
             }
             // --- [p3-boarding-cutaway] ---
             SeatCommand::LaunchMarineBoardingAssault { .. } => "launch_marine_boarding_assault",
+            SeatCommand::SetShipBoardingDoctrine { .. } => "set_ship_boarding_doctrine",
+            SeatCommand::RequestBoardingSupport { .. } => "request_boarding_support",
+            SeatCommand::DispatchBoardingWave { .. } => "dispatch_boarding_wave",
+            SeatCommand::TriggerBoardingEmergency { .. } => "trigger_boarding_emergency",
+            SeatCommand::SetBoardingMissionPlan { .. } => "set_boarding_mission_plan",
+            SeatCommand::InfiltrateShipIntel { .. } => "infiltrate_ship_intel",
+            SeatCommand::SetOrbitalOperation { .. } => "set_orbital_operation",
             SeatCommand::ManageShipPrisoners { .. } => "manage_ship_prisoners",
             SeatCommand::ReverseEngineerCapturedShip { .. } => "reverse_engineer_captured_ship",
             // --- [p3-damage-limphome] ---
@@ -5189,10 +5290,10 @@ impl SeatCommand {
               ],
               r#"{"type":"launch_planetary_invasion","planet_id":"pl_enemy_1","attacker_fleet_id":"flt_1"}"#),
             // --- [wild-deep-space-factions] ---
-            c("interact_wild_faction", "shared", "diplomacy", "与四大星海野生阵营执行特许互动（购置织星古图 / 雇佣突击 / 硅枢铸炉技贸 / 铁牙转向贡金 / 发布清剿圣战）",
+            c("interact_wild_faction", "shared", "diplomacy", "与四大星海野生阵营执行特许互动（购置织星古图 / 雇佣突击 / 硅枢铸炉技贸与遗物供奉停战 / 铁牙转向贡金 / 发布清剿圣战）",
               vec![
                   f("faction_id", "enum(ironfang_holds|starweave_court|silicant_concord|inversewake_covenant)", true, "野生阵营 ID"),
-                  f("action", "enum(trade_charts|hire_escort|relic_forge_exchange|redirect_tribute|declare_crusade)", true, "交互动作"),
+                  f("action", "enum(trade_charts|hire_escort|relic_forge_exchange|relic_tribute_truce|redirect_tribute|declare_crusade)", true, "交互动作"),
                   f("target_polity_id", "string", false, "可选目标政权 ID（用于雇佣突击或铁牙转向贡金）"),
               ],
               r#"{"type":"interact_wild_faction","faction_id":"silicant_concord","action":"relic_forge_exchange","target_polity_id":null}"#),
@@ -5201,6 +5302,65 @@ impl SeatCommand {
                   f("planet_id", "string", true, "目标星球 ID"),
               ],
               r#"{"type":"purge_rift_corruption","planet_id":"pl_0"}"#),
+            // --- [multideck-boarding-v2 & occupation] ---
+            c("set_ship_boarding_doctrine", "lord", "military", "配置单舰或舰队的三维多甲板跳帮内外四维攻防方案（互斥指定 fleet_id 或 ship_id）",
+              vec![
+                  f("fleet_id", "string", false, "目标舰队 ID（与 ship_id 二选一）"),
+                  f("ship_id", "string", false, "目标舰船 ID（与 fleet_id 二选一）"),
+                  f("ext_offense", "enum(force_breach|suppress_and_dock)", true, "外部进攻方案"),
+                  f("int_offense", "enum(spearhead_core|methodical_clear)", true, "内部进攻方案"),
+                  f("ext_defense", "enum(point_defense_screen|escort_intercept)", true, "外部防守方案"),
+                  f("int_defense", "enum(bulkhead_hold|counter_sortie)", true, "内部防守方案"),
+              ],
+              r#"{"type":"set_ship_boarding_doctrine","fleet_id":"flt_1","ship_id":null,"ext_offense":"suppress_and_dock","int_offense":"spearhead_core","ext_defense":"point_defense_screen","int_defense":"counter_sortie"}"#),
+            c("request_boarding_support", "lord", "military", "向同星系及周边友军/盟军广播跳帮增援求救信标（绝不自动强征盟友）",
+              vec![
+                  f("campaign_id", "string", true, "跳帮战役 ID"),
+                  f("target_ship_id", "string", true, "正在跳帮交战的目标舰船 ID"),
+                  f("side", "enum(attack|defend)", true, "请求增援的阵营方向"),
+                  f("desired_heads", "i64(>0)", true, "期望增援人数"),
+                  f("expiry_day", "u64", true, "求救信标过期天数"),
+              ],
+              r#"{"type":"request_boarding_support","campaign_id":"bcmp_1","target_ship_id":"ship_enemy_1","side":"defend","desired_heads":2000,"expiry_day":400}"#),
+            c("dispatch_boarding_wave", "lord", "military", "命令同星系外部友舰向正在进行的跳帮战役紧急投送进攻续波或反跳帮救援波次",
+              vec![
+                  f("campaign_id", "string", true, "跳帮战役 ID"),
+                  f("target_ship_id", "string", true, "交战目标舰船 ID"),
+                  f("source_fleet_id", "string", true, "同星系己方出发舰队 ID"),
+                  f("source_ship_id", "string", false, "可选指定单艘出发舰船 ID"),
+                  f("side", "enum(attack|defend)", true, "投送方向（进攻续波 / 反跳帮救援）"),
+                  f("unit_kind", "string", false, "可选优先投送兵种标识"),
+                  f("heads", "i64(>0)", true, "投送兵员人数"),
+                  f("entry_face_idx", "u8", false, "可选指定外露破口/气闸面序号"),
+              ],
+              r#"{"type":"dispatch_boarding_wave","campaign_id":"bcmp_1","target_ship_id":"ship_enemy_1","source_fleet_id":"flt_2","source_ship_id":null,"side":"defend","unit_kind":"gene_paladin","heads":500,"entry_face_idx":null}"#),
+            c("trigger_boarding_emergency", "lord", "military", "守方在跳帮战中执行紧急舱室处置（前线抽真空放气阀 / 锁死核心舱 / 启动 3 日可拆除自毁引信）",
+              vec![
+                  f("campaign_id", "string", true, "跳帮战役 ID"),
+                  f("target_ship_id", "string", true, "被跳帮的本国舰船 ID"),
+                  f("action", "enum(vent_frontline|seal_core|scuttle_charge)", true, "应急指令"),
+                  f("deck_z", "i8", false, "可选指定执行甲板层"),
+              ],
+              r#"{"type":"trigger_boarding_emergency","campaign_id":"bcmp_1","target_ship_id":"ship_cap_1","action":"vent_frontline","deck_z":0}"#),
+            c("set_boarding_mission_plan", "lord", "military", "设置或切换正在进行的跳帮战役进攻计划（夺舰强占 / 特种破袭炸完撤离 / 装药毁舰 / 牵制拖延锁船）",
+              vec![
+                  f("campaign_id", "string", true, "跳帮战役 ID"),
+                  f("target_ship_id", "string", true, "目标敌舰 ID"),
+                  f("mission_plan", "object(BoardingMissionPlan)", true, "跳帮任务计划"),
+              ],
+              r#"{"type":"set_boarding_mission_plan","campaign_id":"bcmp_1","target_ship_id":"ship_enemy_1","mission_plan":{"plan":"sabotage_special","target":"energy_pool"}}"#),
+            c("infiltrate_ship_intel", "lord", "military", "投入间谍渗透经费摸清敌国战舰/蓝图家族的内部舱室结构与重武器布防（180 日同型冷却）",
+              vec![
+                  f("target_ship_id", "string", true, "目标敌国舰船 ID"),
+                  f("deep_core_probe", "bool", false, "是否加价发动深核定向渗透（520 Cr vs 280 Cr）"),
+              ],
+              r#"{"type":"infiltrate_ship_intel","target_ship_id":"ship_enemy_1","deep_core_probe":true}"#),
+            c("set_orbital_operation", "lord", "military", "在已掌握轨道制空权的敌星系切换轨道封锁或有限轰炸姿态（严密封锁 / 精准轰炸工事 / 重火力饱和压制）",
+              vec![
+                  f("system_id", "string", true, "已获轨道制空权的星系 ID"),
+                  f("stance", "enum(blockade_only|selective_bombard|heavy_siege)", true, "轨道行动姿态"),
+              ],
+              r#"{"type":"set_orbital_operation","system_id":"sys_1","stance":"selective_bombard"}"#),
         ]
     }
 }
@@ -5819,6 +5979,52 @@ mod schema_tests {
             SeatCommand::LaunchMarineBoardingAssault {
                 attacker_fleet_id: "fleet_0".into(),
                 target_ship_id: "ship_enemy_1".into(),
+            },
+            SeatCommand::SetShipBoardingDoctrine {
+                fleet_id: Some("flt_1".into()),
+                ship_id: None,
+                ext_offense: crate::v2::boarding_combat::BoardingExtOffense::SuppressAndDock,
+                int_offense: crate::v2::boarding_combat::BoardingIntOffense::SpearheadCore,
+                ext_defense: crate::v2::boarding_combat::BoardingExtDefense::PointDefenseScreen,
+                int_defense: crate::v2::boarding_combat::BoardingIntDefense::CounterSortie,
+            },
+            SeatCommand::RequestBoardingSupport {
+                campaign_id: "bcmp_1".into(),
+                target_ship_id: "ship_enemy_1".into(),
+                side: crate::v2::boarding_combat::BoardingSide::Defend,
+                desired_heads: 2_000,
+                expiry_day: 400,
+            },
+            SeatCommand::DispatchBoardingWave {
+                campaign_id: "bcmp_1".into(),
+                target_ship_id: "ship_enemy_1".into(),
+                source_fleet_id: "flt_2".into(),
+                source_ship_id: None,
+                side: crate::v2::boarding_combat::BoardingSide::Defend,
+                unit_kind: Some("gene_paladin".into()),
+                heads: 500,
+                entry_face_idx: None,
+            },
+            SeatCommand::TriggerBoardingEmergency {
+                campaign_id: "bcmp_1".into(),
+                target_ship_id: "ship_cap_1".into(),
+                action: crate::v2::boarding_combat::BoardingEmergencyAction::VentFrontline,
+                deck_z: Some(0),
+            },
+            SeatCommand::SetBoardingMissionPlan {
+                campaign_id: "bcmp_1".into(),
+                target_ship_id: "ship_enemy_1".into(),
+                mission_plan: crate::v2::boarding_combat::BoardingMissionPlan::SabotageSpecial {
+                    target: crate::v2::boarding_combat::SabotageTarget::EnergyPool,
+                },
+            },
+            SeatCommand::InfiltrateShipIntel {
+                target_ship_id: "ship_enemy_1".into(),
+                deep_core_probe: true,
+            },
+            SeatCommand::SetOrbitalOperation {
+                system_id: "sys_1".into(),
+                stance: crate::v2::occupation::OrbitalStance::SelectiveBombard,
             },
             SeatCommand::ManageShipPrisoners {
                 ship_id: "ship_enemy_1".into(),

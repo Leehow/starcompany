@@ -548,12 +548,24 @@ fn render_map(out: &mut String, view: &Value) {
                     )
                 })
                 .unwrap_or_default();
+            let occ_str = if let Some(occ) = sy.get("occupied_by").and_then(Value::as_str) {
+                format!(" occ={occ}")
+            } else if let Some(orb) = sy.get("orbital_control_by").and_then(Value::as_str) {
+                let st = sy
+                    .get("orbital_stance")
+                    .and_then(Value::as_str)
+                    .unwrap_or("blockade_only");
+                format!(" orbital={orb}({st})")
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {} ({}) vis={} owner={} hops={} can_survey={} hab={}{}{}{} res=[{}]\n",
+                "  {} ({}) vis={} owner={}{} hops={} can_survey={} hab={}{}{}{} res=[{}]\n",
                 s(sy, "/id"),
                 s(sy, "/name"),
                 vis,
                 owner,
+                occ_str,
                 sy.get("capital_hops")
                     .and_then(Value::as_i64)
                     .map(|h| h.to_string())
@@ -1396,7 +1408,7 @@ fn render_fleets(out: &mut String, view: &Value) {
     if let Some(targets) = view.pointer("/military/boarding_targets").and_then(Value::as_array) {
         if !targets.is_empty() {
             out.push_str(&format!(
-                "  [BOARDING ASSAULT TARGETS ({})] | launch_marine_boarding_assault attacker_fleet_id=<fid> target_ship_id=<sid>\n",
+                "  [BOARDING ASSAULT TARGETS ({})] | launch_marine_boarding_assault attacker_fleet_id=<fid> target_ship_id=<sid> | infiltrate_ship_intel target_ship_id=<sid> deep_core_probe=<false|true>\n",
                 targets.len()
             ));
             for t in targets {
@@ -1423,12 +1435,17 @@ fn render_fleets(out: &mut String, view: &Value) {
             ));
             for bc in boardings {
                 out.push_str(&format!(
-                    "    {} target={} ({}) sys={} day+{} att_mar={} def=[mar:{},crew:{},civ:{}] cells={}/{} (contested={}) bridge_cap={} reactor_cap={} losses=[att:{},def_mil:{},civ:{}]\n",
+                    "    {} target={} ({}) sys={} phase={} plan={} intel={}% day+{}/{} 3d={} att_mar={} def=[mar:{},crew:{},civ:{}] cells={}/{} (contested={}) bridge_cap={} reactor_cap={} waves=[att:{},def:{},pending:{}] losses=[att:{},def_mil:{},civ:{}]\n",
                     s(bc, "/campaign_id"),
                     s(bc, "/target_ship_id"),
                     s(bc, "/target_ship_name"),
                     s(bc, "/system_name"),
+                    s(bc, "/phase"),
+                    s(bc, "/mission_plan"),
+                    i(bc, "/intel_coverage_pct"),
                     i(bc, "/days_elapsed"),
+                    i(bc, "/max_duration_days"),
+                    b(bc, "/uses_3d_multideck"),
                     i(bc, "/active_attacker_marines"),
                     i(bc, "/active_defender_marines"),
                     i(bc, "/active_defender_crew"),
@@ -1438,11 +1455,32 @@ fn render_fleets(out: &mut String, view: &Value) {
                     i(bc, "/contested_cell_count"),
                     b(bc, "/bridge_captured"),
                     b(bc, "/reactor_captured"),
+                    i(bc, "/ext_waves_landed_att"),
+                    i(bc, "/ext_waves_landed_def"),
+                    i(bc, "/pending_waves_count"),
                     i(bc, "/attacker_casualties_total"),
                     i(bc, "/defender_military_casualties_total"),
                     i(bc, "/defender_civilian_casualties_total"),
                 ));
+                if let Some(rfs) = bc
+                    .get("available_reinforcement_fleets")
+                    .and_then(Value::as_array)
+                {
+                    for rf in rfs.iter().take(4) {
+                        out.push_str(&format!(
+                            "      reinforce_fleet={} ({}) side={} heads={} cap/d={} est_pd_loss={}% ally={}\n",
+                            s(rf, "/fleet_id"),
+                            s(rf, "/fleet_name"),
+                            s(rf, "/side"),
+                            i(rf, "/available_heads"),
+                            i(rf, "/shuttle_cap_per_day"),
+                            i(rf, "/est_pd_loss_pct"),
+                            b(rf, "/is_ally"),
+                        ));
+                    }
+                }
             }
+            out.push_str("    cmd: dispatch_boarding_wave campaign_id=<cid> target_ship_id=<sid> source_fleet_id=<fid> side=<attack|defend> heads=<n> | request_boarding_support ... | set_boarding_mission_plan ... | trigger_boarding_emergency action=<vent_frontline|seal_core|scuttle_charge> | set_orbital_operation system_id=<sys> stance=<blockade_only|selective_bombard|heavy_siege>\n");
         }
     }
     if let Some(ships) = view.pointer("/military/ships").and_then(Value::as_array) {
@@ -2889,18 +2927,38 @@ fn render_diplomacy(out: &mut String, view: &Value) {
         ));
         if let Some(fs) = wf.get("factions").and_then(Value::as_array) {
             for f in fs {
+                let target_tag = f
+                    .get("crusade_target_name")
+                    .and_then(Value::as_str)
+                    .map(|t| format!(" target={t}"))
+                    .unwrap_or_default();
+                let souls_tag = if s(f, "/faction_id") == "starweave_court" {
+                    format!(
+                        " souls[free={} com={} lost={}]",
+                        i(f, "/ecological_stock"),
+                        i(f, "/starweave_souls_committed"),
+                        i(f, "/starweave_souls_lost"),
+                    )
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "    {} ({}) enclave={} ({}) ships={} garrison={} [{}] stock={} raids={} contracts={} war={} purged={} primary_action={}\n",
+                    "    {} ({}) phase={} enclave={} ({}) ships={} held_pl={} garrison={} [{}] stock={} crusades={} raids={} contracts={}{}{} war={} purged={} primary_action={}\n",
                     s(f, "/faction_id"),
                     s(f, "/name_zh"),
+                    s(f, "/invasion_phase"),
                     s(f, "/enclave_system_id"),
                     s(f, "/enclave_planet_id"),
                     i(f, "/active_ships"),
+                    i(f, "/held_planets_count"),
                     i(f, "/garrison_heads"),
                     s(f, "/garrison_summary_zh"),
                     i(f, "/ecological_stock"),
+                    i(f, "/crusades_launched"),
                     i(f, "/raids_launched"),
                     i(f, "/contracts_fulfilled"),
+                    target_tag,
+                    souls_tag,
                     b(f, "/at_war_with_viewer"),
                     b(f, "/purged"),
                     s(f, "/primary_action"),
@@ -2923,7 +2981,7 @@ fn render_diplomacy(out: &mut String, view: &Value) {
                 ));
             }
         }
-        out.push_str("    cmd: interact_wild_faction faction_id=<ironfang_holds|starweave_court|silicant_concord|inversewake_covenant> action=<trade_charts|hire_escort|relic_forge_exchange|redirect_tribute|declare_crusade>\n");
+        out.push_str("    cmd: interact_wild_faction faction_id=<ironfang_holds|starweave_court|silicant_concord|inversewake_covenant> action=<trade_charts|hire_escort|relic_forge_exchange|relic_tribute_truce|redirect_tribute|declare_crusade>\n");
     }
     if let Some(v) = view.pointer("/fiscal/vassal_of").filter(|v| v.is_object()) {
         out.push_str(&format!(

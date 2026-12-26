@@ -149,7 +149,29 @@ const CELL_VISUAL_STYLE = {
     badge: '🔵 守军控制舱',
     badgeColor: '#93c5fd',
   },
+  fog_unknown: {
+    bg: 'rgba(7, 12, 26, 0.88)',
+    border: 'rgba(100, 116, 139, 0.55)',
+    badge: '? 未侦明迷雾',
+    badgeColor: '#94a3b8',
+  },
+  stale_intel: {
+    bg: 'rgba(120, 53, 15, 0.28)',
+    border: '#f59e0b',
+    badge: '⚠ 过期旧情报',
+    badgeColor: '#fde68a',
+  },
 };
+
+const MISSION_PLAN_OPTIONS = [
+  { key: 'capture_hull', label: '🏴 夺舰强占', payload: { plan: 'capture_hull' } },
+  { key: 'sabotage_engine', label: '🔥 破袭·断动力', payload: { plan: 'sabotage_special', target: 'engine_room' } },
+  { key: 'sabotage_energy', label: '⚡ 破袭·断电网', payload: { plan: 'sabotage_special', target: 'energy_pool' } },
+  { key: 'sabotage_magazine', label: '💣 破袭·炸弹药', payload: { plan: 'sabotage_special', target: 'ordnance_magazine' } },
+  { key: 'sabotage_bridge', label: '🧭 破袭·瘫舰桥', payload: { plan: 'sabotage_special', target: 'citadel_bridge' } },
+  { key: 'destroy_ship', label: '💥 装药毁舰', payload: { plan: 'destroy_ship' } },
+  { key: 'delay_pinning', label: '⛓ 牵制锁船', payload: { plan: 'delay_pinning' } },
+];
 
 function collectCutawayEntries(view, role) {
   const entries = [];
@@ -602,11 +624,14 @@ function renderTab2RegionalDamageAndKeel(view, entry, role) {
 function renderCutawayCellTile(cell, role, shipId, selectedCellId) {
   const style = CELL_VISUAL_STYLE[cell.visual_role] || CELL_VISUAL_STYLE.normal_deck;
   const isPicked = cell.cell_id === selectedCellId;
+  const isFog = cell.fog_state === 'fog_unknown';
   const pulseStyle = cell.visual_role === 'contested_frontline'
     ? 'box-shadow:0 0 12px rgba(251,191,36,0.38);'
     : isPicked
       ? 'box-shadow:0 0 0 2px #e0f2fe;'
       : '';
+  const elites = Array.isArray(cell.elite_badges) ? cell.elite_badges : [];
+  const defs = Array.isArray(cell.defenses) ? cell.defenses : [];
 
   return `
     <button
@@ -614,18 +639,26 @@ function renderCutawayCellTile(cell, role, shipId, selectedCellId) {
       data-cutaway-cell="${cell.cell_id}"
       data-cutaway-role="${role}"
       data-morph-key="cut-cell-${role}-${escapeHtml(shipId)}-${cell.cell_id}"
-      style="text-align:left;padding:8px 9px;border-radius:8px;background:${style.bg};border:1.5px ${cell.is_empty_corridor ? 'dashed' : 'solid'} ${style.border};color:#f8fafc;cursor:pointer;${pulseStyle}"
+      style="text-align:left;padding:8px 9px;border-radius:8px;background:${style.bg};border:1.5px ${cell.is_empty_corridor || isFog ? 'dashed' : 'solid'} ${style.border};color:#f8fafc;cursor:pointer;${pulseStyle}"
     >
       <div class="v2-between" style="gap:4px;margin-bottom:3px">
         <span class="v2-mono" style="font-size:10.5px;color:#cbd5e1">${escapeHtml(cell.coord_label_zh)}</span>
         <span style="font-size:10px;font-weight:700;color:${style.badgeColor}">${style.badge}</span>
       </div>
       <div style="font-size:12px;font-weight:700;color:#ffffff;margin-bottom:2px">
-        ${cell.is_bridge_objective ? '👑 ' : cell.is_reactor_objective ? '⚛ ' : cell.is_hospital ? '🏥 ' : ''}${escapeHtml(cell.fitout_label_zh)}
+        ${isFog ? '? 未侦明舱室' : `${cell.is_bridge_objective ? '👑 ' : cell.is_reactor_objective ? '⚛ ' : cell.is_hospital ? '🏥 ' : ''}${escapeHtml(cell.fitout_label_zh)}`}
       </div>
+      ${!isFog && (num(cell.att_dots) > 0 || num(cell.def_dots) > 0 || elites.length > 0 || defs.length > 0) ? `
+        <div class="v2-row" style="gap:5px;flex-wrap:wrap;margin:3px 0;font-size:10px">
+          ${num(cell.att_dots) > 0 ? `<span style="color:${escapeHtml(cell.att_color_hex || '#f87171')}">${'●'.repeat(Math.min(10, num(cell.att_dots)))}</span>` : ''}
+          ${num(cell.def_dots) > 0 ? `<span style="color:${escapeHtml(cell.def_color_hex || '#38bdf8')}">${'●'.repeat(Math.min(10, num(cell.def_dots)))}</span>` : ''}
+          ${elites.map((e) => `<span class="v2-pill" style="font-size:9.5px;border-color:${escapeHtml(e.color_hex || '#f59e0b')}">★${escapeHtml(e.label_zh)} ${num(e.heads)}</span>`).join('')}
+          ${defs.map((d) => `<span class="v2-pill" style="font-size:9.5px">${escapeHtml(d.label_zh)}${d.state === 'unpowered' ? '⚡断电' : ''}</span>`).join('')}
+        </div>
+      ` : ''}
       <div class="v2-between v2-mono" style="font-size:10px;color:#94a3b8">
-        <span>${escapeHtml(cell.shell_label_zh)}</span>
-        <span>推${fmtMultFromBp(cell.advance_rate_bp)} / 守${fmtMultFromBp(cell.defender_combat_mult_bp)}</span>
+        <span>${isFog ? '迷雾遮蔽' : escapeHtml(cell.shell_label_zh)}</span>
+        <span>${isFog ? '未知' : `推${fmtMultFromBp(cell.advance_rate_bp)} / 守${fmtMultFromBp(cell.defender_combat_mult_bp)}`}</span>
       </div>
       ${cell.progress_pct > 0 && cell.progress_pct < 100 ? `
         <div class="v2-bar" style="height:5px;margin-top:5px">
@@ -643,18 +676,32 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
   const boardingTargets = role === 'lord' && Array.isArray(view?.military?.boarding_targets)
     ? view.military.boarding_targets
     : [];
+  const viewerPolityId = view?.viewer_polity_id || view?.polity?.id || '';
+  const viewerIsAttacker = Boolean(bc && viewerPolityId && bc.attacker_polity === viewerPolityId);
+  const viewerIsDefender = Boolean(bc && viewerPolityId && bc.defender_polity === viewerPolityId);
+
+  const deckRt = entry.deckRuntime || null;
+  const chassisKey = deckRt?.layout?.chassis || bc?.chassis_tier || null;
+  const deckGeo = chassisKey ? view?.deck_geometries?.[chassisKey] : null;
+  const use3dSvg = Boolean(deckGeo && (deckRt?.layout || (bc && bc.uses_3d_multideck)));
+  if (use3dSvg && !deckGeo.decks?.some((d) => num(d.z) === num(st.deckZ))) {
+    const hotCell = cells.find((c) => c.status === 'contested_frontline') || cells[0];
+    st.deckZ = hotCell ? num(hotCell.z_layer, deckGeo.decks?.[0]?.z ?? 0) : (deckGeo.decks?.[0]?.z ?? 0);
+  }
 
   const mainDeckCells = cells.filter((c) => !c.is_deep_core);
   const deepCoreCell = cells.find((c) => c.is_deep_core) || null;
   const activeCell = cells.find((c) => c.cell_id === st.cellId) || cells[0] || null;
+  const reinforceOpts = Array.isArray(bc?.available_reinforcement_fleets) ? bc.available_reinforcement_fleets : [];
+  const doc = bc?.doctrine || {};
 
   return `
     <div data-morph-key="cut-t3-${role}-${escapeHtml(entry.id)}">
       ${boardingTargets.length > 0 ? `
         <div style="padding:9px 11px;border-radius:8px;background:rgba(127,29,29,0.26);border:1px solid rgba(248,113,113,0.45);margin-bottom:10px">
           <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
-            <strong style="color:#fecaca;font-size:12.5px">🚀 可发起陆战队破舱跳帮目标 (${boardingTargets.length})</strong>
-            <span class="v2-pill v2-pill-danger">整舰夺取敌国二十年主力舰 / 百年泰坦</span>
+            <strong style="color:#fecaca;font-size:12.5px">🚀 可发起陆战队破舱跳帮与渗透侦察目标 (${boardingTargets.length})</strong>
+            <span class="v2-pill v2-pill-danger">大舰难毁 · 破舱夺舰 / 破袭要害 / 战前渗透</span>
           </div>
           <div class="v2-col" style="gap:6px">
             ${boardingTargets.map((t) => `
@@ -666,14 +713,24 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
                     ${escapeHtml(t.breach_reason_zh)} · 我方「${escapeHtml(t.attacker_fleet_name)}」可投送陆战队 ${fmtPersons(t.attacker_marines_available)} (突击机库 ×${num(t.shuttle_hangar_count)})
                   </div>
                 </div>
-                <button
-                  type="button"
-                  class="v2-btn v2-btn-sm v2-btn-danger"
-                  data-launch-boarding-fleet="${escapeHtml(t.attacker_fleet_id)}"
-                  data-launch-boarding-target="${escapeHtml(t.target_ship_id)}"
-                >
-                  ⚔ 破舱跳帮夺舰
-                </button>
+                <div class="v2-row" style="gap:5px">
+                  <button
+                    type="button"
+                    class="v2-btn v2-btn-sm v2-btn-amber"
+                    data-infiltrate-ship="${escapeHtml(t.target_ship_id)}"
+                    title="派遣特工渗透敌舰内部舱室结构情报（450 Cr，同族舰180日冷却）"
+                  >
+                    🕵 间谍渗透 (450 Cr)
+                  </button>
+                  <button
+                    type="button"
+                    class="v2-btn v2-btn-sm v2-btn-danger"
+                    data-launch-boarding-fleet="${escapeHtml(t.attacker_fleet_id)}"
+                    data-launch-boarding-target="${escapeHtml(t.target_ship_id)}"
+                  >
+                    ⚔ 破舱跳帮
+                  </button>
+                </div>
               </div>
             `).join('')}
           </div>
@@ -684,48 +741,209 @@ function renderTab3BoardingCorridorCutaway(view, entry, role, st) {
         <div style="padding:9px 11px;border-radius:8px;background:rgba(153,27,27,0.24);border:1px solid rgba(248,113,113,0.48);margin-bottom:10px">
           <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:5px">
             <strong style="color:#fecaca;font-size:13px">
-              ⚔ 【跳帮巷战第 ${num(bc.days_elapsed)} 日】${escapeHtml(bc.attacker_polity_name)}「${escapeHtml(bc.attacker_fleet_name)}」 ➔ ${escapeHtml(bc.defender_polity_name)}「${escapeHtml(bc.target_ship_name)}」
+              ⚔ 【跳帮第 ${num(bc.days_elapsed)}/${num(bc.max_duration_days, 35)} 日 · ${escapeHtml(bc.phase || 'established')}】${escapeHtml(bc.attacker_polity_name)} ➔ ${escapeHtml(bc.defender_polity_name)}「${escapeHtml(bc.target_ship_name)}」
             </strong>
-            <div class="v2-row" style="gap:6px;flex-wrap:wrap">
-              <span class="v2-pill v2-pill-danger v2-mono">已夺 ${num(bc.seized_cell_count)} / ${num(bc.total_cells)} 舱段</span>
-              <span class="v2-pill ${bc.bridge_captured ? 'v2-pill-danger' : 'v2-pill-good'}">中央舰桥：${bc.bridge_captured ? '已攻占' : '守军固守'}</span>
-              <span class="v2-pill ${bc.reactor_captured ? 'v2-pill-danger' : 'v2-pill-good'}">聚变核心：${bc.reactor_captured ? '已攻占' : '守军固守'}</span>
+            <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+              <span class="v2-pill v2-pill-gold">🎯 ${escapeHtml(bc.mission_plan_label_zh || '夺舰强占')}</span>
+              <span class="v2-pill v2-pill-cyan v2-mono">👁 情报 ${num(bc.intel_coverage_pct, 100)}%</span>
+              <span class="v2-pill v2-pill-danger v2-mono">已夺 ${num(bc.seized_cell_count)}/${num(bc.total_cells)} 舱</span>
+              <span class="v2-pill ${bc.bridge_captured ? 'v2-pill-danger' : 'v2-pill-good'}">舰桥:${bc.bridge_captured ? '失守' : '固守'}</span>
+              <span class="v2-pill ${bc.reactor_captured ? 'v2-pill-danger' : 'v2-pill-good'}">核心:${bc.reactor_captured ? '失守' : '固守'}</span>
+              ${bc.scuttle_fuse_days != null ? `<span class="v2-pill v2-wax-seal">☠ 自毁倒计时 ${num(bc.scuttle_fuse_days)} 日</span>` : ''}
             </div>
           </div>
-          <div class="v2-row v2-mono" style="gap:12px;font-size:11px;flex-wrap:wrap">
-            <span>攻方在战陆战队：<b style="color:#f87171">${fmtPersons(bc.active_attacker_marines)}</b> (突击倍率 ${fmtMultFromBp(bc.insertion_speed_mult_bp)})</span>
-            <span>守方陆战队+舰员：<b style="color:#34d399">${fmtPersons(bc.active_defender_marines)} + ${fmtPersons(bc.active_defender_crew)}</b></span>
-            <span>累计阵亡 [攻/守/民]：<b>${fmtPersons(bc.attacker_casualties_total)} / ${fmtPersons(bc.defender_military_casualties_total)} / ${fmtPersons(bc.defender_civilian_casualties_total)}</b></span>
-            ${bc.defender_has_hospital ? '<span class="v2-pill v2-pill-good">🏥 守方战地医院生效 (-40%阵亡率)</span>' : ''}
+          <div class="v2-row v2-mono" style="gap:11px;font-size:11px;flex-wrap:wrap">
+            <span>攻军：<b style="color:#f87171">${fmtPersons(bc.active_attacker_marines)}</b> (外援波次 ×${num(bc.ext_waves_landed_att)})</span>
+            <span>守军：<b style="color:#34d399">${fmtPersons(bc.active_defender_marines)}</b> + 舰员 <b style="color:#38bdf8">${fmtPersons(bc.active_defender_crew)}</b> (外援波次 ×${num(bc.ext_waves_landed_def)})</span>
+            <span>阵亡 [攻/守/民]：<b>${fmtPersons(bc.attacker_casualties_total)} / ${fmtPersons(bc.defender_military_casualties_total)} / ${fmtPersons(bc.defender_civilian_casualties_total)}</b></span>
+            ${num(bc.pending_waves_count) > 0 ? `<span class="v2-pill v2-pill-warn">🚀 增援波次突入中 ×${num(bc.pending_waves_count)}</span>` : ''}
           </div>
         </div>
+
+        ${role === 'lord' && (viewerIsAttacker || viewerIsDefender) ? `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-bottom:10px">
+            ${viewerIsAttacker ? `
+              <div class="v2-stage-glass" style="padding:8px 10px;border:1px solid rgba(248,113,113,0.4)">
+                <div style="font-size:11.5px;color:#fecaca;font-weight:700;margin-bottom:5px">🎯 跳帮进攻计划（随时切目标）</div>
+                <div class="v2-row" style="gap:4px;flex-wrap:wrap">
+                  ${MISSION_PLAN_OPTIONS.map((mp) => `
+                    <button type="button"
+                      class="v2-btn v2-btn-sm ${bc.mission_plan === mp.key ? 'v2-btn-danger' : 'v2-btn-ghost'}"
+                      style="padding:3px 7px;font-size:10.5px"
+                      data-board-plan-camp="${escapeHtml(bc.campaign_id)}"
+                      data-board-plan-ship="${escapeHtml(bc.target_ship_id)}"
+                      data-board-plan-json="${escapeHtml(JSON.stringify(mp.payload))}">
+                      ${mp.label}
+                    </button>
+                  `).join('')}
+                </div>
+                <div class="v2-row" style="gap:4px;flex-wrap:wrap;margin-top:6px">
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.ext_offense === 'force_breach' ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-fleet="${escapeHtml(bc.attacker_fleet_id)}" data-board-doc-ext-off="force_breach" data-board-doc-int-off="${escapeHtml(doc.int_offense || 'spearhead_core')}">⚡ 强行破口</button>
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.ext_offense === 'suppress_and_dock' ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-fleet="${escapeHtml(bc.attacker_fleet_id)}" data-board-doc-ext-off="suppress_and_dock" data-board-doc-int-off="${escapeHtml(doc.int_offense || 'spearhead_core')}">🛡 压制靠泊</button>
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.int_offense === 'spearhead_core' ? 'v2-btn-amber' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-fleet="${escapeHtml(bc.attacker_fleet_id)}" data-board-doc-ext-off="${escapeHtml(doc.ext_offense || 'force_breach')}" data-board-doc-int-off="spearhead_core">🗡 直插核心</button>
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.int_offense === 'methodical_clear' ? 'v2-btn-amber' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-fleet="${escapeHtml(bc.attacker_fleet_id)}" data-board-doc-ext-off="${escapeHtml(doc.ext_offense || 'force_breach')}" data-board-doc-int-off="methodical_clear">🧹 逐舱肃清</button>
+                </div>
+              </div>
+            ` : ''}
+
+            ${viewerIsDefender ? `
+              <div class="v2-stage-glass" style="padding:8px 10px;border:1px solid rgba(56,189,248,0.42)">
+                <div style="font-size:11.5px;color:#bae6fd;font-weight:700;margin-bottom:5px">🛡 舰内防御方案与应急损管</div>
+                <div class="v2-row" style="gap:4px;flex-wrap:wrap;margin-bottom:6px">
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.ext_defense === 'point_defense_screen' ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-ship="${escapeHtml(bc.target_ship_id)}" data-board-doc-ext-def="point_defense_screen" data-board-doc-int-def="${escapeHtml(doc.int_defense || 'bulkhead_hold')}">🔫 近防火网</button>
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.ext_defense === 'escort_intercept' ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-ship="${escapeHtml(bc.target_ship_id)}" data-board-doc-ext-def="escort_intercept" data-board-doc-int-def="${escapeHtml(doc.int_defense || 'bulkhead_hold')}">✈ 护航截击</button>
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.int_defense === 'bulkhead_hold' ? 'v2-btn-good' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-ship="${escapeHtml(bc.target_ship_id)}" data-board-doc-ext-def="${escapeHtml(doc.ext_defense || 'point_defense_screen')}" data-board-doc-int-def="bulkhead_hold">🚪 隔舱死守</button>
+                  <button type="button" class="v2-btn v2-btn-sm ${doc.int_defense === 'counter_sortie' ? 'v2-btn-good' : 'v2-btn-ghost'}"
+                    style="font-size:10px;padding:2px 6px"
+                    data-board-doc-ship="${escapeHtml(bc.target_ship_id)}" data-board-doc-ext-def="${escapeHtml(doc.ext_defense || 'point_defense_screen')}" data-board-doc-int-def="counter_sortie">⚔ 反击清廊</button>
+                </div>
+                <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" ${!bc.can_vent ? 'disabled' : ''}
+                    data-board-emerg-camp="${escapeHtml(bc.campaign_id)}" data-board-emerg-ship="${escapeHtml(bc.target_ship_id)}" data-board-emerg-act="vent_frontline" data-board-emerg-deck="${st.deckZ}">
+                    💨 前线抽真空${num(bc.vent_cooldown_days) > 0 ? ` (${bc.vent_cooldown_days}d)` : ''}
+                  </button>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" ${!bc.can_seal_core ? 'disabled' : ''}
+                    data-board-emerg-camp="${escapeHtml(bc.campaign_id)}" data-board-emerg-ship="${escapeHtml(bc.target_ship_id)}" data-board-emerg-act="seal_core">
+                    🔒 锁死深核${num(bc.seal_cooldown_days) > 0 ? ` (${bc.seal_cooldown_days}d)` : ''}
+                  </button>
+                  <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" ${!bc.can_scuttle ? 'disabled' : ''}
+                    data-board-emerg-camp="${escapeHtml(bc.campaign_id)}" data-board-emerg-ship="${escapeHtml(bc.target_ship_id)}" data-board-emerg-act="scuttle_charge">
+                    ☠ 启动自毁引信
+                  </button>
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="v2-stage-glass" style="padding:8px 10px;border:1px solid rgba(251,191,36,0.42)">
+              <div class="v2-between" style="margin-bottom:5px;gap:6px">
+                <strong style="font-size:11.5px;color:#fde68a">🚀 呼叫外部飞船增援 (${reinforceOpts.length} 支在场)</strong>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="font-size:10px;padding:2px 6px"
+                  data-board-req-camp="${escapeHtml(bc.campaign_id)}"
+                  data-board-req-ship="${escapeHtml(bc.target_ship_id)}"
+                  data-board-req-side="${viewerIsAttacker ? 'attacker' : 'defender'}">
+                  📡 广播求援(邻星舰队驰援)
+                </button>
+              </div>
+              ${reinforceOpts.length === 0 ? `
+                <div class="v2-muted" style="font-size:11px">同星系暂无可投送余兵外舰；可点右上广播召唤 1–2 跳外空闲友军驰援。</div>
+              ` : `
+                <div class="v2-col" style="gap:4px">
+                  ${reinforceOpts.slice(0, 4).map((opt) => `
+                    <div class="v2-between" style="font-size:11px;gap:6px;padding:4px 6px;border-radius:5px;background:rgba(0,0,0,0.28)">
+                      <div>
+                        <b>${escapeHtml(opt.fleet_name)}</b>${opt.is_ally ? ' <span class="v2-pill v2-pill-cyan" style="font-size:9px">盟军</span>' : ''}
+                        <span class="v2-mono v2-muted"> · 载兵 ${fmtPersons(opt.available_heads)} · 预估近防战损 ${num(opt.est_pd_loss_pct)}%</span>
+                      </div>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-amber"
+                        data-board-wave-camp="${escapeHtml(bc.campaign_id)}"
+                        data-board-wave-ship="${escapeHtml(bc.target_ship_id)}"
+                        data-board-wave-fleet="${escapeHtml(opt.fleet_id)}"
+                        data-board-wave-side="${escapeHtml(opt.side)}"
+                        data-board-wave-heads="${Math.min(num(opt.available_heads, 1000), Math.max(500, num(opt.shuttle_cap_per_day, 1500)))}">
+                        🚀 投送增援
+                      </button>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+        ` : ''}
       ` : `
         <div class="v2-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
           <span class="v2-muted" style="font-size:11.5px">
-            俯视立体剖面走廊防御拓扑图：多分隔蜂窝舱与重装兵营提供 1.65×–2.15× 掩体阻击力，大跨度通高巨舱与空走廊则一马平川。
+            三维多甲板舱室防御拓扑图：和平期平民可进入的商业街/居住城结构对外可见，核心舱段需间谍渗透或实战推进逐格揭露。
           </span>
           <div class="v2-row" style="gap:6px;font-size:10.5px;flex-wrap:wrap">
-            <span class="v2-pill" style="border-color:#f87171;color:#fecaca">🔴 攻方夺占</span>
-            <span class="v2-pill" style="border-color:#fbbf24;color:#fde68a">🟠 争夺前线</span>
-            <span class="v2-pill" style="border-color:#34d399;color:#a7f3d0">🟢 蜂窝/兵营强点</span>
-            <span class="v2-pill" style="border-color:#38bdf8;color:#bae6fd">🎯 舰桥/聚变核心</span>
+            <span class="v2-pill" style="border-color:#f87171;color:#fecaca">🔴 攻方常规点</span>
+            <span class="v2-pill" style="border-color:#38bdf8;color:#bae6fd">🔵 守军常规点</span>
+            <span class="v2-pill" style="border-color:#f59e0b;color:#fde68a">👑⚡☣ 精锐战团</span>
+            <span class="v2-pill" style="border-color:#34d399;color:#a7f3d0">🚪🔫💣 工事重武器</span>
           </div>
         </div>
+        ${role === 'lord' && entry?.id ? `
+          <div class="v2-stage-glass" style="padding:7px 10px;margin-bottom:8px;border:1px solid rgba(56,189,248,0.34)">
+            <div class="v2-between" style="flex-wrap:wrap;gap:6px">
+              <strong style="font-size:11px;color:#bae6fd">🛡 本舰常备跳帮防御方案（战前预置）</strong>
+              <div class="v2-row" style="gap:4px;flex-wrap:wrap">
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="font-size:10px;padding:2px 6px"
+                  data-board-doc-ship="${escapeHtml(entry.id)}" data-board-doc-ext-def="point_defense_screen" data-board-doc-int-def="bulkhead_hold">🔫 近防火网 + 🚪 隔舱死守</button>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="font-size:10px;padding:2px 6px"
+                  data-board-doc-ship="${escapeHtml(entry.id)}" data-board-doc-ext-def="point_defense_screen" data-board-doc-int-def="counter_sortie">🔫 近防火网 + ⚔ 反击清廊</button>
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" style="font-size:10px;padding:2px 6px"
+                  data-board-doc-ship="${escapeHtml(entry.id)}" data-board-doc-ext-def="escort_intercept" data-board-doc-int-def="bulkhead_hold">✈ 护航截击 + 🚪 隔舱死守</button>
+              </div>
+            </div>
+          </div>
+        ` : ''}
       `}
 
-      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:8px">
-        <div class="v2-mono v2-muted" style="text-align:center;font-size:11px">◀ 左舷外圈 (Port)</div>
-        <div class="v2-mono v2-muted" style="text-align:center;font-size:11px">▲ 中轴主龙骨 (Spine)</div>
-        <div class="v2-mono v2-muted" style="text-align:center;font-size:11px">右舷外圈 (Starboard) ▶</div>
-        ${mainDeckCells.map((cell) => renderCutawayCellTile(cell, role, entry.id, activeCell?.cell_id ?? -1)).join('')}
-      </div>
-
-      ${deepCoreCell ? `
-        <div style="max-width:420px;margin:0 auto 10px auto">
-          <div class="v2-mono v2-muted" style="text-align:center;font-size:10.5px;margin-bottom:4px">▼ 泰坦深层主龙骨核心装甲井 (连接 #4/#6/#7/#8/#10)</div>
-          ${renderCutawayCellTile(deepCoreCell, role, entry.id, activeCell?.cell_id ?? -1)}
+      ${use3dSvg ? `
+        <div style="display:grid;grid-template-columns:minmax(260px,1fr) 220px;gap:10px;margin-bottom:10px;padding:10px;border-radius:10px;background:rgba(9,14,26,0.72);border:1px solid rgba(248,113,113,0.34)">
+          <div>
+            ${renderMultiDeckBlueprintSvg({
+              geometry: deckGeo,
+              layout: deckRt?.layout || null,
+              evaluation: null,
+              runtime: deckRt,
+              boarding: bc,
+              activeDeckZ: st.deckZ,
+              activeDomain: 'inspect',
+              activeFilter: bc ? 'boarding' : 'damage',
+              selectedCellId: st.cellId >= 0 ? st.cellId : null,
+              interactive: true,
+              idPrefix: `brd-${role}`,
+            })}
+          </div>
+          <div class="v2-col" style="gap:8px">
+            ${renderDeckElevatorHtml({
+              geometry: deckGeo,
+              activeDeckZ: st.deckZ,
+              runtime: deckRt,
+              boarding: bc,
+              roleTag: `cutaway-${role}`,
+            })}
+            <div class="v2-card" style="padding:8px;background:rgba(15,23,42,0.72);font-size:10.5px">
+              <strong style="color:#fde68a">图例说明</strong>
+              <div class="v2-col" style="gap:3px;margin-top:4px;color:#cbd5e1">
+                <div>🔴/🔵 彩色圆点 = 攻/守常规兵力</div>
+                <div>👑⚡☣🐗💎⚙☠ = 精锐战团图标</div>
+                <div>🚪防爆门 · 🔫机枪塔(⚡断电) · 💣重炮</div>
+                <div>? 灰色斜纹 = 战争迷雾未侦明</div>
+                <div>⚠ 虚线框 = 改装后过期旧情报</div>
+              </div>
+            </div>
+          </div>
         </div>
-      ` : ''}
+      ` : `
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:8px">
+          <div class="v2-mono v2-muted" style="text-align:center;font-size:11px">◀ 左舷外圈 (Port)</div>
+          <div class="v2-mono v2-muted" style="text-align:center;font-size:11px">▲ 中轴主龙骨 (Spine)</div>
+          <div class="v2-mono v2-muted" style="text-align:center;font-size:11px">右舷外圈 (Starboard) ▶</div>
+          ${mainDeckCells.map((cell) => renderCutawayCellTile(cell, role, entry.id, activeCell?.cell_id ?? -1)).join('')}
+        </div>
+
+        ${deepCoreCell ? `
+          <div style="max-width:420px;margin:0 auto 10px auto">
+            <div class="v2-mono v2-muted" style="text-align:center;font-size:10.5px;margin-bottom:4px">▼ 泰坦深层主龙骨核心装甲井</div>
+            ${renderCutawayCellTile(deepCoreCell, role, entry.id, activeCell?.cell_id ?? -1)}
+          </div>
+        ` : ''}
+      `}
 
       ${activeCell ? `
         <div style="padding:8px 11px;border-radius:7px;background:rgba(15,23,42,0.72);border:1px solid rgba(148,163,184,0.24);margin-bottom:8px">
@@ -1192,6 +1410,99 @@ export function handleShipCutawayUiClick(btn, _stageEl, sendCmd, onLocalRerender
       attacker_fleet_id: btn.dataset.launchBoardingFleet,
       target_ship_id: btn.dataset.launchBoardingTarget,
     });
+    return true;
+  }
+
+  if (btn.dataset.infiltrateShip) {
+    sendCmd?.({
+      type: 'infiltrate_ship_intel',
+      target_ship_id: btn.dataset.infiltrateShip,
+      deep_core_probe: false,
+    });
+    return true;
+  }
+
+  if (btn.dataset.boardPlanCamp && btn.dataset.boardPlanShip && btn.dataset.boardPlanJson) {
+    try {
+      const mission_plan = JSON.parse(btn.dataset.boardPlanJson);
+      sendCmd?.({
+        type: 'set_boarding_mission_plan',
+        campaign_id: btn.dataset.boardPlanCamp,
+        target_ship_id: btn.dataset.boardPlanShip,
+        mission_plan,
+      });
+    } catch {}
+    return true;
+  }
+
+  if (btn.dataset.boardDocFleet) {
+    sendCmd?.({
+      type: 'set_ship_boarding_doctrine',
+      fleet_id: btn.dataset.boardDocFleet,
+      ship_id: null,
+      ext_offense: btn.dataset.boardDocExtOff || 'force_breach',
+      int_offense: btn.dataset.boardDocIntOff || 'spearhead_core',
+      ext_defense: 'point_defense_screen',
+      int_defense: 'bulkhead_hold',
+    });
+    return true;
+  }
+
+  if (btn.dataset.boardDocShip) {
+    sendCmd?.({
+      type: 'set_ship_boarding_doctrine',
+      fleet_id: null,
+      ship_id: btn.dataset.boardDocShip,
+      ext_offense: 'force_breach',
+      int_offense: 'spearhead_core',
+      ext_defense: btn.dataset.boardDocExtDef || 'point_defense_screen',
+      int_defense: btn.dataset.boardDocIntDef || 'bulkhead_hold',
+    });
+    return true;
+  }
+
+  if (btn.dataset.boardEmergCamp && btn.dataset.boardEmergShip && btn.dataset.boardEmergAct) {
+    sendCmd?.({
+      type: 'trigger_boarding_emergency',
+      campaign_id: btn.dataset.boardEmergCamp,
+      target_ship_id: btn.dataset.boardEmergShip,
+      action: btn.dataset.boardEmergAct,
+      deck_z: btn.dataset.boardEmergDeck !== undefined ? Number(btn.dataset.boardEmergDeck) : null,
+    });
+    return true;
+  }
+
+  if (btn.dataset.boardReqCamp && btn.dataset.boardReqShip) {
+    sendCmd?.({
+      type: 'request_boarding_support',
+      campaign_id: btn.dataset.boardReqCamp,
+      target_ship_id: btn.dataset.boardReqShip,
+      side: btn.dataset.boardReqSide || 'defender',
+      desired_heads: 2000,
+      expiry_day: 0,
+    });
+    return true;
+  }
+
+  if (btn.dataset.boardWaveCamp && btn.dataset.boardWaveShip && btn.dataset.boardWaveFleet) {
+    sendCmd?.({
+      type: 'dispatch_boarding_wave',
+      campaign_id: btn.dataset.boardWaveCamp,
+      target_ship_id: btn.dataset.boardWaveShip,
+      source_fleet_id: btn.dataset.boardWaveFleet,
+      source_ship_id: null,
+      side: btn.dataset.boardWaveSide || 'attacker',
+      unit_kind: null,
+      heads: Math.max(100, num(btn.dataset.boardWaveHeads, 1000)),
+      entry_face_idx: null,
+    });
+    return true;
+  }
+
+  if (btn.dataset.deckCell !== undefined) {
+    const st = uiState.lord;
+    st.cellId = num(btn.dataset.deckCell, 0);
+    onLocalRerender?.();
     return true;
   }
 

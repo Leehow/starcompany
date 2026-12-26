@@ -49,7 +49,11 @@ pub mod peacetime_ops;
 // --- [spear-shield-combat-intel] ---
 pub mod combat_intel;
 // --- [ground-boarding-multi-branch] ---
+pub mod crisis_budget;
+pub mod force_transfer;
 pub mod ground_warfare;
+pub mod occupation;
+pub mod ship_intel;
 // --- [wild-deep-space-factions] ---
 pub mod wild_factions;
 // --- [phase2-space-city] ---

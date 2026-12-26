@@ -795,6 +795,8 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
         match rec_snap.mode {
             PeacetimeShipMode::CombatStandby => {}
             PeacetimeShipMode::PortLeaseAndDrill => {
+                // Civilian commercial lease exposes public SpaceBays + 1-hop whitelisted corridors to rival naval intel!
+                crate::v2::ship_intel::refresh_public_civilian_exposure(world, &sid);
                 // Prosperous home port entertainment/commercial firms lease huge ammo/supply mega-bays!
                 let host_infra_bp = rec_snap
                     .assigned_planet_id
@@ -826,6 +828,8 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                 bonus_rel_bp = 12;
             }
             PeacetimeShipMode::ArmedMerchantCharter => {
+                // Armed merchant charter docking at ports exposes civilian-accessible cargo/promenade bays!
+                crate::v2::ship_intel::refresh_public_civilian_exposure(world, &sid);
                 // Domestic carrier charters the armed hull + crew: absorbs ~90% SLA upkeep + pays net rent!
                 let has_pact = world.polities.get(&polity_id).is_some_and(|p| {
                     p.diplomacy

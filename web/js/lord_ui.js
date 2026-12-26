@@ -1302,12 +1302,27 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
           </div>
         ` : ''}
 
-        <div class="v2-row" style="margin-bottom:10px">
+        <div class="v2-row" style="margin-bottom:10px;flex-wrap:wrap">
           ${sys.is_chokepoint ? '<span class="v2-pill v2-pill-gold">◆ 战略咽喉</span>' : ''}
           ${sys.is_contested_frontier ? '<span class="v2-pill v2-pill-purple">✦ 富矿争夺带</span>' : ''}
           ${sys.blockaded_days > 0 ? `<span class="v2-wax-seal">⛔ 封锁 ${sys.blockaded_days} 日</span>` : ''}
-          ${sys.occupied_by ? `<span class="v2-wax-seal">⚔ 被 ${escapeHtml(ctx.politiesMap.get(sys.occupied_by)?.name || sys.occupied_by)} 占领</span>` : ''}
+          ${sys.occupied_by ? `<span class="v2-wax-seal">🚩 被 ${escapeHtml(ctx.politiesMap.get(sys.occupied_by)?.name || sys.occupied_by)} 全面占领</span>` : ''}
+          ${!sys.occupied_by && sys.orbital_control_by && sys.orbital_control_by !== sys.owner_polity ? `<span class="v2-pill v2-pill-gold">🛰 ${escapeHtml(ctx.politiesMap.get(sys.orbital_control_by)?.name || sys.orbital_control_by)} 夺取制空权 · 待陆军登星</span>` : ''}
         </div>
+        ${sys.orbital_control_by === ctx.myPolity?.id && sys.owner_polity !== ctx.myPolity?.id ? `
+          <div class="v2-stage-glass" style="padding:7px 9px;margin-bottom:10px;border:1px solid rgba(251,191,36,0.42)">
+            <div class="v2-between" style="font-size:11.5px;margin-bottom:5px">
+              <strong style="color:#fde68a">🛰 我方轨道行动姿态</strong>
+              <span class="v2-muted v2-mono">${escapeHtml(sys.orbital_stance || 'blockade_only')}</span>
+            </div>
+            <div class="v2-row" style="gap:5px;flex-wrap:wrap">
+              ${[['blockade_only', '⛔ 严密封锁'], ['selective_bombard', '🎯 精准炸工事'], ['heavy_siege', '🔥 重火力压制']].map(([stVal, stLbl]) => `
+                <button type="button" class="v2-btn v2-btn-sm ${(sys.orbital_stance || 'blockade_only') === stVal ? 'v2-btn-primary' : 'v2-btn-ghost'}"
+                  data-orbital-sys="${escapeHtml(sys.id)}" data-orbital-stance="${stVal}">${stLbl}</button>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
 
         <div class="v2-col" style="gap:8px;padding-top:8px;border-top:1px solid var(--v2-border)">
           ${(isSensorUnknown || sys.can_survey || sys.survey_order) ? renderSurveyAgencyPanelHtml(ctx, sys) : ''}
@@ -3855,6 +3870,14 @@ export function createLordUi(rootEl, { sendCmd, getView, getRoomAuth, onOpenOthe
         term_months: 60,
         min_upfront: 600,
         royalty_bp: 2200,
+      });
+      return;
+    }
+    if (btn.dataset.orbitalSys && btn.dataset.orbitalStance) {
+      sendCmd?.({
+        type: 'set_orbital_operation',
+        system_id: btn.dataset.orbitalSys,
+        stance: btn.dataset.orbitalStance,
       });
       return;
     }

@@ -722,6 +722,7 @@ fn try_generate_once(
                 neighbors,
                 owner_polity: None,
                 occupied_by: None,
+                orbital_control_by: None,
                 starbase_hp: 1200_000,
                 starbase_max_hp: 1200_000,
                 is_chokepoint: is_choke,

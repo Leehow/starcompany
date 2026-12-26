@@ -102,4 +102,14 @@ return {
   rd_gen_metric_thresholds_bp = { 10650, 11300, 11950, 12600, 13150 },
   -- 真实慢节奏造船工期全局倍率（bp，10000 = 1.0x 基准慢节奏：小型数月~半年、中型 3-6 年、大型 14-18 年、泰坦 110-160 年）
   ship_build_time_scale_bp = 10000,
+
+  -- ==================== 强制陆军登星、三维多甲板跳帮与四阵营多危机导演 ====================
+  -- 有运营星球的星系拆星堡仅获轨道制空权，必须靠陆军登陆攻陷地表才确立全面占领
+  require_ground_invasion_for_operational_planets = true,
+  -- 多危机编排模式："staggered"（默认错峰）| "concurrent"（并发高压）| "sandbox"（无限制）
+  crisis_mode = "staggered",
+  -- 危机导演最大半槽上限（虫潮=2、大型野生远征=2、织星奇袭=1，默认 4 = 最多 2 条主力战线）
+  max_crisis_half_slots = 4,
+  -- 四大野生阵营开放大型远征的起始月份（96 = 第 8 年）
+  wild_expedition_start_month = 96,
 }

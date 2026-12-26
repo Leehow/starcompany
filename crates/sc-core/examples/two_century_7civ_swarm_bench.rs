@@ -71,9 +71,12 @@ fn main() {
         .nth(2)
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(default_swarm_year);
+    let map_seed: String = std::env::args()
+        .nth(3)
+        .unwrap_or_else(|| "phase5_7civ_200y_grand_game_v1".to_string());
 
     let spec = GalaxySpec {
-        map_seed: "phase5_7civ_200y_grand_game_v1".to_string(),
+        map_seed,
         system_count: 100,
         empire_count: 7,
         use_static_test_map: false,
@@ -127,6 +130,12 @@ fn main() {
     let mut flexible_shop_workshop_months = 0u64;
     let mut food_encourage_polity_months = 0u64;
     let mut seen_battle_ids = std::collections::BTreeSet::<String>::new();
+    // Non-gameable boarding campaign tracker: campaign_id -> (uses_3d, max_ext_att, max_ext_def, max_mid_battle)
+    let mut seen_boardings = BTreeMap::<String, (bool, u16, u16, u16)>::new();
+    let mut boarding_captures = 0u32;
+    let mut boarding_sabotages = 0u32;
+    let mut boarding_destructions = 0u32;
+    let mut boarding_repels = 0u32;
 
     println!(
         "\nyear | civs | col_sys | hum_wars | pacts | top_civ(share%) | b2_coal | swarm_stage(ships/kill/devour) | reg_yards | parl_rep | lego_bps | flow_ws | p95_ms"
@@ -136,10 +145,31 @@ fn main() {
     let t_sim = Instant::now();
     for day_idx in 1..=total_days {
         let t0 = Instant::now();
-        step_day_v2(&mut world, &weights).expect("step_day_v2 must never fail across 200 years");
+        let day_notes = step_day_v2(&mut world, &weights)
+            .expect("step_day_v2 must never fail across 200 years");
         tick_latencies_us.push(t0.elapsed().as_micros() as u64);
         for br in &world.battle_reports {
             seen_battle_ids.insert(br.id.clone());
+        }
+        for camp in world.assets.active_boardings.values() {
+            let e = seen_boardings
+                .entry(camp.campaign_id.clone())
+                .or_insert((camp.uses_3d_multideck, 0, 0, 0));
+            e.0 |= camp.uses_3d_multideck;
+            e.1 = e.1.max(camp.ext_waves_landed_att);
+            e.2 = e.2.max(camp.ext_waves_landed_def);
+            e.3 = e.3.max(camp.mid_battle_arrival_waves);
+        }
+        for note in &day_notes {
+            if note.contains("【跳帮夺舰") {
+                boarding_captures += 1;
+            } else if note.contains("【跳帮破袭撤离完成】") {
+                boarding_sabotages += 1;
+            } else if note.contains("【跳帮毁舰】") {
+                boarding_destructions += 1;
+            } else if note.contains("【跳帮击退】") {
+                boarding_repels += 1;
+            }
         }
 
         // Monthly sampling
@@ -523,12 +553,36 @@ fn main() {
         .map(|s| s.heads)
         .sum();
     println!(
-        "Ground & Boarding Multi-Branch Corps: StandingHeads={} | EmbarkedMarineSlices={} | GenePaladins={} | CompletedPlanetaryInvasions={} | ActiveCampaigns={}",
+        "Ground & Boarding Multi-Branch Corps: StandingHeads={} | EmbarkedMarineSlices={} | GenePaladins={} | CompletedPlanetaryInvasions={} (HumanLandings={}/Conquests={} WildLandings={}/Conquests={} Liberations={} EnclavePurges={} BranchesFought={}) | ActiveCampaigns={}",
         total_ground_standing,
         total_ground_embarked,
         total_ground_paladins,
         gw.completed_invasions_total,
+        gw.human_landings_launched,
+        gw.human_conquests_completed,
+        gw.wild_landings_launched,
+        gw.wild_conquests_completed,
+        gw.liberations_completed,
+        gw.enclave_purges_completed,
+        gw.branches_fought_mask.count_ones(),
         gw.active_campaigns.len(),
+    );
+    let brd_total = seen_boardings.len();
+    let brd_3d = seen_boardings.values().filter(|v| v.0).count();
+    let brd_ext_att: u32 = seen_boardings.values().map(|v| v.1 as u32).sum();
+    let brd_ext_def: u32 = seen_boardings.values().map(|v| v.2 as u32).sum();
+    let brd_mid: u32 = seen_boardings.values().map(|v| v.3 as u32).sum();
+    println!(
+        "3D Multi-Deck Boarding & External Relief: TotalCampaigns={} (3DMultiDeck={}) | ExtWaves(Att={} / Def={} / MidBattle={}) | Outcomes(Captures={} / Sabotages={} / Destructions={} / Repels={})",
+        brd_total,
+        brd_3d,
+        brd_ext_att,
+        brd_ext_def,
+        brd_mid,
+        boarding_captures,
+        boarding_sabotages,
+        boarding_destructions,
+        boarding_repels,
     );
     let wf = &world.governance.wild_factions;
     let wf_summary: Vec<String> = wf
@@ -541,9 +595,19 @@ fn main() {
                 .values()
                 .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(fid.clone()))
                 .count();
+            let held = sc_core::v2::wild_factions::count_wild_occupied_planets(&world, fid);
             format!(
-                "{}(ships={},stock={},raids={},contracts={},purged={})",
-                fid, ships, f.ecological_stock, f.raids_launched, f.contracts_fulfilled, f.purged
+                "{}(phase={:?},ships={},held={},crusades={},captured={},stock={},raids={},contracts={},purged={})",
+                fid,
+                f.invasion_phase,
+                ships,
+                held,
+                f.crusades_launched,
+                f.planets_captured_total,
+                f.ecological_stock,
+                f.raids_launched,
+                f.contracts_fulfilled,
+                f.purged
             )
         })
         .collect();

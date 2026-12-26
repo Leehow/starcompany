@@ -1303,6 +1303,11 @@ fn react_polity_daily_with_routes(
         if fleet.owner_house.is_some()
             || fleet.ship_ids.is_empty()
             || in_battle_sys.contains(&fleet.system_id)
+            || crate::v2::ground_warfare::fleet_is_locked_to_invasion_task(
+                world,
+                &polity.id,
+                &fleet.id,
+            )
         {
             continue;
         }
@@ -1708,6 +1713,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
             out.push((seat, cmd));
         }
     }
+    out.extend(super::boarding_combat::plan_daily_boarding_relief_fleet_moves(world));
     out
 }
 
@@ -3641,6 +3647,7 @@ mod tests {
                 neighbors: vec!["sys_1".into()],
                 owner_polity: Some("emp_0".into()),
                 occupied_by: None,
+                orbital_control_by: None,
                 starbase_hp: 1_000_000,
                 starbase_max_hp: 1_000_000,
                 is_chokepoint: false,
@@ -3662,6 +3669,7 @@ mod tests {
                 neighbors: vec!["sys_0".into()],
                 owner_polity: None,
                 occupied_by: None,
+                orbital_control_by: None,
                 starbase_hp: 1_000_000,
                 starbase_max_hp: 1_000_000,
                 is_chokepoint: true,
@@ -4172,6 +4180,7 @@ mod tests {
                     neighbors: nbrs,
                     owner_polity: if i == 11 { Some("emp_1".into()) } else { None },
                     occupied_by: None,
+                    orbital_control_by: None,
                     starbase_hp: 1_000_000,
                     starbase_max_hp: 1_000_000,
                     is_chokepoint: false,
@@ -4287,6 +4296,7 @@ mod tests {
                 neighbors: vec!["sys_1".into()],
                 owner_polity: Some("emp_1".into()),
                 occupied_by: None,
+                orbital_control_by: None,
                 starbase_hp: 1_000_000,
                 starbase_max_hp: 1_000_000,
                 is_chokepoint: false,

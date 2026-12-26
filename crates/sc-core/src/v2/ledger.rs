@@ -406,6 +406,9 @@ pub struct AssetRegistry {
     pub blueprint_deck_layouts: BTreeMap<crate::v2::types::BlueprintId, crate::v2::ship::DeckLayout>,
     #[serde(default)]
     pub ship_deck_states: BTreeMap<ShipId, crate::v2::ship::ShipDeckRuntimeState>,
+    #[serde(default)]
+    pub ship_internal_defenses:
+        BTreeMap<ShipId, crate::v2::ship::boarding_graph::ShipInternalDefenseState>,
 }
 
 impl AssetRegistry {

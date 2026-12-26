@@ -2277,6 +2277,119 @@ fn dispatch_command_inner(
             Seat::Lord { polity_id },
             SeatCommand::PurgeRiftCorruption { planet_id },
         ) => super::wild_factions::purge_rift_corruption(world, polity_id, planet_id),
+        // --- [multideck-boarding-v2 & occupation] ---
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetShipBoardingDoctrine {
+                fleet_id,
+                ship_id,
+                ext_offense,
+                int_offense,
+                ext_defense,
+                int_defense,
+            },
+        ) => super::boarding_combat::set_ship_boarding_doctrine(
+            world,
+            polity_id,
+            fleet_id.as_deref(),
+            ship_id.as_deref(),
+            super::boarding_combat::BoardingDoctrineSet {
+                ext_offense: *ext_offense,
+                int_offense: *int_offense,
+                ext_defense: *ext_defense,
+                int_defense: *int_defense,
+            },
+            true,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::RequestBoardingSupport {
+                campaign_id,
+                target_ship_id,
+                side,
+                desired_heads,
+                expiry_day,
+            },
+        ) => super::boarding_combat::request_boarding_support(
+            world,
+            polity_id,
+            campaign_id,
+            target_ship_id,
+            *side,
+            *desired_heads,
+            *expiry_day,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::DispatchBoardingWave {
+                campaign_id,
+                target_ship_id,
+                source_fleet_id,
+                source_ship_id,
+                side,
+                unit_kind,
+                heads,
+                entry_face_idx,
+            },
+        ) => super::boarding_combat::dispatch_boarding_wave(
+            world,
+            polity_id,
+            campaign_id,
+            target_ship_id,
+            source_fleet_id,
+            source_ship_id.as_deref(),
+            *side,
+            unit_kind.as_deref(),
+            *heads,
+            *entry_face_idx,
+            true,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::TriggerBoardingEmergency {
+                campaign_id,
+                target_ship_id,
+                action,
+                deck_z,
+            },
+        ) => super::boarding_combat::trigger_boarding_emergency(
+            world,
+            polity_id,
+            campaign_id,
+            target_ship_id,
+            *action,
+            *deck_z,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetBoardingMissionPlan {
+                campaign_id,
+                target_ship_id,
+                mission_plan,
+            },
+        ) => super::boarding_combat::set_boarding_mission_plan(
+            world,
+            polity_id,
+            campaign_id,
+            target_ship_id,
+            *mission_plan,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::InfiltrateShipIntel {
+                target_ship_id,
+                deep_core_probe,
+            },
+        ) => super::ship_intel::infiltrate_ship_intel(
+            world,
+            polity_id,
+            target_ship_id,
+            *deep_core_probe,
+        ),
+        (
+            Seat::Lord { polity_id },
+            SeatCommand::SetOrbitalOperation { system_id, stance },
+        ) => super::occupation::set_orbital_operation(world, polity_id, system_id, *stance),
         // --- [phase2-patent-ecosystem] ---
         (
             Seat::Corp { corp_id },
@@ -2708,7 +2821,8 @@ pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<
     notes.extend(super::wild_factions::step_wild_factions_day(world)?);
 
     // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
-    let daily_ai_cmds = ai::react_daily(world);
+    let mut daily_ai_cmds = ai::react_daily(world);
+    daily_ai_cmds.extend(super::ground_warfare::step_ai_daily_ground_invasions(world));
     for (seat, cmd) in daily_ai_cmds {
         let seq = world.last_applied_seq + 1;
         let env = CommandEnvelope {

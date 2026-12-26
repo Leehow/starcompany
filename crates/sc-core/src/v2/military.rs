@@ -430,10 +430,13 @@ fn polities_trade_pact(world: &WorldV2, a: &str, b: &str) -> bool {
         .is_some_and(|d| matches!(d, DiplomaticState::TradePact))
 }
 
-/// Effective controller of a system (occupier overrides nominal owner).
+/// Effective orbital/space controller of a system (full occupation or orbital supremacy overrides nominal owner).
 fn system_controller<'a>(world: &'a WorldV2, system_id: &str) -> Option<&'a str> {
     let sys = world.galaxy.systems.get(system_id)?;
-    sys.occupied_by.as_deref().or(sys.owner_polity.as_deref())
+    sys.occupied_by
+        .as_deref()
+        .or(sys.orbital_control_by.as_deref())
+        .or(sys.owner_polity.as_deref())
 }
 
 /// Systems currently containing active hostile fleets relative to `polity_id`.
@@ -782,6 +785,10 @@ pub fn assign_ship_crew(
                         .as_deref()
                         .is_some_and(|occ| occ != polity_id)
                     || sys
+                        .orbital_control_by
+                        .as_deref()
+                        .is_some_and(|orb| orb != polity_id)
+                    || sys
                         .owner_polity
                         .as_deref()
                         .is_some_and(|own| own != polity_id)
@@ -950,6 +957,7 @@ pub fn move_fleet(
         .get(destination)
         .is_some_and(|s| {
             s.occupied_by.is_none()
+                && s.orbital_control_by.as_deref().is_none_or(|orb| orb == polity_id)
                 && s.owner_polity.as_deref().is_some_and(|op| {
                     op == polity_id
                         || (!crate::v2::wild_factions::is_non_civilized_polity(op)
@@ -1502,6 +1510,7 @@ pub fn set_diplomacy(
                 .unwrap()
                 .diplomacy
                 .insert(polity_id.to_string(), DiplomaticState::War { war_score_bp: 0 });
+            crate::v2::occupation::bump_war_epoch(world, polity_id, target);
 
             // Record bilateral war initiator, start day, pre-war borders, and default war goals:
             // initiator starts with Annex; defender defaults strictly to DefeatInvader (击退入侵).
@@ -1577,11 +1586,13 @@ pub fn set_diplomacy(
                 .diplomacy
                 .insert(polity_id.to_string(), DiplomaticState::Truce { until_month: truce_until });
 
-            // Terminate any active battles between these two polities.
+            // Terminate any active battles, boarding campaigns, and ground invasions between these two polities.
             world.battles.retain(|b| {
                 !((b.attacker_polity == polity_id && b.defender_polity == target)
                     || (b.attacker_polity == target && b.defender_polity == polity_id))
             });
+            crate::v2::boarding_combat::conclude_boardings_for_war_pair(world, polity_id, target);
+            crate::v2::ground_warfare::conclude_ground_campaigns_for_war_pair(world, polity_id, target);
 
             // Consume bilateral WarRecord and settle borders strictly according to each side's war goal:
             // - DefeatInvader NEVER auto-annexes enemy border systems; occupied enemy systems return cleanly.
@@ -1648,6 +1659,8 @@ pub fn set_diplomacy(
                     }
                 }
             }
+            // Clear any remaining partial orbital/surface occupation records for this war pair (closes Codex B3!).
+            crate::v2::occupation::clear_war_pair_occupations(world, polity_id, target);
 
             let mut vassal_note = String::new();
             let a_occ = occupied_enemy_counts.get(polity_id).copied().unwrap_or(0);
@@ -1971,6 +1984,26 @@ fn record_ship_crew_casualties(world: &mut WorldV2, polity_id: &str, system_id: 
             *cohort_tracked_by_planet
                 .entry(c.origin_planet.clone())
                 .or_insert(0) += c.persons;
+        }
+    }
+    for camp in world.assets.active_boardings.values() {
+        for wave in &camp.pending_waves {
+            for sl in &wave.slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *cohort_tracked_by_planet
+                        .entry(sl.origin_planet.clone())
+                        .or_insert(0) += sl.heads;
+                }
+            }
+        }
+        for slices in camp.attacker_by_cell.values() {
+            for sl in slices {
+                if !sl.is_non_human && sl.heads > 0 {
+                    *cohort_tracked_by_planet
+                        .entry(sl.origin_planet.clone())
+                        .or_insert(0) += sl.heads;
+                }
+            }
         }
     }
 
@@ -3568,8 +3601,18 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             .count() as u32;
 
         for snap in &res.att_snaps {
-            if let Some(&dmg_sub) = res.dmg_to_att.get(&snap.ship_id) {
-                let Some(prev_hp) = world.assets.ships.get(&snap.ship_id).map(|s| s.hp_milli)
+            if let Some(&raw_dmg_sub) = res.dmg_to_att.get(&snap.ship_id) {
+                let (hull_mult_bp, _, _) = crate::v2::boarding_combat::boarding_suppression_modifiers(
+                    world,
+                    &res.defender_fac.polity_id,
+                    &snap.ship_id,
+                );
+                let dmg_sub = round_div_i128(raw_dmg_sub * hull_mult_bp, 10_000);
+                let Some((prev_hp, max_hp)) = world
+                    .assets
+                    .ships
+                    .get(&snap.ship_id)
+                    .map(|s| (s.hp_milli, s.specs.max_hp_milli.max(1)))
                 else {
                     continue;
                 };
@@ -3582,6 +3625,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     def_cap_cnt,
                     res.next_round,
                     sys_id,
+                );
+                let hp_loss_bp = (((prev_hp - reg_out.effective_next_hp_milli).max(0) as i128
+                    * 10_000)
+                    / max_hp as i128)
+                    .clamp(0, 10_000) as u32;
+                crate::v2::boarding_combat::record_naval_combat_stall_day(
+                    world,
+                    &snap.ship_id,
+                    hp_loss_bp,
                 );
                 att_crew_loss_round += reg_out.depressurization_shock_casualties;
 
@@ -3639,8 +3691,18 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             }
         }
         for snap in &res.def_snaps {
-            if let Some(&dmg_sub) = res.dmg_to_def.get(&snap.ship_id) {
-                let Some(prev_hp) = world.assets.ships.get(&snap.ship_id).map(|s| s.hp_milli)
+            if let Some(&raw_dmg_sub) = res.dmg_to_def.get(&snap.ship_id) {
+                let (hull_mult_bp, _, _) = crate::v2::boarding_combat::boarding_suppression_modifiers(
+                    world,
+                    &res.attacker_fac.polity_id,
+                    &snap.ship_id,
+                );
+                let dmg_sub = round_div_i128(raw_dmg_sub * hull_mult_bp, 10_000);
+                let Some((prev_hp, max_hp)) = world
+                    .assets
+                    .ships
+                    .get(&snap.ship_id)
+                    .map(|s| (s.hp_milli, s.specs.max_hp_milli.max(1)))
                 else {
                     continue;
                 };
@@ -3653,6 +3715,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     att_cap_cnt,
                     res.next_round,
                     sys_id,
+                );
+                let hp_loss_bp = (((prev_hp - reg_out.effective_next_hp_milli).max(0) as i128
+                    * 10_000)
+                    / max_hp as i128)
+                    .clamp(0, 10_000) as u32;
+                crate::v2::boarding_combat::record_naval_combat_stall_day(
+                    world,
+                    &snap.ship_id,
+                    hp_loss_bp,
                 );
                 def_crew_loss_round += reg_out.depressurization_shock_casualties;
 
@@ -3730,9 +3801,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     break;
                 }
             }
+            crate::v2::force_transfer::finalize_ship_removal(world, sid, "太空海战击毁");
             world.assets.ships.remove(sid);
-            world.assets.ship_cohorts.remove(sid);
-            world.assets.ship_damage_profiles.remove(sid);
         }
 
         // Permanently subtract any untracked fallback crew casualties from royal PlanetPopPool::assigned_ship_persons
@@ -4144,13 +4214,25 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             }
         }
 
-        // Case A: System occupied by enemy, enemy cleared, owner present -> liberate!
-        if occ_opt.is_some() && owner_ships_present && hostile_attacker.is_none() {
+        // Case A: System orbit or full occupation held by enemy, enemy cleared, owner present -> liberate orbit!
+        let orb_opt = world
+            .galaxy
+            .systems
+            .get(&sid)
+            .and_then(|s| s.orbital_control_by.clone());
+        if (occ_opt.is_some() || orb_opt.is_some()) && owner_ships_present && hostile_attacker.is_none() {
+            let is_swarm_occ = occ_opt.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
             if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
-                sys.occupied_by = None;
+                sys.orbital_control_by = None;
                 sys.starbase_hp = (sb_max / 4).max(100_000);
+                if is_swarm_occ {
+                    sys.occupied_by = None;
+                }
             }
-            events.push(format!("[{owner_pid}] 收复星系 {sys_name}！"));
+            if !is_swarm_occ {
+                let _ = crate::v2::occupation::derive_system_occupation(world, &sid);
+            }
+            events.push(format!("[{owner_pid}] 收复星系 {sys_name} 轨道防线！"));
             continue;
         }
 
@@ -4227,7 +4309,25 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         // Case C: Defender fleets cleared (both royal & loyal noble garrisons), hostile attacker present -> siege starbase!
         if !owner_ships_present && !loyal_house_ships_present {
             if let Some((att_pid, att_snaps)) = hostile_attacker {
-                if occ_opt.as_deref() == Some(att_pid.as_str()) {
+                let cur_orb = world
+                    .galaxy
+                    .systems
+                    .get(&sid)
+                    .and_then(|s| s.orbital_control_by.clone());
+                if occ_opt.as_deref() == Some(att_pid.as_str())
+                    || (att_pid != crate::v2::void_swarm::VOID_SWARM_POLITY_ID
+                        && cur_orb.as_deref() == Some(att_pid.as_str()))
+                {
+                    continue;
+                }
+                if sb_hp == 0 {
+                    if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+                        sys.orbital_control_by = Some(att_pid.clone());
+                        if att_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                            sys.occupied_by = Some(att_pid.clone());
+                        }
+                    }
+                    let _ = crate::v2::occupation::derive_system_occupation(world, &sid);
                     continue;
                 }
                 let (phi_bp, _) = compute_theater_modifiers(&att_snaps, width);
@@ -4245,17 +4345,20 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
 
                 let next_hp = (sb_hp - total_sb_dmg).max(0);
-                if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
-                    sys.starbase_hp = next_hp;
-                    if next_hp == 0 {
-                        sys.occupied_by = Some(att_pid.clone());
-                    }
-                }
                 if next_hp == 0 {
-                    add_war_score(world, &att_pid, &owner_pid, 1_500);
-                    events.push(format!(
-                        "[{att_pid}] 摧毁 {sys_name} 星堡防线，成功占领该星系！"
-                    ));
+                    let (_, note_opt) = crate::v2::occupation::on_starbase_destroyed(
+                        world,
+                        &sid,
+                        &att_pid,
+                        &owner_pid,
+                        sb_hp,
+                        next_hp,
+                    );
+                    if let Some(note) = note_opt {
+                        events.push(note);
+                    }
+                } else if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+                    sys.starbase_hp = next_hp;
                 }
             }
         }
@@ -4300,6 +4403,7 @@ mod tests {
                 neighbors: nbrs.into_iter().map(String::from).collect(),
                 owner_polity: owner.map(String::from),
                 occupied_by: None,
+                orbital_control_by: None,
                 starbase_hp: 500_000,
                 starbase_max_hp: 500_000,
                 is_chokepoint: false,

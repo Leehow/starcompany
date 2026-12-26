@@ -1,0 +1,47 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-26T05:59:56.702214+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/boarding-ground-wild-invasions/tri-party/01_draft_codex.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/boarding_combat.rs:L64-L205",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/boarding_combat.rs:L1060-L1165",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/military.rs:L4225-L4270",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/ground_warfare.rs:L2280-L2345",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/wild_factions.rs:L175-L245",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/wild_factions.rs:L1140-L1285"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 175.09,
+      "output_bytes": 15573,
+      "stderr_tail": "及完整CLI/Web。100年有效跳帮≥60次，多甲板≥30次，外援成功接驳≥30波，攻守各≥10波，新抵达舰增援≥5波，实际夺舰≥8艘。 |\n| **Phase 3** | 四阵营远征及虫潮并行。铁牙、熵蚀、硅枢各≥3次真实远征、各≥1次地表攻克；织星≥3次斩首行动、≥1次成功撤离；人类完成野生据点清剿≥2次。 |\n\n最终以 M1 Max、Release、36,000 日、固定基准种子加至少4个额外种子验收。行动按真实交战、接驳与控制权变化统计，禁止用命令提交数充数。\n\n- 每个种子资金漂移 **0 mCr**、原籍人口漂移 **0 人**；每条命令及月结通过账本验证。\n- 1、4、8线程同种子逐月状态摘要完全一致。\n- 每个种子 `P95 ≤ 12 ms/day`、总耗时 `≤420s`。相对387.7秒基线，新增平均预算仅 **0.897 ms/day**，必须采用活跃战役索引与事件驱动规划。\n- Y045 前七个人类文明全部存续，虫潮主攻期间仍有地面战役和非虫潮危机实际交战。\n- 频率指标以基准种子及五种子中位数同时通过为准，另报告最差种子、战争持续时间、舰船缴获率与各阵营灭亡年份。\n\n**实施顺序优先修复陆军占领闭环。** 只有陆军已经成为领土战争的真实成本，增援巨舰、保留登陆兵力、反击野生远征三个选择之间才会产生可衡量的战略取舍。\ntokens used\n30,747\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-26T06:07:47.380596+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/boarding-ground-wild-invasions/tri-party/05_review_codex.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/ship_cohorts.rs:L1-L140",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/ground_warfare.rs:L1040-L1120",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/ground_warfare.rs:L2280-L2345",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/military.rs:L4225-L4270",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/wild_factions.rs:L1025-L1155"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 251.27,
+      "output_bytes": 14332,
+      "stderr_tail": "tal` 同时包含据点清剿和普通占领。20次增援也可能全部来自同一场拆波。应独立统计首次有效登陆、夺星、解放、清剿、双方增援战役数、新抵达舰队贡献及增援改变胜负的案例。\n\n**5. 性能预算尚无实测支持。** `420−387.7=32.3s`，平均余量约 `0.8972ms/day`。现有 `resolve_front_round()` 使用多个 `BTreeMap`，旧跳帮 AI 还逐政权扫描舰船，因此“零每日堆分配”不能成立。验收应固定硬件和种子，分别测空闲日、月结日、多舰并发跳帮、虫潮重叠日，并比较单线程与多线程世界状态摘要。保留现有284项测试作为回归基础，增加多种子完整百年运行及最差样本报告。\n\n## 五、最值得保护的核心设计 Top 3\n\n1. **共享稀缺兵力。** 跳帮、反跳帮、登陆及驻防争夺同一批真实人员，让舰队战术产生持续的战略代价。\n2. **轨道控制与地表征服分离。** 这是恢复陆军存在价值、消除纯炮击吞并的关键，必须坚持单一占领派生入口。\n3. **基于真实三维舰体的双向持续增援。** 舰船设计、外部火力、舱室结构与新抵达援军共同决定战局，是整个方案最具辨识度的玩法。\n\n**放行条件**：先提交六项 `BLOCKER` 的修订契约、状态转换表及对应反例验收矩阵。人口、占领和终局结算具备可证明的闭合性后，再启动实现。\ntokens used\n77,994\n",
+      "attempts": 1
+    }
+  ]
+}

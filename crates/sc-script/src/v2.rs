@@ -458,6 +458,39 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         def.ship_build_time_scale_bp as i64,
     )?
     .clamp(500, 30_000) as u32;
+    let require_ground_invasion_for_operational_planets = read_opt_bool(
+        tbl,
+        "require_ground_invasion_for_operational_planets",
+        def.require_ground_invasion_for_operational_planets,
+    )?;
+    let crisis_mode = match tbl
+        .get::<Value>("crisis_mode")
+        .map_err(|e| ScriptHostError::Lua(format!("读取 Lua 键 `crisis_mode` 失败: {e}")))?
+    {
+        Value::Nil => def.crisis_mode.clone(),
+        Value::String(s) => s
+            .to_str()
+            .map_err(|e| ScriptHostError::Lua(format!("crisis_mode 字符串无效: {e}")))?
+            .to_string(),
+        other => {
+            return Err(ScriptHostError::Lua(format!(
+                "Lua 键 `crisis_mode` 应为字符串，实际类型: {}",
+                other.type_name()
+            )));
+        }
+    };
+    let max_crisis_half_slots = read_opt_i64(
+        tbl,
+        "max_crisis_half_slots",
+        def.max_crisis_half_slots as i64,
+    )?
+    .clamp(2, 12) as u8;
+    let wild_expedition_start_month = read_opt_i64(
+        tbl,
+        "wild_expedition_start_month",
+        def.wild_expedition_start_month as i64,
+    )?
+    .clamp(36, 600) as u32;
 
     Ok(V2RulesConfig {
         procurement_horizon_days: read_opt_i64(tbl,"procurement_horizon_days",def.procurement_horizon_days as i64)?.clamp(1,3600) as u32,
@@ -507,6 +540,10 @@ fn parse_v2_rules_table(tbl: &Table) -> Result<V2RulesConfig, ScriptHostError> {
         rd_specialist_ceiling_bp,
         rd_gen_metric_thresholds_bp,
         ship_build_time_scale_bp,
+        require_ground_invasion_for_operational_planets,
+        crisis_mode,
+        max_crisis_half_slots,
+        wild_expedition_start_month,
         lua_revision: def.lua_revision,
     })
 }
