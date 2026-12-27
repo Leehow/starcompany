@@ -1,0 +1,21 @@
+{
+  "daily_ship_food_per_1k_persons_milli": 8,
+  "daily_ship_cg_per_1k_persons_milli": 4,
+  "daily_planet_food_subsistence_per_1k_persons_milli": 68,
+  "daily_planet_cg_subsistence_per_1k_persons_milli": 50,
+  "planet_subsistence_protection_days": 30,
+  "starport_base_daily_cap_milli": 10000,
+  "starport_per_city_ind_district_milli": 8000,
+  "starport_orbital_hub_bonus_per_lv_milli": 240000,
+  "default_promenade_rent_bp": 1800,
+  "max_promenade_rent_bp": 5000,
+  "monthly_military_stipend_per_1k_persons_milli": 500,
+  "monthly_civilian_wage_per_1k_persons_milli": 400,
+  "resupply_target_days": {
+    "standard": 30,
+    "emergency_cargo_draw": 30,
+    "expedition_max": 60,
+    "minimal": 15,
+    "hold_purchase": 0
+  }
+}

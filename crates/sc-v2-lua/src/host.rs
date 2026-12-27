@@ -14,7 +14,7 @@ use std::time::Instant;
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use serde::{Deserialize, Serialize};
 
-use sc_v2_data::ops::lut::{BakedLut1D, BakedLutBank, ExprNode, FormulaExprDag};
+use sc_v2_data::ops::lut::{BakedLut1D, BakedLut2D, BakedLutBank, ExprNode, FormulaExprDag};
 use sc_v2_data::types::CompiledV2Data;
 
 use crate::cosmos::{
@@ -176,6 +176,30 @@ impl V2LuaRuntime {
     /// `TruthHost` VM (`< 3 ms`), and boot a single resident `SeatHost` VM.
     pub fn compile_and_bake(data: Arc<CompiledV2Data>) -> Result<Self, LuaHostError> {
         let (luts, verified_chunks) = bake_luts_on_transient_truth_host(&data)?;
+        Self::boot_seat_host_with_verified(data, luts, verified_chunks)
+    }
+
+    /// Boot a resident `SeatHost` VM reusing an already-baked `Arc<BakedLutBank>` (zero double baking!).
+    pub fn from_compiled_with_luts(
+        data: Arc<CompiledV2Data>,
+        luts: Arc<BakedLutBank>,
+    ) -> Result<Self, LuaHostError> {
+        let (verify_vm, _) =
+            create_hardened_v2_lua(&data.merged_json_root, DEFAULT_VM_MEMORY_LIMIT_BYTES)?;
+        let mut verified_chunks = BTreeMap::new();
+        for (rel_path, src) in &data.lua_sources {
+            let bc = compile_and_verify_chunk(&verify_vm, rel_path, src)?;
+            verified_chunks.insert(rel_path.clone(), bc);
+        }
+        drop(verify_vm);
+        Self::boot_seat_host_with_verified(data, luts, verified_chunks)
+    }
+
+    fn boot_seat_host_with_verified(
+        data: Arc<CompiledV2Data>,
+        luts: Arc<BakedLutBank>,
+        verified_chunks: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, LuaHostError> {
         let (seat_vm, seat_gas) =
             create_hardened_v2_lua(&data.merged_json_root, DEFAULT_VM_MEMORY_LIMIT_BYTES)?;
         let mut cached_modules = BTreeMap::new();
@@ -425,6 +449,31 @@ impl V2LuaRuntime {
                 "shipbuilding/ship_pricing_and_revision.lua",
                 "compute_bare_hull_outfitting_params",
                 serde_json::json!({"full_labor": 12000, "has_revision": true, "agreed_price_milli": 3200000}),
+            ),
+            (
+                "commands/custom_actions.lua",
+                "execute_action",
+                serde_json::json!({"action_id": "set_seat_custom_note", "seat_role": "lord", "polity_id": "pol_0", "params": {"tag": "smoke", "value": "ok"}}),
+            ),
+            (
+                "shipbuilding/hull_topology_rules.lua",
+                "validate_custom_deck_constraints",
+                serde_json::json!({"chassis": "titan", "legacy_topology_v1": false, "service_trunk_count": 2, "bridge_adjacent_to_magazine": false}),
+            ),
+            (
+                "ui/view_extensions.lua",
+                "project_seat_ui",
+                serde_json::json!({"seat_role": "lord", "treasury_milli": 5000000, "monthly_tax_milli": 200000, "monthly_expense_milli": 100000, "owned_systems": 3, "fleet_count": 2}),
+            ),
+            (
+                "ui/tutorials_and_keyframes.lua",
+                "evaluate_lord_tutorial",
+                serde_json::json!({"player_surveyed": 2, "player_owned_sys": 1, "player_owned_or_col_planets": 1}),
+            ),
+            (
+                "ui/tutorials_and_keyframes.lua",
+                "should_trigger_keyframe_slowdown",
+                serde_json::json!({"events": ["【跳帮警报】第 1 舰队遭遇接舷"]}),
             ),
         ] {
             if runtime.verified_chunks.contains_key(script) {
@@ -680,6 +729,15 @@ pub fn bake_luts_on_transient_truth_host(
         .map_err(|e| LuaHostError::Lua(format!("formulas/daily_curves.lua build_all failed: {e}")))?;
     let defs: Vec<LuaBakedCurveDef> = from_lua_value(&truth_vm, raw_defs)?;
 
+    let mut defs_2d: Vec<LuaBakedCurveDef> = Vec::new();
+    if let Ok(build_all_2d) = curves_mod.get::<Function>("build_all_2d") {
+        truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw_2d: Value = build_all_2d.call(()).map_err(|e| {
+            LuaHostError::Lua(format!("formulas/daily_curves.lua build_all_2d failed: {e}"))
+        })?;
+        defs_2d = from_lua_value(&truth_vm, raw_2d)?;
+    }
+
     let mut matrix_defs: Vec<LuaBakedMatrixDef> = Vec::new();
     if let Ok(build_matrices) = curves_mod.get::<Function>("build_matrices") {
         truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
@@ -689,6 +747,25 @@ pub fn bake_luts_on_transient_truth_host(
         matrix_defs = from_lua_value(&truth_vm, raw_mats)?;
     }
 
+    let mut baked_rules = serde_json::Value::Object(Default::default());
+    if let Some(rules_bc) = verified_chunks.get("formulas/baked_rules.lua") {
+        let rules_mod: Table = eval_verified_chunk(
+            &truth_vm,
+            &truth_gas,
+            "formulas/baked_rules.lua",
+            rules_bc,
+            DEFAULT_HOOK_GAS_INSTRUCTIONS,
+        )?;
+        let build_fn: Function = rules_mod.get("build_baked_rules").map_err(|e| {
+            LuaHostError::Lua(format!("formulas/baked_rules.lua missing build_baked_rules: {e}"))
+        })?;
+        truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw_rules: Value = build_fn.call(()).map_err(|e| {
+            LuaHostError::Lua(format!("formulas/baked_rules.lua build_baked_rules failed: {e}"))
+        })?;
+        baked_rules = from_lua_value(&truth_vm, raw_rules)?;
+    }
+
     // 3. Drop Lua VM execution context and batch-bake all LUTs purely in native Rust!
     drop(truth_vm);
 
@@ -696,6 +773,33 @@ pub fn bake_luts_on_transient_truth_host(
     for mdef in matrix_defs {
         let mat = sc_v2_data::ops::lut::BakedMatrix2D::new(mdef.rows, mdef.cols, mdef.values)?;
         baked_matrices.insert(mdef.name, mat);
+    }
+
+    let mut baked_2d: BTreeMap<String, BakedLut2D> = BTreeMap::new();
+    for def in defs_2d {
+        let spec = data.lut_registry.luts_2d.get(&def.name).ok_or_else(|| {
+            LuaHostError::Data(sc_v2_data::DataCompileError::LutBake {
+                name: def.name.clone(),
+                message: "2D curve not declared in data/v2/formulas/luts.json".to_string(),
+            })
+        })?;
+        let dag = FormulaExprDag {
+            nodes: def.nodes,
+            root: def.root,
+        };
+        let lut = BakedLut2D::bake_from_dag(
+            &def.name,
+            &dag,
+            spec.x_min,
+            spec.x_max,
+            spec.y_min,
+            spec.y_max,
+            spec.z_min,
+            spec.z_max,
+            spec.max_residual_bp,
+            spec.max_subtiles,
+        )?;
+        baked_2d.insert(def.name, lut);
     }
 
     let mut baked_1d: BTreeMap<String, BakedLut1D> = BTreeMap::new();
@@ -766,8 +870,9 @@ pub fn bake_luts_on_transient_truth_host(
         combat_heavy_armor_deflect_1d,
         market_price_target_1d,
         extra_1d: baked_1d,
-        extra_2d: BTreeMap::new(),
+        extra_2d: baked_2d,
         matrices: baked_matrices,
+        baked_rules,
         bake_us,
     });
     Ok((bank, verified_chunks))

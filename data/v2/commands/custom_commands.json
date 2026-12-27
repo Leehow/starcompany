@@ -1,0 +1,52 @@
+{
+  "commands": {
+    "set_seat_custom_note": {
+      "seat": "shared",
+      "category": "UX & Custom Scripted Actions",
+      "summary": "零重编译动态命令示例：写入当前席位自定义面板备注/战术标签（实时同步至 SeatView.ui_ext）",
+      "fields": [
+        {
+          "name": "tag",
+          "ty": "string",
+          "required": true,
+          "desc": "自定义战术标签或面板键名"
+        },
+        {
+          "name": "value",
+          "ty": "string",
+          "required": true,
+          "desc": "标签内容或状态值"
+        }
+      ],
+      "example_json": "{\"type\":\"custom_action\",\"action_id\":\"set_seat_custom_note\",\"params\":{\"tag\":\"fleet_focus\",\"value\":\"anti_swarm_priority\"}}"
+    },
+    "grant_civilian_festival_bounty": {
+      "seat": "lord",
+      "category": "UX & Custom Scripted Actions",
+      "summary": "零重编译动态政令示例：由国库向首都居民发放庆典抚恤金（100% SFC 守恒转账）并提振首都稳定度",
+      "fields": [
+        {
+          "name": "amount_cr",
+          "ty": "i64",
+          "required": true,
+          "desc": "发放信用点整数金额（10..=5000 Cr）"
+        }
+      ],
+      "example_json": "{\"type\":\"custom_action\",\"action_id\":\"grant_civilian_festival_bounty\",\"params\":{\"amount_cr\":120}}"
+    },
+    "set_corp_rd_custom_banner": {
+      "seat": "corp",
+      "category": "UX & Custom Scripted Actions",
+      "summary": "零重编译公司交互示例：设置造船巨企设计院自定义研发口号/排产看板标记（实时推送到前端 ui_ext）",
+      "fields": [
+        {
+          "name": "banner",
+          "ty": "string",
+          "required": true,
+          "desc": "看板标记文本"
+        }
+      ],
+      "example_json": "{\"type\":\"custom_action\",\"action_id\":\"set_corp_rd_custom_banner\",\"params\":{\"banner\":\"主攻G6磁火炬与毛坯快试\"}}"
+    }
+  }
+}

@@ -5,11 +5,11 @@ edition.workspace = true
 
 [features]
 default = ["lua-runtime"]
-lua-runtime = ["dep:sc-v2-lua"]
+lua-runtime = []
 
 [dependencies]
 sc-v2-data.workspace = true
-sc-v2-lua = { workspace = true, optional = true }
+sc-v2-lua.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

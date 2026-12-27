@@ -654,6 +654,8 @@ pub struct BakedLutBank {
     pub extra_1d: BTreeMap<String, BakedLut1D>,
     pub extra_2d: BTreeMap<String, BakedLut2D>,
     pub matrices: BTreeMap<String, BakedMatrix2D>,
+    /// Derived daily rule/formula tables evaluated by Lua (`formulas/baked_rules.lua`) on load & `lua-reload`.
+    pub baked_rules: serde_json::Value,
     pub bake_us: u64,
 }
 
@@ -668,10 +670,37 @@ impl BakedLutBank {
         }
     }
 
-    /// Evaluate a named 1D baked LUT, panicking only if an invariant-checked core LUT is missing.
+    /// Evaluate a named 1D baked LUT, returning `fallback` if absent.
     #[inline]
     pub fn eval_1d_or(&self, name: &str, x: i64, fallback: i64) -> i64 {
         self.eval_1d(name, x).unwrap_or(fallback)
+    }
+
+    /// Evaluate a named 2D baked LUT from `extra_2d`.
+    #[inline]
+    pub fn eval_2d(&self, name: &str, x: i64, y: i64) -> Option<i64> {
+        self.extra_2d.get(name).map(|l| l.eval(x, y) as i64)
+    }
+
+    /// Evaluate a named 2D baked LUT, returning `fallback` if absent.
+    #[inline]
+    pub fn eval_2d_or(&self, name: &str, x: i64, y: i64, fallback: i64) -> i64 {
+        self.eval_2d(name, x, y).unwrap_or(fallback)
+    }
+
+    /// Read a JSON pointer inside `baked_rules` (pre-evaluated by Lua on bundle compile / `lua-reload`).
+    #[inline]
+    pub fn rule_at(&self, pointer: &str) -> Option<&serde_json::Value> {
+        self.baked_rules.pointer(pointer)
+    }
+
+    /// Read an `i64` parameter inside `baked_rules`, returning `fallback` if absent.
+    #[inline]
+    pub fn rule_i64(&self, pointer: &str, fallback: i64) -> i64 {
+        self.baked_rules
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fallback)
     }
 
     /// Compute total resident LUT memory footprint in bytes (telemetry gate `< 650 KB`).

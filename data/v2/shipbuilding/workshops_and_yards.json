@@ -1,0 +1,87 @@
+{
+  "retool_flow_line_cost_cr": 120,
+  "retool_flow_line_days": 15,
+  "flow_line_labor_mult_bp": 7000,
+  "flow_line_material_mult_bp": 9000,
+  "oem_outsource_markup_bp": 12600,
+  "oem_proprietary_markup_bp": 11800,
+  "oem_proprietary_labor_mult_bp": 11000,
+  "flexible_job_shop_markup_bp": 10800,
+  "flexible_job_shop_labor_mult_bp": 9000,
+  "process_match_labor_mult_bp": 9200,
+  "quick_jig_labor_mult_bp": 8700,
+  "defense_prime_labor_mult_bp": 8800,
+  "prototype_labor_mult_bp": 6200,
+  "small_series_step_discount_bp": 250,
+  "small_series_max_discount_bp": 2500,
+  "small_series_reliability_bonus_bp": 450,
+  "workshop_upgrade_costs_cr": [480, 820, 1250],
+  "workshop_max_level": 4,
+  "capex_depreciation_months": 24,
+  "initial_workshop_daily_labor": {
+    "thruster": 18,
+    "reactor": 18,
+    "hull_shell": 20,
+    "cabin": 18,
+    "control": 16,
+    "radiator": 18,
+    "weapon": 18
+  },
+  "initial_assembly_berths": {
+    "small": 2,
+    "medium": 1,
+    "capital": 0
+  },
+  "yard_scale_specs": {
+    "small": {
+      "expand_capex_cr": 900,
+      "base_daily_labor_per_berth": 30,
+      "workforce_per_berth": 85,
+      "monthly_opex_per_berth_cr": 40,
+      "max_berths": 8
+    },
+    "medium": {
+      "expand_capex_cr": 1600,
+      "base_daily_labor_per_berth": 26,
+      "workforce_per_berth": 140,
+      "monthly_opex_per_berth_cr": 75,
+      "max_berths": 6
+    },
+    "capital": {
+      "expand_capex_cr": 1800,
+      "base_daily_labor_per_berth": 22,
+      "workforce_per_berth": 220,
+      "monthly_opex_per_berth_cr": 240,
+      "max_berths": 4
+    }
+  },
+  "tooling_catalog": [
+    {
+      "id": "imp_quick_jig",
+      "name": "模块化快换龙骨工装夹具",
+      "summary": "标准化轨道泊位激光定位夹具，全三级总装厂日合拢效率 +15%。",
+      "cash_cost_cr": 260,
+      "material_id": "composites",
+      "material_qty": 12
+    },
+    {
+      "id": "imp_weld_phased_qa",
+      "name": "相控阵超声波自动焊缝质检",
+      "summary": "消除船壳焊缝微裂纹，全系定型舰船基础可靠度 +250 bp，船壳与武备车间日产能 +20%。",
+      "cash_cost_cr": 320,
+      "material_id": "alloys",
+      "material_qty": 14
+    },
+    {
+      "id": "imp_cryo_reclaim_loop",
+      "name": "黑体辐射涂层与余热回收回路",
+      "summary": "全舰外壁有效辐射散热能力 +10%，飞控洁净室与热控车间日产能 +25%。",
+      "cash_cost_cr": 360,
+      "material_id": "superconductors",
+      "material_qty": 10
+    }
+  ],
+  "layup_trigger_days": 90,
+  "layup_foreclosure_days": 1080,
+  "rolling_milestone_tranches_bp": [3500, 3500, 3000]
+}

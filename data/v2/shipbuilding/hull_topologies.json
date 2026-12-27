@@ -1,0 +1,91 @@
+{
+  "chassis": {
+    "small": {
+      "rows": 2,
+      "cols": 3,
+      "deck_zs": [0],
+      "backdrop_asset": "/assets/ship_designer/deck_backdrop_small.webp",
+      "deck_labels_zh": {
+        "0": "主甲板 (单层全外露)"
+      },
+      "habitat_persons_per_cell": 1000,
+      "marine_persons_per_cell": 1000,
+      "watch_crew_per_cell": 500,
+      "mass_unit_to_kg": 12000,
+      "deck_scale_divisor_bp": 10000,
+      "fusion_scale_bp": 10000,
+      "blocked_edges": [],
+      "extra_edges": [],
+      "forced_enclosed_core_cells": []
+    },
+    "medium": {
+      "rows": 3,
+      "cols": 3,
+      "deck_zs": [1, 0],
+      "backdrop_asset": "/assets/ship_designer/deck_backdrop_medium.webp",
+      "deck_labels_zh": {
+        "1": "上甲板 (背甲/炮台)",
+        "0": "下主甲板 (腹甲/龙骨)"
+      },
+      "habitat_persons_per_cell": 6000,
+      "marine_persons_per_cell": 1000,
+      "watch_crew_per_cell": 1000,
+      "mass_unit_to_kg": 90000,
+      "deck_scale_divisor_bp": 20000,
+      "fusion_scale_bp": 12200,
+      "blocked_edges": [],
+      "extra_edges": [],
+      "forced_enclosed_core_cells": []
+    },
+    "capital": {
+      "rows": 4,
+      "cols": 3,
+      "deck_zs": [1, 0, -1],
+      "backdrop_asset": "/assets/ship_designer/deck_backdrop_capital.webp",
+      "deck_labels_zh": {
+        "1": "顶甲板 (背甲外皮层)",
+        "0": "中夹核心层 (内舱禁外挂)",
+        "-1": "底甲板 (腹甲龙骨层)"
+      },
+      "habitat_persons_per_cell": 33000,
+      "marine_persons_per_cell": 7000,
+      "watch_crew_per_cell": 1800,
+      "mass_unit_to_kg": 1100000,
+      "deck_scale_divisor_bp": 30000,
+      "fusion_scale_bp": 15500,
+      "blocked_edges": [],
+      "extra_edges": [],
+      "forced_enclosed_core_cells": []
+    },
+    "titan": {
+      "rows": 5,
+      "cols": 3,
+      "deck_zs": [1, 0, -1, -2],
+      "backdrop_asset": "/assets/ship_designer/deck_backdrop_titan.webp",
+      "deck_labels_zh": {
+        "1": "穹顶甲板 (背甲炮阵层)",
+        "0": "上核心层 (深埋夹心层)",
+        "-1": "下核心层 (主龙骨深核)",
+        "-2": "龙骨底甲板 (腹甲重盾层)"
+      },
+      "habitat_persons_per_cell": 215000,
+      "marine_persons_per_cell": 40000,
+      "watch_crew_per_cell": 5500,
+      "mass_unit_to_kg": 24000000,
+      "deck_scale_divisor_bp": 37500,
+      "fusion_scale_bp": 20500,
+      "blocked_edges": [],
+      "extra_edges": [],
+      "forced_enclosed_core_cells": []
+    }
+  },
+  "placement_rules": {
+    "max_block_span_rows": 2,
+    "max_block_span_cols": 2,
+    "min_engines": 1,
+    "min_energy_pools": 1,
+    "min_bridges": 1,
+    "forbid_bridge_adjacent_to_magazine": false,
+    "min_titan_service_trunks": 0
+  }
+}

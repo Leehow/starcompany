@@ -369,12 +369,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
-name = "fastrand"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,20 +958,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "sc-app"
-version = "0.1.0"
-dependencies = [
- "sc-core",
- "sc-data",
- "sc-script",
- "sc-storage",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "sc-cli"
 version = "0.1.0"
 dependencies = [
@@ -997,7 +977,6 @@ name = "sc-core"
 version = "0.1.0"
 dependencies = [
  "rayon",
- "sc-data",
  "sc-v2-data",
  "sc-v2-lua",
  "serde",
@@ -1007,22 +986,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sc-data"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "sc-script"
 version = "0.1.0"
 dependencies = [
- "mlua",
  "sc-core",
- "sc-data",
  "sc-v2-data",
  "sc-v2-lua",
  "serde",
@@ -1037,7 +1004,6 @@ dependencies = [
  "axum",
  "clap",
  "rayon",
- "sc-app",
  "sc-core",
  "sc-script",
  "sc-storage",
@@ -1243,19 +1209,6 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
-
-[[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.4",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "thiserror"

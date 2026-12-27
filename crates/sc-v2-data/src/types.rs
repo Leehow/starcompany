@@ -296,9 +296,25 @@ pub struct Lut1DSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lut2DSpec {
+    pub x_min: i64,
+    pub x_max: i64,
+    pub y_min: i64,
+    pub y_max: i64,
+    pub z_min: i32,
+    pub z_max: i32,
+    pub max_residual_bp: i32,
+    pub max_subtiles: usize,
+    #[serde(default)]
+    pub params: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LutRegistrySpec {
     #[serde(default)]
     pub luts_1d: BTreeMap<String, Lut1DSpec>,
+    #[serde(default)]
+    pub luts_2d: BTreeMap<String, Lut2DSpec>,
 }
 
 /// Pure-integer unit counter rule embedded inside `data/v2/units/ground_units.json`.
@@ -1347,6 +1363,191 @@ pub struct RfqPricingData {
     pub max_margin_bp: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandFieldDef {
+    pub name: String,
+    pub ty: String,
+    #[serde(default)]
+    pub required: bool,
+    pub desc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandDef {
+    pub seat: String,
+    pub category: String,
+    pub summary: String,
+    #[serde(default)]
+    pub fields: Vec<CustomCommandFieldDef>,
+    #[serde(default)]
+    pub example_json: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandsData {
+    #[serde(default)]
+    pub commands: BTreeMap<String, CustomCommandDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HullChassisTopologyDef {
+    pub rows: u8,
+    pub cols: u8,
+    pub deck_zs: Vec<i8>,
+    pub backdrop_asset: String,
+    #[serde(default)]
+    pub deck_labels_zh: BTreeMap<String, String>,
+    pub habitat_persons_per_cell: i64,
+    pub marine_persons_per_cell: i64,
+    pub watch_crew_per_cell: i64,
+    pub mass_unit_to_kg: i128,
+    pub deck_scale_divisor_bp: i128,
+    pub fusion_scale_bp: i128,
+    #[serde(default)]
+    pub blocked_edges: Vec<[u8; 2]>,
+    #[serde(default)]
+    pub extra_edges: Vec<[u8; 2]>,
+    #[serde(default)]
+    pub forced_enclosed_core_cells: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HullPlacementRulesData {
+    pub max_block_span_rows: u8,
+    pub max_block_span_cols: u8,
+    pub min_engines: u16,
+    pub min_energy_pools: u16,
+    pub min_bridges: u16,
+    #[serde(default)]
+    pub forbid_bridge_adjacent_to_magazine: bool,
+    #[serde(default)]
+    pub min_titan_service_trunks: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HullTopologiesData {
+    pub chassis: BTreeMap<String, HullChassisTopologyDef>,
+    pub placement_rules: HullPlacementRulesData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TutorialStepDef {
+    pub id: String,
+    pub title: String,
+    pub hint: String,
+    pub target_tab: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleTutorialConfigData {
+    pub graduation_reward_cr: i64,
+    pub steps: Vec<TutorialStepDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UxAndTutorialsData {
+    #[serde(default)]
+    pub critical_keyframe_tags: Vec<String>,
+    pub lord_tutorial: RoleTutorialConfigData,
+    pub corp_tutorial: RoleTutorialConfigData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YardScaleSpecDef {
+    pub expand_capex_cr: i64,
+    pub base_daily_labor_per_berth: u32,
+    pub workforce_per_berth: i64,
+    pub monthly_opex_per_berth_cr: i64,
+    pub max_berths: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolingCatalogDef {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub cash_cost_cr: i64,
+    pub material_id: String,
+    pub material_qty: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkshopsAndYardsData {
+    pub retool_flow_line_cost_cr: i64,
+    pub retool_flow_line_days: u32,
+    pub flow_line_labor_mult_bp: i64,
+    pub flow_line_material_mult_bp: i64,
+    pub oem_outsource_markup_bp: i64,
+    #[serde(default = "default_11800")]
+    pub oem_proprietary_markup_bp: i64,
+    #[serde(default = "default_11000")]
+    pub oem_proprietary_labor_mult_bp: i64,
+    #[serde(default = "default_10800")]
+    pub flexible_job_shop_markup_bp: i64,
+    #[serde(default = "default_9000")]
+    pub flexible_job_shop_labor_mult_bp: i64,
+    #[serde(default = "default_9200")]
+    pub process_match_labor_mult_bp: i64,
+    #[serde(default = "default_8700")]
+    pub quick_jig_labor_mult_bp: i64,
+    #[serde(default = "default_8800")]
+    pub defense_prime_labor_mult_bp: i64,
+    #[serde(default = "default_6200")]
+    pub prototype_labor_mult_bp: i64,
+    #[serde(default = "default_250")]
+    pub small_series_step_discount_bp: i64,
+    pub small_series_max_discount_bp: i64,
+    #[serde(default = "default_450")]
+    pub small_series_reliability_bonus_bp: i64,
+    #[serde(default)]
+    pub workshop_upgrade_costs_cr: Vec<i64>,
+    #[serde(default = "default_u8_4")]
+    pub workshop_max_level: u8,
+    #[serde(default = "default_u32_24")]
+    pub capex_depreciation_months: u32,
+    pub initial_workshop_daily_labor: BTreeMap<String, u32>,
+    pub initial_assembly_berths: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub yard_scale_specs: BTreeMap<String, YardScaleSpecDef>,
+    #[serde(default)]
+    pub tooling_catalog: Vec<ToolingCatalogDef>,
+    #[serde(default = "default_u32_90")]
+    pub layup_trigger_days: u32,
+    pub layup_foreclosure_days: u32,
+    pub rolling_milestone_tranches_bp: Vec<i64>,
+}
+
+fn default_11800() -> i64 { 11_800 }
+fn default_11000() -> i64 { 11_000 }
+fn default_10800() -> i64 { 10_800 }
+fn default_9000() -> i64 { 9_000 }
+fn default_9200() -> i64 { 9_200 }
+fn default_8700() -> i64 { 8_700 }
+fn default_8800() -> i64 { 8_800 }
+fn default_6200() -> i64 { 6_200 }
+fn default_250() -> i64 { 250 }
+fn default_450() -> i64 { 450 }
+fn default_u8_4() -> u8 { 4 }
+fn default_u32_24() -> u32 { 24 }
+fn default_u32_90() -> u32 { 90 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceCityData {
+    pub daily_ship_food_per_1k_persons_milli: i64,
+    pub daily_ship_cg_per_1k_persons_milli: i64,
+    pub daily_planet_food_subsistence_per_1k_persons_milli: i64,
+    pub daily_planet_cg_subsistence_per_1k_persons_milli: i64,
+    pub planet_subsistence_protection_days: i64,
+    pub starport_base_daily_cap_milli: i64,
+    pub starport_per_city_ind_district_milli: i64,
+    pub starport_orbital_hub_bonus_per_lv_milli: i64,
+    pub default_promenade_rent_bp: u16,
+    pub max_promenade_rent_bp: u16,
+    pub monthly_military_stipend_per_1k_persons_milli: i64,
+    pub monthly_civilian_wage_per_1k_persons_milli: i64,
+    pub resupply_target_days: BTreeMap<String, i64>,
+}
+
 /// Fully compiled, validated, content-addressed V2 data + script bundle (`Arc<CompiledV2Data>`).
 #[derive(Debug, Clone)]
 pub struct CompiledV2Data {
@@ -1372,49 +1573,25 @@ pub struct CompiledV2Data {
     pub maintenance_and_reliability: MaintenanceAndReliabilityData,
     pub shipbuilding_formulas: ShipbuildingFormulasData,
     pub prm_and_pricing: PrmAndPricingData,
+    pub custom_commands: CustomCommandsData,
+    pub hull_topologies: HullTopologiesData,
+    pub ux_and_tutorials: UxAndTutorialsData,
+    pub workshops_and_yards: WorkshopsAndYardsData,
+    pub space_city: SpaceCityData,
     pub dense_id_tables: CatalogDenseIdTables,
     pub merged_json_root: Value,
     pub lua_sources: BTreeMap<String, String>,
 }
 
-const EMBED_CORE_RULES: &str = include_str!("../../../data/v2/rules/core_rules.json");
-const EMBED_AI_WEIGHTS: &str = include_str!("../../../data/v2/ai/weights.json");
-const EMBED_NARRATIVE_EVENTS: &str = include_str!("../../../data/v2/events/narrative_events.json");
-const EMBED_LUTS: &str = include_str!("../../../data/v2/formulas/luts.json");
-const EMBED_GROUND_UNITS: &str = include_str!("../../../data/v2/units/ground_units.json");
-const EMBED_VOID_SWARM: &str = include_str!("../../../data/v2/crises/void_swarm.json");
-const EMBED_SWARM_STRAINS: &str = include_str!("../../../data/v2/crises/swarm_strains.json");
-const EMBED_WILD_FACTIONS: &str = include_str!("../../../data/v2/crises/wild_factions.json");
-const EMBED_PHYSICS_DOMAINS: &str = include_str!("../../../data/v2/physics/domains.json");
-const EMBED_PHYSICS_MATERIALS: &str = include_str!("../../../data/v2/physics/materials.json");
-const EMBED_COMPONENTS_GEN0: &str = include_str!("../../../data/v2/physics/components_gen0.json");
-const EMBED_VASSAL_GOVERNOR: &str = include_str!("../../../data/v2/governance/vassal_governor.json");
-const EMBED_PEACETIME_PITCH: &str = include_str!("../../../data/v2/economy/peacetime_and_pitch.json");
-const EMBED_WORLD_SYSTEMS: &str = include_str!("../../../data/v2/world/voyagers_blindbox_rebellion.json");
-const EMBED_COMBAT_FORMULAS: &str = include_str!("../../../data/v2/combat/combat_formulas.json");
-const EMBED_MAINT_RELIABILITY: &str =
-    include_str!("../../../data/v2/shipbuilding/maintenance_and_reliability.json");
-const EMBED_SHIPBUILDING_FORMULAS: &str =
-    include_str!("../../../data/v2/shipbuilding/shipbuilding_formulas.json");
-const EMBED_PRM_AND_PRICING: &str = include_str!("../../../data/v2/ai/prm_and_pricing.json");
+include!(concat!(env!("OUT_DIR"), "/embedded_v2_bundle.rs"));
 
-const EMBED_LUA_DAILY_CURVES: &str = include_str!("../../../scripts/v2/formulas/daily_curves.lua");
-const EMBED_LUA_EVENTS: &str = include_str!("../../../scripts/v2/narrative/events.lua");
-const EMBED_LUA_SWARM_DIRECTOR: &str = include_str!("../../../scripts/v2/directors/swarm_director.lua");
-const EMBED_LUA_WILD_DIRECTOR: &str = include_str!("../../../scripts/v2/directors/wild_director.lua");
-const EMBED_LUA_COSMOS_GENERATE: &str = include_str!("../../../scripts/v2/cosmos/generate.lua");
-const EMBED_LUA_COSMOS_EVAL: &str = include_str!("../../../scripts/v2/cosmos/eval.lua");
-const EMBED_LUA_CORP_SCIENCE_AI: &str = include_str!("../../../scripts/v2/ai/corp_science_ai.lua");
-const EMBED_LUA_VASSAL_GOVERNOR: &str = include_str!("../../../scripts/v2/governance/vassal_governor.lua");
-const EMBED_LUA_PEACETIME_POLICY: &str = include_str!("../../../scripts/v2/economy/peacetime_policy.lua");
-const EMBED_LUA_PARLIAMENT_REBELLION: &str = include_str!("../../../scripts/v2/world/parliament_rebellion.lua");
-const EMBED_LUA_BLINDBOX_VOYAGERS: &str = include_str!("../../../scripts/v2/world/blind_box_and_voyagers.lua");
-const EMBED_LUA_SOVEREIGN_CORP_AI: &str = include_str!("../../../scripts/v2/ai/sovereign_and_corp_ai.lua");
-const EMBED_LUA_COMBAT_RULES: &str = include_str!("../../../scripts/v2/combat/combat_rules.lua");
-const EMBED_LUA_MAINT_TRIALS: &str =
-    include_str!("../../../scripts/v2/shipbuilding/maintenance_and_trials.lua");
-const EMBED_LUA_SHIP_PRICING_REVISION: &str =
-    include_str!("../../../scripts/v2/shipbuilding/ship_pricing_and_revision.lua");
+fn mount_path_for_rel_json(rel: &str) -> Vec<&str> {
+    if rel == "formulas/luts.json" {
+        vec!["formulas"]
+    } else {
+        rel.trim_end_matches(".json").split('/').collect()
+    }
+}
 
 static OFFICIAL_BASE_CACHE: OnceLock<Arc<CompiledV2Data>> = OnceLock::new();
 
@@ -1428,246 +1605,67 @@ impl CompiledV2Data {
             .as_ref()
     }
 
+    /// Read any JSON node by RFC-6901 JSON Pointer (e.g. `"/economy/space_city/default_promenade_rent_bp"`).
+    #[inline]
+    pub fn section(&self, pointer: &str) -> Option<&Value> {
+        self.merged_json_root.pointer(pointer)
+    }
+
+    #[inline]
+    pub fn i64_at(&self, pointer: &str, fallback: i64) -> i64 {
+        self.merged_json_root
+            .pointer(pointer)
+            .and_then(Value::as_i64)
+            .unwrap_or(fallback)
+    }
+
+    #[inline]
+    pub fn u32_at(&self, pointer: &str, fallback: u32) -> u32 {
+        self.i64_at(pointer, i64::from(fallback))
+            .clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    #[inline]
+    pub fn u16_at(&self, pointer: &str, fallback: u16) -> u16 {
+        self.i64_at(pointer, i64::from(fallback))
+            .clamp(0, i64::from(u16::MAX)) as u16
+    }
+
+    #[inline]
+    pub fn bool_at(&self, pointer: &str, fallback: bool) -> bool {
+        self.merged_json_root
+            .pointer(pointer)
+            .and_then(Value::as_bool)
+            .unwrap_or(fallback)
+    }
+
+    #[inline]
+    pub fn str_at<'a>(&'a self, pointer: &str, fallback: &'a str) -> &'a str {
+        self.merged_json_root
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+    }
+
     /// Returns the compile-time embedded official base data+script bundle (cached in `OnceLock`).
-    /// Eliminates ALL duplicated hardcoded Rust defaults!
+    /// Automatically mounts EVERY `data/v2/**/*.json` and `scripts/v2/**/*.lua` discovered by `build.rs`!
     pub fn official_base() -> Arc<Self> {
         OFFICIAL_BASE_CACHE
             .get_or_init(|| {
                 let mut merger = LayeredDataMerger::new();
-                merger
-                    .mount_base(
-                        &["rules", "core_rules"],
-                        "data/v2/rules/core_rules.json",
-                        parse_strict_integer_json("data/v2/rules/core_rules.json", EMBED_CORE_RULES)
-                            .expect("embedded core_rules.json must pass strict integer gate"),
-                    )
-                    .expect("mount core_rules");
-                merger
-                    .mount_base(
-                        &["ai", "weights"],
-                        "data/v2/ai/weights.json",
-                        parse_strict_integer_json("data/v2/ai/weights.json", EMBED_AI_WEIGHTS)
-                            .expect("embedded weights.json must pass strict integer gate"),
-                    )
-                    .expect("mount weights");
-                merger
-                    .mount_base(
-                        &["events", "narrative_events"],
-                        "data/v2/events/narrative_events.json",
-                        parse_strict_integer_json(
-                            "data/v2/events/narrative_events.json",
-                            EMBED_NARRATIVE_EVENTS,
-                        )
-                        .expect("embedded narrative_events.json must pass strict integer gate"),
-                    )
-                    .expect("mount narrative_events");
-                merger
-                    .mount_base(
-                        &["formulas"],
-                        "data/v2/formulas/luts.json",
-                        parse_strict_integer_json("data/v2/formulas/luts.json", EMBED_LUTS)
-                            .expect("embedded luts.json must pass strict integer gate"),
-                    )
-                    .expect("mount luts");
-                merger
-                    .mount_base(
-                        &["units", "ground_units"],
-                        "data/v2/units/ground_units.json",
-                        parse_strict_integer_json("data/v2/units/ground_units.json", EMBED_GROUND_UNITS)
-                            .expect("embedded ground_units.json must pass strict integer gate"),
-                    )
-                    .expect("mount ground_units");
-                merger
-                    .mount_base(
-                        &["crises", "void_swarm"],
-                        "data/v2/crises/void_swarm.json",
-                        parse_strict_integer_json("data/v2/crises/void_swarm.json", EMBED_VOID_SWARM)
-                            .expect("embedded void_swarm.json must pass strict integer gate"),
-                    )
-                    .expect("mount void_swarm");
-                merger
-                    .mount_base(
-                        &["crises", "swarm_strains"],
-                        "data/v2/crises/swarm_strains.json",
-                        parse_strict_integer_json("data/v2/crises/swarm_strains.json", EMBED_SWARM_STRAINS)
-                            .expect("embedded swarm_strains.json must pass strict integer gate"),
-                    )
-                    .expect("mount swarm_strains");
-                merger
-                    .mount_base(
-                        &["crises", "wild_factions"],
-                        "data/v2/crises/wild_factions.json",
-                        parse_strict_integer_json("data/v2/crises/wild_factions.json", EMBED_WILD_FACTIONS)
-                            .expect("embedded wild_factions.json must pass strict integer gate"),
-                    )
-                    .expect("mount wild_factions");
-                merger
-                    .mount_base(
-                        &["physics", "domains"],
-                        "data/v2/physics/domains.json",
-                        parse_strict_integer_json("data/v2/physics/domains.json", EMBED_PHYSICS_DOMAINS)
-                            .expect("embedded physics/domains.json must pass strict integer gate"),
-                    )
-                    .expect("mount physics/domains");
-                merger
-                    .mount_base(
-                        &["physics", "materials"],
-                        "data/v2/physics/materials.json",
-                        parse_strict_integer_json("data/v2/physics/materials.json", EMBED_PHYSICS_MATERIALS)
-                            .expect("embedded physics/materials.json must pass strict integer gate"),
-                    )
-                    .expect("mount physics/materials");
-                merger
-                    .mount_base(
-                        &["physics", "components_gen0"],
-                        "data/v2/physics/components_gen0.json",
-                        parse_strict_integer_json(
-                            "data/v2/physics/components_gen0.json",
-                            EMBED_COMPONENTS_GEN0,
-                        )
-                        .expect("embedded physics/components_gen0.json must pass strict integer gate"),
-                    )
-                    .expect("mount physics/components_gen0");
-                merger
-                    .mount_base(
-                        &["governance", "vassal_governor"],
-                        "data/v2/governance/vassal_governor.json",
-                        parse_strict_integer_json(
-                            "data/v2/governance/vassal_governor.json",
-                            EMBED_VASSAL_GOVERNOR,
-                        )
-                        .expect("embedded governance/vassal_governor.json must pass strict integer gate"),
-                    )
-                    .expect("mount governance/vassal_governor");
-                merger
-                    .mount_base(
-                        &["economy", "peacetime_and_pitch"],
-                        "data/v2/economy/peacetime_and_pitch.json",
-                        parse_strict_integer_json(
-                            "data/v2/economy/peacetime_and_pitch.json",
-                            EMBED_PEACETIME_PITCH,
-                        )
-                        .expect("embedded economy/peacetime_and_pitch.json must pass strict integer gate"),
-                    )
-                    .expect("mount economy/peacetime_and_pitch");
-                merger
-                    .mount_base(
-                        &["world", "voyagers_blindbox_rebellion"],
-                        "data/v2/world/voyagers_blindbox_rebellion.json",
-                        parse_strict_integer_json(
-                            "data/v2/world/voyagers_blindbox_rebellion.json",
-                            EMBED_WORLD_SYSTEMS,
-                        )
-                        .expect("embedded world/voyagers_blindbox_rebellion.json must pass strict integer gate"),
-                    )
-                    .expect("mount world/voyagers_blindbox_rebellion");
-                merger
-                    .mount_base(
-                        &["combat", "combat_formulas"],
-                        "data/v2/combat/combat_formulas.json",
-                        parse_strict_integer_json(
-                            "data/v2/combat/combat_formulas.json",
-                            EMBED_COMBAT_FORMULAS,
-                        )
-                        .expect("embedded combat/combat_formulas.json must pass strict integer gate"),
-                    )
-                    .expect("mount combat/combat_formulas");
-                merger
-                    .mount_base(
-                        &["shipbuilding", "maintenance_and_reliability"],
-                        "data/v2/shipbuilding/maintenance_and_reliability.json",
-                        parse_strict_integer_json(
-                            "data/v2/shipbuilding/maintenance_and_reliability.json",
-                            EMBED_MAINT_RELIABILITY,
-                        )
-                        .expect("embedded shipbuilding/maintenance_and_reliability.json must pass strict integer gate"),
-                    )
-                    .expect("mount shipbuilding/maintenance_and_reliability");
-                merger
-                    .mount_base(
-                        &["shipbuilding", "shipbuilding_formulas"],
-                        "data/v2/shipbuilding/shipbuilding_formulas.json",
-                        parse_strict_integer_json(
-                            "data/v2/shipbuilding/shipbuilding_formulas.json",
-                            EMBED_SHIPBUILDING_FORMULAS,
-                        )
-                        .expect("embedded shipbuilding/shipbuilding_formulas.json must pass strict integer gate"),
-                    )
-                    .expect("mount shipbuilding/shipbuilding_formulas");
-                merger
-                    .mount_base(
-                        &["ai", "prm_and_pricing"],
-                        "data/v2/ai/prm_and_pricing.json",
-                        parse_strict_integer_json(
-                            "data/v2/ai/prm_and_pricing.json",
-                            EMBED_PRM_AND_PRICING,
-                        )
-                        .expect("embedded ai/prm_and_pricing.json must pass strict integer gate"),
-                    )
-                    .expect("mount ai/prm_and_pricing");
-
+                for &(rel, embedded) in EMBEDDED_BASE_JSON {
+                    let mount = mount_path_for_rel_json(rel);
+                    let src_label = format!("data/v2/{rel}");
+                    let val = parse_strict_integer_json(&src_label, embedded)
+                        .unwrap_or_else(|e| panic!("embedded {src_label} must pass strict integer gate: {e}"));
+                    merger
+                        .mount_base(&mount, &src_label, val)
+                        .unwrap_or_else(|e| panic!("mount {src_label} failed: {e}"));
+                }
                 let mut lua_sources = BTreeMap::new();
-                lua_sources.insert(
-                    "formulas/daily_curves.lua".to_string(),
-                    EMBED_LUA_DAILY_CURVES.to_string(),
-                );
-                lua_sources.insert(
-                    "narrative/events.lua".to_string(),
-                    EMBED_LUA_EVENTS.to_string(),
-                );
-                lua_sources.insert(
-                    "directors/swarm_director.lua".to_string(),
-                    EMBED_LUA_SWARM_DIRECTOR.to_string(),
-                );
-                lua_sources.insert(
-                    "directors/wild_director.lua".to_string(),
-                    EMBED_LUA_WILD_DIRECTOR.to_string(),
-                );
-                lua_sources.insert(
-                    "cosmos/generate.lua".to_string(),
-                    EMBED_LUA_COSMOS_GENERATE.to_string(),
-                );
-                lua_sources.insert(
-                    "cosmos/eval.lua".to_string(),
-                    EMBED_LUA_COSMOS_EVAL.to_string(),
-                );
-                lua_sources.insert(
-                    "ai/corp_science_ai.lua".to_string(),
-                    EMBED_LUA_CORP_SCIENCE_AI.to_string(),
-                );
-                lua_sources.insert(
-                    "governance/vassal_governor.lua".to_string(),
-                    EMBED_LUA_VASSAL_GOVERNOR.to_string(),
-                );
-                lua_sources.insert(
-                    "economy/peacetime_policy.lua".to_string(),
-                    EMBED_LUA_PEACETIME_POLICY.to_string(),
-                );
-                lua_sources.insert(
-                    "world/parliament_rebellion.lua".to_string(),
-                    EMBED_LUA_PARLIAMENT_REBELLION.to_string(),
-                );
-                lua_sources.insert(
-                    "world/blind_box_and_voyagers.lua".to_string(),
-                    EMBED_LUA_BLINDBOX_VOYAGERS.to_string(),
-                );
-                lua_sources.insert(
-                    "ai/sovereign_and_corp_ai.lua".to_string(),
-                    EMBED_LUA_SOVEREIGN_CORP_AI.to_string(),
-                );
-                lua_sources.insert(
-                    "combat/combat_rules.lua".to_string(),
-                    EMBED_LUA_COMBAT_RULES.to_string(),
-                );
-                lua_sources.insert(
-                    "shipbuilding/maintenance_and_trials.lua".to_string(),
-                    EMBED_LUA_MAINT_TRIALS.to_string(),
-                );
-                lua_sources.insert(
-                    "shipbuilding/ship_pricing_and_revision.lua".to_string(),
-                    EMBED_LUA_SHIP_PRICING_REVISION.to_string(),
-                );
-
+                for &(rel, embedded) in EMBEDDED_BASE_LUA {
+                    lua_sources.insert(rel.to_string(), embedded.to_string());
+                }
                 Arc::new(
                     Self::finalize_compiled(merger.root, lua_sources, vec!["base".to_string()])
                         .expect("embedded official_base must validate"),
@@ -1677,7 +1675,8 @@ impl CompiledV2Data {
     }
 
     /// Compile data + scripts from disk (`data/v2`, `scripts/v2`) plus optional mod directories.
-    /// Falls back cleanly to embedded base files ONLY for missing base paths when `data_dir` does not exist.
+    /// Automatically picks up BOTH all embedded base files (preferring disk edits) AND any brand-new
+    /// `.json` / `.lua` files added on disk without recompiling Rust!
     pub fn load_from_dirs(
         data_dir: &Path,
         scripts_dir: &Path,
@@ -1685,139 +1684,39 @@ impl CompiledV2Data {
     ) -> Result<Arc<Self>, DataCompileError> {
         let mut merger = LayeredDataMerger::new();
 
-        // Load base JSON files (prefer disk `data/v2/`, fallback to embedded official_base when running from temp cwd).
-        let load_base_json = |rel: &str, embedded: &str| -> Result<Value, DataCompileError> {
+        let mut base_json_map: BTreeMap<String, Value> = BTreeMap::new();
+        for &(rel, embedded) in EMBEDDED_BASE_JSON {
             let p = data_dir.join(rel);
-            if p.exists() {
+            let val = if p.exists() {
                 let raw = fs::read_to_string(&p).map_err(|e| DataCompileError::Io {
                     path: p.display().to_string(),
                     message: e.to_string(),
                 })?;
-                parse_strict_integer_json(&p.display().to_string(), &raw)
+                parse_strict_integer_json(&p.display().to_string(), &raw)?
             } else {
-                parse_strict_integer_json(rel, embedded)
+                parse_strict_integer_json(rel, embedded)?
+            };
+            base_json_map.insert(rel.to_string(), val);
+        }
+        if data_dir.is_dir() {
+            for (rel_path, full_path) in collect_sorted_files(data_dir, "json")? {
+                if !base_json_map.contains_key(&rel_path) {
+                    let raw = fs::read_to_string(&full_path).map_err(|e| DataCompileError::Io {
+                        path: full_path.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                    let val = parse_strict_integer_json(&full_path.display().to_string(), &raw)?;
+                    base_json_map.insert(rel_path, val);
+                }
             }
-        };
+        }
+        for (rel, val) in base_json_map {
+            let mount = mount_path_for_rel_json(&rel);
+            merger.mount_base(&mount, &rel, val)?;
+        }
 
-        merger.mount_base(
-            &["rules", "core_rules"],
-            "rules/core_rules.json",
-            load_base_json("rules/core_rules.json", EMBED_CORE_RULES)?,
-        )?;
-        merger.mount_base(
-            &["ai", "weights"],
-            "ai/weights.json",
-            load_base_json("ai/weights.json", EMBED_AI_WEIGHTS)?,
-        )?;
-        merger.mount_base(
-            &["events", "narrative_events"],
-            "events/narrative_events.json",
-            load_base_json("events/narrative_events.json", EMBED_NARRATIVE_EVENTS)?,
-        )?;
-        merger.mount_base(
-            &["formulas"],
-            "formulas/luts.json",
-            load_base_json("formulas/luts.json", EMBED_LUTS)?,
-        )?;
-        merger.mount_base(
-            &["units", "ground_units"],
-            "units/ground_units.json",
-            load_base_json("units/ground_units.json", EMBED_GROUND_UNITS)?,
-        )?;
-        merger.mount_base(
-            &["crises", "void_swarm"],
-            "crises/void_swarm.json",
-            load_base_json("crises/void_swarm.json", EMBED_VOID_SWARM)?,
-        )?;
-        merger.mount_base(
-            &["crises", "swarm_strains"],
-            "crises/swarm_strains.json",
-            load_base_json("crises/swarm_strains.json", EMBED_SWARM_STRAINS)?,
-        )?;
-        merger.mount_base(
-            &["crises", "wild_factions"],
-            "crises/wild_factions.json",
-            load_base_json("crises/wild_factions.json", EMBED_WILD_FACTIONS)?,
-        )?;
-        merger.mount_base(
-            &["physics", "domains"],
-            "physics/domains.json",
-            load_base_json("physics/domains.json", EMBED_PHYSICS_DOMAINS)?,
-        )?;
-        merger.mount_base(
-            &["physics", "materials"],
-            "physics/materials.json",
-            load_base_json("physics/materials.json", EMBED_PHYSICS_MATERIALS)?,
-        )?;
-        merger.mount_base(
-            &["physics", "components_gen0"],
-            "physics/components_gen0.json",
-            load_base_json("physics/components_gen0.json", EMBED_COMPONENTS_GEN0)?,
-        )?;
-        merger.mount_base(
-            &["governance", "vassal_governor"],
-            "governance/vassal_governor.json",
-            load_base_json("governance/vassal_governor.json", EMBED_VASSAL_GOVERNOR)?,
-        )?;
-        merger.mount_base(
-            &["economy", "peacetime_and_pitch"],
-            "economy/peacetime_and_pitch.json",
-            load_base_json("economy/peacetime_and_pitch.json", EMBED_PEACETIME_PITCH)?,
-        )?;
-        merger.mount_base(
-            &["world", "voyagers_blindbox_rebellion"],
-            "world/voyagers_blindbox_rebellion.json",
-            load_base_json("world/voyagers_blindbox_rebellion.json", EMBED_WORLD_SYSTEMS)?,
-        )?;
-        merger.mount_base(
-            &["combat", "combat_formulas"],
-            "combat/combat_formulas.json",
-            load_base_json("combat/combat_formulas.json", EMBED_COMBAT_FORMULAS)?,
-        )?;
-        merger.mount_base(
-            &["shipbuilding", "maintenance_and_reliability"],
-            "shipbuilding/maintenance_and_reliability.json",
-            load_base_json(
-                "shipbuilding/maintenance_and_reliability.json",
-                EMBED_MAINT_RELIABILITY,
-            )?,
-        )?;
-        merger.mount_base(
-            &["shipbuilding", "shipbuilding_formulas"],
-            "shipbuilding/shipbuilding_formulas.json",
-            load_base_json(
-                "shipbuilding/shipbuilding_formulas.json",
-                EMBED_SHIPBUILDING_FORMULAS,
-            )?,
-        )?;
-        merger.mount_base(
-            &["ai", "prm_and_pricing"],
-            "ai/prm_and_pricing.json",
-            load_base_json("ai/prm_and_pricing.json", EMBED_PRM_AND_PRICING)?,
-        )?;
-
-        // Load base Lua scripts.
         let mut lua_sources = BTreeMap::new();
-        for (rel, embedded) in [
-            ("formulas/daily_curves.lua", EMBED_LUA_DAILY_CURVES),
-            ("narrative/events.lua", EMBED_LUA_EVENTS),
-            ("directors/swarm_director.lua", EMBED_LUA_SWARM_DIRECTOR),
-            ("directors/wild_director.lua", EMBED_LUA_WILD_DIRECTOR),
-            ("cosmos/generate.lua", EMBED_LUA_COSMOS_GENERATE),
-            ("cosmos/eval.lua", EMBED_LUA_COSMOS_EVAL),
-            ("ai/corp_science_ai.lua", EMBED_LUA_CORP_SCIENCE_AI),
-            ("governance/vassal_governor.lua", EMBED_LUA_VASSAL_GOVERNOR),
-            ("economy/peacetime_policy.lua", EMBED_LUA_PEACETIME_POLICY),
-            ("world/parliament_rebellion.lua", EMBED_LUA_PARLIAMENT_REBELLION),
-            ("world/blind_box_and_voyagers.lua", EMBED_LUA_BLINDBOX_VOYAGERS),
-            ("ai/sovereign_and_corp_ai.lua", EMBED_LUA_SOVEREIGN_CORP_AI),
-            ("combat/combat_rules.lua", EMBED_LUA_COMBAT_RULES),
-            ("shipbuilding/maintenance_and_trials.lua", EMBED_LUA_MAINT_TRIALS),
-            (
-                "shipbuilding/ship_pricing_and_revision.lua",
-                EMBED_LUA_SHIP_PRICING_REVISION,
-            ),
-        ] {
+        for &(rel, embedded) in EMBEDDED_BASE_LUA {
             let p = scripts_dir.join(rel);
             let src = if p.exists() {
                 fs::read_to_string(&p).map_err(|e| DataCompileError::Io {
@@ -1828,6 +1727,20 @@ impl CompiledV2Data {
                 embedded.to_string()
             };
             lua_sources.insert(rel.to_string(), src);
+        }
+        if scripts_dir.is_dir() {
+            for (rel_path, full_path) in collect_sorted_files(scripts_dir, "lua")? {
+                if rel_path == "types.lua" {
+                    continue;
+                }
+                if !lua_sources.contains_key(&rel_path) {
+                    let src = fs::read_to_string(&full_path).map_err(|e| DataCompileError::Io {
+                        path: full_path.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                    lua_sources.insert(rel_path, src);
+                }
+            }
         }
 
         // Load and sort mods deterministically by (load_order, id).
@@ -2418,6 +2331,82 @@ impl CompiledV2Data {
             });
         }
 
+        let custom_commands: CustomCommandsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/commands/custom_commands")
+                .cloned()
+                .unwrap_or_else(|| json!({ "commands": {} })),
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "commands/custom_commands.json".to_string(),
+            pointer: "/commands/custom_commands".to_string(),
+            message: format!("invalid CustomCommandsData: {e}"),
+        })?;
+
+        let hull_topologies: HullTopologiesData = serde_json::from_value(
+            merged_json_root
+                .pointer("/shipbuilding/hull_topologies")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "shipbuilding/hull_topologies.json".to_string(),
+                    pointer: "/shipbuilding/hull_topologies".to_string(),
+                    message: "missing /shipbuilding/hull_topologies".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "shipbuilding/hull_topologies.json".to_string(),
+            pointer: "/shipbuilding/hull_topologies".to_string(),
+            message: format!("invalid HullTopologiesData: {e}"),
+        })?;
+
+        let ux_and_tutorials: UxAndTutorialsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/ui/ux_and_tutorials")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "ui/ux_and_tutorials.json".to_string(),
+                    pointer: "/ui/ux_and_tutorials".to_string(),
+                    message: "missing /ui/ux_and_tutorials".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "ui/ux_and_tutorials.json".to_string(),
+            pointer: "/ui/ux_and_tutorials".to_string(),
+            message: format!("invalid UxAndTutorialsData: {e}"),
+        })?;
+
+        let workshops_and_yards: WorkshopsAndYardsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/shipbuilding/workshops_and_yards")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "shipbuilding/workshops_and_yards.json".to_string(),
+                    pointer: "/shipbuilding/workshops_and_yards".to_string(),
+                    message: "missing /shipbuilding/workshops_and_yards".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "shipbuilding/workshops_and_yards.json".to_string(),
+            pointer: "/shipbuilding/workshops_and_yards".to_string(),
+            message: format!("invalid WorkshopsAndYardsData: {e}"),
+        })?;
+
+        let space_city: SpaceCityData = serde_json::from_value(
+            merged_json_root
+                .pointer("/economy/space_city")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "economy/space_city.json".to_string(),
+                    pointer: "/economy/space_city".to_string(),
+                    message: "missing /economy/space_city".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "economy/space_city.json".to_string(),
+            pointer: "/economy/space_city".to_string(),
+            message: format!("invalid SpaceCityData: {e}"),
+        })?;
+
         let dense_id_tables = CatalogDenseIdTables {
             narrative_event_ids: narrative_events.keys().cloned().collect(),
             lut_1d_ids: lut_registry.luts_1d.keys().cloned().collect(),
@@ -2475,6 +2464,11 @@ impl CompiledV2Data {
             maintenance_and_reliability,
             shipbuilding_formulas,
             prm_and_pricing,
+            custom_commands,
+            hull_topologies,
+            ux_and_tutorials,
+            workshops_and_yards,
+            space_city,
             dense_id_tables,
             merged_json_root,
             lua_sources,

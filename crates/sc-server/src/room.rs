@@ -100,25 +100,29 @@ pub fn speed_interval(speed: u8) -> Duration {
     }
 }
 
-pub const CRITICAL_KEYFRAME_TAGS: [&str; 12] = [
-    "【海试揭晓】",
-    "【封舱决策】",
-    "【跳帮警报】",
-    "【深空奇遇】",
-    "【宣战】",
-    "【资金断供】",
-    "【停战请愿书】",
-    "【靖难内战爆发】",
-    "【裂土独立】",
-    "【1A 宪政革命 · 议会共和制】",
-    "【深空引力震颤预警】",
-    "【深空噬星虫潮全面入侵】",
-];
+pub fn event_triggers_keyframe_slowdown_with_data(
+    data: &Arc<CompiledV2Data>,
+    event_text: &str,
+) -> bool {
+    let ctx = serde_json::json!({ "events": [event_text] });
+    sc_core::v2::policy_host::eval_data_lua_policy(
+        data,
+        "ui/tutorials_and_keyframes.lua",
+        "should_trigger_keyframe_slowdown",
+        &ctx,
+    )
+    .ok()
+    .and_then(|v| v.get("trigger").and_then(Value::as_bool))
+    .unwrap_or_else(|| {
+        data.ux_and_tutorials
+            .critical_keyframe_tags
+            .iter()
+            .any(|tag| !tag.is_empty() && event_text.contains(tag))
+    })
+}
 
 pub fn event_triggers_keyframe_slowdown(event_text: &str) -> bool {
-    CRITICAL_KEYFRAME_TAGS
-        .iter()
-        .any(|tag| event_text.contains(tag))
+    event_triggers_keyframe_slowdown_with_data(&CompiledV2Data::official_base(), event_text)
 }
 
 fn clock_mode_to_str(mode: ClockMode) -> &'static str {
@@ -1235,6 +1239,20 @@ impl RoomManager {
         items
     }
 
+    pub fn current_data(&self) -> Arc<CompiledV2Data> {
+        self.rules_cache
+            .read()
+            .map(|c| c.data.clone())
+            .unwrap_or_else(|_| CompiledV2Data::official_base())
+    }
+
+    pub fn current_luts(&self) -> Arc<BakedLutBank> {
+        self.rules_cache
+            .read()
+            .map(|c| c.luts.clone())
+            .unwrap_or_else(|_| sc_core::v2::policy_host::official_base_luts())
+    }
+
     /// Hot-reload Layer-1 JSON (`data/v2/`) + Layer-2 Lua (`scripts/v2/`), enforcing:
     /// 1. Strict `dense_id_tables` equality (refuses silent entity ID shifts live),
     /// 2. Bytecode gate + batch LUT baking + 0-Tick smoke test on a throwaway validation VM,
@@ -1844,9 +1862,12 @@ impl RoomActor {
             .runtime_data
             .clone()
             .unwrap_or_else(CompiledV2Data::official_base);
-        let policy_host = V2LuaPolicyHost::compile_and_bake(active_data)
-            .or_else(|_| V2LuaPolicyHost::official_base())
-            .expect("room V2LuaPolicyHost must initialize cleanly");
+        let policy_host = match world.runtime_luts.clone() {
+            Some(existing_luts) => V2LuaPolicyHost::from_compiled_with_luts(active_data, existing_luts),
+            None => V2LuaPolicyHost::compile_and_bake(active_data),
+        }
+        .or_else(|_| V2LuaPolicyHost::official_base())
+        .expect("room V2LuaPolicyHost must initialize cleanly");
         world.bind_runtime(policy_host.data(), policy_host.luts());
 
         let next_server_seq = world.last_applied_seq + 1;
@@ -2207,6 +2228,35 @@ impl RoomActor {
         receipt
     }
 
+    fn rebind_restored_snapshot_epoch(&mut self, restored: &mut WorldV2) {
+        if !restored.bundle_hash.is_empty()
+            && restored.bundle_hash != self.policy_host.data().bundle_hash
+        {
+            if let Ok(Some(blob)) = self.store.load_bundle_blob(&restored.bundle_hash) {
+                if let Ok(arch_data) = CompiledV2Data::from_archive_blob(&blob) {
+                    if let Ok(arch_host) = V2LuaPolicyHost::compile_and_bake(arch_data) {
+                        self.ai_weights = V2AiWeights::from_data(&arch_host.data().ai_weights);
+                        self.policy_host = arch_host;
+                        restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
+                        return;
+                    }
+                }
+            }
+            let synced_rules = V2RulesConfig::from_rules_data(
+                &self.policy_host.data().rules,
+                self.world.rules_cfg.lua_revision,
+            );
+            update_runtime_bundle_v2(
+                restored,
+                self.policy_host.data(),
+                self.policy_host.luts(),
+                synced_rules,
+            );
+            return;
+        }
+        restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
+    }
+
     /// Fault Containment (Claude m3): freeze clock, persist audit incident, rollback to last
     /// verified snapshot, emit critical alert + fresh verified snapshots without panicking.
     fn trigger_fault_containment(&mut self, reason: String) {
@@ -2230,7 +2280,8 @@ impl RoomActor {
         self.frozen_fault = Some(alert.clone());
         self.clock.next_day_tick = None;
 
-        // Roll back to last verified snapshot (preferring SQLite, falling back to in-memory copy).
+        // Roll back to last verified snapshot (preferring SQLite, falling back to in-memory copy),
+        // restoring the snapshot's exact archived `v2_bundle_blobs` epoch when available.
         let mut restored = self
             .store
             .load_latest_snapshot(&self.room_id)
@@ -2238,7 +2289,7 @@ impl RoomActor {
             .flatten()
             .filter(|w| w.ledger.verify_invariants().is_ok())
             .unwrap_or_else(|| self.last_verified_world.clone());
-        restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
+        self.rebind_restored_snapshot_epoch(&mut restored);
 
         self.world = restored;
         self.last_verified_world = self.world.clone();
@@ -2298,15 +2349,29 @@ impl RoomActor {
                 }
 
                 // Day-boundary smart keyframe slowdown: drop any >1× speed vote down to 1×
-                // whenever a stepped day emits a critical decision event.
-                let has_critical_keyframe = lord_events[prev_lord_len..]
-                    .iter()
-                    .any(|ev| event_triggers_keyframe_slowdown(ev))
-                    || corp_events[prev_corp_len..]
-                        .iter()
-                        .any(|ev| event_triggers_keyframe_slowdown(ev));
-                if has_critical_keyframe {
-                    let _ = self.clock.drop_speed_to_baseline();
+                // whenever a stepped day emits a critical decision event (evaluated via Lua!).
+                let new_lord_evs = &lord_events[prev_lord_len..];
+                let new_corp_evs = &corp_events[prev_corp_len..];
+                if !new_lord_evs.is_empty() || !new_corp_evs.is_empty() {
+                    let mut all_new: Vec<&str> =
+                        Vec::with_capacity(new_lord_evs.len() + new_corp_evs.len());
+                    all_new.extend(new_lord_evs.iter().map(String::as_str));
+                    all_new.extend(new_corp_evs.iter().map(String::as_str));
+                    let ctx = serde_json::json!({ "events": all_new });
+                    let has_critical_keyframe = self
+                        .policy_host
+                        .eval_json_policy(
+                            "ui/tutorials_and_keyframes.lua",
+                            "should_trigger_keyframe_slowdown",
+                            &ctx,
+                        )
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.get("trigger").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if has_critical_keyframe {
+                        let _ = self.clock.drop_speed_to_baseline();
+                    }
                 }
 
                 if crossed_month {
@@ -2826,7 +2891,9 @@ impl RoomActor {
                 luts,
             } => {
                 let rev = rules.lua_revision;
-                if let Ok(new_host) = V2LuaPolicyHost::compile_and_bake(data.clone()) {
+                if let Ok(new_host) =
+                    V2LuaPolicyHost::from_compiled_with_luts(data.clone(), luts.clone())
+                {
                     self.policy_host = new_host;
                 }
                 update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
@@ -2890,7 +2957,7 @@ impl RoomActor {
                     .flatten()
                     .filter(|w| w.ledger.verify_invariants().is_ok())
                     .unwrap_or_else(|| self.last_verified_world.clone());
-                restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
+                self.rebind_restored_snapshot_epoch(&mut restored);
                 self.world = restored;
                 self.last_verified_world = self.world.clone();
                 self.next_server_seq = self.next_server_seq.max(self.world.last_applied_seq + 1);
