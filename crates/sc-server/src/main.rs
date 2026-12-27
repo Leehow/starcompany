@@ -1,6 +1,5 @@
-//! Web HTTP + WebSocket server hosting the native `web/` frontend:
-//! - Classic single-player RPC (`sc-app`)
-//! - V2 Asymmetric Two-Player Multiplayer Authoritative Room Server (`/api/room.*` + `/ws/rooms/{room_id}`)
+//! Web HTTP + WebSocket server hosting the native `web/` frontend and the V2 Asymmetric
+//! Two-Player Multiplayer Authoritative Room Server (`/api/room.*` + `/ws/rooms/{room_id}`).
 
 mod room;
 mod ws;
@@ -16,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use sc_app::{AppConfig, AppService};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
@@ -28,7 +26,6 @@ use crate::ws::OriginPolicy;
 
 #[derive(Clone)]
 pub struct ServerState {
-    pub app: Arc<AppService>,
     pub rooms: Arc<RoomManager>,
     pub origin_policy: Arc<OriginPolicy>,
 }
@@ -179,9 +176,11 @@ async fn v2_schema() -> impl IntoResponse {
             "room_reload_lua": "POST /api/room.reload_lua",
             "room_rollback": "POST /api/room.rollback",
             "blueprint_preview": "POST /api/v2/blueprint.preview",
+            "component_preview": "POST /api/v2/component.preview",
             "ship_layout_preview": "POST /api/v2/ship_layout.preview",
             "ship_deck_preview": "POST /api/v2/ship_deck.preview",
             "ship_refit_preview": "POST /api/v2/ship_refit.preview",
+            "order_quote": "POST /api/v2/order.quote",
             "ws_stream": "GET /ws/rooms/{room_id}"
         },
         "commands": sc_core::v2::types::SeatCommand::schema_catalog(),
@@ -659,53 +658,11 @@ async fn rpc_dispatch(
                     .into_response();
             }
         },
-        _ => {}
-    }
-
-    // Strict Classic RPC whitelist (prevents untrusted arbitrary methods or V2 bypass).
-    const CLASSIC_WHITELIST: &[&str] = &[
-        "system.info",
-        "system.reload_scripts",
-        "rules.catalog",
-        "saves.list",
-        "saves.new",
-        "saves.load",
-        "saves.checkpoint",
-        "saves.delete",
-        "game.act",
-        "game.legal_actions",
-        "game.ledgers",
-        "game.events",
-        "ship.evaluate",
-        "ai.preview",
-        "ai.run",
-        "ai.decisions",
-        "sim.headless_benchmark",
-    ];
-    if !CLASSIC_WHITELIST.contains(&method.as_str()) {
-        return (
+        _ => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "code": "unknown_method", "message": format!("未授权或未知 RPC 方法: {method}") } })),
+            Json(json!({ "error": { "code": "unknown_method", "message": format!("未授权或未知 V2 RPC 方法: {method}") } })),
         )
-            .into_response();
-    }
-
-    match st.app.dispatch(&method, params) {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
-        Err(err) => {
-            let status = StatusCode::from_u16(err.http_status())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (
-                status,
-                Json(json!({
-                    "error": {
-                        "code": err.code(),
-                        "message": err.to_string(),
-                    }
-                })),
-            )
-                .into_response()
-        }
+            .into_response(),
     }
 }
 
@@ -739,16 +696,10 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let mut cfg = AppConfig::from_root(&cli.root);
-    if let Some(db) = cli.db {
-        cfg.db_path = db;
-    }
-    let v2_db_path = cfg
-        .db_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("starcompany_v2.sqlite");
-    let scripts_dir = cfg.scripts_dir.clone();
+    let v2_db_path = cli
+        .db
+        .unwrap_or_else(|| cli.root.join("local").join("starcompany_v2.sqlite"));
+    let scripts_dir = cli.root.join("scripts");
     let web_dir = cli.root.join("web");
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port)
@@ -760,11 +711,9 @@ async fn main() {
         extra_origins: cli.allow_origins,
     });
 
-    let app = Arc::new(AppService::new(cfg).expect("初始化 StarCompany Classic 服务失败"));
     let rooms = Arc::new(RoomManager::new(v2_db_path, scripts_dir));
     let restored_count = rooms.list_rooms().len();
     let state = ServerState {
-        app,
         rooms,
         origin_policy,
     };

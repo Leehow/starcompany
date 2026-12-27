@@ -1685,23 +1685,7 @@ async function boot() {
   syncSpeedButtons();
   shipCtrl.bind();
   const urlParams = new URLSearchParams(window.location.search);
-  if (urlParams.has('v2room') || urlParams.get('mode') === 'v2') {
-    enterV2Mode();
-    return;
-  }
-  await runBusy(async () => {
-    const [info, cat, saveRes] = await Promise.all([
-      rpc('system.info'),
-      rpc('rules.catalog'),
-      rpc('saves.list'),
-    ]);
-    sysInfo = info;
-    rules = cat;
-    saves = saveRes.saves || [];
-    renderSystemBadges();
-    renderLobby();
-    selectTab('lobby');
-  });
+  enterV2Mode({ startLordTutorial: urlParams.get('tutorial') === '1' });
 }
 
 boot();

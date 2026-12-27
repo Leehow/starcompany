@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-sc-app.workspace = true
 sc-core.workspace = true
 sc-script.workspace = true
 sc-storage.workspace = true

@@ -8,7 +8,6 @@ default = ["lua-runtime"]
 lua-runtime = ["dep:sc-v2-lua"]
 
 [dependencies]
-sc-data.workspace = true
 sc-v2-data.workspace = true
 sc-v2-lua = { workspace = true, optional = true }
 rayon.workspace = true

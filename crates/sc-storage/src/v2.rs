@@ -621,6 +621,7 @@ impl V2Store {
             Some(json) => {
                 let mut world: WorldV2 = serde_json::from_str(&json)?;
                 world.bind_official_base();
+                sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
                 Ok(Some(world))
             }
             None => self.load_latest_snapshot(room_id),

@@ -221,13 +221,6 @@ enum Commands {
         #[arg(long)]
         max_events: Option<usize>,
     },
-
-    /// Call Classic single-player RPC method (`/api/{method}`)
-    Classic {
-        method: String,
-        #[arg(long = "params", default_value = "{}")]
-        params_json: String,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1310,16 +1303,6 @@ async fn run() -> Result<(), String> {
                     }
                 }
             }
-        }
-
-        Commands::Classic {
-            method,
-            params_json,
-        } => {
-            let params: Value = serde_json::from_str(params_json)
-                .map_err(|e| format!("--params JSON 解析失败: {e}"))?;
-            let res = http::post_json(&base_url, &format!("/api/{method}"), &params).await?;
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
         }
     }
 
