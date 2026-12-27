@@ -146,8 +146,23 @@ enum Commands {
         partner: bool,
     },
 
-    /// Hot-reload Lua rules & AI scripts across all active rooms
+    /// Hot-reload Layer-1 JSON data & Layer-2 Lua scripts across all active rooms
+    #[command(alias = "data-reload")]
     LuaReload,
+
+    /// Fetch compiled Layer-1/2 data catalog summary from `/api/v2/catalog`
+    Catalog,
+
+    /// Offline full validation of Layer-1 JSON (`data/v2`), Layer-2 Lua (`scripts/v2`), LUT baking & mods
+    ModCheck {
+        #[arg(long, default_value = "data/v2")]
+        data_dir: std::path::PathBuf,
+        #[arg(long, default_value = "scripts/v2")]
+        scripts_dir: std::path::PathBuf,
+        /// Optional mod directories (repeatable: `--mod mods/my_mod`)
+        #[arg(long = "mod")]
+        mods: Vec<std::path::PathBuf>,
+    },
 
     /// Roll back current room to last verified monthly snapshot
     Rollback,
@@ -964,8 +979,54 @@ async fn run() -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
                 println!(
-                    "LUA RELOADED -> r{}",
+                    "DATA/LUA RELOADED -> r{}",
                     res["lua_revision"].as_i64().unwrap_or(1)
+                );
+            }
+        }
+
+        Commands::Catalog => {
+            let res = http::get_json(&base_url, "/api/v2/catalog").await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "CATALOG | rev=r{} bundle={} lut_bytes={} bake_us={} events={} luts_1d={}",
+                    res["lua_revision"].as_u64().unwrap_or(1),
+                    res["bundle_hash"].as_str().unwrap_or("-"),
+                    res["lut_memory_bytes"].as_u64().unwrap_or(0),
+                    res["lut_bake_us"].as_u64().unwrap_or(0),
+                    res["narrative_events_count"].as_u64().unwrap_or(0),
+                    res["luts_1d_count"].as_u64().unwrap_or(0),
+                );
+            }
+        }
+
+        Commands::ModCheck {
+            data_dir,
+            scripts_dir,
+            mods,
+        } => {
+            let compiled =
+                sc_v2_data::types::CompiledV2Data::load_from_dirs(data_dir, scripts_dir, mods)
+                    .map_err(|e| format!("Layer-1 JSON/Mod 校验失败: {e}"))?;
+            let luts = sc_v2_lua::host::V2LuaRuntime::dry_run_validate(compiled.clone())
+                .map_err(|e| format!("Layer-2 Lua/LUT 校验失败: {e}"))?;
+            if cli.json {
+                let mut out = compiled.catalog_summary_json();
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(true));
+                    obj.insert("lut_memory_bytes".to_string(), json!(luts.memory_bytes()));
+                    obj.insert("lut_bake_us".to_string(), json!(luts.bake_us));
+                }
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!(
+                    "MOD-CHECK OK | mods={:?} bundle={} lut_bytes={} bake_us={} (<= 3000us target)",
+                    compiled.mod_stack,
+                    &compiled.bundle_hash[..16],
+                    luts.memory_bytes(),
+                    luts.bake_us,
                 );
             }
         }

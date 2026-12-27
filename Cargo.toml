@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/sc-data",
+    "crates/sc-v2-data",
+    "crates/sc-v2-lua",
     "crates/sc-core",
     "crates/sc-script",
     "crates/sc-storage",
@@ -33,6 +35,8 @@ futures-util = "0.3"
 tokio-tungstenite = "0.29"
 
 sc-data = { path = "crates/sc-data" }
+sc-v2-data = { path = "crates/sc-v2-data" }
+sc-v2-lua = { path = "crates/sc-v2-lua" }
 sc-core = { path = "crates/sc-core" }
 sc-script = { path = "crates/sc-script" }
 sc-storage = { path = "crates/sc-storage" }

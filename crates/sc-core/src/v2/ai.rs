@@ -95,26 +95,34 @@ fn default_gov_vs_fief_bias_bp() -> i64 {
     1_800
 }
 
+impl V2AiWeights {
+    /// Construct `V2AiWeights` strictly from compiled Layer-1 JSON truth `AiWeightsData`.
+    pub fn from_data(d: &sc_v2_data::types::AiWeightsData) -> Self {
+        Self {
+            corp_rfq_markup_bp: d.corp_rfq_markup_bp,
+            corp_restock_cash_bp: d.corp_restock_cash_bp,
+            corp_expand_cash_milli: d.corp_expand_cash_milli,
+            lord_ships_per_system_bp: d.lord_ships_per_system_bp,
+            lord_treasury_floor_milli: d.lord_treasury_floor_milli,
+            lord_enfeoff_min_hops: d.lord_enfeoff_min_hops,
+            lord_gov_min_hops: d.lord_gov_min_hops,
+            lord_aggression_bp: d.lord_aggression_bp,
+            war_strength_ratio_bp: d.war_strength_ratio_bp,
+            rival_aggression_bp: d.rival_aggression_bp,
+            rival_expansion_bp: d.rival_expansion_bp,
+            tariff_protect_ratio_bp: d.tariff_protect_ratio_bp,
+            ai_draft_utilization_bp: d.ai_draft_utilization_bp,
+            corp_rd_pause_cash_milli: d.corp_rd_pause_cash_milli,
+            corp_rd_full_cash_milli: d.corp_rd_full_cash_milli,
+            gov_vs_fief_bias_bp: d.gov_vs_fief_bias_bp,
+        }
+    }
+}
+
 impl Default for V2AiWeights {
     fn default() -> Self {
-        Self {
-            corp_rfq_markup_bp: 12_200,
-            corp_restock_cash_bp: 2_500,
-            corp_expand_cash_milli: 12_000_000,
-            lord_ships_per_system_bp: 15_000,
-            lord_treasury_floor_milli: 800_000,
-            lord_enfeoff_min_hops: 2,
-            lord_gov_min_hops: 3,
-            lord_aggression_bp: 10_000,
-            war_strength_ratio_bp: 13_500,
-            rival_aggression_bp: 11_500,
-            rival_expansion_bp: 11_000,
-            tariff_protect_ratio_bp: 8_800,
-            ai_draft_utilization_bp: 8_000,
-            corp_rd_pause_cash_milli: default_corp_rd_pause_cash_milli(),
-            corp_rd_full_cash_milli: default_corp_rd_full_cash_milli(),
-            gov_vs_fief_bias_bp: default_gov_vs_fief_bias_bp(),
-        }
+        let base = sc_v2_data::types::CompiledV2Data::official_base();
+        Self::from_data(&base.ai_weights)
     }
 }
 
@@ -3986,11 +3994,19 @@ mod tests {
             logs: Vec::new(),
             rules_cfg: V2RulesConfig::default(),
             last_applied_seq: 0,
+            internal_sim_seq: 0,
+            cosmos_genesis_id: "test_ai".into(),
+            bundle_hash: String::new(),
+            script_epoch: 1,
+            last_monthly_event_id: None,
+            pending_monthly_narrative_briefs: Vec::new(),
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 12,
             lord_tutorial: Default::default(),
             survey_agencies: BTreeMap::new(),
+            runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
+            runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         }
     }
 

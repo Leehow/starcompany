@@ -1,0 +1,42 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-27T05:10:58.390781+00:00",
+      "party": "codex",
+      "stage": "draft",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/lua-formula-engine-and-procedural-physics/tri-party/01_draft_astra.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L115-L240",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L510-L530",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/ship/physics.rs:L1-L160"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "medium",
+      "duration_sec": 133.82,
+      "output_bytes": 13092,
+      "stderr_tail": "照零差异，非法输入零静默回零。 |\n| **P1 隐藏宇宙与真实科研** | 两域、四族、一条耦合、台架与海试。10,000 种子见证路径通过率 100%，安全回退率 <1%。双峰覆盖实验中第二峰检出率 ≥90%，单峰误报 ≤5%。固定观测替换真值后企业预测逐字节不变。 |\n| **P2 六域与七企生态** | 全观测渠道、FoM、专利、企业决策和玩家曲线。固定 64 种子跑 100 年。以七企主要研发支出方向计算 `HHI=Σ(nᵢ/7)²`，至少 75% 对局 HHI≤0.40。固定预算对抗评测中，武器、船型、前沿各自至少三类夺冠，任一类占比 ≤60%。 |\n| **P3 400 年与双层危机** | 区域危机按供应链、战争、人口压力触发，银河危机按跨域扩散与长期失衡触发，均由 Lua 决策。M1 Max 七文明完整 144,000 日，P95≤12 ms、P99≤80 ms，日内逐舰 Lua 调用为零。单线程/多线程及跨纪元存读摘要一致，资金与人口漂移为零，非泰坦越界为零。 |\n\n最终增加一项因果验收：固定地图、资源、AI 偏好，仅替换宇宙法则，再固定宇宙仅替换实验历史。前者必须改变标准任务的最优技术组合，后者必须改变企业的认知与投资路径。由此分别验证**宇宙差异**与**知识差异**确实驱动玩法，避免用随机 AI 性格掩盖固定科技树。\ntokens used\n25,638\n",
+      "attempts": 1
+    },
+    {
+      "timestamp_utc": "2026-12-27T05:21:07.533440+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/code2/star/docs/design/lua-formula-engine-and-procedural-physics/tri-party/05_review_astra.md",
+      "attached_code_files": [
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L115-L240",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/corp_science.rs:L510-L530",
+        "/Users/haoli/leehow/code2/star/crates/sc-core/src/v2/ship/physics.rs:L1-L160"
+      ],
+      "returncode": 0,
+      "requested_model": "gpt-6.3-astra",
+      "canonical_model": "gpt-6.3-astra",
+      "effort": "high",
+      "duration_sec": 198.12,
+      "output_bytes": 11648,
+      "stderr_tail": "l)要求明确似然。[Conformal Prediction](https://arxiv.org/abs/2107.07511) 与 [Beyond Exchangeability](https://arxiv.org/abs/2202.13415)说明校准和分布变化需要单独处理。规格没有吸收这些限制。\n- **性能证据。** 12 张二维表加 24 条一维表已有 `224,292` 个基础点，40 ms 只允许平均约 `178 ns/点`，尚未计入细分、验证与矩阵。必须实测 `mlua` 批调用、冷烘、重载峰值及多房间 RSS。普通日 `P95` 会掩盖每月一次的重计算，另设月结 `P95/P99`、最慢日和总墙钟门禁。\n\n本次完成了只读源码核查、数值反例计算与外部资料交叉验证，未运行构建、基准或长局模拟。上述性能数字均属预算推算。\n\n## 5. 最值得保护的核心设计 Top 3\n\n1. **Lua 拥有未来公式，Rust 执行明确且有界的算子契约。** 这是长期可修改性与运行效率同时成立的基础。\n2. **同一纪元、同一物理量共享唯一权威求值语义。** 实验、认证与实战必须服从相同自然规律。\n3. **隐藏真值与企业认知彻底分离，并通过双因果实验验证真实分化。** 这是整个系统区别于随机科技树的核心价值，也是不能为赶进度牺牲的验收条件。\ntokens used\n56,973\n",
+      "attempts": 1
+    }
+  ]
+}

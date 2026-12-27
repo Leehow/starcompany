@@ -20,15 +20,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sc_core::v2::ai::V2AiWeights;
 use sc_core::v2::engine::{
-    apply_command, enable_lord_tutorial, new_world_v2, step_day_v2, update_rules_v2,
+    apply_command, enable_lord_tutorial, new_world_v2, step_day_v2_with_host,
+    update_runtime_bundle_v2,
 };
+use sc_core::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
 use sc_core::v2::projection::{diff_seat_views, project_both_seats, SeatView};
 use sc_core::v2::types::{
-    fnv1a64, ClockMode, ColonizationStage, CommandEnvelope, CommandReceipt, ControllerKind, CorpId,
-    DetRng, GalaxySpec, PolityId, Seat, SeatCommand, V2RulesConfig, WorldV2,
+    fnv1a64, ClockMode, CommandEnvelope, CommandReceipt, ControllerKind, CorpId, GalaxySpec,
+    PolityId, Seat, SeatCommand, V2RulesConfig, WorldV2,
 };
-use sc_script::v2::{create_sandboxed_v2_lua, evaluate_v2_month_events, V2EventEvalCtx};
 use sc_storage::v2::V2Store;
+use sc_v2_data::ops::lut::BakedLutBank;
+use sc_v2_data::types::CompiledV2Data;
+use sc_v2_lua::host::V2LuaRuntime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -42,7 +46,8 @@ const MAX_STEP_DAYS: u32 = 360;
 
 // ============================= Helpers =============================
 
-/// Load V2 Lua rules & AI weights from `scripts_dir`.
+/// Load V2 rules & AI weights from compiled Layer-1 JSON bundle (`data/v2/`).
+#[allow(dead_code)]
 pub fn load_v2_rules_helper(scripts_dir: &Path) -> Result<(V2RulesConfig, V2AiWeights), String> {
     sc_script::v2::load_v2_rules_from_dir(scripts_dir).map_err(|e| e.to_string())
 }
@@ -523,6 +528,8 @@ pub enum RoomMsg {
     UpdateRules {
         rules: V2RulesConfig,
         weights: V2AiWeights,
+        data: Arc<CompiledV2Data>,
+        luts: Arc<BakedLutBank>,
     },
     QuoteShipBuild {
         corp_id: String,
@@ -614,6 +621,8 @@ impl RoomHandle {
 struct RulesCache {
     rules: V2RulesConfig,
     weights: V2AiWeights,
+    data: Arc<CompiledV2Data>,
+    luts: Arc<BakedLutBank>,
     revision: u64,
 }
 
@@ -626,8 +635,15 @@ pub struct RoomManager {
 
 impl RoomManager {
     pub fn new(db_path: PathBuf, scripts_dir: PathBuf) -> Self {
-        let (rules, weights) = load_v2_rules_helper(&scripts_dir)
-            .unwrap_or_else(|_| (V2RulesConfig::default(), V2AiWeights::default()));
+        let (data, luts, rules, weights) = sc_script::v2::load_v2_compiled_bundle(&scripts_dir)
+            .unwrap_or_else(|err| {
+                eprintln!("[room-mgr] 回退至内置官方基线数据包: {err}");
+                let base = CompiledV2Data::official_base();
+                let luts = sc_core::v2::policy_host::official_base_luts();
+                let rules = V2RulesConfig::from_rules_data(&base.rules, 1);
+                let weights = V2AiWeights::from_data(&base.ai_weights);
+                (base, luts, rules, weights)
+            });
         let revision = rules.lua_revision.max(1);
         let mgr = Self {
             rooms: RwLock::new(HashMap::new()),
@@ -636,11 +652,28 @@ impl RoomManager {
             rules_cache: RwLock::new(RulesCache {
                 rules,
                 weights,
+                data,
+                luts,
                 revision,
             }),
         };
         mgr.restore_persisted_rooms();
         mgr
+    }
+
+    /// Return current Layer-1/Layer-2 compiled catalog summary for `GET /api/v2/catalog`.
+    pub fn catalog_json(&self) -> Value {
+        if let Ok(cache) = self.rules_cache.read() {
+            let mut val = cache.data.catalog_summary_json();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("lua_revision".to_string(), json!(cache.revision));
+                obj.insert("lut_memory_bytes".to_string(), json!(cache.luts.memory_bytes()));
+                obj.insert("lut_bake_us".to_string(), json!(cache.luts.bake_us));
+            }
+            val
+        } else {
+            json!({ "error": "catalog lock poisoned" })
+        }
     }
 
     /// Rehydrate all verified V2 rooms persisted in SQLite on server startup so restarts
@@ -652,11 +685,17 @@ impl RoomManager {
         let Ok(metas) = store.list_rooms_for_restore() else {
             return;
         };
-        let ai_weights = self
+        let (ai_weights, active_data, active_luts) = self
             .rules_cache
             .read()
-            .map(|c| c.weights.clone())
-            .unwrap_or_default();
+            .map(|c| (c.weights.clone(), c.data.clone(), c.luts.clone()))
+            .unwrap_or_else(|_| {
+                (
+                    V2AiWeights::default(),
+                    CompiledV2Data::official_base(),
+                    sc_core::v2::policy_host::official_base_luts(),
+                )
+            });
 
         for meta in metas {
             // Prefer exact live state ("走到哪存到哪") if invariant-clean; fall back to latest verified monthly snapshot.
@@ -665,7 +704,7 @@ impl RoomManager {
                 .ok()
                 .flatten()
                 .filter(|w| w.ledger.verify_invariants().is_ok());
-            let world = match live_candidate {
+            let mut world = match live_candidate {
                 Some(w) => w,
                 None => match store.load_latest_snapshot(&meta.room_id) {
                     Ok(Some(w)) => {
@@ -681,6 +720,27 @@ impl RoomManager {
                     _ => continue,
                 },
             };
+            // Bind exact archived bundle when persisted in `v2_bundle_blobs`, else active server bundle.
+            let (room_data, room_luts) = if !world.bundle_hash.is_empty()
+                && world.bundle_hash != active_data.bundle_hash
+            {
+                if let Ok(Some(blob)) = store.load_bundle_blob(&world.bundle_hash) {
+                    if let Ok(d) = CompiledV2Data::from_archive_blob(&blob) {
+                        if let Ok(l) = V2LuaRuntime::dry_run_validate(d.clone()) {
+                            (d, l)
+                        } else {
+                            (active_data.clone(), active_luts.clone())
+                        }
+                    } else {
+                        (active_data.clone(), active_luts.clone())
+                    }
+                } else {
+                    (active_data.clone(), active_luts.clone())
+                }
+            } else {
+                (active_data.clone(), active_luts.clone())
+            };
+            world.bind_runtime(room_data.clone(), room_luts.clone());
             let Ok(mut room_store) = open_store(&self.db_path) else {
                 continue;
             };
@@ -891,12 +951,17 @@ impl RoomManager {
         let lord_token = format!("lord_{}", generate_secret_hex(16));
         let corp_token = format!("corp_{}", generate_secret_hex(16));
 
-        let (rules_cfg, ai_weights) = {
+        let (rules_cfg, ai_weights, active_data, active_luts) = {
             let guard = self
                 .rules_cache
                 .read()
                 .map_err(|_| "规则缓存锁已损坏".to_string())?;
-            (guard.rules.clone(), guard.weights.clone())
+            (
+                guard.rules.clone(),
+                guard.weights.clone(),
+                guard.data.clone(),
+                guard.luts.clone(),
+            )
         };
 
         let spec = GalaxySpec {
@@ -918,6 +983,7 @@ impl RoomManager {
             rules_cfg,
         )
         .map_err(|e| format!("初始化 V2 世界失败: {e}"))?;
+        world.bind_runtime(active_data.clone(), active_luts);
 
         if req.lord_tutorial {
             enable_lord_tutorial(&mut world);
@@ -933,7 +999,7 @@ impl RoomManager {
             .save_snapshot_atomic(&world, &room_name)
             .map_err(|e| format!("持久化初始快照失败: {e}"))?;
         store
-            .save_live_state_atomic(&world, &room_name)
+            .save_live_state_with_bundle_atomic(&world, &room_name, &active_data)
             .map_err(|e| format!("持久化初始实时状态失败: {e}"))?;
         store
             .save_room_auth(
@@ -1169,19 +1235,31 @@ impl RoomManager {
         items
     }
 
-    /// Hot-reload `v2_rules.lua` + `v2_ai.lua` and push updated rules to all active rooms.
+    /// Hot-reload Layer-1 JSON (`data/v2/`) + Layer-2 Lua (`scripts/v2/`), enforcing:
+    /// 1. Strict `dense_id_tables` equality (refuses silent entity ID shifts live),
+    /// 2. Bytecode gate + batch LUT baking + 0-Tick smoke test on a throwaway validation VM,
+    /// 3. Atomic push to all active rooms (never mutating active warships or `cosmos_genesis_id`).
     pub fn reload_lua_all(&self) -> Result<u64, String> {
-        let (mut rules, weights) = load_v2_rules_helper(&self.scripts_dir)?;
+        let (staged_data, staged_luts, mut rules, weights) =
+            sc_script::v2::load_v2_compiled_bundle(&self.scripts_dir)
+                .map_err(|e| e.to_string())?;
+
         let new_rev = {
             let mut cache = self
                 .rules_cache
                 .write()
                 .map_err(|_| "规则缓存写锁已损坏".to_string())?;
+            cache
+                .data
+                .check_hot_reload_compatible(&staged_data)
+                .map_err(|e| e.to_string())?;
             cache.revision += 1;
             let rev = cache.revision;
             rules.lua_revision = rev;
             cache.rules = rules.clone();
             cache.weights = weights.clone();
+            cache.data = staged_data.clone();
+            cache.luts = staged_luts.clone();
             rev
         };
 
@@ -1190,6 +1268,8 @@ impl RoomManager {
                 let _ = handle.send(RoomMsg::UpdateRules {
                     rules: rules.clone(),
                     weights: weights.clone(),
+                    data: staged_data.clone(),
+                    luts: staged_luts.clone(),
                 });
             }
         }
@@ -1719,11 +1799,12 @@ impl ClockController {
 struct RoomActor {
     room_id: String,
     room_name: String,
-    scripts_dir: PathBuf,
+    _scripts_dir: PathBuf,
     world: WorldV2,
     last_verified_world: WorldV2,
     store: V2Store,
     ai_weights: V2AiWeights,
+    policy_host: V2LuaPolicyHost,
     clock: ClockController,
     lord_seat: Seat,
     corp_seat: Seat,
@@ -1739,7 +1820,6 @@ struct RoomActor {
     last_saved_months_settled: u32,
     nonce_receipts: HashMap<(Seat, u64), CommandReceipt>,
     nonce_order: VecDeque<(Seat, u64)>,
-    last_monthly_event_id: Option<String>,
     frozen_fault: Option<String>,
     shared: Arc<RwLock<RoomSharedSnapshot>>,
 }
@@ -1750,7 +1830,7 @@ impl RoomActor {
         room_id: String,
         room_name: String,
         scripts_dir: PathBuf,
-        world: WorldV2,
+        mut world: WorldV2,
         store: V2Store,
         ai_weights: V2AiWeights,
         clock: ClockController,
@@ -1760,17 +1840,27 @@ impl RoomActor {
         prev_corp_view: SeatView,
         shared: Arc<RwLock<RoomSharedSnapshot>>,
     ) -> Self {
+        let active_data = world
+            .runtime_data
+            .clone()
+            .unwrap_or_else(CompiledV2Data::official_base);
+        let policy_host = V2LuaPolicyHost::compile_and_bake(active_data)
+            .or_else(|_| V2LuaPolicyHost::official_base())
+            .expect("room V2LuaPolicyHost must initialize cleanly");
+        world.bind_runtime(policy_host.data(), policy_host.luts());
+
         let next_server_seq = world.last_applied_seq + 1;
         let last_saved_months_settled = world.total_months_settled;
         let last_verified_world = world.clone();
         Self {
             room_id,
             room_name,
-            scripts_dir,
+            _scripts_dir: scripts_dir,
             world,
             last_verified_world,
             store,
             ai_weights,
+            policy_host,
             clock,
             lord_seat,
             corp_seat,
@@ -1786,7 +1876,6 @@ impl RoomActor {
             last_saved_months_settled,
             nonce_receipts: HashMap::new(),
             nonce_order: VecDeque::new(),
-            last_monthly_event_id: None,
             frozen_fault: None,
             shared,
         }
@@ -2142,13 +2231,14 @@ impl RoomActor {
         self.clock.next_day_tick = None;
 
         // Roll back to last verified snapshot (preferring SQLite, falling back to in-memory copy).
-        let restored = self
+        let mut restored = self
             .store
             .load_latest_snapshot(&self.room_id)
             .ok()
             .flatten()
             .filter(|w| w.ledger.verify_invariants().is_ok())
             .unwrap_or_else(|| self.last_verified_world.clone());
+        restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
 
         self.world = restored;
         self.last_verified_world = self.world.clone();
@@ -2160,141 +2250,8 @@ impl RoomActor {
         self.broadcast_seat_updates(Vec::new(), true);
     }
 
-    /// Evaluate `scripts/events/v2_events.lua` strictly at monthly 1st boundaries (NEVER daily),
-    /// applying deterministic non-monetary market price & next-month supply/demand shocks and
-    /// returning tailored dual-seat briefs.
-    fn run_monthly_lua_events(
-        &mut self,
-        month: u32,
-        lord_events: &mut Vec<String>,
-        corp_events: &mut Vec<String>,
-    ) {
-        let lua = match create_sandboxed_v2_lua() {
-            Ok(vm) => vm,
-            Err(err) => {
-                eprintln!("[room:{}] 创建 V2 Lua 事件沙箱失败: {err}", self.room_id);
-                return;
-            }
-        };
-        let mut rng = DetRng::from_parts(&self.world.rng_secret, "v2_month_events", month as u64);
-        let month_roll = rng.range_i64(0, 9_999) as u32;
-        let operational_planets = self
-            .world
-            .galaxy
-            .planets
-            .values()
-            .filter(|p| {
-                p.owner_polity.as_deref() == Some(self.world.player_polity_id.as_str())
-                    && p.stage == ColonizationStage::Operational
-            })
-            .count() as u32;
-        let governor_count = self
-            .world
-            .governance
-            .governors
-            .values()
-            .filter(|g| g.polity_id == self.world.player_polity_id)
-            .count() as u32;
-        let noble_house_count = self
-            .world
-            .governance
-            .houses
-            .values()
-            .filter(|h| h.polity_id == self.world.player_polity_id)
-            .count() as u32;
-        let corp_shipyard_bays = self
-            .world
-            .corps
-            .get(&self.world.player_corp_id)
-            .map(|c| c.shipyard_bays)
-            .unwrap_or(0);
-
-        let ctx = V2EventEvalCtx {
-            month,
-            month_roll,
-            system_count: self.world.galaxy.systems.len() as u32,
-            operational_planets,
-            governor_count,
-            noble_house_count,
-            corp_shipyard_bays,
-        };
-
-        let evts = match evaluate_v2_month_events(&lua, &self.scripts_dir, &ctx) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("[room:{}] 执行 v2_events.lua 月度事件失败: {err}", self.room_id);
-                return;
-            }
-        };
-        if evts.is_empty() {
-            return;
-        }
-        let date = self.world.clock.format_date();
-        let pid = self.world.player_polity_id.clone();
-        for evt in evts {
-            // Prevent the exact same monthly narrative event from repeating back-to-back months.
-            if self.last_monthly_event_id.as_deref() == Some(evt.id.as_str()) {
-                continue;
-            }
-            self.last_monthly_event_id = Some(evt.id.clone());
-            // Apply real non-monetary market shock AFTER `clear_market_book`:
-            // 1) Immediate bounded spot-price response (inverse to supply shock: +supply lowers price, -supply raises price).
-            // 2) Seed the newly cleared month's `monthly_supply` (or `monthly_demand` if negative) so next clearing also feels it.
-            if evt.supply_bonus_bp != 0 && !evt.market_resource.is_empty() {
-                let price_factor_bp =
-                    (10_000i64 - (evt.supply_bonus_bp as i64) / 2).clamp(8_000, 12_500);
-                let qty_shock =
-                    sc_core::milli::Milli::from_int(60).mul_bp((evt.supply_bonus_bp as i64).abs());
-                let apply_book_shock = |book: &mut sc_core::v2::types::MarketBook| {
-                    let base = book
-                        .base_prices
-                        .get(&evt.market_resource)
-                        .copied()
-                        .unwrap_or(sc_core::milli::Milli::from_int(2));
-                    let lo = base.mul_bp(6_500).max(sc_core::milli::Milli(100));
-                    let hi = base.mul_bp(18_500);
-                    let cur = book
-                        .prices
-                        .get(&evt.market_resource)
-                        .copied()
-                        .unwrap_or(base);
-                    let next = cur.mul_bp(price_factor_bp).max(lo).min(hi);
-                    book.prices.insert(evt.market_resource.clone(), next);
-                    if evt.supply_bonus_bp > 0 {
-                        let entry = book
-                            .monthly_supply
-                            .entry(evt.market_resource.clone())
-                            .or_insert(sc_core::milli::Milli::ZERO);
-                        *entry += qty_shock;
-                    } else {
-                        let entry = book
-                            .monthly_demand
-                            .entry(evt.market_resource.clone())
-                            .or_insert(sc_core::milli::Milli::ZERO);
-                        *entry += qty_shock;
-                    }
-                };
-                if let Some(dom) = self.world.markets.domestic.get_mut(&pid) {
-                    apply_book_shock(dom);
-                }
-                apply_book_shock(&mut self.world.markets.international);
-            }
-            let lord_msg = format!("【月度事件】{}：{}", evt.title, evt.lord_brief);
-            let corp_msg = format!("【月度事件】{}：{}", evt.title, evt.corp_brief);
-            lord_events.push(lord_msg);
-            corp_events.push(corp_msg);
-            self.world.logs.push(format!(
-                "{date} · 【月度事件】{}（{}）",
-                evt.title, evt.effect_tag
-            ));
-            if self.world.logs.len() > 240 {
-                let excess = self.world.logs.len() - 240;
-                self.world.logs.drain(0..excess);
-            }
-        }
-    }
-
     /// Advance simulation by one day; returns `Ok(crossed_month)` or `Err(())` if fault containment tripped.
+    /// Monthly narrative events execute strictly ONCE inside `step_day_v2_with_host` (zero duplicate Lua!).
     fn step_one_day_core(
         &mut self,
         lord_events: &mut Vec<String>,
@@ -2303,7 +2260,7 @@ impl RoomActor {
         let prev_month = self.world.clock.month_index();
         let prev_lord_len = lord_events.len();
         let prev_corp_len = corp_events.len();
-        match step_day_v2(&mut self.world, &self.ai_weights) {
+        match step_day_v2_with_host(&mut self.world, &self.ai_weights, &mut self.policy_host, None) {
             Ok(events) => {
                 let date_tag = self.world.clock.format_date();
                 for raw in events {
@@ -2326,8 +2283,10 @@ impl RoomActor {
                 let crossed_month = new_month > prev_month
                     || self.world.total_months_settled > self.last_saved_months_settled;
 
-                if crossed_month {
-                    self.run_monthly_lua_events(new_month, lord_events, corp_events);
+                // Drain dual-seat monthly narrative briefs emitted authoritatively inside `engine.rs`.
+                for brief in self.world.pending_monthly_narrative_briefs.drain(..) {
+                    lord_events.push(brief.lord_msg);
+                    corp_events.push(brief.corp_msg);
                 }
 
                 if let Err(inv_err) = self.world.ledger.verify_invariants() {
@@ -2860,11 +2819,27 @@ impl RoomActor {
                 let _ = reply.send(res);
             }
 
-            RoomMsg::UpdateRules { rules, weights } => {
+            RoomMsg::UpdateRules {
+                rules,
+                weights,
+                data,
+                luts,
+            } => {
                 let rev = rules.lua_revision;
-                update_rules_v2(&mut self.world, rules);
+                if let Ok(new_host) = V2LuaPolicyHost::compile_and_bake(data.clone()) {
+                    self.policy_host = new_host;
+                }
+                update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
                 self.ai_weights = weights;
-                self.persist_live_state();
+                if let Err(err) = self
+                    .store
+                    .save_live_state_with_bundle_atomic(&self.world, &self.room_name, &data)
+                {
+                    eprintln!(
+                        "[room:{}] failed to persist hot-reload epoch: {err}",
+                        self.room_id
+                    );
+                }
                 let msg = ServerWsMsg::LuaReloaded { revision: rev };
                 self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
@@ -2908,13 +2883,14 @@ impl RoomActor {
             }
 
             RoomMsg::RollbackLastVerified { reason } => {
-                let restored = self
+                let mut restored = self
                     .store
                     .load_latest_snapshot(&self.room_id)
                     .ok()
                     .flatten()
                     .filter(|w| w.ledger.verify_invariants().is_ok())
                     .unwrap_or_else(|| self.last_verified_world.clone());
+                restored.bind_runtime(self.policy_host.data(), self.policy_host.luts());
                 self.world = restored;
                 self.last_verified_world = self.world.clone();
                 self.next_server_seq = self.next_server_seq.max(self.world.last_applied_seq + 1);

@@ -31,6 +31,8 @@ pub mod governance;
 pub mod ledger;
 pub mod land;
 pub mod nobility;
+pub mod ops;
+pub mod policy_host;
 pub mod dynasty;
 pub mod patrimony;
 pub mod military;

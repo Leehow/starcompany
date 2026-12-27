@@ -656,6 +656,11 @@ pub fn new_world_v2(
 
     let markets = vic3_economy::init_markets(&polity_ids);
 
+    let base_data = sc_v2_data::types::CompiledV2Data::official_base();
+    let base_luts = super::policy_host::official_base_luts();
+    let cosmos_genesis_id = format!("genesis:{}:{}", room_id, spec.map_seed);
+    let bundle_hash = base_data.bundle_hash.clone();
+
     let mut world = WorldV2 {
         schema_version: V2_SCHEMA_VERSION,
         room_id,
@@ -690,10 +695,18 @@ pub fn new_world_v2(
         )],
         rules_cfg,
         last_applied_seq: 0,
+        internal_sim_seq: 0,
+        cosmos_genesis_id,
+        bundle_hash,
+        script_epoch: 1,
+        last_monthly_event_id: None,
+        pending_monthly_narrative_briefs: Vec::new(),
         game_over_reason: None,
         daily_lua_calls: 0,
         total_months_settled: 0,
         lord_tutorial: crate::v2::types::LordTutorialState::default(),
+        runtime_data: Some(base_data),
+        runtime_luts: Some(base_luts),
     };
     world.logs[0] = format!(
         "2200.01.01 · 星区纪元开启：{} 星系 / {} 帝国从各自母星启航（纯整数均衡星图，Gini {}bp，单资源偏差 ≤{}bp，{} 处咽喉）",
@@ -755,6 +768,21 @@ pub fn enable_lord_tutorial(world: &mut WorldV2) {
     );
 }
 
+/// Atomically swap hot-reloaded Layer-1 data, batch-baked daily LUTs, and rules config
+/// without touching immutable `cosmos_genesis_id` or active warships (`FrozenParameters`!).
+pub fn update_runtime_bundle_v2(
+    world: &mut WorldV2,
+    data: std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+    luts: std::sync::Arc<sc_v2_data::ops::lut::BakedLutBank>,
+    rules_cfg: V2RulesConfig,
+) {
+    world.bundle_hash = data.bundle_hash.clone();
+    world.script_epoch = world.script_epoch.saturating_add(1);
+    world.runtime_data = Some(data);
+    world.runtime_luts = Some(luts);
+    update_rules_v2(world, rules_cfg);
+}
+
 pub fn update_rules_v2(world: &mut WorldV2, rules_cfg: V2RulesConfig) {
     world.rules_cfg = rules_cfg;
     // Re-sync polity tariff bp tables against hot-reloaded Lua rule coefficients.
@@ -796,27 +824,49 @@ fn settle_legacy_orders(world: &mut WorldV2) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Apply an external sequenced command (human / CLI / `Seat::System`), updating `last_applied_seq`.
 pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandReceipt {
+    apply_command_core(world, &env.seat, &env.cmd, env.server_seq, env.nonce, false)
+}
+
+/// Apply an internal simulation AI command during `step_day_v2`, strictly incrementing
+/// `internal_sim_seq` WITHOUT colliding with external `v2_cmd_log` `last_applied_seq`!
+pub fn apply_internal_command(world: &mut WorldV2, seat: &Seat, cmd: &SeatCommand) -> CommandReceipt {
+    let iseq = world.internal_sim_seq.saturating_add(1);
+    apply_command_core(world, seat, cmd, iseq, iseq, true)
+}
+
+fn apply_command_core(
+    world: &mut WorldV2,
+    seat: &Seat,
+    cmd: &SeatCommand,
+    seq: u64,
+    nonce: u64,
+    is_internal: bool,
+) -> CommandReceipt {
     world.ledger.seal();
     let day = world.clock.day;
-    if !env.cmd.allowed_for(&env.seat) {
+    if !cmd.allowed_for(seat) {
         return CommandReceipt {
-            server_seq: env.server_seq,
-            nonce: env.nonce,
+            server_seq: seq,
+            nonce,
             day,
             ok: false,
-            message: format!("权限拒绝：席位 {:?} 无权执行该指令", env.seat),
+            message: format!("权限拒绝：席位 {:?} 无权执行该指令", seat),
         };
     }
 
-    let res = settle_legacy_orders(world)
-        .and_then(|()| dispatch_command_inner(world, &env.seat, &env.cmd));
-    world.last_applied_seq = world.last_applied_seq.max(env.server_seq);
+    let res = settle_legacy_orders(world).and_then(|()| dispatch_command_inner(world, seat, cmd));
+    if is_internal {
+        world.internal_sim_seq = world.internal_sim_seq.max(seq);
+    } else {
+        world.last_applied_seq = world.last_applied_seq.max(seq);
+    }
     match res {
         Ok(msg) => {
-            if let Seat::Lord { polity_id } = &env.seat {
+            if let Seat::Lord { polity_id } = seat {
                 if polity_id == &world.player_polity_id {
-                    match &env.cmd {
+                    match cmd {
                         SeatCommand::SetPollTaxTier { .. }
                         | SeatCommand::ToggleConsumptionTax { .. }
                         | SeatCommand::SetResourceTariff { .. }
@@ -856,20 +906,20 @@ pub fn apply_command(world: &mut WorldV2, env: &CommandEnvelope) -> CommandRecei
                     }
                 }
                 // --- [p4c-rebellion-parliament] Reactive grievance drivers ---
-                super::rebellion_regime::on_lord_command_applied(world, polity_id, &env.cmd);
+                super::rebellion_regime::on_lord_command_applied(world, polity_id, cmd);
             }
             push_log(world, format!("{} · {}", world.clock.format_date(), msg));
             CommandReceipt {
-                server_seq: env.server_seq,
-                nonce: env.nonce,
+                server_seq: seq,
+                nonce,
                 day,
                 ok: true,
                 message: msg,
             }
         }
         Err(err) => CommandReceipt {
-            server_seq: env.server_seq,
-            nonce: env.nonce,
+            server_seq: seq,
+            nonce,
             day,
             ok: false,
             message: err.to_string(),
@@ -2791,8 +2841,28 @@ pub struct StepDayPhaseTimings {
     pub days_profiled: u64,
 }
 
+#[cfg(feature = "lua-runtime")]
+thread_local! {
+    static DEFAULT_THREAD_POLICY_HOST: std::cell::RefCell<super::policy_host::V2LuaPolicyHost> =
+        std::cell::RefCell::new(
+            super::policy_host::V2LuaPolicyHost::official_base()
+                .expect("official_base Lua policy host must boot cleanly"),
+        );
+}
+
 pub fn step_day_v2(world: &mut WorldV2, ai_weights: &V2AiWeights) -> Result<Vec<String>, CoreError> {
-    step_day_v2_inner(world, ai_weights, None)
+    #[cfg(feature = "lua-runtime")]
+    {
+        DEFAULT_THREAD_POLICY_HOST.with(|cell| {
+            let mut host = cell.borrow_mut();
+            step_day_v2_inner(world, ai_weights, &mut *host, None)
+        })
+    }
+    #[cfg(not(feature = "lua-runtime"))]
+    {
+        let mut host = super::policy_host::NullPolicyHost::official_base();
+        step_day_v2_inner(world, ai_weights, &mut host, None)
+    }
 }
 
 pub fn step_day_v2_profiled(
@@ -2800,14 +2870,38 @@ pub fn step_day_v2_profiled(
     ai_weights: &V2AiWeights,
     timings: &mut StepDayPhaseTimings,
 ) -> Result<Vec<String>, CoreError> {
-    step_day_v2_inner(world, ai_weights, Some(timings))
+    #[cfg(feature = "lua-runtime")]
+    {
+        DEFAULT_THREAD_POLICY_HOST.with(|cell| {
+            let mut host = cell.borrow_mut();
+            step_day_v2_inner(world, ai_weights, &mut *host, Some(timings))
+        })
+    }
+    #[cfg(not(feature = "lua-runtime"))]
+    {
+        let mut host = super::policy_host::NullPolicyHost::official_base();
+        step_day_v2_inner(world, ai_weights, &mut host, Some(timings))
+    }
+}
+
+/// Authoritative day-step entry with an explicit caller-owned `PolicyHost` (e.g. `RoomActor`'s
+/// resident `V2LuaPolicyHost` or `NullPolicyHost` for three-way benchmarking).
+pub fn step_day_v2_with_host(
+    world: &mut WorldV2,
+    ai_weights: &V2AiWeights,
+    host: &mut dyn super::policy_host::PolicyHost,
+    timings: Option<&mut StepDayPhaseTimings>,
+) -> Result<Vec<String>, CoreError> {
+    step_day_v2_inner(world, ai_weights, host, timings)
 }
 
 fn step_day_v2_inner(
     world: &mut WorldV2,
     ai_weights: &V2AiWeights,
+    host: &mut dyn super::policy_host::PolicyHost,
     mut prof: Option<&mut StepDayPhaseTimings>,
 ) -> Result<Vec<String>, CoreError> {
+    world.pending_monthly_narrative_briefs.clear();
     macro_rules! prof_mark {
         () => {
             if prof.is_some() {
@@ -2903,26 +2997,17 @@ fn step_day_v2_inner(
     prof_add!(t0, ai_ground_us);
     let t0 = prof_mark!();
     for (seat, cmd) in daily_ai_cmds {
-        let seq = world.last_applied_seq + 1;
-        let env = CommandEnvelope {
-            room_id: world.room_id.clone(),
-            server_seq: seq,
-            seat,
-            nonce: seq,
-            target_day: Some(world.clock.day),
-            cmd,
-        };
         // Guarded AI commands (e.g. insufficient cash or duplicate bid) may legitimately reject;
-        // log only under `SC_DEBUG_AI=1` to keep normal gameplay logs crisp.
+        // strictly use `apply_internal_command` so internal AI NEVER touches external `last_applied_seq`!
         let is_war_decl = matches!(
-            &env.cmd,
+            &cmd,
             SeatCommand::SetDiplomacy { action, .. } if action == "declare_war"
         );
-        let rec = apply_command(world, &env);
+        let rec = apply_internal_command(world, &seat, &cmd);
         if rec.ok && is_war_decl && !rec.message.is_empty() {
             notes.push(rec.message);
         } else if !rec.ok && std::env::var_os("SC_DEBUG_AI").is_some() {
-            eprintln!("[ai-daily] rejected seq={seq}: {}", rec.message);
+            eprintln!("[ai-daily] rejected iseq={}: {}", rec.server_seq, rec.message);
         }
     }
     prof_add!(t0, ai_apply_us);
@@ -3001,20 +3086,11 @@ fn step_day_v2_inner(
         // --- [p3-blindbox-century] ---
         monthly_cmds.extend(super::blind_box::plan_ai_blind_box_sample_redemptions(world));
         for (seat, cmd) in monthly_cmds {
-            let seq = world.last_applied_seq + 1;
-            let env = CommandEnvelope {
-                room_id: world.room_id.clone(),
-                server_seq: seq,
-                seat,
-                nonce: seq,
-                target_day: Some(world.clock.day),
-                cmd,
-            };
             let is_war_decl = matches!(
-                &env.cmd,
+                &cmd,
                 SeatCommand::SetDiplomacy { action, .. } if action == "declare_war"
             );
-            let rec = apply_command(world, &env);
+            let rec = apply_internal_command(world, &seat, &cmd);
             if rec.ok && is_war_decl && !rec.message.is_empty() {
                 notes.push(rec.message);
             }
@@ -3022,6 +3098,12 @@ fn step_day_v2_inner(
 
         world.ledger.flush_month_report(month)?;
         world.total_months_settled += 1;
+
+        // Post-settlement Monthly Narrative Event Slot (`scripts/v2/narrative/events.lua`):
+        // strictly evaluated ONCE per month inside the authoritative engine (0 daily Lua calls!),
+        // preserving exact post-`clear_market_book` causality and persisting `last_monthly_event_id`.
+        settle_monthly_narrative_events(world, host, month)?;
+        host.gc_collect();
     }
     prof_add!(t0_month, month_boundary_us);
 
@@ -3029,6 +3111,123 @@ fn step_day_v2_inner(
         push_log(world, format!("{} · {}", world.clock.format_date(), n));
     }
     Ok(notes)
+}
+
+/// Evaluate `scripts/v2/narrative/events.lua` strictly at monthly boundary after `flush_month_report`,
+/// applying deterministic non-monetary market shocks and emitting dual-seat briefs inside `WorldV2`.
+fn settle_monthly_narrative_events(
+    world: &mut WorldV2,
+    host: &mut dyn super::policy_host::PolicyHost,
+    month: u32,
+) -> Result<(), CoreError> {
+    let mut rng = DetRng::from_parts(&world.rng_secret, "v2_month_events", u64::from(month));
+    let month_roll = rng.range_i64(0, 9_999) as u32;
+    let operational_planets = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|p| {
+            p.owner_polity.as_deref() == Some(world.player_polity_id.as_str())
+                && p.stage == ColonizationStage::Operational
+        })
+        .count() as u32;
+    let governor_count = world
+        .governance
+        .governors
+        .values()
+        .filter(|g| g.polity_id == world.player_polity_id)
+        .count() as u32;
+    let noble_house_count = world
+        .governance
+        .houses
+        .values()
+        .filter(|h| h.polity_id == world.player_polity_id)
+        .count() as u32;
+    let corp_shipyard_bays = world
+        .corps
+        .get(&world.player_corp_id)
+        .map(|c| c.shipyard_bays)
+        .unwrap_or(0);
+
+    let input = super::policy_host::MonthlyNarrativeInput {
+        month,
+        month_roll,
+        system_count: world.galaxy.systems.len() as u32,
+        operational_planets,
+        governor_count,
+        noble_house_count,
+        corp_shipyard_bays,
+        last_monthly_event_id: world.last_monthly_event_id.clone(),
+    };
+
+    let triggered_ids = host.evaluate_monthly_narrative(&input)?;
+    if triggered_ids.is_empty() {
+        return Ok(());
+    }
+
+    let date = world.clock.format_date();
+    let pid = world.player_polity_id.clone();
+    let defs: Vec<sc_v2_data::types::NarrativeEventDef> = {
+        let data = world.data();
+        triggered_ids
+            .iter()
+            .filter_map(|id| data.narrative_events.get(id).cloned())
+            .collect()
+    };
+
+    for evt in defs {
+        if world.last_monthly_event_id.as_deref() == Some(evt.id.as_str()) {
+            continue;
+        }
+        world.last_monthly_event_id = Some(evt.id.clone());
+        if evt.supply_bonus_bp != 0 && !evt.market_resource.is_empty() {
+            let price_factor_bp =
+                (10_000i64 - i64::from(evt.supply_bonus_bp) / 2).clamp(8_000, 12_500);
+            let qty_shock =
+                Milli::from_int(60).mul_bp(i64::from(evt.supply_bonus_bp).abs());
+            let apply_book_shock = |book: &mut crate::v2::types::MarketBook| {
+                let base = book
+                    .base_prices
+                    .get(&evt.market_resource)
+                    .copied()
+                    .unwrap_or(Milli::from_int(2));
+                let lo = base.mul_bp(6_500).max(Milli(100));
+                let hi = base.mul_bp(18_500);
+                let cur = book.prices.get(&evt.market_resource).copied().unwrap_or(base);
+                let next = cur.mul_bp(price_factor_bp).max(lo).min(hi);
+                book.prices.insert(evt.market_resource.clone(), next);
+                if evt.supply_bonus_bp > 0 {
+                    *book
+                        .monthly_supply
+                        .entry(evt.market_resource.clone())
+                        .or_insert(Milli::ZERO) += qty_shock;
+                } else {
+                    *book
+                        .monthly_demand
+                        .entry(evt.market_resource.clone())
+                        .or_insert(Milli::ZERO) += qty_shock;
+                }
+            };
+            if let Some(dom) = world.markets.domestic.get_mut(&pid) {
+                apply_book_shock(dom);
+            }
+            apply_book_shock(&mut world.markets.international);
+        }
+        world.pending_monthly_narrative_briefs.push(
+            crate::v2::types::MonthlyNarrativeBrief {
+                id: evt.id.clone(),
+                title: evt.title.clone(),
+                effect_tag: evt.effect_tag.clone(),
+                lord_msg: format!("【月度事件】{}：{}", evt.title, evt.lord_brief),
+                corp_msg: format!("【月度事件】{}：{}", evt.title, evt.corp_brief),
+            },
+        );
+        push_log(
+            world,
+            format!("{date} · 【月度事件】{}（{}）", evt.title, evt.effect_tag),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5763,5 +5962,124 @@ mod tests {
         assert!(auto_exped.delta_v_milli > heavy_brawler.delta_v_milli, "Ion expedition must out-range plasma brawler");
         assert!(auto_exped.supply_per_day_milli < heavy_brawler.supply_per_day_milli, "Crew habitat must cut daily supply");
         assert!(laser_hunter.ew_power_bp > auto_exped.ew_resist_bp, "EW firecontrol must jam automated bridge");
+    }
+
+    #[test]
+    fn p0_gate_60_month_continuous_vs_30_month_reload_fresh_vm_is_bit_identical() {
+        use crate::v2::policy_host::PolicyHost;
+        let spec = GalaxySpec {
+            map_seed: "p0_det_replay_seed_60m".into(),
+            system_count: 48,
+            empire_count: 4,
+            use_static_test_map: false,
+        };
+        let weights = V2AiWeights::default();
+
+        // Run A: 60 continuous months (1,800 days) on one V2LuaPolicyHost
+        let mut w_cont = new_world_v2(
+            "room_p0_det".into(),
+            &spec,
+            "中央帝国".into(),
+            "轨道巨企".into(),
+            true,
+            true,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let mut host_a = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        let mut ord_day_us_lua: Vec<u64> = Vec::with_capacity(1_800);
+        let mut month_day_us_lua: Vec<u64> = Vec::with_capacity(60);
+        for d in 1..=1_800u32 {
+            let t0 = Instant::now();
+            step_day_v2_with_host(&mut w_cont, &weights, &mut host_a, None).unwrap();
+            let dt = t0.elapsed().as_micros() as u64;
+            if d % 30 == 0 {
+                month_day_us_lua.push(dt);
+            } else {
+                ord_day_us_lua.push(dt);
+            }
+        }
+        assert_eq!(w_cont.last_applied_seq, 0, "Internal AI must NEVER bump external last_applied_seq!");
+        assert!(w_cont.internal_sim_seq > 0, "Internal AI commands must track internal_sim_seq");
+        assert_eq!(w_cont.daily_lua_calls, 0);
+        w_cont.ledger.verify_invariants().unwrap();
+
+        // Run B: 30 months -> JSON serialize/deserialize -> bind fresh data & fresh Lua VM -> 30 more months!
+        let mut w_split = new_world_v2(
+            "room_p0_det".into(),
+            &spec,
+            "中央帝国".into(),
+            "轨道巨企".into(),
+            true,
+            true,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let mut host_b1 = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        for _ in 0..900 {
+            step_day_v2_with_host(&mut w_split, &weights, &mut host_b1, None).unwrap();
+        }
+        let saved_json = serde_json::to_string(&w_split).unwrap();
+        drop(host_b1);
+        drop(w_split);
+
+        let restored: WorldV2 = serde_json::from_str(&saved_json).unwrap();
+        let mut host_b2 = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        let mut w_reloaded = restored
+            .into_bound_world(host_b2.data(), host_b2.luts(), false)
+            .unwrap();
+        for _ in 0..900 {
+            step_day_v2_with_host(&mut w_reloaded, &weights, &mut host_b2, None).unwrap();
+        }
+
+        let hash_cont = sc_v2_data::hash::sha256_hex(serde_json::to_string(&w_cont).unwrap().as_bytes());
+        let hash_split = sc_v2_data::hash::sha256_hex(serde_json::to_string(&w_reloaded).unwrap().as_bytes());
+        assert_eq!(
+            hash_cont, hash_split,
+            "60-month continuous run and 30m save/load + fresh Lua VM run MUST produce identical SHA-256!"
+        );
+
+        // Baseline C: NullPolicyHost comparison over same 60 months for P0 perf telemetry.
+        let mut w_null = new_world_v2(
+            "room_p0_det".into(),
+            &spec,
+            "中央帝国".into(),
+            "轨道巨企".into(),
+            true,
+            true,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let mut host_null = crate::v2::policy_host::NullPolicyHost::official_base();
+        let mut ord_day_us_null: Vec<u64> = Vec::with_capacity(1_800);
+        let mut month_day_us_null: Vec<u64> = Vec::with_capacity(60);
+        for d in 1..=1_800u32 {
+            let t0 = Instant::now();
+            step_day_v2_with_host(&mut w_null, &weights, &mut host_null, None).unwrap();
+            let dt = t0.elapsed().as_micros() as u64;
+            if d % 30 == 0 {
+                month_day_us_null.push(dt);
+            } else {
+                ord_day_us_null.push(dt);
+            }
+        }
+        ord_day_us_lua.sort_unstable();
+        ord_day_us_null.sort_unstable();
+        let p95_lua = ord_day_us_lua[(ord_day_us_lua.len() * 95) / 100];
+        let p95_null = ord_day_us_null[(ord_day_us_null.len() * 95) / 100];
+        let avg_m_lua = month_day_us_lua.iter().sum::<u64>() / month_day_us_lua.len().max(1) as u64;
+        let avg_m_null = month_day_us_null.iter().sum::<u64>() / month_day_us_null.len().max(1) as u64;
+        let luts = host_a.luts();
+        eprintln!(
+            "[P0-PERF] bake_us={} lut_bytes={} | NullHost: ord_p95={}us month_avg={}us | V2LuaHost: ord_p95={}us month_avg={}us | hash={}",
+            luts.bake_us,
+            luts.memory_bytes(),
+            p95_null,
+            avg_m_null,
+            p95_lua,
+            avg_m_lua,
+            &hash_cont[..16]
+        );
+        assert!(p95_lua <= 12_000, "Ordinary day P95 ({p95_lua}us) exceeded 12ms budget!");
     }
 }

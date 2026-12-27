@@ -167,6 +167,7 @@ async fn v2_schema() -> impl IntoResponse {
         "endpoints": {
             "health": "GET /api/health",
             "schema": "GET /api/v2/schema",
+            "catalog": "GET /api/v2/catalog",
             "room_list": "POST /api/room.list",
             "room_create": "POST /api/room.create",
             "room_join": "POST /api/room.join",
@@ -185,6 +186,10 @@ async fn v2_schema() -> impl IntoResponse {
         },
         "commands": sc_core::v2::types::SeatCommand::schema_catalog(),
     }))
+}
+
+async fn v2_catalog(State(st): State<ServerState>) -> impl IntoResponse {
+    Json(st.rooms.catalog_json())
 }
 
 async fn room_list(State(st): State<ServerState>) -> impl IntoResponse {
@@ -708,6 +713,7 @@ pub fn router(state: ServerState, web_dir: PathBuf) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/v2/schema", get(v2_schema))
+        .route("/api/v2/catalog", get(v2_catalog))
         .route("/api/room.create", post(room_create))
         .route("/api/room.join", post(room_join))
         .route("/api/room.list", post(room_list))

@@ -3448,62 +3448,71 @@ fn default_wild_expedition_start_month() -> u32 {
     96
 }
 
+impl V2RulesConfig {
+    /// Construct `V2RulesConfig` strictly from compiled Layer-1 JSON truth `RulesData`.
+    pub fn from_rules_data(d: &sc_v2_data::types::RulesData, lua_revision: u64) -> Self {
+        Self {
+            procurement_horizon_days: d.procurement_horizon_days,
+            merchant_capacity: d.merchant_capacity,
+            yard_pay_share_bp: d.yard_pay_share_bp,
+            bond_months: d.bond_months,
+            bond_coupon_bp: d.bond_coupon_bp,
+            poll_tax_rates_bp: d.poll_tax_rates_bp,
+            poll_tax_happiness_bp: d.poll_tax_happiness_bp,
+            tariff_import_bp: d.tariff_import_bp,
+            tariff_export_bp: d.tariff_export_bp,
+            rd_deduction_cap_bp: d.rd_deduction_cap_bp,
+            amt_state_rev_bp: d.amt_state_rev_bp,
+            noble_handover_min_months: d.noble_handover_min_months,
+            noble_handover_max_months: d.noble_handover_max_months,
+            noble_loyalty_decay_bp: d.noble_loyalty_decay_bp,
+            gov_term_months: d.gov_term_months,
+            gov_olson_h0: d.gov_olson_h0,
+            gov_purge_recovery_bp: d.gov_purge_recovery_bp,
+            max_monthly_draft_bp: d.max_monthly_draft_bp,
+            trade_gate_floor_bp: d.trade_gate_floor_bp,
+            trade_gate_ceil_bp: d.trade_gate_ceil_bp,
+            shipping_cost_per_hop_milli: d.shipping_cost_per_hop_milli,
+            direct_domain_base_limit: d.direct_domain_base_limit,
+            over_domain_tax_pen_bp: d.over_domain_tax_pen_bp,
+            over_domain_admin_mult_bp: d.over_domain_admin_mult_bp,
+            policy_fatigue_pp_weight_bp: d.policy_fatigue_pp_weight_bp,
+            policy_fatigue_shortage_bp: d.policy_fatigue_shortage_bp,
+            policy_fatigue_casualty_weight_bp: d.policy_fatigue_casualty_weight_bp,
+            policy_fatigue_war_amp_bp: d.policy_fatigue_war_amp_bp,
+            policy_fatigue_recovery_bp: d.policy_fatigue_recovery_bp,
+            policy_unrest_threshold_bp: d.policy_unrest_threshold_bp,
+            policy_unrest_cooldown_months: d.policy_unrest_cooldown_months,
+            policy_birth_workforce_lag_months: d.policy_birth_workforce_lag_months,
+            policy_fatigue_birth_penalty_bp: d.policy_fatigue_birth_penalty_bp,
+            war_support_daily_gain_cap_bp: d.war_support_daily_gain_cap_bp,
+            war_support_daily_decay_cap_bp: d.war_support_daily_decay_cap_bp,
+            war_support_casualty_drag_bp: d.war_support_casualty_drag_bp,
+            war_goal_switch_annex_shock_bp: d.war_goal_switch_annex_shock_bp,
+            war_goal_switch_vassalize_shock_bp: d.war_goal_switch_vassalize_shock_bp,
+            regional_yard_max_boost_bp: d.regional_yard_max_boost_bp,
+            pact_join_grievance_bp: d.pact_join_grievance_bp,
+            void_swarm_wave_cooldown_days: d.void_swarm_wave_cooldown_days,
+            void_swarm_scale_cap_bp: d.void_swarm_scale_cap_bp,
+            rolling_milestone_capital_enabled: d.rolling_milestone_capital_enabled,
+            rd_generalist_ceiling_bp: d.rd_generalist_ceiling_bp,
+            rd_specialist_ceiling_bp: d.rd_specialist_ceiling_bp,
+            rd_gen_metric_thresholds_bp: d.rd_gen_metric_thresholds_bp,
+            ship_build_time_scale_bp: d.ship_build_time_scale_bp,
+            require_ground_invasion_for_operational_planets: d
+                .require_ground_invasion_for_operational_planets,
+            crisis_mode: d.crisis_mode.clone(),
+            max_crisis_half_slots: d.max_crisis_half_slots,
+            wild_expedition_start_month: d.wild_expedition_start_month,
+            lua_revision,
+        }
+    }
+}
+
 impl Default for V2RulesConfig {
     fn default() -> Self {
-        Self {
-            procurement_horizon_days: 360,
-            merchant_capacity: 120,
-            yard_pay_share_bp: 6500,
-            bond_months: 24,
-            bond_coupon_bp: 100,
-            poll_tax_rates_bp: [600, 1000, 1500, 2200, 3000],
-            poll_tax_happiness_bp: [800, 300, 0, -600, -1400],
-            tariff_import_bp: [-1000, 1000, 3000],
-            tariff_export_bp: [-500, 1000, 3000],
-            rd_deduction_cap_bp: 3000,
-            amt_state_rev_bp: 200,
-            noble_handover_min_months: 24,
-            noble_handover_max_months: 36,
-            noble_loyalty_decay_bp: 7800,
-            gov_term_months: 27,
-            gov_olson_h0: 18,
-            gov_purge_recovery_bp: 6500,
-            max_monthly_draft_bp: 150,
-            trade_gate_floor_bp: 7000,
-            trade_gate_ceil_bp: 16500,
-            shipping_cost_per_hop_milli: 120,
-            direct_domain_base_limit: 1,
-            over_domain_tax_pen_bp: 2_000,
-            over_domain_admin_mult_bp: 8_500,
-            policy_fatigue_pp_weight_bp: default_policy_fatigue_pp_weight_bp(),
-            policy_fatigue_shortage_bp: default_policy_fatigue_shortage_bp(),
-            policy_fatigue_casualty_weight_bp: default_policy_fatigue_casualty_weight_bp(),
-            policy_fatigue_war_amp_bp: default_policy_fatigue_war_amp_bp(),
-            policy_fatigue_recovery_bp: default_policy_fatigue_recovery_bp(),
-            policy_unrest_threshold_bp: default_policy_unrest_threshold_bp(),
-            policy_unrest_cooldown_months: default_policy_unrest_cooldown_months(),
-            policy_birth_workforce_lag_months: default_policy_birth_workforce_lag_months(),
-            policy_fatigue_birth_penalty_bp: default_policy_fatigue_birth_penalty_bp(),
-            war_support_daily_gain_cap_bp: default_war_support_daily_gain_cap_bp(),
-            war_support_daily_decay_cap_bp: default_war_support_daily_decay_cap_bp(),
-            war_support_casualty_drag_bp: default_war_support_casualty_drag_bp(),
-            war_goal_switch_annex_shock_bp: default_war_goal_switch_annex_shock_bp(),
-            war_goal_switch_vassalize_shock_bp: default_war_goal_switch_vassalize_shock_bp(),
-            regional_yard_max_boost_bp: default_regional_yard_max_boost_bp(),
-            pact_join_grievance_bp: default_pact_join_grievance_bp(),
-            void_swarm_wave_cooldown_days: default_void_swarm_wave_cooldown_days(),
-            void_swarm_scale_cap_bp: default_void_swarm_scale_cap_bp(),
-            rolling_milestone_capital_enabled: default_rolling_milestone_capital_enabled(),
-            rd_generalist_ceiling_bp: default_rd_generalist_ceiling_bp(),
-            rd_specialist_ceiling_bp: default_rd_specialist_ceiling_bp(),
-            rd_gen_metric_thresholds_bp: default_rd_gen_metric_thresholds_bp(),
-            ship_build_time_scale_bp: default_ship_build_time_scale_bp(),
-            require_ground_invasion_for_operational_planets: default_require_ground_invasion(),
-            crisis_mode: default_crisis_mode(),
-            max_crisis_half_slots: default_max_crisis_half_slots(),
-            wild_expedition_start_month: default_wild_expedition_start_month(),
-            lua_revision: 1,
-        }
+        let base = sc_v2_data::types::CompiledV2Data::official_base();
+        Self::from_rules_data(&base.rules, 1)
     }
 }
 
@@ -5433,6 +5442,17 @@ pub struct LordTutorialState {
 
 // ============================= WorldV2 Root =============================
 
+/// Dual-seat monthly narrative brief emitted inside `step_day_v2` at monthly boundaries
+/// and drained by `RoomActor` for role-scoped WebSocket delivery (ZERO duplicate `sc-server` Lua!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonthlyNarrativeBrief {
+    pub id: String,
+    pub title: String,
+    pub effect_tag: String,
+    pub lord_msg: String,
+    pub corp_msg: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldV2 {
     pub schema_version: u32,
@@ -5457,7 +5477,26 @@ pub struct WorldV2 {
     pub battle_reports: Vec<BattleReport>,
     pub logs: Vec<String>,
     pub rules_cfg: V2RulesConfig,
+    /// Strictly external human/CLI/System command sequence (NEVER bumped by internal AI ticks!).
     pub last_applied_seq: u64,
+    /// Strictly internal simulation AI command sequence (cleanly separated from `v2_cmd_log`!).
+    #[serde(default)]
+    pub internal_sim_seq: u64,
+    /// Immutable room cosmic genesis identifier (NEVER changed by `lua-reload`!).
+    #[serde(default)]
+    pub cosmos_genesis_id: String,
+    /// Active Layer-1/2 data+script SHA-256 bundle hash.
+    #[serde(default)]
+    pub bundle_hash: String,
+    /// Monotonic hot-reload epoch counter for this room.
+    #[serde(default)]
+    pub script_epoch: u64,
+    /// Last fired monthly narrative event ID (persisted in WorldV2 for save/load/replay parity!).
+    #[serde(default)]
+    pub last_monthly_event_id: Option<String>,
+    /// Dual-seat narrative briefs emitted during the latest monthly boundary (drained by RoomActor).
+    #[serde(default)]
+    pub pending_monthly_narrative_briefs: Vec<MonthlyNarrativeBrief>,
     pub game_over_reason: Option<String>,
     pub daily_lua_calls: u64,
     pub total_months_settled: u32,
@@ -5465,10 +5504,83 @@ pub struct WorldV2 {
     pub lord_tutorial: LordTutorialState,
     #[serde(default)]
     pub survey_agencies: BTreeMap<PolityId, SurveyAgencyState>,
+    /// Controlled non-defaultable runtime handle to compiled Layer-1 JSON truth (Fail-Closed!).
+    #[serde(skip)]
+    pub runtime_data: Option<std::sync::Arc<sc_v2_data::types::CompiledV2Data>>,
+    /// Controlled non-defaultable runtime handle to batch-baked L2-resident LUTs (Fail-Closed!).
+    #[serde(skip)]
+    pub runtime_luts: Option<std::sync::Arc<sc_v2_data::ops::lut::BakedLutBank>>,
 }
 
 // --- [prototype-pitch-ai] Convenience accessors on WorldV2 ---
 impl WorldV2 {
+    /// Bind compiled Layer-1 data truth and batch-baked LUT bank (required before simulation!).
+    pub fn bind_runtime(
+        &mut self,
+        data: std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+        luts: std::sync::Arc<sc_v2_data::ops::lut::BakedLutBank>,
+    ) {
+        if self.bundle_hash.is_empty() {
+            self.bundle_hash = data.bundle_hash.clone();
+        }
+        self.runtime_data = Some(data);
+        self.runtime_luts = Some(luts);
+    }
+
+    /// Bind embedded official base data + pre-baked LUTs (used by `new_world_v2` & test fixtures).
+    pub fn bind_official_base(&mut self) {
+        let data = sc_v2_data::types::CompiledV2Data::official_base();
+        let luts = super::policy_host::official_base_luts();
+        self.bind_runtime(data, luts);
+    }
+
+    /// Verify persisted `bundle_hash` (if non-empty) and bind `data` + `luts` after deserialization.
+    pub fn into_bound_world(
+        mut self,
+        data: std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
+        luts: std::sync::Arc<sc_v2_data::ops::lut::BakedLutBank>,
+        allow_legacy_unbound_hash: bool,
+    ) -> Result<Self, String> {
+        if !self.bundle_hash.is_empty() && self.bundle_hash != data.bundle_hash {
+            return Err(format!(
+                "WorldV2 bundle_hash mismatch: world={} vs runtime={}",
+                self.bundle_hash, data.bundle_hash
+            ));
+        }
+        if self.bundle_hash.is_empty() && !allow_legacy_unbound_hash {
+            return Err("WorldV2 missing bundle_hash on strict load".to_string());
+        }
+        self.bundle_hash = data.bundle_hash.clone();
+        self.runtime_data = Some(data);
+        self.runtime_luts = Some(luts);
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn is_runtime_bound(&self) -> bool {
+        self.runtime_data.is_some() && self.runtime_luts.is_some()
+    }
+
+    /// Fail-Closed accessor for compiled Layer-1 data truth (panics if never bound!).
+    #[inline]
+    pub fn data(&self) -> &sc_v2_data::types::CompiledV2Data {
+        self.runtime_data
+            .as_deref()
+            .expect("WorldV2.runtime_data is unbound — construct via new_world_v2 or into_bound_world!")
+    }
+
+    /// Fail-Closed accessor for batch-baked daily LUTs (panics if never bound!).
+    #[inline]
+    pub fn luts(&self) -> &sc_v2_data::ops::lut::BakedLutBank {
+        self.runtime_luts
+            .as_deref()
+            .expect("WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!")
+    }
+
+    #[inline]
+    pub fn try_luts(&self) -> Option<&sc_v2_data::ops::lut::BakedLutBank> {
+        self.runtime_luts.as_deref()
+    }
     #[inline]
     pub fn pitch_book(&self) -> &super::ship_pitch::PitchBook {
         &self.contracts.pitch_book

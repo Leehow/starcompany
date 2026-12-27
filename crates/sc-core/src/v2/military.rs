@@ -2328,6 +2328,7 @@ fn compute_side_volley_submilli(
     battle_round: u32,
     attacker_intel: crate::v2::combat_intel::CombatIntelVolleyModifiers,
     defender_mitigation_bp: i128,
+    heavy_armor_deflect_lut: &sc_v2_data::ops::lut::BakedLut1D,
 ) -> BTreeMap<String, i128> {
     let mut dmg_map: BTreeMap<String, i128> = BTreeMap::new();
     if attackers.is_empty() || defenders.is_empty() {
@@ -2453,15 +2454,10 @@ fn compute_side_volley_submilli(
             let target_ev = (def.evasion_bp as i128).clamp(0, 6_500);
             let armor_j = def.armor_milli.max(0) as i128;
             let pen_den = (pen_i + armor_j).max(1);
-            // Qualitative Heavy-Armor Physical Deflection (跨尺度重甲跳弹阈):
-            // Sub-scale light cannons hitting multi-meter Capital/Titan citadel composite armor
-            // (`armor_j > pen_i * 3`) ricochet/ablate off the outer shell (floor 15% sensor/radiator abrasion);
-            // defeating heavy capital armor requires peer-scale spinal guns, missile saturation, or Marine boarding!
-            let heavy_armor_deflect_bp: i128 = if armor_j > pen_i * 3 {
-                round_div_i128(pen_i * 3 * 10_000, armor_j).clamp(1_500, 10_000)
-            } else {
-                10_000
-            };
+            // Contract 2 (`BakedFunction`): Heavy-Armor Physical Deflection curve baked from
+            // `scripts/v2/formulas/daily_curves.lua` into L2-resident `BakedLut1D` (`< 3 ns`, 0 daily Lua!).
+            let armor_ratio_bp = ((armor_j * 10_000) / pen_i.max(1)).min(200_000) as i64;
+            let heavy_armor_deflect_bp: i128 = heavy_armor_deflect_lut.eval(armor_ratio_bp) as i128;
             let missile_deflect_bp: i128 = (heavy_armor_deflect_bp + 2_500).min(10_000);
             let dc_mult_bp = (10_000 - (def.damage_control_bp.min(2_500) as i128)).clamp(7_500, 10_000);
 
@@ -2580,8 +2576,9 @@ pub fn simulate_fleet_duel_score(
         let (a_phi, a_scr) = compute_theater_modifiers(&a_snaps, 24);
         let (b_phi, b_scr) = compute_theater_modifiers(&b_snaps, 24);
         let neutral_intel = crate::v2::combat_intel::CombatIntelVolleyModifiers::default();
-        let dmg_b = compute_side_volley_submilli(&a_snaps, &b_snaps, a_phi, b_scr, true, r, neutral_intel, 10_000);
-        let dmg_a = compute_side_volley_submilli(&b_snaps, &a_snaps, b_phi, a_scr, false, r, neutral_intel, 10_000);
+        let base_luts = crate::v2::policy_host::official_base_luts();
+        let dmg_b = compute_side_volley_submilli(&a_snaps, &b_snaps, a_phi, b_scr, true, r, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
+        let dmg_a = compute_side_volley_submilli(&b_snaps, &a_snaps, b_phi, a_scr, false, r, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
 
         for (snap, hp, rem) in &mut a {
             if let Some(&sub) = dmg_a.get(&snap.ship_id) {
@@ -3594,6 +3591,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // Phase 4B: Adaptive parallel volley evaluation (sequential for 0..3 battles to avoid Rayon
     // fork-join overhead on quiet ticks; parallel `par_iter()` when 4+ star systems engage at once).
     const PAR_BATTLE_THRESHOLD: usize = 4;
+    let combat_deflect_lut = &world.luts().combat_heavy_armor_deflect_1d;
     let eval_one = |task: &BattleEvalTask| {
         let (att_phi, att_screened) =
             compute_theater_modifiers(&task.att_snaps, task.engagement_width);
@@ -3608,6 +3606,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             task.next_round,
             task.att_intel,
             task.def_intel.incoming_mitigation_bp,
+            combat_deflect_lut,
         );
         let dmg_to_att = compute_side_volley_submilli(
             &task.def_snaps,
@@ -3618,6 +3617,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             task.next_round,
             task.def_intel,
             task.att_intel.incoming_mitigation_bp,
+            combat_deflect_lut,
         );
         BattleEvalResult {
             battle_id: task.battle_id.clone(),
@@ -4708,11 +4708,19 @@ mod tests {
             logs: Vec::new(),
             rules_cfg: V2RulesConfig::default(),
             last_applied_seq: 0,
+            internal_sim_seq: 0,
+            cosmos_genesis_id: "test_mil".into(),
+            bundle_hash: String::new(),
+            script_epoch: 1,
+            last_monthly_event_id: None,
+            pending_monthly_narrative_briefs: Vec::new(),
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
             survey_agencies: Default::default(),
+            runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
+            runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         }
     }
 
@@ -4915,8 +4923,9 @@ mod tests {
         let att = vec![snap("att", HullClass::Corvette)];
         let def_cap = vec![snap("cap", HullClass::Cruiser)];
         let neutral_intel = crate::v2::combat_intel::CombatIntelVolleyModifiers::default();
-        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true, 1, neutral_intel, 10_000);
-        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true, 1, neutral_intel, 10_000);
+        let base_luts = crate::v2::policy_host::official_base_luts();
+        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true, 1, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
+        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true, 1, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
         assert!(dmg_unscreened["cap"] > dmg_screened["cap"]);
 
         // Now run live battle in sys_1: strong emp_0 fleet defeats 1 emp_1 corvette and captures starbase!

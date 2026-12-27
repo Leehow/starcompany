@@ -984,6 +984,8 @@ dependencies = [
  "clap",
  "futures-util",
  "sc-core",
+ "sc-v2-data",
+ "sc-v2-lua",
  "serde",
  "serde_json",
  "tokio",
@@ -996,6 +998,8 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "sc-data",
+ "sc-v2-data",
+ "sc-v2-lua",
  "serde",
  "serde_json",
  "thiserror",
@@ -1019,6 +1023,8 @@ dependencies = [
  "mlua",
  "sc-core",
  "sc-data",
+ "sc-v2-data",
+ "sc-v2-lua",
  "serde",
  "serde_json",
  "thiserror",
@@ -1035,6 +1041,8 @@ dependencies = [
  "sc-core",
  "sc-script",
  "sc-storage",
+ "sc-v2-data",
+ "sc-v2-lua",
  "serde",
  "serde_json",
  "tokio",
@@ -1048,10 +1056,31 @@ dependencies = [
  "chrono",
  "rusqlite",
  "sc-core",
+ "sc-v2-data",
  "serde",
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "sc-v2-data"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sc-v2-lua"
+version = "0.1.0"
+dependencies = [
+ "mlua",
+ "sc-v2-data",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -2017,6 +2017,7 @@ fn clear_market_book(
     floor_bp: u32,
     ceil_bp: u32,
     interventions: &mut u32,
+    market_target_lut: &sc_v2_data::ops::lut::BakedLut1D,
 ) {
     let keys: Vec<String> = book.base_prices.keys().cloned().collect();
     let depth = Milli::from_int(40).raw() as i128;
@@ -2044,8 +2045,10 @@ fn clear_market_book(
         let sup = (raw_sup.raw() as i128) + depth;
         let dem = (raw_dem.raw() as i128) + depth;
 
-        // ratio_bp = dem / sup in basis points, clamped [5000, 20000]
-        let ratio_bp = ((dem * 10_000) / sup.max(1)).clamp(5_000, 20_000) as i64;
+        // Contract 2 (`BakedFunction`): Market demand/supply target price elasticity curve
+        // baked from `scripts/v2/formulas/daily_curves.lua` into `BakedLut1D` (`< 3 ns`).
+        let raw_ratio_bp = ((dem * 10_000) / sup.max(1)).clamp(0, 40_000) as i64;
+        let ratio_bp = market_target_lut.eval(raw_ratio_bp) as i64;
         let target = base.mul_bp(ratio_bp);
         // Smooth 25% step toward target (75% inertia)
         let mut next = cur.mul_bp(7_500) + target.mul_bp(2_500);
@@ -2280,16 +2283,18 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .or_insert(Milli::ZERO) += Milli::from_int(80);
     }
 
+    let market_luts = world.luts().market_price_target_1d.clone();
     clear_market_book(
         &mut world.markets.international,
         floor_bp,
         ceil_bp,
         &mut interventions,
+        &market_luts,
     );
     let dom_keys: Vec<String> = world.markets.domestic.keys().cloned().collect();
     for pid in dom_keys {
         if let Some(book) = world.markets.domestic.get_mut(&pid) {
-            clear_market_book(book, floor_bp, ceil_bp, &mut interventions);
+            clear_market_book(book, floor_bp, ceil_bp, &mut interventions, &market_luts);
         }
     }
     world.markets.trade_gate_interventions = interventions;
@@ -2958,10 +2963,18 @@ mod tests {
             logs: vec![],
             rules_cfg: V2RulesConfig::default(),
             last_applied_seq: 0,
+            internal_sim_seq: 0,
+            cosmos_genesis_id: "test_vic3".into(),
+            bundle_hash: String::new(),
+            script_epoch: 1,
+            last_monthly_event_id: None,
+            pending_monthly_narrative_briefs: Vec::new(),
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
+            runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
+            runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         }
     }
 

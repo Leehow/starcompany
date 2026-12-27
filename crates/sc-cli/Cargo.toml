@@ -9,6 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 sc-core.workspace = true
+sc-v2-data.workspace = true
+sc-v2-lua.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -3118,10 +3118,18 @@ mod tests {
             logs: vec![],
             rules_cfg: V2RulesConfig::default(),
             last_applied_seq: 0,
+            internal_sim_seq: 0,
+            cosmos_genesis_id: "test_contracts".into(),
+            bundle_hash: String::new(),
+            script_epoch: 1,
+            last_monthly_event_id: None,
+            pending_monthly_narrative_briefs: Vec::new(),
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: 0,
             lord_tutorial: Default::default(),
+            runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
+            runtime_luts: Some(crate::v2::policy_host::official_base_luts()),
         };
         (world, cap_sys, cap_pl, dep_id)
     }

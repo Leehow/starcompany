@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS v2_snapshots (
     room_id TEXT NOT NULL,
     month_index INTEGER NOT NULL,
     last_applied_seq INTEGER NOT NULL,
+    checkpoint_seq INTEGER NOT NULL DEFAULT 0,
     state_json TEXT NOT NULL,
     PRIMARY KEY (room_id, month_index)
 );
@@ -90,9 +91,31 @@ CREATE TABLE IF NOT EXISTS v2_live_state (
     room_id TEXT PRIMARY KEY,
     day INTEGER NOT NULL,
     last_applied_seq INTEGER NOT NULL,
+    checkpoint_seq INTEGER NOT NULL DEFAULT 0,
     state_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS v2_bundle_blobs (
+    bundle_hash TEXT PRIMARY KEY,
+    compression TEXT NOT NULL DEFAULT 'none',
+    blob_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS v2_room_epochs (
+    room_id TEXT NOT NULL,
+    epoch_seq INTEGER NOT NULL,
+    effective_day INTEGER NOT NULL,
+    bundle_hash TEXT NOT NULL,
+    data_hash TEXT NOT NULL,
+    script_hash TEXT NOT NULL,
+    mod_stack_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (room_id, epoch_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_v2_room_epochs_room
+    ON v2_room_epochs(room_id, epoch_seq DESC);
 
 CREATE TABLE IF NOT EXISTS v2_cmd_log (
     room_id TEXT NOT NULL,
@@ -107,6 +130,8 @@ CREATE TABLE IF NOT EXISTS v2_cmd_log (
 );
 CREATE INDEX IF NOT EXISTS idx_v2_cmd_log_room_day
     ON v2_cmd_log(room_id, day, server_seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_cmd_log_idempotent
+    ON v2_cmd_log(room_id, seat_json, nonce);
 
 CREATE TABLE IF NOT EXISTS v2_audit_incidents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,6 +170,8 @@ fn ensure_v2_room_auth_columns(conn: &Connection) -> Result<(), StorageError> {
         "ALTER TABLE v2_rooms ADD COLUMN lord_token TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE v2_rooms ADD COLUMN corp_token TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE v2_rooms ADD COLUMN clock_mode TEXT NOT NULL DEFAULT 'coop_flexible'",
+        "ALTER TABLE v2_snapshots ADD COLUMN checkpoint_seq INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE v2_live_state ADD COLUMN checkpoint_seq INTEGER NOT NULL DEFAULT 0",
     ] {
         if let Err(err) = conn.execute(stmt, []) {
             let msg = err.to_string().to_lowercase();
@@ -254,15 +281,17 @@ impl V2Store {
         )?;
 
         tx.execute(
-            "INSERT INTO v2_snapshots(room_id, month_index, last_applied_seq, state_json)
-             VALUES(?1, ?2, ?3, ?4)
+            "INSERT INTO v2_snapshots(room_id, month_index, last_applied_seq, checkpoint_seq, state_json)
+             VALUES(?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(room_id, month_index) DO UPDATE SET
                 last_applied_seq = excluded.last_applied_seq,
+                checkpoint_seq = excluded.checkpoint_seq,
                 state_json = excluded.state_json",
             params![
                 world.room_id,
                 i64::from(month_index),
                 last_applied_seq as i64,
+                (world.clock.day.saturating_add(world.script_epoch)) as i64,
                 state_json,
             ],
         )?;
@@ -301,23 +330,145 @@ impl V2Store {
             ],
         )?;
         tx.execute(
-            "INSERT INTO v2_live_state(room_id, day, last_applied_seq, state_json, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO v2_live_state(room_id, day, last_applied_seq, checkpoint_seq, state_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(room_id) DO UPDATE SET
                 day = excluded.day,
                 last_applied_seq = excluded.last_applied_seq,
+                checkpoint_seq = v2_live_state.checkpoint_seq + 1,
                 state_json = excluded.state_json,
                 updated_at = excluded.updated_at",
             params![
                 world.room_id,
                 world.clock.day as i64,
                 world.last_applied_seq as i64,
+                1i64,
                 state_json,
                 ts,
             ],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically persist live world state + content-addressed `v2_bundle_blobs` + `v2_room_epochs`
+    /// in ONE `IMMEDIATE` transaction (`06_final_design.md §3.3` hot-reload & replay closure!).
+    pub fn save_live_state_with_bundle_atomic(
+        &mut self,
+        world: &WorldV2,
+        room_name: &str,
+        bundle: &sc_v2_data::types::CompiledV2Data,
+    ) -> Result<(), StorageError> {
+        let ts = now_iso();
+        let state_json = serde_json::to_string(world)?;
+        let archive_blob = bundle.to_archive_blob();
+        let blob_json = serde_json::to_string(&archive_blob)?;
+        let mod_stack_json = serde_json::to_string(&bundle.mod_stack)?;
+        let epoch_seq = world.script_epoch.max(1) as i64;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO v2_rooms(room_id, name, map_seed, schema_version, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id) DO UPDATE SET
+                name = excluded.name,
+                map_seed = excluded.map_seed,
+                schema_version = excluded.schema_version,
+                updated_at = excluded.updated_at",
+            params![
+                world.room_id,
+                room_name,
+                world.map_seed,
+                i64::from(world.schema_version),
+                ts,
+                ts,
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO v2_bundle_blobs(bundle_hash, compression, blob_json, created_at)
+             VALUES(?1, 'none', ?2, ?3)",
+            params![bundle.bundle_hash, blob_json, ts],
+        )?;
+        tx.execute(
+            "INSERT INTO v2_room_epochs(
+                room_id, epoch_seq, effective_day, bundle_hash, data_hash, script_hash, mod_stack_json, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(room_id, epoch_seq) DO UPDATE SET
+                effective_day = excluded.effective_day,
+                bundle_hash = excluded.bundle_hash,
+                data_hash = excluded.data_hash,
+                script_hash = excluded.script_hash,
+                mod_stack_json = excluded.mod_stack_json",
+            params![
+                world.room_id,
+                epoch_seq,
+                world.clock.day as i64,
+                bundle.bundle_hash,
+                bundle.data_hash,
+                bundle.script_hash,
+                mod_stack_json,
+                ts,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO v2_live_state(room_id, day, last_applied_seq, checkpoint_seq, state_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id) DO UPDATE SET
+                day = excluded.day,
+                last_applied_seq = excluded.last_applied_seq,
+                checkpoint_seq = v2_live_state.checkpoint_seq + 1,
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at",
+            params![
+                world.room_id,
+                world.clock.day as i64,
+                world.last_applied_seq as i64,
+                1i64,
+                state_json,
+                ts,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load a deduplicated content-addressed bundle archive blob by its SHA-256 `bundle_hash`.
+    pub fn load_bundle_blob(
+        &self,
+        bundle_hash: &str,
+    ) -> Result<Option<sc_v2_data::types::V2BundleArchiveBlob>, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT blob_json FROM v2_bundle_blobs WHERE bundle_hash = ?1",
+                params![bundle_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List recorded hot-reload epochs for a room ordered ascending by `epoch_seq`.
+    pub fn list_room_epochs(&self, room_id: &str) -> Result<Vec<(u64, u64, String)>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT epoch_seq, effective_day, bundle_hash
+             FROM v2_room_epochs
+             WHERE room_id = ?1
+             ORDER BY epoch_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![room_id], |r| {
+            Ok((
+                non_neg_u64(r.get::<_, i64>(0)?),
+                non_neg_u64(r.get::<_, i64>(1)?),
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Load the latest exact live world state persisted for a room (day- and command-accurate).
@@ -333,6 +484,7 @@ impl V2Store {
         match raw {
             Some(json) => {
                 let mut world: WorldV2 = serde_json::from_str(&json)?;
+                world.bind_official_base();
                 sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
                 Ok(Some(world))
             }
@@ -340,8 +492,8 @@ impl V2Store {
         }
     }
 
-    /// Append a sequenced command envelope & receipt (including `Seat::System` wall-clock transitions)
-    /// to `v2_cmd_log` for deterministic replay and auditability.
+    /// Append a sequenced external command envelope & receipt strictly via `INSERT` (NEVER
+    /// silently overwrites existing `server_seq`!) with `(room_id, seat_json, nonce)` idempotency.
     pub fn append_cmd_log(
         &mut self,
         room_id: &str,
@@ -357,8 +509,24 @@ impl V2Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // Idempotent duplicate check on `(room_id, seat_json, nonce)`: if exact same command
+        // was already recorded for this nonce, treat as idempotent no-op instead of overwriting!
+        let existing_seq: Option<i64> = tx
+            .query_row(
+                "SELECT server_seq FROM v2_cmd_log
+                 WHERE room_id = ?1 AND seat_json = ?2 AND nonce = ?3",
+                params![room_id, seat_json, env.nonce as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_seq.is_some() {
+            tx.commit()?;
+            return Ok(());
+        }
+
+        // Strict `INSERT` (NEVER `INSERT OR REPLACE`!): any `server_seq` collision fails loudly!
         tx.execute(
-            "INSERT OR REPLACE INTO v2_cmd_log(
+            "INSERT INTO v2_cmd_log(
                 room_id, server_seq, day, seat_json, nonce, status, cmd_json, message
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -398,6 +566,7 @@ impl V2Store {
         match raw {
             Some(json) => {
                 let mut world: WorldV2 = serde_json::from_str(&json)?;
+                world.bind_official_base();
                 sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
                 Ok(Some(world))
             }
@@ -423,6 +592,7 @@ impl V2Store {
         match raw {
             Some(json) => {
                 let mut world: WorldV2 = serde_json::from_str(&json)?;
+                world.bind_official_base();
                 sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
                 Ok(Some(world))
             }
@@ -448,7 +618,11 @@ impl V2Store {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => {
+                let mut world: WorldV2 = serde_json::from_str(&json)?;
+                world.bind_official_base();
+                Ok(Some(world))
+            }
             None => self.load_latest_snapshot(room_id),
         }
     }
@@ -641,10 +815,18 @@ mod tests {
             logs: Vec::new(),
             rules_cfg: V2RulesConfig::default(),
             last_applied_seq,
+            internal_sim_seq: 0,
+            cosmos_genesis_id: format!("genesis:{room_id}:seed_test_48"),
+            bundle_hash: sc_v2_data::types::CompiledV2Data::official_base().bundle_hash.clone(),
+            script_epoch: 1,
+            last_monthly_event_id: None,
+            pending_monthly_narrative_briefs: Vec::new(),
             game_over_reason: None,
             daily_lua_calls: 0,
             total_months_settled: (day / 30) as u32,
             lord_tutorial: Default::default(),
+            runtime_data: Some(sc_v2_data::types::CompiledV2Data::official_base()),
+            runtime_luts: Some(sc_core::v2::policy_host::official_base_luts()),
         }
     }
 
@@ -746,6 +928,28 @@ mod tests {
         assert_eq!(entries[1].server_seq, 2);
         assert_eq!(entries[1].seat, Seat::System);
         assert_eq!(entries[1].day, 5);
+
+        // Idempotent retry of same `(room_id, seat, nonce)` succeeds as no-op without duplicating.
+        store.append_cmd_log("room_log", &env1, &rec1).unwrap();
+        assert_eq!(store.list_cmd_log("room_log", 1, 100).unwrap().len(), 2);
+
+        // Conflicting `server_seq` with a brand-new nonce MUST fail loudly (strict INSERT, no silent overwrite!).
+        let mut bad_collision = env2.clone();
+        bad_collision.server_seq = 1;
+        bad_collision.nonce = 9999;
+        assert!(store.append_cmd_log("room_log", &bad_collision, &rec2).is_err());
+
+        // Atomic bundle blob + room epoch persistence roundtrip.
+        let bundle = sc_v2_data::types::CompiledV2Data::official_base();
+        store
+            .save_live_state_with_bundle_atomic(&w0, "Log Room", &bundle)
+            .unwrap();
+        let epochs = store.list_room_epochs("room_log").unwrap();
+        assert_eq!(epochs.len(), 1);
+        assert_eq!(epochs[0].2, bundle.bundle_hash);
+        let blob = store.load_bundle_blob(&bundle.bundle_hash).unwrap().unwrap();
+        let restored = sc_v2_data::types::CompiledV2Data::from_archive_blob(&blob).unwrap();
+        assert_eq!(restored.bundle_hash, bundle.bundle_hash);
     }
 
     #[test]

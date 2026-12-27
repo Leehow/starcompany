@@ -1,0 +1,11 @@
+[package]
+name = "sc-v2-lua"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sc-v2-data = { path = "../sc-v2-data" }
+mlua.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

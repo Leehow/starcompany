@@ -1,0 +1,18 @@
+{
+  "corp_rfq_markup_bp": 12200,
+  "corp_restock_cash_bp": 2500,
+  "corp_expand_cash_milli": 12000000,
+  "lord_ships_per_system_bp": 15000,
+  "lord_treasury_floor_milli": 800000,
+  "lord_enfeoff_min_hops": 2,
+  "lord_gov_min_hops": 3,
+  "lord_aggression_bp": 10000,
+  "war_strength_ratio_bp": 13500,
+  "rival_aggression_bp": 11500,
+  "rival_expansion_bp": 11000,
+  "tariff_protect_ratio_bp": 8800,
+  "ai_draft_utilization_bp": 8000,
+  "corp_rd_pause_cash_milli": 550000,
+  "corp_rd_full_cash_milli": 1400000,
+  "gov_vs_fief_bias_bp": 1800
+}
