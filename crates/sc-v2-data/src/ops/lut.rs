@@ -658,6 +658,22 @@ pub struct BakedLutBank {
 }
 
 impl BakedLutBank {
+    /// Evaluate a named 1D baked LUT from `extra_1d` (or core fields).
+    #[inline]
+    pub fn eval_1d(&self, name: &str, x: i64) -> Option<i64> {
+        match name {
+            "combat_heavy_armor_deflect_1d" => Some(self.combat_heavy_armor_deflect_1d.eval(x) as i64),
+            "market_price_target_1d" => Some(self.market_price_target_1d.eval(x) as i64),
+            _ => self.extra_1d.get(name).map(|l| l.eval(x) as i64),
+        }
+    }
+
+    /// Evaluate a named 1D baked LUT, panicking only if an invariant-checked core LUT is missing.
+    #[inline]
+    pub fn eval_1d_or(&self, name: &str, x: i64, fallback: i64) -> i64 {
+        self.eval_1d(name, x).unwrap_or(fallback)
+    }
+
     /// Compute total resident LUT memory footprint in bytes (telemetry gate `< 650 KB`).
     pub fn memory_bytes(&self) -> usize {
         let mut total = self.combat_heavy_armor_deflect_1d.samples.len() * 4

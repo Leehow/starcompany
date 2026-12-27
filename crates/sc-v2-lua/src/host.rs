@@ -151,6 +151,14 @@ struct LuaBakedCurveDef {
     breakpoints: Vec<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct LuaBakedMatrixDef {
+    name: String,
+    rows: usize,
+    cols: usize,
+    values: Vec<i32>,
+}
+
 /// Resident deterministic Lua runtime for a single room (or benchmark instance).
 pub struct V2LuaRuntime {
     data: Arc<CompiledV2Data>,
@@ -362,6 +370,61 @@ impl V2LuaRuntime {
                 "ai/sovereign_and_corp_ai.lua",
                 "evaluate_corp_strategy",
                 serde_json::json!({"cash_milli": 2200000, "private_capital_index_bp": 11500, "corp_forced_broad_rd": false, "top_own_gen": 3, "month": 30, "active_backlog_jobs": 2}),
+            ),
+            (
+                "ai/sovereign_and_corp_ai.lua",
+                "compute_prm_doctrine_payoffs",
+                serde_json::json!({"heavy_armor_pd_share_bp": 4000, "boarding_assault_share_bp": 1000, "missile_wolfpack_share_bp": 1000, "hollow_megabay_capital_share_bp": 1000, "spinal_kinetic_share_bp": 1500, "thermal_sweeper_share_bp": 500, "bio_swarm_share_bp": 0, "peacetime_logistics_opportunity_bp": 1000, "own_tech_bonuses_bp": [100, 100, 100, 100, 100]}),
+            ),
+            (
+                "ai/sovereign_and_corp_ai.lua",
+                "evaluate_rfq_bid_margin",
+                serde_json::json!({"is_monopoly_hull": true, "at_war": false, "low_cash": false}),
+            ),
+            (
+                "combat/combat_rules.lua",
+                "compute_human_intel_modifiers",
+                serde_json::json!({"intel_depth_bp": 6000, "observed_kin_resist_bp": 2400, "observed_thm_resist_bp": 800, "observed_pd_ratio_bp": 1000}),
+            ),
+            (
+                "combat/combat_rules.lua",
+                "classify_counter_strategy",
+                serde_json::json!({"is_void_swarm": false, "intel_depth_bp": 5000, "observed_missile_bp": 4000, "observed_thermal_bp": 1000, "observed_kinetic_bp": 2000, "observed_heavy_armor_bp": 1500}),
+            ),
+            (
+                "combat/combat_rules.lua",
+                "compute_bio_excision_gain",
+                serde_json::json!({"is_battleship": true, "eff_before_bp": 2000, "galaxy_used_bp": 500, "polity_used_bp": 500}),
+            ),
+            (
+                "combat/combat_rules.lua",
+                "evaluate_starbase_and_siege_policy",
+                serde_json::json!({"cap_swarm_occ": true, "swarm_present": false, "cap_devoured": false, "cap_occupied_any": true, "capital_occupied_months": 3}),
+            ),
+            (
+                "shipbuilding/maintenance_and_trials.lua",
+                "allocate_convex_maintenance_rationing",
+                serde_json::json!({"target_budget_milli": 50000, "parts": [{"id": "p1", "category": "cabin", "quantity": 1, "billable": true, "full_fee_milli": 40000}, {"id": "p2", "category": "reactor", "quantity": 1, "billable": true, "full_fee_milli": 40000}]}),
+            ),
+            (
+                "shipbuilding/maintenance_and_trials.lua",
+                "compute_duane_reliability",
+                serde_json::json!({"initial_rel_bp": 7000, "target_mature_rel_bp": 9600, "bench_cycles": 2, "sea_trial_cycles": 1, "combat_cycles": 0, "service_part_months": 48}),
+            ),
+            (
+                "shipbuilding/ship_pricing_and_revision.lua",
+                "apply_targeted_design_revision",
+                serde_json::json!({"directive": "boost_thermal_anti_swarm", "estimated_cost_milli": 2000000, "armor_milli": 30000, "max_hp_milli": 180000, "delta_v_milli": 6000, "accel_milli": 1800, "pd_intercept_milli": 0, "firepower_milli": 140000, "penetration_milli": 60000, "ew_power_bp": 1200, "reliability_bp": 8800}),
+            ),
+            (
+                "shipbuilding/ship_pricing_and_revision.lua",
+                "compute_component_diff_refit_quote",
+                serde_json::json!({"scaled_hull_labor": 12000, "changed_subsystem_share_bp": 2400, "changed_parts_count": 3, "daily_labor": 30, "new_parts_bom_cost_milli": 450000, "old_parts_salvage_credit_milli": 110000, "daily_berth_opex_milli": 1200, "monopoly_markup_bp": 13500, "tech_premium_bp": 1800, "active_frontiers": 2, "keel_changed": false}),
+            ),
+            (
+                "shipbuilding/ship_pricing_and_revision.lua",
+                "compute_bare_hull_outfitting_params",
+                serde_json::json!({"full_labor": 12000, "has_revision": true, "agreed_price_milli": 3200000}),
             ),
         ] {
             if runtime.verified_chunks.contains_key(script) {
@@ -617,8 +680,23 @@ pub fn bake_luts_on_transient_truth_host(
         .map_err(|e| LuaHostError::Lua(format!("formulas/daily_curves.lua build_all failed: {e}")))?;
     let defs: Vec<LuaBakedCurveDef> = from_lua_value(&truth_vm, raw_defs)?;
 
+    let mut matrix_defs: Vec<LuaBakedMatrixDef> = Vec::new();
+    if let Ok(build_matrices) = curves_mod.get::<Function>("build_matrices") {
+        truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw_mats: Value = build_matrices.call(()).map_err(|e| {
+            LuaHostError::Lua(format!("formulas/daily_curves.lua build_matrices failed: {e}"))
+        })?;
+        matrix_defs = from_lua_value(&truth_vm, raw_mats)?;
+    }
+
     // 3. Drop Lua VM execution context and batch-bake all LUTs purely in native Rust!
     drop(truth_vm);
+
+    let mut baked_matrices: BTreeMap<String, sc_v2_data::ops::lut::BakedMatrix2D> = BTreeMap::new();
+    for mdef in matrix_defs {
+        let mat = sc_v2_data::ops::lut::BakedMatrix2D::new(mdef.rows, mdef.cols, mdef.values)?;
+        baked_matrices.insert(mdef.name, mat);
+    }
 
     let mut baked_1d: BTreeMap<String, BakedLut1D> = BTreeMap::new();
     for def in defs {
@@ -662,13 +740,34 @@ pub fn bake_luts_on_transient_truth_host(
             })
         })?;
 
+    for req_lut in [
+        "swarm_kinetic_autopsy_1d",
+        "swarm_thermal_autopsy_1d",
+        "swarm_missile_autopsy_1d",
+        "swarm_incoming_mitigation_1d",
+        "maint_convex_weight_mult_1d",
+        "maint_perf_from_funding_1d",
+        "reliability_upkeep_mult_1d",
+        "duane_maturity_progress_1d",
+        "combat_evasion_hit_1d",
+        "combat_malfunction_prob_1d",
+        "rd_focus_ceiling_bonus_1d",
+    ] {
+        if !baked_1d.contains_key(req_lut) {
+            return Err(LuaHostError::Data(sc_v2_data::DataCompileError::LutBake {
+                name: req_lut.to_string(),
+                message: "required Layer-2 formula LUT missing from build_all()".to_string(),
+            }));
+        }
+    }
+
     let bake_us = t0.elapsed().as_micros() as u64;
     let bank = Arc::new(BakedLutBank {
         combat_heavy_armor_deflect_1d,
         market_price_target_1d,
         extra_1d: baked_1d,
         extra_2d: BTreeMap::new(),
-        matrices: BTreeMap::new(),
+        matrices: baked_matrices,
         bake_us,
     });
     Ok((bank, verified_chunks))
@@ -682,6 +781,9 @@ mod tests {
     #[test]
     fn official_base_bakes_luts_fast_and_matches_exact_formulas() {
         let base = CompiledV2Data::official_base();
+        let luts_dry = V2LuaRuntime::dry_run_validate(base.clone()).unwrap();
+        assert_eq!(luts_dry.extra_1d.len(), 11);
+        assert!(luts_dry.matrices.contains_key("prm_payoff_5x8"));
         let rt = V2LuaRuntime::compile_and_bake(base).unwrap();
         let luts = rt.luts();
         assert!(luts.memory_bytes() < 650 * 1024);
@@ -694,6 +796,16 @@ mod tests {
         assert_eq!(luts.market_price_target_1d.eval(2_000), 5_000);
         assert!((luts.market_price_target_1d.eval(12_500) - 12_500).abs() <= 10);
         assert_eq!(luts.market_price_target_1d.eval(35_000), 20_000);
+        // Verify newly baked Layer-2 formula LUTs match exact analytic points
+        assert_eq!(luts.eval_1d("swarm_thermal_autopsy_1d", 0), Some(5_500));
+        assert_eq!(luts.eval_1d("swarm_thermal_autopsy_1d", 3_500), Some(9_000));
+        assert_eq!(luts.eval_1d("swarm_thermal_autopsy_1d", 10_000), Some(20_000));
+        assert!((luts.eval_1d("maint_convex_weight_mult_1d", 2_000).unwrap() - 15_333).abs() <= 20);
+        assert!((luts.eval_1d("maint_perf_from_funding_1d", 8_000).unwrap() - 9_416).abs() <= 15);
+        assert_eq!(luts.eval_1d("maint_perf_from_funding_1d", 0), Some(4_200));
+        assert!((luts.eval_1d("reliability_upkeep_mult_1d", 9_750).unwrap() - 8_239).abs() <= 20);
+        assert_eq!(luts.eval_1d("duane_maturity_progress_1d", 0), Some(0));
+        assert_eq!(luts.eval_1d("duane_maturity_progress_1d", 360), Some(10_000));
     }
 
     #[test]

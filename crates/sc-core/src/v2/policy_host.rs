@@ -469,6 +469,71 @@ impl PolicyHost for V2LuaPolicyHost {
 
 static OFFICIAL_BASE_LUTS: OnceLock<Arc<BakedLutBank>> = OnceLock::new();
 
+#[cfg(feature = "lua-runtime")]
+thread_local! {
+    /// Deterministic per-thread `V2LuaRuntime` cache keyed by immutable content-addressed `bundle_hash`.
+    /// Lets any monthly rule, command handler, or preview endpoint execute the EXACT active mod/hot-reloaded
+    /// Lua 5.4.7 scripts bound to `world.data()` with zero duplicated Rust formula fallbacks!
+    static BUNDLE_LUA_RUNTIMES: std::cell::RefCell<std::collections::BTreeMap<String, V2LuaRuntime>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Evaluate a deterministic pure-integer Lua rule/formula script against the EXACT `CompiledV2Data`
+/// bundle bound to `data` (honoring all active mods & live `lua-reload` edits!).
+/// Strictly NEVER call this inside daily hot loops (use `world.luts()` baked LUTs for daily loops!).
+#[cfg(feature = "lua-runtime")]
+pub fn eval_data_lua_policy(
+    data: &Arc<CompiledV2Data>,
+    script_path: &str,
+    fn_name: &str,
+    ctx_json: &serde_json::Value,
+) -> Result<serde_json::Value, CoreError> {
+    let key = data.bundle_hash.clone();
+    BUNDLE_LUA_RUNTIMES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(&key) {
+            if cache.len() >= 4 {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            let rt = V2LuaRuntime::compile_and_bake(Arc::clone(data)).map_err(|e| {
+                CoreError::InvalidAction(format!(
+                    "Lua bundle runtime init failed ({script_path}:{fn_name}): {e}"
+                ))
+            })?;
+            cache.insert(key.clone(), rt);
+        }
+        let rt = cache.get(&key).expect("runtime inserted above");
+        rt.eval_json_policy_value(script_path, fn_name, ctx_json)
+            .map_err(|e| {
+                CoreError::InvalidAction(format!("Lua policy {script_path}:{fn_name} error: {e}"))
+            })
+    })
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+pub fn eval_data_lua_policy(
+    _data: &Arc<CompiledV2Data>,
+    script_path: &str,
+    fn_name: &str,
+    _ctx_json: &serde_json::Value,
+) -> Result<serde_json::Value, CoreError> {
+    Err(CoreError::InvalidAction(format!(
+        "lua-runtime disabled; cannot evaluate {script_path}:{fn_name}"
+    )))
+}
+
+/// Convenience wrapper evaluating a Lua rule/formula script bound to `world.data_arc()`.
+pub fn eval_world_lua_policy(
+    world: &crate::v2::types::WorldV2,
+    script_path: &str,
+    fn_name: &str,
+    ctx_json: &serde_json::Value,
+) -> Result<serde_json::Value, CoreError> {
+    eval_data_lua_policy(&world.data_arc(), script_path, fn_name, ctx_json)
+}
+
 /// Process-wide cached official base `Arc<BakedLutBank>` baked ONCE from `scripts/v2/formulas/daily_curves.lua`.
 pub fn official_base_luts() -> Arc<BakedLutBank> {
     OFFICIAL_BASE_LUTS

@@ -941,6 +941,412 @@ pub struct V2BundleArchiveBlob {
     pub lua_sources: BTreeMap<String, String>,
 }
 
+/// Layer-1 Combat, Swarm Autopsy, Human Wreckage Intel, Bio-Excision & Starbase Siege data (`data/v2/combat/combat_formulas.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombatFormulasData {
+    pub heavy_armor_deflect: HeavyArmorDeflectData,
+    pub swarm_autopsy_curve: SwarmAutopsyCurveData,
+    pub human_wreckage_intel: HumanWreckageIntelData,
+    pub bio_excision: BioExcisionData,
+    pub starbase_and_siege: StarbaseAndSiegeData,
+    #[serde(default)]
+    pub regional_damage_and_malfunction: RegionalDamageAndMalfunctionData,
+    #[serde(default)]
+    pub boarding_tactics: BoardingTacticsData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalDamageAndMalfunctionData {
+    pub evasion_min_hit_bp: i64,
+    pub malfunction_rel_threshold_bp: i64,
+    pub malfunction_slope_num: i64,
+    pub malfunction_slope_den: i64,
+    pub malfunction_max_prob_bp: i64,
+    pub destroyed_weapon_firepower_cap_bp: u32,
+    pub destroyed_pd_cap_bp: u32,
+    pub destroyed_thruster_accel_cap_bp: u32,
+    pub destroyed_thermal_duty_floor_bp: u32,
+    pub non_civ_min_firepower_scale_bp: u32,
+    pub non_civ_min_accel_scale_bp: u32,
+}
+
+impl Default for RegionalDamageAndMalfunctionData {
+    fn default() -> Self {
+        Self {
+            evasion_min_hit_bp: 1_500,
+            malfunction_rel_threshold_bp: 9_650,
+            malfunction_slope_num: 38,
+            malfunction_slope_den: 100,
+            malfunction_max_prob_bp: 1_650,
+            destroyed_weapon_firepower_cap_bp: 1_200,
+            destroyed_pd_cap_bp: 800,
+            destroyed_thruster_accel_cap_bp: 1_200,
+            destroyed_thermal_duty_floor_bp: 4_200,
+            non_civ_min_firepower_scale_bp: 4_500,
+            non_civ_min_accel_scale_bp: 5_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardingTacticsData {
+    pub magazine_detonation_max_hp_loss_bp: i64,
+    pub capture_min_cmd_size: u32,
+    pub sabotage_accel_threshold_milli: i64,
+    pub destroy_magazine_fp_ratio_bp: i64,
+}
+
+impl Default for BoardingTacticsData {
+    fn default() -> Self {
+        Self {
+            magazine_detonation_max_hp_loss_bp: 3_500,
+            capture_min_cmd_size: 4,
+            sabotage_accel_threshold_milli: 2_800,
+            destroy_magazine_fp_ratio_bp: 13_500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeavyArmorDeflectData {
+    pub threshold_ratio_bp: i64,
+    pub floor_bp: i64,
+    pub full_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmAutopsyCurveData {
+    pub kinetic_base_bp: i64,
+    pub kinetic_span_bp: i64,
+    pub kinetic_min_bp: i64,
+    pub kinetic_max_bp: i64,
+    pub missile_base_bp: i64,
+    pub missile_span_bp: i64,
+    pub missile_min_bp: i64,
+    pub missile_max_bp: i64,
+    pub thermal_knee_intel_bp: i64,
+    pub thermal_low_base_bp: i64,
+    pub thermal_low_span_bp: i64,
+    pub thermal_high_base_bp: i64,
+    pub thermal_high_span_bp: i64,
+    pub thermal_min_bp: i64,
+    pub thermal_max_bp: i64,
+    pub incoming_mitigation_span_bp: i64,
+    pub incoming_mitigation_min_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanWreckageIntelData {
+    pub min_active_depth_bp: u32,
+    pub classify_min_depth_bp: u32,
+    pub smooth_old_weight_pct: u32,
+    pub smooth_new_weight_pct: u32,
+    pub resist_asymmetry_threshold_bp: u32,
+    pub asymmetry_primary_bonus_bp: i64,
+    pub asymmetry_missile_bonus_bp: i64,
+    pub balanced_calibration_bonus_bp: i64,
+    pub thin_pd_threshold_bp: u32,
+    pub thin_pd_missile_bonus_bp: i64,
+    pub incoming_mitigation_span_bp: i64,
+    pub incoming_mitigation_min_bp: i64,
+    pub max_volley_mult_bp: i64,
+    pub swarm_round_base_depth_gain: u32,
+    pub swarm_round_kill_depth_gain: u32,
+    pub swarm_round_loss_depth_gain: u32,
+    pub swarm_round_depth_cap: u32,
+    pub swarm_global_share_pct: u32,
+    pub swarm_global_min_gain: u32,
+    pub human_round_base_depth_gain: u32,
+    pub human_round_kill_depth_gain: u32,
+    pub human_round_loss_depth_gain: u32,
+    pub human_round_depth_cap: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BioExcisionData {
+    pub battleship_raw_bp: u32,
+    pub other_hull_raw_bp: u32,
+    pub polity_crisis_cap_bp: u32,
+    pub galaxy_crisis_cap_bp: u32,
+    pub act1_threshold_bp: u32,
+    pub act1_ceiling_bp: u32,
+    pub act2_threshold_bp: u32,
+    pub act2_ceiling_bp: u32,
+    pub global_propagation_pct: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarbaseAndSiegeData {
+    pub peacetime_starbase_monthly_repair_pct: i64,
+    pub peacetime_starbase_min_repair_hp: i64,
+    pub swarm_purge_starbase_restore_pct: i64,
+    pub swarm_purge_starbase_min_hp: i64,
+    pub human_capital_fall_months: u32,
+    pub swarm_capital_fall_months: u32,
+    pub swarm_unmanned_occ_decay_months: u32,
+    pub relocation_stability_penalty_bp: u32,
+    pub relocation_stability_floor_bp: u32,
+}
+
+/// Layer-1 Two-Tier Maintenance, Convex Rationing (MEL) & Duane Reliability data (`data/v2/shipbuilding/maintenance_and_reliability.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceAndReliabilityData {
+    pub category_criticality_weights: BTreeMap<String, i64>,
+    pub convex_rationing: ConvexRationingData,
+    pub duane_reliability: DuaneReliabilityData,
+    pub reliability_upkeep: ReliabilityUpkeepData,
+    pub condition_upkeep_mult_bp: BTreeMap<String, i64>,
+    pub base_hull_monthly_sla_milli: BTreeMap<String, i64>,
+    pub base_part_unit_monthly_upkeep_milli: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvexRationingData {
+    pub step_bp: u32,
+    pub convex_overtake_divisor: i64,
+    pub perf_linear_bp: i64,
+    pub perf_quad_bp: i64,
+    pub perf_floor_bp: u32,
+    pub corp_part_budget_share_of_sla_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuaneReliabilityData {
+    pub min_init_bp: u32,
+    pub min_target_bp: u32,
+    pub max_rel_bp: u32,
+    pub bench_cycle_weight: u64,
+    pub sea_trial_cycle_weight: u64,
+    pub combat_cycle_weight: u64,
+    pub service_part_month_weight: u64,
+    pub max_service_part_months: u64,
+    pub maturity_isqrt_scale: i64,
+    pub maturity_isqrt_div: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReliabilityUpkeepData {
+    pub eff_rel_min_bp: i64,
+    pub eff_rel_max_bp: i64,
+    pub wear_penalty_div: i64,
+    pub base_mult_bp: i64,
+    pub linear_num: i64,
+    pub linear_den: i64,
+    pub quad_div: i64,
+    pub min_mult_bp: i64,
+    pub max_mult_bp: i64,
+}
+
+/// Layer-1 Shipbuilding, Standing Testbed, Bare-Hull Outfitting, Targeted Revision & Component-Diff Refit data (`data/v2/shipbuilding/shipbuilding_formulas.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipbuildingFormulasData {
+    pub testbed: TestbedData,
+    pub bare_hull_outfitting: BareHullOutfittingData,
+    pub targeted_revisions: BTreeMap<String, TargetedRevisionDef>,
+    pub component_diff_refit: ComponentDiffRefitData,
+    #[serde(default)]
+    pub sea_trial_calibration: SeaTrialCalibrationData,
+    #[serde(default)]
+    pub rd_specialization: RdSpecializationData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeaTrialCalibrationData {
+    pub uncertainty_halving_div: i64,
+    pub exceed_bonus_threshold_bp: i64,
+    pub cred_delta_exceeded_high_bp: i64,
+    pub cred_delta_on_target_bp: i64,
+    pub cred_delta_minor_shortfall_bp: i64,
+    pub cred_delta_redline_failed_bp: i64,
+    pub minor_shortfall_price_offset_bp: i64,
+    pub minor_shortfall_price_min_bp: i64,
+    pub minor_shortfall_price_max_bp: i64,
+    pub redline_failed_price_bp: i64,
+    pub minor_rect_cost_bp: i64,
+    pub minor_rect_min_milli: i64,
+    pub redline_rect_cost_bp: i64,
+    pub redline_rect_min_milli: i64,
+}
+
+impl Default for SeaTrialCalibrationData {
+    fn default() -> Self {
+        Self {
+            uncertainty_halving_div: 2,
+            exceed_bonus_threshold_bp: 250,
+            cred_delta_exceeded_high_bp: 450,
+            cred_delta_on_target_bp: 300,
+            cred_delta_minor_shortfall_bp: -450,
+            cred_delta_redline_failed_bp: -1_100,
+            minor_shortfall_price_offset_bp: -150,
+            minor_shortfall_price_min_bp: 7_200,
+            minor_shortfall_price_max_bp: 9_600,
+            redline_failed_price_bp: 6_000,
+            minor_rect_cost_bp: 1_500,
+            minor_rect_min_milli: 120_000,
+            redline_rect_cost_bp: 2_600,
+            redline_rect_min_milli: 220_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdSpecializationData {
+    pub fom_gen_thresholds_bp: Vec<i64>,
+    pub focus_linear_gain_bp: i64,
+    pub focus_quad_gain_bp: i64,
+    pub private_capital_broad_rd_threshold_bp: i64,
+    pub vendor_agility_max_mult_bp: i64,
+}
+
+impl Default for RdSpecializationData {
+    fn default() -> Self {
+        Self {
+            fom_gen_thresholds_bp: vec![10_000, 10_600, 11_300, 12_050, 12_750, 13_400],
+            focus_linear_gain_bp: 1_100,
+            focus_quad_gain_bp: 1_650,
+            private_capital_broad_rd_threshold_bp: 7_200,
+            vendor_agility_max_mult_bp: 15_500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestbedData {
+    pub secondhand_purchase_discount_bp: i64,
+    pub retrofit_cost_share_bp: i64,
+    pub retrofit_min_cost_milli: i64,
+    pub monthly_duane_part_months_bonus: u64,
+    pub monthly_rel_ceiling_bp: u32,
+    pub auto_select_rel_threshold_bp: u32,
+    pub pitch_uncertainty_reduction_per_testbed_bp: i64,
+    pub pitch_uncertainty_reduction_cap_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BareHullOutfittingData {
+    pub prototype_bare_hull_labor_pct: u64,
+    pub standard_outfitting_labor_pct: u64,
+    pub revised_outfitting_labor_pct: u64,
+    pub lead_ship_test_wiring_mass_pct: i64,
+    pub truncate_series_discount_bp: i64,
+    pub voyager_liquidation_price_bp: i64,
+    pub voyager_liquidation_min_price_milli: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetedRevisionDef {
+    pub label_zh: String,
+    pub cost_mult_bp: i64,
+    pub min_cost_milli: i64,
+    pub price_scale_bp: i64,
+    pub armor_mult_bp: i64,
+    pub armor_min_add_milli: i64,
+    pub max_hp_mult_bp: i64,
+    pub dv_mult_bp: i64,
+    pub accel_mult_bp: i64,
+    pub pd_mult_bp: i64,
+    pub pd_min_firepower_pct: i64,
+    pub pd_min_add_milli: i64,
+    pub firepower_mult_bp: i64,
+    pub penetration_mult_bp: i64,
+    pub ew_power_delta_bp: i64,
+    pub reliability_delta_bp: i64,
+    pub reliability_cap_bp: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentDiffRefitData {
+    pub non_keel_material_share_bp: u32,
+    pub part_diff_min_share_bp: u32,
+    pub part_diff_max_share_bp: u32,
+    pub axis_thruster_share_bp: u32,
+    pub axis_weapon_share_bp: u32,
+    pub axis_armor_share_bp: u32,
+    pub axis_automation_share_bp: u32,
+    pub axis_process_share_bp: u32,
+    pub axis_min_share_bp: u32,
+    pub axis_max_share_bp: u32,
+    pub salvage_base_rate_bp: i64,
+    pub salvage_min_rate_bp: i64,
+    pub salvage_max_rate_bp: i64,
+    pub non_keel_labor_pct: i64,
+    pub strip_and_install_pct: i64,
+    pub min_refit_labor_hours: u32,
+    pub max_refit_labor_hours: u32,
+    pub min_refit_days: u32,
+    pub conversion_overhead_bp: i64,
+    pub conversion_per_part_milli: i64,
+    pub rd_amort_base_bp: i64,
+    pub rd_amort_tech_num: i64,
+    pub rd_amort_tech_den: i64,
+    pub rd_amort_per_frontier_bp: i64,
+    pub rd_amort_min_bp: i64,
+    pub rd_amort_max_bp: i64,
+    pub profit_margin_min_bp: i64,
+    pub profit_margin_max_bp: i64,
+    pub min_profit_milli: i64,
+    pub min_direct_cost_milli: i64,
+    pub rolling_zone_max_share_bp: u32,
+    pub rolling_zone_labor_pct: u64,
+}
+
+/// Layer-1 PRM+ 5x8 Doctrine Payoff Matrix, Default Resource Prices, Corp Safety Floor & RFQ Pricing (`data/v2/ai/prm_and_pricing.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrmAndPricingData {
+    pub prm_payoff_matrix: BTreeMap<String, BTreeMap<String, i64>>,
+    pub default_base_prices_milli: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub firm_base_prices_milli: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub market_vwap_damping: MarketVwapDampingData,
+    pub corp_safety_floor: CorpSafetyFloorData,
+    pub rfq_pricing: RfqPricingData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketVwapDampingData {
+    pub old_price_weight: i64,
+    pub vwap_weight: i64,
+    pub pressure_divisor: i64,
+    pub min_volume_floor_milli: i64,
+    pub step_lo_bp: i64,
+    pub step_hi_bp: i64,
+    pub abs_lo_bp: i64,
+    pub abs_hi_bp: i64,
+}
+
+impl Default for MarketVwapDampingData {
+    fn default() -> Self {
+        Self {
+            old_price_weight: 3,
+            vwap_weight: 1,
+            pressure_divisor: 10,
+            min_volume_floor_milli: 1_000,
+            step_lo_bp: 9_000,
+            step_hi_bp: 11_000,
+            abs_lo_bp: 3_500,
+            abs_hi_bp: 35_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpSafetyFloorData {
+    pub fixed_cost_months: i64,
+    pub min_rd_reserve_milli: i64,
+    pub min_keel_material_buffer_milli: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RfqPricingData {
+    pub base_margin_bp: i64,
+    pub monopoly_bonus_bp: i64,
+    pub wartime_bonus_bp: i64,
+    pub low_cash_discount_bp: i64,
+    pub min_margin_bp: i64,
+    pub max_margin_bp: i64,
+}
+
 /// Fully compiled, validated, content-addressed V2 data + script bundle (`Arc<CompiledV2Data>`).
 #[derive(Debug, Clone)]
 pub struct CompiledV2Data {
@@ -962,6 +1368,10 @@ pub struct CompiledV2Data {
     pub vassal_governor: VassalGovernorData,
     pub peacetime_and_pitch: PeacetimeAndPitchData,
     pub world_systems: WorldSystemsData,
+    pub combat_formulas: CombatFormulasData,
+    pub maintenance_and_reliability: MaintenanceAndReliabilityData,
+    pub shipbuilding_formulas: ShipbuildingFormulasData,
+    pub prm_and_pricing: PrmAndPricingData,
     pub dense_id_tables: CatalogDenseIdTables,
     pub merged_json_root: Value,
     pub lua_sources: BTreeMap<String, String>,
@@ -981,6 +1391,12 @@ const EMBED_COMPONENTS_GEN0: &str = include_str!("../../../data/v2/physics/compo
 const EMBED_VASSAL_GOVERNOR: &str = include_str!("../../../data/v2/governance/vassal_governor.json");
 const EMBED_PEACETIME_PITCH: &str = include_str!("../../../data/v2/economy/peacetime_and_pitch.json");
 const EMBED_WORLD_SYSTEMS: &str = include_str!("../../../data/v2/world/voyagers_blindbox_rebellion.json");
+const EMBED_COMBAT_FORMULAS: &str = include_str!("../../../data/v2/combat/combat_formulas.json");
+const EMBED_MAINT_RELIABILITY: &str =
+    include_str!("../../../data/v2/shipbuilding/maintenance_and_reliability.json");
+const EMBED_SHIPBUILDING_FORMULAS: &str =
+    include_str!("../../../data/v2/shipbuilding/shipbuilding_formulas.json");
+const EMBED_PRM_AND_PRICING: &str = include_str!("../../../data/v2/ai/prm_and_pricing.json");
 
 const EMBED_LUA_DAILY_CURVES: &str = include_str!("../../../scripts/v2/formulas/daily_curves.lua");
 const EMBED_LUA_EVENTS: &str = include_str!("../../../scripts/v2/narrative/events.lua");
@@ -994,6 +1410,11 @@ const EMBED_LUA_PEACETIME_POLICY: &str = include_str!("../../../scripts/v2/econo
 const EMBED_LUA_PARLIAMENT_REBELLION: &str = include_str!("../../../scripts/v2/world/parliament_rebellion.lua");
 const EMBED_LUA_BLINDBOX_VOYAGERS: &str = include_str!("../../../scripts/v2/world/blind_box_and_voyagers.lua");
 const EMBED_LUA_SOVEREIGN_CORP_AI: &str = include_str!("../../../scripts/v2/ai/sovereign_and_corp_ai.lua");
+const EMBED_LUA_COMBAT_RULES: &str = include_str!("../../../scripts/v2/combat/combat_rules.lua");
+const EMBED_LUA_MAINT_TRIALS: &str =
+    include_str!("../../../scripts/v2/shipbuilding/maintenance_and_trials.lua");
+const EMBED_LUA_SHIP_PRICING_REVISION: &str =
+    include_str!("../../../scripts/v2/shipbuilding/ship_pricing_and_revision.lua");
 
 static OFFICIAL_BASE_CACHE: OnceLock<Arc<CompiledV2Data>> = OnceLock::new();
 
@@ -1140,6 +1561,50 @@ impl CompiledV2Data {
                         .expect("embedded world/voyagers_blindbox_rebellion.json must pass strict integer gate"),
                     )
                     .expect("mount world/voyagers_blindbox_rebellion");
+                merger
+                    .mount_base(
+                        &["combat", "combat_formulas"],
+                        "data/v2/combat/combat_formulas.json",
+                        parse_strict_integer_json(
+                            "data/v2/combat/combat_formulas.json",
+                            EMBED_COMBAT_FORMULAS,
+                        )
+                        .expect("embedded combat/combat_formulas.json must pass strict integer gate"),
+                    )
+                    .expect("mount combat/combat_formulas");
+                merger
+                    .mount_base(
+                        &["shipbuilding", "maintenance_and_reliability"],
+                        "data/v2/shipbuilding/maintenance_and_reliability.json",
+                        parse_strict_integer_json(
+                            "data/v2/shipbuilding/maintenance_and_reliability.json",
+                            EMBED_MAINT_RELIABILITY,
+                        )
+                        .expect("embedded shipbuilding/maintenance_and_reliability.json must pass strict integer gate"),
+                    )
+                    .expect("mount shipbuilding/maintenance_and_reliability");
+                merger
+                    .mount_base(
+                        &["shipbuilding", "shipbuilding_formulas"],
+                        "data/v2/shipbuilding/shipbuilding_formulas.json",
+                        parse_strict_integer_json(
+                            "data/v2/shipbuilding/shipbuilding_formulas.json",
+                            EMBED_SHIPBUILDING_FORMULAS,
+                        )
+                        .expect("embedded shipbuilding/shipbuilding_formulas.json must pass strict integer gate"),
+                    )
+                    .expect("mount shipbuilding/shipbuilding_formulas");
+                merger
+                    .mount_base(
+                        &["ai", "prm_and_pricing"],
+                        "data/v2/ai/prm_and_pricing.json",
+                        parse_strict_integer_json(
+                            "data/v2/ai/prm_and_pricing.json",
+                            EMBED_PRM_AND_PRICING,
+                        )
+                        .expect("embedded ai/prm_and_pricing.json must pass strict integer gate"),
+                    )
+                    .expect("mount ai/prm_and_pricing");
 
                 let mut lua_sources = BTreeMap::new();
                 lua_sources.insert(
@@ -1189,6 +1654,18 @@ impl CompiledV2Data {
                 lua_sources.insert(
                     "ai/sovereign_and_corp_ai.lua".to_string(),
                     EMBED_LUA_SOVEREIGN_CORP_AI.to_string(),
+                );
+                lua_sources.insert(
+                    "combat/combat_rules.lua".to_string(),
+                    EMBED_LUA_COMBAT_RULES.to_string(),
+                );
+                lua_sources.insert(
+                    "shipbuilding/maintenance_and_trials.lua".to_string(),
+                    EMBED_LUA_MAINT_TRIALS.to_string(),
+                );
+                lua_sources.insert(
+                    "shipbuilding/ship_pricing_and_revision.lua".to_string(),
+                    EMBED_LUA_SHIP_PRICING_REVISION.to_string(),
                 );
 
                 Arc::new(
@@ -1292,6 +1769,32 @@ impl CompiledV2Data {
             "world/voyagers_blindbox_rebellion.json",
             load_base_json("world/voyagers_blindbox_rebellion.json", EMBED_WORLD_SYSTEMS)?,
         )?;
+        merger.mount_base(
+            &["combat", "combat_formulas"],
+            "combat/combat_formulas.json",
+            load_base_json("combat/combat_formulas.json", EMBED_COMBAT_FORMULAS)?,
+        )?;
+        merger.mount_base(
+            &["shipbuilding", "maintenance_and_reliability"],
+            "shipbuilding/maintenance_and_reliability.json",
+            load_base_json(
+                "shipbuilding/maintenance_and_reliability.json",
+                EMBED_MAINT_RELIABILITY,
+            )?,
+        )?;
+        merger.mount_base(
+            &["shipbuilding", "shipbuilding_formulas"],
+            "shipbuilding/shipbuilding_formulas.json",
+            load_base_json(
+                "shipbuilding/shipbuilding_formulas.json",
+                EMBED_SHIPBUILDING_FORMULAS,
+            )?,
+        )?;
+        merger.mount_base(
+            &["ai", "prm_and_pricing"],
+            "ai/prm_and_pricing.json",
+            load_base_json("ai/prm_and_pricing.json", EMBED_PRM_AND_PRICING)?,
+        )?;
 
         // Load base Lua scripts.
         let mut lua_sources = BTreeMap::new();
@@ -1308,6 +1811,12 @@ impl CompiledV2Data {
             ("world/parliament_rebellion.lua", EMBED_LUA_PARLIAMENT_REBELLION),
             ("world/blind_box_and_voyagers.lua", EMBED_LUA_BLINDBOX_VOYAGERS),
             ("ai/sovereign_and_corp_ai.lua", EMBED_LUA_SOVEREIGN_CORP_AI),
+            ("combat/combat_rules.lua", EMBED_LUA_COMBAT_RULES),
+            ("shipbuilding/maintenance_and_trials.lua", EMBED_LUA_MAINT_TRIALS),
+            (
+                "shipbuilding/ship_pricing_and_revision.lua",
+                EMBED_LUA_SHIP_PRICING_REVISION,
+            ),
         ] {
             let p = scripts_dir.join(rel);
             let src = if p.exists() {
@@ -1804,6 +2313,111 @@ impl CompiledV2Data {
             });
         }
 
+        let combat_formulas: CombatFormulasData = serde_json::from_value(
+            merged_json_root
+                .pointer("/combat/combat_formulas")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "combat/combat_formulas.json".to_string(),
+                    pointer: "/combat/combat_formulas".to_string(),
+                    message: "missing /combat/combat_formulas".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "combat/combat_formulas.json".to_string(),
+            pointer: "/combat/combat_formulas".to_string(),
+            message: format!("invalid CombatFormulasData: {e}"),
+        })?;
+        if combat_formulas.starbase_and_siege.human_capital_fall_months < 1
+            || combat_formulas.starbase_and_siege.swarm_capital_fall_months < 1
+            || combat_formulas.swarm_autopsy_curve.thermal_knee_intel_bp < 1
+            || combat_formulas.swarm_autopsy_curve.thermal_knee_intel_bp >= 10_000
+        {
+            return Err(DataCompileError::Validation {
+                file: "combat/combat_formulas.json".to_string(),
+                pointer: "/combat/combat_formulas".to_string(),
+                message: "invalid combat_formulas bounds".to_string(),
+            });
+        }
+
+        let maintenance_and_reliability: MaintenanceAndReliabilityData = serde_json::from_value(
+            merged_json_root
+                .pointer("/shipbuilding/maintenance_and_reliability")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "shipbuilding/maintenance_and_reliability.json".to_string(),
+                    pointer: "/shipbuilding/maintenance_and_reliability".to_string(),
+                    message: "missing /shipbuilding/maintenance_and_reliability".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "shipbuilding/maintenance_and_reliability.json".to_string(),
+            pointer: "/shipbuilding/maintenance_and_reliability".to_string(),
+            message: format!("invalid MaintenanceAndReliabilityData: {e}"),
+        })?;
+        if maintenance_and_reliability.convex_rationing.convex_overtake_divisor < 1
+            || maintenance_and_reliability.convex_rationing.step_bp < 50
+            || maintenance_and_reliability.duane_reliability.maturity_isqrt_div < 1
+            || maintenance_and_reliability.reliability_upkeep.linear_den < 1
+            || maintenance_and_reliability.reliability_upkeep.quad_div < 1
+        {
+            return Err(DataCompileError::Validation {
+                file: "shipbuilding/maintenance_and_reliability.json".to_string(),
+                pointer: "/shipbuilding/maintenance_and_reliability".to_string(),
+                message: "invalid maintenance_and_reliability divisors".to_string(),
+            });
+        }
+
+        let shipbuilding_formulas: ShipbuildingFormulasData = serde_json::from_value(
+            merged_json_root
+                .pointer("/shipbuilding/shipbuilding_formulas")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "shipbuilding/shipbuilding_formulas.json".to_string(),
+                    pointer: "/shipbuilding/shipbuilding_formulas".to_string(),
+                    message: "missing /shipbuilding/shipbuilding_formulas".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "shipbuilding/shipbuilding_formulas.json".to_string(),
+            pointer: "/shipbuilding/shipbuilding_formulas".to_string(),
+            message: format!("invalid ShipbuildingFormulasData: {e}"),
+        })?;
+        if shipbuilding_formulas.targeted_revisions.is_empty()
+            || shipbuilding_formulas.component_diff_refit.rd_amort_tech_den < 1
+        {
+            return Err(DataCompileError::Validation {
+                file: "shipbuilding/shipbuilding_formulas.json".to_string(),
+                pointer: "/shipbuilding/shipbuilding_formulas".to_string(),
+                message: "invalid shipbuilding_formulas configuration".to_string(),
+            });
+        }
+
+        let prm_and_pricing: PrmAndPricingData = serde_json::from_value(
+            merged_json_root
+                .pointer("/ai/prm_and_pricing")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "ai/prm_and_pricing.json".to_string(),
+                    pointer: "/ai/prm_and_pricing".to_string(),
+                    message: "missing /ai/prm_and_pricing".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "ai/prm_and_pricing.json".to_string(),
+            pointer: "/ai/prm_and_pricing".to_string(),
+            message: format!("invalid PrmAndPricingData: {e}"),
+        })?;
+        if prm_and_pricing.prm_payoff_matrix.len() < 5
+            || prm_and_pricing.default_base_prices_milli.is_empty()
+        {
+            return Err(DataCompileError::Validation {
+                file: "ai/prm_and_pricing.json".to_string(),
+                pointer: "/ai/prm_and_pricing".to_string(),
+                message: "invalid prm_and_pricing matrix or base prices".to_string(),
+            });
+        }
+
         let dense_id_tables = CatalogDenseIdTables {
             narrative_event_ids: narrative_events.keys().cloned().collect(),
             lut_1d_ids: lut_registry.luts_1d.keys().cloned().collect(),
@@ -1857,6 +2471,10 @@ impl CompiledV2Data {
             vassal_governor,
             peacetime_and_pitch,
             world_systems,
+            combat_formulas,
+            maintenance_and_reliability,
+            shipbuilding_formulas,
+            prm_and_pricing,
             dense_id_tables,
             merged_json_root,
             lua_sources,
@@ -1944,7 +2562,11 @@ mod tests {
         assert_eq!(a.rules.procurement_horizon_days, 360);
         assert_eq!(a.ai_weights.corp_rfq_markup_bp, 12_200);
         assert_eq!(a.narrative_events.len(), 5);
-        assert_eq!(a.lut_registry.luts_1d.len(), 2);
+        assert_eq!(a.lut_registry.luts_1d.len(), 13);
+        assert_eq!(a.combat_formulas.starbase_and_siege.swarm_capital_fall_months, 18);
+        assert_eq!(a.maintenance_and_reliability.convex_rationing.step_bp, 500);
+        assert_eq!(a.shipbuilding_formulas.targeted_revisions.len(), 4);
+        assert_eq!(a.prm_and_pricing.prm_payoff_matrix.len(), 5);
         assert_eq!(a.physics_domains.domains.len(), 6);
         assert_eq!(a.physics_domains.domain_order.len(), 6);
         assert_eq!(a.physics_materials.families.len(), 4);

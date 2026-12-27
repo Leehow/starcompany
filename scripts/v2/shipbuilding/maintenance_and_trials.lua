@@ -1,0 +1,181 @@
+-- StarCompany V2 双层 SLA 维保动态凸权重裁减 (MEL)、Duane 可靠性增长与海试定型脚本
+-- (`scripts/v2/shipbuilding/maintenance_and_trials.lua`)
+-- 全部参数从 `DATA.shipbuilding.maintenance_and_reliability` 读取，纯整数确定性，支持热重载与 Mod 覆盖。
+
+local M = {}
+
+local function base_weight_of(cat)
+  local wmap = DATA.shipbuilding.maintenance_and_reliability.category_criticality_weights
+  local v = wmap[cat]
+  if v ~= nil then
+    return v
+  end
+  return 100
+end
+
+local function dynamic_marginal_weight(cat, funding_bp)
+  local r = DATA.shipbuilding.maintenance_and_reliability.convex_rationing
+  local base_w = base_weight_of(cat)
+  local f = CTX.clamp(funding_bp, 0, 10000)
+  local d = 10000 - f
+  local convex_mult_bp = 10000 + (d * d) // r.convex_overtake_divisor
+  return (base_w * convex_mult_bp) // 10000
+end
+
+local function perf_from_funding(funding_bp)
+  local r = DATA.shipbuilding.maintenance_and_reliability.convex_rationing
+  local f = CTX.clamp(funding_bp, 0, 10000)
+  local d = 10000 - f
+  local lin = (d * r.perf_linear_bp) // 10000
+  local quad = (d * d * r.perf_quad_bp) // 100000000
+  return CTX.clamp(10000 - lin - quad, r.perf_floor_bp, 10000)
+end
+
+-- 1. 动态凸权重维保裁减分配算法 (`allocate_convex_maintenance_rationing`)
+-- 输入: { target_budget_milli, parts = [ { id, category, quantity, billable, full_fee_milli }, ... ] }
+-- 输出: { funding_bp = [...], effective_perf_bp = [...], hull_deferred_maint_perf_bp }
+function M.allocate_convex_maintenance_rationing(ctx)
+  local r = DATA.shipbuilding.maintenance_and_reliability.convex_rationing
+  local step_bp = r.step_bp
+  if step_bp < 50 then step_bp = 50 end
+  local parts = ctx.parts or {}
+  local n = #parts
+  local funding = {}
+  local billable = {}
+  local full_fees = {}
+  local full_sum = 0
+
+  for i = 1, n do
+    local p = parts[i]
+    local fee = p.full_fee_milli or 0
+    if p.billable == true and fee > 0 then
+      billable[i] = true
+      funding[i] = 10000
+      full_fees[i] = fee
+      full_sum = full_sum + fee
+    else
+      billable[i] = false
+      funding[i] = 0
+      full_fees[i] = 0
+    end
+  end
+
+  local budget = ctx.target_budget_milli or 0
+  if budget < 0 then budget = 0 end
+
+  if full_sum > 0 and full_sum > budget then
+    if budget == 0 then
+      for i = 1, n do
+        funding[i] = 0
+      end
+    else
+      local max_iters = n * 22
+      if max_iters < 1 then max_iters = 1 end
+      for _ = 1, max_iters do
+        local proj = 0
+        for i = 1, n do
+          if billable[i] then
+            proj = proj + (full_fees[i] * funding[i]) // 10000
+          end
+        end
+        if proj <= budget then
+          break
+        end
+        local best_idx = 0
+        local best_w = 0
+        local best_id = ""
+        for i = 1, n do
+          if billable[i] and funding[i] > 0 then
+            local p = parts[i]
+            local w = dynamic_marginal_weight(p.category, funding[i])
+            local pid = p.id or ""
+            if best_idx == 0 or w < best_w or (w == best_w and pid < best_id) then
+              best_idx = i
+              best_w = w
+              best_id = pid
+            end
+          end
+        end
+        if best_idx == 0 then
+          break
+        end
+        local next_f = funding[best_idx] - step_bp
+        if next_f < 0 then next_f = 0 end
+        funding[best_idx] = next_f
+      end
+    end
+  end
+
+  local perfs = {}
+  local w_num = 0
+  local w_den = 0
+  for i = 1, n do
+    local p = parts[i]
+    local perf = 10000
+    if billable[i] then
+      perf = perf_from_funding(funding[i])
+      local qty = p.quantity or 1
+      if qty < 1 then qty = 1 end
+      local cw = base_weight_of(p.category) * qty
+      w_num = w_num + cw * perf
+      w_den = w_den + cw
+    end
+    perfs[i] = perf
+  end
+
+  local hull_perf = 10000
+  if w_den > 0 then
+    hull_perf = CTX.clamp(w_num // w_den, r.perf_floor_bp, 10000)
+  end
+
+  return {
+    funding_bp = funding,
+    effective_perf_bp = perfs,
+    hull_deferred_maint_perf_bp = hull_perf,
+  }
+end
+
+-- 2. Duane / Crow-AMSAA 可靠性成熟曲线
+function M.compute_duane_reliability(ctx)
+  local cfg = DATA.shipbuilding.maintenance_and_reliability.duane_reliability
+  local init = CTX.clamp(ctx.initial_rel_bp or 7000, cfg.min_init_bp, cfg.max_rel_bp)
+  local target_in = ctx.target_mature_rel_bp or init
+  if target_in < init then target_in = init end
+  local target = CTX.clamp(target_in, cfg.min_target_bp, cfg.max_rel_bp)
+  if target <= init then
+    return { matured_rel_bp = init, maturity_bp = 10000 }
+  end
+  local spm = CTX.clamp(ctx.service_part_months or 0, 0, cfg.max_service_part_months)
+  local e = (ctx.bench_cycles or 0) * cfg.bench_cycle_weight
+    + (ctx.sea_trial_cycles or 0) * cfg.sea_trial_cycle_weight
+    + (ctx.combat_cycles or 0) * cfg.combat_cycle_weight
+    + spm * cfg.service_part_month_weight
+  local maturity_bp = CTX.clamp(
+    (CTX.isqrt(e * 100) * cfg.maturity_isqrt_scale) // cfg.maturity_isqrt_div,
+    0,
+    10000
+  )
+  local matured = init + ((target - init) * maturity_bp) // 10000
+  return {
+    matured_rel_bp = matured,
+    maturity_bp = maturity_bp,
+  }
+end
+
+-- 3. 可靠度 -> 月度维保费率倍率
+function M.compute_reliability_upkeep_mult(ctx)
+  local cfg = DATA.shipbuilding.maintenance_and_reliability.reliability_upkeep
+  local rel = ctx.reliability_bp or 9000
+  local wear = ctx.wear_bp or 0
+  local eff_rel = CTX.clamp(rel - (wear // cfg.wear_penalty_div), cfg.eff_rel_min_bp, cfg.eff_rel_max_bp)
+  local u = 10000 - eff_rel
+  local mult = cfg.base_mult_bp
+    + (u * cfg.linear_num) // cfg.linear_den
+    + (u * u) // cfg.quad_div
+  return {
+    mult_bp = CTX.clamp(mult, cfg.min_mult_bp, cfg.max_mult_bp),
+    eff_rel_bp = eff_rel,
+  }
+end
+
+return M

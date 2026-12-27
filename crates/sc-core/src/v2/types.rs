@@ -2574,55 +2574,177 @@ impl InstalledPartCondition {
     }
 
     #[inline]
-    pub fn condition_upkeep_mult_bp(self) -> i64 {
+    pub fn condition_key(self) -> &'static str {
         match self {
-            Self::Active => 10_000,
-            Self::Malfunctioning => 13_500,
-            Self::Damaged => 14_500,
-            Self::Destroyed | Self::Scrapped => 0,
+            Self::Active => "active",
+            Self::Malfunctioning => "malfunctioning",
+            Self::Damaged => "damaged",
+            Self::Destroyed => "destroyed",
+            Self::Scrapped => "scrapped",
         }
+    }
+
+    #[inline]
+    pub fn condition_upkeep_mult_bp_with_data(
+        self,
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> i64 {
+        data.maintenance_and_reliability
+            .condition_upkeep_mult_bp
+            .get(self.condition_key())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn condition_upkeep_mult_bp(self) -> i64 {
+        self.condition_upkeep_mult_bp_with_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+        )
     }
 }
 
-/// Pure-integer reliability-to-maintenance cost multiplier (`bp`, `10_000 == 1.00x`).
-/// High matured reliability (`9,750 bp`) drops maintenance to `~0.82x`; unmatured teething
-/// prototypes (`7,600 bp`) or worn unmaintained parts pay `1.85x..2.80x` maintenance!
+#[inline]
+pub fn component_category_key(cat: ComponentCategory) -> &'static str {
+    match cat {
+        ComponentCategory::Cabin => "cabin",
+        ComponentCategory::HullShell => "hull_shell",
+        ComponentCategory::Weapon => "weapon",
+        ComponentCategory::Control => "control",
+        ComponentCategory::Thruster => "thruster",
+        ComponentCategory::Radiator => "radiator",
+        ComponentCategory::Reactor => "reactor",
+    }
+}
+
+#[inline]
+pub fn hull_class_sla_key(hull_class: HullClass, is_titan: bool) -> &'static str {
+    if is_titan {
+        return "titan";
+    }
+    match hull_class {
+        HullClass::Battleship => "battleship",
+        HullClass::Cruiser => "cruiser",
+        HullClass::Destroyer => "destroyer",
+        HullClass::Corvette => "corvette",
+        HullClass::Colony => "colony",
+        HullClass::Freighter => "freighter",
+        HullClass::Mining => "mining",
+        HullClass::Survey => "survey",
+    }
+}
+
+/// Pure-integer reliability-to-maintenance cost multiplier (`bp`, `10_000 == 1.00x`),
+/// evaluated directly from the active Lua-baked `reliability_upkeep_mult_1d` LUT & Layer-1 JSON!
+#[inline]
+pub fn reliability_upkeep_mult_bp_with_bundle(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    reliability_bp: u32,
+    wear_bp: u16,
+) -> i64 {
+    let cfg = &data.maintenance_and_reliability.reliability_upkeep;
+    let eff_rel = (reliability_bp as i64 - (wear_bp as i64) / cfg.wear_penalty_div.max(1))
+        .clamp(cfg.eff_rel_min_bp, cfg.eff_rel_max_bp);
+    luts.eval_1d("reliability_upkeep_mult_1d", eff_rel)
+        .unwrap_or_else(|| {
+            let u = 10_000 - eff_rel;
+            (cfg.base_mult_bp
+                + (u * cfg.linear_num) / cfg.linear_den.max(1)
+                + (u * u) / cfg.quad_div.max(1))
+            .clamp(cfg.min_mult_bp, cfg.max_mult_bp)
+        })
+}
+
 #[inline]
 pub fn reliability_upkeep_mult_bp(reliability_bp: u32, wear_bp: u16) -> i64 {
-    let eff_rel = (reliability_bp as i64 - (wear_bp as i64) / 2).clamp(5_000, 9_950);
-    let u = 10_000 - eff_rel;
-    (7_400 + (u * 32) / 10 + (u * u) / 1_600).clamp(7_500, 28_000)
+    let data = sc_v2_data::types::CompiledV2Data::official_base_static();
+    let luts = super::policy_host::official_base_luts();
+    reliability_upkeep_mult_bp_with_bundle(data, &luts, reliability_bp, wear_bp)
+}
+
+#[inline]
+pub fn base_hull_monthly_sla_milli_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    hull_class: HullClass,
+    is_titan: bool,
+) -> Milli {
+    let raw = data
+        .maintenance_and_reliability
+        .base_hull_monthly_sla_milli
+        .get(hull_class_sla_key(hull_class, is_titan))
+        .copied()
+        .unwrap_or(4_000);
+    Milli(raw)
 }
 
 #[inline]
 pub fn base_hull_monthly_sla_milli(hull_class: HullClass, is_titan: bool) -> Milli {
-    if is_titan {
-        return Milli::from_int(95);
-    }
-    match hull_class {
-        HullClass::Battleship => Milli::from_int(38),
-        HullClass::Cruiser => Milli::from_int(18),
-        HullClass::Destroyer => Milli::from_int(10),
-        HullClass::Corvette => Milli::from_int(6),
-        HullClass::Colony => Milli::from_int(7),
-        HullClass::Freighter | HullClass::Mining | HullClass::Survey => Milli::from_int(4),
-    }
+    base_hull_monthly_sla_milli_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        hull_class,
+        is_titan,
+    )
+}
+
+#[inline]
+pub fn base_part_unit_monthly_upkeep_milli_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    category: ComponentCategory,
+) -> i64 {
+    data.maintenance_and_reliability
+        .base_part_unit_monthly_upkeep_milli
+        .get(component_category_key(category))
+        .copied()
+        .unwrap_or(450)
 }
 
 #[inline]
 pub fn base_part_unit_monthly_upkeep_milli(category: ComponentCategory) -> i64 {
-    match category {
-        ComponentCategory::Thruster | ComponentCategory::Reactor | ComponentCategory::Weapon => 750,
-        ComponentCategory::HullShell
-        | ComponentCategory::Control
-        | ComponentCategory::Radiator
-        | ComponentCategory::Cabin => 450,
-    }
+    base_part_unit_monthly_upkeep_milli_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        category,
+    )
 }
 
-/// Pure-integer Duane / Crow-AMSAA reliability growth curve (`bp`, `5_000..=9_920`).
-/// Prototypes can be fabricated quickly, while maturing `reliability_bp` toward `target_mature_rel_bp`
-/// requires bench endurance tests, sea-trial qualification cycles, combat stress telemetry, and fleet operating part-months.
+/// Pure-integer Duane / Crow-AMSAA reliability growth curve (`bp`) evaluated strictly from
+/// Layer-1 `maintenance_and_reliability.duane_reliability` + Lua-baked `duane_maturity_progress_1d`!
+#[inline]
+pub fn compute_duane_matured_reliability_bp_with_bundle(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    initial_rel_bp: u32,
+    target_mature_rel_bp: u32,
+    bench_cycles: u32,
+    sea_trial_cycles: u32,
+    combat_cycles: u32,
+    service_part_months: u64,
+) -> u32 {
+    let cfg = &data.maintenance_and_reliability.duane_reliability;
+    let init = initial_rel_bp.clamp(cfg.min_init_bp, cfg.max_rel_bp) as i128;
+    let target = target_mature_rel_bp
+        .max(initial_rel_bp)
+        .clamp(cfg.min_target_bp, cfg.max_rel_bp) as i128;
+    if target <= init {
+        return init as u32;
+    }
+    let e: u128 = (bench_cycles as u128) * (cfg.bench_cycle_weight as u128)
+        + (sea_trial_cycles as u128) * (cfg.sea_trial_cycle_weight as u128)
+        + (combat_cycles as u128) * (cfg.combat_cycle_weight as u128)
+        + (service_part_months.min(cfg.max_service_part_months) as u128)
+            * (cfg.service_part_month_weight as u128);
+    let e_clamped = e.min(360) as i64;
+    let maturity_bp = luts
+        .eval_1d("duane_maturity_progress_1d", e_clamped)
+        .map(|v| v as i128)
+        .unwrap_or_else(|| {
+            ((((e * 100).isqrt() as i128) * (cfg.maturity_isqrt_scale as i128))
+                / (cfg.maturity_isqrt_div.max(1) as i128))
+                .clamp(0, 10_000)
+        });
+    (init + ((target - init) * maturity_bp) / 10_000) as u32
+}
+
 #[inline]
 pub fn compute_duane_matured_reliability_bp(
     initial_rel_bp: u32,
@@ -2632,62 +2754,94 @@ pub fn compute_duane_matured_reliability_bp(
     combat_cycles: u32,
     service_part_months: u64,
 ) -> u32 {
-    let init = initial_rel_bp.clamp(5_000, 9_920) as i128;
-    let target = target_mature_rel_bp
-        .max(initial_rel_bp)
-        .clamp(5_500, 9_920) as i128;
-    if target <= init {
-        return init as u32;
-    }
-    let e: u128 = (bench_cycles as u128) * 18
-        + (sea_trial_cycles as u128) * 28
-        + (combat_cycles as u128) * 10
-        + (service_part_months.min(500_000) as u128);
-    let maturity_bp = ((((e * 100).isqrt() as i128) * 560) / 10).clamp(0, 10_000);
-    (init + ((target - init) * maturity_bp) / 10_000) as u32
+    let data = sc_v2_data::types::CompiledV2Data::official_base_static();
+    let luts = super::policy_host::official_base_luts();
+    compute_duane_matured_reliability_bp_with_bundle(
+        data,
+        &luts,
+        initial_rel_bp,
+        target_mature_rel_bp,
+        bench_cycles,
+        sea_trial_cycles,
+        combat_cycles,
+        service_part_months,
+    )
 }
 
 fn default_maint_full_bp() -> u32 {
     10_000
 }
 
-/// Base operational criticality weight of each component category for convex deferred-maintenance rationing.
-/// Least-impact categories are trimmed FIRST when hull SLA funding drops; most-critical categories
-/// (Thermal / Reactor) are protected LAST, while convex cut-depth scaling dynamically shifts cuts
-/// once a low-weight part's marginal performance loss overtakes higher-weight parts.
-pub fn part_maint_criticality_weight(cat: ComponentCategory) -> i64 {
-    match cat {
-        ComponentCategory::Cabin => 60,
-        ComponentCategory::HullShell => 85,
-        ComponentCategory::Weapon => 105,
-        ComponentCategory::Control => 120,
-        ComponentCategory::Thruster => 135,
-        ComponentCategory::Radiator => 155,
-        ComponentCategory::Reactor => 185,
-    }
+/// Base operational criticality weight of each component category read from Layer-1 JSON.
+pub fn part_maint_criticality_weight_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    cat: ComponentCategory,
+) -> i64 {
+    data.maintenance_and_reliability
+        .category_criticality_weights
+        .get(component_category_key(cat))
+        .copied()
+        .unwrap_or(100)
 }
 
-/// Pure-integer convex marginal performance impact of trimming one step further at current `funding_bp`
-/// (`0..=10_000`). At `100%` (`d=0`), multiplier is `1.00x`; at `80%` (`d=2000`), multiplier rises to
-/// `1.533x` so a lower-weight part cut to 80% dynamically overtakes a higher-weight part still at 100%!
-pub fn part_maint_dynamic_marginal_weight(cat: ComponentCategory, funding_bp: u32) -> i64 {
-    let base_w = part_maint_criticality_weight(cat);
+pub fn part_maint_criticality_weight(cat: ComponentCategory) -> i64 {
+    part_maint_criticality_weight_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        cat,
+    )
+}
+
+/// Pure-integer convex marginal performance impact read from Layer-1 JSON + Lua-baked `maint_convex_weight_mult_1d`.
+pub fn part_maint_dynamic_marginal_weight_with_bundle(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    cat: ComponentCategory,
+    funding_bp: u32,
+) -> i64 {
+    let base_w = part_maint_criticality_weight_with_data(data, cat);
     let d = 10_000i64.saturating_sub(i64::from(funding_bp.min(10_000)));
-    let convex_mult_bp = 10_000i64.saturating_add((d.saturating_mul(d)) / 750);
+    let convex_mult_bp = luts
+        .eval_1d("maint_convex_weight_mult_1d", d)
+        .unwrap_or_else(|| {
+            let div = data
+                .maintenance_and_reliability
+                .convex_rationing
+                .convex_overtake_divisor
+                .max(1);
+            10_000i64.saturating_add((d.saturating_mul(d)) / div)
+        });
     (base_w.saturating_mul(convex_mult_bp)) / 10_000
 }
 
-/// Pure-integer operational performance multiplier (`4_200..=10_000 bp`) of an installed part at
-/// `funding_bp` (`0..=10_000`). Shallow cuts (`100% -> 80%`) incur mild convex loss (`~94%`);
-/// deep cuts (`50% -> 0%`) cause severe convex degradation down to `42%`.
-pub fn part_maint_perf_from_funding_bp(funding_bp: u32) -> u32 {
+pub fn part_maint_dynamic_marginal_weight(cat: ComponentCategory, funding_bp: u32) -> i64 {
+    let data = sc_v2_data::types::CompiledV2Data::official_base_static();
+    let luts = super::policy_host::official_base_luts();
+    part_maint_dynamic_marginal_weight_with_bundle(data, &luts, cat, funding_bp)
+}
+
+/// Pure-integer operational performance multiplier (`effective_perf_bp`) evaluated strictly from
+/// the Lua-baked `maint_perf_from_funding_1d` LUT!
+pub fn part_maint_perf_from_funding_bp_with_bundle(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    funding_bp: u32,
+) -> u32 {
     let f = i64::from(funding_bp.min(10_000));
-    let d = 10_000 - f;
-    // penalty_bp = 0.22 * d + 0.36 * (d^2 / 10_000) -> at d=0: 0; d=2000 (80%): 584bp (94.2%);
-    // d=5000 (50%): 2000bp (80.0%); d=10000 (0%): 5800bp (42.0%).
-    let linear = (d * 2_200) / 10_000;
-    let quad = (d * d * 3_600) / 100_000_000;
-    (10_000 - linear - quad).clamp(4_200, 10_000) as u32
+    let cfg = &data.maintenance_and_reliability.convex_rationing;
+    luts.eval_1d("maint_perf_from_funding_1d", f)
+        .map(|v| v.clamp(i64::from(cfg.perf_floor_bp), 10_000) as u32)
+        .unwrap_or_else(|| {
+            let d = 10_000 - f;
+            let linear = (d * cfg.perf_linear_bp) / 10_000;
+            let quad = (d * d * cfg.perf_quad_bp) / 100_000_000;
+            (10_000 - linear - quad).clamp(i64::from(cfg.perf_floor_bp), 10_000) as u32
+        })
+}
+
+pub fn part_maint_perf_from_funding_bp(funding_bp: u32) -> u32 {
+    let data = sc_v2_data::types::CompiledV2Data::official_base_static();
+    let luts = super::policy_host::official_base_luts();
+    part_maint_perf_from_funding_bp_with_bundle(data, &luts, funding_bp)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5769,6 +5923,15 @@ impl WorldV2 {
         self.runtime_data
             .as_deref()
             .expect("WorldV2.runtime_data is unbound — construct via new_world_v2 or into_bound_world!")
+    }
+
+    /// Cheap `Arc` clone of compiled Layer-1 data bundle (for bundle-hash-keyed Lua policy evaluation).
+    #[inline]
+    pub fn data_arc(&self) -> std::sync::Arc<sc_v2_data::types::CompiledV2Data> {
+        self.runtime_data
+            .as_ref()
+            .expect("WorldV2.runtime_data is unbound — construct via new_world_v2 or into_bound_world!")
+            .clone()
     }
 
     /// Fail-Closed accessor for batch-baked daily LUTs (panics if never bound!).

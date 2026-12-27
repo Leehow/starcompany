@@ -1,0 +1,69 @@
+{
+  "category_criticality_weights": {
+    "cabin": 60,
+    "hull_shell": 85,
+    "weapon": 105,
+    "control": 120,
+    "thruster": 135,
+    "radiator": 155,
+    "reactor": 185
+  },
+  "convex_rationing": {
+    "step_bp": 500,
+    "convex_overtake_divisor": 750,
+    "perf_linear_bp": 2200,
+    "perf_quad_bp": 3600,
+    "perf_floor_bp": 4200,
+    "corp_part_budget_share_of_sla_bp": 7600
+  },
+  "duane_reliability": {
+    "min_init_bp": 5000,
+    "min_target_bp": 5500,
+    "max_rel_bp": 9920,
+    "bench_cycle_weight": 18,
+    "sea_trial_cycle_weight": 28,
+    "combat_cycle_weight": 10,
+    "service_part_month_weight": 1,
+    "max_service_part_months": 500000,
+    "maturity_isqrt_scale": 560,
+    "maturity_isqrt_div": 10
+  },
+  "reliability_upkeep": {
+    "eff_rel_min_bp": 5000,
+    "eff_rel_max_bp": 9950,
+    "wear_penalty_div": 2,
+    "base_mult_bp": 7400,
+    "linear_num": 32,
+    "linear_den": 10,
+    "quad_div": 1600,
+    "min_mult_bp": 7500,
+    "max_mult_bp": 28000
+  },
+  "condition_upkeep_mult_bp": {
+    "active": 10000,
+    "malfunctioning": 13500,
+    "damaged": 14500,
+    "destroyed": 0,
+    "scrapped": 0
+  },
+  "base_hull_monthly_sla_milli": {
+    "titan": 95000,
+    "battleship": 38000,
+    "cruiser": 18000,
+    "destroyer": 10000,
+    "corvette": 6000,
+    "colony": 7000,
+    "freighter": 4000,
+    "mining": 4000,
+    "survey": 4000
+  },
+  "base_part_unit_monthly_upkeep_milli": {
+    "thruster": 750,
+    "reactor": 750,
+    "weapon": 750,
+    "hull_shell": 450,
+    "control": 450,
+    "radiator": 450,
+    "cabin": 450
+  }
+}

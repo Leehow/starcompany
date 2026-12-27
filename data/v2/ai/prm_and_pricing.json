@@ -1,0 +1,103 @@
+{
+  "prm_payoff_matrix": {
+    "spinal_kinetic_kiter": {
+      "heavy_armor_pd": 3600,
+      "hollow_megabay_capital": 1400,
+      "thermal_sweeper": -1600,
+      "missile_wolfpack": -2800,
+      "boarding_assault": -2400,
+      "bio_swarm": -2200,
+      "peacetime_logistics": -600,
+      "spinal_kinetic": 0
+    },
+    "honeycomb_pd_wall": {
+      "boarding_assault": 4200,
+      "missile_wolfpack": 3800,
+      "thermal_sweeper": 2400,
+      "heavy_armor_pd": 400,
+      "hollow_megabay_capital": 400,
+      "spinal_kinetic": -2600,
+      "bio_swarm": -1000,
+      "peacetime_logistics": -400
+    },
+    "boarding_assault_carrier": {
+      "hollow_megabay_capital": 4600,
+      "spinal_kinetic": 2800,
+      "thermal_sweeper": 900,
+      "heavy_armor_pd": -3400,
+      "boarding_assault": -200,
+      "missile_wolfpack": -1200,
+      "bio_swarm": -4800,
+      "peacetime_logistics": -700
+    },
+    "anti_swarm_thermal_sweeper": {
+      "bio_swarm": 5800,
+      "missile_wolfpack": 2400,
+      "spinal_kinetic": 2100,
+      "boarding_assault": 1300,
+      "heavy_armor_pd": -2400,
+      "hollow_megabay_capital": -400,
+      "peacetime_logistics": -500,
+      "thermal_sweeper": 0
+    },
+    "armed_logistics_ark": {
+      "peacetime_logistics": 4200,
+      "hollow_megabay_capital": -300,
+      "boarding_assault": -4200,
+      "missile_wolfpack": -2400,
+      "spinal_kinetic": -2100,
+      "heavy_armor_pd": -1000,
+      "bio_swarm": -4800,
+      "thermal_sweeper": 0
+    }
+  },
+  "default_base_prices_milli": {
+    "minerals": 2000,
+    "energy": 1800,
+    "food": 1500,
+    "rare_gas": 4200,
+    "alloys": 5500,
+    "consumer_goods": 3800,
+    "luxury_goods": 6800,
+    "composites": 6000,
+    "superconductors": 9500,
+    "armor_plate": 7500,
+    "fallback": 2500
+  },
+  "firm_base_prices_milli": {
+    "minerals": 2000,
+    "energy": 1800,
+    "food": 1600,
+    "rare_gas": 4500,
+    "alloys": 5500,
+    "consumer_goods": 4200,
+    "luxury_goods": 9000,
+    "composites": 6500,
+    "superconductors": 9500,
+    "armor_plate": 7000,
+    "fallback": 3000
+  },
+  "market_vwap_damping": {
+    "old_price_weight": 3,
+    "vwap_weight": 1,
+    "pressure_divisor": 10,
+    "min_volume_floor_milli": 1000,
+    "step_lo_bp": 9000,
+    "step_hi_bp": 11000,
+    "abs_lo_bp": 3500,
+    "abs_hi_bp": 35000
+  },
+  "corp_safety_floor": {
+    "fixed_cost_months": 6,
+    "min_rd_reserve_milli": 680000,
+    "min_keel_material_buffer_milli": 450000
+  },
+  "rfq_pricing": {
+    "base_margin_bp": 1800,
+    "monopoly_bonus_bp": 1200,
+    "wartime_bonus_bp": 900,
+    "low_cash_discount_bp": -600,
+    "min_margin_bp": 800,
+    "max_margin_bp": 4500
+  }
+}

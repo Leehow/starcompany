@@ -5,7 +5,7 @@
 //! Engineering invariants:
 //! - Pure integer fixed-point arithmetic (`Milli(i64)` / `i64` / `i128` / `bp`), zero `f64` in ledger/economy math.
 //! - Deterministic `BTreeMap` / `BTreeSet` iteration only (zero `HashMap`).
-//! - Zero `Uuid::new_v4()`, zero Lua calls.
+//! - Zero `Uuid::new_v4()`, zero daily Lua calls (monthly capital siege policy evaluates `combat/combat_rules.lua`).
 //! - Every single monetary transfer goes through `world.ledger.transfer` / `commit_batch` enforcing SFC I1–I4.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,13 +94,25 @@ pub fn mul_milli(a: Milli, b: Milli) -> Milli {
     Milli(rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
-pub fn default_base_price(res: &str) -> Milli {
-    for &(k, p) in CORE_RESOURCES {
-        if k == res {
-            return Milli(p);
-        }
+pub fn default_base_price_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    res: &str,
+) -> Milli {
+    let prices = &data.prm_and_pricing.default_base_prices_milli;
+    if let Some(&p) = prices.get(res) {
+        return Milli(p);
+    }
+    if let Some(&fallback) = prices.get("fallback") {
+        return Milli(fallback);
     }
     Milli(3_000)
+}
+
+pub fn default_base_price(res: &str) -> Milli {
+    default_base_price_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        res,
+    )
 }
 
 pub fn is_known_resource(res: &str) -> bool {
@@ -240,7 +252,7 @@ pub fn domestic_price(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
         .get(polity_id)
         .and_then(|b| b.prices.get(res).copied())
         .or_else(|| world.markets.international.prices.get(res).copied())
-        .unwrap_or_else(|| default_base_price(res))
+        .unwrap_or_else(|| default_base_price_with_data(world.data(), res))
 }
 
 pub fn international_price(world: &WorldV2, res: &str) -> Milli {
@@ -250,7 +262,7 @@ pub fn international_price(world: &WorldV2, res: &str) -> Milli {
         .prices
         .get(res)
         .copied()
-        .unwrap_or_else(|| default_base_price(res))
+        .unwrap_or_else(|| default_base_price_with_data(world.data(), res))
 }
 
 /// Bilateral landed unit import price from a specific open-market partner civilization.
@@ -2018,6 +2030,7 @@ fn clear_market_book(
     ceil_bp: u32,
     interventions: &mut u32,
     market_target_lut: &sc_v2_data::ops::lut::BakedLut1D,
+    data: &sc_v2_data::types::CompiledV2Data,
 ) {
     let keys: Vec<String> = book.base_prices.keys().cloned().collect();
     let depth = Milli::from_int(40).raw() as i128;
@@ -2027,7 +2040,7 @@ fn clear_market_book(
             .base_prices
             .get(&res)
             .copied()
-            .unwrap_or_else(|| default_base_price(&res));
+            .unwrap_or_else(|| default_base_price_with_data(data, &res));
         if base.raw() <= 0 {
             continue;
         }
@@ -2081,6 +2094,108 @@ fn clear_market_book(
         }
         book.monthly_supply.insert(res.clone(), Milli::ZERO);
         book.monthly_demand.insert(res, Milli::ZERO);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapitalSiegeDecision {
+    next_capital_occupied_months: u32,
+    fall_threshold_months: u32,
+    capital_falls_now: bool,
+    allow_unmanned_swarm_relocation: bool,
+    relocation_stability_penalty_bp: i32,
+    relocation_stability_floor_bp: i32,
+}
+
+fn evaluate_capital_siege_policy(
+    world: &WorldV2,
+    cap_swarm_occ: bool,
+    swarm_present: bool,
+    cap_devoured: bool,
+    cap_occupied_any: bool,
+    cur_months: u32,
+) -> CapitalSiegeDecision {
+    let cfg = &world.data().combat_formulas.starbase_and_siege;
+    let ctx = serde_json::json!({
+        "cap_swarm_occ": cap_swarm_occ,
+        "swarm_present": swarm_present,
+        "cap_devoured": cap_devoured,
+        "cap_occupied_any": cap_occupied_any,
+        "capital_occupied_months": cur_months,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "evaluate_starbase_and_siege_policy",
+        &ctx,
+    ) {
+        let fallback_fall = if cap_swarm_occ {
+            cfg.swarm_capital_fall_months
+        } else {
+            cfg.human_capital_fall_months
+        };
+        let next_months = val
+            .get("next_capital_occupied_months")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let fall_months = val
+            .get("fall_threshold_months")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(fallback_fall)
+            .max(1);
+        let falls_now = val
+            .get("capital_falls_now")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(next_months >= fall_months);
+        let allow_unmanned = val
+            .get("allow_unmanned_swarm_relocation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(cap_swarm_occ);
+        let stab_pen = val
+            .get("relocation_stability_penalty_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(cfg.relocation_stability_penalty_bp as i64)
+            .clamp(0, 10_000) as i32;
+        let stab_floor = val
+            .get("relocation_stability_floor_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(cfg.relocation_stability_floor_bp as i64)
+            .clamp(0, 10_000) as i32;
+        return CapitalSiegeDecision {
+            next_capital_occupied_months: next_months,
+            fall_threshold_months: fall_months,
+            capital_falls_now: falls_now,
+            allow_unmanned_swarm_relocation: allow_unmanned,
+            relocation_stability_penalty_bp: stab_pen,
+            relocation_stability_floor_bp: stab_floor,
+        };
+    }
+    let active_siege = if cap_swarm_occ {
+        swarm_present || cap_devoured
+    } else {
+        cap_occupied_any
+    };
+    let next_months = if active_siege {
+        cur_months.saturating_add(1)
+    } else if cap_swarm_occ {
+        cur_months.saturating_sub(cfg.swarm_unmanned_occ_decay_months)
+    } else {
+        0
+    };
+    let fall_months = if cap_swarm_occ {
+        cfg.swarm_capital_fall_months
+    } else {
+        cfg.human_capital_fall_months
+    }
+    .max(1);
+    CapitalSiegeDecision {
+        next_capital_occupied_months: next_months,
+        fall_threshold_months: fall_months,
+        capital_falls_now: next_months >= fall_months,
+        allow_unmanned_swarm_relocation: cap_swarm_occ,
+        relocation_stability_penalty_bp: cfg.relocation_stability_penalty_bp.min(10_000) as i32,
+        relocation_stability_floor_bp: cfg.relocation_stability_floor_bp.min(10_000) as i32,
     }
 }
 
@@ -2283,6 +2398,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .or_insert(Milli::ZERO) += Milli::from_int(80);
     }
 
+    let data_arc = world.data_arc();
     let market_luts = world.luts().market_price_target_1d.clone();
     clear_market_book(
         &mut world.markets.international,
@@ -2290,11 +2406,19 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         ceil_bp,
         &mut interventions,
         &market_luts,
+        &data_arc,
     );
     let dom_keys: Vec<String> = world.markets.domestic.keys().cloned().collect();
     for pid in dom_keys {
         if let Some(book) = world.markets.domestic.get_mut(&pid) {
-            clear_market_book(book, floor_bp, ceil_bp, &mut interventions, &market_luts);
+            clear_market_book(
+                book,
+                floor_bp,
+                ceil_bp,
+                &mut interventions,
+                &market_luts,
+                &data_arc,
+            );
         }
     }
     world.markets.trade_gate_interventions = interventions;
@@ -2589,10 +2713,13 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .map(|bp| bp.specs.estimated_cost)
             .min()
             .unwrap_or(Milli::ZERO);
+        let safety_cfg = &world.data().prm_and_pricing.corp_safety_floor;
+        let fixed_cost_months = safety_cfg.fixed_cost_months.max(0);
+        let min_rd_reserve = Milli(safety_cfg.min_rd_reserve_milli.max(0));
         let rd_reserve = (Milli(sci_budget.raw().saturating_mul(4))
             + Milli(frontier_rd_monthly.raw().saturating_mul(4)))
-        .max(Milli::from_int(680));
-        let c_safe = Milli(active_fixed.raw().saturating_mul(6))
+        .max(min_rd_reserve);
+        let c_safe = Milli(active_fixed.raw().saturating_mul(fixed_cost_months))
             + rd_reserve
             + min_keel_bom
             + queued_prepaid_bom;
@@ -2702,6 +2829,11 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
         }
     }
+    let siege_cfg = world.data().combat_formulas.starbase_and_siege.clone();
+    let peacetime_repair_pct = siege_cfg.peacetime_starbase_monthly_repair_pct.clamp(0, 100);
+    let peacetime_min_repair_hp = siege_cfg.peacetime_starbase_min_repair_hp.max(0);
+    let purge_restore_pct = siege_cfg.swarm_purge_starbase_restore_pct.clamp(0, 100);
+    let purge_restore_min_hp = siege_cfg.swarm_purge_starbase_min_hp.max(0);
     for sys in world.galaxy.systems.values_mut() {
         let owned_by_civ = sys
             .owner_polity
@@ -2715,7 +2847,11 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             && !active_battle_sys.contains(&sys.id)
             && !non_civ_present_sys.contains(&sys.id)
         {
-            let repair = (sys.starbase_max_hp / 10).max(25_000);
+            let repair = (sys
+                .starbase_max_hp
+                .saturating_mul(peacetime_repair_pct)
+                / 100)
+                .max(peacetime_min_repair_hp);
             sys.starbase_hp = sys.starbase_hp.saturating_add(repair).min(sys.starbase_max_hp);
         }
     }
@@ -2725,15 +2861,14 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
-        let Some((already_defeated, cap_sys_id, cap_pl_id, bonds_before)) = world
-            .polities
-            .get(pid)
-            .map(|p| {
+        let Some((already_defeated, cap_sys_id, cap_pl_id, bonds_before, cur_cap_occ_months)) =
+            world.polities.get(pid).map(|p| {
                 (
                     p.defeated,
                     p.capital_system_id.clone(),
                     p.capital_planet_id.clone(),
                     p.war_bonds_issued,
+                    p.capital_occupied_months,
                 )
             })
         else {
@@ -2758,14 +2893,31 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             .planets
             .get(&cap_pl_id)
             .is_some_and(|pl| pl.population <= 0);
-        let cap_active_swarm_siege =
-            cap_swarm_occ && (swarm_present_sys.contains(&cap_sys_id) || cap_planet_devoured);
-        let cap_occupied = if cap_swarm_occ {
-            cap_active_swarm_siege
+        let swarm_present = swarm_present_sys.contains(&cap_sys_id);
+        let cap_occupied_any = cap_occ_by.is_some();
+        let siege_decision = if cap_occupied_any || cur_cap_occ_months > 0 {
+            evaluate_capital_siege_policy(
+                world,
+                cap_swarm_occ,
+                swarm_present,
+                cap_planet_devoured,
+                cap_occupied_any,
+                cur_cap_occ_months,
+            )
         } else {
-            cap_occ_by.is_some()
+            CapitalSiegeDecision {
+                next_capital_occupied_months: 0,
+                fall_threshold_months: siege_cfg.human_capital_fall_months.max(1),
+                capital_falls_now: false,
+                allow_unmanned_swarm_relocation: false,
+                relocation_stability_penalty_bp: siege_cfg
+                    .relocation_stability_penalty_bp
+                    .min(10_000) as i32,
+                relocation_stability_floor_bp: siege_cfg.relocation_stability_floor_bp.min(10_000)
+                    as i32,
+            }
         };
-        let occ_fall_months: u32 = if cap_swarm_occ { 18 } else { 6 };
+        let occ_fall_months = siege_decision.fall_threshold_months;
         let treas_after = world.ledger.balance(&pol_acc);
 
         let mut defeat_msg: Option<String> = None;
@@ -2775,15 +2927,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             if p.defeated {
                 continue;
             }
-            if cap_occupied {
-                p.capital_occupied_months += 1;
-            } else if cap_swarm_occ {
-                // Unmanned pass-through swarm tag with living capital world & zero swarm ships in orbit
-                // decays siege pressure instead of executing a living empire!
-                p.capital_occupied_months = p.capital_occupied_months.saturating_sub(1);
-            } else {
-                p.capital_occupied_months = 0;
-            }
+            p.capital_occupied_months = siege_decision.next_capital_occupied_months;
 
             let at_bond_cap = p.war_bonds_issued.raw() >= p.war_bond_cap.raw();
             let orderly_amortizing = !unpaid_interest
@@ -2799,7 +2943,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 p.insolvent_months = 0;
             }
 
-            if p.capital_occupied_months >= occ_fall_months {
+            if siege_decision.capital_falls_now {
                 // Emergency wartime capital relocation: a multi-system empire with surviving unoccupied
                 // operational worlds relocates its court instead of instantaneously vanishing!
                 let fallback_planet = world
@@ -2812,7 +2956,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                             && pl.population > 0
                             && pl.system_id != cap_sys_id
                             && world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
-                                if cap_swarm_occ {
+                                if siege_decision.allow_unmanned_swarm_relocation {
                                     (s.occupied_by.is_none()
                                         || s.occupied_by.as_deref()
                                             == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID))
@@ -2887,13 +3031,19 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     {
                         s.occupied_by = None;
                         s.orbital_control_by = None;
-                        s.starbase_hp = s.starbase_hp.max((s.starbase_max_hp / 5).max(50_000));
+                        s.starbase_hp = s.starbase_hp.max(
+                            (s.starbase_max_hp.saturating_mul(purge_restore_pct) / 100)
+                                .max(purge_restore_min_hp),
+                        );
                     }
                 }
                 world.governance.void_swarm.hive_system_ids.remove(&new_sys);
             }
             if let Some(pl) = world.galaxy.planets.get_mut(&new_pl) {
-                pl.stability_bp = pl.stability_bp.saturating_sub(1_500).max(2_500);
+                pl.stability_bp = pl
+                    .stability_bp
+                    .saturating_sub(siege_decision.relocation_stability_penalty_bp)
+                    .max(siege_decision.relocation_stability_floor_bp);
             }
             logs.push(format!(
                 "【战时紧急迁都】政权 {pname} 原首都星系沦陷满 {occ_fall_months} 个月，残余星庭迁都至 {new_pl_name}({new_sys}) 继续抵抗！"
@@ -3622,6 +3772,93 @@ mod tests {
         }
         assert!(w.corps["corp_0"].receivership_active);
         assert!(w.corps["corp_0"].wages_payable.raw() > 0);
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn siege_policy_lua_and_json_override_changes_capital_fall_threshold() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use std::sync::Arc;
+
+        let mut w = make_test_world();
+        let cap_sys = w.polities["empire_0"].capital_system_id.clone();
+        let cap_pl = w.polities["empire_0"].capital_planet_id.clone();
+
+        // Mark capital occupied by Void Swarm with devoured capital planet (active siege) at 3 months.
+        if let Some(s) = w.galaxy.systems.get_mut(&cap_sys) {
+            s.occupied_by = Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID.to_string());
+        }
+        if let Some(pl) = w.galaxy.planets.get_mut(&cap_pl) {
+            pl.population = 0;
+        }
+        w.polities.get_mut("empire_0").unwrap().capital_occupied_months = 3;
+
+        // 1. Official base (`swarm_capital_fall_months = 18`): Lua reports threshold 18 and does NOT fall at month 4.
+        let ctx_before = serde_json::json!({
+            "cap_swarm_occ": true,
+            "swarm_present": false,
+            "cap_devoured": true,
+            "cap_occupied_any": true,
+            "capital_occupied_months": 3,
+        });
+        let base_val = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            "combat/combat_rules.lua",
+            "evaluate_starbase_and_siege_policy",
+            &ctx_before,
+        )
+        .unwrap();
+        assert_eq!(base_val["next_capital_occupied_months"].as_u64(), Some(4));
+        assert_eq!(base_val["fall_threshold_months"].as_u64(), Some(18));
+        assert_eq!(base_val["capital_falls_now"].as_bool(), Some(false));
+
+        settle_monthly_markets_and_charter(&mut w).unwrap();
+        assert_eq!(w.polities["empire_0"].capital_occupied_months, 4);
+        assert!(!w.polities["empire_0"].defeated);
+
+        // 2. Override `swarm_capital_fall_months` from 18 -> 5 in custom `CompiledV2Data`, bind to WorldV2,
+        //    and confirm Lua `evaluate_starbase_and_siege_policy` + monthly Section 6 trigger fall at month 5!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-siege-override", custom.bundle_hash);
+        custom.combat_formulas.starbase_and_siege.swarm_capital_fall_months = 5;
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/combat_formulas/starbase_and_siege/swarm_capital_fall_months")
+            .expect("swarm_capital_fall_months pointer must exist") = serde_json::json!(5);
+
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc, host.luts());
+
+        let ctx_after = serde_json::json!({
+            "cap_swarm_occ": true,
+            "swarm_present": false,
+            "cap_devoured": true,
+            "cap_occupied_any": true,
+            "capital_occupied_months": 4,
+        });
+        let mod_val = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            "combat/combat_rules.lua",
+            "evaluate_starbase_and_siege_policy",
+            &ctx_after,
+        )
+        .unwrap();
+        assert_eq!(mod_val["next_capital_occupied_months"].as_u64(), Some(5));
+        assert_eq!(mod_val["fall_threshold_months"].as_u64(), Some(5));
+        assert_eq!(mod_val["capital_falls_now"].as_bool(), Some(true));
+
+        let logs = settle_monthly_markets_and_charter(&mut w).unwrap();
+        assert!(
+            w.polities["empire_0"].defeated,
+            "Overridden swarm_capital_fall_months=5 via Lua must trigger capital fall on month 5"
+        );
+        assert!(
+            logs.iter().any(|m| m.contains("首都沦陷满 5 个月")),
+            "Expected fall log referencing overridden 5-month threshold, got: {logs:?}"
+        );
         w.ledger.verify_invariants().unwrap();
     }
 }

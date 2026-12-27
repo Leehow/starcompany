@@ -24,6 +24,105 @@
         "floor_bp": 5000,
         "ceil_bp": 20000
       }
+    },
+    "swarm_kinetic_autopsy_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 4500,
+      "y_max": 12500,
+      "max_residual_bp": 15,
+      "max_breakpoints": 1,
+      "params": {}
+    },
+    "swarm_thermal_autopsy_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 5500,
+      "y_max": 20000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 2,
+      "params": {}
+    },
+    "swarm_missile_autopsy_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 5200,
+      "y_max": 13500,
+      "max_residual_bp": 15,
+      "max_breakpoints": 1,
+      "params": {}
+    },
+    "swarm_incoming_mitigation_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 7000,
+      "y_max": 10000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 1,
+      "params": {}
+    },
+    "maint_convex_weight_mult_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 10000,
+      "y_max": 150000,
+      "max_residual_bp": 50,
+      "max_breakpoints": 1,
+      "params": {}
+    },
+    "maint_perf_from_funding_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 4200,
+      "y_max": 10000,
+      "max_residual_bp": 25,
+      "max_breakpoints": 1,
+      "params": {}
+    },
+    "reliability_upkeep_mult_1d": {
+      "x_min": 5000,
+      "x_max": 9950,
+      "y_min": 7500,
+      "y_max": 28000,
+      "max_residual_bp": 40,
+      "max_breakpoints": 2,
+      "params": {}
+    },
+    "duane_maturity_progress_1d": {
+      "x_min": 0,
+      "x_max": 360,
+      "y_min": 0,
+      "y_max": 10000,
+      "max_residual_bp": 25,
+      "max_breakpoints": 2,
+      "params": {}
+    },
+    "combat_evasion_hit_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 1500,
+      "y_max": 10000,
+      "max_residual_bp": 15,
+      "max_breakpoints": 2,
+      "params": {}
+    },
+    "combat_malfunction_prob_1d": {
+      "x_min": 5000,
+      "x_max": 10000,
+      "y_min": 0,
+      "y_max": 2500,
+      "max_residual_bp": 15,
+      "max_breakpoints": 2,
+      "params": {}
+    },
+    "rd_focus_ceiling_bonus_1d": {
+      "x_min": 0,
+      "x_max": 10000,
+      "y_min": 0,
+      "y_max": 4000,
+      "max_residual_bp": 20,
+      "max_breakpoints": 1,
+      "params": {}
     }
   }
 }

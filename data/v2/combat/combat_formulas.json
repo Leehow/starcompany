@@ -1,0 +1,92 @@
+{
+  "heavy_armor_deflect": {
+    "threshold_ratio_bp": 30000,
+    "floor_bp": 1500,
+    "full_bp": 10000
+  },
+  "swarm_autopsy_curve": {
+    "kinetic_base_bp": 4500,
+    "kinetic_span_bp": 8000,
+    "kinetic_min_bp": 4500,
+    "kinetic_max_bp": 12500,
+    "missile_base_bp": 5200,
+    "missile_span_bp": 8300,
+    "missile_min_bp": 5200,
+    "missile_max_bp": 13500,
+    "thermal_knee_intel_bp": 3500,
+    "thermal_low_base_bp": 5500,
+    "thermal_low_span_bp": 3500,
+    "thermal_high_base_bp": 9000,
+    "thermal_high_span_bp": 11000,
+    "thermal_min_bp": 5500,
+    "thermal_max_bp": 20000,
+    "incoming_mitigation_span_bp": 3000,
+    "incoming_mitigation_min_bp": 7000
+  },
+  "human_wreckage_intel": {
+    "min_active_depth_bp": 500,
+    "classify_min_depth_bp": 1200,
+    "smooth_old_weight_pct": 65,
+    "smooth_new_weight_pct": 35,
+    "resist_asymmetry_threshold_bp": 600,
+    "asymmetry_primary_bonus_bp": 2200,
+    "asymmetry_missile_bonus_bp": 1600,
+    "balanced_calibration_bonus_bp": 1000,
+    "thin_pd_threshold_bp": 1500,
+    "thin_pd_missile_bonus_bp": 2000,
+    "incoming_mitigation_span_bp": 1400,
+    "incoming_mitigation_min_bp": 8600,
+    "max_volley_mult_bp": 12800,
+    "swarm_round_base_depth_gain": 45,
+    "swarm_round_kill_depth_gain": 55,
+    "swarm_round_loss_depth_gain": 45,
+    "swarm_round_depth_cap": 360,
+    "swarm_global_share_pct": 75,
+    "swarm_global_min_gain": 25,
+    "human_round_base_depth_gain": 160,
+    "human_round_kill_depth_gain": 240,
+    "human_round_loss_depth_gain": 90,
+    "human_round_depth_cap": 1200
+  },
+  "bio_excision": {
+    "battleship_raw_bp": 1050,
+    "other_hull_raw_bp": 550,
+    "polity_crisis_cap_bp": 2400,
+    "galaxy_crisis_cap_bp": 3600,
+    "act1_threshold_bp": 4000,
+    "act1_ceiling_bp": 4500,
+    "act2_threshold_bp": 8000,
+    "act2_ceiling_bp": 8200,
+    "global_propagation_pct": 70
+  },
+  "starbase_and_siege": {
+    "peacetime_starbase_monthly_repair_pct": 10,
+    "peacetime_starbase_min_repair_hp": 25000,
+    "swarm_purge_starbase_restore_pct": 20,
+    "swarm_purge_starbase_min_hp": 50000,
+    "human_capital_fall_months": 6,
+    "swarm_capital_fall_months": 18,
+    "swarm_unmanned_occ_decay_months": 1,
+    "relocation_stability_penalty_bp": 1500,
+    "relocation_stability_floor_bp": 2500
+  },
+  "regional_damage_and_malfunction": {
+    "evasion_min_hit_bp": 1500,
+    "malfunction_rel_threshold_bp": 9650,
+    "malfunction_slope_num": 38,
+    "malfunction_slope_den": 100,
+    "malfunction_max_prob_bp": 1650,
+    "destroyed_weapon_firepower_cap_bp": 1200,
+    "destroyed_pd_cap_bp": 800,
+    "destroyed_thruster_accel_cap_bp": 1200,
+    "destroyed_thermal_duty_floor_bp": 4200,
+    "non_civ_min_firepower_scale_bp": 4500,
+    "non_civ_min_accel_scale_bp": 5000
+  },
+  "boarding_tactics": {
+    "magazine_detonation_max_hp_loss_bp": 3500,
+    "capture_min_cmd_size": 4,
+    "sabotage_accel_threshold_milli": 2800,
+    "destroy_magazine_fp_ratio_bp": 13500
+  }
+}

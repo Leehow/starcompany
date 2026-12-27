@@ -1440,6 +1440,10 @@ fn check_and_transition_swarm_purged(world: &mut WorldV2) -> Vec<String> {
     world.governance.void_swarm.hive_system_ids.clear();
     world.governance.void_swarm.hive_biomass_units = 0;
 
+    let siege_cfg = world.data().combat_formulas.starbase_and_siege.clone();
+    let restore_pct = siege_cfg.swarm_purge_starbase_restore_pct.clamp(0, 100);
+    let restore_min_hp = siege_cfg.swarm_purge_starbase_min_hp.max(0);
+
     for sys in world.galaxy.systems.values_mut() {
         if sys.owner_polity.as_deref() == Some(VOID_SWARM_POLITY_ID) {
             sys.owner_polity = None;
@@ -1448,7 +1452,9 @@ fn check_and_transition_swarm_purged(world: &mut WorldV2) -> Vec<String> {
         if sys.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
             sys.occupied_by = None;
             if sys.owner_polity.is_some() {
-                sys.starbase_hp = sys.starbase_hp.max((sys.starbase_max_hp / 5).max(50_000));
+                sys.starbase_hp = sys
+                    .starbase_hp
+                    .max((sys.starbase_max_hp.saturating_mul(restore_pct) / 100).max(restore_min_hp));
             }
         }
         if sys.orbital_control_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
