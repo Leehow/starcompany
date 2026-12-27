@@ -8,7 +8,7 @@
 //! - Zero `Uuid::new_v4()`, zero Lua calls.
 //! - Every single monetary transfer goes through `world.ledger.transfer` / `commit_batch` enforcing SFC I1–I4.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 
@@ -2678,15 +2678,64 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         }
     }
 
+    // 5b. Monthly peacetime starbase reconstruction on uncontested, unblockaded, unoccupied civilized systems
+    // (10% max HP/month so orbital defenses destroyed in earlier wars/crises actually rebuild during peace!).
+    let active_battle_sys: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let mut swarm_present_sys: BTreeSet<String> = BTreeSet::new();
+    let mut non_civ_present_sys: BTreeSet<String> = BTreeSet::new();
+    for (opid, pol) in &world.polities {
+        if !crate::v2::wild_factions::is_non_civilized_polity(opid) {
+            continue;
+        }
+        let is_swarm = opid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
+        for f in pol.fleets.values() {
+            if f.travel_days_left == 0
+                && f.ship_ids
+                    .iter()
+                    .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
+            {
+                non_civ_present_sys.insert(f.system_id.clone());
+                if is_swarm {
+                    swarm_present_sys.insert(f.system_id.clone());
+                }
+            }
+        }
+    }
+    for sys in world.galaxy.systems.values_mut() {
+        let owned_by_civ = sys
+            .owner_polity
+            .as_deref()
+            .is_some_and(|o| !crate::v2::wild_factions::is_non_civilized_polity(o));
+        if owned_by_civ
+            && sys.occupied_by.is_none()
+            && sys.orbital_control_by.is_none()
+            && sys.blockaded_days == 0
+            && sys.starbase_hp < sys.starbase_max_hp
+            && !active_battle_sys.contains(&sys.id)
+            && !non_civ_present_sys.contains(&sys.id)
+        {
+            let repair = (sys.starbase_max_hp / 10).max(25_000);
+            sys.starbase_hp = sys.starbase_hp.saturating_add(repair).min(sys.starbase_max_hp);
+        }
+    }
+
     // 6. Service household-held debt before new subscriptions.
     for pid in &polity_ids {
         if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
-        let Some((already_defeated, cap_sys_id, bonds_before)) = world
+        let Some((already_defeated, cap_sys_id, cap_pl_id, bonds_before)) = world
             .polities
             .get(pid)
-            .map(|p| (p.defeated, p.capital_system_id.clone(), p.war_bonds_issued))
+            .map(|p| {
+                (
+                    p.defeated,
+                    p.capital_system_id.clone(),
+                    p.capital_planet_id.clone(),
+                    p.war_bonds_issued,
+                )
+            })
         else {
             continue;
         };
@@ -2697,12 +2746,26 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let bond_default = super::mobilization::close_month(world, pid)?;
         let unpaid_interest = super::mobilization::has_unpaid_interest(world, pid);
 
-        let cap_occupied = world
+        let cap_occ_by = world
             .galaxy
             .systems
             .get(&cap_sys_id)
-            .and_then(|s| s.occupied_by.as_ref())
-            .is_some();
+            .and_then(|s| s.occupied_by.clone());
+        let cap_swarm_occ =
+            cap_occ_by.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+        let cap_planet_devoured = world
+            .galaxy
+            .planets
+            .get(&cap_pl_id)
+            .is_some_and(|pl| pl.population <= 0);
+        let cap_active_swarm_siege =
+            cap_swarm_occ && (swarm_present_sys.contains(&cap_sys_id) || cap_planet_devoured);
+        let cap_occupied = if cap_swarm_occ {
+            cap_active_swarm_siege
+        } else {
+            cap_occ_by.is_some()
+        };
+        let occ_fall_months: u32 = if cap_swarm_occ { 18 } else { 6 };
         let treas_after = world.ledger.balance(&pol_acc);
 
         let mut defeat_msg: Option<String> = None;
@@ -2714,6 +2777,10 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
             if cap_occupied {
                 p.capital_occupied_months += 1;
+            } else if cap_swarm_occ {
+                // Unmanned pass-through swarm tag with living capital world & zero swarm ships in orbit
+                // decays siege pressure instead of executing a living empire!
+                p.capital_occupied_months = p.capital_occupied_months.saturating_sub(1);
             } else {
                 p.capital_occupied_months = 0;
             }
@@ -2732,7 +2799,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                 p.insolvent_months = 0;
             }
 
-            if p.capital_occupied_months >= 6 {
+            if p.capital_occupied_months >= occ_fall_months {
                 // Emergency wartime capital relocation: a multi-system empire with surviving unoccupied
                 // operational worlds relocates its court instead of instantaneously vanishing!
                 let fallback_planet = world
@@ -2742,12 +2809,19 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     .filter(|pl| {
                         pl.owner_polity.as_deref() == Some(pid.as_str())
                             && pl.stage == ColonizationStage::Operational
+                            && pl.population > 0
                             && pl.system_id != cap_sys_id
-                            && world
-                                .galaxy
-                                .systems
-                                .get(&pl.system_id)
-                                .is_some_and(|s| s.occupied_by.is_none())
+                            && world.galaxy.systems.get(&pl.system_id).is_some_and(|s| {
+                                if cap_swarm_occ {
+                                    (s.occupied_by.is_none()
+                                        || s.occupied_by.as_deref()
+                                            == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID))
+                                        && !swarm_present_sys.contains(&s.id)
+                                        && !active_battle_sys.contains(&s.id)
+                                } else {
+                                    s.occupied_by.is_none()
+                                }
+                            })
                             && world
                                 .governance
                                 .ground_warfare
@@ -2766,7 +2840,10 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     relocated_cap = Some((pname, new_sys, new_pl, new_pl_name));
                 } else {
                     p.defeated = true;
-                    defeat_msg = Some(format!("政权 {} 首都沦陷满 6 个月，国家覆灭", p.name));
+                    defeat_msg = Some(format!(
+                        "政权 {} 首都沦陷满 {} 个月，国家覆灭",
+                        p.name, occ_fall_months
+                    ));
                 }
             } else if p.insolvent_months >= 6 {
                 let is_human_player = pid == &world.player_polity_id
@@ -2804,11 +2881,22 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             ));
         }
         if let Some((pname, new_sys, new_pl, new_pl_name)) = relocated_cap {
+            if !swarm_present_sys.contains(&new_sys) {
+                if let Some(s) = world.galaxy.systems.get_mut(&new_sys) {
+                    if s.occupied_by.as_deref() == Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+                    {
+                        s.occupied_by = None;
+                        s.orbital_control_by = None;
+                        s.starbase_hp = s.starbase_hp.max((s.starbase_max_hp / 5).max(50_000));
+                    }
+                }
+                world.governance.void_swarm.hive_system_ids.remove(&new_sys);
+            }
             if let Some(pl) = world.galaxy.planets.get_mut(&new_pl) {
                 pl.stability_bp = pl.stability_bp.saturating_sub(1_500).max(2_500);
             }
             logs.push(format!(
-                "【战时紧急迁都】政权 {pname} 原首都星系沦陷满 6 个月，残余星庭迁都至 {new_pl_name}({new_sys}) 继续抵抗！"
+                "【战时紧急迁都】政权 {pname} 原首都星系沦陷满 {occ_fall_months} 个月，残余星庭迁都至 {new_pl_name}({new_sys}) 继续抵抗！"
             ));
         }
 

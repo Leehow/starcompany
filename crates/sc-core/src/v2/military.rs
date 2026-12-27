@@ -4634,8 +4634,13 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 }
             }
             if !snaps.is_empty() {
-                hostile_attacker = Some((pid.clone(), snaps));
-                break;
+                let is_swarm = pid.as_str() == crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
+                if hostile_attacker.is_none() || is_swarm {
+                    hostile_attacker = Some((pid.clone(), snaps));
+                }
+                if is_swarm {
+                    break;
+                }
             }
         }
 
@@ -4756,13 +4761,16 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     continue;
                 }
                 if sb_hp == 0 {
+                    let is_swarm_att = att_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
                     if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
                         sys.orbital_control_by = Some(att_pid.clone());
-                        if att_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                        if is_swarm_att {
                             sys.occupied_by = Some(att_pid.clone());
                         }
                     }
-                    let _ = crate::v2::occupation::derive_system_occupation(world, &sid);
+                    if !is_swarm_att {
+                        let _ = crate::v2::occupation::derive_system_occupation(world, &sid);
+                    }
                     continue;
                 }
                 let (phi_bp, _) = compute_theater_modifiers(&att_snaps, width);
@@ -4789,6 +4797,12 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         sb_hp,
                         next_hp,
                     );
+                    if att_pid == crate::v2::void_swarm::VOID_SWARM_POLITY_ID {
+                        if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+                            sys.orbital_control_by = Some(att_pid.clone());
+                            sys.occupied_by = Some(att_pid.clone());
+                        }
+                    }
                     if let Some(note) = note_opt {
                         events.push(note);
                     }

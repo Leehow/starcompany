@@ -472,6 +472,19 @@ pub enum PitchStage {
         follow_on_budget: Milli,
         modernization_refit_slots: u32,
     },
+    /// Customer (Lord/Admiralty) requested a targeted non-keel design revision (pre-keel OR post-bare-hull).
+    RevisionRequested {
+        round: u8,
+        directive: String,
+        note: String,
+    },
+    /// Physical Bare-Hull Core passed sea trials and is now undergoing in-place final outfitting
+    /// (+45% armor/weapons/fitouts) to graduate directly as the official Lead Warship (zero wasted keel!).
+    OutfittingLeadShip {
+        contract_id: ContractId,
+        outfitting_job_id: String,
+        ship_id: ShipId,
+    },
     RectificationOffered {
         adjusted_ceiling_price: Milli,
         rect_cost: Milli,
@@ -492,6 +505,8 @@ impl PitchStage {
             Self::PrototypeApproved { .. } => "prototype_approved",
             Self::SeaTrialCompleted { .. } => "sea_trial_completed",
             Self::CertifiedBlockI { .. } => "certified_block_i",
+            Self::RevisionRequested { .. } => "revision_requested",
+            Self::OutfittingLeadShip { .. } => "outfitting_lead_ship",
             Self::RectificationOffered { .. } => "rectification_offered",
             Self::RedlineFailed { .. } => "redline_failed",
             Self::Rejected { .. } => "rejected",
@@ -502,10 +517,12 @@ impl PitchStage {
         match self {
             Self::Pitched => "待海军部评审",
             Self::CounterOffered { .. } => "海军部还价待回复",
-            Self::PrototypeApproved { .. } => "原型机船台建造中",
-            Self::SeaTrialCompleted { .. } => "海试实测揭晓 · 待定型结算",
+            Self::PrototypeApproved { .. } => "毛坯核心测试舰在建中",
+            Self::SeaTrialCompleted { .. } => "海试实测揭晓 · 待舾装转正/裁定",
             Self::CertifiedBlockI { .. } => "已定型认证 Block I · 列装/改装",
-            Self::RectificationOffered { .. } => "海试轻度偏差 · 待确认调价或整改",
+            Self::RevisionRequested { .. } => "客户要求定向修改设计",
+            Self::OutfittingLeadShip { .. } => "毛坯首舰原地舾装转正中",
+            Self::RectificationOffered { .. } => "海试轻度偏差 · 待调价/改图/整改",
             Self::RedlineFailed { .. } => "海试触碰红线 · 船体保留待处置",
             Self::Rejected { .. } => "评审驳回 / 谈判终止",
         }
@@ -516,7 +533,9 @@ impl PitchStage {
             self,
             Self::Pitched
                 | Self::CounterOffered { .. }
+                | Self::RevisionRequested { .. }
                 | Self::PrototypeApproved { .. }
+                | Self::OutfittingLeadShip { .. }
                 | Self::SeaTrialCompleted { .. }
                 | Self::RectificationOffered { .. }
         )
@@ -561,6 +580,18 @@ pub struct BlueprintPitchProposal {
     pub sea_trial_report: Option<SeaTrialCalibrationReport>,
     #[serde(default)]
     pub merchant_converted: bool,
+    /// True for Medium/Capital/Titan proposals where the 62% stage is a Bare-Hull Core Sea-Trial Shell
+    /// ready for seamless in-place final outfitting (+45% remaining armor/weapons/fitouts) into Lead Ship!
+    #[serde(default)]
+    pub bare_hull_core_stage: bool,
+    #[serde(default)]
+    pub pending_revision_directive: Option<String>,
+    #[serde(default)]
+    pub revision_count: u8,
+    #[serde(default)]
+    pub follow_on_truncated: bool,
+    #[serde(default)]
+    pub bare_hull_sold_to_buyer: Option<String>,
     #[serde(default)]
     pub admiralty_notes: Vec<String>,
     pub created_day: u64,
@@ -689,7 +720,55 @@ pub fn is_ship_in_full_drydock_refit(world: &WorldV2, ship_id: &str) -> bool {
     })
 }
 
-/// Root persistent registry for Phase 1 Blueprint Pitches, Credibility, Family Uncertainties & Fleet Refits.
+/// Standing reusable Corporate Comprehensive Testbed vessel (often converted from an owned or
+/// secondhand Medium/Small ship): mounts new subsystems across decades to accelerate Duane
+/// reliability maturation and reduce downstream pitch uncertainty before laying any capital keel!
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestbedShipRecord {
+    pub ship_id: ShipId,
+    pub corp_id: CorpId,
+    #[serde(default)]
+    pub mounted_component_id: Option<String>,
+    #[serde(default)]
+    pub mounted_component_name: Option<String>,
+    #[serde(default)]
+    pub cumulative_test_months: u32,
+    #[serde(default)]
+    pub cumulative_reliability_gain_bp: u32,
+    #[serde(default)]
+    pub converted_day: u64,
+    #[serde(default)]
+    pub was_secondhand: bool,
+}
+
+/// Active in-place final outfitting job turning a tested Bare-Hull Core (`62%`) directly into
+/// an official commissioned Lead Warship (`+45%` remaining armor, weapons & fitouts; total `~107%`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BareHullOutfittingJob {
+    pub id: String,
+    pub pitch_id: String,
+    pub contract_id: ContractId,
+    pub corp_id: CorpId,
+    pub polity_id: PolityId,
+    pub ship_id: ShipId,
+    pub blueprint_id: BlueprintId,
+    pub blueprint_name: String,
+    pub hull_class: HullClass,
+    pub yard_scale: YardScale,
+    pub target_specs: FrozenShipSpecs,
+    #[serde(default)]
+    pub revision_directive: Option<String>,
+    pub settled_total_price: Milli,
+    pub total_labor: u32,
+    pub completed_labor: u32,
+    pub started_day: u64,
+    #[serde(default)]
+    pub truncate_follow_on: bool,
+    pub follow_on_price_scale_bp: i64,
+}
+
+/// Root persistent registry for Phase 1 Blueprint Pitches, Credibility, Family Uncertainties,
+/// Standing Reusable Testbed Ships, Bare-Hull Lead-Ship Outfitting & Fleet Refits.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PitchBook {
     #[serde(default)]
@@ -700,6 +779,12 @@ pub struct PitchBook {
     pub calibrated_family_uncertainties_bp: BTreeMap<String, i64>,
     #[serde(default)]
     pub refit_jobs: BTreeMap<String, ModernizationRefitJob>,
+    #[serde(default)]
+    pub testbed_ships: BTreeMap<ShipId, TestbedShipRecord>,
+    #[serde(default)]
+    pub bare_hull_outfitting_jobs: BTreeMap<String, BareHullOutfittingJob>,
+    #[serde(default)]
+    pub lead_ship_refurbished_ids: BTreeSet<ShipId>,
 }
 
 impl PitchBook {
@@ -963,6 +1048,25 @@ pub fn compute_public_pitch_uncertainty_bp_with_policy(
         base_unc = (base_unc + 250).min(2_400);
     } else if bp.process_id == "proc_mil_spec" {
         base_unc = (base_unc - 150).max(450);
+    }
+    // Standing reusable Comprehensive Testbed vessels reduce integration uncertainty BEFORE laying any capital keel!
+    if let Some(c) = corp {
+        let mut testbed_discount_bp: i64 = 0;
+        for tb in pitch_book.testbed_ships.values() {
+            if tb.corp_id != c.id {
+                continue;
+            }
+            let tenure_disc = (i64::from(tb.cumulative_test_months) * 45).min(650);
+            let comp_match_disc = tb
+                .mounted_component_id
+                .as_ref()
+                .filter(|cid| bp.specs.part_bom.contains_key(*cid))
+                .map_or(0, |_| 200);
+            testbed_discount_bp = testbed_discount_bp.max(tenure_disc + comp_match_disc);
+        }
+        if testbed_discount_bp > 0 {
+            base_unc = (base_unc - testbed_discount_bp).max(min_unc);
+        }
     }
     (sig.family_key, base_unc)
 }
@@ -2103,6 +2207,7 @@ pub fn pitch_blueprint_to_polity(
         fmt_bp_unsigned_pct_int(cred_bp),
     );
 
+    let bare_hull_core_stage = !matches!(bp.hull_class.yard_scale(), YardScale::Small);
     let proposal = BlueprintPitchProposal {
         id: pitch_id.clone(),
         corp_id: corp_id.to_string(),
@@ -2128,6 +2233,11 @@ pub fn pitch_blueprint_to_polity(
         progress_tranche_released: false,
         sea_trial_report: None,
         merchant_converted: false,
+        bare_hull_core_stage,
+        pending_revision_directive: None,
+        revision_count: 0,
+        follow_on_truncated: false,
+        bare_hull_sold_to_buyer: None,
         admiralty_notes: vec![intro_note],
         created_day: now_day,
         updated_day: now_day,
@@ -3033,6 +3143,86 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         ));
     }
 
+    // 3. Advance active Bare-Hull Core -> Official Lead Warship in-place outfitting jobs (`+45%` final outfitting)!
+    let outfit_ids: Vec<String> = world
+        .contracts
+        .pitch_book
+        .bare_hull_outfitting_jobs
+        .keys()
+        .cloned()
+        .collect();
+    let mut completed_outfits: Vec<BareHullOutfittingJob> = Vec::new();
+    for oid in outfit_ids {
+        let Some(ojob) = world
+            .contracts
+            .pitch_book
+            .bare_hull_outfitting_jobs
+            .get(&oid)
+            .cloned()
+        else {
+            continue;
+        };
+        let daily_rate = world
+            .corps
+            .get(&ojob.corp_id)
+            .map(|c| {
+                let wf = corp_industry::compute_corp_workforce_efficiency_bp(world, c);
+                corp_industry::yard_effective_daily_labor(c, ojob.yard_scale, wf).max(16)
+            })
+            .unwrap_or(20);
+        if let Some(om) = world
+            .contracts
+            .pitch_book
+            .bare_hull_outfitting_jobs
+            .get_mut(&oid)
+        {
+            om.completed_labor = (om.completed_labor + daily_rate).min(om.total_labor);
+            if om.completed_labor >= om.total_labor {
+                completed_outfits.push(om.clone());
+            }
+        }
+    }
+
+    for ojob in completed_outfits {
+        world
+            .contracts
+            .pitch_book
+            .bare_hull_outfitting_jobs
+            .remove(&ojob.id);
+        world
+            .contracts
+            .pitch_book
+            .lead_ship_refurbished_ids
+            .insert(ojob.ship_id.clone());
+        // Apply realistic +3% Lead-Ship test-wiring/instrumentation dry mass scar (aging out as Block II builds cleanly!)
+        let mut lead_specs = ojob.target_specs.clone();
+        lead_specs.dry_mass_milli = (lead_specs.dry_mass_milli * 103) / 100;
+        if let Some(sh) = world.assets.ships.get_mut(&ojob.ship_id) {
+            if let Some(ref mut orig) = sh.origin {
+                orig.block_label = if let Some(ref dir) = ojob.revision_directive {
+                    format!("Lead Ship·舾装转正({dir})")
+                } else {
+                    "Lead Ship·毛坯舾装转正首舰".into()
+                };
+            }
+            sh.name = format!("{}·首舰(转正)", ojob.blueprint_name);
+        }
+        let cert_note = certify_block_i_and_dispatch_orders_ex(
+            world,
+            &ojob.pitch_id,
+            &ojob.contract_id,
+            &ojob.ship_id,
+            &lead_specs,
+            ojob.settled_total_price,
+            ojob.follow_on_price_scale_bp,
+            ojob.truncate_follow_on,
+        )?;
+        notes.push(format!(
+            "【毛坯首舰原地舾装转正完工】「{}」补装装甲、全套武器与舱室后正式转正入列帝国主力舰队（{}）！",
+            ojob.blueprint_name, cert_note
+        ));
+    }
+
     Ok(notes)
 }
 
@@ -3627,8 +3817,115 @@ pub fn settle_sea_trial_calibration(
             world.ledger.verify_invariants()?;
             Ok(note)
         }
+        "outfit_bare_hull_to_lead_ship" => {
+            let valid_stage = matches!(
+                proposal.stage,
+                PitchStage::SeaTrialCompleted {
+                    outcome: SeaTrialOutcome::OnTargetOrExceeded | SeaTrialOutcome::MinorShortfall,
+                    ..
+                } | PitchStage::RectificationOffered { .. }
+            );
+            if !valid_stage {
+                return Err(CoreError::InvalidAction(
+                    "仅海试达标或轻度偏差的毛坯测试舰可原地启动补舾装转正为正式首舰".into(),
+                ));
+            }
+            mature_blueprint_components_from_sea_trial(
+                world,
+                &proposal.corp_id,
+                &proposal.blueprint_id,
+                &proposal.frozen_blueprint,
+                Some(&ship_id),
+            );
+            let mut matured_specs = report.measured_specs.clone();
+            if let Some(sh) = world.assets.ships.get(&ship_id) {
+                matured_specs.reliability_bp =
+                    matured_specs.reliability_bp.max(sh.specs.reliability_bp);
+            }
+            let is_minor = matches!(report.outcome, SeaTrialOutcome::MinorShortfall);
+            let settled_price = if is_minor {
+                report.adjusted_ceiling_price
+            } else {
+                proposal
+                    .agreed_prototype_price
+                    .unwrap_or(proposal.current_ask_price)
+            };
+            launch_bare_hull_outfitting_job(
+                world,
+                pitch_id,
+                &contract_id,
+                &ship_id,
+                matured_specs,
+                None,
+                settled_price,
+                if is_minor { 9_000 } else { 10_000 },
+                false,
+            )
+        }
+        "accept_lead_truncate_series" => {
+            let valid_stage = matches!(
+                proposal.stage,
+                PitchStage::SeaTrialCompleted {
+                    outcome: SeaTrialOutcome::OnTargetOrExceeded | SeaTrialOutcome::MinorShortfall,
+                    ..
+                } | PitchStage::RectificationOffered { .. }
+            );
+            if !valid_stage {
+                return Err(CoreError::InvalidAction(
+                    "仅海试达标或轻度偏差的方案可执行「仅收首舰 · 砍单止损」".into(),
+                ));
+            }
+            mature_blueprint_components_from_sea_trial(
+                world,
+                &proposal.corp_id,
+                &proposal.blueprint_id,
+                &proposal.frozen_blueprint,
+                Some(&ship_id),
+            );
+            let mut matured_specs = report.measured_specs.clone();
+            if let Some(sh) = world.assets.ships.get(&ship_id) {
+                matured_specs.reliability_bp =
+                    matured_specs.reliability_bp.max(sh.specs.reliability_bp);
+            }
+            let base_agreed = proposal
+                .agreed_prototype_price
+                .unwrap_or(proposal.current_ask_price);
+            let disc_price = base_agreed
+                .mul_bp_floor(9_000)
+                .min(report.adjusted_ceiling_price.max(base_agreed.mul_bp_floor(8_500)));
+            world
+                .contracts
+                .pitch_book
+                .lead_ship_refurbished_ids
+                .insert(ship_id.clone());
+            certify_block_i_and_dispatch_orders_ex(
+                world,
+                pitch_id,
+                &contract_id,
+                &ship_id,
+                &matured_specs,
+                disc_price,
+                9_000,
+                true,
+            )
+        }
+        "sell_bare_hull_to_voyager" => {
+            let valid_stage = matches!(
+                proposal.stage,
+                PitchStage::SeaTrialCompleted { .. }
+                    | PitchStage::RectificationOffered { .. }
+                    | PitchStage::RedlineFailed { .. }
+                    | PitchStage::RevisionRequested { .. }
+            );
+            if !valid_stage || proposal.merchant_converted {
+                return Err(CoreError::InvalidAction(
+                    "当前状态不支持将毛坯船壳改建转卖行商浪人/远洋行会（或已完成处置）".into(),
+                ));
+            }
+            sell_bare_hull_to_voyager_or_market(world, pitch_id, &contract_id, &ship_id)
+        }
         other => Err(CoreError::InvalidAction(format!(
-            "未知海试结算动作 `{other}`（支持 certify_and_order_series / accept_adjusted_budget / fund_block_1a_rectification / convert_failed_hull_to_merchant / retain_prototype）"
+            "未知海试结算动作 `{other}`（支持 certify_and_order_series / outfit_bare_hull_to_lead_ship / accept_lead_truncate_series / accept_adjusted_budget / fund_block_1a_rectification / convert_failed_hull_to_merchant / sell_bare_hull_to_voyager / retain_prototype）"
         ))),
     }
 }
@@ -3817,6 +4114,29 @@ fn certify_block_i_and_dispatch_orders(
     settled_proto_price: Milli,
     price_scale_bp: i64,
 ) -> Result<String, CoreError> {
+    certify_block_i_and_dispatch_orders_ex(
+        world,
+        pitch_id,
+        contract_id,
+        ship_id,
+        measured_specs,
+        settled_proto_price,
+        price_scale_bp,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_block_i_and_dispatch_orders_ex(
+    world: &mut WorldV2,
+    pitch_id: &str,
+    contract_id: &str,
+    ship_id: &str,
+    measured_specs: &FrozenShipSpecs,
+    settled_proto_price: Milli,
+    price_scale_bp: i64,
+    truncate_follow_on: bool,
+) -> Result<String, CoreError> {
     let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
     let agreed_total = proposal
         .agreed_prototype_price
@@ -3902,33 +4222,50 @@ fn certify_block_i_and_dispatch_orders(
         schedule.modernization_refit_unit_price.mul_bp(price_scale_bp);
 
     // Dispatch high-margin Fleet Modernization Refits on existing veteran hulls FIRST,
-    // then optional Block I follow-on hull if below natural equilibrium (`Capital <= 5`, `Medium <= 20`)!
-    let (follow_on_budget, refit_count) = dispatch_block_i_modernization_and_follow_on(
-        world,
-        pitch_id,
-        &proposal.corp_id,
-        &proposal.target_polity_id,
-        &calibrated_bp,
-        &schedule,
-    )?;
+    // then optional Block I follow-on hull if below natural equilibrium (`Capital <= 5`, `Medium <= 20`),
+    // UNLESS Admiralty explicitly truncated follow-on orders (`accept_lead_truncate_series`)!
+    let (follow_on_budget, refit_count) = if truncate_follow_on {
+        (Milli::ZERO, 0)
+    } else {
+        dispatch_block_i_modernization_and_follow_on(
+            world,
+            pitch_id,
+            &proposal.corp_id,
+            &proposal.target_polity_id,
+            &calibrated_bp,
+            &schedule,
+        )?
+    };
 
     let now_day = world.clock.day;
-    let note = format!(
-        "定型认证 Block I 生效 ({pitch_id})：原型首舰入列皇家舰队{}，签发跨代改装 {} 艘 + 后续预算 {} Cr（船台日净利 {} Cr/日）！",
-        if refunded > Milli::ZERO {
-            format!("（退回核减托管 {} Cr）", fmt_milli_int(refunded))
-        } else if overrun_topup > Milli::ZERO {
-            format!("（兑现超支共担 +{} Cr）", fmt_milli_int(overrun_topup))
-        } else {
-            String::new()
-        },
-        refit_count,
-        fmt_milli_int(follow_on_budget),
-        fmt_milli_int(schedule.net_profit_per_slipway_day),
-    );
+    let note = if truncate_follow_on {
+        format!(
+            "首舰折价收编并砍单止损 ({pitch_id})：首舰入列皇家舰队{}，已砍掉全部后续批量单与改装名额！",
+            if refunded > Milli::ZERO {
+                format!("（退回核减托管 {} Cr）", fmt_milli_int(refunded))
+            } else {
+                String::new()
+            },
+        )
+    } else {
+        format!(
+            "定型认证 Block I 生效 ({pitch_id})：原型首舰入列皇家舰队{}，签发跨代改装 {} 艘 + 后续预算 {} Cr（船台日净利 {} Cr/日）！",
+            if refunded > Milli::ZERO {
+                format!("（退回核减托管 {} Cr）", fmt_milli_int(refunded))
+            } else if overrun_topup > Milli::ZERO {
+                format!("（兑现超支共担 +{} Cr）", fmt_milli_int(overrun_topup))
+            } else {
+                String::new()
+            },
+            refit_count,
+            fmt_milli_int(follow_on_budget),
+            fmt_milli_int(schedule.net_profit_per_slipway_day),
+        )
+    };
 
     if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
         p.schedule = schedule;
+        p.follow_on_truncated = truncate_follow_on;
         p.updated_day = now_day;
         p.admiralty_notes.push(format!("D{now_day} {note}"));
         p.stage = PitchStage::CertifiedBlockI {
@@ -3937,6 +4274,694 @@ fn certify_block_i_and_dispatch_orders(
         };
     }
 
+    world.ledger.verify_invariants()?;
+    Ok(note)
+}
+
+/// Launch in-place final outfitting (`+45%` remaining armor/weapons/fitout labor) on an already-built
+/// Bare-Hull Core sea-trial vessel so Lead Ship total build time is `~107%` (vs `90%` mature Block II)
+/// and ZERO steel/keel investment is wasted!
+#[allow(clippy::too_many_arguments)]
+fn launch_bare_hull_outfitting_job(
+    world: &mut WorldV2,
+    pitch_id: &str,
+    contract_id: &str,
+    ship_id: &str,
+    target_specs: FrozenShipSpecs,
+    revision_directive: Option<String>,
+    settled_total_price: Milli,
+    follow_on_price_scale_bp: i64,
+    truncate_follow_on: bool,
+) -> Result<String, CoreError> {
+    let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
+    if !world.assets.ships.contains_key(ship_id) {
+        return Err(CoreError::InvalidAction(format!(
+            "找不到待原地舾装的毛坯船体: {ship_id}"
+        )));
+    }
+    let scale = proposal.hull_class.yard_scale();
+    let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
+    let full_labor =
+        ((proposal.frozen_blueprint.specs.labor_hours as u64) * time_scale_bp / 10_000).max(240);
+    // Remaining +45% final armor/weapon/fitout labor (+8% extra when re-rigging after a customer revision!)
+    let pct_num = if revision_directive.is_some() { 53u64 } else { 45u64 };
+    let outfitting_labor = ((full_labor * pct_num) / 100).max(24) as u32;
+    let oid = world.ids.alloc("outfit");
+    let now_day = world.clock.day;
+
+    let job = BareHullOutfittingJob {
+        id: oid.clone(),
+        pitch_id: pitch_id.to_string(),
+        contract_id: contract_id.to_string(),
+        corp_id: proposal.corp_id.clone(),
+        polity_id: proposal.target_polity_id.clone(),
+        ship_id: ship_id.to_string(),
+        blueprint_id: proposal.blueprint_id.clone(),
+        blueprint_name: proposal.blueprint_name.clone(),
+        hull_class: proposal.hull_class,
+        yard_scale: scale,
+        target_specs,
+        revision_directive: revision_directive.clone(),
+        settled_total_price,
+        total_labor: outfitting_labor,
+        completed_labor: 0,
+        started_day: now_day,
+        truncate_follow_on,
+        follow_on_price_scale_bp,
+    };
+    world
+        .contracts
+        .pitch_book
+        .bare_hull_outfitting_jobs
+        .insert(oid.clone(), job);
+
+    let msg = format!(
+        "毛坯核心首舰 ({ship_id}) 转入原地最终舾装 ({oid} · 补装工时 {outfitting_labor}h{})：完工后直接转正入列帝国主力舰队（零龙骨浪费）！",
+        revision_directive
+            .as_deref()
+            .map(|d| format!(" · 已按客户要求执行定向改图 `{d}`"))
+            .unwrap_or_default()
+    );
+    if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
+        p.updated_day = now_day;
+        p.pending_revision_directive = revision_directive;
+        p.admiralty_notes.push(format!("D{now_day} {msg}"));
+        p.stage = PitchStage::OutfittingLeadShip {
+            contract_id: contract_id.to_string(),
+            outfitting_job_id: oid,
+            ship_id: ship_id.to_string(),
+        };
+    }
+    world.ledger.verify_invariants()?;
+    Ok(msg)
+}
+
+/// Pure-integer non-keel engineering trade-off applied when a customer requests a targeted revision
+/// (`lower_cost` / `boost_speed_dv` / `boost_thermal_anti_swarm` / `boost_armor_reliability`).
+/// Zero free stat inflation — every gain pays a real orthogonal physical penalty!
+pub fn apply_targeted_design_revision_to_specs(
+    specs: &FrozenShipSpecs,
+    directive: &str,
+) -> Result<(FrozenShipSpecs, i64, &'static str), CoreError> {
+    let mut next = specs.clone();
+    match directive.trim() {
+        "lower_cost" => {
+            next.estimated_cost = next.estimated_cost.mul_bp_floor(8_600).max(Milli::from_int(150));
+            next.armor_milli = (next.armor_milli * 94) / 100;
+            next.ew_power_bp = next.ew_power_bp.saturating_sub(400);
+            next.spec_revision = next.spec_revision.saturating_add(1);
+            Ok((next, 8_800, "降本减配（成本 -14%，微降装甲与冗余电子战）"))
+        }
+        "boost_speed_dv" => {
+            next.delta_v_milli = (next.delta_v_milli * 114) / 100;
+            next.accel_milli = (next.accel_milli * 110) / 100;
+            next.armor_milli = (next.armor_milli * 93) / 100;
+            next.estimated_cost = next.estimated_cost.mul_bp(10_500);
+            next.spec_revision = next.spec_revision.saturating_add(1);
+            Ok((next, 10_500, "提速增程（航程 Δv +14%、推重 +10%，减重装甲 -7%）"))
+        }
+        "boost_thermal_anti_swarm" => {
+            let pd_floor = next.pd_intercept_milli + (next.firepower_milli / 10).max(12_000);
+            next.pd_intercept_milli = ((next.pd_intercept_milli * 118) / 100).max(pd_floor);
+            next.firepower_milli = (next.firepower_milli * 106) / 100;
+            next.penetration_milli = (next.penetration_milli * 92) / 100;
+            next.estimated_cost = next.estimated_cost.mul_bp(10_400);
+            next.spec_revision = next.spec_revision.saturating_add(1);
+            Ok((next, 10_400, "抗虫热能近防改型（近防 +18%/补装近防、火力 +6%，穿甲 -8%）"))
+        }
+        "boost_armor_reliability" => {
+            next.armor_milli = ((next.armor_milli * 114) / 100).max(next.armor_milli + 4_000);
+            next.max_hp_milli = (next.max_hp_milli * 108) / 100;
+            next.reliability_bp = next.reliability_bp.saturating_add(350).min(9_900);
+            next.accel_milli = (next.accel_milli * 94) / 100;
+            next.estimated_cost = next.estimated_cost.mul_bp(10_600);
+            next.spec_revision = next.spec_revision.saturating_add(1);
+            Ok((next, 10_600, "增甲稳态改型（装甲 +14%、结构 +8%、可靠性 +3.5%，加速 -6%）"))
+        }
+        other => Err(CoreError::InvalidAction(format!(
+            "未知定向改图指令 `{other}`（可选：lower_cost / boost_speed_dv / boost_thermal_anti_swarm / boost_armor_reliability）"
+        ))),
+    }
+}
+
+/// `SeatCommand::RevisePitchDesign` (`Seat::Lord` requests revision; `Seat::Corp` executes non-keel
+/// engineering revision on the same blueprint pre-keel OR directly onto the bare-hull core post-sea-trial!).
+pub fn revise_pitch_design(
+    world: &mut WorldV2,
+    seat: &Seat,
+    pitch_id: &str,
+    directive: &str,
+    revised_ask_price: Option<Milli>,
+    note: Option<&str>,
+) -> Result<String, CoreError> {
+    let (_, _, dir_label) = apply_targeted_design_revision_to_specs(
+        &world
+            .contracts
+            .pitch_book
+            .proposals
+            .get(pitch_id)
+            .ok_or_else(|| CoreError::InvalidAction(format!("找不到推销案: {pitch_id}")))?
+            .predicted_specs,
+        directive,
+    )?;
+
+    let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
+    let now_day = world.clock.day;
+
+    match seat {
+        Seat::Lord { polity_id } => {
+            if proposal.target_polity_id != *polity_id {
+                return Err(CoreError::InvalidAction("只能对面向本国的推销案提出定向改图要求".into()));
+            }
+            if proposal.revision_count >= 3 {
+                return Err(CoreError::InvalidAction("本推销案已达最大定向改图次数上限 (3 轮)".into()));
+            }
+            let can_request = matches!(
+                proposal.stage,
+                PitchStage::Pitched
+                    | PitchStage::CounterOffered { .. }
+                    | PitchStage::SeaTrialCompleted { .. }
+                    | PitchStage::RectificationOffered { .. }
+                    | PitchStage::RedlineFailed { .. }
+            );
+            if !can_request {
+                return Err(CoreError::InvalidAction(format!(
+                    "当前阶段「{}」不支持发起定向改图要求",
+                    proposal.stage.label_zh()
+                )));
+            }
+            let next_round = proposal.revision_count.saturating_add(1);
+            let extra_note = note
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(dir_label);
+            let phase_txt = if proposal.prototype_ship_id.is_some() {
+                "毛坯船壳海试后定向换装"
+            } else {
+                "铺龙骨前图纸修改"
+            };
+            let msg = format!(
+                "海军部发出第 {next_round}/3 轮定向改图指令 ({pitch_id} · {phase_txt})：{dir_label}（{extra_note}）。"
+            );
+            if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
+                p.revision_count = next_round;
+                p.pending_revision_directive = Some(directive.trim().to_string());
+                p.updated_day = now_day;
+                p.admiralty_notes.push(format!("D{now_day} {msg}"));
+                p.stage = PitchStage::RevisionRequested {
+                    round: next_round,
+                    directive: directive.trim().to_string(),
+                    note: extra_note.to_string(),
+                };
+            }
+            Ok(msg)
+        }
+        Seat::Corp { corp_id } => {
+            if proposal.corp_id != *corp_id {
+                return Err(CoreError::InvalidAction("只能修改本公司的推销蓝图方案".into()));
+            }
+            let req_dir = match &proposal.stage {
+                PitchStage::RevisionRequested { directive: d, .. } => d.clone(),
+                PitchStage::CounterOffered { .. } => directive.trim().to_string(),
+                _ => {
+                    return Err(CoreError::InvalidAction(format!(
+                        "当前阶段「{}」无需提交定向改图方案",
+                        proposal.stage.label_zh()
+                    )));
+                }
+            };
+            let effective_dir = if directive.trim().is_empty() {
+                req_dir.as_str()
+            } else {
+                directive.trim()
+            };
+
+            // Case 1: Post-bare-hull sea trial revision -> keep the exact same physical bare hull
+            // and launch in-place final outfitting with the revised non-keel weapons/armor/fitouts!
+            if let (Some(ship_id), Some(contract_id)) = (
+                proposal.prototype_ship_id.clone(),
+                proposal.prototype_contract_id.clone(),
+            ) {
+                let base_specs = proposal
+                    .sea_trial_report
+                    .as_ref()
+                    .map(|r| &r.measured_specs)
+                    .unwrap_or(&proposal.predicted_specs);
+                let (revised_specs, price_scale_bp, rev_label) =
+                    apply_targeted_design_revision_to_specs(base_specs, effective_dir)?;
+                let base_price = proposal
+                    .agreed_prototype_price
+                    .unwrap_or(proposal.current_ask_price);
+                let target_price = revised_ask_price
+                    .unwrap_or_else(|| base_price.mul_bp(price_scale_bp))
+                    .min(base_price);
+
+                if let Some(corp) = world.corps.get_mut(corp_id) {
+                    if let Some(bp) = corp.blueprints.get_mut(&proposal.blueprint_id) {
+                        bp.specs = revised_specs.clone();
+                    }
+                }
+                if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
+                    p.frozen_blueprint.specs = revised_specs.clone();
+                    if let Some(ref mut rep) = p.sea_trial_report {
+                        rep.measured_specs = revised_specs.clone();
+                    }
+                }
+                let out_msg = launch_bare_hull_outfitting_job(
+                    world,
+                    pitch_id,
+                    &contract_id,
+                    &ship_id,
+                    revised_specs,
+                    Some(effective_dir.to_string()),
+                    target_price,
+                    price_scale_bp,
+                    false,
+                )?;
+                return Ok(format!(
+                    "船厂已在原毛坯船壳上执行「{rev_label}」（保留已铺龙骨零报废）：{out_msg}"
+                ));
+            }
+
+            // Case 2: Pre-keel cheap blueprint revision -> mutate non-keel specs & re-submit to Pitched!
+            let (revised_specs, price_scale_bp, rev_label) =
+                apply_targeted_design_revision_to_specs(&proposal.frozen_blueprint.specs, effective_dir)?;
+            let mut revised_bp = proposal.frozen_blueprint.clone();
+            revised_bp.specs = revised_specs.clone();
+            if let Some(corp) = world.corps.get_mut(corp_id) {
+                if let Some(bp) = corp.blueprints.get_mut(&proposal.blueprint_id) {
+                    bp.specs = revised_specs.clone();
+                }
+            }
+            let new_schedule = compute_program_build_schedule(
+                world,
+                corp_id,
+                &proposal.target_polity_id,
+                &revised_bp,
+                proposal.pitch_kind,
+            );
+            let new_ask = revised_ask_price
+                .filter(|m| m.raw() > 0)
+                .unwrap_or_else(|| {
+                    proposal
+                        .current_ask_price
+                        .mul_bp(price_scale_bp)
+                        .max(Milli::from_int(150))
+                });
+            let msg = format!(
+                "船厂已完成铺龙骨前定向改图「{rev_label}」并重新递交海军部审批：新报价 {} Cr（火力 {} / Δv {} / 装甲 {}）。",
+                fmt_milli_int(new_ask),
+                revised_specs.firepower_milli / 1_000,
+                revised_specs.delta_v_milli,
+                revised_specs.armor_milli / 1_000,
+            );
+            if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
+                p.frozen_blueprint = revised_bp;
+                p.predicted_specs = revised_specs;
+                p.schedule = new_schedule;
+                p.current_ask_price = new_ask;
+                p.pending_revision_directive = Some(effective_dir.to_string());
+                p.updated_day = now_day;
+                p.admiralty_notes.push(format!("D{now_day} {msg}"));
+                p.stage = PitchStage::Pitched;
+            }
+            Ok(msg)
+        }
+        Seat::System => Err(CoreError::InvalidAction("系统席位不能直接调用定向改图".into())),
+    }
+}
+
+/// `SeatCommand::ConfigureTestbedShip` (`Seat::Corp`):
+/// Convert an owned ship (or purchase a secondhand domestic Market hull at 45% price!) into a
+/// standing reusable Comprehensive Testbed vessel, mount a subsystem for accelerated Duane
+/// reliability maturation & lower future pitch uncertainty, or retire it back to normal duty!
+pub fn configure_testbed_ship(
+    world: &mut WorldV2,
+    corp_id: &str,
+    ship_id: &str,
+    action: &str,
+    component_id: Option<&str>,
+) -> Result<String, CoreError> {
+    let Some(host_pid) = world.corps.get(corp_id).map(|c| c.host_polity_id.clone()) else {
+        return Err(CoreError::InvalidAction(format!("找不到公司: {corp_id}")));
+    };
+    let corp_acc = AccountId::Corp(corp_id.to_string());
+    let hh_acc = AccountId::Households(host_pid.clone());
+
+    match action.trim() {
+        "convert" => {
+            if world.contracts.pitch_book.testbed_ships.contains_key(ship_id) {
+                return Err(CoreError::InvalidAction(format!(
+                    "舰船 {ship_id} 已是本公司常备综合试验舰"
+                )));
+            }
+            let (ship_owner, hull_class, est_cost, bp_id, ship_name) = {
+                let sh = world
+                    .assets
+                    .ships
+                    .get(ship_id)
+                    .ok_or_else(|| CoreError::InvalidAction(format!("找不到舰船: {ship_id}")))?;
+                if sh.hp_milli <= 0 {
+                    return Err(CoreError::InvalidAction("损毁舰船无法改建为综合试验舰".into()));
+                }
+                if sh.fleet_id.is_some() {
+                    return Err(CoreError::InvalidAction(
+                        "在编战备舰队中的舰船不可直接改建为公司试验舰".into(),
+                    ));
+                }
+                (
+                    sh.owner.clone(),
+                    sh.specs.hull_class,
+                    sh.specs.estimated_cost.max(Milli::from_int(300)),
+                    sh.blueprint_id.clone(),
+                    sh.name.clone(),
+                )
+            };
+            if is_ship_titan_chassis(world, ship_id, &bp_id) {
+                return Err(CoreError::InvalidAction("泰坦巨舰不适合改装为常备试验舰".into()));
+            }
+            let was_secondhand = match &ship_owner {
+                OwnerId::Corp(cid) if cid == corp_id => false,
+                OwnerId::Market(pid) if pid == &host_pid => true,
+                _ => {
+                    return Err(CoreError::InvalidAction(
+                        "仅可将本公司自有空闲船或本国二手市场船改装为常备综合试验舰".into(),
+                    ));
+                }
+            };
+            let purchase_fee = if was_secondhand {
+                est_cost.mul_bp_floor(4_500).max(Milli::from_int(180))
+            } else {
+                Milli::ZERO
+            };
+            let retrofit_fee = match hull_class.yard_scale() {
+                YardScale::Small => Milli::from_int(280),
+                YardScale::Medium => Milli::from_int(620),
+                YardScale::Capital => Milli::from_int(1_100),
+            };
+            let total_needed = purchase_fee + retrofit_fee;
+            if world.ledger.balance(&corp_acc) < total_needed {
+                return Err(CoreError::InvalidAction(format!(
+                    "公司现金不足：改装常备试验舰需 {} Cr（含二手购置 {} Cr + 测试台架改装 {} Cr）",
+                    fmt_milli_int(total_needed),
+                    fmt_milli_int(purchase_fee),
+                    fmt_milli_int(retrofit_fee)
+                )));
+            }
+            if purchase_fee > Milli::ZERO {
+                world.ledger.transfer(
+                    corp_acc.clone(),
+                    AccountId::DomesticCorpPool(host_pid.clone()),
+                    purchase_fee,
+                    format!("收购二手舰 {ship_id} 改建综合试验舰"),
+                    None,
+                )?;
+                world
+                    .assets
+                    .transfer_ship_owner(ship_id, OwnerId::Corp(corp_id.to_string()))?;
+            }
+            world.ledger.transfer(
+                corp_acc,
+                hh_acc,
+                retrofit_fee,
+                format!("综合试验舰 {ship_id} 传感器与试车挂架改装费"),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(corp_id) {
+                c.monthly_cogs_acc += total_needed;
+            }
+
+            let (mounted_id, mounted_name) = resolve_testbed_component(world, corp_id, component_id)?;
+            if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+                if !sh.name.contains("试验舰") {
+                    sh.name = format!("{}·综合试验舰", sh.name);
+                }
+            }
+            world.contracts.pitch_book.testbed_ships.insert(
+                ship_id.to_string(),
+                TestbedShipRecord {
+                    ship_id: ship_id.to_string(),
+                    corp_id: corp_id.to_string(),
+                    mounted_component_id: mounted_id.clone(),
+                    mounted_component_name: mounted_name.clone(),
+                    cumulative_test_months: 0,
+                    cumulative_reliability_gain_bp: 0,
+                    converted_day: world.clock.day,
+                    was_secondhand,
+                },
+            );
+            world.ledger.verify_invariants()?;
+            Ok(format!(
+                "已将「{ship_name}」({ship_id}{})改装为公司常备综合试验舰（耗资 {} Cr），当前挂装试验部件：{}！",
+                if was_secondhand { "·二手收购" } else { "" },
+                fmt_milli_int(total_needed),
+                mounted_name.as_deref().unwrap_or("待挂装"),
+            ))
+        }
+        "mount" => {
+            let Some(tb_corp) = world
+                .contracts
+                .pitch_book
+                .testbed_ships
+                .get(ship_id)
+                .map(|t| t.corp_id.clone())
+            else {
+                return Err(CoreError::InvalidAction(format!(
+                    "舰船 {ship_id} 尚未改装为常备综合试验舰"
+                )));
+            };
+            if tb_corp != corp_id {
+                return Err(CoreError::InvalidAction("只能操作本公司的常备综合试验舰".into()));
+            }
+            let (mounted_id, mounted_name) = resolve_testbed_component(world, corp_id, component_id)?;
+            let Some(cid) = mounted_id else {
+                return Err(CoreError::InvalidAction("找不到可供挂装测试的部件".into()));
+            };
+            let rig_fee = Milli::from_int(45);
+            if world.ledger.balance(&corp_acc) >= rig_fee {
+                world.ledger.transfer(
+                    corp_acc,
+                    hh_acc,
+                    rig_fee,
+                    format!("试验舰 {ship_id} 换装试验部件 {cid}"),
+                    None,
+                )?;
+                if let Some(c) = world.corps.get_mut(corp_id) {
+                    c.monthly_cogs_acc += rig_fee;
+                }
+            }
+            if let Some(tb) = world.contracts.pitch_book.testbed_ships.get_mut(ship_id) {
+                tb.mounted_component_id = Some(cid.clone());
+                tb.mounted_component_name = mounted_name.clone();
+            }
+            world.ledger.verify_invariants()?;
+            Ok(format!(
+                "综合试验舰 {ship_id} 已换装「{}」({cid})，每月持续产出 36 件月实海工况数据加速可靠性爬坡！",
+                mounted_name.as_deref().unwrap_or(&cid)
+            ))
+        }
+        "retire" => {
+            let Some(tb) = world.contracts.pitch_book.testbed_ships.get(ship_id) else {
+                return Err(CoreError::InvalidAction(format!(
+                    "舰船 {ship_id} 当前不在综合试验舰编制中"
+                )));
+            };
+            if tb.corp_id != corp_id {
+                return Err(CoreError::InvalidAction("只能退役本公司的综合试验舰".into()));
+            }
+            world.contracts.pitch_book.testbed_ships.remove(ship_id);
+            Ok(format!("已解除 {ship_id} 的常备综合试验舰编制，恢复普通船队运营。"))
+        }
+        other => Err(CoreError::InvalidAction(format!(
+            "未知试验舰动作 `{other}`（可选：convert / mount / retire）"
+        ))),
+    }
+}
+
+fn resolve_testbed_component(
+    world: &WorldV2,
+    corp_id: &str,
+    requested: Option<&str>,
+) -> Result<(Option<String>, Option<String>), CoreError> {
+    let Some(corp) = world.corps.get(corp_id) else {
+        return Ok((None, None));
+    };
+    if let Some(cid) = requested.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let comp = corp
+            .science
+            .components
+            .get(cid)
+            .ok_or_else(|| CoreError::InvalidAction(format!("本公司部件库中找不到 `{cid}`")))?;
+        return Ok((Some(comp.id.clone()), Some(comp.name.clone())));
+    }
+    // Auto-select the Corp's newest lowest-reliability component still maturing (< 9850 bp)
+    let rel_of = |c: &crate::v2::types::ComponentDesignV2| -> u32 {
+        corp.science
+            .reliability_telemetry
+            .get(&c.id)
+            .map(|t| t.current_matured_rel_bp)
+            .unwrap_or_else(|| {
+                c.measured_specs
+                    .as_ref()
+                    .unwrap_or(&c.predicted_specs)
+                    .reliability_bp
+            })
+    };
+    let best = corp
+        .science
+        .components
+        .values()
+        .filter(|c| rel_of(c) < 9_850)
+        .min_by_key(|c| (rel_of(c), c.id.clone()))
+        .or_else(|| corp.science.components.values().next());
+    Ok(best
+        .map(|c| (Some(c.id.clone()), Some(c.name.clone())))
+        .unwrap_or((None, None)))
+}
+
+/// Convert an unsold/rejected/cancelled Bare-Hull Core into a heavy Armed Voyager Ark / Merchant Hull
+/// and immediately liquidate it to the wealthiest solvent Voyager Charter House, Nomad Guild, or Iron Guild
+/// buyer (100% SFC conserved — real cash transfer, real physical hull transferred, zero steel wasted!).
+fn sell_bare_hull_to_voyager_or_market(
+    world: &mut WorldV2,
+    pitch_id: &str,
+    contract_id: &str,
+    ship_id: &str,
+) -> Result<String, CoreError> {
+    let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
+    if !world.assets.ships.contains_key(ship_id) {
+        return Err(CoreError::InvalidAction(format!(
+            "找不到待转售的毛坯船体: {ship_id}"
+        )));
+    }
+    let agreed_total = proposal
+        .agreed_prototype_price
+        .unwrap_or(proposal.current_ask_price);
+    let esc_ret = AccountId::Escrow {
+        contract_id: contract_id.to_string(),
+        sub: EscrowSubAccount::Retention,
+    };
+    let ret_bal = world.ledger.balance(&esc_ret);
+    let already_paid = (agreed_total - ret_bal).max(Milli::ZERO);
+    let (_to_corp, refunded_to_polity) = close_all_pitch_escrows_settling_target(
+        world,
+        contract_id,
+        &proposal.target_polity_id,
+        &proposal.corp_id,
+        agreed_total,
+        already_paid,
+    )?;
+
+    let base_hull_val = proposal
+        .frozen_blueprint
+        .specs
+        .estimated_cost
+        .max(Milli::from_int(400));
+    let voyager_ask = base_hull_val.mul_bp_floor(6_500);
+
+    // Search wealthiest solvent real buyer: 1) Active Voyager Charter House -> 2) Nomad Guild -> 3) Iron Guild
+    let mut best_buyer: Option<(Milli, AccountId, OwnerId, String)> = None;
+    for (hid, ch) in &world.governance.voyager_book.charters {
+        if matches!(
+            ch.state,
+            crate::v2::voyagers::VoyageCharterStage::Dissolved { .. }
+        ) {
+            continue;
+        }
+        let acc = AccountId::NobleHouse(hid.clone());
+        let bal = world.ledger.balance(&acc);
+        let spendable = bal.mul_bp_floor(6_500);
+        if spendable >= voyager_ask.mul_bp_floor(7_500) {
+            let take = voyager_ask.min(spendable);
+            if best_buyer.as_ref().is_none_or(|b| take > b.0) {
+                best_buyer = Some((
+                    take,
+                    acc,
+                    OwnerId::NobleHouse(hid.clone()),
+                    format!("行商世家「{}」", ch.house_name),
+                ));
+            }
+        }
+    }
+    if best_buyer.is_none() {
+        for (gid, g) in &world.governance.voyager_book.nomad_guilds {
+            let acc = AccountId::NpcEco(format!("nomad:{gid}"));
+            let bal = world.ledger.balance(&acc);
+            let spendable = bal.mul_bp_floor(5_500);
+            if spendable >= voyager_ask.mul_bp_floor(7_000) {
+                let take = voyager_ask.min(spendable);
+                if best_buyer.as_ref().is_none_or(|b| take > b.0) {
+                    best_buyer = Some((
+                        take,
+                        acc,
+                        OwnerId::NpcEco(format!("nomad:{gid}")),
+                        format!("深空游牧行会「{}」", g.name),
+                    ));
+                }
+            }
+        }
+    }
+    if best_buyer.is_none() {
+        let guild_acc = AccountId::NpcEco("npc_shipyard_iron".into());
+        let bal = world.ledger.balance(&guild_acc);
+        let take = voyager_ask.min(bal.mul_bp_floor(6_000));
+        if take > Milli::ZERO {
+            best_buyer = Some((
+                take,
+                guild_acc,
+                OwnerId::NpcEco("npc_shipyard_iron".into()),
+                "星际重工二手商船收购财团".into(),
+            ));
+        }
+    }
+
+    let (sale_proceeds, buyer_label) = if let Some((pay, b_acc, b_owner, label)) = best_buyer {
+        if pay > Milli::ZERO {
+            world.ledger.transfer(
+                b_acc,
+                AccountId::Corp(proposal.corp_id.clone()),
+                pay,
+                format!("退单毛坯船壳 {ship_id} 改建远洋武装商船转卖 ({label})"),
+                None,
+            )?;
+            if let Some(c) = world.corps.get_mut(&proposal.corp_id) {
+                c.monthly_revenue_acc += pay;
+                c.total_deliveries += 1;
+            }
+        }
+        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
+        world.assets.transfer_ship_owner(ship_id, b_owner)?;
+        (pay, label)
+    } else {
+        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(world, ship_id)?;
+        (Milli::ZERO, "公司自持远洋商船资产".into())
+    };
+
+    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+        let cmd_sz = sh.specs.hull_class.command_size().max(1) as i64;
+        sh.name = format!("{}·毛坯改远洋武装方舟", proposal.blueprint_name);
+        sh.specs.hull_class = HullClass::Freighter;
+        sh.specs.firepower_milli = (sh.specs.firepower_milli / 3).max(12_000);
+        sh.specs.cargo_cap_milli = sh.specs.cargo_cap_milli.max(cmd_sz * 180_000);
+        sh.fleet_id = None;
+    }
+
+    let now_day = world.clock.day;
+    let note = format!(
+        "退单毛坯船壳止损变现 ({pitch_id} / {ship_id})：退回买方尾款 {} Cr，原龙骨改建为远洋武装商船售予{}，实收回血 {} Cr（零龙骨报废）！",
+        fmt_milli_int(refunded_to_polity),
+        buyer_label,
+        fmt_milli_int(sale_proceeds),
+    );
+    if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
+        p.merchant_converted = true;
+        p.bare_hull_sold_to_buyer = Some(buyer_label);
+        p.updated_day = now_day;
+        p.admiralty_notes.push(format!("D{now_day} {note}"));
+        p.stage = PitchStage::RedlineFailed {
+            hull_ship_id: Some(ship_id.to_string()),
+        };
+    }
     world.ledger.verify_invariants()?;
     Ok(note)
 }
@@ -4899,6 +5924,18 @@ pub fn plan_corp_pitch_daily_commands(
         if proposal.corp_id != corp.id {
             continue;
         }
+        if let PitchStage::RevisionRequested { directive, .. } = &proposal.stage {
+            cmds.push((
+                seat.clone(),
+                SeatCommand::RevisePitchDesign {
+                    pitch_id: proposal.id.clone(),
+                    directive: directive.clone(),
+                    revised_ask_price: None,
+                    note: Some("船厂 AI 已按海军部诉求完成非龙骨工程调整".into()),
+                },
+            ));
+            continue;
+        }
         if let PitchStage::CounterOffered {
             round,
             lord_offer_price,
@@ -5101,12 +6138,143 @@ pub fn plan_corp_pitch_monthly_commands(
 /// dispatches an additional modernization refit order to keep slipways busy without bloating hull count!
 pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
+
+    // Step 0A: Advance standing reusable Comprehensive Testbed ships — accelerating Duane reliability
+    // maturation (+36 operating part-months/mo) & building testbed tenure that lowers future pitch uncertainty!
+    let tb_ship_ids: Vec<String> = world
+        .contracts
+        .pitch_book
+        .testbed_ships
+        .keys()
+        .cloned()
+        .collect();
+    for sid in tb_ship_ids {
+        let Some(tb) = world.contracts.pitch_book.testbed_ships.get(&sid).cloned() else {
+            continue;
+        };
+        let still_owned = world.assets.ships.get(&sid).is_some_and(|sh| {
+            sh.hp_milli > 0 && sh.owner == OwnerId::Corp(tb.corp_id.clone())
+        });
+        if !still_owned || !world.corps.contains_key(&tb.corp_id) {
+            world.contracts.pitch_book.testbed_ships.remove(&sid);
+            continue;
+        }
+        let active_comp = tb
+            .mounted_component_id
+            .clone()
+            .filter(|cid| {
+                let sc = &world.corps[&tb.corp_id].science;
+                sc.components.get(cid).is_some_and(|c| {
+                    let rel = sc
+                        .reliability_telemetry
+                        .get(&c.id)
+                        .map(|t| t.current_matured_rel_bp)
+                        .unwrap_or_else(|| {
+                            c.measured_specs
+                                .as_ref()
+                                .unwrap_or(&c.predicted_specs)
+                                .reliability_bp
+                        });
+                    rel < 9_880
+                })
+            })
+            .or_else(|| {
+                resolve_testbed_component(world, &tb.corp_id, None)
+                    .ok()
+                    .and_then(|(id, _)| id)
+            });
+        let mut gained_bp = 0u32;
+        let mut comp_name_opt = tb.mounted_component_name.clone();
+        if let Some(ref cid) = active_comp {
+            if let Some(corp) = world.corps.get_mut(&tb.corp_id) {
+                let before_rel = corp
+                    .science
+                    .reliability_telemetry
+                    .get(cid)
+                    .map(|t| t.current_matured_rel_bp)
+                    .or_else(|| {
+                        corp.science.components.get(cid).map(|c| {
+                            c.measured_specs
+                                .as_ref()
+                                .unwrap_or(&c.predicted_specs)
+                                .reliability_bp
+                        })
+                    })
+                    .unwrap_or(0);
+                comp_name_opt = corp
+                    .science
+                    .components
+                    .get(cid)
+                    .map(|c| c.name.clone());
+                if let Some(after_rel) =
+                    crate::v2::corp_science::record_component_operating_telemetry(
+                        &mut corp.science,
+                        cid,
+                        0,
+                        1,
+                        36,
+                    )
+                {
+                    gained_bp = after_rel.saturating_sub(before_rel);
+                }
+            }
+        }
+        if let Some(tbm) = world.contracts.pitch_book.testbed_ships.get_mut(&sid) {
+            tbm.mounted_component_id = active_comp;
+            tbm.mounted_component_name = comp_name_opt;
+            tbm.cumulative_test_months = tbm.cumulative_test_months.saturating_add(1);
+            tbm.cumulative_reliability_gain_bp =
+                tbm.cumulative_reliability_gain_bp.saturating_add(gained_bp);
+        }
+    }
+
+    // Step 0B: AI MegaCorps with 0 Testbed ships & comfortable cash (>= 2500 Cr) automatically
+    // convert 1 owned idle Small/Medium hull (or buy 1 secondhand market hull) as a reusable Testbed!
+    let ai_corp_ids: Vec<(String, String)> = world
+        .corps
+        .values()
+        .filter(|c| matches!(c.controller, ControllerKind::Ai { .. }) && !c.receivership_active)
+        .map(|c| (c.id.clone(), c.host_polity_id.clone()))
+        .collect();
+    for (cid, host_pid) in ai_corp_ids {
+        let already_has_tb = world
+            .contracts
+            .pitch_book
+            .testbed_ships
+            .values()
+            .any(|t| t.corp_id == cid);
+        if already_has_tb {
+            continue;
+        }
+        if world.ledger.balance(&AccountId::Corp(cid.clone())) < Milli::from_int(2_500) {
+            continue;
+        }
+        let cand_ship = world
+            .assets
+            .ships
+            .values()
+            .find(|s| {
+                s.hp_milli > 0
+                    && s.fleet_id.is_none()
+                    && matches!(s.specs.hull_class.yard_scale(), YardScale::Small | YardScale::Medium)
+                    && (s.owner == OwnerId::Corp(cid.clone())
+                        || s.owner == OwnerId::Market(host_pid.clone()))
+                    && !world.contracts.pitch_book.testbed_ships.contains_key(&s.id)
+            })
+            .map(|s| s.id.clone());
+        if let Some(sid) = cand_ship {
+            let _ = configure_testbed_ship(world, &cid, &sid, "convert", None);
+        }
+    }
+
     let certified_pitches: Vec<BlueprintPitchProposal> = world
         .contracts
         .pitch_book
         .proposals
         .values()
-        .filter(|p| matches!(p.stage, PitchStage::CertifiedBlockI { .. }))
+        .filter(|p| {
+            matches!(p.stage, PitchStage::CertifiedBlockI { .. }) && !p.follow_on_truncated
+        })
         .cloned()
         .collect();
 
@@ -6219,6 +7387,332 @@ mod tests {
             upgraded_ship.specs.reliability_bp,
             green_new_build_rel
         );
+        w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn testbed_bare_hull_outfitting_targeted_revision_truncate_and_voyager_liquidation_conserve_sfc() {
+        let mut w = make_full_test_world("testbed_bare_hull_lifecycle", false, false);
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let hq_sys = w.corps[&cid].hq_system_id.clone();
+
+        // Give Corp and Polity comfortable working cash (conserved internal transfers from Households)
+        let _ = w.ledger.transfer(
+            AccountId::Households(pid.clone()),
+            AccountId::Corp(cid.clone()),
+            Milli::from_int(4_000),
+            "test_corp_seed",
+            None,
+        );
+        let _ = w.ledger.transfer(
+            AccountId::Households(pid.clone()),
+            AccountId::Polity(pid.clone()),
+            Milli::from_int(8_000),
+            "test_pol_seed",
+            None,
+        );
+
+        // Ensure Corp owns an idle Small hull to convert into a Standing Reusable Testbed!
+        let tb_ship_id = w.ids.alloc("shp");
+        let corv_specs = compute_frozen_blueprint_specs(HullClass::Corvette, 1, 1, 1, 0, "proc_standard");
+        w.assets.ships.insert(
+            tb_ship_id.clone(),
+            crate::v2::types::ShipInstance {
+                id: tb_ship_id.clone(),
+                name: "旧星鹰护卫艇".into(),
+                owner: OwnerId::Corp(cid.clone()),
+                blueprint_id: "bp_old_corv".into(),
+                specs: corv_specs.clone(),
+                hp_milli: corv_specs.max_hp_milli,
+                crew_assigned: 0,
+                training_bp: 10_000,
+                remaining_dv_milli: corv_specs.delta_v_milli,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(hq_sys.clone()),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 60,
+                origin: None,
+            },
+        );
+
+        // 1. Convert owned hull -> Standing Reusable Testbed & run 6 months of accelerated maturation!
+        let cruiser_bp = w.corps[&cid]
+            .blueprints
+            .values()
+            .find(|b| b.hull_class == HullClass::Cruiser)
+            .cloned()
+            .unwrap_or_else(|| w.corps[&cid].blueprints.values().next().cloned().unwrap());
+        let (_, unc_before) = compute_public_pitch_uncertainty_bp(
+            &w.contracts.pitch_book,
+            w.corps.get(&cid),
+            &cruiser_bp,
+        );
+        let msg_tb = configure_testbed_ship(&mut w, &cid, &tb_ship_id, "convert", None).unwrap();
+        assert!(msg_tb.contains("综合试验舰"));
+        for _ in 0..6 {
+            let _ = step_admiralty_modernization_month(&mut w).unwrap();
+        }
+        let tb_rec = &w.contracts.pitch_book.testbed_ships[&tb_ship_id];
+        assert_eq!(tb_rec.cumulative_test_months, 6);
+        let (_, unc_after) = compute_public_pitch_uncertainty_bp(
+            &w.contracts.pitch_book,
+            w.corps.get(&cid),
+            &cruiser_bp,
+        );
+        assert!(
+            unc_after < unc_before,
+            "Reusable Testbed tenure must reduce future pitch uncertainty ({unc_after} < {unc_before})"
+        );
+
+        // 2. Pitch -> Lord requests pre-keel targeted design revision -> Corp revises non-keel specs!
+        let _ = pitch_blueprint_to_polity(
+            &mut w,
+            &cid,
+            &cruiser_bp.id,
+            &pid,
+            Milli::from_int(3_200),
+            "new_hull_program",
+        )
+        .unwrap();
+        let pitch_id = w.contracts.pitch_book.proposals.keys().next().unwrap().clone();
+        let orig_pd = w.contracts.pitch_book.proposals[&pitch_id]
+            .predicted_specs
+            .pd_intercept_milli;
+        let _ = revise_pitch_design(
+            &mut w,
+            &Seat::Lord {
+                polity_id: pid.clone(),
+            },
+            &pitch_id,
+            "boost_thermal_anti_swarm",
+            None,
+            Some("请强化抗虫近防"),
+        )
+        .unwrap();
+        assert!(matches!(
+            w.contracts.pitch_book.proposals[&pitch_id].stage,
+            PitchStage::RevisionRequested { .. }
+        ));
+        let _ = revise_pitch_design(
+            &mut w,
+            &Seat::Corp {
+                corp_id: cid.clone(),
+            },
+            &pitch_id,
+            "boost_thermal_anti_swarm",
+            None,
+            None,
+        )
+        .unwrap();
+        let p_rev = &w.contracts.pitch_book.proposals[&pitch_id];
+        assert!(matches!(p_rev.stage, PitchStage::Pitched));
+        assert!(
+            p_rev.predicted_specs.pd_intercept_milli > orig_pd,
+            "Targeted anti-swarm revision must boost PD intercept"
+        );
+
+        // 3. Simulate completed bare-hull sea trial -> In-Place Outfitting to Lead Ship -> Completes cleanly!
+        let bare_ship_id = w.ids.alloc("shp");
+        let bare_specs = p_rev.predicted_specs.clone();
+        w.assets.ships.insert(
+            bare_ship_id.clone(),
+            crate::v2::types::ShipInstance {
+                id: bare_ship_id.clone(),
+                name: "毛坯验证一号舰".into(),
+                owner: OwnerId::Corp(cid.clone()),
+                blueprint_id: cruiser_bp.id.clone(),
+                specs: bare_specs.clone(),
+                hp_milli: bare_specs.max_hp_milli,
+                crew_assigned: 0,
+                training_bp: 10_000,
+                remaining_dv_milli: bare_specs.delta_v_milli,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(hq_sys.clone()),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            },
+        );
+        let contract_id = w.ids.alloc("pprog");
+        let esc_ret = AccountId::Escrow {
+            contract_id: contract_id.clone(),
+            sub: EscrowSubAccount::Retention,
+        };
+        w.ledger
+            .transfer(
+                AccountId::Polity(pid.clone()),
+                esc_ret,
+                Milli::from_int(960),
+                "test_ret",
+                None,
+            )
+            .unwrap();
+        {
+            let p = w.contracts.pitch_book.proposals.get_mut(&pitch_id).unwrap();
+            p.agreed_prototype_price = Some(Milli::from_int(3_200));
+            p.prototype_contract_id = Some(contract_id.clone());
+            p.prototype_ship_id = Some(bare_ship_id.clone());
+            p.sea_trial_report = Some(SeaTrialCalibrationReport {
+                day: w.clock.day,
+                prototype_ship_id: bare_ship_id.clone(),
+                measured_specs: bare_specs.clone(),
+                firepower_delta_bp: 200,
+                dv_delta_bp: 100,
+                armor_delta_bp: 0,
+                composite_perf_delta_bp: 150,
+                real_cost_delta_bp: 0,
+                serial_tolerance_bp: 150,
+                credibility_before_bp: 7_500,
+                credibility_after_bp: 7_800,
+                uncertainty_before_bp: unc_after,
+                uncertainty_after_bp: unc_after / 2,
+                adjusted_ceiling_price: Milli::from_int(3_200),
+                rect_cost: Milli::ZERO,
+                outcome: SeaTrialOutcome::OnTargetOrExceeded,
+                summary_note: "达标".into(),
+            });
+            p.stage = PitchStage::SeaTrialCompleted {
+                measured_specs: bare_specs.clone(),
+                real_cost_delta_bp: 0,
+                outcome: SeaTrialOutcome::OnTargetOrExceeded,
+            };
+        }
+
+        let _ = settle_sea_trial_calibration(
+            &mut w,
+            &Seat::Lord {
+                polity_id: pid.clone(),
+            },
+            &pitch_id,
+            "outfit_bare_hull_to_lead_ship",
+        )
+        .unwrap();
+        assert!(matches!(
+            w.contracts.pitch_book.proposals[&pitch_id].stage,
+            PitchStage::OutfittingLeadShip { .. }
+        ));
+        assert!(!w.contracts.pitch_book.bare_hull_outfitting_jobs.is_empty());
+
+        let mut days_taken = 0u32;
+        for _ in 0..3_000 {
+            days_taken += 1;
+            let _ = step_ship_pitch_day(&mut w).unwrap();
+            if w.contracts.pitch_book.bare_hull_outfitting_jobs.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            w.contracts.pitch_book.bare_hull_outfitting_jobs.is_empty(),
+            "Bare-hull outfitting must complete (ran {days_taken} days)"
+        );
+        assert!(
+            w.contracts
+                .pitch_book
+                .lead_ship_refurbished_ids
+                .contains(&bare_ship_id),
+            "Same physical bare hull must graduate cleanly as Lead Ship"
+        );
+        assert_eq!(w.assets.ships[&bare_ship_id].owner, OwnerId::Polity(pid.clone()));
+
+        // 4. Test `sell_bare_hull_to_voyager` on a rejected bare hull -> sells physical hull & conserves SFC!
+        let _ = pitch_blueprint_to_polity(
+            &mut w,
+            &cid,
+            &cruiser_bp.id,
+            &pid,
+            Milli::from_int(2_800),
+            "new_hull_program",
+        )
+        .unwrap();
+        let pitch2 = w
+            .contracts
+            .pitch_book
+            .proposals
+            .keys()
+            .find(|k| *k != &pitch_id)
+            .unwrap()
+            .clone();
+        let bare2 = w.ids.alloc("shp");
+        let c2 = w.ids.alloc("pprog");
+        w.assets.ships.insert(
+            bare2.clone(),
+            crate::v2::types::ShipInstance {
+                id: bare2.clone(),
+                name: "退单毛坯验证壳".into(),
+                owner: OwnerId::Corp(cid.clone()),
+                blueprint_id: cruiser_bp.id.clone(),
+                specs: bare_specs.clone(),
+                hp_milli: bare_specs.max_hp_milli,
+                crew_assigned: 0,
+                training_bp: 10_000,
+                remaining_dv_milli: bare_specs.delta_v_milli,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(hq_sys),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            },
+        );
+        w.ledger
+            .transfer(
+                AccountId::Polity(pid.clone()),
+                AccountId::Escrow {
+                    contract_id: c2.clone(),
+                    sub: EscrowSubAccount::Retention,
+                },
+                Milli::from_int(840),
+                "test_ret2",
+                None,
+            )
+            .unwrap();
+        {
+            let p2 = w.contracts.pitch_book.proposals.get_mut(&pitch2).unwrap();
+            p2.agreed_prototype_price = Some(Milli::from_int(2_800));
+            p2.prototype_contract_id = Some(c2);
+            p2.prototype_ship_id = Some(bare2.clone());
+            p2.sea_trial_report = Some(SeaTrialCalibrationReport {
+                day: w.clock.day,
+                prototype_ship_id: bare2.clone(),
+                measured_specs: bare_specs.clone(),
+                firepower_delta_bp: -1_100,
+                dv_delta_bp: -900,
+                armor_delta_bp: -400,
+                composite_perf_delta_bp: -950,
+                real_cost_delta_bp: 1_500,
+                serial_tolerance_bp: 200,
+                credibility_before_bp: 7_800,
+                credibility_after_bp: 6_600,
+                uncertainty_before_bp: unc_after,
+                uncertainty_after_bp: unc_after / 2,
+                adjusted_ceiling_price: Milli::from_int(2_100),
+                rect_cost: Milli::from_int(600),
+                outcome: SeaTrialOutcome::SafetyRedlineFailed,
+                summary_note: "红线退单".into(),
+            });
+            p2.stage = PitchStage::RedlineFailed {
+                hull_ship_id: Some(bare2.clone()),
+            };
+        }
+        let msg_sell = settle_sea_trial_calibration(
+            &mut w,
+            &Seat::Corp { corp_id: cid },
+            &pitch2,
+            "sell_bare_hull_to_voyager",
+        )
+        .unwrap();
+        assert!(msg_sell.contains("止损变现"));
+        assert_eq!(w.assets.ships[&bare2].specs.hull_class, HullClass::Freighter);
+        assert!(w.contracts.pitch_book.proposals[&pitch2].merchant_converted);
+        assert!(w.contracts.pitch_book.proposals[&pitch2]
+            .bare_hull_sold_to_buyer
+            .is_some());
         w.ledger.verify_invariants().unwrap();
     }
 }

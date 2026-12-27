@@ -4094,6 +4094,24 @@ pub enum SeatCommand {
         pitch_id: String,
         action: String,
     },
+    /// Designate/retrofit a reusable standing Testbed Ship (owned or secondhand), mount a subsystem
+    /// for accelerated Duane reliability maturation & uncertainty reduction, or retire it back to normal duty.
+    ConfigureTestbedShip {
+        ship_id: String,
+        action: String,
+        #[serde(default)]
+        component_id: Option<String>,
+    },
+    /// Lord issues a targeted engineering revision directive (pre-keel OR post-bare-hull sea trial)
+    /// without scrapping the program; Corp applies the non-keel engineering trade-off and resubmits/outfits!
+    RevisePitchDesign {
+        pitch_id: String,
+        directive: String,
+        #[serde(default)]
+        revised_ask_price: Option<Milli>,
+        #[serde(default)]
+        note: Option<String>,
+    },
 
     // --- [phase2-space-city] Million-Person Space-City Economy & PortCall Resupply Charter ---
     ConfigureShipSpaceCity {
@@ -4443,6 +4461,7 @@ impl SeatCommand {
             // --- [prototype-pitch-ai] ---
             | SeatCommand::PitchBlueprintToPolity { .. }
             | SeatCommand::ReplyPitchCounterOffer { .. }
+            | SeatCommand::ConfigureTestbedShip { .. }
             // --- [phase2-patent-ecosystem] ---
             | SeatCommand::SetActiveRdFrontiers { .. }
             | SeatCommand::PublishPatentListing { .. }
@@ -4460,6 +4479,7 @@ impl SeatCommand {
             | SeatCommand::AcceptVoyagerOrNomadCommission { .. }
             // --- [prototype-pitch-ai] ---
             | SeatCommand::SettleSeaTrialCalibration { .. }
+            | SeatCommand::RevisePitchDesign { .. }
             // --- [phase2-space-city] ---
             | SeatCommand::ConfigureShipSpaceCity { .. }
             // --- [p4a-workshop-voyager] ---
@@ -4589,6 +4609,8 @@ impl SeatCommand {
             SeatCommand::ReviewBlueprintPitch { .. } => "review_blueprint_pitch",
             SeatCommand::ReplyPitchCounterOffer { .. } => "reply_pitch_counter_offer",
             SeatCommand::SettleSeaTrialCalibration { .. } => "settle_sea_trial_calibration",
+            SeatCommand::ConfigureTestbedShip { .. } => "configure_testbed_ship",
+            SeatCommand::RevisePitchDesign { .. } => "revise_pitch_design",
             // --- [phase2-space-city] ---
             SeatCommand::ConfigureShipSpaceCity { .. } => "configure_ship_space_city",
             // --- [p4a-workshop-voyager] ---
@@ -5276,12 +5298,27 @@ impl SeatCommand {
                   f("revised_ask_price", "number", false, "accept=false 时的船厂修正要价 (第3轮未接受则自动终止议价)"),
               ],
               r#"{"type":"reply_pitch_counter_offer","pitch_id":"pitch_1","accept":true,"revised_ask_price":null}"#),
-            c("settle_sea_trial_calibration", "shared", "contracts", "结算原型机海试实测校准结果：定型认证 Block I 开启列装/改装、接受实测调价、注资 Block IA 返坞整改或将红线船体改建为重商船",
+            c("settle_sea_trial_calibration", "shared", "contracts", "结算大船毛坯核心海试实测校准结果：定型认证 Block I、毛坯原地补舾装转正为正式首舰、仅收首舰砍掉后续批次、按实测调价、返坞整改或将退单毛坯壳改建商船转卖行商回血",
               vec![
                   f("pitch_id", "string", true, "已完成海试的推销提案 ID"),
-                  f("action", "enum(certify_and_order_series|accept_adjusted_budget|fund_block_1a_rectification|convert_failed_hull_to_merchant)", true, "海试校准结算动作"),
+                  f("action", "enum(certify_and_order_series|outfit_bare_hull_to_lead_ship|accept_lead_truncate_series|accept_adjusted_budget|fund_block_1a_rectification|convert_failed_hull_to_merchant|sell_bare_hull_to_voyager|retain_prototype)", true, "海试校准结算动作"),
               ],
-              r#"{"type":"settle_sea_trial_calibration","pitch_id":"pitch_1","action":"certify_and_order_series"}"#),
+              r#"{"type":"settle_sea_trial_calibration","pitch_id":"pitch_1","action":"outfit_bare_hull_to_lead_ship"}"#),
+            c("configure_testbed_ship", "corp", "science", "配置公司常备可复用「综合试验舰」：将自有或二手旧船改造成永久试验母舰、挂载新研部件加速可靠性熟化并压低未来蓝图海试不确定度，或退役还俗",
+              vec![
+                  f("ship_id", "string", true, "目标舰船 ID（自有船或本国市场可购二手船）"),
+                  f("action", "enum(convert|mount|retire)", true, "操作类型：convert 改装为常备试验舰 / mount 挂载试验部件 / retire 解除试验舰编制"),
+                  f("component_id", "string", false, "可选：要挂载到试验舰持续实测的部件 ID（省略则自动选取本厂最新低可靠部件）"),
+              ],
+              r#"{"type":"configure_testbed_ship","ship_id":"shp_1","action":"convert","component_id":"comp_gen0_thruster"}"#),
+            c("revise_pitch_design", "shared", "contracts", "客户与船厂的定向改图博弈：领主在铺龙骨前或毛坯海试后提出定向修改要求，船厂在原蓝图/原毛坯船壳上执行非龙骨工程取舍并重新送审或原地舾装",
+              vec![
+                  f("pitch_id", "string", true, "目标推销提案 ID"),
+                  f("directive", "enum(lower_cost|boost_speed_dv|boost_thermal_anti_swarm|boost_armor_reliability)", true, "定向修改诉求（降本减配 / 提速增程 / 强化抗虫热能近防 / 增甲提可靠性）"),
+                  f("revised_ask_price", "number", false, "船厂提交改图方案时的新报价 (Cr，可选)"),
+                  f("note", "string", false, "附加修改说明 (可选)"),
+              ],
+              r#"{"type":"revise_pitch_design","pitch_id":"pitch_1","directive":"boost_thermal_anti_swarm","revised_ask_price":3400,"note":"加强抗虫近防与热能输出"}"#),
             // --- [phase2-space-city] ---
             c("configure_ship_space_city", "shared", "military", "配置舰船太空移动舰城运行宪章：过境星港付费补给策略、星际商业街舱位租金与消费税率、以及深空随舰工坊生产模式（领主可配本国皇家舰船，公司可配自营船队）",
               vec![
@@ -6212,6 +6249,17 @@ mod schema_tests {
             SeatCommand::SettleSeaTrialCalibration {
                 pitch_id: "pitch_1".into(),
                 action: "certify_and_order_series".into(),
+            },
+            SeatCommand::ConfigureTestbedShip {
+                ship_id: "shp_1".into(),
+                action: "convert".into(),
+                component_id: Some("comp_gen0_thruster".into()),
+            },
+            SeatCommand::RevisePitchDesign {
+                pitch_id: "pitch_1".into(),
+                directive: "boost_thermal_anti_swarm".into(),
+                revised_ask_price: Some(Milli::from_int(3_400)),
+                note: Some("强化抗虫热能近防".into()),
             },
             // --- [phase2-space-city] ---
             SeatCommand::ConfigureShipSpaceCity {

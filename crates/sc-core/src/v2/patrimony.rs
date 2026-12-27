@@ -10,6 +10,16 @@ pub struct Holdings {
     by_firm: BTreeMap<String, Position>,
     last_invest: Option<u32>,
 }
+
+impl Holdings {
+    pub(crate) fn houses_with_positions(&self) -> std::collections::BTreeSet<String> {
+        self.by_firm
+            .values()
+            .filter(|pos| pos.residual_bp > 0)
+            .map(|pos| pos.house.clone())
+            .collect()
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Position {
     planet: String,

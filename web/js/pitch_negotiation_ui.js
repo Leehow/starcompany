@@ -52,13 +52,78 @@ const HULL_LABEL_ZH = {
 const STAGE_BADGE_CLS = {
   pitched: 'v2-pill-cyan',
   counter_offered: 'v2-pill-warn',
+  revision_requested: 'v2-pill-warn',
   prototype_approved: 'v2-pill-cyan',
+  outfitting_lead_ship: 'v2-pill-good',
   sea_trial_completed: 'v2-pill-gold',
   certified_block_i: 'v2-pill-good',
   rectification_offered: 'v2-pill-warn',
   redline_failed: 'v2-pill-danger',
   rejected: 'v2-pill-danger',
 };
+
+function renderTestbedFleetStripHtml(testbeds, corpShips, components) {
+  const tbList = Array.isArray(testbeds) ? testbeds : [];
+  const tbIds = new Set(tbList.map((t) => t.ship_id));
+  const candidates = (Array.isArray(corpShips) ? corpShips : []).filter(
+    (s) => !tbIds.has(s.id) && !s.fleet_id && num(s.hp_milli, 1) > 0
+  );
+  const compOpts = (Array.isArray(components) ? components : [])
+    .slice(0, 24)
+    .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name || c.id)}</option>`)
+    .join('');
+
+  return `
+    <div style="margin-top:8px;margin-bottom:10px;padding:9px 11px;border-radius:8px;background:rgba(30,41,59,0.58);border:1px solid rgba(125,211,252,0.28)" data-morph-key="corp-testbed-strip">
+      <div class="v2-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
+        <strong style="font-size:12.5px;color:#7dd3fc">🧪 常备可复用「综合试验舰」编制 (${tbList.length} 艘 · 挂装新部件加速可靠性熟化并压低未来蓝图海试不确定度)</strong>
+      </div>
+      ${tbList.length > 0 ? `
+        <div class="v2-col" style="gap:5px;margin-bottom:6px">
+          ${tbList.map((tb) => `
+            <div class="v2-between v2-mono" data-morph-key="testbed-${escapeHtml(tb.ship_id)}" style="font-size:11.5px;padding:5px 8px;border-radius:6px;background:rgba(0,0,0,0.28);flex-wrap:wrap;gap:6px">
+              <span>
+                <b>${escapeHtml(tb.ship_name)}</b> (${escapeHtml(hullZh(tb.hull_class))}${tb.was_secondhand ? ' · 二手改装' : ''})
+                · 挂装 <b style="color:#fde68a">${escapeHtml(tb.mounted_component_name || tb.mounted_component_id || '自动轮测')}</b>
+                · 累计实海 <b>${num(tb.cumulative_test_months)} 月</b> (可靠性 +${fmtBp(tb.cumulative_reliability_gain_bp)})
+              </span>
+              <span class="v2-row" style="gap:5px">
+                ${compOpts ? `<select class="v2-select" data-testbed-mount-comp="${escapeHtml(tb.ship_id)}" style="font-size:11px;padding:2px 6px">${compOpts}</select>
+                <button type="button" class="v2-btn v2-btn-sm" data-testbed-action="mount" data-ship-id="${escapeHtml(tb.ship_id)}">换装部件</button>` : ''}
+                <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-testbed-action="retire" data-ship-id="${escapeHtml(tb.ship_id)}">解除试验编</button>
+              </span>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<div class="v2-muted" style="font-size:11.5px;margin-bottom:6px">当前暂无常备综合试验舰：可将自有空闲船或二手旧船低成本改装为永久试验母舰，循环服役数十年！</div>'}
+      ${candidates.length > 0 ? `
+        <div class="v2-row" style="gap:6px;flex-wrap:wrap;align-items:center">
+          <select class="v2-select" data-testbed-convert-ship style="font-size:11.5px;max-width:260px">
+            ${candidates.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(hullZh(s.hull_class))})</option>`).join('')}
+          </select>
+          <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-testbed-action="convert">🧪 改装为常备综合试验舰</button>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderActiveOutfittingsHtml(outfits) {
+  if (!Array.isArray(outfits) || outfits.length === 0) return '';
+  return `
+    <div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:rgba(14,116,144,0.22);border:1px solid rgba(56,189,248,0.38)">
+      <strong style="color:#7dd3fc;font-size:12.5px">⚓ 毛坯核心首舰原地舾装转正队列 (${outfits.length} 艘 · 补装装甲/满编武器/舱室直接转正入列 · 零龙骨浪费)</strong>
+      <div class="v2-col" style="gap:5px;margin-top:6px">
+        ${outfits.map((oj) => `
+          <div class="v2-between v2-mono" data-morph-key="pitch-outfit-${escapeHtml(oj.id)}" style="font-size:11.5px;padding:5px 8px;border-radius:6px;background:rgba(0,0,0,0.28);flex-wrap:wrap;gap:6px">
+            <span><b>${escapeHtml(oj.blueprint_name)}</b> (${escapeHtml(hullZh(oj.hull_class))} · ${escapeHtml(oj.ship_id)})${oj.revision_directive ? ` · 改图 <b>${escapeHtml(oj.revision_directive)}</b>` : ''}</span>
+            <span>舾装进度 <b style="color:#6ee7b7">${num(oj.progress_pct)}%</b> (${num(oj.completed_labor)}/${num(oj.total_labor)}h)</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
 
 function hullZh(hc) {
   return HULL_LABEL_ZH[String(hc || '').toLowerCase()] || String(hc || '-');
@@ -176,7 +241,11 @@ export function renderCorpPitchNegotiationHtml(view) {
   const credBp = num(pb.corp_credibility_bp, 7500);
   const proposals = Array.isArray(pb.proposals) ? pb.proposals : [];
   const refits = Array.isArray(pb.active_refit_jobs) ? pb.active_refit_jobs : [];
+  const testbeds = Array.isArray(pb.testbed_ships) ? pb.testbed_ships : [];
+  const outfits = Array.isArray(pb.active_outfitting_jobs) ? pb.active_outfitting_jobs : [];
   const econs = Array.isArray(pb.slipway_economics) ? pb.slipway_economics : [];
+  const corpShips = Array.isArray(view?.corp?.ships) ? view.corp.ships : [];
+  const corpComps = Array.isArray(view?.corp?.science?.components) ? view.corp.science.components : [];
   const bps = Array.isArray(view?.corp?.blueprints) ? view.corp.blueprints.filter((b) => b.valid !== false) : [];
   const hostPid = view?.corp?.host_polity_id || 'empire_0';
   const armsExport = Boolean(view?.charter?.arms_export);
@@ -204,6 +273,8 @@ export function renderCorpPitchNegotiationHtml(view) {
       </div>
 
       ${renderSlipwayEconomicsStripHtml(econs)}
+
+      ${renderTestbedFleetStripHtml(testbeds, corpShips, corpComps)}
 
       <form class="v2-bay-card" data-form-pitch-blueprint style="margin-bottom:10px;background:rgba(15,23,42,0.55)">
         <div class="v2-row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
@@ -280,18 +351,37 @@ export function renderCorpPitchNegotiationHtml(view) {
                   </div>
                 ` : ''}
 
+                ${p.stage_kind === 'outfitting_lead_ship' ? `
+                  <div class="v2-between v2-mono" style="margin-top:6px;font-size:11.5px;color:#6ee7b7">
+                    <span>⚓ 毛坯船壳 ${escapeHtml(p.prototype_ship_id || '-')} 原地补舾装转正中（零龙骨浪费）</span>
+                    <span>舾装进度 <b>${num(p.outfitting_progress_pct, 0)}%</b></span>
+                  </div>
+                ` : ''}
+
+                ${p.stage_kind === 'revision_requested' ? `
+                  <div class="v2-row" style="margin-top:8px;gap:8px;flex-wrap:wrap;align-items:center">
+                    <span class="v2-mono" style="font-size:12px;color:#fde68a">客户定向改图指令 (第 ${num(p.revision_count)}/3 轮)：<b>${escapeHtml(p.pending_revision_directive || 'boost_armor_reliability')}</b></span>
+                    <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-revise="${escapeHtml(p.id)}" data-directive="${escapeHtml(p.pending_revision_directive || 'boost_armor_reliability')}">📐 执行非龙骨改图并${p.prototype_ship_id ? '在原毛坯壳原地舾装' : '重新递交评审'}</button>
+                    ${p.prototype_ship_id ? `<button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-pitch-settle="${escapeHtml(p.id)}" data-action="sell_bare_hull_to_voyager">🚢 退单止损 · 毛坯改商船转卖行商</button>` : ''}
+                  </div>
+                ` : ''}
+
                 ${['sea_trial_completed', 'rectification_offered', 'redline_failed'].includes(p.stage_kind) ? `
                   <div class="v2-row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
                     ${p.sea_trial_outcome === 'on_target_or_exceeded' ? `
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="certify_and_order_series">⚓ 定型认证 Block I · 承接列装/改装大单</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="outfit_bare_hull_to_lead_ship">⚓ 毛坯原地补舾装转正为正式首舰</button>
+                      <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="certify_and_order_series">✓ 快速定型认证 Block I</button>
                     ` : ''}
                     ${p.sea_trial_outcome === 'minor_shortfall' ? `
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="accept_adjusted_budget">📉 接受实测调价 (${fmt(p.adjusted_ceiling_price, 1)} Cr) 定型</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="outfit_bare_hull_to_lead_ship">⚓ 按实测折价原地舾装转正首舰</button>
+                      <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="accept_adjusted_budget">📉 快速调价 (${fmt(p.adjusted_ceiling_price, 1)} Cr) 定型</button>
                       <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="fund_block_1a_rectification">🔧 联合注资 Block IA 返坞整改</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-pitch-settle="${escapeHtml(p.id)}" data-action="sell_bare_hull_to_voyager">🚢 退单毛坯转卖行商回血</button>
                     ` : ''}
                     ${p.sea_trial_outcome === 'safety_redline_failed' && !p.merchant_converted ? `
                       <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="fund_block_1a_rectification">🔧 返坞执行 Block IA 安全整改</button>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-pitch-settle="${escapeHtml(p.id)}" data-action="convert_failed_hull_to_merchant">🚢 保留实体船壳 · 降级改建重型商船变现</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-pitch-settle="${escapeHtml(p.id)}" data-action="sell_bare_hull_to_voyager">🚢 保留毛坯龙骨 · 改远洋商船卖给行商回血</button>
+                      <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="convert_failed_hull_to_merchant">📦 转售铁工重商船</button>
                     ` : ''}
                   </div>
                 ` : ''}
@@ -300,6 +390,8 @@ export function renderCorpPitchNegotiationHtml(view) {
           }).join('')}
         </div>
       `}
+
+      ${renderActiveOutfittingsHtml(outfits)}
 
       ${renderActiveRefitsHtml(refits)}
 
@@ -333,6 +425,7 @@ export function renderLordPitchNegotiationHtml(view) {
   const credBp = num(pb.corp_credibility_bp, 7500);
   const proposals = Array.isArray(pb.proposals) ? pb.proposals : [];
   const refits = Array.isArray(pb.active_refit_jobs) ? pb.active_refit_jobs : [];
+  const outfits = Array.isArray(pb.active_outfitting_jobs) ? pb.active_outfitting_jobs : [];
   const econs = Array.isArray(pb.slipway_economics) ? pb.slipway_economics : [];
 
   const activeProposals = proposals.filter((p) => !['certified_block_i', 'rejected'].includes(p.stage_kind) && !(p.stage_kind === 'redline_failed' && p.merchant_converted));
@@ -389,34 +482,67 @@ export function renderLordPitchNegotiationHtml(view) {
                     ` : ''}
                     <button type="button" class="v2-btn v2-btn-sm v2-btn-danger" data-lord-pitch-review="${escapeHtml(p.id)}" data-decision="reject">✕ 驳回立项</button>
                   </div>
+                  ${num(p.revision_count) < 3 ? `
+                    <div class="v2-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;align-items:center">
+                      <select class="v2-select" data-lord-rev-dir="${escapeHtml(p.id)}" style="font-size:11.5px;max-width:210px">
+                        <option value="lower_cost">要求降本减配 (-14% 成本)</option>
+                        <option value="boost_speed_dv">要求提速增程 (+14% Δv / +10% 推重)</option>
+                        <option value="boost_thermal_anti_swarm">要求抗虫热能近防改型 (+18% 近防)</option>
+                        <option value="boost_armor_reliability">要求增甲提可靠性 (+14% 装甲)</option>
+                      </select>
+                      <button type="button" class="v2-btn v2-btn-sm" data-lord-pitch-revise="${escapeHtml(p.id)}">📐 退回定向修改设计 (不废案)</button>
+                    </div>
+                  ` : ''}
+                ` : ''}
+
+                ${p.stage_kind === 'outfitting_lead_ship' ? `
+                  <div class="v2-mono v2-muted" style="margin-top:6px;font-size:11.5px;color:#6ee7b7">
+                    ⚓ 毛坯核心船体正原地补舾装转正为帝国首舰 · 进度 <b>${num(p.outfitting_progress_pct, 0)}%</b>
+                  </div>
                 ` : ''}
 
                 ${p.stage_kind === 'prototype_approved' ? `
                   <div class="v2-mono v2-muted" style="margin-top:6px;font-size:11.5px">
-                    🏗 船台在建进度 <b>${num(p.prototype_progress_pct, 0)}%</b> · 托管合同 ${escapeHtml(p.prototype_contract_id || '-')}（35%首付 + 35%合拢 + 30%海试尾款）
+                    🏗 毛坯核心测试舰在建进度 <b>${num(p.prototype_progress_pct, 0)}%</b> · 托管合同 ${escapeHtml(p.prototype_contract_id || '-')}（35%首付 + 35%合拢 + 30%海试尾款）
                   </div>
                 ` : ''}
 
                 ${['sea_trial_completed', 'rectification_offered', 'redline_failed'].includes(p.stage_kind) ? `
                   <div class="v2-row" style="margin-top:9px;gap:8px;flex-wrap:wrap">
                     ${p.sea_trial_outcome === 'on_target_or_exceeded' ? `
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="certify_and_order_series">⚓ 御准定型 Block I · 拨付跨代改装与列装预算</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="outfit_bare_hull_to_lead_ship">⚓ 御准毛坯原地补舾装转正首舰</button>
+                      <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="certify_and_order_series">✓ 快速定型并批产/改装</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-ghost" data-pitch-settle="${escapeHtml(p.id)}" data-action="accept_lead_truncate_series">✂ 仅折价收首舰 · 砍掉后续单</button>
                     ` : ''}
                     ${p.sea_trial_outcome === 'minor_shortfall' ? `
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="accept_adjusted_budget">📉 按实测核减上限 (${fmt(p.adjusted_ceiling_price, 1)} Cr) 接装</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-primary" data-pitch-settle="${escapeHtml(p.id)}" data-action="outfit_bare_hull_to_lead_ship">⚓ 按实测折价原地舾装转正首舰</button>
+                      <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="accept_lead_truncate_series">✂ 仅折价收首舰 · 砍单止损</button>
                       <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="fund_block_1a_rectification">🔧 拨款启动 Block IA 返坞整改</button>
                     ` : ''}
                     ${p.sea_trial_outcome === 'safety_redline_failed' && !p.merchant_converted ? `
                       <button type="button" class="v2-btn v2-btn-sm" data-pitch-settle="${escapeHtml(p.id)}" data-action="fund_block_1a_rectification">🔧 拨款返坞执行 Block IA 整改</button>
-                      <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-pitch-settle="${escapeHtml(p.id)}" data-action="convert_failed_hull_to_merchant">🚢 退回尾款 · 准许船壳改建重型商船</button>
+                      <button type="button" class="v2-btn v2-btn-sm v2-btn-amber" data-pitch-settle="${escapeHtml(p.id)}" data-action="sell_bare_hull_to_voyager">🚢 退回尾款 · 准许毛坯改商船转卖行商</button>
                     ` : ''}
                   </div>
+                  ${num(p.revision_count) < 3 && !p.merchant_converted ? `
+                    <div class="v2-row" style="margin-top:6px;gap:6px;flex-wrap:wrap;align-items:center">
+                      <select class="v2-select" data-lord-rev-dir="${escapeHtml(p.id)}" style="font-size:11.5px;max-width:210px">
+                        <option value="lower_cost">原壳改图：降本减配</option>
+                        <option value="boost_speed_dv">原壳改图：提速增程</option>
+                        <option value="boost_thermal_anti_swarm">原壳改图：抗虫热能近防</option>
+                        <option value="boost_armor_reliability">原壳改图：增甲提可靠性</option>
+                      </select>
+                      <button type="button" class="v2-btn v2-btn-sm" data-lord-pitch-revise="${escapeHtml(p.id)}">📐 令船厂在原毛坯壳上改图再舾装</button>
+                    </div>
+                  ` : ''}
                 ` : ''}
               </div>
             `;
           }).join('')}
         </div>
       `}
+
+      ${renderActiveOutfittingsHtml(outfits)}
 
       ${renderActiveRefitsHtml(refits)}
 
@@ -489,6 +615,53 @@ export function handlePitchUiClick(btn, containerEl, sendCmd) {
       pitch_id: btn.dataset.pitchSettle,
       action: btn.dataset.action,
     });
+    return true;
+  }
+
+  if (btn.dataset.lordPitchRevise) {
+    const pitchId = btn.dataset.lordPitchRevise;
+    const sel = containerEl?.querySelector(`[data-lord-rev-dir="${CSS.escape(pitchId)}"]`);
+    const directive = String(sel?.value || 'boost_armor_reliability');
+    sendCmd?.({
+      type: 'revise_pitch_design',
+      pitch_id: pitchId,
+      directive,
+      revised_ask_price: null,
+      note: null,
+    });
+    return true;
+  }
+
+  if (btn.dataset.pitchRevise) {
+    sendCmd?.({
+      type: 'revise_pitch_design',
+      pitch_id: btn.dataset.pitchRevise,
+      directive: String(btn.dataset.directive || 'boost_armor_reliability'),
+      revised_ask_price: null,
+      note: null,
+    });
+    return true;
+  }
+
+  if (btn.dataset.testbedAction) {
+    const action = btn.dataset.testbedAction;
+    let shipId = btn.dataset.shipId || '';
+    let componentId = null;
+    if (action === 'convert') {
+      const sel = containerEl?.querySelector('[data-testbed-convert-ship]');
+      shipId = String(sel?.value || '').trim();
+    } else if (action === 'mount' && shipId) {
+      const sel = containerEl?.querySelector(`[data-testbed-mount-comp="${CSS.escape(shipId)}"]`);
+      componentId = sel?.value ? String(sel.value).trim() : null;
+    }
+    if (shipId) {
+      sendCmd?.({
+        type: 'configure_testbed_ship',
+        ship_id: shipId,
+        action,
+        component_id: componentId,
+      });
+    }
     return true;
   }
 

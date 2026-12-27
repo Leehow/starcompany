@@ -24,10 +24,11 @@ use crate::v2::patent_ecosystem::TechFrontier;
 use crate::v2::ship_cohorts::{self, ShipCohortRole};
 use crate::v2::types::{
     fnv1a64, AccountId, BlueprintV2, CharId, ColonizationStage, ComponentDevStage, ContractId,
-    FleetDoctrine, FleetId, FleetV2, FrozenShipSpecs, HouseDealOffer, HouseId, HullClass,
-    LocationId, NpcShipyardQuote, OwnerId, PlanetBuildingKind, PlanetGovernance, PlanetId,
-    PlanetPopPool, PolityId, ProcurementContract, RfqSpec, RfqStatus, RfqTender, Seat, ShipId,
-    ShipInstance, ShipOriginV2, SystemId, TrainingCohort, WorldV2, YardScale, PERSONS_PER_POP,
+    ControllerKind, FleetDoctrine, FleetId, FleetV2, FrozenShipSpecs, HouseDealOffer, HouseId,
+    HullClass, LocationId, NpcShipyardQuote, OwnerId, PlanetBuildingKind, PlanetGovernance,
+    PlanetId, PlanetPopPool, PolityId, ProcurementContract, RfqSpec, RfqStatus, RfqTender, Seat,
+    ShipId, ShipInstance, ShipOriginV2, SystemId, TrainingCohort, WorldV2, YardScale,
+    PERSONS_PER_POP,
 };
 
 /// 15 months (`15 * 30 = 450` days) creator exclusivity window before empire-wide sharing (`2A`).
@@ -51,6 +52,8 @@ const REGIONAL_TRAINING_COST_PER_1K_MILLI: i64 = 15_000;
 const REGIONAL_TRAINING_DAYS: u32 = 60;
 const SURVIVAL_WORKFORCE_FLOOR_BP: i64 = 2_500;
 const REGIONAL_RD_BREAKTHROUGH_THRESHOLD_MILLI: i64 = 1_200_000; // 1,200.000 R&D work points
+const REGIONAL_DELIVERY_FLEET_SOFT_CAP: usize = 18;
+const AI_CONSOLIDATED_FLEET_MAX_SHIPS: usize = 24;
 
 fn fmt_milli(m: Milli) -> String {
     let raw = m.raw();
@@ -3070,38 +3073,73 @@ pub fn run_autonomous_planet_troop_and_crew_training(
     Ok(to_draft)
 }
 
-/// Embark ready `naval_reserve_persons` (`NavalCrew` + `Marine`) from `planet_id` onto any
-/// undercrewed local ships in that planet's Provincial Defense Fleet or Noble Retinue Fleet.
+/// Embark ready `naval_reserve_persons` (`NavalCrew` + `Marine`) from `planet_id` (and fallback
+/// friendly-port same-system / capital reserves for remaining `NavalCrew`) onto any undercrewed
+/// local ships in `fleet_id`.
 pub fn staff_local_fleet_from_planet_reserve(
     world: &mut WorldV2,
     polity_id: &str,
     planet_id: &str,
     fleet_id: &str,
 ) -> Result<i64, CoreError> {
-    let ship_ids: Vec<ShipId> = world
+    let (ship_ids, fleet_sys) = match world
         .polities
         .get(polity_id)
         .and_then(|p| p.fleets.get(fleet_id))
-        .map(|f| f.ship_ids.clone())
-        .unwrap_or_default();
+    {
+        Some(f) => (f.ship_ids.clone(), f.system_id.clone()),
+        None => return Ok(0),
+    };
+    let in_friendly_unblockaded_port = world.galaxy.systems.get(&fleet_sys).is_some_and(|s| {
+        s.owner_polity.as_deref() == Some(polity_id)
+            && s.occupied_by.is_none()
+            && s.blockaded_days == 0
+    });
+    let fallback_planets: Vec<PlanetId> = if in_friendly_unblockaded_port {
+        let mut list = Vec::new();
+        if let Some(sys) = world.galaxy.systems.get(&fleet_sys) {
+            let mut local_owned: Vec<PlanetId> = sys
+                .planet_ids
+                .iter()
+                .filter(|pid| {
+                    pid.as_str() != planet_id
+                        && world.galaxy.planets.get(*pid).is_some_and(|p| {
+                            p.owner_polity.as_deref() == Some(polity_id)
+                                && p.stage == ColonizationStage::Operational
+                        })
+                })
+                .cloned()
+                .collect();
+            local_owned.sort();
+            list.extend(local_owned);
+        }
+        if let Some(cap_pl) = world
+            .polities
+            .get(polity_id)
+            .map(|p| p.capital_planet_id.clone())
+        {
+            if cap_pl != planet_id && !list.contains(&cap_pl) {
+                list.push(cap_pl);
+            }
+        }
+        list
+    } else {
+        Vec::new()
+    };
 
     let mut total_embarked = 0_i64;
     for sid in ship_ids {
-        let avail_reserve = world
-            .polities
-            .get(polity_id)
-            .and_then(|p| p.pop_pools.get(planet_id))
-            .map(|pool| pool.naval_reserve_persons)
-            .unwrap_or(0);
-        if avail_reserve <= 0 {
-            break;
-        }
-        let Some(ship) = world.assets.ships.get(&sid) else {
+        let Some((crew_assigned, crew_nominal)) = world
+            .assets
+            .ships
+            .get(&sid)
+            .map(|s| (s.crew_assigned, s.specs.crew_nominal))
+        else {
             continue;
         };
         let tracked_cohorts = world.assets.ship_cohorts.get(&sid);
         // Only embark via `ship_cohorts` on ships that either have `crew_assigned == 0` or are already cohort-tracked!
-        if ship.crew_assigned > 0 && tracked_cohorts.is_none() {
+        if crew_assigned > 0 && tracked_cohorts.is_none() {
             continue;
         }
         let cur_nav = tracked_cohorts
@@ -3116,37 +3154,467 @@ pub fn staff_local_fleet_from_planet_reserve(
             })
             .unwrap_or(0);
 
-        let need_nav = (ship.specs.crew_nominal as i64 - cur_nav).max(0);
-        let target_marines = ((((ship.specs.crew_nominal as i64) / 4) + 500) / 1_000).max(1) * 1_000;
+        let mut need_nav = (crew_nominal as i64 - cur_nav).max(0);
+        let target_marines = ((((crew_nominal as i64) / 4) + 500) / 1_000).max(1) * 1_000;
         let need_marines = (target_marines - cur_marines).max(0);
 
-        let take_nav = need_nav.min(avail_reserve);
-        if take_nav > 0 {
-            ship_cohorts::embark_persons_to_ship(
-                world,
-                polity_id,
-                planet_id,
-                &sid,
-                ShipCohortRole::NavalCrew,
-                take_nav,
-            )?;
-            total_embarked += take_nav;
+        let avail_primary = world
+            .polities
+            .get(polity_id)
+            .and_then(|p| p.pop_pools.get(planet_id))
+            .map(|pool| pool.naval_reserve_persons)
+            .unwrap_or(0);
+        if avail_primary > 0 {
+            let take_nav = need_nav.min(avail_primary);
+            if take_nav > 0 {
+                ship_cohorts::embark_persons_to_ship(
+                    world,
+                    polity_id,
+                    planet_id,
+                    &sid,
+                    ShipCohortRole::NavalCrew,
+                    take_nav,
+                )?;
+                total_embarked += take_nav;
+                need_nav -= take_nav;
+            }
+            let rem_reserve = avail_primary - take_nav;
+            let take_marines = need_marines.min(rem_reserve);
+            if take_marines > 0 {
+                ship_cohorts::embark_persons_to_ship(
+                    world,
+                    polity_id,
+                    planet_id,
+                    &sid,
+                    ShipCohortRole::Marine,
+                    take_marines,
+                )?;
+                total_embarked += take_marines;
+            }
         }
-        let rem_reserve = avail_reserve - take_nav;
-        let take_marines = need_marines.min(rem_reserve);
-        if take_marines > 0 {
-            ship_cohorts::embark_persons_to_ship(
-                world,
-                polity_id,
-                planet_id,
-                &sid,
-                ShipCohortRole::Marine,
-                take_marines,
-            )?;
-            total_embarked += take_marines;
+
+        if need_nav > 0 {
+            for fb_pl in &fallback_planets {
+                if need_nav <= 0 {
+                    break;
+                }
+                let avail_fb = world
+                    .polities
+                    .get(polity_id)
+                    .and_then(|p| p.pop_pools.get(fb_pl))
+                    .map(|pool| pool.naval_reserve_persons)
+                    .unwrap_or(0);
+                let take = need_nav.min(avail_fb);
+                if take > 0 {
+                    ship_cohorts::embark_persons_to_ship(
+                        world,
+                        polity_id,
+                        fb_pl,
+                        &sid,
+                        ShipCohortRole::NavalCrew,
+                        take,
+                    )?;
+                    total_embarked += take;
+                    need_nav -= take;
+                }
+            }
         }
     }
     Ok(total_embarked)
+}
+
+fn is_splinter_fleet_name(name: &str) -> bool {
+    name.starts_with("待编预备分舰队")
+        || name.starts_with("撤退分舰队")
+        || name.starts_with("残躯返航编队")
+}
+
+/// Monthly staffing pass for living civilized AI polities:
+/// 1. Embarks available `naval_reserve_persons` onto undercrewed warships stationed in friendly
+///    unblockaded ports (local system -> capital -> other owned operational pools, 100% conserved!).
+/// 2. If warships remain below `crew_min` and training pipeline is smaller than the shortfall,
+///    triggers a bounded `1k`-quantized naval draft on an eligible DirectRule/capital planet.
+pub fn staff_undercrewed_ai_fleets_in_friendly_ports_month(
+    world: &mut WorldV2,
+) -> Result<i64, CoreError> {
+    let active_battle_sys: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let ai_polities: Vec<PolityId> = world
+        .polities
+        .values()
+        .filter(|p| {
+            !crate::v2::wild_factions::is_non_civilized_polity(&p.id)
+                && !p.defeated
+                && matches!(p.controller, ControllerKind::Ai { .. })
+        })
+        .map(|p| p.id.clone())
+        .collect();
+
+    let mut total_embarked = 0_i64;
+    for pid in ai_polities {
+        let cap_pl = world.polities[&pid].capital_planet_id.clone();
+        let mut owned_op_planets: Vec<PlanetId> = world
+            .polities
+            .get(&pid)
+            .map(|p| {
+                p.pop_pools
+                    .keys()
+                    .filter(|pl_id| {
+                        world.galaxy.planets.get(*pl_id).is_some_and(|pl| {
+                            pl.owner_polity.as_deref() == Some(pid.as_str())
+                                && pl.stage == ColonizationStage::Operational
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        owned_op_planets.sort();
+
+        // Collect all undercrewed warships in stationary fleets parked in friendly unblockaded ports.
+        let targets: Vec<(SystemId, ShipId)> = world
+            .polities
+            .get(&pid)
+            .map(|pol| {
+                let mut list = Vec::new();
+                for f in pol.fleets.values() {
+                    if !f.route.is_empty()
+                        || f.travel_days_left > 0
+                        || active_battle_sys.contains(&f.system_id)
+                    {
+                        continue;
+                    }
+                    let is_friendly = world.galaxy.systems.get(&f.system_id).is_some_and(|s| {
+                        s.owner_polity.as_deref() == Some(pid.as_str())
+                            && s.occupied_by.is_none()
+                            && s.blockaded_days == 0
+                    });
+                    if !is_friendly {
+                        continue;
+                    }
+                    for sid in &f.ship_ids {
+                        if let Some(sh) = world.assets.ships.get(sid) {
+                            if sh.hp_milli > 0
+                                && military::is_warship(sh.specs.hull_class)
+                                && sh.crew_assigned < sh.specs.crew_nominal
+                            {
+                                list.push((f.system_id.clone(), sid.clone()));
+                            }
+                        }
+                    }
+                }
+                list
+            })
+            .unwrap_or_default();
+
+        if targets.is_empty() {
+            continue;
+        }
+
+        let mut still_under_min_shortfall = 0_i64;
+        for (sys_id, sid) in targets {
+            let Some((crew_assigned, crew_min, crew_nominal)) = world
+                .assets
+                .ships
+                .get(&sid)
+                .map(|s| (s.crew_assigned, s.specs.crew_min, s.specs.crew_nominal))
+            else {
+                continue;
+            };
+            let tracked = world.assets.ship_cohorts.get(&sid);
+            if crew_assigned > 0 && tracked.is_none() {
+                continue;
+            }
+            let cur_nav = tracked
+                .map(|cs| ship_cohorts::naval_crew_persons(cs))
+                .unwrap_or(0);
+            let mut need_nav = (crew_nominal as i64 - cur_nav).max(0);
+            if need_nav <= 0 {
+                continue;
+            }
+
+            let mut candidate_pls: Vec<PlanetId> = Vec::new();
+            if let Some(sys) = world.galaxy.systems.get(&sys_id) {
+                let mut local_pls: Vec<PlanetId> = sys
+                    .planet_ids
+                    .iter()
+                    .filter(|pl_id| {
+                        world.galaxy.planets.get(*pl_id).is_some_and(|pl| {
+                            pl.owner_polity.as_deref() == Some(pid.as_str())
+                                && pl.stage == ColonizationStage::Operational
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                local_pls.sort();
+                candidate_pls.extend(local_pls);
+            }
+            if !candidate_pls.contains(&cap_pl) {
+                candidate_pls.push(cap_pl.clone());
+            }
+            for pl_id in &owned_op_planets {
+                if !candidate_pls.contains(pl_id) {
+                    candidate_pls.push(pl_id.clone());
+                }
+            }
+
+            for src_pl in candidate_pls {
+                if need_nav <= 0 {
+                    break;
+                }
+                let avail = world
+                    .polities
+                    .get(&pid)
+                    .and_then(|p| p.pop_pools.get(&src_pl))
+                    .map(|pool| pool.naval_reserve_persons)
+                    .unwrap_or(0);
+                let take = need_nav.min(avail);
+                if take > 0 {
+                    ship_cohorts::embark_persons_to_ship(
+                        world,
+                        &pid,
+                        &src_pl,
+                        &sid,
+                        ShipCohortRole::NavalCrew,
+                        take,
+                    )?;
+                    total_embarked += take;
+                    need_nav -= take;
+                }
+            }
+
+            if let Some(sh_now) = world.assets.ships.get(&sid) {
+                if sh_now.crew_assigned < crew_min {
+                    still_under_min_shortfall = still_under_min_shortfall
+                        .saturating_add((crew_nominal as i64 - sh_now.crew_assigned as i64).max(0));
+                }
+            }
+        }
+
+        // If warships in friendly ports still lack minimum crew and training pipeline is too small,
+        // initiate a bounded sovereign draft on DirectRule / capital operational planets.
+        if still_under_min_shortfall > 0 {
+            let in_training: i64 = world
+                .polities
+                .get(&pid)
+                .map(|p| p.pop_pools.values().map(|pool| pool.training_persons).sum())
+                .unwrap_or(0);
+            let mut rem_draft = (((still_under_min_shortfall - in_training).max(0) + 999) / 1_000)
+                * 1_000;
+            rem_draft = rem_draft.min(20_000);
+            if rem_draft >= 1_000 {
+                let mut draft_planets: Vec<PlanetId> = Vec::new();
+                draft_planets.push(cap_pl.clone());
+                for pl_id in &owned_op_planets {
+                    if !draft_planets.contains(pl_id) {
+                        draft_planets.push(pl_id.clone());
+                    }
+                }
+                for pl_id in draft_planets {
+                    if rem_draft < 1_000 {
+                        break;
+                    }
+                    let gov_ok = !matches!(
+                        world.governance.planets.get(&pl_id).map(|r| &r.governance),
+                        Some(
+                            PlanetGovernance::FeudalFief { .. }
+                                | PlanetGovernance::Revolt { .. }
+                        )
+                    );
+                    if !gov_ok {
+                        continue;
+                    }
+                    let spendable = (world.ledger.balance(&AccountId::Polity(pid.clone()))
+                        - Milli::from_int(800))
+                    .max(Milli::ZERO);
+                    let affordable = ((spendable.raw() as i128 * 1_000)
+                        / REGIONAL_TRAINING_COST_PER_1K_MILLI as i128)
+                        as i64;
+                    let (tot, civ, m_draft) = world
+                        .polities
+                        .get(&pid)
+                        .and_then(|p| p.pop_pools.get(&pl_id))
+                        .map(|pool| {
+                            (
+                                pool.total_persons(),
+                                pool.civilian_persons,
+                                pool.monthly_drafted_persons,
+                            )
+                        })
+                        .unwrap_or((0, 0, 0));
+                    if tot <= 0 {
+                        continue;
+                    }
+                    let m_cap = ((tot as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
+                        / 10_000) as i64;
+                    let rem_m_cap = (m_cap - m_draft).max(0);
+                    let floor = ((tot as i128 * (SURVIVAL_WORKFORCE_FLOOR_BP + 2_000) as i128
+                        + 9_999)
+                        / 10_000) as i64;
+                    let avail_civ = (civ - floor).max(0);
+                    let raw = rem_draft.min(affordable).min(rem_m_cap).min(avail_civ);
+                    let take = (raw / 1_000) * 1_000;
+                    if take >= 1_000 && military::draft_and_train_crew(world, &pid, &pl_id, take).is_ok()
+                    {
+                        rem_draft -= take;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(total_embarked)
+}
+
+/// Deterministic monthly fleet consolidation for living civilized AI polities:
+/// in each non-battle system containing `>= 2` idle stationary (`route.is_empty() && travel_days_left == 0`)
+/// fleets of the same `(polity, owner_house)` where at least one fleet is small (`<= 3` ships),
+/// merges detached ships into the lowest-ID stationary fleet(s) capped at `<= 24` ships per fleet,
+/// keeping `ship.fleet_id`, `provincial_fleets_by_planet`, and `house.fleet_id` invariants 100% consistent!
+pub fn consolidate_ai_idle_fleets_month(world: &mut WorldV2) -> usize {
+    let active_battle_sys: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let ai_polities: Vec<PolityId> = world
+        .polities
+        .values()
+        .filter(|p| {
+            !crate::v2::wild_factions::is_non_civilized_polity(&p.id)
+                && !p.defeated
+                && matches!(p.controller, ControllerKind::Ai { .. })
+        })
+        .map(|p| p.id.clone())
+        .collect();
+
+    let mut total_merged_fleets = 0usize;
+
+    for pid in ai_polities {
+        // Group stationary non-battle fleets by `(system_id, owner_house)` in deterministic sorted order.
+        // Because `pol.fleets` is a `BTreeMap`, `fids` in each group is already sorted ascending (lowest ID first).
+        let merge_ops: Vec<(SystemId, FleetId, FleetId, Vec<ShipId>, Option<String>)> = {
+            let Some(pol) = world.polities.get(&pid) else {
+                continue;
+            };
+            if pol.fleets.len() < 2 {
+                continue;
+            }
+            let mut groups: BTreeMap<(SystemId, Option<HouseId>), Vec<FleetId>> = BTreeMap::new();
+            for f in pol.fleets.values() {
+                if f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && !active_battle_sys.contains(&f.system_id)
+                {
+                    groups
+                        .entry((f.system_id.clone(), f.owner_house.clone()))
+                        .or_default()
+                        .push(f.id.clone());
+                }
+            }
+
+            let mut ops = Vec::new();
+            for ((sys_id, _owner_house), fids) in groups {
+                if fids.len() < 2 {
+                    continue;
+                }
+                let has_small = fids
+                    .iter()
+                    .any(|fid| pol.fleets.get(fid).is_none_or(|f| f.ship_ids.len() <= 3));
+                if !has_small {
+                    continue;
+                }
+
+                // Target buckets `(dst_fid, current_ship_count, is_splinter_name)`, lowest-ID first.
+                let mut targets: Vec<(FleetId, usize, bool)> = Vec::new();
+                let mut empty_fids: Vec<FleetId> = Vec::new();
+                for fid in fids {
+                    let Some(flt) = pol.fleets.get(&fid) else {
+                        continue;
+                    };
+                    let src_ships = flt.ship_ids.clone();
+                    let src_len = src_ships.len();
+                    if src_len == 0 {
+                        empty_fids.push(fid);
+                        continue;
+                    }
+                    if let Some((dst_fid, dst_len, dst_is_splinter)) = targets
+                        .iter_mut()
+                        .find(|(_, len, _)| *len + src_len <= AI_CONSOLIDATED_FLEET_MAX_SHIPS)
+                    {
+                        *dst_len += src_len;
+                        let adopt_name = if *dst_is_splinter && !is_splinter_fleet_name(&flt.name) {
+                            *dst_is_splinter = false;
+                            Some(flt.name.clone())
+                        } else {
+                            None
+                        };
+                        ops.push((sys_id.clone(), fid, dst_fid.clone(), src_ships, adopt_name));
+                    } else {
+                        targets.push((fid, src_len, is_splinter_fleet_name(&flt.name)));
+                    }
+                }
+                if let Some((first_dst, _, _)) = targets.first() {
+                    for efid in empty_fids {
+                        ops.push((sys_id.clone(), efid, first_dst.clone(), Vec::new(), None));
+                    }
+                }
+            }
+            ops
+        };
+
+        if merge_ops.is_empty() {
+            continue;
+        }
+
+        let mut remap_fids: BTreeMap<FleetId, FleetId> = BTreeMap::new();
+        for (sys_id, src_fid, dst_fid, ship_ids, adopt_name) in merge_ops {
+            if src_fid == dst_fid {
+                continue;
+            }
+            for sid in &ship_ids {
+                if let Some(sh) = world.assets.ships.get_mut(sid) {
+                    sh.fleet_id = Some(dst_fid.clone());
+                    sh.location = LocationId::System(sys_id.clone());
+                }
+            }
+            if let Some(pol) = world.polities.get_mut(&pid) {
+                if let Some(dst) = pol.fleets.get_mut(&dst_fid) {
+                    if let Some(clean_name) = adopt_name {
+                        dst.name = clean_name;
+                    }
+                    for sid in ship_ids {
+                        if !dst.ship_ids.contains(&sid) {
+                            dst.ship_ids.push(sid);
+                        }
+                    }
+                }
+                pol.fleets.remove(&src_fid);
+            }
+            world.assets.fleet_aim_doctrines.remove(&src_fid);
+            remap_fids.insert(src_fid, dst_fid);
+            total_merged_fleets += 1;
+        }
+
+        if !remap_fids.is_empty() {
+            for tracked_fid in world
+                .contracts
+                .regional_shipyards
+                .provincial_fleets_by_planet
+                .values_mut()
+            {
+                if let Some(dst) = remap_fids.get(tracked_fid) {
+                    *tracked_fid = dst.clone();
+                }
+            }
+            for house in world.governance.houses.values_mut() {
+                if let Some(ref cur_fid) = house.fleet_id {
+                    if let Some(dst) = remap_fids.get(cur_fid) {
+                        house.fleet_id = Some(dst.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    total_merged_fleets
 }
 
 fn ensure_governor_provincial_fleet(
@@ -3165,10 +3633,44 @@ fn ensure_governor_provincial_fleet(
         if world
             .polities
             .get(polity_id)
-            .is_some_and(|p| p.fleets.contains_key(&existing))
+            .and_then(|p| p.fleets.get(&existing))
+            .is_some_and(|f| {
+                f.owner_house.is_none()
+                    && f.system_id == pl.system_id
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+            })
         {
             return Some(existing);
         }
+    }
+    // Reuse an existing stationary friendly fleet in the same system (`owner_house == None`, `< 18` ships)
+    // before spawning a brand-new 1-ship fleet!
+    if let Some(reused) = world.polities.get(polity_id).and_then(|p| {
+        p.fleets
+            .values()
+            .filter(|f| {
+                f.owner_house.is_none()
+                    && f.system_id == pl.system_id
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && !f.name.starts_with("待编预备分舰队")
+                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+            })
+            .min_by(|a, b| {
+                let a_prov = a.name.contains("总督辖区防卫舰队");
+                let b_prov = b.name.contains("总督辖区防卫舰队");
+                b_prov.cmp(&a_prov).then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|f| f.id.clone())
+    }) {
+        world
+            .contracts
+            .regional_shipyards
+            .provincial_fleets_by_planet
+            .insert(planet_id.to_string(), reused.clone());
+        return Some(reused);
     }
     let fid = world.ids.alloc("flt");
     if let Some(pol) = world.polities.get_mut(polity_id) {
@@ -3213,10 +3715,35 @@ fn ensure_noble_retinue_fleet(
         if world
             .polities
             .get(polity_id)
-            .is_some_and(|p| p.fleets.contains_key(&existing))
+            .and_then(|p| p.fleets.get(&existing))
+            .is_some_and(|f| {
+                f.owner_house.as_deref() == Some(house_id)
+                    && f.system_id == pl.system_id
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+            })
         {
             return Some(existing);
         }
+    }
+    // Reuse an existing stationary fleet of the same noble house in the same system before creating a new one!
+    if let Some(reused) = world.polities.get(polity_id).and_then(|p| {
+        p.fleets
+            .values()
+            .find(|f| {
+                f.owner_house.as_deref() == Some(house_id)
+                    && f.system_id == pl.system_id
+                    && f.route.is_empty()
+                    && f.travel_days_left == 0
+                    && f.ship_ids.len() < REGIONAL_DELIVERY_FLEET_SOFT_CAP
+            })
+            .map(|f| f.id.clone())
+    }) {
+        if let Some(h) = world.governance.houses.get_mut(house_id) {
+            h.fleet_id = Some(reused.clone());
+        }
+        return Some(reused);
     }
     let fid = world.ids.alloc("flt");
     if let Some(pol) = world.polities.get_mut(polity_id) {
@@ -3994,6 +4521,11 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
             }
         }
     }
+
+    // 4b. Monthly friendly-port crew staffing + deterministic AI idle fleet consolidation
+    //     (eliminates 50+ unmerged single-ship fleets & ready=0 bottlenecks while conserving all cohorts!).
+    let _ = staff_undercrewed_ai_fleets_in_friendly_ports_month(world)?;
+    let _ = consolidate_ai_idle_fleets_month(world);
 
     // 5. Update Imperial Corp & Regional Shipyard proficiency / idle atrophy (`帝国船厂退化`).
     for pid in &polity_ids {
@@ -5787,6 +6319,212 @@ mod tests {
         assert!(sb2.entries.contains_key(&locked_id));
         assert!(sb2.entries.contains_key(&corp_entry_id));
         assert_eq!(sb2.entries.len(), 4);
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn test_8_regional_deliveries_and_idle_single_ship_fleets_consolidate_and_staff_cleanly() {
+        let mut world = make_p4b_world("p4b_fleet_consolidation_and_staffing");
+        // `empire_1` is an AI-controlled living civilized polity.
+        assert!(matches!(
+            world.polities["empire_1"].controller,
+            ControllerKind::Ai { .. }
+        ));
+        let gov_planet =
+            setup_industrial_delegated_planet(&mut world, "empire_1", 0, false, 6, 3_200);
+        let gov_sys = world.galaxy.planets[&gov_planet].system_id.clone();
+
+        // Seed naval reserve persons cleanly by converting civilian workforce -> naval_reserve_persons
+        // (100% total_persons invariant!) so delivered & undercrewed ships can be staffed immediately.
+        if let Some(pool) = world
+            .polities
+            .get_mut("empire_1")
+            .and_then(|p| p.pop_pools.get_mut(&gov_planet))
+        {
+            let reserve_move = 250_000_i64.min(pool.civilian_persons / 2);
+            pool.civilian_persons -= reserve_move;
+            pool.naval_reserve_persons += reserve_move;
+        }
+        let initial_total_persons =
+            world.polities["empire_1"].pop_pools[&gov_planet].total_persons();
+
+        // 1. Found regional shipyard and queue 3 completed Governor deliveries at `gov_planet`:
+        //    all 3 must append into ONE stationary fleet in `gov_sys` instead of creating 3 fleets!
+        let initial_gov_sys_ships: usize = world.polities["empire_1"]
+            .fleets
+            .values()
+            .filter(|f| f.system_id == gov_sys && f.owner_house.is_none())
+            .map(|f| f.ship_ids.len())
+            .sum();
+        settle_regional_shipyards_month(&mut world).expect("found regional yard");
+        let yid = world.contracts.regional_shipyards.yard_by_planet[&gov_planet].clone();
+        let corv_specs = military::compute_frozen_blueprint_specs(
+            HullClass::Corvette,
+            1,
+            1,
+            1,
+            0,
+            "proc_standard",
+        );
+        if let Some(yard) = world.contracts.regional_shipyards.yards.get_mut(&yid) {
+            yard.active_jobs.clear();
+            for idx in 1..=3_u32 {
+                yard.active_jobs.push(RegionalBuildJob {
+                    job_id: format!("rjob_deliv_{idx}"),
+                    customer: RegionalBuildCustomer::GovernorProvince {
+                        planet_id: gov_planet.clone(),
+                    },
+                    hull_class: HullClass::Corvette,
+                    yard_scale: YardScale::Small,
+                    ship_name: format!("辖区护卫交付-{idx}"),
+                    specs: corv_specs.clone(),
+                    shared_tech_entry_id: None,
+                    price_paid: Milli::from_int(900),
+                    total_labor: 10,
+                    completed_labor: 10,
+                    started_day: world.clock.day,
+                });
+            }
+        }
+        step_regional_shipyards_day(&mut world).expect("deliver 3 regional warships");
+
+        let gov_sys_fleets_after_delivery: Vec<FleetId> = world.polities["empire_1"]
+            .fleets
+            .values()
+            .filter(|f| f.system_id == gov_sys && f.owner_house.is_none())
+            .map(|f| f.id.clone())
+            .collect();
+        assert_eq!(
+            gov_sys_fleets_after_delivery.len(),
+            1,
+            "3 regional deliveries in the same system must reuse 1 stationary fleet, got {:?}",
+            gov_sys_fleets_after_delivery
+        );
+        let unified_fid = gov_sys_fleets_after_delivery[0].clone();
+        assert_eq!(
+            world.polities["empire_1"].fleets[&unified_fid].ship_ids.len(),
+            initial_gov_sys_ships + 3,
+            "all 3 delivered warships must be in the unified stationary fleet"
+        );
+
+        // 2. Inject 28 separate idle 1-ship fleets (including limp-home splinters and undercrewed ships!)
+        //    into `gov_sys`, then run monthly staffing + consolidation.
+        let mut injected_ship_ids = Vec::new();
+        for idx in 0..28_u32 {
+            let sid = world.ids.alloc("shp");
+            let fid = world.ids.alloc("flt");
+            world
+                .assets
+                .register_ship(ShipInstance {
+                    id: sid.clone(),
+                    name: format!("零散单舰-{idx}"),
+                    owner: OwnerId::Polity("empire_1".into()),
+                    blueprint_id: "reg_std_corvette".into(),
+                    hp_milli: corv_specs.max_hp_milli,
+                    remaining_dv_milli: corv_specs.delta_v_milli,
+                    specs: corv_specs.clone(),
+                    crew_assigned: 0,
+                    training_bp: 10_000,
+                    fuel_ratio_bp: 10_000,
+                    supply_ratio_bp: 10_000,
+                    location: LocationId::System(gov_sys.clone()),
+                    fleet_id: Some(fid.clone()),
+                    damage_remainder: 0,
+                    age_months: 0,
+                    origin: None,
+                })
+                .unwrap();
+            let fname = if idx % 2 == 0 {
+                format!("残躯返航编队·零散单舰-{idx}")
+            } else {
+                format!("孤立分舰队-{idx}")
+            };
+            world.polities.get_mut("empire_1").unwrap().fleets.insert(
+                fid.clone(),
+                FleetV2 {
+                    id: fid,
+                    name: fname,
+                    owner_polity: "empire_1".into(),
+                    owner_house: None,
+                    system_id: gov_sys.clone(),
+                    route: Vec::new(),
+                    travel_days_left: 0,
+                    ship_ids: vec![sid.clone()],
+                    doctrine: FleetDoctrine::BattleLine,
+                    retreat_threshold_bp: 3_000,
+                },
+            );
+            injected_ship_ids.push(sid);
+        }
+
+        // Before consolidation: 1 + 28 = 29 stationary royal fleets in `gov_sys`.
+        let before_cnt = world.polities["empire_1"]
+            .fleets
+            .values()
+            .filter(|f| f.system_id == gov_sys && f.owner_house.is_none())
+            .count();
+        assert_eq!(before_cnt, 29);
+
+        let embarked = staff_undercrewed_ai_fleets_in_friendly_ports_month(&mut world).unwrap();
+        assert!(
+            embarked > 0,
+            "monthly staffing must embark available naval reserve onto undercrewed AI warships"
+        );
+        let expected_total_ships = initial_gov_sys_ships + 31;
+        let expected_fleets = expected_total_ships.div_ceil(AI_CONSOLIDATED_FLEET_MAX_SHIPS);
+        let merged = consolidate_ai_idle_fleets_month(&mut world);
+        assert_eq!(
+            merged,
+            29 - expected_fleets,
+            "29 fleets ({expected_total_ships} ships) should consolidate down to {expected_fleets} fleets"
+        );
+
+        let after_fleets: Vec<&FleetV2> = world.polities["empire_1"]
+            .fleets
+            .values()
+            .filter(|f| f.system_id == gov_sys && f.owner_house.is_none())
+            .collect();
+        assert_eq!(after_fleets.len(), expected_fleets);
+        let mut total_ships = 0usize;
+        for f in &after_fleets {
+            assert!(
+                f.ship_ids.len() <= AI_CONSOLIDATED_FLEET_MAX_SHIPS,
+                "consolidated fleet {} exceeded cap 24 (got {})",
+                f.id,
+                f.ship_ids.len()
+            );
+            total_ships += f.ship_ids.len();
+            for sid in &f.ship_ids {
+                let sh = &world.assets.ships[sid];
+                assert_eq!(
+                    sh.fleet_id.as_deref(),
+                    Some(f.id.as_str()),
+                    "ship {sid} fleet_id invariant must point to owning consolidated fleet {}",
+                    f.id
+                );
+                if military::is_warship(sh.specs.hull_class) {
+                    assert!(
+                        sh.crew_assigned >= sh.specs.crew_min,
+                        "warship {sid} must be staffed above crew_min after monthly staffing"
+                    );
+                }
+            }
+        }
+        assert_eq!(total_ships, expected_total_ships);
+        for sid in &injected_ship_ids {
+            let fid = world.assets.ships[sid].fleet_id.as_ref().unwrap();
+            assert!(
+                world.polities["empire_1"].fleets.contains_key(fid),
+                "ship {sid} must never reference a removed fleet {fid}"
+            );
+        }
+
+        assert_eq!(
+            world.polities["empire_1"].pop_pools[&gov_planet].total_persons(),
+            initial_total_persons,
+            "population must remain 100% conserved across staffing & consolidation"
+        );
+        ship_cohorts::verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();
     }
 }

@@ -1448,6 +1448,13 @@ pub struct ViewPitchProposal {
     pub modernization_refit_slots: Option<u32>,
     pub reject_reason: Option<String>,
     pub merchant_converted: bool,
+    pub bare_hull_core_stage: bool,
+    pub pending_revision_directive: Option<String>,
+    pub revision_count: u8,
+    pub follow_on_truncated: bool,
+    pub bare_hull_sold_to_buyer: Option<String>,
+    pub outfitting_progress_pct: Option<u32>,
+    pub is_lead_ship_refurbished: bool,
     pub admiralty_notes: Vec<String>,
     pub created_day: u64,
     pub updated_day: u64,
@@ -1481,12 +1488,41 @@ pub struct ViewModernizationRefitJob {
     pub rd_amortization_cost: Milli,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewTestbedShip {
+    pub ship_id: String,
+    pub ship_name: String,
+    pub hull_class: HullClass,
+    pub mounted_component_id: Option<String>,
+    pub mounted_component_name: Option<String>,
+    pub cumulative_test_months: u32,
+    pub cumulative_reliability_gain_bp: u32,
+    pub was_secondhand: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewBareHullOutfittingJob {
+    pub id: String,
+    pub pitch_id: String,
+    pub polity_id: String,
+    pub ship_id: String,
+    pub blueprint_name: String,
+    pub hull_class: HullClass,
+    pub revision_directive: Option<String>,
+    pub total_labor: u32,
+    pub completed_labor: u32,
+    pub progress_pct: u32,
+    pub truncate_follow_on: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ViewPitchBook {
     pub corp_credibility_bp: i64,
     pub calibrated_family_uncertainties_bp: BTreeMap<String, i64>,
     pub proposals: Vec<ViewPitchProposal>,
     pub active_refit_jobs: Vec<ViewModernizationRefitJob>,
+    pub testbed_ships: Vec<ViewTestbedShip>,
+    pub active_outfitting_jobs: Vec<ViewBareHullOutfittingJob>,
     /// Populated for Corp (or Lord with `charter.audit_right == true`).
     pub slipway_economics: Vec<crate::v2::ship_pitch::SlipwayClassEconomics>,
 }
@@ -4886,6 +4922,19 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         rep.map(|r| r.rect_cost),
                     ),
                 };
+                let outfitting_progress_pct = match &p.stage {
+                    PitchStage::OutfittingLeadShip {
+                        outfitting_job_id, ..
+                    } => pb.bare_hull_outfitting_jobs.get(outfitting_job_id).map(|oj| {
+                        ((oj.completed_labor as u128 * 100) / (oj.total_labor.max(1) as u128))
+                            as u32
+                    }),
+                    _ => None,
+                };
+                let is_lead_ship_refurbished = p
+                    .prototype_ship_id
+                    .as_ref()
+                    .is_some_and(|sid| pb.lead_ship_refurbished_ids.contains(sid));
                 ViewPitchProposal {
                     id: p.id.clone(),
                     corp_id: p.corp_id.clone(),
@@ -4950,6 +4999,13 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     modernization_refit_slots,
                     reject_reason,
                     merchant_converted: p.merchant_converted,
+                    bare_hull_core_stage: p.bare_hull_core_stage,
+                    pending_revision_directive: p.pending_revision_directive.clone(),
+                    revision_count: p.revision_count,
+                    follow_on_truncated: p.follow_on_truncated,
+                    bare_hull_sold_to_buyer: p.bare_hull_sold_to_buyer.clone(),
+                    outfitting_progress_pct,
+                    is_lead_ship_refurbished,
                     admiralty_notes: p.admiralty_notes.clone(),
                     created_day: p.created_day,
                     updated_day: p.updated_day,
@@ -4994,6 +5050,57 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             })
             .collect();
 
+        let testbed_ships: Vec<ViewTestbedShip> = if is_system || can_see_corp_private {
+            pb.testbed_ships
+                .values()
+                .filter(|t| is_system || t.corp_id == world.player_corp_id)
+                .map(|t| {
+                    let (ship_name, hull_class) = world
+                        .assets
+                        .ships
+                        .get(&t.ship_id)
+                        .map(|s| (s.name.clone(), s.specs.hull_class))
+                        .unwrap_or_else(|| (t.ship_id.clone(), HullClass::Corvette));
+                    ViewTestbedShip {
+                        ship_id: t.ship_id.clone(),
+                        ship_name,
+                        hull_class,
+                        mounted_component_id: t.mounted_component_id.clone(),
+                        mounted_component_name: t.mounted_component_name.clone(),
+                        cumulative_test_months: t.cumulative_test_months,
+                        cumulative_reliability_gain_bp: t.cumulative_reliability_gain_bp,
+                        was_secondhand: t.was_secondhand,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let active_outfitting_jobs: Vec<ViewBareHullOutfittingJob> = pb
+            .bare_hull_outfitting_jobs
+            .values()
+            .filter(|o| {
+                is_system
+                    || can_see_corp_private && o.corp_id == world.player_corp_id
+                    || is_lord && o.polity_id == viewer_polity_id
+            })
+            .map(|o| ViewBareHullOutfittingJob {
+                id: o.id.clone(),
+                pitch_id: o.pitch_id.clone(),
+                polity_id: o.polity_id.clone(),
+                ship_id: o.ship_id.clone(),
+                blueprint_name: o.blueprint_name.clone(),
+                hull_class: o.hull_class,
+                revision_directive: o.revision_directive.clone(),
+                total_labor: o.total_labor,
+                completed_labor: o.completed_labor,
+                progress_pct: ((o.completed_labor as u128 * 100) / (o.total_labor.max(1) as u128))
+                    as u32,
+                truncate_follow_on: o.truncate_follow_on,
+            })
+            .collect();
+
         let slipway_economics = if can_see_corp_bom {
             compute_slipway_economics_comparison(world, &world.player_corp_id, viewer_polity_id)
         } else {
@@ -5005,6 +5112,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             calibrated_family_uncertainties_bp: pb.calibrated_family_uncertainties_bp.clone(),
             proposals,
             active_refit_jobs,
+            testbed_ships,
+            active_outfitting_jobs,
             slipway_economics,
         }
     };

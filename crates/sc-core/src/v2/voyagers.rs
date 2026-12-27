@@ -12,7 +12,7 @@
 //!   and realized net trade losses carry forward (`loss_carry`) before Crown `voyage_due_bp` tribute.
 //! - Strictly authentic StarCompany in-universe terminology only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -1389,12 +1389,66 @@ pub fn review_voyage_charter(
     Ok(note_msg)
 }
 
-fn ensure_capital_ark_blueprint(
-    world: &mut WorldV2,
+fn synthesize_capital_ark_blueprint_template(
+    world: &WorldV2,
+    corp_id: &str,
+    bp_id: String,
+    preferred_layout: &MacroBlockLayout,
+) -> BlueprintV2 {
+    let eval = evaluate_macro_block_layout(world.corps.get(corp_id), preferred_layout);
+    let slots = crate::v2::corp_industry::synthesize_slots_for_role(
+        world.corps.get(corp_id),
+        HullClass::Battleship,
+        "balanced",
+    );
+    let mut specs = crate::v2::corp_industry::evaluate_modular_blueprint_specs(
+        world.corps.get(corp_id),
+        HullClass::Battleship,
+        &slots,
+        &preferred_layout.process_id,
+    );
+    specs.cargo_cap_milli = specs
+        .cargo_cap_milli
+        .max(eval.synthesized_specs.cargo_cap_milli);
+    if preferred_layout.chassis == BlockChassisTier::Titan {
+        specs.max_hp_milli = specs.max_hp_milli.max(eval.synthesized_specs.max_hp_milli);
+        specs.delta_v_milli = specs.delta_v_milli.max(eval.synthesized_specs.delta_v_milli);
+    }
+    let bp_name = if preferred_layout.chassis == BlockChassisTier::Titan {
+        "远洋特许泰坦移动都会方舟Ⅰ型".to_string()
+    } else {
+        "远洋特许武装商船方舟Ⅰ型".to_string()
+    };
+    BlueprintV2 {
+        id: bp_id,
+        owner_corp: corp_id.to_string(),
+        name: bp_name,
+        hull_class: HullClass::Battleship,
+        thruster_tier: 1,
+        armor_tier: 1,
+        weapon_tier: 1,
+        automation_tier: 0,
+        process_id: preferred_layout.process_id.clone(),
+        slots,
+        parent_blueprint_id: None,
+        block_number: 1,
+        prototype_tested: true,
+        maturity_bp: 1_000,
+        patent_id: None,
+        specs,
+        built_count: 0,
+        created_day: world.clock.day,
+        block_layout: Some(preferred_layout.clone()),
+        block_eval: Some(eval),
+    }
+}
+
+fn find_or_validate_capital_ark_blueprint_readonly(
+    world: &WorldV2,
     corp_id: &str,
     requested_bp_id: Option<&str>,
     preferred_layout: &MacroBlockLayout,
-) -> Result<BlueprintId, CoreError> {
+) -> Result<Option<BlueprintId>, CoreError> {
     if let Some(req_id) = requested_bp_id.map(str::trim).filter(|s| !s.is_empty()) {
         let bp = world
             .corps
@@ -1422,11 +1476,10 @@ fn ensure_capital_ark_blueprint(
                 bp.name
             )));
         }
-        return Ok(req_id.to_string());
+        return Ok(Some(req_id.to_string()));
     }
 
-    // Check if Corp already has a valid macro-block blueprint matching `preferred_layout.chassis` (`Capital` 12 vs `Titan` 16).
-    if let Some(existing_id) = world.corps.get(corp_id).and_then(|c| {
+    Ok(world.corps.get(corp_id).and_then(|c| {
         c.blueprints
             .values()
             .filter(|b| {
@@ -1436,64 +1489,30 @@ fn ensure_capital_ark_blueprint(
             })
             .min_by(|a, b| a.specs.estimated_cost.cmp(&b.specs.estimated_cost))
             .map(|b| b.id.clone())
-    }) {
+    }))
+}
+
+fn ensure_capital_ark_blueprint(
+    world: &mut WorldV2,
+    corp_id: &str,
+    requested_bp_id: Option<&str>,
+    preferred_layout: &MacroBlockLayout,
+) -> Result<BlueprintId, CoreError> {
+    if let Some(existing_id) = find_or_validate_capital_ark_blueprint_readonly(
+        world,
+        corp_id,
+        requested_bp_id,
+        preferred_layout,
+    )? {
         return Ok(existing_id);
     }
 
     // Synthesize a dedicated macro-block Armed Merchant-Ark (`Capital` 12 or `Titan` 16) blueprint on the Corp
     // using economy-calibrated modular Capital BOM/labor while preserving full `preferred_layout`!
-    let eval = evaluate_macro_block_layout(world.corps.get(corp_id), preferred_layout);
-    let slots = crate::v2::corp_industry::synthesize_slots_for_role(
-        world.corps.get(corp_id),
-        HullClass::Battleship,
-        "balanced",
-    );
-    let mut specs = crate::v2::corp_industry::evaluate_modular_blueprint_specs(
-        world.corps.get(corp_id),
-        HullClass::Battleship,
-        &slots,
-        &preferred_layout.process_id,
-    );
-    specs.cargo_cap_milli = specs
-        .cargo_cap_milli
-        .max(eval.synthesized_specs.cargo_cap_milli);
-    if preferred_layout.chassis == BlockChassisTier::Titan {
-        specs.max_hp_milli = specs.max_hp_milli.max(eval.synthesized_specs.max_hp_milli);
-        specs.delta_v_milli = specs.delta_v_milli.max(eval.synthesized_specs.delta_v_milli);
-    }
     let bp_id = world.ids.alloc("bp");
-    let now_day = world.clock.day;
-    let bp_name = if preferred_layout.chassis == BlockChassisTier::Titan {
-        "远洋特许泰坦移动都会方舟Ⅰ型".to_string()
-    } else {
-        "远洋特许武装商船方舟Ⅰ型".to_string()
-    };
+    let bp = synthesize_capital_ark_blueprint_template(world, corp_id, bp_id.clone(), preferred_layout);
     if let Some(corp) = world.corps.get_mut(corp_id) {
-        corp.blueprints.insert(
-            bp_id.clone(),
-            BlueprintV2 {
-                id: bp_id.clone(),
-                owner_corp: corp_id.to_string(),
-                name: bp_name,
-                hull_class: HullClass::Battleship,
-                thruster_tier: 1,
-                armor_tier: 1,
-                weapon_tier: 1,
-                automation_tier: 0,
-                process_id: preferred_layout.process_id.clone(),
-                slots,
-                parent_blueprint_id: None,
-                block_number: 1,
-                prototype_tested: true,
-                maturity_bp: 1_000,
-                patent_id: None,
-                specs,
-                built_count: 0,
-                created_day: now_day,
-                block_layout: Some(preferred_layout.clone()),
-                block_eval: Some(eval),
-            },
-        );
+        corp.blueprints.insert(bp_id.clone(), bp);
     }
     Ok(bp_id)
 }
@@ -1891,6 +1910,58 @@ pub fn accept_voyager_or_nomad_commission(
         )));
     }
 
+    // Zero-clone preflight check BEFORE `world.clone()`: verify blueprint & JIT quote (with advance)
+    // so rejected AI commission attempts across 400y never pay full `WorldV2::clone()` overhead!
+    let preflight_existing_bp = find_or_validate_capital_ark_blueprint_readonly(
+        world,
+        corp_id,
+        blueprint_id,
+        &comm.preferred_layout,
+    )?;
+    let preflight_quote = if let Some(ref existing_bp_id) = preflight_existing_bp {
+        crate::v2::corp_industry::quote_with_advance(
+            world,
+            corp_id,
+            existing_bp_id,
+            None,
+            Some("house_deal"),
+            JitProcurementChannel::AutoCheapest,
+            comm.advance_tranche,
+        )
+    } else {
+        const TEMP_PREFLIGHT_BP_ID: &str = "__preflight_voyager_ark__";
+        let temp_bp = synthesize_capital_ark_blueprint_template(
+            world,
+            corp_id,
+            TEMP_PREFLIGHT_BP_ID.to_string(),
+            &comm.preferred_layout,
+        );
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            corp.blueprints
+                .insert(TEMP_PREFLIGHT_BP_ID.to_string(), temp_bp);
+        }
+        let q = crate::v2::corp_industry::quote_with_advance(
+            world,
+            corp_id,
+            TEMP_PREFLIGHT_BP_ID,
+            None,
+            Some("house_deal"),
+            JitProcurementChannel::AutoCheapest,
+            comm.advance_tranche,
+        );
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            corp.blueprints.remove(TEMP_PREFLIGHT_BP_ID);
+        }
+        q
+    };
+    if !preflight_quote.valid && !preflight_quote.can_stage {
+        return Err(CoreError::InvalidAction(format!(
+            "无法开造「{}」：{}",
+            preflight_quote.blueprint_name,
+            preflight_quote.errors.join("；")
+        )));
+    }
+
     // Execute atomically on a snapshot so any JIT material shortfall rolls back cleanly with zero partial transfer.
     let mut next = world.clone();
     let chosen_bp_id = ensure_capital_ark_blueprint(
@@ -2142,10 +2213,12 @@ fn choose_arbitrage_destination(
                     }
                 }
             }
+            let mkt_owner = OwnerId::Market(owner_pid.clone());
+            let sys_loc = LocationId::System(sys_id.clone());
             for res in ["rare_gas", "luxury_goods", "superconductors", "alloys"] {
                 let stk = world.assets.stock(
-                    &OwnerId::Market(owner_pid.clone()),
-                    &LocationId::System(sys_id.clone()),
+                    &mkt_owner,
+                    &sys_loc,
                     &ItemKey::resource(res),
                     None,
                 );
@@ -2641,13 +2714,21 @@ fn relocate_owner_stocks(
     new_sys: &str,
 ) -> Result<(), CoreError> {
     let dest_loc = LocationId::System(new_sys.to_string());
+    let lo = crate::v2::ledger::StockKey {
+        owner: owner.clone(),
+        location: LocationId::System(String::new()),
+        item: ItemKey {
+            item_id: String::new(),
+            process_id: None,
+        },
+        lien: None,
+    };
     let moves: Vec<(LocationId, ItemKey, Milli)> = world
         .assets
         .stocks
-        .iter()
-        .filter(|(k, v)| {
-            &k.owner == owner && k.lien.is_none() && k.location != dest_loc && v.raw() > 0
-        })
+        .range(lo..)
+        .take_while(|(k, _)| &k.owner == owner)
+        .filter(|(k, v)| k.lien.is_none() && k.location != dest_loc && v.raw() > 0)
         .map(|(k, v)| (k.location.clone(), k.item.clone(), *v))
         .collect();
     for (old_loc, item, qty) in moves {
@@ -4664,8 +4745,7 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                     && find_friendly_shipyard_berth_at_system(world, &polity_id, &arrived_sys)
                         .is_none();
                 if steer_to_yard {
-                    let mut candidate_yard_systems: std::collections::BTreeSet<String> =
-                        std::collections::BTreeSet::new();
+                    let mut candidate_yard_systems: BTreeSet<String> = BTreeSet::new();
                     if let Some(host_cid) = world.host_corp_id_for_polity(&polity_id) {
                         if let Some(hq) = world.corps.get(&host_cid).map(|c| c.hq_system_id.clone())
                         {
@@ -4684,32 +4764,47 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                             candidate_yard_systems.insert(yard.system_id.clone());
                         }
                     }
-                    let mut best_target: Option<(u32, String)> = None;
-                    for cand_sys in candidate_yard_systems {
-                        if cand_sys == arrived_sys
-                            || find_friendly_shipyard_berth_at_system(world, &polity_id, &cand_sys)
-                                .is_none()
-                        {
-                            continue;
+                    candidate_yard_systems.retain(|cand_sys| {
+                        cand_sys != &arrived_sys
+                            && find_friendly_shipyard_berth_at_system(world, &polity_id, cand_sys)
+                                .is_some()
+                    });
+                    if !candidate_yard_systems.is_empty() {
+                        // Single-source BFS from `arrived_sys` once instead of K separate `find_system_route` scans!
+                        let mut dist: BTreeMap<&str, u32> = BTreeMap::new();
+                        let mut q: VecDeque<&str> = VecDeque::new();
+                        if let Some((k, _)) = world.galaxy.systems.get_key_value(&arrived_sys) {
+                            dist.insert(k.as_str(), 0);
+                            q.push_back(k.as_str());
                         }
-                        if let Some(path) = crate::v2::military::find_system_route(
-                            world,
-                            &arrived_sys,
-                            &cand_sys,
-                            None,
-                        ) {
-                            let hops = path.len().saturating_sub(1).max(1) as u32;
-                            if best_target
-                                .as_ref()
-                                .is_none_or(|(bh, bs)| (hops, &cand_sys) < (*bh, bs))
-                            {
-                                best_target = Some((hops, cand_sys));
+                        let mut best_target: Option<(u32, String)> = None;
+                        while let Some(u) = q.pop_front() {
+                            let du = dist[u];
+                            if best_target.as_ref().is_some_and(|(bh, _)| du > *bh) {
+                                break;
+                            }
+                            if du > 0 && candidate_yard_systems.contains(u) {
+                                if best_target
+                                    .as_ref()
+                                    .is_none_or(|(bh, bs)| (du, u) < (*bh, bs.as_str()))
+                                {
+                                    best_target = Some((du, u.to_string()));
+                                }
+                                continue;
+                            }
+                            if let Some(sys) = world.galaxy.systems.get(u) {
+                                for nb in &sys.neighbors {
+                                    if !dist.contains_key(nb.as_str()) {
+                                        dist.insert(nb.as_str(), du + 1);
+                                        q.push_back(nb.as_str());
+                                    }
+                                }
                             }
                         }
-                    }
-                    if let Some((hops, target_sys)) = best_target {
-                        next_dest = target_sys;
-                        next_days = (hops * 5).max(3);
+                        if let Some((hops, target_sys)) = best_target {
+                            next_dest = target_sys;
+                            next_days = (hops * 5).max(3);
+                        }
                     }
                 }
             }
@@ -4873,11 +4968,6 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
 
     // 2. Eligibility & Automatic Petition (`Eligible -> Petitioned`) for wealthy unlanded capital families!
     if has_capital_ark_capability(world) {
-        let ark_price = estimate_capital_ark_commission_price(world);
-        let proposed_due_bp = vcfg.default_voyage_due_bp;
-        let petition_threshold = compute_voyage_charter_fee_with_cfg(&vcfg, proposed_due_bp)
-            + ark_price
-            + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
         let player_pid = world.player_polity_id.clone();
         let cap_planet = world.polities[&player_pid].capital_planet_id.clone();
 
@@ -4889,7 +4979,9 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let mut newly_petitioned: Vec<String> = Vec::new();
+        // Filter candidates first so we skip `estimate_capital_ark_commission_price` & asset index scans
+        // entirely in months where no unlanded capital family is eligible to petition!
+        let mut eligible_families: Vec<(String, String)> = Vec::new();
         for (hid, hname) in family_list {
             if house_holds_planetary_fief(world, &hid) {
                 cancel_unapproved_voyage_petition_on_fief(world, &hid);
@@ -4921,40 +5013,105 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
             if now_month < refused_until {
                 continue;
             }
+            eligible_families.push((hid, hname));
+        }
 
-            let cur_cash = world.ledger.balance(&AccountId::NobleHouse(hid.clone()));
-            let liq = plan_voyager_capital_liquidation(world, &player_pid, &hid);
-            let liquidatable_total = cur_cash + liq.total_proceeds;
+        if !eligible_families.is_empty() {
+            let ark_price = estimate_capital_ark_commission_price(world);
+            let proposed_due_bp = vcfg.default_voyage_due_bp;
+            let charter_fee_proposed = compute_voyage_charter_fee_with_cfg(&vcfg, proposed_due_bp);
+            let petition_threshold = charter_fee_proposed
+                + ark_price
+                + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
 
-            if liquidatable_total >= petition_threshold {
-                let rec = world
-                    .governance
-                    .voyager_book
-                    .charters
-                    .entry(hid.clone())
-                    .or_insert_with(|| {
-                        VoyageCharterRecord::new(
-                            hid.clone(),
-                            hname.clone(),
-                            player_pid.clone(),
-                            cap_planet.clone(),
-                            VoyageCharterStage::Eligible,
-                            now_day,
-                        )
-                    });
-                rec.state = VoyageCharterStage::Petitioned { proposed_due_bp };
-                rec.last_status_note = format!(
-                    "可变现净资产达 {} 信用，呈请颁授《星海行商皇状》（拟议净利贡税率 {}bp，皇状特许金 {} 信用）",
-                    fmt_milli_int(liquidatable_total),
-                    proposed_due_bp,
-                    fmt_milli_int(compute_voyage_charter_fee(proposed_due_bp))
-                );
-                rec.updated_day = now_day;
-                newly_petitioned.push(hid.clone());
-                notes.push(format!(
-                    "【星海皇状请愿】首都显贵「{hname}」呈递《星海行商皇状》请愿，拟缴纳星海皇状特许金 {} 信用并变产订造远洋特许巨轮！",
-                    fmt_milli_int(compute_voyage_charter_fee(proposed_due_bp))
-                ));
+            // Pre-index family asset presence / parcel upper-bound ONCE per month so families
+            // with insufficient cash + parcels skip expensive `plan_voyager_capital_liquidation` scans!
+            let mut parcel_upper_by_house: BTreeMap<String, i64> = BTreeMap::new();
+            for (planet_id, holders) in &world.ledger.dynasties.parcels {
+                let land_val = world
+                    .ledger
+                    .land
+                    .get(planet_id)
+                    .map(|r| r.value)
+                    .unwrap_or(Milli::ZERO);
+                if land_val.raw() <= 0 {
+                    continue;
+                }
+                for (hid, &bp) in holders {
+                    if bp > 0 {
+                        let add = land_val.mul_bp_floor(i64::from(bp)).raw();
+                        *parcel_upper_by_house.entry(hid.clone()).or_insert(0) += add;
+                    }
+                }
+            }
+            let houses_with_firms: BTreeSet<String> =
+                world.ledger.holdings.houses_with_positions();
+            let tax_right_holder: Option<String> = world
+                .ledger
+                .exchange
+                .right
+                .as_ref()
+                .filter(|r| r.left > 0)
+                .map(|r| r.buyer.clone());
+
+            for (hid, hname) in eligible_families {
+                let cur_cash = world.ledger.balance(&AccountId::NobleHouse(hid.clone()));
+                let has_shares = world
+                    .ledger
+                    .exchange
+                    .owners
+                    .get(&hid)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0;
+                let has_right = tax_right_holder.as_deref() == Some(hid.as_str());
+                let has_firms = houses_with_firms.contains(&hid);
+                let parcel_upper = parcel_upper_by_house.get(&hid).copied().unwrap_or(0);
+
+                let liquidatable_total = if !has_shares && !has_right && !has_firms {
+                    if parcel_upper == 0 {
+                        cur_cash
+                    } else if cur_cash.raw().saturating_add(parcel_upper) < petition_threshold.raw()
+                    {
+                        continue;
+                    } else {
+                        let liq = plan_voyager_capital_liquidation(world, &player_pid, &hid);
+                        cur_cash + liq.total_proceeds
+                    }
+                } else {
+                    let liq = plan_voyager_capital_liquidation(world, &player_pid, &hid);
+                    cur_cash + liq.total_proceeds
+                };
+
+                if liquidatable_total >= petition_threshold {
+                    let rec = world
+                        .governance
+                        .voyager_book
+                        .charters
+                        .entry(hid.clone())
+                        .or_insert_with(|| {
+                            VoyageCharterRecord::new(
+                                hid.clone(),
+                                hname.clone(),
+                                player_pid.clone(),
+                                cap_planet.clone(),
+                                VoyageCharterStage::Eligible,
+                                now_day,
+                            )
+                        });
+                    rec.state = VoyageCharterStage::Petitioned { proposed_due_bp };
+                    rec.last_status_note = format!(
+                        "可变现净资产达 {} 信用，呈请颁授《星海行商皇状》（拟议净利贡税率 {}bp，皇状特许金 {} 信用）",
+                        fmt_milli_int(liquidatable_total),
+                        proposed_due_bp,
+                        fmt_milli_int(charter_fee_proposed)
+                    );
+                    rec.updated_day = now_day;
+                    notes.push(format!(
+                        "【星海皇状请愿】首都显贵「{hname}」呈递《星海行商皇状》请愿，拟缴纳星海皇状特许金 {} 信用并变产订造远洋特许巨轮！",
+                        fmt_milli_int(charter_fee_proposed)
+                    ));
+                }
             }
         }
 
@@ -4978,7 +5135,6 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     _ => None,
                 })
                 .collect();
-            let _ = newly_petitioned;
             for (hid, due_bp) in pet_ids {
                 if let Ok(msg) = review_voyage_charter(world, &player_pid, &hid, true, due_bp) {
                     notes.push(msg);
@@ -4989,103 +5145,102 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
 
     // 2b. Multi-Civilization AI Polity Voyager Charter Emergence (`now_month >= 36`, 100% SFC `Households -> NobleHouse`):
     if now_month >= 36 {
-        let ai_polity_ids: Vec<String> = world
-            .polities
-            .values()
-            .filter(|pol| {
-                !pol.defeated
-                    && !crate::v2::wild_factions::is_non_civilized_polity(&pol.id)
-                    && matches!(pol.controller, ControllerKind::Ai { .. })
-            })
-            .map(|pol| pol.id.clone())
-            .collect();
-
-        for pid in ai_polity_ids {
-            if !polity_has_capital_ark_capability(world, &pid) {
-                continue;
+        let mut total_galaxy_active = 0usize;
+        let mut active_by_polity: BTreeMap<PolityId, usize> = BTreeMap::new();
+        for r in world.governance.voyager_book.charters.values() {
+            if r.state.is_committed() || matches!(r.state, VoyageCharterStage::Petitioned { .. }) {
+                total_galaxy_active += 1;
+                *active_by_polity.entry(r.polity_id.clone()).or_insert(0) += 1;
             }
-            let total_galaxy_active = world
-                .governance
-                .voyager_book
-                .charters
+        }
+
+        if total_galaxy_active < 6 {
+            let ai_polity_ids: Vec<String> = world
+                .polities
                 .values()
-                .filter(|r| {
-                    r.state.is_committed()
-                        || matches!(r.state, VoyageCharterStage::Petitioned { .. })
+                .filter(|pol| {
+                    !pol.defeated
+                        && !crate::v2::wild_factions::is_non_civilized_polity(&pol.id)
+                        && matches!(pol.controller, ControllerKind::Ai { .. })
                 })
-                .count();
-            if total_galaxy_active >= 6 {
-                break;
-            }
-            let existing_for_pid = world
-                .governance
-                .voyager_book
-                .charters
-                .values()
-                .filter(|r| {
-                    r.polity_id == pid
-                        && (r.state.is_committed()
-                            || matches!(r.state, VoyageCharterStage::Petitioned { .. }))
-                })
-                .count();
-            if existing_for_pid >= 1 {
-                continue;
-            }
-
-            let hid = format!("voy_estate_{pid}_0");
-            if house_holds_planetary_fief(world, &hid)
-                || world.governance.voyager_book.charters.contains_key(&hid)
-            {
-                continue;
-            }
-
+                .map(|pol| pol.id.clone())
+                .collect();
             let proposed_due_bp = vcfg.default_voyage_due_bp;
-            let ark_price = estimate_capital_ark_commission_price_for_polity(world, &pid);
-            let petition_threshold = compute_voyage_charter_fee_with_cfg(&vcfg, proposed_due_bp)
-                + ark_price
+            let proposed_fee = compute_voyage_charter_fee_with_cfg(&vcfg, proposed_due_bp);
+            let min_possible_threshold = proposed_fee
+                + Milli::from_int(4_200)
                 + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
-            let hh_acc = AccountId::Households(pid.clone());
-            let hh_bal = world.ledger.balance(&hh_acc);
-            if hh_bal < Milli(petition_threshold.raw().saturating_mul(3)) {
-                continue;
-            }
+            let min_possible_hh_bal = Milli(min_possible_threshold.raw().saturating_mul(3));
 
-            let endow_amount = petition_threshold + Milli::from_int(600);
-            let (pol_name, cap_planet) = {
-                let pol = &world.polities[&pid];
-                (pol.name.clone(), pol.capital_planet_id.clone())
-            };
-            let hname = format!("{pol_name}·星海远航商宗");
+            for pid in ai_polity_ids {
+                if total_galaxy_active >= 6 {
+                    break;
+                }
+                if active_by_polity.get(&pid).copied().unwrap_or(0) >= 1 {
+                    continue;
+                }
+                let hid = format!("voy_estate_{pid}_0");
+                if house_holds_planetary_fief(world, &hid)
+                    || world.governance.voyager_book.charters.contains_key(&hid)
+                {
+                    continue;
+                }
+                let hh_acc = AccountId::Households(pid.clone());
+                let hh_bal = world.ledger.balance(&hh_acc);
+                if hh_bal < min_possible_hh_bal {
+                    continue;
+                }
+                if !polity_has_capital_ark_capability(world, &pid) {
+                    continue;
+                }
 
-            world.ledger.transfer(
-                hh_acc,
-                AccountId::NobleHouse(hid.clone()),
-                endow_amount,
-                "首都豪商家族合股认购远航资本",
-                None,
-            )?;
+                let ark_price = estimate_capital_ark_commission_price_for_polity(world, &pid);
+                let petition_threshold = proposed_fee
+                    + ark_price
+                    + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
+                if hh_bal < Milli(petition_threshold.raw().saturating_mul(3)) {
+                    continue;
+                }
 
-            let mut rec = VoyageCharterRecord::new(
-                hid.clone(),
-                hname.clone(),
-                pid.clone(),
-                cap_planet,
-                VoyageCharterStage::Petitioned { proposed_due_bp },
-                now_day,
-            );
-            rec.last_status_note = format!(
-                "合股认购远航资本 {} 信用，呈请颁授《星海行商皇状》（拟议净利贡税率 {}bp）",
-                fmt_milli_int(endow_amount),
-                proposed_due_bp
-            );
-            world.governance.voyager_book.charters.insert(hid.clone(), rec);
-            notes.push(format!(
-                "【星海皇状请愿】{pol_name}豪商氏族「{hname}」合股筹集 {} 信用呈递《星海行商皇状》请愿！",
-                fmt_milli_int(endow_amount)
-            ));
+                let endow_amount = petition_threshold + Milli::from_int(600);
+                let (pol_name, cap_planet) = {
+                    let pol = &world.polities[&pid];
+                    (pol.name.clone(), pol.capital_planet_id.clone())
+                };
+                let hname = format!("{pol_name}·星海远航商宗");
 
-            if let Ok(msg) = review_voyage_charter(world, &pid, &hid, true, proposed_due_bp) {
-                notes.push(msg);
+                world.ledger.transfer(
+                    hh_acc,
+                    AccountId::NobleHouse(hid.clone()),
+                    endow_amount,
+                    "首都豪商家族合股认购远航资本",
+                    None,
+                )?;
+
+                let mut rec = VoyageCharterRecord::new(
+                    hid.clone(),
+                    hname.clone(),
+                    pid.clone(),
+                    cap_planet,
+                    VoyageCharterStage::Petitioned { proposed_due_bp },
+                    now_day,
+                );
+                rec.last_status_note = format!(
+                    "合股认购远航资本 {} 信用，呈请颁授《星海行商皇状》（拟议净利贡税率 {}bp）",
+                    fmt_milli_int(endow_amount),
+                    proposed_due_bp
+                );
+                world.governance.voyager_book.charters.insert(hid.clone(), rec);
+                total_galaxy_active += 1;
+                *active_by_polity.entry(pid.clone()).or_insert(0) += 1;
+                notes.push(format!(
+                    "【星海皇状请愿】{pol_name}豪商氏族「{hname}」合股筹集 {} 信用呈递《星海行商皇状》请愿！",
+                    fmt_milli_int(endow_amount)
+                ));
+
+                if let Ok(msg) = review_voyage_charter(world, &pid, &hid, true, proposed_due_bp) {
+                    notes.push(msg);
+                }
             }
         }
     }
@@ -5417,7 +5572,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
 
     // 4. Neutral `NomadGuild` Bespoke Capital Armed Merchant-Ark Commission Issuance (`cash >= 8,500 Cr`)!
     let nomad_threshold = Milli::from_int(vcfg.nomad_commission_threshold_cr);
-    let ark_quote = estimate_capital_ark_commission_price(world);
+    let mut cached_nomad_ark_quote: Option<Milli> = None;
     let guild_ids: Vec<String> = world
         .governance
         .voyager_book
@@ -5438,6 +5593,8 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
         if !can_issue {
             continue;
         }
+        let ark_quote = *cached_nomad_ark_quote
+            .get_or_insert_with(|| estimate_capital_ark_commission_price(world));
         let bal = world.ledger.balance(&AccountId::NpcEco(gid.clone()));
         let max_offer = (bal - Milli::from_int(vcfg.nomad_working_reserve_cr)).max(Milli::ZERO);
         // Premium monopoly offer from wealthy Nomad Guild!
@@ -5491,74 +5648,85 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
 
     // 5. AI-controlled Corps with Capital capability auto-accept eligible open commissions
     //    (prioritizing each Corp's domestic VoyagerHouse commissions first, then cross-border / Nomad commissions)!
-    let player_corp_is_human = world
-        .corps
-        .get(&world.player_corp_id)
-        .is_some_and(|c| !matches!(c.controller, ControllerKind::Ai { .. }));
-    let ai_corp_ids: Vec<String> = world
-        .corps
-        .values()
-        .filter(|c| matches!(c.controller, ControllerKind::Ai { .. }) && !c.receivership_active)
-        .map(|c| c.id.clone())
-        .collect();
-    for pass_domestic_only in [true, false] {
-        for corp_id in &ai_corp_ids {
-            if world.governance.voyager_book.open_commissions.is_empty() {
-                break;
-            }
-            let corp_host = world.corps[corp_id].host_polity_id.clone();
-            let matching_comm_ids: Vec<String> = world
-                .governance
-                .voyager_book
-                .open_commissions
-                .iter()
-                .filter(|(_, c)| match &c.client {
-                    VoyagerCommissionClient::VoyagerHouse { polity_id, .. } => {
-                        if pass_domestic_only {
-                            polity_id == &corp_host
-                        } else {
-                            (!player_corp_is_human || now_day > c.created_day)
-                                && corp_can_serve_voyager_polity(world, corp_id, polity_id)
-                        }
-                    }
-                    VoyagerCommissionClient::NomadGuild { .. } => {
-                        !pass_domestic_only && (!player_corp_is_human || now_day > c.created_day)
-                    }
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            if matching_comm_ids.is_empty() {
-                continue;
-            }
+    if !world.governance.voyager_book.open_commissions.is_empty() {
+        let player_corp_is_human = world
+            .corps
+            .get(&world.player_corp_id)
+            .is_some_and(|c| !matches!(c.controller, ControllerKind::Ai { .. }));
+        let ai_corp_ids: Vec<String> = world
+            .corps
+            .values()
+            .filter(|c| matches!(c.controller, ControllerKind::Ai { .. }) && !c.receivership_active)
+            .map(|c| c.id.clone())
+            .collect();
+        let mut failed_attempts: BTreeSet<(String, String)> = BTreeSet::new();
+        for pass_domestic_only in [true, false] {
+            for corp_id in &ai_corp_ids {
+                if world.governance.voyager_book.open_commissions.is_empty() {
+                    break;
+                }
+                let corp_host = world.corps[corp_id].host_polity_id.clone();
+                let matching_comm_ids: Vec<String> = world
+                    .governance
+                    .voyager_book
+                    .open_commissions
+                    .iter()
+                    .filter(|(id, c)| {
+                        !failed_attempts.contains(&(corp_id.clone(), (**id).clone()))
+                            && match &c.client {
+                                VoyagerCommissionClient::VoyagerHouse { polity_id, .. } => {
+                                    if pass_domestic_only {
+                                        polity_id == &corp_host
+                                    } else {
+                                        (!player_corp_is_human || now_day > c.created_day)
+                                            && corp_can_serve_voyager_polity(
+                                                world, corp_id, polity_id,
+                                            )
+                                    }
+                                }
+                                VoyagerCommissionClient::NomadGuild { .. } => {
+                                    !pass_domestic_only
+                                        && (!player_corp_is_human || now_day > c.created_day)
+                                }
+                            }
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if matching_comm_ids.is_empty() {
+                    continue;
+                }
 
-            let (tot_cap, mut free_cap) = capital_berth_counts(world, corp_id);
-            if tot_cap == 0
-                && world.ledger.balance(&AccountId::Corp(corp_id.clone())) >= Milli::from_int(4_500)
-            {
-                let _ = crate::v2::corp_industry::expand_assembly_yard(
-                    world,
-                    corp_id,
-                    YardScale::Capital,
-                );
-                free_cap = capital_berth_counts(world, corp_id).1;
-            }
-            if free_cap > 0 {
-                for comm_id in matching_comm_ids {
-                    if !world
-                        .governance
-                        .voyager_book
-                        .open_commissions
-                        .contains_key(&comm_id)
-                    {
-                        continue;
-                    }
-                    if capital_berth_counts(world, corp_id).1 == 0 {
-                        break;
-                    }
-                    if let Ok(msg) =
-                        accept_voyager_or_nomad_commission(world, corp_id, &comm_id, None)
-                    {
-                        notes.push(msg);
+                let (tot_cap, mut free_cap) = capital_berth_counts(world, corp_id);
+                if tot_cap == 0
+                    && world.ledger.balance(&AccountId::Corp(corp_id.clone()))
+                        >= Milli::from_int(4_500)
+                {
+                    let _ = crate::v2::corp_industry::expand_assembly_yard(
+                        world,
+                        corp_id,
+                        YardScale::Capital,
+                    );
+                    free_cap = capital_berth_counts(world, corp_id).1;
+                }
+                if free_cap > 0 {
+                    for comm_id in matching_comm_ids {
+                        if !world
+                            .governance
+                            .voyager_book
+                            .open_commissions
+                            .contains_key(&comm_id)
+                        {
+                            continue;
+                        }
+                        if capital_berth_counts(world, corp_id).1 == 0 {
+                            break;
+                        }
+                        match accept_voyager_or_nomad_commission(world, corp_id, &comm_id, None) {
+                            Ok(msg) => notes.push(msg),
+                            Err(_) => {
+                                failed_attempts.insert((corp_id.clone(), comm_id));
+                            }
+                        }
                     }
                 }
             }

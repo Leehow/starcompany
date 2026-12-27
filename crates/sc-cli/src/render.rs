@@ -1879,12 +1879,44 @@ fn render_contracts(out: &mut String, view: &Value) {
         let cred = i(pb, "/corp_credibility_bp");
         let props = pb.get("proposals").and_then(Value::as_array);
         let refits = pb.get("active_refit_jobs").and_then(Value::as_array);
+        let testbeds = pb.get("testbed_ships").and_then(Value::as_array);
+        let outfits = pb.get("active_outfitting_jobs").and_then(Value::as_array);
         out.push_str(&format!(
-            "  [BLUEPRINT PITCH & SEA-TRIAL CALIBRATION] corp_credibility={} | proposals={} | active_refits={}\n",
+            "  [BLUEPRINT PITCH & SEA-TRIAL CALIBRATION] corp_credibility={} | proposals={} | testbeds={} | outfitting={} | active_refits={}\n",
             fmt_bp(cred),
             props.map_or(0, Vec::len),
+            testbeds.map_or(0, Vec::len),
+            outfits.map_or(0, Vec::len),
             refits.map_or(0, Vec::len),
         ));
+        if let Some(tarr) = testbeds {
+            for tb in tarr {
+                out.push_str(&format!(
+                    "    [TESTBED] {} ({}) mounted={}({}) test_mo={} rel_gain=+{} {}\n",
+                    s(tb, "/ship_name"),
+                    s(tb, "/ship_id"),
+                    s(tb, "/mounted_component_name"),
+                    s(tb, "/mounted_component_id"),
+                    i(tb, "/cumulative_test_months"),
+                    fmt_bp(i(tb, "/cumulative_reliability_gain_bp")),
+                    if tb.get("was_secondhand").and_then(Value::as_bool).unwrap_or(false) { "[二手改装]" } else { "" },
+                ));
+            }
+        }
+        if let Some(oarr) = outfits {
+            for oj in oarr {
+                out.push_str(&format!(
+                    "    [OUTFIT-LEAD] {} ship={} bp={} progress={}% ({}/{}h) rev={}\n",
+                    s(oj, "/id"),
+                    s(oj, "/ship_id"),
+                    s(oj, "/blueprint_name"),
+                    i(oj, "/progress_pct"),
+                    i(oj, "/completed_labor"),
+                    i(oj, "/total_labor"),
+                    s(oj, "/revision_directive"),
+                ));
+            }
+        }
         if let Some(econs) = pb.get("slipway_economics").and_then(Value::as_array) {
             if !econs.is_empty() {
                 let parts: Vec<String> = econs

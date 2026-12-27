@@ -2240,6 +2240,36 @@ fn dispatch_command_inner(
         (seat, SeatCommand::SettleSeaTrialCalibration { pitch_id, action }) => {
             super::ship_pitch::settle_sea_trial_calibration(world, seat, pitch_id, action)
         }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::ConfigureTestbedShip {
+                ship_id,
+                action,
+                component_id,
+            },
+        ) => super::ship_pitch::configure_testbed_ship(
+            world,
+            corp_id,
+            ship_id,
+            action,
+            component_id.as_deref(),
+        ),
+        (
+            seat,
+            SeatCommand::RevisePitchDesign {
+                pitch_id,
+                directive,
+                revised_ask_price,
+                note,
+            },
+        ) => super::ship_pitch::revise_pitch_design(
+            world,
+            seat,
+            pitch_id,
+            directive,
+            *revised_ask_price,
+            note.as_deref(),
+        ),
         // --- [phase2-space-city] ---
         (
             seat,

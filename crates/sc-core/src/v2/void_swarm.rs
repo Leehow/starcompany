@@ -569,23 +569,30 @@ pub(crate) fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primar
     let other_pids: Vec<PolityId> = world
         .polities
         .values()
-        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id))
+        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id) && !p.defeated)
         .map(|p| p.id.clone())
         .collect();
 
     for pid in &other_pids {
-        let already_war = world
+        let p_at_war = world
             .polities
             .get(pid)
             .and_then(|p| p.diplomacy.get(VOID_SWARM_POLITY_ID))
             .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
-        if !already_war {
+        let sw_at_war = world
+            .polities
+            .get(VOID_SWARM_POLITY_ID)
+            .and_then(|sw| sw.diplomacy.get(pid))
+            .is_some_and(|d| matches!(d, DiplomaticState::War { .. }));
+        if !p_at_war {
             if let Some(p) = world.polities.get_mut(pid) {
                 p.diplomacy.insert(
                     VOID_SWARM_POLITY_ID.to_string(),
                     DiplomaticState::War { war_score_bp: 0 },
                 );
             }
+        }
+        if !sw_at_war {
             if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
                 sw.diplomacy.insert(
                     pid.clone(),
@@ -807,9 +814,11 @@ fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             if sys.owner_polity.is_none() {
                 sys.owner_polity = Some(VOID_SWARM_POLITY_ID.to_string());
                 sys.occupied_by = None;
+                sys.orbital_control_by = None;
                 sys.starbase_hp = sys.starbase_max_hp.max(450_000);
             } else if !human_defenders_present {
                 sys.occupied_by = Some(VOID_SWARM_POLITY_ID.to_string());
+                sys.orbital_control_by = Some(VOID_SWARM_POLITY_ID.to_string());
                 sys.starbase_hp = 0;
             }
         }
@@ -860,6 +869,66 @@ fn any_civilized_ships_in_system(world: &WorldV2, sys_id: &str) -> bool {
         .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
 }
 
+fn any_civilized_combat_warships_in_system(world: &WorldV2, sys_id: &str) -> bool {
+    world
+        .polities
+        .values()
+        .filter(|p| !crate::v2::wild_factions::is_non_civilized_polity(&p.id) && !p.defeated)
+        .flat_map(|p| p.fleets.values())
+        .filter(|f| f.system_id == sys_id && f.travel_days_left == 0)
+        .flat_map(|f| f.ship_ids.iter())
+        .any(|sid| {
+            world.assets.ships.get(sid).is_some_and(|s| {
+                s.hp_milli > 0
+                    && military::is_warship(s.specs.hull_class)
+                    && s.crew_assigned >= s.specs.crew_min
+            })
+        })
+}
+
+/// Immediately flip undefended zero-HP human systems holding stationary active Swarm brood fleets
+/// to `occupied_by = Some(VOID_SWARM_POLITY_ID)` so Cycle-2+ swarms never stall on `sb_hp == 0, occ == None`.
+fn claim_undefended_zero_hp_swarm_systems(world: &mut WorldV2) {
+    let active_battle_sys: BTreeSet<String> =
+        world.battles.iter().map(|b| b.system_id.clone()).collect();
+    let swarm_sys_ids: BTreeSet<String> = world
+        .polities
+        .get(VOID_SWARM_POLITY_ID)
+        .map(|sw| {
+            sw.fleets
+                .values()
+                .filter(|f| {
+                    f.travel_days_left == 0
+                        && !active_battle_sys.contains(&f.system_id)
+                        && f.ship_ids
+                            .iter()
+                            .any(|sid| world.assets.ships.get(sid).is_some_and(|s| s.hp_milli > 0))
+                })
+                .map(|f| f.system_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for sid in swarm_sys_ids {
+        let should_claim = world.galaxy.systems.get(&sid).is_some_and(|sys| {
+            sys.starbase_hp == 0
+                && sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
+                && sys.owner_polity.as_deref().is_some_and(|o| {
+                    !crate::v2::wild_factions::is_non_civilized_polity(o)
+                        && world.polities.get(o).is_some_and(|p| !p.defeated)
+                        && military::polities_at_war(world, VOID_SWARM_POLITY_ID, o)
+                })
+        }) && !any_civilized_combat_warships_in_system(world, &sid);
+
+        if should_claim {
+            if let Some(sys) = world.galaxy.systems.get_mut(&sid) {
+                sys.occupied_by = Some(VOID_SWARM_POLITY_ID.to_string());
+                sys.orbital_control_by = Some(VOID_SWARM_POLITY_ID.to_string());
+            }
+        }
+    }
+}
+
 /// Harvest real planetary `food` / `minerals` stocks and civilian surface population (`1 pop = 10 persons`
 /// lockstep) on swarm-occupied systems, converting harvested matter into `hive_biomass_units`.
 fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
@@ -899,6 +968,9 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                     }
                     if sys.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
                         sys.occupied_by = None;
+                    }
+                    if sys.orbital_control_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+                        sys.orbital_control_by = None;
                     }
                 }
                 notes.push(format!(
@@ -1184,15 +1256,19 @@ fn dispatch_idle_brood_fleets_day(world: &mut WorldV2) {
         let Some(sys) = world.galaxy.systems.get(&cur_sys) else {
             continue;
         };
-        // If sieging an active (non-defeated!) human starbase not yet occupied, stay until starbase falls to 0 HP!
+        // If sieging an active (non-defeated!) hostile human starbase not yet occupied, stay until
+        // starbase falls to 0 HP (or remaining defenders are cleared); never deadlock on `sb_hp == 0`!
         let needs_siege = sys
             .owner_polity
             .as_deref()
             .is_some_and(|o| {
                 !crate::v2::wild_factions::is_non_civilized_polity(o)
                     && world.polities.get(o).is_some_and(|p| !p.defeated)
+                    && military::polities_at_war(world, VOID_SWARM_POLITY_ID, o)
             })
-            && sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID);
+            && (sys.starbase_hp > 0
+                || (sys.occupied_by.as_deref() != Some(VOID_SWARM_POLITY_ID)
+                    && any_civilized_combat_warships_in_system(world, &cur_sys)));
         if needs_siege {
             continue;
         }
@@ -1371,6 +1447,12 @@ fn check_and_transition_swarm_purged(world: &mut WorldV2) -> Vec<String> {
         }
         if sys.occupied_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
             sys.occupied_by = None;
+            if sys.owner_polity.is_some() {
+                sys.starbase_hp = sys.starbase_hp.max((sys.starbase_max_hp / 5).max(50_000));
+            }
+        }
+        if sys.orbital_control_by.as_deref() == Some(VOID_SWARM_POLITY_ID) {
+            sys.orbital_control_by = None;
         }
     }
 
@@ -1437,6 +1519,7 @@ pub fn step_void_swarm_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             .or_else(|| world.governance.void_swarm.tremor_system_ids.first().cloned())
             .unwrap_or_default();
         ensure_void_swarm_polity_and_war_state(world, &primary_hive);
+        claim_undefended_zero_hp_swarm_systems(world);
 
         notes.extend(harvest_infested_planets_day(world)?);
         notes.extend(try_replicate_brood_waves_from_biomass(world)?);
@@ -1484,6 +1567,18 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     }
 
     if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
+        let primary_hive = world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .iter()
+            .next()
+            .cloned()
+            .or_else(|| world.governance.void_swarm.tremor_system_ids.first().cloned())
+            .unwrap_or_default();
+        ensure_void_swarm_polity_and_war_state(world, &primary_hive);
+        claim_undefended_zero_hp_swarm_systems(world);
+
         // Only active hives with surviving swarm organisms draw modest organic spore metabolism (+120/hive/month);
         // once civilized fleets blockade & destroy hive fleets, passive accumulation ceases so the swarm is 100% defeatable.
         let active_guarded_hives = world
@@ -2829,6 +2924,163 @@ mod tests {
         assert!(
             (880..=1120).contains(&mod_next),
             "20-line Mod must shorten Swarm recurrence to [880..1120], got {mod_next}"
+        );
+
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn cycle2_brood_invasion_occupies_zero_hp_breakaway_system_and_marches_onward() {
+        let mut world = make_7civ_world("p5a_cycle2_zero_hp_breakaway_deadlock");
+        world.rules_cfg.require_ground_invasion_for_operational_planets = true;
+
+        // 1. Simulate Cycle 1 already Purged (`void_swarm.defeated = true`, all polities at Peace).
+        let cap0 = world.polities["empire_0"].capital_system_id.clone();
+        ensure_void_swarm_polity_and_war_state(&mut world, &cap0);
+        world.governance.void_swarm.stage = VoidSwarmStage::Purged;
+        world.governance.void_swarm.cycle_count = 1;
+        world.governance.void_swarm.total_cycles_purged = 1;
+        if let Some(sw) = world.polities.get_mut(VOID_SWARM_POLITY_ID) {
+            sw.defeated = true;
+            sw.fleets.clear();
+            for d in sw.diplomacy.values_mut() {
+                *d = DiplomaticState::Peace;
+            }
+        }
+        for pol in world.polities.values_mut() {
+            if pol.id != VOID_SWARM_POLITY_ID {
+                pol.diplomacy
+                    .insert(VOID_SWARM_POLITY_ID.to_string(), DiplomaticState::Peace);
+            }
+        }
+
+        // 2. Create a newly-formed breakaway human polity (`breakaway_1`) AFTER Cycle 1,
+        //    with NO void_swarm war entry, owning an undefended system whose starbase is already at 0 HP
+        //    and holding an operational human planet (the exact trigger for the old `derive_system_occupation` bug!).
+        let target_sys = world
+            .galaxy
+            .systems
+            .values()
+            .find(|s| {
+                s.owner_polity.is_none()
+                    && !s.planet_ids.is_empty()
+                    && !s.neighbors.is_empty()
+                    && s.id != cap0
+            })
+            .map(|s| s.id.clone())
+            .expect("need an unowned system with a planet and neighbor");
+        let target_pl = world.galaxy.systems[&target_sys].planet_ids[0].clone();
+        if let Some(sys) = world.galaxy.systems.get_mut(&target_sys) {
+            sys.owner_polity = Some("breakaway_1".to_string());
+            sys.occupied_by = None;
+            sys.orbital_control_by = None;
+            sys.starbase_hp = 0;
+            sys.starbase_max_hp = 500_000;
+        }
+        if let Some(pl) = world.galaxy.planets.get_mut(&target_pl) {
+            pl.owner_polity = Some("breakaway_1".to_string());
+            pl.stage = ColonizationStage::Operational;
+            pl.population = 400;
+        }
+        let mut breakaway_pools = BTreeMap::new();
+        breakaway_pools.insert(
+            target_pl.clone(),
+            crate::v2::types::PlanetPopPool {
+                civilian_persons: 400 * PERSONS_PER_POP,
+                ..Default::default()
+            },
+        );
+        world.polities.insert(
+            "breakaway_1".to_string(),
+            PolityState {
+                id: "breakaway_1".to_string(),
+                name: "外环独立同盟".to_string(),
+                color: "#22c55e".to_string(),
+                is_player_lord: false,
+                controller: ControllerKind::Ai {
+                    profile: "balanced".into(),
+                },
+                capital_system_id: target_sys.clone(),
+                capital_planet_id: target_pl.clone(),
+                war_bonds_issued: Milli::ZERO,
+                war_bond_cap: Milli::ZERO,
+                fiscal: Vic3FiscalPolicy::default(),
+                diplomacy: BTreeMap::new(),
+                pop_pools: breakaway_pools,
+                fleets: BTreeMap::new(),
+                last_monthly_tax_revenue: Milli::ZERO,
+                last_city_consumption_tax: Milli::ZERO,
+                last_domestic_corp_tax: Milli::ZERO,
+                last_player_corp_tax: Milli::ZERO,
+                last_monthly_tariff_revenue: Milli::ZERO,
+                current_month_tariff_acc: Milli::ZERO,
+                last_monthly_expense: Milli::ZERO,
+                wonders: BTreeMap::new(),
+                capital_occupied_months: 0,
+                insolvent_months: 0,
+                defeated: false,
+            },
+        );
+
+        // 3. Enter Cycle 2 BroodInvasion and place 2 brood fleets at undefended `target_sys` (`sb_hp == 0, occ == None`).
+        world.governance.void_swarm.stage = VoidSwarmStage::BroodInvasion;
+        world.governance.void_swarm.cycle_count = 2;
+        world.governance.void_swarm.brood_waves_spawned = 0;
+        world.governance.void_swarm.hive_system_ids.clear();
+        ensure_void_swarm_polity_and_war_state(&mut world, &target_sys);
+
+        // Verify `void_swarm` is revived (`!defeated`) and mutually at War with the newly-formed breakaway polity!
+        assert!(!world.polities[VOID_SWARM_POLITY_ID].defeated);
+        assert!(military::polities_at_war(
+            &world,
+            VOID_SWARM_POLITY_ID,
+            "breakaway_1"
+        ));
+        assert!(matches!(
+            world.polities["breakaway_1"]
+                .diplomacy
+                .get(VOID_SWARM_POLITY_ID),
+            Some(DiplomaticState::War { .. })
+        ));
+        assert!(matches!(
+            world.polities[VOID_SWARM_POLITY_ID]
+                .diplomacy
+                .get("breakaway_1"),
+            Some(DiplomaticState::War { .. })
+        ));
+
+        let fid1 = spawn_homogeneous_brood_fleet(&mut world, &target_sys, 1_800).unwrap();
+        let fid2 = spawn_homogeneous_brood_fleet(&mut world, &target_sys, 1_800).unwrap();
+
+        // 4. Run `military::step_military_day` directly: Case C MUST set `occupied_by = Some("void_swarm")`
+        //    and MUST NOT let `derive_system_occupation` overwrite it back to `None`!
+        let _ = military::step_military_day(&mut world);
+        assert_eq!(
+            world.galaxy.systems[&target_sys].occupied_by.as_deref(),
+            Some(VOID_SWARM_POLITY_ID),
+            "Cycle-2 Swarm at sb_hp==0 undefended breakaway system must stick occupied_by=Some(void_swarm)"
+        );
+        assert_eq!(
+            world.galaxy.systems[&target_sys]
+                .orbital_control_by
+                .as_deref(),
+            Some(VOID_SWARM_POLITY_ID)
+        );
+
+        // 5. Run `step_void_swarm_day`: Swarm registers `target_sys` as an active hive and dispatches
+        //    surplus brood fleet(s) onward (`!route.is_empty()`) instead of deadlocking at `route_len=0`!
+        step_void_swarm_day(&mut world).unwrap();
+        assert!(world
+            .governance
+            .void_swarm
+            .hive_system_ids
+            .contains(&target_sys));
+        let sw_pol = &world.polities[VOID_SWARM_POLITY_ID];
+        let marching = [!sw_pol.fleets[&fid1].route.is_empty(), !sw_pol.fleets[&fid2].route.is_empty()];
+        assert!(
+            marching.iter().any(|&m| m),
+            "at least one Cycle-2 Swarm brood fleet must march onward to the next target system"
         );
 
         verify_all_ship_cohorts_conserved(&world).unwrap();
