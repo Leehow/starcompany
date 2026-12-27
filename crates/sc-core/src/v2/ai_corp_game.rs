@@ -42,6 +42,7 @@
 //! - Stateless read-only `&WorldV2` evaluation 100% compatible with `rayon::par_iter()`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -313,77 +314,189 @@ impl Default for PrmPlusRegretState {
     }
 }
 
-fn compute_doctrine_payoffs_nano(
+const PRM_PAYOFF_ROW_KEYS: [&str; 5] = [
+    "spinal_kinetic_kiter",
+    "honeycomb_pd_wall",
+    "boarding_assault_carrier",
+    "anti_swarm_thermal_sweeper",
+    "armed_logistics_ark",
+];
+
+const PRM_PAYOFF_COL_KEYS: [&str; 8] = [
+    "heavy_armor_pd",
+    "hollow_megabay_capital",
+    "thermal_sweeper",
+    "missile_wolfpack",
+    "boarding_assault",
+    "bio_swarm",
+    "peacetime_logistics",
+    "spinal_kinetic",
+];
+
+#[inline]
+fn threat_shares_col_order(threat: &ObservedThreatVector) -> [i128; 8] {
+    [
+        threat.heavy_armor_pd_share_bp as i128,
+        threat.hollow_megabay_capital_share_bp as i128,
+        threat.thermal_sweeper_share_bp as i128,
+        threat.missile_wolfpack_share_bp as i128,
+        threat.boarding_assault_share_bp as i128,
+        threat.bio_swarm_share_bp as i128,
+        threat.peacetime_logistics_opportunity_bp as i128,
+        threat.spinal_kinetic_share_bp as i128,
+    ]
+}
+
+fn compute_doctrine_payoffs_nano_from_matrix_map(
+    prm_payoff_matrix: &BTreeMap<String, BTreeMap<String, i64>>,
     threat: &ObservedThreatVector,
     own_tech_bonuses_bp: &[i64; 5],
 ) -> [i128; 5] {
-    let armor = threat.heavy_armor_pd_share_bp as i128;
-    let board = threat.boarding_assault_share_bp as i128;
-    let wolf = threat.missile_wolfpack_share_bp as i128;
-    let hollow = threat.hollow_megabay_capital_share_bp as i128;
-    let kiter = threat.spinal_kinetic_share_bp as i128;
-    let thm = threat.thermal_sweeper_share_bp as i128;
-    let swarm = threat.bio_swarm_share_bp as i128;
-    let peace = threat.peacetime_logistics_opportunity_bp as i128;
-
-    // Balanced 5-way non-transitive rock-paper-scissors matrix (eliminates pre-swarm SpinalKineticKiter hegemony!):
-    // - SpinalKineticKiter crushes HoneycombPDWall & ArmedLogisticsArk, punished by Boarding & ThermalSweeper & Wolfpack;
-    // - HoneycombPDWall crushes Boarding & ThermalSweeper & Wolfpack, punished by SpinalKineticKiter;
-    // - BoardingAssaultCarrier crushes Hollow/Logistics & SpinalKineticKiter, punished by HoneycombPDWall & BioSwarm;
-    // - AntiSwarmThermalSweeper crushes BioSwarm, Wolfpack & agile SpinalKineticKiters (instant-hit beams!), punished by HoneycombPDWall;
-    // - ArmedLogisticsArk dominates peacetime trade & Voyager ventures, vulnerable to wartime raiders.
-    let raw_kiter = armor * 3_600
-        + hollow * 1_400
-        - thm * 1_600
-        - wolf * 2_800
-        - board * 2_400
-        - swarm * 2_200
-        - peace * 600;
-
-    let raw_honeycomb = board * 4_200
-        + wolf * 3_800
-        + thm * 2_400
-        + armor * 400
-        + hollow * 400
-        - kiter * 2_600
-        - swarm * 1_000
-        - peace * 400;
-
-    let raw_boarding = hollow * 4_600
-        + kiter * 2_800
-        + thm * 900
-        - armor * 3_400
-        - board * 200
-        - wolf * 1_200
-        - swarm * 4_800
-        - peace * 700;
-
-    let raw_antiswarm = swarm * 5_800
-        + wolf * 2_400
-        + kiter * 2_100
-        + board * 1_300
-        - armor * 2_400
-        - hollow * 400
-        - peace * 500;
-
-    let raw_ark = peace * 4_200
-        - hollow * 300
-        - board * 4_200
-        - wolf * 2_400
-        - kiter * 2_100
-        - armor * 1_000
-        - swarm * 4_800;
-
-    let raw = [raw_kiter, raw_honeycomb, raw_boarding, raw_antiswarm, raw_ark];
+    let shares = threat_shares_col_order(threat);
     let mut out = [0i128; 5];
-    for d in 0..5 {
-        out[d] = raw[d] * RAW_SHARE_TO_NANO + (own_tech_bonuses_bp[d] as i128) * NANO_PER_BP;
+    for (r, row_key) in PRM_PAYOFF_ROW_KEYS.iter().enumerate() {
+        let mut raw = 0i128;
+        if let Some(row) = prm_payoff_matrix.get(*row_key) {
+            for (c, col_key) in PRM_PAYOFF_COL_KEYS.iter().enumerate() {
+                let w = row.get(*col_key).copied().unwrap_or(0) as i128;
+                raw += shares[c] * w;
+            }
+        }
+        out[r] = raw * RAW_SHARE_TO_NANO + (own_tech_bonuses_bp[r] as i128) * NANO_PER_BP;
     }
     out
 }
 
+/// Fast zero-Lua (`~15 ns`) high-precision (`i128` nano-bp) counterfactual payoffs for the 5 ship
+/// doctrines using the Lua-baked `BakedMatrix2D` (`"prm_payoff_5x8"`) from `world.luts()`.
+/// Safe inside BOTH daily (`react_corp_daily`, `DailyLuaCalls == 0`) and monthly Rayon parallel loops,
+/// and automatically reflects custom mods / live `lua-reload` edits via `daily_curves.lua::build_matrices()`.
+pub fn compute_doctrine_payoffs_nano_with_luts(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> [i128; 5] {
+    if let Some(mat) = luts.matrices.get("prm_payoff_5x8") {
+        if mat.rows == 5 && mat.cols == 8 && mat.values.len() == 40 {
+            let shares = threat_shares_col_order(threat);
+            let mut out = [0i128; 5];
+            for r in 0..5 {
+                let base = r * 8;
+                let mut raw = 0i128;
+                for c in 0..8 {
+                    raw += shares[c] * (mat.values[base + c] as i128);
+                }
+                out[r] = raw * RAW_SHARE_TO_NANO + (own_tech_bonuses_bp[r] as i128) * NANO_PER_BP;
+            }
+            return out;
+        }
+    }
+    compute_doctrine_payoffs_nano_from_matrix_map(
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .prm_and_pricing
+            .prm_payoff_matrix,
+        threat,
+        own_tech_bonuses_bp,
+    )
+}
+
+/// Fast zero-Lua (`~15 ns`) counterfactual payoff $u(d, E_c)$ (`i64` basis points) backed by the
+/// Lua-baked `prm_payoff_5x8` matrix in `luts`.
+pub fn compute_doctrine_payoffs_bp_with_luts(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> [i64; 5] {
+    let nano = compute_doctrine_payoffs_nano_with_luts(luts, threat, own_tech_bonuses_bp);
+    let mut out = [0i64; 5];
+    for d in 0..5 {
+        out[d] = (nano[d] / NANO_PER_BP) as i64;
+    }
+    out
+}
+
+/// High-precision (`i128` nano-bp) counterfactual payoffs for the 5 ship doctrines executed directly
+/// via Layer-2 Lua (`scripts/v2/ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`)
+/// against the exact `CompiledV2Data` bundle.
+/// Strictly for monthly/direct evaluation (NEVER call inside daily hot loops; use
+/// `compute_doctrine_payoffs_nano_with_luts(world.luts(), ...)` on hot/daily paths!).
+pub fn compute_doctrine_payoffs_nano_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> [i128; 5] {
+    let ctx = serde_json::json!({
+        "heavy_armor_pd_share_bp": threat.heavy_armor_pd_share_bp,
+        "boarding_assault_share_bp": threat.boarding_assault_share_bp,
+        "missile_wolfpack_share_bp": threat.missile_wolfpack_share_bp,
+        "hollow_megabay_capital_share_bp": threat.hollow_megabay_capital_share_bp,
+        "spinal_kinetic_share_bp": threat.spinal_kinetic_share_bp,
+        "thermal_sweeper_share_bp": threat.thermal_sweeper_share_bp,
+        "bio_swarm_share_bp": threat.bio_swarm_share_bp,
+        "peacetime_logistics_opportunity_bp": threat.peacetime_logistics_opportunity_bp,
+        "own_tech_bonuses_bp": own_tech_bonuses_bp,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_data_lua_policy(
+        data,
+        "ai/sovereign_and_corp_ai.lua",
+        "compute_prm_doctrine_payoffs",
+        &ctx,
+    ) {
+        if let Some(arr) = val.get("raw_scores").and_then(|v| v.as_array()) {
+            if arr.len() == 5 {
+                let mut out = [0i128; 5];
+                let mut all_ok = true;
+                for d in 0..5 {
+                    if let Some(raw) = arr[d].as_i64() {
+                        out[d] = (raw as i128) * RAW_SHARE_TO_NANO
+                            + (own_tech_bonuses_bp[d] as i128) * NANO_PER_BP;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return out;
+                }
+            }
+        }
+    }
+    compute_doctrine_payoffs_nano_from_matrix_map(
+        &data.prm_and_pricing.prm_payoff_matrix,
+        threat,
+        own_tech_bonuses_bp,
+    )
+}
+
+/// Counterfactual payoff $u(d, E_c)$ (`i64` basis points) evaluated directly through Layer-2 Lua
+/// (`ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`) against `data`.
+pub fn compute_doctrine_payoffs_bp_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> [i64; 5] {
+    let nano = compute_doctrine_payoffs_nano_with_data(data, threat, own_tech_bonuses_bp);
+    let mut out = [0i64; 5];
+    for d in 0..5 {
+        out[d] = (nano[d] / NANO_PER_BP) as i64;
+    }
+    out
+}
+
+fn compute_doctrine_payoffs_nano(
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> [i128; 5] {
+    compute_doctrine_payoffs_nano_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        threat,
+        own_tech_bonuses_bp,
+    )
+}
+
 /// Compute counterfactual payoff $u(d, E_c)$ (`i64` basis points) of each doctrine $d \in \{0..4\}$
-/// against `threat` using the true non-transitive payoff matrix + Corp's own certified tech multipliers.
+/// against `threat` using the Layer-1 JSON + Layer-2 Lua non-transitive payoff matrix + Corp's own
+/// certified tech multipliers.
 ///
 /// Non-transitive dominance cycle (zero dominant template):
 /// - `HollowMegaBay / ArmedLogisticsArk` -> beaten by `BoardingAssaultCarrier`
@@ -395,12 +508,49 @@ pub fn compute_doctrine_payoffs_bp(
     threat: &ObservedThreatVector,
     own_tech_bonuses_bp: &[i64; 5],
 ) -> [i64; 5] {
-    let nano = compute_doctrine_payoffs_nano(threat, own_tech_bonuses_bp);
-    let mut out = [0i64; 5];
-    for d in 0..5 {
-        out[d] = (nano[d] / NANO_PER_BP) as i64;
+    compute_doctrine_payoffs_bp_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        threat,
+        own_tech_bonuses_bp,
+    )
+}
+
+/// Monthly Layer-2 Lua RFQ dynamic bid margin evaluator (`ai/sovereign_and_corp_ai.lua::evaluate_rfq_bid_margin`).
+/// Returns `margin_bp` (e.g. `1_800` for `+18%`; add `10_000` for `price_mult_bp`).
+/// Strictly for monthly planning / quote policy evaluation (NEVER invoke inside daily hot loops!).
+pub fn evaluate_corp_rfq_bid_margin_monthly_lua(
+    world: &WorldV2,
+    is_monopoly_hull: bool,
+    at_war: bool,
+    low_cash: bool,
+) -> i64 {
+    let ctx = serde_json::json!({
+        "is_monopoly_hull": is_monopoly_hull,
+        "at_war": at_war,
+        "low_cash": low_cash,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "ai/sovereign_and_corp_ai.lua",
+        "evaluate_rfq_bid_margin",
+        &ctx,
+    ) {
+        if let Some(margin_bp) = val.get("margin_bp").and_then(|v| v.as_i64()) {
+            return margin_bp;
+        }
     }
-    out
+    let cfg = &world.data().prm_and_pricing.rfq_pricing;
+    let mut margin = cfg.base_margin_bp;
+    if is_monopoly_hull {
+        margin += cfg.monopoly_bonus_bp;
+    }
+    if at_war {
+        margin += cfg.wartime_bonus_bp;
+    }
+    if low_cash {
+        margin += cfg.low_cash_discount_bp;
+    }
+    margin.clamp(cfg.min_margin_bp, cfg.max_margin_bp)
 }
 
 impl PrmPlusRegretState {
@@ -437,16 +587,7 @@ impl PrmPlusRegretState {
         Self::regret_matching_weights_from_i128(&wide)
     }
 
-    /// Execute one pure-integer `PRM+` discounted positive regret update step:
-    /// `R_plus[d] = (R_plus[d] * 8_500 / 10_000 + (u(d, E_c) - u_played)).max(0)`
-    /// plus predictive next-step lookahead $\hat{m}_{t+1}[d] = u(d, E_c) - u_{\text{played}}$.
-    pub fn step_regret_update(
-        &mut self,
-        threat: &ObservedThreatVector,
-        played_weights_opt: Option<&[i64; 5]>,
-        own_tech_bonuses_bp: &[i64; 5],
-    ) {
-        let payoffs_nano = compute_doctrine_payoffs_nano(threat, own_tech_bonuses_bp);
+    fn apply_payoffs_nano(&mut self, payoffs_nano: [i128; 5], played_weights_opt: Option<&[i64; 5]>) {
         let u_played_nano: i128 = match played_weights_opt {
             Some(pw) => {
                 let pw_sum: i128 = pw.iter().map(|&x| x.max(0) as i128).sum();
@@ -501,6 +642,48 @@ impl PrmPlusRegretState {
             }
         }
         self.chosen_doctrine = AiShipDoctrine::from_index(best_d);
+    }
+
+    /// Execute one pure-integer `PRM+` discounted positive regret update step using the official
+    /// Lua payoff matrix (`compute_prm_doctrine_payoffs`):
+    /// `R_plus[d] = (R_plus[d] * 8_500 / 10_000 + (u(d, E_c) - u_played)).max(0)`
+    /// plus predictive next-step lookahead $\hat{m}_{t+1}[d] = u(d, E_c) - u_{\text{played}}$.
+    pub fn step_regret_update(
+        &mut self,
+        threat: &ObservedThreatVector,
+        played_weights_opt: Option<&[i64; 5]>,
+        own_tech_bonuses_bp: &[i64; 5],
+    ) {
+        let payoffs_nano = compute_doctrine_payoffs_nano(threat, own_tech_bonuses_bp);
+        self.apply_payoffs_nano(payoffs_nano, played_weights_opt);
+    }
+
+    /// Execute one pure-integer `PRM+` discounted positive regret update step backed by the
+    /// Lua-baked `"prm_payoff_5x8"` matrix in `luts` (`~15 ns`, zero daily Lua calls).
+    pub fn step_regret_update_with_luts(
+        &mut self,
+        luts: &sc_v2_data::ops::lut::BakedLutBank,
+        threat: &ObservedThreatVector,
+        played_weights_opt: Option<&[i64; 5]>,
+        own_tech_bonuses_bp: &[i64; 5],
+    ) {
+        let payoffs_nano =
+            compute_doctrine_payoffs_nano_with_luts(luts, threat, own_tech_bonuses_bp);
+        self.apply_payoffs_nano(payoffs_nano, played_weights_opt);
+    }
+
+    /// Execute one pure-integer `PRM+` discounted positive regret update step directly against
+    /// `data` via Layer-2 Lua (`ai/sovereign_and_corp_ai.lua::compute_prm_doctrine_payoffs`).
+    pub fn step_regret_update_with_data(
+        &mut self,
+        data: &Arc<sc_v2_data::types::CompiledV2Data>,
+        threat: &ObservedThreatVector,
+        played_weights_opt: Option<&[i64; 5]>,
+        own_tech_bonuses_bp: &[i64; 5],
+    ) {
+        let payoffs_nano =
+            compute_doctrine_payoffs_nano_with_data(data, threat, own_tech_bonuses_bp);
+        self.apply_payoffs_nano(payoffs_nano, played_weights_opt);
     }
 }
 
@@ -1035,6 +1218,7 @@ pub fn build_observed_threat_vector(world: &WorldV2, corp: &CorpState) -> Observ
 /// Build per-battle historical `ObservedThreatVector` epochs from chronological `world.battle_reports`
 /// + final live fleet telemetry, folding `PrmPlusRegretState` deterministically over `&WorldV2`!
 pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (ObservedThreatVector, PrmPlusRegretState) {
+    let luts = world.luts();
     let tech_bonuses = compute_corp_own_doctrine_tech_bonuses_bp(world, corp);
     let deployed_mix = compute_corp_deployed_doctrine_mix_bp(world, corp);
     let mut state = PrmPlusRegretState::default();
@@ -1099,12 +1283,12 @@ pub fn evaluate_corp_prm_plus_from_world(world: &WorldV2, corp: &CorpState) -> (
         } else {
             epoch_vec.heavy_armor_pd_share_bp = 10_000;
         }
-        state.step_regret_update(&epoch_vec, None, &tech_bonuses);
+        state.step_regret_update_with_luts(luts, &epoch_vec, None, &tech_bonuses);
     }
 
     // Final predictive step on live observable threat vector using Corp's actual deployed doctrine mix
     let live_threat = build_observed_threat_vector(world, corp);
-    state.step_regret_update(&live_threat, Some(&deployed_mix), &tech_bonuses);
+    state.step_regret_update_with_luts(luts, &live_threat, Some(&deployed_mix), &tech_bonuses);
     (live_threat, state)
 }
 
@@ -1661,6 +1845,34 @@ pub fn synthesize_doctrine_macro_layout(
     auto_repair_macro_block_layout(corp, raw_layout)
 }
 
+/// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout against `threat`
+/// using the Lua-baked `prm_payoff_5x8` matrix in `luts` (zero daily Lua calls, live mod aware).
+pub fn evaluate_blueprint_counter_utility_bp_with_luts(
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    doctrine: AiShipDoctrine,
+    eval_opt: Option<&MacroBlockEvaluation>,
+    specs: &crate::v2::types::FrozenShipSpecs,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> i64 {
+    if !specs.valid {
+        return -50_000;
+    }
+    let payoffs = compute_doctrine_payoffs_bp_with_luts(luts, threat, own_tech_bonuses_bp);
+    let doc_payoff = payoffs[doctrine.index()];
+
+    let cap_raw = ship_capability_score(specs).max(1);
+    let cost_raw = specs.estimated_cost.raw().max(1_000) as i128;
+    let eff_ratio_bp = (isqrt_i128((cap_raw * 10_000) / cost_raw) * 18).clamp(200, 3_800) as i64;
+    let duty_bonus_bp = if let Some(ev) = eval_opt {
+        ((ev.duty_cycle_bp as i64) - 7_500) / 5
+            + ((10_000i64.saturating_sub(ev.structural.max_edge_util_bp as i64)) / 10)
+    } else {
+        0
+    };
+    doc_payoff * 2 + eff_ratio_bp + duty_bonus_bp
+}
+
 /// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout against `threat`.
 pub fn evaluate_blueprint_counter_utility_bp(
     doctrine: AiShipDoctrine,
@@ -1874,7 +2086,8 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
         if !cand_eval.synthesized_specs.valid || !cand_eval.structural.launch_safe {
             continue;
         }
-        let new_util = evaluate_blueprint_counter_utility_bp(
+        let new_util = evaluate_blueprint_counter_utility_bp_with_luts(
+            world.luts(),
             d_star,
             Some(&cand_eval),
             &cand_eval.synthesized_specs,
@@ -1893,7 +2106,8 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
                 && b.block_layout.is_some()
                 && blueprint_chassis_tier(b) == tier
                 && blueprint_doctrine(b) == d_star
-                && evaluate_blueprint_counter_utility_bp(
+                && evaluate_blueprint_counter_utility_bp_with_luts(
+                    world.luts(),
                     d_star,
                     b.block_eval.as_ref(),
                     &b.specs,
@@ -1911,7 +2125,8 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
             .values()
             .filter(|b| b.specs.valid && b.block_layout.is_some() && blueprint_chassis_tier(b) == tier)
             .map(|b| {
-                evaluate_blueprint_counter_utility_bp(
+                evaluate_blueprint_counter_utility_bp_with_luts(
+                    world.luts(),
                     blueprint_doctrine(b),
                     b.block_eval.as_ref(),
                     &b.specs,
@@ -2178,7 +2393,8 @@ fn select_counter_meta_pitch_command(
                 continue;
             }
 
-            let counter_u = evaluate_blueprint_counter_utility_bp(
+            let counter_u = evaluate_blueprint_counter_utility_bp_with_luts(
+                world.luts(),
                 bp_doc,
                 bp.block_eval.as_ref(),
                 &bp.specs,
@@ -5315,5 +5531,138 @@ mod tests {
             AiShipDoctrine::AntiSwarmThermalSweeper,
             "post-swarm PRM+ must pivot away from AntiSwarmThermalSweeper toward countering surviving human fleets"
         );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn prm_plus_lua_and_json_override_reverses_doctrine_choice_live() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+
+        let mut w = make_7civ_7corp_world("prm_lua_override_seed");
+        let host_cap = w.polities["empire_0"].capital_system_id.clone();
+
+        // Spawn visible Void Bio-Swarm brood so `evaluate_corp_prm_plus_from_world` sees high `bio_swarm_share_bp`.
+        let mut swarm_pol = w.polities["empire_1"].clone();
+        swarm_pol.id = VOID_SWARM_POLITY_ID.to_string();
+        swarm_pol.name = "噬星母巢虫群".into();
+        swarm_pol.defeated = false;
+        swarm_pol.fleets.clear();
+        swarm_pol.pop_pools.clear();
+        w.polities.insert(VOID_SWARM_POLITY_ID.into(), swarm_pol);
+        spawn_test_enemy_lego_fleet(
+            &mut w,
+            VOID_SWARM_POLITY_ID,
+            &host_cap,
+            BlockChassisTier::Medium,
+            AiShipDoctrine::SpinalKineticKiter,
+            12,
+            "噬星撕裂战虫",
+        );
+
+        let swarm_threat = ObservedThreatVector {
+            bio_swarm_share_bp: 10_000,
+            ..Default::default()
+        };
+
+        // 1. Official base: AntiSwarmThermalSweeper (+5800) crushes ArmedLogisticsArk (-4800),
+        //    and baked LUT matrix matches live Lua execution bit-for-bit.
+        let base_data = sc_v2_data::types::CompiledV2Data::official_base();
+        let base_lua_payoffs =
+            compute_doctrine_payoffs_bp_with_data(&base_data, &swarm_threat, &[0; 5]);
+        let base_lut_payoffs =
+            compute_doctrine_payoffs_bp_with_luts(w.luts(), &swarm_threat, &[0; 5]);
+        assert_eq!(base_lua_payoffs, base_lut_payoffs);
+        assert_eq!(
+            base_lua_payoffs[AiShipDoctrine::AntiSwarmThermalSweeper.index()],
+            5_800
+        );
+        assert_eq!(
+            base_lua_payoffs[AiShipDoctrine::ArmedLogisticsArk.index()],
+            -4_800
+        );
+
+        let (thr_before, prm_before) = evaluate_corp_prm_plus_from_world(&w, &w.corps["corp_0"]);
+        assert!(thr_before.bio_swarm_share_bp >= 7_000);
+        assert_eq!(
+            prm_before.chosen_doctrine,
+            AiShipDoctrine::AntiSwarmThermalSweeper
+        );
+        assert_eq!(
+            evaluate_corp_rfq_bid_margin_monthly_lua(&w, true, true, false),
+            3_900
+        );
+        assert_eq!(
+            evaluate_corp_rfq_bid_margin_monthly_lua(&w, false, false, true),
+            1_200
+        );
+
+        // 2. Override `/ai/prm_and_pricing/prm_payoff_matrix/armed_logistics_ark/bio_swarm` (-4800 -> 9500)
+        //    and `/ai/prm_and_pricing/rfq_pricing/base_margin_bp` (1800 -> 2400), re-bake via Lua, bind to WorldV2!
+        let mut custom = (*base_data).clone();
+        custom.bundle_hash = format!("{}-prm-override-live", custom.bundle_hash);
+        custom
+            .prm_and_pricing
+            .prm_payoff_matrix
+            .get_mut("armed_logistics_ark")
+            .expect("armed_logistics_ark row must exist")
+            .insert("bio_swarm".to_string(), 9_500);
+        *custom
+            .merged_json_root
+            .pointer_mut("/ai/prm_and_pricing/prm_payoff_matrix/armed_logistics_ark/bio_swarm")
+            .expect("armed_logistics_ark bio_swarm pointer must exist") = serde_json::json!(9_500);
+        custom.prm_and_pricing.rfq_pricing.base_margin_bp = 2_400;
+        *custom
+            .merged_json_root
+            .pointer_mut("/ai/prm_and_pricing/rfq_pricing/base_margin_bp")
+            .expect("rfq_pricing base_margin_bp pointer must exist") = serde_json::json!(2_400);
+
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        w.bundle_hash = custom_arc.bundle_hash.clone();
+        w.bind_runtime(custom_arc.clone(), host.luts());
+
+        // 3. Prove BOTH direct Lua (`compute_doctrine_payoffs_bp_with_data`) AND Lua-baked matrix
+        //    (`compute_doctrine_payoffs_bp_with_luts` + `evaluate_corp_prm_plus_from_world`) reverse live!
+        let mod_lua_payoffs =
+            compute_doctrine_payoffs_bp_with_data(&custom_arc, &swarm_threat, &[0; 5]);
+        let mod_lut_payoffs =
+            compute_doctrine_payoffs_bp_with_luts(w.luts(), &swarm_threat, &[0; 5]);
+        assert_eq!(
+            mod_lua_payoffs, mod_lut_payoffs,
+            "Direct Lua and Lua-baked prm_payoff_5x8 matrix must be 100% bit-identical!"
+        );
+        assert_eq!(
+            mod_lua_payoffs[AiShipDoctrine::ArmedLogisticsArk.index()],
+            9_500
+        );
+        assert_eq!(
+            mod_lua_payoffs[AiShipDoctrine::AntiSwarmThermalSweeper.index()],
+            5_800
+        );
+        assert!(
+            mod_lua_payoffs[AiShipDoctrine::ArmedLogisticsArk.index()]
+                > mod_lua_payoffs[AiShipDoctrine::AntiSwarmThermalSweeper.index()]
+        );
+
+        let (thr_after, prm_after) = evaluate_corp_prm_plus_from_world(&w, &w.corps["corp_0"]);
+        assert!(thr_after.bio_swarm_share_bp >= 7_000);
+        assert_eq!(
+            prm_after.chosen_doctrine,
+            AiShipDoctrine::ArmedLogisticsArk,
+            "Overridden PRM+ payoff matrix must reverse doctrine choice to ArmedLogisticsArk live: {prm_after:?}"
+        );
+        assert!(
+            prm_after.latest_payoffs_bp[AiShipDoctrine::ArmedLogisticsArk.index()]
+                > prm_after.latest_payoffs_bp[AiShipDoctrine::AntiSwarmThermalSweeper.index()]
+        );
+        assert_eq!(
+            evaluate_corp_rfq_bid_margin_monthly_lua(&w, true, true, false),
+            4_500
+        );
+        assert_eq!(
+            evaluate_corp_rfq_bid_margin_monthly_lua(&w, false, false, true),
+            1_800
+        );
+        assert_eq!(w.daily_lua_calls, 0);
     }
 }

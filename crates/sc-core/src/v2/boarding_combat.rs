@@ -4650,9 +4650,35 @@ fn auto_dispatch_ai_boarding_reinforcements(world: &mut WorldV2) {
     }
 }
 
+/// Pure-integer daily-safe boarding assault plan selector mirroring
+/// `scripts/v2/combat/combat_rules.lua::select_boarding_assault_plan`
+/// directly from `world.data().combat_formulas.boarding_tactics` (`0` daily Lua VM calls!).
+pub(crate) fn select_boarding_assault_plan_from_data(
+    bt_cfg: &sc_v2_data::types::BoardingTacticsData,
+    target_cmd_size: u32,
+    target_accel_milli: i64,
+    enemy_fp_ratio_bp: i64,
+    already_sabotaged: bool,
+) -> BoardingMissionPlan {
+    if target_cmd_size >= bt_cfg.capture_min_cmd_size
+        && enemy_fp_ratio_bp < bt_cfg.destroy_magazine_fp_ratio_bp
+    {
+        BoardingMissionPlan::CaptureHull
+    } else if !already_sabotaged && target_accel_milli >= bt_cfg.sabotage_accel_threshold_milli {
+        BoardingMissionPlan::SabotageSpecial {
+            target: SabotageTarget::EngineRoom,
+        }
+    } else if enemy_fp_ratio_bp >= bt_cfg.destroy_magazine_fp_ratio_bp {
+        BoardingMissionPlan::DestroyShip
+    } else {
+        BoardingMissionPlan::DelayPinning
+    }
+}
+
 fn plan_tactical_ai_boarding_launches(
     world: &WorldV2,
 ) -> Vec<(PolityId, FleetId, ShipId, BoardingMissionPlan)> {
+    let bt_cfg = &world.data().combat_formulas.boarding_tactics;
     // Fast O(stationary_fleets) pre-filter: find systems where >= 2 mutually warring boardable polities are co-located!
     // On ~97% of simulation days this returns immediately with ZERO `world.assets.ships` scans!
     let mut sys_present_polities: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -4776,6 +4802,31 @@ fn plan_tactical_ai_boarding_launches(
             let Some(sys_ships) = ships_by_sys.get(sys_id.as_str()) else {
                 continue;
             };
+            let ship_eff_fp = |s: &crate::v2::types::ShipInstance| -> i128 {
+                let max_hp = s.specs.max_hp_milli.max(1) as i128;
+                let cur_hp = s.hp_milli.clamp(0, s.specs.max_hp_milli.max(1)) as i128;
+                ((s.specs.firepower_milli.max(0) as i128) * cur_hp) / max_hp
+            };
+            let mut own_sys_fp: i128 = 0;
+            let mut enemy_sys_fp: i128 = 0;
+            for &s in sys_ships {
+                if let Some(spid) = ship_affiliated_polity(world, &s.id) {
+                    if spid == *pid {
+                        own_sys_fp += ship_eff_fp(s);
+                    } else if war_enemies.contains(spid.as_str()) {
+                        enemy_sys_fp += ship_eff_fp(s);
+                    }
+                }
+            }
+            let enemy_fp_ratio_bp: i64 = if own_sys_fp <= 0 {
+                if enemy_sys_fp > 0 {
+                    bt_cfg.destroy_magazine_fp_ratio_bp
+                } else {
+                    10_000
+                }
+            } else {
+                ((enemy_sys_fp * 10_000) / own_sys_fp).clamp(0, 1_000_000) as i64
+            };
             let mut best_target: Option<(i64, ShipId, BoardingMissionPlan)> = None;
             let force_entry_ok =
                 check_fleet_force_entry_capability(world, pid, &fid, &sys_id).is_some();
@@ -4795,11 +4846,12 @@ fn plan_tactical_ai_boarding_launches(
                 if !compromised && !force_entry_ok {
                     continue;
                 }
+                let cmd_sz = ship.specs.hull_class.command_size();
                 let chassis_hi = matches!(
                     ship.specs.hull_class.yard_scale(),
                     crate::v2::types::YardScale::Medium | crate::v2::types::YardScale::Capital
                 );
-                let is_high_value = ship.specs.hull_class.is_capital()
+                let is_high_value = cmd_sz >= bt_cfg.capture_min_cmd_size
                     || hangars > 0
                     || is_wild_att
                     || chassis_hi;
@@ -4872,19 +4924,27 @@ fn plan_tactical_ai_boarding_launches(
                         }
                     }
                 } else if let Ok(wk) = WildFactionKind::parse_id(pid) {
-                    let base = crate::v2::wild_factions::choose_wild_boarding_mission(
+                    let raw_base = crate::v2::wild_factions::choose_wild_boarding_mission(
                         wk,
                         ship.specs.hull_class,
                         ship.hp_milli,
                         ship.specs.max_hp_milli.max(1),
                         now_day,
                     );
+                    let base = if matches!(raw_base, BoardingMissionPlan::CaptureHull)
+                        && cmd_sz < bt_cfg.capture_min_cmd_size
+                    {
+                        BoardingMissionPlan::DestroyShip
+                    } else {
+                        raw_base
+                    };
                     if matches!(base, BoardingMissionPlan::SabotageSpecial { .. })
                         && already_sabotaged
                     {
                         if wk == WildFactionKind::StarweaveCourt {
                             None // Starweave already crippled target; avoid repetitive spam!
                         } else if avail_marines >= def_est
+                            && cmd_sz >= bt_cfg.capture_min_cmd_size
                             && faction_combat_capabilities(&def_pid).can_capture_hull
                         {
                             Some(BoardingMissionPlan::CaptureHull)
@@ -4896,9 +4956,14 @@ fn plan_tactical_ai_boarding_launches(
                     }
                 } else if !faction_combat_capabilities(&def_pid).can_capture_hull {
                     if !already_sabotaged && avail_marines < def_est * 2 {
-                        Some(BoardingMissionPlan::SabotageSpecial {
-                            target: SabotageTarget::EnergyPool,
-                        })
+                        let target = if ship.specs.accel_milli
+                            >= bt_cfg.sabotage_accel_threshold_milli
+                        {
+                            SabotageTarget::EngineRoom
+                        } else {
+                            SabotageTarget::EnergyPool
+                        };
+                        Some(BoardingMissionPlan::SabotageSpecial { target })
                     } else {
                         Some(BoardingMissionPlan::DestroyShip)
                     }
@@ -4911,14 +4976,24 @@ fn plan_tactical_ai_boarding_launches(
                     })
                 } else if already_sabotaged
                     && avail_marines < (def_est * 3) / 2
-                    && matches!(
-                        ship.specs.hull_class,
-                        HullClass::Cruiser | HullClass::Battleship
-                    )
+                    && cmd_sz >= bt_cfg.capture_min_cmd_size
                 {
                     Some(BoardingMissionPlan::DestroyShip)
                 } else {
-                    Some(BoardingMissionPlan::CaptureHull)
+                    let chosen = select_boarding_assault_plan_from_data(
+                        bt_cfg,
+                        cmd_sz,
+                        ship.specs.accel_milli,
+                        enemy_fp_ratio_bp,
+                        already_sabotaged,
+                    );
+                    if boarding_policy(world, pid, sid, Some(chosen)).is_ok() {
+                        Some(chosen)
+                    } else {
+                        boarding_policy(world, pid, sid, None)
+                            .ok()
+                            .and_then(|p| p.allowed_plans.first().copied())
+                    }
                 };
                 let Some(plan) = plan_opt else {
                     continue;
@@ -5151,14 +5226,22 @@ fn execute_sabotage_payload(
                     rt.cooked_off_cells.push(sabotaged_cell);
                 }
             }
+            let mag_max_hp_loss_bp = world
+                .data()
+                .combat_formulas
+                .boarding_tactics
+                .magazine_detonation_max_hp_loss_bp
+                .clamp(0, 10_000);
             if let Some(ship) = world.assets.ships.get_mut(target_ship_id) {
-                let blast = ((ship.specs.max_hp_milli as i128) * 3_500 / 10_000) as i64;
+                let blast = ((ship.specs.max_hp_milli as i128) * (mag_max_hp_loss_bp as i128)
+                    / 10_000) as i64;
                 ship.hp_milli = (ship.hp_milli - blast).max(0);
                 if ship.hp_milli <= 0 {
                     ship_destroyed = true;
                 }
             }
-            format!("成功引爆 #{sabotaged_cell} 装甲弹药库，触发 ≤35% 船体剧烈内爆殉爆！")
+            let pct = mag_max_hp_loss_bp / 100;
+            format!("成功引爆 #{sabotaged_cell} 装甲弹药库，触发 ≤{pct}% 船体剧烈内爆殉爆！")
         }
         SabotageTarget::CitadelBridge => {
             if let Some(rt) = world.assets.ship_deck_states.get_mut(target_ship_id) {

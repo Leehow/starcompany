@@ -1014,12 +1014,13 @@ pub fn derive_hull_serial_tolerance_bp(
 }
 
 /// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family
-/// parameterized directly by `PitchPolicyData`. Never reads `rng_secret` or hidden `true_*` constants!
-pub fn compute_public_pitch_uncertainty_bp_with_policy(
+/// parameterized directly by `PitchPolicyData` and `TestbedData`. Never reads `rng_secret` or hidden `true_*` constants!
+pub fn compute_public_pitch_uncertainty_bp_with_policies(
     pitch_book: &PitchBook,
     corp: Option<&CorpState>,
     bp: &BlueprintV2,
     cfg: &sc_v2_data::types::PitchPolicyData,
+    tb_cfg: &sc_v2_data::types::TestbedData,
 ) -> (String, i64) {
     let min_unc = cfg.min_family_uncertainty_bp.clamp(50, 3_000);
     let sig = extract_tech_lineage_signature(corp, bp);
@@ -1051,24 +1052,47 @@ pub fn compute_public_pitch_uncertainty_bp_with_policy(
     }
     // Standing reusable Comprehensive Testbed vessels reduce integration uncertainty BEFORE laying any capital keel!
     if let Some(c) = corp {
+        let per_tb = tb_cfg.pitch_uncertainty_reduction_per_testbed_bp.max(0);
+        let cap_bp = tb_cfg.pitch_uncertainty_reduction_cap_bp.max(0);
         let mut testbed_discount_bp: i64 = 0;
         for tb in pitch_book.testbed_ships.values() {
             if tb.corp_id != c.id {
                 continue;
             }
-            let tenure_disc = (i64::from(tb.cumulative_test_months) * 45).min(650);
+            let tenure_months = i64::from(tb.cumulative_test_months).min(6);
+            let tenure_disc = (per_tb * tenure_months) / 6;
             let comp_match_disc = tb
                 .mounted_component_id
                 .as_ref()
                 .filter(|cid| bp.specs.part_bom.contains_key(*cid))
-                .map_or(0, |_| 200);
-            testbed_discount_bp = testbed_discount_bp.max(tenure_disc + comp_match_disc);
+                .map_or(0, |_| per_tb / 2);
+            let single_tb_disc = (tenure_disc + comp_match_disc).min(per_tb);
+            testbed_discount_bp = (testbed_discount_bp + single_tb_disc).min(cap_bp);
         }
         if testbed_discount_bp > 0 {
             base_unc = (base_unc - testbed_discount_bp).max(min_unc);
         }
     }
     (sig.family_key, base_unc)
+}
+
+/// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family
+/// parameterized directly by `PitchPolicyData`. Never reads `rng_secret` or hidden `true_*` constants!
+pub fn compute_public_pitch_uncertainty_bp_with_policy(
+    pitch_book: &PitchBook,
+    corp: Option<&CorpState>,
+    bp: &BlueprintV2,
+    cfg: &sc_v2_data::types::PitchPolicyData,
+) -> (String, i64) {
+    compute_public_pitch_uncertainty_bp_with_policies(
+        pitch_book,
+        corp,
+        bp,
+        cfg,
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .shipbuilding_formulas
+            .testbed,
+    )
 }
 
 /// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family.
@@ -1162,7 +1186,13 @@ pub fn compute_program_build_schedule(
             }
         });
 
-    let prototype_drydock_days = ((scaled_labor_hours as u64 * 62) / 100)
+    let proto_bare_hull_pct = world
+        .data()
+        .shipbuilding_formulas
+        .bare_hull_outfitting
+        .prototype_bare_hull_labor_pct
+        .max(1);
+    let prototype_drydock_days = ((scaled_labor_hours as u64 * proto_bare_hull_pct) / 100)
         .max(MIN_PROTOTYPE_DRYDOCK_LABOR as u64)
         .div_ceil(daily_labor as u64)
         .max(18) as u32;
@@ -1277,6 +1307,7 @@ pub fn compute_component_diff_refit_quote(
     tech_premium_bp: i64,
     daily_labor: u32,
 ) -> RefitQuoteBreakdown {
+    let refit_cfg = &world.data().shipbuilding_formulas.component_diff_refit;
     let scale = target_bp.hull_class.yard_scale();
     let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
     let scaled_hull_labor =
@@ -1331,9 +1362,14 @@ pub fn compute_component_diff_refit_quote(
             if total_target_parts == 0 {
                 1_500
             } else {
-                // Non-keel modular subsystems represent ~70% of hull materials; scale proportionally to changed parts!
-                let ratio = ((changed_parts_count as i128 * 7_000) / total_target_parts as i128)
-                    .clamp(800, 7_200);
+                // Non-keel modular subsystems represent `non_keel_material_share_bp` of hull materials; scale proportionally to changed parts!
+                let ratio = ((changed_parts_count as i128
+                    * refit_cfg.non_keel_material_share_bp as i128)
+                    / total_target_parts as i128)
+                    .clamp(
+                        refit_cfg.part_diff_min_share_bp as i128,
+                        refit_cfg.part_diff_max_share_bp as i128,
+                    );
                 ratio as u32
             }
         } else {
@@ -1357,7 +1393,7 @@ pub fn compute_component_diff_refit_quote(
             if target_bp.thruster_tier != ot
                 || (sh.specs.delta_v_milli * 105 < target_bp.specs.delta_v_milli * 100)
             {
-                share_bp += 1_850;
+                share_bp += refit_cfg.axis_thruster_share_bp;
                 changed_parts_count += 1;
                 changed_parts_summary
                     .push(format!("推进 T{ot}→T{}", target_bp.thruster_tier));
@@ -1367,7 +1403,7 @@ pub fn compute_component_diff_refit_quote(
             if target_bp.weapon_tier != ow
                 || (sh.specs.firepower_milli * 105 < target_bp.specs.firepower_milli * 100)
             {
-                share_bp += 1_850;
+                share_bp += refit_cfg.axis_weapon_share_bp;
                 changed_parts_count += 1;
                 changed_parts_summary
                     .push(format!("武备 T{ow}→T{}", target_bp.weapon_tier));
@@ -1377,7 +1413,7 @@ pub fn compute_component_diff_refit_quote(
             if target_bp.armor_tier != oa
                 || (sh.specs.armor_milli * 105 < target_bp.specs.armor_milli * 100)
             {
-                share_bp += 1_400;
+                share_bp += refit_cfg.axis_armor_share_bp;
                 changed_parts_count += 1;
                 changed_parts_summary
                     .push(format!("复合装甲 T{oa}→T{}", target_bp.armor_tier));
@@ -1385,7 +1421,7 @@ pub fn compute_component_diff_refit_quote(
                 retained_parts_count += 1;
             }
             if target_bp.automation_tier != oau {
-                share_bp += 950;
+                share_bp += refit_cfg.axis_automation_share_bp;
                 changed_parts_count += 1;
                 changed_parts_summary
                     .push(format!("火控/自动化 T{oau}→T{}", target_bp.automation_tier));
@@ -1393,10 +1429,10 @@ pub fn compute_component_diff_refit_quote(
                 retained_parts_count += 1;
             }
             if target_bp.process_id != oproc {
-                share_bp += 550;
+                share_bp += refit_cfg.axis_process_share_bp;
                 changed_parts_summary.push(format!("精工工艺→{}", target_bp.process_id));
             }
-            share_bp.clamp(1_000, 6_800)
+            share_bp.clamp(refit_cfg.axis_min_share_bp, refit_cfg.axis_max_share_bp)
         }
     } else {
         // No existing ship yet: benchmark against a Gen.1 baseline hull of the same class
@@ -1407,7 +1443,7 @@ pub fn compute_component_diff_refit_quote(
         if target_bp.thruster_tier > 1
             || target_bp.specs.delta_v_milli > base_specs.delta_v_milli * 105 / 100
         {
-            share_bp += 1_850;
+            share_bp += refit_cfg.axis_thruster_share_bp;
             changed_parts_count += 1;
             changed_parts_summary.push("推进换代".into());
         } else {
@@ -1416,7 +1452,7 @@ pub fn compute_component_diff_refit_quote(
         if target_bp.weapon_tier > 1
             || target_bp.specs.firepower_milli > base_specs.firepower_milli * 105 / 100
         {
-            share_bp += 1_850;
+            share_bp += refit_cfg.axis_weapon_share_bp;
             changed_parts_count += 1;
             changed_parts_summary.push("武备换代".into());
         } else {
@@ -1425,33 +1461,37 @@ pub fn compute_component_diff_refit_quote(
         if target_bp.armor_tier > 1
             || target_bp.specs.armor_milli > base_specs.armor_milli * 105 / 100
         {
-            share_bp += 1_400;
+            share_bp += refit_cfg.axis_armor_share_bp;
             changed_parts_count += 1;
             changed_parts_summary.push("装甲换代".into());
         } else {
             retained_parts_count += 1;
         }
         if target_bp.automation_tier > 0 {
-            share_bp += 950;
+            share_bp += refit_cfg.axis_automation_share_bp;
             changed_parts_count += 1;
             changed_parts_summary.push("自动化火控升级".into());
         } else {
             retained_parts_count += 1;
         }
         if share_bp == 0 {
-            share_bp = 1_800;
+            share_bp = 1_800u32.max(refit_cfg.axis_min_share_bp);
             changed_parts_count = 1;
             changed_parts_summary.push("核心子系统模块化延寿换代".into());
         }
-        share_bp.clamp(1_200, 6_600)
+        share_bp.clamp(refit_cfg.axis_min_share_bp, refit_cfg.axis_max_share_bp)
     };
 
     // 1. New swapped-part BOM & live JIT material cost + automatic depreciated salvage recovery of stripped old parts!
-    // Old stripped parts automatically trade in at ~42% of replacement value (discounted by accumulated wear),
+    // Old stripped parts automatically trade in at `salvage_base_rate_bp` of replacement value (discounted by accumulated wear),
     // reducing BOTH the shipyard's JIT raw-material outlay AND the buyer's net invoice (100% SFC conserved!).
-    let salvage_rate_bp: i128 = ((4_200 * (10_000 - (avg_old_wear_bp / 2).clamp(0, 5_000)))
+    let salvage_rate_bp: i128 = (((refit_cfg.salvage_base_rate_bp as i128)
+        * (10_000 - (avg_old_wear_bp / 2).clamp(0, 5_000)))
         / 10_000)
-        .clamp(1_800, 4_200);
+        .clamp(
+            refit_cfg.salvage_min_rate_bp as i128,
+            refit_cfg.salvage_max_rate_bp as i128,
+        );
     let mut new_parts_bom_cost = Milli::ZERO;
     let mut old_parts_salvage_credit = Milli::ZERO;
     let mut net_refit_bom = BTreeMap::new();
@@ -1479,24 +1519,10 @@ pub fn compute_component_diff_refit_quote(
         old_parts_salvage_credit = new_parts_bom_cost.mul_bp_floor(salvage_rate_bp as i64);
     }
 
-    // 2. Drydock strip/install/calibration labor & time cost (non-keel subsystem work ~32% of full-hull welding!)
-    // Strip old parts (20%) + install & wire new parts (100%) on the changed share -> strictly proportional to diff!
-    let refit_labor_raw = ((scaled_hull_labor * 32 / 100) * (changed_subsystem_share_bp as i128)
-        / 10_000)
-        * 120
-        / 100;
-    let refit_labor_hours = refit_labor_raw.clamp(90, 450_000) as u32;
-    let refit_drydock_days = refit_labor_hours.div_ceil(daily_labor.max(1)).max(8);
-
+    // 2–5. Evaluate drydock labor, duration, dock opex, conversion overhead, R&D amortization,
+    //      direct cost, monopoly profit, net contract price, and profit per slipway day via Layer-2 Lua!
     let daily_berth_opex =
         Milli((scale.monthly_opex_per_berth() * 1_000) / (DAYS_PER_MONTH_V2 as i64));
-    let dock_opex_cost = Milli(daily_berth_opex.raw() * (refit_drydock_days as i64));
-
-    // 3. Conversion engineering & tooling setup cost (cutting/re-welding bay interfaces + per-part calibration)
-    let conversion_overhead_cost =
-        new_parts_bom_cost.mul_bp(1_050) + Milli::from_int(14 * (changed_parts_count.max(1) as i64));
-
-    // 4. R&D amortization recovery (scales with genuine tech innovation leap & corp's active R&D footprint)
     let active_frontiers = world
         .contracts
         .patent_ecosystem
@@ -1504,23 +1530,79 @@ pub fn compute_component_diff_refit_quote(
         .get(corp_id)
         .map(|p| p.active_frontiers.len() as i64)
         .unwrap_or(0);
-    let corp_rd_scale_bp =
-        (800 + (tech_premium_bp * 2) / 5 + active_frontiers * 120).clamp(600, 3_200);
-    let rd_amortization_cost = new_parts_bom_cost.mul_bp(corp_rd_scale_bp);
+    let lua_ctx = serde_json::json!({
+        "scaled_hull_labor": scaled_hull_labor as i64,
+        "changed_subsystem_share_bp": i64::from(changed_subsystem_share_bp),
+        "changed_parts_count": i64::from(changed_parts_count.max(1)),
+        "daily_labor": i64::from(daily_labor.max(1)),
+        "new_parts_bom_cost_milli": new_parts_bom_cost.raw(),
+        "old_parts_salvage_credit_milli": old_parts_salvage_credit.raw(),
+        "daily_berth_opex_milli": daily_berth_opex.raw(),
+        "monopoly_markup_bp": monopoly_markup_bp,
+        "tech_premium_bp": tech_premium_bp,
+        "active_frontiers": active_frontiers,
+        "keel_changed": false,
+    });
+    let lua_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "compute_component_diff_refit_quote",
+        &lua_ctx,
+    )
+    .expect("shipbuilding/ship_pricing_and_revision.lua:compute_component_diff_refit_quote must evaluate");
 
-    // 5. Additive total cost + same scale monopoly profit margin as shipbuilding, minus automatic old-part salvage!
-    let gross_cost_before_salvage =
-        new_parts_bom_cost + dock_opex_cost + conversion_overhead_cost + rd_amortization_cost;
-    let direct_cost_after_salvage =
-        (gross_cost_before_salvage - old_parts_salvage_credit).max(Milli::from_int(40));
-    let profit_margin_bp = (monopoly_markup_bp - 10_000).clamp(1_400, 22_000);
-    let corp_profit = gross_cost_before_salvage
-        .mul_bp(profit_margin_bp)
-        .max(Milli::from_int(45));
-    let net_contract_price =
-        (direct_cost_after_salvage + corp_profit).max(direct_cost_after_salvage + Milli::from_int(45));
-    let net_profit_per_slipway_day =
-        Milli(corp_profit.raw() / (refit_drydock_days.max(1) as i64));
+    let refit_labor_hours = lua_res
+        .get("refit_labor_hours")
+        .and_then(|v| v.as_i64())
+        .expect("Lua compute_component_diff_refit_quote missing refit_labor_hours")
+        .clamp(1, i64::from(u32::MAX)) as u32;
+    let refit_drydock_days = lua_res
+        .get("refit_drydock_days")
+        .and_then(|v| v.as_i64())
+        .expect("Lua compute_component_diff_refit_quote missing refit_drydock_days")
+        .clamp(1, i64::from(u32::MAX)) as u32;
+    let dock_opex_cost = Milli(
+        lua_res
+            .get("dock_opex_cost_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing dock_opex_cost_milli"),
+    );
+    let conversion_overhead_cost = Milli(
+        lua_res
+            .get("conversion_overhead_cost_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing conversion_overhead_cost_milli"),
+    );
+    let rd_amortization_cost = Milli(
+        lua_res
+            .get("rd_amortization_cost_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing rd_amortization_cost_milli"),
+    );
+    let direct_cost_after_salvage = Milli(
+        lua_res
+            .get("direct_cost_after_salvage_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing direct_cost_after_salvage_milli"),
+    );
+    let corp_profit = Milli(
+        lua_res
+            .get("corp_profit_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing corp_profit_milli"),
+    );
+    let net_contract_price = Milli(
+        lua_res
+            .get("net_contract_price_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing net_contract_price_milli"),
+    );
+    let net_profit_per_slipway_day = Milli(
+        lua_res
+            .get("net_profit_per_slipway_day_milli")
+            .and_then(|v| v.as_i64())
+            .expect("Lua compute_component_diff_refit_quote missing net_profit_per_slipway_day_milli"),
+    );
 
     RefitQuoteBreakdown {
         changed_parts_count,
@@ -2180,11 +2262,13 @@ pub fn pitch_blueprint_to_polity(
     }
 
     let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
-    let (tech_family_key, uncertainty_bp) = compute_public_pitch_uncertainty_bp_with_policy(
+    let testbed_cfg = world.data().shipbuilding_formulas.testbed.clone();
+    let (tech_family_key, uncertainty_bp) = compute_public_pitch_uncertainty_bp_with_policies(
         &world.contracts.pitch_book,
         world.corps.get(corp_id),
         &bp,
         &pitch_cfg,
+        &testbed_cfg,
     );
     let schedule =
         compute_program_build_schedule(world, corp_id, target_polity_id, &bp, pitch_kind);
@@ -2691,6 +2775,12 @@ fn approve_and_fund_prototype(
         .map(|j| j.id.clone())
         .collect();
 
+    let proto_bare_hull_pct = next
+        .data()
+        .shipbuilding_formulas
+        .bare_hull_outfitting
+        .prototype_bare_hull_labor_pct
+        .max(1);
     let prototype_job_id = match corp_industry::start_ship_build_v2(
         &mut next,
         &proposal.corp_id,
@@ -2717,12 +2807,14 @@ fn approve_and_fund_prototype(
                     job.deployment_mode = "pitch_prototype".into();
                     job.is_prototype_trial = true;
                     if !already_proto_scaled {
-                        job.total_labor = ((job.total_labor as u64 * 62) / 100).max(16) as u32;
+                        job.total_labor =
+                            ((job.total_labor as u64 * proto_bare_hull_pct) / 100).max(16) as u32;
                     }
                 }
                 for task in &mut corp.workshop_tasks {
                     if task.ship_job_id == new_jid {
-                        task.total_labor = ((task.total_labor as u64 * 62) / 100).max(4) as u32;
+                        task.total_labor =
+                            ((task.total_labor as u64 * proto_bare_hull_pct) / 100).max(4) as u32;
                     }
                 }
             }
@@ -2769,7 +2861,7 @@ fn approve_and_fund_prototype(
             let jid = next.ids.alloc("sjob");
             let time_scale_bp = next.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
             let raw_labor = ((proposal.frozen_blueprint.specs.labor_hours as u64) * time_scale_bp) / 10_000;
-            let total_labor = ((raw_labor * 62) / 100).max(16) as u32;
+            let total_labor = ((raw_labor * proto_bare_hull_pct) / 100).max(16) as u32;
             let now_day = next.clock.day;
             let year = next.clock.year();
             if let Some(c) = next.corps.get_mut(&proposal.corp_id) {
@@ -3194,9 +3286,15 @@ pub fn step_ship_pitch_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
             .pitch_book
             .lead_ship_refurbished_ids
             .insert(ojob.ship_id.clone());
-        // Apply realistic +3% Lead-Ship test-wiring/instrumentation dry mass scar (aging out as Block II builds cleanly!)
+        // Apply realistic Lead-Ship test-wiring/instrumentation dry mass scar (read directly from Layer-1 JSON; zero daily Lua calls!)
+        let lead_wiring_mass_pct = world
+            .data()
+            .shipbuilding_formulas
+            .bare_hull_outfitting
+            .lead_ship_test_wiring_mass_pct
+            .max(1);
         let mut lead_specs = ojob.target_specs.clone();
-        lead_specs.dry_mass_milli = (lead_specs.dry_mass_milli * 103) / 100;
+        lead_specs.dry_mass_milli = (lead_specs.dry_mass_milli * lead_wiring_mass_pct) / 100;
         if let Some(sh) = world.assets.ships.get_mut(&ojob.ship_id) {
             if let Some(ref mut orig) = sh.origin {
                 orig.block_label = if let Some(ref dir) = ojob.revision_directive {
@@ -3463,52 +3561,84 @@ fn complete_prototype_build_and_run_sea_trial(
         measured.reliability_bp = sh.specs.reliability_bp;
     }
 
-    // Narrow `calibrated_family_uncertainties_bp` for this tech family by 50%!
+    // Evaluate sea-trial uncertainty narrowing, corp credibility adjustment, adjusted price ceiling,
+    // and Block IA rectification cost via Layer-2 Lua (`shipbuilding/ship_pricing_and_revision.lua`)!
     let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
     let min_unc = pitch_cfg.min_family_uncertainty_bp;
     let unc_before = proposal.uncertainty_bp.max(min_unc);
-    let unc_after = (unc_before / 2).max(min_unc);
+    let cred_before = world
+        .contracts
+        .pitch_book
+        .credibility_bp_with_policy(&proposal.corp_id, &pitch_cfg);
+    let base_agreed = proposal
+        .agreed_prototype_price
+        .unwrap_or(proposal.current_ask_price);
+    let outcome_key = match outcome {
+        SeaTrialOutcome::OnTargetOrExceeded => "on_target_or_exceeded",
+        SeaTrialOutcome::MinorShortfall => "minor_shortfall",
+        SeaTrialOutcome::SafetyRedlineFailed => "safety_redline_failed",
+    };
+    let sea_trial_ctx = serde_json::json!({
+        "outcome": outcome_key,
+        "composite_perf_delta_bp": composite_perf_delta_bp,
+        "uncertainty_before_bp": unc_before,
+        "credibility_before_bp": cred_before,
+        "base_agreed_price_milli": base_agreed.raw(),
+    });
+    let sea_trial_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "evaluate_sea_trial_calibration",
+        &sea_trial_ctx,
+    )?;
+    let unc_after = sea_trial_res
+        .get("uncertainty_after_bp")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| {
+            CoreError::InvalidAction(
+                "Lua evaluate_sea_trial_calibration missing uncertainty_after_bp".into(),
+            )
+        })?
+        .max(min_unc);
+    let cred_after_raw = sea_trial_res
+        .get("credibility_after_bp")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| {
+            CoreError::InvalidAction(
+                "Lua evaluate_sea_trial_calibration missing credibility_after_bp".into(),
+            )
+        })?;
+    let adjusted_ceiling_price = Milli(
+        sea_trial_res
+            .get("adjusted_ceiling_price_milli")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                CoreError::InvalidAction(
+                    "Lua evaluate_sea_trial_calibration missing adjusted_ceiling_price_milli".into(),
+                )
+            })?,
+    );
+    let rect_cost = Milli(
+        sea_trial_res
+            .get("rect_cost_milli")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                CoreError::InvalidAction(
+                    "Lua evaluate_sea_trial_calibration missing rect_cost_milli".into(),
+                )
+            })?,
+    );
+
     world
         .contracts
         .pitch_book
         .calibrated_family_uncertainties_bp
         .insert(proposal.tech_family_key.clone(), unc_after);
 
-    // Update `corp_credibility_bp`: reward honest/exceeded predictions, penalize over-hyped shortfalls!
-    let cred_before = world
-        .contracts
-        .pitch_book
-        .credibility_bp_with_policy(&proposal.corp_id, &pitch_cfg);
-    let cred_delta: i64 = match outcome {
-        SeaTrialOutcome::OnTargetOrExceeded => {
-            if composite_perf_delta_bp >= 250 {
-                450
-            } else {
-                300
-            }
-        }
-        SeaTrialOutcome::MinorShortfall => -450,
-        SeaTrialOutcome::SafetyRedlineFailed => -1_100,
-    };
     let cred_after = world
         .contracts
         .pitch_book
-        .set_credibility_bp_with_policy(&proposal.corp_id, cred_before + cred_delta, &pitch_cfg);
-
-    let base_agreed = proposal
-        .agreed_prototype_price
-        .unwrap_or(proposal.current_ask_price);
-    let adjusted_ceiling_price = match outcome {
-        SeaTrialOutcome::OnTargetOrExceeded => base_agreed,
-        SeaTrialOutcome::MinorShortfall => base_agreed
-            .mul_bp((10_000 + composite_perf_delta_bp - 150).clamp(7_200, 9_600)),
-        SeaTrialOutcome::SafetyRedlineFailed => base_agreed.mul_bp(6_000),
-    };
-    let rect_cost = match outcome {
-        SeaTrialOutcome::OnTargetOrExceeded => Milli::ZERO,
-        SeaTrialOutcome::MinorShortfall => base_agreed.mul_bp(1_500).max(Milli::from_int(120)),
-        SeaTrialOutcome::SafetyRedlineFailed => base_agreed.mul_bp(2_600).max(Milli::from_int(220)),
-    };
+        .set_credibility_bp_with_policy(&proposal.corp_id, cred_after_raw, &pitch_cfg);
 
     let summary_note = format!(
         "【海试揭晓】「{ship_name}」({pitch_id}) 完成深空全功率海试：实测综合偏差 {}（火力 {} / Δv {} / 装甲 {}，造价偏差 {}）→ {}！同技术族不确定度收窄 50% ({} → {})，船厂信誉 {} → {}。",
@@ -3890,9 +4020,30 @@ pub fn settle_sea_trial_calibration(
             let base_agreed = proposal
                 .agreed_prototype_price
                 .unwrap_or(proposal.current_ask_price);
+            let default_truncate_bp = world
+                .data()
+                .shipbuilding_formulas
+                .bare_hull_outfitting
+                .truncate_series_discount_bp;
+            let lua_ctx = serde_json::json!({
+                "full_labor": i64::from(proposal.frozen_blueprint.specs.labor_hours.max(240)),
+                "has_revision": proposal.pending_revision_directive.is_some(),
+                "agreed_price_milli": base_agreed.raw(),
+            });
+            let truncate_disc_bp = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "shipbuilding/ship_pricing_and_revision.lua",
+                "compute_bare_hull_outfitting_params",
+                &lua_ctx,
+            )?
+            .get("truncate_series_discount_bp")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(default_truncate_bp)
+            .clamp(1_000, 10_000);
+            let floor_disc_bp = (truncate_disc_bp - 500).max(1_000);
             let disc_price = base_agreed
-                .mul_bp_floor(9_000)
-                .min(report.adjusted_ceiling_price.max(base_agreed.mul_bp_floor(8_500)));
+                .mul_bp_floor(truncate_disc_bp)
+                .min(report.adjusted_ceiling_price.max(base_agreed.mul_bp_floor(floor_disc_bp)));
             world
                 .contracts
                 .pitch_book
@@ -3905,7 +4056,7 @@ pub fn settle_sea_trial_calibration(
                 &ship_id,
                 &matured_specs,
                 disc_price,
-                9_000,
+                truncate_disc_bp,
                 true,
             )
         }
@@ -4303,9 +4454,27 @@ fn launch_bare_hull_outfitting_job(
     let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
     let full_labor =
         ((proposal.frozen_blueprint.specs.labor_hours as u64) * time_scale_bp / 10_000).max(240);
-    // Remaining +45% final armor/weapon/fitout labor (+8% extra when re-rigging after a customer revision!)
-    let pct_num = if revision_directive.is_some() { 53u64 } else { 45u64 };
-    let outfitting_labor = ((full_labor * pct_num) / 100).max(24) as u32;
+    // Compute remaining final armor/weapon/fitout labor via Layer-2 Lua (`compute_bare_hull_outfitting_params`)!
+    let lua_ctx = serde_json::json!({
+        "full_labor": full_labor as i64,
+        "has_revision": revision_directive.is_some(),
+        "agreed_price_milli": settled_total_price.raw(),
+    });
+    let lua_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "compute_bare_hull_outfitting_params",
+        &lua_ctx,
+    )?;
+    let outfitting_labor = lua_res
+        .get("outfitting_labor")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| {
+            CoreError::InvalidAction(
+                "Lua compute_bare_hull_outfitting_params missing outfitting_labor".into(),
+            )
+        })?
+        .max(24) as u32;
     let oid = world.ids.alloc("outfit");
     let now_day = world.clock.day;
 
@@ -4356,52 +4525,130 @@ fn launch_bare_hull_outfitting_job(
     Ok(msg)
 }
 
+fn build_targeted_revision_ctx(specs: &FrozenShipSpecs, directive: &str) -> serde_json::Value {
+    serde_json::json!({
+        "directive": directive.trim(),
+        "estimated_cost_milli": specs.estimated_cost.raw(),
+        "armor_milli": specs.armor_milli,
+        "max_hp_milli": specs.max_hp_milli,
+        "delta_v_milli": specs.delta_v_milli,
+        "accel_milli": specs.accel_milli,
+        "pd_intercept_milli": specs.pd_intercept_milli,
+        "firepower_milli": specs.firepower_milli,
+        "penetration_milli": specs.penetration_milli,
+        "ew_power_bp": i64::from(specs.ew_power_bp),
+        "reliability_bp": i64::from(specs.reliability_bp),
+    })
+}
+
+fn parse_targeted_revision_result(
+    specs: &FrozenShipSpecs,
+    directive: &str,
+    val: &serde_json::Value,
+) -> Result<(FrozenShipSpecs, i64, String), CoreError> {
+    if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let err_msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "未知定向改图指令 `{}`（可选：lower_cost / boost_speed_dv / boost_thermal_anti_swarm / boost_armor_reliability）",
+                    directive.trim()
+                )
+            });
+        return Err(CoreError::InvalidAction(err_msg));
+    }
+    let mut next = specs.clone();
+    next.estimated_cost = Milli(
+        val.get("estimated_cost_milli")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(next.estimated_cost.raw()),
+    );
+    next.armor_milli = val
+        .get("armor_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.armor_milli);
+    next.max_hp_milli = val
+        .get("max_hp_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.max_hp_milli);
+    next.delta_v_milli = val
+        .get("delta_v_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.delta_v_milli);
+    next.accel_milli = val
+        .get("accel_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.accel_milli);
+    next.pd_intercept_milli = val
+        .get("pd_intercept_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.pd_intercept_milli);
+    next.firepower_milli = val
+        .get("firepower_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.firepower_milli);
+    next.penetration_milli = val
+        .get("penetration_milli")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(next.penetration_milli);
+    next.ew_power_bp = val
+        .get("ew_power_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(i64::from(next.ew_power_bp))
+        .max(0) as u32;
+    next.reliability_bp = val
+        .get("reliability_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(i64::from(next.reliability_bp))
+        .clamp(0, 10_000) as u32;
+    next.spec_revision = next.spec_revision.saturating_add(1);
+    let price_scale_bp = val
+        .get("price_scale_bp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(10_000);
+    let label_zh = val
+        .get("label_zh")
+        .and_then(|v| v.as_str())
+        .unwrap_or(directive.trim())
+        .to_string();
+    Ok((next, price_scale_bp, label_zh))
+}
+
+/// Pure-integer non-keel engineering trade-off applied when a customer requests a targeted revision
+/// (`lower_cost` / `boost_speed_dv` / `boost_thermal_anti_swarm` / `boost_armor_reliability`),
+/// evaluated directly through the active `WorldV2` Lua bundle (`shipbuilding/ship_pricing_and_revision.lua`).
+pub fn apply_targeted_design_revision_to_specs_with_world(
+    world: &WorldV2,
+    specs: &FrozenShipSpecs,
+    directive: &str,
+) -> Result<(FrozenShipSpecs, i64, String), CoreError> {
+    let ctx = build_targeted_revision_ctx(specs, directive);
+    let val = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "apply_targeted_design_revision",
+        &ctx,
+    )?;
+    parse_targeted_revision_result(specs, directive, &val)
+}
+
 /// Pure-integer non-keel engineering trade-off applied when a customer requests a targeted revision
 /// (`lower_cost` / `boost_speed_dv` / `boost_thermal_anti_swarm` / `boost_armor_reliability`).
-/// Zero free stat inflation — every gain pays a real orthogonal physical penalty!
+/// Delegates directly to `official_base` Layer-2 Lua (`shipbuilding/ship_pricing_and_revision.lua`).
 pub fn apply_targeted_design_revision_to_specs(
     specs: &FrozenShipSpecs,
     directive: &str,
-) -> Result<(FrozenShipSpecs, i64, &'static str), CoreError> {
-    let mut next = specs.clone();
-    match directive.trim() {
-        "lower_cost" => {
-            next.estimated_cost = next.estimated_cost.mul_bp_floor(8_600).max(Milli::from_int(150));
-            next.armor_milli = (next.armor_milli * 94) / 100;
-            next.ew_power_bp = next.ew_power_bp.saturating_sub(400);
-            next.spec_revision = next.spec_revision.saturating_add(1);
-            Ok((next, 8_800, "降本减配（成本 -14%，微降装甲与冗余电子战）"))
-        }
-        "boost_speed_dv" => {
-            next.delta_v_milli = (next.delta_v_milli * 114) / 100;
-            next.accel_milli = (next.accel_milli * 110) / 100;
-            next.armor_milli = (next.armor_milli * 93) / 100;
-            next.estimated_cost = next.estimated_cost.mul_bp(10_500);
-            next.spec_revision = next.spec_revision.saturating_add(1);
-            Ok((next, 10_500, "提速增程（航程 Δv +14%、推重 +10%，减重装甲 -7%）"))
-        }
-        "boost_thermal_anti_swarm" => {
-            let pd_floor = next.pd_intercept_milli + (next.firepower_milli / 10).max(12_000);
-            next.pd_intercept_milli = ((next.pd_intercept_milli * 118) / 100).max(pd_floor);
-            next.firepower_milli = (next.firepower_milli * 106) / 100;
-            next.penetration_milli = (next.penetration_milli * 92) / 100;
-            next.estimated_cost = next.estimated_cost.mul_bp(10_400);
-            next.spec_revision = next.spec_revision.saturating_add(1);
-            Ok((next, 10_400, "抗虫热能近防改型（近防 +18%/补装近防、火力 +6%，穿甲 -8%）"))
-        }
-        "boost_armor_reliability" => {
-            next.armor_milli = ((next.armor_milli * 114) / 100).max(next.armor_milli + 4_000);
-            next.max_hp_milli = (next.max_hp_milli * 108) / 100;
-            next.reliability_bp = next.reliability_bp.saturating_add(350).min(9_900);
-            next.accel_milli = (next.accel_milli * 94) / 100;
-            next.estimated_cost = next.estimated_cost.mul_bp(10_600);
-            next.spec_revision = next.spec_revision.saturating_add(1);
-            Ok((next, 10_600, "增甲稳态改型（装甲 +14%、结构 +8%、可靠性 +3.5%，加速 -6%）"))
-        }
-        other => Err(CoreError::InvalidAction(format!(
-            "未知定向改图指令 `{other}`（可选：lower_cost / boost_speed_dv / boost_thermal_anti_swarm / boost_armor_reliability）"
-        ))),
-    }
+) -> Result<(FrozenShipSpecs, i64, String), CoreError> {
+    let ctx = build_targeted_revision_ctx(specs, directive);
+    let val = crate::v2::policy_host::eval_data_lua_policy(
+        &sc_v2_data::types::CompiledV2Data::official_base(),
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "apply_targeted_design_revision",
+        &ctx,
+    )?;
+    parse_targeted_revision_result(specs, directive, &val)
 }
 
 /// `SeatCommand::RevisePitchDesign` (`Seat::Lord` requests revision; `Seat::Corp` executes non-keel
@@ -4414,18 +4661,27 @@ pub fn revise_pitch_design(
     revised_ask_price: Option<Milli>,
     note: Option<&str>,
 ) -> Result<String, CoreError> {
-    let (_, _, dir_label) = apply_targeted_design_revision_to_specs(
-        &world
-            .contracts
-            .pitch_book
-            .proposals
-            .get(pitch_id)
-            .ok_or_else(|| CoreError::InvalidAction(format!("找不到推销案: {pitch_id}")))?
-            .predicted_specs,
-        directive,
+    let proposal = world
+        .contracts
+        .pitch_book
+        .proposals
+        .get(pitch_id)
+        .cloned()
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到推销案: {pitch_id}")))?;
+    let check_dir = if matches!(seat, Seat::Corp { .. }) && directive.trim().is_empty() {
+        match &proposal.stage {
+            PitchStage::RevisionRequested { directive: d, .. } => d.as_str(),
+            _ => directive,
+        }
+    } else {
+        directive
+    };
+    let (_, _, dir_label) = apply_targeted_design_revision_to_specs_with_world(
+        world,
+        &proposal.predicted_specs,
+        check_dir,
     )?;
 
-    let proposal = world.contracts.pitch_book.proposals[pitch_id].clone();
     let now_day = world.clock.day;
 
     match seat {
@@ -4454,7 +4710,7 @@ pub fn revise_pitch_design(
             let extra_note = note
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .unwrap_or(dir_label);
+                .unwrap_or(dir_label.as_str());
             let phase_txt = if proposal.prototype_ship_id.is_some() {
                 "毛坯船壳海试后定向换装"
             } else {
@@ -4508,7 +4764,11 @@ pub fn revise_pitch_design(
                     .map(|r| &r.measured_specs)
                     .unwrap_or(&proposal.predicted_specs);
                 let (revised_specs, price_scale_bp, rev_label) =
-                    apply_targeted_design_revision_to_specs(base_specs, effective_dir)?;
+                    apply_targeted_design_revision_to_specs_with_world(
+                        world,
+                        base_specs,
+                        effective_dir,
+                    )?;
                 let base_price = proposal
                     .agreed_prototype_price
                     .unwrap_or(proposal.current_ask_price);
@@ -4545,7 +4805,11 @@ pub fn revise_pitch_design(
 
             // Case 2: Pre-keel cheap blueprint revision -> mutate non-keel specs & re-submit to Pitched!
             let (revised_specs, price_scale_bp, rev_label) =
-                apply_targeted_design_revision_to_specs(&proposal.frozen_blueprint.specs, effective_dir)?;
+                apply_targeted_design_revision_to_specs_with_world(
+                    world,
+                    &proposal.frozen_blueprint.specs,
+                    effective_dir,
+                )?;
             let mut revised_bp = proposal.frozen_blueprint.clone();
             revised_bp.specs = revised_specs.clone();
             if let Some(corp) = world.corps.get_mut(corp_id) {
@@ -4605,6 +4869,7 @@ pub fn configure_testbed_ship(
     let Some(host_pid) = world.corps.get(corp_id).map(|c| c.host_polity_id.clone()) else {
         return Err(CoreError::InvalidAction(format!("找不到公司: {corp_id}")));
     };
+    let tb_cfg = world.data().shipbuilding_formulas.testbed.clone();
     let corp_acc = AccountId::Corp(corp_id.to_string());
     let hh_acc = AccountId::Households(host_pid.clone());
 
@@ -4615,7 +4880,7 @@ pub fn configure_testbed_ship(
                     "舰船 {ship_id} 已是本公司常备综合试验舰"
                 )));
             }
-            let (ship_owner, hull_class, est_cost, bp_id, ship_name) = {
+            let (ship_owner, est_cost, bp_id, ship_name) = {
                 let sh = world
                     .assets
                     .ships
@@ -4631,7 +4896,6 @@ pub fn configure_testbed_ship(
                 }
                 (
                     sh.owner.clone(),
-                    sh.specs.hull_class,
                     sh.specs.estimated_cost.max(Milli::from_int(300)),
                     sh.blueprint_id.clone(),
                     sh.name.clone(),
@@ -4650,15 +4914,15 @@ pub fn configure_testbed_ship(
                 }
             };
             let purchase_fee = if was_secondhand {
-                est_cost.mul_bp_floor(4_500).max(Milli::from_int(180))
+                est_cost
+                    .mul_bp_floor(tb_cfg.secondhand_purchase_discount_bp)
+                    .max(Milli::from_int(180))
             } else {
                 Milli::ZERO
             };
-            let retrofit_fee = match hull_class.yard_scale() {
-                YardScale::Small => Milli::from_int(280),
-                YardScale::Medium => Milli::from_int(620),
-                YardScale::Capital => Milli::from_int(1_100),
-            };
+            let retrofit_fee = est_cost
+                .mul_bp(tb_cfg.retrofit_cost_share_bp)
+                .max(Milli(tb_cfg.retrofit_min_cost_milli));
             let total_needed = purchase_fee + retrofit_fee;
             if world.ledger.balance(&corp_acc) < total_needed {
                 return Err(CoreError::InvalidAction(format!(
@@ -4756,8 +5020,9 @@ pub fn configure_testbed_ship(
             }
             world.ledger.verify_invariants()?;
             Ok(format!(
-                "综合试验舰 {ship_id} 已换装「{}」({cid})，每月持续产出 36 件月实海工况数据加速可靠性爬坡！",
-                mounted_name.as_deref().unwrap_or(&cid)
+                "综合试验舰 {ship_id} 已换装「{}」({cid})，每月持续产出 {} 件月实海工况数据加速可靠性爬坡！",
+                mounted_name.as_deref().unwrap_or(&cid),
+                tb_cfg.monthly_duane_part_months_bonus,
             ))
         }
         "retire" => {
@@ -4794,7 +5059,12 @@ fn resolve_testbed_component(
             .ok_or_else(|| CoreError::InvalidAction(format!("本公司部件库中找不到 `{cid}`")))?;
         return Ok((Some(comp.id.clone()), Some(comp.name.clone())));
     }
-    // Auto-select the Corp's newest lowest-reliability component still maturing (< 9850 bp)
+    // Auto-select the Corp's newest lowest-reliability component still maturing (`< auto_select_rel_threshold_bp`)
+    let auto_sel_threshold = world
+        .data()
+        .shipbuilding_formulas
+        .testbed
+        .auto_select_rel_threshold_bp;
     let rel_of = |c: &crate::v2::types::ComponentDesignV2| -> u32 {
         corp.science
             .reliability_telemetry
@@ -4811,7 +5081,7 @@ fn resolve_testbed_component(
         .science
         .components
         .values()
-        .filter(|c| rel_of(c) < 9_850)
+        .filter(|c| rel_of(c) < auto_sel_threshold)
         .min_by_key(|c| (rel_of(c), c.id.clone()))
         .or_else(|| corp.science.components.values().next());
     Ok(best
@@ -4852,12 +5122,31 @@ fn sell_bare_hull_to_voyager_or_market(
         already_paid,
     )?;
 
-    let base_hull_val = proposal
-        .frozen_blueprint
-        .specs
-        .estimated_cost
-        .max(Milli::from_int(400));
-    let voyager_ask = base_hull_val.mul_bp_floor(6_500);
+    let full_labor = ((proposal.frozen_blueprint.specs.labor_hours as u64)
+        * world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64
+        / 10_000)
+        .max(240);
+    let lua_ctx = serde_json::json!({
+        "full_labor": full_labor as i64,
+        "has_revision": proposal.pending_revision_directive.is_some(),
+        "agreed_price_milli": agreed_total.raw(),
+    });
+    let lua_res = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "compute_bare_hull_outfitting_params",
+        &lua_ctx,
+    )?;
+    let voyager_ask = Milli(
+        lua_res
+            .get("liquidation_ask_milli")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                CoreError::InvalidAction(
+                    "Lua compute_bare_hull_outfitting_params missing liquidation_ask_milli".into(),
+                )
+            })?,
+    );
 
     // Search wealthiest solvent real buyer: 1) Active Voyager Charter House -> 2) Nomad Guild -> 3) Iron Guild
     let mut best_buyer: Option<(Milli, AccountId, OwnerId, String)> = None;
@@ -5419,11 +5708,12 @@ fn launch_single_modernization_refit(
         c.monthly_cogs_acc += direct_cost_paid;
     }
 
-    // Automatically choose execution style from actual engineering scope (ZERO hardcoding!):
-    // - Non-keel partial / exterior upgrades (`changed_subsystem_share_bp <= 4_500`): `RollingZoneExterior`
-    //   (+25% sectional isolation labor, ship stays LIVE in port so commercial tenants keep operating & adjacent troops keep drilling!);
-    // - Major core / propulsion / >45% full-ship overhaul: `FullDrydockOverhaul` (1.0x labor, full fleet detachment in drydock).
-    let execution_style = if quote.changed_subsystem_share_bp <= 4_500 {
+    // Automatically choose execution style from actual engineering scope (driven by Layer-1 JSON!):
+    // - Non-keel partial / exterior upgrades (`changed_subsystem_share_bp <= rolling_zone_max_share_bp`):
+    //   `RollingZoneExterior` (sectional isolation labor %, ship stays LIVE in port!);
+    // - Major core / propulsion / full-ship overhaul: `FullDrydockOverhaul` (1.0x labor, full fleet detachment in drydock).
+    let refit_cfg = world.data().shipbuilding_formulas.component_diff_refit.clone();
+    let execution_style = if quote.changed_subsystem_share_bp <= refit_cfg.rolling_zone_max_share_bp {
         RefitExecutionStyle::RollingZoneExterior
     } else {
         RefitExecutionStyle::FullDrydockOverhaul
@@ -5483,14 +5773,17 @@ fn launch_single_modernization_refit(
         .clamp(7_000, 9_920);
 
     let scale = certified_bp.hull_class.yard_scale();
-    let base_labor = quote.refit_labor_hours.max(90);
+    let min_labor = refit_cfg.min_refit_labor_hours.max(1);
+    let min_days = refit_cfg.min_refit_days.max(1);
+    let rolling_pct = refit_cfg.rolling_zone_labor_pct.max(1);
+    let base_labor = quote.refit_labor_hours.max(min_labor);
     let total_labor = if execution_style == RefitExecutionStyle::RollingZoneExterior {
-        ((base_labor as u64 * 125) / 100).max(90) as u32
+        ((base_labor as u64 * rolling_pct) / 100).max(min_labor as u64) as u32
     } else {
         base_labor
     };
     let est_work_days = if execution_style == RefitExecutionStyle::RollingZoneExterior {
-        ((quote.refit_drydock_days as u64 * 125) / 100).max(8) as u32
+        ((quote.refit_drydock_days as u64 * rolling_pct) / 100).max(min_days as u64) as u32
     } else {
         quote.refit_drydock_days
     };
@@ -6140,7 +6433,8 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
     let mut notes = Vec::new();
 
     // Step 0A: Advance standing reusable Comprehensive Testbed ships — accelerating Duane reliability
-    // maturation (+36 operating part-months/mo) & building testbed tenure that lowers future pitch uncertainty!
+    // maturation (+`monthly_duane_part_months_bonus` operating part-months/mo) & building testbed tenure!
+    let tb_cfg = world.data().shipbuilding_formulas.testbed.clone();
     let tb_ship_ids: Vec<String> = world
         .contracts
         .pitch_book
@@ -6175,7 +6469,7 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
                                 .unwrap_or(&c.predicted_specs)
                                 .reliability_bp
                         });
-                    rel < 9_880
+                    rel < tb_cfg.monthly_rel_ceiling_bp
                 })
             })
             .or_else(|| {
@@ -6212,7 +6506,7 @@ pub fn step_admiralty_modernization_month(world: &mut WorldV2) -> Result<Vec<Str
                         cid,
                         0,
                         1,
-                        36,
+                        tb_cfg.monthly_duane_part_months_bonus,
                     )
                 {
                     gained_bp = after_rel.saturating_sub(before_rel);
@@ -7714,5 +8008,147 @@ mod tests {
             .bare_hull_sold_to_buyer
             .is_some());
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn shipbuilding_lua_and_json_override_changes_revision_and_outfitting_live() {
+        let mut w = make_full_test_world("shipbuilding_lua_override_live", false, false);
+        let mut base_specs =
+            compute_frozen_blueprint_specs(HullClass::Cruiser, 2, 2, 2, 1, "proc_standard");
+        base_specs.estimated_cost = Milli::from_int(2_000);
+
+        // 1. Baseline official_base evaluation via Lua (`lower_cost` cost_mult_bp=8600, standard_outfitting_labor_pct=45, cred_delta_on_target_bp=300)
+        let (base_rev, base_scale_bp, base_label) =
+            apply_targeted_design_revision_to_specs_with_world(&w, &base_specs, "lower_cost")
+                .expect("official_base lower_cost revision must succeed");
+        assert_eq!(base_rev.estimated_cost, Milli::from_int(1_720));
+        assert_eq!(base_scale_bp, 8_800);
+        assert!(base_label.contains("降本减配"));
+
+        let outfitting_ctx = serde_json::json!({
+            "full_labor": 10_000i64,
+            "has_revision": false,
+            "agreed_price_milli": 2_000_000i64,
+        });
+        let base_outfitting = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            "shipbuilding/ship_pricing_and_revision.lua",
+            "compute_bare_hull_outfitting_params",
+            &outfitting_ctx,
+        )
+        .expect("official_base outfitting params must evaluate");
+        assert_eq!(
+            base_outfitting
+                .get("outfitting_labor")
+                .and_then(|v| v.as_i64()),
+            Some(4_500)
+        );
+
+        let sea_ctx = serde_json::json!({
+            "outcome": "on_target_or_exceeded",
+            "composite_perf_delta_bp": 100i64,
+            "uncertainty_before_bp": 1_400i64,
+            "credibility_before_bp": 7_500i64,
+            "base_agreed_price_milli": 2_000_000i64,
+        });
+        let base_sea = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            "shipbuilding/ship_pricing_and_revision.lua",
+            "evaluate_sea_trial_calibration",
+            &sea_ctx,
+        )
+        .expect("official_base sea trial calibration must evaluate");
+        assert_eq!(
+            base_sea.get("credibility_delta_bp").and_then(|v| v.as_i64()),
+            Some(300)
+        );
+
+        // 2. Construct modified CompiledV2Data overriding Layer-1 JSON parameters and bind live to WorldV2
+        let mut modified_data = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        modified_data
+            .shipbuilding_formulas
+            .targeted_revisions
+            .get_mut("lower_cost")
+            .expect("lower_cost targeted revision must exist")
+            .cost_mult_bp = 7_000;
+        modified_data
+            .shipbuilding_formulas
+            .bare_hull_outfitting
+            .standard_outfitting_labor_pct = 25;
+        modified_data
+            .shipbuilding_formulas
+            .sea_trial_calibration
+            .cred_delta_on_target_bp = 550;
+        *modified_data
+            .merged_json_root
+            .pointer_mut(
+                "/shipbuilding/shipbuilding_formulas/targeted_revisions/lower_cost/cost_mult_bp",
+            )
+            .expect("merged_json_root lower_cost.cost_mult_bp must exist") = serde_json::json!(7000);
+        *modified_data
+            .merged_json_root
+            .pointer_mut(
+                "/shipbuilding/shipbuilding_formulas/bare_hull_outfitting/standard_outfitting_labor_pct",
+            )
+            .expect("merged_json_root standard_outfitting_labor_pct must exist") =
+            serde_json::json!(25);
+        *modified_data
+            .merged_json_root
+            .pointer_mut(
+                "/shipbuilding/shipbuilding_formulas/sea_trial_calibration/cred_delta_on_target_bp",
+            )
+            .expect("merged_json_root cred_delta_on_target_bp must exist") = serde_json::json!(550);
+        modified_data.bundle_hash = format!(
+            "{}_shipbuilding_override_live_test",
+            modified_data.bundle_hash
+        );
+
+        let rules_clone = w.rules_cfg.clone();
+        crate::v2::engine::update_runtime_bundle_v2(
+            &mut w,
+            std::sync::Arc::new(modified_data),
+            crate::v2::policy_host::official_base_luts(),
+            rules_clone,
+        );
+
+        // 3. Re-evaluate through WorldV2 -> Lua immediately reflects overridden JSON parameters live!
+        let (mod_rev, _, _) =
+            apply_targeted_design_revision_to_specs_with_world(&w, &base_specs, "lower_cost")
+                .expect("overridden lower_cost revision must succeed");
+        assert_eq!(
+            mod_rev.estimated_cost,
+            Milli::from_int(1_400),
+            "Overriding lower_cost.cost_mult_bp 8600 -> 7000 must drop 2000 Cr cost to 1400 Cr live via Lua"
+        );
+        assert!(mod_rev.estimated_cost < base_rev.estimated_cost);
+
+        let mod_outfitting = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            "shipbuilding/ship_pricing_and_revision.lua",
+            "compute_bare_hull_outfitting_params",
+            &outfitting_ctx,
+        )
+        .expect("overridden outfitting params must evaluate");
+        assert_eq!(
+            mod_outfitting
+                .get("outfitting_labor")
+                .and_then(|v| v.as_i64()),
+            Some(2_500),
+            "Overriding standard_outfitting_labor_pct 45 -> 25 must change outfitting_labor 4500 -> 2500 live via Lua"
+        );
+
+        let mod_sea = crate::v2::policy_host::eval_world_lua_policy(
+            &w,
+            "shipbuilding/ship_pricing_and_revision.lua",
+            "evaluate_sea_trial_calibration",
+            &sea_ctx,
+        )
+        .expect("overridden sea trial calibration must evaluate");
+        assert_eq!(
+            mod_sea.get("credibility_delta_bp").and_then(|v| v.as_i64()),
+            Some(550),
+            "Overriding cred_delta_on_target_bp 300 -> 550 must take effect live via Lua"
+        );
     }
 }

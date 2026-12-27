@@ -2432,12 +2432,58 @@ fn target_weight(attacker: &CombatShipSnap, target: &CombatShipSnap, target_scre
     w.max(10)
 }
 
+/// Layer-1 fallback for `combat_heavy_armor_deflect_1d` when `WorldV2::try_luts()` is unbound.
+#[inline]
+fn eval_heavy_armor_deflect_fallback(
+    cfg: &sc_v2_data::types::HeavyArmorDeflectData,
+    armor_ratio_bp: i64,
+) -> i128 {
+    let thr = cfg.threshold_ratio_bp as i128;
+    let full = cfg.full_bp as i128;
+    let floor_v = cfg.floor_bp.min(cfg.full_bp) as i128;
+    let x = armor_ratio_bp as i128;
+    if x <= thr {
+        full
+    } else {
+        round_div_i128(thr * full, x.max(1)).clamp(floor_v, full)
+    }
+}
+
+/// Evaluate `combat_evasion_hit_1d(eff_evasion_bp)` via Lua-baked `BakedLutBank` (`0` daily Lua calls),
+/// falling back to Layer-1 `combat_formulas.regional_damage_and_malfunction.evasion_min_hit_bp`
+/// (`(10_000 - eff_evasion_bp.clamp(0, 10_000)).clamp(evasion_min_hit_bp, 10_000)`).
+#[inline]
+pub(crate) fn eval_combat_evasion_hit_bp(
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    reg_cfg: &sc_v2_data::types::RegionalDamageAndMalfunctionData,
+    eff_evasion_bp: i64,
+) -> i64 {
+    luts.and_then(|l| l.eval_1d("combat_evasion_hit_1d", eff_evasion_bp))
+        .unwrap_or_else(|| {
+            let floor_v = reg_cfg.evasion_min_hit_bp.clamp(0, 10_000);
+            let x = eff_evasion_bp.clamp(0, 10_000);
+            (10_000 - x).clamp(floor_v, 10_000)
+        })
+}
+
+/// World-bound convenience wrapper evaluating `combat_evasion_hit_1d` via `world.try_luts()`
+/// with Layer-1 `world.data().combat_formulas.regional_damage_and_malfunction` fallback.
+#[inline]
+pub fn eval_world_combat_evasion_hit_bp(world: &WorldV2, eff_evasion_bp: i64) -> i64 {
+    eval_combat_evasion_hit_bp(
+        world.try_luts(),
+        &world.data().combat_formulas.regional_damage_and_malfunction,
+        eff_evasion_bp,
+    )
+}
+
 /// Evaluate one side's simultaneous multi-axis volley against enemy snapshot (100% pure signed `i128`).
 /// - Fleet Command Aura takes `max(fleet_cmd_bp)` (never unbounded additive stacking).
 /// - Fleet Point-Defense pool (`sum(pd_intercept_milli)`) intercepts incoming missile salvos ONCE per round.
 /// - Electronic Warfare (`max(ew_power_bp)`) jams enemy ships (`1.6x` amplified against highly automated low-crew ships!).
 /// - Kinetic (`railgun`), Thermal (`laser`), and Salvo (`missile`) channels each apply their own evasion tracking & shell resistances.
 /// Returns a deterministic map of `target_ship_id -> damage_in_submilli (Milli * 1000)`.
+#[allow(clippy::too_many_arguments)]
 fn compute_side_volley_submilli(
     attackers: &[CombatShipSnap],
     defenders: &[CombatShipSnap],
@@ -2447,7 +2493,8 @@ fn compute_side_volley_submilli(
     battle_round: u32,
     attacker_intel: crate::v2::combat_intel::CombatIntelVolleyModifiers,
     defender_mitigation_bp: i128,
-    heavy_armor_deflect_lut: &sc_v2_data::ops::lut::BakedLut1D,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    combat_formulas: &sc_v2_data::types::CombatFormulasData,
 ) -> BTreeMap<String, i128> {
     let mut dmg_map: BTreeMap<String, i128> = BTreeMap::new();
     if attackers.is_empty() || defenders.is_empty() {
@@ -2570,13 +2617,23 @@ fn compute_side_volley_submilli(
                 (HIT_ACCEL_REF_MILLI + ai) * 10_000,
                 (2 * HIT_ACCEL_REF_MILLI + ai + aj_eff).max(1),
             );
-            let target_ev = (def.evasion_bp as i128).clamp(0, 6_500);
+            let reg_cfg = &combat_formulas.regional_damage_and_malfunction;
+            let target_ev = (def.evasion_bp as i128).clamp(0, 10_000);
+            let min_hit_floor_bp =
+                (eval_combat_evasion_hit_bp(luts, reg_cfg, 10_000) as i128).clamp(0, 9_500);
             let armor_j = def.armor_milli.max(0) as i128;
             let pen_den = (pen_i + armor_j).max(1);
-            // Contract 2 (`BakedFunction`): Heavy-Armor Physical Deflection curve baked from
-            // `scripts/v2/formulas/daily_curves.lua` into L2-resident `BakedLut1D` (`< 3 ns`, 0 daily Lua!).
+            // Contract 2 (`BakedFunction`): Heavy-Armor Physical Deflection & Evasion-Hit curves baked from
+            // `scripts/v2/formulas/daily_curves.lua` into L2-resident `BakedLutBank` (`< 3 ns`, 0 daily Lua!).
             let armor_ratio_bp = ((armor_j * 10_000) / pen_i.max(1)).min(200_000) as i64;
-            let heavy_armor_deflect_bp: i128 = heavy_armor_deflect_lut.eval(armor_ratio_bp) as i128;
+            let heavy_armor_deflect_bp: i128 = luts
+                .map(|l| l.combat_heavy_armor_deflect_1d.eval(armor_ratio_bp) as i128)
+                .unwrap_or_else(|| {
+                    eval_heavy_armor_deflect_fallback(
+                        &combat_formulas.heavy_armor_deflect,
+                        armor_ratio_bp,
+                    )
+                });
             let missile_deflect_bp: i128 = (heavy_armor_deflect_bp + 2_500).min(10_000);
             let dc_mult_bp = (10_000 - (def.damage_control_bp.min(2_500) as i128)).clamp(7_500, 10_000);
 
@@ -2584,8 +2641,11 @@ fn compute_side_volley_submilli(
 
             // Channel 1: Kinetic (Railgun/PD) — high armor pen, full evasion tracking penalty, vs kinetic_resist_bp
             if kin_sub > 0 {
-                let hit_kin = (accel_hit_bp + att_cmd_aura_bp - (target_ev * 85) / 100 - net_ew_jam)
-                    .clamp(1_400, 9_500);
+                let eff_ev_kin = ((target_ev * 85) / 100) as i64;
+                let ev_hit_kin = eval_combat_evasion_hit_bp(luts, reg_cfg, eff_ev_kin) as i128;
+                let ev_pen_kin = (10_000 - ev_hit_kin).max(0);
+                let hit_kin = (accel_hit_bp + att_cmd_aura_bp - ev_pen_kin - net_ew_jam)
+                    .clamp(min_hit_floor_bp, 9_500);
                 let resist_mult = 10_000 - (def.kinetic_resist_bp.min(6_800) as i128);
                 let base_d = round_div_i128(kin_sub * w_ij * hit_kin, w_sum * 10_000);
                 let pen_d = round_div_i128(
@@ -2598,9 +2658,11 @@ fn compute_side_volley_submilli(
 
             // Channel 2: Thermal (Laser) — ignores 65% of target evasion (corvette killer!), countered by ablative_mirror thermal_resist_bp!
             if thm_sub > 0 {
-                let hit_thm =
-                    (accel_hit_bp + 1_300 + att_cmd_aura_bp - (target_ev * 35) / 100 - net_ew_jam)
-                        .clamp(2_200, 9_600);
+                let eff_ev_thm = ((target_ev * 35) / 100) as i64;
+                let ev_hit_thm = eval_combat_evasion_hit_bp(luts, reg_cfg, eff_ev_thm) as i128;
+                let ev_pen_thm = (10_000 - ev_hit_thm).max(0);
+                let hit_thm = (accel_hit_bp + 1_300 + att_cmd_aura_bp - ev_pen_thm - net_ew_jam)
+                    .clamp(min_hit_floor_bp.max(2_200).min(9_600), 9_600);
                 let resist_mult = 10_000 - (def.thermal_resist_bp.min(6_400) as i128);
                 let base_d = round_div_i128(thm_sub * w_ij * hit_thm, w_sum * 10_000);
                 let pen_d = round_div_i128(
@@ -2613,9 +2675,11 @@ fn compute_side_volley_submilli(
 
             // Channel 3: Salvo (Missile) — already filtered by fleet PD pool; ignores 50% evasion!
             if mis_sub > 0 {
-                let hit_mis =
-                    (accel_hit_bp + 700 + att_cmd_aura_bp - (target_ev * 50) / 100 - net_ew_jam)
-                        .clamp(1_800, 9_500);
+                let eff_ev_mis = ((target_ev * 50) / 100) as i64;
+                let ev_hit_mis = eval_combat_evasion_hit_bp(luts, reg_cfg, eff_ev_mis) as i128;
+                let ev_pen_mis = (10_000 - ev_hit_mis).max(0);
+                let hit_mis = (accel_hit_bp + 700 + att_cmd_aura_bp - ev_pen_mis - net_ew_jam)
+                    .clamp(min_hit_floor_bp.max(1_800).min(9_500), 9_500);
                 let base_d = round_div_i128(mis_sub * w_ij * hit_mis, w_sum * 10_000);
                 let pen_d = round_div_i128(
                     round_div_i128(base_d * pen_i, pen_den) * missile_deflect_bp,
@@ -2696,8 +2760,32 @@ pub fn simulate_fleet_duel_score(
         let (b_phi, b_scr) = compute_theater_modifiers(&b_snaps, 24);
         let neutral_intel = crate::v2::combat_intel::CombatIntelVolleyModifiers::default();
         let base_luts = crate::v2::policy_host::official_base_luts();
-        let dmg_b = compute_side_volley_submilli(&a_snaps, &b_snaps, a_phi, b_scr, true, r, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
-        let dmg_a = compute_side_volley_submilli(&b_snaps, &a_snaps, b_phi, a_scr, false, r, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
+        let base_combat_cfg =
+            &sc_v2_data::types::CompiledV2Data::official_base_static().combat_formulas;
+        let dmg_b = compute_side_volley_submilli(
+            &a_snaps,
+            &b_snaps,
+            a_phi,
+            b_scr,
+            true,
+            r,
+            neutral_intel,
+            10_000,
+            Some(base_luts.as_ref()),
+            base_combat_cfg,
+        );
+        let dmg_a = compute_side_volley_submilli(
+            &b_snaps,
+            &a_snaps,
+            b_phi,
+            a_scr,
+            false,
+            r,
+            neutral_intel,
+            10_000,
+            Some(base_luts.as_ref()),
+            base_combat_cfg,
+        );
 
         for (snap, hp, rem) in &mut a {
             if let Some(&sub) = dmg_a.get(&snap.ship_id) {
@@ -3894,7 +3982,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     // Phase 4B: Adaptive parallel volley evaluation (sequential for 0..1 battles to avoid Rayon
     // fork-join overhead on single-theater ticks; parallel `par_iter()` when 2+ star systems engage at once).
     const PAR_BATTLE_THRESHOLD: usize = 4;
-    let combat_deflect_lut = &world.luts().combat_heavy_armor_deflect_1d;
+    let runtime_luts = world.try_luts();
+    let combat_formulas = &world.data().combat_formulas;
     let eval_one = |task: &BattleEvalTask| {
         let (att_phi, att_screened) =
             compute_theater_modifiers(&task.att_snaps, task.engagement_width);
@@ -3909,7 +3998,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             task.next_round,
             task.att_intel,
             task.def_intel.incoming_mitigation_bp,
-            combat_deflect_lut,
+            runtime_luts,
+            combat_formulas,
         );
         let dmg_to_att = compute_side_volley_submilli(
             &task.def_snaps,
@@ -3920,7 +4010,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             task.next_round,
             task.def_intel,
             task.att_intel.incoming_mitigation_bp,
-            combat_deflect_lut,
+            runtime_luts,
+            combat_formulas,
         );
         BattleEvalResult {
             battle_id: task.battle_id.clone(),
@@ -5293,8 +5384,32 @@ mod tests {
         let def_cap = vec![snap("cap", HullClass::Cruiser)];
         let neutral_intel = crate::v2::combat_intel::CombatIntelVolleyModifiers::default();
         let base_luts = crate::v2::policy_host::official_base_luts();
-        let dmg_unscreened = compute_side_volley_submilli(&att, &def_cap, 10_000, false, true, 1, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
-        let dmg_screened = compute_side_volley_submilli(&att, &def_cap, 10_000, true, true, 1, neutral_intel, 10_000, &base_luts.combat_heavy_armor_deflect_1d);
+        let base_combat_cfg =
+            &sc_v2_data::types::CompiledV2Data::official_base_static().combat_formulas;
+        let dmg_unscreened = compute_side_volley_submilli(
+            &att,
+            &def_cap,
+            10_000,
+            false,
+            true,
+            1,
+            neutral_intel,
+            10_000,
+            Some(base_luts.as_ref()),
+            base_combat_cfg,
+        );
+        let dmg_screened = compute_side_volley_submilli(
+            &att,
+            &def_cap,
+            10_000,
+            true,
+            true,
+            1,
+            neutral_intel,
+            10_000,
+            Some(base_luts.as_ref()),
+            base_combat_cfg,
+        );
         assert!(dmg_unscreened["cap"] > dmg_screened["cap"]);
 
         // Now run live battle in sys_1: strong emp_0 fleet defeats 1 emp_1 corvette and captures starbase!

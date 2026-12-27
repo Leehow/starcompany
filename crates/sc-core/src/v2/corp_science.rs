@@ -18,6 +18,7 @@ use sc_v2_data::ops::fitting::{
     refit_domain_model, Observation, ObservationPool, SliceContext, SliceCurveProjection,
     FAILURE_OK, SOURCE_BENCH, SOURCE_SEA_TRIAL, SOURCE_WRECKAGE,
 };
+use sc_v2_data::ops::lut::BakedLutBank;
 use sc_v2_data::types::CompiledV2Data;
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +30,7 @@ use crate::v2::policy_host::{
     CosmosSampleRequest, ObservationOutcome, PolicyHost,
 };
 use crate::v2::types::{
-    compute_duane_matured_reliability_bp, AccountId, CertifiedComponentSnapshotV2,
+    compute_duane_matured_reliability_bp_with_bundle, AccountId, CertifiedComponentSnapshotV2,
     ComponentCategory, ComponentDesignV2, ComponentDevStage, ComponentReliabilityTelemetry,
     ComponentSpecsV2, ComponentTestReport, ControllerKind, CorpDoctrine, CorpScienceBook,
     CorpState, DetRng, DomainObservationState, EmpiricalSamplePoint, HullClass, ItemKey,
@@ -1460,13 +1461,19 @@ pub fn design_component_prototype(
     let cid = world.ids.alloc("comp");
     let now_day = world.clock.day;
     let rng_secret = world.rng_secret.clone();
+    let data = world.data_arc();
+    let luts = world
+        .runtime_luts
+        .as_ref()
+        .expect("WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!")
+        .clone();
 
     let corp = world
         .corps
         .get_mut(corp_id)
         .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
     if corp.science.physics_laws.is_empty() {
-        corp.science = init_corp_science(&rng_secret);
+        corp.science = init_corp_science_with_data(&rng_secret, &data);
     }
     if !is_process_unlocked(&corp.science, &corp.unlocked_tags, &process_id) {
         return Err(CoreError::InvalidAction(format!(
@@ -1484,11 +1491,16 @@ pub fn design_component_prototype(
         tune,
         false,
     );
-    let target_mature_rel_bp = predicted.reliability_bp.clamp(8_000, 9_880);
+    let duane_cfg = &data.maintenance_and_reliability.duane_reliability;
+    let target_hi = 9_880u32.min(duane_cfg.max_rel_bp);
+    let target_lo = 8_000u32.max(duane_cfg.min_target_bp).min(target_hi);
+    let init_hi = 8_650u32.min(duane_cfg.max_rel_bp);
+    let init_lo = 6_800u32.max(duane_cfg.min_init_bp).min(init_hi);
+    let target_mature_rel_bp = predicted.reliability_bp.clamp(target_lo, target_hi);
     let initial_teething_rel_bp = predicted
         .reliability_bp
         .saturating_sub(950 + (inten.saturating_sub(4_500) as u32) / 5)
-        .clamp(6_800, 8_650)
+        .clamp(init_lo, init_hi)
         .min(target_mature_rel_bp);
     let matured = {
         let tel = corp
@@ -1498,7 +1510,9 @@ pub fn design_component_prototype(
             .or_default();
         tel.initial_teething_rel_bp = initial_teething_rel_bp;
         tel.target_mature_rel_bp = target_mature_rel_bp;
-        let m = compute_duane_matured_reliability_bp(
+        let m = compute_duane_matured_reliability_bp_with_bundle(
+            &data,
+            &luts,
             tel.initial_teething_rel_bp,
             tel.target_mature_rel_bp,
             tel.bench_test_cycles,
@@ -1651,6 +1665,12 @@ pub fn iterate_component_prototype(
 ) -> Result<String, CoreError> {
     let inten = intensity_bp.clamp(2_000, 10_000);
     let tune = tuning_bp.min(10_000);
+    let data = world.data_arc();
+    let luts = world
+        .runtime_luts
+        .as_ref()
+        .expect("WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!")
+        .clone();
     let corp = world
         .corps
         .get_mut(corp_id)
@@ -1698,11 +1718,16 @@ pub fn iterate_component_prototype(
         tune,
         false,
     );
-    let target_mature_rel_bp = new_pred.reliability_bp.clamp(8_000, 9_880);
+    let duane_cfg = &data.maintenance_and_reliability.duane_reliability;
+    let target_hi = 9_880u32.min(duane_cfg.max_rel_bp);
+    let target_lo = 8_000u32.max(duane_cfg.min_target_bp).min(target_hi);
+    let init_hi = 8_650u32.min(duane_cfg.max_rel_bp);
+    let init_lo = 6_800u32.max(duane_cfg.min_init_bp).min(init_hi);
+    let target_mature_rel_bp = new_pred.reliability_bp.clamp(target_lo, target_hi);
     let initial_teething_rel_bp = new_pred
         .reliability_bp
         .saturating_sub(950 + (inten.saturating_sub(4_500) as u32) / 5)
-        .clamp(6_800, 8_650)
+        .clamp(init_lo, init_hi)
         .min(target_mature_rel_bp);
     let matured = {
         let tel = corp
@@ -1713,7 +1738,9 @@ pub fn iterate_component_prototype(
         tel.bench_test_cycles /= 2;
         tel.initial_teething_rel_bp = initial_teething_rel_bp;
         tel.target_mature_rel_bp = target_mature_rel_bp;
-        let m = compute_duane_matured_reliability_bp(
+        let m = compute_duane_matured_reliability_bp_with_bundle(
+            &data,
+            &luts,
             tel.initial_teething_rel_bp,
             tel.target_mature_rel_bp,
             tel.bench_test_cycles,
@@ -1793,6 +1820,13 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
     if completed.is_empty() {
         return notes;
     }
+
+    let data = world.data_arc();
+    let luts = world
+        .runtime_luts
+        .as_ref()
+        .expect("WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!")
+        .clone();
 
     // Pass 2: lazily ensure world.cosmic_truth and prepare ONE transient TruthHost batch.
     let truth = match ensure_world_cosmic_truth(world) {
@@ -2080,12 +2114,18 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             false,
         );
 
-        // 5. Advance Duane / Crow-AMSAA reliability growth curve from bench-test cycles!
-        let fallback_target = refreshed_pred.reliability_bp.clamp(8_000, 9_880);
+        // 5. Advance Duane / Crow-AMSAA reliability growth curve from bench-test cycles
+        //    (pure Layer-1 JSON + baked `duane_maturity_progress_1d` LUT, zero daily Lua VM calls!).
+        let duane_cfg = &data.maintenance_and_reliability.duane_reliability;
+        let target_hi = 9_880u32.min(duane_cfg.max_rel_bp);
+        let target_lo = 8_000u32.max(duane_cfg.min_target_bp).min(target_hi);
+        let init_hi = 8_650u32.min(duane_cfg.max_rel_bp);
+        let init_lo = 6_800u32.max(duane_cfg.min_init_bp).min(init_hi);
+        let fallback_target = refreshed_pred.reliability_bp.clamp(target_lo, target_hi);
         let fallback_init = refreshed_pred
             .reliability_bp
             .saturating_sub(950 + (snapshot.intensity_bp.saturating_sub(4_500) as u32) / 5)
-            .clamp(6_800, 8_650)
+            .clamp(init_lo, init_hi)
             .min(fallback_target);
         let (init_rel, target_rel, matured) = {
             let tel = corp
@@ -2101,13 +2141,15 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             if outcome.failure_code == FAILURE_OK && stress_margin_bp >= 0 {
                 tel.target_mature_rel_bp = tel
                     .target_mature_rel_bp
-                    .max(refreshed_pred.reliability_bp.clamp(8_000, 9_880))
-                    .max(measured_raw_ceiling.clamp(8_000, 9_880));
+                    .max(refreshed_pred.reliability_bp.clamp(target_lo, target_hi))
+                    .max(measured_raw_ceiling.clamp(target_lo, target_hi));
             }
             tel.bench_test_cycles = tel
                 .bench_test_cycles
                 .saturating_add(if certified { 2 } else { 1 });
-            let m = compute_duane_matured_reliability_bp(
+            let m = compute_duane_matured_reliability_bp_with_bundle(
+                &data,
+                &luts,
                 tel.initial_teething_rel_bp,
                 tel.target_mature_rel_bp,
                 tel.bench_test_cycles,
@@ -2221,9 +2263,13 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
 }
 
 /// Record field sea-trial qualification cycles, combat stress telemetry, and active fleet
-/// operating part-months against a component's Duane reliability growth curve.
-pub fn record_component_operating_telemetry(
+/// operating part-months against a component's Duane reliability growth curve, reading all
+/// Duane weights & bounds from `data.maintenance_and_reliability.duane_reliability` and
+/// evaluating `luts.eval_1d("duane_maturity_progress_1d", e)` (0 Lua VM calls!).
+pub fn record_component_operating_telemetry_with_bundle(
     science: &mut CorpScienceBook,
+    data: &CompiledV2Data,
+    luts: &BakedLutBank,
     component_id: &str,
     add_sea_trials: u32,
     add_combat_cycles: u32,
@@ -2232,6 +2278,7 @@ pub fn record_component_operating_telemetry(
     if !science.components.contains_key(component_id) {
         return None;
     }
+    let duane_cfg = &data.maintenance_and_reliability.duane_reliability;
     if !science.reliability_telemetry.contains_key(component_id) {
         let comp = &science.components[component_id];
         let cur_rel = comp
@@ -2260,11 +2307,16 @@ pub fn record_component_operating_telemetry(
                 comp.tuning_bp,
                 false,
             );
+            let target_hi = 9_880u32.min(duane_cfg.max_rel_bp);
+            let target_lo = 8_000u32.max(duane_cfg.min_target_bp).min(target_hi);
             let target = theo
                 .reliability_bp
-                .clamp(8_000, 9_880)
-                .max(cur_rel.clamp(8_000, 9_880));
-            let init = cur_rel.min(target);
+                .clamp(target_lo, target_hi)
+                .max(cur_rel.clamp(target_lo, target_hi));
+            let init_lo_bound = duane_cfg.min_init_bp.min(duane_cfg.max_rel_bp);
+            let init = cur_rel
+                .clamp(init_lo_bound, duane_cfg.max_rel_bp)
+                .min(target);
             ComponentReliabilityTelemetry {
                 initial_teething_rel_bp: init,
                 target_mature_rel_bp: target,
@@ -2290,14 +2342,32 @@ pub fn record_component_operating_telemetry(
         tel.fleet_operating_part_months = tel
             .fleet_operating_part_months
             .saturating_add(add_service_part_months);
-        let m = compute_duane_matured_reliability_bp(
-            tel.initial_teething_rel_bp,
-            tel.target_mature_rel_bp,
-            tel.bench_test_cycles,
-            tel.sea_trial_cycles,
-            tel.combat_stress_cycles,
-            tel.fleet_operating_part_months,
-        );
+        let init = tel
+            .initial_teething_rel_bp
+            .clamp(duane_cfg.min_init_bp, duane_cfg.max_rel_bp) as i128;
+        let target = tel
+            .target_mature_rel_bp
+            .max(tel.initial_teething_rel_bp)
+            .clamp(duane_cfg.min_target_bp, duane_cfg.max_rel_bp) as i128;
+        let m = if target <= init {
+            init as u32
+        } else {
+            let e: u128 = (tel.bench_test_cycles as u128) * (duane_cfg.bench_cycle_weight as u128)
+                + (tel.sea_trial_cycles as u128) * (duane_cfg.sea_trial_cycle_weight as u128)
+                + (tel.combat_stress_cycles as u128) * (duane_cfg.combat_cycle_weight as u128)
+                + (tel.fleet_operating_part_months.min(duane_cfg.max_service_part_months) as u128)
+                    * (duane_cfg.service_part_month_weight as u128);
+            let e_clamped = e.min(360) as i64;
+            let maturity_bp = luts
+                .eval_1d("duane_maturity_progress_1d", e_clamped)
+                .map(|v| v as i128)
+                .unwrap_or_else(|| {
+                    ((((e * 100).isqrt() as i128) * (duane_cfg.maturity_isqrt_scale as i128))
+                        / (duane_cfg.maturity_isqrt_div.max(1) as i128))
+                        .clamp(0, 10_000)
+                });
+            (init + ((target - init) * maturity_bp) / 10_000) as u32
+        };
         tel.current_matured_rel_bp = m;
         m
     };
@@ -2322,6 +2392,29 @@ pub fn record_component_operating_telemetry(
         snap.specs.reliability_bp = snap.specs.reliability_bp.max(matured);
     }
     Some(out_rel)
+}
+
+/// Record field sea-trial qualification cycles, combat stress telemetry, and active fleet
+/// operating part-months against a component's Duane reliability growth curve
+/// (delegating to `CompiledV2Data::official_base_static()` + `official_base_luts()`).
+pub fn record_component_operating_telemetry(
+    science: &mut CorpScienceBook,
+    component_id: &str,
+    add_sea_trials: u32,
+    add_combat_cycles: u32,
+    add_service_part_months: u64,
+) -> Option<u32> {
+    let data = CompiledV2Data::official_base_static();
+    let luts = policy_host::official_base_luts();
+    record_component_operating_telemetry_with_bundle(
+        science,
+        data,
+        &luts,
+        component_id,
+        add_sea_trials,
+        add_combat_cycles,
+        add_service_part_months,
+    )
 }
 
 fn material_grade_for_bp(bp: u32) -> u8 {
@@ -3559,6 +3652,12 @@ pub fn run_corp_science_ai_month(
 /// and Open-License Patent Royalties (`NpcEco -> Corp`, strictly SFC zero-sum!).
 pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
+    let data = world.data_arc();
+    let luts = world
+        .runtime_luts
+        .as_ref()
+        .expect("WorldV2.runtime_luts is unbound — construct via new_world_v2 or into_bound_world!")
+        .clone();
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
 
     for cid in corp_ids {
@@ -3574,7 +3673,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                 continue;
             };
             if c.science.physics_laws.is_empty() {
-                c.science = init_corp_science(&world.rng_secret);
+                c.science = init_corp_science_with_data(&world.rng_secret, &data);
             }
             let basic_done = !c.science.physics_laws.is_empty()
                 && c.science
@@ -3767,6 +3866,11 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
 
             // Refresh predicted specs on all un-certified drafts as law/material models sharpen!
             let sci_clone = corp.science.clone();
+            let duane_cfg = &data.maintenance_and_reliability.duane_reliability;
+            let target_hi = 9_880u32.min(duane_cfg.max_rel_bp);
+            let target_lo = 8_000u32.max(duane_cfg.min_target_bp).min(target_hi);
+            let init_hi = 8_650u32.min(duane_cfg.max_rel_bp);
+            let init_lo = 6_800u32.max(duane_cfg.min_init_bp).min(init_hi);
             for d in corp.science.components.values_mut() {
                 if !d.is_baseline_gen0 && d.stage != ComponentDevStage::Certified {
                     let mut refreshed = evaluate_component_specs(
@@ -3779,11 +3883,11 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                         d.tuning_bp,
                         false,
                     );
-                    let target_mature = refreshed.reliability_bp.clamp(8_000, 9_880);
+                    let target_mature = refreshed.reliability_bp.clamp(target_lo, target_hi);
                     let teething_init = refreshed
                         .reliability_bp
                         .saturating_sub(950 + (d.intensity_bp.saturating_sub(4_500) as u32) / 5)
-                        .clamp(6_800, 8_650)
+                        .clamp(init_lo, init_hi)
                         .min(target_mature);
                     let tel = corp
                         .science
@@ -3796,7 +3900,9 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
                             ..ComponentReliabilityTelemetry::default()
                         });
                     tel.target_mature_rel_bp = tel.target_mature_rel_bp.max(target_mature);
-                    let matured = compute_duane_matured_reliability_bp(
+                    let matured = compute_duane_matured_reliability_bp_with_bundle(
+                        &data,
+                        &luts,
                         tel.initial_teething_rel_bp,
                         tel.target_mature_rel_bp,
                         tel.bench_test_cycles,
@@ -3910,7 +4016,7 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
 mod tests {
     use super::*;
     use crate::v2::engine::new_world_v2;
-    use crate::v2::types::{reliability_upkeep_mult_bp, GalaxySpec, V2RulesConfig};
+    use crate::v2::types::{reliability_upkeep_mult_bp_with_bundle, GalaxySpec, V2RulesConfig};
 
     #[test]
     fn prototype_teething_reliability_matures_via_bench_sea_trial_and_fleet_service_cutting_upkeep() {
@@ -3980,7 +4086,8 @@ mod tests {
         let rel_draft = world.corps[&cid].science.components[&comp_id]
             .predicted_specs
             .reliability_bp;
-        let upkeep_draft = reliability_upkeep_mult_bp(rel_draft, 0);
+        let upkeep_draft =
+            reliability_upkeep_mult_bp_with_bundle(world.data(), world.luts(), rel_draft, 0);
         assert!(
             rel_draft < 8_700,
             "newly drafted teething prototype reliability should be < 8,700 bp, got {rel_draft}"
@@ -4018,11 +4125,18 @@ mod tests {
         );
 
         let rel_after_service = {
+            let data = world.data_arc();
+            let luts = world.runtime_luts.as_ref().unwrap().clone();
             let sci = &mut world.corps.get_mut(&cid).unwrap().science;
-            record_component_operating_telemetry(sci, &comp_id, 0, 0, 240)
+            record_component_operating_telemetry_with_bundle(sci, &data, &luts, &comp_id, 0, 0, 240)
                 .expect("component exists")
         };
-        let upkeep_mature = reliability_upkeep_mult_bp(rel_after_service, 0);
+        let upkeep_mature = reliability_upkeep_mult_bp_with_bundle(
+            world.data(),
+            world.luts(),
+            rel_after_service,
+            0,
+        );
         assert!(
             rel_after_service > rel_after_sea_trial && rel_after_service >= 9_300,
             "fleet operating part-months must mature reliability >= 9,300 bp: {rel_after_sea_trial} -> {rel_after_service}"
@@ -4349,6 +4463,64 @@ mod tests {
 
         assert_eq!(world.ledger.cumulative_external_flow, init_ext);
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn duane_telemetry_with_bundle_honors_json_weight_override() {
+        let base_data = CompiledV2Data::official_base();
+        let base_luts = policy_host::official_base_luts();
+        let mut book_base = init_corp_science_with_data("duane_override_seed", &base_data);
+        let mut book_mod = book_base.clone();
+
+        let comp_id = "comp_custom_duane_test".to_string();
+        let mut template = book_base.components["comp_gen0_thruster"].clone();
+        template.id = comp_id.clone();
+        template.is_baseline_gen0 = false;
+        template.predicted_specs.reliability_bp = 7_500;
+        template.measured_specs = None;
+        book_base.components.insert(comp_id.clone(), template.clone());
+        book_mod.components.insert(comp_id.clone(), template);
+
+        let tel = ComponentReliabilityTelemetry {
+            initial_teething_rel_bp: 7_500,
+            target_mature_rel_bp: 9_600,
+            current_matured_rel_bp: 7_500,
+            bench_test_cycles: 0,
+            sea_trial_cycles: 0,
+            combat_stress_cycles: 0,
+            fleet_operating_part_months: 0,
+        };
+        book_base.reliability_telemetry.insert(comp_id.clone(), tel.clone());
+        book_mod.reliability_telemetry.insert(comp_id.clone(), tel);
+
+        // Increase `sea_trial_cycle_weight` from 28 -> 240 in a modified Layer-1 data bundle.
+        let mut mod_data = (*base_data).clone();
+        mod_data.maintenance_and_reliability.duane_reliability.sea_trial_cycle_weight = 240;
+
+        let rel_base = record_component_operating_telemetry_with_bundle(
+            &mut book_base,
+            &base_data,
+            &base_luts,
+            &comp_id,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        let rel_mod = record_component_operating_telemetry_with_bundle(
+            &mut book_mod,
+            &mod_data,
+            &base_luts,
+            &comp_id,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(
+            rel_mod > rel_base + 500,
+            "Overriding duane_reliability.sea_trial_cycle_weight (28 -> 240) must significantly raise matured reliability: base={rel_base} vs mod={rel_mod}"
+        );
     }
 }
 

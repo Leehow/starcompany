@@ -121,6 +121,8 @@ pub(super) fn remit_yard_tax(w: &mut WorldV2) -> Result<(), CoreError> {
 
 fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
     let owner = OwnerId::Polity(p.id.clone());
+    let data = w.data();
+    let luts = w.luts();
     let mut food = Milli::ZERO;
     let mut energy = Milli::ZERO;
     let mut alloys = Milli::ZERO;
@@ -145,15 +147,31 @@ fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
         .assets
         .ship_maintenance
         .iter()
-        .filter(|(sid, _)| {
-            w.assets
-                .ships
-                .get(*sid)
-                .is_some_and(|s| s.owner == owner && s.hp_milli > 0)
+        .filter_map(|(sid, m)| {
+            let ship = w.assets.ships.get(sid)?;
+            if ship.owner != owner || ship.hp_milli <= 0 {
+                return None;
+            }
+            let is_titan = super::ship_pitch::is_ship_titan_chassis(w, sid, &ship.blueprint_id);
+            let billable_parts_base_sum: i64 = m
+                .active_parts
+                .iter()
+                .filter(|part| part.condition.bills_monthly_upkeep())
+                .map(|part| {
+                    base_part_unit_monthly_upkeep_milli_with_data(data, part.category)
+                        .saturating_mul(i64::from(part.quantity.max(1)))
+                })
+                .sum();
+            let data_base_sla =
+                base_hull_monthly_sla_milli_with_data(data, ship.specs.hull_class, is_titan).max(
+                    Milli(((billable_parts_base_sum as i128 * 13_500) / 10_000) as i64),
+                );
+            let rel_mult_bp =
+                reliability_upkeep_mult_bp_with_bundle(data, luts, m.hull_reliability_bp, 0);
+            let projected_sla = data_base_sla.mul_bp(rel_mult_bp);
+            Some(m.last_month_sla_due.max(data_base_sla).max(projected_sla))
         })
-        .fold(Milli::ZERO, |acc, (_, m)| {
-            acc + m.last_month_sla_due.max(m.base_hull_sla_fee)
-        });
+        .fold(Milli::ZERO, |acc, v| acc + v);
     Milli(daily.raw() * 30) + sla_upkeep
 }
 

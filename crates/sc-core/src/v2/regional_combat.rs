@@ -633,6 +633,18 @@ pub fn map_part_to_damage_region(category: ComponentCategory, subtype: &str) -> 
 pub fn compute_regional_combat_modifiers(
     state: Option<&ShipRegionalDamageState>,
 ) -> RegionalCombatModifiers {
+    compute_regional_combat_modifiers_with_cfg(
+        state,
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .combat_formulas
+            .regional_damage_and_malfunction,
+    )
+}
+
+fn compute_regional_combat_modifiers_with_cfg(
+    state: Option<&ShipRegionalDamageState>,
+    rcfg: &sc_v2_data::types::RegionalDamageAndMalfunctionData,
+) -> RegionalCombatModifiers {
     let Some(st) = state else {
         return RegionalCombatModifiers {
             firepower_scale_bp: 10_000,
@@ -652,15 +664,17 @@ pub fn compute_regional_combat_modifiers(
     let cmd_bp = st.region_bp(DamageRegion::CommandBridgeSensors) as u32;
 
     // Even when primary turrets (`WeaponMounts == 0`) are wrecked, surviving hulls retain
-    // 12% emergency secondary/point-blank battery output (`1_200 bp`, matching the destroyed-part cap)
+    // emergency secondary/point-blank battery output (`destroyed_weapon_firepower_cap_bp`, default `1_200 bp`)
     // so two battered fleets can NEVER lock into an eternal 0-damage zombie stalemate!
-    let firepower_scale_bp = wpn_bp.clamp(1_200, 10_000);
+    let wpn_cap = rcfg.destroyed_weapon_firepower_cap_bp.min(10_000);
+    let firepower_scale_bp = wpn_bp.clamp(wpn_cap, 10_000);
     let pd_scale_bp = pd_bp.clamp(0, 10_000);
-    let accel_scale_bp = if st.immobilized_for_boarding || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP as u32 {
-        1_000
-    } else {
-        (2_500 + (thr_bp * 7_500) / 10_000).clamp(1_500, 10_000)
-    };
+    let accel_scale_bp =
+        if st.immobilized_for_boarding || thr_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP as u32 {
+            1_000
+        } else {
+            (2_500 + (thr_bp * 7_500) / 10_000).clamp(1_500, 10_000)
+        };
     let duty_cycle_scale_bp = (3_500 + (thm_bp * 6_500) / 10_000).clamp(3_500, 10_000);
     let accuracy_and_cmd_scale_bp = (4_200 + (cmd_bp * 5_800) / 10_000).clamp(4_200, 10_000);
 
@@ -675,14 +689,54 @@ pub fn compute_regional_combat_modifiers(
     }
 }
 
+/// Evaluate per-round component reliability malfunction probability (`bp`) via Lua-baked
+/// `combat_malfunction_prob_1d` (`0` daily Lua VM calls!), falling back to Layer-1
+/// `combat_formulas.regional_damage_and_malfunction` when `try_luts()` is absent.
+#[inline]
+pub(crate) fn eval_combat_malfunction_prob_bp_with_luts(
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    mcfg: &sc_v2_data::types::RegionalDamageAndMalfunctionData,
+    eff_rel_bp: i64,
+) -> i64 {
+    luts.and_then(|l| l.eval_1d("combat_malfunction_prob_1d", eff_rel_bp))
+        .unwrap_or_else(|| {
+            let rel = eff_rel_bp.clamp(5_000, 10_000);
+            let deficit = (mcfg.malfunction_rel_threshold_bp - rel).max(0);
+            let scaled = round_div_i128(
+                (deficit as i128) * (mcfg.malfunction_slope_num as i128),
+                (mcfg.malfunction_slope_den.max(1)) as i128,
+            ) as i64;
+            scaled.clamp(0, mcfg.malfunction_max_prob_bp.max(0))
+        })
+}
+
+#[inline]
+pub fn eval_combat_malfunction_prob_bp(world: &WorldV2, eff_rel_bp: i64) -> i64 {
+    let mcfg = &world.data().combat_formulas.regional_damage_and_malfunction;
+    world
+        .try_luts()
+        .and_then(|l| l.eval_1d("combat_malfunction_prob_1d", eff_rel_bp))
+        .unwrap_or_else(|| eval_combat_malfunction_prob_bp_with_luts(None, mcfg, eff_rel_bp))
+}
+
 /// Authoritative ship combat modifier resolver combining 5-region structural damage (`ship_damage_profiles`)
 /// with installed component malfunction & battle-destruction status (`ship_maintenance`).
 pub fn compute_ship_combat_modifiers(
     world: &WorldV2,
     ship_id: &str,
 ) -> RegionalCombatModifiers {
-    let mut mods =
-        compute_regional_combat_modifiers(world.assets.ship_damage_profiles.get(ship_id));
+    let rcfg = &world.data().combat_formulas.regional_damage_and_malfunction;
+    let wpn_cap = rcfg.destroyed_weapon_firepower_cap_bp.min(10_000);
+    let pd_cap = rcfg.destroyed_pd_cap_bp.min(10_000);
+    let thr_cap = rcfg.destroyed_thruster_accel_cap_bp.min(10_000);
+    let thm_floor = rcfg.destroyed_thermal_duty_floor_bp.min(10_000);
+    let non_civ_fp_min = rcfg.non_civ_min_firepower_scale_bp.min(10_000);
+    let non_civ_acc_min = rcfg.non_civ_min_accel_scale_bp.min(10_000);
+
+    let mut mods = compute_regional_combat_modifiers_with_cfg(
+        world.assets.ship_damage_profiles.get(ship_id),
+        rcfg,
+    );
     if world
         .assets
         .ships
@@ -690,8 +744,8 @@ pub fn compute_ship_combat_modifiers(
         .is_some_and(|s| crate::v2::wild_factions::is_non_civilized_owner(&s.owner))
     {
         // Non-civilized alien bio-swarm & wild deep-space craft maintain minimum field combat readiness (cannot deadlock at 0 firepower).
-        mods.firepower_scale_bp = mods.firepower_scale_bp.max(4_500);
-        mods.accel_scale_bp = mods.accel_scale_bp.max(5_000);
+        mods.firepower_scale_bp = mods.firepower_scale_bp.max(non_civ_fp_min);
+        mods.accel_scale_bp = mods.accel_scale_bp.max(non_civ_acc_min);
         return mods;
     }
     if let Some(maint) = world.assets.ship_maintenance.get(ship_id) {
@@ -710,7 +764,7 @@ pub fn compute_ship_combat_modifiers(
                     InstalledPartCondition::Destroyed | InstalledPartCondition::Scrapped
                 ) {
                     operational_parts += 1;
-                    perf_bp_sum += u64::from(part.effective_perf_bp.clamp(4_200, 10_000));
+                    perf_bp_sum += u64::from(part.effective_perf_bp.clamp(thm_floor, 10_000));
                     if part.condition == InstalledPartCondition::Malfunctioning {
                         any_malfunctioning = true;
                     }
@@ -720,17 +774,17 @@ pub fn compute_ship_combat_modifiers(
             if mapped_parts >= 1 && operational_parts == 0 {
                 match reg {
                     DamageRegion::WeaponMounts => {
-                        mods.firepower_scale_bp = mods.firepower_scale_bp.min(1_200);
+                        mods.firepower_scale_bp = mods.firepower_scale_bp.min(wpn_cap);
                     }
                     DamageRegion::PointDefenseAirlocks => {
-                        mods.pd_scale_bp = mods.pd_scale_bp.min(800);
+                        mods.pd_scale_bp = mods.pd_scale_bp.min(pd_cap);
                     }
                     DamageRegion::ThrusterNozzles => {
-                        mods.accel_scale_bp = mods.accel_scale_bp.min(1_200);
+                        mods.accel_scale_bp = mods.accel_scale_bp.min(thr_cap);
                         mods.immobilized = true;
                     }
                     DamageRegion::ThermalPowerTrunk => {
-                        mods.duty_cycle_scale_bp = mods.duty_cycle_scale_bp.min(4_200);
+                        mods.duty_cycle_scale_bp = mods.duty_cycle_scale_bp.min(thm_floor);
                     }
                     DamageRegion::CommandBridgeSensors => {
                         mods.accuracy_and_cmd_scale_bp =
@@ -739,7 +793,9 @@ pub fn compute_ship_combat_modifiers(
                 }
             } else {
                 if operational_parts > 0 {
-                    let avg_perf_bp = (perf_bp_sum / u64::from(operational_parts)).clamp(4_200, 10_000) as u32;
+                    let avg_perf_bp = (perf_bp_sum / u64::from(operational_parts))
+                        .clamp(u64::from(thm_floor), 10_000)
+                        as u32;
                     if avg_perf_bp < 10_000 {
                         let scale_by_maint = |cur: u32, floor: u32| -> u32 {
                             (((u64::from(cur) * u64::from(avg_perf_bp)) / 10_000) as u32)
@@ -747,16 +803,19 @@ pub fn compute_ship_combat_modifiers(
                         };
                         match reg {
                             DamageRegion::WeaponMounts => {
-                                mods.firepower_scale_bp = scale_by_maint(mods.firepower_scale_bp, 1_200);
+                                mods.firepower_scale_bp =
+                                    scale_by_maint(mods.firepower_scale_bp, wpn_cap);
                             }
                             DamageRegion::PointDefenseAirlocks => {
-                                mods.pd_scale_bp = scale_by_maint(mods.pd_scale_bp, 800);
+                                mods.pd_scale_bp = scale_by_maint(mods.pd_scale_bp, pd_cap);
                             }
                             DamageRegion::ThrusterNozzles => {
-                                mods.accel_scale_bp = scale_by_maint(mods.accel_scale_bp, 1_200);
+                                mods.accel_scale_bp =
+                                    scale_by_maint(mods.accel_scale_bp, thr_cap);
                             }
                             DamageRegion::ThermalPowerTrunk => {
-                                mods.duty_cycle_scale_bp = scale_by_maint(mods.duty_cycle_scale_bp, 4_200);
+                                mods.duty_cycle_scale_bp =
+                                    scale_by_maint(mods.duty_cycle_scale_bp, thm_floor);
                             }
                             DamageRegion::CommandBridgeSensors => {
                                 mods.accuracy_and_cmd_scale_bp =
@@ -772,17 +831,18 @@ pub fn compute_ship_combat_modifiers(
                     match reg {
                         DamageRegion::WeaponMounts => {
                             mods.firepower_scale_bp =
-                                cap_malfunction(mods.firepower_scale_bp, 1_200);
+                                cap_malfunction(mods.firepower_scale_bp, wpn_cap);
                         }
                         DamageRegion::PointDefenseAirlocks => {
-                            mods.pd_scale_bp = cap_malfunction(mods.pd_scale_bp, 800);
+                            mods.pd_scale_bp = cap_malfunction(mods.pd_scale_bp, pd_cap);
                         }
                         DamageRegion::ThrusterNozzles => {
-                            mods.accel_scale_bp = cap_malfunction(mods.accel_scale_bp, 1_200);
+                            mods.accel_scale_bp =
+                                cap_malfunction(mods.accel_scale_bp, thr_cap);
                         }
                         DamageRegion::ThermalPowerTrunk => {
                             mods.duty_cycle_scale_bp =
-                                cap_malfunction(mods.duty_cycle_scale_bp, 4_200);
+                                cap_malfunction(mods.duty_cycle_scale_bp, thm_floor);
                         }
                         DamageRegion::CommandBridgeSensors => {
                             mods.accuracy_and_cmd_scale_bp =
@@ -927,24 +987,35 @@ pub fn apply_round_regional_combat_damage(
     let mut telemetry_events: Vec<(String, u32)> = Vec::new();
     let mut malfunction_regions: Vec<(DamageRegion, String, i64)> = Vec::new();
 
-    if let Some(maint) = world.assets.ship_maintenance.get_mut(ship_id) {
-        let builder_cid = maint.builder_corp_id.clone();
-        for part in &mut maint.active_parts {
-            if part.condition != InstalledPartCondition::Active {
-                continue;
-            }
-            if battle_round == 1 || battle_round % 4 == 0 {
-                telemetry_events.push((part.component_id.clone(), 1u32));
-            }
-            let maint_rel_penalty =
-                (10_000i64 - i64::from(part.maint_funding_bp.min(10_000))) / 5;
-            let eff_rel = (part.reliability_bp as i64
-                - (part.wear_bp as i64) / 2
-                - maint_rel_penalty)
-                .clamp(4_500, 9_950);
-            if eff_rel < 9_250 {
-                let hazard_bp = ((9_250 - eff_rel) / 6).clamp(20, 800) as u64;
-                if (rng.next_u64() % 10_000) < hazard_bp {
+    if world.assets.ship_maintenance.contains_key(ship_id) {
+        let mcfg = world
+            .data()
+            .combat_formulas
+            .regional_damage_and_malfunction
+            .clone();
+        let luts_arc = world.runtime_luts.clone();
+        if let Some(maint) = world.assets.ship_maintenance.get_mut(ship_id) {
+            let builder_cid = maint.builder_corp_id.clone();
+            for part in &mut maint.active_parts {
+                if part.condition != InstalledPartCondition::Active {
+                    continue;
+                }
+                if battle_round == 1 || battle_round % 4 == 0 {
+                    telemetry_events.push((part.component_id.clone(), 1u32));
+                }
+                let maint_rel_penalty =
+                    (10_000i64 - i64::from(part.maint_funding_bp.min(10_000))) / 5;
+                let eff_rel = (part.reliability_bp as i64
+                    - (part.wear_bp as i64) / 2
+                    - maint_rel_penalty)
+                    .clamp(4_500, 9_950);
+                let hazard_bp = eval_combat_malfunction_prob_bp_with_luts(
+                    luts_arc.as_deref(),
+                    &mcfg,
+                    eff_rel,
+                )
+                .max(0) as u64;
+                if hazard_bp > 0 && (rng.next_u64() % 10_000) < hazard_bp {
                     part.condition = InstalledPartCondition::Malfunctioning;
                     part.wear_bp = (part.wear_bp + 600).min(10_000);
                     maint.combat_malfunctions_suffered += 1;
@@ -956,8 +1027,8 @@ pub fn apply_round_regional_combat_damage(
                     ));
                 }
             }
+            maint_builder_corp_id = Some(builder_cid);
         }
-        maint_builder_corp_id = Some(builder_cid);
     }
 
     if !malfunction_regions.is_empty() {
@@ -3759,7 +3830,7 @@ mod tests {
                 if map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts {
                     p.reliability_bp = 7_500;
                 } else {
-                    p.reliability_bp = 9_500;
+                    p.reliability_bp = 9_700;
                 }
             }
             let m_mat = w_mature.assets.ship_maintenance.get_mut(&ship_id).unwrap();
@@ -3826,9 +3897,10 @@ mod tests {
             );
             let m = &world.assets.ship_maintenance[&ship_id];
             if m.combat_malfunctions_suffered > 0
-                && m.active_parts
-                    .iter()
-                    .any(|p| p.condition == InstalledPartCondition::Malfunctioning)
+                && m.active_parts.iter().any(|p| {
+                    map_part_to_damage_region(p.category, &p.subtype) == DamageRegion::WeaponMounts
+                        && p.condition == InstalledPartCondition::Malfunctioning
+                })
             {
                 saw_malfunction = true;
                 break;
@@ -3940,5 +4012,137 @@ mod tests {
         );
         verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn combat_evasion_and_malfunction_luts_reflect_json_override_without_rust_recompile() {
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+        use crate::v2::void_swarm::VOID_SWARM_POLITY_ID;
+        use std::sync::Arc;
+
+        let mut world = boot_two_empire_world("evasion_malfunction_json_lut_override");
+        let cap_sys = world.polities[&world.player_polity_id]
+            .capital_system_id
+            .clone();
+
+        // Register a non-civilized Void Swarm bio-ship with wrecked WeaponMounts (0 bp) so the
+        // non-civilized firepower floor (`non_civ_min_firepower_scale_bp`) governs `firepower_scale_bp`.
+        let swarm_ship_id = "shp_swarm_override_probe".to_string();
+        let specs = crate::v2::military::compute_frozen_blueprint_specs(
+            HullClass::Cruiser,
+            2,
+            2,
+            2,
+            0,
+            "proc_standard",
+        );
+        world
+            .assets
+            .register_ship(ShipInstance {
+                id: swarm_ship_id.clone(),
+                name: "噬星活体探针母虫".to_string(),
+                owner: OwnerId::Polity(VOID_SWARM_POLITY_ID.to_string()),
+                blueprint_id: "bp_swarm_probe".to_string(),
+                hp_milli: specs.max_hp_milli,
+                remaining_dv_milli: specs.delta_v_milli,
+                specs,
+                crew_assigned: 0,
+                training_bp: 10_000,
+                fuel_ratio_bp: 10_000,
+                supply_ratio_bp: 10_000,
+                location: LocationId::System(cap_sys),
+                fleet_id: None,
+                damage_remainder: 0,
+                age_months: 0,
+                origin: None,
+            })
+            .unwrap();
+        let mut dmg_state = ShipRegionalDamageState::new();
+        dmg_state.set_region_bp(DamageRegion::WeaponMounts, 0);
+        world
+            .assets
+            .ship_damage_profiles
+            .insert(swarm_ship_id.clone(), dmg_state);
+
+        // Baseline official bundle assertions:
+        assert_eq!(
+            world
+                .try_luts()
+                .and_then(|l| l.eval_1d("combat_evasion_hit_1d", 9_000)),
+            Some(1_500)
+        );
+        assert_eq!(
+            crate::v2::military::eval_world_combat_evasion_hit_bp(&world, 9_000),
+            1_500
+        );
+        assert_eq!(eval_combat_malfunction_prob_bp(&world, 9_700), 0);
+        assert_eq!(eval_combat_malfunction_prob_bp(&world, 5_000), 1_650);
+        assert_eq!(
+            compute_ship_combat_modifiers(&world, &swarm_ship_id).firepower_scale_bp,
+            4_500
+        );
+
+        // Override `evasion_min_hit_bp` (1500 -> 3200), `non_civ_min_firepower_scale_bp` (4500 -> 6100),
+        // and `malfunction_max_prob_bp` (1650 -> 2100) in CompiledV2Data, re-bake via V2LuaPolicyHost, and rebind!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-evasion-malf-override", custom.bundle_hash);
+        custom
+            .combat_formulas
+            .regional_damage_and_malfunction
+            .evasion_min_hit_bp = 3_200;
+        custom
+            .combat_formulas
+            .regional_damage_and_malfunction
+            .non_civ_min_firepower_scale_bp = 6_100;
+        custom
+            .combat_formulas
+            .regional_damage_and_malfunction
+            .malfunction_max_prob_bp = 2_100;
+        *custom
+            .merged_json_root
+            .pointer_mut("/combat/combat_formulas/regional_damage_and_malfunction/evasion_min_hit_bp")
+            .expect("evasion_min_hit_bp JSON pointer must exist") = serde_json::json!(3_200);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/combat/combat_formulas/regional_damage_and_malfunction/non_civ_min_firepower_scale_bp",
+            )
+            .expect("non_civ_min_firepower_scale_bp JSON pointer must exist") =
+            serde_json::json!(6_100);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/combat/combat_formulas/regional_damage_and_malfunction/malfunction_max_prob_bp",
+            )
+            .expect("malfunction_max_prob_bp JSON pointer must exist") = serde_json::json!(2_100);
+
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        world.bundle_hash = custom_arc.bundle_hash.clone();
+        world.bind_runtime(custom_arc, host.luts());
+
+        // Both the Lua-baked LUTs and `compute_ship_combat_modifiers` reflect the JSON override immediately!
+        assert_eq!(
+            world
+                .try_luts()
+                .and_then(|l| l.eval_1d("combat_evasion_hit_1d", 9_000)),
+            Some(3_200),
+            "Baked combat_evasion_hit_1d LUT must reflect overridden evasion_min_hit_bp=3200"
+        );
+        assert_eq!(
+            crate::v2::military::eval_world_combat_evasion_hit_bp(&world, 9_000),
+            3_200
+        );
+        assert_eq!(
+            eval_combat_malfunction_prob_bp(&world, 5_000),
+            1_767,
+            "Raising malfunction_max_prob_bp to 2100 must uncap 5000bp reliability hazard to round(4650*38/100)=1767"
+        );
+        assert_eq!(
+            compute_ship_combat_modifiers(&world, &swarm_ship_id).firepower_scale_bp,
+            6_100,
+            "compute_ship_combat_modifiers must reflect overridden non_civ_min_firepower_scale_bp=6100"
+        );
     }
 }

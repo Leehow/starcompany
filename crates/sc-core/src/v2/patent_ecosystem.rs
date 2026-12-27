@@ -423,10 +423,52 @@ impl TechFrontier {
     }
 }
 
-pub const DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP: [i64; 5] = [10_650, 11_300, 11_950, 12_600, 13_150];
+pub const DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP: [i64; 5] = [10_600, 11_300, 12_050, 12_750, 13_400];
 
 fn default_fom_10000() -> i64 {
     10_000
+}
+
+/// Extract the 5 objective `[Gen.2 ..= Gen.6]` Figure-of-Merit thresholds (`bp`) from
+/// Layer-1 `RdSpecializationData.fom_gen_thresholds_bp` (`[Gen.1, Gen.2, Gen.3, Gen.4, Gen.5, Gen.6]`).
+#[inline]
+pub fn rd_gen_thresholds_from_spec(
+    spec: &sc_v2_data::types::RdSpecializationData,
+) -> [i64; 5] {
+    let thrs = &spec.fom_gen_thresholds_bp;
+    if thrs.len() >= 6 {
+        [thrs[1], thrs[2], thrs[3], thrs[4], thrs[5]]
+    } else if thrs.len() == 5 {
+        [thrs[0], thrs[1], thrs[2], thrs[3], thrs[4]]
+    } else {
+        DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP
+    }
+}
+
+#[inline]
+pub fn rd_gen_thresholds_from_data(data: &sc_v2_data::types::CompiledV2Data) -> [i64; 5] {
+    rd_gen_thresholds_from_spec(&data.shipbuilding_formulas.rd_specialization)
+}
+
+/// Resolve the active `[Gen.2 ..= Gen.6]` Figure-of-Merit thresholds (`bp`) for `world`:
+/// prioritizes `world.data().shipbuilding_formulas.rd_specialization.fom_gen_thresholds_bp`
+/// (preserving support for direct `world.rules_cfg.rd_gen_metric_thresholds_bp` overrides in tests).
+#[inline]
+pub fn resolve_world_rd_gen_thresholds_bp(world: &WorldV2) -> [i64; 5] {
+    let spec = &world.data().shipbuilding_formulas.rd_specialization;
+    let base = sc_v2_data::types::CompiledV2Data::official_base();
+    if spec.fom_gen_thresholds_bp
+        != base
+            .shipbuilding_formulas
+            .rd_specialization
+            .fom_gen_thresholds_bp
+    {
+        return rd_gen_thresholds_from_spec(spec);
+    }
+    if world.rules_cfg.rd_gen_metric_thresholds_bp != base.rules.rd_gen_metric_thresholds_bp {
+        return world.rules_cfg.rd_gen_metric_thresholds_bp;
+    }
+    rd_gen_thresholds_from_spec(spec)
 }
 
 /// Classify technological generation (`Gen.1 ..= Gen.6`) strictly by checking which objective
@@ -445,6 +487,15 @@ pub fn classify_gen_from_fom_bp(fom_bp: i64, thresholds: &[i64; 5]) -> u8 {
 }
 
 #[inline]
+pub fn classify_gen_from_fom_bp_with_data(
+    fom_bp: i64,
+    data: &sc_v2_data::types::CompiledV2Data,
+) -> u8 {
+    let th = rd_gen_thresholds_from_data(data);
+    classify_gen_from_fom_bp(fom_bp, &th)
+}
+
+#[inline]
 pub fn baseline_fom_for_gen(gen: u8, thresholds: &[i64; 5]) -> i64 {
     match gen {
         0 | 1 => 10_000,
@@ -455,17 +506,30 @@ pub fn baseline_fom_for_gen(gen: u8, thresholds: &[i64; 5]) -> i64 {
     }
 }
 
-/// Metric distance (`bp`) between `current_gen` threshold floor and `current_gen + 1` threshold target.
-pub fn frontier_work_required(current_gen: u8) -> Milli {
-    let th = &DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP;
+/// Metric distance (`bp`) between `current_gen` threshold floor and `current_gen + 1` threshold target,
+/// reading thresholds from `data.shipbuilding_formulas.rd_specialization.fom_gen_thresholds_bp`.
+pub fn frontier_work_required_with_data(
+    current_gen: u8,
+    data: &sc_v2_data::types::CompiledV2Data,
+) -> Milli {
+    let spec = &data.shipbuilding_formulas.rd_specialization;
+    let gen1_floor = spec.fom_gen_thresholds_bp.first().copied().unwrap_or(10_000);
+    let th = rd_gen_thresholds_from_spec(spec);
     let span_bp = match current_gen {
-        0 | 1 => th[0] - 10_000,
+        0 | 1 => th[0] - gen1_floor,
         2 => th[1] - th[0],
         3 => th[2] - th[1],
         4 => th[3] - th[2],
         _ => th[4] - th[3],
     };
     Milli(span_bp.max(200) * 1_000)
+}
+
+/// Metric distance (`bp`) between `current_gen` threshold floor and `current_gen + 1` threshold target
+/// on the official base `CompiledV2Data`.
+pub fn frontier_work_required(current_gen: u8) -> Milli {
+    let base = sc_v2_data::types::CompiledV2Data::official_base();
+    frontier_work_required_with_data(current_gen, &base)
 }
 
 /// Organization cost multiplier is strictly `1x` (zero hardcoded count penalty!).
@@ -477,11 +541,61 @@ pub fn compute_rd_org_multiplier(_active_frontiers_count: usize) -> i64 {
     1
 }
 
-/// Outcome-constrained physical mastery ceiling (`10_000 ..= specialist_cap_bp`):
-/// - `focus_share_bp` (`0..=10_000`, $s_i = B_i / \sum_j B_j$): chief-engineer & test-stand concentration;
-/// - `monthly_budget`: concave $\sqrt{B_i}$ diminishing monetary return;
-/// - `empirical_samples`: bench tests + built hulls + galactic patent adoption volume flywheel.
-pub fn compute_domain_achievable_ceiling_bp(
+/// Evaluate `shipbuilding/ship_pricing_and_revision.lua::evaluate_rd_generation_and_climate`
+/// on the monthly boundary (`0` daily calls!), falling back cleanly to Layer-1 `RdSpecializationData`
+/// when `lua-runtime` is disabled.
+/// Returns `(certified_gen, corp_forced_broad_rd, vendor_rd_agility_mult_bp)`.
+fn eval_monthly_rd_generation_and_climate(
+    world: &WorldV2,
+    figure_of_merit_bp: i64,
+    private_capital_index_bp: i64,
+    fallback_thresholds: &[i64; 5],
+) -> (u8, bool, i64) {
+    let rcfg = &world.data().shipbuilding_formulas.rd_specialization;
+    let fallback_gen = classify_gen_from_fom_bp(figure_of_merit_bp, fallback_thresholds);
+    let fallback_forced = private_capital_index_bp < rcfg.private_capital_broad_rd_threshold_bp;
+    let fallback_vendor_mult = (8_500 + (private_capital_index_bp * 4_500) / 10_000)
+        .clamp(7_000, rcfg.vendor_agility_max_mult_bp.max(7_000));
+
+    let ctx = serde_json::json!({
+        "figure_of_merit_bp": figure_of_merit_bp,
+        "private_capital_index_bp": private_capital_index_bp,
+    });
+    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+        world,
+        "shipbuilding/ship_pricing_and_revision.lua",
+        "evaluate_rd_generation_and_climate",
+        &ctx,
+    ) {
+        let certified_gen = val
+            .get("certified_gen")
+            .and_then(|v| v.as_u64())
+            .map(|g| (g.clamp(1, u64::from(MAX_TECH_GEN))) as u8)
+            .unwrap_or(fallback_gen);
+        let corp_forced_broad_rd = val
+            .get("corp_forced_broad_rd")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(fallback_forced);
+        let vendor_rd_agility_mult_bp = val
+            .get("vendor_rd_agility_mult_bp")
+            .and_then(|v| v.as_i64())
+            .map(|m| m.clamp(5_500, 30_000))
+            .unwrap_or(fallback_vendor_mult);
+        return (
+            certified_gen,
+            corp_forced_broad_rd,
+            vendor_rd_agility_mult_bp,
+        );
+    }
+
+    (fallback_gen, fallback_forced, fallback_vendor_mult)
+}
+
+/// Outcome-constrained physical mastery ceiling (`10_000 ..= specialist_cap_bp`), evaluating
+/// the Lua-baked `rd_focus_ceiling_bonus_1d` LUT (`0..=4_000 bp`) with `0` runtime Lua VM calls!
+pub fn compute_domain_achievable_ceiling_bp_with_bundle(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
     focus_share_bp: u16,
     monthly_budget: Milli,
     empirical_samples: u32,
@@ -497,8 +611,17 @@ pub fn compute_domain_achievable_ceiling_bp(
     let budget_cr = (monthly_budget.raw() / 1_000).clamp(1, 3_000) as i128;
     let invest_bp = ((isqrt_i128(budget_cr * 100) * 72) / 10).min(1_050) as i64;
 
-    let s = (focus_share_bp.min(10_000)) as i128;
-    let focus_bp = ((s * 820) / 10_000 + (s * s * 1_080) / 100_000_000) as i64;
+    let s_clamped = i64::from(focus_share_bp.min(10_000));
+    let s = s_clamped as i128;
+    let focus_bp = luts
+        .and_then(|l| l.eval_1d("rd_focus_ceiling_bonus_1d", s_clamped))
+        .unwrap_or_else(|| {
+            let rcfg = &data.shipbuilding_formulas.rd_specialization;
+            let lin = (s * (rcfg.focus_linear_gain_bp as i128) + 5_000) / 10_000;
+            let s2 = (s * s + 5_000) / 10_000;
+            let quad = (s2 * (rcfg.focus_quad_gain_bp as i128) + 5_000) / 10_000;
+            ((lin + quad) as i64).clamp(0, 4_000)
+        });
 
     let sample_bp = ((isqrt_i128((empirical_samples as i128) * 100) * 65) / 10).min(680) as i64;
 
@@ -514,6 +637,47 @@ pub fn compute_domain_achievable_ceiling_bp(
 
     let raw_ceil = 10_000 + invest_bp + focus_bp + sample_bp;
     raw_ceil.min(focus_envelope_bp).clamp(10_000, spec_cap)
+}
+
+#[inline]
+pub fn compute_domain_achievable_ceiling_bp_for_world(
+    world: &WorldV2,
+    focus_share_bp: u16,
+    monthly_budget: Milli,
+    empirical_samples: u32,
+    generalist_cap_bp: i64,
+    specialist_cap_bp: i64,
+) -> i64 {
+    compute_domain_achievable_ceiling_bp_with_bundle(
+        world.data(),
+        world.try_luts(),
+        focus_share_bp,
+        monthly_budget,
+        empirical_samples,
+        generalist_cap_bp,
+        specialist_cap_bp,
+    )
+}
+
+/// Outcome-constrained physical mastery ceiling (`10_000 ..= specialist_cap_bp`) on official base data & LUTs.
+pub fn compute_domain_achievable_ceiling_bp(
+    focus_share_bp: u16,
+    monthly_budget: Milli,
+    empirical_samples: u32,
+    generalist_cap_bp: i64,
+    specialist_cap_bp: i64,
+) -> i64 {
+    let base = sc_v2_data::types::CompiledV2Data::official_base();
+    let luts = crate::v2::policy_host::official_base_luts();
+    compute_domain_achievable_ceiling_bp_with_bundle(
+        &base,
+        Some(&luts),
+        focus_share_bp,
+        monthly_budget,
+        empirical_samples,
+        generalist_cap_bp,
+        specialist_cap_bp,
+    )
 }
 
 /// Monthly altitude-damped physical Figure-of-Merit advancement toward `ceiling_bp`.
@@ -1215,13 +1379,20 @@ impl PatentEcosystemBook {
         (best_gen.min(MAX_TECH_GEN), best_fom, best_rid, best_rzh)
     }
 
+    pub fn effective_corp_frontier_gen_with_data(
+        &self,
+        corp_id: &str,
+        frontier: TechFrontier,
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> u8 {
+        let th = rd_gen_thresholds_from_data(data);
+        self.effective_corp_frontier_profile(corp_id, frontier, &th)
+            .0
+    }
+
     pub fn effective_corp_frontier_gen(&self, corp_id: &str, frontier: TechFrontier) -> u8 {
-        self.effective_corp_frontier_profile(
-            corp_id,
-            frontier,
-            &DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP,
-        )
-        .0
+        let base = sc_v2_data::types::CompiledV2Data::official_base();
+        self.effective_corp_frontier_gen_with_data(corp_id, frontier, &base)
     }
 
     pub fn effective_corp_frontier_fom_bp(
@@ -1253,8 +1424,18 @@ impl PatentEcosystemBook {
         out
     }
 
+    pub fn unlocked_keel_materials_with_data(
+        &self,
+        corp_id: &str,
+        data: &sc_v2_data::types::CompiledV2Data,
+    ) -> Vec<KeelMaterialTier> {
+        let th = rd_gen_thresholds_from_data(data);
+        self.unlocked_keel_materials_with_thresholds(corp_id, &th)
+    }
+
     pub fn unlocked_keel_materials(&self, corp_id: &str) -> Vec<KeelMaterialTier> {
-        self.unlocked_keel_materials_with_thresholds(corp_id, &DEFAULT_RD_GEN_METRIC_THRESHOLDS_BP)
+        let base = sc_v2_data::types::CompiledV2Data::official_base();
+        self.unlocked_keel_materials_with_data(corp_id, &base)
     }
 }
 
@@ -1427,7 +1608,7 @@ fn populate_ecosystem_structures(world: &mut WorldV2) {
         .collect();
     let fallback_polity = world.player_polity_id.clone();
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
 
     let book = &mut world.contracts.patent_ecosystem;
@@ -1641,7 +1822,7 @@ pub fn recompute_galactic_frontier_and_public_pool(world: &mut WorldV2) -> Vec<S
 /// `corp.science.materials`, and route-specific certified `ComponentDesignV2` SKUs so LEGO
 /// Macro-Block shipbuilding and the 7 Component Workshops directly install real researched parts!
 pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let eff_profiles: Vec<(TechFrontier, u8, i64, String, String, u32, bool)> = TechFrontier::ALL
         .into_iter()
         .map(|f| {
@@ -1728,7 +1909,7 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                     if let Some(mat) = corp.science.materials.get_mut(&MaterialFamily::Nanocomposite)
                     {
                         mat.characterization_bp =
-                            mat.characterization_bp.max(5_200 + ((fom_bp - 10_000) as u32));
+                            mat.characterization_bp.max(5_200 + ((fom_bp - 10_000).max(0) as u32));
                         mat.grade_unlocked = mat.grade_unlocked.max(gen);
                     }
                 }
@@ -1741,8 +1922,9 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                         .materials
                         .get_mut(&MaterialFamily::MetamaterialArmor)
                     {
-                        mat.characterization_bp =
-                            mat.characterization_bp.max(6_400 + ((fom_bp - 10_650) as u32));
+                        mat.characterization_bp = mat
+                            .characterization_bp
+                            .max(6_400 + ((fom_bp - thresholds[0]).max(0) as u32));
                         mat.grade_unlocked = mat.grade_unlocked.max(gen);
                     }
                 }
@@ -1755,7 +1937,7 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                     .get_mut(&PhysicsDomain::Magnetoplasma)
                 {
                     law.fit_precision_bp =
-                        law.fit_precision_bp.max(5_200 + ((fom_bp - 10_000) as u32));
+                        law.fit_precision_bp.max(5_200 + ((fom_bp - 10_000).max(0) as u32));
                 }
             }
             TechFrontier::ThermalSuperconductors => {
@@ -1766,7 +1948,7 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                     .get_mut(&MaterialFamily::Superconductor)
                 {
                     mat.characterization_bp =
-                        mat.characterization_bp.max(5_800 + ((fom_bp - 10_000) as u32));
+                        mat.characterization_bp.max(5_800 + ((fom_bp - 10_000).max(0) as u32));
                     mat.grade_unlocked = mat.grade_unlocked.max(gen);
                 }
             }
@@ -1778,7 +1960,7 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                 corp.unlocked_tags.insert("proc_mil_spec".into());
                 if let Some(mat) = corp.science.materials.get_mut(&MaterialFamily::Superalloy) {
                     mat.characterization_bp =
-                        mat.characterization_bp.max(5_400 + ((fom_bp - 10_000) as u32));
+                        mat.characterization_bp.max(5_400 + ((fom_bp - 10_000).max(0) as u32));
                     mat.grade_unlocked = mat.grade_unlocked.max(gen);
                 }
             }
@@ -1931,7 +2113,7 @@ pub fn on_component_bench_test_measured(
     ensure_patent_ecosystem_initialized(world);
     let mut notes = Vec::new();
     let frontier = TechFrontier::from_component_category(category);
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
     let measured_fom =
         crate::v2::corp_science::compute_component_physical_fom_bp(measured_specs, category)
@@ -1994,7 +2176,7 @@ pub fn on_science_probe_observed(
     let Some(frontier) = crate::v2::corp_science::frontier_for_cosmic_domain(domain_id) else {
         return Vec::new();
     };
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
 
@@ -2121,7 +2303,9 @@ pub fn set_active_rd_frontiers(
 
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
+    let data_arc = world.data_arc();
+    let luts_opt = world.runtime_luts.clone();
 
     let plan = world
         .contracts
@@ -2144,7 +2328,15 @@ pub fn set_active_rd_frontiers(
             .or_insert_with(|| CorpFrontierProgress::new(f));
         fp.focus_share_bp = share;
         fp.achievable_ceiling_bp = if b > Milli::ZERO {
-            compute_domain_achievable_ceiling_bp(share, b, fp.empirical_samples, gen_cap, spec_cap)
+            compute_domain_achievable_ceiling_bp_with_bundle(
+                &data_arc,
+                luts_opt.as_deref(),
+                share,
+                b,
+                fp.empirical_samples,
+                gen_cap,
+                spec_cap,
+            )
         } else {
             fp.figure_of_merit_bp.max(10_000)
         };
@@ -2818,10 +3010,11 @@ pub fn license_vendor_patent(
         });
 
     sync_corp_frontier_unlocks(world, corp_id);
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
     let keel_list: Vec<&str> = world
         .contracts
         .patent_ecosystem
-        .unlocked_keel_materials(corp_id)
+        .unlocked_keel_materials_with_thresholds(corp_id, &thresholds)
         .into_iter()
         .map(KeelMaterialTier::label_zh)
         .collect();
@@ -3036,7 +3229,7 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
     let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let thresholds = resolve_world_rd_gen_thresholds_bp(world);
 
     for cid in corp_ids {
         let (host_pid, wage_reserve, receivership, doctrine) = {
@@ -3116,7 +3309,14 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         }
 
         let corp_acc = AccountId::Corp(cid.clone());
-        let hh_acc = AccountId::Households(host_pid);
+        let hh_acc = AccountId::Households(host_pid.clone());
+        let host_priv_cap_bp = world
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate
+            .get(&host_pid)
+            .map(|c| i64::from(c.private_capital_index_bp))
+            .unwrap_or(10_000);
         let mut avail = (world.ledger.balance(&corp_acc) - wage_reserve).max(Milli::ZERO);
         let mut total_paid = Milli::ZERO;
 
@@ -3187,14 +3387,79 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
         let mut breakthroughs: Vec<(TechFrontier, u8, i64, String)> = Vec::new();
         let mut law_mat_advances: Vec<(TechFrontier, Milli)> = Vec::new();
 
+        // Pre-compute funded frontier ceilings, next FoM, and monthly Lua generation certification
+        // over read-only `&*world` (~1-2 calls per Corp per month, 0 daily calls!).
+        let mut computed_advances: Vec<(TechFrontier, Milli, u16, u32, i64, i64, u8)> =
+            Vec::with_capacity(funded_amounts.len());
+        for &(frontier, spent) in &funded_amounts {
+            let share_bp = if funded_sum > 0 {
+                (((spent.raw() as i128) * 10_000) / funded_sum).clamp(1, 10_000) as u16
+            } else {
+                0
+            };
+            let ext_samples = external_royalty_hulls.get(&frontier).copied().unwrap_or(0);
+            let (prev_emp_samples, prev_own_gen, prev_fom) = world
+                .contracts
+                .patent_ecosystem
+                .corp_rd_plans
+                .get(&cid)
+                .and_then(|p| p.frontiers.get(&frontier))
+                .map(|e| (e.empirical_samples, e.own_gen, e.figure_of_merit_bp))
+                .unwrap_or((0, 1, 10_000));
+            let next_emp_samples = if spent >= Milli::from_int(30) {
+                prev_emp_samples.saturating_add(1)
+            } else {
+                prev_emp_samples
+            };
+            let total_samples = next_emp_samples.saturating_add(ext_samples);
+            let org_ceil_bp = compute_domain_achievable_ceiling_bp_for_world(
+                world,
+                share_bp,
+                spent,
+                total_samples,
+                gen_cap,
+                spec_cap,
+            );
+            // Empirical Cosmos-Physics Ceiling (ZERO `cosmic_truth` read!):
+            // Once a Corp has real experimental observations in this domain (`>= 2`), pushing beyond
+            // conventional Gen.3 (`thresholds[1] + 250`) requires empirically discovered high-yield physics in THIS cosmos!
+            let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(frontier);
+            let empirical_phys_cap_bp = corp_empirical_domain_fom_cap_bp(
+                world.corps.get(&cid),
+                dom_id,
+                thresholds[1] + 250,
+                spec_cap,
+            );
+            let ceil_bp = org_ceil_bp.min(empirical_phys_cap_bp);
+            let cur_fom = prev_fom.max(baseline_fom_for_gen(prev_own_gen, &thresholds));
+            let next_fom = advance_fom_toward_ceiling_bp(
+                cur_fom,
+                ceil_bp,
+                spent,
+                share_bp,
+                doc_damping_bp,
+            );
+            let (new_gen, _, _) = eval_monthly_rd_generation_and_climate(
+                world,
+                next_fom,
+                host_priv_cap_bp,
+                &thresholds,
+            );
+            computed_advances.push((
+                frontier,
+                spent,
+                share_bp,
+                next_emp_samples,
+                ceil_bp,
+                next_fom,
+                new_gen,
+            ));
+        }
+
         if let Some(plan) = world.contracts.patent_ecosystem.corp_rd_plans.get_mut(&cid) {
-            for &(frontier, spent) in &funded_amounts {
-                let share_bp = if funded_sum > 0 {
-                    (((spent.raw() as i128) * 10_000) / funded_sum).clamp(1, 10_000) as u16
-                } else {
-                    0
-                };
-                let ext_samples = external_royalty_hulls.get(&frontier).copied().unwrap_or(0);
+            for (frontier, spent, share_bp, next_emp_samples, ceil_bp, next_fom, new_gen) in
+                computed_advances
+            {
                 let entry = plan
                     .frontiers
                     .entry(frontier)
@@ -3206,44 +3471,10 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
                 }
                 entry.cumulative_rd_invested += spent;
                 entry.focus_share_bp = share_bp;
-                if spent >= Milli::from_int(30) {
-                    entry.empirical_samples = entry.empirical_samples.saturating_add(1);
-                }
-
-                let total_samples = entry.empirical_samples.saturating_add(ext_samples);
-                let org_ceil_bp = compute_domain_achievable_ceiling_bp(
-                    share_bp,
-                    spent,
-                    total_samples,
-                    gen_cap,
-                    spec_cap,
-                );
-                // Empirical Cosmos-Physics Ceiling (ZERO `cosmic_truth` read!):
-                // Once a Corp has real experimental observations in this domain (`>= 2`), pushing beyond
-                // conventional Gen.3 (`11_550 bp`) requires empirically discovered high-yield physics in THIS cosmos!
-                let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(frontier);
-                let empirical_phys_cap_bp = corp_empirical_domain_fom_cap_bp(
-                    world.corps.get(&cid),
-                    dom_id,
-                    thresholds[1] + 250,
-                    spec_cap,
-                );
-                let ceil_bp = org_ceil_bp.min(empirical_phys_cap_bp);
+                entry.empirical_samples = next_emp_samples;
                 entry.achievable_ceiling_bp = ceil_bp;
-
-                let cur_fom = entry
-                    .figure_of_merit_bp
-                    .max(baseline_fom_for_gen(entry.own_gen, &thresholds));
-                let next_fom = advance_fom_toward_ceiling_bp(
-                    cur_fom,
-                    ceil_bp,
-                    spent,
-                    share_bp,
-                    doc_damping_bp,
-                );
                 entry.figure_of_merit_bp = next_fom;
 
-                let new_gen = classify_gen_from_fom_bp(next_fom, &thresholds);
                 if new_gen > entry.own_gen {
                     entry.own_gen = new_gen;
                     entry.mil_spec_gen = new_gen;
@@ -3410,10 +3641,9 @@ fn galactic_empirical_domain_fom_cap_bp(
     emp_fom.max(conventional_floor_bp).clamp(10_000, spec_cap)
 }
 
-/// Compute a civilized polity's Private Capital & Social Development Innovation Climate strictly
-/// from real live tax policies, planetary development, basic-science foundations, domestic savings,
-/// and which frontiers the host MegaCorp is currently focusing on vs leaving as high-margin niches.
-pub fn compute_polity_private_innovation_climate(
+/// Pure-integer baseline evaluator for a civilized polity's Private Capital & Social Development
+/// Innovation Climate (`0` Lua VM calls — safe inside read-only `SeatView` fallback projection).
+fn compute_polity_private_innovation_climate_pure(
     world: &WorldV2,
     pid: &str,
     prev_cum_venture: Milli,
@@ -3566,8 +3796,11 @@ pub fn compute_polity_private_innovation_climate(
     // 5. Private independent R&D efficiency vs official/monopoly baseline (`10_000 bp`):
     //    Prosperous low-tax society (`priv_cap >= 11_000`) -> `1.30x..1.55x` faster per credit than monopoly!
     //    Extractive high-tax / underdeveloped society (`priv_cap <= 6_500`) -> `0.55x..0.80x` stalled!
+    let rcfg = &world.data().shipbuilding_formulas.rd_specialization;
+    let vendor_agility_cap_bp = (8_500 + (private_capital_index_bp as i64 * 4_500) / 10_000)
+        .clamp(7_000, rcfg.vendor_agility_max_mult_bp.max(7_000));
     let private_rd_efficiency_bp = (5_200 + ((private_capital_index_bp as i64 - 3_000) * 76) / 100)
-        .clamp(5_500, 15_500);
+        .clamp(5_500, vendor_agility_cap_bp);
 
     // 6. Monopoly-neglected niches & scarcity margin premium (`+20%..+40%`)
     let monopoly_neglected_frontiers: Vec<TechFrontier> = TechFrontier::ALL
@@ -3582,9 +3815,10 @@ pub fn compute_polity_private_innovation_climate(
         1_200
     };
 
-    // 7. When private capital is starved (`< 7_600 bp`), independent vendors can't carry the neglected niches ->
-    //    host monopoly MegaCorp is forced to broaden in-house R&D across 3–4 directions!
-    let corp_forced_broad_rd = private_capital_index_bp < 7_600;
+    // 7. When private capital is starved (`< rcfg.private_capital_broad_rd_threshold_bp`), independent vendors
+    //    can't carry the neglected niches -> host monopoly MegaCorp is forced to broaden in-house R&D across 3–4 directions!
+    let corp_forced_broad_rd =
+        (private_capital_index_bp as i64) < rcfg.private_capital_broad_rd_threshold_bp;
 
     PolityPrivateInnovationClimate {
         polity_id: pid.to_string(),
@@ -3599,6 +3833,34 @@ pub fn compute_polity_private_innovation_climate(
         cumulative_venture_inflow: prev_cum_venture,
         corp_forced_broad_rd,
     }
+}
+
+/// Compute a civilized polity's Private Capital & Social Development Innovation Climate strictly
+/// from real live tax policies, planetary development, basic-science foundations, domestic savings,
+/// and monthly Lua policy evaluation (`shipbuilding/ship_pricing_and_revision.lua::evaluate_rd_generation_and_climate`,
+/// 1 call per polity per month, `0` daily calls!).
+pub fn compute_polity_private_innovation_climate(
+    world: &WorldV2,
+    pid: &str,
+    prev_cum_venture: Milli,
+) -> PolityPrivateInnovationClimate {
+    let mut climate = compute_polity_private_innovation_climate_pure(world, pid, prev_cum_venture);
+    if world.polities.contains_key(pid) {
+        let thresholds = resolve_world_rd_gen_thresholds_bp(world);
+        let (_, lua_forced_broad, lua_vendor_agility_mult_bp) =
+            eval_monthly_rd_generation_and_climate(
+                world,
+                10_000,
+                i64::from(climate.private_capital_index_bp),
+                &thresholds,
+            );
+        climate.corp_forced_broad_rd = lua_forced_broad;
+        climate.private_rd_efficiency_bp = climate
+            .private_rd_efficiency_bp
+            .min(lua_vendor_agility_mult_bp)
+            .max(5_500);
+    }
+    climate
 }
 
 /// Recompute every civilized polity's private-capital innovation climate and deploy real,
@@ -4555,10 +4817,12 @@ fn settle_vendors_pnl_rd_and_dividends_month(
         //    - 100% buyout conglomerate subsidiaries lose independent agility & civilian volume learning!
         let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
         let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
-        let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+        let thresholds = resolve_world_rd_gen_thresholds_bp(world);
         let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(primary_f);
         let galactic_emp_cap =
             galactic_empirical_domain_fom_cap_bp(world, dom_id, thresholds[1] + 350, spec_cap);
+        let data_arc = world.data_arc();
+        let luts_opt = world.runtime_luts.clone();
         let private_eff_bp: i64 = if equity_bp >= 10_000 {
             damp_bp // 100% monopoly buyout -> bureaucratic drag (`75%`)
         } else {
@@ -4601,7 +4865,9 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             let eff_budget = rd_spend + sample_equiv_budget;
 
             if eff_budget.raw() > 0 {
-                let raw_ceil = compute_domain_achievable_ceiling_bp(
+                let raw_ceil = compute_domain_achievable_ceiling_bp_with_bundle(
+                    &data_arc,
+                    luts_opt.as_deref(),
                     v_focus_bp,
                     eff_budget.max(Milli::from_int(35)),
                     eff_samples,
@@ -4936,7 +5202,8 @@ pub struct ViewPatentEcosystem {
 
 pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosystem {
     let book = &world.contracts.patent_ecosystem;
-    let thresholds = &world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let resolved_thresholds = resolve_world_rd_gen_thresholds_bp(world);
+    let thresholds = &resolved_thresholds;
     let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
     let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
     let resolved_host_corp = match seat {
@@ -4979,7 +5246,8 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
     for n in 1u8..=6u8 {
         let share_bp = (10_000u32 / (n as u32)) as u16;
         let proj_cost = Milli(ref_b.raw().saturating_mul(n as i64));
-        let proj_ceil = compute_domain_achievable_ceiling_bp(
+        let proj_ceil = compute_domain_achievable_ceiling_bp_for_world(
+            world,
             share_bp,
             ref_b,
             25,
@@ -5027,7 +5295,8 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
             let b = plan.budget_for_frontier(f);
             let share_bp = plan.focus_share_for_frontier(f);
             let ceil_bp = if b > Milli::ZERO {
-                compute_domain_achievable_ceiling_bp(
+                compute_domain_achievable_ceiling_bp_for_world(
+                    world,
                     share_bp,
                     b,
                     fp.empirical_samples,
@@ -5287,7 +5556,9 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         .polity_innovation_climate
         .get(host_polity)
         .cloned()
-        .unwrap_or_else(|| compute_polity_private_innovation_climate(world, host_polity, Milli::ZERO));
+        .unwrap_or_else(|| {
+            compute_polity_private_innovation_climate_pure(world, host_polity, Milli::ZERO)
+        });
     let private_innovation_climate = ViewPrivateInnovationClimate {
         polity_id: climate_src.polity_id,
         effective_tax_bp: climate_src.effective_tax_bp,
@@ -6254,5 +6525,134 @@ mod tests {
         assert_eq!(world_poor.ledger.cumulative_external_flow, init_ext_poor);
         world_rich.ledger.verify_invariants().unwrap();
         world_poor.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn patent_fom_thresholds_and_climate_reflect_lua_json_override() {
+        use std::sync::Arc;
+        use crate::v2::policy_host::{PolicyHost, V2LuaPolicyHost};
+
+        let mut world = make_test_world();
+        let init_ext = world.ledger.cumulative_external_flow;
+        let cid = world.player_corp_id.clone();
+        let pid = world.player_polity_id.clone();
+
+        // Ensure host polity has healthy private capital (`> 7_200 bp` and `< 15_000 bp`)
+        if let Some(pol) = world.polities.get_mut(&pid) {
+            pol.fiscal.poll_tax_tier = crate::v2::types::PollTaxTier::Low;
+            pol.fiscal
+                .sector_tax_bp
+                .insert(crate::v2::types::FirmSector::HiTech, 900);
+            pol.fiscal
+                .sector_tax_bp
+                .insert(crate::v2::types::FirmSector::HeavyAlloy, 900);
+        }
+
+        // Configure focused R&D on `MagneticTorchPropulsion` and seed `figure_of_merit_bp = 11_050`
+        // (under official base `[10000, 10600, 11300, 12050, 12750, 13400]`, ~11_150 after 1 month is Gen.2 `< 11300`).
+        exec_corp_cmd(
+            &mut world,
+            1,
+            SeatCommand::SetActiveRdFrontiers {
+                frontiers: vec!["MagneticTorchPropulsion".into()],
+                monthly_budget_per_frontier: Milli::from_int(30),
+            },
+        );
+        if let Some(fp) = world
+            .contracts
+            .patent_ecosystem
+            .corp_rd_plans
+            .get_mut(&cid)
+            .and_then(|p| p.frontiers.get_mut(&TechFrontier::MagneticTorchPropulsion))
+        {
+            fp.own_gen = 2;
+            fp.mil_spec_gen = 2;
+            fp.figure_of_merit_bp = 11_050;
+        }
+
+        settle_patent_ecosystem_month(&mut world).unwrap();
+        let base_climate = world.contracts.patent_ecosystem.polity_innovation_climate[&pid].clone();
+        let base_fp = world.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers
+            [&TechFrontier::MagneticTorchPropulsion]
+            .clone();
+        assert!(
+            base_climate.private_capital_index_bp > 7_200,
+            "Expected baseline private_capital_index_bp > 7200, got {}",
+            base_climate.private_capital_index_bp
+        );
+        assert!(
+            !base_climate.corp_forced_broad_rd,
+            "Official base threshold (7200 bp) must keep corp_forced_broad_rd == false"
+        );
+        assert_eq!(
+            base_fp.own_gen, 2,
+            "FoM {} bp must remain Gen.2 under official base Gen.3 threshold 11300 bp",
+            base_fp.figure_of_merit_bp
+        );
+
+        // Mutate `/shipbuilding/shipbuilding_formulas/rd_specialization/fom_gen_thresholds_bp`
+        // and `/private_capital_broad_rd_threshold_bp` in `CompiledV2Data`, re-bake & bind runtime!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-patent-rd-override", custom.bundle_hash);
+        let new_thrs = vec![10_000, 10_300, 10_650, 10_950, 12_200, 13_000];
+        let new_broad_thr = 15_000i64;
+        custom
+            .shipbuilding_formulas
+            .rd_specialization
+            .fom_gen_thresholds_bp = new_thrs.clone();
+        custom
+            .shipbuilding_formulas
+            .rd_specialization
+            .private_capital_broad_rd_threshold_bp = new_broad_thr;
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/shipbuilding/shipbuilding_formulas/rd_specialization/fom_gen_thresholds_bp",
+            )
+            .expect("fom_gen_thresholds_bp pointer must exist") = serde_json::json!(new_thrs);
+        *custom
+            .merged_json_root
+            .pointer_mut(
+                "/shipbuilding/shipbuilding_formulas/rd_specialization/private_capital_broad_rd_threshold_bp",
+            )
+            .expect("private_capital_broad_rd_threshold_bp pointer must exist") =
+            serde_json::json!(new_broad_thr);
+
+        let custom_arc = Arc::new(custom);
+        let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
+        world.bundle_hash = custom_arc.bundle_hash.clone();
+        world.bind_runtime(custom_arc, host.luts());
+
+        // Verify direct Lua policy evaluation reflects overridden JSON thresholds immediately.
+        let lua_val = crate::v2::policy_host::eval_world_lua_policy(
+            &world,
+            "shipbuilding/ship_pricing_and_revision.lua",
+            "evaluate_rd_generation_and_climate",
+            &serde_json::json!({
+                "figure_of_merit_bp": base_fp.figure_of_merit_bp,
+                "private_capital_index_bp": base_climate.private_capital_index_bp,
+            }),
+        )
+        .unwrap();
+        assert_eq!(lua_val["certified_gen"].as_u64(), Some(4));
+        assert_eq!(lua_val["corp_forced_broad_rd"].as_bool(), Some(true));
+
+        // Run monthly ecosystem settlement and confirm live state transitions to Gen.4 & corp_forced_broad_rd = true!
+        settle_patent_ecosystem_month(&mut world).unwrap();
+        let mod_climate = &world.contracts.patent_ecosystem.polity_innovation_climate[&pid];
+        let mod_fp = &world.contracts.patent_ecosystem.corp_rd_plans[&cid].frontiers
+            [&TechFrontier::MagneticTorchPropulsion];
+        assert!(
+            mod_climate.corp_forced_broad_rd,
+            "Overridden private_capital_broad_rd_threshold_bp=15000 via Lua must flip corp_forced_broad_rd to true"
+        );
+        assert_eq!(
+            mod_fp.own_gen, 4,
+            "Overridden fom_gen_thresholds_bp (Gen.4 @ 10950 bp) via Lua must promote Corp frontier to Gen.4, got Gen.{} ({} bp)",
+            mod_fp.own_gen, mod_fp.figure_of_merit_bp
+        );
+        assert_eq!(world.ledger.cumulative_external_flow, init_ext);
+        world.ledger.verify_invariants().unwrap();
     }
 }

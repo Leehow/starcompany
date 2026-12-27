@@ -872,6 +872,7 @@ pub fn ensure_planet_firms_funded(
     }
 
     let prefix = planet_firm_prefix(&planet_name);
+    let runtime_data = world.data_arc();
     let mut created_firms: Vec<(FirmSector, String, Milli)> = Vec::new();
     {
         let Some(pl) = world.galaxy.planets.get_mut(planet_id) else {
@@ -917,7 +918,7 @@ pub fn ensure_planet_firms_funded(
                 if qty.raw() > 0 {
                     output_inv.insert(res.to_string(), qty);
                 }
-                let base_p = base_price_of(res);
+                let base_p = base_price_of_with_data(&runtime_data, res);
                 unit_costs.insert(res.to_string(), Milli(mul_div_floor(base_p.raw(), 7_600, 10_000)));
             }
 
@@ -1027,20 +1028,27 @@ pub fn ensure_planet_firms_funded(
     Ok(())
 }
 
-fn base_price_of(res: &str) -> Milli {
-    match res {
-        "minerals" => Milli(2_000),
-        "energy" => Milli(1_800),
-        "food" => Milli(1_600),
-        "rare_gas" => Milli(4_500),
-        "alloys" => Milli(5_500),
-        "consumer_goods" => Milli(4_200),
-        "luxury_goods" => Milli(9_000),
-        "composites" => Milli(6_500),
-        "superconductors" => Milli(9_500),
-        "armor_plate" => Milli(7_000),
-        _ => Milli(3_000),
-    }
+/// Lookup canonical corporate-firm base price for `res` from Layer-1 JSON
+/// (`data/v2/ai/prm_and_pricing.json`: `firm_base_prices_milli`, falling back to `"fallback"` then `3_000`).
+pub fn base_price_of_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    res: &str,
+) -> Milli {
+    let prices = &data.prm_and_pricing.firm_base_prices_milli;
+    let raw = prices
+        .get(res)
+        .copied()
+        .or_else(|| prices.get("fallback").copied())
+        .unwrap_or(3_000);
+    Milli(raw)
+}
+
+/// Official-base convenience wrapper delegating to `base_price_of_with_data(CompiledV2Data::official_base_static(), res)`.
+pub fn base_price_of(res: &str) -> Milli {
+    base_price_of_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        res,
+    )
 }
 
 /// Shortest unblocked hop distance between two star systems inside/accessible to a polity (BFS).
@@ -1355,8 +1363,10 @@ fn inter_planet_freight_per_hop(world: &WorldV2, origin_pid: &str, dest_pid: &st
 /// Compute a firm's current ex-factory ask price for a given commodity.
 /// Strict Zero-Loss Pricing Discipline: a rational firm NEVER prices below full unit cost (+4% min margin!).
 pub fn firm_ask_price(world: &WorldV2, firm: &DomesticFirm, res: &str, polity_id: &str) -> Milli {
-    let base_p = base_price_of(res);
-    let p_floor = Milli(mul_div_floor(base_p.raw(), 3_500, 10_000));
+    let data = world.data();
+    let base_p = base_price_of_with_data(data, res);
+    let abs_lo_bp = data.prm_and_pricing.market_vwap_damping.abs_lo_bp;
+    let p_floor = Milli(mul_div_floor(base_p.raw(), abs_lo_bp, 10_000));
     let unit_c = firm
         .inventory_unit_cost
         .get(res)
@@ -2478,15 +2488,17 @@ impl PolityMarketShard {
                 .get(res)
                 .copied()
                 .or_else(|| world_ro.markets.international.prices.get(res).copied())
-                .unwrap_or_else(|| vic3_economy::default_base_price(res))
+                .unwrap_or_else(|| vic3_economy::default_base_price_with_data(world_ro.data(), res))
         } else {
             vic3_economy::domestic_price(world_ro, &self.pol_id, res)
         }
     }
 
     fn firm_ask_price(&self, world_ro: &WorldV2, firm: &DomesticFirm, res: &str) -> Milli {
-        let base_p = base_price_of(res);
-        let p_floor = Milli(mul_div_floor(base_p.raw(), 3_500, 10_000));
+        let data = world_ro.data();
+        let base_p = base_price_of_with_data(data, res);
+        let abs_lo_bp = data.prm_and_pricing.market_vwap_damping.abs_lo_bp;
+        let p_floor = Milli(mul_div_floor(base_p.raw(), abs_lo_bp, 10_000));
         let unit_c = firm
             .inventory_unit_cost
             .get(res)
@@ -3107,7 +3119,10 @@ fn run_phase3_shard(
                             f.inventory_unit_cost
                                 .get(out_res)
                                 .copied()
-                                .unwrap_or_else(|| base_price_of(out_res).mul_bp_floor(8_000)),
+                                .unwrap_or_else(|| {
+                                    base_price_of_with_data(world_ro.data(), out_res)
+                                        .mul_bp_floor(8_000)
+                                }),
                         )
                     })
                     .unwrap_or((Milli::ZERO, Milli::ZERO));
@@ -3263,17 +3278,25 @@ fn run_phase3_shard(
 
     // Update domestic MarketBook reference prices using VWAP + Supply/Demand damping (closes m2!)
     if let Some(dm) = shard.dom_market.as_mut() {
+        let data = world_ro.data();
+        let vwap_cfg = &data.prm_and_pricing.market_vwap_damping;
+        let old_w = vwap_cfg.old_price_weight.max(0) as i128;
+        let vwap_w = vwap_cfg.vwap_weight.max(0) as i128;
+        let blend_den = (old_w + vwap_w).max(1);
+        let pressure_div = vwap_cfg.pressure_divisor.max(1) as i128;
+        let min_vol_floor = vwap_cfg.min_volume_floor_milli.max(1);
+        let step_lo_bp = vwap_cfg.step_lo_bp;
+        let step_hi_bp = vwap_cfg.step_hi_bp.max(step_lo_bp);
+        let abs_lo_bp = vwap_cfg.abs_lo_bp;
+        let abs_hi_bp = vwap_cfg.abs_hi_bp.max(abs_lo_bp);
+
         for (res, d_qty) in &shard.demand_acc {
             *dm.monthly_demand.entry(res.clone()).or_insert(Milli::ZERO) += *d_qty;
         }
         let all_goods: Vec<String> = dm.prices.keys().cloned().collect();
         for res in all_goods {
-            let old_p = dm
-                .prices
-                .get(&res)
-                .copied()
-                .unwrap_or_else(|| base_price_of(&res));
-            let base_p = base_price_of(&res);
+            let base_p = base_price_of_with_data(data, &res);
+            let old_p = dm.prices.get(&res).copied().unwrap_or(base_p);
             let s_qty = dm.monthly_supply.get(&res).copied().unwrap_or(Milli::ZERO);
             let d_qty = dm.monthly_demand.get(&res).copied().unwrap_or(Milli::ZERO);
             if s_qty.raw() == 0 && d_qty.raw() == 0 {
@@ -3285,15 +3308,15 @@ fn run_phase3_shard(
                 }
                 _ => old_p,
             };
-            let blended = (old_p.raw() as i128 * 3 + vwap.raw() as i128) / 4;
+            let blended = (old_p.raw() as i128 * old_w + vwap.raw() as i128 * vwap_w) / blend_den;
             let pressure_delta = (old_p.raw() as i128)
                 * ((d_qty.raw() - s_qty.raw()) as i128)
-                / (10 * (d_qty.raw() + s_qty.raw()).max(1_000) as i128);
+                / (pressure_div * (d_qty.raw() + s_qty.raw()).max(min_vol_floor) as i128);
             let raw_next = (blended + pressure_delta) as i64;
-            let lo_step = mul_div_floor(old_p.raw(), 9_000, 10_000);
-            let hi_step = mul_div_floor(old_p.raw(), 11_000, 10_000);
-            let lo_abs = mul_div_floor(base_p.raw(), 3_500, 10_000);
-            let hi_abs = mul_div_floor(base_p.raw(), 35_000, 10_000);
+            let lo_step = mul_div_floor(old_p.raw(), step_lo_bp, 10_000);
+            let hi_step = mul_div_floor(old_p.raw(), step_hi_bp, 10_000);
+            let lo_abs = mul_div_floor(base_p.raw(), abs_lo_bp, 10_000);
+            let hi_abs = mul_div_floor(base_p.raw(), abs_hi_bp, 10_000);
             let next_p = raw_next.clamp(lo_step, hi_step).clamp(lo_abs, hi_abs);
             dm.prices.insert(res, Milli(next_p));
         }
@@ -4337,9 +4360,10 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
 
                 let mut produced_outputs: Vec<(String, Milli)> = Vec::new();
                 let mut sum_out_weight = 0i128;
+                let world_data = world_ref.data();
                 for &(out_res, per_scale) in spec.outputs_per_scale {
                     let out_q = Milli(mul_div_floor(actual_scale_raw, per_scale, 1));
-                    let bp = base_price_of(out_res).raw() as i128;
+                    let bp = base_price_of_with_data(world_data, out_res).raw() as i128;
                     sum_out_weight += (out_q.raw() as i128) * bp;
                     produced_outputs.push((out_res.to_string(), out_q));
                     *p_prod.entry(out_res.to_string()).or_insert(Milli::ZERO) += out_q;
@@ -4374,9 +4398,12 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         let old_c = inventory_unit_cost_new
                             .get(out_res)
                             .copied()
-                            .unwrap_or_else(|| base_price_of(out_res).mul_bp_floor(7_600));
+                            .unwrap_or_else(|| {
+                                base_price_of_with_data(world_data, out_res).mul_bp_floor(7_600)
+                            });
                         let share_cost = if sum_out_weight > 0 {
-                            let w = (out_q.raw() as i128) * (base_price_of(out_res).raw() as i128);
+                            let w = (out_q.raw() as i128)
+                                * (base_price_of_with_data(world_data, out_res).raw() as i128);
                             Milli(((batch_total_cost.raw() as i128 * w) / sum_out_weight) as i64)
                         } else {
                             batch_total_cost
@@ -4385,7 +4412,7 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                         let old_val = milli_mul(old_q, old_c);
                         let new_unit_c = if new_q.raw() > 0 {
                             milli_div_floor(old_val + share_cost, new_q).max(Milli(mul_div_floor(
-                                base_price_of(out_res).raw(),
+                                base_price_of_with_data(world_data, out_res).raw(),
                                 3_000,
                                 10_000,
                             )))
@@ -8345,6 +8372,79 @@ mod tests {
         assert_eq!(
             json_6t_a, json_6t_b,
             "repeated 6-thread parallel Phase 3 + CapEx settlement must be 100% bit-exact!"
+        );
+    }
+
+    #[test]
+    fn market_default_base_price_reads_layer1_json_bundle() {
+        use std::sync::Arc;
+
+        // 1. Official Layer-1 JSON bundle matches canonical corporate-firm base prices
+        assert_eq!(base_price_of("minerals"), Milli(2_000));
+        assert_eq!(base_price_of("energy"), Milli(1_800));
+        assert_eq!(base_price_of("food"), Milli(1_600));
+        assert_eq!(base_price_of("rare_gas"), Milli(4_500));
+        assert_eq!(base_price_of("alloys"), Milli(5_500));
+        assert_eq!(base_price_of("consumer_goods"), Milli(4_200));
+        assert_eq!(base_price_of("luxury_goods"), Milli(9_000));
+        assert_eq!(base_price_of("composites"), Milli(6_500));
+        assert_eq!(base_price_of("superconductors"), Milli(9_500));
+        assert_eq!(base_price_of("armor_plate"), Milli(7_000));
+        assert_eq!(base_price_of("unknown_commodity_xyz"), Milli(3_000));
+
+        // 2. Custom `CompiledV2Data` overriding `firm_base_prices_milli` & `market_vwap_damping`
+        //    is honored by `base_price_of_with_data` AND live `WorldV2` `firm_ask_price`!
+        let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
+        custom.bundle_hash = format!("{}-corp-mkt-price-override", custom.bundle_hash);
+        custom
+            .prm_and_pricing
+            .firm_base_prices_milli
+            .insert("food".to_string(), 4_400);
+        custom
+            .prm_and_pricing
+            .firm_base_prices_milli
+            .insert("fallback".to_string(), 3_750);
+        custom.prm_and_pricing.market_vwap_damping.abs_lo_bp = 5_000;
+
+        assert_eq!(base_price_of_with_data(&custom, "food"), Milli(4_400));
+        assert_eq!(
+            base_price_of_with_data(&custom, "unknown_commodity_xyz"),
+            Milli(3_750)
+        );
+        // Official static base remains untouched
+        assert_eq!(base_price_of("food"), Milli(1_600));
+
+        let mut world = make_world("corp_mkt_l1_price_override");
+        let pol_id = world.player_polity_id.clone();
+        let cap_pid = world.polities[&pol_id].capital_planet_id.clone();
+        // Force ultra-low unit cost so `p_floor = base_p * abs_lo_bp / 10_000` governs `firm_ask_price`
+        {
+            let agri = world
+                .galaxy
+                .planets
+                .get_mut(&cap_pid)
+                .unwrap()
+                .dev
+                .firms
+                .get_mut(&FirmSector::AgriFood)
+                .unwrap();
+            agri.inventory_unit_cost.insert("food".to_string(), Milli(100));
+            agri.markup_bp = 400;
+        }
+        let agri_ref = &world.galaxy.planets[&cap_pid].dev.firms[&FirmSector::AgriFood];
+        // Official base: 1_600 * 3_500 / 10_000 = 560
+        assert_eq!(firm_ask_price(&world, agri_ref, "food", &pol_id), Milli(560));
+
+        let custom_arc = Arc::new(custom);
+        world.bundle_hash = custom_arc.bundle_hash.clone();
+        world.bind_runtime(custom_arc, crate::v2::policy_host::official_base_luts());
+
+        let agri_ref2 = &world.galaxy.planets[&cap_pid].dev.firms[&FirmSector::AgriFood];
+        // Custom bundle: 4_400 * 5_000 / 10_000 = 2_200
+        assert_eq!(
+            firm_ask_price(&world, agri_ref2, "food", &pol_id),
+            Milli(2_200),
+            "firm_ask_price must honor bound Layer-1 firm_base_prices_milli and market_vwap_damping.abs_lo_bp"
         );
     }
 }
