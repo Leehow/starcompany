@@ -1,0 +1,8 @@
+{
+  "target": "/physics/domains",
+  "set": {
+    "gen6_fom_target_bp": 13300,
+    "min_gen6_domains": 3,
+    "synergy_max_bp": 4000
+  }
+}

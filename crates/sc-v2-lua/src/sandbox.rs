@@ -667,6 +667,51 @@ pub fn deterministic_hash_range(seed_str: &str, tag: &str, index: i64, lo: i64, 
     (min_v as i128 + offset) as i64
 }
 
+/// Convert a pure-integer `serde_json::Value` into a Lua `Value`, strictly rejecting any floats!
+pub fn json_to_lua_value(lua: &Lua, v: &JsonValue) -> Result<Value, LuaHostError> {
+    match v {
+        JsonValue::Null => Ok(Value::Nil),
+        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Integer(i))
+            } else if let Some(u) = n.as_u64().and_then(|x| i64::try_from(x).ok()) {
+                Ok(Value::Integer(u))
+            } else {
+                Err(LuaHostError::Lua(format!(
+                    "non-i64 or float JSON number rejected in Lua boundary: {n}"
+                )))
+            }
+        }
+        JsonValue::String(s) => Ok(Value::String(
+            lua.create_string(s)
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?,
+        )),
+        JsonValue::Array(arr) => {
+            let tbl = lua
+                .create_table_with_capacity(arr.len(), 0)
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            for (i, item) in arr.iter().enumerate() {
+                let lv = json_to_lua_value(lua, item)?;
+                tbl.raw_set((i + 1) as i64, lv)
+                    .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        JsonValue::Object(map) => {
+            let tbl = lua
+                .create_table_with_capacity(0, map.len())
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            for (k, val) in map {
+                let lv = json_to_lua_value(lua, val)?;
+                tbl.set(k.as_str(), lv)
+                    .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            }
+            Ok(Value::Table(tbl))
+        }
+    }
+}
+
 /// Helper converting a Lua Value returned from `EXPR` into strongly typed `serde` Rust struct.
 pub fn from_lua_value<T: serde::de::DeserializeOwned>(lua: &Lua, val: Value) -> Result<T, LuaHostError> {
     lua.from_value(val)

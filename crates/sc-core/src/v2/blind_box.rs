@@ -51,6 +51,7 @@ pub const VESSEL_BLIND_BOX_COOLDOWN_DAYS: u64 = 120;
 pub const ANOMALY_DECISION_WINDOW_DAYS: u64 = 3;
 
 /// Maximum retained historical encounter reports in `BlindBoxBook`.
+#[allow(dead_code)]
 const MAX_RESOLVED_HISTORY: usize = 48;
 
 pub fn void_salvage_pool_account() -> AccountId {
@@ -70,11 +71,16 @@ fn fmt_milli(m: Milli) -> String {
 /// via `ExternalTxKind::Genesis` (SFC I1–I4 compliant, zero post-genesis minting).
 pub fn init_blind_box_genesis(world: &mut WorldV2) -> Result<(), CoreError> {
     let pool_acc = void_salvage_pool_account();
+    let genesis_cr = world
+        .data()
+        .world_systems
+        .blind_box
+        .void_salvage_pool_genesis_cr;
     if world.ledger.balance(&pool_acc) == Milli::ZERO {
         world.ledger.transfer(
             AccountId::External,
             pool_acc,
-            Milli::from_int(VOID_SALVAGE_POOL_GENESIS_CR),
+            Milli::from_int(genesis_cr),
             "genesis_void_salvage_pool",
             Some(ExternalTxKind::Genesis),
         )?;
@@ -694,13 +700,14 @@ pub fn extract_vessel_blind_box_profile(
     ))
 }
 
-/// Deterministically compute hidden deep-space blind-box encounter weights from the 5-tuple:
-/// `(route_remoteness_bp, ship_and_cargo_value, thermal_signature_from_blocks, self_gravity_mass_from_blocks, sensor_rating_bp)`.
-pub fn compute_blind_box_weights(
+/// Deterministically compute hidden deep-space blind-box encounter weights from the 5-tuple
+/// using an explicit compiled `BlindBoxData` configuration.
+pub fn compute_blind_box_weights_with_data(
     profile: &VesselBlindBoxProfile,
     route_remoteness_bp: u32,
+    cfg: &sc_v2_data::types::BlindBoxData,
 ) -> BlindBoxWeightTable {
-    if route_remoteness_bp < MIN_BLIND_BOX_REMOTENESS_BP {
+    if route_remoteness_bp < cfg.min_remoteness_bp {
         return BlindBoxWeightTable {
             safe_passage_weight: 100_000,
             pirate_ambush_weight: 0,
@@ -716,28 +723,37 @@ pub fn compute_blind_box_weights(
     let grav = profile.self_gravity_mass_from_blocks.max(0) as u64;
     let sens = profile.sensor_rating_bp.clamp(1_500, 10_000) as u64;
 
-    // High safe-passage baseline (~96%–98.5% per transit-day roll) so deep-space encounters
-    // feel genuinely mysterious rather than repetitive per-hop spam!
-    let safe_passage_weight: u64 = 96_000;
+    // Scale against official Layer-1 `BlindBoxData` base weights (`7200 / 950 / 750 / 600 / 500`)
+    // so official base stays bit-exact while mod JSON overrides linearly modulate every archetype!
+    let safe_passage_weight: u64 =
+        ((cfg.safe_passage_base_weight.max(1) as u64).saturating_mul(96_000)) / 7_200;
 
     // 1. Pirate Disguised Merchant Ambush: drawn to high ship+cargo value on remote routes
     let cargo_attract = (val_cr / 45).min(1_150);
-    let pirate_ambush_weight = (((260 + cargo_attract) * rem) / 10_000).clamp(45, 1_400);
+    let pirate_raw = (((260 + cargo_attract) * rem) / 10_000).clamp(45, 1_400);
+    let pirate_ambush_weight =
+        (pirate_raw.saturating_mul(cfg.pirate_base_weight.max(0) as u64)) / 950;
 
     // 2. Thermotactic / Gravitactic Void Leviathan: drawn strongly to unshielded thermal plumes
     //    AND massive Capital/Titan self-gravity signatures!
     let therm_term = (therm / 1_200).min(1_550);
     let grav_term = (grav / 35_000).min(1_850);
     let leviathan_raw = 35 + therm_term + grav_term;
-    let void_leviathan_weight = ((leviathan_raw * rem) / 10_000).clamp(20, 3_200);
+    let lev_base = ((leviathan_raw * rem) / 10_000).clamp(20, 3_200);
+    let void_leviathan_weight =
+        (lev_base.saturating_mul(cfg.leviathan_base_weight.max(0) as u64)) / 750;
 
     // 3. Ancient Derelict Ghost-Ark: high-resolution deep-space sensors pick up faint ancient beacon echoes
     let sensor_discovery = (sens * 580) / 10_000;
-    let ancient_derelict_weight = (((110 + sensor_discovery) * rem) / 10_000).clamp(30, 720);
+    let derelict_raw = (((110 + sensor_discovery) * rem) / 10_000).clamp(30, 720);
+    let ancient_derelict_weight =
+        (derelict_raw.saturating_mul(cfg.derelict_base_weight.max(0) as u64)) / 600;
 
     // 4. Exotic Radiation & Gravity-Shear Storm: remote gravitational shear corridors
     let shear_coupling = (grav / 140).min(450);
-    let radiation_storm_weight = (((180 + shear_coupling) * rem) / 10_000).clamp(40, 680);
+    let storm_raw = (((180 + shear_coupling) * rem) / 10_000).clamp(40, 680);
+    let radiation_storm_weight =
+        (storm_raw.saturating_mul(cfg.storm_base_weight.max(0) as u64)) / 500;
 
     BlindBoxWeightTable {
         safe_passage_weight,
@@ -745,6 +761,83 @@ pub fn compute_blind_box_weights(
         void_leviathan_weight,
         ancient_derelict_weight,
         radiation_storm_weight,
+    }
+}
+
+/// Deterministically compute hidden deep-space blind-box encounter weights from the 5-tuple:
+/// `(route_remoteness_bp, ship_and_cargo_value, thermal_signature_from_blocks, self_gravity_mass_from_blocks, sensor_rating_bp)`.
+pub fn compute_blind_box_weights(
+    profile: &VesselBlindBoxProfile,
+    route_remoteness_bp: u32,
+) -> BlindBoxWeightTable {
+    compute_blind_box_weights_with_data(
+        profile,
+        route_remoteness_bp,
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .world_systems
+            .blind_box,
+    )
+}
+
+/// Evaluate `world/blind_box_and_voyagers.lua::roll_encounter_weights` on the resident `PolicyHost` VM.
+/// Returns `[safe_weight, pirate_weight, leviathan_weight, derelict_weight, storm_weight]`.
+pub fn roll_blind_box_weights_with_host(
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+    route_remoteness_bp: i64,
+    cargo_and_ship_value_cr: i64,
+    thermal_signature_bp: i64,
+    sensor_rating_bp: i64,
+) -> Option<[i64; 5]> {
+    let ctx = serde_json::json!({
+        "route_remoteness_bp": route_remoteness_bp,
+        "cargo_and_ship_value_cr": cargo_and_ship_value_cr,
+        "thermal_signature_bp": thermal_signature_bp,
+        "sensor_rating_bp": sensor_rating_bp,
+    });
+    let val = host
+        .eval_json_policy(
+            "world/blind_box_and_voyagers.lua",
+            "roll_encounter_weights",
+            &ctx,
+        )
+        .ok()??;
+    Some([
+        val.get("safe_weight").and_then(|v| v.as_i64())?,
+        val.get("pirate_weight").and_then(|v| v.as_i64())?,
+        val.get("leviathan_weight").and_then(|v| v.as_i64())?,
+        val.get("derelict_weight").and_then(|v| v.as_i64())?,
+        val.get("storm_weight").and_then(|v| v.as_i64())?,
+    ])
+}
+
+/// Evaluate `world/blind_box_and_voyagers.lua::choose_ai_anomaly_option` on the resident `PolicyHost` VM
+/// and map the returned policy option into an authoritative `BlindBoxTactic`.
+pub fn choose_ai_anomaly_option_with_host(
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+    fuzzy_hint: &str,
+    combat_readiness_bp: i64,
+    sensor_rating_bp: i64,
+    evasion_speed_bp: i64,
+) -> Option<BlindBoxTactic> {
+    let ctx = serde_json::json!({
+        "fuzzy_hint": fuzzy_hint,
+        "combat_readiness_bp": combat_readiness_bp,
+        "sensor_rating_bp": sensor_rating_bp,
+        "evasion_speed_bp": evasion_speed_bp,
+    });
+    let val = host
+        .eval_json_policy(
+            "world/blind_box_and_voyagers.lua",
+            "choose_ai_anomaly_option",
+            &ctx,
+        )
+        .ok()??;
+    let opt = val.get("option").and_then(|v| v.as_str())?;
+    match opt {
+        "engage_and_board" | "salvage_and_sample" => Some(BlindBoxTactic::InvestigateAndEngage),
+        "evade_full_burn" => Some(BlindBoxTactic::EvasiveDetour),
+        "shield_brace" | "cautious_scan" => Some(BlindBoxTactic::SealBulkheadsAndBrace),
+        other => BlindBoxTactic::parse_str(other).ok(),
     }
 }
 
@@ -1049,6 +1142,7 @@ fn choose_ai_default_tactic(world: &WorldV2, anom: &PendingBlindBoxAnomaly) -> B
 pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let now_day = world.clock.day;
+    let bcfg = world.data().world_systems.blind_box.clone();
 
     // 1. Auto-resolve timed-out or AI-controlled pending anomalies
     let auto_ids: Vec<(String, BlindBoxTactic)> = world
@@ -1098,7 +1192,7 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
         }
 
         let remoteness_bp = compute_route_remoteness_bp(world, &cand.from_sys, &cand.to_sys);
-        if remoteness_bp < MIN_BLIND_BOX_REMOTENESS_BP {
+        if remoteness_bp < bcfg.min_remoteness_bp {
             continue;
         }
         let Some(profile) = extract_vessel_blind_box_profile(
@@ -1110,7 +1204,7 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             continue;
         };
 
-        let weights = compute_blind_box_weights(&profile, remoteness_bp);
+        let weights = compute_blind_box_weights_with_data(&profile, remoteness_bp, &bcfg);
         let total_w = weights.total_weight();
         if total_w == 0 || weights.non_safe_weight() == 0 {
             continue;
@@ -1186,7 +1280,7 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             detour_extra_fuel_bp,
             detour_extra_days,
             detected_day: now_day,
-            expires_day: now_day + ANOMALY_DECISION_WINDOW_DAYS,
+            expires_day: now_day + bcfg.anomaly_decision_window_days,
             hidden_archetype: archetype,
         };
 
@@ -1194,7 +1288,7 @@ pub fn step_blind_box_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
             .contracts
             .blind_box_book
             .vessel_cooldown_until_day
-            .insert(cand.carrier_key, now_day + VESSEL_BLIND_BOX_COOLDOWN_DAYS);
+            .insert(cand.carrier_key, now_day + bcfg.vessel_cooldown_days);
         world.contracts.blind_box_book.total_encounters_triggered += 1;
         world
             .contracts
@@ -2043,9 +2137,15 @@ fn execute_resolve_blind_box_anomaly_internal(
 }
 
 fn push_resolved_report(world: &mut WorldV2, report: ResolvedBlindBoxReport) {
+    let max_history = world
+        .data()
+        .world_systems
+        .blind_box
+        .max_resolved_history
+        .max(1);
     world.contracts.blind_box_book.resolved_history.push(report);
-    if world.contracts.blind_box_book.resolved_history.len() > MAX_RESOLVED_HISTORY {
-        let drain = world.contracts.blind_box_book.resolved_history.len() - MAX_RESOLVED_HISTORY;
+    if world.contracts.blind_box_book.resolved_history.len() > max_history {
+        let drain = world.contracts.blind_box_book.resolved_history.len() - max_history;
         world
             .contracts
             .blind_box_book
@@ -3023,5 +3123,83 @@ mod tests {
                 > Milli::from_int(40),
             "Ghost-Ark salvage must deposit real superconductors stock"
         );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn blind_box_lua_host_evaluators_run_cleanly_and_honor_world_systems_json() {
+        let w = make_blind_box_test_world("blindbox_lua_host_eval_test");
+        let bcfg = &w.data().world_systems.blind_box;
+        assert_eq!(
+            w.ledger.balance(&void_salvage_pool_account()),
+            Milli::from_int(bcfg.void_salvage_pool_genesis_cr)
+        );
+
+        let mut host = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        // Below min_remoteness_bp => safe only, zero hazard weights
+        let safe_only = roll_blind_box_weights_with_host(
+            &mut host,
+            i64::from(bcfg.min_remoteness_bp) - 100,
+            8_000,
+            6_000,
+            6_000,
+        )
+        .expect("V2LuaPolicyHost must return blind-box encounter weights");
+        assert_eq!(safe_only, [10_000, 0, 0, 0, 0]);
+
+        // Above min_remoteness_bp => matches JSON safe_passage_base_weight & positive archetype weights
+        let remote_w = roll_blind_box_weights_with_host(&mut host, 8_500, 8_000, 6_000, 6_000)
+            .expect("V2LuaPolicyHost must return remote blind-box encounter weights");
+        assert_eq!(remote_w[0], bcfg.safe_passage_base_weight);
+        assert!(remote_w[1] > 0 && remote_w[2] > 0 && remote_w[3] > 0 && remote_w[4] > 0);
+
+        // Verify Lua AI anomaly option selector across archetypes
+        assert_eq!(
+            choose_ai_anomaly_option_with_host(&mut host, "pirate_boarding_ambush", 7_200, 5_000, 5_000),
+            Some(BlindBoxTactic::InvestigateAndEngage)
+        );
+        assert_eq!(
+            choose_ai_anomaly_option_with_host(&mut host, "pirate_boarding_ambush", 4_000, 5_000, 5_000),
+            Some(BlindBoxTactic::EvasiveDetour)
+        );
+        assert_eq!(
+            choose_ai_anomaly_option_with_host(&mut host, "void_leviathan_impact", 5_000, 5_000, 6_500),
+            Some(BlindBoxTactic::EvasiveDetour)
+        );
+        assert_eq!(
+            choose_ai_anomaly_option_with_host(&mut host, "void_leviathan_impact", 5_000, 5_000, 4_000),
+            Some(BlindBoxTactic::SealBulkheadsAndBrace)
+        );
+        assert_eq!(
+            choose_ai_anomaly_option_with_host(&mut host, "ancient_derelict_ghost_ark", 5_000, 6_000, 5_000),
+            Some(BlindBoxTactic::InvestigateAndEngage)
+        );
+        assert_eq!(
+            choose_ai_anomaly_option_with_host(&mut host, "ancient_derelict_ghost_ark", 5_000, 4_000, 5_000),
+            Some(BlindBoxTactic::SealBulkheadsAndBrace)
+        );
+
+        // Verify Rust compute_blind_box_weights_with_data honors customized BlindBoxData JSON parameters
+        let layout = ship_blocks::synthesize_preset_layout(BlockChassisTier::Capital, "armed_star_liner");
+        let eval = evaluate_macro_block_layout(w.corps.get(&w.player_corp_id), &layout);
+        let prof = build_profile_from_macro_layout(
+            layout,
+            eval,
+            Milli::from_int(8_000),
+            500,
+            false,
+            100,
+            400,
+            20_000,
+        );
+        let base_tbl = compute_blind_box_weights_with_data(&prof, 8_000, bcfg);
+        let mut custom_cfg = bcfg.clone();
+        custom_cfg.min_remoteness_bp = 9_000;
+        let gated_tbl = compute_blind_box_weights_with_data(&prof, 8_000, &custom_cfg);
+        assert_eq!(gated_tbl.non_safe_weight(), 0);
+        custom_cfg.min_remoteness_bp = bcfg.min_remoteness_bp;
+        custom_cfg.pirate_base_weight = bcfg.pirate_base_weight * 2;
+        let boosted_tbl = compute_blind_box_weights_with_data(&prof, 8_000, &custom_cfg);
+        assert!(boosted_tbl.pirate_ambush_weight >= base_tbl.pirate_ambush_weight * 2 - 1);
     }
 }

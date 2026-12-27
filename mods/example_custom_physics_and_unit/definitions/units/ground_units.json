@@ -1,0 +1,38 @@
+{
+  "orbital_drop_commando": {
+    "id": "orbital_drop_commando",
+    "label_zh": "轨降雷霆突击旅",
+    "faction_tag": "human",
+    "is_human_recruitable": true,
+    "attack_per_100": 26,
+    "defense_per_100": 18,
+    "control_per_100": 8,
+    "frontage_per_100": 1,
+    "train_days": 90,
+    "recruit_cost_mcr": 72000,
+    "monthly_upkeep_mcr_per_100": 620,
+    "vacuum_sealed": true,
+    "entropy_immune": false,
+    "inflicts_entropy_dread": false,
+    "corridor_deployable": true,
+    "batch_bom": {
+      "alloys": 2,
+      "armor_plate": 2,
+      "superconductors": 1
+    },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 14500,
+      "urban_metropolis": 13500,
+      "open_plains_arid": 10500,
+      "extreme_cold": 11500,
+      "extreme_heat_volcanic": 11000,
+      "subterranean_cavern": 12000
+    },
+    "counter_rules": [
+      { "target_id": "siege_artillery", "scope": "any", "mult_bp": 21000 },
+      { "target_id": "ironfang_mob", "scope": "close_or_cave", "mult_bp": 15500 },
+      { "target_id": "starweave_blade", "scope": "any", "mult_bp": 14500 }
+    ],
+    "role_summary_zh": "Mod 示范第 22 兵种：从近地轨道胶囊空降直插都市与舰舱要害的全天候突击旅"
+  }
+}

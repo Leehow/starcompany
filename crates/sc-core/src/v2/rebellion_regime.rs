@@ -148,6 +148,10 @@ pub struct ParliamentState {
 
 impl Default for ParliamentState {
     fn default() -> Self {
+        let feudal_pref = sc_v2_data::types::CompiledV2Data::official_base_static()
+            .world_systems
+            .rebellion_parliament
+            .feudal_imperial_yard_preference_bp;
         Self {
             prime_minister_title: "议会内阁首辅".to_string(),
             seats_by_planet: BTreeMap::new(),
@@ -155,7 +159,7 @@ impl Default for ParliamentState {
             active_bills: Vec::new(),
             approved_mandates: Vec::new(),
             open_procurement_mandate: false,
-            imperial_yard_preference_cap_bp: FEUDAL_IMPERIAL_YARD_PREFERENCE_BP,
+            imperial_yard_preference_cap_bp: feudal_pref,
         }
     }
 }
@@ -475,14 +479,200 @@ pub fn polity_regime(world: &WorldV2, polity_id: &str) -> RegimeKind {
 /// - `ParliamentaryRepublic`: `250 bp` (`+2.5%` open-procurement competitive cap, unless temporarily
 ///   adjusted by an enacted `"shipyard_regulation"` parliamentary bill).
 pub fn polity_imperial_yard_preference_bp(world: &WorldV2, polity_id: &str) -> u16 {
+    let feudal_pref = world
+        .data()
+        .world_systems
+        .rebellion_parliament
+        .feudal_imperial_yard_preference_bp;
     if let Some(st) = world.governance.regime_book.polities.get(polity_id) {
         match st.regime {
-            RegimeKind::FeudalEmpire => FEUDAL_IMPERIAL_YARD_PREFERENCE_BP,
+            RegimeKind::FeudalEmpire => feudal_pref,
             RegimeKind::ParliamentaryRepublic => st.parliament.imperial_yard_preference_cap_bp,
         }
     } else {
-        FEUDAL_IMPERIAL_YARD_PREFERENCE_BP
+        feudal_pref
     }
+}
+
+/// Configured rebellion launch grievance threshold (`bp`) loaded from `world_systems.rebellion_parliament`.
+pub fn polity_rebellion_launch_grievance_bp(world: &WorldV2) -> i64 {
+    world
+        .data()
+        .world_systems
+        .rebellion_parliament
+        .rebellion_launch_grievance_bp
+}
+
+/// Evaluate `world/parliament_rebellion.lua::evaluate_polity_politics` on the resident `PolicyHost` VM
+/// using authoritative polity war-support, fatigue, and underground-pact metrics.
+pub fn evaluate_polity_politics_with_host(
+    world: &WorldV2,
+    polity_id: &str,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Option<serde_json::Value> {
+    if !world.polities.contains_key(polity_id) {
+        return None;
+    }
+    let rcfg = &world.data().world_systems.rebellion_parliament;
+    let is_republic = polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic;
+    let at_war = active_external_war_target(world, polity_id).is_some();
+    let report = super::policy::report(world, polity_id);
+    let war_support_bp = report.support_bp;
+
+    let max_planet_fatigue_bp = report
+        .state
+        .planets
+        .iter()
+        .filter(|(pl_id, _)| {
+            world
+                .galaxy
+                .planets
+                .get(*pl_id)
+                .is_some_and(|p| p.owner_polity.as_deref() == Some(polity_id))
+        })
+        .map(|(_, pr)| pr.fatigue_bp)
+        .max()
+        .unwrap_or(0);
+
+    let active_pact = world
+        .governance
+        .regime_book
+        .underground_pacts
+        .values()
+        .find(|p| {
+            p.polity_id == polity_id
+                && matches!(
+                    p.stage,
+                    UndergroundPactStage::Forming | UndergroundPactStage::ClosedLoopReady
+                )
+        });
+
+    let (
+        pact_member_count,
+        pact_avg_grievance_bp,
+        pact_has_closed_supply_loop,
+        governor_member_count,
+        noble_member_count,
+    ) = if let Some(pact) = active_pact {
+        let mut g_sum: i64 = 0;
+        let mut g_cnt: i64 = 0;
+        let mut gov_cnt: i64 = 0;
+        let mut nob_cnt: i64 = 0;
+        for pl_id in &pact.member_planets {
+            match world.governance.planets.get(pl_id).map(|r| &r.governance) {
+                Some(PlanetGovernance::FeudalFief { house_id, .. }) => {
+                    nob_cnt += 1;
+                    g_sum += i64::from(
+                        world
+                            .governance
+                            .regime_book
+                            .house_grievance_bp
+                            .get(house_id)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                    g_cnt += 1;
+                }
+                Some(PlanetGovernance::AppointedGov { .. }) => {
+                    gov_cnt += 1;
+                    g_sum += i64::from(
+                        world
+                            .governance
+                            .regime_book
+                            .planet_grievance_bp
+                            .get(pl_id)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                    g_cnt += 1;
+                }
+                _ => {}
+            }
+        }
+        let avg_g = if g_cnt > 0 { g_sum / g_cnt } else { 0 };
+        (
+            pact.member_planets.len() as i64,
+            avg_g,
+            pact.closed_loop_checklist.is_complete(),
+            gov_cnt,
+            nob_cnt,
+        )
+    } else {
+        let cap_planet = &world.polities[polity_id].capital_planet_id;
+        let join_thresh = rcfg.pact_join_grievance_threshold_bp;
+        let mut dis_planets = BTreeSet::new();
+        let mut dis_houses = BTreeSet::new();
+        let mut g_sum: i64 = 0;
+        let mut gov_cnt: i64 = 0;
+        let mut nob_cnt: i64 = 0;
+        for (pl_id, rec) in &world.governance.planets {
+            if pl_id == cap_planet {
+                continue;
+            }
+            if !world.galaxy.planets.get(pl_id).is_some_and(|p| {
+                p.owner_polity.as_deref() == Some(polity_id)
+                    && p.stage == ColonizationStage::Operational
+            }) {
+                continue;
+            }
+            match &rec.governance {
+                PlanetGovernance::FeudalFief { house_id, .. } => {
+                    let g = world
+                        .governance
+                        .regime_book
+                        .house_grievance_bp
+                        .get(house_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if g >= join_thresh {
+                        dis_planets.insert(pl_id.clone());
+                        dis_houses.insert(house_id.clone());
+                        g_sum += i64::from(g);
+                        nob_cnt += 1;
+                    }
+                }
+                PlanetGovernance::AppointedGov { .. } => {
+                    let g = world
+                        .governance
+                        .regime_book
+                        .planet_grievance_bp
+                        .get(pl_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if g >= join_thresh {
+                        dis_planets.insert(pl_id.clone());
+                        g_sum += i64::from(g);
+                        gov_cnt += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cnt = dis_planets.len() as i64;
+        let avg_g = if cnt > 0 { g_sum / cnt } else { 0 };
+        let closed_loop = dis_planets.len() >= rcfg.rebellion_min_members.max(1)
+            && evaluate_closed_loop_status(world, polity_id, &dis_planets, &dis_houses)
+                .is_complete();
+        (cnt, avg_g, closed_loop, gov_cnt, nob_cnt)
+    };
+
+    let ctx = serde_json::json!({
+        "is_republic": is_republic,
+        "at_war": at_war,
+        "war_support_bp": war_support_bp,
+        "max_planet_fatigue_bp": max_planet_fatigue_bp,
+        "pact_member_count": pact_member_count,
+        "pact_avg_grievance_bp": pact_avg_grievance_bp,
+        "pact_has_closed_supply_loop": pact_has_closed_supply_loop,
+        "governor_member_count": governor_member_count,
+        "noble_member_count": noble_member_count,
+    });
+    host.eval_json_policy(
+        "world/parliament_rebellion.lua",
+        "evaluate_polity_politics",
+        &ctx,
+    )
+    .ok()?
 }
 
 pub fn ensure_polity_regime_initialized(world: &mut WorldV2, polity_id: &str) {
@@ -852,6 +1042,9 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
         }
     }
 
+    let rcfg = world.data().world_systems.rebellion_parliament.clone();
+    let low_support_bp = rcfg.peace_petition_low_support_bp;
+    let high_fatigue_bp = rcfg.peace_petition_high_fatigue_bp;
     let report = super::policy::report(world, polity_id);
     let support_bp = report.support_bp;
 
@@ -893,7 +1086,7 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
                     .unwrap_or(7_000);
                 if g >= 1_200
                     || fat >= 4_500
-                    || support_bp < PEACE_PETITION_LOW_SUPPORT_BP
+                    || support_bp < low_support_bp
                     || *due_bp > 3_500
                     || h_loy < 6_500
                 {
@@ -914,7 +1107,7 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
                     .unwrap_or(0);
                 if g >= 1_200
                     || fat >= 4_500
-                    || support_bp < PEACE_PETITION_LOW_SUPPORT_BP
+                    || support_bp < low_support_bp
                     || *local_retention_bp < 2_000
                 {
                     candidate_planets.insert(pl_id.clone());
@@ -924,8 +1117,7 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
         }
     }
 
-    let triggered = support_bp < PEACE_PETITION_LOW_SUPPORT_BP
-        || max_vassal_gov_fatigue_bp >= PEACE_PETITION_HIGH_FATIGUE_BP;
+    let triggered = support_bp < low_support_bp || max_vassal_gov_fatigue_bp >= high_fatigue_bp;
     if !triggered || (candidate_planets.is_empty() && candidate_houses.is_empty()) {
         return notes;
     }
@@ -1382,6 +1574,11 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
     let mut dissatisfied_planets: BTreeSet<PlanetId> = BTreeSet::new();
     let mut dissatisfied_houses: BTreeSet<HouseId> = BTreeSet::new();
 
+    let rcfg = world.data().world_systems.rebellion_parliament.clone();
+    let join_thresh_bp = rcfg.pact_join_grievance_threshold_bp;
+    let min_members = rcfg.rebellion_min_members.max(1);
+    let rep_reform_gov_share_bp = rcfg.republic_reform_gov_share_bp.clamp(0, 10_000);
+
     for (pl_id, rec) in &world.governance.planets {
         if pl_id == &cap_planet_id {
             continue;
@@ -1394,7 +1591,6 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         {
             continue;
         }
-        let join_thresh_bp = world.rules_cfg.pact_join_grievance_bp;
         match &rec.governance {
             PlanetGovernance::FeudalFief { house_id, .. } => {
                 let g = world
@@ -1441,8 +1637,8 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         .map(|(id, _)| id.clone());
 
     // An UndergroundPact ("地下同盟") is strictly a multi-province / multi-fief coalition
-    // requiring at least 2 dissatisfied non-capital operational provinces/fiefs!
-    if dissatisfied_planets.len() < 2 {
+    // requiring at least `rebellion_min_members` dissatisfied non-capital operational provinces/fiefs!
+    if dissatisfied_planets.len() < min_members {
         if let Some(eid) = existing_id {
             if let Some(p) = world.governance.regime_book.underground_pacts.get_mut(&eid) {
                 p.stage = UndergroundPactStage::Dismantled;
@@ -1506,7 +1702,11 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         }
     }
 
-    let leader_kind = if gov_total_weight >= noble_total_weight && best_gov.is_some() {
+    let total_coalition_weight = i128::from(gov_total_weight) + i128::from(noble_total_weight);
+    let gov_reaches_reform_share = total_coalition_weight > 0
+        && i128::from(gov_total_weight) * 10_000
+            >= total_coalition_weight * i128::from(rep_reform_gov_share_bp);
+    let leader_kind = if gov_reaches_reform_share && best_gov.is_some() {
         PactLeaderKind::GovernorCoalition(best_gov.unwrap().1)
     } else if let Some((_, hid)) = best_noble {
         PactLeaderKind::NobleLeader(hid)
@@ -1733,6 +1933,12 @@ pub fn trigger_ready_underground_pacts(
         .map(|(id, _)| id.clone())
         .collect();
 
+    let min_members = world
+        .data()
+        .world_systems
+        .rebellion_parliament
+        .rebellion_min_members
+        .max(1);
     let mut notes = Vec::new();
     for pact_id in ready_ids {
         // Re-verify all 4 pillars right before outbreak!
@@ -1745,7 +1951,7 @@ pub fn trigger_ready_underground_pacts(
                 p.leader_kind.clone(),
             )
         };
-        if planets.len() < 2 {
+        if planets.len() < min_members {
             if let Some(p) = world
                 .governance
                 .regime_book
@@ -1786,7 +1992,7 @@ pub fn trigger_ready_underground_pacts(
                 let ai_constitutional_concession = is_ai_feudal
                     && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_))
                     && ((coalition_power as i128) * 10_000 >= (cap_power.max(1) as i128) * 6_000
-                        || planets.len() >= 2);
+                        || planets.len() >= min_members);
                 if coalition_power > cap_power || ai_constitutional_concession {
                     if let Some(p) = world
                         .governance
@@ -2431,6 +2637,11 @@ pub fn execute_usurpation_regime_transition(
             let summary = format!(
                 "【逼宫易代】藩王盟主「{house_name}」入主帝都废黜旧主，登基开创「{new_dynasty}」！维持封建帝制并颁布减贡诏书，玩家继续执掌新朝皇权。"
             );
+            let feudal_pref = world
+                .data()
+                .world_systems
+                .rebellion_parliament
+                .feudal_imperial_yard_preference_bp;
             if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
                 st.regime = RegimeKind::FeudalEmpire;
                 st.dynasty_name = new_dynasty;
@@ -2438,7 +2649,7 @@ pub fn execute_usurpation_regime_transition(
                 st.transition_count = st.transition_count.saturating_add(1);
                 st.last_transition_summary_zh = summary.clone();
                 st.parliament.open_procurement_mandate = false;
-                st.parliament.imperial_yard_preference_cap_bp = FEUDAL_IMPERIAL_YARD_PREFERENCE_BP;
+                st.parliament.imperial_yard_preference_cap_bp = feudal_pref;
             }
             if polity_id == world.player_polity_id {
                 world.game_over_reason = None;
@@ -2702,6 +2913,11 @@ pub fn transition_polity_to_parliamentary_republic(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| polity_id.to_string());
 
+    let republic_pref = world
+        .data()
+        .world_systems
+        .rebellion_parliament
+        .republic_imperial_yard_preference_bp;
     if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
         st.regime = RegimeKind::ParliamentaryRepublic;
         st.dynasty_name = format!("{pol_name}联省议会内阁");
@@ -2710,7 +2926,7 @@ pub fn transition_polity_to_parliamentary_republic(
         st.last_transition_summary_zh = summary_zh.to_string();
         st.parliament.prime_minister_title = "议会内阁首辅".to_string();
         st.parliament.open_procurement_mandate = true;
-        st.parliament.imperial_yard_preference_cap_bp = REPUBLIC_IMPERIAL_YARD_PREFERENCE_BP;
+        st.parliament.imperial_yard_preference_cap_bp = republic_pref;
     }
 
     recompute_parliament_apportionment(world, polity_id);
@@ -2959,7 +3175,12 @@ pub fn propose_parliament_bill(
     let (title_zh, summary_zh) = describe_bill_zh(world, bill_kind, target_id.as_deref(), param_bp);
     let bill_id = world.ids.alloc("bill");
     let now_day = world.clock.day;
-    let expires_day = now_day + 60;
+    let expires_day = now_day
+        + world
+            .data()
+            .world_systems
+            .rebellion_parliament
+            .parliament_bill_expiry_days;
 
     let bill = ParliamentBill {
         bill_id: bill_id.clone(),
@@ -3079,10 +3300,15 @@ fn enact_passed_parliament_bill(
             pol.war_bond_cap += extra;
         }
     } else if bill.bill_kind == "shipyard_regulation" {
+        let republic_pref = world
+            .data()
+            .world_systems
+            .rebellion_parliament
+            .republic_imperial_yard_preference_bp;
         let new_cap = bill
             .param_bp
             .unwrap_or(500)
-            .clamp(REPUBLIC_IMPERIAL_YARD_PREFERENCE_BP, 900);
+            .clamp(republic_pref, 900u16.max(republic_pref));
         if let Some(st) = world.governance.regime_book.polities.get_mut(polity_id) {
             st.parliament.imperial_yard_preference_cap_bp = new_cap;
         }
@@ -4233,7 +4459,13 @@ fn mobilize_dissatisfied_governor_defense(
             }
         })
         .count();
-    if potential_coalition_members < 2 {
+    let min_members = world
+        .data()
+        .world_systems
+        .rebellion_parliament
+        .rebellion_min_members
+        .max(1);
+    if potential_coalition_members < min_members {
         return Ok(());
     }
 
@@ -5883,5 +6115,86 @@ mod tests {
         ));
         assert!(!world.governance.regime_book.polities[&pid].legitimacy_crisis);
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn evaluate_polity_politics_with_host_runs_cleanly_and_honors_world_systems_json() {
+        let (mut world, pid, planets) = setup_multi_province_world();
+        let rcfg = world.data().world_systems.rebellion_parliament.clone();
+
+        // Verify JSON yard preference & rebellion launch grievance accessors
+        assert_eq!(
+            polity_imperial_yard_preference_bp(&world, &pid),
+            rcfg.feudal_imperial_yard_preference_bp
+        );
+        assert_eq!(
+            polity_rebellion_launch_grievance_bp(&world),
+            rcfg.rebellion_launch_grievance_bp
+        );
+
+        let p_gov_a = planets[0].clone();
+        let p_gov_b = planets[1].clone();
+        let c0 = world.governance.candidates[0].id.clone();
+        let c1 = world.governance.candidates[1].id.clone();
+        appoint_governor(&mut world, &pid, &p_gov_a, &c0, None).unwrap();
+        appoint_governor(&mut world, &pid, &p_gov_b, &c1, None).unwrap();
+
+        // Equip 4-pillar closed loop on governor coalition and trigger high war fatigue + grievance
+        for gpl in [&p_gov_a, &p_gov_b] {
+            let pl = world.galaxy.planets.get_mut(gpl).unwrap();
+            pl.dev.buildings.push(PlanetBuildingKind::AlloyFoundry);
+            pl.dev.buildings.push(PlanetBuildingKind::HiTechFab);
+            pl.dev
+                .civic_projects
+                .insert(ImperialProjectKind::OrbitalTradeHub, 1);
+        }
+        let inner_sys = world.galaxy.planets[&p_gov_a].system_id.clone();
+        for flt in world.polities.get_mut(&pid).unwrap().fleets.values_mut() {
+            if flt.owner_house.is_none() {
+                flt.system_id = inner_sys.clone();
+            }
+        }
+        bump_planet_grievance(&mut world, &p_gov_a, 7_200, "横征暴敛");
+        bump_planet_grievance(&mut world, &p_gov_b, 7_000, "留存剥夺");
+        update_underground_pacts_for_polity(&mut world, &pid);
+
+        crate::v2::military::set_diplomacy(&mut world, &pid, "empire_1", "declare_war").unwrap();
+        world
+            .ledger
+            .mobilization
+            .entry(pid.clone())
+            .or_default()
+            .policy
+            .planets
+            .entry(p_gov_a.clone())
+            .or_default()
+            .fatigue_bp = rcfg.peace_petition_high_fatigue_bp + 400;
+
+        let mut host = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        let eval = evaluate_polity_politics_with_host(&world, &pid, &mut host)
+            .expect("V2LuaPolicyHost must return evaluate_polity_politics JSON");
+        assert_eq!(eval.get("trigger_peace_petition").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(eval.get("launch_rebellion").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            eval.get("rebel_regime_target").and_then(|v| v.as_str()),
+            Some("parliamentary_republic")
+        );
+        assert!(eval.get("urgency_bp").and_then(|v| v.as_i64()).unwrap_or(0) >= rcfg.rebellion_launch_grievance_bp);
+
+        // Transition to ParliamentaryRepublic and verify bill expiry days & republic yard cap honor JSON
+        transition_polity_to_parliamentary_republic(&mut world, &pid, "测试宪政转型").unwrap();
+        assert_eq!(
+            polity_imperial_yard_preference_bp(&world, &pid),
+            rcfg.republic_imperial_yard_preference_bp
+        );
+        let day_before = world.clock.day;
+        propose_parliament_bill(&mut world, &pid, "tax_reform", None, Some(3_000)).unwrap();
+        let bill = world.governance.regime_book.polities[&pid]
+            .parliament
+            .active_bills
+            .last()
+            .unwrap();
+        assert_eq!(bill.expires_day, day_before + rcfg.parliament_bill_expiry_days);
     }
 }

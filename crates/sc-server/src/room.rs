@@ -3555,4 +3555,314 @@ mod tests {
         assert_eq!(payload.corp_want_speed, 1);
         assert_eq!(payload.effective_speed, 1);
     }
+
+    fn copy_dir_recursive_for_test(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let to = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive_for_test(&entry.path(), &to)?;
+            } else {
+                std::fs::copy(entry.path(), to)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// P3 Closure Gate (`06_final_design.md §3.3` & §7):
+    /// 100 alternating valid + fault-injected hot reloads against a live `RoomManager`,
+    /// verifying:
+    /// 1. 40 valid JSON/Lua hot reloads atomically advance `lua_revision` & `script_epoch`,
+    ///    recording content-addressed `v2_bundle_blobs` + `v2_room_epochs` in SQLite;
+    /// 2. 60 fault injections across all 5 failure classes (float JSON, structural
+    ///    `dense_id_tables` shift, sandbox escape / float Lua bytecode / syntax error,
+    ///    infinite-loop gas exhaustion, and 0-Tick smoke runtime error) are rejected BEFORE
+    ///    touching the live VM or `rules_cache`;
+    /// 3. `cosmos_genesis_id` never mutates across all 100 iterations and SFC stays exact;
+    /// 4. Restarting `RoomManager` against unmodified base disk files restores the exact
+    ///    archived bundle blob from SQLite and replays forward bit-for-bit deterministically!
+    #[tokio::test]
+    async fn p3_100_iter_alternating_hot_reload_and_fault_injection_epoch_replay() {
+        let tag = generate_secret_hex(8);
+        let tmp_ws = std::env::temp_dir().join(format!("sc_p3_hotreload_ws_{tag}"));
+        let tmp_db = std::env::temp_dir().join(format!("sc_p3_hotreload_{tag}.sqlite"));
+
+        let repo_scripts = test_scripts_dir();
+        let repo_root = repo_scripts.parent().unwrap();
+        copy_dir_recursive_for_test(&repo_root.join("data").join("v2"), &tmp_ws.join("data").join("v2"))
+            .expect("copy data/v2");
+        copy_dir_recursive_for_test(
+            &repo_root.join("scripts").join("v2"),
+            &tmp_ws.join("scripts").join("v2"),
+        )
+        .expect("copy scripts/v2");
+
+        let ws_scripts = tmp_ws.join("scripts");
+        let rules_path = tmp_ws.join("data/v2/rules/core_rules.json");
+        let units_path = tmp_ws.join("data/v2/units/ground_units.json");
+        let peacetime_lua_path = tmp_ws.join("scripts/v2/economy/peacetime_policy.lua");
+
+        let clean_rules = std::fs::read_to_string(&rules_path).unwrap();
+        let clean_units = std::fs::read_to_string(&units_path).unwrap();
+        let clean_peacetime = std::fs::read_to_string(&peacetime_lua_path).unwrap();
+
+        let (room_id, lord_token, corp_token, initial_genesis_id, pre_day, pre_lord_hash, pre_corp_hash, final_rev) = {
+            let mgr = RoomManager::new(tmp_db.clone(), ws_scripts.clone());
+            let created = mgr
+                .create_room(CreateRoomReq {
+                    name: "P3百轮热重载容错压测房".into(),
+                    map_seed: Some("p3_hotreload_seed_100".into()),
+                    system_count: 24,
+                    empire_count: 2,
+                    use_static_test_map: false,
+                    lord_name: "天枢热载帝国".into(),
+                    corp_name: "星工热载巨企".into(),
+                    lord_is_ai: true,
+                    corp_is_ai: true,
+                    lord_tutorial: false,
+                    clock_mode: ClockMode::CoopFlexible,
+                })
+                .expect("create room");
+
+            let store_probe = V2Store::open(&tmp_db).unwrap();
+            let init_world = store_probe
+                .load_live_state(&created.room_id)
+                .unwrap()
+                .expect("initial live state persisted");
+            let init_genesis = init_world.cosmos_genesis_id.clone();
+            drop(store_probe);
+
+            let mut expected_rev = mgr.lua_revision();
+            let mut valid_reloads = 0u32;
+            let mut rejected_faults = 0u32;
+            let mut active_rules_json = clean_rules.clone();
+            let mut active_peacetime_lua = clean_peacetime.clone();
+
+            for iter in 0u32..100 {
+                match iter % 5 {
+                    0 => {
+                        // Valid JSON integer tweak (20 iterations).
+                        let new_cap = 120 + (iter % 11) + 1;
+                        let mutated = clean_rules.replace(
+                            "\"merchant_capacity\": 120",
+                            &format!("\"merchant_capacity\": {new_cap}"),
+                        );
+                        assert_ne!(mutated, clean_rules);
+                        std::fs::write(&rules_path, &mutated).unwrap();
+                        let rev = mgr
+                            .reload_lua_all()
+                            .unwrap_or_else(|e| panic!("iter {iter} valid JSON reload failed: {e}"));
+                        expected_rev += 1;
+                        assert_eq!(rev, expected_rev);
+                        active_rules_json = mutated;
+                        valid_reloads += 1;
+                    }
+                    1 => {
+                        // Valid pure-integer Lua hot reload (20 iterations).
+                        let mutated_lua = format!(
+                            "{clean_peacetime}\n-- deterministic_reload_marker_iter_{iter}\n"
+                        );
+                        std::fs::write(&peacetime_lua_path, &mutated_lua).unwrap();
+                        let rev = mgr
+                            .reload_lua_all()
+                            .unwrap_or_else(|e| panic!("iter {iter} valid Lua reload failed: {e}"));
+                        expected_rev += 1;
+                        assert_eq!(rev, expected_rev);
+                        active_peacetime_lua = mutated_lua;
+                        valid_reloads += 1;
+                    }
+                    2 => {
+                        // Fault class A/B: float JSON literal OR illegal structural `dense_id_tables` shift (20 iterations).
+                        if (iter / 5) % 2 == 0 {
+                            let bad_json = clean_rules.replace(
+                                "\"merchant_capacity\": 120",
+                                "\"merchant_capacity\": 120.5",
+                            );
+                            std::fs::write(&rules_path, bad_json).unwrap();
+                            let err = mgr.reload_lua_all().expect_err("float JSON must be rejected");
+                            assert!(!err.is_empty());
+                            std::fs::write(&rules_path, &active_rules_json).unwrap();
+                        } else {
+                            let bad_units = clean_units.replace(
+                                "\"line_infantry\": {",
+                                "\"hot_illegal_new_unit\": {\"id\":\"hot_illegal_new_unit\",\"label_zh\":\"非法热插编队\",\"faction_tag\":\"human\",\"is_human_recruitable\":true,\"attack_per_100\":12,\"defense_per_100\":12,\"control_per_100\":8,\"frontage_per_100\":1,\"train_days\":30,\"recruit_cost_mcr\":20000,\"monthly_upkeep_mcr_per_100\":200,\"vacuum_sealed\":false,\"entropy_immune\":false,\"inflicts_entropy_dread\":false,\"corridor_deployable\":true,\"batch_bom\":{\"alloys\":1},\"theater_adaptability_bp\":{\"ship_corridor_zero_g\":10000,\"urban_metropolis\":10000,\"open_plains_arid\":10000,\"extreme_cold\":10000,\"extreme_heat_volcanic\":10000,\"subterranean_cavern\":10000},\"counter_rules\":[],\"role_summary_zh\":\"热插非法测试\"},\n  \"line_infantry\": {",
+                            );
+                            assert_ne!(bad_units, clean_units);
+                            std::fs::write(&units_path, bad_units).unwrap();
+                            let err = mgr
+                                .reload_lua_all()
+                                .expect_err("structural dense_id_tables shift must be rejected live");
+                            assert!(
+                                err.contains("dense_id_tables") || err.contains("hot-reload"),
+                                "expected structural dense_id_tables rejection error, got: {err}"
+                            );
+                            std::fs::write(&units_path, &clean_units).unwrap();
+                        }
+                        assert_eq!(mgr.lua_revision(), expected_rev, "failed reload must not bump revision");
+                        rejected_faults += 1;
+                    }
+                    3 => {
+                        // Fault class C: banned sandbox call / float literal bytecode gate / syntax error (20 iterations).
+                        let bad_lua = match (iter / 5) % 3 {
+                            0 => format!("{active_peacetime_lua}\nlocal _hack = os.execute('echo bad')\n"),
+                            1 => format!("{active_peacetime_lua}\nlocal _bad_float = 1.25\n"),
+                            _ => "function M.recommend_preset( ( broken_syntax".to_string(),
+                        };
+                        std::fs::write(&peacetime_lua_path, bad_lua).unwrap();
+                        let err = mgr.reload_lua_all().expect_err("malicious/float/syntax Lua must be rejected");
+                        assert!(!err.is_empty());
+                        std::fs::write(&peacetime_lua_path, &active_peacetime_lua).unwrap();
+                        assert_eq!(mgr.lua_revision(), expected_rev);
+                        rejected_faults += 1;
+                    }
+                    _ => {
+                        // Fault class D: 0-Tick smoke runtime error OR infinite-loop gas exhaustion (20 iterations).
+                        let bad_lua = if (iter / 5) % 2 == 0 {
+                            "local M = {}\nfunction M.recommend_preset(ctx)\n  while true do end\nend\nreturn M\n".to_string()
+                        } else {
+                            "local M = {}\nfunction M.recommend_preset(ctx)\n  error('injected_smoke_fault')\nend\nreturn M\n".to_string()
+                        };
+                        std::fs::write(&peacetime_lua_path, bad_lua).unwrap();
+                        let err = mgr.reload_lua_all().expect_err("infinite loop / smoke error must be rejected");
+                        assert!(!err.is_empty());
+                        std::fs::write(&peacetime_lua_path, &active_peacetime_lua).unwrap();
+                        assert_eq!(mgr.lua_revision(), expected_rev);
+                        rejected_faults += 1;
+                    }
+                }
+
+                // Periodic FIFO barrier + live simulation stepping (confirms live VM survived every fault!).
+                if iter % 10 == 9 {
+                    let step = mgr
+                        .step_days_sync(RoomStepReq {
+                            room_id: created.room_id.clone(),
+                            token: created.lord_token.clone(),
+                            days: 2,
+                            pause_first: true,
+                        })
+                        .await
+                        .unwrap_or_else(|e| panic!("room live step failed after iter {iter}: {e}"));
+                    assert!(step.ok);
+                }
+            }
+
+            assert_eq!(valid_reloads, 40);
+            assert_eq!(rejected_faults, 60);
+
+            // Final FIFO barrier ensuring all 40 valid UpdateRules epochs have been applied & persisted.
+            let final_step = mgr
+                .step_days_sync(RoomStepReq {
+                    room_id: created.room_id.clone(),
+                    token: created.lord_token.clone(),
+                    days: 1,
+                    pause_first: true,
+                })
+                .await
+                .expect("final sync step");
+            let pre_lord = mgr
+                .get_seat_snapshot(&created.room_id, &created.lord_token)
+                .unwrap();
+            let pre_corp = mgr
+                .get_seat_snapshot(&created.room_id, &created.corp_token)
+                .unwrap();
+            let pre_day = final_step.to_day;
+            let pre_lh = pre_lord["view_hash"].as_str().unwrap().to_string();
+            let pre_ch = pre_corp["view_hash"].as_str().unwrap().to_string();
+            let final_rev = mgr.lua_revision();
+
+            drop(mgr);
+            std::thread::sleep(Duration::from_millis(60));
+            (
+                created.room_id,
+                created.lord_token,
+                created.corp_token,
+                init_genesis,
+                pre_day,
+                pre_lh,
+                pre_ch,
+                final_rev,
+            )
+        };
+
+        assert_eq!(final_rev, 41, "1 initial + 40 valid hot reloads = revision 41");
+
+        // Audit SQLite epochs & deduplicated bundle archive blobs directly!
+        let (archived_world, archived_data) = {
+            let store = V2Store::open(&tmp_db).unwrap();
+            let epochs = store.list_room_epochs(&room_id).unwrap();
+            assert_eq!(
+                epochs.len(),
+                41,
+                "expected 41 recorded epochs (initial + 40 valid reloads), got {}",
+                epochs.len()
+            );
+            for (seq, _day, bhash) in &epochs {
+                let blob = store
+                    .load_bundle_blob(bhash)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing v2_bundle_blobs entry for epoch {seq} hash {bhash}"));
+                let reconstructed = CompiledV2Data::from_archive_blob(&blob)
+                    .unwrap_or_else(|e| panic!("failed to reconstruct archived bundle at epoch {seq}: {e}"));
+                assert_eq!(reconstructed.bundle_hash, *bhash);
+            }
+            let live = store
+                .load_live_state(&room_id)
+                .unwrap()
+                .expect("live state persisted");
+            live.ledger.verify_invariants().expect("SFC invariant intact after 100 reload iterations");
+            assert_eq!(
+                live.cosmos_genesis_id, initial_genesis_id,
+                "hot reloads must NEVER mutate immutable cosmos_genesis_id"
+            );
+            assert_eq!(live.script_epoch, 41);
+            assert_eq!(live.clock.day, pre_day);
+            let final_blob = store
+                .load_bundle_blob(&live.bundle_hash)
+                .unwrap()
+                .expect("final live bundle archived in SQLite");
+            let final_data = CompiledV2Data::from_archive_blob(&final_blob).unwrap();
+            (live, final_data)
+        };
+
+        // Restart RoomManager pointing at UNMODIFIED repo `scripts/` -> MUST restore exact archived bundle & hashes!
+        {
+            let mgr2 = RoomManager::new(tmp_db.clone(), repo_scripts);
+            let post_lord = mgr2.get_seat_snapshot(&room_id, &lord_token).unwrap();
+            let post_corp = mgr2.get_seat_snapshot(&room_id, &corp_token).unwrap();
+            assert_eq!(post_lord["day"].as_u64(), Some(pre_day));
+            assert_eq!(post_lord["view_hash"].as_str(), Some(pre_lord_hash.as_str()));
+            assert_eq!(post_corp["view_hash"].as_str(), Some(pre_corp_hash.as_str()));
+            drop(mgr2);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        // Bit-exact epoch replay check: two independent replays from the restored live state + archived SQLite bundle
+        // stepping 35 days across a full month boundary MUST produce identical WorldV2 state!
+        let weights = V2AiWeights::from_data(&archived_data.ai_weights);
+        let mut replay_a = archived_world.clone();
+        let mut replay_b = archived_world;
+        let mut host_a = V2LuaPolicyHost::compile_and_bake(archived_data.clone()).unwrap();
+        let mut host_b = V2LuaPolicyHost::compile_and_bake(archived_data).unwrap();
+        replay_a.bind_runtime(host_a.data(), host_a.luts());
+        replay_b.bind_runtime(host_b.data(), host_b.luts());
+        for _ in 0..35 {
+            step_day_v2_with_host(&mut replay_a, &weights, &mut host_a, None).unwrap();
+            step_day_v2_with_host(&mut replay_b, &weights, &mut host_b, None).unwrap();
+        }
+        replay_a.ledger.verify_invariants().unwrap();
+        replay_b.ledger.verify_invariants().unwrap();
+        let bytes_a = serde_json::to_string(&replay_a).unwrap();
+        let bytes_b = serde_json::to_string(&replay_b).unwrap();
+        assert_eq!(
+            bytes_a, bytes_b,
+            "archived epoch replay across month boundary must be bit-for-bit identical"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
 }

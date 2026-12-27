@@ -17,7 +17,6 @@ use crate::v2::types::{
     ImperialBuildJob, ImperialProjectKind, PlanetBuildJob, PlanetBuildTarget, PlanetBuildingKind,
     PlanetDevFocus, PlanetDevelopment, PlanetDistrictKind, PlanetGovernance, PlanetNode,
     PollTaxTier, V2RulesConfig, WonderProgress, WorldV2, BASELINE_COLONY_POP,
-    MAX_GOV_RETENTION_BP,
 };
 use crate::v2::vic3_economy;
 
@@ -746,8 +745,12 @@ pub fn governor_efficiency_bp(
     let ability_adj = ((ability_bp as i64) - 10_000) / 8;
     let cap_eff = (feudal_eff - 200).max(direct_eff);
     let max_gov_eff = (feudal_eff - 400 + ability_adj).clamp(direct_eff, cap_eff);
-    let ret = (local_retention_bp.min(MAX_GOV_RETENTION_BP)) as i64;
-    let t_bp = (ret * 10_000) / (MAX_GOV_RETENTION_BP as i64);
+    let max_ret = sc_v2_data::types::CompiledV2Data::official_base_static()
+        .vassal_governor
+        .governor_retention_max_bp
+        .max(1);
+    let ret = (local_retention_bp.min(max_ret)) as i64;
+    let t_bp = (ret * 10_000) / (max_ret as i64);
     direct_eff + ((max_gov_eff - direct_eff) * t_bp) / 10_000
 }
 
@@ -1977,13 +1980,198 @@ fn choose_autonomous_district(
         .unwrap_or(PlanetDistrictKind::City)
 }
 
-fn choose_autonomous_industrial_building(
+#[derive(Debug, Clone, Copy)]
+struct LocalDevPolicyHint {
+    is_feudal: bool,
+    invest_budget_bp: i64,
+    prefer_academy: bool,
+    prefer_fortress: bool,
+    prefer_hitech: bool,
+    recommended_focus: Option<PlanetDevFocus>,
+}
+
+fn parse_lua_dev_focus(raw: &str) -> (PlanetDevFocus, bool) {
+    match raw.trim() {
+        "agriculture" | "trade_hub" | "civic" => (PlanetDevFocus::Civic, false),
+        "high_tech" => (PlanetDevFocus::Industry, true),
+        "heavy_industry" | "industry" => (PlanetDevFocus::Industry, false),
+        "extraction" => (PlanetDevFocus::Extraction, false),
+        "fortress" => (PlanetDevFocus::Fortress, false),
+        _ => (PlanetDevFocus::Balanced, false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_dev_policy_hint(
+    world: &WorldV2,
+    polity_id: &str,
+    planet: &PlanetNode,
+    is_feudal: bool,
+    retention_bp: i64,
+    cash: Milli,
+    loyal: bool,
+    host: Option<&mut dyn crate::v2::policy_host::PolicyHost>,
+) -> Result<LocalDevPolicyHint, CoreError> {
+    let vg = &world.data().vassal_governor;
+    let academy_level = civic_project_level(&planet.dev, ImperialProjectKind::ImperialAcademy);
+    let at_war = world.polities.get(polity_id).is_some_and(|p| {
+        p.diplomacy
+            .values()
+            .any(|d| matches!(d, crate::v2::types::DiplomaticState::War { .. }))
+    });
+    let has_unrest = !loyal
+        || planet.dev.economy.employment_bp < 8_000
+        || world.governance.planets.get(&planet.id).is_some_and(|r| {
+            r.blockade_hysteresis_months > 0 || r.turnover_penalty_months > 0
+        });
+    let min_prod = planet
+        .dev
+        .economy
+        .production
+        .get("minerals")
+        .copied()
+        .unwrap_or(Milli::ZERO)
+        .raw();
+    let min_cons = planet
+        .dev
+        .economy
+        .consumption
+        .get("minerals")
+        .copied()
+        .unwrap_or(Milli::ZERO)
+        .raw();
+    let mineral_shortage_bp: i64 = if min_cons > min_prod && min_cons > 0 {
+        (((min_cons - min_prod) * 10_000) / min_cons).clamp(0, 10_000)
+    } else if planet
+        .dev
+        .economy
+        .shortage_tags
+        .iter()
+        .any(|t| t.contains("矿"))
+    {
+        3_000
+    } else {
+        0
+    };
+    let food_prod = planet
+        .dev
+        .economy
+        .production
+        .get("food")
+        .copied()
+        .unwrap_or(Milli::ZERO)
+        .raw();
+    let food_cons = planet
+        .dev
+        .economy
+        .consumption
+        .get("food")
+        .copied()
+        .unwrap_or(Milli::ZERO)
+        .raw();
+    let food_shortage_bp: i64 = if planet.dev.economy.net_food.raw() < 0 && food_cons > 0 {
+        (((-planet.dev.economy.net_food.raw()) * 10_000) / food_cons).clamp(0, 10_000)
+    } else if food_cons > food_prod && food_cons > 0 {
+        (((food_cons - food_prod) * 10_000) / food_cons).clamp(0, 10_000)
+    } else if planet
+        .dev
+        .economy
+        .shortage_tags
+        .iter()
+        .any(|t| t.contains("粮"))
+    {
+        3_000
+    } else {
+        0
+    };
+
+    let clamped_ret = retention_bp.clamp(0, 10_000);
+    let base_reinvest = if is_feudal {
+        vg.vassal_base_dev_reinvest_bp
+    } else {
+        vg.governor_base_dev_reinvest_bp
+    };
+    let mut default_invest_bp = (base_reinvest + (clamped_ret - 3_000) / 2).clamp(2_000, 8_500);
+    if at_war {
+        default_invest_bp = (default_invest_bp - 1_200).clamp(1_500, 8_000);
+    }
+    let default_prefer_academy =
+        !at_war && planet.population >= vg.vassal_academy_priority_pop && academy_level < 3;
+    let default_prefer_fortress = at_war || has_unrest;
+    let default_prefer_hitech =
+        (planet.infra_score_bp as i64) >= vg.vassal_hitech_priority_infra_bp
+            && planet.population >= 800;
+
+    if let Some(policy_host) = host {
+        let ctx = serde_json::json!({
+            "is_feudal": is_feudal,
+            "retention_bp": clamped_ret,
+            "cash_milli": cash.raw(),
+            "population": planet.population,
+            "infra_score_bp": planet.infra_score_bp as i64,
+            "academy_level": academy_level as i64,
+            "at_war": at_war,
+            "has_unrest": has_unrest,
+            "mineral_shortage_bp": mineral_shortage_bp,
+            "food_shortage_bp": food_shortage_bp,
+        });
+        if let Some(val) = policy_host.eval_json_policy(
+            "governance/vassal_governor.lua",
+            "evaluate_planet_plan",
+            &ctx,
+        )? {
+            let (rec_focus, lua_hitech) = val
+                .get("recommended_focus")
+                .and_then(|v| v.as_str())
+                .map(parse_lua_dev_focus)
+                .map(|(f, ht)| (Some(f), ht))
+                .unwrap_or((None, default_prefer_hitech));
+            let invest_budget_bp = val
+                .get("invest_budget_bp")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(default_invest_bp)
+                .clamp(1_500, 8_500);
+            let prefer_academy = val
+                .get("prefer_academy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default_prefer_academy);
+            let prefer_fortress = val
+                .get("prefer_fortress")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default_prefer_fortress);
+            return Ok(LocalDevPolicyHint {
+                is_feudal,
+                invest_budget_bp,
+                prefer_academy,
+                prefer_fortress,
+                prefer_hitech: lua_hitech || default_prefer_hitech,
+                recommended_focus: rec_focus,
+            });
+        }
+    }
+
+    Ok(LocalDevPolicyHint {
+        is_feudal,
+        invest_budget_bp: default_invest_bp,
+        prefer_academy: default_prefer_academy,
+        prefer_fortress: default_prefer_fortress,
+        prefer_hitech: default_prefer_hitech,
+        recommended_focus: None,
+    })
+}
+
+fn choose_autonomous_industrial_building_with_policy(
     world: &WorldV2,
     planet: &PlanetNode,
+    prefer_hitech: bool,
 ) -> Option<PlanetBuildingKind> {
     if used_building_slots(&planet.dev) >= max_building_slots(&planet.dev) {
         return None;
     }
+    let hitech_infra = world.data().vassal_governor.vassal_hitech_priority_infra_bp;
+    let wants_hitech = prefer_hitech
+        || used_districts(&planet.dev) >= 8
+        || (planet.infra_score_bp as i64) >= hitech_infra;
     let has_gas_dep = planet.deposits.iter().any(|did| {
         world
             .galaxy
@@ -1997,10 +2185,16 @@ fn choose_autonomous_industrial_building(
     if !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::AlloyFoundry) {
         return Some(PlanetBuildingKind::AlloyFoundry);
     }
+    if wants_hitech
+        && (planet.infra_score_bp as i64) >= hitech_infra
+        && !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::HiTechFab)
+    {
+        return Some(PlanetBuildingKind::HiTechFab);
+    }
     if !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::ConsumerPlant) {
         return Some(PlanetBuildingKind::ConsumerPlant);
     }
-    if used_districts(&planet.dev) >= 8
+    if wants_hitech
         && !has_planned_or_built_building(&planet.dev, PlanetBuildingKind::HiTechFab)
     {
         return Some(PlanetBuildingKind::HiTechFab);
@@ -2013,8 +2207,13 @@ fn choose_autonomous_industrial_building(
     None
 }
 
-fn choose_local_civic_project(planet: &PlanetNode, loyal: bool) -> Option<(ImperialProjectKind, Milli)> {
-    let order: &[ImperialProjectKind] = if !loyal {
+fn choose_local_civic_project_with_policy(
+    planet: &PlanetNode,
+    loyal: bool,
+    prefer_academy: bool,
+    prefer_fortress: bool,
+) -> Option<(ImperialProjectKind, Milli)> {
+    let base_order: &[ImperialProjectKind] = if !loyal {
         &[
             ImperialProjectKind::PlanetaryFortress,
             ImperialProjectKind::OrbitalTradeHub,
@@ -2046,7 +2245,19 @@ fn choose_local_civic_project(planet: &PlanetNode, loyal: bool) -> Option<(Imper
             ],
         }
     };
-    for &proj in order {
+    let mut order = Vec::with_capacity(5);
+    if !loyal || prefer_fortress {
+        order.push(ImperialProjectKind::PlanetaryFortress);
+    }
+    if loyal && prefer_academy && !prefer_fortress {
+        order.push(ImperialProjectKind::ImperialAcademy);
+    }
+    for &proj in base_order {
+        if !order.contains(&proj) {
+            order.push(proj);
+        }
+    }
+    for proj in order {
         let sp = imperial_project_spec(proj);
         let cur = civic_project_level(&planet.dev, proj);
         let queued = planet
@@ -2084,6 +2295,66 @@ pub fn run_local_development_planner(
     loyal: bool,
     kickback_gov: Option<(&str, i64)>,
 ) -> Result<LocalPlannerOutcome, CoreError> {
+    let Some(pl0) = world.galaxy.planets.get(planet_id).cloned() else {
+        return Ok(LocalPlannerOutcome::default());
+    };
+    let is_feudal = matches!(fund_account, AccountId::NobleHouse(_));
+    let retention_bp = world
+        .governance
+        .planets
+        .get(planet_id)
+        .map(|r| match r.governance {
+            PlanetGovernance::FeudalFief { due_bp, .. } => 10_000i64 - i64::from(due_bp),
+            PlanetGovernance::AppointedGov {
+                local_retention_bp, ..
+            } => i64::from(local_retention_bp),
+            _ => {
+                if is_feudal {
+                    10_000i64 - i64::from(world.data().vassal_governor.default_new_fief_due_bp)
+                } else {
+                    3_500
+                }
+            }
+        })
+        .unwrap_or(if is_feudal {
+            10_000i64 - i64::from(world.data().vassal_governor.default_new_fief_due_bp)
+        } else {
+            3_500
+        });
+    let cash = world.ledger.balance(&fund_account);
+    let policy = build_local_dev_policy_hint(
+        world,
+        polity_id,
+        &pl0,
+        is_feudal,
+        retention_bp,
+        cash,
+        loyal,
+        None,
+    )?;
+    run_local_development_planner_with_policy(
+        world,
+        polity_id,
+        planet_id,
+        fund_account,
+        ruler_label,
+        loyal,
+        kickback_gov,
+        policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_development_planner_with_policy(
+    world: &mut WorldV2,
+    polity_id: &str,
+    planet_id: &str,
+    fund_account: AccountId,
+    ruler_label: &str,
+    loyal: bool,
+    kickback_gov: Option<(&str, i64)>,
+    policy: LocalDevPolicyHint,
+) -> Result<LocalPlannerOutcome, CoreError> {
     let mut out = LocalPlannerOutcome::default();
     let Some(pl0) = world.galaxy.planets.get(planet_id).cloned() else {
         return Ok(out);
@@ -2103,14 +2374,25 @@ pub fn run_local_development_planner(
 
     let now_month = world.clock.month_index() as u64;
     let shield_on = pl0.dev.industry_policy.anti_takeover_until_month > now_month;
-    let working_reserve = if !loyal {
-        Milli::from_int(260)
+    let base_reserve_cr = if policy.is_feudal {
+        world.data().vassal_governor.vassal_min_cash_reserve_cr
     } else {
-        Milli::from_int(55)
-    } + if shield_on {
-        Milli::from_int(35)
-    } else {
-        Milli::ZERO
+        world.data().vassal_governor.governor_min_cash_reserve_cr
+    }
+    .max(0);
+    let working_reserve = Milli::from_int(base_reserve_cr + if !loyal { 120 } else { 0 })
+        + if shield_on {
+            Milli::from_int(35)
+        } else {
+            Milli::ZERO
+        };
+    let initial_cash = world.ledger.balance(&fund_account);
+    let monthly_invest_budget = initial_cash
+        .mul_bp(policy.invest_budget_bp.clamp(1_500, 10_000))
+        .min((initial_cash - working_reserve).max(Milli::ZERO));
+    let rem_budget = |o: &LocalPlannerOutcome| -> Milli {
+        (monthly_invest_budget - (o.total_productive_spent + o.governor_kickback_skimmed))
+            .max(Milli::ZERO)
     };
 
     let kickback_for = |cost: Milli| -> (Milli, Milli) {
@@ -2148,7 +2430,9 @@ pub fn run_local_development_planner(
 
     // Priority ①: Keep working maintenance reserve & fund public infra repair when below baseline (10_000 bp)
     if pl0.infra_score_bp < 10_000 {
-        let avail = (world.ledger.balance(&fund_account) - working_reserve).max(Milli::ZERO);
+        let avail = (world.ledger.balance(&fund_account) - working_reserve)
+            .max(Milli::ZERO)
+            .min(rem_budget(&out));
         if avail >= Milli::from_int(25) {
             let maint = avail.min(Milli::from_int(40));
             world.ledger.transfer(
@@ -2176,17 +2460,21 @@ pub fn run_local_development_planner(
             break;
         }
         let u_dist = used_districts(&pl_cur.dev);
+        let next_bldg =
+            choose_autonomous_industrial_building_with_policy(world, &pl_cur, policy.prefer_hitech);
         let want_building = (u_dist >= pl_cur.dev.max_districts
             || (u_dist >= 7 && pl_cur.dev.buildings.len() * 3 + 5 <= u_dist as usize))
-            && choose_autonomous_industrial_building(world, &pl_cur).is_some();
+            && next_bldg.is_some();
 
         if want_building {
-            let Some(bkind) = choose_autonomous_industrial_building(world, &pl_cur) else {
+            let Some(bkind) = next_bldg else {
                 break;
             };
             let bcost = Milli::from_int(building_spec(bkind).cost_trade);
             let (need_tot, kb) = kickback_for(bcost);
-            let avail = (world.ledger.balance(&fund_account) - working_reserve).max(Milli::ZERO);
+            let avail = (world.ledger.balance(&fund_account) - working_reserve)
+                .max(Milli::ZERO)
+                .min(rem_budget(&out));
             if avail < need_tot {
                 break;
             }
@@ -2217,7 +2505,9 @@ pub fn run_local_development_planner(
             let dkind = choose_autonomous_district(world, polity_id, &pl_cur);
             let dcost = Milli::from_int(district_spec(dkind).cost_trade);
             let (need_tot, kb) = kickback_for(dcost);
-            let avail = (world.ledger.balance(&fund_account) - working_reserve).max(Milli::ZERO);
+            let avail = (world.ledger.balance(&fund_account) - working_reserve)
+                .max(Milli::ZERO)
+                .min(rem_budget(&out));
             if avail < need_tot {
                 break;
             }
@@ -2258,7 +2548,12 @@ pub fn run_local_development_planner(
 
     // Priority ③: Queue civic / starport infrastructure (`OrbitalTradeHub`, `PlanetaryLogisticsGrid`, `AdminSpire`, etc.)
     if pl_mid.dev.civic_queue.is_empty() {
-        if let Some((proj, ccost)) = choose_local_civic_project(&pl_mid, loyal) {
+        if let Some((proj, ccost)) = choose_local_civic_project_with_policy(
+            &pl_mid,
+            loyal,
+            policy.prefer_academy,
+            policy.prefer_fortress,
+        ) {
             let (need_tot, kb) = kickback_for(ccost);
             let next_dist_buf = if used_districts(&pl_mid.dev) < pl_mid.dev.max_districts {
                 Milli::from_int(90)
@@ -2266,7 +2561,8 @@ pub fn run_local_development_planner(
                 Milli::ZERO
             };
             let avail = (world.ledger.balance(&fund_account) - working_reserve - next_dist_buf)
-                .max(Milli::ZERO);
+                .max(Milli::ZERO)
+                .min(rem_budget(&out));
             if avail >= need_tot
                 && queue_civic_project_internal(
                     world,
@@ -2298,9 +2594,14 @@ pub fn run_local_development_planner(
             return Ok(out);
         };
         let pending_civic_reserve = if pl_after.dev.civic_queue.is_empty() {
-            choose_local_civic_project(&pl_after, loyal)
-                .map(|(_, ccost)| kickback_for(ccost).0)
-                .unwrap_or(Milli::ZERO)
+            choose_local_civic_project_with_policy(
+                &pl_after,
+                loyal,
+                policy.prefer_academy,
+                policy.prefer_fortress,
+            )
+            .map(|(_, ccost)| kickback_for(ccost).0)
+            .unwrap_or(Milli::ZERO)
         } else {
             Milli::ZERO
         };
@@ -2315,7 +2616,8 @@ pub fn run_local_development_planner(
             - working_reserve
             - next_dist_buf
             - pending_civic_reserve)
-            .max(Milli::ZERO);
+            .max(Milli::ZERO)
+            .min(rem_budget(&out));
         if avail >= need_tot {
             let bottleneck = pl_after
                 .dev
@@ -2365,15 +2667,31 @@ pub fn run_local_development_planner(
     Ok(out)
 }
 
-/// Monthly Autonomous Vassal & Governor Fiscal & Construction AI:
-/// - Both `FeudalFief` (`AccountId::NobleHouse`) and `AppointedGov` (`AccountId::LocalAdmin`)
-///   execute the exact same `run_local_development_planner` (expanding districts `4/12 -> 12/12+`,
-///   starports/civic projects, and firm subsidies from real local cash).
-/// - Greedy governors no longer halt all construction at high retention; instead they levy higher
-///   taxes and skim an auditable procurement kickback (`LocalAdmin -> GovernorEstate`) on each build!
+/// Monthly Autonomous Vassal & Governor Fiscal & Construction AI (pure-Rust policy defaults
+/// driven by `world.data().vassal_governor`; preserves existing callers & unit tests).
 pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    run_vassal_and_governor_planet_ai_inner(world, None)
+}
+
+/// Monthly Autonomous Vassal & Governor Fiscal & Construction AI routed through `PolicyHost`:
+/// queries `governance/vassal_governor.lua` (`evaluate_planet_plan`) for each operational vassal
+/// or governor planet's focus, reinvestment budget, academy priority, and fortress priority, then
+/// executes real Rust SFC-conserving local construction and taxation primitives.
+pub fn run_vassal_and_governor_planet_ai_with_host(
+    world: &mut WorldV2,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Result<Vec<String>, CoreError> {
+    run_vassal_and_governor_planet_ai_inner(world, Some(host))
+}
+
+fn run_vassal_and_governor_planet_ai_inner(
+    world: &mut WorldV2,
+    mut host: Option<&mut dyn crate::v2::policy_host::PolicyHost>,
+) -> Result<Vec<String>, CoreError> {
     let mut logs = Vec::new();
     let now_month = world.clock.month_index();
+    let default_fief_due_bp = world.data().vassal_governor.default_new_fief_due_bp;
+    let max_gov_ret = world.data().vassal_governor.governor_retention_max_bp.max(1) as u32;
 
     // 1. Noble House Fiscal & Autonomous DevelopmentPlanner AI (deterministic sorted HouseId order)
     let house_ids: Vec<String> = world.governance.houses.keys().cloned().collect();
@@ -2394,9 +2712,35 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
         let house_acc = AccountId::NobleHouse(hid.clone());
         let cash = world.ledger.balance(&house_acc);
         let loyal = house.loyalty_bp >= 4_500;
+        let due_bp = world
+            .governance
+            .planets
+            .get(&house.planet_id)
+            .and_then(|r| match r.governance {
+                PlanetGovernance::FeudalFief { due_bp, .. } => Some(due_bp),
+                _ => None,
+            })
+            .unwrap_or(default_fief_due_bp);
+        let fief_retention_bp = 10_000i64 - i64::from(due_bp);
+        let policy = build_local_dev_policy_hint(
+            world,
+            &house.polity_id,
+            &planet,
+            true,
+            fief_retention_bp,
+            cash,
+            loyal,
+            match host.as_mut() {
+                Some(h) => Some(&mut **h),
+                None => None,
+            },
+        )?;
 
         // Noble sets local city consumption tax & per-sector corporate taxes!
         if let Some(pl) = world.galaxy.planets.get_mut(&house.planet_id) {
+            if let Some(rec_focus) = policy.recommended_focus {
+                pl.dev.focus = rec_focus;
+            }
             pl.tax.use_empire_default = false;
             pl.tax.city_consumption_tax_bp = if !loyal {
                 1_800
@@ -2427,6 +2771,12 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
         }
 
         // Noble evaluates local industry competitiveness & dynamically enacts or dials back local protectionism!
+        let active_focus = world
+            .galaxy
+            .planets
+            .get(&house.planet_id)
+            .map(|p| p.dev.focus)
+            .unwrap_or(planet.dev.focus);
         let distressed_sec = planet
             .dev
             .firms
@@ -2434,7 +2784,7 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             .filter(|f| f.distress_months >= 1 || f.loss_streak >= 2)
             .min_by_key(|f| (f.last_net_profit.raw(), f.sector))
             .map(|f| f.sector);
-        let focus_sec = distressed_sec.or_else(|| match planet.dev.focus {
+        let focus_sec = distressed_sec.or_else(|| match active_focus {
             PlanetDevFocus::Industry => Some(FirmSector::HeavyAlloy),
             PlanetDevFocus::Extraction => Some(FirmSector::Mining),
             PlanetDevFocus::Civic => Some(FirmSector::LightConsumer),
@@ -2465,7 +2815,7 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             true,
         );
 
-        let planner_res = run_local_development_planner(
+        let planner_res = run_local_development_planner_with_policy(
             world,
             &house.polity_id,
             &house.planet_id,
@@ -2473,6 +2823,7 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             &format!("贵族·{}", house.name),
             loyal,
             None,
+            policy,
         )?;
         let rem_cash = world.ledger.balance(&house_acc);
         if let Some(first_log) = planner_res.action_logs.first().cloned() {
@@ -2521,10 +2872,24 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
                 _ => None,
             })
             .unwrap_or(3_500);
+        let gov_cash = world.ledger.balance(&gov_acc);
+        let policy = build_local_dev_policy_hint(
+            world,
+            &gov.polity_id,
+            &planet,
+            false,
+            i64::from(retention_bp),
+            gov_cash,
+            true,
+            match host.as_mut() {
+                Some(h) => Some(&mut **h),
+                None => None,
+            },
+        )?;
 
         // Provincial inter-planet barrier authority scales with delegated fiscal autonomy (`local_retention_bp`)
         // so a tightly-leashed 0%–10% retention governor cannot erect an 11% internal customs wall!
-        let max_autonomy_barrier = (((retention_bp as u32) * 1_200) / 6_500) as u16;
+        let max_autonomy_barrier = (((retention_bp as u32) * 1_200) / max_gov_ret) as u16;
         let is_greedy_or_lame_duck = gov.greed_bp >= 1_450
             || (gov.greed_bp >= 1_150
                 && (rem_term <= 6 || world.governance.lord_tenure_ema_milli < 10_000));
@@ -2541,6 +2906,9 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
                 true,
             );
             if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
+                if let Some(rec_focus) = policy.recommended_focus {
+                    pl.dev.focus = rec_focus;
+                }
                 pl.tax.use_empire_default = false;
                 pl.tax.city_consumption_tax_bp = if gov.greed_bp >= 1_850 { 1_900 } else { 1_650 };
                 let harsh_corp = if gov.greed_bp >= 1_850 { 2_500 } else { 2_200 };
@@ -2575,6 +2943,9 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
                 true,
             );
             if let Some(pl) = world.galaxy.planets.get_mut(&gov.planet_id) {
+                if let Some(rec_focus) = policy.recommended_focus {
+                    pl.dev.focus = rec_focus;
+                }
                 pl.tax.use_empire_default = false;
                 pl.tax.city_consumption_tax_bp = 1_050;
                 pl.tax.poll_tax_tier = PollTaxTier::Medium;
@@ -2597,7 +2968,7 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
         } else {
             None
         };
-        let planner_res = run_local_development_planner(
+        let planner_res = run_local_development_planner_with_policy(
             world,
             &gov.polity_id,
             &gov.planet_id,
@@ -2605,6 +2976,7 @@ pub fn run_vassal_and_governor_planet_ai(world: &mut WorldV2) -> Result<Vec<Stri
             &format!("总督·{}", gov.name),
             true,
             kb_arg,
+            policy,
         )?;
         let rem_cash = world.ledger.balance(&gov_acc);
         if let Some(first_log) = planner_res.action_logs.first().cloned() {

@@ -1,0 +1,9 @@
+{
+  "id": "example_custom_physics_and_unit",
+  "name": "Example Custom Physics & Orbital Drop Commando Mod",
+  "version": "1.0.0",
+  "load_order": 200,
+  "dependencies": ["base"],
+  "overrides": ["physics/domains"],
+  "description": "Demonstrates a full content + behavior Mod: adds a 22nd ground/boarding unit (orbital_drop_commando), tunes procedural physics probe noise/AI weights, and overrides peacetime fleet policy script."
+}

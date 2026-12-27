@@ -433,7 +433,7 @@ export function renderLordGroundWarfareHtml(view, myFleets = [], myShips = [], o
       ${firstPlanetId && catalog.length > 0 ? `
         <details class="v2-fold" data-fold-key="lord_ground_catalog" ${openFoldKeys.has('lord_ground_catalog') ? 'open' : ''}>
           <summary>
-            <strong>⚔ 手动自选 7 大兵种详细编目与批量征募</strong>
+            <strong>⚔ 手动自选 ${catalog.length} 大兵种详细编目与批量征募</strong>
             <span class="v2-fold-chevron"></span>
           </summary>
           <div class="v2-fold-body">

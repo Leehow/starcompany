@@ -315,6 +315,16 @@ pub trait PolicyHost {
         input: &CorpScienceAiInput,
     ) -> Result<CorpScienceAiPlan, CoreError>;
 
+    /// Evaluate any pure-integer JSON-typed P3 domain policy script on the resident `SeatHost` VM.
+    fn eval_json_policy(
+        &mut self,
+        _script_path: &str,
+        _fn_name: &str,
+        _ctx_json: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, CoreError> {
+        Ok(None)
+    }
+
     /// Run optional month-end GC sweep on the single resident VM (`< 0.2 ms`).
     fn gc_collect(&mut self) {}
 }
@@ -438,6 +448,18 @@ impl PolicyHost for V2LuaPolicyHost {
         self.runtime
             .evaluate_corp_science_ai(input)
             .map_err(|e| CoreError::InvalidAction(format!("Lua corp_science_ai error: {e}")))
+    }
+
+    fn eval_json_policy(
+        &mut self,
+        script_path: &str,
+        fn_name: &str,
+        ctx_json: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, CoreError> {
+        self.runtime
+            .eval_json_policy_value(script_path, fn_name, ctx_json)
+            .map(Some)
+            .map_err(|e| CoreError::InvalidAction(format!("Lua policy {script_path}:{fn_name} error: {e}")))
     }
 
     fn gc_collect(&mut self) {

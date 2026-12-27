@@ -1,0 +1,87 @@
+{
+  "pitch": {
+    "default_corp_credibility_bp": 7500,
+    "min_corp_credibility_bp": 1500,
+    "max_corp_credibility_bp": 10000,
+    "default_family_uncertainty_bp": 1400,
+    "min_family_uncertainty_bp": 150,
+    "max_negotiation_rounds": 3,
+    "peacetime_generational_gain_threshold_bp": 1500,
+    "peacetime_naval_revenue_share_bp": 4600,
+    "wartime_naval_revenue_share_bp": 6200,
+    "treasury_surplus_floor_cr": 3000,
+    "treasury_amortize_months": 96
+  },
+  "peacetime_modes": {
+    "combat_standby": {
+      "label_zh": "全装战备待命",
+      "mobilization_days": 0,
+      "compatible_with_rolling_refit": true,
+      "combat_ready_now": true,
+      "upkeep_offset_bp": 0,
+      "rent_mult_bp": 0,
+      "training_delta_bp": 80,
+      "extra_rel_months": 0
+    },
+    "port_lease_and_drill": {
+      "label_zh": "停港商业租舱+隔壁军训",
+      "mobilization_days": 18,
+      "compatible_with_rolling_refit": true,
+      "combat_ready_now": false,
+      "upkeep_offset_bp": 5000,
+      "rent_mult_bp": 10000,
+      "training_delta_bp": 180,
+      "extra_rel_months": 1
+    },
+    "armed_merchant_charter": {
+      "label_zh": "带员外租武装商运",
+      "mobilization_days": 35,
+      "compatible_with_rolling_refit": false,
+      "combat_ready_now": false,
+      "upkeep_offset_bp": 9000,
+      "rent_mult_bp": 13500,
+      "training_delta_bp": 320,
+      "extra_rel_months": 2
+    },
+    "deep_space_science": {
+      "label_zh": "深空科研实验母舰",
+      "mobilization_days": 25,
+      "compatible_with_rolling_refit": true,
+      "combat_ready_now": false,
+      "upkeep_offset_bp": 4500,
+      "rent_mult_bp": 8000,
+      "training_delta_bp": 120,
+      "extra_rel_months": 1
+    },
+    "orbital_mobile_factory": {
+      "label_zh": "边疆轨道移动基建工厂",
+      "mobilization_days": 28,
+      "compatible_with_rolling_refit": true,
+      "combat_ready_now": false,
+      "upkeep_offset_bp": 5800,
+      "rent_mult_bp": 9500,
+      "training_delta_bp": 100,
+      "extra_rel_months": 1
+    },
+    "royal_circuit_inspection": {
+      "label_zh": "皇家巡狩威慑反腐旗舰",
+      "mobilization_days": 10,
+      "compatible_with_rolling_refit": false,
+      "combat_ready_now": true,
+      "upkeep_offset_bp": 1500,
+      "rent_mult_bp": 0,
+      "training_delta_bp": 240,
+      "extra_rel_months": 1
+    },
+    "orbital_mothball": {
+      "label_zh": "轨道低耗封存",
+      "mobilization_days": 75,
+      "compatible_with_rolling_refit": false,
+      "combat_ready_now": false,
+      "upkeep_offset_bp": 7800,
+      "rent_mult_bp": 0,
+      "training_delta_bp": -120,
+      "extra_rel_months": 0
+    }
+  }
+}

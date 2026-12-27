@@ -16,6 +16,18 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": { "alloys": 1 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 7500,
+      "urban_metropolis": 11500,
+      "open_plains_arid": 10000,
+      "extreme_cold": 6800,
+      "extreme_heat_volcanic": 6500,
+      "subterranean_cavern": 8500
+    },
+    "counter_rules": [
+      { "target_id": "subterranean_sapper", "scope": "open_or_urban_strict", "mult_bp": 13500 },
+      { "target_id": "starweave_blade", "scope": "open_or_urban_strict", "mult_bp": 13500 }
+    ],
     "role_summary_zh": "廉价占领与城市驻防骨干，真空/极端气候较脆，易被重装甲与基因禁卫碾压"
   },
   "void_breacher": {
@@ -35,6 +47,21 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": { "alloys": 2, "armor_plate": 1 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 15000,
+      "urban_metropolis": 11000,
+      "open_plains_arid": 8200,
+      "extreme_cold": 8800,
+      "extreme_heat_volcanic": 8800,
+      "subterranean_cavern": 12500
+    },
+    "counter_rules": [
+      { "target_id": "siege_artillery", "scope": "any", "mult_bp": 20500 },
+      { "target_id": "ironfang_slag_lobber", "scope": "any", "mult_bp": 20500 },
+      { "target_id": "line_infantry", "scope": "close_or_cave", "mult_bp": 14000 },
+      { "target_id": "ironfang_mob", "scope": "close_or_cave", "mult_bp": 14000 },
+      { "target_id": "inverse_hush_zealot", "scope": "close_or_cave", "mult_bp": 14000 }
+    ],
     "role_summary_zh": "全密封零重力跳帮与狭廊破壁专精（舰内 1.50×），贴身端炮兵强手"
   },
   "mechanized_armor": {
@@ -54,6 +81,21 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": false,
     "batch_bom": { "alloys": 4, "armor_plate": 3 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 0,
+      "urban_metropolis": 10500,
+      "open_plains_arid": 14000,
+      "extreme_cold": 8500,
+      "extreme_heat_volcanic": 8500,
+      "subterranean_cavern": 4500
+    },
+    "counter_rules": [
+      { "target_id": "gene_paladin", "scope": "open_or_urban", "mult_bp": 21500 },
+      { "target_id": "line_infantry", "scope": "any", "mult_bp": 17500 },
+      { "target_id": "ironfang_mob", "scope": "any", "mult_bp": 17500 },
+      { "target_id": "inverse_hush_zealot", "scope": "any", "mult_bp": 17500 },
+      { "target_id": "void_breacher", "scope": "open_plains_arid", "mult_bp": 14500 }
+    ],
     "role_summary_zh": "开阔平原冲锋霸主，强克步兵与暴露在开阔地的基因禁卫；不可入舰舱狭廊，怕重炮与工兵伏击"
   },
   "siege_artillery": {
@@ -73,6 +115,25 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": false,
     "batch_bom": { "alloys": 3, "armor_plate": 1, "rare_gas": 2 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 0,
+      "urban_metropolis": 10500,
+      "open_plains_arid": 13500,
+      "extreme_cold": 9000,
+      "extreme_heat_volcanic": 8500,
+      "subterranean_cavern": 4000
+    },
+    "counter_rules": [
+      { "target_id": "mechanized_armor", "scope": "any", "mult_bp": 19000 },
+      { "target_id": "ironfang_juggernaut", "scope": "any", "mult_bp": 19000 },
+      { "target_id": "silicant_anvil_walker", "scope": "any", "mult_bp": 19000 },
+      { "target_id": "gene_paladin", "scope": "open_or_urban", "mult_bp": 19500 },
+      { "target_id": "inverse_bone_guard", "scope": "open_or_urban", "mult_bp": 19500 },
+      { "target_id": "starweave_crystal_guard", "scope": "open_or_urban", "mult_bp": 19500 },
+      { "target_id": "line_infantry", "scope": "any", "mult_bp": 16000 },
+      { "target_id": "ironfang_mob", "scope": "any", "mult_bp": 16000 },
+      { "target_id": "inverse_hush_zealot", "scope": "any", "mult_bp": 16000 }
+    ],
     "role_summary_zh": "远程毁灭重装甲、地堡与开阔地精英方阵；自身极脆，遭突击队/游骑兵/暗影刃近身即崩"
   },
   "subterranean_sapper": {
@@ -92,6 +153,19 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": { "alloys": 2, "armor_plate": 1 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 11500,
+      "urban_metropolis": 11500,
+      "open_plains_arid": 8000,
+      "extreme_cold": 9500,
+      "extreme_heat_volcanic": 9500,
+      "subterranean_cavern": 15500
+    },
+    "counter_rules": [
+      { "target_id": "mechanized_armor", "scope": "close_or_cave", "mult_bp": 18500 },
+      { "target_id": "silicant_anvil_walker", "scope": "close_or_cave", "mult_bp": 18500 },
+      { "target_id": "ironfang_juggernaut", "scope": "close_or_cave", "mult_bp": 18500 }
+    ],
     "role_summary_zh": "地下溶洞与坑道爆破专精（1.55×），巷战/地下伏击重装甲与巨型机甲利器"
   },
   "exo_hazmat_ranger": {
@@ -111,6 +185,19 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": { "alloys": 2, "armor_plate": 1, "superconductors": 1 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 12000,
+      "urban_metropolis": 8800,
+      "open_plains_arid": 9500,
+      "extreme_cold": 14500,
+      "extreme_heat_volcanic": 14000,
+      "subterranean_cavern": 11500
+    },
+    "counter_rules": [
+      { "target_id": "siege_artillery", "scope": "any", "mult_bp": 20500 },
+      { "target_id": "ironfang_slag_lobber", "scope": "any", "mult_bp": 20500 },
+      { "target_id": "swarm_phagocyte_swarm", "scope": "ship_corridor_zero_g", "mult_bp": 16500 }
+    ],
     "role_summary_zh": "极寒/酷热火山/真空毒域全天候精锐（1.35–1.55×），专克重炮与野外伏击"
   },
   "gene_paladin": {
@@ -130,6 +217,26 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": { "alloys": 3, "armor_plate": 2, "superconductors": 2, "rare_gas": 1 },
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 15500,
+      "urban_metropolis": 12500,
+      "open_plains_arid": 8500,
+      "extreme_cold": 11800,
+      "extreme_heat_volcanic": 11500,
+      "subterranean_cavern": 13800
+    },
+    "counter_rules": [
+      { "target_id": "inverse_bone_guard", "scope": "any", "mult_bp": 19000 },
+      { "target_id": "inverse_rift_stalker", "scope": "any", "mult_bp": 19000 },
+      { "target_id": "inverse_hush_zealot", "scope": "any", "mult_bp": 19000 },
+      { "target_id": "line_infantry", "scope": "close_or_cave", "mult_bp": 17000 },
+      { "target_id": "void_breacher", "scope": "close_or_cave", "mult_bp": 17000 },
+      { "target_id": "ironfang_mob", "scope": "close_or_cave", "mult_bp": 17000 },
+      { "target_id": "mechanized_armor", "scope": "open_plains_arid", "mult_bp": 7200 },
+      { "target_id": "silicant_anvil_walker", "scope": "open_plains_arid", "mult_bp": 7200 },
+      { "target_id": "swarm_phagocyte_swarm", "scope": "ship_corridor_zero_g", "mult_bp": 17000 },
+      { "target_id": "swarm_antibody_stalker", "scope": "ship_corridor_zero_g", "mult_bp": 17000 }
+    ],
     "role_summary_zh": "100人精锐小队（千人淬炼百人，余900回预备役）；狭廊跳帮与反熵蚀绝巅，但占领控地极低且开阔地会被等成本装甲+重炮齐射反杀"
   },
   "ironfang_mob": {
@@ -149,6 +256,15 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 13000,
+      "urban_metropolis": 11000,
+      "open_plains_arid": 10500,
+      "extreme_cold": 6500,
+      "extreme_heat_volcanic": 10500,
+      "subterranean_cavern": 12000
+    },
+    "counter_rules": [],
     "role_summary_zh": "废料孢子狂潮，舰舱白刃冲锋凶悍，畏极寒、失压真空与远程重炮洗地"
   },
   "ironfang_slag_lobber": {
@@ -168,6 +284,19 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 9500,
+      "urban_metropolis": 11500,
+      "open_plains_arid": 11500,
+      "extreme_cold": 7500,
+      "extreme_heat_volcanic": 12000,
+      "subterranean_cavern": 9000
+    },
+    "counter_rules": [
+      { "target_id": "line_infantry", "scope": "any", "mult_bp": 16000 },
+      { "target_id": "ironfang_mob", "scope": "any", "mult_bp": 16000 },
+      { "target_id": "inverse_hush_zealot", "scope": "any", "mult_bp": 16000 }
+    ],
     "role_summary_zh": "粗放高爆熔渣压制步军集群，遭快速突击兵切入即溃"
   },
   "ironfang_juggernaut": {
@@ -187,6 +316,15 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 11500,
+      "urban_metropolis": 12000,
+      "open_plains_arid": 11000,
+      "extreme_cold": 8000,
+      "extreme_heat_volcanic": 11000,
+      "subterranean_cavern": 10500
+    },
+    "counter_rules": [],
     "role_summary_zh": "铆接厚钢外甲巨兽，破城与破门强横，怕远震重炮与穴城工兵爆破"
   },
   "starweave_blade": {
@@ -206,6 +344,18 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 12500,
+      "urban_metropolis": 12000,
+      "open_plains_arid": 12500,
+      "extreme_cold": 10500,
+      "extreme_heat_volcanic": 10000,
+      "subterranean_cavern": 11000
+    },
+    "counter_rules": [
+      { "target_id": "siege_artillery", "scope": "any", "mult_bp": 20500 },
+      { "target_id": "ironfang_slag_lobber", "scope": "any", "mult_bp": 20500 }
+    ],
     "role_summary_zh": "高速光学隐匿刺客，秒杀重炮阵地与后排，身板极脆畏持续交叉火力"
   },
   "starweave_void_strand": {
@@ -225,6 +375,18 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 15500,
+      "urban_metropolis": 10500,
+      "open_plains_arid": 9500,
+      "extreme_cold": 11000,
+      "extreme_heat_volcanic": 11000,
+      "subterranean_cavern": 12500
+    },
+    "counter_rules": [
+      { "target_id": "line_infantry", "scope": "ship_corridor_zero_g", "mult_bp": 15000 },
+      { "target_id": "ironfang_mob", "scope": "ship_corridor_zero_g", "mult_bp": 15000 }
+    ],
     "role_summary_zh": "零重力失压舰舱夺舰专家，机动极高"
   },
   "starweave_crystal_guard": {
@@ -244,6 +406,15 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 13500,
+      "urban_metropolis": 12000,
+      "open_plains_arid": 11000,
+      "extreme_cold": 12000,
+      "extreme_heat_volcanic": 12000,
+      "subterranean_cavern": 12500
+    },
+    "counter_rules": [],
     "role_summary_zh": "古老晶核构装禁卫，极罕见且难补充，攻防极稳"
   },
   "silicant_cyber_guard": {
@@ -263,6 +434,18 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 12000,
+      "urban_metropolis": 10500,
+      "open_plains_arid": 10500,
+      "extreme_cold": 13500,
+      "extreme_heat_volcanic": 14500,
+      "subterranean_cavern": 12500
+    },
+    "counter_rules": [
+      { "target_id": "subterranean_sapper", "scope": "open_or_urban_strict", "mult_bp": 13500 },
+      { "target_id": "starweave_blade", "scope": "open_or_urban_strict", "mult_bp": 13500 }
+    ],
     "role_summary_zh": "全硅基义体步兵，100%免疫极寒/酷热火山/毒雾真空与熵蚀恐惧"
   },
   "silicant_anvil_walker": {
@@ -282,6 +465,20 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": false,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 0,
+      "urban_metropolis": 11000,
+      "open_plains_arid": 14500,
+      "extreme_cold": 12500,
+      "extreme_heat_volcanic": 14500,
+      "subterranean_cavern": 5000
+    },
+    "counter_rules": [
+      { "target_id": "gene_paladin", "scope": "open_or_urban", "mult_bp": 21500 },
+      { "target_id": "line_infantry", "scope": "any", "mult_bp": 17500 },
+      { "target_id": "ironfang_mob", "scope": "any", "mult_bp": 17500 },
+      { "target_id": "inverse_hush_zealot", "scope": "any", "mult_bp": 17500 }
+    ],
     "role_summary_zh": "重型四足围城炮台，开阔与火山地表轰碎装甲与禁卫，无法入舰舱且怕地下工兵近身"
   },
   "silicant_sear_adept": {
@@ -301,6 +498,18 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 14500,
+      "urban_metropolis": 11000,
+      "open_plains_arid": 9000,
+      "extreme_cold": 12500,
+      "extreme_heat_volcanic": 14000,
+      "subterranean_cavern": 13500
+    },
+    "counter_rules": [
+      { "target_id": "line_infantry", "scope": "ship_corridor_zero_g", "mult_bp": 15000 },
+      { "target_id": "ironfang_mob", "scope": "ship_corridor_zero_g", "mult_bp": 15000 }
+    ],
     "role_summary_zh": "擅长舰内动力舱破拆与工业据点攻防"
   },
   "inverse_hush_zealot": {
@@ -320,6 +529,15 @@
     "inflicts_entropy_dread": true,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 9500,
+      "urban_metropolis": 12000,
+      "open_plains_arid": 9500,
+      "extreme_cold": 7500,
+      "extreme_heat_volcanic": 8500,
+      "subterranean_cavern": 11000
+    },
+    "counter_rules": [],
     "role_summary_zh": "狂热亚空间信徒潮，对普通驻军施加 -25% 熵蚀恐惧士气冲击"
   },
   "inverse_rift_stalker": {
@@ -339,6 +557,18 @@
     "inflicts_entropy_dread": true,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 13500,
+      "urban_metropolis": 13000,
+      "open_plains_arid": 9500,
+      "extreme_cold": 10000,
+      "extreme_heat_volcanic": 10500,
+      "subterranean_cavern": 12500
+    },
+    "counter_rules": [
+      { "target_id": "siege_artillery", "scope": "any", "mult_bp": 20500 },
+      { "target_id": "ironfang_slag_lobber", "scope": "any", "mult_bp": 20500 }
+    ],
     "role_summary_zh": "都市与狭廊突袭猎手，制造恐慌并切杀炮兵"
   },
   "inverse_bone_guard": {
@@ -358,6 +588,15 @@
     "inflicts_entropy_dread": true,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 14000,
+      "urban_metropolis": 12500,
+      "open_plains_arid": 9500,
+      "extreme_cold": 11000,
+      "extreme_heat_volcanic": 11500,
+      "subterranean_cavern": 13000
+    },
+    "counter_rules": [],
     "role_summary_zh": "亚空间畸变重甲冠军，舰舱与巷战极难啃，唯曜髓基因禁卫可凭纯净基因免疫恐惧并精准反杀"
   },
   "swarm_phagocyte_swarm": {
@@ -377,6 +616,15 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 12000,
+      "urban_metropolis": 6000,
+      "open_plains_arid": 6000,
+      "extreme_cold": 6000,
+      "extreme_heat_volcanic": 6000,
+      "subterranean_cavern": 6000
+    },
+    "counter_rules": [],
     "role_summary_zh": "生物巨兽早期体液免疫群，沿胃囊与体腔蜂拥吞噬异物入侵者"
   },
   "swarm_antibody_stalker": {
@@ -396,6 +644,19 @@
     "inflicts_entropy_dread": false,
     "corridor_deployable": true,
     "batch_bom": {},
+    "theater_adaptability_bp": {
+      "ship_corridor_zero_g": 14500,
+      "urban_metropolis": 7000,
+      "open_plains_arid": 7000,
+      "extreme_cold": 7000,
+      "extreme_heat_volcanic": 7000,
+      "subterranean_cavern": 7000
+    },
+    "counter_rules": [
+      { "target_id": "line_infantry", "scope": "ship_corridor_zero_g", "mult_bp": 15000 },
+      { "target_id": "void_breacher", "scope": "ship_corridor_zero_g", "mult_bp": 15000 },
+      { "target_id": "subterranean_sapper", "scope": "ship_corridor_zero_g", "mult_bp": 15000 }
+    ],
     "role_summary_zh": "生物巨兽高危期沿搏动大动脉高速围猎携样特战队的特化免疫掠食兽"
   }
 }

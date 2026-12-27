@@ -21,7 +21,7 @@ use crate::v2::types::{
     FleetV2, FrozenShipSpecs, GovCandidate, Governor, HouseDealOffer, HouseStance, HullClass,
     ItemKey, KickbackDemand, LocationId, NobleHouse, OwnerId, PlanetGovRecord, PlanetGovernance,
     PlanetNode, PlanetPopPool, PlanetaryResourceRouting, ShipInstance, WorldV2,
-    BASELINE_COLONY_POP, MAX_GOV_RETENTION_BP, PERSONS_PER_POP, PLANET_RECLAMATION_COST_TRADE,
+    BASELINE_COLONY_POP, PERSONS_PER_POP, PLANET_RECLAMATION_COST_TRADE,
 };
 
 const GOV_SURNAMES: &[&str] = &[
@@ -39,23 +39,62 @@ const CREST_COLORS: &[&str] = &[
 pub const DEFAULT_NEW_FIEF_DUE_BP: u16 = 3_000;
 
 /// Upfront sovereign charter / investiture fee paid `AccountId::NobleHouse -> AccountId::Polity`
+/// when colonizing a frontier planet under `settle_system(..., "feudal_fief", ...)`,
+/// parameterized directly by `VassalGovernorData`.
+/// Inversely coupled to `due_bp`: lower ongoing tribute = higher immediate sovereignty buy-out!
+/// At default `3000 bp` + `150 Cr` claim = `550 Cr` to Crown (`Polity`).
+pub fn compute_feudal_charter_fee_with_data(
+    claim_cost: Milli,
+    due_bp: u16,
+    cfg: &sc_v2_data::types::VassalGovernorData,
+) -> Milli {
+    let ceiling = cfg.feudal_charter_due_ceiling_bp;
+    let divisor = cfg.feudal_charter_due_divisor_bp.max(1);
+    let max_delta = (ceiling - 1_500).max(0);
+    let scale_bp = ((ceiling - i64::from(due_bp)).clamp(0, max_delta) * 10_000) / divisor;
+    claim_cost + Milli::from_int(cfg.feudal_charter_base_cr.max(0)).mul_bp_floor(scale_bp)
+}
+
+/// Upfront sovereign charter / investiture fee paid `AccountId::NobleHouse -> AccountId::Polity`
 /// when colonizing a frontier planet under `settle_system(..., "feudal_fief", ...)`.
 /// Inversely coupled to `due_bp`: lower ongoing tribute = higher immediate sovereignty buy-out!
 /// At default `3000 bp` + `150 Cr` claim = `550 Cr` to Crown (`Polity`).
 pub fn compute_feudal_charter_fee(claim_cost: Milli, due_bp: u16) -> Milli {
-    claim_cost
-        + Milli::from_int(400).mul_bp_floor(
-            ((6_500i64 - (due_bp as i64)).clamp(0, 5_000) * 10_000 / 3_500) as i64,
-        )
+    compute_feudal_charter_fee_with_data(
+        claim_cost,
+        due_bp,
+        &sc_v2_data::types::CompiledV2Data::official_base_static().vassal_governor,
+    )
+}
+
+/// Upfront sovereign charter / investiture fee paid `AccountId::NobleHouse -> AccountId::Polity`
+/// when handing an already-operational planet to a hereditary `NobleHouse` (`enfeoff_noble`),
+/// parameterized directly by `VassalGovernorData`.
+pub fn compute_operational_fief_charter_fee_with_data(
+    district_count: u32,
+    due_bp: u16,
+    cfg: &sc_v2_data::types::VassalGovernorData,
+) -> Milli {
+    let base = Milli::from_int(
+        cfg.operational_fief_base_cr.max(0)
+            + cfg.operational_fief_per_district_cr.max(0) * i64::from(district_count),
+    );
+    let ceiling = cfg.operational_fief_due_ceiling_bp;
+    let divisor = cfg.operational_fief_due_divisor_bp.max(1);
+    let max_delta = (ceiling - 1_500).max(0);
+    let scale_bp = ((ceiling - i64::from(due_bp)).clamp(0, max_delta) * 10_000) / divisor;
+    base.mul_bp_floor(scale_bp)
 }
 
 /// Upfront sovereign charter / investiture fee paid `AccountId::NobleHouse -> AccountId::Polity`
 /// when handing an already-operational planet to a hereditary `NobleHouse` (`enfeoff_noble`).
 /// `base = 300 + 45 * district_count` Cr scaled by `(7_000 - due_bp) / 4_000`.
 pub fn compute_operational_fief_charter_fee(district_count: u32, due_bp: u16) -> Milli {
-    let base = Milli::from_int(300 + 45 * i64::from(district_count));
-    let scale_bp = ((7_000i64 - i64::from(due_bp)).clamp(0, 5_500) * 10_000) / 4_000;
-    base.mul_bp_floor(scale_bp)
+    compute_operational_fief_charter_fee_with_data(
+        district_count,
+        due_bp,
+        &sc_v2_data::types::CompiledV2Data::official_base_static().vassal_governor,
+    )
 }
 
 /// Summary of real-buyer capital-side asset liquidation performed when a family migrates.
@@ -413,7 +452,9 @@ pub fn migrate_noble_house(
     } else {
         crate::v2::planetary::initial_colony_freight_cost(hops)
     };
-    let due = due_bp.unwrap_or(DEFAULT_NEW_FIEF_DUE_BP).clamp(1_500, 7_000);
+    let due = due_bp
+        .unwrap_or(world.data().vassal_governor.default_new_fief_due_bp)
+        .clamp(1_500, 7_000);
 
     let house_acc = AccountId::NobleHouse(house_id.to_string());
     let cur_bal = world.ledger.balance(&house_acc);
@@ -1572,7 +1613,11 @@ pub fn enfeoff_noble(
     let house_id = legacy.clone().unwrap_or_else(|| world.ids.alloc("house"));
     // --- [phase2-voyager-nomads] ---
     crate::v2::voyagers::cancel_unapproved_voyage_petition_on_fief(world, &house_id);
-    let charter_fee = compute_operational_fief_charter_fee(district_count, due_bp);
+    let charter_fee = compute_operational_fief_charter_fee_with_data(
+        district_count,
+        due_bp,
+        &world.data().vassal_governor,
+    );
 
     // Validate Crown seed grant, operational fief charter fee, and migrating capital family freight
     // atomically BEFORE any state mutation!
@@ -1854,7 +1899,7 @@ pub fn appoint_governor(
     let salary = cand.expected_salary;
     let retention = local_retention_bp
         .unwrap_or(3_500)
-        .min(MAX_GOV_RETENTION_BP);
+        .min(world.data().vassal_governor.governor_retention_max_bp);
     let hops = crate::v2::military::find_system_route(world, &cap_sys, &pl_sys_id, None)
         .map(|p| p.len().saturating_sub(1) as u32)
         .unwrap_or(1);
@@ -1934,7 +1979,7 @@ pub fn set_governor_retention(
         (pl.name.clone(), spire)
     };
 
-    let clamped = local_retention_bp.min(MAX_GOV_RETENTION_BP);
+    let clamped = local_retention_bp.min(world.data().vassal_governor.governor_retention_max_bp);
     let (gov_id, eff_hops, turnover_pen) = {
         let rec = world
             .governance
@@ -2260,7 +2305,9 @@ pub fn settle_system(
         "feudal_fief" => {
             // Lord pays 0 Cr! Resolve unlanded Noble House or charter a new Noble House.
             // The migrating/chartered Noble House MUST pay FULL claim + reclamation + initial settler freight!
-            let due = due_bp.unwrap_or(DEFAULT_NEW_FIEF_DUE_BP).clamp(1_500, 6_000);
+            let due = due_bp
+                .unwrap_or(world.data().vassal_governor.default_new_fief_due_bp)
+                .clamp(1_500, 6_000);
             let req_hid = house_id.map(str::trim).filter(|s| !s.is_empty());
             let req_hname = house_name.map(str::trim).filter(|s| !s.is_empty());
 
@@ -2323,7 +2370,11 @@ pub fn settle_system(
                 }
             };
 
-            let charter_fee = compute_feudal_charter_fee(claim_cost, due);
+            let charter_fee = compute_feudal_charter_fee_with_data(
+                claim_cost,
+                due,
+                &world.data().vassal_governor,
+            );
             let physical_cost = reclamation_cost + freight_cost;
             let required_startup = charter_fee + physical_cost;
             let house_acc = AccountId::NobleHouse(resolved_hid.clone());
@@ -3804,7 +3855,9 @@ pub fn settle_governance_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     .get(&gov_id)
                     .map(|g| g.ability_bp)
                     .unwrap_or(10_000);
-                let ret_bp = local_retention_bp.min(MAX_GOV_RETENTION_BP) as i64;
+                let ret_bp = local_retention_bp
+                    .min(world.data().vassal_governor.governor_retention_max_bp)
+                    as i64;
                 let eta = crate::v2::planetary::governor_efficiency_bp(
                     rec_snapshot.effective_hops,
                     local_retention_bp,
@@ -4423,7 +4476,7 @@ mod tests {
     use crate::v2::types::{
         ContractBook, ControllerKind, CorpState, DualMarketState, ExternalTxKind, GalaxySpec,
         GovernanceBook, IdAllocator, ImperialCharter, PolityState, SimClock, V2RulesConfig,
-        Vic3FiscalPolicy, V2_SCHEMA_VERSION,
+        Vic3FiscalPolicy, MAX_GOV_RETENTION_BP, V2_SCHEMA_VERSION,
     };
     use std::collections::BTreeSet;
 

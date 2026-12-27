@@ -301,6 +301,15 @@ pub struct LutRegistrySpec {
     pub luts_1d: BTreeMap<String, Lut1DSpec>,
 }
 
+/// Pure-integer unit counter rule embedded inside `data/v2/units/ground_units.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitCounterRule {
+    pub target_id: String,
+    /// `"any"` | `"open_or_urban"` | `"open_or_urban_strict"` | `"close_or_cave"` | `"open_plains_arid"` | `"ship_corridor_zero_g"`
+    pub scope: String,
+    pub mult_bp: i64,
+}
+
 /// Pure-integer ground/boarding unit definition from `data/v2/units/ground_units.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroundUnitDef {
@@ -321,7 +330,158 @@ pub struct GroundUnitDef {
     pub corridor_deployable: bool,
     #[serde(default)]
     pub batch_bom: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub theater_adaptability_bp: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub counter_rules: Vec<UnitCounterRule>,
     pub role_summary_zh: String,
+}
+
+impl GroundUnitDef {
+    pub fn adaptability_bp(&self, theater_key: &str) -> i128 {
+        if let Some(&v) = self.theater_adaptability_bp.get(theater_key) {
+            return i128::from(v.max(0));
+        }
+        if theater_key == "ship_corridor_zero_g" && !self.corridor_deployable {
+            0
+        } else {
+            10_000
+        }
+    }
+
+    pub fn counter_mult_bp(&self, target_id: &str, theater_key: &str) -> i128 {
+        let open_or_urban = matches!(
+            theater_key,
+            "open_plains_arid" | "urban_metropolis" | "extreme_heat_volcanic" | "extreme_cold"
+        );
+        let open_or_urban_strict =
+            matches!(theater_key, "open_plains_arid" | "urban_metropolis");
+        let close_or_cave = matches!(
+            theater_key,
+            "ship_corridor_zero_g" | "subterranean_cavern" | "urban_metropolis"
+        );
+        for r in &self.counter_rules {
+            if r.target_id != target_id {
+                continue;
+            }
+            let scope_match = match r.scope.as_str() {
+                "any" => true,
+                "open_or_urban" => open_or_urban,
+                "open_or_urban_strict" => open_or_urban_strict,
+                "close_or_cave" => close_or_cave,
+                exact => exact == theater_key,
+            };
+            if scope_match {
+                return i128::from(r.mult_bp.clamp(2_000, 40_000));
+            }
+        }
+        10_000
+    }
+}
+
+/// Governance & vassal/governor parameters loaded from `data/v2/governance/vassal_governor.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VassalGovernorData {
+    pub default_new_fief_due_bp: u16,
+    pub feudal_charter_base_cr: i64,
+    pub feudal_charter_due_ceiling_bp: i64,
+    pub feudal_charter_due_divisor_bp: i64,
+    pub operational_fief_base_cr: i64,
+    pub operational_fief_per_district_cr: i64,
+    pub operational_fief_due_ceiling_bp: i64,
+    pub operational_fief_due_divisor_bp: i64,
+    pub direct_rule_distance_decay_per_hop_bp: i64,
+    pub governor_retention_max_bp: u16,
+    pub governor_base_dev_reinvest_bp: i64,
+    pub vassal_base_dev_reinvest_bp: i64,
+    pub vassal_min_cash_reserve_cr: i64,
+    pub governor_min_cash_reserve_cr: i64,
+    pub vassal_academy_priority_pop: i64,
+    pub vassal_hitech_priority_infra_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PitchPolicyData {
+    pub default_corp_credibility_bp: i64,
+    pub min_corp_credibility_bp: i64,
+    pub max_corp_credibility_bp: i64,
+    pub default_family_uncertainty_bp: i64,
+    pub min_family_uncertainty_bp: i64,
+    pub max_negotiation_rounds: u8,
+    pub peacetime_generational_gain_threshold_bp: i64,
+    pub peacetime_naval_revenue_share_bp: i64,
+    pub wartime_naval_revenue_share_bp: i64,
+    pub treasury_surplus_floor_cr: i64,
+    pub treasury_amortize_months: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeacetimeModeDef {
+    pub label_zh: String,
+    pub mobilization_days: u16,
+    pub compatible_with_rolling_refit: bool,
+    pub combat_ready_now: bool,
+    pub upkeep_offset_bp: i64,
+    pub rent_mult_bp: i64,
+    pub training_delta_bp: i64,
+    pub extra_rel_months: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeacetimeAndPitchData {
+    pub pitch: PitchPolicyData,
+    pub peacetime_modes: BTreeMap<String, PeacetimeModeDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoyagersData {
+    pub min_voyage_due_bp: u16,
+    pub max_voyage_due_bp: u16,
+    pub default_voyage_due_bp: u16,
+    pub nomad_guild_count: usize,
+    pub nomad_commission_threshold_cr: i64,
+    pub nomad_working_reserve_cr: i64,
+    pub voyager_monthly_opex_base_cr: i64,
+    pub voyager_seed_and_6m_reserve_cr: i64,
+    pub voyager_post_ark_min_reserve_cr: i64,
+    pub voyager_distressed_dissolve_months: u8,
+    pub voyager_titan_commission_threshold_cr: i64,
+    pub voyager_titan_working_reserve_cr: i64,
+    pub rd_thresholds_by_gen: [u32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlindBoxData {
+    pub void_salvage_pool_genesis_cr: i64,
+    pub min_remoteness_bp: u32,
+    pub vessel_cooldown_days: u64,
+    pub anomaly_decision_window_days: u64,
+    pub max_resolved_history: usize,
+    pub safe_passage_base_weight: i64,
+    pub pirate_base_weight: i64,
+    pub leviathan_base_weight: i64,
+    pub derelict_base_weight: i64,
+    pub storm_base_weight: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebellionParliamentData {
+    pub feudal_imperial_yard_preference_bp: u16,
+    pub republic_imperial_yard_preference_bp: u16,
+    pub pact_join_grievance_threshold_bp: u16,
+    pub peace_petition_low_support_bp: i64,
+    pub peace_petition_high_fatigue_bp: i64,
+    pub rebellion_launch_grievance_bp: i64,
+    pub rebellion_min_members: usize,
+    pub parliament_bill_expiry_days: u64,
+    pub republic_reform_gov_share_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldSystemsData {
+    pub voyagers: VoyagersData,
+    pub blind_box: BlindBoxData,
+    pub rebellion_parliament: RebellionParliamentData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -799,6 +959,9 @@ pub struct CompiledV2Data {
     pub physics_domains: PhysicsDomainsData,
     pub physics_materials: PhysicsMaterialsData,
     pub gen0_components: Gen0ComponentCatalogData,
+    pub vassal_governor: VassalGovernorData,
+    pub peacetime_and_pitch: PeacetimeAndPitchData,
+    pub world_systems: WorldSystemsData,
     pub dense_id_tables: CatalogDenseIdTables,
     pub merged_json_root: Value,
     pub lua_sources: BTreeMap<String, String>,
@@ -815,6 +978,9 @@ const EMBED_WILD_FACTIONS: &str = include_str!("../../../data/v2/crises/wild_fac
 const EMBED_PHYSICS_DOMAINS: &str = include_str!("../../../data/v2/physics/domains.json");
 const EMBED_PHYSICS_MATERIALS: &str = include_str!("../../../data/v2/physics/materials.json");
 const EMBED_COMPONENTS_GEN0: &str = include_str!("../../../data/v2/physics/components_gen0.json");
+const EMBED_VASSAL_GOVERNOR: &str = include_str!("../../../data/v2/governance/vassal_governor.json");
+const EMBED_PEACETIME_PITCH: &str = include_str!("../../../data/v2/economy/peacetime_and_pitch.json");
+const EMBED_WORLD_SYSTEMS: &str = include_str!("../../../data/v2/world/voyagers_blindbox_rebellion.json");
 
 const EMBED_LUA_DAILY_CURVES: &str = include_str!("../../../scripts/v2/formulas/daily_curves.lua");
 const EMBED_LUA_EVENTS: &str = include_str!("../../../scripts/v2/narrative/events.lua");
@@ -823,6 +989,11 @@ const EMBED_LUA_WILD_DIRECTOR: &str = include_str!("../../../scripts/v2/director
 const EMBED_LUA_COSMOS_GENERATE: &str = include_str!("../../../scripts/v2/cosmos/generate.lua");
 const EMBED_LUA_COSMOS_EVAL: &str = include_str!("../../../scripts/v2/cosmos/eval.lua");
 const EMBED_LUA_CORP_SCIENCE_AI: &str = include_str!("../../../scripts/v2/ai/corp_science_ai.lua");
+const EMBED_LUA_VASSAL_GOVERNOR: &str = include_str!("../../../scripts/v2/governance/vassal_governor.lua");
+const EMBED_LUA_PEACETIME_POLICY: &str = include_str!("../../../scripts/v2/economy/peacetime_policy.lua");
+const EMBED_LUA_PARLIAMENT_REBELLION: &str = include_str!("../../../scripts/v2/world/parliament_rebellion.lua");
+const EMBED_LUA_BLINDBOX_VOYAGERS: &str = include_str!("../../../scripts/v2/world/blind_box_and_voyagers.lua");
+const EMBED_LUA_SOVEREIGN_CORP_AI: &str = include_str!("../../../scripts/v2/ai/sovereign_and_corp_ai.lua");
 
 static OFFICIAL_BASE_CACHE: OnceLock<Arc<CompiledV2Data>> = OnceLock::new();
 
@@ -936,6 +1107,39 @@ impl CompiledV2Data {
                         .expect("embedded physics/components_gen0.json must pass strict integer gate"),
                     )
                     .expect("mount physics/components_gen0");
+                merger
+                    .mount_base(
+                        &["governance", "vassal_governor"],
+                        "data/v2/governance/vassal_governor.json",
+                        parse_strict_integer_json(
+                            "data/v2/governance/vassal_governor.json",
+                            EMBED_VASSAL_GOVERNOR,
+                        )
+                        .expect("embedded governance/vassal_governor.json must pass strict integer gate"),
+                    )
+                    .expect("mount governance/vassal_governor");
+                merger
+                    .mount_base(
+                        &["economy", "peacetime_and_pitch"],
+                        "data/v2/economy/peacetime_and_pitch.json",
+                        parse_strict_integer_json(
+                            "data/v2/economy/peacetime_and_pitch.json",
+                            EMBED_PEACETIME_PITCH,
+                        )
+                        .expect("embedded economy/peacetime_and_pitch.json must pass strict integer gate"),
+                    )
+                    .expect("mount economy/peacetime_and_pitch");
+                merger
+                    .mount_base(
+                        &["world", "voyagers_blindbox_rebellion"],
+                        "data/v2/world/voyagers_blindbox_rebellion.json",
+                        parse_strict_integer_json(
+                            "data/v2/world/voyagers_blindbox_rebellion.json",
+                            EMBED_WORLD_SYSTEMS,
+                        )
+                        .expect("embedded world/voyagers_blindbox_rebellion.json must pass strict integer gate"),
+                    )
+                    .expect("mount world/voyagers_blindbox_rebellion");
 
                 let mut lua_sources = BTreeMap::new();
                 lua_sources.insert(
@@ -965,6 +1169,26 @@ impl CompiledV2Data {
                 lua_sources.insert(
                     "ai/corp_science_ai.lua".to_string(),
                     EMBED_LUA_CORP_SCIENCE_AI.to_string(),
+                );
+                lua_sources.insert(
+                    "governance/vassal_governor.lua".to_string(),
+                    EMBED_LUA_VASSAL_GOVERNOR.to_string(),
+                );
+                lua_sources.insert(
+                    "economy/peacetime_policy.lua".to_string(),
+                    EMBED_LUA_PEACETIME_POLICY.to_string(),
+                );
+                lua_sources.insert(
+                    "world/parliament_rebellion.lua".to_string(),
+                    EMBED_LUA_PARLIAMENT_REBELLION.to_string(),
+                );
+                lua_sources.insert(
+                    "world/blind_box_and_voyagers.lua".to_string(),
+                    EMBED_LUA_BLINDBOX_VOYAGERS.to_string(),
+                );
+                lua_sources.insert(
+                    "ai/sovereign_and_corp_ai.lua".to_string(),
+                    EMBED_LUA_SOVEREIGN_CORP_AI.to_string(),
                 );
 
                 Arc::new(
@@ -1053,6 +1277,21 @@ impl CompiledV2Data {
             "physics/components_gen0.json",
             load_base_json("physics/components_gen0.json", EMBED_COMPONENTS_GEN0)?,
         )?;
+        merger.mount_base(
+            &["governance", "vassal_governor"],
+            "governance/vassal_governor.json",
+            load_base_json("governance/vassal_governor.json", EMBED_VASSAL_GOVERNOR)?,
+        )?;
+        merger.mount_base(
+            &["economy", "peacetime_and_pitch"],
+            "economy/peacetime_and_pitch.json",
+            load_base_json("economy/peacetime_and_pitch.json", EMBED_PEACETIME_PITCH)?,
+        )?;
+        merger.mount_base(
+            &["world", "voyagers_blindbox_rebellion"],
+            "world/voyagers_blindbox_rebellion.json",
+            load_base_json("world/voyagers_blindbox_rebellion.json", EMBED_WORLD_SYSTEMS)?,
+        )?;
 
         // Load base Lua scripts.
         let mut lua_sources = BTreeMap::new();
@@ -1064,6 +1303,11 @@ impl CompiledV2Data {
             ("cosmos/generate.lua", EMBED_LUA_COSMOS_GENERATE),
             ("cosmos/eval.lua", EMBED_LUA_COSMOS_EVAL),
             ("ai/corp_science_ai.lua", EMBED_LUA_CORP_SCIENCE_AI),
+            ("governance/vassal_governor.lua", EMBED_LUA_VASSAL_GOVERNOR),
+            ("economy/peacetime_policy.lua", EMBED_LUA_PEACETIME_POLICY),
+            ("world/parliament_rebellion.lua", EMBED_LUA_PARLIAMENT_REBELLION),
+            ("world/blind_box_and_voyagers.lua", EMBED_LUA_BLINDBOX_VOYAGERS),
+            ("ai/sovereign_and_corp_ai.lua", EMBED_LUA_SOVEREIGN_CORP_AI),
         ] {
             let p = scripts_dir.join(rel);
             let src = if p.exists() {
@@ -1192,6 +1436,14 @@ impl CompiledV2Data {
             merged_json_root: self.merged_json_root.clone(),
             lua_sources: self.lua_sources.clone(),
         }
+    }
+
+    /// Resolve dense bitset index (`0..128`) for any canonical unit ID (`base` or `mod`).
+    pub fn ground_unit_dense_index(&self, unit_id: &str) -> Option<usize> {
+        self.dense_id_tables
+            .ground_unit_ids
+            .binary_search_by(|s| s.as_str().cmp(unit_id))
+            .ok()
     }
 
     /// Live hot-reload structural compatibility gate (`06_final_design.md §3.1`):
@@ -1477,6 +1729,81 @@ impl CompiledV2Data {
             "physics/components_gen0.json",
         )?;
 
+        let vassal_governor: VassalGovernorData = serde_json::from_value(
+            merged_json_root
+                .pointer("/governance/vassal_governor")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "governance/vassal_governor.json".to_string(),
+                    pointer: "/governance/vassal_governor".to_string(),
+                    message: "missing /governance/vassal_governor".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "governance/vassal_governor.json".to_string(),
+            pointer: "/governance/vassal_governor".to_string(),
+            message: format!("invalid VassalGovernorData: {e}"),
+        })?;
+        if vassal_governor.feudal_charter_due_divisor_bp < 1
+            || vassal_governor.operational_fief_due_divisor_bp < 1
+        {
+            return Err(DataCompileError::Validation {
+                file: "governance/vassal_governor.json".to_string(),
+                pointer: "/governance/vassal_governor".to_string(),
+                message: "charter due divisors must be >= 1".to_string(),
+            });
+        }
+
+        let peacetime_and_pitch: PeacetimeAndPitchData = serde_json::from_value(
+            merged_json_root
+                .pointer("/economy/peacetime_and_pitch")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "economy/peacetime_and_pitch.json".to_string(),
+                    pointer: "/economy/peacetime_and_pitch".to_string(),
+                    message: "missing /economy/peacetime_and_pitch".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "economy/peacetime_and_pitch.json".to_string(),
+            pointer: "/economy/peacetime_and_pitch".to_string(),
+            message: format!("invalid PeacetimeAndPitchData: {e}"),
+        })?;
+        if peacetime_and_pitch.pitch.treasury_amortize_months < 1
+            || peacetime_and_pitch.peacetime_modes.is_empty()
+        {
+            return Err(DataCompileError::Validation {
+                file: "economy/peacetime_and_pitch.json".to_string(),
+                pointer: "/economy/peacetime_and_pitch".to_string(),
+                message: "invalid peacetime_and_pitch configuration".to_string(),
+            });
+        }
+
+        let world_systems: WorldSystemsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/world/voyagers_blindbox_rebellion")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "world/voyagers_blindbox_rebellion.json".to_string(),
+                    pointer: "/world/voyagers_blindbox_rebellion".to_string(),
+                    message: "missing /world/voyagers_blindbox_rebellion".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "world/voyagers_blindbox_rebellion.json".to_string(),
+            pointer: "/world/voyagers_blindbox_rebellion".to_string(),
+            message: format!("invalid WorldSystemsData: {e}"),
+        })?;
+        if world_systems.voyagers.max_voyage_due_bp < world_systems.voyagers.min_voyage_due_bp
+            || world_systems.blind_box.min_remoteness_bp >= 10_000
+        {
+            return Err(DataCompileError::Validation {
+                file: "world/voyagers_blindbox_rebellion.json".to_string(),
+                pointer: "/world/voyagers_blindbox_rebellion".to_string(),
+                message: "invalid voyagers or blind_box bounds".to_string(),
+            });
+        }
+
         let dense_id_tables = CatalogDenseIdTables {
             narrative_event_ids: narrative_events.keys().cloned().collect(),
             lut_1d_ids: lut_registry.luts_1d.keys().cloned().collect(),
@@ -1527,6 +1854,9 @@ impl CompiledV2Data {
             physics_domains,
             physics_materials,
             gen0_components,
+            vassal_governor,
+            peacetime_and_pitch,
+            world_systems,
             dense_id_tables,
             merged_json_root,
             lua_sources,

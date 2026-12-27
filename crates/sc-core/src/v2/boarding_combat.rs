@@ -17,7 +17,7 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::corp_science::sync_science_unlocked_tags;
 use crate::v2::force_transfer::{self, OwnedGroundSlice};
-use crate::v2::ground_warfare::{self, CombatTheater, FrontCombatInput, GroundUnitKind};
+use crate::v2::ground_warfare::{self, CombatTheater, GroundUnitKind, OpenFrontCombatInput};
 use crate::v2::military::polities_at_war;
 use crate::v2::patent_ecosystem::{
     ensure_patent_ecosystem_initialized, frontier_work_required,
@@ -522,6 +522,13 @@ pub struct ShipBoardingCampaign {
     /// Stable per-slice environmental hazard attrition remainders (`map_as_vec`, preserves remainders across moves!).
     #[serde(default, with = "crate::v2::types::map_as_vec")]
     pub unit_hazard_rem: BTreeMap<(PolityId, GroundUnitKind, bool), u32>,
+    /// Stable per-slice environmental hazard attrition remainders for Mod-added custom units (`custom_unit_id.is_some()`).
+    #[serde(default, with = "crate::v2::types::map_as_vec")]
+    pub custom_unit_hazard_rem: BTreeMap<(PolityId, String, bool), u32>,
+    /// Open 128-unit stack-allocated bitset (`UnitBitSet([u64; 2])`) tracking all base & modded unit branches
+    /// participating in this shipboard corridor battle.
+    #[serde(default)]
+    pub active_unit_bits: sc_v2_data::types::UnitBitSet,
 }
 
 // ============================= 2. Projected View Types (Zero JS Math) =============================
@@ -1455,7 +1462,7 @@ fn wild_boarding_wave_slices_from_ships(
             .get(sid)
             .map(|s| s.specs.hull_class)
             .unwrap_or(HullClass::Cruiser);
-        for (uk, h) in crate::v2::wild_factions::wild_boarding_wave_units(kind, hc) {
+        for (uk, h) in crate::v2::wild_factions::wild_boarding_wave_units_with_data(world.data(), kind, hc) {
             if h > 0 {
                 *raw_units.entry(uk).or_insert(0) += h;
             }
@@ -1475,6 +1482,7 @@ fn wild_boarding_wave_slices_from_ships(
                 owner_polity: pid.clone(),
                 origin_planet: origin.clone(),
                 unit_kind: uk,
+                custom_unit_id: None,
                 heads: h,
                 is_non_human: true,
                 carrying_sample: false,
@@ -1495,6 +1503,7 @@ fn wild_boarding_wave_slices_from_ships(
                     owner_polity: pid.clone(),
                     origin_planet: origin.clone(),
                     unit_kind: *uk,
+                    custom_unit_id: None,
                     heads: scaled,
                     is_non_human: true,
                     carrying_sample: false,
@@ -1743,6 +1752,7 @@ fn distribute_slices_across_weighted_cells(
                     owner_polity: sl.owner_polity.clone(),
                     origin_planet: sl.origin_planet.clone(),
                     unit_kind: sl.unit_kind,
+                    custom_unit_id: sl.custom_unit_id.clone(),
                     heads: h,
                     is_non_human: sl.is_non_human,
                     carrying_sample: false,
@@ -1764,6 +1774,7 @@ fn populate_initial_defender_by_cell(
     graph: &BoardingGraph,
     entry_cells: &BTreeSet<u8>,
 ) -> BTreeMap<u8, Vec<OwnedGroundSlice>> {
+    let data = ground_warfare::world_data_arc(world);
     let mut def_slices: Vec<OwnedGroundSlice> = Vec::new();
     let uses_human = faction_combat_capabilities(defender_polity).uses_human_population;
 
@@ -1776,11 +1787,15 @@ fn populate_initial_defender_by_cell(
             .get(target_ship_id)
         {
             for sl in gs {
-                if sl.heads > 0 && sl.unit_kind.spec().corridor_deployable {
+                let corridor_ok =
+                    ground_warfare::lookup_ground_unit_def(&data, sl.canonical_unit_id())
+                        .is_some_and(|d| d.corridor_deployable);
+                if sl.heads > 0 && corridor_ok {
                     def_slices.push(OwnedGroundSlice {
                         owner_polity: defender_polity.to_string(),
                         origin_planet: sl.origin_planet.clone(),
                         unit_kind: sl.unit_kind,
+                        custom_unit_id: sl.custom_unit_id.clone(),
                         heads: sl.heads,
                         is_non_human: false,
                         carrying_sample: false,
@@ -1795,6 +1810,7 @@ fn populate_initial_defender_by_cell(
                         owner_polity: defender_polity.to_string(),
                         origin_planet: c.origin_planet.clone(),
                         unit_kind: GroundUnitKind::LineInfantry,
+                        custom_unit_id: None,
                         heads: c.persons,
                         is_non_human: false,
                         carrying_sample: false,
@@ -1824,6 +1840,7 @@ fn populate_initial_defender_by_cell(
                 owner_polity: defender_polity.to_string(),
                 origin_planet: "void_swarm_organism".to_string(),
                 unit_kind: GroundUnitKind::SwarmPhagocyteSwarm,
+                custom_unit_id: None,
                 heads: drawn,
                 is_non_human: true,
                 carrying_sample: false,
@@ -1836,7 +1853,8 @@ fn populate_initial_defender_by_cell(
             .get(target_ship_id)
             .map(|s| s.specs.hull_class)
             .unwrap_or(HullClass::Cruiser);
-        let garrison = crate::v2::wild_factions::wild_ship_garrison_units(wkind, hull_class);
+        let garrison =
+            crate::v2::wild_factions::wild_ship_garrison_units_with_data(&data, wkind, hull_class);
         let orig = format!("wild_enclave_{defender_polity}");
         // Cap Starweave ship initial boarding garrison strictly by `alien_runtime.starweave_soul_quota` (closes Codex B1!).
         let starweave_cap = if wkind == WildFactionKind::StarweaveCourt {
@@ -1858,6 +1876,7 @@ fn populate_initial_defender_by_cell(
                     owner_polity: defender_polity.to_string(),
                     origin_planet: orig.clone(),
                     unit_kind: uk,
+                    custom_unit_id: None,
                     heads: eff_h,
                     is_non_human: true,
                     carrying_sample: false,
@@ -1916,18 +1935,18 @@ fn deduct_defender_cell_casualties(
     world: &mut WorldV2,
     target_ship_id: &str,
     cell_slices: &mut Vec<OwnedGroundSlice>,
-    losses_by_kind: &BTreeMap<GroundUnitKind, i64>,
+    losses_by_id: &BTreeMap<String, i64>,
 ) -> i64 {
     let mut total_dead = 0i64;
     let mut human_origin_dead: BTreeMap<PlanetId, i64> = BTreeMap::new();
 
-    for (&kind, &loss_target) in losses_by_kind {
+    for (unit_id, &loss_target) in losses_by_id {
         let mut rem = loss_target;
         for sl in cell_slices.iter_mut() {
             if rem <= 0 {
                 break;
             }
-            if sl.unit_kind == kind && sl.heads > 0 {
+            if sl.canonical_unit_id() == unit_id.as_str() && sl.heads > 0 {
                 let take = sl.heads.min(rem);
                 sl.heads -= take;
                 rem -= take;
@@ -2067,6 +2086,7 @@ fn return_allied_defender_relief_slices(world: &mut WorldV2, camp: &ShipBoarding
                     owner_polity: sl.owner_polity,
                     origin_planet: sl.origin_planet,
                     unit_kind: sl.unit_kind,
+                    custom_unit_id: sl.custom_unit_id,
                     heads: taken,
                     is_non_human: false,
                     carrying_sample: false,
@@ -2779,6 +2799,7 @@ fn resolve_boarding_wave_batch_interception(
                 .cmp(&b.1.owner_polity)
                 .then_with(|| a.1.origin_planet.cmp(&b.1.origin_planet))
                 .then_with(|| a.1.unit_kind.cmp(&b.1.unit_kind))
+                .then_with(|| a.1.custom_unit_id.cmp(&b.1.custom_unit_id))
                 .then_with(|| a.1.is_non_human.cmp(&b.1.is_non_human))
                 .then_with(|| a.0.cmp(&b.0))
         });
@@ -3371,6 +3392,8 @@ pub fn launch_boarding_assault_with_plan(
         immune_escalation_bp: 0,
         current_rift_phase: init_rift_phase,
         unit_hazard_rem: BTreeMap::new(),
+        custom_unit_hazard_rem: BTreeMap::new(),
+        active_unit_bits: sc_v2_data::types::UnitBitSet::EMPTY,
     };
     recompute_contested_frontline_graph(&graph, &mut campaign);
 
@@ -3691,16 +3714,17 @@ pub fn dispatch_boarding_wave(
         return Err(CoreError::InvalidAction("该舰队在交战星系无可用的外部接驳发射舰".into()));
     }
 
-    let parsed_kind = match unit_kind {
+    let parsed_unit_id: Option<String> = match unit_kind {
         Some(s) if !s.trim().is_empty() => {
-            let k = GroundUnitKind::parse_str(s)?;
-            if !k.spec().corridor_deployable {
+            let data = ground_warfare::world_data_arc(world);
+            let (_, _, def) = ground_warfare::resolve_ground_unit_id(&data, s)?;
+            if !def.corridor_deployable {
                 return Err(CoreError::InvalidAction(format!(
                     "兵种「{}」为重型地表载具，无法进入舰内廊道执行跳帮增援",
-                    k.spec().label_zh
+                    def.label_zh
                 )));
             }
-            Some(k)
+            Some(def.id.clone())
         }
         _ => None,
     };
@@ -3841,11 +3865,11 @@ pub fn dispatch_boarding_wave(
     };
 
     let detached = if actor_caps.uses_human_population {
-        force_transfer::detach_ship_slices_for_boarding(
+        force_transfer::detach_ship_slices_for_boarding_by_id(
             world,
             actor_polity,
             &eligible_ships,
-            parsed_kind,
+            parsed_unit_id.as_deref(),
             eff_heads,
             true,
         )
@@ -4935,6 +4959,7 @@ fn plan_tactical_ai_boarding_launches(
 fn slices_can_vertical_drill(slices: &[OwnedGroundSlice]) -> bool {
     slices.iter().any(|s| {
         s.heads > 0
+            && s.custom_unit_id.is_none()
             && matches!(
                 s.unit_kind,
                 GroundUnitKind::VoidBreacher
@@ -5440,6 +5465,7 @@ fn advance_single_boarding_campaign_day(
                             owner_polity: camp.defender_polity.clone(),
                             origin_planet: "void_swarm_organism".to_string(),
                             unit_kind: GroundUnitKind::SwarmPhagocyteSwarm,
+                            custom_unit_id: None,
                             heads: spawned_phago,
                             is_non_human: true,
                             carrying_sample: false,
@@ -5450,6 +5476,7 @@ fn advance_single_boarding_campaign_day(
                             owner_polity: camp.defender_polity.clone(),
                             origin_planet: "void_swarm_organism".to_string(),
                             unit_kind: GroundUnitKind::SwarmAntibodyStalker,
+                            custom_unit_id: None,
                             heads: spawned_stalk,
                             is_non_human: true,
                             carrying_sample: false,
@@ -5479,10 +5506,8 @@ fn advance_single_boarding_campaign_day(
                 .flat_map(|s| s.iter())
                 .any(|x| {
                     x.heads > 0
-                        && matches!(
-                            x.unit_kind,
-                            GroundUnitKind::VoidBreacher | GroundUnitKind::SubterraneanSapper
-                        )
+                        && (x.is_builtin(GroundUnitKind::VoidBreacher)
+                            || x.is_builtin(GroundUnitKind::SubterraneanSapper))
                 });
             let chip = if has_sapper { 5_000u16 } else { 2_500u16 };
             *hp = hp.saturating_sub(chip);
@@ -5856,6 +5881,7 @@ fn advance_single_boarding_campaign_day(
                             owner_polity: sl.owner_polity.clone(),
                             origin_planet: sl.origin_planet.clone(),
                             unit_kind: sl.unit_kind,
+                            custom_unit_id: sl.custom_unit_id.clone(),
                             heads: hold,
                             is_non_human: sl.is_non_human,
                             carrying_sample: false,
@@ -5982,6 +6008,7 @@ fn advance_single_boarding_campaign_day(
                                         owner_polity: sl.owner_polity.clone(),
                                         origin_planet: sl.origin_planet.clone(),
                                         unit_kind: sl.unit_kind,
+                                        custom_unit_id: sl.custom_unit_id.clone(),
                                         heads: keep,
                                         is_non_human: sl.is_non_human,
                                         carrying_sample: false,
@@ -6007,7 +6034,8 @@ fn advance_single_boarding_campaign_day(
         }
     }
 
-    // --- Phase 2: Simultaneous Per-Cell Combat via `effective_defense()` + `resolve_front_round()` ---
+    // --- Phase 2: Simultaneous Per-Cell Combat via `effective_defense()` + `resolve_front_round_with_data()` ---
+    let data = ground_warfare::world_data_arc(world);
     let def_has_active_hospital =
         ship_has_active_hospital(world, target_ship_id, Some(&camp.seized_cells));
     let att_doc = world
@@ -6107,7 +6135,7 @@ fn advance_single_boarding_campaign_day(
                     if let Some(slices) = camp.attacker_by_cell.get_mut(&cid) {
                         let cell_has_paladin = slices
                             .iter()
-                            .any(|s| s.heads > 0 && s.unit_kind == GroundUnitKind::GenePaladin);
+                            .any(|s| s.heads > 0 && s.is_builtin(GroundUnitKind::GenePaladin));
                         let mut sample_lost_now = false;
                         let mut haz_dead_cell = 0i64;
                         let mut orig_dead: BTreeMap<PlanetId, i64> = BTreeMap::new();
@@ -6115,31 +6143,75 @@ fn advance_single_boarding_campaign_day(
                             if sl.heads <= 0 || sl.is_non_human {
                                 continue;
                             }
-                            let eff_bp: u32 = match (graph.architecture_style, sl.unit_kind) {
-                                (
+                            let eff_bp: u32 = if sl.custom_unit_id.is_some() {
+                                let udef = ground_warfare::lookup_ground_unit_def(
+                                    &data,
+                                    sl.canonical_unit_id(),
+                                );
+                                match graph.architecture_style {
                                     HullArchitectureStyle::SilicantForge
-                                    | HullArchitectureStyle::VoidOrganism,
-                                    GroundUnitKind::ExoHazmatRanger,
-                                ) => haz_eval.hazard_loss_bp / 4,
-                                (
-                                    HullArchitectureStyle::SilicantForge
-                                    | HullArchitectureStyle::VoidOrganism,
-                                    GroundUnitKind::GenePaladin,
-                                ) => haz_eval.hazard_loss_bp / 3,
-                                (HullArchitectureStyle::InversewakeRift, _) if cell_has_paladin => {
-                                    200
+                                    | HullArchitectureStyle::VoidOrganism
+                                        if udef.is_some_and(|d| d.vacuum_sealed) =>
+                                    {
+                                        haz_eval.hazard_loss_bp / 3
+                                    }
+                                    HullArchitectureStyle::InversewakeRift
+                                        if cell_has_paladin
+                                            || udef.is_some_and(|d| d.entropy_immune) =>
+                                    {
+                                        200
+                                    }
+                                    _ => haz_eval.hazard_loss_bp,
                                 }
-                                _ => haz_eval.hazard_loss_bp,
+                            } else {
+                                match (graph.architecture_style, sl.unit_kind) {
+                                    (
+                                        HullArchitectureStyle::SilicantForge
+                                        | HullArchitectureStyle::VoidOrganism,
+                                        GroundUnitKind::ExoHazmatRanger,
+                                    ) => haz_eval.hazard_loss_bp / 4,
+                                    (
+                                        HullArchitectureStyle::SilicantForge
+                                        | HullArchitectureStyle::VoidOrganism,
+                                        GroundUnitKind::GenePaladin,
+                                    ) => haz_eval.hazard_loss_bp / 3,
+                                    (HullArchitectureStyle::InversewakeRift, _) if cell_has_paladin => {
+                                        200
+                                    }
+                                    _ => haz_eval.hazard_loss_bp,
+                                }
                             };
                             if eff_bp == 0 {
                                 continue;
                             }
-                            let key = (sl.owner_polity.clone(), sl.unit_kind, sl.carrying_sample);
-                            let prev_rem = camp.unit_hazard_rem.get(&key).copied().unwrap_or(0) as u128;
-                            let total_num = prev_rem + (sl.heads as u128) * (eff_bp as u128);
-                            let dead = ((total_num / 10_000) as i64).min(sl.heads);
-                            let next_rem = (total_num % 10_000) as u32;
-                            camp.unit_hazard_rem.insert(key, next_rem);
+                            let dead = if let Some(ref custom_id) = sl.custom_unit_id {
+                                let key = (
+                                    sl.owner_polity.clone(),
+                                    custom_id.clone(),
+                                    sl.carrying_sample,
+                                );
+                                let prev_rem = camp
+                                    .custom_unit_hazard_rem
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(0) as u128;
+                                let total_num =
+                                    prev_rem + (sl.heads as u128) * (eff_bp as u128);
+                                let d = ((total_num / 10_000) as i64).min(sl.heads);
+                                let next_rem = (total_num % 10_000) as u32;
+                                camp.custom_unit_hazard_rem.insert(key, next_rem);
+                                d
+                            } else {
+                                let key = (sl.owner_polity.clone(), sl.unit_kind, sl.carrying_sample);
+                                let prev_rem =
+                                    camp.unit_hazard_rem.get(&key).copied().unwrap_or(0) as u128;
+                                let total_num =
+                                    prev_rem + (sl.heads as u128) * (eff_bp as u128);
+                                let d = ((total_num / 10_000) as i64).min(sl.heads);
+                                let next_rem = (total_num % 10_000) as u32;
+                                camp.unit_hazard_rem.insert(key, next_rem);
+                                d
+                            };
                             if dead > 0 {
                                 sl.heads -= dead;
                                 haz_dead_cell += dead;
@@ -6237,19 +6309,23 @@ fn advance_single_boarding_campaign_day(
         );
 
         let is_depressurized = camp.depressurized_cells.contains(&cid);
-        let mut att_units: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+        let mut att_units: BTreeMap<String, i64> = BTreeMap::new();
         if let Some(v) = camp.attacker_by_cell.get(&cid) {
             for s in v {
                 if s.heads > 0 {
-                    *att_units.entry(s.unit_kind).or_insert(0) += s.heads;
+                    *att_units
+                        .entry(s.canonical_unit_id().to_string())
+                        .or_insert(0) += s.heads;
                 }
             }
         }
-        let mut def_units: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+        let mut def_units: BTreeMap<String, i64> = BTreeMap::new();
         if let Some(v) = camp.defender_by_cell.get(&cid) {
             for s in v {
                 if s.heads > 0 {
-                    *def_units.entry(s.unit_kind).or_insert(0) += s.heads;
+                    *def_units
+                        .entry(s.canonical_unit_id().to_string())
+                        .or_insert(0) += s.heads;
                 }
             }
         }
@@ -6303,8 +6379,8 @@ fn advance_single_boarding_campaign_day(
         }
         let att_heavy_heads: i64 = att_units
             .iter()
-            .filter(|(k, _)| {
-                matches!(
+            .filter(|(uid, _)| match GroundUnitKind::parse_str(uid.as_str()) {
+                Ok(k) => matches!(
                     k,
                     GroundUnitKind::VoidBreacher
                         | GroundUnitKind::GenePaladin
@@ -6312,7 +6388,9 @@ fn advance_single_boarding_campaign_day(
                         | GroundUnitKind::StarweaveCrystalGuard
                         | GroundUnitKind::SilicantAnvilWalker
                         | GroundUnitKind::InverseBoneGuard
-                )
+                ),
+                Err(_) => ground_warfare::lookup_ground_unit_def(&data, uid.as_str())
+                    .is_some_and(|d| d.vacuum_sealed && d.attack_per_100 >= 16),
             })
             .map(|(_, &h)| h)
             .sum();
@@ -6329,7 +6407,7 @@ fn advance_single_boarding_campaign_day(
             def_mult_bp += 1_000;
         }
 
-        let input = FrontCombatInput {
+        let input = OpenFrontCombatInput {
             theater: CombatTheater::ShipCorridorZeroG,
             vacuum_toxic: is_depressurized,
             frontage_limit,
@@ -6345,7 +6423,12 @@ fn advance_single_boarding_campaign_day(
         };
         let att_rem = camp.att_cell_rem.entry(cid).or_default();
         let def_rem = camp.def_cell_rem.entry(cid).or_default();
-        let mut outcome = ground_warfare::resolve_front_round(&input, att_rem, def_rem);
+        let mut outcome = ground_warfare::resolve_front_round_with_data(&data, &input, att_rem, def_rem);
+        ground_warfare::merge_unit_bitsets(&mut camp.active_unit_bits, outcome.active_unit_bits);
+        ground_warfare::merge_unit_bitsets(
+            &mut world.governance.ground_warfare.active_unit_bits,
+            outcome.active_unit_bits,
+        );
 
         // Apply `FieldHospitalBioLab` 40% mortality reduction cleanly!
         if att_has_hospital {
@@ -6362,26 +6445,21 @@ fn advance_single_boarding_campaign_day(
         // Bounded vacuum suffocation (`3%/d` unsealed, `1.5%/d` VoidBreacher emergency seals, `0%` full sealed elites)
         if is_depressurized {
             let add_suffocation =
-                |units: &BTreeMap<GroundUnitKind, i64>, losses: &mut BTreeMap<GroundUnitKind, i64>| {
-                    for (&k, &h) in units {
-                        let suff_bp: i128 = match k {
-                            GroundUnitKind::ExoHazmatRanger
-                            | GroundUnitKind::GenePaladin
-                            | GroundUnitKind::SilicantCyberGuard
-                            | GroundUnitKind::SilicantAnvilWalker
-                            | GroundUnitKind::SilicantSearAdept
-                            | GroundUnitKind::StarweaveVoidStrand
-                            | GroundUnitKind::StarweaveCrystalGuard
-                            | GroundUnitKind::InverseBoneGuard
-                            | GroundUnitKind::IronfangJuggernaut => 0,
-                            GroundUnitKind::VoidBreacher => 150,
-                            _ if k.spec().vacuum_sealed => 0,
-                            _ => 300,
+                |units: &BTreeMap<String, i64>, losses: &mut BTreeMap<String, i64>| {
+                    for (uid, &h) in units {
+                        let suff_bp: i128 = if uid.as_str() == "void_breacher" {
+                            150
+                        } else if ground_warfare::lookup_ground_unit_def(&data, uid.as_str())
+                            .is_some_and(|d| d.vacuum_sealed)
+                        {
+                            0
+                        } else {
+                            300
                         };
                         if suff_bp > 0 && h > 0 {
                             let s_dead = round_div_i128((h as i128) * suff_bp, 10_000) as i64;
                             if s_dead > 0 {
-                                let cur = losses.entry(k).or_insert(0);
+                                let cur = losses.entry(uid.clone()).or_insert(0);
                                 *cur = (*cur + s_dead).min(h);
                             }
                         }
@@ -6393,7 +6471,7 @@ fn advance_single_boarding_campaign_day(
 
         // Apply casualties atomically (`0` drift!)
         let att_dead = if let Some(att_slices) = camp.attacker_by_cell.get_mut(&cid) {
-            force_transfer::apply_losses_to_detached_slices(
+            force_transfer::apply_losses_to_detached_slices_by_id(
                 world,
                 att_slices,
                 &outcome.attacker_losses,
@@ -6527,7 +6605,7 @@ fn advance_single_boarding_campaign_day(
                     let h: i64 = att_sl.iter().map(|s| s.heads.max(0)).sum();
                     let has_haz = att_sl
                         .iter()
-                        .any(|s| s.heads > 0 && s.unit_kind == GroundUnitKind::ExoHazmatRanger);
+                        .any(|s| s.heads > 0 && s.is_builtin(GroundUnitKind::ExoHazmatRanger));
                     let pct = if has_haz { 800 } else { 1_600 };
                     let want = ((h * pct) / 10_000).max(if h > 0 { 1 } else { 0 });
                     blast_dead_att += force_transfer::apply_batch_casualties_largest_remainder(
@@ -6575,11 +6653,13 @@ fn advance_single_boarding_campaign_day(
             // Routed defenders fleeing a depressurized OpenMegaBay suffer 20% panic casualties (`0` drift!).
             if let Some(mut def_rem_slices) = camp.defender_by_cell.remove(&cid) {
                 if is_open_bay {
-                    let mut rout_losses: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+                    let mut rout_losses: BTreeMap<String, i64> = BTreeMap::new();
                     for sl in &def_rem_slices {
                         let r = (sl.heads * 20) / 100;
                         if r > 0 {
-                            *rout_losses.entry(sl.unit_kind).or_insert(0) += r;
+                            *rout_losses
+                                .entry(sl.canonical_unit_id().to_string())
+                                .or_insert(0) += r;
                         }
                     }
                     if !rout_losses.is_empty() {
@@ -7280,6 +7360,7 @@ fn finalize_intact_ship_capture(
                 owner_polity: sl.owner_polity.clone(),
                 origin_planet: sl.origin_planet.clone(),
                 unit_kind: sl.unit_kind,
+                custom_unit_id: sl.custom_unit_id.clone(),
                 heads: take_g,
                 is_non_human: false,
                 carrying_sample: false,
@@ -7851,29 +7932,42 @@ fn elite_unit_badge_meta(kind: GroundUnitKind) -> Option<(u8, &'static str, &'st
 }
 
 fn collect_cell_elite_badges(
+    data: &sc_v2_data::types::CompiledV2Data,
     att_slices: Option<&[OwnedGroundSlice]>,
     def_slices: Option<&[OwnedGroundSlice]>,
     include_defender: bool,
 ) -> Vec<ViewBoardingEliteBadge> {
     let mut ranked: Vec<(u8, i64, ViewBoardingEliteBadge)> = Vec::new();
     let mut push_side = |side_str: &str, slices: &[OwnedGroundSlice]| {
-        let mut totals: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+        let mut totals: BTreeMap<String, i64> = BTreeMap::new();
         for s in slices {
             if s.heads > 0 {
-                *totals.entry(s.unit_kind).or_insert(0) += s.heads;
+                *totals.entry(s.canonical_unit_id().to_string()).or_insert(0) += s.heads;
             }
         }
-        for (k, heads) in totals {
-            if let Some((prio, icon_key, color_hex)) = elite_unit_badge_meta(k) {
+        for (uid, heads) in totals {
+            let badge_opt: Option<(u8, String, String, String)> = match GroundUnitKind::parse_str(&uid)
+            {
+                Ok(k) => elite_unit_badge_meta(k).map(|(prio, icon_key, color_hex)| {
+                    let label = ground_warfare::lookup_ground_unit_def(data, &uid)
+                        .map(|d| d.label_zh.clone())
+                        .unwrap_or_else(|| k.spec().label_zh.to_string());
+                    (prio, icon_key.to_string(), label, color_hex.to_string())
+                }),
+                Err(_) => ground_warfare::lookup_ground_unit_def(data, &uid)
+                    .filter(|d| d.attack_per_100 >= 16 || d.entropy_immune)
+                    .map(|d| (72u8, uid.clone(), d.label_zh.clone(), "#38bdf8".to_string())),
+            };
+            if let Some((prio, icon_key, label_zh, color_hex)) = badge_opt {
                 ranked.push((
                     prio,
                     heads,
                     ViewBoardingEliteBadge {
                         side: side_str.to_string(),
-                        icon_key: icon_key.to_string(),
-                        label_zh: k.spec().label_zh.to_string(),
+                        icon_key,
+                        label_zh,
                         heads,
-                        color_hex: color_hex.to_string(),
+                        color_hex,
                     },
                 ));
             }
@@ -8212,7 +8306,8 @@ fn build_view_cutaway_cells_for_ship(
         } else {
             0
         };
-        let elite_badges = collect_cell_elite_badges(att_slices_opt, def_slices_opt, visible_now);
+        let elite_badges =
+            collect_cell_elite_badges(world.data(), att_slices_opt, def_slices_opt, visible_now);
 
         let eff_adv = if visible_now {
             ((base_adv as i128 * def_eval.advance_rate_bp) / 10_000).clamp(2_000, 22_000) as u32
@@ -10767,6 +10862,7 @@ mod tests {
                         owner_polity: emp1.to_string(),
                         origin_planet: "pl_secret".to_string(),
                         unit_kind: GroundUnitKind::GenePaladin,
+                        custom_unit_id: None,
                         heads: 9_999,
                         is_non_human: true,
                         carrying_sample: false,
@@ -11844,6 +11940,7 @@ mod tests {
                     owner_polity: "ironfang_holds".to_string(),
                     origin_planet: "ironfang_holds".to_string(),
                     unit_kind: GroundUnitKind::IronfangJuggernaut,
+                    custom_unit_id: None,
                     heads: 9_999,
                     is_non_human: true,
                     carrying_sample: false,

@@ -96,6 +96,7 @@ pub fn evaluate_emergent_naval_sustainability(
     scale: YardScale,
     is_titan: bool,
 ) -> EmergentNavalSustainability {
+    let pitch_cfg = &world.data().peacetime_and_pitch.pitch;
     let at_war = polity
         .diplomacy
         .values()
@@ -103,11 +104,12 @@ pub fn evaluate_emergent_naval_sustainability(
     let base_tax_rev = (polity.last_monthly_tax_revenue + polity.last_monthly_tariff_revenue)
         .max(Milli::from_int(320));
     let treasury_surplus = (world.ledger.balance(&AccountId::Polity(polity.id.clone()))
-        - Milli::from_int(3_000))
+        - Milli::from_int(pitch_cfg.treasury_surplus_floor_cr.max(0)))
     .max(Milli::ZERO);
-    // Accumulated sovereign wealth surplus (amortized over 8 years = 96 months) supports flagship upkeep,
+    // Accumulated sovereign wealth surplus (amortized over `treasury_amortize_months`) supports flagship upkeep,
     // while `PlanetPopPool` demographic ceiling independently prevents small-pop states from over-building!
-    let reserve_flow = Milli(treasury_surplus.raw() / 96);
+    let amortize_months = pitch_cfg.treasury_amortize_months.max(1);
+    let reserve_flow = Milli(treasury_surplus.raw() / amortize_months);
     let recurring_monthly_revenue = base_tax_rev + reserve_flow;
     let total_empire_persons: i64 = polity
         .pop_pools
@@ -115,8 +117,12 @@ pub fn evaluate_emergent_naval_sustainability(
         .map(|pool| pool.total_persons())
         .sum();
 
-    // Sustainable recurring naval readiness share of Crown revenue (46% peacetime, 62% wartime)
-    let naval_share_bp: i64 = if at_war { 6_200 } else { 4_600 };
+    // Sustainable recurring naval readiness share of Crown revenue (from `peacetime_and_pitch.json`)
+    let naval_share_bp: i64 = if at_war {
+        pitch_cfg.wartime_naval_revenue_share_bp
+    } else {
+        pitch_cfg.peacetime_naval_revenue_share_bp
+    };
     let sustainable_naval_monthly_budget = recurring_monthly_revenue.mul_bp(naval_share_bp);
 
     // Per-hull monthly `OriginCohort` garrison stipend + `PortCall` food/propellant/ordnance resupply
@@ -697,19 +703,51 @@ pub struct PitchBook {
 }
 
 impl PitchBook {
-    pub fn credibility_bp(&self, corp_id: &str) -> i64 {
+    pub fn credibility_bp_with_policy(
+        &self,
+        corp_id: &str,
+        cfg: &sc_v2_data::types::PitchPolicyData,
+    ) -> i64 {
+        let lo = cfg.min_corp_credibility_bp.min(cfg.max_corp_credibility_bp);
+        let hi = cfg.max_corp_credibility_bp.max(lo);
         self.corp_credibility_bp
             .get(corp_id)
             .copied()
-            .unwrap_or(DEFAULT_CORP_CREDIBILITY_BP)
-            .clamp(MIN_CORP_CREDIBILITY_BP, MAX_CORP_CREDIBILITY_BP)
+            .unwrap_or(cfg.default_corp_credibility_bp)
+            .clamp(lo, hi)
     }
 
-    pub fn set_credibility_bp(&mut self, corp_id: &str, next_bp: i64) -> i64 {
-        let clamped = next_bp.clamp(MIN_CORP_CREDIBILITY_BP, MAX_CORP_CREDIBILITY_BP);
+    pub fn set_credibility_bp_with_policy(
+        &mut self,
+        corp_id: &str,
+        next_bp: i64,
+        cfg: &sc_v2_data::types::PitchPolicyData,
+    ) -> i64 {
+        let lo = cfg.min_corp_credibility_bp.min(cfg.max_corp_credibility_bp);
+        let hi = cfg.max_corp_credibility_bp.max(lo);
+        let clamped = next_bp.clamp(lo, hi);
         self.corp_credibility_bp
             .insert(corp_id.to_string(), clamped);
         clamped
+    }
+
+    pub fn credibility_bp(&self, corp_id: &str) -> i64 {
+        self.credibility_bp_with_policy(
+            corp_id,
+            &sc_v2_data::types::CompiledV2Data::official_base_static()
+                .peacetime_and_pitch
+                .pitch,
+        )
+    }
+
+    pub fn set_credibility_bp(&mut self, corp_id: &str, next_bp: i64) -> i64 {
+        self.set_credibility_bp_with_policy(
+            corp_id,
+            next_bp,
+            &sc_v2_data::types::CompiledV2Data::official_base_static()
+                .peacetime_and_pitch
+                .pitch,
+        )
     }
 }
 
@@ -890,25 +928,24 @@ pub fn derive_hull_serial_tolerance_bp(
     rng.range_i64(-150, 150)
 }
 
-/// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family.
-/// Never reads `rng_secret` or hidden `true_*` constants!
-pub fn compute_public_pitch_uncertainty_bp(
+/// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family
+/// parameterized directly by `PitchPolicyData`. Never reads `rng_secret` or hidden `true_*` constants!
+pub fn compute_public_pitch_uncertainty_bp_with_policy(
     pitch_book: &PitchBook,
     corp: Option<&CorpState>,
     bp: &BlueprintV2,
+    cfg: &sc_v2_data::types::PitchPolicyData,
 ) -> (String, i64) {
+    let min_unc = cfg.min_family_uncertainty_bp.clamp(50, 3_000);
     let sig = extract_tech_lineage_signature(corp, bp);
     if let Some(&calibrated) = pitch_book
         .calibrated_family_uncertainties_bp
         .get(&sig.family_key)
     {
-        return (
-            sig.family_key,
-            calibrated.clamp(MIN_FAMILY_UNCERTAINTY_BP, 3_000),
-        );
+        return (sig.family_key, calibrated.clamp(min_unc, 3_000));
     }
 
-    let mut base_unc: i64 = DEFAULT_FAMILY_UNCERTAINTY_BP;
+    let mut base_unc: i64 = cfg.default_family_uncertainty_bp.max(min_unc);
     if let Some(c) = corp {
         if !c.science.physics_laws.is_empty() {
             let sum_band: i64 = c
@@ -928,6 +965,23 @@ pub fn compute_public_pitch_uncertainty_bp(
         base_unc = (base_unc - 150).max(450);
     }
     (sig.family_key, base_unc)
+}
+
+/// Compute initial public uncertainty band (`uncertainty_bp`) for a blueprint's tech family.
+/// Never reads `rng_secret` or hidden `true_*` constants!
+pub fn compute_public_pitch_uncertainty_bp(
+    pitch_book: &PitchBook,
+    corp: Option<&CorpState>,
+    bp: &BlueprintV2,
+) -> (String, i64) {
+    compute_public_pitch_uncertainty_bp_with_policy(
+        pitch_book,
+        corp,
+        bp,
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .peacetime_and_pitch
+            .pitch,
+    )
 }
 
 // ============================= Slow-Tempo Schedule & Monopoly Slipway Margin Economics =============================
@@ -1696,7 +1750,10 @@ pub fn build_admiralty_eval_input(
         negotiation_round: proposal.negotiation_round,
         predicted_specs: proposal.predicted_specs.clone(),
         uncertainty_bp: proposal.uncertainty_bp,
-        corp_credibility_bp: world.contracts.pitch_book.credibility_bp(&proposal.corp_id),
+        corp_credibility_bp: world.contracts.pitch_book.credibility_bp_with_policy(
+            &proposal.corp_id,
+            &world.data().peacetime_and_pitch.pitch,
+        ),
         monopoly_reference_price,
         fleet_count_is_full,
         active_same_class_count,
@@ -1717,6 +1774,19 @@ pub fn build_admiralty_eval_input(
 /// Pure, non-cheating, credibility-weighted Admiralty AI evaluator (`Master Spec §1.2 #6 & §4.1`).
 /// Type-system enforced firewall: takes ONLY `&AdmiraltyEvalInput` — zero access to `WorldV2` or `rng_secret`!
 pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitchDecision {
+    evaluate_pitch_for_admiralty_with_policy(
+        input,
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .peacetime_and_pitch
+            .pitch,
+    )
+}
+
+/// Pure, non-cheating, credibility-weighted Admiralty AI evaluator parameterized directly by `PitchPolicyData`.
+pub fn evaluate_pitch_for_admiralty_with_policy(
+    input: &AdmiraltyEvalInput,
+    cfg: &sc_v2_data::types::PitchPolicyData,
+) -> AdmiraltyPitchDecision {
     if !input.seller_has_berth {
         return AdmiraltyPitchDecision::Reject {
             reason: format!(
@@ -1728,10 +1798,11 @@ pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitc
 
     // 1. Credibility-weighted uncertainty haircut on PredictedSpecs:
     // High credibility (9000 bp) -> tiny haircut; low credibility (3500 bp) -> heavy skepticism haircut.
-    let cred = input
-        .corp_credibility_bp
-        .clamp(MIN_CORP_CREDIBILITY_BP, MAX_CORP_CREDIBILITY_BP);
-    let unc = input.uncertainty_bp.clamp(MIN_FAMILY_UNCERTAINTY_BP, 3_500);
+    let cred_lo = cfg.min_corp_credibility_bp.min(cfg.max_corp_credibility_bp);
+    let cred_hi = cfg.max_corp_credibility_bp.max(cred_lo);
+    let cred = input.corp_credibility_bp.clamp(cred_lo, cred_hi);
+    let min_unc = cfg.min_family_uncertainty_bp.clamp(50, 3_500);
+    let unc = input.uncertainty_bp.clamp(min_unc, 3_500);
     let skepticism_discount_bp = ((unc * (10_500 - cred)) / 10_000).clamp(0, 2_500);
 
     let mut adj_specs = input.predicted_specs.clone();
@@ -1784,7 +1855,8 @@ pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitc
         (closes_fire_gap || closes_dv_gap || closes_armor_gap) && gen_gain_bp >= 700;
 
     let veteran_aging_bonus = input.oldest_class_age_months >= 120 && gen_gain_bp >= 1_100;
-    let has_generational_gain = gen_gain_bp >= PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP;
+    let gen_threshold_bp = cfg.peacetime_generational_gain_threshold_bp;
+    let has_generational_gain = gen_gain_bp >= gen_threshold_bp;
 
     // 3. Peacetime full-fleet anti-bloat & tech-iteration gate:
     if input.fleet_count_is_full
@@ -1794,10 +1866,11 @@ pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitc
     {
         return AdmiraltyPitchDecision::Reject {
             reason: format!(
-                "海军部评审驳回：现役舰队编制已满，该方案经信誉({})与不确定度(±{})折算后较现役同级舰有效代差仅 {}（低于 +15.0% 跨代立项红线），且未形成对列强的反代差突破，拒绝重复盲目造新壳。",
+                "海军部评审驳回：现役舰队编制已满，该方案经信誉({})与不确定度(±{})折算后较现役同级舰有效代差仅 {}（低于 {} 跨代立项红线），且未形成对列强的反代差突破，拒绝重复盲目造新壳。",
                 fmt_bp_unsigned_pct_int(cred),
                 fmt_bp_unsigned_pct_int(unc),
-                fmt_bp_pct_int(gen_gain_bp)
+                fmt_bp_pct_int(gen_gain_bp),
+                fmt_bp_pct_int(gen_threshold_bp)
             ),
         };
     }
@@ -1869,8 +1942,9 @@ pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitc
         format!("编制补齐/现役迭代({})", fmt_bp_pct_int(gen_gain_bp))
     };
 
+    let max_rounds = cfg.max_negotiation_rounds.max(1);
     if input.ask_price <= target_offer
-        || (input.negotiation_round >= MAX_NEGOTIATION_ROUNDS && input.ask_price <= proto_ceiling)
+        || (input.negotiation_round >= max_rounds && input.ask_price <= proto_ceiling)
     {
         return AdmiraltyPitchDecision::ApprovePrototype {
             agreed_price: input.ask_price,
@@ -1882,12 +1956,12 @@ pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitc
         };
     }
 
-    // Hard 3-round negotiation cap: never emit a 4th counter-offer!
-    if input.negotiation_round >= MAX_NEGOTIATION_ROUNDS {
+    // Hard negotiation round cap: never emit an extra counter-offer!
+    if input.negotiation_round >= max_rounds {
         return AdmiraltyPitchDecision::Reject {
             reason: format!(
                 "海军部终止议价：历经 {} 轮磋商后船厂要价 ({} Cr) 仍高于海军部最高核定上限 ({} Cr)，本轮原型立项终止。",
-                MAX_NEGOTIATION_ROUNDS,
+                max_rounds,
                 fmt_milli_int(input.ask_price),
                 fmt_milli_int(proto_ceiling)
             ),
@@ -1913,7 +1987,7 @@ pub fn evaluate_pitch_for_admiralty(input: &AdmiraltyEvalInput) -> AdmiraltyPitc
         offer_price: target_offer,
         cost_overrun_share_bp: overrun_share_bp,
         reason: format!(
-            "海军部第 {next_round}/{MAX_NEGOTIATION_ROUNDS} 轮还价【{motive_tag}】：鉴于技术族不确定度 ±{} 与船厂信誉 {}，提议原型托管价 {} Cr，超支风险皇室共担 {}。",
+            "海军部第 {next_round}/{max_rounds} 轮还价【{motive_tag}】：鉴于技术族不确定度 ±{} 与船厂信誉 {}，提议原型托管价 {} Cr，超支风险皇室共担 {}。",
             fmt_bp_unsigned_pct_int(unc),
             fmt_bp_unsigned_pct_int(cred),
             fmt_milli_int(target_offer),
@@ -2001,14 +2075,19 @@ pub fn pitch_blueprint_to_polity(
         )));
     }
 
-    let (tech_family_key, uncertainty_bp) = compute_public_pitch_uncertainty_bp(
+    let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
+    let (tech_family_key, uncertainty_bp) = compute_public_pitch_uncertainty_bp_with_policy(
         &world.contracts.pitch_book,
         world.corps.get(corp_id),
         &bp,
+        &pitch_cfg,
     );
     let schedule =
         compute_program_build_schedule(world, corp_id, target_polity_id, &bp, pitch_kind);
-    let cred_bp = world.contracts.pitch_book.credibility_bp(corp_id);
+    let cred_bp = world
+        .contracts
+        .pitch_book
+        .credibility_bp_with_policy(corp_id, &pitch_cfg);
     let pitch_id = world.ids.alloc("pitch");
     let now_day = world.clock.day;
 
@@ -2059,7 +2138,10 @@ pub fn pitch_blueprint_to_polity(
         .pitch_book
         .proposals
         .insert(pitch_id.clone(), proposal);
-    world.contracts.pitch_book.set_credibility_bp(corp_id, cred_bp);
+    world
+        .contracts
+        .pitch_book
+        .set_credibility_bp_with_policy(corp_id, cred_bp, &pitch_cfg);
 
     Ok(format!(
         "已向 {} 海军部递交「{}」{}推销案 ({pitch_id} · 报价 {} Cr · 不确定度 ±{})",
@@ -2125,14 +2207,20 @@ pub fn review_blueprint_pitch(
             approve_and_fund_prototype(world, pitch_id, agreed_price, share, note)
         }
         "counter_offer" => {
+            let max_rounds = world
+                .data()
+                .peacetime_and_pitch
+                .pitch
+                .max_negotiation_rounds
+                .max(1);
             if !matches!(proposal.stage, PitchStage::Pitched) {
                 return Err(CoreError::InvalidAction(
                     "仅可对处于待评审 (Pitched) 状态的方案发起还价".into(),
                 ));
             }
-            if proposal.negotiation_round >= MAX_NEGOTIATION_ROUNDS {
+            if proposal.negotiation_round >= max_rounds {
                 return Err(CoreError::InvalidAction(format!(
-                    "议价轮次已达上限 ({MAX_NEGOTIATION_ROUNDS} 轮)，请直接批准立项或驳回方案"
+                    "议价轮次已达上限 ({max_rounds} 轮)，请直接批准立项或驳回方案"
                 )));
             }
             let offer = counter_price.ok_or_else(|| {
@@ -2145,7 +2233,7 @@ pub fn review_blueprint_pitch(
             let next_round = proposal.negotiation_round + 1;
             let req_note = reason.unwrap_or_else(|| {
                 format!(
-                    "海军部第 {next_round}/{MAX_NEGOTIATION_ROUNDS} 轮还价 {} Cr（超支共担 {}）",
+                    "海军部第 {next_round}/{max_rounds} 轮还价 {} Cr（超支共担 {}）",
                     fmt_milli_int(offer),
                     fmt_bp_unsigned_pct_int(share as i64)
                 )
@@ -2169,7 +2257,7 @@ pub fn review_blueprint_pitch(
                 requested_note: req_note.clone(),
             };
             Ok(format!(
-                "已向船厂发出第 {next_round}/{MAX_NEGOTIATION_ROUNDS} 轮原型还价 ({pitch_id} · {} Cr)",
+                "已向船厂发出第 {next_round}/{max_rounds} 轮原型还价 ({pitch_id} · {} Cr)",
                 fmt_milli_int(offer)
             ))
         }
@@ -2235,9 +2323,16 @@ pub fn reply_pitch_counter_offer(
         ));
     };
 
+    let max_rounds = world
+        .data()
+        .peacetime_and_pitch
+        .pitch
+        .max_negotiation_rounds
+        .max(1);
+
     if accept {
         let note = format!(
-            "船厂接受第 {round}/{MAX_NEGOTIATION_ROUNDS} 轮海军部还价 ({} Cr · 皇室超支共担 {})，签署原型托管合同",
+            "船厂接受第 {round}/{max_rounds} 轮海军部还价 ({} Cr · 皇室超支共担 {})，签署原型托管合同",
             fmt_milli_int(lord_offer_price),
             fmt_bp_unsigned_pct_int(cost_overrun_share_bp as i64)
         );
@@ -2253,7 +2348,7 @@ pub fn reply_pitch_counter_offer(
     let now_day = world.clock.day;
     let Some(new_ask) = revised_ask_price else {
         let reason = format!(
-            "船厂婉拒海军部第 {round}/{MAX_NEGOTIATION_ROUNDS} 轮还价且未提交新报价，谈判终止"
+            "船厂婉拒海军部第 {round}/{max_rounds} 轮还价且未提交新报价，谈判终止"
         );
         let p = world
             .contracts
@@ -2283,10 +2378,10 @@ pub fn reply_pitch_counter_offer(
         return approve_and_fund_prototype(world, pitch_id, new_ask, cost_overrun_share_bp, note);
     }
 
-    // HARD CAP ENFORCEMENT (`round <= 3`): after round 3 counter-offer, declining to accept terminates cleanly!
-    if round >= MAX_NEGOTIATION_ROUNDS {
+    // HARD CAP ENFORCEMENT (`round <= max_rounds`): after final counter-offer, declining to accept terminates cleanly!
+    if round >= max_rounds {
         let reason = format!(
-            "已达 {MAX_NEGOTIATION_ROUNDS} 轮议价上限：船厂最终报价 {} Cr 仍高于海军部第 {round} 轮出价 {} Cr，议价自动终止",
+            "已达 {max_rounds} 轮议价上限：船厂最终报价 {} Cr 仍高于海军部第 {round} 轮出价 {} Cr，议价自动终止",
             fmt_milli_int(new_ask),
             fmt_milli_int(lord_offer_price)
         );
@@ -2314,13 +2409,13 @@ pub fn reply_pitch_counter_offer(
     p.current_ask_price = new_ask;
     p.updated_day = now_day;
     p.admiralty_notes.push(format!(
-        "D{now_day} 船厂第 {round}/{MAX_NEGOTIATION_ROUNDS} 轮反报价：将原型要价调整为 {} Cr，提请海军部复审。",
+        "D{now_day} 船厂第 {round}/{max_rounds} 轮反报价：将原型要价调整为 {} Cr，提请海军部复审。",
         fmt_milli_int(new_ask)
     ));
     p.stage = PitchStage::Pitched;
 
     Ok(format!(
-        "已提交第 {round}/{MAX_NEGOTIATION_ROUNDS} 轮修正报价 {} Cr ({pitch_id})，等待海军部复审",
+        "已提交第 {round}/{max_rounds} 轮修正报价 {} Cr ({pitch_id})，等待海军部复审",
         fmt_milli_int(new_ask)
     ))
 }
@@ -3179,8 +3274,10 @@ fn complete_prototype_build_and_run_sea_trial(
     }
 
     // Narrow `calibrated_family_uncertainties_bp` for this tech family by 50%!
-    let unc_before = proposal.uncertainty_bp.max(MIN_FAMILY_UNCERTAINTY_BP);
-    let unc_after = (unc_before / 2).max(MIN_FAMILY_UNCERTAINTY_BP);
+    let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
+    let min_unc = pitch_cfg.min_family_uncertainty_bp;
+    let unc_before = proposal.uncertainty_bp.max(min_unc);
+    let unc_after = (unc_before / 2).max(min_unc);
     world
         .contracts
         .pitch_book
@@ -3191,7 +3288,7 @@ fn complete_prototype_build_and_run_sea_trial(
     let cred_before = world
         .contracts
         .pitch_book
-        .credibility_bp(&proposal.corp_id);
+        .credibility_bp_with_policy(&proposal.corp_id, &pitch_cfg);
     let cred_delta: i64 = match outcome {
         SeaTrialOutcome::OnTargetOrExceeded => {
             if composite_perf_delta_bp >= 250 {
@@ -3206,7 +3303,7 @@ fn complete_prototype_build_and_run_sea_trial(
     let cred_after = world
         .contracts
         .pitch_book
-        .set_credibility_bp(&proposal.corp_id, cred_before + cred_delta);
+        .set_credibility_bp_with_policy(&proposal.corp_id, cred_before + cred_delta, &pitch_cfg);
 
     let base_agreed = proposal
         .agreed_prototype_price
@@ -4491,14 +4588,15 @@ fn execute_block_1a_rectification(
     rectified.heat_diss_milli = rectified.heat_diss_milli.max(rectified.heat_gen_milli);
 
     // Recover +250 bp credibility for completing honest engineering rectification
+    let pitch_cfg = world.data().peacetime_and_pitch.pitch.clone();
     let cur_cred = world
         .contracts
         .pitch_book
-        .credibility_bp(&proposal.corp_id);
+        .credibility_bp_with_policy(&proposal.corp_id, &pitch_cfg);
     world
         .contracts
         .pitch_book
-        .set_credibility_bp(&proposal.corp_id, cur_cred + 250);
+        .set_credibility_bp_with_policy(&proposal.corp_id, cur_cred + 250, &pitch_cfg);
 
     if let Some(p) = world.contracts.pitch_book.proposals.get_mut(pitch_id) {
         if let Some(ref mut rep) = p.sea_trial_report {
@@ -4659,7 +4757,10 @@ pub fn plan_admiralty_daily_commands(
         match &proposal.stage {
             PitchStage::Pitched => {
                 let eval_in = build_admiralty_eval_input(world, polity, proposal);
-                match evaluate_pitch_for_admiralty(&eval_in) {
+                match evaluate_pitch_for_admiralty_with_policy(
+                    &eval_in,
+                    &world.data().peacetime_and_pitch.pitch,
+                ) {
                     AdmiraltyPitchDecision::ApprovePrototype {
                         agreed_price,
                         reason,
@@ -4788,6 +4889,12 @@ pub fn plan_corp_pitch_daily_commands(
         corp_id: corp.id.clone(),
     };
 
+    let max_rounds = world
+        .data()
+        .peacetime_and_pitch
+        .pitch
+        .max_negotiation_rounds
+        .max(1);
     for proposal in world.contracts.pitch_book.proposals.values() {
         if proposal.corp_id != corp.id {
             continue;
@@ -4804,7 +4911,7 @@ pub fn plan_corp_pitch_daily_commands(
                 .mul_bp(11_500)
                 .max(Milli::from_int(250));
             if *lord_offer_price >= floor_price
-                && (*round >= MAX_NEGOTIATION_ROUNDS
+                && (*round >= max_rounds
                     || *lord_offer_price >= proposal.current_ask_price.mul_bp(9_000))
             {
                 cmds.push((
@@ -4815,7 +4922,7 @@ pub fn plan_corp_pitch_daily_commands(
                         revised_ask_price: None,
                     },
                 ));
-            } else if *round < MAX_NEGOTIATION_ROUNDS {
+            } else if *round < max_rounds {
                 let mid = Milli((proposal.current_ask_price.raw() + lord_offer_price.raw()) / 2)
                     .max(floor_price);
                 cmds.push((
@@ -4925,7 +5032,12 @@ pub fn plan_corp_pitch_monthly_commands(
             let gain_bp = (((ship_capability_score(&bp.specs) - ship_capability_score(&ref_specs))
                 * 10_000)
                 / ship_capability_score(&ref_specs).max(1)) as i64;
-            if gain_bp < PEACETIME_GENERATIONAL_GAIN_THRESHOLD_BP + 350 {
+            let gen_threshold_bp = world
+                .data()
+                .peacetime_and_pitch
+                .pitch
+                .peacetime_generational_gain_threshold_bp;
+            if gain_bp < gen_threshold_bp + 350 {
                 continue;
             }
             let sustain = evaluate_emergent_naval_sustainability(world, target_pol, scale, is_titan);

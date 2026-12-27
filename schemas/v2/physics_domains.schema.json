@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starcompany.dev/schemas/v2/physics_domains.schema.json",
+  "title": "StarCompany V2 Procedural Future Physics Domains",
+  "type": "object",
+  "required": [
+    "low_energy_anchor_min_bp",
+    "low_energy_anchor_max_bp",
+    "mid_energy_max_bp",
+    "gen6_fom_target_bp",
+    "min_gen6_domains",
+    "surface_families",
+    "domain_order",
+    "domains"
+  ],
+  "properties": {
+    "low_energy_anchor_min_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+    "low_energy_anchor_max_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+    "mid_energy_max_bp": { "type": "integer", "minimum": 3000, "maximum": 9000 },
+    "gen6_fom_target_bp": { "type": "integer", "minimum": 11000, "maximum": 20000 },
+    "min_gen6_domains": { "type": "integer", "minimum": 1, "maximum": 6 },
+    "synergy_min_bp": { "type": "integer" },
+    "synergy_max_bp": { "type": "integer" },
+    "antagonism_min_bp": { "type": "integer" },
+    "antagonism_max_bp": { "type": "integer" },
+    "max_incoming_couplings": { "type": "integer", "minimum": 0, "maximum": 6 },
+    "max_reroll_attempts": { "type": "integer", "minimum": 1, "maximum": 128 },
+    "surface_families": { "type": "array", "items": { "type": "string" } },
+    "domain_order": { "type": "array", "minItems": 6, "maxItems": 6, "items": { "type": "string" } },
+    "domains": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["legacy_domain", "frontier", "label_zh", "primary_feedstock", "alt_feedstock", "import_free_feedstock", "base_low_yield_bp", "base_mid_peak_bp"],
+        "properties": {
+          "legacy_domain": { "type": "string" },
+          "frontier": { "type": "string" },
+          "label_zh": { "type": "string" },
+          "primary_feedstock": { "type": "string" },
+          "alt_feedstock": { "type": "string" },
+          "import_free_feedstock": { "type": "string" },
+          "base_low_yield_bp": { "type": "integer" },
+          "base_mid_peak_bp": { "type": "integer" }
+        }
+      }
+    }
+  }
+}

@@ -3099,7 +3099,7 @@ fn step_day_v2_inner(
         super::patrimony::invest(world)?;
         notes.extend(crate::v2::corporate_market::settle_post_tax_dividends_capex_and_ma(world)?);
         super::banking::rebalance(world)?;
-        notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai(world)?);
+        notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai_with_host(world, host)?);
         notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
 
         super::banking::recover_month(world)?;
@@ -3130,8 +3130,8 @@ fn step_day_v2_inner(
         // --- [p2-procedural-physics-ai] Monthly cognitive science probe & frontier steering via `corp_science_ai.lua` ---
         notes.extend(corp_science::run_corp_science_ai_month(world, host)?);
 
-        // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
-        let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);
+        // Multi-empire & AI partner monthly strategic planning (Rayon parallel + Layer-2 Lua sovereign/corp policy!)
+        let mut monthly_cmds = ai::plan_month_ai_with_host(world, ai_weights, host);
         // --- [p3-blindbox-century] ---
         monthly_cmds.extend(super::blind_box::plan_ai_blind_box_sample_redemptions(world));
         for (seat, cmd) in monthly_cmds {

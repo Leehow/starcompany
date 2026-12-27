@@ -340,227 +340,142 @@ pub fn resolve_planet_theater(planet: &PlanetNode) -> (CombatTheater, bool) {
     (theater, vacuum_toxic)
 }
 
-/// Complete 19 × 6 pure-integer environment adaptability multiplier (`10_000 = 1.00x`, `0` = undeployable).
-pub fn theater_adaptability_bp(unit: GroundUnitKind, theater: CombatTheater) -> i128 {
-    use CombatTheater::*;
-    use GroundUnitKind::*;
-    match (unit, theater) {
-        // 7 Human Branches
-        (LineInfantry, ShipCorridorZeroG) => 7_500,
-        (LineInfantry, UrbanMetropolis) => 11_500,
-        (LineInfantry, OpenPlainsArid) => 10_000,
-        (LineInfantry, ExtremeCold) => 6_800,
-        (LineInfantry, ExtremeHeatVolcanic) => 6_500,
-        (LineInfantry, SubterraneanCavern) => 8_500,
+/// Clone the `Arc<CompiledV2Data>` handle from `world` (zero allocation, avoids `&world` / `&mut world` split-borrow friction).
+#[inline]
+pub fn world_data_arc(world: &WorldV2) -> std::sync::Arc<sc_v2_data::types::CompiledV2Data> {
+    world
+        .runtime_data
+        .clone()
+        .expect("WorldV2.runtime_data is unbound — construct via new_world_v2 or into_bound_world!")
+}
 
-        (VoidBreacher, ShipCorridorZeroG) => 15_000,
-        (VoidBreacher, UrbanMetropolis) => 11_000,
-        (VoidBreacher, OpenPlainsArid) => 8_200,
-        (VoidBreacher, ExtremeCold) => 8_800,
-        (VoidBreacher, ExtremeHeatVolcanic) => 8_800,
-        (VoidBreacher, SubterraneanCavern) => 12_500,
+/// Look up any built-in or Mod-added ground/boarding unit definition by canonical string ID.
+#[inline]
+pub fn lookup_ground_unit_def<'a>(
+    data: &'a sc_v2_data::types::CompiledV2Data,
+    unit_id: &str,
+) -> Option<&'a sc_v2_data::types::GroundUnitDef> {
+    data.ground_units.get(unit_id).or_else(|| {
+        sc_v2_data::types::CompiledV2Data::official_base_static()
+            .ground_units
+            .get(unit_id)
+    })
+}
 
-        (MechanizedArmor, ShipCorridorZeroG) => 0, // Cannot drive main battle tanks inside narrow ship corridors!
-        (MechanizedArmor, UrbanMetropolis) => 10_500,
-        (MechanizedArmor, OpenPlainsArid) => 14_000,
-        (MechanizedArmor, ExtremeCold) => 8_500,
-        (MechanizedArmor, ExtremeHeatVolcanic) => 8_500,
-        (MechanizedArmor, SubterraneanCavern) => 4_500,
-
-        (SiegeArtillery, ShipCorridorZeroG) => 0, // Cannot deploy siege howitzers inside ship decks!
-        (SiegeArtillery, UrbanMetropolis) => 10_500,
-        (SiegeArtillery, OpenPlainsArid) => 13_500,
-        (SiegeArtillery, ExtremeCold) => 9_000,
-        (SiegeArtillery, ExtremeHeatVolcanic) => 8_500,
-        (SiegeArtillery, SubterraneanCavern) => 4_000,
-
-        (SubterraneanSapper, ShipCorridorZeroG) => 11_500,
-        (SubterraneanSapper, UrbanMetropolis) => 11_500,
-        (SubterraneanSapper, OpenPlainsArid) => 8_000,
-        (SubterraneanSapper, ExtremeCold) => 9_500,
-        (SubterraneanSapper, ExtremeHeatVolcanic) => 9_500,
-        (SubterraneanSapper, SubterraneanCavern) => 15_500,
-
-        (ExoHazmatRanger, ShipCorridorZeroG) => 12_000,
-        (ExoHazmatRanger, UrbanMetropolis) => 8_800,
-        (ExoHazmatRanger, OpenPlainsArid) => 9_500,
-        (ExoHazmatRanger, ExtremeCold) => 14_500,
-        (ExoHazmatRanger, ExtremeHeatVolcanic) => 14_000,
-        (ExoHazmatRanger, SubterraneanCavern) => 11_500,
-
-        (GenePaladin, ShipCorridorZeroG) => 15_500,
-        (GenePaladin, UrbanMetropolis) => 12_500,
-        (GenePaladin, OpenPlainsArid) => 8_500, // Exposed in open terrain against long-range heavy fire!
-        (GenePaladin, ExtremeCold) => 11_800,
-        (GenePaladin, ExtremeHeatVolcanic) => 11_500,
-        (GenePaladin, SubterraneanCavern) => 13_800,
-
-        // Ironfang Holds (Scrap-Spore Marauders)
-        (IronfangMob, ShipCorridorZeroG) => 13_000,
-        (IronfangMob, UrbanMetropolis) => 11_000,
-        (IronfangMob, OpenPlainsArid) => 10_500,
-        (IronfangMob, ExtremeCold) => 6_500,
-        (IronfangMob, ExtremeHeatVolcanic) => 10_500,
-        (IronfangMob, SubterraneanCavern) => 12_000,
-
-        (IronfangSlagLobber, ShipCorridorZeroG) => 9_500,
-        (IronfangSlagLobber, UrbanMetropolis) => 11_500,
-        (IronfangSlagLobber, OpenPlainsArid) => 11_500,
-        (IronfangSlagLobber, ExtremeCold) => 7_500,
-        (IronfangSlagLobber, ExtremeHeatVolcanic) => 12_000,
-        (IronfangSlagLobber, SubterraneanCavern) => 9_000,
-
-        (IronfangJuggernaut, ShipCorridorZeroG) => 11_500,
-        (IronfangJuggernaut, UrbanMetropolis) => 12_000,
-        (IronfangJuggernaut, OpenPlainsArid) => 11_000,
-        (IronfangJuggernaut, ExtremeCold) => 8_000,
-        (IronfangJuggernaut, ExtremeHeatVolcanic) => 11_000,
-        (IronfangJuggernaut, SubterraneanCavern) => 10_500,
-
-        // Starweave Court (Ancient Exiles)
-        (StarweaveBlade, ShipCorridorZeroG) => 12_500,
-        (StarweaveBlade, UrbanMetropolis) => 12_000,
-        (StarweaveBlade, OpenPlainsArid) => 12_500,
-        (StarweaveBlade, ExtremeCold) => 10_500,
-        (StarweaveBlade, ExtremeHeatVolcanic) => 10_000,
-        (StarweaveBlade, SubterraneanCavern) => 11_000,
-
-        (StarweaveVoidStrand, ShipCorridorZeroG) => 15_500,
-        (StarweaveVoidStrand, UrbanMetropolis) => 10_500,
-        (StarweaveVoidStrand, OpenPlainsArid) => 9_500,
-        (StarweaveVoidStrand, ExtremeCold) => 11_500,
-        (StarweaveVoidStrand, ExtremeHeatVolcanic) => 11_000,
-        (StarweaveVoidStrand, SubterraneanCavern) => 12_500,
-
-        (StarweaveCrystalGuard, ShipCorridorZeroG) => 13_500,
-        (StarweaveCrystalGuard, UrbanMetropolis) => 12_000,
-        (StarweaveCrystalGuard, OpenPlainsArid) => 11_000,
-        (StarweaveCrystalGuard, ExtremeCold) => 12_000,
-        (StarweaveCrystalGuard, ExtremeHeatVolcanic) => 12_000,
-        (StarweaveCrystalGuard, SubterraneanCavern) => 12_500,
-
-        // Silicant Concord (Cybernetic Forge-Cult)
-        (SilicantCyberGuard, ShipCorridorZeroG) => 12_000,
-        (SilicantCyberGuard, UrbanMetropolis) => 10_500,
-        (SilicantCyberGuard, OpenPlainsArid) => 10_500,
-        (SilicantCyberGuard, ExtremeCold) => 13_500,
-        (SilicantCyberGuard, ExtremeHeatVolcanic) => 14_500,
-        (SilicantCyberGuard, SubterraneanCavern) => 12_500,
-
-        (SilicantAnvilWalker, ShipCorridorZeroG) => 0, // Too massive for corridors!
-        (SilicantAnvilWalker, UrbanMetropolis) => 11_000,
-        (SilicantAnvilWalker, OpenPlainsArid) => 14_500,
-        (SilicantAnvilWalker, ExtremeCold) => 12_500,
-        (SilicantAnvilWalker, ExtremeHeatVolcanic) => 14_500,
-        (SilicantAnvilWalker, SubterraneanCavern) => 5_000,
-
-        (SilicantSearAdept, ShipCorridorZeroG) => 14_500,
-        (SilicantSearAdept, UrbanMetropolis) => 11_000,
-        (SilicantSearAdept, OpenPlainsArid) => 9_000,
-        (SilicantSearAdept, ExtremeCold) => 12_500,
-        (SilicantSearAdept, ExtremeHeatVolcanic) => 14_000,
-        (SilicantSearAdept, SubterraneanCavern) => 13_500,
-
-        // Inversewake Covenant (Entropy Cult)
-        (InverseHushZealot, ShipCorridorZeroG) => 9_500,
-        (InverseHushZealot, UrbanMetropolis) => 12_000,
-        (InverseHushZealot, OpenPlainsArid) => 9_500,
-        (InverseHushZealot, ExtremeCold) => 7_500,
-        (InverseHushZealot, ExtremeHeatVolcanic) => 8_500,
-        (InverseHushZealot, SubterraneanCavern) => 11_000,
-
-        (InverseRiftStalker, ShipCorridorZeroG) => 13_500,
-        (InverseRiftStalker, UrbanMetropolis) => 13_000,
-        (InverseRiftStalker, OpenPlainsArid) => 9_500,
-        (InverseRiftStalker, ExtremeCold) => 10_000,
-        (InverseRiftStalker, ExtremeHeatVolcanic) => 10_500,
-        (InverseRiftStalker, SubterraneanCavern) => 12_500,
-
-        (InverseBoneGuard, ShipCorridorZeroG) => 14_000,
-        (InverseBoneGuard, UrbanMetropolis) => 12_500,
-        (InverseBoneGuard, OpenPlainsArid) => 9_500,
-        (InverseBoneGuard, ExtremeCold) => 11_000,
-        (InverseBoneGuard, ExtremeHeatVolcanic) => 11_500,
-        (InverseBoneGuard, SubterraneanCavern) => 13_000,
-
-        // Void Bio-Swarm Living Immune Organisms (adapted purely to organic interior cavities)
-        (SwarmPhagocyteSwarm, ShipCorridorZeroG) => 12_000,
-        (SwarmPhagocyteSwarm, _) => 6_000,
-        (SwarmAntibodyStalker, ShipCorridorZeroG) => 14_500,
-        (SwarmAntibodyStalker, _) => 7_000,
+/// Resolve any canonical unit string ID directly against `data.ground_units` FIRST,
+/// mapping built-in 21 branches to `(kind, None, def)` and Mod-added 22nd..128th branches
+/// to `(GroundUnitKind::LineInfantry, Some(canonical_id), def)`.
+pub fn resolve_ground_unit_id<'a>(
+    data: &'a sc_v2_data::types::CompiledV2Data,
+    unit_id_str: &str,
+) -> Result<(GroundUnitKind, Option<String>, &'a sc_v2_data::types::GroundUnitDef), CoreError> {
+    let trimmed = unit_id_str.trim();
+    let clean = trimmed.to_ascii_lowercase();
+    let (canon, def) = if let Some(d) = data.ground_units.get(trimmed) {
+        (trimmed.to_string(), d)
+    } else if let Some(d) = data.ground_units.get(&clean) {
+        (clean, d)
+    } else {
+        return Err(CoreError::InvalidAction(format!(
+            "未知陆战/跳帮兵种: {unit_id_str}"
+        )));
+    };
+    match GroundUnitKind::parse_str(&canon) {
+        Ok(kind) => Ok((kind, None, def)),
+        Err(_) => Ok((GroundUnitKind::LineInfantry, Some(canon), def)),
     }
 }
 
-/// Independent vacuum/toxic survival gate (`10_000` for sealed units; `3_500` emergency penalty for unsealed!).
-pub fn vacuum_survival_bp(unit: GroundUnitKind, vacuum_toxic: bool) -> i128 {
+/// Record a canonical unit ID into a stack-allocated 128-unit `UnitBitSet([u64; 2])`.
+#[inline]
+pub fn record_active_unit_bits(
+    bits: &mut sc_v2_data::types::UnitBitSet,
+    data: &sc_v2_data::types::CompiledV2Data,
+    unit_id: &str,
+) {
+    if let Some(idx) = data.ground_unit_dense_index(unit_id) {
+        bits.insert(idx);
+    }
+}
+
+/// Bitwise union `dst |= src` over stack-allocated 128-unit `UnitBitSet([u64; 2])`.
+#[inline]
+pub fn merge_unit_bitsets(
+    dst: &mut sc_v2_data::types::UnitBitSet,
+    src: sc_v2_data::types::UnitBitSet,
+) {
+    dst.0[0] |= src.0[0];
+    dst.0[1] |= src.0[1];
+}
+
+/// Pure-integer environment adaptability multiplier (`10_000 = 1.00x`, `0` = undeployable)
+/// read directly from `data.ground_units` (`data/v2/units/ground_units.json` + mods).
+pub fn unit_theater_adaptability_bp(
+    data: &sc_v2_data::types::CompiledV2Data,
+    unit_id: &str,
+    theater: CombatTheater,
+) -> i128 {
+    lookup_ground_unit_def(data, unit_id)
+        .map(|def| def.adaptability_bp(theater.as_str()))
+        .unwrap_or(10_000)
+}
+
+/// Legacy enum wrapper reading directly from official Layer-1 JSON truth (`data/v2/units/ground_units.json`).
+pub fn theater_adaptability_bp(unit: GroundUnitKind, theater: CombatTheater) -> i128 {
+    unit_theater_adaptability_bp(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        unit.as_str(),
+        theater,
+    )
+}
+
+/// Independent vacuum/toxic survival gate (`11_000` for sealed units; `3_500` emergency penalty for unsealed!)
+/// read directly from `data.ground_units`.
+pub fn unit_vacuum_survival_bp(
+    data: &sc_v2_data::types::CompiledV2Data,
+    unit_id: &str,
+    vacuum_toxic: bool,
+) -> i128 {
     if !vacuum_toxic {
         return 10_000;
     }
-    if unit.spec().vacuum_sealed {
+    if lookup_ground_unit_def(data, unit_id).is_some_and(|d| d.vacuum_sealed) {
         11_000 // Sealed suits gain edge in hostile airless zones
     } else {
         3_500 // Unsealed formations suffer brutal vacuum/toxic attrition & combat degradation
     }
 }
 
-/// Non-transitive Rock-Paper-Scissors unit counter multiplier (`10_000 = 1.00x`).
+/// Legacy enum wrapper for vacuum/toxic survival gate.
+pub fn vacuum_survival_bp(unit: GroundUnitKind, vacuum_toxic: bool) -> i128 {
+    unit_vacuum_survival_bp(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        unit.as_str(),
+        vacuum_toxic,
+    )
+}
+
+/// Non-transitive Rock-Paper-Scissors unit counter multiplier (`10_000 = 1.00x`)
+/// read directly from `data.ground_units` (`counter_rules` in `data/v2/units/ground_units.json` + mods).
+pub fn unit_counter_mult_bp(
+    data: &sc_v2_data::types::CompiledV2Data,
+    att_id: &str,
+    def_id: &str,
+    theater: CombatTheater,
+) -> i128 {
+    lookup_ground_unit_def(data, att_id)
+        .map(|def| def.counter_mult_bp(def_id, theater.as_str()))
+        .unwrap_or(10_000)
+}
+
+/// Legacy enum wrapper reading directly from official Layer-1 JSON truth (`data/v2/units/ground_units.json`).
 pub fn counter_mult_bp(att: GroundUnitKind, def: GroundUnitKind, theater: CombatTheater) -> i128 {
-    use CombatTheater::*;
-    use GroundUnitKind::*;
-    let open_or_urban = matches!(theater, OpenPlainsArid | UrbanMetropolis | ExtremeHeatVolcanic | ExtremeCold);
-    let close_or_cave = matches!(theater, ShipCorridorZeroG | SubterraneanCavern | UrbanMetropolis);
-
-    match (att, def) {
-        // Heavy Armor & Siege Walkers crush open-field infantry & exposed super-soldiers!
-        (MechanizedArmor | SilicantAnvilWalker, GenePaladin) if open_or_urban => 21_500,
-        (MechanizedArmor | SilicantAnvilWalker, LineInfantry | IronfangMob | InverseHushZealot) => 17_500,
-        (MechanizedArmor, VoidBreacher) if theater == OpenPlainsArid => 14_500,
-
-        // Siege Artillery obliterates heavy armor, juggernauts, walkers, AND open-field super-soldiers!
-        (SiegeArtillery, MechanizedArmor | IronfangJuggernaut | SilicantAnvilWalker) => 19_000,
-        (SiegeArtillery, GenePaladin | InverseBoneGuard | StarweaveCrystalGuard) if open_or_urban => 19_500,
-        (SiegeArtillery | IronfangSlagLobber, LineInfantry | IronfangMob | InverseHushZealot) => 16_000,
-
-        // Close-quarters breachers, hazmat rangers & shadow blades shred exposed artillery!
-        (VoidBreacher | ExoHazmatRanger | StarweaveBlade | InverseRiftStalker, SiegeArtillery | IronfangSlagLobber) => 20_500,
-        (VoidBreacher, LineInfantry | IronfangMob | InverseHushZealot) if close_or_cave => 14_000,
-
-        // Subterranean Sappers ambush heavy armor & walkers in caves/cities!
-        (SubterraneanSapper, MechanizedArmor | SilicantAnvilWalker | IronfangJuggernaut) if close_or_cave => 18_500,
-
-        // GenePaladin dominates close infantry, breachers, mobs, and HARD-COUNTERS Entropy warbands!
-        (GenePaladin, InverseBoneGuard | InverseRiftStalker | InverseHushZealot) => 19_000,
-        (GenePaladin, LineInfantry | VoidBreacher | IronfangMob) if close_or_cave => 17_000,
-        (GenePaladin, MechanizedArmor | SilicantAnvilWalker) if theater == OpenPlainsArid => 7_200,
-
-        // Line Infantry holds steady attrition advantage vs lightly armored sappers/blades in open/urban
-        (LineInfantry | SilicantCyberGuard, SubterraneanSapper | StarweaveBlade)
-            if matches!(theater, OpenPlainsArid | UrbanMetropolis) =>
-        {
-            13_500
-        }
-
-        // Starweave VoidStrands & Silicant SearAdepts excel vs regular infantry in ship corridors
-        (StarweaveVoidStrand | SilicantSearAdept, LineInfantry | IronfangMob)
-            if theater == ShipCorridorZeroG =>
-        {
-            15_000
-        }
-
-        // Hazmat Rangers & Gene Paladins counter Void Bio-Swarm living immune organisms inside bio-leviathans
-        (ExoHazmatRanger, SwarmPhagocyteSwarm) if theater == ShipCorridorZeroG => 16_500,
-        (GenePaladin, SwarmPhagocyteSwarm | SwarmAntibodyStalker)
-            if theater == ShipCorridorZeroG =>
-        {
-            17_000
-        }
-        (SwarmAntibodyStalker, LineInfantry | VoidBreacher | SubterraneanSapper)
-            if theater == ShipCorridorZeroG =>
-        {
-            15_000
-        }
-        _ => 10_000,
-    }
+    unit_counter_mult_bp(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        att.as_str(),
+        def.as_str(),
+        theater,
+    )
 }
 
 // ============================= 3. Doctrine, Slices & Persistent Book =============================
@@ -684,20 +599,48 @@ pub struct GroundDoctrineConfig {
 pub struct GroundUnitSlice {
     pub origin_planet: PlanetId,
     pub unit_kind: GroundUnitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_unit_id: Option<String>,
     pub heads: i64,
+}
+
+impl GroundUnitSlice {
+    #[inline]
+    pub fn canonical_unit_id(&self) -> &str {
+        self.custom_unit_id
+            .as_deref()
+            .unwrap_or_else(|| self.unit_kind.as_str())
+    }
+
+    #[inline]
+    pub fn is_builtin(&self, kind: GroundUnitKind) -> bool {
+        self.custom_unit_id.is_none() && self.unit_kind == kind
+    }
 }
 
 fn normalize_slices(slices: &mut Vec<GroundUnitSlice>) {
     slices.retain(|s| s.heads > 0);
+    for s in slices.iter_mut() {
+        if let Some(ref cid) = s.custom_unit_id {
+            if let Ok(k) = GroundUnitKind::parse_str(cid) {
+                s.unit_kind = k;
+                s.custom_unit_id = None;
+            }
+        }
+    }
     slices.sort_by(|a, b| {
         a.origin_planet
             .cmp(&b.origin_planet)
             .then_with(|| a.unit_kind.cmp(&b.unit_kind))
+            .then_with(|| a.custom_unit_id.cmp(&b.custom_unit_id))
     });
     let mut merged: Vec<GroundUnitSlice> = Vec::with_capacity(slices.len());
     for s in slices.drain(..) {
         if let Some(last) = merged.last_mut() {
-            if last.origin_planet == s.origin_planet && last.unit_kind == s.unit_kind {
+            if last.origin_planet == s.origin_planet
+                && last.unit_kind == s.unit_kind
+                && last.custom_unit_id == s.custom_unit_id
+            {
                 last.heads = last.heads.saturating_add(s.heads);
                 continue;
             }
@@ -713,6 +656,8 @@ pub struct GroundTrainingOrder {
     pub polity_id: PolityId,
     pub planet_id: PlanetId,
     pub unit_kind: GroundUnitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_unit_id: Option<String>,
     /// Manpower currently reserved in `PlanetPopPool::ground_training_persons`.
     pub reserved_persons: i64,
     /// Active soldiers produced upon graduation (for `GenePaladin`: `reserved_persons / 10`; remainder returns to `naval_reserve_persons`!).
@@ -721,6 +666,15 @@ pub struct GroundTrainingOrder {
     pub total_days: u32,
     /// Doctrine snapshot frozen at order creation (prevents graduation-day switch exploit!).
     pub locked_doctrine: GroundDoctrineConfig,
+}
+
+impl GroundTrainingOrder {
+    #[inline]
+    pub fn canonical_unit_id(&self) -> &str {
+        self.custom_unit_id
+            .as_deref()
+            .unwrap_or_else(|| self.unit_kind.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -820,13 +774,16 @@ pub struct PlanetaryGroundCampaign {
     /// True for campaigns created with atomic detached `attacker_slices` (legacy saves deserialize as `false`).
     #[serde(default)]
     pub uses_detached_slices: bool,
+    /// Open 128-unit stack-allocated bitset (`UnitBitSet([u64; 2])`) tracking every base & modded branch fighting in this campaign.
+    #[serde(default)]
+    pub active_unit_bits: sc_v2_data::types::UnitBitSet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GroundWarfareBook {
     pub doctrines: BTreeMap<PolityId, GroundDoctrineConfig>,
     pub planet_forces: BTreeMap<PlanetId, PlanetGroundForces>,
-    /// Exact `(origin_planet, unit_kind)` slices embarked as `ShipCohortRole::Marine` on human ships.
+    /// Exact `(origin_planet, unit_kind, custom_unit_id)` slices embarked as `ShipCohortRole::Marine` on human ships.
     pub ship_ground_slices: BTreeMap<ShipId, Vec<GroundUnitSlice>>,
     /// Active planetary surface invasion campaigns keyed by `planet_id`.
     pub active_campaigns: BTreeMap<PlanetId, PlanetaryGroundCampaign>,
@@ -851,9 +808,13 @@ pub struct GroundWarfareBook {
     pub liberations_completed: u32,
     #[serde(default)]
     pub enclave_purges_completed: u32,
-    /// Bitmask over `GroundUnitKind` discriminant recording every branch that actively fought in ground combat.
+    /// Legacy bitmask over built-in `GroundUnitKind` discriminant recording built-in branches that fought.
     #[serde(default)]
     pub branches_fought_mask: u32,
+    /// Open 128-unit stack-allocated bitset (`UnitBitSet([u64; 2])`) tracking every base & modded branch
+    /// that actively fought in planetary or shipboard combat (indexed via `data.ground_unit_dense_index`).
+    #[serde(default)]
+    pub active_unit_bits: sc_v2_data::types::UnitBitSet,
 }
 
 // ============================= 4. Unified Pure-Integer Finite-Frontage Combat Resolver =============================
@@ -886,85 +847,141 @@ pub struct FrontRoundOutcome {
     pub defender_engaged_heads: i64,
 }
 
+/// Open canonical-unit-ID combat input supporting up to `UnitBitSet::MAX_UNITS = 128` base & modded units.
+#[derive(Debug, Clone)]
+pub struct OpenFrontCombatInput {
+    pub theater: CombatTheater,
+    pub vacuum_toxic: bool,
+    pub frontage_limit: i64,
+    pub defender_fort_level: u8,
+    pub attacker_units: BTreeMap<String, i64>,
+    pub defender_units: BTreeMap<String, i64>,
+    pub attacker_doctrine: GroundDoctrineConfig,
+    pub defender_doctrine: GroundDoctrineConfig,
+    pub attacker_paladin_supplied: bool,
+    pub defender_paladin_supplied: bool,
+    pub attacker_extra_mult_bp: i128,
+    pub defender_extra_mult_bp: i128,
+}
+
+/// Open canonical-unit-ID round outcome carrying stack-allocated `UnitBitSet([u64; 2])` of participating branches.
+#[derive(Debug, Clone, Default)]
+pub struct OpenFrontRoundOutcome {
+    pub attacker_engaged_power: i128,
+    pub defender_engaged_power: i128,
+    pub attacker_control_power: i128,
+    pub defender_control_power: i128,
+    pub attacker_losses: BTreeMap<String, i64>,
+    pub defender_losses: BTreeMap<String, i64>,
+    pub attacker_engaged_heads: i64,
+    pub defender_engaged_heads: i64,
+    pub active_unit_bits: sc_v2_data::types::UnitBitSet,
+}
+
 /// Allocate finite combat frontage (`frontage_limit * 100` integer units) deterministically across available
-/// branches, prioritizing units with highest theater adaptability first!
-fn allocate_frontage(
-    units: &BTreeMap<GroundUnitKind, i64>,
+/// canonical unit IDs in `data.ground_units`, prioritizing units with highest theater adaptability first!
+fn allocate_frontage_open(
+    data: &sc_v2_data::types::CompiledV2Data,
+    units: &BTreeMap<String, i64>,
     theater: CombatTheater,
     vacuum_toxic: bool,
     frontage_limit: i64,
-) -> BTreeMap<GroundUnitKind, i64> {
+) -> BTreeMap<String, i64> {
     let mut budget = frontage_limit.max(1) * 100;
-    let mut ranked: Vec<(i128, GroundUnitKind, i64)> = units
+    let mut ranked: Vec<(i128, String, i64, i64)> = units
         .iter()
         .filter(|(_, &h)| h > 0)
-        .filter_map(|(&k, &h)| {
-            let adapt = theater_adaptability_bp(k, theater);
+        .filter_map(|(uid, &h)| {
+            let def = lookup_ground_unit_def(data, uid)?;
+            let adapt = def.adaptability_bp(theater.as_str());
             if adapt <= 0 {
                 return None; // Undeployable in this theater (e.g., tanks in ship corridors!)
             }
-            let vac = vacuum_survival_bp(k, vacuum_toxic);
+            let vac = unit_vacuum_survival_bp(data, uid, vacuum_toxic);
             let score = round_div_i128(adapt * vac, 10_000);
-            Some((score, k, h))
+            Some((score, uid.clone(), h, def.frontage_per_100.max(1)))
         })
         .collect();
-    // Highest adaptability first, then deterministic enum order
+    // Highest adaptability first, then deterministic canonical unit_id order
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut engaged: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
-    for (_, k, heads) in ranked {
+    let mut engaged: BTreeMap<String, i64> = BTreeMap::new();
+    for (_, uid, heads, f_per_100) in ranked {
         if budget <= 0 {
             break;
         }
-        let f_per_100 = k.spec().frontage_per_100.max(1);
         let max_heads_fit = budget / f_per_100;
         let take = heads.min(max_heads_fit.max(if budget >= f_per_100 { 1 } else { 0 }));
         if take > 0 {
-            engaged.insert(k, take);
+            engaged.insert(uid, take);
             budget = (budget - take * f_per_100).max(0);
         }
     }
     engaged
 }
 
-/// Resolve ONE simultaneous pure-integer combat round across finite frontage `W` with exact step-by-step
-/// `/ 10_000` basis-point normalization and persistent integer remainder carry (`att_rem` / `def_rem`).
-pub fn resolve_front_round(
-    input: &FrontCombatInput,
+/// Resolve ONE simultaneous pure-integer combat round across finite frontage `W` using compiled Layer-1
+/// `data.ground_units` (supporting all 128 base & modded units!), tracking participating branches in `UnitBitSet([u64; 2])`.
+pub fn resolve_front_round_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    input: &OpenFrontCombatInput,
     att_rem: &mut BTreeMap<String, i64>,
     def_rem: &mut BTreeMap<String, i64>,
-) -> FrontRoundOutcome {
-    let att_eng = allocate_frontage(
+) -> OpenFrontRoundOutcome {
+    let att_eng = allocate_frontage_open(
+        data,
         &input.attacker_units,
         input.theater,
         input.vacuum_toxic,
         input.frontage_limit,
     );
-    let def_eng = allocate_frontage(
+    let def_eng = allocate_frontage_open(
+        data,
         &input.defender_units,
         input.theater,
         input.vacuum_toxic,
         input.frontage_limit,
     );
 
-    let att_has_dread = att_eng.keys().any(|k| k.spec().inflicts_entropy_dread);
-    let def_has_dread = def_eng.keys().any(|k| k.spec().inflicts_entropy_dread);
+    let mut active_unit_bits = sc_v2_data::types::UnitBitSet::EMPTY;
+    for (uid, &h) in &att_eng {
+        if h > 0 {
+            record_active_unit_bits(&mut active_unit_bits, data, uid);
+        }
+    }
+    for (uid, &h) in &def_eng {
+        if h > 0 {
+            record_active_unit_bits(&mut active_unit_bits, data, uid);
+        }
+    }
 
-    let side_power = |eng: &BTreeMap<GroundUnitKind, i64>,
-                      enemy_eng: &BTreeMap<GroundUnitKind, i64>,
+    let att_has_dread = att_eng
+        .keys()
+        .any(|id| lookup_ground_unit_def(data, id).is_some_and(|d| d.inflicts_entropy_dread));
+    let def_has_dread = def_eng
+        .keys()
+        .any(|id| lookup_ground_unit_def(data, id).is_some_and(|d| d.inflicts_entropy_dread));
+
+    let side_power = |eng: &BTreeMap<String, i64>,
+                      enemy_eng: &BTreeMap<String, i64>,
                       doc: &GroundDoctrineConfig,
                       paladin_ok: bool,
                       enemy_dread: bool,
                       extra_bp: i128,
                       is_defender: bool|
-     -> (i128, i128, BTreeMap<GroundUnitKind, i128>) {
+     -> (i128, i128, BTreeMap<String, i128>) {
         let mut total_pow: i128 = 0;
         let mut total_ctrl: i128 = 0;
-        let mut incoming_raw: BTreeMap<GroundUnitKind, i128> = BTreeMap::new();
+        let mut incoming_raw: BTreeMap<String, i128> = BTreeMap::new();
 
         let enemy_weight_sum: i128 = enemy_eng
             .iter()
-            .map(|(ek, &eh)| (eh as i128) * (ek.spec().frontage_per_100.max(1) as i128))
+            .map(|(ek, &eh)| {
+                let ef = lookup_ground_unit_def(data, ek)
+                    .map(|d| d.frontage_per_100.max(1))
+                    .unwrap_or(1);
+                (eh as i128) * (ef as i128)
+            })
             .sum::<i128>()
             .max(1);
 
@@ -974,40 +991,45 @@ pub fn resolve_front_round(
             10_000
         };
 
-        for (&k, &heads) in eng {
-            let sp = k.spec();
-            let adapt_bp = theater_adaptability_bp(k, input.theater);
-            let vac_bp = vacuum_survival_bp(k, input.vacuum_toxic);
-            let rigor_bp = if sp.is_human_recruitable {
+        for (uid, &heads) in eng {
+            let Some(def) = lookup_ground_unit_def(data, uid) else {
+                continue;
+            };
+            let adapt_bp = def.adaptability_bp(input.theater.as_str());
+            let vac_bp = unit_vacuum_survival_bp(data, uid, input.vacuum_toxic);
+            let rigor_bp = if def.is_human_recruitable {
                 doc.training_rigor.combat_mult_bp()
             } else {
                 10_000
             };
-            let kit_bp = if sp.is_human_recruitable {
+            let kit_bp = if def.is_human_recruitable {
                 doc.env_kit.theater_bonus_bp(input.theater)
             } else {
                 10_000
             };
-            let paladin_bp: i128 = if k == GroundUnitKind::GenePaladin {
+            let paladin_bp: i128 = if uid.as_str() == "gene_paladin" {
                 let supply_m = if paladin_ok { 10_000 } else { 6_000 };
+                let enemy_has_non_human = enemy_eng.keys().any(|ek| {
+                    lookup_ground_unit_def(data, ek).is_some_and(|ed| !ed.is_human_recruitable)
+                });
                 let lin_m = match (doc.paladin_lineage, input.theater, is_defender) {
                     (PaladinGeneLineage::BoardingVanguard, CombatTheater::ShipCorridorZeroG, _) => 12_200,
                     (PaladinGeneLineage::IronBastion, _, true) => 12_200,
-                    (PaladinGeneLineage::RelicSlayer, _, _) if enemy_eng.keys().any(|ek| !ek.spec().is_human_recruitable) => 12_000,
+                    (PaladinGeneLineage::RelicSlayer, _, _) if enemy_has_non_human => 12_000,
                     _ => 10_000,
                 };
                 round_div_i128(supply_m * lin_m, 10_000)
             } else {
                 10_000
             };
-            let dread_bp: i128 = if enemy_dread && !sp.entropy_immune {
+            let dread_bp: i128 = if enemy_dread && !def.entropy_immune {
                 7_500 // -25% entropy morale shock!
             } else {
                 10_000
             };
 
             // Step-by-step integer `/ 10_000` scaling (ZERO dimension explosion!)
-            let mut unit_pow: i128 = (heads as i128) * (sp.attack_per_100 as i128);
+            let mut unit_pow: i128 = (heads as i128) * (def.attack_per_100 as i128);
             unit_pow = round_div_i128(unit_pow * adapt_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * vac_bp, 10_000);
             unit_pow = round_div_i128(unit_pow * rigor_bp, 10_000);
@@ -1018,15 +1040,18 @@ pub fn resolve_front_round(
             unit_pow = round_div_i128(unit_pow * extra_bp.clamp(2_000, 30_000), 10_000);
 
             total_pow = total_pow.saturating_add(unit_pow);
-            total_ctrl = total_ctrl.saturating_add((heads as i128) * (sp.control_per_100 as i128));
+            total_ctrl = total_ctrl.saturating_add((heads as i128) * (def.control_per_100 as i128));
 
-            // Distribute finite firepower across enemy engaged branches by frontage share, applying exact counter edge!
-            for (&ek, &eh) in enemy_eng {
-                let share = (eh as i128) * (ek.spec().frontage_per_100.max(1) as i128);
+            // Distribute finite firepower across enemy engaged branches by frontage share, applying exact JSON counter edge!
+            for (ek, &eh) in enemy_eng {
+                let ef = lookup_ground_unit_def(data, ek)
+                    .map(|d| d.frontage_per_100.max(1))
+                    .unwrap_or(1);
+                let share = (eh as i128) * (ef as i128);
                 let allocated = round_div_i128(unit_pow * share, enemy_weight_sum);
-                let ctr = counter_mult_bp(k, ek, input.theater);
+                let ctr = def.counter_mult_bp(ek, input.theater.as_str());
                 let eff = round_div_i128(allocated * ctr, 10_000);
-                *incoming_raw.entry(ek).or_insert(0) += eff;
+                *incoming_raw.entry(ek.clone()).or_insert(0) += eff;
             }
         }
         (total_pow, total_ctrl, incoming_raw)
@@ -1051,31 +1076,37 @@ pub fn resolve_front_round(
         true,
     );
 
-    let compute_losses = |eng: &BTreeMap<GroundUnitKind, i64>,
-                          dmg: &BTreeMap<GroundUnitKind, i128>,
+    let compute_losses = |eng: &BTreeMap<String, i64>,
+                          dmg: &BTreeMap<String, i128>,
                           rem_map: &mut BTreeMap<String, i64>,
                           fort_bonus_bp: i128|
-     -> BTreeMap<GroundUnitKind, i64> {
+     -> BTreeMap<String, i64> {
         let mut losses = BTreeMap::new();
-        for (&k, &heads) in eng {
-            let raw = dmg.get(&k).copied().unwrap_or(0);
+        for (uid, &heads) in eng {
+            let raw = dmg.get(uid).copied().unwrap_or(0);
             if raw <= 0 || heads <= 0 {
                 continue;
             }
+            let Some(def) = lookup_ground_unit_def(data, uid) else {
+                continue;
+            };
             // Calibrated daily lethality denominator: `Defense * 18` (~5–12% daily loss in peer engagement).
             // Unsealed formations in vacuum/toxic zones also lose physical armor survivability (`vac_def_bp`)!
-            let vac_def_bp = vacuum_survival_bp(k, input.vacuum_toxic).min(10_000);
-            let def_after_vac = round_div_i128((k.spec().defense_per_100 as i128) * vac_def_bp, 10_000);
+            let vac_def_bp = unit_vacuum_survival_bp(data, uid, input.vacuum_toxic).min(10_000);
+            let def_after_vac = round_div_i128((def.defense_per_100 as i128) * vac_def_bp, 10_000);
             let def_stat = round_div_i128(def_after_vac * fort_bonus_bp, 10_000).max(3);
             let denom = def_stat * 18;
-            let key = k.as_str().to_string();
-            let prev_rem = rem_map.get(&key).copied().unwrap_or(0).clamp(0, denom as i64 - 1) as i128;
+            let prev_rem = rem_map
+                .get(uid)
+                .copied()
+                .unwrap_or(0)
+                .clamp(0, denom as i64 - 1) as i128;
             let total = raw + prev_rem;
             let dead = (total / denom).clamp(0, heads as i128) as i64;
             let next_rem = (total % denom) as i64;
-            rem_map.insert(key, next_rem);
+            rem_map.insert(uid.clone(), next_rem);
             if dead > 0 {
-                losses.insert(k, dead);
+                losses.insert(uid.clone(), dead);
             }
         }
         losses
@@ -1085,7 +1116,7 @@ pub fn resolve_front_round(
     let defender_losses = compute_losses(&def_eng, &dmg_to_def, def_rem, def_fort_bp);
     let attacker_losses = compute_losses(&att_eng, &dmg_to_att, att_rem, 10_000);
 
-    FrontRoundOutcome {
+    OpenFrontRoundOutcome {
         attacker_engaged_power: att_pow,
         defender_engaged_power: def_pow,
         attacker_control_power: att_ctrl,
@@ -1094,6 +1125,61 @@ pub fn resolve_front_round(
         defender_losses,
         attacker_engaged_heads: att_eng.values().sum(),
         defender_engaged_heads: def_eng.values().sum(),
+        active_unit_bits,
+    }
+}
+
+/// Legacy enum-keyed combat resolver wrapper delegating directly to `resolve_front_round_with_data`.
+pub fn resolve_front_round(
+    input: &FrontCombatInput,
+    att_rem: &mut BTreeMap<String, i64>,
+    def_rem: &mut BTreeMap<String, i64>,
+) -> FrontRoundOutcome {
+    let open_in = OpenFrontCombatInput {
+        theater: input.theater,
+        vacuum_toxic: input.vacuum_toxic,
+        frontage_limit: input.frontage_limit,
+        defender_fort_level: input.defender_fort_level,
+        attacker_units: input
+            .attacker_units
+            .iter()
+            .map(|(k, &v)| (k.as_str().to_string(), v))
+            .collect(),
+        defender_units: input
+            .defender_units
+            .iter()
+            .map(|(k, &v)| (k.as_str().to_string(), v))
+            .collect(),
+        attacker_doctrine: input.attacker_doctrine.clone(),
+        defender_doctrine: input.defender_doctrine.clone(),
+        attacker_paladin_supplied: input.attacker_paladin_supplied,
+        defender_paladin_supplied: input.defender_paladin_supplied,
+        attacker_extra_mult_bp: input.attacker_extra_mult_bp,
+        defender_extra_mult_bp: input.defender_extra_mult_bp,
+    };
+    let out = resolve_front_round_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        &open_in,
+        att_rem,
+        def_rem,
+    );
+    FrontRoundOutcome {
+        attacker_engaged_power: out.attacker_engaged_power,
+        defender_engaged_power: out.defender_engaged_power,
+        attacker_control_power: out.attacker_control_power,
+        defender_control_power: out.defender_control_power,
+        attacker_losses: out
+            .attacker_losses
+            .into_iter()
+            .filter_map(|(k, v)| GroundUnitKind::parse_str(&k).ok().map(|uk| (uk, v)))
+            .collect(),
+        defender_losses: out
+            .defender_losses
+            .into_iter()
+            .filter_map(|(k, v)| GroundUnitKind::parse_str(&k).ok().map(|uk| (uk, v)))
+            .collect(),
+        attacker_engaged_heads: out.attacker_engaged_heads,
+        defender_engaged_heads: out.defender_engaged_heads,
     }
 }
 
@@ -1149,6 +1235,7 @@ pub fn reconcile_ship_ground_slices(world: &mut WorldV2, ship_id: &str) {
             orig_slices.push(GroundUnitSlice {
                 origin_planet: origin.clone(),
                 unit_kind: default_kind,
+                custom_unit_id: None,
                 heads: target_heads - cur_sum,
             });
         } else if cur_sum > target_heads {
@@ -1187,6 +1274,25 @@ pub fn aggregate_fleet_ground_units(
     totals
 }
 
+/// Aggregate canonical string-ID branch counts across a list of ships (supports all 128 base & modded units).
+pub fn aggregate_fleet_ground_units_by_id(
+    world: &mut WorldV2,
+    ship_ids: &[ShipId],
+) -> BTreeMap<String, i64> {
+    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+    for sid in ship_ids {
+        reconcile_ship_ground_slices(world, sid);
+        if let Some(slices) = world.governance.ground_warfare.ship_ground_slices.get(sid) {
+            for sl in slices {
+                if sl.heads > 0 {
+                    *totals.entry(sl.canonical_unit_id().to_string()).or_insert(0) += sl.heads;
+                }
+            }
+        }
+    }
+    totals
+}
+
 /// Evaluate boarding combat modifier `(att_power_mult_bp, def_power_mult_bp)` for `boarding_combat.rs`,
 /// strictly dividing fleet units across `contested_cell_count` (fixing Codex M1 firepower duplication!).
 pub fn evaluate_boarding_unit_multipliers(
@@ -1199,18 +1305,23 @@ pub fn evaluate_boarding_unit_multipliers(
     contested_cell_count: usize,
     avg_cell_frontage: i64,
 ) -> (i128, i128) {
-    let att_total = aggregate_fleet_ground_units(world, attacker_ships);
-    let def_total = aggregate_fleet_ground_units(world, &[target_ship_id.to_string()]);
+    let data = world_data_arc(world);
+    let att_total = aggregate_fleet_ground_units_by_id(world, attacker_ships);
+    let def_total = aggregate_fleet_ground_units_by_id(world, &[target_ship_id.to_string()]);
     if att_total.is_empty() && def_total.is_empty() {
         return (10_000, 10_000);
     }
 
     let cells = (contested_cell_count.max(1)) as i64;
-    let div_map = |m: &BTreeMap<GroundUnitKind, i64>| -> BTreeMap<GroundUnitKind, i64> {
+    let div_map = |m: &BTreeMap<String, i64>| -> BTreeMap<String, i64> {
         m.iter()
-            .filter_map(|(&k, &v)| {
+            .filter_map(|(k, &v)| {
                 let per_cell = (v / cells).max(if v > 0 { 1 } else { 0 });
-                if per_cell > 0 { Some((k, per_cell)) } else { None }
+                if per_cell > 0 {
+                    Some((k.clone(), per_cell))
+                } else {
+                    None
+                }
             })
             .collect()
     };
@@ -1251,8 +1362,9 @@ pub fn evaluate_boarding_unit_multipliers(
 
     let mut dummy_a = BTreeMap::new();
     let mut dummy_d = BTreeMap::new();
-    let res = resolve_front_round(
-        &FrontCombatInput {
+    let res = resolve_front_round_with_data(
+        &data,
+        &OpenFrontCombatInput {
             theater: CombatTheater::ShipCorridorZeroG,
             vacuum_toxic: any_depressurized,
             frontage_limit: avg_cell_frontage.max(3),
@@ -1289,19 +1401,19 @@ fn deduct_planet_garrison_casualties(
     world: &mut WorldV2,
     _polity_id: &str,
     planet_id: &str,
-    losses_by_kind: &BTreeMap<GroundUnitKind, i64>,
+    losses_by_id: &BTreeMap<String, i64>,
 ) -> i64 {
     let mut total_dead: i64 = 0;
     let mut origin_dead: BTreeMap<PlanetId, i64> = BTreeMap::new();
 
     if let Some(pf) = world.governance.ground_warfare.planet_forces.get_mut(planet_id) {
-        for (&kind, &loss) in losses_by_kind {
+        for (unit_id, &loss) in losses_by_id {
             let mut rem = loss;
             for sl in &mut pf.garrison_slices {
                 if rem <= 0 {
                     break;
                 }
-                if sl.unit_kind == kind && sl.heads > 0 {
+                if sl.canonical_unit_id() == unit_id.as_str() && sl.heads > 0 {
                     let take = sl.heads.min(rem);
                     sl.heads -= take;
                     rem -= take;
@@ -1429,8 +1541,21 @@ pub fn deduct_fleet_embarked_casualties(
     ship_ids: &[ShipId],
     losses_by_kind: &BTreeMap<GroundUnitKind, i64>,
 ) -> i64 {
+    let by_id: BTreeMap<String, i64> = losses_by_kind
+        .iter()
+        .map(|(k, &v)| (k.as_str().to_string(), v))
+        .collect();
+    deduct_fleet_embarked_casualties_by_id(world, ship_ids, &by_id)
+}
+
+/// Open canonical-ID version of `deduct_fleet_embarked_casualties` supporting all 128 base & modded units.
+pub fn deduct_fleet_embarked_casualties_by_id(
+    world: &mut WorldV2,
+    ship_ids: &[ShipId],
+    losses_by_id: &BTreeMap<String, i64>,
+) -> i64 {
     let mut total_dead: i64 = 0;
-    for (&kind, &loss_target) in losses_by_kind {
+    for (unit_id, &loss_target) in losses_by_id {
         let mut rem = loss_target;
         for sid in ship_ids {
             if rem <= 0 {
@@ -1443,7 +1568,7 @@ pub fn deduct_fleet_embarked_casualties(
                     if rem <= 0 {
                         break;
                     }
-                    if sl.unit_kind == kind && sl.heads > 0 {
+                    if sl.canonical_unit_id() == unit_id.as_str() && sl.heads > 0 {
                         let take = sl.heads.min(rem);
                         sl.heads -= take;
                         rem -= take;
@@ -1535,10 +1660,11 @@ pub fn configure_ground_doctrine(
     ))
 }
 
-/// Recruit `count_k` (`1..=5`) batches of a human ground/boarding branch on `planet_id`.
+/// Recruit `count_k` (`1..=5`) batches of a human ground/boarding branch on `planet_id`
+/// (resolving `unit_kind_str` directly against `world.data().ground_units` so Mod-added 22nd..128th units work!).
 /// - Strictly consumes free `PlanetPopPool::naval_reserve_persons -> ground_training_persons` (0 person drift).
-/// - Enforces per-planet training slot caps (max 1 active `GenePaladin` Crucible + 2 standard queues).
-/// - Consumes real Credits (`Polity -> Households`) + real alloys/armor_plate/superconductors/rare_gas (`0 mCr` drift).
+/// - Enforces per-planet training slot caps (max 1 active `GenePaladin` Crucible + 3 standard queues).
+/// - Consumes real Credits (`Polity -> Households`) + real BOM resources (`0 mCr` drift).
 pub fn recruit_ground_regiment(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1546,12 +1672,13 @@ pub fn recruit_ground_regiment(
     unit_kind_str: &str,
     count_k: u32,
 ) -> Result<String, CoreError> {
-    let kind = GroundUnitKind::parse_str(unit_kind_str)?;
-    let sp = kind.spec();
-    if !sp.is_human_recruitable {
+    let data = world_data_arc(world);
+    let (kind, custom_unit_id, def) = resolve_ground_unit_id(&data, unit_kind_str)?;
+    let is_gene_paladin = custom_unit_id.is_none() && kind == GroundUnitKind::GenePaladin;
+    if !def.is_human_recruitable {
         return Err(CoreError::InvalidAction(format!(
             "「{}」为异星/野生阵营专属兵种，常规人类兵营无法直接征召",
-            sp.label_zh
+            def.label_zh
         )));
     }
     let batches = count_k.clamp(1, 5);
@@ -1580,17 +1707,17 @@ pub fn recruit_ground_regiment(
             let p = pf
                 .training_queue
                 .iter()
-                .filter(|o| o.unit_kind == GroundUnitKind::GenePaladin)
+                .filter(|o| o.canonical_unit_id() == "gene_paladin")
                 .count();
             let s = pf
                 .training_queue
                 .iter()
-                .filter(|o| o.unit_kind != GroundUnitKind::GenePaladin)
+                .filter(|o| o.canonical_unit_id() != "gene_paladin")
                 .count();
             (p, s)
         })
         .unwrap_or((0, 0));
-    if kind == GroundUnitKind::GenePaladin {
+    if is_gene_paladin {
         if active_paladin >= 1 {
             return Err(CoreError::InvalidAction(
                 "每颗星球同时仅允许运转 1 座「曜髓基因淬炼修院」队列".into(),
@@ -1602,13 +1729,9 @@ pub fn recruit_ground_regiment(
         ));
     }
 
-    let eff_batches = if kind == GroundUnitKind::GenePaladin {
-        1
-    } else {
-        batches
-    };
+    let eff_batches = if is_gene_paladin { 1 } else { batches };
     let draft_persons = (eff_batches as i64) * MILITARY_PERSON_QUANTUM;
-    let output_heads = if kind == GroundUnitKind::GenePaladin {
+    let output_heads = if is_gene_paladin {
         // 1,000 candidates enter Crucible -> 100 GenePaladins graduate, 900 wash back to free naval_reserve_persons!
         100
     } else {
@@ -1638,11 +1761,11 @@ pub fn recruit_ground_regiment(
         .unwrap_or_default();
     let mult_bp = doctrine.training_rigor.time_and_cost_mult_bp();
     let total_cost = Milli(
-        round_div_i128((sp.recruit_cost_mcr as i128) * (eff_batches as i128) * mult_bp, 10_000)
+        round_div_i128((def.recruit_cost_mcr as i128) * (eff_batches as i128) * mult_bp, 10_000)
             as i64,
     );
     let total_days =
-        round_div_i128((sp.train_days as i128) * mult_bp, 10_000).clamp(15, 900) as u32;
+        round_div_i128((def.train_days as i128) * mult_bp, 10_000).clamp(1, 900) as u32;
 
     let pol_acc = AccountId::Polity(polity_id.to_string());
     if world.ledger.balance(&pol_acc) < total_cost {
@@ -1655,13 +1778,8 @@ pub fn recruit_ground_regiment(
     // Consume available equipment BOM from domestic market stock (if stocked), zero error if frontier uses Cr procurement
     let market_owner = OwnerId::Market(polity_id.to_string());
     let loc = LocationId::System(pl_sys);
-    let (b_all, b_arm, b_sup, b_gas) = sp.batch_bom;
-    for (res_id, qty) in [
-        ("alloys", b_all * (eff_batches as i64)),
-        ("armor_plate", b_arm * (eff_batches as i64)),
-        ("superconductors", b_sup * (eff_batches as i64)),
-        ("rare_gas", b_gas * (eff_batches as i64)),
-    ] {
+    for (res_id, &unit_qty) in &def.batch_bom {
+        let qty = unit_qty.saturating_mul(eff_batches as i64);
         if qty > 0 {
             let item = ItemKey::resource(res_id);
             let avail = world.assets.stock(&market_owner, &loc, &item, None);
@@ -1678,7 +1796,7 @@ pub fn recruit_ground_regiment(
             pol_acc,
             AccountId::Households(polity_id.to_string()),
             total_cost,
-            format!("陆战兵种整编与装备拨款 ({pl_name} · {})", sp.label_zh),
+            format!("陆战兵种整编与装备拨款 ({pl_name} · {})", def.label_zh),
             None,
         )?;
         if let Some(p) = world.polities.get_mut(polity_id) {
@@ -1713,6 +1831,7 @@ pub fn recruit_ground_regiment(
         polity_id: polity_id.to_string(),
         planet_id: planet_id.to_string(),
         unit_kind: kind,
+        custom_unit_id,
         reserved_persons: draft_persons,
         output_heads,
         days_left: total_days,
@@ -1722,7 +1841,7 @@ pub fn recruit_ground_regiment(
 
     Ok(format!(
         "已在「{pl_name}」立项整编 {}（抽调预备役 {}k → 编成 {} 人，工期 {} 日，拨款 {:.1} Cr）",
-        sp.label_zh,
+        def.label_zh,
         draft_persons / 1_000,
         output_heads,
         total_days,
@@ -1730,8 +1849,8 @@ pub fn recruit_ground_regiment(
     ))
 }
 
-/// Embark trained standing ground troops from `planet_id` onto `ship_id` (conserving exact `(origin_planet, unit_kind)`
-/// and syncing `PlanetPopPool::ground_garrison_persons -> assigned_ship_persons` + `ShipOriginCohort::Marine`!).
+/// Embark trained standing ground troops from `planet_id` onto `ship_id` (conserving exact `(origin_planet, unit_id)`
+/// across all 128 base & modded units, syncing `PlanetPopPool::ground_garrison_persons -> assigned_ship_persons` + `ShipOriginCohort::Marine`!).
 pub fn embark_ground_forces(
     world: &mut WorldV2,
     polity_id: &str,
@@ -1740,7 +1859,9 @@ pub fn embark_ground_forces(
     unit_kind_str: &str,
     heads: i64,
 ) -> Result<String, CoreError> {
-    let kind = GroundUnitKind::parse_str(unit_kind_str)?;
+    let data = world_data_arc(world);
+    let (kind, custom_unit_id, def) = resolve_ground_unit_id(&data, unit_kind_str)?;
+    let canon_id = def.id.as_str();
     if heads <= 0 {
         return Err(CoreError::InvalidAction("登舰人数必须大于 0".into()));
     }
@@ -1769,7 +1890,7 @@ pub fn embark_ground_forces(
         .map(|pf| {
             pf.garrison_slices
                 .iter()
-                .filter(|s| s.unit_kind == kind)
+                .filter(|s| s.canonical_unit_id() == canon_id)
                 .map(|s| s.heads)
                 .sum()
         })
@@ -1777,9 +1898,7 @@ pub fn embark_ground_forces(
     if avail_heads < heads {
         return Err(CoreError::InvalidAction(format!(
             "该星驻防的「{}」人数不足（需 {}，现有 {}）",
-            kind.spec().label_zh,
-            heads,
-            avail_heads
+            def.label_zh, heads, avail_heads
         )));
     }
 
@@ -1791,13 +1910,14 @@ pub fn embark_ground_forces(
             if rem <= 0 {
                 break;
             }
-            if sl.unit_kind == kind && sl.heads > 0 {
+            if sl.canonical_unit_id() == canon_id && sl.heads > 0 {
                 let take = sl.heads.min(rem);
                 sl.heads -= take;
                 rem -= take;
                 moved.push(GroundUnitSlice {
                     origin_planet: sl.origin_planet.clone(),
                     unit_kind: kind,
+                    custom_unit_id: custom_unit_id.clone(),
                     heads: take,
                 });
             }
@@ -1841,8 +1961,7 @@ pub fn embark_ground_forces(
 
     Ok(format!(
         "已将 {} 名「{}」登舰编入舰船 {ship_id}（原籍人口 100% 守恒绑定）",
-        heads,
-        kind.spec().label_zh
+        heads, def.label_zh
     ))
 }
 
@@ -2013,6 +2132,7 @@ pub fn launch_planetary_invasion(
                 is_domestic_uprising: false,
                 is_liberation,
                 uses_detached_slices: true,
+                active_unit_bits: sc_v2_data::types::UnitBitSet::EMPTY,
             },
         );
 
@@ -2092,6 +2212,7 @@ pub fn launch_wild_planetary_invasion(
             owner_polity: wild_polity_id.to_string(),
             origin_planet: planet_id.to_string(),
             unit_kind,
+            custom_unit_id: None,
             heads,
             is_non_human: true,
             carrying_sample: false,
@@ -2154,6 +2275,7 @@ pub fn launch_wild_planetary_invasion(
                 is_domestic_uprising,
                 is_liberation: false,
                 uses_detached_slices: true,
+                active_unit_bits: sc_v2_data::types::UnitBitSet::EMPTY,
             },
         );
 
@@ -2396,6 +2518,7 @@ pub fn conclude_ground_campaign(
                             pf.garrison_slices.push(GroundUnitSlice {
                                 origin_planet: sl.origin_planet,
                                 unit_kind: sl.unit_kind,
+                                custom_unit_id: sl.custom_unit_id,
                                 heads: sl.heads,
                             });
                         } else {
@@ -2466,6 +2589,7 @@ pub fn conclude_ground_campaign(
                             pf.garrison_slices.push(GroundUnitSlice {
                                 origin_planet: sl.origin_planet,
                                 unit_kind: sl.unit_kind,
+                                custom_unit_id: sl.custom_unit_id,
                                 heads: sl.heads,
                             });
                         }
@@ -2598,6 +2722,7 @@ fn repatriate_orphaned_occupier_garrisons(
                         owner_polity: op,
                         origin_planet: sl.origin_planet,
                         unit_kind: sl.unit_kind,
+                        custom_unit_id: sl.custom_unit_id,
                         heads: sl.heads,
                         is_non_human: false,
                         carrying_sample: false,
@@ -2672,6 +2797,7 @@ pub fn conclude_ground_campaigns_for_war_pair(world: &mut WorldV2, pol_a: &str, 
 
 pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
+    let data = world_data_arc(world);
     // Clean up ground slices for destroyed ships
     world
         .governance
@@ -2728,6 +2854,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 pf.garrison_slices.push(GroundUnitSlice {
                     origin_planet: ord.planet_id.clone(),
                     unit_kind: ord.unit_kind,
+                    custom_unit_id: ord.custom_unit_id.clone(),
                     heads: ord.output_heads,
                 });
                 normalize_slices(&mut pf.garrison_slices);
@@ -2739,10 +2866,13 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     .get(&ord.planet_id)
                     .map(|p| p.name.as_str())
                     .unwrap_or(&ord.planet_id);
+                let unit_label = lookup_ground_unit_def(&data, ord.canonical_unit_id())
+                    .map(|d| d.label_zh.as_str())
+                    .unwrap_or(ord.canonical_unit_id());
                 notes.push(format!(
                     "【陆战军团成军】「{pl_name}」{} 名「{}」完成整编（{}）",
                     ord.output_heads,
-                    ord.unit_kind.spec().label_zh,
+                    unit_label,
                     if washout > 0 {
                         format!("{} 名淘汰候选人归入预备役", washout)
                     } else {
@@ -2932,11 +3062,11 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
 
         // Read attacker units strictly from detached `camp.attacker_slices` (fallback to legacy fleet only for old saves!)
         let mut legacy_fleet_ships: Vec<ShipId> = Vec::new();
-        let att_units: BTreeMap<GroundUnitKind, i64> = if camp.uses_detached_slices {
+        let att_units: BTreeMap<String, i64> = if camp.uses_detached_slices {
             let mut m = BTreeMap::new();
             for sl in &camp.attacker_slices {
                 if sl.heads > 0 {
-                    *m.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                    *m.entry(sl.canonical_unit_id().to_string()).or_insert(0) += sl.heads;
                 }
             }
             m
@@ -2956,7 +3086,7 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 )?);
                 continue;
             }
-            aggregate_fleet_ground_units(world, &legacy_fleet_ships)
+            aggregate_fleet_ground_units_by_id(world, &legacy_fleet_ships)
         };
 
         let att_total_heads: i64 = att_units.values().sum();
@@ -2972,16 +3102,24 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         // Resolve defender units from wild enclave, wild occupier garrison, or human garrison_slices
         let def_is_wild_occupier = !camp.target_is_wild_enclave
             && crate::v2::wild_factions::is_wild_faction_polity(&camp.defender_polity);
-        let (def_units, fort_lvl): (BTreeMap<GroundUnitKind, i64>, u8) =
+        let (def_units, fort_lvl): (BTreeMap<String, i64>, u8) =
             if camp.target_is_wild_enclave {
-                crate::v2::wild_factions::enclave_garrison_units(world, &camp.defender_polity)
+                crate::v2::wild_factions::enclave_garrison_units_by_id(world, &camp.defender_polity)
             } else if def_is_wild_occupier {
                 world
                     .governance
                     .ground_warfare
                     .planet_forces
                     .get(&pl_id)
-                    .map(|pf| (pf.wild_occupier_garrison.clone(), pf.fort_level))
+                    .map(|pf| {
+                        let m = pf
+                            .wild_occupier_garrison
+                            .iter()
+                            .filter(|(_, &h)| h > 0)
+                            .map(|(k, &h)| (k.as_str().to_string(), h))
+                            .collect();
+                        (m, pf.fort_level)
+                    })
                     .unwrap_or_else(|| (BTreeMap::new(), 1))
             } else {
                 let mut m = BTreeMap::new();
@@ -2990,23 +3128,20 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                     fort = pf.fort_level;
                     for sl in &pf.garrison_slices {
                         if sl.heads > 0 {
-                            *m.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                            *m.entry(sl.canonical_unit_id().to_string()).or_insert(0) += sl.heads;
                         }
                     }
                 }
                 (m, fort)
             };
 
-        // Record actively fighting branches into telemetry bitmask
+        // Record actively fighting branches into legacy telemetry bitmask (for built-in 21 branches)
         let mut round_branch_mask: u32 = 0;
-        for (&k, &h) in &att_units {
+        for (uid, &h) in att_units.iter().chain(def_units.iter()) {
             if h > 0 {
-                round_branch_mask |= k.bit_mask();
-            }
-        }
-        for (&k, &h) in &def_units {
-            if h > 0 {
-                round_branch_mask |= k.bit_mask();
+                if let Ok(k) = GroundUnitKind::parse_str(uid) {
+                    round_branch_mask |= k.bit_mask();
+                }
             }
         }
         world.governance.ground_warfare.branches_fought_mask |= round_branch_mask;
@@ -3050,8 +3185,9 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             .unwrap_or(0);
         let defender_extra_mult_bp: i128 = if blockade_days >= 180 { 6_500 } else { 10_000 };
 
-        let outcome = resolve_front_round(
-            &FrontCombatInput {
+        let outcome = resolve_front_round_with_data(
+            &data,
+            &OpenFrontCombatInput {
                 theater: camp.theater,
                 vacuum_toxic: camp.vacuum_toxic,
                 frontage_limit: camp.theater.default_frontage_limit(),
@@ -3068,19 +3204,25 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
             &mut camp.att_dmg_rem,
             &mut camp.def_dmg_rem,
         );
+        // Track all engaged base & modded branches in stack-allocated 128-unit `UnitBitSet([u64; 2])`!
+        merge_unit_bitsets(&mut camp.active_unit_bits, outcome.active_unit_bits);
+        merge_unit_bitsets(
+            &mut world.governance.ground_warfare.active_unit_bits,
+            outcome.active_unit_bits,
+        );
 
         let att_dead = if camp.uses_detached_slices {
-            crate::v2::force_transfer::apply_losses_to_detached_slices(
+            crate::v2::force_transfer::apply_losses_to_detached_slices_by_id(
                 world,
                 &mut camp.attacker_slices,
                 &outcome.attacker_losses,
                 true,
             )
         } else {
-            deduct_fleet_embarked_casualties(world, &legacy_fleet_ships, &outcome.attacker_losses)
+            deduct_fleet_embarked_casualties_by_id(world, &legacy_fleet_ships, &outcome.attacker_losses)
         };
         let def_dead = if camp.target_is_wild_enclave {
-            crate::v2::wild_factions::deduct_enclave_garrison_losses(
+            crate::v2::wild_factions::deduct_enclave_garrison_losses_by_id(
                 world,
                 &camp.defender_polity,
                 &outcome.defender_losses,
@@ -3093,11 +3235,13 @@ pub fn step_ground_warfare_day(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 .planet_forces
                 .get_mut(&pl_id)
             {
-                for (&kind, &loss) in &outcome.defender_losses {
-                    if let Some(cur) = pf.wild_occupier_garrison.get_mut(&kind) {
-                        let take = (*cur).min(loss);
-                        *cur -= take;
-                        wd += take;
+                for (uid, &loss) in &outcome.defender_losses {
+                    if let Ok(kind) = GroundUnitKind::parse_str(uid) {
+                        if let Some(cur) = pf.wild_occupier_garrison.get_mut(&kind) {
+                            let take = (*cur).min(loss);
+                            *cur -= take;
+                            wd += take;
+                        }
                     }
                 }
                 pf.wild_occupier_garrison.retain(|_, v| *v > 0);
@@ -3176,6 +3320,7 @@ pub fn settle_ground_warfare_month(world: &mut WorldV2) -> Result<Vec<String>, C
     // Repatriate any foreign occupier slices left on peace-returned planets (0 drift!)
     repatriate_orphaned_occupier_garrisons(world, None);
 
+    let data = world_data_arc(world);
     let mut upkeep_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
     let mut paladins_by_polity: BTreeMap<PolityId, i64> = BTreeMap::new();
 
@@ -3193,10 +3338,12 @@ pub fn settle_ground_warfare_month(world: &mut WorldV2) -> Result<Vec<String>, C
             continue;
         }
         for sl in &pf.garrison_slices {
-            let cost = ((sl.heads as i128 * sl.unit_kind.spec().monthly_upkeep_mcr_per_100 as i128)
-                / 100) as i64;
+            let upkeep_per_100 = lookup_ground_unit_def(&data, sl.canonical_unit_id())
+                .map(|d| d.monthly_upkeep_mcr_per_100)
+                .unwrap_or(200);
+            let cost = ((sl.heads as i128 * upkeep_per_100 as i128) / 100) as i64;
             *upkeep_by_polity.entry(owner.clone()).or_insert(0) += cost;
-            if sl.unit_kind == GroundUnitKind::GenePaladin {
+            if sl.canonical_unit_id() == "gene_paladin" {
                 *paladins_by_polity.entry(owner.clone()).or_insert(0) += sl.heads;
             }
         }
@@ -3210,10 +3357,12 @@ pub fn settle_ground_warfare_month(world: &mut WorldV2) -> Result<Vec<String>, C
             continue;
         }
         for sl in slices {
-            let cost = ((sl.heads as i128 * sl.unit_kind.spec().monthly_upkeep_mcr_per_100 as i128)
-                / 100) as i64;
+            let upkeep_per_100 = lookup_ground_unit_def(&data, sl.canonical_unit_id())
+                .map(|d| d.monthly_upkeep_mcr_per_100)
+                .unwrap_or(200);
+            let cost = ((sl.heads as i128 * upkeep_per_100 as i128) / 100) as i64;
             *upkeep_by_polity.entry(owner.clone()).or_insert(0) += cost;
-            if sl.unit_kind == GroundUnitKind::GenePaladin {
+            if sl.canonical_unit_id() == "gene_paladin" {
                 *paladins_by_polity.entry(owner.clone()).or_insert(0) += sl.heads;
             }
         }
@@ -4293,7 +4442,7 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                         if !own_unocc {
                             continue;
                         }
-                        if let Some((kind, heads)) = world
+                        if let Some((unit_id, heads)) = world
                             .governance
                             .ground_warfare
                             .planet_forces
@@ -4302,7 +4451,7 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                                 pf.garrison_slices
                                     .iter()
                                     .find(|s| s.heads >= 100)
-                                    .map(|s| (s.unit_kind, s.heads))
+                                    .map(|s| (s.canonical_unit_id().to_string(), s.heads))
                             })
                         {
                             if let Some(ship_id) = flt_ships.iter().find(|sid| {
@@ -4312,7 +4461,7 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                                 }) && fleet_embarked_heads_readonly(world, &[(*sid).clone()])
                                     < 4_500
                             }) {
-                                let take = if kind == GroundUnitKind::GenePaladin {
+                                let take = if unit_id == "gene_paladin" {
                                     heads.min(200)
                                 } else {
                                     heads.min(2_000)
@@ -4324,7 +4473,7 @@ pub fn step_ai_daily_ground_invasions(world: &mut WorldV2) -> Vec<(Seat, SeatCom
                                     SeatCommand::EmbarkGroundForces {
                                         planet_id: g_pl,
                                         ship_id: ship_id.clone(),
-                                        unit_kind: kind.as_str().to_string(),
+                                        unit_kind: unit_id,
                                         heads: take,
                                     },
                                 ));
@@ -4485,7 +4634,7 @@ pub fn plan_ai_lord_ground_warfare_commands(
             let has_paladin_q = pf.is_some_and(|f| {
                 f.training_queue
                     .iter()
-                    .any(|o| o.unit_kind == GroundUnitKind::GenePaladin)
+                    .any(|o| o.canonical_unit_id() == "gene_paladin")
             });
             let pick = if let Some(task) = primary_task {
                 choose_ai_branch_for_target(
@@ -4632,7 +4781,7 @@ pub fn plan_ai_lord_ground_warfare_commands(
                     .or_else(|| pf.garrison_slices.iter().find(|s| s.heads >= 100))
             };
             if let Some(sl) = pick_slice {
-                let take = if sl.unit_kind == GroundUnitKind::GenePaladin {
+                let take = if sl.canonical_unit_id() == "gene_paladin" {
                     sl.heads.min(200)
                 } else {
                     sl.heads.min(avail_to_embark).min(2_000)
@@ -4645,7 +4794,7 @@ pub fn plan_ai_lord_ground_warfare_commands(
                         SeatCommand::EmbarkGroundForces {
                             planet_id: pl.id.clone(),
                             ship_id: ship_id.clone(),
-                            unit_kind: sl.unit_kind.as_str().to_string(),
+                            unit_kind: sl.canonical_unit_id().to_string(),
                             heads: take,
                         },
                     ));
@@ -4881,28 +5030,30 @@ pub fn recommend_best_branch_for_theater(
 }
 
 pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewGroundWarfareSummary {
+    let data = world.data();
     let book = &world.governance.ground_warfare;
     let doctrine = book.doctrines.get(polity_id).cloned().unwrap_or_default();
     let paladin_supply_ok = book.paladin_supply_ok.get(polity_id).copied().unwrap_or(true);
 
-    let catalog = GroundUnitKind::HUMAN_BRANCHES
-        .iter()
-        .map(|&k| {
-            let sp = k.spec();
-            ViewGroundUnitCatalogRow {
-                unit_kind: k.as_str().to_string(),
-                label_zh: sp.label_zh.to_string(),
-                attack_per_100: sp.attack_per_100,
-                defense_per_100: sp.defense_per_100,
-                control_per_100: sp.control_per_100,
-                frontage_per_100: sp.frontage_per_100,
-                train_days: sp.train_days,
-                recruit_cost_cr: sp.recruit_cost_mcr / 1_000,
-                vacuum_sealed: sp.vacuum_sealed,
-                entropy_immune: sp.entropy_immune,
-                corridor_deployable: sp.corridor_deployable,
-                role_summary_zh: sp.role_summary_zh.to_string(),
-            }
+    // Build human-recruitable unit catalog directly from `world.data().ground_units` so ANY Mod-added 22nd..128th unit
+    // appears automatically in SeatView, CLI, and Web UI!
+    let catalog: Vec<ViewGroundUnitCatalogRow> = data
+        .ground_units
+        .values()
+        .filter(|def| def.is_human_recruitable)
+        .map(|def| ViewGroundUnitCatalogRow {
+            unit_kind: def.id.clone(),
+            label_zh: def.label_zh.clone(),
+            attack_per_100: def.attack_per_100,
+            defense_per_100: def.defense_per_100,
+            control_per_100: def.control_per_100,
+            frontage_per_100: def.frontage_per_100,
+            train_days: def.train_days,
+            recruit_cost_cr: def.recruit_cost_mcr / 1_000,
+            vacuum_sealed: def.vacuum_sealed,
+            entropy_immune: def.entropy_immune,
+            corridor_deployable: def.corridor_deployable,
+            role_summary_zh: def.role_summary_zh.clone(),
         })
         .collect();
 
@@ -4917,21 +5068,26 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         }
         let (th, vt) = resolve_planet_theater(pl);
         let pf = book.planet_forces.get(&pl.id);
-        let mut by_kind: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+        let mut by_id: BTreeMap<String, i64> = BTreeMap::new();
         if let Some(f) = pf {
             for sl in &f.garrison_slices {
-                *by_kind.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                *by_id.entry(sl.canonical_unit_id().to_string()).or_insert(0) += sl.heads;
             }
         }
-        let tot: i64 = by_kind.values().sum();
+        let tot: i64 = by_id.values().sum();
         total_standing_heads += tot;
-        total_gene_paladins += by_kind.get(&GroundUnitKind::GenePaladin).copied().unwrap_or(0);
-        let units_summary_zh = if by_kind.is_empty() {
+        total_gene_paladins += by_id.get("gene_paladin").copied().unwrap_or(0);
+        let units_summary_zh = if by_id.is_empty() {
             "暂无常备整编军团".to_string()
         } else {
-            by_kind
+            by_id
                 .iter()
-                .map(|(k, h)| format!("{}×{}", k.spec().label_zh, h))
+                .map(|(uid, h)| {
+                    let lbl = lookup_ground_unit_def(data, uid)
+                        .map(|d| d.label_zh.as_str())
+                        .unwrap_or(uid.as_str());
+                    format!("{lbl}×{h}")
+                })
                 .collect::<Vec<_>>()
                 .join(" / ")
         };
@@ -4963,7 +5119,9 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             free_reserve_persons: free_res,
             readiness_label_zh: readiness.to_string(),
             recommended_unit_kind: rec_kind.as_str().to_string(),
-            recommended_unit_label_zh: rec_kind.spec().label_zh.to_string(),
+            recommended_unit_label_zh: lookup_ground_unit_def(data, rec_kind.as_str())
+                .map(|d| d.label_zh.clone())
+                .unwrap_or_else(|| rec_kind.spec().label_zh.to_string()),
             recommended_adapt_bp: rec_adapt_bp,
             recommended_reason_zh: rec_reason,
         });
@@ -4979,7 +5137,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         {
             for sl in slices {
                 total_embarked_heads += sl.heads;
-                if sl.unit_kind == GroundUnitKind::GenePaladin {
+                if sl.canonical_unit_id() == "gene_paladin" {
                     total_gene_paladins += sl.heads;
                 }
             }
@@ -5049,12 +5207,20 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         let (th, vt) = resolve_planet_theater(pl);
         let def_is_wild_occupier =
             !is_wild_enclave && crate::v2::wild_factions::is_wild_faction_polity(&def_pid);
-        let (def_units, fort_lvl) = if is_wild_enclave {
-            crate::v2::wild_factions::enclave_garrison_units(world, &def_pid)
+        let (def_units, fort_lvl): (BTreeMap<String, i64>, u8) = if is_wild_enclave {
+            crate::v2::wild_factions::enclave_garrison_units_by_id(world, &def_pid)
         } else if def_is_wild_occupier {
             book.planet_forces
                 .get(&pl.id)
-                .map(|pf| (pf.wild_occupier_garrison.clone(), pf.fort_level))
+                .map(|pf| {
+                    let m = pf
+                        .wild_occupier_garrison
+                        .iter()
+                        .filter(|(_, &h)| h > 0)
+                        .map(|(k, &h)| (k.as_str().to_string(), h))
+                        .collect();
+                    (m, pf.fort_level)
+                })
                 .unwrap_or_else(|| (BTreeMap::new(), 1))
         } else {
             let mut m = BTreeMap::new();
@@ -5063,7 +5229,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
                 fort = pf.fort_level;
                 for sl in &pf.garrison_slices {
                     if sl.heads > 0 {
-                        *m.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                        *m.entry(sl.canonical_unit_id().to_string()).or_insert(0) += sl.heads;
                     }
                 }
             }
@@ -5075,11 +5241,18 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         } else {
             def_units
                 .iter()
-                .map(|(k, h)| format!("{}×{}", k.spec().label_zh, h))
+                .map(|(uid, h)| {
+                    let lbl = lookup_ground_unit_def(data, uid)
+                        .map(|d| d.label_zh.as_str())
+                        .unwrap_or(uid.as_str());
+                    format!("{lbl}×{h}")
+                })
                 .collect::<Vec<_>>()
                 .join(" / ")
         };
-        let has_dread = def_units.keys().any(|k| k.spec().inflicts_entropy_dread);
+        let has_dread = def_units
+            .keys()
+            .any(|uid| lookup_ground_unit_def(data, uid).is_some_and(|d| d.inflicts_entropy_dread));
         let (rec_branch, _, rec_reason) = recommend_best_branch_for_theater(th, vt, has_dread);
 
         // Pick best viewer fleet (prefer one already in orbit with embarked forces, else fleet with most embarked forces)
@@ -5087,12 +5260,12 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             .iter()
             .map(|f| {
                 let in_orb = f.system_id == pl.system_id && f.travel_days_left == 0;
-                let mut units: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+                let mut units: BTreeMap<String, i64> = BTreeMap::new();
                 for sid in &f.ship_ids {
                     if let Some(slices) = book.ship_ground_slices.get(sid) {
                         for sl in slices {
                             if sl.heads > 0 {
-                                *units.entry(sl.unit_kind).or_insert(0) += sl.heads;
+                                *units.entry(sl.canonical_unit_id().to_string()).or_insert(0) += sl.heads;
                             }
                         }
                     } else if let Some(cohorts) = world.assets.ship_cohorts.get(sid) {
@@ -5102,7 +5275,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
                             .map(|c| c.persons)
                             .sum();
                         if mar > 0 {
-                            *units.entry(GroundUnitKind::VoidBreacher).or_insert(0) += mar;
+                            *units.entry("void_breacher".to_string()).or_insert(0) += mar;
                         }
                     }
                 }
@@ -5125,8 +5298,9 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             .get(&pl.id)
             .copied()
             .unwrap_or(0);
-        let dry_out = resolve_front_round(
-            &FrontCombatInput {
+        let dry_out = resolve_front_round_with_data(
+            data,
+            &OpenFrontCombatInput {
                 theater: th,
                 vacuum_toxic: vt,
                 frontage_limit: th.default_frontage_limit(),
@@ -5166,8 +5340,11 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         let can_launch_now =
             in_orbit && att_heads > 0 && sys_ok && at_war && !book.active_campaigns.contains_key(&pl.id);
 
+        let rec_branch_label = lookup_ground_unit_def(data, rec_branch.as_str())
+            .map(|d| d.label_zh.as_str())
+            .unwrap_or_else(|| rec_branch.spec().label_zh);
         let advice = if att_heads <= 0 {
-            format!("请先在本国行星征募「{}」并登舰编入突击舱。{rec_reason}", rec_branch.spec().label_zh)
+            format!("请先在本国行星征募「{rec_branch_label}」并登舰编入突击舱。{rec_reason}")
         } else if !at_war {
             format!("当前尚未宣战：可在外交页对「{}」宣布清剿后派舰队入轨登陆。{rec_reason}", world.polities.get(&def_pid).map(|p| p.name.as_str()).unwrap_or(&def_pid))
         } else if !in_orbit {
@@ -5206,7 +5383,7 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             estimated_win_bp: est_win_bp,
             win_verdict_zh: win_verdict.to_string(),
             recommended_counter_branch: rec_branch.as_str().to_string(),
-            recommended_counter_label_zh: rec_branch.spec().label_zh.to_string(),
+            recommended_counter_label_zh: rec_branch_label.to_string(),
             tactical_advice_zh: advice,
             can_launch_now,
         });
@@ -5580,6 +5757,7 @@ mod tests {
         slices.push(GroundUnitSlice {
             origin_planet: cap_pid,
             unit_kind,
+            custom_unit_id: None,
             heads,
         });
         normalize_slices(slices);
@@ -5751,6 +5929,7 @@ mod tests {
                     owner_polity: att.clone(),
                     origin_planet: def_pl.clone(),
                     unit_kind: GroundUnitKind::MechanizedArmor,
+                    custom_unit_id: None,
                     heads: 500,
                     is_non_human: true,
                     carrying_sample: false,
@@ -5759,6 +5938,7 @@ mod tests {
                 is_domestic_uprising: false,
                 is_liberation: false,
                 uses_detached_slices: true,
+                active_unit_bits: sc_v2_data::types::UnitBitSet::EMPTY,
             },
         );
         for _ in 0..5 {
@@ -6085,5 +6265,353 @@ mod tests {
             )),
             "daily AI ground invasion step must immediately emit LaunchPlanetaryInvasion when fleet with >=400 troops holds clear orbit!"
         );
+    }
+
+    #[test]
+    fn p3_open_unit_bitset_modded_22nd_unit_recruits_embarks_and_fights() {
+        use sc_v2_data::types::{CompiledV2Data, GroundUnitDef, UnitBitSet, UnitCounterRule};
+
+        // 1. Construct a staged CompiledV2Data containing a brand-new 22nd human-recruitable unit
+        //    with custom JSON theater_adaptability_bp and counter_rules against "ironfang_mob".
+        let mut staged_data = (*CompiledV2Data::official_base()).clone();
+        assert_eq!(staged_data.ground_units.len(), 21);
+
+        let mut custom_bom = BTreeMap::new();
+        custom_bom.insert("alloys".to_string(), 2);
+        custom_bom.insert("superconductors".to_string(), 1);
+
+        let mut custom_adapt = BTreeMap::new();
+        custom_adapt.insert("ship_corridor_zero_g".to_string(), 15_000);
+        custom_adapt.insert("urban_metropolis".to_string(), 16_000);
+        custom_adapt.insert("open_plains_arid".to_string(), 14_500);
+        custom_adapt.insert("extreme_cold".to_string(), 13_000);
+        custom_adapt.insert("extreme_heat_volcanic".to_string(), 13_000);
+        custom_adapt.insert("subterranean_cavern".to_string(), 12_500);
+
+        staged_data.ground_units.insert(
+            "orbital_drop_commando".to_string(),
+            GroundUnitDef {
+                id: "orbital_drop_commando".to_string(),
+                label_zh: "轨降突击伞兵".to_string(),
+                faction_tag: "human".to_string(),
+                is_human_recruitable: true,
+                attack_per_100: 22,
+                defense_per_100: 18,
+                control_per_100: 9,
+                frontage_per_100: 1,
+                train_days: 30,
+                recruit_cost_mcr: 45_000,
+                monthly_upkeep_mcr_per_100: 500,
+                vacuum_sealed: true,
+                entropy_immune: false,
+                inflicts_entropy_dread: false,
+                corridor_deployable: true,
+                batch_bom: custom_bom,
+                theater_adaptability_bp: custom_adapt,
+                counter_rules: vec![UnitCounterRule {
+                    target_id: "ironfang_mob".to_string(),
+                    scope: "any".to_string(),
+                    mult_bp: 24_000,
+                }],
+                role_summary_zh: "模组新增第22号人类轨降精锐，高适配全战区且专克铁牙裂颅潮".to_string(),
+            },
+        );
+        staged_data.dense_id_tables.ground_unit_ids =
+            staged_data.ground_units.keys().cloned().collect();
+        let staged = std::sync::Arc::new(staged_data);
+
+        // 2. Verify dense index fits inside UnitBitSet([u64; 2]) and JSON lookup helpers honor custom rules!
+        let modded_idx = staged
+            .ground_unit_dense_index("orbital_drop_commando")
+            .expect("22nd modded unit must receive a dense index");
+        assert!(modded_idx < UnitBitSet::MAX_UNITS);
+        let mut probe_bits = UnitBitSet::EMPTY;
+        probe_bits.insert(modded_idx);
+        assert!(probe_bits.contains(modded_idx));
+        assert!(probe_bits.count() >= 1);
+
+        assert_eq!(
+            unit_theater_adaptability_bp(
+                &staged,
+                "orbital_drop_commando",
+                CombatTheater::UrbanMetropolis
+            ),
+            16_000
+        );
+        assert_eq!(
+            unit_counter_mult_bp(
+                &staged,
+                "orbital_drop_commando",
+                "ironfang_mob",
+                CombatTheater::UrbanMetropolis
+            ),
+            24_000
+        );
+
+        // Direct open-combat comparison verifying custom counter_rules & UnitBitSet tracking
+        let mut r_a1 = BTreeMap::new();
+        let mut r_d1 = BTreeMap::new();
+        let commando_round = resolve_front_round_with_data(
+            &staged,
+            &OpenFrontCombatInput {
+                theater: CombatTheater::UrbanMetropolis,
+                vacuum_toxic: false,
+                frontage_limit: 30,
+                defender_fort_level: 0,
+                attacker_units: BTreeMap::from([("orbital_drop_commando".to_string(), 1_000)]),
+                defender_units: BTreeMap::from([("ironfang_mob".to_string(), 1_000)]),
+                attacker_doctrine: GroundDoctrineConfig::default(),
+                defender_doctrine: GroundDoctrineConfig::default(),
+                attacker_paladin_supplied: true,
+                defender_paladin_supplied: true,
+                attacker_extra_mult_bp: 10_000,
+                defender_extra_mult_bp: 10_000,
+            },
+            &mut r_a1,
+            &mut r_d1,
+        );
+        let mut r_a2 = BTreeMap::new();
+        let mut r_d2 = BTreeMap::new();
+        let line_round = resolve_front_round_with_data(
+            &staged,
+            &OpenFrontCombatInput {
+                theater: CombatTheater::UrbanMetropolis,
+                vacuum_toxic: false,
+                frontage_limit: 30,
+                defender_fort_level: 0,
+                attacker_units: BTreeMap::from([("line_infantry".to_string(), 1_000)]),
+                defender_units: BTreeMap::from([("ironfang_mob".to_string(), 1_000)]),
+                attacker_doctrine: GroundDoctrineConfig::default(),
+                defender_doctrine: GroundDoctrineConfig::default(),
+                attacker_paladin_supplied: true,
+                defender_paladin_supplied: true,
+                attacker_extra_mult_bp: 10_000,
+                defender_extra_mult_bp: 10_000,
+            },
+            &mut r_a2,
+            &mut r_d2,
+        );
+        assert!(
+            commando_round.active_unit_bits.contains(modded_idx)
+                && commando_round.active_unit_bits.count() == 2,
+            "resolve_front_round_with_data must populate UnitBitSet with both modded & base combatants"
+        );
+        let commando_kills = commando_round
+            .defender_losses
+            .get("ironfang_mob")
+            .copied()
+            .unwrap_or(0);
+        let line_kills = line_round
+            .defender_losses
+            .get("ironfang_mob")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            commando_kills > line_kills * 3,
+            "modded orbital_drop_commando (16000 adapt + 24000 counter) must heavily outperform line_infantry vs ironfang_mob (commando={commando_kills}, line={line_kills})"
+        );
+
+        // 3. Attach staged CompiledV2Data to a live WorldV2 and verify catalog projection lists the 22nd unit!
+        let (mut w, att, _def) = make_phase1_world("p3_open_modded_22nd_unit_seed");
+        w.runtime_data = Some(staged.clone());
+        let cap_pid = w.polities[&att].capital_planet_id.clone();
+        let cap_sys = w.polities[&att].capital_system_id.clone();
+
+        let view_before = project_ground_warfare_summary(&w, &att);
+        assert_eq!(
+            view_before.catalog.len(),
+            8,
+            "project_ground_warfare_summary catalog must include all 7 base + 1 modded human-recruitable units"
+        );
+        assert!(
+            view_before
+                .catalog
+                .iter()
+                .any(|row| row.unit_kind == "orbital_drop_commando" && row.label_zh == "轨降突击伞兵"),
+            "SeatView catalog must automatically surface modded 22nd unit orbital_drop_commando"
+        );
+
+        // 4. Recruit "orbital_drop_commando", graduate training, and verify 0 mCr SFC & 0 persons drift!
+        let pool_before = w.polities[&att].pop_pools[&cap_pid].total_persons();
+        if let Some(pp) = w
+            .polities
+            .get_mut(&att)
+            .and_then(|p| p.pop_pools.get_mut(&cap_pid))
+        {
+            pp.civilian_persons -= 3_000;
+            pp.naval_reserve_persons += 3_000;
+        }
+        let rec_msg = recruit_ground_regiment(&mut w, &att, &cap_pid, "orbital_drop_commando", 1)
+            .expect("recruiting modded 22nd unit must succeed");
+        assert!(rec_msg.contains("轨降突击伞兵"));
+        assert_eq!(
+            w.governance.ground_warfare.planet_forces[&cap_pid].training_queue[0]
+                .canonical_unit_id(),
+            "orbital_drop_commando"
+        );
+        w.governance
+            .ground_warfare
+            .planet_forces
+            .get_mut(&cap_pid)
+            .unwrap()
+            .training_queue[0]
+            .days_left = 1;
+        step_ground_warfare_day(&mut w).unwrap();
+
+        assert_eq!(
+            w.polities[&att].pop_pools[&cap_pid].total_persons(),
+            pool_before,
+            "training graduation must preserve exact 0 persons drift"
+        );
+        assert!(
+            w.governance.ground_warfare.planet_forces[&cap_pid]
+                .garrison_slices
+                .iter()
+                .any(|s| s.canonical_unit_id() == "orbital_drop_commando" && s.heads == 1_000),
+            "graduated 22nd modded unit must enter planet garrison_slices intact"
+        );
+        w.ledger.verify_invariants().unwrap();
+
+        // 5. Embark onto a royal warship and verify corridor-deployable boarding detach & multipliers!
+        let att_fid = w.polities[&att]
+            .fleets
+            .values()
+            .find(|f| f.owner_house.is_none() && !f.ship_ids.is_empty())
+            .unwrap()
+            .id
+            .clone();
+        relocate_fleet_for_test(&mut w, &att, &att_fid, &cap_sys);
+        let carrier_ship_id = w.polities[&att].fleets[&att_fid].ship_ids[0].clone();
+
+        let emb_msg = embark_ground_forces(
+            &mut w,
+            &att,
+            &cap_pid,
+            &carrier_ship_id,
+            "orbital_drop_commando",
+            1_000,
+        )
+        .expect("embarking modded 22nd unit onto ship must succeed");
+        assert!(emb_msg.contains("轨降突击伞兵"));
+        assert!(
+            w.governance.ground_warfare.ship_ground_slices[&carrier_ship_id]
+                .iter()
+                .any(|s| s.canonical_unit_id() == "orbital_drop_commando" && s.heads == 1_000),
+            "embarked ship_ground_slices must retain canonical modded unit ID"
+        );
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+
+        let (corridor_att_mult, _) = evaluate_boarding_unit_multipliers(
+            &mut w,
+            &att,
+            &[carrier_ship_id.clone()],
+            crate::v2::wild_factions::WILD_IRONFANG_ID,
+            &carrier_ship_id,
+            false,
+            1,
+            6,
+        );
+        assert!(
+            corridor_att_mult > 15_000,
+            "embarked modded orbital_drop_commando must leverage JSON corridor adaptability in boarding eval (got {corridor_att_mult})"
+        );
+
+        // 6. Launch planetary liberation battle against ironfang_mob on a wild-occupied colony and fight to victory!
+        let col2_id = format!("{cap_pid}_mod_dropzone");
+        let mut col2 = w.galaxy.planets[&cap_pid].clone();
+        col2.id = col2_id.clone();
+        col2.name = "轨降试炼星".into();
+        col2.stage = ColonizationStage::Operational;
+        col2.owner_polity = Some(att.clone());
+        w.galaxy.planets.insert(col2_id.clone(), col2);
+        w.galaxy
+            .systems
+            .get_mut(&cap_sys)
+            .unwrap()
+            .planet_ids
+            .push(col2_id.clone());
+        w.governance.ground_warfare.planet_forces.insert(
+            col2_id.clone(),
+            PlanetGroundForces {
+                planet_id: col2_id.clone(),
+                fort_level: 1,
+                surface_controller: Some(crate::v2::wild_factions::WILD_IRONFANG_ID.to_string()),
+                wild_occupier_garrison: BTreeMap::from([(GroundUnitKind::IronfangMob, 1_000)]),
+                ..Default::default()
+            },
+        );
+
+        let inv_msg = launch_planetary_invasion(&mut w, &att, &col2_id, &att_fid)
+            .expect("launching planetary invasion with modded 22nd unit must succeed");
+        assert!(!inv_msg.is_empty());
+        assert!(
+            w.governance.ground_warfare.active_campaigns[&col2_id]
+                .attacker_slices
+                .iter()
+                .any(|s| s.canonical_unit_id() == "orbital_drop_commando" && s.heads == 1_000),
+            "detached invasion campaign slices must carry modded orbital_drop_commando"
+        );
+
+        for _ in 0..50 {
+            if !w
+                .governance
+                .ground_warfare
+                .active_campaigns
+                .contains_key(&col2_id)
+            {
+                break;
+            }
+            step_ground_warfare_day(&mut w).unwrap();
+        }
+        assert!(
+            !w.governance
+                .ground_warfare
+                .active_campaigns
+                .contains_key(&col2_id),
+            "modded orbital_drop_commando must decisively liberate col2_id from ironfang_mob"
+        );
+        let pf_col2 = &w.governance.ground_warfare.planet_forces[&col2_id];
+        assert_eq!(pf_col2.surface_controller, None);
+        assert!(pf_col2.wild_occupier_garrison.is_empty());
+        let surviving_commando: i64 = pf_col2
+            .garrison_slices
+            .iter()
+            .filter(|s| s.canonical_unit_id() == "orbital_drop_commando")
+            .map(|s| s.heads)
+            .sum();
+        assert!(
+            surviving_commando >= 500,
+            "modded orbital_drop_commando with 2.4x counter must crush equal ironfang_mob (surviving={surviving_commando})"
+        );
+        assert!(
+            w.governance
+                .ground_warfare
+                .active_unit_bits
+                .contains(modded_idx),
+            "GroundWarfareBook::active_unit_bits must record modded 22nd unit bit"
+        );
+        assert!(
+            w.governance.ground_warfare.active_unit_bits.count() >= 2,
+            "GroundWarfareBook::active_unit_bits must record both attacker modded unit and ironfang_mob"
+        );
+
+        let view_after = project_ground_warfare_summary(&w, &att);
+        assert!(
+            view_after
+                .garrisons
+                .iter()
+                .any(|g| g.planet_id == col2_id && g.units_summary_zh.contains("轨降突击伞兵")),
+            "projected garrison summary must display modded unit label_zh from world.data()"
+        );
+
+        // 7. Verify exact 0 mCr SFC drift & exact 0 persons cohort conservation!
+        let combat_deaths = 1_000 - surviving_commando;
+        assert_eq!(
+            w.polities[&att].pop_pools[&cap_pid].total_persons() + combat_deaths,
+            pool_before,
+            "exact natural-person conservation across recruit -> embark -> land -> combat (0 persons drift)"
+        );
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
     }
 }

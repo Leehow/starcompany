@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starcompany.dev/schemas/v2/governance_economy_world.schema.json",
+  "title": "StarCompany V2 Governance, Peacetime/Pitch & World Systems Data",
+  "type": "object",
+  "properties": {
+    "vassal_governor": {
+      "type": "object",
+      "required": ["default_new_fief_due_bp", "feudal_charter_base_cr", "feudal_charter_due_divisor_bp", "operational_fief_due_divisor_bp"],
+      "additionalProperties": { "type": "integer" }
+    },
+    "peacetime_and_pitch": {
+      "type": "object",
+      "required": ["pitch", "peacetime_modes"]
+    },
+    "voyagers_blindbox_rebellion": {
+      "type": "object",
+      "required": ["voyagers", "blind_box", "rebellion_parliament"]
+    }
+  }
+}

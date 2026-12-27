@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mlua::{Function, Lua, Table, Value};
+use mlua::{Function, Lua, RegistryKey, Table, Value};
 use serde::{Deserialize, Serialize};
 
 use sc_v2_data::ops::lut::{BakedLut1D, BakedLutBank, ExprNode, FormulaExprDag};
@@ -25,7 +25,7 @@ use crate::cosmos::{
 };
 use crate::sandbox::{
     compile_and_verify_chunk, create_hardened_v2_lua, eval_verified_chunk, from_lua_value,
-    GasController, DEFAULT_HOOK_GAS_INSTRUCTIONS, DEFAULT_VM_MEMORY_LIMIT_BYTES,
+    json_to_lua_value, GasController, DEFAULT_HOOK_GAS_INSTRUCTIONS, DEFAULT_VM_MEMORY_LIMIT_BYTES,
 };
 use crate::LuaHostError;
 
@@ -158,6 +158,9 @@ pub struct V2LuaRuntime {
     seat_vm: Lua,
     seat_gas: GasController,
     verified_chunks: BTreeMap<String, Vec<u8>>,
+    /// Pre-evaluated pure immutable module tables (safe by `OP_SETUPVAL == 0` bytecode gate)
+    /// so monthly policy hooks invoke module functions in O(1) without reloading bytecode.
+    cached_modules: BTreeMap<String, RegistryKey>,
 }
 
 impl V2LuaRuntime {
@@ -167,13 +170,42 @@ impl V2LuaRuntime {
         let (luts, verified_chunks) = bake_luts_on_transient_truth_host(&data)?;
         let (seat_vm, seat_gas) =
             create_hardened_v2_lua(&data.merged_json_root, DEFAULT_VM_MEMORY_LIMIT_BYTES)?;
+        let mut cached_modules = BTreeMap::new();
+        for (rel_path, chunk) in &verified_chunks {
+            if rel_path.starts_with("formulas/") || rel_path.starts_with("cosmos/") {
+                continue;
+            }
+            let module: Table = eval_verified_chunk(
+                &seat_vm,
+                &seat_gas,
+                rel_path,
+                chunk,
+                DEFAULT_HOOK_GAS_INSTRUCTIONS,
+            )?;
+            let key = seat_vm
+                .create_registry_value(module)
+                .map_err(|e| LuaHostError::Lua(format!("cache module {rel_path} failed: {e}")))?;
+            cached_modules.insert(rel_path.clone(), key);
+        }
         Ok(Self {
             data,
             luts,
             seat_vm,
             seat_gas,
             verified_chunks,
+            cached_modules,
         })
+    }
+
+    #[inline]
+    fn get_cached_module(&self, script_path: &str) -> Result<Table, LuaHostError> {
+        let key = self
+            .cached_modules
+            .get(script_path)
+            .ok_or_else(|| LuaHostError::MissingScript(script_path.to_string()))?;
+        self.seat_vm
+            .registry_value::<Table>(key)
+            .map_err(|e| LuaHostError::Lua(format!("load cached module {script_path}: {e}")))
     }
 
     /// Run full bytecode validation, batch LUT baking, and 0-Tick smoke probes on a throwaway
@@ -294,6 +326,48 @@ impl V2LuaRuntime {
                 }],
             })?;
         }
+        // Smoke-test P3 domain policy scripts on the throwaway validation `SeatHost` whenever bundled!
+        for (script, fn_name, sample) in [
+            (
+                "governance/vassal_governor.lua",
+                "evaluate_planet_plan",
+                serde_json::json!({"is_feudal": true, "retention_bp": 4500, "population": 1400, "infra_score_bp": 11800, "academy_level": 1, "at_war": false, "has_unrest": false}),
+            ),
+            (
+                "economy/peacetime_policy.lua",
+                "recommend_preset",
+                serde_json::json!({"at_war": false, "swarm_or_wild_imminent": false, "eligible_ship_count": 3, "treasury_milli": 5000000, "monthly_net_cashflow_milli": 200000, "developing_colonies": 2, "high_corruption_provinces": 0, "border_tension_bp": 1000}),
+            ),
+            (
+                "world/parliament_rebellion.lua",
+                "evaluate_polity_politics",
+                serde_json::json!({"is_republic": false, "at_war": true, "war_support_bp": 3200, "max_planet_fatigue_bp": 6000, "pact_member_count": 2, "pact_avg_grievance_bp": 6500, "pact_has_closed_supply_loop": true, "governor_member_count": 2, "noble_member_count": 0}),
+            ),
+            (
+                "world/blind_box_and_voyagers.lua",
+                "roll_encounter_weights",
+                serde_json::json!({"route_remoteness_bp": 6500, "cargo_and_ship_value_cr": 4500, "thermal_signature_bp": 5500, "sensor_rating_bp": 6000}),
+            ),
+            (
+                "world/blind_box_and_voyagers.lua",
+                "choose_voyager_upgrade_focus",
+                serde_json::json!({"recent_hazards": 1, "avg_trade_hops": 6, "cargo_util_bp": 7500, "sensor_rating_bp": 6000}),
+            ),
+            (
+                "ai/sovereign_and_corp_ai.lua",
+                "evaluate_sovereign_strategy",
+                serde_json::json!({"at_war": false, "swarm_active": false, "treasury_milli": 4000000, "private_capital_index_bp": 9000, "top_hegemon_share_bp": 2200, "own_power_share_bp": 1600, "avg_war_fatigue_bp": 500, "avg_fleet_age_months": 60}),
+            ),
+            (
+                "ai/sovereign_and_corp_ai.lua",
+                "evaluate_corp_strategy",
+                serde_json::json!({"cash_milli": 2200000, "private_capital_index_bp": 11500, "corp_forced_broad_rd": false, "top_own_gen": 3, "month": 30, "active_backlog_jobs": 2}),
+            ),
+        ] {
+            if runtime.verified_chunks.contains_key(script) {
+                let _ = runtime.eval_json_policy_value(script, fn_name, &sample)?;
+            }
+        }
         Ok(runtime.luts)
     }
 
@@ -313,17 +387,7 @@ impl V2LuaRuntime {
         &self,
         input: &MonthlyNarrativeInput,
     ) -> Result<Vec<String>, LuaHostError> {
-        let chunk = self
-            .verified_chunks
-            .get("narrative/events.lua")
-            .ok_or_else(|| LuaHostError::MissingScript("narrative/events.lua".to_string()))?;
-        let module: Table = eval_verified_chunk(
-            &self.seat_vm,
-            &self.seat_gas,
-            "narrative/events.lua",
-            chunk,
-            DEFAULT_HOOK_GAS_INSTRUCTIONS,
-        )?;
+        let module: Table = self.get_cached_module("narrative/events.lua")?;
         let eval_fn: Function = module
             .get("evaluate_month")
             .map_err(|e| LuaHostError::Lua(format!("narrative/events.lua missing evaluate_month: {e}")))?;
@@ -362,17 +426,7 @@ impl V2LuaRuntime {
         &self,
         input: &SwarmDirectorInput,
     ) -> Result<SwarmDirectorDecision, LuaHostError> {
-        let chunk = self
-            .verified_chunks
-            .get("directors/swarm_director.lua")
-            .ok_or_else(|| LuaHostError::MissingScript("directors/swarm_director.lua".to_string()))?;
-        let module: Table = eval_verified_chunk(
-            &self.seat_vm,
-            &self.seat_gas,
-            "directors/swarm_director.lua",
-            chunk,
-            DEFAULT_HOOK_GAS_INSTRUCTIONS,
-        )?;
+        let module: Table = self.get_cached_module("directors/swarm_director.lua")?;
         let eval_fn: Function = module.get("evaluate_month").map_err(|e| {
             LuaHostError::Lua(format!("directors/swarm_director.lua missing evaluate_month: {e}"))
         })?;
@@ -409,17 +463,7 @@ impl V2LuaRuntime {
         &self,
         input: &WildDirectorInput,
     ) -> Result<Vec<WildDirectorDecision>, LuaHostError> {
-        let chunk = self
-            .verified_chunks
-            .get("directors/wild_director.lua")
-            .ok_or_else(|| LuaHostError::MissingScript("directors/wild_director.lua".to_string()))?;
-        let module: Table = eval_verified_chunk(
-            &self.seat_vm,
-            &self.seat_gas,
-            "directors/wild_director.lua",
-            chunk,
-            DEFAULT_HOOK_GAS_INSTRUCTIONS,
-        )?;
+        let module: Table = self.get_cached_module("directors/wild_director.lua")?;
         let eval_fn: Function = module.get("evaluate_month").map_err(|e| {
             LuaHostError::Lua(format!("directors/wild_director.lua missing evaluate_month: {e}"))
         })?;
@@ -477,17 +521,7 @@ impl V2LuaRuntime {
         &self,
         input: &CorpScienceAiInput,
     ) -> Result<CorpScienceAiPlan, LuaHostError> {
-        let chunk = self
-            .verified_chunks
-            .get(CORP_SCIENCE_AI_SCRIPT)
-            .ok_or_else(|| LuaHostError::MissingScript(CORP_SCIENCE_AI_SCRIPT.to_string()))?;
-        let module: Table = eval_verified_chunk(
-            &self.seat_vm,
-            &self.seat_gas,
-            CORP_SCIENCE_AI_SCRIPT,
-            chunk,
-            DEFAULT_HOOK_GAS_INSTRUCTIONS,
-        )?;
+        let module: Table = self.get_cached_module(CORP_SCIENCE_AI_SCRIPT)?;
         let decide_fn: Function = module.get("decide_month").map_err(|e| {
             LuaHostError::Lua(format!("{CORP_SCIENCE_AI_SCRIPT} missing decide_month: {e}"))
         })?;
@@ -519,6 +553,25 @@ impl V2LuaRuntime {
         req: &CosmosSampleRequest,
     ) -> Result<ObservationOutcome, LuaHostError> {
         sample_cosmic_observation_transient(&self.data, truth, req)
+    }
+
+    /// Generic pure-integer JSON policy evaluator on the resident `SeatHost` VM (month-boundary / UI policies).
+    pub fn eval_json_policy_value(
+        &self,
+        script_path: &str,
+        fn_name: &str,
+        ctx_json: &serde_json::Value,
+    ) -> Result<serde_json::Value, LuaHostError> {
+        let module: Table = self.get_cached_module(script_path)?;
+        let func: Function = module
+            .get(fn_name)
+            .map_err(|e| LuaHostError::Lua(format!("{script_path} missing {fn_name}: {e}")))?;
+        let ctx_val = json_to_lua_value(&self.seat_vm, ctx_json)?;
+        self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw: Value = func
+            .call(ctx_val)
+            .map_err(|e| LuaHostError::Lua(format!("{script_path} {fn_name} failed: {e}")))?;
+        from_lua_value(&self.seat_vm, raw)
     }
 
     /// Run deterministic month-end GC sweep on the single resident `SeatHost` VM (`< 0.2 ms`).

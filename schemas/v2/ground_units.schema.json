@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starcompany.dev/schemas/v2/ground_units.schema.json",
+  "title": "StarCompany V2 Ground & Boarding Units Catalog (Pure-Integer JSON, max 128 units)",
+  "type": "object",
+  "additionalProperties": {
+    "type": "object",
+    "required": [
+      "id",
+      "label_zh",
+      "faction_tag",
+      "is_human_recruitable",
+      "attack_per_100",
+      "defense_per_100",
+      "control_per_100",
+      "frontage_per_100",
+      "train_days",
+      "recruit_cost_mcr",
+      "monthly_upkeep_mcr_per_100",
+      "vacuum_sealed",
+      "entropy_immune",
+      "inflicts_entropy_dread",
+      "corridor_deployable",
+      "role_summary_zh"
+    ],
+    "properties": {
+      "id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+      "label_zh": { "type": "string" },
+      "faction_tag": { "type": "string" },
+      "is_human_recruitable": { "type": "boolean" },
+      "attack_per_100": { "type": "integer", "minimum": 1 },
+      "defense_per_100": { "type": "integer", "minimum": 1 },
+      "control_per_100": { "type": "integer", "minimum": 0 },
+      "frontage_per_100": { "type": "integer", "minimum": 1 },
+      "train_days": { "type": "integer", "minimum": 0 },
+      "recruit_cost_mcr": { "type": "integer", "minimum": 0 },
+      "monthly_upkeep_mcr_per_100": { "type": "integer", "minimum": 0 },
+      "vacuum_sealed": { "type": "boolean" },
+      "entropy_immune": { "type": "boolean" },
+      "inflicts_entropy_dread": { "type": "boolean" },
+      "corridor_deployable": { "type": "boolean" },
+      "batch_bom": {
+        "type": "object",
+        "additionalProperties": { "type": "integer", "minimum": 0 }
+      },
+      "theater_adaptability_bp": {
+        "type": "object",
+        "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 30000 }
+      },
+      "counter_rules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["target_id", "scope", "mult_bp"],
+          "properties": {
+            "target_id": { "type": "string" },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "any",
+                "open_or_urban",
+                "open_or_urban_strict",
+                "close_or_cave",
+                "open_plains_arid",
+                "ship_corridor_zero_g",
+                "urban_metropolis",
+                "extreme_cold",
+                "extreme_heat_volcanic",
+                "subterranean_cavern"
+              ]
+            },
+            "mult_bp": { "type": "integer", "minimum": 2000, "maximum": 40000 }
+          }
+        }
+      },
+      "role_summary_zh": { "type": "string" }
+    }
+  }
+}

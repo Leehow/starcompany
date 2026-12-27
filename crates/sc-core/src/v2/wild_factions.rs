@@ -353,8 +353,9 @@ impl Default for WildFactionsBook {
 // ============================= 2. Cross-Module Helpers & Enclave Garrison Bridge =============================
 
 /// Deterministic non-human ship interior garrison scaled by `hull_class` using `kind.signature_units()`,
-/// restricted strictly to `corridor_deployable` branches so wild hulls are genuine multi-deck fights!
-pub fn wild_ship_garrison_units(
+/// restricted strictly to `corridor_deployable` branches from `data.ground_units`.
+pub fn wild_ship_garrison_units_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
     kind: WildFactionKind,
     hull_class: HullClass,
 ) -> BTreeMap<GroundUnitKind, i64> {
@@ -377,15 +378,31 @@ pub fn wild_ship_garrison_units(
     };
     let mut out = BTreeMap::new();
     for (unit, heads) in pairs {
-        if heads > 0 && unit.spec().corridor_deployable {
+        let corridor_ok = crate::v2::ground_warfare::lookup_ground_unit_def(data, unit.as_str())
+            .is_some_and(|d| d.corridor_deployable);
+        if heads > 0 && corridor_ok {
             out.insert(unit, heads);
         }
     }
     out
 }
 
-/// Deterministic non-human boarding assault wave launched by a wild ship of `hull_class`.
-pub fn wild_boarding_wave_units(
+/// Deterministic non-human ship interior garrison scaled by `hull_class` using `kind.signature_units()`,
+/// restricted strictly to `corridor_deployable` branches so wild hulls are genuine multi-deck fights!
+pub fn wild_ship_garrison_units(
+    kind: WildFactionKind,
+    hull_class: HullClass,
+) -> BTreeMap<GroundUnitKind, i64> {
+    wild_ship_garrison_units_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        kind,
+        hull_class,
+    )
+}
+
+/// Deterministic non-human boarding assault wave scaled by `hull_class`, reading `corridor_deployable` from `data`.
+pub fn wild_boarding_wave_units_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
     kind: WildFactionKind,
     hull_class: HullClass,
 ) -> BTreeMap<GroundUnitKind, i64> {
@@ -407,11 +424,25 @@ pub fn wild_boarding_wave_units(
     };
     let mut out = BTreeMap::new();
     for (unit, heads) in pairs {
-        if heads > 0 && unit.spec().corridor_deployable {
+        let corridor_ok = crate::v2::ground_warfare::lookup_ground_unit_def(data, unit.as_str())
+            .is_some_and(|d| d.corridor_deployable);
+        if heads > 0 && corridor_ok {
             out.insert(unit, heads);
         }
     }
     out
+}
+
+/// Deterministic non-human boarding assault wave launched by a wild ship of `hull_class`.
+pub fn wild_boarding_wave_units(
+    kind: WildFactionKind,
+    hull_class: HullClass,
+) -> BTreeMap<GroundUnitKind, i64> {
+    wild_boarding_wave_units_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        kind,
+        hull_class,
+    )
 }
 
 /// Count operational human planets currently surface-occupied by `wild_polity_id`.
@@ -520,6 +551,20 @@ pub fn enclave_garrison_units(
         .unwrap_or_else(|| (BTreeMap::new(), 1))
 }
 
+/// Canonical string-ID projection of a Wild Faction enclave garrison for the open combat kernel.
+pub fn enclave_garrison_units_by_id(
+    world: &WorldV2,
+    wild_polity_id: &str,
+) -> (BTreeMap<String, i64>, u8) {
+    let (by_kind, fort) = enclave_garrison_units(world, wild_polity_id);
+    let by_id = by_kind
+        .into_iter()
+        .filter(|(_, h)| *h > 0)
+        .map(|(k, h)| (k.as_str().to_string(), h))
+        .collect();
+    (by_id, fort)
+}
+
 pub fn deduct_enclave_garrison_losses(
     world: &mut WorldV2,
     wild_polity_id: &str,
@@ -548,6 +593,23 @@ pub fn deduct_enclave_garrison_losses(
         }
     }
     dead
+}
+
+/// Open canonical-ID wrapper for `deduct_enclave_garrison_losses`.
+pub fn deduct_enclave_garrison_losses_by_id(
+    world: &mut WorldV2,
+    wild_polity_id: &str,
+    losses_by_id: &BTreeMap<String, i64>,
+) -> i64 {
+    let mut by_kind: BTreeMap<GroundUnitKind, i64> = BTreeMap::new();
+    for (uid, &d) in losses_by_id {
+        if d > 0 {
+            if let Ok(k) = GroundUnitKind::parse_str(uid) {
+                *by_kind.entry(k).or_insert(0) += d;
+            }
+        }
+    }
+    deduct_enclave_garrison_losses(world, wild_polity_id, &by_kind)
 }
 
 /// Liberate all human planets/systems whose surface or orbital control was held by `wild_polity_id`.
@@ -3664,10 +3726,16 @@ pub fn project_wild_factions_summary(
                 .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(fid.clone()))
                 .count() as u32;
             let garrison_heads: i64 = f.enclave_garrison.values().sum();
+            let data = world.data();
             let garrison_summary_zh = f
                 .enclave_garrison
                 .iter()
-                .map(|(k, h)| format!("{}×{}", k.spec().label_zh, h))
+                .map(|(k, h)| {
+                    let lbl = crate::v2::ground_warfare::lookup_ground_unit_def(data, k.as_str())
+                        .map(|d| d.label_zh.as_str())
+                        .unwrap_or(k.as_str());
+                    format!("{lbl}×{h}")
+                })
                 .collect::<Vec<_>>()
                 .join(" / ");
             let at_war = world

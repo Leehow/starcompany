@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starcompany.dev/schemas/v2/crises.schema.json",
+  "title": "StarCompany V2 Dual-Tier Crisis Configuration (Void Swarm & Wild Factions)",
+  "type": "object",
+  "properties": {
+    "void_swarm": {
+      "type": "object",
+      "required": ["recurring_enabled", "recurrence_min_months", "recurrence_max_months", "scale_floor_bp", "scale_cap_bp", "castes"],
+      "properties": {
+        "recurring_enabled": { "type": "boolean" },
+        "recurrence_min_months": { "type": "integer", "minimum": 1 },
+        "recurrence_max_months": { "type": "integer", "minimum": 1 },
+        "scale_floor_bp": { "type": "integer", "minimum": 1000 },
+        "scale_cap_bp": { "type": "integer", "minimum": 1000, "maximum": 15000 }
+      }
+    },
+    "wild_factions": {
+      "type": "object",
+      "required": ["resurgence_min_months", "resurgence_max_months", "baseline_composite_power", "scale_floor_bp", "scale_cap_bp"],
+      "properties": {
+        "resurgence_min_months": { "type": "integer", "minimum": 1 },
+        "resurgence_max_months": { "type": "integer", "minimum": 1 },
+        "baseline_composite_power": { "type": "integer", "minimum": 1 },
+        "scale_floor_bp": { "type": "integer", "minimum": 1000 },
+        "scale_cap_bp": { "type": "integer", "minimum": 1000, "maximum": 50000 }
+      }
+    }
+  }
+}

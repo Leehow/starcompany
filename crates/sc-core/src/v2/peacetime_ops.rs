@@ -94,46 +94,58 @@ impl PeacetimeShipMode {
         }
     }
 
+    pub fn mode_def<'a>(
+        self,
+        data: &'a sc_v2_data::types::CompiledV2Data,
+    ) -> &'a sc_v2_data::types::PeacetimeModeDef {
+        data.peacetime_and_pitch
+            .peacetime_modes
+            .get(self.as_str())
+            .unwrap_or_else(|| self.official_def())
+    }
+
+    fn official_def(self) -> &'static sc_v2_data::types::PeacetimeModeDef {
+        sc_v2_data::types::CompiledV2Data::official_base_static()
+            .peacetime_and_pitch
+            .peacetime_modes
+            .get(self.as_str())
+            .expect("official_base peacetime_modes must contain all 7 canonical PeacetimeShipMode keys")
+    }
+
     pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::CombatStandby => "全装战备待命",
-            Self::PortLeaseAndDrill => "停港商业租舱+隔壁军训",
-            Self::ArmedMerchantCharter => "带员外租武装商运",
-            Self::DeepSpaceScienceAndSurvey => "深空科研实验母舰",
-            Self::OrbitalMobileFactory => "边疆轨道移动基建工厂",
-            Self::RoyalCircuitInspection => "皇家巡狩威慑反腐旗舰",
-            Self::OrbitalMothball => "轨道低耗封存",
-        }
+        self.official_def().label_zh.as_str()
     }
 
     /// Days needed in port to switch into/out of this mode back to full combat readiness.
     pub fn mobilization_days(self) -> u16 {
-        match self {
-            Self::CombatStandby => 0,
-            Self::RoyalCircuitInspection => 10,
-            Self::PortLeaseAndDrill => 18,
-            Self::DeepSpaceScienceAndSurvey => 25,
-            Self::OrbitalMobileFactory => 28,
-            Self::ArmedMerchantCharter => 35,
-            Self::OrbitalMothball => 75,
-        }
+        self.official_def().mobilization_days
     }
 
     /// Whether commercial/civil operations & adjacent drills keep running during a
     /// non-keel `RollingZoneExterior` refit (at a mild 85% construction-disturbance factor).
     pub fn compatible_with_rolling_refit(self) -> bool {
-        matches!(
-            self,
-            Self::PortLeaseAndDrill
-                | Self::DeepSpaceScienceAndSurvey
-                | Self::OrbitalMobileFactory
-                | Self::CombatStandby
-        )
+        self.official_def().compatible_with_rolling_refit
     }
 
     /// Whether the ship is allowed to join offensive frontline fleet combat without recalling first.
     pub fn combat_ready_now(self) -> bool {
-        matches!(self, Self::CombatStandby | Self::RoyalCircuitInspection)
+        self.official_def().combat_ready_now
+    }
+
+    pub fn upkeep_offset_bp(self) -> i64 {
+        self.official_def().upkeep_offset_bp
+    }
+
+    pub fn rent_mult_bp(self) -> i64 {
+        self.official_def().rent_mult_bp
+    }
+
+    pub fn training_delta_bp(self) -> i64 {
+        self.official_def().training_delta_bp
+    }
+
+    pub fn extra_rel_months(self) -> u32 {
+        self.official_def().extra_rel_months
     }
 }
 
@@ -299,10 +311,14 @@ pub fn is_ship_mothballed(world: &WorldV2, ship_id: &str) -> bool {
     ship_peacetime_mode(world, ship_id) == PeacetimeShipMode::OrbitalMothball
 }
 
-/// Returns the SLA upkeep multiplier in `bp` (`10_000 = 100%`, `2_200 = 22%` for mothballed hulls).
+/// Returns the SLA upkeep multiplier in `bp` (`10_000 = 100%`, `10_000 - orbital_mothball.upkeep_offset_bp` when mothballed).
 pub fn ship_sla_upkeep_scale_bp(world: &WorldV2, ship_id: &str) -> i64 {
     if is_ship_mothballed(world, ship_id) {
-        2_200
+        let off = PeacetimeShipMode::OrbitalMothball
+            .mode_def(world.data())
+            .upkeep_offset_bp
+            .clamp(0, 9_500);
+        10_000 - off
     } else {
         10_000
     }
@@ -415,6 +431,8 @@ pub fn set_ship_peacetime_mode(
     }
 
     let current_mode = ship_peacetime_mode(world, ship_id);
+    let current_def = current_mode.mode_def(world.data()).clone();
+    let target_def = target_mode.mode_def(world.data()).clone();
     let already_pending = world
         .assets
         .peacetime_ship_ops
@@ -423,8 +441,7 @@ pub fn set_ship_peacetime_mode(
     if current_mode == target_mode && already_pending.is_none() {
         return Ok(format!(
             "「{}」当前已处于「{}」运营模式",
-            ship.name,
-            target_mode.label_zh()
+            ship.name, target_def.label_zh
         ));
     }
 
@@ -488,7 +505,7 @@ pub fn set_ship_peacetime_mode(
                 pol_acc,
                 AccountId::Corp(cid.clone()),
                 pay_fee,
-                format!("平战结合轻量改舱工费 ({} → {})", ship.name, target_mode.label_zh()),
+                format!("平战结合轻量改舱工费 ({} → {})", ship.name, target_def.label_zh),
                 None,
             )?;
             if let Some(c) = world.corps.get_mut(&cid) {
@@ -500,7 +517,7 @@ pub fn set_ship_peacetime_mode(
                 pol_acc,
                 AccountId::Households(polity_id.to_string()),
                 pay_fee,
-                format!("平战结合星港改舱工费 ({} → {})", ship.name, target_mode.label_zh()),
+                format!("平战结合星港改舱工费 ({} → {})", ship.name, target_def.label_zh),
                 None,
             )?;
         }
@@ -512,9 +529,9 @@ pub fn set_ship_peacetime_mode(
     // Conversion days: returning to CombatStandby pays the old mode's mobilization delay;
     // entering a peacetime mode takes ~half (lightweight partition/rack installation in port).
     let raw_days: u16 = if target_mode == PeacetimeShipMode::CombatStandby {
-        current_mode.mobilization_days()
+        current_def.mobilization_days
     } else {
-        (target_mode.mobilization_days() / 2).max(8)
+        (target_def.mobilization_days / 2).max(8)
     };
     let time_scale_bp = world.rules_cfg.ship_build_time_scale_bp.clamp(500, 30_000) as u64;
     let conv_days = ((raw_days as u64 * time_scale_bp) / 10_000).clamp(1, 90) as u16;
@@ -544,8 +561,8 @@ pub fn set_ship_peacetime_mode(
     Ok(format!(
         "「{}」已下达平战转换令：{} → {}（星港轻量改舱 {} 日，支付工费 {:.1} Cr）",
         ship.name,
-        current_mode.label_zh(),
-        target_mode.label_zh(),
+        current_def.label_zh,
+        target_def.label_zh,
         conv_days,
         pay_fee.to_f64(),
     ))
@@ -725,7 +742,7 @@ pub fn step_peacetime_ship_ops_day(world: &mut WorldV2) -> Vec<String> {
                     notes.push(format!(
                         "【平战转换完工】「{}」已切换至「{}」模式运转！",
                         sh.name,
-                        new_mode.label_zh()
+                        new_mode.mode_def(world.data()).label_zh
                     ));
                 }
             }
@@ -786,11 +803,12 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
         let hh_acc = AccountId::Households(polity_id.clone());
         let carrier_acc = super::haulers::account(&polity_id);
 
+        let mode_def = rec_snap.mode.mode_def(world.data()).clone();
         let mut rent_paid = Milli::ZERO;
         let mut upkeep_offset_paid = Milli::ZERO;
-        let mut training_delta: i32 = 0;
-        let mut extra_op_months: u32 = 0;
-        let mut bonus_rel_bp: u32 = 0;
+        let training_delta: i32 = mode_def.training_delta_bp.clamp(-2_000, 2_000) as i32;
+        let extra_op_months: u32 = mode_def.extra_rel_months;
+        let bonus_rel_bp: u32 = mode_def.extra_rel_months.saturating_mul(14);
 
         match rec_snap.mode {
             PeacetimeShipMode::CombatStandby => {}
@@ -804,9 +822,10 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                     .and_then(|pid| world.galaxy.planets.get(pid))
                     .map(|p| p.infra_score_bp.clamp(8_000, 22_000) as i64)
                     .unwrap_or(10_000);
-                let target_lease = (base_rent + est_sla.mul_bp(4_500))
-                    .mul_bp(host_infra_bp)
-                    .mul_bp(noise_discount_bp);
+                let target_lease = (base_rent.mul_bp(mode_def.rent_mult_bp)
+                    + est_sla.mul_bp(mode_def.upkeep_offset_bp))
+                .mul_bp(host_infra_bp)
+                .mul_bp(noise_discount_bp);
                 let hh_cap = world.ledger.balance(&hh_acc).mul_bp_floor(400).max(Milli::ZERO);
                 let paid = target_lease.min(hh_cap);
                 if paid > Milli::ZERO {
@@ -820,24 +839,27 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                     if let Some(p) = world.polities.get_mut(&polity_id) {
                         p.last_monthly_tax_revenue += paid;
                     }
-                    upkeep_offset_paid = paid.min(est_sla.mul_bp(6_000));
+                    upkeep_offset_paid = paid.min(
+                        est_sla.mul_bp((mode_def.upkeep_offset_bp + 1_000).min(10_000)),
+                    );
                     rent_paid = (paid - upkeep_offset_paid).max(Milli::ZERO);
                 }
-                // Adjacent military barracks & turrets keep drilling uninterrupted (even during rolling refit!)
-                training_delta = 180;
-                bonus_rel_bp = 12;
             }
             PeacetimeShipMode::ArmedMerchantCharter => {
                 // Armed merchant charter docking at ports exposes civilian-accessible cargo/promenade bays!
                 crate::v2::ship_intel::refresh_public_civilian_exposure(world, &sid);
-                // Domestic carrier charters the armed hull + crew: absorbs ~90% SLA upkeep + pays net rent!
+                // Domestic carrier charters the armed hull + crew: absorbs SLA upkeep + pays net rent!
                 let has_pact = world.polities.get(&polity_id).is_some_and(|p| {
                     p.diplomacy
                         .values()
                         .any(|d| matches!(d, DiplomaticState::TradePact))
                 });
-                let trade_mult_bp: i64 = if has_pact { 12_500 } else { 9_000 };
-                let target_upkeep_cover = est_sla.mul_bp(9_000);
+                let trade_mult_bp: i64 = if has_pact {
+                    mode_def.rent_mult_bp
+                } else {
+                    (mode_def.rent_mult_bp * 7_500) / 10_000
+                };
+                let target_upkeep_cover = est_sla.mul_bp(mode_def.upkeep_offset_bp);
                 let target_rent = base_rent.mul_bp(trade_mult_bp);
                 let target_total = target_upkeep_cover + target_rent;
 
@@ -877,15 +899,12 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                     upkeep_offset_paid = total_received.min(target_upkeep_cover);
                     rent_paid = (total_received - upkeep_offset_paid).max(Milli::ZERO);
                 }
-                // Real long-haul voyages rapidly train crews AND rack up heavy operating months on Duane curve!
-                training_delta = 320;
-                extra_op_months = 2;
-                bonus_rel_bp = 28;
             }
             PeacetimeShipMode::DeepSpaceScienceAndSurvey => {
                 // Co-operated floating national laboratory: accelerates host MegaCorp R&D & earns charter grant!
-                let target_grant = (base_rent.mul_bp(6_500) + est_sla.mul_bp(3_500))
-                    .mul_bp(noise_discount_bp);
+                let target_grant = (base_rent.mul_bp(mode_def.rent_mult_bp)
+                    + est_sla.mul_bp(mode_def.upkeep_offset_bp))
+                .mul_bp(noise_discount_bp);
                 if let Some(cid) = world.host_corp_id_for_polity(&polity_id) {
                     let corp_acc = AccountId::Corp(cid.clone());
                     let corp_surplus = (world.ledger.balance(&corp_acc) - Milli::from_int(2_200))
@@ -955,9 +974,6 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                         p.last_monthly_tax_revenue += upkeep_offset_paid;
                     }
                 }
-                training_delta = 140;
-                extra_op_months = 1;
-                bonus_rel_bp = 18;
                 // Floating national lab accelerates salvaged enemy wreckage & Swarm bio-autopsy analysis!
                 let lab_intel_bp: u32 = if is_titan {
                     420
@@ -989,8 +1005,9 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                         }
                     }
                 }
-                let target_fee = (base_rent.mul_bp(8_500) + est_sla.mul_bp(5_000))
-                    .mul_bp(noise_discount_bp);
+                let target_fee = (base_rent.mul_bp(mode_def.rent_mult_bp)
+                    + est_sla.mul_bp(mode_def.upkeep_offset_bp))
+                .mul_bp(noise_discount_bp);
                 let hh_cap = world.ledger.balance(&hh_acc).mul_bp_floor(400).max(Milli::ZERO);
                 let paid = target_fee.min(hh_cap);
                 if paid > Milli::ZERO {
@@ -1004,11 +1021,11 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                     if let Some(p) = world.polities.get_mut(&polity_id) {
                         p.last_monthly_tax_revenue += paid;
                     }
-                    upkeep_offset_paid = paid.min(est_sla.mul_bp(6_500));
+                    upkeep_offset_paid = paid.min(
+                        est_sla.mul_bp((mode_def.upkeep_offset_bp + 700).min(10_000)),
+                    );
                     rent_paid = (paid - upkeep_offset_paid).max(Milli::ZERO);
                 }
-                training_delta = 120;
-                bonus_rel_bp = 14;
             }
             PeacetimeShipMode::RoyalCircuitInspection => {
                 // Imperial mobile palace: suppresses governor corruption, smuggling, & noble dissent!
@@ -1028,13 +1045,8 @@ pub fn settle_peacetime_ship_ops_month(world: &mut WorldV2) -> Result<Vec<String
                         c.smuggling_heat_bp = c.smuggling_heat_bp.saturating_sub(160);
                     }
                 }
-                training_delta = 220;
-                extra_op_months = 1;
-                bonus_rel_bp = 18;
             }
-            PeacetimeShipMode::OrbitalMothball => {
-                training_delta = -80;
-            }
+            PeacetimeShipMode::OrbitalMothball => {}
         }
 
         // Apply crew training & Duane reliability maturation from active peacetime operations!
@@ -1215,6 +1227,154 @@ pub fn recommend_peacetime_preset_for_polity(
     )
 }
 
+/// Query `economy/peacetime_policy.lua` (`recommend_preset`) on the resident `PolicyHost` VM
+/// using strictly public polity state (zero hidden-truth cheating!).
+/// Returns `None` when the host has no Lua runtime (e.g., `NullPolicyHost`) or polity is missing.
+pub fn recommend_peacetime_preset_with_host(
+    world: &WorldV2,
+    polity_id: &str,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Option<(PeacetimeDoctrinePreset, String)> {
+    let pol = world.polities.get(polity_id)?;
+    let at_war = pol
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::War { .. }));
+    let swarm_active = !matches!(
+        world.governance.void_swarm.stage,
+        crate::v2::void_swarm::VoidSwarmStage::Dormant
+            | crate::v2::void_swarm::VoidSwarmStage::Purged
+    );
+    let wild_threat = world.governance.wild_factions.awakened
+        && world.assets.ships.values().any(|s| {
+            s.hp_milli > 0
+                && crate::v2::wild_factions::is_non_civilized_owner(&s.owner)
+                && match &s.location {
+                    crate::v2::types::LocationId::System(sid) => {
+                        world.galaxy.systems.get(sid).is_some_and(|sys| {
+                            sys.owner_polity.as_deref() == Some(polity_id)
+                                || sys.neighbors.iter().any(|nb| {
+                                    world.galaxy.systems.get(nb).is_some_and(|ns| {
+                                        ns.owner_polity.as_deref() == Some(polity_id)
+                                    })
+                                })
+                        })
+                    }
+                    _ => false,
+                }
+        });
+    let swarm_or_wild_imminent = swarm_active || wild_threat;
+
+    let owner = OwnerId::Polity(polity_id.to_string());
+    let eligible_ship_count = world
+        .assets
+        .ships
+        .values()
+        .filter(|s| s.owner == owner && is_ship_eligible_for_peacetime_ops(world, s))
+        .count() as i64;
+
+    let treasury_milli = world
+        .ledger
+        .balance(&AccountId::Polity(polity_id.to_string()))
+        .raw();
+    let monthly_net_cashflow_milli = (pol.last_monthly_tax_revenue
+        + pol.last_monthly_tariff_revenue
+        - pol.last_monthly_expense)
+        .raw();
+
+    let developing_colonies = world
+        .galaxy
+        .planets
+        .values()
+        .filter(|p| {
+            p.owner_polity.as_deref() == Some(polity_id)
+                && (matches!(p.stage, ColonizationStage::Colony { .. })
+                    || p.infra_score_bp < 9_500)
+        })
+        .count() as i64;
+
+    let audited_corrupt_govs = world
+        .governance
+        .governors
+        .values()
+        .filter(|g| {
+            g.polity_id == polity_id
+                && (g.proven_illicit > Milli::from_int(50) || g.audited_reveal_month.is_some())
+        })
+        .count() as i64;
+    let active_kickbacks = world
+        .governance
+        .active_kickbacks
+        .iter()
+        .filter(|k| {
+            world
+                .galaxy
+                .planets
+                .get(&k.planet_id)
+                .is_some_and(|p| p.owner_polity.as_deref() == Some(polity_id))
+        })
+        .count() as i64;
+    let restive_nobles = world
+        .governance
+        .houses
+        .values()
+        .filter(|h| h.polity_id == polity_id && h.loyalty_bp < 5_500)
+        .count() as i64;
+    let high_corruption_provinces = audited_corrupt_govs + active_kickbacks + restive_nobles;
+
+    let mut border_tension_bp: i64 = 0;
+    for sys in world.galaxy.systems.values() {
+        if sys.owner_polity.as_deref() != Some(polity_id) {
+            continue;
+        }
+        if sys.occupied_by.is_some() {
+            border_tension_bp = 10_000;
+            break;
+        }
+        for nb in &sys.neighbors {
+            if let Some(other_pid) = world
+                .galaxy
+                .systems
+                .get(nb)
+                .and_then(|ns| ns.owner_polity.as_deref())
+            {
+                if other_pid != polity_id {
+                    let delta = match pol.diplomacy.get(other_pid) {
+                        Some(DiplomaticState::War { .. }) => 6_000,
+                        Some(DiplomaticState::Truce { .. }) => 3_000,
+                        Some(DiplomaticState::TradePact) => 0,
+                        _ => 1_500,
+                    };
+                    border_tension_bp = (border_tension_bp + delta).min(10_000);
+                }
+            }
+        }
+    }
+
+    let ctx = serde_json::json!({
+        "at_war": at_war,
+        "swarm_or_wild_imminent": swarm_or_wild_imminent,
+        "eligible_ship_count": eligible_ship_count,
+        "treasury_milli": treasury_milli,
+        "monthly_net_cashflow_milli": monthly_net_cashflow_milli,
+        "developing_colonies": developing_colonies,
+        "high_corruption_provinces": high_corruption_provinces,
+        "border_tension_bp": border_tension_bp,
+    });
+    let val = host
+        .eval_json_policy("economy/peacetime_policy.lua", "recommend_preset", &ctx)
+        .ok()??;
+    let preset_str = val.get("recommended_preset").and_then(|v| v.as_str())?;
+    let preset = PeacetimeDoctrinePreset::parse_str(preset_str).ok()?;
+    let reason = val
+        .get("reason_zh")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| preset.title_zh().to_string());
+    Some((preset, reason))
+}
+
 /// Pure-Rust AI monthly decision hook: automatically toggles peacetime dual-use fleet preset
 /// based on war/swarm/corruption/trade situation (zero cheating, deterministic).
 pub fn plan_ai_lord_peacetime_ops_command(
@@ -1222,6 +1382,16 @@ pub fn plan_ai_lord_peacetime_ops_command(
     polity_id: &str,
 ) -> Option<(Seat, SeatCommand)> {
     let (rec_preset, _) = recommend_peacetime_preset_for_polity(world, polity_id);
+    plan_ai_lord_peacetime_ops_command_for_preset(world, polity_id, rec_preset)
+}
+
+/// Build the `ApplyFleetPeacetimePreset` command for an already-selected `PeacetimeDoctrinePreset`
+/// (shared between pure-Rust fallback and Layer-2 Lua `economy/peacetime_policy.lua` overrides).
+pub fn plan_ai_lord_peacetime_ops_command_for_preset(
+    world: &WorldV2,
+    polity_id: &str,
+    rec_preset: PeacetimeDoctrinePreset,
+) -> Option<(Seat, SeatCommand)> {
     let desired = plan_preset_assignments(world, polity_id, rec_preset);
     if desired.is_empty() {
         return None;
@@ -1268,10 +1438,11 @@ pub fn project_peacetime_ops_summary(world: &WorldV2, polity_id: &str) -> ViewPe
         let mode = rec_opt
             .map(|r| r.mode)
             .unwrap_or(PeacetimeShipMode::CombatStandby);
+        let mode_def = mode.mode_def(world.data());
         let rolling = is_ship_in_rolling_zone_refit(world, &sh.id);
         if mode != PeacetimeShipMode::CombatStandby {
             active_commercial_count += 1;
-            if rolling && mode.compatible_with_rolling_refit() {
+            if rolling && mode_def.compatible_with_rolling_refit {
                 rolling_refit_coexisting_count += 1;
             }
         }
@@ -1295,10 +1466,10 @@ pub fn project_peacetime_ops_summary(world: &WorldV2, polity_id: &str) -> ViewPe
             hull_class: format!("{:?}", sh.specs.hull_class).to_ascii_lowercase(),
             yard_scale: format!("{:?}", sh.specs.hull_class.yard_scale()).to_ascii_lowercase(),
             mode: mode.as_str().to_string(),
-            mode_label_zh: mode.label_zh().to_string(),
+            mode_label_zh: mode_def.label_zh.clone(),
             converting_to_mode: rec_opt
                 .and_then(|r| r.converting_to_mode)
-                .map(|m| m.label_zh().to_string()),
+                .map(|m| m.mode_def(world.data()).label_zh.clone()),
             conversion_days_left: rec_opt.map(|r| r.conversion_days_left).unwrap_or(0),
             assigned_planet_id: assigned_pid,
             assigned_planet_name: assigned_pname,
@@ -1308,7 +1479,7 @@ pub fn project_peacetime_ops_summary(world: &WorldV2, polity_id: &str) -> ViewPe
             cumulative_benefit: cum,
             reliability_bp: sh.specs.reliability_bp,
             training_bp: sh.training_bp,
-            mobilization_days: mode.mobilization_days(),
+            mobilization_days: mode_def.mobilization_days,
         });
     }
 
@@ -1319,36 +1490,14 @@ pub fn project_peacetime_ops_summary(world: &WorldV2, polity_id: &str) -> ViewPe
         let mut est_rel_bp = 0u32;
         let mut max_mob = 0u16;
         for (sid, m, _) in &assign {
-            max_mob = max_mob.max(m.mobilization_days());
+            let mdef = m.mode_def(world.data());
+            max_mob = max_mob.max(mdef.mobilization_days);
             if let Some(sh) = world.assets.ships.get(sid) {
                 let is_t = is_ship_titan_chassis(world, sid, &sh.blueprint_id);
                 let br = hull_scale_monthly_rent_base(sh, is_t);
                 let sla = crate::v2::types::base_hull_monthly_sla_milli(sh.specs.hull_class, is_t);
-                match m {
-                    PeacetimeShipMode::CombatStandby => {}
-                    PeacetimeShipMode::PortLeaseAndDrill => {
-                        est_benefit += br + sla.mul_bp(4_500);
-                        est_rel_bp = est_rel_bp.max(12);
-                    }
-                    PeacetimeShipMode::ArmedMerchantCharter => {
-                        est_benefit += br + sla.mul_bp(9_000);
-                        est_rel_bp = est_rel_bp.max(28);
-                    }
-                    PeacetimeShipMode::DeepSpaceScienceAndSurvey => {
-                        est_benefit += br.mul_bp(6_500) + sla.mul_bp(3_500);
-                        est_rel_bp = est_rel_bp.max(18);
-                    }
-                    PeacetimeShipMode::OrbitalMobileFactory => {
-                        est_benefit += br.mul_bp(8_500) + sla.mul_bp(5_000);
-                        est_rel_bp = est_rel_bp.max(14);
-                    }
-                    PeacetimeShipMode::RoyalCircuitInspection => {
-                        est_rel_bp = est_rel_bp.max(18);
-                    }
-                    PeacetimeShipMode::OrbitalMothball => {
-                        est_benefit += sla.mul_bp(7_800);
-                    }
-                }
+                est_benefit += br.mul_bp(mdef.rent_mult_bp) + sla.mul_bp(mdef.upkeep_offset_bp);
+                est_rel_bp = est_rel_bp.max(mdef.extra_rel_months.saturating_mul(14));
             }
         }
         let reason_zh = if preset == rec_preset {
@@ -1627,5 +1776,78 @@ mod tests {
             Some(PeacetimeShipMode::CombatStandby)
         );
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn peacetime_mode_specs_match_json_and_lua_policy_recommends_preset() {
+        let data = sc_v2_data::types::CompiledV2Data::official_base();
+        for mode in PeacetimeShipMode::ALL {
+            let def = data
+                .peacetime_and_pitch
+                .peacetime_modes
+                .get(mode.as_str())
+                .expect("peacetime_and_pitch.json must define every PeacetimeShipMode");
+            assert_eq!(mode.label_zh(), def.label_zh.as_str());
+            assert_eq!(mode.mobilization_days(), def.mobilization_days);
+            assert_eq!(
+                mode.compatible_with_rolling_refit(),
+                def.compatible_with_rolling_refit
+            );
+            assert_eq!(mode.combat_ready_now(), def.combat_ready_now);
+            assert_eq!(mode.upkeep_offset_bp(), def.upkeep_offset_bp);
+            assert_eq!(mode.rent_mult_bp(), def.rent_mult_bp);
+            assert_eq!(mode.training_delta_bp(), def.training_delta_bp);
+            assert_eq!(mode.extra_rel_months(), def.extra_rel_months);
+        }
+
+        #[cfg_attr(not(feature = "lua-runtime"), allow(unused_mut))]
+        let mut w = new_world_v2(
+            "peacetime_policy_lua_room".into(),
+            &GalaxySpec {
+                map_seed: "peacetime_policy_lua_seed".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "天枢皇室".into(),
+            "星铸重工".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+
+        let mut null_host = crate::v2::policy_host::NullPolicyHost::official_base();
+        assert!(
+            recommend_peacetime_preset_with_host(&w, &pid, &mut null_host).is_none(),
+            "NullPolicyHost must return None for JSON Lua policy"
+        );
+
+        #[cfg(feature = "lua-runtime")]
+        {
+            let mut lua_host = crate::v2::policy_host::V2LuaPolicyHost::official_base()
+                .expect("official_base Lua policy host must bootstrap cleanly");
+            let (peace_preset, peace_reason) =
+                recommend_peacetime_preset_with_host(&w, &pid, &mut lua_host)
+                    .expect("economy/peacetime_policy.lua recommend_preset must return a decision");
+            assert!(!peace_reason.trim().is_empty());
+            assert_ne!(
+                peace_preset,
+                PeacetimeDoctrinePreset::FullWarMobilization,
+                "Peacetime empire should not be told to full-mobilize"
+            );
+
+            w.polities
+                .get_mut(&pid)
+                .unwrap()
+                .diplomacy
+                .insert("rival_war_test".into(), DiplomaticState::War { war_score_bp: 0 });
+            let (war_preset, war_reason) =
+                recommend_peacetime_preset_with_host(&w, &pid, &mut lua_host)
+                    .expect("Lua policy must respond during war");
+            assert_eq!(war_preset, PeacetimeDoctrinePreset::FullWarMobilization);
+            assert!(!war_reason.trim().is_empty());
+        }
     }
 }

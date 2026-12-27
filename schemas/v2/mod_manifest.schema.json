@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starcompany.dev/schemas/v2/mod_manifest.schema.json",
+  "title": "StarCompany V2 Mod Manifest",
+  "type": "object",
+  "required": ["id", "name", "version", "load_order"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "load_order": { "type": "integer", "minimum": 0, "maximum": 100000 },
+    "dependencies": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "overrides": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "description": { "type": "string" }
+  }
+}

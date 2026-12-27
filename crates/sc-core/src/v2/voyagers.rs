@@ -54,14 +54,29 @@ fn default_voyager_tech_gen() -> u16 {
     1
 }
 
+/// Empirical R&D points threshold required to advance from `current_tech_gen` to `current_tech_gen + 1`
+/// using an explicit compiled `VoyagersData` table.
+pub fn voyager_rd_threshold_for_gen_with_data(
+    cfg: &sc_v2_data::types::VoyagersData,
+    current_tech_gen: u16,
+) -> u32 {
+    let t = &cfg.rd_thresholds_by_gen;
+    match current_tech_gen {
+        0 | 1 => t[0],
+        2 => t[1],
+        3 => t[2],
+        _ => t[3],
+    }
+}
+
 /// Empirical R&D points threshold required to advance from `current_tech_gen` to `current_tech_gen + 1`.
 pub fn voyager_rd_threshold_for_gen(current_tech_gen: u16) -> u32 {
-    match current_tech_gen {
-        0 | 1 => 100,
-        2 => 180,
-        3 => 270,
-        _ => 380,
-    }
+    voyager_rd_threshold_for_gen_with_data(
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .world_systems
+            .voyagers,
+        current_tech_gen,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +168,19 @@ fn fmt_milli_int(m: Milli) -> String {
     format!("{sign}{whole}.{frac:02}")
 }
 
+/// Upfront Imperial Voyage Charter Fee (`星海皇状特许金`) inversely linked to `voyage_due_bp`
+/// using explicit `VoyagersData` bounds:
+/// `350 Cr + 450 Cr * clamp(max_due - voyage_due_bp, 0, span) / span`.
+fn compute_voyage_charter_fee_with_cfg(
+    cfg: &sc_v2_data::types::VoyagersData,
+    voyage_due_bp: u16,
+) -> Milli {
+    let max_due = i64::from(cfg.max_voyage_due_bp);
+    let span = i64::from(cfg.max_voyage_due_bp.saturating_sub(cfg.min_voyage_due_bp)).max(1);
+    let weight_bp = ((max_due - i64::from(voyage_due_bp)).clamp(0, span) * 10_000) / span;
+    Milli::from_int(350) + Milli::from_int(450).mul_bp_floor(weight_bp)
+}
+
 /// Upfront Imperial Voyage Charter Fee (`星海皇状特许金`) inversely linked to `voyage_due_bp`:
 /// `350 Cr + 450 Cr * clamp(5500 - voyage_due_bp, 0, 4000) / 4000`.
 /// - `1500 bp` (15.0% tribute) => `800.00 Cr` upfront to Crown
@@ -160,17 +188,79 @@ fn fmt_milli_int(m: Milli) -> String {
 /// - `3500 bp` (35.0% tribute) => `575.00 Cr` upfront to Crown
 /// - `5500 bp` (55.0% tribute) => `350.00 Cr` upfront to Crown
 pub fn compute_voyage_charter_fee(voyage_due_bp: u16) -> Milli {
-    let weight_bp = ((5_500i64 - i64::from(voyage_due_bp)).clamp(0, 4_000) * 10_000) / 4_000;
-    Milli::from_int(350) + Milli::from_int(450).mul_bp_floor(weight_bp)
+    compute_voyage_charter_fee_with_cfg(
+        &sc_v2_data::types::CompiledV2Data::official_base_static()
+            .world_systems
+            .voyagers,
+        voyage_due_bp,
+    )
 }
 
 /// Precomputed schedule of `voyage_due_bp -> charter_fee` for zero-math Web UI & CLI selectors.
 pub fn voyage_charter_fee_schedule() -> BTreeMap<u16, Milli> {
+    let cfg = &sc_v2_data::types::CompiledV2Data::official_base_static()
+        .world_systems
+        .voyagers;
     let mut map = BTreeMap::new();
-    for bp in [1_500u16, 2_000, 2_500, 3_000, 3_500, 4_500, 5_500] {
-        map.insert(bp, compute_voyage_charter_fee(bp));
+    for bp in [
+        cfg.min_voyage_due_bp,
+        2_000,
+        cfg.default_voyage_due_bp,
+        3_000,
+        3_500,
+        4_500,
+        cfg.max_voyage_due_bp,
+    ] {
+        if (cfg.min_voyage_due_bp..=cfg.max_voyage_due_bp).contains(&bp) {
+            map.insert(bp, compute_voyage_charter_fee_with_cfg(cfg, bp));
+        }
     }
     map
+}
+
+/// Evaluate `world/blind_box_and_voyagers.lua::choose_voyager_upgrade_focus` via `PolicyHost`
+/// to select the next iterative Block upgrade focus for an operating Chartered Voyager House.
+pub fn choose_voyager_upgrade_focus_with_host(
+    world: &WorldV2,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+    recent_hazards: i64,
+    avg_trade_hops: i64,
+    cargo_util_bp: i64,
+    sensor_rating_bp: i64,
+) -> VoyagerUpgradeFocus {
+    let _ = &world.data().world_systems.voyagers;
+    let ctx = serde_json::json!({
+        "recent_hazards": recent_hazards,
+        "avg_trade_hops": avg_trade_hops,
+        "cargo_util_bp": cargo_util_bp,
+        "sensor_rating_bp": sensor_rating_bp,
+    });
+    if let Ok(Some(res)) = host.eval_json_policy(
+        "world/blind_box_and_voyagers.lua",
+        "choose_voyager_upgrade_focus",
+        &ctx,
+    ) {
+        if let Some(focus_str) = res.get("focus").and_then(|v| v.as_str()) {
+            match focus_str {
+                "propulsion_delta_v" => return VoyagerUpgradeFocus::PropulsionDeltaV,
+                "point_defense_firepower" => return VoyagerUpgradeFocus::PointDefenseFirepower,
+                "cargo_and_hold" => return VoyagerUpgradeFocus::CargoAndHold,
+                "deep_space_sensor_bio" => return VoyagerUpgradeFocus::DeepSpaceSensorBio,
+                _ => {}
+            }
+        }
+    }
+    if recent_hazards >= 2 {
+        VoyagerUpgradeFocus::PointDefenseFirepower
+    } else if avg_trade_hops >= 6 {
+        VoyagerUpgradeFocus::PropulsionDeltaV
+    } else if cargo_util_bp >= 8_200 {
+        VoyagerUpgradeFocus::CargoAndHold
+    } else if sensor_rating_bp < 6_500 {
+        VoyagerUpgradeFocus::DeepSpaceSensorBio
+    } else {
+        VoyagerUpgradeFocus::PropulsionDeltaV
+    }
 }
 
 // ============================= 1. Persistent Data Structures =============================
@@ -635,9 +725,10 @@ pub fn seed_nomad_guilds_at_genesis(world: &mut WorldV2) -> Result<(), CoreError
     let layout = synthesize_voyager_ark_layout();
     let eval = evaluate_macro_block_layout(world.corps.get(&world.player_corp_id), &layout);
 
+    let nomad_guild_count = world.data().world_systems.voyagers.nomad_guild_count;
     for (idx, (guild_name, ark_name)) in NOMAD_GUILD_PROFILES
         .iter()
-        .take(NOMAD_GUILD_COUNT)
+        .take(nomad_guild_count)
         .enumerate()
     {
         let guild_id = format!("nomad:{idx}");
@@ -1094,10 +1185,11 @@ pub fn review_voyage_charter(
     if !world.polities.contains_key(polity_id) {
         return Err(CoreError::InvalidAction(format!("未知政权: {polity_id}")));
     }
-    if !(MIN_VOYAGE_DUE_BP..=MAX_VOYAGE_DUE_BP).contains(&voyage_due_bp) {
+    let vcfg = world.data().world_systems.voyagers.clone();
+    if !(vcfg.min_voyage_due_bp..=vcfg.max_voyage_due_bp).contains(&voyage_due_bp) {
         return Err(CoreError::InvalidAction(format!(
             "星海行商皇状净利贡税率须在 {}..={} bp (15%..55%) 之间，当前为 {} bp",
-            MIN_VOYAGE_DUE_BP, MAX_VOYAGE_DUE_BP, voyage_due_bp
+            vcfg.min_voyage_due_bp, vcfg.max_voyage_due_bp, voyage_due_bp
         )));
     }
     if house_holds_planetary_fief(world, house_id) {
@@ -1172,7 +1264,7 @@ pub fn review_voyage_charter(
         ));
     }
 
-    let charter_fee = compute_voyage_charter_fee(voyage_due_bp);
+    let charter_fee = compute_voyage_charter_fee_with_cfg(&vcfg, voyage_due_bp);
     let target_ship_budget = if polity_id == world.player_polity_id {
         estimate_capital_ark_commission_price(world)
     } else {
@@ -1193,14 +1285,15 @@ pub fn review_voyage_charter(
     }
 
     let total_estimated_wealth = super::dynasty::wealth(world, house_id).max(cur_cash + liq_plan.total_proceeds);
-    let min_viable_total = charter_fee + target_ship_budget + Milli::from_int(VOYAGER_POST_ARK_MIN_RESERVE_CR);
+    let min_viable_total =
+        charter_fee + target_ship_budget + Milli::from_int(vcfg.voyager_post_ark_min_reserve_cr);
     if total_estimated_wealth < min_viable_total {
         return Err(CoreError::InvalidAction(format!(
             "氏族「{house_name}」总净值 ({}) 不足以覆盖星海皇状特许金 ({}) + 远洋特许巨轮预算 ({}) + 最低启航本金 ({})",
             fmt_milli_int(total_estimated_wealth),
             fmt_milli_int(charter_fee),
             fmt_milli_int(target_ship_budget),
-            fmt_milli_int(Milli::from_int(VOYAGER_POST_ARK_MIN_RESERVE_CR))
+            fmt_milli_int(Milli::from_int(vcfg.voyager_post_ark_min_reserve_cr))
         )));
     }
 
@@ -1221,7 +1314,7 @@ pub fn review_voyage_charter(
 
     let cash_after_fee = world.ledger.balance(&house_acc);
     let ready_for_ark = cash_after_fee
-        >= target_ship_budget + Milli::from_int(VOYAGER_POST_ARK_MIN_RESERVE_CR)
+        >= target_ship_budget + Milli::from_int(vcfg.voyager_post_ark_min_reserve_cr)
         && !has_remaining_capital_assets(world, house_id);
 
     let (next_state, note_msg) = if ready_for_ark {
@@ -1628,6 +1721,7 @@ pub fn fulfill_voyager_commission_with_existing_ship(
     let (old_class, new_class) =
         crate::v2::ship_blocks::refit_existing_ship_to_voyager_interior(&mut next, existing_ship_id)?;
 
+    let vcfg = next.data().world_systems.voyagers.clone();
     let launch_note = match &comm.client {
         VoyagerCommissionClient::VoyagerHouse { house_id, .. } => {
             if let Some(rec) = next.governance.voyager_book.charters.get_mut(house_id) {
@@ -1661,7 +1755,7 @@ pub fn fulfill_voyager_commission_with_existing_ship(
                     rec.updated_day = next.clock.day;
                     rec.last_status_note.clone()
                 } else {
-                    let due_bp = rec.state.voyage_due_bp().unwrap_or(DEFAULT_VOYAGE_DUE_BP);
+                    let due_bp = rec.state.voyage_due_bp().unwrap_or(vcfg.default_voyage_due_bp);
                     let fee_paid = match &rec.state {
                         VoyageCharterStage::Shipbuilding {
                             charter_fee_paid, ..
@@ -1672,7 +1766,7 @@ pub fn fulfill_voyager_commission_with_existing_ship(
                         | VoyageCharterStage::Approved {
                             charter_fee_paid, ..
                         } => *charter_fee_paid,
-                        _ => compute_voyage_charter_fee(due_bp),
+                        _ => compute_voyage_charter_fee_with_cfg(&vcfg, due_bp),
                     };
                     rec.state = VoyageCharterStage::Embarking {
                         voyage_due_bp: due_bp,
@@ -1880,6 +1974,7 @@ pub fn accept_voyager_or_nomad_commission(
         corp.monthly_revenue_acc += advance;
     }
 
+    let vcfg = next.data().world_systems.voyagers.clone();
     match &comm.client {
         VoyagerCommissionClient::VoyagerHouse { house_id, .. } => {
             if let Some(rec) = next.governance.voyager_book.charters.get_mut(house_id) {
@@ -1898,7 +1993,7 @@ pub fn accept_voyager_or_nomad_commission(
                     );
                     rec.updated_day = next.clock.day;
                 } else {
-                    let due_bp = rec.state.voyage_due_bp().unwrap_or(DEFAULT_VOYAGE_DUE_BP);
+                    let due_bp = rec.state.voyage_due_bp().unwrap_or(vcfg.default_voyage_due_bp);
                     let fee_paid = match &rec.state {
                         VoyageCharterStage::Shipbuilding {
                             charter_fee_paid, ..
@@ -1909,7 +2004,7 @@ pub fn accept_voyager_or_nomad_commission(
                         | VoyageCharterStage::Approved {
                             charter_fee_paid, ..
                         } => *charter_fee_paid,
-                        _ => compute_voyage_charter_fee(due_bp),
+                        _ => compute_voyage_charter_fee_with_cfg(&vcfg, due_bp),
                     };
                     rec.state = VoyageCharterStage::Shipbuilding {
                         voyage_due_bp: due_bp,
@@ -2435,13 +2530,14 @@ pub fn complete_voyager_or_nomad_ship_delivery(
             sh.location = LocationId::System(voy_cap_sys);
             sh.fleet_id = None;
         }
+        let vcfg = world.data().world_systems.voyagers.clone();
         if let Some(rec) = world.governance.voyager_book.charters.get_mut(client_id) {
-            let due_bp = rec.state.voyage_due_bp().unwrap_or(DEFAULT_VOYAGE_DUE_BP);
+            let due_bp = rec.state.voyage_due_bp().unwrap_or(vcfg.default_voyage_due_bp);
             let fee_paid = match &rec.state {
                 VoyageCharterStage::Shipbuilding {
                     charter_fee_paid, ..
                 } => *charter_fee_paid,
-                _ => compute_voyage_charter_fee(due_bp),
+                _ => compute_voyage_charter_fee_with_cfg(&vcfg, due_bp),
             };
             rec.state = VoyageCharterStage::Embarking {
                 voyage_due_bp: due_bp,
@@ -3663,9 +3759,14 @@ pub fn dissolve_distressed_voyager_house(
         world.ledger.close_account(&house_acc)?;
     }
 
+    let dissolve_months = world
+        .data()
+        .world_systems
+        .voyagers
+        .voyager_distressed_dissolve_months;
     let reason = format!(
         "连续财务困顿逾 {} 个月，旗舰由{}以 {} 信用拍得，随舰人员全数平安返乡",
-        VOYAGER_DISTRESSED_DISSOLVE_MONTHS,
+        dissolve_months,
         buyer_label,
         fmt_milli_int(auction_proceeds)
     );
@@ -3849,7 +3950,10 @@ pub fn try_synthesize_voyager_upgrade_plan(
         {
             return None;
         }
-        let th = voyager_rd_threshold_for_gen(rec.voyager_tech_gen);
+        let th = voyager_rd_threshold_for_gen_with_data(
+            &world.data().world_systems.voyagers,
+            rec.voyager_tech_gen,
+        );
         if rec.voyager_rd_points < th {
             return None;
         }
@@ -4470,7 +4574,12 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 } => cargo_lots_avg_cost.clone(),
                 _ => BTreeMap::new(),
             };
-            let reserve = Milli::from_int(VOYAGER_MONTHLY_OPEX_BASE_CR * 6);
+            let opex_base_cr = world
+                .data()
+                .world_systems
+                .voyagers
+                .voyager_monthly_opex_base_cr;
+            let reserve = Milli::from_int(opex_base_cr * 6);
             let (rev, cogs, _) = execute_port_arbitrage_trades(
                 world,
                 &acc,
@@ -4663,6 +4772,11 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 &format!("自由游商「{g_name}」"),
             )?;
 
+            let nomad_working_reserve_cr = world
+                .data()
+                .world_systems
+                .voyagers
+                .nomad_working_reserve_cr;
             let (rev, cogs, tariffs) = execute_port_arbitrage_trades(
                 world,
                 &acc,
@@ -4670,7 +4784,7 @@ pub fn step_voyagers_and_nomads_day(world: &mut WorldV2) -> Result<Vec<String>, 
                 None,
                 &arrived_sys,
                 &mut lots,
-                Milli::from_int(NOMAD_WORKING_RESERVE_CR),
+                Milli::from_int(nomad_working_reserve_cr),
                 false,
                 &format!("自由游商「{g_name}」"),
             )?;
@@ -4701,6 +4815,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
     let mut notes = Vec::new();
     let now_day = world.clock.day;
     let now_month = world.clock.month_index();
+    let vcfg = world.data().world_systems.voyagers.clone();
 
     // 1. Clean expired unaccepted commissions so clients can re-issue at fresh pricing.
     let expired_ids: Vec<String> = world
@@ -4759,10 +4874,10 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
     // 2. Eligibility & Automatic Petition (`Eligible -> Petitioned`) for wealthy unlanded capital families!
     if has_capital_ark_capability(world) {
         let ark_price = estimate_capital_ark_commission_price(world);
-        let proposed_due_bp = DEFAULT_VOYAGE_DUE_BP;
-        let petition_threshold = compute_voyage_charter_fee(proposed_due_bp)
+        let proposed_due_bp = vcfg.default_voyage_due_bp;
+        let petition_threshold = compute_voyage_charter_fee_with_cfg(&vcfg, proposed_due_bp)
             + ark_price
-            + Milli::from_int(VOYAGER_SEED_AND_6M_RESERVE_CR);
+            + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
         let player_pid = world.player_polity_id.clone();
         let cap_planet = world.polities[&player_pid].capital_planet_id.clone();
 
@@ -4924,11 +5039,11 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 continue;
             }
 
-            let proposed_due_bp = DEFAULT_VOYAGE_DUE_BP;
+            let proposed_due_bp = vcfg.default_voyage_due_bp;
             let ark_price = estimate_capital_ark_commission_price_for_polity(world, &pid);
-            let petition_threshold = compute_voyage_charter_fee(proposed_due_bp)
+            let petition_threshold = compute_voyage_charter_fee_with_cfg(&vcfg, proposed_due_bp)
                 + ark_price
-                + Milli::from_int(VOYAGER_SEED_AND_6M_RESERVE_CR);
+                + Milli::from_int(vcfg.voyager_seed_and_6m_reserve_cr);
             let hh_acc = AccountId::Households(pid.clone());
             let hh_bal = world.ledger.balance(&hh_acc);
             if hh_bal < Milli(petition_threshold.raw().saturating_mul(3)) {
@@ -5003,8 +5118,8 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                 let cur_cash = world.ledger.balance(&AccountId::NobleHouse(hid.clone()));
                 let next_m = months_liquidating.saturating_add(1);
 
-                let enough_cash =
-                    cur_cash >= target_ship_budget + Milli::from_int(VOYAGER_POST_ARK_MIN_RESERVE_CR);
+                let enough_cash = cur_cash
+                    >= target_ship_budget + Milli::from_int(vcfg.voyager_post_ark_min_reserve_cr);
                 let assets_done = !has_remaining_capital_assets(world, &hid) || next_m >= 3;
 
                 if enough_cash && assets_done {
@@ -5070,7 +5185,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     world,
                     &house_acc,
                     current_system_id,
-                    Milli::from_int(VOYAGER_MONTHLY_OPEX_BASE_CR),
+                    Milli::from_int(vcfg.voyager_monthly_opex_base_cr),
                     Milli::from_int(15),
                     &format!("远洋世家「{}」", rec_snap.house_name),
                 )?;
@@ -5149,7 +5264,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     let can_commission_titan = cur_is_capital
                         && (polity_has_capital_ark_capability(world, &rec_snap.polity_id)
                             || has_capital_ark_capability(world))
-                        && cur_bal >= Milli::from_int(VOYAGER_TITAN_COMMISSION_THRESHOLD_CR)
+                        && cur_bal >= Milli::from_int(vcfg.voyager_titan_commission_threshold_cr)
                         && world.governance.voyager_book.charters[&hid].tax_arrears == Milli::ZERO
                         && world.governance.voyager_book.charters[&hid]
                             .active_titan_commission_id
@@ -5159,8 +5274,9 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                             .is_none();
 
                     if can_commission_titan {
-                        let max_offer = (cur_bal - Milli::from_int(VOYAGER_TITAN_WORKING_RESERVE_CR))
-                            .max(Milli::ZERO);
+                        let max_offer = (cur_bal
+                            - Milli::from_int(vcfg.voyager_titan_working_reserve_cr))
+                        .max(Milli::ZERO);
                         let titan_price = max_offer
                             .min(Milli::from_int(14_200))
                             .max(Milli::from_int(11_500));
@@ -5200,7 +5316,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                                 r_mut.active_titan_commission_id = Some(comm_id.clone());
                                 r_mut.last_status_note = format!(
                                     "家族资本突破 {} 信用，已向重型船厂发布 16 格泰坦远洋方舟整舰建造大单 `{comm_id}`（报价 {} 信用）！",
-                                    VOYAGER_TITAN_COMMISSION_THRESHOLD_CR,
+                                    vcfg.voyager_titan_commission_threshold_cr,
                                     fmt_milli_int(titan_price)
                                 );
                             }
@@ -5227,7 +5343,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     world,
                     &house_acc,
                     current_system_id,
-                    Milli::from_int(VOYAGER_MONTHLY_OPEX_BASE_CR),
+                    Milli::from_int(vcfg.voyager_monthly_opex_base_cr),
                     Milli::from_int(10),
                     &format!("困顿远洋世家「{}」", rec_snap.house_name),
                 )?;
@@ -5276,7 +5392,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                     }
                 } else {
                     let next_distressed = months_distressed.saturating_add(1);
-                    if next_distressed > VOYAGER_DISTRESSED_DISSOLVE_MONTHS {
+                    if next_distressed > vcfg.voyager_distressed_dissolve_months {
                         let msg = dissolve_distressed_voyager_house(world, &hid)?;
                         notes.push(msg);
                     } else if let Some(r_mut) = world.governance.voyager_book.charters.get_mut(&hid)
@@ -5290,7 +5406,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
                         }
                         r_mut.last_status_note = format!(
                             "持续资不抵债（困顿第 {next_distressed}/{} 个月，超限将司法拍卖旗舰）",
-                            VOYAGER_DISTRESSED_DISSOLVE_MONTHS
+                            vcfg.voyager_distressed_dissolve_months
                         );
                     }
                 }
@@ -5300,7 +5416,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
     }
 
     // 4. Neutral `NomadGuild` Bespoke Capital Armed Merchant-Ark Commission Issuance (`cash >= 8,500 Cr`)!
-    let nomad_threshold = Milli::from_int(NOMAD_COMMISSION_THRESHOLD_CR);
+    let nomad_threshold = Milli::from_int(vcfg.nomad_commission_threshold_cr);
     let ark_quote = estimate_capital_ark_commission_price(world);
     let guild_ids: Vec<String> = world
         .governance
@@ -5323,7 +5439,7 @@ pub fn settle_voyagers_and_nomads_month(world: &mut WorldV2) -> Result<Vec<Strin
             continue;
         }
         let bal = world.ledger.balance(&AccountId::NpcEco(gid.clone()));
-        let max_offer = (bal - Milli::from_int(NOMAD_WORKING_RESERVE_CR)).max(Milli::ZERO);
+        let max_offer = (bal - Milli::from_int(vcfg.nomad_working_reserve_cr)).max(Milli::ZERO);
         // Premium monopoly offer from wealthy Nomad Guild!
         let offered_price = ark_quote
             .mul_bp_floor(11_200)
@@ -5630,10 +5746,12 @@ pub fn project_voyager_book(world: &WorldV2, seat: &Seat) -> ViewVoyagerBook {
             .unwrap_or_else(|| sid.to_string())
     };
 
+    let vcfg = &world.data().world_systems.voyagers;
     let mut eligible_candidates = Vec::new();
     if is_lord_or_sys && viewer_polity == world.player_polity_id {
-        let min_fee = compute_voyage_charter_fee(MAX_VOYAGE_DUE_BP);
-        let min_ready = min_fee + ark_price + Milli::from_int(VOYAGER_POST_ARK_MIN_RESERVE_CR);
+        let min_fee = compute_voyage_charter_fee_with_cfg(vcfg, vcfg.max_voyage_due_bp);
+        let min_ready =
+            min_fee + ark_price + Milli::from_int(vcfg.voyager_post_ark_min_reserve_cr);
         for (hid, hname) in &world.ledger.exchange.families {
             if house_holds_planetary_fief(world, hid) || has_committed_voyage_charter(world, hid) {
                 continue;
@@ -5798,7 +5916,7 @@ pub fn project_voyager_book(world: &WorldV2, seat: &Seat) -> ViewVoyagerBook {
                 .and_then(|sid| resolve_ship_macro_state(world, sid))
                 .map(|(lay, _)| (Some(lay.chassis), Some(lay.chassis.cell_count())))
                 .unwrap_or((None, None));
-            let rd_thresh = voyager_rd_threshold_for_gen(rec.voyager_tech_gen);
+            let rd_thresh = voyager_rd_threshold_for_gen_with_data(vcfg, rec.voyager_tech_gen);
             let pending_title = rec
                 .pending_upgrade_plan
                 .as_ref()
@@ -5862,7 +5980,7 @@ pub fn project_voyager_book(world: &WorldV2, seat: &Seat) -> ViewVoyagerBook {
         })
         .collect();
 
-    let threshold = Milli::from_int(NOMAD_COMMISSION_THRESHOLD_CR);
+    let threshold = Milli::from_int(vcfg.nomad_commission_threshold_cr);
     let nomad_guilds: Vec<ViewNomadGuild> = world
         .governance
         .voyager_book
@@ -7642,5 +7760,34 @@ mod tests {
         );
         verify_all_ship_cohorts_conserved(&w).unwrap();
         w.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn voyager_upgrade_focus_with_host_and_world_systems_json_thresholds() {
+        let w = make_voyager_world();
+        let vcfg = &w.data().world_systems.voyagers;
+        assert_eq!(voyager_rd_threshold_for_gen(1), vcfg.rd_thresholds_by_gen[0]);
+        assert_eq!(voyager_rd_threshold_for_gen(2), vcfg.rd_thresholds_by_gen[1]);
+        assert_eq!(voyager_rd_threshold_for_gen(3), vcfg.rd_thresholds_by_gen[2]);
+        assert_eq!(voyager_rd_threshold_for_gen(4), vcfg.rd_thresholds_by_gen[3]);
+
+        let mut host = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        assert_eq!(
+            choose_voyager_upgrade_focus_with_host(&w, &mut host, 3, 4, 6_000, 7_000),
+            VoyagerUpgradeFocus::PointDefenseFirepower
+        );
+        assert_eq!(
+            choose_voyager_upgrade_focus_with_host(&w, &mut host, 0, 7, 6_000, 7_000),
+            VoyagerUpgradeFocus::PropulsionDeltaV
+        );
+        assert_eq!(
+            choose_voyager_upgrade_focus_with_host(&w, &mut host, 0, 4, 8_600, 7_000),
+            VoyagerUpgradeFocus::CargoAndHold
+        );
+        assert_eq!(
+            choose_voyager_upgrade_focus_with_host(&w, &mut host, 0, 4, 6_000, 5_000),
+            VoyagerUpgradeFocus::DeepSpaceSensorBio
+        );
     }
 }

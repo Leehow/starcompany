@@ -27,6 +27,8 @@ pub struct OwnedGroundSlice {
     pub owner_polity: PolityId,
     pub origin_planet: PlanetId,
     pub unit_kind: GroundUnitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_unit_id: Option<String>,
     pub heads: i64,
     /// True if drawn from non-human wild faction reserves (`uses_human_population == false`).
     #[serde(default)]
@@ -37,13 +39,36 @@ pub struct OwnedGroundSlice {
     pub carrying_sample: bool,
 }
 
+impl OwnedGroundSlice {
+    #[inline]
+    pub fn canonical_unit_id(&self) -> &str {
+        self.custom_unit_id
+            .as_deref()
+            .unwrap_or_else(|| self.unit_kind.as_str())
+    }
+
+    #[inline]
+    pub fn is_builtin(&self, kind: GroundUnitKind) -> bool {
+        self.custom_unit_id.is_none() && self.unit_kind == kind
+    }
+}
+
 pub fn normalize_owned_slices(slices: &mut Vec<OwnedGroundSlice>) {
     slices.retain(|s| s.heads > 0);
+    for s in slices.iter_mut() {
+        if let Some(ref cid) = s.custom_unit_id {
+            if let Ok(k) = GroundUnitKind::parse_str(cid) {
+                s.unit_kind = k;
+                s.custom_unit_id = None;
+            }
+        }
+    }
     slices.sort_by(|a, b| {
         a.owner_polity
             .cmp(&b.owner_polity)
             .then_with(|| a.origin_planet.cmp(&b.origin_planet))
             .then_with(|| a.unit_kind.cmp(&b.unit_kind))
+            .then_with(|| a.custom_unit_id.cmp(&b.custom_unit_id))
             .then_with(|| a.is_non_human.cmp(&b.is_non_human))
             .then_with(|| a.carrying_sample.cmp(&b.carrying_sample))
     });
@@ -53,6 +78,7 @@ pub fn normalize_owned_slices(slices: &mut Vec<OwnedGroundSlice>) {
             if last.owner_polity == s.owner_polity
                 && last.origin_planet == s.origin_planet
                 && last.unit_kind == s.unit_kind
+                && last.custom_unit_id == s.custom_unit_id
                 && last.is_non_human == s.is_non_human
                 && last.carrying_sample == s.carrying_sample
             {
@@ -67,15 +93,27 @@ pub fn normalize_owned_slices(slices: &mut Vec<OwnedGroundSlice>) {
 
 pub fn normalize_ground_slices(slices: &mut Vec<GroundUnitSlice>) {
     slices.retain(|s| s.heads > 0);
+    for s in slices.iter_mut() {
+        if let Some(ref cid) = s.custom_unit_id {
+            if let Ok(k) = GroundUnitKind::parse_str(cid) {
+                s.unit_kind = k;
+                s.custom_unit_id = None;
+            }
+        }
+    }
     slices.sort_by(|a, b| {
         a.origin_planet
             .cmp(&b.origin_planet)
             .then_with(|| a.unit_kind.cmp(&b.unit_kind))
+            .then_with(|| a.custom_unit_id.cmp(&b.custom_unit_id))
     });
     let mut merged: Vec<GroundUnitSlice> = Vec::with_capacity(slices.len());
     for s in slices.drain(..) {
         if let Some(last) = merged.last_mut() {
-            if last.origin_planet == s.origin_planet && last.unit_kind == s.unit_kind {
+            if last.origin_planet == s.origin_planet
+                && last.unit_kind == s.unit_kind
+                && last.custom_unit_id == s.custom_unit_id
+            {
                 last.heads = last.heads.saturating_add(s.heads);
                 continue;
             }
@@ -235,6 +273,7 @@ pub fn detach_fleet_slices_for_landing(
                         owner_polity: owner_polity.to_string(),
                         origin_planet: sl.origin_planet.clone(),
                         unit_kind: sl.unit_kind,
+                        custom_unit_id: sl.custom_unit_id.clone(),
                         heads: take,
                         is_non_human: false,
                         carrying_sample: false,
@@ -297,16 +336,37 @@ pub fn detach_ship_slices_for_boarding(
     requested_heads: i64,
     allow_surplus_crew: bool,
 ) -> Vec<OwnedGroundSlice> {
+    detach_ship_slices_for_boarding_by_id(
+        world,
+        owner_polity,
+        ship_ids,
+        preferred_unit_kind.map(GroundUnitKind::as_str),
+        requested_heads,
+        allow_surplus_crew,
+    )
+}
+
+/// Open canonical-ID version of `detach_ship_slices_for_boarding` supporting all 128 base & modded units.
+/// Resolves `corridor_deployable` directly from `world.data().ground_units`.
+pub fn detach_ship_slices_for_boarding_by_id(
+    world: &mut WorldV2,
+    owner_polity: &str,
+    ship_ids: &[ShipId],
+    preferred_unit_id: Option<&str>,
+    requested_heads: i64,
+    allow_surplus_crew: bool,
+) -> Vec<OwnedGroundSlice> {
     if requested_heads <= 0 {
         return Vec::new();
     }
+    let data = crate::v2::ground_warfare::world_data_arc(world);
     let mut rem = requested_heads;
     let mut detached: Vec<OwnedGroundSlice> = Vec::new();
     let mut touched_ships: Vec<ShipId> = Vec::new();
 
     // Pass 1: Detach dedicated embarked `ship_ground_slices` (corridor-deployable branches only!)
     for pass_match_pref in [true, false] {
-        if pass_match_pref && preferred_unit_kind.is_none() {
+        if pass_match_pref && preferred_unit_id.is_none() {
             continue;
         }
         for sid in ship_ids {
@@ -325,10 +385,15 @@ pub fn detach_ship_slices_for_boarding(
                     if rem <= 0 {
                         break;
                     }
-                    if !sl.unit_kind.spec().corridor_deployable || sl.heads <= 0 {
+                    let corridor_ok = crate::v2::ground_warfare::lookup_ground_unit_def(
+                        &data,
+                        sl.canonical_unit_id(),
+                    )
+                    .is_some_and(|d| d.corridor_deployable);
+                    if !corridor_ok || sl.heads <= 0 {
                         continue;
                     }
-                    if pass_match_pref && Some(sl.unit_kind) != preferred_unit_kind {
+                    if pass_match_pref && Some(sl.canonical_unit_id()) != preferred_unit_id {
                         continue;
                     }
                     let take = sl.heads.min(rem);
@@ -338,6 +403,7 @@ pub fn detach_ship_slices_for_boarding(
                         owner_polity: owner_polity.to_string(),
                         origin_planet: sl.origin_planet.clone(),
                         unit_kind: sl.unit_kind,
+                        custom_unit_id: sl.custom_unit_id.clone(),
                         heads: take,
                         is_non_human: false,
                         carrying_sample: false,
@@ -410,6 +476,7 @@ pub fn detach_ship_slices_for_boarding(
                             owner_polity: owner_polity.to_string(),
                             origin_planet: c.origin_planet.clone(),
                             unit_kind: GroundUnitKind::LineInfantry,
+                            custom_unit_id: None,
                             heads: d,
                             is_non_human: false,
                             carrying_sample: false,
@@ -445,15 +512,29 @@ pub fn apply_losses_to_detached_slices(
     losses_by_kind: &BTreeMap<GroundUnitKind, i64>,
     from_ground_bucket: bool,
 ) -> i64 {
+    let losses_by_id: BTreeMap<String, i64> = losses_by_kind
+        .iter()
+        .map(|(k, &v)| (k.as_str().to_string(), v))
+        .collect();
+    apply_losses_to_detached_slices_by_id(world, slices, &losses_by_id, from_ground_bucket)
+}
+
+/// Open canonical-ID version of `apply_losses_to_detached_slices` supporting all 128 base & modded units.
+pub fn apply_losses_to_detached_slices_by_id(
+    world: &mut WorldV2,
+    slices: &mut Vec<OwnedGroundSlice>,
+    losses_by_id: &BTreeMap<String, i64>,
+    from_ground_bucket: bool,
+) -> i64 {
     let mut total_dead: i64 = 0;
     let mut origin_dead: BTreeMap<PlanetId, i64> = BTreeMap::new();
-    for (&kind, &loss_target) in losses_by_kind {
+    for (unit_id, &loss_target) in losses_by_id {
         let mut rem = loss_target;
         for sl in slices.iter_mut() {
             if rem <= 0 {
                 break;
             }
-            if sl.unit_kind == kind && sl.heads > 0 {
+            if sl.canonical_unit_id() == unit_id.as_str() && sl.heads > 0 {
                 let take = sl.heads.min(rem);
                 sl.heads -= take;
                 rem -= take;
@@ -568,6 +649,7 @@ pub fn deposit_slices_onto_ship(
         gs.push(GroundUnitSlice {
             origin_planet: sl.origin_planet,
             unit_kind: sl.unit_kind,
+            custom_unit_id: sl.custom_unit_id,
             heads: sl.heads,
         });
         normalize_ground_slices(gs);
@@ -668,6 +750,7 @@ pub fn return_detached_slices_with_report(
             pf.garrison_slices.push(GroundUnitSlice {
                 origin_planet: sl.origin_planet,
                 unit_kind: sl.unit_kind,
+                custom_unit_id: sl.custom_unit_id,
                 heads: sl.heads,
             });
             normalize_ground_slices(&mut pf.garrison_slices);

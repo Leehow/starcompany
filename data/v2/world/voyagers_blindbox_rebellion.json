@@ -1,0 +1,40 @@
+{
+  "voyagers": {
+    "min_voyage_due_bp": 1500,
+    "max_voyage_due_bp": 5500,
+    "default_voyage_due_bp": 2500,
+    "nomad_guild_count": 4,
+    "nomad_commission_threshold_cr": 8500,
+    "nomad_working_reserve_cr": 2200,
+    "voyager_monthly_opex_base_cr": 75,
+    "voyager_seed_and_6m_reserve_cr": 1200,
+    "voyager_post_ark_min_reserve_cr": 650,
+    "voyager_distressed_dissolve_months": 6,
+    "voyager_titan_commission_threshold_cr": 16000,
+    "voyager_titan_working_reserve_cr": 3500,
+    "rd_thresholds_by_gen": [100, 180, 270, 380]
+  },
+  "blind_box": {
+    "void_salvage_pool_genesis_cr": 42000,
+    "min_remoteness_bp": 2500,
+    "vessel_cooldown_days": 120,
+    "anomaly_decision_window_days": 3,
+    "max_resolved_history": 48,
+    "safe_passage_base_weight": 7200,
+    "pirate_base_weight": 950,
+    "leviathan_base_weight": 750,
+    "derelict_base_weight": 600,
+    "storm_base_weight": 500
+  },
+  "rebellion_parliament": {
+    "feudal_imperial_yard_preference_bp": 1800,
+    "republic_imperial_yard_preference_bp": 250,
+    "pact_join_grievance_threshold_bp": 5200,
+    "peace_petition_low_support_bp": 3800,
+    "peace_petition_high_fatigue_bp": 5500,
+    "rebellion_launch_grievance_bp": 7400,
+    "rebellion_min_members": 2,
+    "parliament_bill_expiry_days": 90,
+    "republic_reform_gov_share_bp": 5000
+  }
+}

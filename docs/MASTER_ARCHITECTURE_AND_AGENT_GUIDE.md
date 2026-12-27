@@ -23,7 +23,7 @@
 
 ## 1. 我们这个项目是什么（产品定位与完整世界观闭环）
 
-**StarCompany** 是一个基于 **纯整数确定性多核 Rust 内核 + Lua 5.4 热重载宏观规则 + SQLite WAL 实时持久化 + 零构建原生 Web/Tauri 前端 + 同源无头 CLI（`sc-cli`）** 构建的 **双席位非对称星际大战略 × 硬核造船工业与宏观经济模拟引擎**（当前规模：约 **17 万行 Rust** + **2.9 万行原生 JS** + **9 份热重载 Lua 脚本**）。
+**StarCompany** 是一个基于 **三层纯整数确定性架构（Layer-1 纯整数 JSON 数据包 + Layer-2 确定性 Lua 5.4.7 规则/公式/随机未来物理脚本 + Layer-3 多核 Rust 基础算子/Q30 拟合/LUT 烘培与执行引擎）+ SQLite WAL 实时持久化（含内容寻址规则包与热重载 Epoch 归档）+ 零构建原生 Web/Tauri 前端 + 同源无头 CLI（`sc-cli`）** 构建的 **双席位非对称星际大战略 × 硬核造船工业与宏观经济模拟引擎**（支持完整内容与行为 Mod 生态及离线 `sc-cli mod-check` 校验）。
 
 ### 1.1 双席位非对称核心体验
 在同一片确定性生成的螺旋星海（标准 7 文明 × 100 星系）中，两个核心席位玩的是两套完全不同但唇齿相依的硬核系统：
@@ -71,12 +71,16 @@
   - 同一艘具备「通高巨舱 `OpenMegaBay` + 蜂窝承重舱 `HoneycombCellDeck`」的“大肚子”战舰，既能当跳帮突击母舰，进港换装货架立刻变重型运输船，还能通过 `AcceptVoyagerOrNomadCommission { existing_ship_id }` **由领主或公司直接卖给获颁皇状的贵族世家，保留原骨架原地重装修成远洋行商旗舰立即启航**（无需再等 15 年新建龙骨）。
 - **注（路线图诚实标注）**：民间小船订单飞轮当前由 `CivilianDemandRegistry` 聚合模型直接驱动 10 家独立 `ComponentVendor` 部件商的营收与自研，未来可进一步实体化为独立民间小船厂 NPC 实体。
 
-### 理念 3：取消硬编码科技树与数量惩罚——用「组织专注度天花板 + 客观指标达标定代」自然涌现专精
-- **废除人为数量罚款**：公司可以自由给任意数量领域分配研发预算（`org_multiplier` 恒为 `1×`，没有 `N > 2` 强制罚款）。
-- **真实工业天花板方程**（[patent_ecosystem.rs](../crates/sc-core/src/v2/patent_ecosystem.rs#L483-L520)）：
-  - 领域稳态可达物理上限由三项共同决定：**组织专注度份额** $s_i = B_i / \sum_j B_j$（总师与试车台注意力密度，权重最高）+ 凹函数经费边际 $\sqrt{B_i}$ + 全银河实证样本飞轮 $V_i$（台架试车 + 在役维保舰队服役反馈 + `15%–45%` 参股上游部件商民单 + 星际专利授权艘数）；
-  - 同时高极值区存在陡峭的精密公差阻力（`alt_drag` 随高度平方增长）：**6 线平摊的全能大财阀**虽可保底自给，但各线自然封顶在工业成熟级 **Gen.3（`~11,450 bp` / `+14.5%`）**；**单点高专注 + 市场实装飞轮的大小厂**才能突破极限冲上 **Gen.5–Gen.6（`~13,400 bp` / `+34%`）**。
-- **美苏式异构路线、客观指标定代**：不同巨企与 10 家部件商走完全不同的物理取舍流派（例如高比冲远航火炬 vs 高推重比磁箍缩突击；热能脉冲激光 vs 脊柱高穿甲磁轨；神经自动减员舰桥 vs 重装抗干扰火控）。系统不硬编码某条科技树节点叫“第几代”，而是由实测物理参数计算**客观工程品质因数（`Figure of Merit, FoM`）**，跨过客观标尺线（`10650 / 11300 / 11950 / 12600 / 13150 bp`）即被全银河认定为 `Gen.2–Gen.6`，并将**真实定型/授权 SKU 部件**装入积木船与 7 大车间 `part_bom`。
+### 理念 3：取消硬编码科技树与数量惩罚——用「过程化随机未来物理 + 组织专注度天花板 + 民间资本与社会发展咬合」自然涌现专精
+- **每局随机过程化未来物理（`cosmos/generate.lua` + `cosmos/eval.lua`）**：当今已知基础物理已知，但未来高能区物理规律每局通过独立瞬态 `TruthHost` 沙箱确定性生成（高能曲面形态、尺度缩放极性、跨域协同/拮抗耦合与 2–3 条黄金 `Gen.6` 赛道 vs 中阶/陡崖赛道），严格做到 `0-bit` 低能侧信道隔离；公司必须派遣实证探针（`ScheduleScienceProbe`）收集带噪观测点，在 Rust 纯整数 `Q30 i128 LDLᵀ` 拟合引擎上分段建模、识别悬崖并推动科研边界。
+- **民间资本 × 社会发展 × 税政 × 垄断专精咬合（`PolityPrivateInnovationClimate`）**：
+  - 垄断巨企专精 1–2 个王牌方向后，其主动留白的其他领域在市场形成高额溢价；
+  - 当母国维持**低税负 + 高星球发展度 + 扎实基础科研底座**时，充沛的民间风投资本会自发涌入这些高利润空白赛道，以高于官方/垄断实验室的敏捷效率（最高 `1.35×–1.55×`）推动独立部件商突破；
+  - 反之若领主横征暴敛或星球荒废导致民间资本枯竭（`corp_forced_broad_rd`），则垄断巨企被迫自行拉宽至 3–4 条战线硬扛，付出组织专注度被稀释的代价。
+- **废除人为数量罚款 & 真实工业天花板方程**（[patent_ecosystem.rs](../crates/sc-core/src/v2/patent_ecosystem.rs)）：
+  - 公司可以自由给任意数量领域分配研发预算（`org_multiplier` 恒为 `1×`，没有 `N > 2` 强制罚款）；
+  - 领域稳态可达物理上限由**组织专注度份额** $s_i = B_i / \sum_j B_j$ + 凹函数经费边际 $\sqrt{B_i}$ + 全银河实证样本飞轮 $V_i$ + 本局实证拟合宇宙天花板共同决定：**6 线平摊的全能大财阀**自然封顶在工业成熟级 **Gen.3**；**单点高专注 + 市场实装飞轮的大小厂**才能突破极限冲上 **Gen.5–Gen.6**；
+  - 系统不硬编码某条科技树节点叫“第几代”，而是由实测物理参数计算**客观工程品质因数（`Figure of Merit, FoM`）**，跨过客观标尺线即被全银河认定为 `Gen.2–Gen.6`，并将**真实定型/授权 SKU 部件**装入积木船与 7 大车间 `part_bom`。
 
 ### 理念 4：原型机快造 vs 漫长可靠性测试 + 差量换件改装与真实扣船轮换 + 双层在役维保闭环
 - **跨尺度物理质变（船越大，性价比与船企利润双升）**：大船不是小船的线性放大，而是破除小尺度物理约束产生质变——平方-立方容积经济（单位容积壳体料耗随尺度递减 `-18% ~ -48%`，货舱容积 `+35% ~ +160%`）、劳森聚变磁约束与废热回收（发电密度 `+35% ~ +140%`、废热 `-12% ~ -36%`）、长磁喷管比冲跃迁、公里级导轨炮破甲与厚重复合装甲**物理跳弹阈值（`armor > pen × 3`）**。物理盈余由买卖双方共享：领主单位信用点获得的综合战力/运力随船体增大单调提升，同时垄断大坞每船台日净利润达到小船台的 `3×–8×`。
@@ -150,9 +154,10 @@ flowchart TB
         Proj["v2::projection (SeatView 席位隔离投影 & 脏段 Diff)"]
     end
 
-    subgraph Infra["热重载规则与持久化"]
-        Lua["crates/sc-script (Lua 5.4 沙箱)<br/>scripts/rules/v2_rules.lua · scripts/ai/v2_ai.lua<br/>(仅启动/月结/热重载，日跳 0 Lua)"]
-        DB["crates/sc-storage (SQLite WAL)<br/>v2_rooms · v2_live_state · v2_snapshots · v2_cmd_log · v2_audit_incidents"]
+    subgraph Infra["三层数据、Lua 5.4.7 沙箱与持久化"]
+        Data["crates/sc-v2-data (Layer-1 纯整数 JSON)<br/>data/v2/** · mods/** · schemas/v2/**<br/>纯整数门禁 · 冲突合并 · Q30 拟合 · LUT 烘培 · 128兵种 UnitBitSet"]
+        Lua["crates/sc-v2-lua & sc-script (Layer-2 确定性 Lua 5.4.7)<br/>scripts/v2/** (字节码门禁 · 瞬态 TruthHost 未来物理 · 常驻缓存 SeatHost 月结)<br/>严格日跳 0 Lua，高频曲线启动一次性烘培入 Rust LUT"]
+        DB["crates/sc-storage (SQLite WAL)<br/>v2_rooms · v2_live_state · v2_snapshots · v2_cmd_log · v2_bundle_blobs · v2_room_epochs"]
     end
 
     WebUI <-->|WS + HTTP| HTTP
@@ -167,6 +172,7 @@ flowchart TB
     Actor --> Proj
     Proj -->|逐席位独立 Diff| WS
     Actor <--> Lua
+    Lua <--> Data
     Actor <--> DB
 ```
 
@@ -187,9 +193,10 @@ flowchart TB
    - 任何涉及舰船船员、陆战队、乘客、俘虏、伤亡、移民、俘获或殖民的人口变动，必须与 `PlanetPopPool` 按来源星 `origin_planet` 精准核对。
    - `RoomActor` 内置故障熔断：一旦 `ledger.verify_invariants()` 失败，立即冻结时钟、写入 `v2_audit_incidents` 并回滚至最近已校验快照，绝不带病运行或 panic 崩服。
 
-4. **铁律四：高频 0-Lua 日跳 + Lua 5.4 热重载规则分离**
-   - `step_day_v2` 的日常推进**严格 0 Lua 跨界**，保证 100 年 `36,000` 天纯 Rust 高速推进。
-   - 经济税档、治理常数、研发天花板/定代线、AI 战略权重与月度叙事事件外置在 `scripts/rules/v2_rules.lua`、`scripts/ai/v2_ai.lua` 与 `scripts/events/v2_events.lua`，支持运行期原子 `sc-cli lua-reload`（所有新增 `V2RulesConfig` / `V2AiWeights` 字段必须加 `#[serde(default = "...")]` 保持旧 SQLite 存档 100% 兼容）。
+4. **铁律四：三层解耦（JSON 数值 × Lua 5.4.7 逻辑/公式 × Rust 基础算子/LUT）+ 严格 0-Lua 日跳**
+   - `data/v2/` 承载全部静态纯整数参数（拒绝任何浮点数与重复键）；`scripts/v2/` 承载全部规则逻辑、公式 DAG（`formulas/daily_curves.lua` 启动一次性烘培进 `< 3 ms` / `~8 KB` 的 Rust LUT 查表库）、每局过程化未来物理（`cosmos/{generate,eval}.lua` 仅在瞬态隔离 `TruthHost` 执行）与月度策略导演（`directors/`、`ai/`、`governance/`、`economy/`、`world/`、`narrative/`，模块表在编译期一次性求值并常驻缓存）。
+   - `step_day_v2` 的日常推进**严格 0 Lua 跨界**（`DailyLuaCalls == 0`）。
+   - 热重载通过 `sc-cli lua-reload` 原子生效：先在临时校验 VM 跑字节码门禁（禁浮点、禁 `pairs`、禁 `OP_SETUPVAL`）、LUT 烘培、0-Tick 冒烟测试与 `dense_id_tables` 结构一致性门禁，任一步失败即 fail-closed 保留在线房间旧 VM 零受损；成功后连同内容寻址归档包一并原子写入 SQLite `v2_bundle_blobs` 与 `v2_room_epochs`，保障跨版本/重启比特级可回放（完整 Mod 规范见 [`docs/MODDING_GUIDE.md`](MODDING_GUIDE.md)）。
 
 5. **铁律五：零前端玩法数学 + 无闪烁 `morphHtml` DOM 补丁**
    - 前端 `web/js/` 严禁重复任何物理验算、报价、税率、GDP、Voronoi 几何或教学判定逻辑（预览全部走 Rust 端点 `/api/v2/component.preview`、`/api/v2/blueprint.preview`、`/api/v2/ship_deck.preview`、`/api/v2/ship_refit.preview`、`/api/v2/order.quote`）。
@@ -243,13 +250,16 @@ flowchart TB
 
 ## 6. 全代码库模块与文件地图
 
-### 6.1 Workspace 6 个 Crate 总览
-- [`crates/sc-core`](../crates/sc-core/src/v2/mod.rs)（~149k 行）：纯整数确定性模拟内核（V2 双人/多文明主引擎位于 `src/v2/`，Classic 单人兼容引擎保留在 `src/*.rs`）。
-- [`crates/sc-script`](../crates/sc-script/src/v2.rs)（~1.2k 行）：Lua 5.4 沙箱加载与热重载解析器（`v2_rules.lua`、`v2_ai.lua`、`v2_events.lua`）。
-- [`crates/sc-storage`](../crates/sc-storage/src/v2.rs)（~1.2k 行）：SQLite WAL 持久化（`v2_rooms` / `v2_live_state` / `v2_snapshots` / `v2_cmd_log` / `v2_audit_incidents`）。
-- [`crates/sc-server`](../crates/sc-server/src/room.rs)（~4.9k 行）：Axum HTTP + WebSocket 权威多人房间服务（每房间独立 OS 线程 `RoomActor`、按席位独立差量推送、高速节流落盘与故障自动回滚）。
-- [`crates/sc-cli`](../crates/sc-cli/src/main.rs)（~4.4k 行）：与 Web 同源的无头控制端与 Agent 文本渲染器（`schema` / `room` / `state` / `cmd` / `batch` / `order-quote` / `step` / `clock` / `ai` / `lua-reload` / `rollback` / `watch`）。
-- [`crates/sc-app`](../crates/sc-app/src/lib.rs) & [`crates/sc-data`](../crates/sc-data/src/lib.rs)（~2.8k 行）：Classic 兼容应用服务、集成测试与静态配置数据。
+### 6.1 Workspace 8 个 Crate 与数据/Mod 目录总览
+- [`crates/sc-v2-data`](../crates/sc-v2-data/src/lib.rs)：Layer-1 纯整数 JSON 编译器与合并器（拒浮点/拒重复键/冲突墓碑）、开放式 128 兵种 `UnitBitSet([u64; 2])`、纯整数数学算子、一维/二维 LUT 烘培库与 `Q30 i128 LDLᵀ` 经验拟合引擎。
+- [`crates/sc-v2-lua`](../crates/sc-v2-lua/src/lib.rs)：Layer-2 确定性 Lua 5.4.7 沙箱运行时、字节码门禁（拒浮点/`pairs`/`OP_SETUPVAL`）、指令 Gas 限制、瞬态 `TruthHost` 未来物理评估与常驻 `SeatHost` 模块缓存池。
+- [`crates/sc-core`](../crates/sc-core/src/v2/mod.rs)：纯整数确定性模拟内核（V2 多文明主引擎位于 `src/v2/`，`PolicyHost` 抽象支持 `V2LuaPolicyHost` 与 `NullPolicyHost`）。
+- [`crates/sc-script`](../crates/sc-script/src/v2.rs)：委托至 `sc-v2-data` / `sc-v2-lua` 的编译包加载门面（支持 `SC_MOD_DIRS` 多 Mod 栈加载）。
+- [`crates/sc-storage`](../crates/sc-storage/src/v2.rs)：SQLite WAL 持久化（`v2_rooms` / `v2_live_state` / `v2_snapshots` / `v2_cmd_log` / `v2_audit_incidents` / `v2_bundle_blobs` / `v2_room_epochs`）。
+- [`crates/sc-server`](../crates/sc-server/src/room.rs)：Axum HTTP + WebSocket 权威多人房间服务（每房间独立 OS 线程 `RoomActor`、按席位独立差量推送、在线安全热重载、归档包重启恢复与故障自动回滚）。
+- [`crates/sc-cli`](../crates/sc-cli/src/main.rs)：与 Web 同源的无头控制端与 Mod 校验工具（`schema` / `catalog` / `mod-check` / `room` / `state` / `cmd` / `batch` / `order-quote` / `step` / `clock` / `ai` / `lua-reload` / `rollback` / `watch`）。
+- [`crates/sc-app`](../crates/sc-app/src/lib.rs) & [`crates/sc-data`](../crates/sc-data/src/lib.rs)：Classic 兼容应用服务、集成测试与静态配置数据。
+- **数据、脚本与 Mod SDK 目录**：`data/v2/`（基础纯整数 JSON）、`scripts/v2/`（基础确定性 Lua + `types.lua` IDE 声明）、`schemas/v2/`（6 份 JSON Schema 2020-12）、`mods/example_fast_crises/`（危机加速补丁示例）、`mods/example_custom_physics_and_unit/`（完整内容 + 物理补丁 + 行为覆写示例，新增第 22 号兵种「轨降雷霆突击旅」）。
 
 ### 6.2 `crates/sc-core/src/v2/` 核心模块速查表
 
@@ -409,12 +419,16 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 
 ## 11. 当前成熟状态与后续推荐演进方向
 
-### 当前已验证的成熟能力基线
-- 完整 7 文明 × 7 特许巨企 × 10 部件商 × 地方船厂 × 远洋行商世家 × 百万级移动舰城 × 深空盲盒 × 1A 议会共和 × 19 兵种陆战/跳帮 × 4 大深空野生阵营 × 三幕噬星虫潮全链路已闭环；
-- 统一六大领域专注度研发 + 异构路线 `FoM` 达标定代 + 积木宏块真实 SKU 挂载 + 62% 快速原型机 + Duane 可靠性磨合 + 双层 SLA 维保与零件战损停费已全部贯通；
-- 三维多甲板分层造船（1–4 层 `6/18/36/60` 格、表面/外挂/内舱三域分离、封闭深核锁、双通道微重力与表观重力、7 步逐舱室穿透战损与 28 张离线 `.webp` 原创蓝图美术）已完整落盘，并无缝接入公司设计院、领主/公司五页签剖面台与 Day-0 开局三舰；
-- **非人野生势力与活体虫舰差异化内构体系（`ship/alien_hulls.rs` + 26 张原创 `.webp`）**：5 大异星/生物架构（铁牙随机拼焊窝棚/可拆封堵墙/不吃电土炮/易爆锅炉/1日王座溃散、织星 2 跳共鸣棱柱/18,000 单账本魂火守恒、硅枢永久真空熔炉热害/圣柜窃取、裂隙 3 相位折叠捷径/禁卫压制熵蚀/不可夺舰、噬星活体生物巨兽仅中大型可跳帮/体壁破口自愈与 15% 应急强切/有限活体免疫部队/活体采样送舰加解剖弱点/深核定时引爆）已全部落盘并通过 **312 项全仓单测**、单线程/多核逐比特确定性校验、**100 年 7 文明压测（`166.74s / P95 5.073ms`，`SwarmBoardingLaunches=37`，`WildAlienBoardings=18`，`BioSamplesExtracted=8`，`WildFlagshipsSeen=4`，`StarweaveSouls=18000` 零漂移）** 及实机 `sc-server` / `sc-cli` / `ego-browser` 双向视觉验收；
-- Web UI（24 个零计算 V2 模块）与无头 `sc-cli`（含 `copilot` / `watch`）100% 同源同步。
+### 当前已验证的成熟能力基线（P0–P3 全量落地）
+- **三层纯整数数据与 Lua 5.4.7 架构 + 完整 Mod SDK（P0–P3）**：
+  - 全部静态数值、兵种克制与地形适应表（开放 128 槽位 `UnitBitSet`）、治理/封臣/总督参数、和平期舰队模式与海试配置、远航世家/深空盲盒/议会叛乱与双层循环危机参数全部外置至 `data/v2/`；全部规则公式、过程化未来物理与月度战略/导演逻辑外置至 `scripts/v2/`；
+  - 配备 6 份 `schemas/v2/*.schema.json`、`scripts/v2/types.lua`、[`docs/MODDING_GUIDE.md`](MODDING_GUIDE.md) 及两套可叠加示例 Mod（`example_fast_crises` 与新增 22 号兵种「轨降雷霆突击旅」的 `example_custom_physics_and_unit`），全部 4 组 `sc-cli mod-check` 均通过校验；
+  - 已通过 **344 项全仓自动化测试**（含 100 轮交替热重载 + 5 类故障注入 + SQLite 归档包重启比特级重放测试、Mod 第 22 号兵种全链路招募/登舰/陆战测试、60 月连续 vs 30 月存盘冷重启新 VM 比特级一致测试）、实机挂载 Mod 2 的 `sc-server` / `sc-cli` / `ego-browser` 零刷新双向同步验收；
+- **过程化随机未来物理 + 民间资本科研生态咬合（P2）**：每局独立生成隐藏未来物理曲面与跨领域耦合，由 `Q30 i128 LDLᵀ` 经验拟合 + 认知探索 AI 驱动；低税负与高星球发展度催生高效率民间资本涌入垄断留白高溢价赛道，重税则倒逼垄断巨企稀释专注度扩线自研；
+- **100 年（36,000 天）全系统验收压测实测数据**：`Post-Genesis External Money Drift = 0 mCr`、`Human OriginCohort Drift = 0 persons`、`StarweaveSouls = 18000/18000`、`DailyLuaCalls = 0`；噬星虫潮第一周期席卷 30/100 星系并被联军 100% 破译弱点全歼 115 艘肃清（`Purged`），同时已由 `swarm_director.lua` 排期第 154 年变异第二周期；四大野生阵营完成 3 次卷土重来；7 大巨企覆盖全部 6 大科技前沿自然分化（`G3–G6`）。
+- **当前已记录待跟进项（实事求是列出）**：
+  1. 百年压测后半段（Y30–Y100）在役整舰 SLA 维保累计净毛利由正转负（`CumSlaRevenue=298,003 Cr` vs `CumVendorPartUpkeep=316,378 Cr + CumInhouseServiceCost=164,839 Cr`），需核查和平期减负/封存或买方欠费时零件端维护费是否应同步按封存比例折减；
+  2. 百年内地方分裂国家峰值达 18 国（历史累计 25 国），使单核串行月末结算 P50 升至 `210 ms`（百年总耗时 `465 s`），后续可将月末 90+ 颗星球本土经济出清改造为 Rayon 多核并行计算 + 排序归并合账，并视体验评估是否略微收紧连续独立分裂频率。
 
 ### 推荐下一阶段演进方向（供接力团队参考）
 1. **浏览器端高密度 UI/UX 精雕与视觉打磨**：在零前端数学约束下，为积木宏块拖拽编辑器增加实时龙骨剪切受力热力动画、船体剖面 5 部位战损与跳帮逐格战况回放，以及双层 SLA 维保收支趋势折线图。
@@ -428,6 +442,9 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
 > 注：以下归档记录了各阶段三方盲写与演进决策过程；若早期设计稿中的某项旧规则（例如早期 `1 + max(0, N-2)^2` 研发数量罚款）与本文档及当前源码不一致，**一律以本文档及最新源码为准**。
 
 - 工程契约与门禁清单：[`AGENTS.md`](../AGENTS.md)
+- Mod 制作与校验开发手册：[`docs/MODDING_GUIDE.md`](MODDING_GUIDE.md)
+- Lua 公式引擎与每局随机过程化未来物理架构定稿：[`docs/design/lua-formula-engine-and-procedural-physics/tri-party/06_final_design.md`](design/lua-formula-engine-and-procedural-physics/tri-party/06_final_design.md)
+- 三层纯整数 JSON 数据驱动架构定稿：[`docs/design/json-data-driven-architecture/tri-party/06_final_design.md`](design/json-data-driven-architecture/tri-party/06_final_design.md)
 - 非人野生势力与活体虫舰差异化内构设计定稿：[`docs/design/alien-bio-ship-architecture/tri-party/06_final_design.md`](design/alien-bio-ship-architecture/tri-party/06_final_design.md)
 - 三维多甲板跳帮、舰内情报迷雾、强制陆战征服与四大野生阵营不对称入侵设计定稿：[`docs/design/boarding-ground-wild-invasions/tri-party/06_final_design.md`](design/boarding-ground-wild-invasions/tri-party/06_final_design.md)
 - 三维多甲板分层造船、双通道重力与逐舱室战损设计定稿：[`docs/design/multideck-ship-architecture/tri-party/06_final_design.md`](design/multideck-ship-architecture/tri-party/06_final_design.md)

@@ -3517,11 +3517,408 @@ fn plan_polity_month_with_routes(
     cmds
 }
 
-/// Monthly strategic planner for AI Lord, AI Corp, and ALL Rival AI Empires.
-///
-/// Evaluates all AI polities and AI corps concurrently via `rayon::join` + `par_iter()` over
-/// read-only `&WorldV2`, then merges in deterministic sorted order (100% bit-exact!).
-pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatCommand)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SovereignLuaStrategy {
+    tax_stance: String,
+    diplo_stance: String,
+    prefer_modernize: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CorpLuaStrategy {
+    target_focus_count: usize,
+    should_expand_yards: bool,
+    prefer_vendor_licensing: bool,
+}
+
+/// Strictly public/own-polity `ScopedFacts` evaluation via `ai/sovereign_and_corp_ai.lua::evaluate_sovereign_strategy`
+/// (ZERO rival private blueprints, ZERO `rng_secret`, ZERO hidden cosmic truth!).
+fn evaluate_sovereign_strategy_with_host(
+    world: &WorldV2,
+    polity: &PolityState,
+    geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Option<SovereignLuaStrategy> {
+    let at_war = polity
+        .diplomacy
+        .values()
+        .any(|d| matches!(d, DiplomaticState::War { .. }));
+    let treasury_milli = world
+        .ledger
+        .balance(&AccountId::Polity(polity.id.clone()))
+        .raw();
+    let private_capital_index_bp = world
+        .contracts
+        .patent_ecosystem
+        .polity_innovation_climate
+        .get(&polity.id)
+        .map(|c| i64::from(c.private_capital_index_bp))
+        .unwrap_or(10_000);
+    let top_hegemon_share_bp = geo_eval.max_power_share_bp;
+    let own_power_share_bp = geo_eval
+        .power_by_polity
+        .get(&polity.id)
+        .map(|p| p.power_share_bp)
+        .unwrap_or(0);
+
+    let pol_report = super::policy::report(world, &polity.id);
+    let mut fatigue_sum: i64 = 0;
+    let mut fatigue_cnt: i64 = 0;
+    for (pl_id, pr) in &pol_report.state.planets {
+        if world
+            .galaxy
+            .planets
+            .get(pl_id)
+            .is_some_and(|p| p.owner_polity.as_deref() == Some(polity.id.as_str()))
+        {
+            fatigue_sum = fatigue_sum.saturating_add(pr.fatigue_bp);
+            fatigue_cnt += 1;
+        }
+    }
+    let avg_war_fatigue_bp = if fatigue_cnt > 0 {
+        fatigue_sum / fatigue_cnt
+    } else {
+        0
+    };
+
+    let owner = OwnerId::Polity(polity.id.clone());
+    let mut age_sum: i64 = 0;
+    let mut ship_cnt: i64 = 0;
+    for sh in world.assets.ships.values() {
+        if sh.owner == owner && is_warship(sh.specs.hull_class) && sh.hp_milli > 0 {
+            age_sum = age_sum.saturating_add(i64::from(sh.age_months));
+            ship_cnt += 1;
+        }
+    }
+    let avg_fleet_age_months = if ship_cnt > 0 { age_sum / ship_cnt } else { 0 };
+
+    let ctx = serde_json::json!({
+        "at_war": at_war,
+        "swarm_active": geo_eval.swarm_active,
+        "treasury_milli": treasury_milli,
+        "private_capital_index_bp": private_capital_index_bp,
+        "top_hegemon_share_bp": top_hegemon_share_bp,
+        "own_power_share_bp": own_power_share_bp,
+        "avg_war_fatigue_bp": avg_war_fatigue_bp,
+        "avg_fleet_age_months": avg_fleet_age_months,
+    });
+    let val = host
+        .eval_json_policy(
+            "ai/sovereign_and_corp_ai.lua",
+            "evaluate_sovereign_strategy",
+            &ctx,
+        )
+        .ok()??;
+    Some(SovereignLuaStrategy {
+        tax_stance: val
+            .get("tax_stance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hold")
+            .to_string(),
+        diplo_stance: val
+            .get("diplo_stance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("opportunistic_balance")
+            .to_string(),
+        prefer_modernize: val
+            .get("prefer_modernize")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+/// Strictly public/own-corp `ScopedFacts` evaluation via `ai/sovereign_and_corp_ai.lua::evaluate_corp_strategy`
+/// (ZERO rival hidden blueprints or hidden cosmic truth!).
+fn evaluate_corp_strategy_with_host(
+    world: &WorldV2,
+    corp: &CorpState,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Option<CorpLuaStrategy> {
+    let cash_milli = world
+        .ledger
+        .balance(&AccountId::Corp(corp.id.clone()))
+        .raw();
+    let climate = world
+        .contracts
+        .patent_ecosystem
+        .polity_innovation_climate
+        .get(&corp.host_polity_id);
+    let private_capital_index_bp = climate
+        .map(|c| i64::from(c.private_capital_index_bp))
+        .unwrap_or(10_000);
+    let corp_forced_broad_rd = climate.is_some_and(|c| c.corp_forced_broad_rd);
+    let top_own_gen = world
+        .contracts
+        .patent_ecosystem
+        .corp_rd_plans
+        .get(&corp.id)
+        .and_then(|p| p.frontiers.values().map(|f| i64::from(f.own_gen)).max())
+        .unwrap_or(1);
+    let month = i64::from(world.clock.month_index());
+    let active_backlog_jobs = corp.shipyard_jobs.len() as i64;
+
+    let ctx = serde_json::json!({
+        "cash_milli": cash_milli,
+        "private_capital_index_bp": private_capital_index_bp,
+        "corp_forced_broad_rd": corp_forced_broad_rd,
+        "top_own_gen": top_own_gen,
+        "month": month,
+        "active_backlog_jobs": active_backlog_jobs,
+    });
+    let val = host
+        .eval_json_policy(
+            "ai/sovereign_and_corp_ai.lua",
+            "evaluate_corp_strategy",
+            &ctx,
+        )
+        .ok()??;
+    Some(CorpLuaStrategy {
+        target_focus_count: val
+            .get("target_focus_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2)
+            .clamp(1, 4) as usize,
+        should_expand_yards: val
+            .get("should_expand_yards")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        prefer_vendor_licensing: val
+            .get("prefer_vendor_licensing")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+/// Apply Sovereign Lua macro strategy modulation cleanly BEFORE Rust command arbitration.
+fn apply_sovereign_lua_strategy(
+    world: &WorldV2,
+    polity: &PolityState,
+    geo_eval: &super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    strat: &SovereignLuaStrategy,
+    cmds: &mut Vec<(Seat, SeatCommand)>,
+) {
+    use crate::v2::types::{FirmSector, PollTaxTier};
+
+    let seat = Seat::Lord {
+        polity_id: polity.id.clone(),
+    };
+
+    match strat.tax_stance.as_str() {
+        "stimulate_private_capital" => {
+            // Cancel any upward tax hikes or tax_reform bills during peacetime private-capital stimulus!
+            cmds.retain(|(_, c)| {
+                !matches!(
+                    c,
+                    SeatCommand::SetPollTaxTier { .. }
+                        | SeatCommand::SetCityConsumptionTax { planet_id: None, .. }
+                        | SeatCommand::SetSectorTax {
+                            sector: FirmSector::LuxuryAtelier,
+                            planet_id: None,
+                            ..
+                        }
+                ) && !matches!(
+                    c,
+                    SeatCommand::ProposeParliamentBill { bill_kind, .. } if bill_kind == "tax_reform"
+                )
+            });
+
+            let priv_cap_bp = world
+                .contracts
+                .patent_ecosystem
+                .polity_innovation_climate
+                .get(&polity.id)
+                .map(|c| i64::from(c.private_capital_index_bp))
+                .unwrap_or(10_000);
+            let target_poll = match polity.fiscal.poll_tax_tier {
+                PollTaxTier::VeryHigh | PollTaxTier::High | PollTaxTier::Medium => PollTaxTier::Low,
+                PollTaxTier::Low if priv_cap_bp < 8_500 => PollTaxTier::VeryLow,
+                other => other,
+            };
+            if target_poll != polity.fiscal.poll_tax_tier {
+                cmds.push((seat.clone(), SeatCommand::SetPollTaxTier { tier: target_poll }));
+            }
+
+            let cur_city_bp = polity.fiscal.city_consumption_tax_bp;
+            let target_city_bp = cur_city_bp.saturating_sub(300).max(400).min(cur_city_bp);
+            if target_city_bp < cur_city_bp {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SetCityConsumptionTax {
+                        tax_bp: target_city_bp,
+                        planet_id: None,
+                    },
+                ));
+            }
+
+            let cur_lux_bp = polity
+                .fiscal
+                .sector_tax_bp
+                .get(&FirmSector::LuxuryAtelier)
+                .copied()
+                .unwrap_or_else(|| FirmSector::LuxuryAtelier.default_tax_bp());
+            let target_lux_bp = cur_lux_bp.saturating_sub(400).max(1_000).min(cur_lux_bp);
+            if target_lux_bp < cur_lux_bp {
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SetSectorTax {
+                        sector: FirmSector::LuxuryAtelier,
+                        tax_bp: target_lux_bp,
+                        planet_id: None,
+                    },
+                ));
+            }
+        }
+        "relief_cut" => {
+            cmds.retain(|(_, c)| {
+                !matches!(c, SeatCommand::SetPollTaxTier { .. })
+                    && !matches!(
+                        c,
+                        SeatCommand::ProposeParliamentBill { bill_kind, .. } if bill_kind == "tax_reform"
+                    )
+            });
+            let target_poll = match polity.fiscal.poll_tax_tier {
+                PollTaxTier::VeryHigh => PollTaxTier::Medium,
+                PollTaxTier::High | PollTaxTier::Medium => PollTaxTier::Low,
+                other => other,
+            };
+            if target_poll != polity.fiscal.poll_tax_tier {
+                cmds.push((seat.clone(), SeatCommand::SetPollTaxTier { tier: target_poll }));
+            }
+            let cur_city_bp = polity.fiscal.city_consumption_tax_bp;
+            let target_city_bp = cur_city_bp.saturating_sub(200).max(400).min(cur_city_bp);
+            if target_city_bp < cur_city_bp {
+                cmds.retain(|(_, c)| {
+                    !matches!(c, SeatCommand::SetCityConsumptionTax { planet_id: None, .. })
+                });
+                cmds.push((
+                    seat.clone(),
+                    SeatCommand::SetCityConsumptionTax {
+                        tax_bp: target_city_bp,
+                        planet_id: None,
+                    },
+                ));
+            }
+        }
+        "wartime_raise" => {
+            let cur_poll_bp = crate::v2::vic3_economy::poll_tax_rate_bp(
+                &world.rules_cfg,
+                polity.fiscal.poll_tax_tier,
+            );
+            cmds.retain(|(_, c)| match c {
+                SeatCommand::SetPollTaxTier { tier } => {
+                    crate::v2::vic3_economy::poll_tax_rate_bp(&world.rules_cfg, *tier) >= cur_poll_bp
+                }
+                _ => true,
+            });
+        }
+        _ => {}
+    }
+
+    // Modulate geopolitical posture cleanly without violating existing Rust arbitration or crisis defense
+    match strat.diplo_stance.as_str() {
+        "pan_galactic_coalition" => {
+            cmds.retain(|(_, c)| match c {
+                SeatCommand::SetDiplomacy {
+                    target_polity,
+                    action,
+                } if action == "declare_war" => {
+                    super::ai_sovereign_game::is_crisis_polity(world, target_polity)
+                        || crate::v2::wild_factions::is_wild_faction_polity(target_polity)
+                }
+                _ => true,
+            });
+        }
+        "contain_hegemon" => {
+            if let Some(ref heg_id) = geo_eval.hegemon_polity_id {
+                if heg_id != &polity.id {
+                    cmds.retain(|(_, c)| match c {
+                        SeatCommand::SetDiplomacy {
+                            target_polity,
+                            action,
+                        } if action == "declare_war" => {
+                            target_polity == heg_id
+                                || super::ai_sovereign_game::is_crisis_polity(world, target_polity)
+                                || crate::v2::wild_factions::is_wild_faction_polity(target_polity)
+                        }
+                        _ => true,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let _ = strat.prefer_modernize;
+}
+
+/// Apply Corp Lua macro strategy modulation (specialization breadth & yard expansion) cleanly.
+fn apply_corp_lua_strategy(
+    world: &WorldV2,
+    corp: &CorpState,
+    weights: &V2AiWeights,
+    strat: &CorpLuaStrategy,
+    cmds: &mut Vec<(Seat, SeatCommand)>,
+) {
+    let target_cnt = strat.target_focus_count.clamp(1, 4);
+    for (_, cmd) in cmds.iter_mut() {
+        if let SeatCommand::SetActiveRdFrontiers { frontiers, .. } = cmd {
+            if !frontiers.is_empty() && frontiers.len() != target_cnt {
+                if frontiers.len() > target_cnt {
+                    frontiers.truncate(target_cnt);
+                } else {
+                    let ranked =
+                        super::ai_corp_game::score_corp_comparative_advantage_frontiers(world, corp);
+                    for (f, sc) in ranked {
+                        if frontiers.len() >= target_cnt {
+                            break;
+                        }
+                        if sc <= -50_000 {
+                            continue;
+                        }
+                        let slug = f.as_str().to_string();
+                        if !frontiers.contains(&slug) {
+                            frontiers.push(slug);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if strat.should_expand_yards
+        && !corp.receivership_active
+        && corp.dividend_payable == Milli::ZERO
+        && !cmds
+            .iter()
+            .any(|(_, c)| matches!(c, SeatCommand::ExpandAssemblyYard { .. }))
+    {
+        let scale = crate::v2::types::YardScale::Small;
+        let cur_berths = corp.assembly_yards.get(&scale).map(|y| y.berths).unwrap_or(0);
+        let corp_cash = world.ledger.balance(&AccountId::Corp(corp.id.clone()));
+        let expand_cost = Milli::from_int(scale.expand_capex_trade());
+        if cur_berths < scale.max_berths()
+            && corp_cash.raw() >= weights.corp_expand_cash_milli
+            && corp_cash >= expand_cost + Milli::from_int(2_000)
+        {
+            cmds.push((
+                Seat::Corp {
+                    corp_id: corp.id.clone(),
+                },
+                SeatCommand::ExpandAssemblyYard { scale },
+            ));
+        }
+    }
+
+    let _ = strat.prefer_vendor_licensing;
+}
+
+type MonthlyAiBuckets = (
+    super::ai_sovereign_game::GeopoliticalSystemEvaluation,
+    Vec<(String, Vec<(Seat, SeatCommand)>)>,
+    Vec<(String, Vec<(Seat, SeatCommand)>)>,
+);
+
+fn plan_month_ai_buckets(world: &WorldV2, weights: &V2AiWeights) -> MonthlyAiBuckets {
     let routes = StaticGalaxyRoutes::build(world);
     let geo_eval =
         super::ai_sovereign_game::evaluate_geopolitical_system_with_routes(world, &routes.0);
@@ -3598,7 +3995,13 @@ pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatC
 
     corp_buckets.sort_by(|a, b| a.0.cmp(&b.0));
     polity_buckets.sort_by(|a, b| a.0.cmp(&b.0));
+    (geo_eval, corp_buckets, polity_buckets)
+}
 
+fn arbitrate_month_ai_buckets(
+    corp_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)>,
+    polity_buckets: Vec<(String, Vec<(Seat, SeatCommand)>)>,
+) -> Vec<(Seat, SeatCommand)> {
     let mut out = Vec::new();
     let mut used_candidates: BTreeSet<String> = BTreeSet::new();
     let mut proposed_charter_this_month = false;
@@ -3629,6 +4032,61 @@ pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatC
         }
     }
     out
+}
+
+/// Monthly strategic planner for AI Lord, AI Corp, and ALL Rival AI Empires.
+///
+/// Evaluates all AI polities and AI corps concurrently via `rayon::join` + `par_iter()` over
+/// read-only `&WorldV2`, then merges in deterministic sorted order (100% bit-exact!).
+pub fn plan_month_ai(world: &WorldV2, weights: &V2AiWeights) -> Vec<(Seat, SeatCommand)> {
+    let (_, corp_buckets, polity_buckets) = plan_month_ai_buckets(world, weights);
+    arbitrate_month_ai_buckets(corp_buckets, polity_buckets)
+}
+
+/// Host-assisted monthly strategic planner (`ai/sovereign_and_corp_ai.lua`).
+///
+/// Evaluates `evaluate_sovereign_strategy` and `evaluate_corp_strategy` on the resident `PolicyHost`
+/// using strictly public/own `ScopedFacts` (ZERO rival hidden blueprints or hidden cosmic truth!)
+/// to modulate peacetime private-capital tax stimulation and strategic posture before running
+/// the authoritative Rust command arbitration layer.
+pub fn plan_month_ai_with_host(
+    world: &WorldV2,
+    weights: &V2AiWeights,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Vec<(Seat, SeatCommand)> {
+    let (geo_eval, mut corp_buckets, mut polity_buckets) = plan_month_ai_buckets(world, weights);
+
+    for (cid, cmds) in &mut corp_buckets {
+        if let Some(corp) = world.corps.get(cid) {
+            if let Some(strat) = evaluate_corp_strategy_with_host(world, corp, host) {
+                apply_corp_lua_strategy(world, corp, weights, &strat, cmds);
+            }
+        }
+    }
+
+    for (pid, cmds) in &mut polity_buckets {
+        if let Some(polity) = world.polities.get(pid) {
+            if let Some(strat) =
+                evaluate_sovereign_strategy_with_host(world, polity, &geo_eval, host)
+            {
+                apply_sovereign_lua_strategy(world, polity, &geo_eval, &strat, cmds);
+            }
+            if let Some((lua_preset, _)) =
+                super::peacetime_ops::recommend_peacetime_preset_with_host(world, pid, host)
+            {
+                cmds.retain(|(_, c)| !matches!(c, SeatCommand::ApplyFleetPeacetimePreset { .. }));
+                if let Some(pt_cmd) =
+                    super::peacetime_ops::plan_ai_lord_peacetime_ops_command_for_preset(
+                        world, pid, lua_preset,
+                    )
+                {
+                    cmds.push(pt_cmd);
+                }
+            }
+        }
+    }
+
+    arbitrate_month_ai_buckets(corp_buckets, polity_buckets)
 }
 
 #[cfg(test)]
@@ -4533,6 +4991,79 @@ mod tests {
                 SeatCommand::ColonizePlanet { planet_id } if planet_id == "pl_1"
             )),
             "Flow-vs-flow governor check must allow ColonizePlanet past 4 frontier worlds: {cmds2:?}"
+        );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn plan_month_ai_with_host_stimulates_private_capital_tax_cuts_and_matches_null_host() {
+        let mut w = make_ai_world();
+        // Peacetime polity with healthy treasury (>= 2,600 Cr) and low private capital (< 10,500 bp)
+        w.ledger
+            .transfer(
+                AccountId::External,
+                AccountId::Polity("emp_0".into()),
+                Milli::from_int(3_500),
+                "seed_healthy_treasury",
+                Some(ExternalTxKind::Genesis),
+            )
+            .unwrap();
+        w.polities.get_mut("emp_0").unwrap().fiscal.poll_tax_tier =
+            crate::v2::types::PollTaxTier::High;
+        w.polities
+            .get_mut("emp_0")
+            .unwrap()
+            .fiscal
+            .city_consumption_tax_bp = 1_200;
+        w.contracts
+            .patent_ecosystem
+            .polity_innovation_climate
+            .insert(
+                "emp_0".into(),
+                crate::v2::patent_ecosystem::PolityPrivateInnovationClimate {
+                    polity_id: "emp_0".into(),
+                    effective_tax_bp: 2_600,
+                    social_development_bp: 9_000,
+                    basic_science_foundation_bp: 5_000,
+                    private_capital_index_bp: 7_400,
+                    private_rd_efficiency_bp: 8_500,
+                    neglect_margin_bonus_bp: 2_200,
+                    monopoly_neglected_frontiers: Vec::new(),
+                    last_month_venture_inflow: Milli::ZERO,
+                    cumulative_venture_inflow: Milli::ZERO,
+                    corp_forced_broad_rd: true,
+                },
+            );
+
+        let weights = V2AiWeights::default();
+
+        // NullPolicyHost must be 100% bit-identical to pure-Rust plan_month_ai
+        let mut null_host = crate::v2::policy_host::NullPolicyHost::official_base();
+        let baseline = plan_month_ai(&w, &weights);
+        let with_null = plan_month_ai_with_host(&w, &weights, &mut null_host);
+        assert_eq!(
+            serde_json::to_string(&baseline).unwrap(),
+            serde_json::to_string(&with_null).unwrap()
+        );
+
+        // V2LuaPolicyHost must modulate peacetime tax stance to stimulate private capital
+        let mut lua_host = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
+        let with_lua = plan_month_ai_with_host(&w, &weights, &mut lua_host);
+        assert!(
+            with_lua.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::SetPollTaxTier {
+                    tier: crate::v2::types::PollTaxTier::Low | crate::v2::types::PollTaxTier::VeryLow
+                }
+            )),
+            "Lua sovereign strategy must cut poll tax when peacetime private capital is low and treasury is healthy: {with_lua:?}"
+        );
+        assert!(
+            with_lua.iter().any(|(_, c)| matches!(
+                c,
+                SeatCommand::SetCityConsumptionTax { tax_bp, planet_id: None } if *tax_bp < 1_200
+            )),
+            "Lua sovereign strategy must cut city consumption tax under stimulate_private_capital: {with_lua:?}"
         );
     }
 }
