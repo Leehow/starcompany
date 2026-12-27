@@ -2778,6 +2778,8 @@ mod tests {
             total_labor: 240,
             completed_labor: 0,
             stage_index: 0,
+            spec_revision: 0,
+            law_epoch: 0,
             bom_cost_paid: prepaid,
             system_id: sys,
             frozen_blueprint: None,
@@ -3065,6 +3067,8 @@ mod tests {
                 status: ProcurementStatus::Active,
                 settlement_mode: Default::default(),
                 milestone_schedule: None,
+                spec_revision: 0,
+                law_epoch: 0,
             },
         );
         for (jid, poid, oday, dday) in [

@@ -400,6 +400,361 @@ pub struct WildFactionsData {
     pub factions: BTreeMap<String, WildFactionTuningDef>,
 }
 
+/// Static definition of one of the 6 future physics domains from `data/v2/physics/domains.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicsDomainDef {
+    pub legacy_domain: String,
+    pub frontier: String,
+    pub label_zh: String,
+    pub primary_feedstock: String,
+    pub alt_feedstock: String,
+    pub import_free_feedstock: String,
+    pub base_low_yield_bp: i64,
+    pub base_mid_peak_bp: i64,
+}
+
+/// Procedural physics universe generator priors & 6-domain registry from `data/v2/physics/domains.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicsDomainsData {
+    pub low_energy_anchor_min_bp: i64,
+    pub low_energy_anchor_max_bp: i64,
+    pub mid_energy_max_bp: i64,
+    pub gen6_fom_target_bp: i64,
+    pub min_gen6_domains: usize,
+    pub synergy_min_bp: i64,
+    pub synergy_max_bp: i64,
+    pub antagonism_min_bp: i64,
+    pub antagonism_max_bp: i64,
+    pub max_incoming_couplings: usize,
+    pub max_reroll_attempts: usize,
+    pub surface_families: Vec<String>,
+    pub domain_order: Vec<String>,
+    pub domains: BTreeMap<String, PhysicsDomainDef>,
+}
+
+impl PhysicsDomainsData {
+    pub fn validate(&self, file: &str) -> Result<(), DataCompileError> {
+        if self.low_energy_anchor_min_bp < 1
+            || self.low_energy_anchor_min_bp >= self.low_energy_anchor_max_bp
+            || self.low_energy_anchor_max_bp >= self.mid_energy_max_bp
+            || self.mid_energy_max_bp >= 10_000
+        {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/low_energy_anchor_min_bp".to_string(),
+                message: "invalid energy regime boundaries (require 0 < low_min < low_max < mid_max < 10000)".to_string(),
+            });
+        }
+        check_ratio_bp(file, "/physics/domains/gen6_fom_target_bp", self.gen6_fom_target_bp)?;
+        if self.gen6_fom_target_bp < 10_000 {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/gen6_fom_target_bp".to_string(),
+                message: "gen6_fom_target_bp must be >= 10000".to_string(),
+            });
+        }
+        if self.synergy_min_bp <= 0 || self.synergy_max_bp < self.synergy_min_bp || self.synergy_max_bp > 10_000 {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/synergy_max_bp".to_string(),
+                message: "invalid synergy range (require 0 < synergy_min_bp <= synergy_max_bp <= 10000)".to_string(),
+            });
+        }
+        if self.antagonism_max_bp >= 0
+            || self.antagonism_min_bp > self.antagonism_max_bp
+            || self.antagonism_min_bp < -10_000
+        {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/antagonism_min_bp".to_string(),
+                message: "invalid antagonism range (require -10000 <= antagonism_min_bp <= antagonism_max_bp < 0)".to_string(),
+            });
+        }
+        if self.max_incoming_couplings == 0 || self.max_incoming_couplings > 4 || self.max_reroll_attempts == 0 {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/max_incoming_couplings".to_string(),
+                message: "invalid max_incoming_couplings or max_reroll_attempts".to_string(),
+            });
+        }
+        if self.surface_families.is_empty() {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/surface_families".to_string(),
+                message: "surface_families must not be empty".to_string(),
+            });
+        }
+        let fam_set: BTreeSet<&str> = self.surface_families.iter().map(String::as_str).collect();
+        if fam_set.len() != self.surface_families.len() {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/surface_families".to_string(),
+                message: "surface_families contains duplicates".to_string(),
+            });
+        }
+        if self.domain_order.len() != 6 || self.domains.len() != 6 {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/domain_order".to_string(),
+                message: format!(
+                    "expected 6 physics domains in domain_order ({}) and domains ({})",
+                    self.domain_order.len(),
+                    self.domains.len()
+                ),
+            });
+        }
+        let order_set: BTreeSet<&str> = self.domain_order.iter().map(String::as_str).collect();
+        let key_set: BTreeSet<&str> = self.domains.keys().map(String::as_str).collect();
+        if order_set.len() != self.domain_order.len() || order_set != key_set {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/domain_order".to_string(),
+                message: "domain_order must be a duplicate-free permutation of domains keys".to_string(),
+            });
+        }
+        if self.min_gen6_domains == 0 || self.min_gen6_domains > self.domain_order.len() {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/domains/min_gen6_domains".to_string(),
+                message: "min_gen6_domains out of bounds".to_string(),
+            });
+        }
+        for (slug, def) in &self.domains {
+            if def.legacy_domain.is_empty() || def.frontier.is_empty() || def.label_zh.is_empty() {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/domains/domains/{slug}"),
+                    message: "domain metadata fields must be non-empty".to_string(),
+                });
+            }
+            for (field, res) in [
+                ("primary_feedstock", def.primary_feedstock.as_str()),
+                ("alt_feedstock", def.alt_feedstock.as_str()),
+                ("import_free_feedstock", def.import_free_feedstock.as_str()),
+            ] {
+                if !matches!(
+                    res,
+                    "minerals"
+                        | "energy"
+                        | "food"
+                        | "rare_gas"
+                        | "alloys"
+                        | "composites"
+                        | "superconductors"
+                        | "armor_plate"
+                ) {
+                    return Err(DataCompileError::Validation {
+                        file: file.to_string(),
+                        pointer: format!("/physics/domains/domains/{slug}/{field}"),
+                        message: format!("unknown feedstock resource `{res}`"),
+                    });
+                }
+            }
+            if matches!(
+                def.import_free_feedstock.as_str(),
+                "rare_gas" | "superconductors" | "composites"
+            ) {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/domains/domains/{slug}/import_free_feedstock"),
+                    message: format!(
+                        "import_free_feedstock `{}` depends on scarce rare_gas",
+                        def.import_free_feedstock
+                    ),
+                });
+            }
+            check_ratio_bp(
+                file,
+                &format!("/physics/domains/domains/{slug}/base_low_yield_bp"),
+                def.base_low_yield_bp,
+            )?;
+            check_ratio_bp(
+                file,
+                &format!("/physics/domains/domains/{slug}/base_mid_peak_bp"),
+                def.base_mid_peak_bp,
+            )?;
+            if def.base_mid_peak_bp <= def.base_low_yield_bp {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/domains/domains/{slug}/base_mid_peak_bp"),
+                    message: "base_mid_peak_bp must exceed base_low_yield_bp".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Static definition of one material family from `data/v2/physics/materials.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicsMaterialDef {
+    pub id: String,
+    pub enum_name: String,
+    pub label_zh: String,
+    pub feed_resource: String,
+    pub import_free: bool,
+    pub base_stress_ceiling_bp: i64,
+    pub base_mass_saving_bp: i64,
+    pub grade_thresholds_bp: [i64; 4],
+}
+
+/// Map of canonical material families loaded from `data/v2/physics/materials.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PhysicsMaterialsData {
+    pub families: BTreeMap<String, PhysicsMaterialDef>,
+}
+
+impl PhysicsMaterialsData {
+    pub fn validate(&self, file: &str) -> Result<(), DataCompileError> {
+        if self.families.len() < 4 {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/materials".to_string(),
+                message: format!("expected at least 4 material families, found {}", self.families.len()),
+            });
+        }
+        for (k, m) in &self.families {
+            if &m.id != k {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/materials/{k}/id"),
+                    message: format!("material key `{k}` does not match id `{}`", m.id),
+                });
+            }
+            if m.enum_name.is_empty() || m.label_zh.is_empty() || m.feed_resource.is_empty() {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/materials/{k}"),
+                    message: "material metadata fields must be non-empty".to_string(),
+                });
+            }
+            check_ratio_bp(
+                file,
+                &format!("/physics/materials/{k}/base_stress_ceiling_bp"),
+                m.base_stress_ceiling_bp,
+            )?;
+            check_ratio_bp(
+                file,
+                &format!("/physics/materials/{k}/base_mass_saving_bp"),
+                m.base_mass_saving_bp,
+            )?;
+            check_strictly_increasing(
+                file,
+                &format!("/physics/materials/{k}/grade_thresholds_bp"),
+                &m.grade_thresholds_bp,
+            )?;
+            for (idx, &thr) in m.grade_thresholds_bp.iter().enumerate() {
+                check_share_bp(
+                    file,
+                    &format!("/physics/materials/{k}/grade_thresholds_bp/{idx}"),
+                    thr,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_proc_standard() -> String {
+    "proc_standard".to_string()
+}
+
+/// Static Gen-0 baseline component anchored inside `[1800, 3000] bp` from `data/v2/physics/components_gen0.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gen0ComponentDef {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub subtype: String,
+    pub material_family: String,
+    pub domain_id: String,
+    #[serde(default = "default_proc_standard")]
+    pub process_id: String,
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+}
+
+/// Complete catalog of Gen-0 baseline components loaded from `data/v2/physics/components_gen0.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Gen0ComponentCatalogData {
+    pub components: BTreeMap<String, Gen0ComponentDef>,
+}
+
+impl Gen0ComponentCatalogData {
+    pub fn validate(
+        &self,
+        domains: &PhysicsDomainsData,
+        materials: &PhysicsMaterialsData,
+        file: &str,
+    ) -> Result<(), DataCompileError> {
+        if self.components.len() < 28 {
+            return Err(DataCompileError::Validation {
+                file: file.to_string(),
+                pointer: "/physics/components_gen0".to_string(),
+                message: format!(
+                    "expected at least 28 Gen-0 baseline components, found {}",
+                    self.components.len()
+                ),
+            });
+        }
+        for (k, c) in &self.components {
+            if &c.id != k {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/components_gen0/{k}/id"),
+                    message: format!("component key `{k}` does not match id `{}`", c.id),
+                });
+            }
+            if !matches!(
+                c.category.as_str(),
+                "thruster" | "reactor" | "hull_shell" | "cabin" | "control" | "radiator" | "weapon"
+            ) {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/components_gen0/{k}/category"),
+                    message: format!("unknown component category `{}`", c.category),
+                });
+            }
+            if !domains.domains.contains_key(&c.domain_id) {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/components_gen0/{k}/domain_id"),
+                    message: format!("unknown domain_id `{}`", c.domain_id),
+                });
+            }
+            if !materials.families.contains_key(&c.material_family) {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/components_gen0/{k}/material_family"),
+                    message: format!("unknown material_family `{}`", c.material_family),
+                });
+            }
+            let inten = c.intensity_bp as i64;
+            if inten < domains.low_energy_anchor_min_bp || inten > domains.low_energy_anchor_max_bp {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/components_gen0/{k}/intensity_bp"),
+                    message: format!(
+                        "Gen-0 intensity_bp {inten} outside low-energy anchor window [{}..={}]",
+                        domains.low_energy_anchor_min_bp, domains.low_energy_anchor_max_bp
+                    ),
+                });
+            }
+            let tune = c.tuning_bp as i64;
+            if !(4_800..=5_200).contains(&tune) {
+                return Err(DataCompileError::Validation {
+                    file: file.to_string(),
+                    pointer: format!("/physics/components_gen0/{k}/tuning_bp"),
+                    message: format!("Gen-0 tuning_bp {tune} outside anchor band [4800..=5200]"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Canonical string-ID -> dense-index catalog tables locked during live hot-reload
 /// (`old_data.dense_id_tables == staged_data.dense_id_tables`, closing `C-B5` / `C-M5`!).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -407,6 +762,12 @@ pub struct CatalogDenseIdTables {
     pub narrative_event_ids: Vec<String>,
     pub lut_1d_ids: Vec<String>,
     pub ground_unit_ids: Vec<String>,
+    #[serde(default)]
+    pub physics_domain_ids: Vec<String>,
+    #[serde(default)]
+    pub physics_material_ids: Vec<String>,
+    #[serde(default)]
+    pub gen0_component_ids: Vec<String>,
 }
 
 /// Serializable archive blob stored deduplicated by `bundle_hash` in SQLite `v2_bundle_blobs`.
@@ -435,6 +796,9 @@ pub struct CompiledV2Data {
     pub void_swarm: VoidSwarmData,
     pub swarm_strains: BTreeMap<String, SwarmStrainDef>,
     pub wild_factions: WildFactionsData,
+    pub physics_domains: PhysicsDomainsData,
+    pub physics_materials: PhysicsMaterialsData,
+    pub gen0_components: Gen0ComponentCatalogData,
     pub dense_id_tables: CatalogDenseIdTables,
     pub merged_json_root: Value,
     pub lua_sources: BTreeMap<String, String>,
@@ -448,11 +812,17 @@ const EMBED_GROUND_UNITS: &str = include_str!("../../../data/v2/units/ground_uni
 const EMBED_VOID_SWARM: &str = include_str!("../../../data/v2/crises/void_swarm.json");
 const EMBED_SWARM_STRAINS: &str = include_str!("../../../data/v2/crises/swarm_strains.json");
 const EMBED_WILD_FACTIONS: &str = include_str!("../../../data/v2/crises/wild_factions.json");
+const EMBED_PHYSICS_DOMAINS: &str = include_str!("../../../data/v2/physics/domains.json");
+const EMBED_PHYSICS_MATERIALS: &str = include_str!("../../../data/v2/physics/materials.json");
+const EMBED_COMPONENTS_GEN0: &str = include_str!("../../../data/v2/physics/components_gen0.json");
 
 const EMBED_LUA_DAILY_CURVES: &str = include_str!("../../../scripts/v2/formulas/daily_curves.lua");
 const EMBED_LUA_EVENTS: &str = include_str!("../../../scripts/v2/narrative/events.lua");
 const EMBED_LUA_SWARM_DIRECTOR: &str = include_str!("../../../scripts/v2/directors/swarm_director.lua");
 const EMBED_LUA_WILD_DIRECTOR: &str = include_str!("../../../scripts/v2/directors/wild_director.lua");
+const EMBED_LUA_COSMOS_GENERATE: &str = include_str!("../../../scripts/v2/cosmos/generate.lua");
+const EMBED_LUA_COSMOS_EVAL: &str = include_str!("../../../scripts/v2/cosmos/eval.lua");
+const EMBED_LUA_CORP_SCIENCE_AI: &str = include_str!("../../../scripts/v2/ai/corp_science_ai.lua");
 
 static OFFICIAL_BASE_CACHE: OnceLock<Arc<CompiledV2Data>> = OnceLock::new();
 
@@ -539,6 +909,33 @@ impl CompiledV2Data {
                             .expect("embedded wild_factions.json must pass strict integer gate"),
                     )
                     .expect("mount wild_factions");
+                merger
+                    .mount_base(
+                        &["physics", "domains"],
+                        "data/v2/physics/domains.json",
+                        parse_strict_integer_json("data/v2/physics/domains.json", EMBED_PHYSICS_DOMAINS)
+                            .expect("embedded physics/domains.json must pass strict integer gate"),
+                    )
+                    .expect("mount physics/domains");
+                merger
+                    .mount_base(
+                        &["physics", "materials"],
+                        "data/v2/physics/materials.json",
+                        parse_strict_integer_json("data/v2/physics/materials.json", EMBED_PHYSICS_MATERIALS)
+                            .expect("embedded physics/materials.json must pass strict integer gate"),
+                    )
+                    .expect("mount physics/materials");
+                merger
+                    .mount_base(
+                        &["physics", "components_gen0"],
+                        "data/v2/physics/components_gen0.json",
+                        parse_strict_integer_json(
+                            "data/v2/physics/components_gen0.json",
+                            EMBED_COMPONENTS_GEN0,
+                        )
+                        .expect("embedded physics/components_gen0.json must pass strict integer gate"),
+                    )
+                    .expect("mount physics/components_gen0");
 
                 let mut lua_sources = BTreeMap::new();
                 lua_sources.insert(
@@ -556,6 +953,18 @@ impl CompiledV2Data {
                 lua_sources.insert(
                     "directors/wild_director.lua".to_string(),
                     EMBED_LUA_WILD_DIRECTOR.to_string(),
+                );
+                lua_sources.insert(
+                    "cosmos/generate.lua".to_string(),
+                    EMBED_LUA_COSMOS_GENERATE.to_string(),
+                );
+                lua_sources.insert(
+                    "cosmos/eval.lua".to_string(),
+                    EMBED_LUA_COSMOS_EVAL.to_string(),
+                );
+                lua_sources.insert(
+                    "ai/corp_science_ai.lua".to_string(),
+                    EMBED_LUA_CORP_SCIENCE_AI.to_string(),
                 );
 
                 Arc::new(
@@ -629,6 +1038,21 @@ impl CompiledV2Data {
             "crises/wild_factions.json",
             load_base_json("crises/wild_factions.json", EMBED_WILD_FACTIONS)?,
         )?;
+        merger.mount_base(
+            &["physics", "domains"],
+            "physics/domains.json",
+            load_base_json("physics/domains.json", EMBED_PHYSICS_DOMAINS)?,
+        )?;
+        merger.mount_base(
+            &["physics", "materials"],
+            "physics/materials.json",
+            load_base_json("physics/materials.json", EMBED_PHYSICS_MATERIALS)?,
+        )?;
+        merger.mount_base(
+            &["physics", "components_gen0"],
+            "physics/components_gen0.json",
+            load_base_json("physics/components_gen0.json", EMBED_COMPONENTS_GEN0)?,
+        )?;
 
         // Load base Lua scripts.
         let mut lua_sources = BTreeMap::new();
@@ -637,6 +1061,9 @@ impl CompiledV2Data {
             ("narrative/events.lua", EMBED_LUA_EVENTS),
             ("directors/swarm_director.lua", EMBED_LUA_SWARM_DIRECTOR),
             ("directors/wild_director.lua", EMBED_LUA_WILD_DIRECTOR),
+            ("cosmos/generate.lua", EMBED_LUA_COSMOS_GENERATE),
+            ("cosmos/eval.lua", EMBED_LUA_COSMOS_EVAL),
+            ("ai/corp_science_ai.lua", EMBED_LUA_CORP_SCIENCE_AI),
         ] {
             let p = scripts_dir.join(rel);
             let src = if p.exists() {
@@ -995,10 +1422,68 @@ impl CompiledV2Data {
             });
         }
 
+        let physics_domains: PhysicsDomainsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/physics/domains")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "physics/domains.json".to_string(),
+                    pointer: "/physics/domains".to_string(),
+                    message: "missing /physics/domains".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "physics/domains.json".to_string(),
+            pointer: "/physics/domains".to_string(),
+            message: format!("invalid PhysicsDomainsData: {e}"),
+        })?;
+        physics_domains.validate("physics/domains.json")?;
+
+        let physics_materials: PhysicsMaterialsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/physics/materials")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "physics/materials.json".to_string(),
+                    pointer: "/physics/materials".to_string(),
+                    message: "missing /physics/materials".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "physics/materials.json".to_string(),
+            pointer: "/physics/materials".to_string(),
+            message: format!("invalid PhysicsMaterialsData: {e}"),
+        })?;
+        physics_materials.validate("physics/materials.json")?;
+
+        let gen0_components: Gen0ComponentCatalogData = serde_json::from_value(
+            merged_json_root
+                .pointer("/physics/components_gen0")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "physics/components_gen0.json".to_string(),
+                    pointer: "/physics/components_gen0".to_string(),
+                    message: "missing /physics/components_gen0".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "physics/components_gen0.json".to_string(),
+            pointer: "/physics/components_gen0".to_string(),
+            message: format!("invalid Gen0ComponentCatalogData: {e}"),
+        })?;
+        gen0_components.validate(
+            &physics_domains,
+            &physics_materials,
+            "physics/components_gen0.json",
+        )?;
+
         let dense_id_tables = CatalogDenseIdTables {
             narrative_event_ids: narrative_events.keys().cloned().collect(),
             lut_1d_ids: lut_registry.luts_1d.keys().cloned().collect(),
             ground_unit_ids: ground_units.keys().cloned().collect(),
+            physics_domain_ids: physics_domains.domain_order.clone(),
+            physics_material_ids: physics_materials.families.keys().cloned().collect(),
+            gen0_component_ids: gen0_components.components.keys().cloned().collect(),
         };
 
         // Deterministic canonical hashes (serde_json::Map defaults to BTreeMap -> canonical key order!).
@@ -1039,6 +1524,9 @@ impl CompiledV2Data {
             void_swarm,
             swarm_strains,
             wild_factions,
+            physics_domains,
+            physics_materials,
+            gen0_components,
             dense_id_tables,
             merged_json_root,
             lua_sources,
@@ -1060,6 +1548,9 @@ impl CompiledV2Data {
             "luts_1d_count": self.lut_registry.luts_1d.len(),
             "ground_units_count": self.ground_units.len(),
             "swarm_strains_count": self.swarm_strains.len(),
+            "physics_domains_count": self.physics_domains.domains.len(),
+            "physics_materials_count": self.physics_materials.families.len(),
+            "gen0_components_count": self.gen0_components.components.len(),
         })
     }
 }
@@ -1124,6 +1615,27 @@ mod tests {
         assert_eq!(a.ai_weights.corp_rfq_markup_bp, 12_200);
         assert_eq!(a.narrative_events.len(), 5);
         assert_eq!(a.lut_registry.luts_1d.len(), 2);
+        assert_eq!(a.physics_domains.domains.len(), 6);
+        assert_eq!(a.physics_domains.domain_order.len(), 6);
+        assert_eq!(a.physics_materials.families.len(), 4);
+        assert_eq!(a.gen0_components.components.len(), 28);
+        for (id, comp) in &a.gen0_components.components {
+            assert_eq!(id, &comp.id);
+            assert!(
+                (1_800..=3_000).contains(&comp.intensity_bp),
+                "Gen-0 {} intensity {} outside [1800, 3000]",
+                id,
+                comp.intensity_bp
+            );
+            assert!(
+                (4_800..=5_200).contains(&comp.tuning_bp),
+                "Gen-0 {} tuning {} outside [4800, 5200]",
+                id,
+                comp.tuning_bp
+            );
+            assert!(a.physics_domains.domains.contains_key(&comp.domain_id));
+            assert!(a.physics_materials.families.contains_key(&comp.material_family));
+        }
         // Roundtrip archive blob preserves exact bundle_hash.
         let blob = a.to_archive_blob();
         let restored = CompiledV2Data::from_archive_blob(&blob).unwrap();

@@ -377,9 +377,11 @@ pub fn compute_frozen_blueprint_specs(
         part_bom: BTreeMap::new(),
         valid: true,
         validation_errors: Vec::new(),
-        kinetic_firepower_milli: firepower_milli,
-        thermal_firepower_milli: 0,
-        missile_firepower_milli: 0,
+        kinetic_firepower_milli: (firepower_milli * 46) / 100,
+        thermal_firepower_milli: (firepower_milli * 26) / 100,
+        missile_firepower_milli: firepower_milli
+            - (firepower_milli * 46) / 100
+            - (firepower_milli * 26) / 100,
         pd_intercept_milli: if hull_class.is_small_screen() { 18_000 } else { 0 },
         kinetic_resist_bp: (t_arm as u32) * 700,
         thermal_resist_bp: 500,
@@ -397,6 +399,8 @@ pub fn compute_frozen_blueprint_specs(
         burst_rounds: 0,
         sustained_duty_bp: 10_000,
         supply_save_bp: 0,
+        spec_revision: 1,
+        law_epoch: 1,
     }
 }
 
@@ -4742,6 +4746,8 @@ mod tests {
             last_applied_seq: 0,
             internal_sim_seq: 0,
             cosmos_genesis_id: "test_mil".into(),
+            cosmic_truth: None,
+            law_epoch: 1,
             bundle_hash: String::new(),
             script_epoch: 1,
             last_monthly_event_id: None,

@@ -97,6 +97,7 @@ import {
   YARD_SCALE_META,
   corpHeroHtml,
   renderInteractiveHullCadSvg,
+  renderCosmicDomainCurveSvg,
   renderPhysicsLawCurveSvg,
   resLabel,
 } from './corp_art.js';
@@ -1520,6 +1521,69 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
 
       ${curSub === 'laws_bench' ? `
         <div class="v2-col" data-morph-key="science-sub-laws-bench" style="gap:11px">
+          ${(() => {
+            const cdoms = toList(sci.cosmic_domains);
+            if (!cdoms.length) return '';
+            const probeCost = num(sci.probe_cost_cr, 35);
+            const domColors = {
+              keel_gravity_materials: '#f59e0b',
+              thermal_superconductors: '#22d3ee',
+              magnetic_torch_propulsion: '#38bdf8',
+              fire_control_supercomputing: '#c084fc',
+              heavy_naval_ordnance: '#f87171',
+              closed_loop_biosphere: '#34d399',
+            };
+            const tierLabels = { conservative: '保守', balanced: '平衡', frontier: '前沿' };
+            return `
+              <div class="v2-card" data-morph-key="sci-cosmic-domains-panel" style="padding:12px 14px;border:1px solid rgba(56,189,248,0.28)">
+                <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                  <div class="v2-card-title" style="margin:0">
+                    <span>🌌 随机隐藏未来物理宇宙 · 六大物理域实证探索与分段拟合 (Epoch ${num(sci.law_epoch, 1)} · 付费探针 ${probeCost} Cr/次)</span>
+                  </div>
+                  <span class="v2-muted" style="font-size:11px">黄点=正常实测 · 绿点=海试地标 · 紫点=残骸采样 · 红×=断崖/失稳故障 · 青环=反常簇 · 灰区=未知外推</span>
+                </div>
+                <div class="v2-law-grid">
+                  ${cdoms.map((dom) => {
+                    const col = domColors[dom.domain_id] || '#38bdf8';
+                    const slice = dom.slice || {};
+                    const matSlug = String(dom.slice_material_id || 'superalloy');
+                    const matScale = num(slice.scale_bp, 10000);
+                    const probes = toList(dom.recommended_probes);
+                    const pend = Array.isArray(dom.pending_confirmation_target) && dom.pending_confirmation_target.length === 2
+                      ? dom.pending_confirmation_target
+                      : null;
+                    return `
+                      <div class="v2-law-card" data-morph-key="cdom-${escapeHtml(dom.domain_id)}">
+                        <div class="v2-between" style="gap:6px">
+                          <strong style="font-size:12px;color:${col}">${escapeHtml(dom.label_zh)}</strong>
+                          <span class="v2-pill v2-pill-cyan v2-mono">${escapeHtml(dom.active_tier || 'M0')} · ${num(dom.n_ok_observations, 0)}/${num(dom.n_observations, 0)}点</span>
+                        </div>
+                        <div class="v2-mono v2-muted" style="font-size:10px;margin:2px 0 4px">
+                          切片: x2=${num(slice.x2_bp, 5000)}bp · ${escapeHtml(matSlug)} · 尺度=${matScale}bp · 上游(${num(slice.u1_bp, 0)},${num(slice.u2_bp, 0)}) · MAD ${num(dom.mad_raw_bp, 0)}bp
+                        </div>
+                        ${renderCosmicDomainCurveSvg(dom, col)}
+                        ${pend ? `<div class="v2-mono" style="font-size:10px;color:#c084fc;margin-top:3px">⚡ 待独立复测确认 ${escapeHtml(dom.pending_confirmation_tier || '')} 靶点: (${pend[0]}bp, ${pend[1]}bp)</div>` : ''}
+                        <div class="v2-row" style="gap:4px;flex-wrap:wrap;margin-top:6px">
+                          ${probes.map((pr) => `
+                            <button type="button" class="v2-btn v2-btn-xs"
+                              data-schedule-probe="${escapeHtml(dom.domain_id)}"
+                              data-probe-x1="${num(pr.x1_bp, 5000)}"
+                              data-probe-x2="${num(pr.x2_bp, 5000)}"
+                              data-probe-mat="${escapeHtml(matSlug)}"
+                              data-probe-scale="${matScale}"
+                              title="${escapeHtml(pr.rationale || '')} · 预计 ${num(pr.expected_yield_bp, 10000)}±${num(pr.uncertainty_bp, 0)}bp · 失稳率 ${fmtBp(pr.p_fail_est_bp)}">
+                              🔬 ${tierLabels[pr.tier] || pr.tier} (${Math.round(num(pr.x1_bp, 5000) / 100)}%) · ${probeCost}Cr
+                            </button>
+                          `).join('')}
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            `;
+          })()}
+
           <form class="v2-card" style="padding:12px 14px" data-form-science-budget>
             <div class="v2-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
               <div class="v2-card-title" style="margin:0"><span>1. 基础定律与材料表征权重（启用统一工程领域研发时免收重复基础月费，试车实测同步反哺领域定代）</span></div>
@@ -1623,8 +1687,8 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
               ${compPreview ? `
                 <div style="padding:8px 11px;border-radius:8px;background:rgba(14,35,56,0.55);border:1px solid rgba(56,189,248,0.32);margin-bottom:10px">
                   <div class="v2-between" style="font-size:12px;margin-bottom:5px">
-                    <strong class="v2-cyan">⚡ Rust 理论预测指标（误差带 ±${fmtBp(compPreview.uncertainty_band_bp)}）</strong>
-                    <span class="v2-mono">预计创新指数 <b>${(num(compPreview.predicted_specs?.innovation_score_bp) / 10000).toFixed(2)}x</b></span>
+                    <strong class="v2-cyan">⚡ Rust 经验拟合预测（误差带 ±${fmtBp(compPreview.uncertainty_band_bp)} · 失稳风险 ${fmtBp(compPreview.p_fail_est_bp)}）</strong>
+                    <span class="v2-mono">预计创新指数 <b>${(num(compPreview.predicted_specs?.innovation_score_bp) / 10000).toFixed(2)}x</b> · ${compPreview.has_cert_coverage ? '<span class="v2-good">✓ ≤250bp已实测</span>' : '<span class="v2-warn">⚠ 未覆盖定型邻域</span>'}</span>
                   </div>
                   <div class="v2-row v2-mono" style="font-size:11.5px;color:#e2e8f0;gap:10px;flex-wrap:wrap">
                     <span>质量 ${fmt(num(compPreview.predicted_specs?.mass_milli) / 1000, 1)}t</span>
@@ -3213,6 +3277,24 @@ export function createCorpV2Ui(rootEl, { sendCmd, getView, getRoomAuth, onOpenOt
     }
     if (btn.dataset.lobbyHouse) {
       sendCmd?.({ type: 'lobby_noble_house', house_id: btn.dataset.lobbyHouse, gift: 150 });
+      return;
+    }
+    if (btn.dataset.scheduleProbe) {
+      const domId = btn.dataset.scheduleProbe;
+      const x1 = Math.max(1000, Math.min(10000, Math.round(num(btn.dataset.probeX1, 5000))));
+      const x2 = Math.max(0, Math.min(10000, Math.round(num(btn.dataset.probeX2, 5000))));
+      const mat = String(btn.dataset.probeMat || 'superalloy');
+      const scale = Math.max(2000, Math.min(35000, Math.round(num(btn.dataset.probeScale, 10000))));
+      const dayNow = num((lastView || getView?.())?.clock?.day, 0);
+      sendCmd?.({
+        type: 'schedule_science_probe',
+        domain_id: domId,
+        intensity_bp: x1,
+        tuning_bp: x2,
+        material_family: mat,
+        scale_bp: scale,
+        idempotency_key: `ui_probe_${domId}_${x1}_${x2}_${dayNow}_${Date.now()}`,
+      });
       return;
     }
     if (btn.dataset.charterResp) {

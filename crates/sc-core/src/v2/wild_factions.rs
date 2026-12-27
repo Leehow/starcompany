@@ -958,6 +958,8 @@ fn build_wild_ship_specs_scaled(
         burst_rounds: 3,
         sustained_duty_bp: 9_200,
         supply_save_bp: 10_000,
+        spec_revision: 1,
+        law_epoch: 1,
     }
 }
 

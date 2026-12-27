@@ -660,6 +660,13 @@ pub fn new_world_v2(
     let base_luts = super::policy_host::official_base_luts();
     let cosmos_genesis_id = format!("genesis:{}:{}", room_id, spec.map_seed);
     let bundle_hash = base_data.bundle_hash.clone();
+    let cosmic_truth = super::policy_host::generate_cosmic_truth_transient(
+        &base_data,
+        &cosmos_genesis_id,
+        &spec.map_seed,
+        &rng_secret,
+    )
+    .ok();
 
     let mut world = WorldV2 {
         schema_version: V2_SCHEMA_VERSION,
@@ -697,6 +704,8 @@ pub fn new_world_v2(
         last_applied_seq: 0,
         internal_sim_seq: 0,
         cosmos_genesis_id,
+        cosmic_truth,
+        law_epoch: 1,
         bundle_hash,
         script_epoch: 1,
         last_monthly_event_id: None,
@@ -776,6 +785,21 @@ pub fn update_runtime_bundle_v2(
     luts: std::sync::Arc<sc_v2_data::ops::lut::BakedLutBank>,
     rules_cfg: V2RulesConfig,
 ) {
+    let prev_eval = world
+        .runtime_data
+        .as_ref()
+        .and_then(|d| d.lua_sources.get("cosmos/eval.lua"))
+        .map(String::as_str);
+    let next_eval = data.lua_sources.get("cosmos/eval.lua").map(String::as_str);
+    let prev_gen = world
+        .runtime_data
+        .as_ref()
+        .and_then(|d| d.lua_sources.get("cosmos/generate.lua"))
+        .map(String::as_str);
+    let next_gen = data.lua_sources.get("cosmos/generate.lua").map(String::as_str);
+    if prev_eval != next_eval || prev_gen != next_gen {
+        world.law_epoch = world.law_epoch.saturating_add(1);
+    }
     world.bundle_hash = data.bundle_hash.clone();
     world.script_epoch = world.script_epoch.saturating_add(1);
     world.runtime_data = Some(data);
@@ -1800,6 +1824,26 @@ fn dispatch_command_inner(
         (Seat::Corp { corp_id }, SeatCommand::RunComponentBenchTest { design_id }) => {
             corp_science::run_component_bench_test(world, corp_id, design_id)
         }
+        (
+            Seat::Corp { corp_id },
+            SeatCommand::ScheduleScienceProbe {
+                domain_id,
+                intensity_bp,
+                tuning_bp,
+                material_family,
+                scale_bp,
+                idempotency_key,
+            },
+        ) => corp_science::schedule_science_probe(
+            world,
+            corp_id,
+            domain_id,
+            *intensity_bp,
+            *tuning_bp,
+            *material_family,
+            *scale_bp,
+            idempotency_key.as_deref().unwrap_or(""),
+        ),
         (
             Seat::Corp { corp_id },
             SeatCommand::IterateComponentPrototype {
@@ -3082,6 +3126,9 @@ fn step_day_v2_inner(
         // --- [wild-deep-space-factions] Slot 11a: Rust ecology/purge + Slot 11b: Lua WildDirector ---
         notes.extend(super::wild_factions::settle_wild_factions_month_core(world)?);
         notes.extend(super::wild_factions::run_wild_director_month(world, host)?);
+
+        // --- [p2-procedural-physics-ai] Monthly cognitive science probe & frontier steering via `corp_science_ai.lua` ---
+        notes.extend(corp_science::run_corp_science_ai_month(world, host)?);
 
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);

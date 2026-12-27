@@ -53,6 +53,13 @@ function renderFrontierSelectorHtml(pe) {
   const keels = Array.isArray(pe.unlocked_keel_materials_zh) ? pe.unlocked_keel_materials_zh : [];
   const activeCount = num(pe.active_count, 0);
   const isHighFocus = activeCount > 0 && activeCount <= 2;
+  const pic = pe.private_innovation_climate || {};
+  const privCapBp = num(pic.private_capital_index_bp, 10000);
+  const privEffX = (num(pic.private_rd_efficiency_bp, 11500) / 10000).toFixed(2);
+  const neglectedZh = Array.isArray(pic.monopoly_neglected_frontiers_zh)
+    ? pic.monopoly_neglected_frontiers_zh
+    : [];
+  const forcedBroad = Boolean(pic.corp_forced_broad_rd);
 
   return `
     <form class="v2-card" data-form-patent-frontiers data-morph-key="patent-eco-frontiers">
@@ -75,6 +82,27 @@ function renderFrontierSelectorHtml(pe) {
             <input class="v2-input v2-mono" name="monthly_budget_per_frontier" type="number" min="20" max="5000" step="20" value="${Math.round(num(pe.monthly_budget_per_frontier, 120))}" style="width:88px">
           </label>
           <button type="submit" class="v2-btn v2-btn-sm v2-btn-primary">⚡ 应用研发专注配置</button>
+        </div>
+      </div>
+
+      <div style="padding:8px 11px;border-radius:7px;background:${forcedBroad ? 'rgba(120,53,15,0.36)' : 'rgba(6,78,59,0.28)'};border:1px solid ${forcedBroad ? 'rgba(251,191,36,0.45)' : 'rgba(52,211,153,0.38)'};font-size:11.5px;margin-bottom:10px">
+        <div class="v2-between" style="flex-wrap:wrap;gap:8px">
+          <span>
+            🌱 <b>社会发展与民间资本创新生态</b>：
+            母国综合税负 <b class="v2-mono">${fmtBp(pic.effective_tax_bp)}</b> ·
+            星球发展度 <b class="v2-mono">${fmtBp(pic.social_development_bp)}</b> ·
+            基础科研底座 <b class="v2-mono">${fmtBp(pic.basic_science_foundation_bp)}</b> ·
+            民间资本活力 <b class="v2-mono">${fmtBp(privCapBp)}</b>
+          </span>
+          <span class="v2-mono">
+            民间研发效率 <b class="${privCapBp >= 9000 ? 'v2-good' : ''}">${privEffX}×</b>（对比垄断自研 1.00×） ·
+            本月风投注资 <b class="v2-cyan">+${fmt(pic.last_month_venture_inflow, 1)} Cr</b>
+          </span>
+        </div>
+        <div class="v2-muted" style="font-size:11px;margin-top:4px">
+          ${forcedBroad
+            ? `⚠ 母国高税或发展不足导致民间资本枯竭，外围部件商停滞：垄断船企被迫扩大自研战线兜底，组织专注度与上限受稀释。`
+            : `本厂专精腾出的高利润空白赛道（${escapeHtml(neglectedZh.slice(0, 4).join('、') || '无')}，溢价 +${fmtBp(pic.neglect_margin_bonus_bp)}）正持续吸引民间风投资本与独立厂商以更高效率接棒研发！`}
         </div>
       </div>
 

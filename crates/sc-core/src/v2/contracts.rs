@@ -220,6 +220,8 @@ pub(super) fn build_npc_anchor_quote(world: &WorldV2, polity_id: &str, spec: &Rf
         burst_rounds: 0,
         sustained_duty_bp: 10_000,
         supply_save_bp: 0,
+        spec_revision: 1,
+        law_epoch: 1,
     };
 
     NpcShipyardQuote {
@@ -645,6 +647,8 @@ pub fn award_rfq(
             status: ProcurementStatus::Active,
             settlement_mode: SettlementMode::LegacyPrepaid,
             milestone_schedule: None,
+            spec_revision: 1,
+            law_epoch: world.law_epoch,
         },
     );
 
@@ -832,6 +836,8 @@ pub fn issue_requisition(
             status: ProcurementStatus::Active,
             settlement_mode: SettlementMode::LegacyPrepaid,
             milestone_schedule: None,
+            spec_revision: 1,
+            law_epoch: world.law_epoch,
         },
     );
 
@@ -1121,6 +1127,8 @@ pub fn award_rolling_milestone_contract_with_id(
             status: ProcurementStatus::Active,
             settlement_mode: SettlementMode::RollingMilestone,
             milestone_schedule: Some(sched),
+            spec_revision: 1,
+            law_epoch: world.law_epoch,
         },
     );
 
@@ -3020,6 +3028,8 @@ mod tests {
                     burst_rounds: 0,
                     sustained_duty_bp: 10_000,
                     supply_save_bp: 0,
+                    spec_revision: 0,
+                    law_epoch: 0,
                 },
                 built_count: 0,
                 created_day: 0,
@@ -3126,6 +3136,8 @@ mod tests {
             last_applied_seq: 0,
             internal_sim_seq: 0,
             cosmos_genesis_id: "test_contracts".into(),
+            cosmic_truth: None,
+            law_epoch: 1,
             bundle_hash: String::new(),
             script_epoch: 1,
             last_monthly_event_id: None,
@@ -3871,6 +3883,8 @@ mod tests {
             frozen_blueprint: Some(bp),
             settlement_mode: SettlementMode::LegacyPrepaid,
             milestone_schedule: None,
+            spec_revision: 0,
+            law_epoch: 0,
         });
 
         // Mutate the live blueprint in `corp.blueprints` AFTER keel-laying -> MUST NOT mutate the in-build hull!
@@ -4077,6 +4091,8 @@ mod tests {
             frozen_blueprint: Some(frozen_bp.clone()),
             settlement_mode: SettlementMode::RollingMilestone,
             milestone_schedule: sched0,
+            spec_revision: 0,
+            law_epoch: 0,
         });
 
         // Step across Stage 0 (`0..400` labor); buyer only has 200 Cr left (< Stage 1's 2600 Cr),
@@ -4221,6 +4237,8 @@ mod tests {
             frozen_blueprint: Some(frozen_bp),
             settlement_mode: SettlementMode::LegacyPrepaid,
             milestone_schedule: None,
+            spec_revision: 0,
+            law_epoch: 0,
         });
 
         // Advance 989 days (`90 + 989 = 1079` days unpaid): second hull finishes, layup hull still < 1080d!
@@ -4445,6 +4463,8 @@ mod tests {
             frozen_blueprint: Some(frozen_bp),
             settlement_mode: SettlementMode::RollingMilestone,
             milestone_schedule: sched0,
+            spec_revision: 0,
+            law_epoch: 0,
         });
 
         // Complete Stage 0 -> enter FundingHold -> wait 90 days -> tow to LayupMooring.

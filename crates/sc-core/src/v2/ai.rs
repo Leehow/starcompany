@@ -3999,6 +3999,8 @@ mod tests {
             last_applied_seq: 0,
             internal_sim_seq: 0,
             cosmos_genesis_id: "test_ai".into(),
+            cosmic_truth: None,
+            law_epoch: 1,
             bundle_hash: String::new(),
             script_epoch: 1,
             last_monthly_event_id: None,

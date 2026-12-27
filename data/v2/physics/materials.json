@@ -1,0 +1,42 @@
+{
+  "superalloy": {
+    "id": "superalloy",
+    "enum_name": "Superalloy",
+    "label_zh": "单晶耐热超合金系",
+    "feed_resource": "alloys",
+    "import_free": true,
+    "base_stress_ceiling_bp": 10000,
+    "base_mass_saving_bp": 10000,
+    "grade_thresholds_bp": [3800, 5200, 7200, 9000]
+  },
+  "nanocomposite": {
+    "id": "nanocomposite",
+    "enum_name": "Nanocomposite",
+    "label_zh": "碳纳米与微晶复合材料系",
+    "feed_resource": "composites",
+    "import_free": false,
+    "base_stress_ceiling_bp": 9600,
+    "base_mass_saving_bp": 10800,
+    "grade_thresholds_bp": [3800, 5200, 7200, 9000]
+  },
+  "superconductor": {
+    "id": "superconductor",
+    "enum_name": "Superconductor",
+    "label_zh": "高温强场超导晶格系",
+    "feed_resource": "superconductors",
+    "import_free": false,
+    "base_stress_ceiling_bp": 9800,
+    "base_mass_saving_bp": 10200,
+    "grade_thresholds_bp": [3800, 5200, 7200, 9000]
+  },
+  "metamaterial_armor": {
+    "id": "metamaterial_armor",
+    "enum_name": "MetamaterialArmor",
+    "label_zh": "反应式纳米陶钢装甲系",
+    "feed_resource": "armor_plate",
+    "import_free": true,
+    "base_stress_ceiling_bp": 10600,
+    "base_mass_saving_bp": 9500,
+    "grade_thresholds_bp": [3800, 5200, 7200, 9000]
+  }
+}

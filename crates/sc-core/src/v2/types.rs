@@ -1631,6 +1631,11 @@ pub struct FrozenShipSpecs {
     pub sustained_duty_bp: u32,
     #[serde(default)]
     pub supply_save_bp: u32,
+    /// Immutable Contract-3 frozen asset markers (`06_final_design.md §2, §4.3`).
+    #[serde(default)]
+    pub spec_revision: u32,
+    #[serde(default)]
+    pub law_epoch: u32,
 }
 
 fn default_true_bool() -> bool {
@@ -1685,6 +1690,10 @@ pub struct CertifiedComponentSnapshotV2 {
     pub tuning_bp: u16,
     pub certified_day: u64,
     pub specs: ComponentSpecsV2,
+    #[serde(default)]
+    pub spec_revision: u32,
+    #[serde(default)]
+    pub law_epoch: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1974,6 +1983,11 @@ pub struct ProcurementContract {
     pub settlement_mode: SettlementMode,
     #[serde(default)]
     pub milestone_schedule: Option<RollingMilestoneSchedule>,
+    /// Immutable Contract-3 escrow freeze markers (`06_final_design.md §2, §4.3`).
+    #[serde(default)]
+    pub spec_revision: u32,
+    #[serde(default)]
+    pub law_epoch: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2695,6 +2709,53 @@ pub struct CorpMaintenanceSummary {
     pub cumulative_inhouse_service_cost: Milli,
 }
 
+/// Per-corporation, per-future-domain empirical observation pool & Q30 `LDLᵀ` fitted model state
+/// (`06_final_design.md §4.1–§4.2`). Strictly contains ZERO hidden truth fields!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainObservationState {
+    pub domain_id: String,
+    pub pool: sc_v2_data::ops::fitting::ObservationPool,
+    pub fitted: sc_v2_data::ops::fitting::FittedDomainModel,
+    /// Monotonic orthogonal sample counter used in `DetRng(rng_secret, "v2_sci_sample", (corp, domain, seq))`.
+    #[serde(default)]
+    pub sample_seq: u64,
+    /// Probe failure count in the current month (capped by AI monthly loss budget).
+    #[serde(default)]
+    pub monthly_failures: u32,
+    /// Last explicit UI/CLI slice context for deterministic curve rendering.
+    #[serde(default = "default_slice_x2_bp")]
+    pub last_slice_x2_bp: u16,
+    #[serde(default)]
+    pub last_slice_material: MaterialFamily,
+    #[serde(default = "default_10000_bp")]
+    pub last_slice_scale_bp: u32,
+}
+
+fn default_slice_x2_bp() -> u16 {
+    5_000
+}
+
+impl Default for MaterialFamily {
+    fn default() -> Self {
+        MaterialFamily::Superalloy
+    }
+}
+
+impl DomainObservationState {
+    pub fn new(domain_id: impl Into<String>) -> Self {
+        Self {
+            domain_id: domain_id.into(),
+            pool: sc_v2_data::ops::fitting::ObservationPool::new(),
+            fitted: sc_v2_data::ops::fitting::FittedDomainModel::default(),
+            sample_seq: 0,
+            monthly_failures: 0,
+            last_slice_x2_bp: 5_000,
+            last_slice_material: MaterialFamily::Superalloy,
+            last_slice_scale_bp: 10_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpScienceBook {
     #[serde(default)]
@@ -2719,6 +2780,15 @@ pub struct CorpScienceBook {
     /// Recurring aftermarket PBL hull SLA revenue & installed component vendor/in-house maintenance summary.
     #[serde(default)]
     pub maintenance_summary: CorpMaintenanceSummary,
+    /// P2: Per-domain 112-slot raw immutable observation pools & Q30 `LDLᵀ` empirical models (6 future domains).
+    #[serde(default)]
+    pub domain_states: BTreeMap<String, DomainObservationState>,
+    /// P2: Atomic idempotency registry for `ScheduleScienceProbe` anti-spam/dedup gate.
+    #[serde(default)]
+    pub probe_idempotency_keys: BTreeSet<String>,
+    /// P2: Cumulative wreckage observation weight per `"{enemy_blueprint_tech_hash}:{domain_id}"` (capped at `15_000 bp`).
+    #[serde(default)]
+    pub wreckage_domain_weight_bp: BTreeMap<String, u32>,
 }
 
 impl Default for CorpScienceBook {
@@ -2736,6 +2806,9 @@ impl Default for CorpScienceBook {
             sea_trialed_signatures: BTreeSet::new(),
             reliability_telemetry: BTreeMap::new(),
             maintenance_summary: CorpMaintenanceSummary::default(),
+            domain_states: BTreeMap::new(),
+            probe_idempotency_keys: BTreeSet::new(),
+            wreckage_domain_weight_bp: BTreeMap::new(),
         }
     }
 }
@@ -3169,6 +3242,11 @@ pub struct ShipyardJobV2 {
     pub settlement_mode: SettlementMode,
     #[serde(default)]
     pub milestone_schedule: Option<RollingMilestoneSchedule>,
+    /// Immutable Contract-3 escrow freeze markers (`06_final_design.md §2, §4.3`).
+    #[serde(default)]
+    pub spec_revision: u32,
+    #[serde(default)]
+    pub law_epoch: u32,
 }
 
 // --- [phase0-clock-ledger] ---
@@ -3825,6 +3903,18 @@ pub enum SeatCommand {
     RunComponentBenchTest {
         design_id: String,
     },
+    /// P2: Atomic paid physical probe experiment against the hidden procedural cosmos (`TruthHost`),
+    /// returning strictly sanitized `ObservationOutcome` into the 112-slot raw pool & refitting `Q30` `LDLᵀ`.
+    ScheduleScienceProbe {
+        domain_id: String,
+        intensity_bp: u16,
+        tuning_bp: u16,
+        material_family: MaterialFamily,
+        #[serde(default = "default_10000_bp")]
+        scale_bp: u32,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
     IterateComponentPrototype {
         design_id: String,
         intensity_bp: u16,
@@ -4273,6 +4363,7 @@ impl SeatCommand {
             | SeatCommand::ConfigureScienceBudgets { .. }
             | SeatCommand::DesignComponentPrototype { .. }
             | SeatCommand::RunComponentBenchTest { .. }
+            | SeatCommand::ScheduleScienceProbe { .. }
             | SeatCommand::IterateComponentPrototype { .. }
             | SeatCommand::RegisterPatent { .. }
             | SeatCommand::SetPatentPolicy { .. }
@@ -4413,6 +4504,7 @@ impl SeatCommand {
             SeatCommand::ConfigureScienceBudgets { .. } => "configure_science_budgets",
             SeatCommand::DesignComponentPrototype { .. } => "design_component_prototype",
             SeatCommand::RunComponentBenchTest { .. } => "run_component_bench_test",
+            SeatCommand::ScheduleScienceProbe { .. } => "schedule_science_probe",
             SeatCommand::IterateComponentPrototype { .. } => "iterate_component_prototype",
             SeatCommand::RegisterPatent { .. } => "register_patent",
             SeatCommand::SetPatentPolicy { .. } => "set_patent_policy",
@@ -4964,6 +5056,16 @@ impl SeatCommand {
             c("run_component_bench_test", "corp", "science", "将部件原型机装上高能物理试车台点火实测（8日出实测残差与调谐建议，反哺定律拟合）",
               vec![f("design_id", "string", true, "部件原型机 ID (见 state --section science)")],
               r#"{"type":"run_component_bench_test","design_id":"comp_1"}"#),
+            c("schedule_science_probe", "corp", "science", "在指定未来物理域的坐标点付费执行实证探针实验（原子扣费入池，更新 Q30 LDLᵀ 拟合模型与反常复测）",
+              vec![
+                  f("domain_id", "enum(keel_gravity_materials|thermal_superconductors|magnetic_torch_propulsion|fire_control_supercomputing|heavy_naval_ordnance|closed_loop_biosphere)", true, "六大未来物理域 ID"),
+                  f("intensity_bp", "u16(1800..10000)", true, "驱动工况强度 x1 基点"),
+                  f("tuning_bp", "u16(1000..10000)", true, "谐振/几何调谐 x2 基点"),
+                  f("material_family", "enum(superalloy|nanocomposite|superconductor|metamaterial_armor)", true, "实验载体材料族"),
+                  f("scale_bp", "u32(4000..30000)", false, "尺度工况基点（10000=标准台架，>=18000=巨舰级高尺度试车）"),
+                  f("idempotency_key", "string", false, "可选幂等去重键（防止重放刷样本）"),
+              ],
+              r#"{"type":"schedule_science_probe","domain_id":"magnetic_torch_propulsion","intensity_bp":6800,"tuning_bp":5400,"material_family":"superalloy","scale_bp":10000,"idempotency_key":"probe_01"}"#),
             c("iterate_component_prototype", "corp", "science", "根据台架试车诊断报告迭代改进原型机参数（升级 Rev.N 后可再试车定型）",
               vec![
                   f("design_id", "string", true, "部件原型机 ID"),
@@ -5487,6 +5589,12 @@ pub struct WorldV2 {
     /// Immutable room cosmic genesis identifier (NEVER changed by `lua-reload`!).
     #[serde(default)]
     pub cosmos_genesis_id: String,
+    /// Server-side hidden procedural cosmic law truth (persisted in SQLite, NEVER serialized into `SeatView`!).
+    #[serde(default)]
+    pub cosmic_truth: Option<super::policy_host::CosmicLawTruth>,
+    /// Monotonic cosmic/formula law epoch for Contract-3 frozen asset provenance (`spec_revision, law_epoch`).
+    #[serde(default)]
+    pub law_epoch: u32,
     /// Active Layer-1/2 data+script SHA-256 bundle hash.
     #[serde(default)]
     pub bundle_hash: String,
@@ -5931,6 +6039,14 @@ mod schema_tests {
                 tuning_bp: 5800,
             },
             SeatCommand::RunComponentBenchTest { design_id: "comp_1".into() },
+            SeatCommand::ScheduleScienceProbe {
+                domain_id: "magnetic_torch_propulsion".into(),
+                intensity_bp: 6800,
+                tuning_bp: 5400,
+                material_family: MaterialFamily::Superalloy,
+                scale_bp: 10000,
+                idempotency_key: Some("probe_01".into()),
+            },
             SeatCommand::IterateComponentPrototype {
                 design_id: "comp_1".into(),
                 intensity_bp: 5400,

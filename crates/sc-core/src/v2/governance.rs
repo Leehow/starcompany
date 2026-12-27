@@ -1273,6 +1273,8 @@ fn build_noble_guard_ship_specs(hull_class: HullClass) -> FrozenShipSpecs {
             burst_rounds: 0,
             sustained_duty_bp: 10_000,
             supply_save_bp: 0,
+            spec_revision: 1,
+            law_epoch: 1,
         },
         _ => FrozenShipSpecs {
             hull_class: HullClass::Corvette,
@@ -1319,6 +1321,8 @@ fn build_noble_guard_ship_specs(hull_class: HullClass) -> FrozenShipSpecs {
             burst_rounds: 0,
             sustained_duty_bp: 10_000,
             supply_save_bp: 0,
+            spec_revision: 1,
+            law_epoch: 1,
         },
     }
 }
@@ -3302,6 +3306,8 @@ pub fn respond_house_deal(
             burst_rounds: 0,
             sustained_duty_bp: 10_000,
             supply_save_bp: 0,
+            spec_revision: 1,
+            law_epoch: world.law_epoch,
         };
         let fleet_id = {
             let existing = world
@@ -4633,6 +4639,8 @@ mod tests {
             internal_sim_seq: 0,
             cosmos_genesis_id: "test_gov".into(),
             bundle_hash: String::new(),
+            cosmic_truth: None,
+            law_epoch: 1,
             script_epoch: 1,
             last_monthly_event_id: None,
             pending_monthly_narrative_briefs: Vec::new(),

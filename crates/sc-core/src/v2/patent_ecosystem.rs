@@ -539,7 +539,7 @@ pub fn advance_fom_toward_ceiling_bp(
     // High-altitude precision resistance: 1.0x at 10,000 bp, ~6x at Gen.3, ~12x at Gen.4, ~20x at Gen.5+
     let h = (cur - 10_000).max(0) as i128;
     let alt_drag_milli = 1_000 + (h * h) / 380;
-    let damped = (((gap_pull * 1_000) / alt_drag_milli) * (damping_bp.clamp(2_000, 12_500) as i128))
+    let damped = (((gap_pull * 1_000) / alt_drag_milli) * (damping_bp.clamp(2_000, 17_500) as i128))
         / 10_000;
     let step = (damped as i64).max(4).min(ceiling_bp - cur);
     cur + step
@@ -1064,6 +1064,33 @@ pub struct CivilianDemandRegistry {
 
 // ============================= 5. Master PatentEcosystemBook =============================
 
+/// Monthly private-capital & social-development innovation climate for one civilized polity.
+/// Interlocks imperial taxation, planetary development, basic-science foundation, monopoly-neglected
+/// high-margin niches, and agile private component-vendor R&D efficiency (`0` hidden-truth leaks!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PolityPrivateInnovationClimate {
+    pub polity_id: String,
+    /// Blended effective tax burden (`bp`, e.g. `800` = 8% low tax .. `4_200` = 42% heavy tax).
+    pub effective_tax_bp: u16,
+    /// Planetary infrastructure, Imperial Academy & HiTech industrial base (`bp`, `10_000` = baseline).
+    pub social_development_bp: u32,
+    /// Existing basic/public scientific foundation (`bp`, `0..=10_000`) upon which private R&D builds.
+    pub basic_science_foundation_bp: u32,
+    /// Active domestic private-capital vitality index (`3_000..=16_500 bp`).
+    pub private_capital_index_bp: u32,
+    /// Independent private vendor R&D efficiency multiplier (`5_500..=15_500 bp`, beats official monopoly `10_000` when rich!).
+    pub private_rd_efficiency_bp: i64,
+    /// Scarcity profit margin premium (`bp`, `0..=4_000`) on frontiers neglected by the host MegaCorp.
+    pub neglect_margin_bonus_bp: i64,
+    /// Frontiers NOT prioritized by the host MegaCorp (high-margin opportunities attracting private capital).
+    pub monopoly_neglected_frontiers: Vec<TechFrontier>,
+    /// Real SFC-conserving private venture capital injected this month (`DomesticCorpPool/Households -> Vendors`).
+    pub last_month_venture_inflow: Milli,
+    pub cumulative_venture_inflow: Milli,
+    /// True when starved private capital forces the host MegaCorp to stretch in-house R&D across 3–4 domains.
+    pub corp_forced_broad_rd: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PatentEcosystemBook {
     pub initialized: bool,
@@ -1084,6 +1111,8 @@ pub struct PatentEcosystemBook {
     pub next_seq: u64,
     #[serde(default)]
     pub months_settled: u32,
+    #[serde(default)]
+    pub polity_innovation_climate: BTreeMap<String, PolityPrivateInnovationClimate>,
 }
 
 impl PatentEcosystemBook {
@@ -1669,6 +1698,7 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
         })
         .collect();
     let now_day = world.clock.day;
+    let world_law_epoch = world.law_epoch;
 
     let Some(corp) = world.corps.get_mut(corp_id) else {
         return;
@@ -1854,6 +1884,8 @@ pub fn sync_corp_frontier_unlocks(world: &mut WorldV2, corp_id: &str) {
                     tuning_bp: tune,
                     certified_day: now_day,
                     specs: specs.clone(),
+                    spec_revision: next_rev as u32,
+                    law_epoch: world_law_epoch,
                 },
             );
             corp.science.components.insert(
@@ -1941,6 +1973,110 @@ pub fn on_component_bench_test_measured(
             new_gen
         ));
     } else if certified {
+        sync_corp_frontier_unlocks(world, corp_id);
+    }
+    notes
+}
+
+/// Feed a paid empirical `ScheduleScienceProbe` measurement (`ObservationOutcome` from transient `TruthHost`)
+/// into the unified 6-domain R&D system: adds empirical samples and advances frontier Figure-of-Merit
+/// toward the empirically discovered physical peak (bounded by organizational focus ceiling).
+pub fn on_science_probe_observed(
+    world: &mut WorldV2,
+    corp_id: &str,
+    domain_id: &str,
+    measured_y_bp: i64,
+    measured_heat_bp: i64,
+    measured_instability_bp: i64,
+    failure_code: u8,
+) -> Vec<String> {
+    ensure_patent_ecosystem_initialized(world);
+    let Some(frontier) = crate::v2::corp_science::frontier_for_cosmic_domain(domain_id) else {
+        return Vec::new();
+    };
+    let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+    let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
+    let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
+
+    // Pure-integer empirical FoM matching `scripts/v2/cosmos/eval.lua::compute_fom_bp`.
+    let instab = measured_instability_bp.clamp(0, 10_000);
+    let instab_pen = if instab <= 1_800 {
+        instab / 12
+    } else {
+        150 + (instab - 1_800) / 2
+    };
+    let heat_pen = if measured_heat_bp > 12_500 {
+        (measured_heat_bp - 12_500) / 5
+    } else if measured_heat_bp < 9_500 {
+        -((9_500 - measured_heat_bp) / 10)
+    } else {
+        0
+    };
+    let eff = measured_y_bp - instab_pen - heat_pen;
+    let discovered_fom_bp = if eff <= 10_000 {
+        eff.clamp(7_000, 10_000)
+    } else {
+        let excess = eff - 10_000;
+        let raw_fom = 10_000 + ((excess * 92 + 50) / 100);
+        let knee = 12_800;
+        let headroom = 650;
+        if raw_fom <= knee {
+            raw_fom
+        } else {
+            let ov = raw_fom - knee;
+            (knee + (ov * headroom + (ov + headroom) / 2) / (ov + headroom)).clamp(10_000, 13_450)
+        }
+    };
+
+    let mut notes = Vec::new();
+    let mut promoted_to: Option<(u8, i64)> = None;
+    let mut fom_improved = false;
+    if let Some(plan) = world.contracts.patent_ecosystem.corp_rd_plans.get_mut(corp_id) {
+        let active_cnt = plan.active_frontiers.len();
+        let is_active = plan.active_frontiers.contains(&frontier);
+        let fp = plan
+            .frontiers
+            .entry(frontier)
+            .or_insert_with(|| CorpFrontierProgress::new(frontier));
+        fp.empirical_samples = fp
+            .empirical_samples
+            .saturating_add(if failure_code == 0 { 2 } else { 1 });
+
+        if failure_code == 0 && discovered_fom_bp > fp.figure_of_merit_bp {
+            // Focused domains can ride empirical discoveries all the way to the specialist ceiling;
+            // unfocused or sprawling domains cap at generalist / active achievable ceiling.
+            let focus_ceiling = if is_active && active_cnt <= 2 {
+                spec_cap
+            } else if is_active {
+                fp.achievable_ceiling_bp.max(gen_cap)
+            } else {
+                gen_cap
+            };
+            let target_fom = discovered_fom_bp.min(focus_ceiling).min(spec_cap);
+            if target_fom > fp.figure_of_merit_bp {
+                let delta = ((target_fom - fp.figure_of_merit_bp) * 45 / 100).max(120);
+                fp.figure_of_merit_bp = (fp.figure_of_merit_bp + delta).min(target_fom);
+                fom_improved = true;
+                let new_gen = classify_gen_from_fom_bp(fp.figure_of_merit_bp, &thresholds);
+                if new_gen > fp.own_gen {
+                    fp.own_gen = new_gen;
+                    fp.mil_spec_gen = new_gen;
+                    promoted_to = Some((new_gen, fp.figure_of_merit_bp));
+                }
+            }
+        }
+    }
+
+    if let Some((new_gen, fom)) = promoted_to {
+        let _ = recompute_galactic_frontier_and_public_pool(world);
+        notes.push(format!(
+            "宇宙物理实证突破：「{}」通过付费探针发现高产稳态区（实测 FoM {}.{:02}x），跨过标尺线晋升至 Gen.{}！",
+            frontier.label_zh(),
+            fom / 10_000,
+            (fom % 10_000) / 100,
+            new_gen
+        ));
+    } else if fom_improved {
         sync_corp_frontier_unlocks(world, corp_id);
     }
     notes
@@ -2869,7 +3005,12 @@ pub fn settle_patent_ecosystem_month(world: &mut WorldV2) -> Result<Vec<String>,
         listing.last_month_royalties = Milli::ZERO;
     }
 
-    // Step 1: Settle Multi-Frontier Quadratic R&D for each Corp (`Corp -> Households`)
+    // Step 0: Evaluate per-polity Private Capital & Social Development Innovation Climate
+    //         (tax burden + planet development + basic science foundation + monopoly-neglected niches)
+    //         and inject real SFC-conserving private venture capital into agile independent vendors!
+    refresh_polity_private_innovation_climates_and_venture_inflow(world)?;
+
+    // Step 1: Settle Multi-Frontier R&D for each Corp (`Corp -> Households`, empirical physics bounded!)
     notes.extend(settle_corp_multi_frontier_rd_month(world)?);
 
     // Step 2: Settle Corp per-hull royalties owed on newly started Corp shipyard jobs using licensed vendor tech
@@ -3070,13 +3211,24 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
                 }
 
                 let total_samples = entry.empirical_samples.saturating_add(ext_samples);
-                let ceil_bp = compute_domain_achievable_ceiling_bp(
+                let org_ceil_bp = compute_domain_achievable_ceiling_bp(
                     share_bp,
                     spent,
                     total_samples,
                     gen_cap,
                     spec_cap,
                 );
+                // Empirical Cosmos-Physics Ceiling (ZERO `cosmic_truth` read!):
+                // Once a Corp has real experimental observations in this domain (`>= 2`), pushing beyond
+                // conventional Gen.3 (`11_550 bp`) requires empirically discovered high-yield physics in THIS cosmos!
+                let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(frontier);
+                let empirical_phys_cap_bp = corp_empirical_domain_fom_cap_bp(
+                    world.corps.get(&cid),
+                    dom_id,
+                    thresholds[1] + 250,
+                    spec_cap,
+                );
+                let ceil_bp = org_ceil_bp.min(empirical_phys_cap_bp);
                 entry.achievable_ceiling_bp = ceil_bp;
 
                 let cur_fom = entry
@@ -3194,6 +3346,378 @@ fn settle_corp_multi_frontier_rd_month(world: &mut WorldV2) -> Result<Vec<String
     }
 
     Ok(notes)
+}
+
+/// Pure-empirical physical FoM ceiling (`10_000..=spec_cap`) derived strictly from `corp`'s OWN
+/// recorded observations (`domain_states[dom_id].pool`, ZERO `cosmic_truth` read!).
+/// - Before a corp runs empirical probes (`total_inserted < 2`), conventional engineering works up to `spec_cap`
+///   only in sandbox tests or reaches Gen.3 baseline; once `>= 2` empirical observations exist in a match,
+///   surpassing industrial Gen.3 (`conventional_floor_bp`) requires empirically proven high-yield discoveries!
+fn corp_empirical_domain_fom_cap_bp(
+    corp_opt: Option<&crate::v2::types::CorpState>,
+    dom_id: &str,
+    conventional_floor_bp: i64,
+    spec_cap: i64,
+) -> i64 {
+    let Some(corp) = corp_opt else {
+        return spec_cap;
+    };
+    let Some(ds) = corp.science.domain_states.get(dom_id) else {
+        return spec_cap;
+    };
+    if ds.pool.total_inserted < 2 {
+        return spec_cap;
+    }
+    let best_ok_y = ds
+        .pool
+        .all_observations()
+        .into_iter()
+        .filter(|o| o.failure_code == 0)
+        .map(|o| o.y_bp)
+        .max()
+        .unwrap_or(10_000);
+    let emp_fom = 10_000 + (((best_ok_y - 10_000).max(0) * 86) / 100);
+    emp_fom.max(conventional_floor_bp).clamp(10_000, spec_cap)
+}
+
+/// Galactic empirical FoM ceiling for independent component vendors serving `dom_id` (ZERO hidden-truth leak!):
+/// reflects the highest empirically discovered yield across galactic labs when probes have been run,
+/// floored at industrial Gen.3 (`conventional_floor_bp`).
+fn galactic_empirical_domain_fom_cap_bp(
+    world: &WorldV2,
+    dom_id: &str,
+    conventional_floor_bp: i64,
+    spec_cap: i64,
+) -> i64 {
+    let mut any_probed = false;
+    let mut best_ok_y = 10_000i64;
+    for c in world.corps.values() {
+        if let Some(ds) = c.science.domain_states.get(dom_id) {
+            if ds.pool.total_inserted >= 2 {
+                any_probed = true;
+                for o in ds.pool.all_observations() {
+                    if o.failure_code == 0 && o.y_bp > best_ok_y {
+                        best_ok_y = o.y_bp;
+                    }
+                }
+            }
+        }
+    }
+    if !any_probed {
+        return spec_cap;
+    }
+    let emp_fom = 10_000 + (((best_ok_y - 10_000).max(0) * 86) / 100);
+    emp_fom.max(conventional_floor_bp).clamp(10_000, spec_cap)
+}
+
+/// Compute a civilized polity's Private Capital & Social Development Innovation Climate strictly
+/// from real live tax policies, planetary development, basic-science foundations, domestic savings,
+/// and which frontiers the host MegaCorp is currently focusing on vs leaving as high-margin niches.
+pub fn compute_polity_private_innovation_climate(
+    world: &WorldV2,
+    pid: &str,
+    prev_cum_venture: Milli,
+) -> PolityPrivateInnovationClimate {
+    let Some(pol) = world.polities.get(pid) else {
+        return PolityPrivateInnovationClimate {
+            polity_id: pid.to_string(),
+            effective_tax_bp: 1_500,
+            social_development_bp: 10_000,
+            basic_science_foundation_bp: 5_000,
+            private_capital_index_bp: 10_000,
+            private_rd_efficiency_bp: 11_500,
+            neglect_margin_bonus_bp: 2_500,
+            monopoly_neglected_frontiers: TechFrontier::ALL.to_vec(),
+            last_month_venture_inflow: Milli::ZERO,
+            cumulative_venture_inflow: prev_cum_venture,
+            corp_forced_broad_rd: false,
+        };
+    };
+
+    // 1. Blended effective tax burden: 65% HiTech/HeavyAlloy corporate tax + 35% imperial poll tax rate
+    let hitech_tax = pol
+        .fiscal
+        .sector_tax_bp
+        .get(&crate::v2::types::FirmSector::HiTech)
+        .copied()
+        .unwrap_or(1_500) as i64;
+    let alloy_tax = pol
+        .fiscal
+        .sector_tax_bp
+        .get(&crate::v2::types::FirmSector::HeavyAlloy)
+        .copied()
+        .unwrap_or(1_500) as i64;
+    let poll_idx = match pol.fiscal.poll_tax_tier {
+        crate::v2::types::PollTaxTier::VeryLow => 0usize,
+        crate::v2::types::PollTaxTier::Low => 1,
+        crate::v2::types::PollTaxTier::Medium => 2,
+        crate::v2::types::PollTaxTier::High => 3,
+        crate::v2::types::PollTaxTier::VeryHigh => 4,
+    };
+    let poll_tax = world.rules_cfg.poll_tax_rates_bp[poll_idx] as i64;
+    let corp_tax_avg = (hitech_tax + alloy_tax) / 2;
+    let effective_tax_bp = ((corp_tax_avg * 65 + poll_tax * 35) / 100).clamp(400, 4_800) as u16;
+
+    // 2. Social development level: operational planets' avg infra_score_bp + ImperialAcademy + HiTech scale
+    let mut op_planets = 0i64;
+    let mut infra_sum = 0i64;
+    let mut academy_levels = 0i64;
+    let mut hitech_scale_pts = 0i64;
+    for pl in world.galaxy.planets.values() {
+        if pl.owner_polity.as_deref() == Some(pid)
+            && matches!(pl.stage, ColonizationStage::Operational)
+        {
+            op_planets += 1;
+            infra_sum += pl.infra_score_bp as i64;
+            academy_levels += pl
+                .dev
+                .civic_projects
+                .get(&crate::v2::types::ImperialProjectKind::ImperialAcademy)
+                .copied()
+                .unwrap_or(0) as i64;
+            if let Some(hf) = pl.dev.firms.get(&crate::v2::types::FirmSector::HiTech) {
+                hitech_scale_pts += (hf.installed_scale.raw() / 1_000).clamp(0, 600);
+            }
+        }
+    }
+    let avg_infra = if op_planets > 0 {
+        infra_sum / op_planets
+    } else {
+        10_000
+    };
+    let dev_bonus = (academy_levels * 480).min(2_400) + (hitech_scale_pts * 8).min(2_200);
+    let social_development_bp = (avg_infra + dev_bonus).clamp(6_500, 18_000) as u32;
+
+    // 3. Existing basic & public scientific foundation (private R&D builds atop basic science!)
+    let host_corp_id = world.host_corp_id_for_polity(pid);
+    let (law_avg_bp, mat_avg_bp, active_frontiers) = if let Some(ref cid) = host_corp_id {
+        let (l_avg, m_avg) = world
+            .corps
+            .get(cid)
+            .map(|c| {
+                let l_cnt = c.science.physics_laws.len().max(1) as i64;
+                let l_sum: i64 = c
+                    .science
+                    .physics_laws
+                    .values()
+                    .map(|l| l.fit_precision_bp as i64)
+                    .sum();
+                let m_cnt = c.science.materials.len().max(1) as i64;
+                let m_sum: i64 = c
+                    .science
+                    .materials
+                    .values()
+                    .map(|m| m.characterization_bp as i64)
+                    .sum();
+                (l_sum / l_cnt, m_sum / m_cnt)
+            })
+            .unwrap_or((4_000, 4_000));
+        let act = world
+            .contracts
+            .patent_ecosystem
+            .corp_rd_plans
+            .get(cid)
+            .map(|p| p.active_frontiers.clone())
+            .unwrap_or_default();
+        (l_avg, m_avg, act)
+    } else {
+        (4_000, 4_000, Vec::new())
+    };
+    let pub_pool_avg: i64 = TechFrontier::ALL
+        .iter()
+        .map(|f| {
+            world
+                .contracts
+                .patent_ecosystem
+                .public_pool_gen
+                .get(f)
+                .copied()
+                .unwrap_or(1) as i64
+        })
+        .sum::<i64>()
+        * 250;
+    let basic_science_foundation_bp =
+        ((law_avg_bp * 45 + mat_avg_bp * 35) / 100 + (academy_levels * 320).min(1_600) + pub_pool_avg)
+            .clamp(2_000, 10_000) as u32;
+
+    // 4. Private capital vitality index: domestic private savings per planet × low-tax retention × social dev
+    let pool_cr = (world
+        .ledger
+        .balance(&AccountId::DomesticCorpPool(pid.to_string()))
+        .raw()
+        / 1_000)
+        .max(0);
+    let hh_cr = (world
+        .ledger
+        .balance(&AccountId::Households(pid.to_string()))
+        .raw()
+        / 1_000)
+        .max(0);
+    let savings_per_planet = (pool_cr * 2 + hh_cr) / op_planets.max(1);
+    let liquidity_bp = (5_500 + (savings_per_planet / 4)).clamp(4_500, 13_500);
+    // Low tax (`<= 12%`) boosts private capital retention up to 1.25x; heavy tax (`>= 28%`) drains down to 0.55x!
+    let tax_retention_bp = (12_600 - (effective_tax_bp as i64 * 17) / 10).clamp(5_200, 12_500);
+    let dev_mult_bp = (7_500 + ((social_development_bp as i64 - 8_000) * 45) / 100).clamp(7_000, 13_000);
+    let private_capital_index_bp = ((((liquidity_bp as i128 * tax_retention_bp as i128) / 10_000)
+        * dev_mult_bp as i128)
+        / 10_000)
+        .clamp(3_000, 16_500) as u32;
+
+    // 5. Private independent R&D efficiency vs official/monopoly baseline (`10_000 bp`):
+    //    Prosperous low-tax society (`priv_cap >= 11_000`) -> `1.30x..1.55x` faster per credit than monopoly!
+    //    Extractive high-tax / underdeveloped society (`priv_cap <= 6_500`) -> `0.55x..0.80x` stalled!
+    let private_rd_efficiency_bp = (5_200 + ((private_capital_index_bp as i64 - 3_000) * 76) / 100)
+        .clamp(5_500, 15_500);
+
+    // 6. Monopoly-neglected niches & scarcity margin premium (`+20%..+40%`)
+    let monopoly_neglected_frontiers: Vec<TechFrontier> = TechFrontier::ALL
+        .into_iter()
+        .filter(|f| !active_frontiers.contains(f))
+        .collect();
+    let neglect_margin_bonus_bp = if active_frontiers.is_empty() {
+        1_800
+    } else if active_frontiers.len() <= 2 {
+        (2_200 + ((private_capital_index_bp as i64).saturating_sub(8_000) / 5)).clamp(2_000, 4_000)
+    } else {
+        1_200
+    };
+
+    // 7. When private capital is starved (`< 7_600 bp`), independent vendors can't carry the neglected niches ->
+    //    host monopoly MegaCorp is forced to broaden in-house R&D across 3–4 directions!
+    let corp_forced_broad_rd = private_capital_index_bp < 7_600;
+
+    PolityPrivateInnovationClimate {
+        polity_id: pid.to_string(),
+        effective_tax_bp,
+        social_development_bp,
+        basic_science_foundation_bp,
+        private_capital_index_bp,
+        private_rd_efficiency_bp,
+        neglect_margin_bonus_bp,
+        monopoly_neglected_frontiers,
+        last_month_venture_inflow: Milli::ZERO,
+        cumulative_venture_inflow: prev_cum_venture,
+        corp_forced_broad_rd,
+    }
+}
+
+/// Recompute every civilized polity's private-capital innovation climate and deploy real,
+/// 100%-SFC-conserved private venture R&D capital from domestic savings (`DomesticCorpPool`/`Households`)
+/// into agile independent component vendors covering monopoly-neglected high-margin niches!
+fn refresh_polity_private_innovation_climates_and_venture_inflow(
+    world: &mut WorldV2,
+) -> Result<(), CoreError> {
+    let polity_ids: Vec<String> = world
+        .polities
+        .iter()
+        .filter(|(pid, p)| !p.defeated && !crate::v2::wild_factions::is_non_civilized_polity(pid))
+        .map(|(pid, _)| pid.clone())
+        .collect();
+
+    for pid in polity_ids {
+        let prev_cum = world
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate
+            .get(&pid)
+            .map(|c| c.cumulative_venture_inflow)
+            .unwrap_or(Milli::ZERO);
+        let mut climate = compute_polity_private_innovation_climate(world, &pid, prev_cum);
+
+        // Private venture capital inflow into agile independent vendors serving monopoly-neglected niches!
+        // Triggered whenever domestic private capital is healthy (`>= 8_500 bp`) & society has surplus savings.
+        if climate.private_capital_index_bp >= 8_500
+            && !climate.monopoly_neglected_frontiers.is_empty()
+        {
+            let pool_acc = AccountId::DomesticCorpPool(pid.clone());
+            let hh_acc = AccountId::Households(pid.clone());
+            let pool_surplus =
+                (world.ledger.balance(&pool_acc) - Milli::from_int(1_800)).max(Milli::ZERO);
+            let hh_surplus =
+                (world.ledger.balance(&hh_acc) - Milli::from_int(8_000)).max(Milli::ZERO);
+            let (investor_acc, avail_cap) = if pool_surplus >= Milli::from_int(80) {
+                (pool_acc, pool_surplus)
+            } else if hh_surplus >= Milli::from_int(80) {
+                (hh_acc, hh_surplus)
+            } else {
+                (pool_acc, Milli::ZERO)
+            };
+
+            if avail_cap >= Milli::from_int(60) {
+                // Target independent (non-buyout!) domestic vendors — or friendly trade-partner vendors
+                // if home polity has no local vendor covering a neglected niche!
+                let neglected = &climate.monopoly_neglected_frontiers;
+                let mut targets: Vec<String> = world
+                    .contracts
+                    .patent_ecosystem
+                    .vendors
+                    .values()
+                    .filter(|v| {
+                        !v.is_full_buyout()
+                            && v.home_polity_id == pid
+                            && (neglected.contains(&v.primary_frontier)
+                                || v.secondary_frontier.is_some_and(|sf| neglected.contains(&sf)))
+                    })
+                    .map(|v| v.id.clone())
+                    .collect();
+                if targets.is_empty() {
+                    targets = world
+                        .contracts
+                        .patent_ecosystem
+                        .vendors
+                        .values()
+                        .filter(|v| {
+                            !v.is_full_buyout()
+                                && !v.embargo_foreign
+                                && neglected.contains(&v.primary_frontier)
+                        })
+                        .take(2)
+                        .map(|v| v.id.clone())
+                        .collect();
+                }
+
+                if !targets.is_empty() {
+                    let intensity = ((climate.private_capital_index_bp - 8_000) as i64)
+                        .clamp(500, 8_500);
+                    let sci_mult = (7_500 + (climate.basic_science_foundation_bp as i64) / 2)
+                        .clamp(8_000, 12_500);
+                    let raw_venture_cr = ((intensity * sci_mult) / 500_000).clamp(25, 220);
+                    let total_budget = Milli::from_int(raw_venture_cr).min(avail_cap.mul_bp(1_200));
+                    let per_vendor = Milli(total_budget.raw() / (targets.len() as i64));
+                    if per_vendor >= Milli::from_int(15) {
+                        let mut injected = Milli::ZERO;
+                        for vid in targets {
+                            let vacc = AccountId::NpcEco(format!("vendor:{vid}"));
+                            if world.ledger.balance(&investor_acc) >= per_vendor {
+                                world.ledger.transfer(
+                                    investor_acc.clone(),
+                                    vacc,
+                                    per_vendor,
+                                    format!("private_venture_rd_capital:{pid}:{vid}"),
+                                    None,
+                                )?;
+                                if let Some(v) =
+                                    world.contracts.patent_ecosystem.vendors.get_mut(&vid)
+                                {
+                                    v.monthly_revenue_acc += per_vendor;
+                                }
+                                injected += per_vendor;
+                            }
+                        }
+                        climate.last_month_venture_inflow = injected;
+                        climate.cumulative_venture_inflow += injected;
+                    }
+                }
+            }
+        }
+
+        world
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate
+            .insert(pid, climate);
+    }
+    Ok(())
 }
 
 /// Settle `SingleHull` decrement & `PerHull` vendor/Voyager patent royalties for one shipyard job,
@@ -3476,19 +4000,41 @@ fn settle_civilian_demand_and_patent_royalties_month(
                         part_price,
                         diverted_from_monopoly,
                     } => {
+                        // Monopoly-neglect scarcity margin: when the polity's monopoly MegaCorp ignores `frontier`,
+                        // independent component makers earn real scarcity pricing premium (`+20%..+40%`), pulling
+                        // private capital & faster innovation into the neglected niche!
+                        let margin_bp = world
+                            .contracts
+                            .patent_ecosystem
+                            .polity_innovation_climate
+                            .get(&pid)
+                            .filter(|cl| cl.monopoly_neglected_frontiers.contains(&frontier))
+                            .map(|cl| cl.neglect_margin_bonus_bp)
+                            .unwrap_or(0);
+                        let is_indep = world
+                            .contracts
+                            .patent_ecosystem
+                            .vendors
+                            .get(&vendor_id)
+                            .is_some_and(|v| !v.is_full_buyout());
+                        let eff_price = if is_indep && margin_bp > 0 {
+                            part_price.mul_bp(10_000 + margin_bp)
+                        } else {
+                            part_price
+                        };
                         let vacc = AccountId::NpcEco(format!("vendor:{vendor_id}"));
                         let cur_buyer_bal = world.ledger.balance(&buyer_acc);
-                        if cur_buyer_bal < part_price {
+                        if cur_buyer_bal < eff_price {
                             continue;
                         }
                         world.ledger.transfer(
                             buyer_acc.clone(),
                             vacc.clone(),
-                            part_price,
+                            eff_price,
                             format!("civilian_ship_component:{}:{vendor_id}", sector.label_zh()),
                             None,
                         )?;
-                        hull_spent += part_price;
+                        hull_spent += eff_price;
                         used_vendor = true;
                         if diverted_from_monopoly {
                             diverted_alt = true;
@@ -3497,7 +4043,7 @@ fn settle_civilian_demand_and_patent_royalties_month(
                         if let Some(v) =
                             world.contracts.patent_ecosystem.vendors.get_mut(&vendor_id)
                         {
-                            v.monthly_revenue_acc += part_price;
+                            v.monthly_revenue_acc += eff_price;
                             v.monthly_civilian_orders_acc += 1;
                         }
 
@@ -3897,8 +4443,20 @@ fn settle_vendors_pnl_rd_and_dividends_month(
 
         let gross_profit = (rev - opex_paid - royalties_paid).max(Milli::ZERO);
 
-        // 2) Corporate income tax (`15%` -> `Polity(home_polity)`)
-        let want_tax = gross_profit.mul_bp(VENDOR_PROFIT_TAX_BP);
+        // 2) Corporate income tax driven by home polity's REAL tax policy (low-tax societies let
+        //    private innovators retain far more profit for R&D; high-tax extractive states choke them!)
+        let home_climate = world
+            .contracts
+            .patent_ecosystem
+            .polity_innovation_climate
+            .get(&home_pid)
+            .cloned();
+        let vendor_tax_bp = home_climate
+            .as_ref()
+            .map(|c| c.effective_tax_bp as i64)
+            .unwrap_or(VENDOR_PROFIT_TAX_BP)
+            .clamp(500, 4_500);
+        let want_tax = gross_profit.mul_bp(vendor_tax_bp);
         let tax_paid = want_tax.min(world.ledger.balance(&vacc));
         if tax_paid.raw() > 0 {
             world.ledger.transfer(
@@ -3915,10 +4473,19 @@ fn settle_vendors_pnl_rd_and_dividends_month(
 
         let net_profit = (gross_profit - tax_paid).max(Milli::ZERO);
 
-        // 3) Specialized R&D reinvestment (`25%..=45%` of post-tax net profit -> `Households(home_polity)`)
+        // 3) Specialized R&D reinvestment (`25%..=45%` of post-tax net profit + higher reinvestment when
+        //    private capital & neglect margins are booming -> `Households(home_polity)`)
         let working_reserve = Milli::from_int(350);
         let free_cash = (world.ledger.balance(&vacc) - working_reserve).max(Milli::ZERO);
-        let rd_spend = net_profit.mul_bp(reinvest_bp as i64).min(free_cash);
+        let is_neglected_niche = home_climate
+            .as_ref()
+            .is_some_and(|cl| cl.monopoly_neglected_frontiers.contains(&primary_f));
+        let eff_reinvest_bp = if is_neglected_niche && equity_bp < 10_000 {
+            (reinvest_bp as i64 + 1_200).min(6_000)
+        } else {
+            reinvest_bp as i64
+        };
+        let rd_spend = net_profit.mul_bp(eff_reinvest_bp).min(free_cash);
         if rd_spend.raw() > 0 {
             world.ledger.transfer(
                 vacc.clone(),
@@ -3980,11 +4547,32 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             }
         }
 
-        // 5) Advance Vendor specialized physical Figure-of-Merit (`focus_share` + `isqrt` + civilian sample flywheel;
-        //    100% buyout conglomerate subsidiaries lose independent focus ceiling & civilian order samples!)
+        // 5) Advance Vendor specialized physical Figure-of-Merit driven by:
+        //    - Private capital agility (`private_rd_efficiency_bp`: `1.35x..1.55x` vs monopoly `1.0x` in low-tax
+        //      developed societies; drops to `0.55x..0.75x` in high-tax capital-starved societies!);
+        //    - Existing basic-science foundation (`basic_science_foundation_bp`);
+        //    - Galactic/home empirical physics discovery ceiling (ZERO hidden-truth leak!);
+        //    - 100% buyout conglomerate subsidiaries lose independent agility & civilian volume learning!
         let gen_cap = world.rules_cfg.rd_generalist_ceiling_bp;
         let spec_cap = world.rules_cfg.rd_specialist_ceiling_bp;
         let thresholds = world.rules_cfg.rd_gen_metric_thresholds_bp;
+        let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(primary_f);
+        let galactic_emp_cap =
+            galactic_empirical_domain_fom_cap_bp(world, dom_id, thresholds[1] + 350, spec_cap);
+        let private_eff_bp: i64 = if equity_bp >= 10_000 {
+            damp_bp // 100% monopoly buyout -> bureaucratic drag (`75%`)
+        } else {
+            let base_eff = home_climate
+                .as_ref()
+                .map(|c| c.private_rd_efficiency_bp)
+                .unwrap_or(11_500);
+            let basic_sci_boost = home_climate
+                .as_ref()
+                .map(|c| (c.basic_science_foundation_bp as i64 * 1_600) / 10_000)
+                .unwrap_or(400);
+            let niche_hustle = if is_neglected_niche { 1_100 } else { 0 };
+            (base_eff + basic_sci_boost + niche_hustle).clamp(5_500, 16_500)
+        };
         let mut upgraded_to: Option<(u8, i64)> = None;
         if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
             v.last_month_revenue = rev;
@@ -4002,7 +4590,7 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             let v_focus_bp: u16 = if v.is_full_buyout() {
                 3_200 // Absorbed into sprawling conglomerate bureaucracy -> loses boutique pinnacle focus!
             } else if v.secondary_frontier.is_none() {
-                10_000 // 100% single-domain specialist (TSMC/ASML/Rolls-Royce archetype)
+                10_000 // 100% single-domain specialist
             } else {
                 7_200 // Dual-lineage specialist
             };
@@ -4013,13 +4601,14 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             let eff_budget = rd_spend + sample_equiv_budget;
 
             if eff_budget.raw() > 0 {
-                let ceil_bp = compute_domain_achievable_ceiling_bp(
+                let raw_ceil = compute_domain_achievable_ceiling_bp(
                     v_focus_bp,
                     eff_budget.max(Milli::from_int(35)),
                     eff_samples,
                     gen_cap,
                     spec_cap,
                 );
+                let ceil_bp = raw_ceil.min(galactic_emp_cap);
                 v.achievable_ceiling_bp = ceil_bp;
                 let cur_fom = v
                     .figure_of_merit_bp
@@ -4029,7 +4618,7 @@ fn settle_vendors_pnl_rd_and_dividends_month(
                     ceil_bp,
                     eff_budget,
                     v_focus_bp,
-                    damp_bp,
+                    private_eff_bp,
                 );
                 v.figure_of_merit_bp = next_fom;
                 let new_gen = classify_gen_from_fom_bp(next_fom, &thresholds);
@@ -4301,6 +4890,21 @@ pub struct ViewPolityCivilianDemand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ViewPrivateInnovationClimate {
+    pub polity_id: String,
+    pub effective_tax_bp: u16,
+    pub social_development_bp: u32,
+    pub basic_science_foundation_bp: u32,
+    pub private_capital_index_bp: u32,
+    pub private_rd_efficiency_bp: i64,
+    pub neglect_margin_bonus_bp: i64,
+    pub monopoly_neglected_frontiers_zh: Vec<String>,
+    pub last_month_venture_inflow: Milli,
+    pub cumulative_venture_inflow: Milli,
+    pub corp_forced_broad_rd: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ViewPatentEcosystem {
     pub active_frontiers: Vec<String>,
     pub monthly_budget_per_frontier: Milli,
@@ -4327,6 +4931,7 @@ pub struct ViewPatentEcosystem {
     pub cumulative_patent_royalties_to_corp: Milli,
     pub last_month_vendor_dividends_to_corp: Milli,
     pub cumulative_vendor_dividends_to_corp: Milli,
+    pub private_innovation_climate: ViewPrivateInnovationClimate,
 }
 
 pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosystem {
@@ -4678,6 +5283,29 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         })
         .collect();
 
+    let climate_src = book
+        .polity_innovation_climate
+        .get(host_polity)
+        .cloned()
+        .unwrap_or_else(|| compute_polity_private_innovation_climate(world, host_polity, Milli::ZERO));
+    let private_innovation_climate = ViewPrivateInnovationClimate {
+        polity_id: climate_src.polity_id,
+        effective_tax_bp: climate_src.effective_tax_bp,
+        social_development_bp: climate_src.social_development_bp,
+        basic_science_foundation_bp: climate_src.basic_science_foundation_bp,
+        private_capital_index_bp: climate_src.private_capital_index_bp,
+        private_rd_efficiency_bp: climate_src.private_rd_efficiency_bp,
+        neglect_margin_bonus_bp: climate_src.neglect_margin_bonus_bp,
+        monopoly_neglected_frontiers_zh: climate_src
+            .monopoly_neglected_frontiers
+            .iter()
+            .map(|f| f.label_zh().to_string())
+            .collect(),
+        last_month_venture_inflow: climate_src.last_month_venture_inflow,
+        cumulative_venture_inflow: climate_src.cumulative_venture_inflow,
+        corp_forced_broad_rd: climate_src.corp_forced_broad_rd,
+    };
+
     ViewPatentEcosystem {
         active_frontiers: plan
             .active_frontiers
@@ -4712,6 +5340,7 @@ pub fn project_patent_ecosystem(world: &WorldV2, seat: &Seat) -> ViewPatentEcosy
         cumulative_patent_royalties_to_corp: book.cumulative_patent_royalties_to_corp,
         last_month_vendor_dividends_to_corp: book.last_month_vendor_dividends_to_corp,
         cumulative_vendor_dividends_to_corp: book.cumulative_vendor_dividends_to_corp,
+        private_innovation_climate,
     }
 }
 
@@ -5484,5 +6113,146 @@ mod tests {
         );
         assert_eq!(world.ledger.cumulative_external_flow, initial_ext);
         world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn private_capital_low_tax_and_dev_beats_extractive_tax_and_forces_broad_monopoly_rd() {
+        let mut world_rich = make_test_world();
+        let mut world_poor = make_test_world();
+        let init_ext_rich = world_rich.ledger.cumulative_external_flow;
+        let init_ext_poor = world_poor.ledger.cumulative_external_flow;
+        let pid = world_rich.player_polity_id.clone();
+
+        // Rich, low-tax, highly developed society -> booming private capital & agile independent vendors!
+        if let Some(pol) = world_rich.polities.get_mut(&pid) {
+            pol.fiscal.poll_tax_tier = crate::v2::types::PollTaxTier::VeryLow;
+            pol.fiscal
+                .sector_tax_bp
+                .insert(crate::v2::types::FirmSector::HiTech, 600);
+            pol.fiscal
+                .sector_tax_bp
+                .insert(crate::v2::types::FirmSector::HeavyAlloy, 600);
+        }
+        for pl in world_rich.galaxy.planets.values_mut() {
+            if pl.owner_polity.as_deref() == Some(pid.as_str()) {
+                pl.infra_score_bp = 14_500;
+                pl.dev
+                    .civic_projects
+                    .insert(crate::v2::types::ImperialProjectKind::ImperialAcademy, 3);
+            }
+        }
+
+        // High-tax, underdeveloped, capital-drained society -> starved private capital!
+        if let Some(pol) = world_poor.polities.get_mut(&pid) {
+            pol.fiscal.poll_tax_tier = crate::v2::types::PollTaxTier::VeryHigh;
+            pol.fiscal
+                .sector_tax_bp
+                .insert(crate::v2::types::FirmSector::HiTech, 4_200);
+            pol.fiscal
+                .sector_tax_bp
+                .insert(crate::v2::types::FirmSector::HeavyAlloy, 4_200);
+        }
+        for pl in world_poor.galaxy.planets.values_mut() {
+            if pl.owner_polity.as_deref() == Some(pid.as_str()) {
+                pl.infra_score_bp = 7_500;
+            }
+        }
+        // Drain domestic private savings into the sovereign treasury (100% SFC internal transfer!)
+        let drain_pool = world_poor
+            .ledger
+            .balance(&AccountId::DomesticCorpPool(pid.clone()))
+            .mul_bp(9_000);
+        if drain_pool > Milli::ZERO {
+            world_poor
+                .ledger
+                .transfer(
+                    AccountId::DomesticCorpPool(pid.clone()),
+                    AccountId::Polity(pid.clone()),
+                    drain_pool,
+                    "test_extractive_tax_drain_pool",
+                    None,
+                )
+                .unwrap();
+        }
+        let drain_hh = world_poor
+            .ledger
+            .balance(&AccountId::Households(pid.clone()))
+            .mul_bp(8_500);
+        if drain_hh > Milli::ZERO {
+            world_poor
+                .ledger
+                .transfer(
+                    AccountId::Households(pid.clone()),
+                    AccountId::Polity(pid.clone()),
+                    drain_hh,
+                    "test_extractive_tax_drain_hh",
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Both worlds' MegaCorp focuses narrowly on 1 frontier -> leaves 5 high-margin neglected niches!
+        for w in [&mut world_rich, &mut world_poor] {
+            let cid = w.player_corp_id.clone();
+            let _ = set_active_rd_frontiers(
+                w,
+                &cid,
+                vec!["KeelGravityMaterials".into()],
+                Milli::from_int(100),
+            );
+        }
+
+        for _ in 0..8 {
+            settle_patent_ecosystem_month(&mut world_rich).unwrap();
+            settle_patent_ecosystem_month(&mut world_poor).unwrap();
+        }
+
+        let cl_rich = &world_rich.contracts.patent_ecosystem.polity_innovation_climate[&pid];
+        let cl_poor = &world_poor.contracts.patent_ecosystem.polity_innovation_climate[&pid];
+        assert!(
+            cl_rich.private_capital_index_bp > cl_poor.private_capital_index_bp + 3_000,
+            "Low-tax developed society ({}) must have far stronger private capital than extractive state ({})",
+            cl_rich.private_capital_index_bp,
+            cl_poor.private_capital_index_bp
+        );
+        assert!(
+            cl_rich.private_rd_efficiency_bp > 12_000 && cl_poor.private_rd_efficiency_bp < 9_000,
+            "Rich private capital must beat official 1.0x R&D efficiency ({}bp), while starved state stalls ({}bp)",
+            cl_rich.private_rd_efficiency_bp,
+            cl_poor.private_rd_efficiency_bp
+        );
+        assert!(
+            cl_rich.cumulative_venture_inflow > Milli::ZERO,
+            "Monopoly-neglected high-margin niches in rich society must attract real private venture capital!"
+        );
+        assert!(
+            !cl_rich.corp_forced_broad_rd && cl_poor.corp_forced_broad_rd,
+            "Starved private capital must force monopoly MegaCorp into broader in-house R&D!"
+        );
+
+        let rich_home_fom: i64 = world_rich
+            .contracts
+            .patent_ecosystem
+            .vendors
+            .values()
+            .filter(|v| v.home_polity_id == pid)
+            .map(|v| v.figure_of_merit_bp)
+            .sum();
+        let poor_home_fom: i64 = world_poor
+            .contracts
+            .patent_ecosystem
+            .vendors
+            .values()
+            .filter(|v| v.home_polity_id == pid)
+            .map(|v| v.figure_of_merit_bp)
+            .sum();
+        assert!(
+            rich_home_fom > poor_home_fom,
+            "Home independent vendors must progress faster under abundant private capital ({rich_home_fom}) than heavy-tax starvation ({poor_home_fom})"
+        );
+        assert_eq!(world_rich.ledger.cumulative_external_flow, init_ext_rich);
+        assert_eq!(world_poor.ledger.cumulative_external_flow, init_ext_poor);
+        world_rich.ledger.verify_invariants().unwrap();
+        world_poor.ledger.verify_invariants().unwrap();
     }
 }

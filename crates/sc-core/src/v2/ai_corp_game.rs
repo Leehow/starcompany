@@ -326,58 +326,52 @@ fn compute_doctrine_payoffs_nano(
     let swarm = threat.bio_swarm_share_bp as i128;
     let peace = threat.peacetime_logistics_opportunity_bp as i128;
 
-    // 0: SpinalKineticKiter — crushes HoneycombPDWall (+4,800) & AntiSwarmThermalSweeper (+4,100);
-    //    punished by missile/nozzle-sniping wolfpacks (-3,400), boarding ambush (-1,600), & swarm overkill (-2,200).
-    let raw_kiter = armor * 4_800
-        + thm * 4_100
-        + kiter * 400
-        + hollow * 900
-        - wolf * 3_400
-        - board * 1_600
+    // Balanced 5-way non-transitive rock-paper-scissors matrix (eliminates pre-swarm SpinalKineticKiter hegemony!):
+    // - SpinalKineticKiter crushes HoneycombPDWall & ArmedLogisticsArk, punished by Boarding & ThermalSweeper & Wolfpack;
+    // - HoneycombPDWall crushes Boarding & ThermalSweeper & Wolfpack, punished by SpinalKineticKiter;
+    // - BoardingAssaultCarrier crushes Hollow/Logistics & SpinalKineticKiter, punished by HoneycombPDWall & BioSwarm;
+    // - AntiSwarmThermalSweeper crushes BioSwarm, Wolfpack & agile SpinalKineticKiters (instant-hit beams!), punished by HoneycombPDWall;
+    // - ArmedLogisticsArk dominates peacetime trade & Voyager ventures, vulnerable to wartime raiders.
+    let raw_kiter = armor * 3_600
+        + hollow * 1_400
+        - thm * 1_600
+        - wolf * 2_800
+        - board * 2_400
         - swarm * 2_200
         - peace * 600;
 
-    // 1: HoneycombPDWall — crushes BoardingAssaultCarrier (+4,900) & missile wolfpacks (+4,500);
-    //    punished by SpinalKineticKiter armor-piercing duels (-3,800) & bio-swarm acid attrition (-1,100).
-    let raw_honeycomb = board * 4_900
-        + wolf * 4_500
-        + armor * 300
+    let raw_honeycomb = board * 4_200
+        + wolf * 3_800
+        + thm * 2_400
+        + armor * 400
         + hollow * 400
-        - kiter * 3_800
-        - thm * 900
-        - swarm * 1_100
-        - peace * 500;
+        - kiter * 2_600
+        - swarm * 1_000
+        - peace * 400;
 
-    // 2: BoardingAssaultCarrier — crushes hollow/expensive OpenMegaBay Capital & Logistics ships (+5,200)
-    //    and unscreened SpinalKineticKiters (+2,400) via intact ship capture;
-    //    shredded by HoneycombPDWall (-4,400) and completely useless against bio-swarm organisms (-5,000).
-    let raw_boarding = hollow * 5_200
-        + kiter * 2_400
-        + thm * 1_100
-        - armor * 4_400
+    let raw_boarding = hollow * 4_600
+        + kiter * 2_800
+        + thm * 900
+        - armor * 3_400
         - board * 200
-        - wolf * 1_400
-        - swarm * 5_000
-        - peace * 800;
-
-    // 3: AntiSwarmThermalSweeper — crushes massive homogeneous "void_swarm" broods (+5,800)
-    //    and light evasion wolfpacks (+1,800); out-duelled by civilized SpinalKineticKiter (-3,600) & heavy armor (-1,800).
-    let raw_antiswarm = swarm * 5_800
-        + wolf * 1_800
-        + board * 900
-        - kiter * 3_600
-        - armor * 1_800
-        - hollow * 700
+        - wolf * 1_200
+        - swarm * 4_800
         - peace * 700;
 
-    // 4: ArmedLogisticsArk — dominates deep peacetime trade & Voyager/expeditionary yield (+4,200);
-    //    preyed upon by BoardingAssaultCarrier (-4,600), wolfpacks (-2,800), kiters (-2,400), & bio-swarms (-4,800).
-    let raw_ark = peace * 4_200
+    let raw_antiswarm = swarm * 5_800
+        + wolf * 2_400
+        + kiter * 2_100
+        + board * 1_300
+        - armor * 2_400
         - hollow * 400
-        - board * 4_600
-        - wolf * 2_800
-        - kiter * 2_400
-        - armor * 1_200
+        - peace * 500;
+
+    let raw_ark = peace * 4_200
+        - hollow * 300
+        - board * 4_200
+        - wolf * 2_400
+        - kiter * 2_100
+        - armor * 1_000
         - swarm * 4_800;
 
     let raw = [raw_kiter, raw_honeycomb, raw_boarding, raw_antiswarm, raw_ark];
@@ -510,9 +504,9 @@ impl PrmPlusRegretState {
     }
 }
 
-/// Compute `corp`'s own certified component & effective frontier tech bonus (`0..=650 bp`) per doctrine.
-/// Strictly inspects ONLY `corp`'s own `science.components` (`stage == Certified`) and public/licensed
-/// `patent_ecosystem.effective_corp_frontier_gen(&corp.id, ..)` — ZERO rival `vtruth` access!
+/// Compute `corp`'s own certified component, effective frontier & empirical cosmos bonus (`0..=1_650 bp`) per doctrine.
+/// Strictly inspects ONLY `corp`'s own `science.components`, `science.domain_states`, and public/licensed
+/// `patent_ecosystem.effective_corp_frontier_gen(&corp.id, ..)` — ZERO rival `vtruth` or hidden cosmos access!
 pub fn compute_corp_own_doctrine_tech_bonuses_bp(world: &WorldV2, corp: &CorpState) -> [i64; 5] {
     let mut bonuses = [0i64; 5];
     for d in AiShipDoctrine::ALL {
@@ -525,7 +519,26 @@ pub fn compute_corp_own_doctrine_tech_bonuses_bp(world: &WorldV2, corp: &CorpSta
             .contracts
             .patent_ecosystem
             .effective_corp_frontier_gen(&corp.id, f2) as i64;
-        let frontier_bonus = ((g1.saturating_sub(1) + g2.saturating_sub(1)) * 65).min(420);
+        let frontier_bonus = ((g1.saturating_sub(1) + g2.saturating_sub(1)) * 135).min(1_050);
+
+        let mut empirical_bonus = 0i64;
+        for f in [f1, f2] {
+            let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(f);
+            if let Some(ds) = corp.science.domain_states.get(dom_id) {
+                let best_ok = ds
+                    .pool
+                    .all_observations()
+                    .into_iter()
+                    .filter(|o| o.failure_code == 0)
+                    .map(|o| o.y_bp)
+                    .max()
+                    .unwrap_or(10_000);
+                if best_ok > 10_600 {
+                    empirical_bonus += ((best_ok - 10_600) / 8).min(300);
+                }
+            }
+        }
+        empirical_bonus = empirical_bonus.min(550);
 
         let mut custom_cert_bonus = 0i64;
         for comp in corp.science.components.values() {
@@ -559,11 +572,12 @@ pub fn compute_corp_own_doctrine_tech_bonuses_bp(world: &WorldV2, corp: &CorpSta
                     _ => false,
                 };
                 if matches_doc {
-                    custom_cert_bonus = (custom_cert_bonus + 75).min(230);
+                    custom_cert_bonus = (custom_cert_bonus + 85).min(300);
                 }
             }
         }
-        bonuses[d.index()] = (frontier_bonus + custom_cert_bonus).clamp(0, 650);
+        bonuses[d.index()] =
+            ((frontier_bonus + empirical_bonus + custom_cert_bonus) * 145 / 100).clamp(0, 2_600);
     }
     bonuses
 }
@@ -1746,42 +1760,88 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
         .map(|y| y.berths)
         .unwrap_or(0);
 
-    // Determine eligible chassis tiers for this Corp
-    let mut target_tiers = Vec::new();
-    if cap_berths > 0 {
-        let keel_gen = world
-            .contracts
-            .patent_ecosystem
-            .effective_corp_frontier_gen(&corp.id, TechFrontier::KeelGravityMaterials);
-        let any_hegemon_for_titan = keel_gen >= 3
-            && world.polities.values().any(|pol| {
-                !pol.defeated
-                    && pol.id != VOID_SWARM_POLITY_ID
-                    && (pol.id == corp.host_polity_id
-                        || (world.charter.arms_export
-                            && world
-                                .polities
-                                .get(&corp.host_polity_id)
-                                .and_then(|hp| hp.diplomacy.get(&pol.id))
-                                .is_some_and(|d| matches!(d, DiplomaticState::TradePact))))
-                    && evaluate_emergent_naval_sustainability(
-                        world,
-                        pol,
-                        YardScale::Capital,
-                        true,
-                    )
-                    .can_sustain_additional_hull
-            });
-        if any_hegemon_for_titan {
-            target_tiers.push(BlockChassisTier::Titan);
+    // Determine eligible chassis tiers ordered by empirically discovered scale polarity in THIS cosmos!
+    // Strictly reads ONLY `corp.science.domain_states` (`scale_bp >= 16_000` vs `<= 8_000` yields, ZERO truth access!).
+    let mut big_y_sum: i64 = 0;
+    let mut big_cnt: i64 = 0;
+    let mut small_y_sum: i64 = 0;
+    let mut small_cnt: i64 = 0;
+    for ds in corp.science.domain_states.values() {
+        for o in ds.pool.all_observations() {
+            if o.failure_code == 0 {
+                if o.scale_bp >= 16_000 {
+                    big_y_sum += o.y_bp;
+                    big_cnt += 1;
+                } else if o.scale_bp <= 8_000 {
+                    small_y_sum += o.y_bp;
+                    small_cnt += 1;
+                }
+            }
         }
-        target_tiers.push(BlockChassisTier::Capital);
     }
-    if med_berths > 0 {
-        target_tiers.push(BlockChassisTier::Medium);
-    }
-    if small_berths > 0 {
-        target_tiers.push(BlockChassisTier::Small);
+    let scale_bias = if big_cnt >= 2 && small_cnt >= 2 {
+        (big_y_sum / big_cnt) - (small_y_sum / small_cnt)
+    } else {
+        0
+    };
+
+    let mut target_tiers = Vec::new();
+    let push_cap = |v: &mut Vec<BlockChassisTier>| {
+        if cap_berths > 0 {
+            let keel_gen = world
+                .contracts
+                .patent_ecosystem
+                .effective_corp_frontier_gen(&corp.id, TechFrontier::KeelGravityMaterials);
+            let any_hegemon_for_titan = keel_gen >= 3
+                && world.polities.values().any(|pol| {
+                    !pol.defeated
+                        && pol.id != VOID_SWARM_POLITY_ID
+                        && (pol.id == corp.host_polity_id
+                            || (world.charter.arms_export
+                                && world
+                                    .polities
+                                    .get(&corp.host_polity_id)
+                                    .and_then(|hp| hp.diplomacy.get(&pol.id))
+                                    .is_some_and(|d| matches!(d, DiplomaticState::TradePact))))
+                        && evaluate_emergent_naval_sustainability(
+                            world,
+                            pol,
+                            YardScale::Capital,
+                            true,
+                        )
+                        .can_sustain_additional_hull
+                });
+            if any_hegemon_for_titan {
+                v.push(BlockChassisTier::Titan);
+            }
+            v.push(BlockChassisTier::Capital);
+        }
+    };
+    if scale_bias <= -180 {
+        if small_berths > 0 {
+            target_tiers.push(BlockChassisTier::Small);
+        }
+        if med_berths > 0 {
+            target_tiers.push(BlockChassisTier::Medium);
+        }
+        push_cap(&mut target_tiers);
+    } else if scale_bias >= 180 {
+        push_cap(&mut target_tiers);
+        if med_berths > 0 {
+            target_tiers.push(BlockChassisTier::Medium);
+        }
+        if small_berths > 0 {
+            target_tiers.push(BlockChassisTier::Small);
+        }
+    } else {
+        // Neutral scale -> Capital & Medium flagship line first, Small screens alongside
+        push_cap(&mut target_tiers);
+        if med_berths > 0 {
+            target_tiers.push(BlockChassisTier::Medium);
+        }
+        if small_berths > 0 {
+            target_tiers.push(BlockChassisTier::Small);
+        }
     }
 
     // 1. Emit `DesignMacroBlockBlueprint` for the highest-priority chassis tier where `d_star`
@@ -3188,31 +3248,31 @@ pub fn score_corp_comparative_advantage_frontiers(
             }
         };
 
-        // Domestic supplier cluster synergy: local vendors in `host_polity_id` create skilled talent & immediate patent adoption!
+        // Domestic supplier cluster synergy (modest local advantage, never overriding cosmos physics!)
         for v in book.vendors.values() {
             if v.home_polity_id == corp.host_polity_id {
                 if v.primary_frontier == f {
-                    comp_adv += 1_350;
+                    comp_adv += 450;
                 } else if v.secondary_frontier == Some(f) {
-                    comp_adv += 780;
+                    comp_adv += 220;
                 }
             }
         }
 
         // Corporate industrial doctrine & PRM+ counter-meta demand alignment
         comp_adv += match (corp.doctrine, f) {
-            (CorpDoctrine::VerticalTitan, TechFrontier::KeelGravityMaterials | TechFrontier::HeavyNavalOrdnance) => 420,
-            (CorpDoctrine::SkunkWorks, TechFrontier::FireControlSupercomputing | TechFrontier::ThermalSuperconductors) => 420,
-            (CorpDoctrine::DefensePrime, TechFrontier::HeavyNavalOrdnance | TechFrontier::FireControlSupercomputing) => 420,
-            (CorpDoctrine::PatentSyndicate, TechFrontier::ThermalSuperconductors | TechFrontier::FireControlSupercomputing) => 420,
-            (CorpDoctrine::FreeTrader, TechFrontier::MagneticTorchPropulsion | TechFrontier::ClosedLoopBiosphere) => 420,
+            (CorpDoctrine::VerticalTitan, TechFrontier::KeelGravityMaterials | TechFrontier::HeavyNavalOrdnance) => 260,
+            (CorpDoctrine::SkunkWorks, TechFrontier::FireControlSupercomputing | TechFrontier::ThermalSuperconductors) => 260,
+            (CorpDoctrine::DefensePrime, TechFrontier::HeavyNavalOrdnance | TechFrontier::FireControlSupercomputing) => 260,
+            (CorpDoctrine::PatentSyndicate, TechFrontier::ThermalSuperconductors | TechFrontier::FireControlSupercomputing) => 260,
+            (CorpDoctrine::FreeTrader, TechFrontier::MagneticTorchPropulsion | TechFrontier::ClosedLoopBiosphere) => 260,
             _ => 0,
         };
         if f == doc_f1 || f == doc_f2 {
-            comp_adv += 320;
+            comp_adv += 260;
         }
 
-        // B. Unmet galaxy royalty potential
+        // B. Unmet galaxy royalty potential (scaled gently so it doesn't artificially flatten 7 corps onto all 6 domains!)
         let civ_hulls = civ_demand_by_frontier.get(&f).copied().unwrap_or(10);
         let active_rival_listings: Vec<_> = book
             .listings
@@ -3220,43 +3280,85 @@ pub fn score_corp_comparative_advantage_frontiers(
             .filter(|l| l.active && !l.in_public_pool && l.frontier == f && l.owner_corp_id != corp.id)
             .collect();
         let scarcity_bonus = match active_rival_listings.len() {
-            0 => 1_350,
-            1 => 550,
+            0 => 320,
+            1 => 120,
             _ => 0,
         };
-        let unmet_royalty_potential = (civ_hulls * 22).min(1_600) + scarcity_bonus;
+        let unmet_royalty_potential = (civ_hulls * 12).min(720) + scarcity_bonus;
 
-        // C. Crowding penalty by existing high-gen patents & foreign higher-gen open vendors
+        // C. Modest patent competition & agile-private-vendor substitution:
         let mut crowding_penalty: i64 = 0;
         for l in &active_rival_listings {
             if l.tech_gen >= own_gen {
-                crowding_penalty += 1_150 + ((l.tech_gen - own_gen) as i64) * 650;
+                crowding_penalty += 340 + ((l.tech_gen - own_gen) as i64) * 260;
             } else {
-                crowding_penalty += 350;
+                crowding_penalty += 100;
             }
         }
         for v in book.vendors.values() {
-            if v.home_polity_id != corp.host_polity_id
-                && !v.embargo_foreign
-                && v.serves_frontier(f)
-                && v.tech_gen > own_gen
-            {
-                crowding_penalty += ((v.tech_gen - own_gen) as i64) * 480;
+            if !v.embargo_foreign && v.serves_frontier(f) && v.tech_gen > own_gen {
+                crowding_penalty += ((v.tech_gen - own_gen) as i64) * 320;
             }
         }
 
-        // D. Sunk R&D momentum (prevents thrashing an in-progress breakthrough mid-generation!)
+        // D. Sunk R&D momentum
         let mut momentum: i64 = 0;
         if let Some(fp) = own_prog {
             let req = frontier_work_required(fp.own_gen).raw().max(1);
             let pct_bp = ((fp.progress.raw() as i128 * 10_000) / (req as i128)).clamp(0, 10_000) as i64;
-            momentum += (pct_bp * 14) / 100; // up to +1,400 bp when right at breakthrough
+            momentum += (pct_bp * 10) / 100;
             if plan_opt.is_some_and(|pl| pl.active_frontiers.contains(&f)) && fp.progress > Milli::ZERO {
-                momentum += 380;
+                momentum += 280;
             }
         }
 
-        let total_score = comp_adv + unmet_royalty_potential - crowding_penalty + momentum;
+        // E. Empirical Cosmic Physics Discovery Signal (strictly from corp's OWN `domain_states`, ZERO hidden truth!)
+        let mut empirical_cosmos_signal: i64 = 0;
+        let dom_id = crate::v2::corp_science::cosmic_domain_for_frontier(f);
+        if let Some(ds) = corp.science.domain_states.get(dom_id) {
+            if ds.fitted.n_observations > 0 {
+                let mut best_ok_y: i64 = 10_000;
+                let mut fail_cnt: i64 = 0;
+                for o in ds.pool.all_observations() {
+                    if o.failure_code == 0 {
+                        if o.y_bp > best_ok_y {
+                            best_ok_y = o.y_bp;
+                        }
+                    } else {
+                        fail_cnt += 1;
+                    }
+                }
+                if ds.fitted.n_ok_observations >= 3 {
+                    let (_, _, est_y) = ds.fitted.estimated_best_operating_point(
+                        &ds.pool,
+                        ds.last_slice_scale_bp as i64,
+                        ds.last_slice_material.index() as u8,
+                        0,
+                        0,
+                    );
+                    best_ok_y = best_ok_y.max(est_y);
+                }
+                let yield_bonus = (((best_ok_y - 10_400).max(0) * 240) / 100).min(8_800);
+                let cliff_pen = (fail_cnt * 520).min(3_200);
+                let anomaly_bonus = (ds
+                    .fitted
+                    .anomaly_clusters
+                    .iter()
+                    .filter(|c| c.confirmed)
+                    .count() as i64
+                    * 900)
+                    .min(1_800);
+                let wall_pen = if ds.fitted.n_ok_observations >= 4 && best_ok_y <= 11_750 {
+                    1_200
+                } else {
+                    0
+                };
+                empirical_cosmos_signal = yield_bonus + anomaly_bonus - cliff_pen - wall_pen;
+            }
+        }
+
+        let total_score =
+            comp_adv + unmet_royalty_potential - crowding_penalty + momentum + empirical_cosmos_signal;
         scored.push((f, total_score));
     }
 
@@ -3426,11 +3528,18 @@ pub fn plan_corp_rd_patents_and_vendors_month(
         })
         .map(|fp| fp.own_gen)
         .unwrap_or(1);
-    // Concentrate 100% organizational focus on 1 flagship domain when pushing past Gen.4 into
-    // World-Class Pinnacle (Gen.5–Gen.6) or when cash is in the lean 550..1,400 Cr band!
-    let target_focus_count = if cur_m >= 25
-        && (avail_for_rd < Milli::from_int(1_400) || top1_own_gen >= 4)
-    {
+    // Emergent Specialization Breadth interlocked with Private Capital & Social Development:
+    let home_climate_opt = book.polity_innovation_climate.get(&corp.host_polity_id);
+    let private_starved = home_climate_opt.is_some_and(|c| c.corp_forced_broad_rd);
+    let target_focus_count = if private_starved && avail_for_rd >= Milli::from_int(800) {
+        if home_climate_opt.is_some_and(|c| c.private_capital_index_bp < 5_800)
+            && avail_for_rd >= Milli::from_int(1_600)
+        {
+            4usize
+        } else {
+            3usize
+        }
+    } else if cur_m >= 25 && (avail_for_rd < Milli::from_int(1_400) || top1_own_gen >= 4) {
         1usize
     } else {
         2usize
@@ -4453,6 +4562,8 @@ mod tests {
                 status: ProcurementStatus::Active,
                 settlement_mode: SettlementMode::LegacyPrepaid,
                 milestone_schedule: None,
+                spec_revision: 0,
+                law_epoch: 0,
             },
         );
 
@@ -4523,6 +4634,8 @@ mod tests {
                     frozen_blueprint: Some(bp),
                     settlement_mode: SettlementMode::LegacyPrepaid,
                     milestone_schedule: None,
+                    spec_revision: 0,
+                    law_epoch: 0,
                 });
         }
 
@@ -4609,6 +4722,8 @@ mod tests {
                 status: ProcurementStatus::Active,
                 settlement_mode: SettlementMode::RollingMilestone,
                 milestone_schedule: Some(sched.clone()),
+                spec_revision: 0,
+                law_epoch: 0,
             },
         );
         let hq_sys = w.corps[&cid].hq_system_id.clone();
@@ -4645,6 +4760,8 @@ mod tests {
                 frozen_blueprint: Some(bp),
                 settlement_mode: SettlementMode::RollingMilestone,
                 milestone_schedule: Some(sched),
+                spec_revision: 0,
+                law_epoch: 0,
             });
 
         // 1. At 92 funding_hold_days -> emits MoveBuildJobToLayupMooring(resume_to_slipway: false)

@@ -2229,6 +2229,108 @@ fn render_corp_science(out: &mut String, view: &Value) {
             f(ms, "/cumulative_inhouse_service_cost"),
         ));
     }
+    if let Some(doms) = sci
+        .get("cosmic_domains")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.push_str(&format!(
+            "  [COSMIC PHYSICS DOMAINS (6 · law_epoch={} · probe_cost={} Cr)]\n",
+            i(sci, "/law_epoch"),
+            i(sci, "/probe_cost_cr"),
+        ));
+        for d in doms {
+            let dom_id = s(d, "/domain_id");
+            let mat_id = s(d, "/slice_material_id");
+            let slice_x2 = i(d, "/slice/x2_bp");
+            let slice_scale = i(d, "/slice/scale_bp");
+            let slice_u1 = i(d, "/slice/u1_bp");
+            let slice_u2 = i(d, "/slice/u2_bp");
+            out.push_str(&format!(
+                "    {} ({}) tier={} obs={}/{} MAD={}bp RMS={}bp fail_m={} | slice(x2={} mat={} scale={} u={},{})\n",
+                dom_id,
+                s(d, "/label_zh"),
+                s(d, "/active_tier"),
+                i(d, "/n_ok_observations"),
+                i(d, "/n_observations"),
+                i(d, "/mad_raw_bp"),
+                i(d, "/residual_rms_bp"),
+                i(d, "/monthly_failures"),
+                slice_x2,
+                mat_id,
+                slice_scale,
+                slice_u1,
+                slice_u2,
+            ));
+            if let Some(pt) = d.get("pending_confirmation_target").and_then(Value::as_array) {
+                if pt.len() == 2 {
+                    out.push_str(&format!(
+                        "      [PENDING-CONFIRM {}] target=({}, {})\n",
+                        s(d, "/pending_confirmation_tier"),
+                        pt[0].as_i64().unwrap_or(0),
+                        pt[1].as_i64().unwrap_or(0),
+                    ));
+                }
+            }
+            if let Some(cls) = d
+                .get("anomaly_clusters")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                let cl_desc: Vec<String> = cls
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "({},{}) res={:+}bp n={} {}",
+                            i(c, "/center_x1_bp"),
+                            i(c, "/center_x2_bp"),
+                            i(c, "/peak_residual_bp"),
+                            i(c, "/member_count"),
+                            if b(c, "/confirmed") { "CONFIRMED" } else { "unconfirmed" }
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("      anomalies: {}\n", cl_desc.join(" | ")));
+            }
+            if let Some(pts) = d.get("curve_points").and_then(Value::as_array) {
+                let sample_row: Vec<String> = pts
+                    .iter()
+                    .step_by(2)
+                    .map(|p| {
+                        let k = match s(p, "/point_kind") {
+                            "fitted" => "F",
+                            "cliff_break" => "CLIFF",
+                            _ => "UNK",
+                        };
+                        format!(
+                            "{}:{}±{}[{}]",
+                            i(p, "/x1_bp"),
+                            i(p, "/y_bp"),
+                            i(p, "/uncertainty_bp"),
+                            k
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("      curve: {}\n", sample_row.join(" ")));
+            }
+            if let Some(probes) = d.get("recommended_probes").and_then(Value::as_array) {
+                for p in probes {
+                    out.push_str(&format!(
+                        "      probe[{}]: y~{}±{} p_fail={} | cmd: schedule_science_probe domain_id={} intensity_bp={} tuning_bp={} material_family={} scale_bp={}\n",
+                        s(p, "/tier"),
+                        i(p, "/expected_yield_bp"),
+                        i(p, "/uncertainty_bp"),
+                        fmt_bp(i(p, "/p_fail_est_bp")),
+                        dom_id,
+                        i(p, "/x1_bp"),
+                        i(p, "/x2_bp"),
+                        mat_id,
+                        slice_scale,
+                    ));
+                }
+            }
+        }
+    }
     if let Some(laws) = sci.get("physics_laws").and_then(Value::as_array) {
         out.push_str("  Physics Laws (4):\n");
         for l in laws {
@@ -2348,6 +2450,26 @@ fn render_corp_science(out: &mut String, view: &Value) {
             f(pe, "/cumulative_vendor_dividends_to_corp"),
             f(pe, "/last_month_anti_monopoly_levy"),
         ));
+        if let Some(pic) = pe.get("private_innovation_climate").filter(|v| v.is_object()) {
+            let neglected: Vec<&str> = pic
+                .get("monopoly_neglected_frontiers_zh")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  [PRIVATE CAPITAL & SOCIAL INNOVATION] tax={} dev={} basic_sci={} priv_cap_idx={} priv_rd_eff={:.2}x neglect_margin=+{} venture={:.1}/m (tot {:.1}) forced_broad_rd={} neglected=[{}]\n",
+                fmt_bp(i(pic, "/effective_tax_bp")),
+                fmt_bp(i(pic, "/social_development_bp")),
+                fmt_bp(i(pic, "/basic_science_foundation_bp")),
+                fmt_bp(i(pic, "/private_capital_index_bp")),
+                i(pic, "/private_rd_efficiency_bp") as f64 / 10_000.0,
+                fmt_bp(i(pic, "/neglect_margin_bonus_bp")),
+                f(pic, "/last_month_venture_inflow"),
+                f(pic, "/cumulative_venture_inflow"),
+                b(pic, "/corp_forced_broad_rd"),
+                neglected.join(","),
+            ));
+        }
         if let Some(fs) = pe.get("frontiers").and_then(Value::as_array) {
             out.push_str("  Frontiers (6 · Metric-Threshold Gen & Focus Ceiling):\n");
             for fr in fs {

@@ -17,6 +17,12 @@ use serde::{Deserialize, Serialize};
 use sc_v2_data::ops::lut::{BakedLut1D, BakedLutBank, ExprNode, FormulaExprDag};
 use sc_v2_data::types::CompiledV2Data;
 
+use crate::cosmos::{
+    generate_cosmic_truth_transient, sample_cosmic_observation_transient,
+    science_ai_input_to_lua_table, CorpScienceAiCandidate, CorpScienceAiInput, CorpScienceAiPlan,
+    CosmicLawTruth, CosmosSampleRequest, ObservationOutcome, CORP_SCIENCE_AI_SCRIPT,
+    COSMOS_EVAL_SCRIPT, COSMOS_GENERATE_SCRIPT,
+};
 use crate::sandbox::{
     compile_and_verify_chunk, create_hardened_v2_lua, eval_verified_chunk, from_lua_value,
     GasController, DEFAULT_HOOK_GAS_INSTRUCTIONS, DEFAULT_VM_MEMORY_LIMIT_BYTES,
@@ -216,6 +222,78 @@ impl V2LuaRuntime {
             rotation_queue: vec!["ironfang_holds".to_string()],
             factions: BTreeMap::new(),
         })?;
+        // Smoke-test Layer-B procedural cosmos scripts on a transient `TruthHost` whenever bundled.
+        if runtime.verified_chunks.contains_key(COSMOS_GENERATE_SCRIPT)
+            && runtime.verified_chunks.contains_key(COSMOS_EVAL_SCRIPT)
+        {
+            let truth = generate_cosmic_truth_transient(
+                &runtime.data,
+                "dry_run_genesis",
+                "dry_run_map",
+                "dry_run_secret",
+            )?;
+            let _ = sample_cosmic_observation_transient(
+                &runtime.data,
+                &truth,
+                &CosmosSampleRequest {
+                    domain_id: "magnetic_torch_propulsion".to_string(),
+                    x1_bp: 2_400,
+                    x2_bp: 5_000,
+                    scale_bp: 10_000,
+                    material_id: "superalloy".to_string(),
+                    u1_bp: 0,
+                    u2_bp: 0,
+                    noise_roll_bp: 0,
+                    noise_tier: 0,
+                },
+            )?;
+            let _ = sample_cosmic_observation_transient(
+                &runtime.data,
+                &truth,
+                &CosmosSampleRequest {
+                    domain_id: "magnetic_torch_propulsion".to_string(),
+                    x1_bp: 8_200,
+                    x2_bp: 5_000,
+                    scale_bp: 10_000,
+                    material_id: "superalloy".to_string(),
+                    u1_bp: 5_000,
+                    u2_bp: 0,
+                    noise_roll_bp: 0,
+                    noise_tier: 1,
+                },
+            )?;
+        }
+        // Smoke-test Layer-B MegaCorp science AI on the throwaway validation `SeatHost` whenever bundled.
+        if runtime.verified_chunks.contains_key(CORP_SCIENCE_AI_SCRIPT) {
+            let _ = runtime.evaluate_corp_science_ai(&CorpScienceAiInput {
+                corp_id: 1,
+                cash_milli: 250_000,
+                cash_floor_milli: 100_000,
+                probe_cost_milli: 50_000,
+                month: 12,
+                monthly_loss_budget: 2,
+                monthly_losses_used: 0,
+                focus_domains: vec!["magnetic_torch_propulsion".to_string()],
+                feedstock_cheap_domains: vec!["keel_gravity_materials".to_string()],
+                patent_crowding_bp_by_domain: BTreeMap::new(),
+                candidate_probes: vec![CorpScienceAiCandidate {
+                    id: "dry_run_probe".to_string(),
+                    domain_id: "magnetic_torch_propulsion".to_string(),
+                    x1_bp: 7_200,
+                    x2_bp: 5_000,
+                    material_id: "superalloy".to_string(),
+                    scale_bp: 10_000,
+                    pred_y_bp: 11_800,
+                    uncertainty_bp: 2_000,
+                    p_fail_est_bp: 1_000,
+                    p_fail_lower_bp: 500,
+                    is_confirmation: false,
+                    is_anomaly_followup: false,
+                    current_fom_bp: 10_800,
+                    ceiling_bp: 13_400,
+                }],
+            })?;
+        }
         Ok(runtime.luts)
     }
 
@@ -392,6 +470,55 @@ impl V2LuaRuntime {
             LuaHostError::Lua(format!("directors/wild_director.lua evaluate_month failed: {e}"))
         })?;
         from_lua_value(&self.seat_vm, raw)
+    }
+
+    /// Evaluate `scripts/v2/ai/corp_science_ai.lua` at monthly boundary on the single resident `SeatHost` VM.
+    pub fn evaluate_corp_science_ai(
+        &self,
+        input: &CorpScienceAiInput,
+    ) -> Result<CorpScienceAiPlan, LuaHostError> {
+        let chunk = self
+            .verified_chunks
+            .get(CORP_SCIENCE_AI_SCRIPT)
+            .ok_or_else(|| LuaHostError::MissingScript(CORP_SCIENCE_AI_SCRIPT.to_string()))?;
+        let module: Table = eval_verified_chunk(
+            &self.seat_vm,
+            &self.seat_gas,
+            CORP_SCIENCE_AI_SCRIPT,
+            chunk,
+            DEFAULT_HOOK_GAS_INSTRUCTIONS,
+        )?;
+        let decide_fn: Function = module.get("decide_month").map_err(|e| {
+            LuaHostError::Lua(format!("{CORP_SCIENCE_AI_SCRIPT} missing decide_month: {e}"))
+        })?;
+
+        let ctx_tbl = science_ai_input_to_lua_table(&self.seat_vm, input)?;
+        self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw: Value = decide_fn.call(ctx_tbl).map_err(|e| {
+            LuaHostError::Lua(format!("{CORP_SCIENCE_AI_SCRIPT} decide_month failed: {e}"))
+        })?;
+        from_lua_value(&self.seat_vm, raw)
+    }
+
+    /// Generate a procedural `CosmicLawTruth` on a strictly transient `TruthHost` VM
+    /// (isolated from `SeatHost`, dropped immediately after generation).
+    pub fn generate_cosmic_truth(
+        &self,
+        cosmos_genesis_id: &str,
+        map_seed: &str,
+        rng_secret: &str,
+    ) -> Result<CosmicLawTruth, LuaHostError> {
+        generate_cosmic_truth_transient(&self.data, cosmos_genesis_id, map_seed, rng_secret)
+    }
+
+    /// Sample a strictly sanitized `ObservationOutcome` on a transient `TruthHost` VM
+    /// (isolated from `SeatHost`, dropped immediately after sampling).
+    pub fn sample_cosmic_observation(
+        &self,
+        truth: &CosmicLawTruth,
+        req: &CosmosSampleRequest,
+    ) -> Result<ObservationOutcome, LuaHostError> {
+        sample_cosmic_observation_transient(&self.data, truth, req)
     }
 
     /// Run deterministic month-end GC sweep on the single resident `SeatHost` VM (`< 0.2 ms`).

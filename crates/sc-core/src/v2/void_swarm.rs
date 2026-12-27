@@ -463,6 +463,8 @@ fn build_bio_caste_specs_for_data(
         burst_rounds: 3,
         sustained_duty_bp: 9_500,
         supply_save_bp: 10_000,
+        spec_revision: 1,
+        law_epoch: 1,
     }
 }
 

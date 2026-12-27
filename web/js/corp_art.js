@@ -305,6 +305,136 @@ export function corpHeroHtml({ art, kicker, title, desc, actionsHtml = '' }) {
 }
 
 /**
+ * Render an authoritative Rust-projected P2 Cosmic Physics Domain slice curve SVG:
+ * - Breaks polylines strictly at `cliff_break` and `unknown` regime boundaries (never interpolates across cliffs!).
+ * - Shades `unknown` extrapolation regions and marks `cliff_break` boundaries with crimson dashed vertical guides.
+ * - Plots empirical raw observations (amber dots = ok, crimson crosses = failure_code != 0),
+ *   cyan anomaly clusters, and violet pending-confirmation targets.
+ * - ZERO JS physics math: reads 100% from Rust `dom.curve_points` and `dom.observations`.
+ */
+export function renderCosmicDomainCurveSvg(dom, color = '#38bdf8') {
+  const pts = Array.isArray(dom?.curve_points) ? dom.curve_points : [];
+  if (pts.length < 2) {
+    return `<svg class="v2-law-svg" viewBox="0 0 300 128"></svg>`;
+  }
+  const W = 300;
+  const H = 128;
+  const padL = 30;
+  const padR = 10;
+  const padT = 14;
+  const padB = 20;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const mapX = (inten) => padL + ((Math.max(2000, Math.min(10000, Number(inten))) - 2000) / 8000) * plotW;
+  const minY = 7500;
+  const maxY = 17200;
+  const mapY = (yld) => padT + (1 - (Math.max(minY, Math.min(maxY, Number(yld))) - minY) / (maxY - minY)) * plotH;
+
+  // Partition contiguous `fitted` runs vs `unknown` shaded spans vs `cliff_break` markers.
+  const fittedRuns = [];
+  let curRun = [];
+  const unknownSpans = [];
+  let curUnkStart = null;
+  let curUnkEnd = null;
+  const cliffXs = [];
+
+  for (const p of pts) {
+    const kind = String(p.point_kind || 'unknown');
+    if (kind === 'fitted') {
+      curRun.push(p);
+      if (curUnkStart !== null) {
+        unknownSpans.push([curUnkStart, curUnkEnd]);
+        curUnkStart = null;
+      }
+    } else {
+      if (curRun.length > 0) {
+        fittedRuns.push(curRun);
+        curRun = [];
+      }
+      if (kind === 'cliff_break') {
+        cliffXs.push(p.x1_bp);
+        if (curUnkStart !== null) {
+          unknownSpans.push([curUnkStart, curUnkEnd]);
+          curUnkStart = null;
+        }
+      } else {
+        if (curUnkStart === null) curUnkStart = p.x1_bp;
+        curUnkEnd = p.x1_bp;
+      }
+    }
+  }
+  if (curRun.length > 0) fittedRuns.push(curRun);
+  if (curUnkStart !== null) unknownSpans.push([curUnkStart, curUnkEnd]);
+
+  const unknownRects = unknownSpans.map(([x0, x1]) => {
+    const px0 = mapX(Math.max(2000, x0 - 250));
+    const px1 = mapX(Math.min(10000, x1 + 250));
+    return `<rect x="${px0.toFixed(1)}" y="${padT}" width="${Math.max(4, px1 - px0).toFixed(1)}" height="${plotH}" fill="rgba(148,163,184,0.10)" stroke="rgba(148,163,184,0.18)" stroke-dasharray="2 2"/>`;
+  }).join('');
+
+  const fittedPaths = fittedRuns.map((run) => {
+    if (run.length === 1) {
+      const p = run[0];
+      return `<circle cx="${mapX(p.x1_bp).toFixed(1)}" cy="${mapY(p.y_bp).toFixed(1)}" r="2.6" fill="${color}"/>`;
+    }
+    const up = run.map((p) => `${mapX(p.x1_bp).toFixed(1)},${mapY(p.upper_bound_bp).toFixed(1)}`);
+    const lo = [...run].reverse().map((p) => `${mapX(p.x1_bp).toFixed(1)},${mapY(p.lower_bound_bp).toFixed(1)}`);
+    const band = `M ${up.join(' L ')} L ${lo.join(' L ')} Z`;
+    const line = `M ${run.map((p) => `${mapX(p.x1_bp).toFixed(1)},${mapY(p.y_bp).toFixed(1)}`).join(' L ')}`;
+    return `<path d="${band}" fill="${color}" fill-opacity="0.18"/><path d="${line}" fill="none" stroke="${color}" stroke-width="2"/>`;
+  }).join('');
+
+  const cliffGuides = cliffXs.map((cx) => {
+    const px = mapX(cx).toFixed(1);
+    return `<line x1="${px}" y1="${padT}" x2="${px}" y2="${H - padB}" stroke="#ef4444" stroke-opacity="0.72" stroke-width="1.3" stroke-dasharray="3 2"/>`;
+  }).join('');
+
+  const obs = Array.isArray(dom?.observations) ? dom.observations : [];
+  const obsSvg = obs.slice(-48).map((o) => {
+    const ox = mapX(o.x1_bp).toFixed(1);
+    const oy = mapY(o.y_bp).toFixed(1);
+    if (Number(o.failure_code) !== 0) {
+      return `<g stroke="#f87171" stroke-width="1.6"><line x1="${(Number(ox) - 3).toFixed(1)}" y1="${(Number(oy) - 3).toFixed(1)}" x2="${(Number(ox) + 3).toFixed(1)}" y2="${(Number(oy) + 3).toFixed(1)}"/><line x1="${(Number(ox) - 3).toFixed(1)}" y1="${(Number(oy) + 3).toFixed(1)}" x2="${(Number(ox) + 3).toFixed(1)}" y2="${(Number(oy) - 3).toFixed(1)}"/></g>`;
+    }
+    const fill = Number(o.source_kind) === 1 ? '#34d399' : (Number(o.source_kind) === 2 ? '#a78bfa' : '#fbbf24');
+    return `<circle cx="${ox}" cy="${oy}" r="2.8" fill="${fill}" stroke="#08111d" stroke-width="0.9"/>`;
+  }).join('');
+
+  const clusters = Array.isArray(dom?.anomaly_clusters) ? dom.anomaly_clusters : [];
+  const clusterSvg = clusters.map((cl) => {
+    const cx = mapX(cl.center_x1_bp).toFixed(1);
+    const cy = mapY(13000).toFixed(1);
+    return `<circle cx="${cx}" cy="${cy}" r="5.5" fill="none" stroke="#22d3ee" stroke-width="1.4" stroke-dasharray="${cl.confirmed ? '' : '2 2'}"/>`;
+  }).join('');
+
+  const pend = Array.isArray(dom?.pending_confirmation_target) && dom.pending_confirmation_target.length === 2
+    ? dom.pending_confirmation_target
+    : null;
+  const pendSvg = pend
+    ? `<line x1="${mapX(pend[0]).toFixed(1)}" y1="${padT}" x2="${mapX(pend[0]).toFixed(1)}" y2="${H - padB}" stroke="#c084fc" stroke-width="1.3" stroke-dasharray="2 2"/>`
+    : '';
+
+  // Low/mid boundary guide at x1 = 6000 bp (known vs unknown high-energy horizon)
+  const midX = mapX(6000).toFixed(1);
+  return `<svg class="v2-law-svg" viewBox="0 0 ${W} ${H}" aria-label="${esc(dom?.label_zh || '宇宙物理切片曲线')}">
+    ${unknownRects}
+    <line x1="${padL}" y1="${mapY(10000).toFixed(1)}" x2="${W - padR}" y2="${mapY(10000).toFixed(1)}" stroke="rgba(148,163,184,0.25)" stroke-dasharray="3 3"/>
+    <line x1="${midX}" y1="${padT}" x2="${midX}" y2="${H - padB}" stroke="rgba(250,204,21,0.38)" stroke-dasharray="3 3"/>
+    ${cliffGuides}
+    ${pendSvg}
+    ${fittedPaths}
+    ${obsSvg}
+    ${clusterSvg}
+    <text x="${padL}" y="${H - 4}" fill="#64748b" font-family="ui-monospace,monospace" font-size="8">20% 锚定</text>
+    <text x="${midX}" y="${H - 4}" text-anchor="middle" fill="#eab308" font-family="ui-monospace,monospace" font-size="7.8">60% 未知前沿</text>
+    <text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="#64748b" font-family="ui-monospace,monospace" font-size="8">100%</text>
+    <text x="3" y="${mapY(10000).toFixed(1)}" fill="#64748b" font-family="ui-monospace,monospace" font-size="7.8">1.0x</text>
+    <text x="3" y="${mapY(15000).toFixed(1)}" fill="${color}" font-family="ui-monospace,monospace" font-size="7.8">1.5x</text>
+  </svg>`;
+}
+
+/**
  * Render an authoritative Rust-sampled Physics Law regression curve SVG with
  * confidence band `[lower_bound_bp, upper_bound_bp]`, sweet-spot vertical guide,
  * and empirical hardware bench-test scatter points.

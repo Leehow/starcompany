@@ -1,0 +1,89 @@
+{
+  "low_energy_anchor_min_bp": 1800,
+  "low_energy_anchor_max_bp": 3000,
+  "mid_energy_max_bp": 6000,
+  "gen6_fom_target_bp": 13150,
+  "min_gen6_domains": 2,
+  "synergy_min_bp": 1800,
+  "synergy_max_bp": 3600,
+  "antagonism_min_bp": -2800,
+  "antagonism_max_bp": -1200,
+  "max_incoming_couplings": 2,
+  "max_reroll_attempts": 16,
+  "surface_families": [
+    "monotone_saturation",
+    "power_cliff",
+    "phase_step",
+    "twin_resonance"
+  ],
+  "domain_order": [
+    "keel_gravity_materials",
+    "thermal_superconductors",
+    "magnetic_torch_propulsion",
+    "fire_control_supercomputing",
+    "heavy_naval_ordnance",
+    "closed_loop_biosphere"
+  ],
+  "domains": {
+    "keel_gravity_materials": {
+      "legacy_domain": "nucleonics",
+      "frontier": "KeelGravityMaterials",
+      "label_zh": "超巨型引力承力材料",
+      "primary_feedstock": "alloys",
+      "alt_feedstock": "armor_plate",
+      "import_free_feedstock": "alloys",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11650
+    },
+    "magnetic_torch_propulsion": {
+      "legacy_domain": "magnetoplasma",
+      "frontier": "MagneticTorchPropulsion",
+      "label_zh": "长喷管磁约束聚变火炬",
+      "primary_feedstock": "alloys",
+      "alt_feedstock": "composites",
+      "import_free_feedstock": "alloys",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11750
+    },
+    "thermal_superconductors": {
+      "legacy_domain": "radiative_thermodynamics",
+      "frontier": "ThermalSuperconductors",
+      "label_zh": "极低温超导配电与相变排热",
+      "primary_feedstock": "superconductors",
+      "alt_feedstock": "composites",
+      "import_free_feedstock": "alloys",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11700
+    },
+    "fire_control_supercomputing": {
+      "legacy_domain": "guidance_kinetics",
+      "frontier": "FireControlSupercomputing",
+      "label_zh": "分布式抗扰火控超算",
+      "primary_feedstock": "superconductors",
+      "alt_feedstock": "composites",
+      "import_free_feedstock": "alloys",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11550
+    },
+    "heavy_naval_ordnance": {
+      "legacy_domain": "magnetoplasma",
+      "frontier": "HeavyNavalOrdnance",
+      "label_zh": "脊柱电磁重炮与近防阵列",
+      "primary_feedstock": "armor_plate",
+      "alt_feedstock": "alloys",
+      "import_free_feedstock": "armor_plate",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11800
+    },
+    "closed_loop_biosphere": {
+      "legacy_domain": "radiative_thermodynamics",
+      "frontier": "ClosedLoopBiosphere",
+      "label_zh": "百万人口闭环生态穹顶",
+      "primary_feedstock": "composites",
+      "alt_feedstock": "alloys",
+      "import_free_feedstock": "alloys",
+      "base_low_yield_bp": 10000,
+      "base_mid_peak_bp": 11500
+    }
+  }
+}

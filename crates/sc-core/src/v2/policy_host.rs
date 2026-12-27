@@ -12,6 +12,12 @@ use sc_v2_data::types::CompiledV2Data;
 use crate::hooks::CoreError;
 
 #[cfg(feature = "lua-runtime")]
+pub use sc_v2_lua::cosmos::{
+    ChosenScienceProbe, CorpScienceAiCandidate, CorpScienceAiInput, CorpScienceAiPlan,
+    CosmicLawTruth, CosmosSampleRequest, CouplingEdgeTruth, DeterministicTruthOutcome,
+    DomainLawTruth, MaterialTruthOffset, ObservationOutcome,
+};
+#[cfg(feature = "lua-runtime")]
 pub use sc_v2_lua::host::{
     MonthlyNarrativeInput, SwarmDirectorDecision, SwarmDirectorInput, V2LuaRuntime,
     WildDirectorDecision, WildDirectorFactionFact, WildDirectorInput,
@@ -115,6 +121,170 @@ pub enum WildDirectorDecision {
     AuthorizeRotationCrusade { faction_id: String, wild_power_scale_bp: i64 },
 }
 
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MaterialTruthOffset {
+    pub material_id: String,
+    pub delta_x1_bp: i64,
+    pub delta_x2_bp: i64,
+    pub mass_saving_bp: i64,
+    pub thermal_limit_bp: i64,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CouplingEdgeTruth {
+    pub src_domain_id: String,
+    pub dst_domain_id: String,
+    pub src_idx: u8,
+    pub dst_idx: u8,
+    pub weight_bp: i64,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DomainLawTruth {
+    pub domain_id: String,
+    pub topo_idx: u8,
+    pub surface_family: String,
+    pub low_slope_bp: i64,
+    pub mid_peak_x1_bp: i64,
+    pub mid_peak_x2_bp: i64,
+    pub mid_gain_bp: i64,
+    pub mid_width_x1_bp: i64,
+    pub mid_width_x2_bp: i64,
+    pub base_heat_bp: i64,
+    pub high_amp_bp: i64,
+    pub high_x1_bp: i64,
+    pub high_x2_bp: i64,
+    pub high_width_x1_bp: i64,
+    pub high_width_x2_bp: i64,
+    pub cliff_x1_bp: i64,
+    pub cliff_severity_bp: i64,
+    pub phase_x1_bp: i64,
+    pub phase_x2_bp: i64,
+    pub phase_width_x2_bp: i64,
+    pub phase_heat_drop_bp: i64,
+    pub scale_polarity: i64,
+    pub material_offsets: std::collections::BTreeMap<String, MaterialTruthOffset>,
+    pub certified_peak_yield_bp: i64,
+    pub certified_peak_fom_bp: i64,
+    pub certified_peak_instability_bp: i64,
+    pub certified_peak_material_id: String,
+    pub certified_peak_x1_bp: i64,
+    pub certified_peak_x2_bp: i64,
+    pub certified_peak_scale_bp: i64,
+    pub reroll_attempts: u8,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CosmicLawTruth {
+    pub cosmos_genesis_id: String,
+    pub map_seed: String,
+    pub domain_order: Vec<String>,
+    pub domains: std::collections::BTreeMap<String, DomainLawTruth>,
+    pub couplings: Vec<CouplingEdgeTruth>,
+    pub gen6_domain_count: u8,
+    pub reachable_gen5_path_count: u8,
+    pub import_free_gen5_path_count: u8,
+    pub used_safe_fallback: bool,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CosmosSampleRequest {
+    pub domain_id: String,
+    pub x1_bp: i64,
+    pub x2_bp: i64,
+    pub scale_bp: i64,
+    pub material_id: String,
+    #[serde(default)]
+    pub u1_bp: i64,
+    #[serde(default)]
+    pub u2_bp: i64,
+    #[serde(default)]
+    pub noise_roll_bp: i64,
+    #[serde(default)]
+    pub noise_tier: u8,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservationOutcome {
+    pub measured_y_bp: i64,
+    pub measured_heat_bp: i64,
+    pub measured_instability_bp: i64,
+    pub noise_tier: u8,
+    pub failure_code: u8,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CorpScienceAiCandidate {
+    pub id: String,
+    pub domain_id: String,
+    pub x1_bp: i64,
+    pub x2_bp: i64,
+    pub material_id: String,
+    pub scale_bp: i64,
+    pub pred_y_bp: i64,
+    pub uncertainty_bp: i64,
+    pub p_fail_est_bp: i64,
+    pub p_fail_lower_bp: i64,
+    #[serde(default)]
+    pub is_confirmation: bool,
+    #[serde(default)]
+    pub is_anomaly_followup: bool,
+    pub current_fom_bp: i64,
+    pub ceiling_bp: i64,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CorpScienceAiInput {
+    pub corp_id: u32,
+    pub cash_milli: i64,
+    pub cash_floor_milli: i64,
+    pub probe_cost_milli: i64,
+    pub month: u32,
+    pub monthly_loss_budget: u32,
+    pub monthly_losses_used: u32,
+    #[serde(default)]
+    pub focus_domains: Vec<String>,
+    #[serde(default)]
+    pub feedstock_cheap_domains: Vec<String>,
+    #[serde(default)]
+    pub patent_crowding_bp_by_domain: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    pub candidate_probes: Vec<CorpScienceAiCandidate>,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChosenScienceProbe {
+    pub id: String,
+    pub domain_id: String,
+    pub x1_bp: i64,
+    pub x2_bp: i64,
+    pub material_id: String,
+    pub scale_bp: i64,
+    pub score: i64,
+    pub survival_bp: i64,
+    pub cliff_gate_bp: i64,
+    pub eff_yield_bp: i64,
+    pub explore_bonus_bp: i64,
+}
+
+#[cfg(not(feature = "lua-runtime"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CorpScienceAiPlan {
+    #[serde(default)]
+    pub probes: Vec<ChosenScienceProbe>,
+    #[serde(default)]
+    pub recommended_focus_frontiers: Vec<String>,
+}
+
 /// Authoritative monthly-boundary policy host abstraction (`0` calls during daily hot ticks!).
 pub trait PolicyHost {
     fn data(&self) -> Arc<CompiledV2Data>;
@@ -138,6 +308,12 @@ pub trait PolicyHost {
         &mut self,
         input: &WildDirectorInput,
     ) -> Result<Vec<WildDirectorDecision>, CoreError>;
+
+    /// Evaluate monthly MegaCorp cognitive science probe & frontier selection (`scripts/v2/ai/corp_science_ai.lua`).
+    fn evaluate_corp_science_ai(
+        &mut self,
+        input: &CorpScienceAiInput,
+    ) -> Result<CorpScienceAiPlan, CoreError>;
 
     /// Run optional month-end GC sweep on the single resident VM (`< 0.2 ms`).
     fn gc_collect(&mut self) {}
@@ -189,6 +365,13 @@ impl PolicyHost for NullPolicyHost {
         _input: &WildDirectorInput,
     ) -> Result<Vec<WildDirectorDecision>, CoreError> {
         Ok(Vec::new())
+    }
+
+    fn evaluate_corp_science_ai(
+        &mut self,
+        _input: &CorpScienceAiInput,
+    ) -> Result<CorpScienceAiPlan, CoreError> {
+        Ok(CorpScienceAiPlan::default())
     }
 }
 
@@ -246,6 +429,15 @@ impl PolicyHost for V2LuaPolicyHost {
         self.runtime
             .evaluate_wild_director(input)
             .map_err(|e| CoreError::InvalidAction(format!("Lua wild_director error: {e}")))
+    }
+
+    fn evaluate_corp_science_ai(
+        &mut self,
+        input: &CorpScienceAiInput,
+    ) -> Result<CorpScienceAiPlan, CoreError> {
+        self.runtime
+            .evaluate_corp_science_ai(input)
+            .map_err(|e| CoreError::InvalidAction(format!("Lua corp_science_ai error: {e}")))
     }
 
     fn gc_collect(&mut self) {
@@ -327,4 +519,99 @@ pub fn official_base_luts() -> Arc<BakedLutBank> {
             }
         })
         .clone()
+}
+
+/// Generate a per-game hidden `CosmicLawTruth` on a transient isolated `TruthHost` VM.
+/// Bound strictly to immutable `cosmos_genesis_id` (NEVER changed on `lua-reload`).
+pub fn generate_cosmic_truth_transient(
+    data: &CompiledV2Data,
+    cosmos_genesis_id: &str,
+    map_seed: &str,
+    rng_secret: &str,
+) -> Result<CosmicLawTruth, CoreError> {
+    #[cfg(feature = "lua-runtime")]
+    {
+        sc_v2_lua::cosmos::generate_cosmic_truth_transient(
+            data,
+            cosmos_genesis_id,
+            map_seed,
+            rng_secret,
+        )
+        .map_err(|e| CoreError::InvalidAction(format!("TruthHost cosmos generation failed: {e}")))
+    }
+    #[cfg(not(feature = "lua-runtime"))]
+    {
+        let _ = (data, rng_secret);
+        Ok(CosmicLawTruth {
+            cosmos_genesis_id: cosmos_genesis_id.to_string(),
+            map_seed: map_seed.to_string(),
+            domain_order: Vec::new(),
+            domains: std::collections::BTreeMap::new(),
+            couplings: Vec::new(),
+            gen6_domain_count: 0,
+            reachable_gen5_path_count: 0,
+            import_free_gen5_path_count: 0,
+            used_safe_fallback: true,
+        })
+    }
+}
+
+/// Execute ONE sanitized empirical observation sample on a transient isolated `TruthHost` VM.
+/// Returns ONLY `ObservationOutcome` — ZERO hidden truth fields!
+pub fn sample_cosmic_observation_transient(
+    data: &CompiledV2Data,
+    truth: &CosmicLawTruth,
+    req: &CosmosSampleRequest,
+) -> Result<ObservationOutcome, CoreError> {
+    #[cfg(feature = "lua-runtime")]
+    {
+        sc_v2_lua::cosmos::sample_cosmic_observation_transient(data, truth, req)
+            .map_err(|e| CoreError::InvalidAction(format!("TruthHost cosmos sample failed: {e}")))
+    }
+    #[cfg(not(feature = "lua-runtime"))]
+    {
+        let _ = (data, truth);
+        Ok(ObservationOutcome {
+            measured_y_bp: 10_000,
+            measured_heat_bp: 10_000,
+            measured_instability_bp: 200,
+            noise_tier: req.noise_tier,
+            failure_code: 0,
+        })
+    }
+}
+
+/// Execute a batch of sanitized empirical observation samples on ONE transient isolated `TruthHost` VM
+/// (strictly zero shared state with `SeatHost`, dropped immediately after returning).
+pub fn sample_cosmic_observations_batch_transient(
+    data: &CompiledV2Data,
+    truth: &CosmicLawTruth,
+    reqs: &[CosmosSampleRequest],
+) -> Result<Vec<ObservationOutcome>, CoreError> {
+    if reqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(feature = "lua-runtime")]
+    {
+        let batch = sc_v2_lua::cosmos::TransientTruthBatch::for_eval_only(data).map_err(|e| {
+            CoreError::InvalidAction(format!("TruthHost batch bootstrap failed: {e}"))
+        })?;
+        batch
+            .sample_cosmic_observations_batch(truth, reqs)
+            .map_err(|e| CoreError::InvalidAction(format!("TruthHost batch sample failed: {e}")))
+    }
+    #[cfg(not(feature = "lua-runtime"))]
+    {
+        let _ = (data, truth);
+        Ok(reqs
+            .iter()
+            .map(|r| ObservationOutcome {
+                measured_y_bp: 10_000,
+                measured_heat_bp: 10_000,
+                measured_instability_bp: 200,
+                noise_tier: r.noise_tier,
+                failure_code: 0,
+            })
+            .collect())
+    }
 }

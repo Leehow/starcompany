@@ -449,6 +449,52 @@ pub fn record_battle_round_wreckage_intel(
         }
     }
 
+    if enemy_hulls_destroyed > 0 {
+        let host_corp_id = world
+            .corps
+            .values()
+            .find(|c| c.host_polity_id == observer_polity)
+            .map(|c| c.id.clone());
+        if let Some(cid) = host_corp_id {
+            let (dom_id, mat_fam) = if enemy_profile.thm_bp >= enemy_profile.kin_bp
+                && enemy_profile.thm_bp >= enemy_profile.mis_bp
+            {
+                (
+                    "thermal_superconductors",
+                    crate::v2::types::MaterialFamily::Superconductor,
+                )
+            } else if enemy_profile.heavy_armor_bp >= 5_500 {
+                (
+                    "keel_gravity_materials",
+                    crate::v2::types::MaterialFamily::MetamaterialArmor,
+                )
+            } else {
+                (
+                    "heavy_naval_ordnance",
+                    crate::v2::types::MaterialFamily::Superalloy,
+                )
+            };
+            let obs_x1 = (5_400 + (enemy_profile.kin_resist_bp.max(enemy_profile.thm_resist_bp) as i64))
+                .clamp(4_800, 8_600);
+            let obs_x2 = (4_200 + ((enemy_profile.pd_ratio_bp as i64) / 3)).clamp(2_500, 7_500);
+            let obs_scale = if enemy_profile.heavy_armor_bp >= 6_000 {
+                20_000
+            } else {
+                12_000
+            };
+            let bp_hash = format!(
+                "{}:{}:{}:{}",
+                enemy_polity,
+                enemy_profile.kin_bp / 1_000,
+                enemy_profile.thm_bp / 1_000,
+                enemy_profile.heavy_armor_bp / 1_000
+            );
+            let _ = crate::v2::corp_science::record_wreckage_science_observation(
+                world, &cid, &bp_hash, dom_id, obs_x1, obs_x2, mat_fam, obs_scale,
+            );
+        }
+    }
+
     notes
 }
 

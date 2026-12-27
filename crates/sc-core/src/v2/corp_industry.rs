@@ -29,9 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::hooks::CoreError;
 use crate::milli::{ln_milli_ratio, Milli};
 use crate::v2::contracts;
-use crate::v2::corp_science::{
-    init_corp_science, is_process_unlocked, record_whole_ship_sea_trial_feedback,
-};
+use crate::v2::corp_science::{init_corp_science, is_process_unlocked};
 use crate::v2::military::is_warship;
 use crate::v2::types::{
     fnv1a64, AccountId, AssemblyYardState, BlueprintSlotInstallV2, BlueprintV2, ComponentCategory,
@@ -1115,6 +1113,8 @@ pub fn evaluate_modular_blueprint_specs(
         burst_rounds,
         sustained_duty_bp,
         supply_save_bp,
+        spec_revision: 1,
+        law_epoch: 1,
     }
 }
 
@@ -2510,6 +2510,8 @@ pub fn start_ship_build_v2(
             frozen_blueprint: Some(bp.clone()),
             settlement_mode: contract_settlement_mode,
             milestone_schedule: initial_milestone_schedule.take(),
+            spec_revision: bp.specs.spec_revision.max(1),
+            law_epoch: world.law_epoch,
         });
     }
 
@@ -3281,12 +3283,6 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                         snap.maturity_bp = mat_bp;
                         snap.specs.reliability_bp =
                             (snap.specs.reliability_bp + rel_bonus).min(9_950);
-                        if was_first_proto {
-                            let gained = record_whole_ship_sea_trial_feedback(corp, &snap, now_day);
-                            if gained == 0 {
-                                was_first_proto = false;
-                            }
-                        }
                         Some(snap)
                     } else {
                         None
@@ -3310,6 +3306,11 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
         }
 
         for (mut job, bp, host_polity, was_proto) in completed_builds {
+            let was_proto = if was_proto {
+                crate::v2::corp_science::record_whole_ship_sea_trial_feedback_world(world, &cid, &bp) > 0
+            } else {
+                false
+            };
             let ship_id = world.ids.alloc("shp");
             let cap_sys = world
                 .polities

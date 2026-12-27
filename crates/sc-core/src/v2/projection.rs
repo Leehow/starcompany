@@ -968,6 +968,43 @@ pub struct ViewComponentDesign {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDomainObservation {
+    pub x1_bp: i64,
+    pub x2_bp: i64,
+    pub scale_bp: i64,
+    pub material_idx: u8,
+    pub y_bp: i64,
+    pub heat_bp: i64,
+    pub instability_bp: i64,
+    pub failure_code: u8,
+    pub noise_tier: u8,
+    pub source_kind: u8,
+    pub day: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCosmicDomain {
+    pub domain_id: String,
+    pub label_zh: String,
+    pub frontier_slug: String,
+    pub active_tier: String,
+    pub n_observations: u32,
+    pub n_ok_observations: u32,
+    pub mad_raw_bp: i64,
+    pub residual_rms_bp: i64,
+    pub monthly_failures: u32,
+    pub coverage_hist: [u16; 16],
+    pub slice: sc_v2_data::ops::fitting::SliceContext,
+    pub slice_material_id: String,
+    pub curve_points: Vec<sc_v2_data::ops::fitting::SliceCurvePoint>,
+    pub recommended_probes: Vec<sc_v2_data::ops::fitting::RecommendedProbe>,
+    pub anomaly_clusters: Vec<sc_v2_data::ops::fitting::AnomalyCluster>,
+    pub pending_confirmation_tier: Option<String>,
+    pub pending_confirmation_target: Option<(i64, i64)>,
+    pub observations: Vec<ViewDomainObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewCorpScience {
     pub basic_monthly_budget: Milli,
     pub materials_monthly_budget: Milli,
@@ -979,6 +1016,12 @@ pub struct ViewCorpScience {
     pub patents: Vec<PatentRecordV2>,
     #[serde(default)]
     pub maintenance_summary: crate::v2::types::CorpMaintenanceSummary,
+    #[serde(default)]
+    pub law_epoch: u32,
+    #[serde(default)]
+    pub probe_cost_cr: i64,
+    #[serde(default)]
+    pub cosmic_domains: Vec<ViewCosmicDomain>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4069,6 +4112,72 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 })
                 .collect();
             let patents: Vec<PatentRecordV2> = c.science.patents.values().cloned().collect();
+            let mut cosmic_domains: Vec<ViewCosmicDomain> = Vec::with_capacity(6);
+            for &dom_id in &crate::v2::corp_science::CANONICAL_COSMIC_DOMAINS {
+                let default_ds = crate::v2::types::DomainObservationState::new(dom_id);
+                let ds = c.science.domain_states.get(dom_id).unwrap_or(&default_ds);
+                let (pub_u1, pub_u2) =
+                    crate::v2::corp_science::public_upstream_slice_coords(world, &c.id, dom_id);
+                let slice = sc_v2_data::ops::fitting::SliceContext {
+                    x2_bp: ds.last_slice_x2_bp as i64,
+                    scale_bp: ds.last_slice_scale_bp.clamp(2_000, 35_000) as i64,
+                    material_idx: ds.last_slice_material.index() as u8,
+                    u1_bp: pub_u1,
+                    u2_bp: pub_u2,
+                };
+                let proj = ds.fitted.project_slice_curve(&ds.pool, slice.clone());
+                let mut obs_vec: Vec<ViewDomainObservation> = ds
+                    .pool
+                    .all_observations()
+                    .into_iter()
+                    .map(|o| ViewDomainObservation {
+                        x1_bp: o.x1_bp,
+                        x2_bp: o.x2_bp,
+                        scale_bp: o.scale_bp,
+                        material_idx: o.material_idx,
+                        y_bp: o.y_bp,
+                        heat_bp: o.heat_bp,
+                        instability_bp: o.instability_bp,
+                        failure_code: o.failure_code,
+                        noise_tier: o.noise_tier,
+                        source_kind: o.source_kind,
+                        day: o.day,
+                    })
+                    .collect();
+                obs_vec.sort_by_key(|o| (o.day, o.x1_bp, o.x2_bp, o.scale_bp));
+                let frontier_slug = crate::v2::corp_science::frontier_for_cosmic_domain(dom_id)
+                    .map(|f| f.slug().to_string())
+                    .unwrap_or_default();
+                cosmic_domains.push(ViewCosmicDomain {
+                    domain_id: dom_id.to_string(),
+                    label_zh: crate::v2::corp_science::cosmic_domain_label_zh(dom_id).to_string(),
+                    frontier_slug,
+                    active_tier: format!("{:?}", proj.active_tier),
+                    n_observations: ds.fitted.n_observations,
+                    n_ok_observations: ds.fitted.n_ok_observations,
+                    mad_raw_bp: ds.fitted.mad_raw_bp,
+                    residual_rms_bp: ds.fitted.residual_rms_bp,
+                    monthly_failures: ds.monthly_failures,
+                    coverage_hist: ds.pool.coverage_hist,
+                    slice,
+                    slice_material_id: crate::v2::corp_science::material_slug(ds.last_slice_material)
+                        .to_string(),
+                    curve_points: proj.points,
+                    recommended_probes: proj.recommended_probes,
+                    anomaly_clusters: ds.fitted.anomaly_clusters.clone(),
+                    pending_confirmation_tier: ds
+                        .fitted
+                        .pending_candidate
+                        .as_ref()
+                        .map(|p| format!("{:?}", p.params.tier)),
+                    pending_confirmation_target: ds
+                        .fitted
+                        .pending_candidate
+                        .as_ref()
+                        .map(|p| p.confirmation_target),
+                    observations: obs_vec,
+                });
+            }
             Some(ViewCorpScience {
                 basic_monthly_budget: c.science.basic_monthly_budget,
                 materials_monthly_budget: c.science.materials_monthly_budget,
@@ -4079,6 +4188,9 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 components,
                 patents,
                 maintenance_summary: c.science.maintenance_summary.clone(),
+                law_epoch: world.law_epoch,
+                probe_cost_cr: crate::v2::corp_science::SCIENCE_PROBE_CASH_COST_TRADE,
+                cosmic_domains,
             })
         } else {
             None
@@ -5754,6 +5866,8 @@ mod tests {
                     frozen_blueprint: None,
                     settlement_mode: Default::default(),
                     milestone_schedule: None,
+                    spec_revision: 0,
+                    law_epoch: 0,
                 }],
                 monthly_revenue_acc: Milli::ZERO,
                 monthly_state_rev_acc: Milli::ZERO,
@@ -5911,6 +6025,8 @@ mod tests {
             last_applied_seq: 0,
             internal_sim_seq: 0,
             cosmos_genesis_id: "test_proj".into(),
+            cosmic_truth: None,
+            law_epoch: 1,
             bundle_hash: String::new(),
             script_epoch: 1,
             last_monthly_event_id: None,

@@ -817,6 +817,8 @@ mod tests {
             last_applied_seq,
             internal_sim_seq: 0,
             cosmos_genesis_id: format!("genesis:{room_id}:seed_test_48"),
+            cosmic_truth: None,
+            law_epoch: 1,
             bundle_hash: sc_v2_data::types::CompiledV2Data::official_base().bundle_hash.clone(),
             script_epoch: 1,
             last_monthly_event_id: None,

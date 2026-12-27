@@ -2605,6 +2605,8 @@ fn approve_and_fund_prototype(
                     frozen_blueprint: Some(proposal.frozen_blueprint.clone()),
                     settlement_mode: crate::v2::types::SettlementMode::LegacyPrepaid,
                     milestone_schedule: None,
+                    spec_revision: proposal.frozen_blueprint.specs.spec_revision.max(1),
+                    law_epoch: world.law_epoch,
                 });
             }
             jid
@@ -3070,15 +3072,15 @@ fn complete_prototype_build_and_run_sea_trial(
         } else {
             1
         };
-        let _ = corp_science::record_whole_ship_sea_trial_feedback(
-            corp,
-            &proposal.frozen_blueprint,
-            now_day,
-        );
         serial
     } else {
         1
     };
+    let _ = corp_science::record_whole_ship_sea_trial_feedback_world(
+        world,
+        &proposal.corp_id,
+        &proposal.frozen_blueprint,
+    );
 
     // Derive deterministic anti-reroll hidden physical coupling bias + ±150 bp hull-serial tolerance!
     let bias = derive_hidden_coupling_bias(
@@ -4158,6 +4160,8 @@ pub fn dispatch_block_i_modernization_and_follow_on(
                 status: ProcurementStatus::Active,
                 settlement_mode: crate::v2::types::SettlementMode::LegacyPrepaid,
                 milestone_schedule: None,
+                spec_revision: 1,
+                law_epoch: world.law_epoch,
             },
         );
         total_budget_committed += series_price;

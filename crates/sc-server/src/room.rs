@@ -3493,6 +3493,8 @@ mod tests {
                 frozen_blueprint: Some(frozen_bp),
                 settlement_mode: sc_core::v2::types::SettlementMode::RollingMilestone,
                 milestone_schedule: sched,
+                spec_revision: 0,
+                law_epoch: 0,
             },
         );
 

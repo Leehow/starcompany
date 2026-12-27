@@ -545,6 +545,8 @@ mod tests {
                 status: ProcurementStatus::Active,
                 settlement_mode: Default::default(),
                 milestone_schedule: None,
+                spec_revision: 0,
+                law_epoch: 0,
                 lots: (0..3)
                     .map(|n| DeliveryLot {
                         lot_id: format!("lot{n}"),

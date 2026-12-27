@@ -2683,9 +2683,35 @@ pub fn evaluate_macro_block_layout(
         * pd_rd_bp)
         / 10_000) as i64;
     let (kin_share, therm_share): (i128, i128) = if is_thermal_beam_route {
-        (45, 40)
+        (18, 64)
+    } else if heavy_weapon_sku.subtype.contains("missile") {
+        (18, 18)
     } else {
-        (65, 20)
+        // Channel shares emerge from physical hull layout (spinal mounts, radiator wings,
+        // firecontrol/hangar standoff decks) and certified tech deltas across ordnance,
+        // thermal superconductors, and fire-control supercomputing — zero kinetic hardcoding!
+        let thermal_tech_delta = radiator_delta_bp.max(reactor_delta_bp);
+        let w_kin = (24
+            + spinal_supergun_cells * 18
+            + heavy_gun_cells * 8
+            + (heavy_w_delta_bp / 55))
+            .max(10);
+        let w_therm = (22
+            + radiator_cells * 12
+            + pd_cells * 7
+            + (thermal_tech_delta / 45)
+            + (pd_w_delta_bp / 80))
+            .max(10);
+        let w_missile = (22
+            + firecontrol_cells * 15
+            + hangar_cells * 11
+            + (control_delta_bp / 45)
+            + if heavy_gun_cells == 0 { 14 } else { 0 })
+            .max(10);
+        let w_sum = (w_kin + w_therm + w_missile).max(1);
+        let ks = ((w_kin * 100) / w_sum).clamp(14, 68);
+        let ts = ((w_therm * 100) / w_sum).clamp(14, 68);
+        (ks, ts.min(86 - ks))
     };
     let kinetic_fp =
         ((sustained_firepower * kin_share) / 100).clamp(0, i64::MAX as i128) as i64;
@@ -2856,6 +2882,8 @@ pub fn evaluate_macro_block_layout(
             + firecontrol_cells as u32 * 900
             + ctrl_ew_bonus_bp)
             .min(ew_cap),
+        spec_revision: 1,
+        law_epoch: 1,
         damage_control_bp: (honeycomb_shell_cells as u32 * 450
             + factory_cells as u32 * 700
             + comp_workshop_cells as u32 * 550

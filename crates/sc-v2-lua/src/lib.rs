@@ -5,6 +5,7 @@
 use thiserror::Error;
 
 pub mod bytecode_gate;
+pub mod cosmos;
 pub mod host;
 pub mod sandbox;
 

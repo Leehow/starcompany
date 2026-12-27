@@ -18,6 +18,7 @@ use mlua::{
 };
 use serde_json::Value as JsonValue;
 
+use sc_v2_data::hash::Sha256;
 use sc_v2_data::ops::math;
 
 use crate::bytecode_gate::verify_lua54_bytecode;
@@ -627,7 +628,43 @@ fn build_ctx_table(lua: &Lua) -> Result<Table, LuaHostError> {
     )
     .map_err(|e| LuaHostError::Lua(e.to_string()))?;
 
+    // Pure-integer deterministic SHA-256 range sampler:
+    // `CTX.hash_range(seed_str, tag, index, lo, hi) -> i64 in [lo, hi]`
+    ctx.set(
+        "hash_range",
+        lua.create_function(|_, (seed_str, tag, index, lo, hi): (String, String, i64, i64, i64)| {
+            Ok(deterministic_hash_range(&seed_str, &tag, index, lo, hi))
+        })
+        .map_err(|e| LuaHostError::Lua(e.to_string()))?,
+    )
+    .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+
     Ok(ctx)
+}
+
+/// Pure-integer deterministic SHA-256 range draw in inclusive `[lo, hi]`.
+/// Domain-separated by length-prefixed `seed_str`, `tag`, and `index` (ZERO floats, ZERO platform drift).
+pub fn deterministic_hash_range(seed_str: &str, tag: &str, index: i64, lo: i64, hi: i64) -> i64 {
+    let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    if min_v == max_v {
+        return min_v;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"sc_v2_hash_range_v1:");
+    hasher.update(&(seed_str.len() as u64).to_le_bytes());
+    hasher.update(seed_str.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&(tag.len() as u64).to_le_bytes());
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&index.to_le_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let span_u128 = (max_v as i128 - min_v as i128) as u128 + 1;
+    let offset = (raw as u128 % span_u128) as i128;
+    (min_v as i128 + offset) as i64
 }
 
 /// Helper converting a Lua Value returned from `EXPR` into strongly typed `serde` Rust struct.
