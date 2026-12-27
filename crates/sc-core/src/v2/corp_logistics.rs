@@ -686,6 +686,8 @@ pub fn register_or_refresh_ship_maintenance_ledger(
             operating_months: 0,
             base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(category),
             last_month_upkeep_paid: Milli::ZERO,
+            maint_funding_bp: 10_000,
+            effective_perf_bp: 10_000,
         });
 
         for unit_i in 0..qty {
@@ -772,6 +774,14 @@ pub fn register_or_refresh_ship_maintenance_ledger(
                 .as_ref()
                 .map(|p| p.combat_malfunctions_suffered)
                 .unwrap_or(0),
+            deferred_maint_perf_bp: prev
+                .as_ref()
+                .map(|p| p.deferred_maint_perf_bp)
+                .unwrap_or(10_000),
+            part_maint_budget_ratio_bp: prev
+                .as_ref()
+                .map(|p| p.part_maint_budget_ratio_bp)
+                .unwrap_or(10_000),
         },
     );
 
@@ -933,6 +943,8 @@ pub fn apply_surgical_modernization_refit_parts(
                 operating_months: 0,
                 base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(category),
                 last_month_upkeep_paid: Milli::ZERO,
+                maint_funding_bp: 10_000,
+                effective_perf_bp: 10_000,
             });
         }
     }
@@ -974,6 +986,8 @@ pub fn apply_surgical_modernization_refit_parts(
             retired_parts_count: prev.retired_parts_count.saturating_add(newly_retired),
             destroyed_parts_count: prev.destroyed_parts_count,
             combat_malfunctions_suffered: prev.combat_malfunctions_suffered,
+            deferred_maint_perf_bp: 10_000,
+            part_maint_budget_ratio_bp: 10_000,
         },
     );
     if let Some(sh) = world.assets.ships.get_mut(ship_id) {
@@ -1272,6 +1286,8 @@ pub fn service_naval_overhaul(
                     operating_months: 0,
                     base_unit_upkeep_milli: base_part_unit_monthly_upkeep_milli(part.category),
                     last_month_upkeep_paid: Milli::ZERO,
+                    maint_funding_bp: 10_000,
+                    effective_perf_bp: 10_000,
                 });
             }
         }
@@ -1903,6 +1919,107 @@ pub fn settle_corp_logistics_and_finance_month(world: &mut WorldV2) -> Result<Ve
     Ok(notes)
 }
 
+/// Pure-integer Dynamic Convex Marginal-Impact Maintenance Rationing (`MEL` / Minimum Equipment List).
+///
+/// When a ship's actual SLA receipts are reduced (peacetime mothball/lease mode OR buyer shortfall),
+/// the builder MegaCorp allocates `target_budget` across billable installed parts by trimming the
+/// **least performance-critical part first** in `500 bp` (5%) steps. As any part is cut deeper
+/// (`100% -> 80% -> 60%`), its dynamic marginal performance impact rises convexly (`10_000 + d^2 / 750`),
+/// so once Part 1 (e.g., Utility or Hull) is trimmed to ~80%, its dynamic marginal weight overtakes
+/// Part 2 still at 100% and subsequent cuts automatically shift to Part 2 in convex equilibrium.
+pub fn allocate_hull_part_maintenance_rationing(
+    parts: &[ShipInstalledPartRecord],
+    full_fees: &[Milli],
+    target_budget: Milli,
+) -> Vec<u32> {
+    let n = parts.len();
+    let mut funding_bp = vec![10_000u32; n];
+    let mut billable = vec![false; n];
+    let mut full_sum: i128 = 0;
+
+    for i in 0..n {
+        if parts[i].condition.bills_monthly_upkeep() && full_fees[i].raw() > 0 {
+            billable[i] = true;
+            full_sum += i128::from(full_fees[i].raw());
+        } else {
+            funding_bp[i] = 0;
+        }
+    }
+
+    let budget_raw = i128::from(target_budget.raw().max(0));
+    if full_sum <= 0 || full_sum <= budget_raw {
+        return funding_bp;
+    }
+    if budget_raw <= 0 {
+        for f in &mut funding_bp {
+            *f = 0;
+        }
+        return funding_bp;
+    }
+
+    const STEP_BP: u32 = 500;
+    let projected_total = |fund: &[u32]| -> i128 {
+        let mut tot: i128 = 0;
+        for i in 0..n {
+            if billable[i] {
+                tot += (i128::from(full_fees[i].raw()) * i128::from(fund[i])) / 10_000;
+            }
+        }
+        tot
+    };
+
+    // Greedy steepest-descent on convex marginal performance penalty (at most `20 * n` steps).
+    let max_iters = n.saturating_mul(22).max(1);
+    for _ in 0..max_iters {
+        if projected_total(&funding_bp) <= budget_raw {
+            break;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: (i64, &str) = (i64::MAX, "");
+        for i in 0..n {
+            if !billable[i] || funding_bp[i] == 0 {
+                continue;
+            }
+            let w = crate::v2::types::part_maint_dynamic_marginal_weight(
+                parts[i].category,
+                funding_bp[i],
+            );
+            let key = (w, parts[i].part_instance_id.as_str());
+            if best_idx.is_none() || key < best_key {
+                best_idx = Some(i);
+                best_key = key;
+            }
+        }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        funding_bp[idx] = funding_bp[idx].saturating_sub(STEP_BP);
+    }
+
+    funding_bp
+}
+
+/// Criticality-weighted hull operational performance multiplier (`4_200..=10_000 bp`) derived from
+/// all billable installed parts' `effective_perf_bp`.
+pub fn compute_hull_deferred_maint_perf_bp(parts: &[ShipInstalledPartRecord]) -> u32 {
+    let mut num: i128 = 0;
+    let mut den: i128 = 0;
+    for p in parts {
+        if !p.condition.bills_monthly_upkeep() {
+            continue;
+        }
+        let w = crate::v2::types::part_maint_criticality_weight(p.category)
+            .saturating_mul(i64::from(p.quantity.max(1))) as i128;
+        num += w * i128::from(p.effective_perf_bp.clamp(4_200, 10_000));
+        den += w;
+    }
+    if den > 0 {
+        (num / den).clamp(4_200, 10_000) as u32
+    } else {
+        10_000
+    }
+}
+
 /// Settle monthly two-tier Stock-Flow Consistent fleet & component maintenance:
 /// - Tier 1 (`Buyer Polity/House/Corp -> Builder MegaCorp`): performance-based hull SLA fee scaled by reliability & wear;
 /// - Tier 2 (`Builder MegaCorp -> ComponentVendor / Households`): per-part SLA or in-house maintenance payroll
@@ -2114,9 +2231,71 @@ pub fn settle_fleet_and_component_maintenance_month(
         } else {
             1
         };
-        for part in &mut rec.active_parts {
+
+        // Precompute full-scale part maintenance demand & resolved vendor per part BEFORE convex rationing!
+        let mut full_fees: Vec<Milli> = Vec::with_capacity(rec.active_parts.len());
+        let mut resolved_vendors: Vec<Option<String>> = Vec::with_capacity(rec.active_parts.len());
+        let mut total_full_part_cost = Milli::ZERO;
+        for part in &rec.active_parts {
+            if !part.condition.bills_monthly_upkeep() || is_own_builder_hull {
+                full_fees.push(Milli::ZERO);
+                resolved_vendors.push(None);
+                continue;
+            }
+            let qty = part.quantity.max(1);
+            let p_mult_bp = (reliability_upkeep_mult_bp(part.reliability_bp, part.wear_bp)
+                * part.condition.condition_upkeep_mult_bp())
+                / 10_000;
+            let raw_fee = Milli(
+                ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128) / 10_000)
+                    as i64,
+            );
+            let valid_vendor = part
+                .source_vendor_id
+                .as_ref()
+                .filter(|vid| world.contracts.patent_ecosystem.vendors.contains_key(*vid))
+                .cloned();
+            let fee = if valid_vendor.is_some() {
+                raw_fee
+            } else {
+                raw_fee.mul_bp(4_500)
+            };
+            total_full_part_cost += fee;
+            full_fees.push(fee);
+            resolved_vendors.push(valid_vendor);
+        }
+
+        // Bound builder MegaCorp's per-hull part upkeep budget to `<= 76%` of actual buyer SLA received:
+        // - Full normal SLA (`>= 1.35x` part base) funds 100% (`10_000 bp`) of every part & yields healthy +24%+ net margin!
+        // - Reduced peacetime/mothball SLA or buyer cash shortfall triggers Dynamic Convex Marginal-Impact Rationing,
+        //   protecting contractor solvency while imposing real convex performance degradation on trimmed subsystems!
+        let part_budget_cap = if is_own_builder_hull || buyer_acc.is_none() {
+            total_full_part_cost
+        } else {
+            total_full_part_cost.min(sla_paid.mul_bp(7_600))
+        };
+        let allocated_funding_bp = if is_own_builder_hull || buyer_acc.is_none() {
+            vec![10_000u32; rec.active_parts.len()]
+        } else {
+            allocate_hull_part_maintenance_rationing(
+                &rec.active_parts,
+                &full_fees,
+                part_budget_cap,
+            )
+        };
+        rec.part_maint_budget_ratio_bp = if total_full_part_cost.raw() > 0 {
+            ((i128::from(part_budget_cap.raw()) * 10_000) / i128::from(total_full_part_cost.raw()))
+                .clamp(0, 10_000) as u32
+        } else {
+            10_000
+        };
+
+        let mut remaining_hull_budget = part_budget_cap;
+        for (idx, part) in rec.active_parts.iter_mut().enumerate() {
             if !part.condition.bills_monthly_upkeep() {
                 part.last_month_upkeep_paid = Milli::ZERO;
+                part.maint_funding_bp = 0;
+                part.effective_perf_bp = 4_200;
                 continue;
             }
             let qty = part.quantity.max(1);
@@ -2138,16 +2317,16 @@ pub fn settle_fleet_and_component_maintenance_month(
             }
             if is_own_builder_hull {
                 part.last_month_upkeep_paid = Milli::ZERO;
+                part.maint_funding_bp = 10_000;
+                part.effective_perf_bp = 10_000;
                 continue;
             }
 
-            let p_mult_bp = (reliability_upkeep_mult_bp(part.reliability_bp, part.wear_bp)
-                * part.condition.condition_upkeep_mult_bp())
-                / 10_000;
-            let raw_fee = Milli(
-                ((part.base_unit_upkeep_milli as i128 * qty as i128 * p_mult_bp as i128) / 10_000)
-                    as i64,
-            );
+            let target_funding_bp = allocated_funding_bp[idx];
+            let full_fee = full_fees[idx];
+            let scheduled_fee = full_fee
+                .mul_bp(i64::from(target_funding_bp))
+                .min(remaining_hull_budget);
 
             let corp_acc = AccountId::Corp(builder_corp_id.clone());
             let opex_reserve = world
@@ -2164,14 +2343,9 @@ pub fn settle_fleet_and_component_maintenance_month(
                 })
                 .unwrap_or_else(|| Milli::from_int(300));
             let corp_avail = (world.ledger.balance(&corp_acc) - opex_reserve).max(Milli::ZERO);
-            let valid_vendor = part
-                .source_vendor_id
-                .as_ref()
-                .filter(|vid| world.contracts.patent_ecosystem.vendors.contains_key(*vid))
-                .cloned();
 
-            let paid = if let Some(vid) = valid_vendor {
-                let p = raw_fee.min(corp_avail);
+            let paid = if let Some(ref vid) = resolved_vendors[idx] {
+                let p = scheduled_fee.min(corp_avail);
                 if p > Milli::ZERO {
                     world.ledger.transfer(
                         corp_acc,
@@ -2180,7 +2354,7 @@ pub fn settle_fleet_and_component_maintenance_month(
                         "installed_part_vendor_sla_upkeep",
                         None,
                     )?;
-                    if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
+                    if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(vid) {
                         v.monthly_revenue_acc += p;
                     }
                     if let Some(c) = world.corps.get_mut(&builder_corp_id) {
@@ -2191,8 +2365,7 @@ pub fn settle_fleet_and_component_maintenance_month(
                 }
                 p
             } else {
-                let inhouse_fee = raw_fee.mul_bp(4_500);
-                let p = inhouse_fee.min(corp_avail);
+                let p = scheduled_fee.min(corp_avail);
                 if p > Milli::ZERO {
                     world.ledger.transfer(
                         corp_acc,
@@ -2212,8 +2385,24 @@ pub fn settle_fleet_and_component_maintenance_month(
                 p
             };
 
+            remaining_hull_budget = (remaining_hull_budget - paid).max(Milli::ZERO);
+            let actual_funding_bp = if full_fee.raw() > 0 {
+                ((i128::from(paid.raw()) * 10_000) / i128::from(full_fee.raw()))
+                    .clamp(0, 10_000) as u32
+            } else {
+                10_000
+            };
+            part.maint_funding_bp = actual_funding_bp;
+            part.effective_perf_bp =
+                crate::v2::types::part_maint_perf_from_funding_bp(actual_funding_bp);
             part.last_month_upkeep_paid = paid;
             part.operating_months = part.operating_months.saturating_add(op_gain);
+
+            // Under-maintained parts accumulate deferred wear & pause reliability maturation!
+            if actual_funding_bp < 8_000 {
+                let wear_add = ((8_000 - actual_funding_bp) / 10).min(800) as u16;
+                part.wear_bp = part.wear_bp.saturating_add(wear_add).min(8_500);
+            }
 
             let pm = (op_gain as u64) * (qty as u64);
             if let Some(c) = world.corps.get_mut(&builder_corp_id) {
@@ -2226,16 +2415,19 @@ pub fn settle_fleet_and_component_maintenance_month(
                         pm,
                     )
                 {
-                    if rec.deferred_months == 0 && part.condition == InstalledPartCondition::Active
+                    if rec.deferred_months == 0
+                        && actual_funding_bp >= 8_500
+                        && part.condition == InstalledPartCondition::Active
                     {
-                        // Continuous paid maintenance + real in-space operating months steadily shake out defects:
-                        // both telemetry-backed Duane curve AND per-hull operating maturation push reliability upward!
+                        // Continuous adequately-funded maintenance + real operating months mature reliability!
                         let service_aged_rel = part.reliability_bp.saturating_add(14).min(9_920);
                         part.reliability_bp = part.reliability_bp.max(new_rel).max(service_aged_rel);
                     }
                 }
             }
         }
+
+        rec.deferred_maint_perf_bp = compute_hull_deferred_maint_perf_bp(&rec.active_parts);
 
         let weighted_rel =
             compute_weighted_hull_reliability_bp(&rec.active_parts, rec.hull_reliability_bp);
@@ -2247,7 +2439,8 @@ pub fn settle_fleet_and_component_maintenance_month(
             .unwrap_or(0);
         // Active well-maintained veteran hulls accumulate service-proven integration reliability over years
         // (lowering ongoing monthly SLA upkeep and making modernization refits strictly more reliable than green hulls!).
-        rec.hull_reliability_bp = if rec.deferred_months == 0 {
+        rec.hull_reliability_bp = if rec.deferred_months == 0 && rec.deferred_maint_perf_bp >= 9_000
+        {
             let veteran_floor = (8_950u32 + ship_age.saturating_mul(10).min(850)).min(9_920);
             weighted_rel
                 .max(rec.hull_reliability_bp.saturating_add(8))
@@ -2281,4 +2474,157 @@ pub fn settle_fleet_and_component_maintenance_month(
     }
 
     Ok(notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::engine::new_world_v2;
+    use crate::v2::types::{GalaxySpec, V2RulesConfig};
+
+    fn make_part(id: &str, cat: ComponentCategory, fee: i64) -> ShipInstalledPartRecord {
+        ShipInstalledPartRecord {
+            part_instance_id: id.to_string(),
+            slot_or_region: format!("{cat:?}"),
+            category: cat,
+            component_id: format!("comp_{id}"),
+            component_name: format!("Test {id}"),
+            subtype: format!("{cat:?}").to_ascii_lowercase(),
+            revision: 1,
+            quantity: 1,
+            source_vendor_id: None,
+            reliability_bp: 9_200,
+            wear_bp: 0,
+            condition: InstalledPartCondition::Active,
+            operating_months: 12,
+            base_unit_upkeep_milli: fee,
+            last_month_upkeep_paid: Milli::ZERO,
+            maint_funding_bp: 10_000,
+            effective_perf_bp: 10_000,
+        }
+    }
+
+    #[test]
+    fn convex_maintenance_rationing_shifts_cuts_dynamically_across_parts_and_preserves_sla_margin() {
+        // 1. Unit proof of dynamic convex weight overtake (exact user rule!):
+        //    Cabin (W=60) < HullShell (W=85) < Weapon (W=105) < Reactor (W=185)
+        let parts = vec![
+            make_part("p_cabin", ComponentCategory::Cabin, 10_000),
+            make_part("p_hull", ComponentCategory::HullShell, 10_000),
+            make_part("p_wpn", ComponentCategory::Weapon, 10_000),
+            make_part("p_reac", ComponentCategory::Reactor, 10_000),
+        ];
+        let fees = vec![
+            Milli(10_000),
+            Milli(10_000),
+            Milli(10_000),
+            Milli(10_000),
+        ];
+
+        // Full budget (40 Cr) -> all 100% funded!
+        let f_full = allocate_hull_part_maintenance_rationing(&parts, &fees, Milli(40_000));
+        assert_eq!(f_full, vec![10_000, 10_000, 10_000, 10_000]);
+
+        // Mild cut (38 Cr = -5% overall -> -20% on 1 part): trims ONLY least-critical Utility first down to 80%,
+        // leaving Hull, Weapon & Reactor at 100%!
+        let f_mild = allocate_hull_part_maintenance_rationing(&parts, &fees, Milli(38_000));
+        assert_eq!(f_mild[0], 8_000, "Utility must be cut first to 80%: {f_mild:?}");
+        assert_eq!(f_mild[1], 10_000, "Hull stays 100% before Utility hits overtake: {f_mild:?}");
+        assert_eq!(f_mild[3], 10_000, "Reactor protected at 100%: {f_mild:?}");
+
+        // Deeper cut (34 Cr): once Utility drops to 80%, its convex weight (`60 * 1.533 = 92`) overtakes
+        // Hull at 100% (`85`), so Hull dynamically starts getting cut BEFORE Utility is gutted to 0%!
+        let f_mid = allocate_hull_part_maintenance_rationing(&parts, &fees, Milli(34_000));
+        assert!(
+            f_mid[0] < 8_000 && f_mid[1] < 10_000,
+            "Dynamic weight overtake must shift cuts to Hull once Utility hits 80%: {f_mid:?}"
+        );
+        assert!(
+            f_mid[0] <= f_mid[1] && f_mid[1] <= f_mid[2] && f_mid[2] <= f_mid[3],
+            "Monotonic criticality ordering Utility <= Hull <= Weapon <= Reactor: {f_mid:?}"
+        );
+        assert_eq!(f_mid[3], 10_000, "Most-critical Reactor still protected last: {f_mid:?}");
+
+        // Severe cut (18 Cr): all categories trimmed in convex equilibrium with real perf penalty!
+        let f_deep = allocate_hull_part_maintenance_rationing(&parts, &fees, Milli(18_000));
+        assert!(f_deep[0] < f_deep[1] && f_deep[1] <= f_deep[2] && f_deep[2] < f_deep[3]);
+        let mut degraded_parts = parts.clone();
+        for (p, &fbp) in degraded_parts.iter_mut().zip(f_deep.iter()) {
+            p.maint_funding_bp = fbp;
+            p.effective_perf_bp = crate::v2::types::part_maint_perf_from_funding_bp(fbp);
+        }
+        let hull_perf = compute_hull_deferred_maint_perf_bp(&degraded_parts);
+        assert!(
+            hull_perf < 8_500 && hull_perf >= 4_200,
+            "Severe maintenance cuts must impose real hull performance degradation, got {hull_perf}"
+        );
+
+        // 2. End-to-end monthly SLA settlement under OrbitalMothball (22% SLA) MUST keep MegaCorp
+        //    aftermarket net margin strictly positive, conserve SFC 0 mCr, and discount ship perf!
+        let mut w = new_world_v2(
+            "maint_ration_test".into(),
+            &GalaxySpec {
+                map_seed: "maint_ration_seed".into(),
+                system_count: 24,
+                empire_count: 2,
+                use_static_test_map: false,
+            },
+            "天枢帝国".into(),
+            "星工巨企".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .unwrap();
+        let pid = w.player_polity_id.clone();
+        let cid = w.player_corp_id.clone();
+        let ship_id = w
+            .assets
+            .ships
+            .values()
+            .find(|s| s.owner == OwnerId::Polity(pid.clone()))
+            .unwrap()
+            .id
+            .clone();
+        register_or_refresh_ship_maintenance_ledger(&mut w, &ship_id, &cid);
+
+        // Put the ship into OrbitalMothball (`22%` SLA billing) via PeacetimeShipOpRecord!
+        w.assets.peacetime_ship_ops.insert(
+            ship_id.clone(),
+            crate::v2::peacetime_ops::PeacetimeShipOpRecord {
+                ship_id: ship_id.clone(),
+                mode: crate::v2::peacetime_ops::PeacetimeShipMode::OrbitalMothball,
+                assigned_system_id: String::new(),
+                assigned_planet_id: None,
+                conversion_days_left: 0,
+                converting_to_mode: None,
+                last_month_rent_income: Milli::ZERO,
+                last_month_upkeep_offset: Milli::ZERO,
+                cumulative_rent_income: Milli::ZERO,
+                cumulative_upkeep_offset: Milli::ZERO,
+                operating_months_in_mode: 0,
+            },
+        );
+
+        let _ = settle_fleet_and_component_maintenance_month(&mut w).unwrap();
+        w.ledger.verify_invariants().unwrap();
+        let sum = &w.corps[&cid].science.maintenance_summary;
+        let total_cost = sum.last_month_vendor_part_upkeep + sum.last_month_inhouse_service_cost;
+        assert!(
+            sum.last_month_sla_revenue > Milli::ZERO,
+            "Mothballed ship must still pay reduced 22% SLA"
+        );
+        assert!(
+            sum.last_month_sla_revenue >= total_cost,
+            "Builder MegaCorp SLA net margin MUST stay non-negative even under 22% mothballing: rev={} vs cost={}",
+            sum.last_month_sla_revenue.raw(),
+            total_cost.raw()
+        );
+        let rec = &w.assets.ship_maintenance[&ship_id];
+        assert!(
+            rec.deferred_maint_perf_bp < 10_000,
+            "22% mothball maintenance MUST discount hull operational performance (got {})",
+            rec.deferred_maint_perf_bp
+        );
+    }
 }

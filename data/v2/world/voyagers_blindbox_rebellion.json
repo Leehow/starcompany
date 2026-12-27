@@ -29,10 +29,10 @@
   "rebellion_parliament": {
     "feudal_imperial_yard_preference_bp": 1800,
     "republic_imperial_yard_preference_bp": 250,
-    "pact_join_grievance_threshold_bp": 5200,
+    "pact_join_grievance_threshold_bp": 5400,
     "peace_petition_low_support_bp": 3800,
     "peace_petition_high_fatigue_bp": 5500,
-    "rebellion_launch_grievance_bp": 7400,
+    "rebellion_launch_grievance_bp": 7800,
     "rebellion_min_members": 2,
     "parliament_bill_expiry_days": 90,
     "republic_reform_gov_share_bp": 5000

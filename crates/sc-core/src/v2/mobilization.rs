@@ -319,8 +319,79 @@ pub fn capacity(w: &WorldV2, id: &str) -> Milli {
     let charter_bonus = super::peacetime_ops::armed_merchant_charter_bonus_cargo_milli(w, id);
     Milli::from_int(w.rules_cfg.merchant_capacity) + Milli(extra_cap.saturating_add(charter_bonus))
 }
-pub fn free(w: &WorldV2, id: &str) -> Milli {
-    let cap = capacity(w, id);
+/// Single O(ships + peacetime_ops) pass computing freight `capacity` for EVERY polity at once
+/// (100% bit-exact identical to calling `capacity(w, pid)` per polity, eliminating O(fills * ships)!).
+pub fn all_polity_capacities(w: &WorldV2) -> BTreeMap<String, Milli> {
+    let base = Milli::from_int(w.rules_cfg.merchant_capacity);
+    let mut extra_by_pol: BTreeMap<String, i64> = BTreeMap::new();
+    for s in w.assets.ships.values() {
+        if s.fleet_id.is_some() || s.hp_milli <= 0 || s.specs.cargo_cap_milli <= 0 {
+            continue;
+        }
+        let pid_opt: Option<&str> = match &s.owner {
+            OwnerId::Polity(p) | OwnerId::Market(p) => Some(p.as_str()),
+            OwnerId::NpcEco(n) => n.strip_prefix("carrier:"),
+            _ => None,
+        };
+        let Some(pid) = pid_opt else {
+            continue;
+        };
+        if let LocationId::System(sys) = &s.location {
+            if w.galaxy
+                .systems
+                .get(sys)
+                .is_some_and(|x| x.blockaded_days == 0 && x.occupied_by.is_none())
+                && super::ship_blocks::resolve_ship_capabilities(w, s).can_haul
+            {
+                let e = extra_by_pol.entry(pid.to_string()).or_insert(0);
+                *e = e.saturating_add(s.specs.cargo_cap_milli);
+            }
+        }
+    }
+    for (sid, rec) in &w.assets.peacetime_ship_ops {
+        if rec.mode != super::peacetime_ops::PeacetimeShipMode::ArmedMerchantCharter
+            || rec.conversion_days_left > 0
+        {
+            continue;
+        }
+        let Some(sh) = w.assets.ships.get(sid) else {
+            continue;
+        };
+        if sh.hp_milli <= 0 {
+            continue;
+        }
+        let OwnerId::Polity(ref pid) = sh.owner else {
+            continue;
+        };
+        let is_titan = super::ship_pitch::is_ship_titan_chassis(w, sid, &sh.blueprint_id);
+        let hull_cargo = if sh.specs.cargo_cap_milli > 0 {
+            sh.specs.cargo_cap_milli
+        } else if is_titan {
+            4_800_000
+        } else {
+            match sh.specs.hull_class.yard_scale() {
+                super::types::YardScale::Capital => 1_200_000,
+                super::types::YardScale::Medium => 420_000,
+                super::types::YardScale::Small => 0,
+            }
+        };
+        if hull_cargo > 0 {
+            let e = extra_by_pol.entry(pid.clone()).or_insert(0);
+            *e = e.saturating_add(hull_cargo);
+        }
+    }
+    let mut out: BTreeMap<String, Milli> = BTreeMap::new();
+    for pid in w.polities.keys() {
+        let extra = extra_by_pol.get(pid).copied().unwrap_or(0);
+        out.insert(pid.clone(), base + Milli(extra));
+    }
+    for (pid, extra) in extra_by_pol {
+        out.entry(pid).or_insert_with(|| base + Milli(extra));
+    }
+    out
+}
+
+pub fn free_with_cap(w: &WorldV2, id: &str, cap: Milli) -> Milli {
     w.ledger.mobilization.get(id).map_or(cap, |b| {
         b.trips
             .iter()
@@ -329,16 +400,45 @@ pub fn free(w: &WorldV2, id: &str) -> Milli {
             .max(Milli::ZERO)
     })
 }
-pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
+
+pub fn free(w: &WorldV2, id: &str) -> Milli {
+    let cap = capacity(w, id);
+    free_with_cap(w, id, cap)
+}
+
+pub fn reserve_with_cap(
+    w: &mut WorldV2,
+    id: &str,
+    qty: Milli,
+    days: u64,
+    precomputed_cap: Option<Milli>,
+) {
     if qty.raw() <= 0 || days == 0 {
         return;
     }
-    let full = qty >= free(w, id);
+    let already_sat = w
+        .ledger
+        .mobilization
+        .get(id)
+        .is_some_and(|b| b.carrier.saturated);
+    let full = if already_sat {
+        true
+    } else {
+        let cur_free = match precomputed_cap {
+            Some(c) => free_with_cap(w, id, c),
+            None => free(w, id),
+        };
+        qty >= cur_free
+    };
     let book = w.ledger.mobilization.entry(id.into()).or_default();
     book.carrier.saturated |= full;
     let trips = &mut book.trips;
     trips.retain(|day, _| *day > w.clock.day);
     *trips.entry(w.clock.day + days).or_default() += qty;
+}
+
+pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
+    reserve_with_cap(w, id, qty, days, None);
 }
 
 // Paid batches move to the yard. Only the outstanding balance signals unmet demand.

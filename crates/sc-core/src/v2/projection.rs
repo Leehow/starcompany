@@ -1042,6 +1042,12 @@ pub struct ViewInstalledPartStatus {
     pub upkeep_mult_bp: i64,
     pub operating_months: u32,
     pub last_month_upkeep_paid: Milli,
+    #[serde(default)]
+    pub maint_funding_bp: u32,
+    #[serde(default)]
+    pub effective_perf_bp: u32,
+    #[serde(default)]
+    pub dynamic_marginal_weight: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1058,6 +1064,10 @@ pub struct ViewShipMaintenanceStatus {
     pub retired_parts_count: u32,
     pub destroyed_parts_count: u32,
     pub combat_malfunctions_suffered: u32,
+    #[serde(default)]
+    pub deferred_maint_perf_bp: u32,
+    #[serde(default)]
+    pub part_maint_budget_ratio_bp: u32,
     pub parts: Vec<ViewInstalledPartStatus>,
 }
 
@@ -1591,6 +1601,12 @@ fn project_ship_maintenance_status(
                 upkeep_mult_bp: mult,
                 operating_months: p.operating_months,
                 last_month_upkeep_paid: p.last_month_upkeep_paid,
+                maint_funding_bp: p.maint_funding_bp,
+                effective_perf_bp: p.effective_perf_bp,
+                dynamic_marginal_weight: crate::v2::types::part_maint_dynamic_marginal_weight(
+                    p.category,
+                    p.maint_funding_bp,
+                ),
             }
         })
         .collect();
@@ -1607,6 +1623,8 @@ fn project_ship_maintenance_status(
         retired_parts_count: rec.retired_parts_count,
         destroyed_parts_count: rec.destroyed_parts_count,
         combat_malfunctions_suffered: rec.combat_malfunctions_suffered,
+        deferred_maint_perf_bp: rec.deferred_maint_perf_bp,
+        part_maint_budget_ratio_bp: rec.part_maint_budget_ratio_bp,
         parts,
     })
 }

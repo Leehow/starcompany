@@ -2647,6 +2647,49 @@ pub fn compute_duane_matured_reliability_bp(
     (init + ((target - init) * maturity_bp) / 10_000) as u32
 }
 
+fn default_maint_full_bp() -> u32 {
+    10_000
+}
+
+/// Base operational criticality weight of each component category for convex deferred-maintenance rationing.
+/// Least-impact categories are trimmed FIRST when hull SLA funding drops; most-critical categories
+/// (Thermal / Reactor) are protected LAST, while convex cut-depth scaling dynamically shifts cuts
+/// once a low-weight part's marginal performance loss overtakes higher-weight parts.
+pub fn part_maint_criticality_weight(cat: ComponentCategory) -> i64 {
+    match cat {
+        ComponentCategory::Cabin => 60,
+        ComponentCategory::HullShell => 85,
+        ComponentCategory::Weapon => 105,
+        ComponentCategory::Control => 120,
+        ComponentCategory::Thruster => 135,
+        ComponentCategory::Radiator => 155,
+        ComponentCategory::Reactor => 185,
+    }
+}
+
+/// Pure-integer convex marginal performance impact of trimming one step further at current `funding_bp`
+/// (`0..=10_000`). At `100%` (`d=0`), multiplier is `1.00x`; at `80%` (`d=2000`), multiplier rises to
+/// `1.533x` so a lower-weight part cut to 80% dynamically overtakes a higher-weight part still at 100%!
+pub fn part_maint_dynamic_marginal_weight(cat: ComponentCategory, funding_bp: u32) -> i64 {
+    let base_w = part_maint_criticality_weight(cat);
+    let d = 10_000i64.saturating_sub(i64::from(funding_bp.min(10_000)));
+    let convex_mult_bp = 10_000i64.saturating_add((d.saturating_mul(d)) / 750);
+    (base_w.saturating_mul(convex_mult_bp)) / 10_000
+}
+
+/// Pure-integer operational performance multiplier (`4_200..=10_000 bp`) of an installed part at
+/// `funding_bp` (`0..=10_000`). Shallow cuts (`100% -> 80%`) incur mild convex loss (`~94%`);
+/// deep cuts (`50% -> 0%`) cause severe convex degradation down to `42%`.
+pub fn part_maint_perf_from_funding_bp(funding_bp: u32) -> u32 {
+    let f = i64::from(funding_bp.min(10_000));
+    let d = 10_000 - f;
+    // penalty_bp = 0.22 * d + 0.36 * (d^2 / 10_000) -> at d=0: 0; d=2000 (80%): 584bp (94.2%);
+    // d=5000 (50%): 2000bp (80.0%); d=10000 (0%): 5800bp (42.0%).
+    let linear = (d * 2_200) / 10_000;
+    let quad = (d * d * 3_600) / 100_000_000;
+    (10_000 - linear - quad).clamp(4_200, 10_000) as u32
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShipInstalledPartRecord {
     pub part_instance_id: String,
@@ -2664,6 +2707,12 @@ pub struct ShipInstalledPartRecord {
     pub operating_months: u32,
     pub base_unit_upkeep_milli: i64,
     pub last_month_upkeep_paid: Milli,
+    /// Actual maintenance funding ratio allocated by the builder MegaCorp this month (`0..=10_000 bp`).
+    #[serde(default = "default_maint_full_bp")]
+    pub maint_funding_bp: u32,
+    /// Real operational performance multiplier (`4_200..=10_000 bp`) derived from `maint_funding_bp`.
+    #[serde(default = "default_maint_full_bp")]
+    pub effective_perf_bp: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2680,6 +2729,12 @@ pub struct ShipMaintenanceLedgerRecord {
     pub retired_parts_count: u32,
     pub destroyed_parts_count: u32,
     pub combat_malfunctions_suffered: u32,
+    /// Criticality-weighted hull performance multiplier (`4_200..=10_000 bp`) reflecting deferred maintenance.
+    #[serde(default = "default_maint_full_bp")]
+    pub deferred_maint_perf_bp: u32,
+    /// Ratio of builder's part maintenance budget to full demand (`0..=10_000 bp`).
+    #[serde(default = "default_maint_full_bp")]
+    pub part_maint_budget_ratio_bp: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

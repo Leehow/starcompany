@@ -699,6 +699,7 @@ pub fn compute_ship_combat_modifiers(
             let mut mapped_parts: u32 = 0;
             let mut operational_parts: u32 = 0;
             let mut any_malfunctioning = false;
+            let mut perf_bp_sum: u64 = 0;
             for part in &maint.active_parts {
                 if map_part_to_damage_region(part.category, &part.subtype) != reg {
                     continue;
@@ -709,6 +710,7 @@ pub fn compute_ship_combat_modifiers(
                     InstalledPartCondition::Destroyed | InstalledPartCondition::Scrapped
                 ) {
                     operational_parts += 1;
+                    perf_bp_sum += u64::from(part.effective_perf_bp.clamp(4_200, 10_000));
                     if part.condition == InstalledPartCondition::Malfunctioning {
                         any_malfunctioning = true;
                     }
@@ -735,28 +737,57 @@ pub fn compute_ship_combat_modifiers(
                             mods.accuracy_and_cmd_scale_bp.min(4_800);
                     }
                 }
-            } else if any_malfunctioning {
-                let cap_malfunction = |cur: u32, destroyed_floor: u32| -> u32 {
-                    cur.saturating_sub(1_800).max(destroyed_floor.min(cur))
-                };
-                match reg {
-                    DamageRegion::WeaponMounts => {
-                        mods.firepower_scale_bp =
-                            cap_malfunction(mods.firepower_scale_bp, 1_200);
+            } else {
+                if operational_parts > 0 {
+                    let avg_perf_bp = (perf_bp_sum / u64::from(operational_parts)).clamp(4_200, 10_000) as u32;
+                    if avg_perf_bp < 10_000 {
+                        let scale_by_maint = |cur: u32, floor: u32| -> u32 {
+                            (((u64::from(cur) * u64::from(avg_perf_bp)) / 10_000) as u32)
+                                .max(floor.min(cur))
+                        };
+                        match reg {
+                            DamageRegion::WeaponMounts => {
+                                mods.firepower_scale_bp = scale_by_maint(mods.firepower_scale_bp, 1_200);
+                            }
+                            DamageRegion::PointDefenseAirlocks => {
+                                mods.pd_scale_bp = scale_by_maint(mods.pd_scale_bp, 800);
+                            }
+                            DamageRegion::ThrusterNozzles => {
+                                mods.accel_scale_bp = scale_by_maint(mods.accel_scale_bp, 1_200);
+                            }
+                            DamageRegion::ThermalPowerTrunk => {
+                                mods.duty_cycle_scale_bp = scale_by_maint(mods.duty_cycle_scale_bp, 4_200);
+                            }
+                            DamageRegion::CommandBridgeSensors => {
+                                mods.accuracy_and_cmd_scale_bp =
+                                    scale_by_maint(mods.accuracy_and_cmd_scale_bp, 4_800);
+                            }
+                        }
                     }
-                    DamageRegion::PointDefenseAirlocks => {
-                        mods.pd_scale_bp = cap_malfunction(mods.pd_scale_bp, 800);
-                    }
-                    DamageRegion::ThrusterNozzles => {
-                        mods.accel_scale_bp = cap_malfunction(mods.accel_scale_bp, 1_200);
-                    }
-                    DamageRegion::ThermalPowerTrunk => {
-                        mods.duty_cycle_scale_bp =
-                            cap_malfunction(mods.duty_cycle_scale_bp, 4_200);
-                    }
-                    DamageRegion::CommandBridgeSensors => {
-                        mods.accuracy_and_cmd_scale_bp =
-                            cap_malfunction(mods.accuracy_and_cmd_scale_bp, 4_800);
+                }
+                if any_malfunctioning {
+                    let cap_malfunction = |cur: u32, destroyed_floor: u32| -> u32 {
+                        cur.saturating_sub(1_800).max(destroyed_floor.min(cur))
+                    };
+                    match reg {
+                        DamageRegion::WeaponMounts => {
+                            mods.firepower_scale_bp =
+                                cap_malfunction(mods.firepower_scale_bp, 1_200);
+                        }
+                        DamageRegion::PointDefenseAirlocks => {
+                            mods.pd_scale_bp = cap_malfunction(mods.pd_scale_bp, 800);
+                        }
+                        DamageRegion::ThrusterNozzles => {
+                            mods.accel_scale_bp = cap_malfunction(mods.accel_scale_bp, 1_200);
+                        }
+                        DamageRegion::ThermalPowerTrunk => {
+                            mods.duty_cycle_scale_bp =
+                                cap_malfunction(mods.duty_cycle_scale_bp, 4_200);
+                        }
+                        DamageRegion::CommandBridgeSensors => {
+                            mods.accuracy_and_cmd_scale_bp =
+                                cap_malfunction(mods.accuracy_and_cmd_scale_bp, 4_800);
+                        }
                     }
                 }
             }
@@ -905,8 +936,12 @@ pub fn apply_round_regional_combat_damage(
             if battle_round == 1 || battle_round % 4 == 0 {
                 telemetry_events.push((part.component_id.clone(), 1u32));
             }
-            let eff_rel =
-                (part.reliability_bp as i64 - (part.wear_bp as i64) / 2).clamp(5_000, 9_950);
+            let maint_rel_penalty =
+                (10_000i64 - i64::from(part.maint_funding_bp.min(10_000))) / 5;
+            let eff_rel = (part.reliability_bp as i64
+                - (part.wear_bp as i64) / 2
+                - maint_rel_penalty)
+                .clamp(4_500, 9_950);
             if eff_rel < 9_250 {
                 let hazard_bp = ((9_250 - eff_rel) / 6).clamp(20, 800) as u64;
                 if (rng.next_u64() % 10_000) < hazard_bp {
@@ -2111,6 +2146,8 @@ fn step_dockyard_regional_repairs_for_ship(
                         operating_months: 0,
                         base_unit_upkeep_milli: part.base_unit_upkeep_milli,
                         last_month_upkeep_paid: Milli::ZERO,
+                        maint_funding_bp: 10_000,
+                        effective_perf_bp: 10_000,
                     });
                     replaced_any = true;
                 }
@@ -3706,6 +3743,8 @@ mod tests {
                         ComponentCategory::Weapon,
                     ),
                     last_month_upkeep_paid: Milli::ZERO,
+                    maint_funding_bp: 10_000,
+                    effective_perf_bp: 10_000,
                 });
             }
         }

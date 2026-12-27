@@ -8,7 +8,7 @@
 //! - I3 (Non-negative internal balances & location-aware assets): all non-External balances >= 0.
 //! - I4 (Zero balance before account closure): `close_account()` fails unless balance == 0.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +91,7 @@ pub struct Ledger {
     pub month_trade_gate_net: Milli,
     pub month_war_bond_in: Milli,
     pub month_bond_service_out: Milli,
-    pub recent_postings: Vec<Posting>,
+    pub recent_postings: VecDeque<Posting>,
     pub external_reports: Vec<ExternalFlowReport>,
 }
 
@@ -165,8 +165,16 @@ impl Ledger {
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| CoreError::InvalidAction("账本入账溢出".into()))?;
 
-        self.balances.insert(from.clone(), Milli(from_next));
-        self.balances.insert(to.clone(), Milli(to_next));
+        if let Some(slot) = self.balances.get_mut(&from) {
+            *slot = Milli(from_next);
+        } else {
+            self.balances.insert(from.clone(), Milli(from_next));
+        }
+        if let Some(slot) = self.balances.get_mut(&to) {
+            *slot = Milli(to_next);
+        } else {
+            self.balances.insert(to.clone(), Milli(to_next));
+        }
 
         // Update SFC external flow counters (External -> Internal increases internal M; Internal -> External decreases M).
         if let Some(kind) = external_kind {
@@ -185,17 +193,16 @@ impl Ledger {
         }
 
         self.tx_count += 1;
-        self.recent_postings.push(Posting {
+        if self.recent_postings.len() >= 200 {
+            self.recent_postings.pop_front();
+        }
+        self.recent_postings.push_back(Posting {
             from,
             to,
             amount,
             reason: reason.into(),
             external_kind,
         });
-        if self.recent_postings.len() > 200 {
-            let drain = self.recent_postings.len() - 200;
-            self.recent_postings.drain(0..drain);
-        }
         Ok(())
     }
 

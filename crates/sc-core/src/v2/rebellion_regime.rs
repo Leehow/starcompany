@@ -37,7 +37,9 @@ pub const FEUDAL_IMPERIAL_YARD_PREFERENCE_BP: u16 = 1_800;
 /// Open-competition procurement preference cap under `ParliamentaryRepublic` (`250 bp` = `+2.5%`).
 pub const REPUBLIC_IMPERIAL_YARD_PREFERENCE_BP: u16 = 250;
 /// Minimum `grievance_bp` (`0..=10_000`) for a Noble House or Governor Province to join an `UndergroundPact`.
-pub const PACT_JOIN_GRIEVANCE_THRESHOLD_BP: u16 = 5_200;
+pub const PACT_JOIN_GRIEVANCE_THRESHOLD_BP: u16 = 5_400;
+/// Post-secession cooldown (`48` months = 4 years) preventing repeated cascading fragmentation of one polity.
+pub const POST_SECESSION_COOLDOWN_MONTHS: u32 = 48;
 /// Low national war support threshold (`< 3,800 bp`) triggering a joint `PeacePetition`.
 pub const PEACE_PETITION_LOW_SUPPORT_BP: i64 = 3_800;
 /// High planetary war fatigue threshold (`>= 5,500 bp`) triggering a joint `PeacePetition`.
@@ -173,6 +175,8 @@ pub struct PolityRegimeState {
     pub transition_count: u16,
     pub last_transition_summary_zh: String,
     pub parliament: ParliamentState,
+    #[serde(default)]
+    pub last_secession_month: Option<u32>,
 }
 
 impl Default for PolityRegimeState {
@@ -184,6 +188,7 @@ impl Default for PolityRegimeState {
             transition_count: 0,
             last_transition_summary_zh: String::new(),
             parliament: ParliamentState::default(),
+            last_secession_month: None,
         }
     }
 }
@@ -516,22 +521,27 @@ pub fn evaluate_polity_politics_with_host(
     let rcfg = &world.data().world_systems.rebellion_parliament;
     let is_republic = polity_regime(world, polity_id) == RegimeKind::ParliamentaryRepublic;
     let at_war = active_external_war_target(world, polity_id).is_some();
-    let report = super::policy::report(world, polity_id);
-    let war_support_bp = report.support_bp;
+    let war_support_bp = super::policy::support_bp(world, polity_id);
 
-    let max_planet_fatigue_bp = report
-        .state
-        .planets
-        .iter()
-        .filter(|(pl_id, _)| {
-            world
-                .galaxy
+    let max_planet_fatigue_bp = world
+        .ledger
+        .mobilization
+        .get(polity_id)
+        .map(|b| {
+            b.policy
                 .planets
-                .get(*pl_id)
-                .is_some_and(|p| p.owner_polity.as_deref() == Some(polity_id))
+                .iter()
+                .filter(|(pl_id, _)| {
+                    world
+                        .galaxy
+                        .planets
+                        .get(*pl_id)
+                        .is_some_and(|p| p.owner_polity.as_deref() == Some(polity_id))
+                })
+                .map(|(_, pr)| pr.fatigue_bp)
+                .max()
+                .unwrap_or(0)
         })
-        .map(|(_, pr)| pr.fatigue_bp)
-        .max()
         .unwrap_or(0);
 
     let active_pact = world
@@ -693,6 +703,7 @@ pub fn ensure_polity_regime_initialized(world: &mut WorldV2, polity_id: &str) {
             transition_count: 0,
             last_transition_summary_zh: String::new(),
             parliament: ParliamentState::default(),
+            last_secession_month: None,
         });
 }
 
@@ -994,6 +1005,7 @@ fn active_external_war_target(world: &WorldV2, polity_id: &str) -> Option<Polity
     let pol = world.polities.get(polity_id)?;
     for (target_id, state) in &pol.diplomacy {
         if matches!(state, DiplomaticState::War { .. })
+            && !crate::v2::wild_factions::is_non_civilized_polity(target_id)
             && !world
                 .governance
                 .regime_book
@@ -1045,8 +1057,12 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
     let rcfg = world.data().world_systems.rebellion_parliament.clone();
     let low_support_bp = rcfg.peace_petition_low_support_bp;
     let high_fatigue_bp = rcfg.peace_petition_high_fatigue_bp;
-    let report = super::policy::report(world, polity_id);
-    let support_bp = report.support_bp;
+    let support_bp = super::policy::support_bp(world, polity_id);
+    let mob_planets = world
+        .ledger
+        .mobilization
+        .get(polity_id)
+        .map(|b| &b.policy.planets);
 
     let mut max_vassal_gov_fatigue_bp: i64 = 0;
     let mut candidate_planets: BTreeSet<PlanetId> = BTreeSet::new();
@@ -1061,10 +1077,8 @@ pub fn check_and_issue_peace_petitions(world: &mut WorldV2, polity_id: &str) -> 
         {
             continue;
         }
-        let fat = report
-            .state
-            .planets
-            .get(pl_id)
+        let fat = mob_planets
+            .and_then(|m| m.get(pl_id))
             .map(|pr| pr.fatigue_bp)
             .unwrap_or(0);
 
@@ -1742,7 +1756,9 @@ pub fn update_underground_pacts_for_polity(world: &mut WorldV2, polity_id: &str)
         })
         .count();
 
-    let goal = if living_human_polities >= 11 && regime == RegimeKind::FeudalEmpire {
+    let goal = if total_op_planets <= 3
+        || (living_human_polities >= 11 && regime == RegimeKind::FeudalEmpire)
+    {
         PactWarGoal::Usurpation
     } else if regime == RegimeKind::ParliamentaryRepublic {
         PactWarGoal::Secession
@@ -1939,6 +1955,9 @@ pub fn trigger_ready_underground_pacts(
         .rebellion_parliament
         .rebellion_min_members
         .max(1);
+    let swarm_brood_active =
+        world.governance.void_swarm.stage == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+    let now_month = world.clock.month_index();
     let mut notes = Vec::new();
     for pact_id in ready_ids {
         // Re-verify all 4 pillars right before outbreak!
@@ -1976,19 +1995,80 @@ pub fn trigger_ready_underground_pacts(
             continue;
         }
 
+        let is_ai_feudal = world
+            .polities
+            .get(polity_id)
+            .is_some_and(|p| matches!(p.controller, ControllerKind::Ai { .. }))
+            && polity_regime(world, polity_id) == RegimeKind::FeudalEmpire;
+        let op_planet_count = world
+            .galaxy
+            .planets
+            .values()
+            .filter(|p| {
+                p.owner_polity.as_deref() == Some(polity_id)
+                    && p.stage == ColonizationStage::Operational
+            })
+            .count();
+        let secession_cooldown_active = world
+            .governance
+            .regime_book
+            .polities
+            .get(polity_id)
+            .and_then(|st| st.last_secession_month)
+            .is_some_and(|last_m| {
+                now_month < last_m.saturating_add(POST_SECESSION_COOLDOWN_MONTHS)
+            });
+        let living_human_polities = world
+            .polities
+            .iter()
+            .filter(|(pid, p)| {
+                !p.defeated
+                    && !crate::v2::wild_factions::is_non_civilized_polity(pid)
+                    && !world
+                        .governance
+                        .regime_book
+                        .active_civil_wars
+                        .contains_key(*pid)
+            })
+            .count();
+
         match goal {
             PactWarGoal::Secession => {
+                // Existential Void Swarm Secession Pause, micro-state floor (`<= 3` operational planets),
+                // 48-month post-secession cooldown, and galaxy fragmentation ceiling (`>= 11` living polities):
+                if swarm_brood_active
+                    || op_planet_count <= 3
+                    || secession_cooldown_active
+                    || living_human_polities >= 11
+                {
+                    if is_ai_feudal && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_)) {
+                        if let Some(p) = world
+                            .governance
+                            .regime_book
+                            .underground_pacts
+                            .get_mut(&pact_id)
+                        {
+                            p.stage = UndergroundPactStage::Triggered;
+                            p.detected_by_lord = true;
+                            p.secrecy_bp = 0;
+                        }
+                        let msg = execute_usurpation_regime_transition(
+                            world,
+                            polity_id,
+                            &leader_kind,
+                            None,
+                        )?;
+                        notes.push(msg);
+                    }
+                    // Otherwise defer armed secession cleanly (keep pact at `ClosedLoopReady`).
+                    continue;
+                }
                 let msg = execute_pact_secession(world, polity_id, &pact_id, false)?;
                 notes.push(msg);
             }
             PactWarGoal::Usurpation => {
                 let (cap_power, coalition_power) =
                     compute_capital_vs_coalition_power(world, polity_id, &planets, &houses);
-                let is_ai_feudal = world
-                    .polities
-                    .get(polity_id)
-                    .is_some_and(|p| matches!(p.controller, ControllerKind::Ai { .. }))
-                    && polity_regime(world, polity_id) == RegimeKind::FeudalEmpire;
                 let ai_constitutional_concession = is_ai_feudal
                     && matches!(leader_kind, PactLeaderKind::GovernorCoalition(_))
                     && ((coalition_power as i128) * 10_000 >= (cap_power.max(1) as i128) * 6_000
@@ -2012,6 +2092,11 @@ pub fn trigger_ready_underground_pacts(
                     )?;
                     notes.push(msg);
                 } else {
+                    if swarm_brood_active || op_planet_count <= 3 || secession_cooldown_active {
+                        // Defer armed civil-war march during active Void Swarm invasion, on tiny micro-states,
+                        // or within the 48-month post-secession cooldown.
+                        continue;
+                    }
                     let msg = execute_pact_secession(world, polity_id, &pact_id, true)?;
                     notes.push(msg);
                 }
@@ -2491,7 +2576,8 @@ pub fn execute_pact_secession(
         },
     );
 
-    // Initialize regime of the newly born breakaway polity!
+    // Initialize regime of the newly born breakaway polity & record 48-month post-secession cooldown!
+    let secession_month = world.clock.month_index();
     if new_regime == RegimeKind::ParliamentaryRepublic && !is_civil_war_march {
         transition_polity_to_parliamentary_republic(
             world,
@@ -2508,8 +2594,16 @@ pub fn execute_pact_secession(
                 transition_count: 1,
                 last_transition_summary_zh: "裂土自立开国".to_string(),
                 parliament: ParliamentState::default(),
+                last_secession_month: Some(secession_month),
             },
         );
+    }
+    ensure_polity_regime_initialized(world, parent_polity_id);
+    if let Some(parent_st) = world.governance.regime_book.polities.get_mut(parent_polity_id) {
+        parent_st.last_secession_month = Some(secession_month);
+    }
+    if let Some(child_st) = world.governance.regime_book.polities.get_mut(&new_polity_id) {
+        child_st.last_secession_month = Some(secession_month);
     }
 
     if is_civil_war_march {
@@ -3061,9 +3155,13 @@ pub fn propose_parliament_bill(
 
     recompute_parliament_apportionment(world, polity_id);
 
-    let report = super::policy::report(world, polity_id);
-    let support_bp = report.support_bp;
-    let homeland_threatened = report.homeland_threatened;
+    let support_bp = super::policy::support_bp(world, polity_id);
+    let homeland_threatened = super::policy::homeland_threatened(world, polity_id);
+    let mob_planets = world
+        .ledger
+        .mobilization
+        .get(polity_id)
+        .map(|b| &b.policy.planets);
     let cap_planet_id = world.polities[polity_id].capital_planet_id.clone();
 
     let (seats_by_planet, blocs) = {
@@ -3083,10 +3181,8 @@ pub fn propose_parliament_bill(
 
     for (pl_id, &seats) in &seats_by_planet {
         total_seats = total_seats.saturating_add(seats);
-        let fat = report
-            .state
-            .planets
-            .get(pl_id)
+        let fat = mob_planets
+            .and_then(|m| m.get(pl_id))
             .map(|p| p.fatigue_bp)
             .unwrap_or(0);
         let griev = world
@@ -4705,7 +4801,11 @@ pub fn project_regime_and_parliament(world: &WorldV2, seat: &Seat) -> ViewRegime
         });
 
     let pref_bp = polity_imperial_yard_preference_bp(world, &viewer_polity_id);
-    let report = super::policy::report(world, &viewer_polity_id);
+    let mob_planets = world
+        .ledger
+        .mobilization
+        .get(&viewer_polity_id)
+        .map(|b| &b.policy.planets);
 
     let mut planet_seats = Vec::new();
     let mut total_seats: u16 = 0;
@@ -4717,10 +4817,8 @@ pub fn project_regime_and_parliament(world: &WorldV2, seat: &Seat) -> ViewRegime
             .get(pl_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| pl_id.clone());
-        let fat = report
-            .state
-            .planets
-            .get(pl_id)
+        let fat = mob_planets
+            .and_then(|m| m.get(pl_id))
             .map(|pr| pr.fatigue_bp)
             .unwrap_or(0);
         let griev = if is_lord {
@@ -6196,5 +6294,120 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!(bill.expires_day, day_before + rcfg.parliament_bill_expiry_days);
+    }
+
+    #[test]
+    fn void_swarm_brood_invasion_defers_armed_secession_and_records_post_secession_cooldown() {
+        let (mut world, pid, planets) = setup_multi_province_world();
+        let p_frontier_a = planets[1].clone();
+        let p_frontier_b = planets[2].clone();
+        world
+            .governance
+            .planets
+            .get_mut(&p_frontier_a)
+            .unwrap()
+            .effective_hops = 3;
+        world
+            .governance
+            .planets
+            .get_mut(&p_frontier_b)
+            .unwrap()
+            .effective_hops = 3;
+
+        enfeoff_noble(
+            &mut world,
+            &pid,
+            &p_frontier_a,
+            "边疆镇守公爵".to_string(),
+            4_500,
+            Milli::from_int(500),
+        )
+        .unwrap();
+        let cand_id = world.governance.candidates[0].id.clone();
+        appoint_governor(&mut world, &pid, &p_frontier_b, &cand_id, None).unwrap();
+
+        {
+            let pl_b = world.galaxy.planets.get_mut(&p_frontier_b).unwrap();
+            pl_b.dev.buildings.push(PlanetBuildingKind::AlloyFoundry);
+            pl_b.dev.buildings.push(PlanetBuildingKind::HiTechFab);
+            pl_b.dev
+                .civic_projects
+                .insert(ImperialProjectKind::OrbitalTradeHub, 1);
+        }
+
+        let house_id = match &world.governance.planets[&p_frontier_a].governance {
+            PlanetGovernance::FeudalFief { house_id, .. } => house_id.clone(),
+            _ => unreachable!(),
+        };
+        bump_house_grievance(&mut world, &house_id, 6_500, "边疆重税压迫");
+        bump_planet_grievance(&mut world, &p_frontier_b, 6_500, "边疆留存剥夺");
+
+        reconcile_or_migrate_ship_cohorts(&mut world);
+        update_underground_pacts_for_polity(&mut world, &pid);
+        let pact_id = world
+            .governance
+            .regime_book
+            .underground_pacts
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            world.governance.regime_book.underground_pacts[&pact_id].goal,
+            PactWarGoal::Secession
+        );
+        assert_eq!(
+            world.governance.regime_book.underground_pacts[&pact_id].stage,
+            UndergroundPactStage::ClosedLoopReady
+        );
+
+        // 1. During active `VoidSwarmStage::BroodInvasion`, armed Secession is cleanly deferred
+        //    AND war against `void_swarm` never triggers an impossible PeacePetition.
+        world.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::BroodInvasion;
+        world
+            .polities
+            .get_mut(&pid)
+            .unwrap()
+            .diplomacy
+            .insert(
+                crate::v2::void_swarm::VOID_SWARM_POLITY_ID.to_string(),
+                DiplomaticState::War { war_score_bp: 0 },
+            );
+        assert!(
+            active_external_war_target(&world, &pid).is_none(),
+            "Existential war against void_swarm must not produce a PeacePetition war target"
+        );
+        world
+            .polities
+            .get_mut(&pid)
+            .unwrap()
+            .diplomacy
+            .remove(crate::v2::void_swarm::VOID_SWARM_POLITY_ID);
+
+        let polities_before = world.polities.len();
+        let deferred_notes = trigger_ready_underground_pacts(&mut world, &pid).unwrap();
+        assert!(
+            deferred_notes.is_empty(),
+            "Armed Secession must be deferred during VoidSwarmStage::BroodInvasion"
+        );
+        assert_eq!(world.polities.len(), polities_before);
+        assert_eq!(
+            world.governance.regime_book.underground_pacts[&pact_id].stage,
+            UndergroundPactStage::ClosedLoopReady
+        );
+
+        // 2. Once Void Swarm is Purged, deferred Secession triggers cleanly and records the 48-month cooldown.
+        world.governance.void_swarm.stage = crate::v2::void_swarm::VoidSwarmStage::Purged;
+        let post_swarm_notes = trigger_ready_underground_pacts(&mut world, &pid).unwrap();
+        assert_eq!(post_swarm_notes.len(), 1);
+        assert!(post_swarm_notes[0].contains("裂土独立"));
+        assert_eq!(world.polities.len(), polities_before + 1);
+        assert_eq!(
+            world.governance.regime_book.polities[&pid].last_secession_month,
+            Some(world.clock.month_index())
+        );
+
+        world.ledger.verify_invariants().unwrap();
+        verify_all_ship_cohorts_conserved(&world).unwrap();
     }
 }

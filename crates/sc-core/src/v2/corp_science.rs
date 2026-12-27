@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
+
 use sc_v2_data::ops::fitting::{
     refit_domain_model, Observation, ObservationPool, SliceContext, SliceCurveProjection,
     FAILURE_OK, SOURCE_BENCH, SOURCE_SEA_TRIAL, SOURCE_WRECKAGE,
@@ -3358,35 +3360,65 @@ pub fn run_corp_science_ai_month(
         }
     }
 
-    // Collect Lua `corp_science_ai.lua` decisions for every AI-controlled MegaCorp.
+    // Collect eligible AI-controlled MegaCorps and compute their pure-math fitting/grid-search
+    // `CorpScienceAiInput` concurrently across CPU cores (`rayon::par_iter()` over immutable `&WorldV2`),
+    // preserving strict sorted `corp_ids` order before sequential Lua `PolicyHost` evaluation!
+    let eligible_cids: Vec<String> = corp_ids
+        .iter()
+        .filter(|cid| {
+            let Some(corp) = world.corps.get(*cid) else {
+                return false;
+            };
+            if matches!(corp.controller, ControllerKind::Human { .. }) || corp.receivership_active {
+                return false;
+            }
+            let total_obs: u64 = corp
+                .science
+                .domain_states
+                .values()
+                .map(|d| d.pool.total_inserted)
+                .sum();
+            !((total_obs >= 72 && month % 4 != 0) || (total_obs >= 112 && month % 8 != 0))
+        })
+        .cloned()
+        .collect();
+
+    let built_inputs: Vec<(String, CorpScienceAiInput)> = if eligible_cids.len() >= 2 {
+        eligible_cids
+            .par_iter()
+            .filter_map(|cid| {
+                let corp = world.corps.get(cid)?;
+                let input = build_corp_science_ai_input(world, corp, month);
+                if input.cash_milli - input.probe_cost_milli < input.cash_floor_milli
+                    || input.candidate_probes.is_empty()
+                {
+                    None
+                } else {
+                    Some((cid.clone(), input))
+                }
+            })
+            .collect()
+    } else {
+        eligible_cids
+            .iter()
+            .filter_map(|cid| {
+                let corp = world.corps.get(cid)?;
+                let input = build_corp_science_ai_input(world, corp, month);
+                if input.cash_milli - input.probe_cost_milli < input.cash_floor_milli
+                    || input.candidate_probes.is_empty()
+                {
+                    None
+                } else {
+                    Some((cid.clone(), input))
+                }
+            })
+            .collect()
+    };
+
     let mut chosen_all: Vec<(String, policy_host::ChosenScienceProbe)> = Vec::new();
     let mut focus_recs: Vec<(String, Vec<String>)> = Vec::new();
 
-    for cid in &corp_ids {
-        let Some(corp) = world.corps.get(cid) else {
-            continue;
-        };
-        if matches!(corp.controller, ControllerKind::Human { .. }) || corp.receivership_active {
-            continue;
-        }
-        // Throttle probes gracefully once all 6 domains already have rich mature coverage unless still exploring.
-        let total_obs: u64 = corp
-            .science
-            .domain_states
-            .values()
-            .map(|d| d.pool.total_inserted)
-            .sum();
-        if (total_obs >= 72 && month % 4 != 0) || (total_obs >= 112 && month % 8 != 0) {
-            continue;
-        }
-
-        let input = build_corp_science_ai_input(world, corp, month);
-        if input.cash_milli - input.probe_cost_milli < input.cash_floor_milli
-            || input.candidate_probes.is_empty()
-        {
-            continue;
-        }
-
+    for (cid, input) in built_inputs {
         let plan: CorpScienceAiPlan = host.evaluate_corp_science_ai(&input)?;
         if !plan.recommended_focus_frontiers.is_empty() {
             focus_recs.push((cid.clone(), plan.recommended_focus_frontiers));

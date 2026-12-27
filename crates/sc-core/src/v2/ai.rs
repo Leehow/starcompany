@@ -1629,9 +1629,9 @@ fn react_polity_daily_with_routes(
 ///
 /// Minimum AI polity count for parallelizing multi-agent monthly AI evaluation across CPU cores.
 const PAR_MONTHLY_AI_THRESHOLD: usize = 6;
-/// Daily tactical AI does far lighter per-polity work, so parallelize only on large maps (`>= 12`)
-/// to avoid per-day OS thread wake-up/park jitter on 7-civ worlds while preserving multi-core scale.
-const PAR_DAILY_AI_THRESHOLD: usize = 12;
+/// Daily tactical AI does far lighter per-polity work, so parallelize only on massive maps (`>= 32`)
+/// to avoid per-day OS thread wake-up/park jitter on 7-to-18-civ worlds while preserving multi-core scale.
+const PAR_DAILY_AI_THRESHOLD: usize = 32;
 
 /// Evaluates AI Corps and AI Polities cleanly: sequential for small polity counts (zero Rayon
 /// barrier overhead), or parallel via `rayon::join` + `par_iter()` when scaling to large worlds,

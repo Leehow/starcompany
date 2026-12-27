@@ -977,6 +977,25 @@ fn main() {
             phase_timings.banking_us as f64 / 1e6, phase_timings.banking_us / d,
             phase_timings.month_boundary_us as f64 / 1e6,
         );
+        let m = (d / 30).max(1);
+        println!(
+            "[MONTH_PROFILE] months={} | pre_econ={:.2}s({}us/m) | planetary={:.2}s({}us/m) | gov_pol={:.2}s({}us/m) | corp_mkt={:.2}s({}us/m) | vassal_ai={:.2}s({}us/m) | vic3={:.2}s({}us/m) | pitch_scity={:.2}s({}us/m) | patent_voy={:.2}s({}us/m) | reg_rebel={:.2}s({}us/m) | crises={:.2}s({}us/m) | sci_ai={:.2}s({}us/m) | plan_ai={:.2}s({}us/m) | apply_ai={:.2}s({}us/m) | flush_narr={:.2}s({}us/m)",
+            m,
+            phase_timings.m_pre_econ_us as f64 / 1e6, phase_timings.m_pre_econ_us / m,
+            phase_timings.m_planetary_us as f64 / 1e6, phase_timings.m_planetary_us / m,
+            phase_timings.m_gov_policy_us as f64 / 1e6, phase_timings.m_gov_policy_us / m,
+            phase_timings.m_corp_mkt_us as f64 / 1e6, phase_timings.m_corp_mkt_us / m,
+            phase_timings.m_vassal_ai_us as f64 / 1e6, phase_timings.m_vassal_ai_us / m,
+            phase_timings.m_vic3_us as f64 / 1e6, phase_timings.m_vic3_us / m,
+            phase_timings.m_pitch_scity_us as f64 / 1e6, phase_timings.m_pitch_scity_us / m,
+            phase_timings.m_patent_voy_us as f64 / 1e6, phase_timings.m_patent_voy_us / m,
+            phase_timings.m_reg_rebel_us as f64 / 1e6, phase_timings.m_reg_rebel_us / m,
+            phase_timings.m_crises_us as f64 / 1e6, phase_timings.m_crises_us / m,
+            phase_timings.m_sci_ai_us as f64 / 1e6, phase_timings.m_sci_ai_us / m,
+            phase_timings.m_plan_ai_us as f64 / 1e6, phase_timings.m_plan_ai_us / m,
+            phase_timings.m_apply_ai_us as f64 / 1e6, phase_timings.m_apply_ai_us / m,
+            phase_timings.m_flush_narr_us as f64 / 1e6, phase_timings.m_flush_narr_us / m,
+        );
     }
 
     if sw.stage != VoidSwarmStage::Purged {

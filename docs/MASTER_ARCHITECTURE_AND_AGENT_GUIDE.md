@@ -93,9 +93,10 @@
 - **战场残骸矛/盾克制情报闭环 × 深空噬星虫潮三幕史诗危机（`combat_intel.rs` + `void_swarm.rs`）**：
   - 每次人类列强内战与抗虫海战都会按真实敌方武器/护甲/近防配比回收残骸样本（`EnemyCombatIntel`），实时转化为针对敌方弱盾通道的打击加成与受击减免，并驱动母国及盟国巨企的 `PRM+` 蓝图与改装研发，自然涌现“交战收集残骸 → 研发针对性反制方案 → 改装舰队克制敌手”的矛与盾演化博弈；
   - 噬星虫潮严格按**三幕史诗曲线**展开：第一幕突袭期未知生物再生使人类常规动能仅发挥 `45%` 杀伤（热能 `55%`），配合高强度多路虫群（最高 8 波 / 100 艘在场生物舰）深入席卷大片星海；第二幕联军总动员靠实战残骸、`TradePact` 情报共享与深空科研母舰推进生物弱点尸检（`40% / 75% / 100%` 节点）；第三幕巨企量产并改装抗虫热能+近防战舰，解锁 **`2.00×` 热能生物烧灼杀伤**与 `-30%` 强酸减免，顶住攻势后逐步反推焚毁全部母巢。
-- **双层在役维保现金流（PBL / SLA，100% SFC 守恒）**：
+- **双层在役维保现金流 × 动态凸权重裁减与真实性能折损（PBL / SLA，100% SFC 守恒）**：
   - **第一层（买方势力/行商 → 承建巨企）**：在役舰船按月缴纳整舰维保 SLA 服务费（`base_hull_sla_fee >= 1.35×` 装舰零件基础维护之和），既成为造船巨企穿越订单周期的经常性现金流支柱，又构成领主常备舰队规模的天然财政天花板；
   - **第二层（承建巨企 → 外部部件商 / 内部驻场技工）**：每艘船按真实装舰零件清单（`InstalledPartLifecycleV2`）逐件按月计费（外购件付给 `ComponentVendor`，自产件付给 `Households`）；**一旦某零件在战斗中被击毁（`Destroyed`）或在进坞大修/改装换新退役（`Scrapped`），该零件维保费即刻归零！**
+  - **动态凸权重维保裁减（`MEL` 最低放行清单）与性能折损**：当买方因和平期封存（`22%` SLA）或国库短缺而压低实际 SLA 实付额时，承建巨企按实收 `<= 76%` 封顶该舰零件维保预算，并从**最不影响核心性能的部件类别开始**以 `500 bp` 步长逐级裁减（基础重要度权重：`Cabin 60 < HullShell 85 < Weapon 105 < Control 120 < Thruster 135 < Radiator 155 < Reactor 185`）。每个部件的边际影响权重随裁减深度 $d = 10000 - f$ 呈凸函数上升（$\times (10000 + d^2 / 750) / 10000$）：当低权重部件 1 被裁至 `80%` 时，其动态权重自然反超仍处 `100%` 的部件 2，后续裁减自动平滑转移至部件 2 达成凸均衡。欠维保部件实时产生凸型性能折损（`effective_perf_bp` 与整舰加权 `deferred_maint_perf_bp`，`42%–100%`），直接作用于部位火力/护甲/推力/航速/燃耗、战时故障率、延保磨损累积并暂停 Duane 可靠性爬坡。
 
 ### 理念 5：百万人口太空移动城市、极难打爆与部位破坏 + 跳帮夺舰
 - 大型舰承载 `15–50 万` 自然人、泰坦承载 `150–500 万+` 自然人，按 `OriginCohort` 聚合记账与来源星球人口池 100% 守恒；舰内真实运行商业街、水培园与随舰车间，过境星球必须由船东账户实盘付费买补给并缴港务税（且禁止买穿当地口粮）。
@@ -283,25 +284,31 @@ flowchart TB
 
 ## 7. 性能工程经验与热点防劣化指南
 
-本引擎在 Apple M1 Max 本机上已将 **100 年（`36,000` 天）7 文明 × 7 巨企 + 4 大野生阵营（含旗舰与异星内构）+ 噬星虫潮（含活体跳帮采样）全量仿真** 优化至 **`166.74 秒`（`2.78 分钟`）**（`P50 = 2.899ms/天`，`P95 = 5.073ms/天`，`P99 = 58.430ms/天`，其中跳帮系统本身仅 `1.09s / 30us/d`）。后续开发者写代码时务必严守以下 7 条性能纪律，防止引入 `O(N²)` 或内存拷贝退化：
+本引擎在 Apple M1 Max（8 P 核 + 2 E 核，建议 `RAYON_NUM_THREADS=6` 贴合 P 核规模）本机上，在完整接入 JSON+Lua 5.4.7 三层架构、过程化未来物理、民间资本科研咬合、双层循环危机与动态凸权重维保后，实测 **100 年（`36,000` 天）全银河仿真耗时 `190.60s`（`3.18 分钟`）**（普通日 `P50 = 3.07ms`、`P95 = 6.78ms`，月结 `P50 = 44.1ms`），**400 年（`144,000` 天）完整长程仿真耗时 `655.16s`（`10.9 分钟`）**（普通日 `P50 = 3.04ms`、`P95 = 5.67ms`，月结 `P50 = 42.0ms`，无任何随年份二次方膨胀）。后续开发者写代码时务必严守以下 9 条性能纪律：
 
-1. **绝不在每日循环中整对象 `.clone()` `WorldV2` 或 `Ledger`**：
-   - `Ledger::commit_batch`（[ledger.rs](../crates/sc-core/src/v2/ledger.rs#L202-L265)）已改为仅记录受影响账户的微型 `BTreeMap<AccountId, i64>` 预校验叠加层，严禁恢复 `self.clone()`。
+1. **绝不在每日循环中整对象 `.clone()` `WorldV2` 或 `Ledger`，账本日志用 `VecDeque` 零搬移**：
+   - `Ledger::commit_batch`（[ledger.rs](../crates/sc-core/src/v2/ledger.rs)）仅记录受影响账户的微型 `BTreeMap<AccountId, i64>` 预校验叠加层，严禁恢复 `self.clone()`；
+   - `Ledger::recent_postings` 已改为 `VecDeque<Posting>`（消除 `Vec::drain(0..1)` 每笔转账触发 200 条记录 `_platform_memmove`），且 `balances` 已有账户优先走 `get_mut` 零字符串克隆；
    - `ship_pitch::approve_and_fund_prototype` 等预演路径必须先做廉价材料/现金可行性预检，确认可行再做局部模拟。
-2. **先做 `O(log N)` 非零库存/空队列拦截，再跑跨星系 BFS**：
+2. **先做 `O(log N)` 非零库存/空队列拦截，再跑跨星系 BFS，并复用单遍运力与星球索引**：
    - 教训：`locked_supply::auto_replace_missing_materials` 曾因每天对空仓库做全星图航路 BFS 吃掉 `82.7%` CPU。现已改为先查库存 `> 0` 且在同日调用内复用 `BTreeMap` 路由缓存。
-   - `military::step_military_day` 每政权用单源反向 BFS（`supply_good_core`）取代逐舰队全图寻路，并用单日空市缓存避免同国数十艘舰重复 100 星兜底扫描；仅对含 `>= 2` 派系的星系构建 `CombatShipSnap`。
+   - `corporate_market::DomesticFillCache` 与 `mobilization::all_polity_capacities` 在月末/日初一次性预建全银河政权运营星球列表、反向最短跳数表与各政权货船运力，直接透传给 `execute_domestic_fill_cached`，彻底消除 `O(fills × planets)` 与 `O(fills × ships)` 重复扫描（且 `mobilization::reserve_with_cap` 在已饱和时直接 `O(1)` 跳过重算）。
+   - `military::step_military_day` 每政权用单源反向 BFS（`supply_good_core`）取代逐舰队全图寻路，并用单日空市缓存 + 预索引星球/运力缓存供日补给复用；仅对含 `>= 2` 派系的星系构建 `CombatShipSnap`，星堡围城仅遍历存在活跃舰队的星系。
    - `yard_orders::stage` 在无待料工单/无活跃采购单时必须 `O(1)` 早退；满船台时严禁调用跨星系 JIT 核价。
-   - `space_city::step_space_city_day` 仅对当日实际靠港的星系惰性初始化 `planet_port_checked` 泊位上限。
+   - `space_city::step_space_city_day` 复用 Phase 1 预计算的 `DailySupplyNeeds`，避免 `execute_ship_port_call_resupply` 重复整船克隆与重算布局。
 3. **每日迁移/兼容函数必须 `O(1)` 零拷贝早退**：
    - 如 `corp_industry::migrate_corp_v23` 与 `ship_cohorts::reconcile_or_migrate_ship_cohorts` 必须先做零堆分配只读检查，无脏数据时直接 `return`（曾合计吃掉 >15% CPU）。
 4. **高频全局函数严禁 `O(fleets × all_ships)` 或在过滤所有权前解码能力**：
-   - 教训：`mobilization::capacity` 曾先调用 `resolve_ship_capabilities` 再检查 `owned` / `cargo_cap_milli > 0`，`plan_tactical_fleet_aim_and_boarding_commands` 曾嵌套遍历 `fleets × ships`；将其改为按星系单趟聚合与前置廉价过滤后，100 年仿真从 `438s / P95 12.26ms` 比特等价直降至 **`166.74s / P95 5.073ms`**（2.63× 提速）。
+   - 教训：`mobilization::capacity` 曾先调用 `resolve_ship_capabilities` 再检查 `owned` / `cargo_cap_milli > 0`，`plan_tactical_fleet_aim_and_boarding_commands` 曾嵌套遍历 `fleets × ships`；改为单趟聚合与前置过滤后大幅提速。
 5. **静态星图航路使用线程局部拓扑指纹缓存**：
    - 参考 `ai::StaticGalaxyRoutes` 与 `ai_sovereign_game::SovereignRouteTable::build_cached`，按星系拓扑与关键所有权哈希缓存全对最短跳数，不要在 7 国日循环里反复重算 BFS。
-6. **防止百年蓝图目录/日志无限膨胀**：
-   - 地方船厂共享池扩散（`regional_shipyards::diffuse_unlocked_shared_techs`）和 AI 积木蓝图设计（`ai_corp_game.rs`）均限制未建造、未被引用的旧草稿槽位数量，防止 100 年后 `corp.blueprints` 膨胀到上千份拖慢全表遍历。
-7. **Rust 构建缓存管理（mandatory）**：
+6. **防止百年共享技术池与蓝图目录无限膨胀**：
+   - 地方船厂共享池扩散（`regional_shipyards::prune_superseded_shared_tech_entries`）按 `(creator_yard_id, hull_class)` 对已解锁扩散条目仅保留质量前 2 名（严格保护在建工单、在标 RFQ、活跃合同、帝国巨企条目及尚未解锁条目），将 35 年 `reg_rebel` 从 `15.04s` 压降至 **`0.42s`（35.8× 提速）**，400 年 `SharedTechEntries` 稳定封顶在 **`1,155`** 条；
+   - `rebellion_regime.rs` 内政与议会判定直接读取 `O(1)` 的 `policy::support_bp` / `homeland_threatened`，避免重复构建完整 `policy::report()`。
+7. **粗粒度 P 核并行，严禁高频日级微屏障（Apple Silicon 混合核铁律）**：
+   - 实证教训：在 M1 Max（8 P 核 + 2 E 核）上，如果在日循环里对 `< 200 us` 的小列表高频触发 `rayon::par_iter()`，每天数次 Mach 内核线程唤醒 + E 核尾延迟会让内核态 `sys` 暴涨（35 年达 `41.18s`）反噬性能；
+   - 正确模式：将 Rayon 严格用在粗粒度重计算上——`ai::plan_month_ai_buckets`（6 核实测 **3.31×–3.86× 提速**）、`corp_science::run_corp_science_ai_month`（7 家巨企纯数学拟合，**1.89×–1.95× 提速**）、月末 32+ 运营星球 `Phase 1+2` 与 24+ 路由对并行预计算，以及大星图 `>= 4` 战区并行海战；并验证 `RAYON_NUM_THREADS=1` 与 `6/10` 产出 100% 比特一致状态哈希（`hash=563a5cf96c660429`）。
+8. **Rust 构建缓存管理（mandatory）**：
    - 固定使用仓库根目录共享 `CARGO_TARGET_DIR=<repo>/target` 与 `--release` 增量编译；**严禁无故 `cargo clean`**；如使用多 worktree，全部指向同一个 `CARGO_TARGET_DIR`。
 
 ---
@@ -425,10 +432,12 @@ CARGO_TARGET_DIR="$(pwd)/target" cargo build --release -p sc-core --example two_
   - 配备 6 份 `schemas/v2/*.schema.json`、`scripts/v2/types.lua`、[`docs/MODDING_GUIDE.md`](MODDING_GUIDE.md) 及两套可叠加示例 Mod（`example_fast_crises` 与新增 22 号兵种「轨降雷霆突击旅」的 `example_custom_physics_and_unit`），全部 4 组 `sc-cli mod-check` 均通过校验；
   - 已通过 **344 项全仓自动化测试**（含 100 轮交替热重载 + 5 类故障注入 + SQLite 归档包重启比特级重放测试、Mod 第 22 号兵种全链路招募/登舰/陆战测试、60 月连续 vs 30 月存盘冷重启新 VM 比特级一致测试）、实机挂载 Mod 2 的 `sc-server` / `sc-cli` / `ego-browser` 零刷新双向同步验收；
 - **过程化随机未来物理 + 民间资本科研生态咬合（P2）**：每局独立生成隐藏未来物理曲面与跨领域耦合，由 `Q30 i128 LDLᵀ` 经验拟合 + 认知探索 AI 驱动；低税负与高星球发展度催生高效率民间资本涌入垄断留白高溢价赛道，重税则倒逼垄断巨企稀释专注度扩线自研；
-- **100 年（36,000 天）全系统验收压测实测数据**：`Post-Genesis External Money Drift = 0 mCr`、`Human OriginCohort Drift = 0 persons`、`StarweaveSouls = 18000/18000`、`DailyLuaCalls = 0`；噬星虫潮第一周期席卷 30/100 星系并被联军 100% 破译弱点全歼 115 艘肃清（`Purged`），同时已由 `swarm_director.lua` 排期第 154 年变异第二周期；四大野生阵营完成 3 次卷土重来；7 大巨企覆盖全部 6 大科技前沿自然分化（`G3–G6`）。
-- **当前已记录待跟进项（实事求是列出）**：
-  1. 百年压测后半段（Y30–Y100）在役整舰 SLA 维保累计净毛利由正转负（`CumSlaRevenue=298,003 Cr` vs `CumVendorPartUpkeep=316,378 Cr + CumInhouseServiceCost=164,839 Cr`），需核查和平期减负/封存或买方欠费时零件端维护费是否应同步按封存比例折减；
-  2. 百年内地方分裂国家峰值达 18 国（历史累计 25 国），使单核串行月末结算 P50 升至 `210 ms`（百年总耗时 `465 s`），后续可将月末 90+ 颗星球本土经济出清改造为 Rayon 多核并行计算 + 排序归并合账，并视体验评估是否略微收紧连续独立分裂频率。
+- **100 年（36,000 天）与 400 年（144,000 天）全系统验收压测实测数据（`RAYON_NUM_THREADS=6`）**：
+  - **100 年全量压测（`190.60s`，较优化前 `465.10s` 提速 `2.44×`）**：`Post-Genesis External Money Drift = 0 mCr`、`Human OriginCohort Drift = 0 persons`、`StarweaveSouls = 18000/18000`、`DailyLuaCalls = 0`；噬星虫潮第 1 周期（Y45）席卷 `34/100` 星系后，联军 0 内战互签 `12,170` 对月通商条约、100% 解剖弱点并全歼 `115` 艘虫舰彻底肃清（Y85 `Purged`），同时由 `swarm_director.lua` 排期第 152 年第 2 轮变异入侵；在役维保净毛利全面转正（`CumSlaRevenue = 144,557 Cr` vs 部件总成本 `61,941 Cr`，净毛利 `+57.2%`）；Y100 稳定收敛至 `7` 国（含 `4` 个议会共和制，`TotalPolitiesEver = 19`）；
+  - **400 年长程压测（`655.16s`，普通日 `P50 = 3.04ms` / `P95 = 5.67ms`，月结 `P50 = 42.0ms`，全程 O(1) 无膨胀）**：跨越 4 个世纪依然严格保持 `0 mCr` 资金漂移、`0` 人口漂移、`18000/18000` 星织灵魂守恒、`0` 次日级 Lua 调用；`SharedTechEntries` 封顶 `1,155`、`TotalPolitiesEver = 20`（`5` 存活大国 + `7` 议会制）、四大野生阵营完成 `73` 次远征与 `5` 次肃清/`2` 次卷土重来；400 年累计售后维保依然维持正毛利（`CumSlaRevenue = 153,327 Cr` vs 部件总成本 `133,612 Cr`）。
+- **当前已记录待跟进项（400 年长程实测暴露，实事求是列出）**：
+  1. **400 年第 2 轮虫潮（Y155–Y400）僵持缺口**：第 1 轮虫潮（Y45–Y85）已按三幕剧完美肃清，但在 Y155 第 2 轮变异虫潮中，4 支虫群主力（92 艘）在 `sys_004`（`owner=empire_0, occ=none, sb_hp=0`）陷入原地等待——根因在 `void_swarm.rs` 的 `needs_siege` 仅检查 `occupied_by != Some("void_swarm")` 未排除 `starbase_hp == 0` 或非交战态，同时人类侧 `empire_2` 积压了一批未编组合队的单舰 `ready=0` 地方船厂船，导致第 2 轮虫潮拉锯停滞至 Y400；下一轮可优先做定向修复；
+  2. **月末本土市场 Phase 3 仍为单核串行**：当前 6 P 核已在 `plan_ai`（3.3×–3.9×）与 `sci_ai`（1.9×）取得显著加速，但单局全时段平均多核利用率仍受 70% 高频日结算与月末 Phase 3 串行占比限制（约 `1.06–1.17` 核均载）；若后续追求极致单局百倍速挂机，可进一步将 Phase 3 按政权切片分桶并行（各政权本土市场在跨国溢出前天然互不相交）。
 
 ### 推荐下一阶段演进方向（供接力团队参考）
 1. **浏览器端高密度 UI/UX 精雕与视觉打磨**：在零前端数学约束下，为积木宏块拖拽编辑器增加实时龙骨剪切受力热力动画、船体剖面 5 部位战损与跳帮逐格战况回放，以及双层 SLA 维保收支趋势折线图。

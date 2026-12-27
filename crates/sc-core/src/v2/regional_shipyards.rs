@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::CoreError;
@@ -1186,8 +1187,130 @@ pub fn diffuse_unlocked_shared_techs(world: &mut WorldV2) -> Vec<String> {
                 ));
             }
         }
+        prune_superseded_shared_tech_entries(world, &pid);
     }
     notes
+}
+
+/// Prune superseded, already-unlocked & diffused regional-yard `SharedTechEntry` records
+/// for `polity_id` so `sb.entries` remains bounded across multi-century runs.
+///
+/// Preserves:
+/// - All entries still in their 450-day exclusivity window (`!e.is_unlocked_at(now_day)`) or not yet diffused;
+/// - All non-regional-yard entries (`e.creator_yard_id.is_none()`, e.g., Imperial Corp designs);
+/// - All entries referenced by active `RegionalBuildJob`s, open `RfqTender`s, active `ProcurementContract`s,
+///   or `BlueprintV2::patent_id`;
+/// - Top 2 best unlocked entries per `(creator_yard_id, hull_class)` sorted by
+///   `(quality_bonus_bp DESC, tech_gen DESC, created_day DESC, entry_id ASC)`.
+pub fn prune_superseded_shared_tech_entries(world: &mut WorldV2, polity_id: &str) {
+    let now_day = world.clock.day;
+    let Some(sb_ref) = world
+        .contracts
+        .regional_shipyards
+        .tech_sharing_by_polity
+        .get(polity_id)
+    else {
+        return;
+    };
+    if sb_ref.entries.len() <= 2 {
+        return;
+    }
+
+    let mut protected_ids: BTreeSet<String> = BTreeSet::new();
+    for yard in world.contracts.regional_shipyards.yards.values() {
+        if yard.polity_id != polity_id {
+            continue;
+        }
+        for job in &yard.active_jobs {
+            if let Some(ref eid) = job.shared_tech_entry_id {
+                protected_ids.insert(eid.clone());
+            }
+        }
+    }
+    for (tid, eid) in &sb_ref.tender_shared_entry_by_id {
+        if world
+            .contracts
+            .tenders
+            .get(tid)
+            .is_some_and(|t| matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted))
+        {
+            protected_ids.insert(eid.clone());
+        }
+    }
+    for (cid, eid) in &sb_ref.contract_shared_entry_by_id {
+        if world
+            .contracts
+            .procurements
+            .get(cid)
+            .is_some_and(|pc| pc.status == crate::v2::types::ProcurementStatus::Active)
+        {
+            protected_ids.insert(eid.clone());
+        }
+    }
+    for corp in world.corps.values() {
+        if corp.host_polity_id != polity_id {
+            continue;
+        }
+        for bp in corp.blueprints.values() {
+            if let Some(ref pid_ref) = bp.patent_id {
+                protected_ids.insert(pid_ref.clone());
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<(String, HullClass), Vec<(u32, u16, u64, String)>> = BTreeMap::new();
+    for entry in sb_ref.entries.values() {
+        if !entry.unlocked_diffused || !entry.is_unlocked_at(now_day) {
+            continue;
+        }
+        let (Some(ref yid), Some(hc)) = (&entry.creator_yard_id, entry.hull_class) else {
+            continue;
+        };
+        groups.entry((yid.clone(), hc)).or_default().push((
+            entry.quality_bonus_bp,
+            entry.tech_gen,
+            entry.created_day,
+            entry.entry_id.clone(),
+        ));
+    }
+
+    let mut to_remove: BTreeSet<String> = BTreeSet::new();
+    for (_key, mut list) in groups {
+        if list.len() <= 2 {
+            continue;
+        }
+        list.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        for (_, _, _, eid) in list.into_iter().skip(2) {
+            if !protected_ids.contains(&eid) {
+                to_remove.insert(eid);
+            }
+        }
+    }
+
+    if to_remove.is_empty() {
+        return;
+    }
+
+    if let Some(sb) = world
+        .contracts
+        .regional_shipyards
+        .tech_sharing_by_polity
+        .get_mut(polity_id)
+    {
+        for eid in &to_remove {
+            sb.entries.remove(eid);
+        }
+        sb.source_to_entry_id.retain(|_, v| !to_remove.contains(v));
+        sb.tender_shared_entry_by_id
+            .retain(|_, v| !to_remove.contains(v));
+        sb.contract_shared_entry_by_id
+            .retain(|_, v| !to_remove.contains(v));
+    }
 }
 
 /// Look up whether `blueprint_or_entry_id` resolves to a `SharedTechEntry` in `polity_id`.
@@ -1557,7 +1680,7 @@ pub fn synthesize_static_regional_baseline_specs(
     let req_scale = hull_class.yard_scale();
 
     let mut best_subsystem_bonus_bp: u32 = 0;
-    let mut best_subsystem_entry_id: Option<String> = None;
+    let mut best_subsystem_entry_id: Option<&str> = None;
 
     if let Some(sb) = world
         .contracts
@@ -1577,7 +1700,7 @@ pub fn synthesize_static_regional_baseline_specs(
                 best_subsystem_entry_id = if is_own {
                     None
                 } else {
-                    Some(entry.entry_id.clone())
+                    Some(entry.entry_id.as_str())
                 };
             }
         }
@@ -1662,7 +1785,7 @@ pub fn synthesize_static_regional_baseline_specs(
 
     (
         specs,
-        best_subsystem_entry_id,
+        best_subsystem_entry_id.map(str::to_string),
         (total_boost_bp - 10_000).max(0) as u32,
     )
 }
@@ -1679,8 +1802,8 @@ pub fn synthesize_regional_yard_specs_for_hull(
     let req_scale = hull_class.yard_scale();
 
     // 1. Check `ImperialTechSharingBook` for either `yard`'s own exclusive/shared designs OR
-    //    other domestic creators' unlocked (`now_day >= shared_unlock_day`) designs!
-    let mut best_shared: Option<SharedTechEntry> = None;
+    //    other domestic creators' unlocked (`now_day >= shared_unlock_day`) designs (zero-clone scan)!
+    let mut best_shared: Option<&SharedTechEntry> = None;
 
     if let Some(sb) = world
         .contracts
@@ -1704,7 +1827,7 @@ pub fn synthesize_regional_yard_specs_for_hull(
                             && (r.max_crew_nominal == 0 || sp.crew_nominal <= r.max_crew_nominal)
                     });
                     if meets_rfq
-                        && best_shared.as_ref().is_none_or(|prev| {
+                        && best_shared.is_none_or(|prev| {
                             let prev_is_own =
                                 prev.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
                             entry.quality_bonus_bp > prev.quality_bonus_bp
@@ -1714,7 +1837,7 @@ pub fn synthesize_regional_yard_specs_for_hull(
                                             && entry.created_day >= prev.created_day)))
                         })
                     {
-                        best_shared = Some(entry.clone());
+                        best_shared = Some(entry);
                     }
                 }
             }
@@ -1722,14 +1845,18 @@ pub fn synthesize_regional_yard_specs_for_hull(
     }
 
     if let Some(shared) = best_shared {
-        let mut specs = shared.specs_snapshot.unwrap();
+        let mut specs = shared.specs_snapshot.clone().unwrap();
         let prof_bp = yard.proficiency_bp(req_scale);
         specs.reliability_bp = ((specs.reliability_bp as u64 * (9_200 + (prof_bp as u64) / 10))
             / 10_000)
             .clamp(7_800, 9_900) as u32;
         clamp_regional_specs_to_t3_ceiling(world, hull_class, &mut specs);
         let is_own = shared.creator_yard_id.as_deref() == Some(yard.yard_id.as_str());
-        let licensed_id = if is_own { None } else { Some(shared.entry_id) };
+        let licensed_id = if is_own {
+            None
+        } else {
+            Some(shared.entry_id.clone())
+        };
         return (specs, licensed_id, shared.quality_bonus_bp);
     }
 
@@ -1904,22 +2031,67 @@ pub fn is_regional_yard_eligible_for_rfq(world: &WorldV2, yard_id: &str, tender:
 /// Re-evaluate open un-awarded RFQs in `polity_id` whenever regional shipyards open, upgrade, or
 /// get shut down by the Crown so `tender.npc_anchor` always reflects live domestic competition.
 pub fn refresh_open_rfq_regional_anchors(world: &mut WorldV2, polity_id: &str) {
+    let single = [polity_id.to_string()];
+    refresh_all_open_rfq_regional_anchors_parallel(world, &single);
+}
+
+/// Parallel batch re-evaluation of all open un-awarded RFQs across `polity_ids` using
+/// `rayon::par_iter()` over immutable `&WorldV2`, committing results back in strict sorted
+/// `(polity_id, tender_id)` order for 100% bit-exact multi-core determinism.
+pub fn refresh_all_open_rfq_regional_anchors_parallel(
+    world: &mut WorldV2,
+    polity_ids: &[PolityId],
+) {
     let now_day = world.clock.day;
-    let open_ids: Vec<ContractId> = world
+    let polity_set: BTreeSet<&str> = polity_ids.iter().map(String::as_str).collect();
+    let mut tasks: Vec<(PolityId, ContractId, RfqSpec)> = world
         .contracts
         .tenders
         .values()
         .filter(|t| {
-            t.buyer_polity == polity_id && matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted)
+            polity_set.contains(t.buyer_polity.as_str())
+                && matches!(t.status, RfqStatus::Open | RfqStatus::CorpQuoted)
         })
-        .map(|t| t.id.clone())
+        .map(|t| (t.buyer_polity.clone(), t.id.clone(), t.spec.clone()))
         .collect();
+    if tasks.is_empty() {
+        return;
+    }
+    tasks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    for tid in open_ids {
-        let Some(spec) = world.contracts.tenders.get(&tid).map(|t| t.spec.clone()) else {
-            continue;
+    let world_ref: &WorldV2 = &*world;
+    let eval_one = |(pid, tid, spec): &(PolityId, ContractId, RfqSpec)| {
+        let best_reg = best_domestic_regional_rfq_quote(world_ref, pid, spec, now_day);
+        let fallback_opt = if best_reg.is_none()
+            && world_ref
+                .contracts
+                .tenders
+                .get(tid)
+                .is_some_and(|t| t.npc_anchor.npc_id.starts_with("regional_yard:"))
+        {
+            let mut fb = super::contracts::build_npc_anchor_quote(world_ref, pid, spec);
+            if *pid == world_ref.player_polity_id {
+                fb.npc_name = "国内独家 · 地方船厂已查封/无适格船台".into();
+            }
+            Some(fb)
+        } else {
+            None
         };
-        let best_reg = best_domestic_regional_rfq_quote(world, polity_id, &spec, now_day);
+        (pid.clone(), tid.clone(), best_reg, fallback_opt)
+    };
+
+    let results: Vec<(
+        PolityId,
+        ContractId,
+        Option<(NpcShipyardQuote, Option<String>)>,
+        Option<NpcShipyardQuote>,
+    )> = if tasks.len() >= 2 {
+        tasks.par_iter().map(eval_one).collect()
+    } else {
+        tasks.iter().map(eval_one).collect()
+    };
+
+    for (pid, tid, best_reg, fallback_opt) in results {
         if let Some((quote, shared_eid)) = best_reg {
             if let Some(t) = world.contracts.tenders.get_mut(&tid) {
                 let replace = !t.npc_anchor.npc_id.starts_with("partner_yard:")
@@ -1928,36 +2100,23 @@ pub fn refresh_open_rfq_regional_anchors(world: &mut WorldV2, polity_id: &str) {
                     t.npc_anchor = quote;
                 }
             }
-            let sbook =
-                ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, polity_id);
+            let sbook = ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &pid);
             if let Some(eid) = shared_eid {
                 sbook.tender_shared_entry_by_id.insert(tid, eid);
             } else {
                 sbook.tender_shared_entry_by_id.remove(&tid);
             }
-        } else {
-            // If previous anchor was a shut-down regional yard, fall back cleanly!
-            let was_reg = world
+        } else if let Some(fallback) = fallback_opt {
+            if let Some(t) = world.contracts.tenders.get_mut(&tid) {
+                t.npc_anchor = fallback;
+            }
+            if let Some(sb) = world
                 .contracts
-                .tenders
-                .get(&tid)
-                .is_some_and(|t| t.npc_anchor.npc_id.starts_with("regional_yard:"));
-            if was_reg {
-                let mut fallback = super::contracts::build_npc_anchor_quote(world, polity_id, &spec);
-                if polity_id == world.player_polity_id {
-                    fallback.npc_name = "国内独家 · 地方船厂已查封/无适格船台".into();
-                }
-                if let Some(t) = world.contracts.tenders.get_mut(&tid) {
-                    t.npc_anchor = fallback;
-                }
-                if let Some(sb) = world
-                    .contracts
-                    .regional_shipyards
-                    .tech_sharing_by_polity
-                    .get_mut(polity_id)
-                {
-                    sb.tender_shared_entry_by_id.remove(&tid);
-                }
+                .regional_shipyards
+                .tech_sharing_by_polity
+                .get_mut(&pid)
+            {
+                sb.tender_shared_entry_by_id.remove(&tid);
             }
         }
     }
@@ -2459,7 +2618,8 @@ pub fn try_found_regional_shipyard(world: &mut WorldV2, planet_id: &str) -> Resu
                     .houses
                     .get(&house_id)
                     .map(|h| h.name.clone())
-                    .unwrap_or_else(|| pl.name.clone());
+                    .or_else(|| world.galaxy.planets.get(planet_id).map(|p| p.name.clone()))
+                    .unwrap_or_else(|| planet_id.to_string());
                 (
                     RegionalYardSponsorKind::NobleHouse,
                     AccountId::NobleHouse(house_id.clone()),
@@ -3089,86 +3249,91 @@ pub fn try_place_autonomous_local_fleet_order(
     world: &mut WorldV2,
     planet_id: &str,
 ) -> Result<Option<String>, CoreError> {
-    let Some(pl) = world.galaxy.planets.get(planet_id).cloned() else {
-        return Ok(None);
+    // Fast pre-check BEFORE any PlanetNode / RegionalShipyard / String clones!
+    let (polity_id, pl_population) = match world.galaxy.planets.get(planet_id) {
+        Some(pl) if pl.stage == ColonizationStage::Operational => match pl.owner_polity.as_ref() {
+            Some(pid) => (pid.clone(), pl.population),
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
     };
-    if pl.stage != ColonizationStage::Operational {
-        return Ok(None);
-    }
-    let Some(polity_id) = pl.owner_polity.clone() else {
-        return Ok(None);
-    };
-    let gov = world
-        .governance
-        .planets
-        .get(planet_id)
-        .map(|r| r.governance.clone())
-        .unwrap_or(PlanetGovernance::DirectRule);
 
-    let (customer, sponsor_acc, min_reserve_after, existing_fleet_id, ship_prefix) = match gov {
-        PlanetGovernance::AppointedGov { .. } => {
-            let existing_fid = world
-                .contracts
-                .regional_shipyards
-                .provincial_fleets_by_planet
-                .get(planet_id)
-                .cloned()
-                .filter(|fid| {
-                    world
-                        .polities
-                        .get(&polity_id)
-                        .is_some_and(|p| p.fleets.contains_key(fid))
-                });
-            if let Some(ref fid) = existing_fid {
-                let _ = staff_local_fleet_from_planet_reserve(world, &polity_id, planet_id, fid)?;
-            }
-            (
-                RegionalBuildCustomer::GovernorProvince {
-                    planet_id: planet_id.to_string(),
-                },
-                AccountId::LocalAdmin(planet_id.to_string()),
-                Milli::from_int(260),
-                existing_fid,
-                format!("{}总督防卫", pl.name),
-            )
-        }
-        PlanetGovernance::FeudalFief { house_id, .. } => {
-            if crate::v2::voyagers::has_committed_voyage_charter(world, &house_id) {
+    let (is_gov, house_id_opt) = match world.governance.planets.get(planet_id).map(|r| &r.governance)
+    {
+        Some(PlanetGovernance::AppointedGov { .. }) => (true, None),
+        Some(PlanetGovernance::FeudalFief { house_id, .. }) => {
+            if crate::v2::voyagers::has_committed_voyage_charter(world, house_id) {
                 return Ok(None);
             }
-            let existing_fid = world
-                .governance
-                .houses
-                .get(&house_id)
-                .and_then(|h| h.fleet_id.clone())
-                .filter(|fid| {
-                    world
-                        .polities
-                        .get(&polity_id)
-                        .is_some_and(|p| p.fleets.contains_key(fid))
-                });
-            if let Some(ref fid) = existing_fid {
-                let _ = staff_local_fleet_from_planet_reserve(world, &polity_id, planet_id, fid)?;
-            }
-            let h_name = world
-                .governance
-                .houses
-                .get(&house_id)
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| pl.name.clone());
-            (
-                RegionalBuildCustomer::NobleRetinue {
-                    house_id: house_id.clone(),
-                    planet_id: planet_id.to_string(),
-                },
-                AccountId::NobleHouse(house_id),
-                Milli::from_int(320),
-                existing_fid,
-                format!("{h_name}封臣"),
-            )
+            (false, Some(house_id.clone()))
         }
         _ => return Ok(None),
     };
+
+    let (sponsor_acc, min_reserve_after, existing_fleet_id) = if is_gov {
+        let existing_fid = world
+            .contracts
+            .regional_shipyards
+            .provincial_fleets_by_planet
+            .get(planet_id)
+            .cloned()
+            .filter(|fid| {
+                world
+                    .polities
+                    .get(&polity_id)
+                    .is_some_and(|p| p.fleets.contains_key(fid))
+            });
+        (
+            AccountId::LocalAdmin(planet_id.to_string()),
+            Milli::from_int(260),
+            existing_fid,
+        )
+    } else {
+        let house_id = house_id_opt.as_ref().unwrap();
+        let existing_fid = world
+            .governance
+            .houses
+            .get(house_id)
+            .and_then(|h| h.fleet_id.clone())
+            .filter(|fid| {
+                world
+                    .polities
+                    .get(&polity_id)
+                    .is_some_and(|p| p.fleets.contains_key(fid))
+            });
+        (
+            AccountId::NobleHouse(house_id.clone()),
+            Milli::from_int(320),
+            existing_fid,
+        )
+    };
+
+    if let Some(ref fid) = existing_fleet_id {
+        let has_reserve = world
+            .polities
+            .get(&polity_id)
+            .and_then(|p| p.pop_pools.get(planet_id))
+            .is_some_and(|pool| pool.naval_reserve_persons > 0);
+        if has_reserve {
+            let _ = staff_local_fleet_from_planet_reserve(world, &polity_id, planet_id, fid)?;
+        }
+    }
+
+    // Fast-exit on insufficient spendable balance or crew reserve before scanning jobs/yards.
+    let spendable = (world.ledger.balance(&sponsor_acc) - min_reserve_after).max(Milli::ZERO);
+    if spendable < Milli::from_int(750) {
+        return Ok(None);
+    }
+
+    let ready_or_training = world
+        .polities
+        .get(&polity_id)
+        .and_then(|p| p.pop_pools.get(planet_id))
+        .map(|pool| pool.naval_reserve_persons + pool.training_persons)
+        .unwrap_or(0);
+    if ready_or_training < 40 {
+        return Ok(None);
+    }
 
     // Check existing fleet size & pending regional build jobs for this planet so fleet scales organically with pop.
     let current_ships = existing_fleet_id
@@ -3197,27 +3362,42 @@ pub fn try_place_autonomous_local_fleet_order(
         .get(&polity_id)
         .and_then(|p| p.pop_pools.get(planet_id))
         .map(|pool| pool.total_persons())
-        .unwrap_or(pl.population.max(0) * PERSONS_PER_POP);
+        .unwrap_or(pl_population.max(0) * PERSONS_PER_POP);
     let sustainable_ships = ((pop_persons / 3_500).clamp(2, 12)) as u32;
     if current_ships + pending_jobs >= sustainable_ships {
         return Ok(None);
     }
 
-    // Require enough trained + training reserve on planet to crew the new hull upon completion.
-    let ready_or_training = world
-        .polities
-        .get(&polity_id)
-        .and_then(|p| p.pop_pools.get(planet_id))
-        .map(|pool| pool.naval_reserve_persons + pool.training_persons)
-        .unwrap_or(0);
-    if ready_or_training < 40 {
-        return Ok(None);
-    }
-
-    let spendable = (world.ledger.balance(&sponsor_acc) - min_reserve_after).max(Milli::ZERO);
-    if spendable < Milli::from_int(750) {
-        return Ok(None);
-    }
+    let (customer, ship_prefix) = if is_gov {
+        let pl_name = world
+            .galaxy
+            .planets
+            .get(planet_id)
+            .map(|p| p.name.as_str())
+            .unwrap_or(planet_id);
+        (
+            RegionalBuildCustomer::GovernorProvince {
+                planet_id: planet_id.to_string(),
+            },
+            format!("{pl_name}总督防卫"),
+        )
+    } else {
+        let house_id = house_id_opt.unwrap();
+        let h_name = world
+            .governance
+            .houses
+            .get(&house_id)
+            .map(|h| h.name.as_str())
+            .or_else(|| world.galaxy.planets.get(planet_id).map(|p| p.name.as_str()))
+            .unwrap_or(planet_id);
+        (
+            RegionalBuildCustomer::NobleRetinue {
+                house_id,
+                planet_id: planet_id.to_string(),
+            },
+            format!("{h_name}封臣"),
+        )
+    };
 
     // Pick desired hull class based on budget & trained crew availability.
     let desired_hulls: &[HullClass] = if spendable >= Milli::from_int(6_800) && ready_or_training >= 480 {
@@ -3230,11 +3410,12 @@ pub fn try_place_autonomous_local_fleet_order(
         &[HullClass::Corvette]
     };
 
-    // Prefer own planet's open `RegionalShipyard`, then best peer open `RegionalShipyard` in same polity.
+    // Prefer own planet's open `RegionalShipyard`, then best peer open `RegionalShipyard` in same polity
+    // using zero-clone `&RegionalShipyard` references.
     let mut chosen_order: Option<(String, HullClass, FrozenShipSpecs, Option<String>, Milli)> = None;
     for &hc in desired_hulls {
         let req_scale = hc.yard_scale();
-        let mut cand_yards: Vec<RegionalShipyard> = world
+        let mut cand_yards: Vec<&RegionalShipyard> = world
             .contracts
             .regional_shipyards
             .yards
@@ -3246,7 +3427,6 @@ pub fn try_place_autonomous_local_fleet_order(
                     && yard_scale_allows(y.max_yard_scale, req_scale)
                     && (y.active_jobs.len() as u8) < y.slipway_bays.saturating_mul(2)
             })
-            .cloned()
             .collect();
         cand_yards.sort_by(|a, b| {
             let a_own = a.planet_id == planet_id;
@@ -3257,7 +3437,7 @@ pub fn try_place_autonomous_local_fleet_order(
                 .then_with(|| a.yard_id.cmp(&b.yard_id))
         });
 
-        if let Some(yard) = cand_yards.first() {
+        if let Some(&yard) = cand_yards.first() {
             let (specs, shared_eid, _) =
                 synthesize_regional_yard_specs_for_hull(world, yard, hc, None);
             let price = specs
@@ -3370,7 +3550,8 @@ pub fn try_place_autonomous_local_fleet_order(
                     .houses
                     .get(&house_id)
                     .map(|h| h.name.clone())
-                    .unwrap_or_else(|| pl.name.clone());
+                    .or_else(|| world.galaxy.planets.get(planet_id).map(|p| p.name.clone()))
+                    .unwrap_or_else(|| planet_id.to_string());
                 let offer_price = spendable.min(Milli::from_int(1_250));
                 let deal_id = world.ids.alloc("hdeal");
                 world.governance.active_house_deals.push(HouseDealOffer {
@@ -3414,27 +3595,44 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
     let mut monthly_rd_by_polity: BTreeMap<PolityId, u32> = BTreeMap::new();
 
     for yid in yard_ids {
-        let Some(yard_snap) = world.contracts.regional_shipyards.yards.get(&yid).cloned() else {
-            continue;
+        let (yard_polity_id, yard_planet_id, yard_name_zh, yard_max_scale, yard_bays, yard_acc) = {
+            let Some(yard_ref) = world.contracts.regional_shipyards.yards.get(&yid) else {
+                continue;
+            };
+            if yard_ref.is_shutdown_by_crown {
+                continue;
+            }
+            (
+                yard_ref.polity_id.clone(),
+                yard_ref.planet_id.clone(),
+                yard_ref.name_zh.clone(),
+                yard_ref.max_yard_scale,
+                yard_ref.slipway_bays,
+                yard_ref.ledger_account(),
+            )
         };
-        if yard_snap.is_shutdown_by_crown {
-            continue;
-        }
-        let Some(pl) = world.galaxy.planets.get(&yard_snap.planet_id).cloned() else {
-            continue;
+        let (has_academy, has_hitech, has_foundry, total_d) = {
+            let Some(pl) = world.galaxy.planets.get(&yard_planet_id) else {
+                continue;
+            };
+            if pl.stage != ColonizationStage::Operational {
+                continue;
+            }
+            (
+                pl.dev.buildings.contains(&PlanetBuildingKind::ResearchAcademy),
+                pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab),
+                pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry),
+                pl.dev.districts.values().map(|&c| c as i64).sum::<i64>(),
+            )
         };
-        if pl.stage != ColonizationStage::Operational {
-            continue;
-        }
 
         // Fund real monthly R&D bench wages (`18..54 Cr`) from yard working capital (or sponsor).
-        let scale_mult: i64 = match yard_snap.max_yard_scale {
+        let scale_mult: i64 = match yard_max_scale {
             YardScale::Small => 1,
             YardScale::Medium => 2,
             YardScale::Capital => 3,
         };
         let rd_fee = Milli::from_int(16 * scale_mult);
-        let yard_acc = yard_snap.ledger_account();
         let paid_from = if world.ledger.balance(&yard_acc) >= rd_fee + Milli::from_int(60) {
             Some(yard_acc)
         } else {
@@ -3446,21 +3644,16 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
         };
         world.ledger.transfer(
             payer,
-            AccountId::Households(yard_snap.polity_id.clone()),
+            AccountId::Households(yard_polity_id.clone()),
             rd_fee,
-            format!("地方船厂「{}」舰艇设计室月度研发经费", yard_snap.name_zh),
+            format!("地方船厂「{yard_name_zh}」舰艇设计室月度研发经费"),
             None,
         )?;
-
-        let has_academy = pl.dev.buildings.contains(&PlanetBuildingKind::ResearchAcademy);
-        let has_hitech = pl.dev.buildings.contains(&PlanetBuildingKind::HiTechFab);
-        let has_foundry = pl.dev.buildings.contains(&PlanetBuildingKind::AlloyFoundry);
-        let total_d = planet_total_districts(world, &yard_snap.planet_id) as i64;
 
         // Deterministic pure-integer R&D points per month (`Milli`-scaled: 1_000 = 1.0 pt).
         let base_pts_milli: i64 = 120_000
             + scale_mult * 55_000
-            + (yard_snap.slipway_bays as i64) * 18_000
+            + (yard_bays as i64) * 18_000
             + total_d * 12_000
             + if has_academy { 95_000 } else { 0 }
             + if has_hitech { 65_000 } else { 0 }
@@ -3468,7 +3661,7 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
 
         let rd_bp_gain = (base_pts_milli / 2_500).max(25) as u32;
         *monthly_rd_by_polity
-            .entry(yard_snap.polity_id.clone())
+            .entry(yard_polity_id.clone())
             .or_insert(0) += rd_bp_gain;
 
         let mut trigger_breakthrough = false;
@@ -3518,7 +3711,6 @@ fn step_regional_yards_monthly_rd(world: &mut WorldV2) -> Result<Vec<String>, Co
                 specs,
                 quality_bonus_bp,
             )?;
-            refresh_open_rfq_regional_anchors(world, &y_now.polity_id);
             if y_now.polity_id == world.player_polity_id {
                 notes.push(format!(
                     "【地方船厂研发突破】「{}」成功定型「{}」（享 15 个月首发独占，期满并入帝国 2A 共享技术池）",
@@ -3702,6 +3894,13 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
 
     // 1. Autonomous soldier/crew training & RegionalShipyard founding on eligible delegated planets.
     for pl_id in &planet_ids {
+        let is_delegated = matches!(
+            world.governance.planets.get(pl_id).map(|r| &r.governance),
+            Some(PlanetGovernance::AppointedGov { .. } | PlanetGovernance::FeudalFief { .. })
+        );
+        if !is_delegated {
+            continue;
+        }
         let _ = run_autonomous_planet_troop_and_crew_training(world, pl_id)?;
         if let Some(new_yid) = try_found_regional_shipyard(world, pl_id)? {
             if let Some(y) = world.contracts.regional_shipyards.yards.get(&new_yid) {
@@ -3763,11 +3962,27 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
         }
     }
 
-    // 3. Monthly Regional R&D benches.
+    // 3. Monthly Regional R&D benches + prune superseded unlocked SharedTechEntry records.
     notes.extend(step_regional_yards_monthly_rd(world)?);
+    let polity_ids: Vec<PolityId> = world
+        .polities
+        .keys()
+        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid.as_str()))
+        .cloned()
+        .collect();
+    for pid in &polity_ids {
+        prune_superseded_shared_tech_entries(world, pid);
+    }
 
-    // 4. Autonomous local fleet ship orders & crew/marine embarkation.
+    // 4. Autonomous local fleet ship orders & crew/marine embarkation (fast-skip non-delegated planets).
     for pl_id in &planet_ids {
+        let is_delegated = matches!(
+            world.governance.planets.get(pl_id).map(|r| &r.governance),
+            Some(PlanetGovernance::AppointedGov { .. } | PlanetGovernance::FeudalFief { .. })
+        );
+        if !is_delegated {
+            continue;
+        }
         if let Some(order_note) = try_place_autonomous_local_fleet_order(world, pl_id)? {
             let is_player = world
                 .galaxy
@@ -3781,12 +3996,6 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
     }
 
     // 5. Update Imperial Corp & Regional Shipyard proficiency / idle atrophy (`帝国船厂退化`).
-    let polity_ids: Vec<PolityId> = world
-        .polities
-        .keys()
-        .filter(|pid| !crate::v2::wild_factions::is_non_civilized_polity(pid.as_str()))
-        .cloned()
-        .collect();
     for pid in &polity_ids {
         let active_corp_scales: BTreeSet<YardScale> = world
             .corps
@@ -3889,9 +4098,7 @@ pub fn settle_regional_shipyards_month(world: &mut WorldV2) -> Result<Vec<String
         }
     }
 
-    for pid in &polity_ids {
-        refresh_open_rfq_regional_anchors(world, pid);
-    }
+    refresh_all_open_rfq_regional_anchors_parallel(world, &polity_ids);
 
     Ok(notes)
 }
@@ -5416,6 +5623,170 @@ mod tests {
         assert_eq!(legacy_inflated.delta_v_milli, max_dv);
 
         ship_cohorts::verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn prune_superseded_shared_tech_entries_bounds_unlocked_while_preserving_top2_locked_and_protected() {
+        let mut world = make_p4b_world("p4b_prune_shared_tech_entries");
+        let noble_planet =
+            setup_industrial_delegated_planet(&mut world, "empire_0", 0, true, 7, 3_500);
+        settle_regional_shipyards_month(&mut world).expect("found noble yard");
+        let yard_id = world.contracts.regional_shipyards.yard_by_planet[&noble_planet].clone();
+        let corp_id = world.player_corp_id.clone();
+
+        // 1. Register a non-yard Imperial Corp entry at day 5 (must NEVER be pruned).
+        world.clock.day = 5;
+        let room_id = world.room_id.clone();
+        let rec_save = apply_command(
+            &mut world,
+            &CommandEnvelope {
+                room_id,
+                server_seq: 1,
+                seat: Seat::Corp {
+                    corp_id: corp_id.clone(),
+                },
+                nonce: 1,
+                target_day: None,
+                cmd: SeatCommand::SaveBlueprint {
+                    name: "皇室长青护卫舰BlockII".into(),
+                    hull_class: HullClass::Corvette,
+                    thruster_tier: 2,
+                    armor_tier: 2,
+                    weapon_tier: 2,
+                    automation_tier: 1,
+                    process_id: "proc_standard".into(),
+                    slots: None,
+                },
+            },
+        );
+        assert!(rec_save.ok, "SaveBlueprint failed: {}", rec_save.message);
+        let corp_bp_id = world.corps[&corp_id]
+            .blueprints
+            .values()
+            .find(|b| b.name == "皇室长青护卫舰BlockII")
+            .unwrap()
+            .id
+            .clone();
+        let corp_entry_id =
+            resolve_shared_tech_entry(&world, "empire_0", &corp_bp_id)
+                .unwrap()
+                .entry_id;
+
+        // 2. Register 6 regional yard innovations for the same `(yard_id, Corvette)` at day 10
+        //    with ascending quality_bonus_bp (`500..=1700`), all unlocking at day 460.
+        world.clock.day = 10;
+        let base_specs =
+            military::compute_frozen_blueprint_specs(HullClass::Corvette, 2, 2, 2, 0, "proc_standard");
+        let mut reg_ids = Vec::new();
+        for (idx, q_bp) in [500u32, 700, 900, 1_100, 1_400, 1_700].into_iter().enumerate() {
+            let eid = register_regional_yard_innovation(
+                &mut world,
+                &yard_id,
+                HullClass::Corvette,
+                format!("地方护卫改型#{idx}"),
+                base_specs.clone(),
+                q_bp,
+            )
+            .expect("register regional innovation");
+            reg_ids.push(eid);
+        }
+
+        // 3. Register 1 still-locked innovation at day 400 (unlocks at day 850 > 500).
+        world.clock.day = 400;
+        let locked_id = register_regional_yard_innovation(
+            &mut world,
+            &yard_id,
+            HullClass::Corvette,
+            "地方护卫最新独占型".into(),
+            base_specs.clone(),
+            400,
+        )
+        .expect("register locked regional innovation");
+
+        // 4. Advance to day 500; protect `reg_ids[0]` via active `RegionalBuildJob`
+        //    and `reg_ids[1]` via an open `RfqTender` in `tender_shared_entry_by_id`.
+        world.clock.day = 500;
+        world
+            .contracts
+            .regional_shipyards
+            .yards
+            .get_mut(&yard_id)
+            .unwrap()
+            .active_jobs
+            .push(RegionalBuildJob {
+                job_id: "rjob_protect_test".into(),
+                customer: RegionalBuildCustomer::GovernorProvince {
+                    planet_id: noble_planet.clone(),
+                },
+                hull_class: HullClass::Corvette,
+                yard_scale: YardScale::Small,
+                ship_name: "在建保护护卫舰".into(),
+                specs: base_specs,
+                shared_tech_entry_id: Some(reg_ids[0].clone()),
+                price_paid: Milli::from_int(1_000),
+                total_labor: 500,
+                completed_labor: 0,
+                started_day: 490,
+            });
+        let rfq_id = publish_rfq(
+            &mut world,
+            "empire_0",
+            "在标保护测试招标".into(),
+            RfqSpec {
+                hull_class: HullClass::Corvette,
+                quantity: 1,
+                min_armor_milli: 20_000,
+                min_firepower_milli: 25_000,
+                min_delta_v_milli: 3_000,
+                max_crew_nominal: 0,
+                deadline_day: 800,
+                price_cap_per_ship: Milli::from_int(4_000),
+            },
+        )
+        .expect("publish_rfq");
+        world
+            .contracts
+            .regional_shipyards
+            .tech_sharing_by_polity
+            .get_mut("empire_0")
+            .unwrap()
+            .tender_shared_entry_by_id
+            .insert(rfq_id.clone(), reg_ids[1].clone());
+
+        // Trigger diffusion + automatic pruning at day 500!
+        diffuse_unlocked_shared_techs(&mut world);
+
+        let sb = &world.contracts.regional_shipyards.tech_sharing_by_polity["empire_0"];
+        assert!(sb.entries.contains_key(&corp_entry_id), "Non-yard Imperial Corp entry must never be pruned");
+        assert!(sb.entries.contains_key(&locked_id), "Locked entry must never be pruned");
+        assert!(sb.entries.contains_key(&reg_ids[5]), "Top #1 unlocked entry must be kept");
+        assert!(sb.entries.contains_key(&reg_ids[4]), "Top #2 unlocked entry must be kept");
+        assert!(sb.entries.contains_key(&reg_ids[0]), "Entry referenced by active RegionalBuildJob must be protected");
+        assert!(sb.entries.contains_key(&reg_ids[1]), "Entry referenced by open RfqTender must be protected");
+        assert!(!sb.entries.contains_key(&reg_ids[2]), "Superseded unreferenced unlocked entry #2 must be pruned");
+        assert!(!sb.entries.contains_key(&reg_ids[3]), "Superseded unreferenced unlocked entry #3 must be pruned");
+
+        // 5. Once active job finishes and tender closes, previously protected entries are also pruned cleanly!
+        world
+            .contracts
+            .regional_shipyards
+            .yards
+            .get_mut(&yard_id)
+            .unwrap()
+            .active_jobs
+            .clear();
+        world.contracts.tenders.get_mut(&rfq_id).unwrap().status = RfqStatus::Cancelled;
+        prune_superseded_shared_tech_entries(&mut world, "empire_0");
+
+        let sb2 = &world.contracts.regional_shipyards.tech_sharing_by_polity["empire_0"];
+        assert!(!sb2.entries.contains_key(&reg_ids[0]), "Unprotected superseded entry #0 must be pruned");
+        assert!(!sb2.entries.contains_key(&reg_ids[1]), "Unprotected superseded entry #1 must be pruned");
+        assert!(sb2.entries.contains_key(&reg_ids[5]));
+        assert!(sb2.entries.contains_key(&reg_ids[4]));
+        assert!(sb2.entries.contains_key(&locked_id));
+        assert!(sb2.entries.contains_key(&corp_entry_id));
+        assert_eq!(sb2.entries.len(), 4);
         world.ledger.verify_invariants().unwrap();
     }
 }

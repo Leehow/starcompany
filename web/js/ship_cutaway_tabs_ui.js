@@ -574,6 +574,7 @@ function renderTab2RegionalDamageAndKeel(view, entry, role) {
               </div>
               <div class="v2-row v2-mono" style="gap:8px;flex-wrap:wrap;font-size:11px">
                 <span class="v2-pill v2-pill-cyan">月度 SLA ${fmtCr(mt.last_month_sla_due, 1)} Cr/月 (实付 ${fmtCr(mt.last_month_sla_paid, 1)})</span>
+                ${num(mt.deferred_maint_perf_bp, 10000) < 10000 ? `<span class="v2-pill v2-pill-warn">维保效能 ${(num(mt.deferred_maint_perf_bp, 10000) / 100).toFixed(1)}% (预算 ${(num(mt.part_maint_budget_ratio_bp, 10000) / 100).toFixed(0)}%)</span>` : ''}
                 ${num(mt.deferred_months, 0) > 0 ? `<span class="v2-pill v2-pill-danger">欠保停保 ${num(mt.deferred_months, 0)} 月</span>` : ''}
                 ${num(mt.destroyed_parts_count, 0) > 0 ? `<span class="v2-pill v2-pill-danger">战损击毁停费 ${num(mt.destroyed_parts_count, 0)} 件</span>` : ''}
                 ${num(mt.retired_parts_count, 0) > 0 ? `<span class="v2-pill">已换新报废 ${num(mt.retired_parts_count, 0)} 件</span>` : ''}
@@ -589,6 +590,7 @@ function renderTab2RegionalDamageAndKeel(view, entry, role) {
                       <th style="padding:4px 6px">来源</th>
                       <th style="padding:4px 6px">数量</th>
                       <th style="padding:4px 6px">可靠 / 磨损</th>
+                      <th style="padding:4px 6px">维保拨款 / 效能</th>
                       <th style="padding:4px 6px">状态</th>
                       <th style="padding:4px 6px">维保倍率 / 上月实付</th>
                     </tr>
@@ -600,12 +602,16 @@ function renderTab2RegionalDamageAndKeel(view, entry, role) {
                         : (pt.condition === 'damaged' || pt.condition === 'malfunctioning')
                           ? 'v2-pill-warn'
                           : 'v2-pill-danger';
+                      const fundBp = num(pt.maint_funding_bp, 10000);
+                      const perfBp = num(pt.effective_perf_bp, 10000);
+                      const fundTone = fundBp >= 9500 ? 'v2-muted' : (fundBp >= 7000 ? 'color:#fde68a' : 'color:#fda4af');
                       return `
                         <tr data-morph-key="cut-part-${escapeHtml(entry.id)}-${escapeHtml(pt.part_instance_id)}">
                           <td style="padding:4px 6px"><b>${escapeHtml(pt.component_name)}</b> <span class="v2-muted">Rev.${num(pt.revision, 1)}</span></td>
                           <td style="padding:4px 6px">${escapeHtml(pt.source_vendor_id || '自研产线')}</td>
                           <td style="padding:4px 6px">×${num(pt.quantity, 1)}</td>
                           <td style="padding:4px 6px">${(num(pt.reliability_bp, 9000) / 100).toFixed(1)}% / ${(num(pt.wear_bp, 0) / 100).toFixed(1)}%</td>
+                          <td style="padding:4px 6px;${fundTone}">${pt.bills_upkeep ? `${(fundBp / 100).toFixed(0)}% → ${(perfBp / 100).toFixed(1)}% (权${num(pt.dynamic_marginal_weight, 100)})` : '—'}</td>
                           <td style="padding:4px 6px"><span class="v2-pill ${pillCls}" style="font-size:10px">${escapeHtml(pt.condition_zh)}</span></td>
                           <td style="padding:4px 6px">${pt.bills_upkeep ? `${fmtMultFromBp(pt.upkeep_mult_bp)} · ${fmtCr(pt.last_month_upkeep_paid, 2)} Cr/月` : '<span class="v2-muted">0 Cr/月 (已停计)</span>'}</td>
                         </tr>

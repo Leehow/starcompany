@@ -2949,9 +2949,11 @@ fn render_corp_logistics(out: &mut String, view: &Value) {
                     .map(Vec::len)
                     .unwrap_or(0);
                 out.push_str(&format!(
-                    "      [SLA-MAINT] builder={} hull_rel={} mult={:.2}x sla_due={:.1}/m paid={:.1} (tot {:.1}) deferred={}m parts={} destroyed={} scrapped={} malfunctions={}\n",
+                    "      [SLA-MAINT] builder={} hull_rel={} maint_perf={} budget={} mult={:.2}x sla_due={:.1}/m paid={:.1} (tot {:.1}) deferred={}m parts={} destroyed={} scrapped={} malfunctions={}\n",
                     s(mt, "/builder_corp_id"),
                     fmt_bp(i(mt, "/hull_reliability_bp")),
+                    fmt_bp(i(mt, "/deferred_maint_perf_bp")),
+                    fmt_bp(i(mt, "/part_maint_budget_ratio_bp")),
                     i(mt, "/upkeep_mult_bp") as f64 / 10_000.0,
                     f(mt, "/last_month_sla_due"),
                     f(mt, "/last_month_sla_paid"),

@@ -2883,6 +2883,21 @@ pub struct StepDayPhaseTimings {
     pub banking_us: u64,
     pub month_boundary_us: u64,
     pub days_profiled: u64,
+    // Fine-grained monthly breakdown (populated only when profiling is enabled)
+    pub m_pre_econ_us: u64,
+    pub m_planetary_us: u64,
+    pub m_gov_policy_us: u64,
+    pub m_corp_mkt_us: u64,
+    pub m_vassal_ai_us: u64,
+    pub m_vic3_us: u64,
+    pub m_pitch_scity_us: u64,
+    pub m_patent_voy_us: u64,
+    pub m_reg_rebel_us: u64,
+    pub m_crises_us: u64,
+    pub m_sci_ai_us: u64,
+    pub m_plan_ai_us: u64,
+    pub m_apply_ai_us: u64,
+    pub m_flush_narr_us: u64,
 }
 
 #[cfg(feature = "lua-runtime")]
@@ -3079,6 +3094,7 @@ fn step_day_v2_inner(
                 ship.age_months = ship.age_months.saturating_add(1);
             }
         }
+        let tm = prof_mark!();
         super::policy::apply_pending(world);
         notes.extend(corp_science::settle_science_and_patents_month(world)?);
         governance::refresh_capital_distances(world);
@@ -3087,37 +3103,63 @@ fn step_day_v2_inner(
         // orbital mobile factory boosts, deep-space science R&D & royal inspection BEFORE monthly SLA billing! ---
         notes.extend(super::peacetime_ops::settle_peacetime_ship_ops_month(world)?);
         notes.extend(corp_logistics::settle_corp_logistics_and_finance_month(world)?);
+        prof_add!(tm, m_pre_econ_us);
+
+        let tm = prof_mark!();
         notes.extend(crate::v2::planetary::settle_planetary_economy_month(world)?);
+        prof_add!(tm, m_planetary_us);
+
+        let tm = prof_mark!();
         // Settle planet war fatigue & unrest AFTER real planetary wages/prices clear this month,
         // and BEFORE demographic birth cohorts read updated fatigue!
         notes.extend(super::policy::settle(world)?);
         notes.extend(settle_colonies_and_rd_month(world));
         notes.extend(governance::settle_governance_month(world)?);
+        prof_add!(tm, m_gov_policy_us);
+
+        let tm = prof_mark!();
         world.ledger.exchange.royalties.clear();
         world.ledger.exchange.dividends.clear();
         super::exchange::tax(world)?;
         super::patrimony::invest(world)?;
         notes.extend(crate::v2::corporate_market::settle_post_tax_dividends_capex_and_ma(world)?);
         super::banking::rebalance(world)?;
-        notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai_with_host(world, host)?);
-        notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
+        prof_add!(tm, m_corp_mkt_us);
 
+        let tm = prof_mark!();
+        notes.extend(crate::v2::planetary::run_vassal_and_governor_planet_ai_with_host(world, host)?);
+        prof_add!(tm, m_vassal_ai_us);
+
+        let tm = prof_mark!();
+        notes.extend(vic3_economy::settle_monthly_markets_and_charter(world)?);
         super::banking::recover_month(world)?;
         notes.extend(vic3_economy::lift_solvent_receivership_post_recovery(world));
         super::dynasty::update(world)?;
         super::nobility::record(world);
+        prof_add!(tm, m_vic3_us);
+
+        let tm = prof_mark!();
         // --- [prototype-pitch-ai] ---
         notes.extend(super::ship_pitch::step_admiralty_modernization_month(world)?);
         // --- [phase2-space-city] ---
         notes.extend(super::space_city::settle_space_city_month(world)?);
+        prof_add!(tm, m_pitch_scity_us);
+
+        let tm = prof_mark!();
         // --- [phase2-patent-ecosystem] ---
         notes.extend(crate::v2::patent_ecosystem::settle_patent_ecosystem_month(world)?);
         // --- [phase2-voyager-nomads] ---
         notes.extend(super::voyagers::settle_voyagers_and_nomads_month(world)?);
+        prof_add!(tm, m_patent_voy_us);
+
+        let tm = prof_mark!();
         // --- [p4b-regional-yards] ---
         notes.extend(super::regional_shipyards::settle_regional_shipyards_month(world)?);
         // --- [p4c-rebellion-parliament] ---
         notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
+        prof_add!(tm, m_reg_rebel_us);
+
+        let tm = prof_mark!();
         // --- [p5a-swarm-multicorp] Slot 9a: Lua SwarmDirector (authorizes Cycle 1 & 2+ strain/scale/breach) + Slot 9b: Rust settlement ---
         notes.extend(super::void_swarm::run_swarm_director_month(world, host)?);
         notes.extend(super::void_swarm::settle_void_swarm_month(world)?);
@@ -3126,14 +3168,21 @@ fn step_day_v2_inner(
         // --- [wild-deep-space-factions] Slot 11a: Rust ecology/purge + Slot 11b: Lua WildDirector ---
         notes.extend(super::wild_factions::settle_wild_factions_month_core(world)?);
         notes.extend(super::wild_factions::run_wild_director_month(world, host)?);
+        prof_add!(tm, m_crises_us);
 
+        let tm = prof_mark!();
         // --- [p2-procedural-physics-ai] Monthly cognitive science probe & frontier steering via `corp_science_ai.lua` ---
         notes.extend(corp_science::run_corp_science_ai_month(world, host)?);
+        prof_add!(tm, m_sci_ai_us);
 
+        let tm = prof_mark!();
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel + Layer-2 Lua sovereign/corp policy!)
         let mut monthly_cmds = ai::plan_month_ai_with_host(world, ai_weights, host);
         // --- [p3-blindbox-century] ---
         monthly_cmds.extend(super::blind_box::plan_ai_blind_box_sample_redemptions(world));
+        prof_add!(tm, m_plan_ai_us);
+
+        let tm = prof_mark!();
         for (seat, cmd) in monthly_cmds {
             let is_war_decl = matches!(
                 &cmd,
@@ -3144,7 +3193,9 @@ fn step_day_v2_inner(
                 notes.push(rec.message);
             }
         }
+        prof_add!(tm, m_apply_ai_us);
 
+        let tm = prof_mark!();
         world.ledger.flush_month_report(month)?;
         world.total_months_settled += 1;
 
@@ -3153,6 +3204,7 @@ fn step_day_v2_inner(
         // preserving exact post-`clear_market_book` causality and persisting `last_monthly_event_id`.
         settle_monthly_narrative_events(world, host, month)?;
         host.gc_collect();
+        prof_add!(tm, m_flush_narr_us);
     }
     prof_add!(t0_month, month_boundary_us);
 
