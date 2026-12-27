@@ -1777,10 +1777,16 @@ pub fn resolve_receivership(
             }
             let paid = wages_due.min(world.ledger.balance(&corp_acc));
             if paid.raw() > 0 {
-                world.ledger.transfer(corp_acc, hh_acc, paid, "托管变现清偿欠薪", None)?;
+                world.ledger.transfer(corp_acc.clone(), hh_acc, paid, "托管变现清偿欠薪", None)?;
             }
             let remaining = wages_due - paid;
             let seat = Seat::Corp { corp_id: corp_id.clone() };
+            if remaining == Milli::ZERO && world.ledger.balance(&corp_acc).raw() > 0 {
+                let bank_due = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
+                if bank_due.raw() > 0 {
+                    let _ = super::banking::operate(world, &seat, "repay", Milli::ZERO, 0);
+                }
+            }
             let overdue = super::banking::view(world, &seat).map_or(Milli::ZERO, |v| v.overdue);
             let month = world.clock.month_index();
             let c = world.corps.get_mut(&corp_id).unwrap();

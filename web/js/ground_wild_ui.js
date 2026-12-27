@@ -570,7 +570,8 @@ export function renderWildFactionsHtml(view, seatRole = 'lord') {
               <span class="v2-pill">⚓ 舰队 ${num(f.active_ships)} 艘</span>
               <span class="v2-pill">⚡ 生态存量 ${fmtInt(f.ecological_stock)}</span>
               ${num(f.held_planets_count) > 0 ? `<span class="v2-pill v2-pill-danger">🚩 占星 ${num(f.held_planets_count)} 颗</span>` : ''}
-              <span class="v2-pill">⚔ 远征 ${num(f.crusades_launched)} · 劫掠 ${num(f.raids_launched)} · 履约 ${num(f.contracts_fulfilled)}</span>
+              <span class="v2-pill">⚔ 远征 ${num(f.crusades_launched)} · 复归 ${num(f.resurgence_count)} · 劫掠 ${num(f.raids_launched)} · 履约 ${num(f.contracts_fulfilled)}</span>
+              ${f.purged && f.resurgence_due_month ? `<span class="v2-pill v2-pill-gold">🌌 预计第 ${fmtInt(f.resurgence_due_month)} 月深空复归</span>` : ''}
               ${f.crusade_target_name ? `<span class="v2-pill v2-pill-warn">🎯 矛头：${escapeHtml(f.crusade_target_name)}</span>` : ''}
               ${f.faction_id === 'starweave_court' ? `<span class="v2-pill v2-pill-purple">💎 魂石 闲${fmtInt(f.ecological_stock)} / 战${fmtInt(f.starweave_souls_committed)} / 陨${fmtInt(f.starweave_souls_lost)}</span>` : ''}
             </div>

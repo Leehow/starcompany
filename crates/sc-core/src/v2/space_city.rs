@@ -26,7 +26,7 @@ use crate::hooks::CoreError;
 use crate::milli::Milli;
 use crate::v2::corporate_market::{firm_ask_price, local_ruler_account, mul_div_ceil, mul_div_floor};
 use crate::v2::planetary::civic_project_level;
-use crate::v2::ship_blocks::{self, BlockChassisTier, FitOutKind, MacroBlockEvaluation, MacroBlockLayout};
+use crate::v2::ship_blocks::{self, BlockChassisTier, FitOutKind, MacroBlockLayout};
 use crate::v2::ship_cohorts::{self, ShipCohortRole};
 use crate::v2::types::{
     AccountId, ColonizationStage, DiplomaticState, FirmSector, ImperialProjectKind, ItemKey,
@@ -620,26 +620,57 @@ pub fn role_breakdown_map(counts: (i64, i64, i64, i64, i64)) -> BTreeMap<String,
     m
 }
 
-/// Count fitted macro-block cells `(promenade, arms_factory, comp_workshop, refinery, habitat, chassis_mass_scale)` on `ship_id`.
-fn count_fitted_city_blocks(
-    layout_eval: Option<&(MacroBlockLayout, MacroBlockEvaluation)>,
+/// Zero-clone helper counting fitted macro-block cells `(promenade, arms_factory, comp_workshop, refinery, habitat, chassis_mass_scale)`
+/// directly by reference without cloning `MacroBlockEvaluation` or recomputing `evaluate_macro_block_layout`.
+fn count_fitted_city_blocks_for_ship(
+    world: &WorldV2,
+    ship_id: &str,
     civ_persons: i64,
 ) -> (u8, u8, u8, u8, u8, i64) {
-    if let Some((layout, _)) = layout_eval {
+    let layout_opt: Option<&MacroBlockLayout> = world
+        .assets
+        .ship_block_layouts
+        .get(ship_id)
+        .or_else(|| {
+            let ship = world.assets.ships.get(ship_id)?;
+            world
+                .corps
+                .values()
+                .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+                .and_then(|bp| bp.block_layout.as_ref())
+        });
+    if let Some(layout) = layout_opt {
+        let overrides = if world.assets.ship_block_layouts.contains_key(ship_id) {
+            None
+        } else {
+            world
+                .assets
+                .ship_fitouts
+                .get(ship_id)
+                .filter(|m| !m.is_empty())
+        };
         let mut prom = 0u8;
         let mut arms = 0u8;
         let mut comp_ws = 0u8;
         let mut refi = 0u8;
         let mut hab = 0u8;
         for blk in &layout.blocks {
-            let cells = blk
-                .covered_cells(layout.chassis)
+            let cov_cells = blk.covered_cells(layout.chassis).ok();
+            let cells = cov_cells
+                .as_ref()
                 .map(|v| v.len() as u8)
                 .unwrap_or(1)
                 .max(1);
-            let fo = blk
+            let mut fo = blk
                 .fitout
                 .unwrap_or_else(|| FitOutKind::default_for_shell(blk.shell));
+            if let (Some(ov), Some(cov)) = (overrides, cov_cells.as_ref()) {
+                for (&cell_id, &new_fo) in ov {
+                    if cov.contains(&cell_id) {
+                        fo = new_fo;
+                    }
+                }
+            }
             match fo {
                 FitOutKind::StarCommercialPromenade => prom = prom.saturating_add(cells),
                 FitOutKind::ShipboardArmsFactory => arms = arms.saturating_add(cells),
@@ -691,8 +722,8 @@ pub fn compute_ship_daily_supply_needs(
         match world.assets.space_cities.get(ship_id) {
             Some(city) if city.firms.is_empty() => (0u8, 0u8, 0u8, 1i64),
             _ => {
-                let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
-                let (_, a, cw, r, _, ms) = count_fitted_city_blocks(macro_st.as_ref(), counts.2);
+                let (_, a, cw, r, _, ms) =
+                    count_fitted_city_blocks_for_ship(world, ship_id, counts.2);
                 (a, cw, r, ms)
             }
         };
@@ -901,10 +932,9 @@ pub fn ensure_ship_space_city_initialized(world: &mut WorldV2, ship_id: &str) {
         return;
     }
     let owner_acc = ship_owner_account(world, &ship_snap);
-    let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
     let counts = ship_role_person_counts(world, ship_id);
     let (prom_cells, arms_cells, comp_ws_cells, refi_cells, hab_cells, _) =
-        count_fitted_city_blocks(macro_st.as_ref(), counts.2);
+        count_fitted_city_blocks_for_ship(world, ship_id, counts.2);
     let needs = compute_ship_daily_supply_needs(world, ship_id, false);
     let cargo_cap = Milli(ship_snap.specs.cargo_cap_milli.max(0));
 
@@ -2094,12 +2124,8 @@ fn settle_docked_promenade_day(
         return Ok(());
     };
 
-    let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
-    let mass_scale = macro_st
-        .as_ref()
-        .map(|(l, _)| l.chassis.mass_scale() as i64)
-        .unwrap_or(5)
-        .max(1);
+    let (_, _, _, _, _, mass_scale) = count_fitted_city_blocks_for_ship(world, ship_id, 0);
+    let mass_scale = mass_scale.max(1);
     let counts = ship_role_person_counts(world, ship_id);
 
     // Planet visitor spending power scales with local population, City districts & OrbitalTradeHub,
@@ -2162,6 +2188,7 @@ fn settle_docked_promenade_day(
         if let AccountId::Corp(ref cid) = owner_acc {
             if let Some(c) = world.corps.get_mut(cid) {
                 c.monthly_revenue_acc += owner_cut;
+                c.science.maintenance_summary.last_month_passive_other_revenue += owner_cut;
             }
         } else if let AccountId::Polity(ref pid) = owner_acc {
             if let Some(pol) = world.polities.get_mut(pid) {
@@ -2210,12 +2237,8 @@ fn step_onboard_factories_and_repairs_day(
     let Some(ship_snap) = world.assets.ships.get(ship_id).cloned() else {
         return Ok(());
     };
-    let macro_st = ship_blocks::resolve_ship_macro_state(world, ship_id);
-    let mass_scale = macro_st
-        .as_ref()
-        .map(|(l, _)| l.chassis.mass_scale() as i64)
-        .unwrap_or(5)
-        .max(1);
+    let (_, _, _, _, _, mass_scale) = count_fitted_city_blocks_for_ship(world, ship_id, 0);
+    let mass_scale = mass_scale.max(1);
     let needs = compute_ship_daily_supply_needs(world, ship_id, underway_deep_space);
 
     let mode_mult_bp: i64 = match mode {
@@ -2705,7 +2728,7 @@ pub fn inspect_ship_component_workshop_capacity(
     let Some(ship) = world.assets.ships.get(ship_id) else {
         return (0, 0, 0);
     };
-    if ship.hp_milli <= 0 {
+    if ship.hp_milli <= 0 || ship.specs.hull_class != crate::v2::types::HullClass::Battleship {
         return (0, 0, 0);
     }
     let Some((layout, eval)) = ship_blocks::resolve_ship_macro_state(world, ship_id) else {
@@ -2961,6 +2984,14 @@ pub fn step_onboard_component_workshop_day(
     world: &mut WorldV2,
     ship_id: &str,
 ) -> Result<(), CoreError> {
+    if world
+        .assets
+        .ships
+        .get(ship_id)
+        .is_none_or(|s| s.hp_milli <= 0 || s.specs.hull_class != crate::v2::types::HullClass::Battleship)
+    {
+        return Ok(());
+    }
     let (_, intact_cells, daily_fab_milli) =
         inspect_ship_component_workshop_capacity(world, ship_id);
     if intact_cells == 0 || daily_fab_milli <= 0 {

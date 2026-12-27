@@ -274,6 +274,22 @@ pub struct WildFactionState {
     /// Snapshot of `starweave_souls_lost` when the current `ProphecyStrike` started (15% loss triggers clean withdrawal).
     #[serde(default)]
     pub strike_start_souls_lost: i64,
+    // --- [P1 400-year Deep-Space Resurgence & Sister-Ark Soul Conservation] ---
+    #[serde(default)]
+    pub resurgence_due_month: Option<u32>,
+    #[serde(default)]
+    pub resurgence_count: u32,
+    /// Cumulative finite soul pool across initial Ark + any deep-space Sister-Arks (`free + committed + lost == pool`, 0 free growth!).
+    #[serde(default = "default_starweave_ark_pool")]
+    pub starweave_total_ark_pool: i64,
+}
+
+fn default_starweave_ark_pool() -> i64 {
+    18_000
+}
+
+fn default_wild_power_scale_bp() -> i64 {
+    10_000
 }
 
 impl WildFactionState {
@@ -301,6 +317,15 @@ pub struct WildFactionsBook {
     pub salvaged_battle_ids: BTreeSet<String>,
     #[serde(default)]
     pub total_purges_performed: u32,
+    // --- [P1 400-year Rotating Minor Crises & Dynamic Composite Scaling] ---
+    #[serde(default)]
+    pub rotation_queue: Vec<PolityId>,
+    #[serde(default)]
+    pub peak_galactic_composite_power: i64,
+    #[serde(default = "default_wild_power_scale_bp")]
+    pub last_wild_power_scale_bp: i64,
+    #[serde(default)]
+    pub total_resurgences: u32,
 }
 
 fn default_true_wf() -> bool {
@@ -317,6 +342,10 @@ impl Default for WildFactionsBook {
             corruption_cooldown_until_day: BTreeMap::new(),
             salvaged_battle_ids: BTreeSet::new(),
             total_purges_performed: 0,
+            rotation_queue: Vec::new(),
+            peak_galactic_composite_power: 0,
+            last_wild_power_scale_bp: 10_000,
+            total_resurgences: 0,
         }
     }
 }
@@ -835,7 +864,12 @@ pub fn ensure_alien_ship_deck_states_migrated(world: &mut WorldV2) {
     }
 }
 
-fn build_wild_ship_specs(kind: WildFactionKind, hull_class: HullClass) -> FrozenShipSpecs {
+fn build_wild_ship_specs_scaled(
+    kind: WildFactionKind,
+    hull_class: HullClass,
+    wild_power_scale_bp: i64,
+) -> FrozenShipSpecs {
+    let dyn_bp: i128 = wild_power_scale_bp.clamp(10_000, 35_000) as i128;
     let is_cruiser = !matches!(hull_class, HullClass::Corvette);
     let is_battleship = matches!(hull_class, HullClass::Battleship);
     let (armor, kin, thm, mis, pd, pen, hp, accel, ev, kres, tres, ew, doc) = match (kind, is_cruiser)
@@ -854,19 +888,25 @@ fn build_wild_ship_specs(kind: WildFactionKind, hull_class: HullClass) -> Frozen
         (WildFactionKind::InversewakeCovenant, true) => (64_000, 36_000, 66_000, 52_000, 20_000, 78_000, 365_000, 1_950, 1_200, 1_600, 1_600, 2_400, "missile"),
     };
     let scale = |v: i64| -> i64 {
-        if is_battleship {
-            ((v as i128 * 18_500) / 10_000) as i64
+        let base_s = if is_battleship {
+            (v as i128 * 18_500) / 10_000
         } else {
-            v
-        }
+            v as i128
+        };
+        ((base_s * dyn_bp) / 10_000) as i64
     };
     let eff_armor = scale(armor);
     let eff_kin = scale(kin);
     let eff_thm = scale(thm);
     let eff_mis = scale(mis);
     let eff_pd = scale(pd);
-    let eff_pen = if is_battleship { ((pen as i128 * 14_500) / 10_000) as i64 } else { pen };
-    let eff_hp = scale(hp);
+    let eff_pen = {
+        let bp_p = if is_battleship { (pen as i128 * 14_500) / 10_000 } else { pen as i128 };
+        // Penetration scales gently with square-root-like damping (`10_000 + (dyn_bp - 10_000)/2`)
+        ((bp_p * (10_000 + (dyn_bp - 10_000) / 2)) / 10_000) as i64
+    };
+    let eff_hp = scale(hp).min(140_000_000);
+    let eff_fire = eff_kin.saturating_add(eff_thm).saturating_add(eff_mis).min(45_000_000);
     let eff_accel = if is_battleship { ((accel as i128 * 7_500) / 10_000) as i64 } else { accel };
     let eff_ev = if is_battleship { (ev * 65) / 100 } else { ev };
 
@@ -877,7 +917,7 @@ fn build_wild_ship_specs(kind: WildFactionKind, hull_class: HullClass) -> Frozen
         accel_milli: eff_accel,
         delta_v_milli: 9_000,
         armor_milli: eff_armor,
-        firepower_milli: eff_kin + eff_thm + eff_mis,
+        firepower_milli: eff_fire,
         penetration_milli: eff_pen,
         max_hp_milli: eff_hp,
         reliability_bp: 9_400,
@@ -951,7 +991,8 @@ fn spawn_wild_fleet_with_flagship(
         if cnt == 0 {
             continue;
         }
-        let specs = build_wild_ship_specs(kind, hc);
+        let dyn_scale = world.governance.wild_factions.last_wild_power_scale_bp.max(10_000);
+        let specs = build_wild_ship_specs_scaled(kind, hc, dyn_scale);
         for idx in 1..=cnt {
             let sid = world.ids.alloc("wshp");
             let name = if hc == HullClass::Battleship {
@@ -1044,6 +1085,10 @@ pub fn spawn_wild_factions_now(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     let mut chosen: BTreeSet<String> = BTreeSet::new();
     let mut notes = Vec::new();
     world.governance.wild_factions.awakened = true;
+    if world.governance.wild_factions.rotation_queue.is_empty() {
+        world.governance.wild_factions.rotation_queue =
+            world.data().wild_factions.rotation_order.clone();
+    }
 
     for kind in WildFactionKind::ALL {
         let Some((_, sys_id, pl_id)) = candidates
@@ -1189,6 +1234,13 @@ pub fn spawn_wild_factions_now(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 starweave_souls_committed: sw_committed,
                 starweave_souls_lost: 0,
                 strike_start_souls_lost: 0,
+                resurgence_due_month: None,
+                resurgence_count: 0,
+                starweave_total_ark_pool: if kind == WildFactionKind::StarweaveCourt {
+                    init_stock
+                } else {
+                    0
+                },
             },
         );
         spawn_wild_fleet(world, kind, &sys_id, corv, cruis)?;
@@ -1601,10 +1653,10 @@ fn wild_max_held_planets(kind: WildFactionKind) -> usize {
 #[inline]
 fn wild_dynamic_ship_cap(kind: WildFactionKind, held_planets: usize) -> usize {
     match kind {
-        WildFactionKind::IronfangHolds => (12 + 3 * held_planets).min(32),
-        WildFactionKind::InversewakeCovenant => (10 + 3 * held_planets).min(24),
-        WildFactionKind::SilicantConcord => (10 + 2 * held_planets).min(20),
-        WildFactionKind::StarweaveCourt => 12,
+        WildFactionKind::IronfangHolds => (8 + 2 * held_planets).min(16),
+        WildFactionKind::InversewakeCovenant => (7 + 2 * held_planets).min(14),
+        WildFactionKind::SilicantConcord => (7 + 2 * held_planets).min(13),
+        WildFactionKind::StarweaveCourt => 9,
     }
 }
 
@@ -1697,7 +1749,8 @@ fn spawn_wild_reinforcement_ship(
 
     if let Some(flt_id) = existing_enclave_flt {
         let hc = if is_cruiser { HullClass::Cruiser } else { HullClass::Corvette };
-        let specs = build_wild_ship_specs(kind, hc);
+        let dyn_scale = world.governance.wild_factions.last_wild_power_scale_bp.max(10_000);
+        let specs = build_wild_ship_specs_scaled(kind, hc, dyn_scale);
         let sid = world.ids.alloc("wshp");
         let tag = if is_cruiser { "增援战巡" } else { "增援突袭艇" };
         world.assets.register_ship(ShipInstance {
@@ -2400,7 +2453,10 @@ pub fn step_wild_factions_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
     Ok(notes)
 }
 
-pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+/// Monthly Wild Factions ecology, purge checks, replenishment, cooldowns & active crusade steering
+/// (Slot `11a`). Rotating minor crisis authorization & 25–40y deep-space resurgence execute in
+/// Slot `11b` (`run_wild_director_month` driven by `scripts/v2/directors/wild_director.lua`)!
+pub fn settle_wild_factions_month_core(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
     if !world.governance.wild_factions.enabled || !world.governance.wild_factions.awakened {
         return Ok(Vec::new());
     }
@@ -2522,46 +2578,53 @@ pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, Co
                     }
                 }
 
+                let swarm_stagger_pause = world.governance.void_swarm.stage
+                    == crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+                    && world.data().rules.crisis_mode == "staggered";
                 // Spread entropy corruption & replace old passive 6,500 drain with real DOMESTIC SURFACE UPRISING!
-                let mut candidates: Vec<(u8, u32, i32, PlanetId, PolityId)> = world
-                    .galaxy
-                    .planets
-                    .values()
-                    .filter(|p| {
-                        matches!(p.stage, ColonizationStage::Operational)
-                            && p.owner_polity
-                                .as_deref()
-                                .is_some_and(|o| !is_non_civilized_polity(o))
-                            && world
+                let mut candidates: Vec<(u8, u32, i32, PlanetId, PolityId)> = if swarm_stagger_pause {
+                    Vec::new()
+                } else {
+                    world
+                        .galaxy
+                        .planets
+                        .values()
+                        .filter(|p| {
+                            matches!(p.stage, ColonizationStage::Operational)
+                                && p.owner_polity
+                                    .as_deref()
+                                    .is_some_and(|o| !is_non_civilized_polity(o))
+                                && world
+                                    .governance
+                                    .wild_factions
+                                    .corruption_cooldown_until_day
+                                    .get(&p.id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    <= now_day
+                        })
+                        .filter_map(|p| {
+                            let cur_corr = world
                                 .governance
                                 .wild_factions
-                                .corruption_cooldown_until_day
+                                .planetary_corruption_bp
                                 .get(&p.id)
                                 .copied()
-                                .unwrap_or(0)
-                                <= now_day
-                    })
-                    .filter_map(|p| {
-                        let cur_corr = world
-                            .governance
-                            .wild_factions
-                            .planetary_corruption_bp
-                            .get(&p.id)
-                            .copied()
-                            .unwrap_or(0);
-                        if cur_corr == 0 && p.happiness_bp >= 5_200 && p.stability_bp >= 5_400 {
-                            return None;
-                        }
-                        let brewing_tier = if cur_corr > 0 { 0u8 } else { 1u8 };
-                        Some((
-                            brewing_tier,
-                            cur_corr,
-                            p.happiness_bp.min(p.stability_bp),
-                            p.id.clone(),
-                            p.owner_polity.clone()?,
-                        ))
-                    })
-                    .collect();
+                                .unwrap_or(0);
+                            if cur_corr == 0 && p.happiness_bp >= 5_200 && p.stability_bp >= 5_400 {
+                                return None;
+                            }
+                            let brewing_tier = if cur_corr > 0 { 0u8 } else { 1u8 };
+                            Some((
+                                brewing_tier,
+                                cur_corr,
+                                p.happiness_bp.min(p.stability_bp),
+                                p.id.clone(),
+                                p.owner_polity.clone()?,
+                            ))
+                        })
+                        .collect()
+                };
                 candidates.sort_by(|a, b| {
                     a.0.cmp(&b.0)
                         .then_with(|| b.1.cmp(&a.1))
@@ -2598,7 +2661,7 @@ pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, Co
                             .governance
                             .wild_factions
                             .corruption_cooldown_until_day
-                            .insert(pl_id.clone(), now_day + 360);
+                            .insert(pl_id.clone(), now_day + 1_800);
 
                         let cur_held = count_wild_occupied_planets(world, WILD_INVERSEWAKE_ID);
                         let can_seize = cur_held < max_held_planets
@@ -2625,7 +2688,9 @@ pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, Co
                                     if let Some(f) =
                                         world.governance.wild_factions.factions.get_mut(&fid)
                                     {
-                                        f.crusades_launched += 1;
+                                        if f.crusades_launched == 0 {
+                                            f.crusades_launched = 1;
+                                        }
                                         f.last_action_month = now_month;
                                         f.momentum_bp = (f.momentum_bp + 800).min(10_000);
                                     }
@@ -2733,86 +2798,14 @@ pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, Co
             }
         }
 
-        // 4. Asymmetric Major Crusade / Strike Opening (gated by Half-Slot CrisisDirector, ZERO forced peace on overflow!)
-        let f_cur = world.governance.wild_factions.factions[&fid].clone();
+        // 4. Active Crusade Opening is now strictly authorized by Layer-2 Lua `wild_director.lua` (Slot 11b)
+        //    to enforce clean 4-faction rotation without single-faction monopoly!
         let active_ships_now = world
             .assets
             .ships
             .values()
             .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(fid.clone()))
             .count();
-        let min_launch_ships = match f_cur.kind {
-            WildFactionKind::IronfangHolds | WildFactionKind::InversewakeCovenant => 4,
-            WildFactionKind::SilicantConcord | WildFactionKind::StarweaveCourt => 3,
-        };
-
-        if now_month >= world.rules_cfg.wild_expedition_start_month
-            && !f_cur.is_active_invasion()
-            && f_cur.invasion_phase != WildInvasionPhase::CoolingDown
-            && active_ships_now >= min_launch_ships
-            && crisis_budget::can_open_wild_crisis_front(world, f_cur.kind)
-        {
-            if let Some((target_pid, op_label_zh)) =
-                select_eligible_wild_crusade_target(world, &f_cur, now_month)
-            {
-                set_mutual_wild_war(world, &fid, &target_pid);
-                if let Some(f) = world.governance.wild_factions.factions.get_mut(&fid) {
-                    f.invasion_phase = WildInvasionPhase::ActiveInvasion;
-                    f.crusade_target_polity = Some(target_pid.clone());
-                    f.crusade_started_month = now_month;
-                    f.last_major_win_month = now_month;
-                    f.crusades_launched += 1;
-                    f.last_action_month = now_month;
-                    if f.kind == WildFactionKind::StarweaveCourt {
-                        f.strike_start_souls_lost = f.starweave_souls_lost;
-                    }
-                }
-                let target_name = world
-                    .polities
-                    .get(&target_pid)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| target_pid.clone());
-                // Spawn 1 iconic 3-deck 36-cell Capital Flagship if none alive & ecological_stock affords 2x cruiser cost (exact 2_200 souls for Starweave!).
-                let has_live_flagship = world.assets.ships.values().any(|s| {
-                    s.hp_milli > 0
-                        && s.owner == OwnerId::Polity(fid.clone())
-                        && matches!(s.specs.hull_class, HullClass::Battleship)
-                });
-                let flagship_cost = if f_cur.kind == WildFactionKind::StarweaveCourt {
-                    starweave_ship_soul_cost(HullClass::Battleship)
-                } else {
-                    cruis_cost.saturating_mul(2)
-                };
-                let cur_stock_now = world
-                    .governance
-                    .wild_factions
-                    .factions
-                    .get(&fid)
-                    .map(|f| f.ecological_stock)
-                    .unwrap_or(0);
-                if !has_live_flagship && cur_stock_now >= flagship_cost {
-                    if let Some(f) = world.governance.wild_factions.factions.get_mut(&fid) {
-                        f.ecological_stock -= flagship_cost;
-                        if f.kind == WildFactionKind::StarweaveCourt {
-                            f.starweave_souls_committed =
-                                f.starweave_souls_committed.saturating_add(flagship_cost);
-                        }
-                    }
-                    let _ = spawn_wild_fleet_with_flagship(
-                        world,
-                        f_cur.kind,
-                        &f_cur.enclave_system_id,
-                        0,
-                        0,
-                        1,
-                    );
-                }
-                notes.push(format!(
-                    "【{op_label_zh}爆发】「{}」集结主力战群，向人类政权「{target_name}」发起深空大举进犯！",
-                    f_cur.kind.name_zh()
-                ));
-            }
-        }
 
         // 5. Active Crusade Steering vs Temporary Skirmish Maintenance (NO forced peace on Swarm wake — Codex M6!)
         let f_post = world.governance.wild_factions.factions[&fid].clone();
@@ -2951,6 +2944,410 @@ pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, Co
 
     reconcile_starweave_souls(world);
     Ok(notes)
+}
+
+/// Convenience wrapper for standalone tests: runs Slot `11a` core settlement + Slot `11b` Lua director.
+pub fn settle_wild_factions_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
+    let mut notes = settle_wild_factions_month_core(world)?;
+    #[cfg(feature = "lua-runtime")]
+    {
+        let mut host = crate::v2::policy_host::V2LuaPolicyHost::compile_and_bake(
+            world
+                .runtime_data
+                .clone()
+                .unwrap_or_else(sc_v2_data::types::CompiledV2Data::official_base),
+        )?;
+        notes.extend(run_wild_director_month(world, &mut host)?);
+    }
+    Ok(notes)
+}
+
+/// Slot `11b` Layer-2 Lua Director (`scripts/v2/directors/wild_director.lua`) + Rust `ValidatedAction`:
+/// Drives dynamic galactic power scaling, 4-faction rotating Minor Crisis launches, and 25–40y
+/// deep-space resurgence (with honest finite Starweave Sister-Ark soul pools!).
+pub fn run_wild_director_month(
+    world: &mut WorldV2,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Result<Vec<String>, CoreError> {
+    if !world.governance.wild_factions.enabled || !world.governance.wild_factions.awakened {
+        return Ok(Vec::new());
+    }
+    let power_snap = crate::v2::crisis_budget::refresh_galactic_power_ratchet(world);
+    let now_month = world.clock.month_index();
+
+    if world.governance.wild_factions.rotation_queue.is_empty() {
+        world.governance.wild_factions.rotation_queue =
+            world.data().wild_factions.rotation_order.clone();
+    }
+
+    let mode = crisis_budget::CrisisMode::parse(&world.rules_cfg.crisis_mode);
+    let max_half_slots = mode.max_half_slots(world.rules_cfg.max_crisis_half_slots);
+    let used_half_slots = crisis_budget::current_used_crisis_half_slots(world);
+    let swarm_active_or_tremors = world.governance.void_swarm.enabled
+        && matches!(
+            world.governance.void_swarm.stage,
+            crate::v2::void_swarm::VoidSwarmStage::SubspaceTremors
+                | crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
+        );
+
+    let mut fact_map = BTreeMap::new();
+    let fids: Vec<PolityId> = world
+        .governance
+        .wild_factions
+        .factions
+        .keys()
+        .cloned()
+        .collect();
+    for fid in &fids {
+        let Some(f) = world.governance.wild_factions.factions.get(fid) else {
+            continue;
+        };
+        let active_ships = world
+            .assets
+            .ships
+            .values()
+            .filter(|s| s.hp_milli > 0 && s.owner == OwnerId::Polity(fid.clone()))
+            .count();
+        let min_launch = world
+            .data()
+            .wild_factions
+            .factions
+            .get(fid)
+            .map(|d| d.min_launch_ships)
+            .unwrap_or(3);
+        let has_target = !f.purged
+            && !f.is_active_invasion()
+            && f.invasion_phase != WildInvasionPhase::CoolingDown
+            && active_ships >= min_launch
+            && select_eligible_wild_crusade_target(world, f, now_month).is_some();
+
+        let mut rng = crate::v2::types::DetRng::from_parts(
+            &world.rng_secret,
+            "v2_wild_resurgence",
+            u64::from(now_month)
+                .wrapping_mul(31)
+                .wrapping_add(u64::from(f.kind as u8))
+                .wrapping_add(u64::from(f.resurgence_count) * 97),
+        );
+        fact_map.insert(
+            fid.clone(),
+            crate::v2::policy_host::WildDirectorFactionFact {
+                id: fid.clone(),
+                purged: f.purged,
+                ready_to_launch: has_target,
+                half_slot_cost: crisis_budget::wild_faction_half_slot_cost_world(world, f.kind),
+                resurgence_due_month: f.resurgence_due_month.unwrap_or(0),
+                resurgence_roll_bp: rng.range_i64(0, 10_000),
+            },
+        );
+    }
+
+    let input = crate::v2::policy_host::WildDirectorInput {
+        enabled: world.governance.wild_factions.enabled,
+        awakened: world.governance.wild_factions.awakened,
+        month: now_month,
+        composite_power: power_snap.composite_power,
+        avg_tech_fom_bp: power_snap.avg_tech_fom_bp,
+        swarm_active_or_tremors,
+        max_half_slots,
+        used_half_slots,
+        rotation_queue: world.governance.wild_factions.rotation_queue.clone(),
+        factions: fact_map,
+    };
+
+    let decisions = host.evaluate_wild_director(&input)?;
+    apply_wild_director_decisions(world, decisions, now_month)
+}
+
+fn apply_wild_director_decisions(
+    world: &mut WorldV2,
+    decisions: Vec<crate::v2::policy_host::WildDirectorDecision>,
+    now_month: u32,
+) -> Result<Vec<String>, CoreError> {
+    use crate::v2::policy_host::WildDirectorDecision;
+
+    let mut notes = Vec::new();
+    let cfg = world.data().wild_factions.clone();
+
+    for dec in decisions {
+        match dec {
+            WildDirectorDecision::UpdatePowerScale { wild_power_scale_bp } => {
+                world.governance.wild_factions.last_wild_power_scale_bp =
+                    wild_power_scale_bp.clamp(cfg.scale_floor_bp, cfg.scale_cap_bp);
+            }
+            WildDirectorDecision::ScheduleResurgence {
+                faction_id,
+                due_month,
+            } => {
+                if let Some(f) = world.governance.wild_factions.factions.get_mut(&faction_id) {
+                    if f.purged && f.resurgence_due_month.is_none() {
+                        let clamped = due_month.clamp(
+                            now_month.saturating_add(cfg.resurgence_min_months),
+                            now_month.saturating_add(cfg.resurgence_max_months.max(cfg.resurgence_min_months)),
+                        );
+                        f.resurgence_due_month = Some(clamped);
+                    }
+                }
+            }
+            WildDirectorDecision::ExecuteResurgence {
+                faction_id,
+                wild_power_scale_bp,
+            } => {
+                world.governance.wild_factions.last_wild_power_scale_bp =
+                    wild_power_scale_bp.clamp(cfg.scale_floor_bp, cfg.scale_cap_bp);
+                if let Some(msg) = execute_wild_deep_space_resurgence(world, &faction_id, now_month)? {
+                    notes.push(msg);
+                }
+            }
+            WildDirectorDecision::AuthorizeRotationCrusade {
+                faction_id,
+                wild_power_scale_bp,
+            } => {
+                world.governance.wild_factions.last_wild_power_scale_bp =
+                    wild_power_scale_bp.clamp(cfg.scale_floor_bp, cfg.scale_cap_bp);
+                let Some(f_cur) = world.governance.wild_factions.factions.get(&faction_id).cloned() else {
+                    continue;
+                };
+                if f_cur.purged
+                    || f_cur.is_active_invasion()
+                    || f_cur.invasion_phase == WildInvasionPhase::CoolingDown
+                    || !crisis_budget::can_open_wild_crisis_front(world, f_cur.kind)
+                {
+                    continue;
+                }
+                if let Some((target_pid, op_label_zh)) =
+                    select_eligible_wild_crusade_target(world, &f_cur, now_month)
+                {
+                    set_mutual_wild_war(world, &faction_id, &target_pid);
+                    if let Some(f) = world.governance.wild_factions.factions.get_mut(&faction_id) {
+                        f.invasion_phase = WildInvasionPhase::ActiveInvasion;
+                        f.crusade_target_polity = Some(target_pid.clone());
+                        f.crusade_started_month = now_month;
+                        f.last_major_win_month = now_month;
+                        f.crusades_launched += 1;
+                        f.last_action_month = now_month;
+                        if f.kind == WildFactionKind::StarweaveCourt {
+                            f.strike_start_souls_lost = f.starweave_souls_lost;
+                        }
+                    }
+                    // Rotate this faction to the tail of the queue so the 4 factions genuinely take turns!
+                    let rq = &mut world.governance.wild_factions.rotation_queue;
+                    rq.retain(|id| id != &faction_id);
+                    rq.push(faction_id.clone());
+
+                    let target_name = world
+                        .polities
+                        .get(&target_pid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| target_pid.clone());
+                    let (_, cruis_cost) = wild_ship_build_costs(f_cur.kind);
+                    let has_live_flagship = world.assets.ships.values().any(|s| {
+                        s.hp_milli > 0
+                            && s.owner == OwnerId::Polity(faction_id.clone())
+                            && matches!(s.specs.hull_class, HullClass::Battleship)
+                    });
+                    let flagship_cost = if f_cur.kind == WildFactionKind::StarweaveCourt {
+                        starweave_ship_soul_cost(HullClass::Battleship)
+                    } else {
+                        cruis_cost.saturating_mul(2)
+                    };
+                    let cur_stock_now = world
+                        .governance
+                        .wild_factions
+                        .factions
+                        .get(&faction_id)
+                        .map(|f| f.ecological_stock)
+                        .unwrap_or(0);
+                    if !has_live_flagship && cur_stock_now >= flagship_cost {
+                        if let Some(f) = world.governance.wild_factions.factions.get_mut(&faction_id) {
+                            f.ecological_stock -= flagship_cost;
+                            if f.kind == WildFactionKind::StarweaveCourt {
+                                f.starweave_souls_committed =
+                                    f.starweave_souls_committed.saturating_add(flagship_cost);
+                            }
+                        }
+                        let _ = spawn_wild_fleet_with_flagship(
+                            world,
+                            f_cur.kind,
+                            &f_cur.enclave_system_id,
+                            0,
+                            0,
+                            1,
+                        );
+                    }
+                    notes.push(format!(
+                        "【{op_label_zh}爆发】「{}」按轮番小危机队列集结主力战群（动态倍率 {}%），向人类政权「{target_name}」发起深空进犯！",
+                        f_cur.kind.name_zh(),
+                        world.governance.wild_factions.last_wild_power_scale_bp / 100
+                    ));
+                }
+            }
+        }
+    }
+
+    reconcile_starweave_souls(world);
+    Ok(notes)
+}
+
+/// Revive a purged Wild Faction from deep space after 25–40 years at an outer-rim system.
+/// Preserves 100% SFC (0 credits), 100% human `OriginCohort` conservation, and Starweave's honest
+/// finite Sister-Ark soul pool (`free + committed + lost == starweave_total_ark_pool`, 0 free monthly growth!).
+fn execute_wild_deep_space_resurgence(
+    world: &mut WorldV2,
+    faction_id: &str,
+    now_month: u32,
+) -> Result<Option<String>, CoreError> {
+    let Some(f_snap) = world.governance.wild_factions.factions.get(faction_id).cloned() else {
+        return Ok(None);
+    };
+    if !f_snap.purged {
+        return Ok(None);
+    }
+    let kind = f_snap.kind;
+    let cap_systems: BTreeSet<String> = world
+        .polities
+        .values()
+        .filter(|p| !is_non_civilized_polity(&p.id) && !p.defeated)
+        .map(|p| p.capital_system_id.clone())
+        .collect();
+    let occupied_enclaves: BTreeSet<String> = world
+        .governance
+        .wild_factions
+        .factions
+        .values()
+        .filter(|f| !f.purged)
+        .map(|f| f.enclave_system_id.clone())
+        .collect();
+
+    // Pick a deterministic outer-rim non-capital, non-occupied-enclave system (prefer unowned).
+    let mut cands: Vec<(u8, String, String)> = world
+        .galaxy
+        .systems
+        .values()
+        .filter(|s| {
+            !cap_systems.contains(&s.id)
+                && !occupied_enclaves.contains(&s.id)
+                && !s.planet_ids.is_empty()
+                && s.owner_polity.as_deref() != Some(crate::v2::void_swarm::VOID_SWARM_POLITY_ID)
+        })
+        .map(|s| {
+            let tier = if s.owner_polity.is_none() { 0u8 } else { 1u8 };
+            (tier, s.id.clone(), s.planet_ids[0].clone())
+        })
+        .collect();
+    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let Some((_, sys_id, pl_id)) = cands.first().cloned() else {
+        return Ok(None);
+    };
+
+    let sister_ark_souls = world.data().wild_factions.starweave_sister_ark_souls.max(6_000);
+    let (init_stock, init_garrison, corv, cruis) = match kind {
+        WildFactionKind::IronfangHolds => (
+            2_400i64,
+            BTreeMap::from([
+                (GroundUnitKind::IronfangMob, 4_500),
+                (GroundUnitKind::IronfangSlagLobber, 1_800),
+                (GroundUnitKind::IronfangJuggernaut, 800),
+            ]),
+            6u32,
+            3u32,
+        ),
+        WildFactionKind::StarweaveCourt => (
+            sister_ark_souls,
+            BTreeMap::from([
+                (GroundUnitKind::StarweaveBlade, 900),
+                (GroundUnitKind::StarweaveVoidStrand, 600),
+                (GroundUnitKind::StarweaveCrystalGuard, 300),
+            ]),
+            4u32,
+            2u32,
+        ),
+        WildFactionKind::SilicantConcord => (
+            2_800i64,
+            BTreeMap::from([
+                (GroundUnitKind::SilicantCyberGuard, 3_500),
+                (GroundUnitKind::SilicantAnvilWalker, 900),
+                (GroundUnitKind::SilicantSearAdept, 1_200),
+            ]),
+            4u32,
+            3u32,
+        ),
+        WildFactionKind::InversewakeCovenant => (
+            2_200i64,
+            BTreeMap::from([
+                (GroundUnitKind::InverseHushZealot, 4_500),
+                (GroundUnitKind::InverseRiftStalker, 1_400),
+                (GroundUnitKind::InverseBoneGuard, 500),
+            ]),
+            5u32,
+            3u32,
+        ),
+    };
+
+    if let Some(wp) = world.polities.get_mut(faction_id) {
+        wp.defeated = false;
+        wp.capital_system_id = sys_id.clone();
+        wp.capital_planet_id = pl_id.clone();
+    }
+    if let Some(sys) = world.galaxy.systems.get_mut(&sys_id) {
+        if sys.owner_polity.is_none() {
+            sys.owner_polity = Some(faction_id.to_string());
+            sys.starbase_hp = sys.starbase_max_hp.max(320_000);
+        }
+    }
+
+    let (eff_init_stock, sw_committed) = if kind == WildFactionKind::StarweaveCourt {
+        let garrison_sum: i64 = init_garrison.values().sum();
+        let ship_souls = (corv as i64) * 500 + (cruis as i64) * 1_100;
+        let committed = (garrison_sum + ship_souls).min(init_stock);
+        (init_stock - committed, committed)
+    } else {
+        (init_stock, 0)
+    };
+
+    if let Some(f) = world.governance.wild_factions.factions.get_mut(faction_id) {
+        f.enclave_system_id = sys_id.clone();
+        f.enclave_planet_id = pl_id;
+        f.purged = false;
+        f.invasion_phase = WildInvasionPhase::Probing;
+        f.crusade_target_polity = None;
+        f.crusade_enemies.clear();
+        f.ecological_stock = eff_init_stock;
+        f.enclave_garrison = init_garrison;
+        f.momentum_bp = 4_500;
+        f.last_action_month = now_month;
+        f.resurgence_due_month = None;
+        f.resurgence_count = f.resurgence_count.saturating_add(1);
+        if kind == WildFactionKind::StarweaveCourt {
+            f.starweave_total_ark_pool = f.starweave_total_ark_pool.saturating_add(init_stock);
+            f.starweave_souls_committed = sw_committed;
+        }
+    }
+    world.governance.wild_factions.total_resurgences = world
+        .governance
+        .wild_factions
+        .total_resurgences
+        .saturating_add(1);
+
+    spawn_wild_fleet(world, kind, &sys_id, corv, cruis)?;
+    reconcile_starweave_souls(world);
+
+    let sname = world
+        .galaxy
+        .systems
+        .get(&sys_id)
+        .map(|s| s.name.clone())
+        .unwrap_or(sys_id);
+    let extra = if kind == WildFactionKind::StarweaveCourt {
+        "（远航姊妹方舟抵境，携独立有限魂石池）"
+    } else {
+        ""
+    };
+    Ok(Some(format!(
+        "【深空野生势力复归】「{}」远征余部在边疆 {sname} 重建据点并集结新锐战群（动态强度倍率 {}%）{extra}！",
+        kind.name_zh(),
+        world.governance.wild_factions.last_wild_power_scale_bp / 100
+    )))
 }
 
 /// Pure-Rust AI monthly planner:
@@ -3218,6 +3615,10 @@ pub struct ViewWildFactionCard {
     pub starweave_souls_committed: i64,
     #[serde(default)]
     pub starweave_souls_lost: i64,
+    #[serde(default)]
+    pub resurgence_count: u32,
+    #[serde(default)]
+    pub resurgence_due_month: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3236,6 +3637,12 @@ pub struct ViewWildFactionsSummary {
     pub factions: Vec<ViewWildFactionCard>,
     pub viewer_corrupted_planets: Vec<ViewCorruptedPlanet>,
     pub total_purges_performed: u32,
+    #[serde(default)]
+    pub rotation_queue: Vec<String>,
+    #[serde(default)]
+    pub wild_power_scale_bp: i64,
+    #[serde(default)]
+    pub total_resurgences: u32,
 }
 
 pub fn project_wild_factions_summary(
@@ -3314,6 +3721,8 @@ pub fn project_wild_factions_summary(
                 crusade_target_name,
                 starweave_souls_committed: f.starweave_souls_committed,
                 starweave_souls_lost: f.starweave_souls_lost,
+                resurgence_count: f.resurgence_count,
+                resurgence_due_month: f.resurgence_due_month,
             }
         })
         .collect();
@@ -3354,6 +3763,9 @@ pub fn project_wild_factions_summary(
         factions,
         viewer_corrupted_planets,
         total_purges_performed: book.total_purges_performed,
+        rotation_queue: book.rotation_queue.clone(),
+        wild_power_scale_bp: book.last_wild_power_scale_bp,
+        total_resurgences: book.total_resurgences,
     }
 }
 
@@ -3971,5 +4383,59 @@ mod tests {
             w.governance.wild_factions.factions[WILD_INVERSEWAKE_ID].invasion_phase,
             WildInvasionPhase::ActiveInvasion
         );
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn p1_wild_director_rotates_factions_resurges_purged_and_conserves_starweave_sister_ark() {
+        let mut w = make_wild_test_world("p1_wild_resurgence", 48, 4);
+        let pid = w.player_polity_id.clone();
+        let _extra = give_extra_operational_colony(&mut w, &pid, None);
+
+        // Purge both Ironfang and Starweave
+        on_enclave_surface_captured(&mut w, WILD_IRONFANG_ID, &pid).unwrap();
+        on_enclave_surface_captured(&mut w, WILD_STARWEAVE_ID, &pid).unwrap();
+        assert!(w.governance.wild_factions.factions[WILD_IRONFANG_ID].purged);
+        assert!(w.governance.wild_factions.factions[WILD_STARWEAVE_ID].purged);
+
+        let mut host = crate::v2::policy_host::V2LuaPolicyHost::compile_and_bake(
+            sc_v2_data::types::CompiledV2Data::official_base(),
+        )
+        .unwrap();
+        w.clock.day = 150 * 30;
+
+        // 1. Slot 11b schedules deep-space resurgence in [300..480] months
+        run_wild_director_month(&mut w, &mut host).unwrap();
+        let due_iron = w.governance.wild_factions.factions[WILD_IRONFANG_ID]
+            .resurgence_due_month
+            .expect("Ironfang resurgence must be scheduled");
+        let due_sw = w.governance.wild_factions.factions[WILD_STARWEAVE_ID]
+            .resurgence_due_month
+            .expect("Starweave resurgence must be scheduled");
+        assert!((450..=630).contains(&due_iron));
+        assert!((450..=630).contains(&due_sw));
+
+        // 2. Advance past both due months -> both factions resurge cleanly from deep space!
+        let target_m = due_iron.max(due_sw);
+        w.clock.day = u64::from(target_m) * 30;
+        let notes = run_wild_director_month(&mut w, &mut host).unwrap();
+        assert!(!w.governance.wild_factions.factions[WILD_IRONFANG_ID].purged);
+        assert!(!w.governance.wild_factions.factions[WILD_STARWEAVE_ID].purged);
+        assert_eq!(w.governance.wild_factions.factions[WILD_IRONFANG_ID].resurgence_count, 1);
+        assert_eq!(w.governance.wild_factions.factions[WILD_STARWEAVE_ID].resurgence_count, 1);
+        assert!(w.governance.wild_factions.total_resurgences >= 2);
+        assert!(notes.iter().any(|n| n.contains("深空野生势力复归")));
+
+        // 3. Honest Sister-Ark conservation: free + committed + lost == starweave_total_ark_pool!
+        let sw = &w.governance.wild_factions.factions[WILD_STARWEAVE_ID];
+        assert_eq!(
+            sw.ecological_stock + sw.starweave_souls_committed + sw.starweave_souls_lost,
+            sw.starweave_total_ark_pool,
+            "Starweave Sister-Ark soul pool must remain 100% conserved after resurgence"
+        );
+        assert!(sw.starweave_total_ark_pool >= STARWEAVE_TOTAL_SOULS * 2);
+
+        verify_all_ship_cohorts_conserved(&w).unwrap();
+        w.ledger.verify_invariants().unwrap();
     }
 }

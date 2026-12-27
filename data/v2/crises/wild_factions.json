@@ -1,0 +1,50 @@
+{
+  "rotation_order": [
+    "ironfang_holds",
+    "inversewake_covenant",
+    "silicant_concord",
+    "starweave_court"
+  ],
+  "resurgence_enabled": true,
+  "resurgence_min_months": 300,
+  "resurgence_max_months": 480,
+  "baseline_composite_power": 58000000,
+  "scale_floor_bp": 9500,
+  "scale_cap_bp": 24000,
+  "tech_era_weight_bp": 4500,
+  "starweave_sister_ark_souls": 18000,
+  "factions": {
+    "ironfang_holds": {
+      "half_slot_cost": 2,
+      "cooldown_months": 18,
+      "min_launch_ships": 4,
+      "corvette_cost": 300,
+      "cruiser_cost": 850,
+      "battleship_scale_bp": 18500
+    },
+    "starweave_court": {
+      "half_slot_cost": 1,
+      "cooldown_months": 24,
+      "min_launch_ships": 3,
+      "corvette_cost": 400,
+      "cruiser_cost": 1100,
+      "battleship_scale_bp": 18500
+    },
+    "silicant_concord": {
+      "half_slot_cost": 2,
+      "cooldown_months": 24,
+      "min_launch_ships": 3,
+      "corvette_cost": 350,
+      "cruiser_cost": 950,
+      "battleship_scale_bp": 18500
+    },
+    "inversewake_covenant": {
+      "half_slot_cost": 2,
+      "cooldown_months": 20,
+      "min_launch_ships": 4,
+      "corvette_cost": 320,
+      "cruiser_cost": 900,
+      "battleship_scale_bp": 18500
+    }
+  }
+}

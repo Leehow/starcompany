@@ -114,6 +114,8 @@ fn main() {
     let days_per_year = DAYS_PER_MONTH_V2 * 12;
     let total_days = u64::from(years) * days_per_year;
     let mut tick_latencies_us: Vec<u64> = Vec::with_capacity(total_days as usize);
+    let mut ordinary_day_latencies_us: Vec<u64> = Vec::with_capacity(total_days as usize);
+    let mut monthly_day_latencies_us: Vec<u64> = Vec::with_capacity((total_days / DAYS_PER_MONTH_V2) as usize + 1);
 
     // Cumulative multi-epoch game-theoretic counters
     let mut pre_swarm_human_war_months = 0u32;
@@ -147,6 +149,8 @@ fn main() {
     println!("{}", "-".repeat(148));
 
     let profile_phases = std::env::var_os("SC_PROFILE_PHASES").is_some();
+    let diag_fiscal = std::env::var_os("SC_DIAG_FISCAL").is_some();
+    let diag_fleet = std::env::var_os("SC_DIAG_FLEET").is_some();
     let mut phase_timings = StepDayPhaseTimings::default();
 
     let t_sim = Instant::now();
@@ -158,7 +162,13 @@ fn main() {
             step_day_v2(&mut world, &weights)
         }
         .expect("step_day_v2 must never fail across 200 years");
-        tick_latencies_us.push(t0.elapsed().as_micros() as u64);
+        let dt_us = t0.elapsed().as_micros() as u64;
+        tick_latencies_us.push(dt_us);
+        if day_idx % DAYS_PER_MONTH_V2 == 0 {
+            monthly_day_latencies_us.push(dt_us);
+        } else {
+            ordinary_day_latencies_us.push(dt_us);
+        }
         for br in &world.battle_reports {
             seen_battle_ids.insert(br.id.clone());
         }
@@ -212,6 +222,26 @@ fn main() {
 
         // Monthly sampling
         if day_idx % DAYS_PER_MONTH_V2 == 0 {
+            if diag_fiscal {
+                let m = world.clock.month_index();
+                for (pid, p) in &world.polities {
+                    if is_non_civilized_polity(pid) || p.defeated {
+                        continue;
+                    }
+                    let bal = world.ledger.balance(&sc_core::v2::types::AccountId::Polity(pid.clone())).raw() / 1_000;
+                    if p.insolvent_months > 0 || (bal == 0 && p.war_bonds_issued >= p.war_bond_cap) {
+                        println!(
+                            "  [FISCAL m={m:3}] {pid}: bal={bal}Cr bonds={}/{}Cr tax={}Cr exp={}Cr insolv_m={} cap_occ_m={}",
+                            p.war_bonds_issued.raw() / 1_000,
+                            p.war_bond_cap.raw() / 1_000,
+                            p.last_monthly_tax_revenue.raw() / 1_000,
+                            p.last_monthly_expense.raw() / 1_000,
+                            p.insolvent_months,
+                            p.capital_occupied_months
+                        );
+                    }
+                }
+            }
             let geo = evaluate_geopolitical_system(&world);
             let (hwars, hpacts) = count_human_wars_and_pacts(&world);
             let sw_stage = world.governance.void_swarm.stage;
@@ -350,7 +380,7 @@ fn main() {
                     .iter()
                     .filter(|(pid, p)| !p.defeated && !is_non_civilized_polity(pid))
                     .count();
-                if living_civs >= 3 {
+                if living_civs >= 3 && world.governance.void_swarm.stage != VoidSwarmStage::BroodInvasion {
                     let max_share = geo
                         .power_by_polity
                         .values()
@@ -417,8 +447,9 @@ fn main() {
                             .count()
                     })
                     .sum();
-                let slice_start = tick_latencies_us.len().saturating_sub(days_per_year as usize);
-                let mut yr_lat = tick_latencies_us[slice_start..].to_vec();
+                let ord_per_yr = ((DAYS_PER_MONTH_V2 - 1) * 12) as usize;
+                let slice_start = ordinary_day_latencies_us.len().saturating_sub(ord_per_yr);
+                let mut yr_lat = ordinary_day_latencies_us[slice_start..].to_vec();
                 yr_lat.sort_unstable();
                 let p95 = percentile_us(&yr_lat, 95, 100);
 
@@ -441,10 +472,116 @@ fn main() {
                     flow_ws,
                     fmt_us_as_ms(p95),
                 );
+                if diag_fleet && matches!(yr, 5 | 15 | 20 | 35 | 50 | 100 | 150 | 180 | 205 | 215) {
+                    println!("  --- [DIAG-FLEET Y{yr:03}] ---");
+                    let mut acct_sums: std::collections::BTreeMap<&'static str, i64> = std::collections::BTreeMap::new();
+                    let mut top_accts: Vec<(i64, String)> = Vec::new();
+                    for (acc, bal) in &world.ledger.balances {
+                        use sc_core::v2::types::AccountId;
+                        let tag = match acc {
+                            AccountId::Polity(_) => "Polity",
+                            AccountId::Corp(_) => "Corp",
+                            AccountId::NpcEco(_) => "NpcEco",
+                            AccountId::Households(_) => "Households",
+                            AccountId::Bank(_) => "Bank",
+                            AccountId::Founder(_) => "Founder",
+                            AccountId::DomesticCorpPool(_) => "DomPool",
+                            AccountId::DomesticFirm(_) => "DomFirm",
+                            AccountId::LocalAdmin(_) => "LocalAdmin",
+                            AccountId::NobleHouse(_) => "NobleHouse",
+                            AccountId::GovernorEstate(_) => "GovEstate",
+                            AccountId::SurveyAgency(_) => "SurveyAg",
+                            AccountId::Escrow { .. } => "Escrow",
+                            AccountId::External => continue,
+                        };
+                        *acct_sums.entry(tag).or_insert(0) += bal.raw() / 1_000;
+                        if bal.raw() >= 5_000_000 {
+                            top_accts.push((bal.raw() / 1_000, format!("{acc:?}")));
+                        }
+                    }
+                    top_accts.sort_by(|a, b| b.0.cmp(&a.0));
+                    println!("    LEDGER(Cr): {:?}", acct_sums);
+                    println!("    TOP_ACCTS(Cr): {:?}", &top_accts[..top_accts.len().min(8)]);
+                    for (pid, p) in &world.polities {
+                        if is_non_civilized_polity(pid) {
+                            continue;
+                        }
+                        let owner = OwnerId::Polity(pid.clone());
+                        let (mut sm, mut cp, mut pwr) = (0usize, 0usize, 0i64);
+                        for sh in world.assets.ships.values() {
+                            if sh.owner == owner && sh.hp_milli > 0 && matches!(sh.specs.hull_class, sc_core::v2::types::HullClass::Corvette | sc_core::v2::types::HullClass::Destroyer | sc_core::v2::types::HullClass::Cruiser | sc_core::v2::types::HullClass::Battleship) {
+                                if sh.specs.hull_class.is_small_screen() { sm += 1; } else { cp += 1; }
+                                pwr += sh.specs.firepower_milli;
+                            }
+                        }
+                        let tenders = world.contracts.tenders.values().filter(|t| t.buyer_polity == *pid && matches!(t.status, sc_core::v2::types::RfqStatus::Open | sc_core::v2::types::RfqStatus::CorpQuoted)).count();
+                        let procs = world.contracts.procurements.values().filter(|pr| pr.buyer_polity == *pid && pr.status == sc_core::v2::types::ProcurementStatus::Active).count();
+                        let sys_cnt = world.galaxy.systems.values().filter(|s| s.owner_polity.as_deref() == Some(pid.as_str())).count();
+                        let bal = world.ledger.balance(&sc_core::v2::types::AccountId::Polity(pid.clone())).raw() / 1_000;
+                        println!("    POL {pid} def={} sys={sys_cnt} ships={sm}s/{cp}c fp={}k bal={bal}Cr bonds={}/{}Cr tax={}Cr exp={}Cr tenders={tenders} procs={procs}",
+                            p.defeated, pwr / 1_000, p.war_bonds_issued.raw()/1_000, p.war_bond_cap.raw()/1_000, p.last_monthly_tax_revenue.raw()/1_000, p.last_monthly_expense.raw()/1_000);
+                    }
+                    for (cid, c) in &world.corps {
+                        let bal = world.ledger.balance(&sc_core::v2::types::AccountId::Corp(cid.clone())).raw() / 1_000;
+                        let overdue = sc_core::v2::banking::view(&world, &sc_core::v2::types::Seat::Corp { corp_id: cid.clone() }).map_or(0, |v| v.overdue.raw() / 1_000);
+                        let last_rev = c.filings.last().map_or(0, |f| f.revenue.raw() / 1_000);
+                        let last_opex = c.filings.last().map_or(0, |f| f.wages_and_opex.raw() / 1_000);
+                        println!("    CORP {cid} host={} recv={} bal={bal}Cr wages={}Cr ovd={overdue}Cr div={}Cr jobs={} bays={} rev={last_rev}Cr opex={last_opex}Cr",
+                            c.host_polity_id, c.receivership_active, c.wages_payable.raw()/1_000, c.dividend_payable.raw()/1_000, c.shipyard_jobs.len(), c.shipyard_bays);
+                    }
+                    let mut wild_ships = 0usize;
+                    let mut wild_pwr = 0i64;
+                    for sh in world.assets.ships.values() {
+                        if sh.hp_milli > 0 {
+                            if let OwnerId::Polity(ref pid) = sh.owner {
+                                if sc_core::v2::wild_factions::is_wild_faction_polity(pid) {
+                                    wild_ships += 1;
+                                    wild_pwr += sh.specs.firepower_milli;
+                                }
+                            }
+                        }
+                    }
+                    println!("    WILD active_ships={wild_ships} fp={}k | SWARM stage={} scale={} hives={}",
+                        wild_pwr / 1_000, sw.stage.as_str(), sw.dynamic_scale_bp, sw.hive_system_ids.len());
+                }
             }
         }
     }
 
+    if world.clock.day != total_days {
+        let sw = &world.governance.void_swarm;
+        println!(
+            "\n[EARLY-HALT-DIAG] day={} (Y{:.1}) reason={:?} | swarm_cycle={} strain={} scale_bp={} intel_bp={} waves={} hives={:?}",
+            world.clock.day,
+            world.clock.day as f64 / days_per_year as f64,
+            world.game_over_reason,
+            sw.cycle_count,
+            sw.active_strain_id,
+            sw.dynamic_scale_bp,
+            sw.weakness_intel_bp,
+            sw.brood_waves_spawned,
+            sw.hive_system_ids,
+        );
+        for (pid, p) in &world.polities {
+            if is_non_civilized_polity(pid) {
+                continue;
+            }
+            let cap_occ = world
+                .galaxy
+                .systems
+                .get(&p.capital_system_id)
+                .and_then(|s| s.occupied_by.as_deref())
+                .unwrap_or("none");
+            let bal = world.ledger.balance(&sc_core::v2::types::AccountId::Polity(pid.clone())).raw() / 1_000;
+            println!(
+                "  polity {pid} ({}): defeated={} cap={} occ_by={cap_occ} cap_occ_m={} insolv_m={} bal={}Cr",
+                p.name, p.defeated, p.capital_system_id, p.capital_occupied_months, p.insolvent_months, bal
+            );
+        }
+        for log in world.logs.iter().filter(|l| l.contains("覆灭") || l.contains("破产") || l.contains("虫潮") || l.contains("变异株系") || l.contains("大远征") || l.contains("圣战")) {
+            println!("  LOG: {log}");
+        }
+    }
     assert_eq!(
         world.clock.day, total_days,
         "Benchmark halted early at day {} / {} (game_over_reason={:?})",
@@ -457,6 +594,15 @@ fn main() {
     let p50 = percentile_us(&all_sorted, 50, 100);
     let p95 = percentile_us(&all_sorted, 95, 100);
     let p99 = percentile_us(&all_sorted, 99, 100);
+    let mut ord_sorted = ordinary_day_latencies_us.clone();
+    ord_sorted.sort_unstable();
+    let ord_p50 = percentile_us(&ord_sorted, 50, 100);
+    let ord_p95 = percentile_us(&ord_sorted, 95, 100);
+    let ord_p99 = percentile_us(&ord_sorted, 99, 100);
+    let mut mon_sorted = monthly_day_latencies_us.clone();
+    mon_sorted.sort_unstable();
+    let mon_p50 = percentile_us(&mon_sorted, 50, 100);
+    let mon_p95 = percentile_us(&mon_sorted, 95, 100);
 
     // Count actual LEGO blueprints created across all 7 MegaCorps by classified doctrine
     let mut built_lego_by_doc: [u32; 5] = [0; 5];
@@ -514,9 +660,14 @@ fn main() {
 
     println!("\n=== {years}-YEAR GRAND GAME-THEORY & VOID BIO-SWARM SUMMARY ===");
     println!(
-        "Runtime: {:.2}s ({} days) | Daily Tick Latency: P50={}ms, P95={}ms, P99={}ms",
+        "Runtime: {:.2}s ({} days) | Ordinary-Day Latency: P50={}ms, P95={}ms, P99={}ms | Monthly-Boundary: P50={}ms, P95={}ms | Combined: P50={}ms, P95={}ms, P99={}ms",
         wall_secs,
         total_days,
+        fmt_us_as_ms(ord_p50),
+        fmt_us_as_ms(ord_p95),
+        fmt_us_as_ms(ord_p99),
+        fmt_us_as_ms(mon_p50),
+        fmt_us_as_ms(mon_p95),
         fmt_us_as_ms(p50),
         fmt_us_as_ms(p95),
         fmt_us_as_ms(p99)
@@ -759,6 +910,52 @@ fn main() {
         cum_vendor_upkeep_cr,
         cum_inhouse_service_cr,
     );
+
+    // P1 400-Year Recurring Dual-Tier Crises & Starweave Sister-Ark Conservation Report
+    let wf = &world.governance.wild_factions;
+    let wf_summary: Vec<String> = wf
+        .factions
+        .values()
+        .map(|f| {
+            format!(
+                "{}(crusades={},resurg={},purged={},held_cap={})",
+                f.kind.polity_id(),
+                f.crusades_launched,
+                f.resurgence_count,
+                f.purged,
+                f.planets_captured_total
+            )
+        })
+        .collect();
+    let sw_soul_ok = wf
+        .factions
+        .get("starweave_court")
+        .map(|f| {
+            let sum = f.ecological_stock + f.starweave_souls_committed + f.starweave_souls_lost;
+            (sum == f.starweave_total_ark_pool, sum, f.starweave_total_ark_pool)
+        })
+        .unwrap_or((true, 0, 0));
+    println!(
+        "P1 Recurring Crises (JSON+Lua): SwarmCycles={} (PurgedCycles={} TotalWaves={} Strain={} NextTriggerM={:?} ScaleBp={} Devoured={} PendingRecover={}) | WildResurgences={} WildScaleBp={} PeakPower={} | StarweaveSouls={}/{} (ok={}) | DailyLuaCalls={}",
+        sw.cycle_count,
+        sw.total_cycles_purged,
+        sw.total_waves_all_cycles,
+        if sw.active_strain_id.is_empty() { "default" } else { sw.active_strain_id.as_str() },
+        sw.next_trigger_month,
+        sw.dynamic_scale_bp,
+        sw.planets_devoured,
+        sw.devoured_planet_recovery_month.len(),
+        wf.total_resurgences,
+        wf.last_wild_power_scale_bp,
+        wf.peak_galactic_composite_power,
+        sw_soul_ok.1,
+        sw_soul_ok.2,
+        sw_soul_ok.0,
+        world.daily_lua_calls,
+    );
+    println!("Wild Rotation Breakdown: {}", wf_summary.join(" | "));
+    assert!(sw_soul_ok.0, "Starweave Sister-Ark soul conservation drifted!");
+    assert_eq!(world.daily_lua_calls, 0, "Daily hot loop MUST execute 0 Lua calls!");
 
     if profile_phases {
         let d = phase_timings.days_profiled.max(1);

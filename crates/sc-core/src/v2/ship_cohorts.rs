@@ -73,6 +73,42 @@ pub(crate) fn normalize_cohorts(cohorts: &mut Vec<ShipOriginCohort>) {
     *cohorts = merged;
 }
 
+/// Atomically merge a transferred `PlanetPopPool` into `dst` without overwriting an existing pool.
+pub(crate) fn merge_planet_pop_pool(
+    dst: &mut BTreeMap<PlanetId, crate::v2::types::PlanetPopPool>,
+    pl_id: PlanetId,
+    src: crate::v2::types::PlanetPopPool,
+) {
+    match dst.entry(pl_id) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(src);
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            let e = o.get_mut();
+            e.civilian_persons = e.civilian_persons.saturating_add(src.civilian_persons);
+            e.training_persons = e.training_persons.saturating_add(src.training_persons);
+            e.naval_reserve_persons = e
+                .naval_reserve_persons
+                .saturating_add(src.naval_reserve_persons);
+            e.demob_persons = e.demob_persons.saturating_add(src.demob_persons);
+            e.assigned_ship_persons = e
+                .assigned_ship_persons
+                .saturating_add(src.assigned_ship_persons);
+            e.ground_training_persons = e
+                .ground_training_persons
+                .saturating_add(src.ground_training_persons);
+            e.ground_garrison_persons = e
+                .ground_garrison_persons
+                .saturating_add(src.ground_garrison_persons);
+            e.monthly_drafted_persons = e
+                .monthly_drafted_persons
+                .saturating_add(src.monthly_drafted_persons);
+            e.training_cohorts.extend(src.training_cohorts);
+            e.demob_cohorts.extend(src.demob_cohorts);
+        }
+    }
+}
+
 /// Find the polity holding the authoritative `PlanetPopPool` for `planet_id`.
 pub fn find_polity_for_origin_pool(world: &WorldV2, planet_id: &str) -> Option<PolityId> {
     if let Some(owner_pid) = world

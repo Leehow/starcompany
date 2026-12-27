@@ -3862,7 +3862,11 @@ fn reunify_civil_war_polity(
         if let Some(parent_pol) = world.polities.get_mut(parent_polity_id) {
             parent_pol.capital_occupied_months = 0;
             for (pl_id, pool) in rebel_pol.pop_pools {
-                parent_pol.pop_pools.insert(pl_id, pool);
+                crate::v2::ship_cohorts::merge_planet_pop_pool(
+                    &mut parent_pol.pop_pools,
+                    pl_id,
+                    pool,
+                );
             }
             for pl_id in returned_planets {
                 parent_pol.fiscal.planet_routing.insert(

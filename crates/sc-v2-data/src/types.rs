@@ -301,6 +301,105 @@ pub struct LutRegistrySpec {
     pub luts_1d: BTreeMap<String, Lut1DSpec>,
 }
 
+/// Pure-integer ground/boarding unit definition from `data/v2/units/ground_units.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundUnitDef {
+    pub id: String,
+    pub label_zh: String,
+    pub faction_tag: String,
+    pub is_human_recruitable: bool,
+    pub attack_per_100: i64,
+    pub defense_per_100: i64,
+    pub control_per_100: i64,
+    pub frontage_per_100: i64,
+    pub train_days: u32,
+    pub recruit_cost_mcr: i64,
+    pub monthly_upkeep_mcr_per_100: i64,
+    pub vacuum_sealed: bool,
+    pub entropy_immune: bool,
+    pub inflicts_entropy_dread: bool,
+    pub corridor_deployable: bool,
+    #[serde(default)]
+    pub batch_bom: BTreeMap<String, i64>,
+    pub role_summary_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BioCasteBaseDef {
+    pub armor_milli: i64,
+    pub firepower_milli: i64,
+    pub kinetic_firepower_milli: i64,
+    pub thermal_firepower_milli: i64,
+    pub missile_firepower_milli: i64,
+    pub pd_intercept_milli: i64,
+    pub penetration_milli: i64,
+    pub max_hp_milli: i64,
+    pub accel_milli: i64,
+    pub evasion_bp: u32,
+    pub kinetic_resist_bp: u32,
+    pub thermal_resist_bp: u32,
+    pub doctrine: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoidSwarmData {
+    pub recurring_enabled: bool,
+    pub recurrence_min_months: u32,
+    pub recurrence_max_months: u32,
+    pub tremor_lead_months: u32,
+    pub pre_breach_reserve_months: u32,
+    pub archived_gene_baseline_bp: u32,
+    pub devoured_planet_recovery_months: u32,
+    pub brood_wave_biomass_cost: i64,
+    pub max_active_ships: usize,
+    pub max_waves_per_cycle: u32,
+    pub per_cycle_intensity_bump_bp: u32,
+    pub max_intensity_bp: u32,
+    pub scale_floor_bp: i64,
+    pub scale_cap_bp: i64,
+    pub power_target_ratio_bp: i64,
+    pub castes: BTreeMap<String, BioCasteBaseDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmStrainDef {
+    pub id: String,
+    pub label_zh: String,
+    pub armor_bp: i64,
+    pub hp_bp: i64,
+    pub kinetic_fp_bp: i64,
+    pub thermal_fp_bp: i64,
+    pub missile_fp_bp: i64,
+    pub kinetic_resist_delta_bp: i32,
+    pub thermal_resist_delta_bp: i32,
+    pub evasion_bp: i64,
+    pub ew_delta_bp: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WildFactionTuningDef {
+    pub half_slot_cost: u8,
+    pub cooldown_months: u32,
+    pub min_launch_ships: usize,
+    pub corvette_cost: i64,
+    pub cruiser_cost: i64,
+    pub battleship_scale_bp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WildFactionsData {
+    pub rotation_order: Vec<String>,
+    pub resurgence_enabled: bool,
+    pub resurgence_min_months: u32,
+    pub resurgence_max_months: u32,
+    pub baseline_composite_power: i64,
+    pub scale_floor_bp: i64,
+    pub scale_cap_bp: i64,
+    pub tech_era_weight_bp: i64,
+    pub starweave_sister_ark_souls: i64,
+    pub factions: BTreeMap<String, WildFactionTuningDef>,
+}
+
 /// Canonical string-ID -> dense-index catalog tables locked during live hot-reload
 /// (`old_data.dense_id_tables == staged_data.dense_id_tables`, closing `C-B5` / `C-M5`!).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -332,6 +431,10 @@ pub struct CompiledV2Data {
     pub ai_weights: AiWeightsData,
     pub narrative_events: BTreeMap<String, NarrativeEventDef>,
     pub lut_registry: LutRegistrySpec,
+    pub ground_units: BTreeMap<String, GroundUnitDef>,
+    pub void_swarm: VoidSwarmData,
+    pub swarm_strains: BTreeMap<String, SwarmStrainDef>,
+    pub wild_factions: WildFactionsData,
     pub dense_id_tables: CatalogDenseIdTables,
     pub merged_json_root: Value,
     pub lua_sources: BTreeMap<String, String>,
@@ -341,13 +444,28 @@ const EMBED_CORE_RULES: &str = include_str!("../../../data/v2/rules/core_rules.j
 const EMBED_AI_WEIGHTS: &str = include_str!("../../../data/v2/ai/weights.json");
 const EMBED_NARRATIVE_EVENTS: &str = include_str!("../../../data/v2/events/narrative_events.json");
 const EMBED_LUTS: &str = include_str!("../../../data/v2/formulas/luts.json");
+const EMBED_GROUND_UNITS: &str = include_str!("../../../data/v2/units/ground_units.json");
+const EMBED_VOID_SWARM: &str = include_str!("../../../data/v2/crises/void_swarm.json");
+const EMBED_SWARM_STRAINS: &str = include_str!("../../../data/v2/crises/swarm_strains.json");
+const EMBED_WILD_FACTIONS: &str = include_str!("../../../data/v2/crises/wild_factions.json");
 
 const EMBED_LUA_DAILY_CURVES: &str = include_str!("../../../scripts/v2/formulas/daily_curves.lua");
 const EMBED_LUA_EVENTS: &str = include_str!("../../../scripts/v2/narrative/events.lua");
+const EMBED_LUA_SWARM_DIRECTOR: &str = include_str!("../../../scripts/v2/directors/swarm_director.lua");
+const EMBED_LUA_WILD_DIRECTOR: &str = include_str!("../../../scripts/v2/directors/wild_director.lua");
 
 static OFFICIAL_BASE_CACHE: OnceLock<Arc<CompiledV2Data>> = OnceLock::new();
 
 impl CompiledV2Data {
+    /// Static reference to the compile-time embedded official base (zero leak, zero deadlock).
+    pub fn official_base_static() -> &'static Self {
+        let _ = Self::official_base();
+        OFFICIAL_BASE_CACHE
+            .get()
+            .expect("OFFICIAL_BASE_CACHE initialized")
+            .as_ref()
+    }
+
     /// Returns the compile-time embedded official base data+script bundle (cached in `OnceLock`).
     /// Eliminates ALL duplicated hardcoded Rust defaults!
     pub fn official_base() -> Arc<Self> {
@@ -389,6 +507,38 @@ impl CompiledV2Data {
                             .expect("embedded luts.json must pass strict integer gate"),
                     )
                     .expect("mount luts");
+                merger
+                    .mount_base(
+                        &["units", "ground_units"],
+                        "data/v2/units/ground_units.json",
+                        parse_strict_integer_json("data/v2/units/ground_units.json", EMBED_GROUND_UNITS)
+                            .expect("embedded ground_units.json must pass strict integer gate"),
+                    )
+                    .expect("mount ground_units");
+                merger
+                    .mount_base(
+                        &["crises", "void_swarm"],
+                        "data/v2/crises/void_swarm.json",
+                        parse_strict_integer_json("data/v2/crises/void_swarm.json", EMBED_VOID_SWARM)
+                            .expect("embedded void_swarm.json must pass strict integer gate"),
+                    )
+                    .expect("mount void_swarm");
+                merger
+                    .mount_base(
+                        &["crises", "swarm_strains"],
+                        "data/v2/crises/swarm_strains.json",
+                        parse_strict_integer_json("data/v2/crises/swarm_strains.json", EMBED_SWARM_STRAINS)
+                            .expect("embedded swarm_strains.json must pass strict integer gate"),
+                    )
+                    .expect("mount swarm_strains");
+                merger
+                    .mount_base(
+                        &["crises", "wild_factions"],
+                        "data/v2/crises/wild_factions.json",
+                        parse_strict_integer_json("data/v2/crises/wild_factions.json", EMBED_WILD_FACTIONS)
+                            .expect("embedded wild_factions.json must pass strict integer gate"),
+                    )
+                    .expect("mount wild_factions");
 
                 let mut lua_sources = BTreeMap::new();
                 lua_sources.insert(
@@ -398,6 +548,14 @@ impl CompiledV2Data {
                 lua_sources.insert(
                     "narrative/events.lua".to_string(),
                     EMBED_LUA_EVENTS.to_string(),
+                );
+                lua_sources.insert(
+                    "directors/swarm_director.lua".to_string(),
+                    EMBED_LUA_SWARM_DIRECTOR.to_string(),
+                );
+                lua_sources.insert(
+                    "directors/wild_director.lua".to_string(),
+                    EMBED_LUA_WILD_DIRECTOR.to_string(),
                 );
 
                 Arc::new(
@@ -451,12 +609,34 @@ impl CompiledV2Data {
             "formulas/luts.json",
             load_base_json("formulas/luts.json", EMBED_LUTS)?,
         )?;
+        merger.mount_base(
+            &["units", "ground_units"],
+            "units/ground_units.json",
+            load_base_json("units/ground_units.json", EMBED_GROUND_UNITS)?,
+        )?;
+        merger.mount_base(
+            &["crises", "void_swarm"],
+            "crises/void_swarm.json",
+            load_base_json("crises/void_swarm.json", EMBED_VOID_SWARM)?,
+        )?;
+        merger.mount_base(
+            &["crises", "swarm_strains"],
+            "crises/swarm_strains.json",
+            load_base_json("crises/swarm_strains.json", EMBED_SWARM_STRAINS)?,
+        )?;
+        merger.mount_base(
+            &["crises", "wild_factions"],
+            "crises/wild_factions.json",
+            load_base_json("crises/wild_factions.json", EMBED_WILD_FACTIONS)?,
+        )?;
 
         // Load base Lua scripts.
         let mut lua_sources = BTreeMap::new();
         for (rel, embedded) in [
             ("formulas/daily_curves.lua", EMBED_LUA_DAILY_CURVES),
             ("narrative/events.lua", EMBED_LUA_EVENTS),
+            ("directors/swarm_director.lua", EMBED_LUA_SWARM_DIRECTOR),
+            ("directors/wild_director.lua", EMBED_LUA_WILD_DIRECTOR),
         ] {
             let p = scripts_dir.join(rel);
             let src = if p.exists() {
@@ -694,10 +874,131 @@ impl CompiledV2Data {
             }
         }
 
+        let ground_units: BTreeMap<String, GroundUnitDef> = serde_json::from_value(
+            merged_json_root
+                .pointer("/units/ground_units")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "ground_units.json".to_string(),
+                    pointer: "/units/ground_units".to_string(),
+                    message: "missing /units/ground_units".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "ground_units.json".to_string(),
+            pointer: "/units/ground_units".to_string(),
+            message: format!("invalid GroundUnitDef map: {e}"),
+        })?;
+        if ground_units.len() > UnitBitSet::MAX_UNITS {
+            return Err(DataCompileError::Validation {
+                file: "ground_units.json".to_string(),
+                pointer: "/units/ground_units".to_string(),
+                message: format!(
+                    "ground_units count {} exceeds UnitBitSet max {}",
+                    ground_units.len(),
+                    UnitBitSet::MAX_UNITS
+                ),
+            });
+        }
+        for (k, u) in &ground_units {
+            if &u.id != k || u.attack_per_100 < 1 || u.defense_per_100 < 1 || u.frontage_per_100 < 1 {
+                return Err(DataCompileError::Validation {
+                    file: "ground_units.json".to_string(),
+                    pointer: format!("/units/ground_units/{k}"),
+                    message: "unit id mismatch or non-positive attack/defense/frontage".to_string(),
+                });
+            }
+        }
+
+        let void_swarm: VoidSwarmData = serde_json::from_value(
+            merged_json_root
+                .pointer("/crises/void_swarm")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "void_swarm.json".to_string(),
+                    pointer: "/crises/void_swarm".to_string(),
+                    message: "missing /crises/void_swarm".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "void_swarm.json".to_string(),
+            pointer: "/crises/void_swarm".to_string(),
+            message: format!("invalid VoidSwarmData: {e}"),
+        })?;
+        if void_swarm.recurrence_max_months < void_swarm.recurrence_min_months
+            || void_swarm.scale_cap_bp < void_swarm.scale_floor_bp
+            || void_swarm.scale_cap_bp > 15_000
+        {
+            return Err(DataCompileError::Validation {
+                file: "void_swarm.json".to_string(),
+                pointer: "/crises/void_swarm".to_string(),
+                message: "invalid void_swarm recurrence or scale bounds".to_string(),
+            });
+        }
+        check_share_bp(
+            "void_swarm.json",
+            "/crises/void_swarm/archived_gene_baseline_bp",
+            i64::from(void_swarm.archived_gene_baseline_bp),
+        )?;
+
+        let swarm_strains: BTreeMap<String, SwarmStrainDef> = serde_json::from_value(
+            merged_json_root
+                .pointer("/crises/swarm_strains")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "swarm_strains.json".to_string(),
+                    pointer: "/crises/swarm_strains".to_string(),
+                    message: "missing /crises/swarm_strains".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "swarm_strains.json".to_string(),
+            pointer: "/crises/swarm_strains".to_string(),
+            message: format!("invalid SwarmStrainDef map: {e}"),
+        })?;
+        if swarm_strains.is_empty() {
+            return Err(DataCompileError::Validation {
+                file: "swarm_strains.json".to_string(),
+                pointer: "/crises/swarm_strains".to_string(),
+                message: "swarm_strains must define at least 1 strain".to_string(),
+            });
+        }
+        for (k, st) in &swarm_strains {
+            check_ratio_bp("swarm_strains.json", &format!("/crises/swarm_strains/{k}/armor_bp"), st.armor_bp)?;
+            check_ratio_bp("swarm_strains.json", &format!("/crises/swarm_strains/{k}/hp_bp"), st.hp_bp)?;
+        }
+
+        let wild_factions: WildFactionsData = serde_json::from_value(
+            merged_json_root
+                .pointer("/crises/wild_factions")
+                .cloned()
+                .ok_or_else(|| DataCompileError::Validation {
+                    file: "wild_factions.json".to_string(),
+                    pointer: "/crises/wild_factions".to_string(),
+                    message: "missing /crises/wild_factions".to_string(),
+                })?,
+        )
+        .map_err(|e| DataCompileError::Validation {
+            file: "wild_factions.json".to_string(),
+            pointer: "/crises/wild_factions".to_string(),
+            message: format!("invalid WildFactionsData: {e}"),
+        })?;
+        if wild_factions.resurgence_max_months < wild_factions.resurgence_min_months
+            || wild_factions.baseline_composite_power < 1
+            || wild_factions.scale_cap_bp < wild_factions.scale_floor_bp
+            || wild_factions.scale_cap_bp > 50_000
+        {
+            return Err(DataCompileError::Validation {
+                file: "wild_factions.json".to_string(),
+                pointer: "/crises/wild_factions".to_string(),
+                message: "invalid wild_factions resurgence or power scaling envelope".to_string(),
+            });
+        }
+
         let dense_id_tables = CatalogDenseIdTables {
             narrative_event_ids: narrative_events.keys().cloned().collect(),
             lut_1d_ids: lut_registry.luts_1d.keys().cloned().collect(),
-            ground_unit_ids: Vec::new(),
+            ground_unit_ids: ground_units.keys().cloned().collect(),
         };
 
         // Deterministic canonical hashes (serde_json::Map defaults to BTreeMap -> canonical key order!).
@@ -734,6 +1035,10 @@ impl CompiledV2Data {
             ai_weights,
             narrative_events,
             lut_registry,
+            ground_units,
+            void_swarm,
+            swarm_strains,
+            wild_factions,
             dense_id_tables,
             merged_json_root,
             lua_sources,
@@ -753,6 +1058,8 @@ impl CompiledV2Data {
             "ai_weights": self.ai_weights,
             "narrative_events_count": self.narrative_events.len(),
             "luts_1d_count": self.lut_registry.luts_1d.len(),
+            "ground_units_count": self.ground_units.len(),
+            "swarm_strains_count": self.swarm_strains.len(),
         })
     }
 }

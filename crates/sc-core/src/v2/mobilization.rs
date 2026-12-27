@@ -186,6 +186,47 @@ pub fn withhold(w: &mut WorldV2, id: &str, gross: Milli) -> Result<Milli, CoreEr
     b.net += gross - tax;
     Ok(tax)
 }
+pub(crate) fn has_unpaid_interest(w: &WorldV2, id: &str) -> bool {
+    w.ledger
+        .mobilization
+        .get(id)
+        .is_some_and(|b| b.unpaid_interest.raw() > 0)
+}
+
+/// Restructure overdue matured domestic war bonds & unpaid coupon arrears for a distressed sovereign
+/// (100% SFC-pure internal IOU haircut: 0 External cash creation/destruction).
+pub(crate) fn restructure_overdue_domestic_bonds(w: &mut WorldV2, id: &str) -> Milli {
+    let now_m = w.clock.month_index();
+    let mut written_down = Milli::ZERO;
+    if let Some(b) = w.ledger.mobilization.get_mut(id) {
+        written_down += b.unpaid_interest;
+        b.unpaid_interest = Milli::ZERO;
+        let mut principal_cut = Milli::ZERO;
+        b.lots.retain(|l| {
+            if l.due <= now_m {
+                principal_cut += l.principal;
+                false
+            } else {
+                true
+            }
+        });
+        if principal_cut == Milli::ZERO && !b.lots.is_empty() {
+            // If all lots are unmatured yet total debt exceeds cap after territory loss, haircut 40% pro-rata.
+            for l in &mut b.lots {
+                let cut = l.principal.mul_bp_floor(4_000);
+                l.principal -= cut;
+                principal_cut += cut;
+            }
+            b.lots.retain(|l| l.principal.raw() > 0);
+        }
+        written_down += principal_cut;
+        if let Some(p) = w.polities.get_mut(id) {
+            p.war_bonds_issued = (p.war_bonds_issued - principal_cut).max(Milli::ZERO);
+        }
+    }
+    written_down
+}
+
 pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     super::haulers::settle(w, id)?;
     migrate(w, id);

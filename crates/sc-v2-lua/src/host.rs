@@ -36,6 +36,106 @@ pub struct MonthlyNarrativeInput {
     pub last_monthly_event_id: Option<String>,
 }
 
+/// Read-only monthly fact slice passed into `scripts/v2/directors/swarm_director.lua`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SwarmDirectorInput {
+    pub enabled: bool,
+    pub month: u32,
+    pub stage: String,
+    pub trigger_month: u32,
+    pub next_trigger_month: u32,
+    pub cycle_count: u32,
+    pub intensity_bp: u32,
+    pub active_strain_id: String,
+    pub active_warship_power: i64,
+    pub composite_power: i64,
+    pub avg_tech_fom_bp: i64,
+    pub unscaled_wave_power: i64,
+    pub wave_divider: i64,
+    pub recurrence_roll_bp: i64,
+    pub strain_roll_bp: i64,
+}
+
+/// Typed action emitted by `scripts/v2/directors/swarm_director.lua` and committed via Rust `ValidatedAction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SwarmDirectorDecision {
+    None,
+    ScheduleNextCycle {
+        next_trigger_month: u32,
+        strain_id: String,
+        intensity_bp: u32,
+    },
+    TriggerTremors {
+        strain_id: String,
+    },
+    TriggerRecurringTremors {
+        strain_id: String,
+    },
+    LaunchBreach {
+        strain_id: String,
+        scale_bp: i64,
+        #[serde(default)]
+        archived_gene_baseline_bp: u32,
+    },
+    LaunchRecurringBreach {
+        strain_id: String,
+        scale_bp: i64,
+        #[serde(default)]
+        archived_gene_baseline_bp: u32,
+    },
+    UpdateScale {
+        scale_bp: i64,
+    },
+}
+
+/// Per-faction read-only fact passed into `scripts/v2/directors/wild_director.lua`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WildDirectorFactionFact {
+    pub id: String,
+    pub purged: bool,
+    pub ready_to_launch: bool,
+    pub half_slot_cost: u8,
+    pub resurgence_due_month: u32,
+    pub resurgence_roll_bp: i64,
+}
+
+/// Read-only monthly fact slice passed into `scripts/v2/directors/wild_director.lua`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WildDirectorInput {
+    pub enabled: bool,
+    pub awakened: bool,
+    pub month: u32,
+    pub composite_power: i64,
+    pub avg_tech_fom_bp: i64,
+    pub swarm_active_or_tremors: bool,
+    pub max_half_slots: u8,
+    pub used_half_slots: u8,
+    pub rotation_queue: Vec<String>,
+    pub factions: BTreeMap<String, WildDirectorFactionFact>,
+}
+
+/// Typed action emitted by `scripts/v2/directors/wild_director.lua` and committed via Rust `ValidatedAction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WildDirectorDecision {
+    UpdatePowerScale {
+        wild_power_scale_bp: i64,
+    },
+    ScheduleResurgence {
+        faction_id: String,
+        due_month: u32,
+    },
+    ExecuteResurgence {
+        faction_id: String,
+        wild_power_scale_bp: i64,
+    },
+    AuthorizeRotationCrusade {
+        faction_id: String,
+        wild_power_scale_bp: i64,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct LuaBakedCurveDef {
     name: String,
@@ -86,6 +186,36 @@ impl V2LuaRuntime {
             last_monthly_event_id: None,
         };
         let _ = runtime.evaluate_monthly_narrative(&fixture)?;
+        // Smoke-test both Layer-2 crisis directors on the throwaway validation VM!
+        let _ = runtime.evaluate_swarm_director(&SwarmDirectorInput {
+            enabled: true,
+            month: 600,
+            stage: "purged".to_string(),
+            trigger_month: 540,
+            next_trigger_month: 0,
+            cycle_count: 1,
+            intensity_bp: 10_000,
+            active_strain_id: "chitin_carapace".to_string(),
+            active_warship_power: 18_000_000,
+            composite_power: 30_000_000,
+            avg_tech_fom_bp: 11_000,
+            unscaled_wave_power: 10_000_000,
+            wave_divider: 3,
+            recurrence_roll_bp: 5_000,
+            strain_roll_bp: 3,
+        })?;
+        let _ = runtime.evaluate_wild_director(&WildDirectorInput {
+            enabled: true,
+            awakened: true,
+            month: 120,
+            composite_power: 30_000_000,
+            avg_tech_fom_bp: 10_500,
+            swarm_active_or_tremors: false,
+            max_half_slots: 4,
+            used_half_slots: 0,
+            rotation_queue: vec!["ironfang_holds".to_string()],
+            factions: BTreeMap::new(),
+        })?;
         Ok(runtime.luts)
     }
 
@@ -147,6 +277,121 @@ impl V2LuaRuntime {
             }
         }
         Ok(ids)
+    }
+
+    /// Evaluate `scripts/v2/directors/swarm_director.lua` at Slot `9b` on the resident `SeatHost` VM.
+    pub fn evaluate_swarm_director(
+        &self,
+        input: &SwarmDirectorInput,
+    ) -> Result<SwarmDirectorDecision, LuaHostError> {
+        let chunk = self
+            .verified_chunks
+            .get("directors/swarm_director.lua")
+            .ok_or_else(|| LuaHostError::MissingScript("directors/swarm_director.lua".to_string()))?;
+        let module: Table = eval_verified_chunk(
+            &self.seat_vm,
+            &self.seat_gas,
+            "directors/swarm_director.lua",
+            chunk,
+            DEFAULT_HOOK_GAS_INSTRUCTIONS,
+        )?;
+        let eval_fn: Function = module.get("evaluate_month").map_err(|e| {
+            LuaHostError::Lua(format!("directors/swarm_director.lua missing evaluate_month: {e}"))
+        })?;
+
+        let ctx_tbl = self
+            .seat_vm
+            .create_table()
+            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("enabled", input.enabled).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("stage", input.stage.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("trigger_month", i64::from(input.trigger_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("next_trigger_month", i64::from(input.next_trigger_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("cycle_count", i64::from(input.cycle_count)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("intensity_bp", i64::from(input.intensity_bp)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("active_strain_id", input.active_strain_id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("active_warship_power", input.active_warship_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("composite_power", input.composite_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("avg_tech_fom_bp", input.avg_tech_fom_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("unscaled_wave_power", input.unscaled_wave_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("wave_divider", input.wave_divider).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("recurrence_roll_bp", input.recurrence_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("strain_roll_bp", input.strain_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+
+        self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw: Value = eval_fn.call(ctx_tbl).map_err(|e| {
+            LuaHostError::Lua(format!("directors/swarm_director.lua evaluate_month failed: {e}"))
+        })?;
+        from_lua_value(&self.seat_vm, raw)
+    }
+
+    /// Evaluate `scripts/v2/directors/wild_director.lua` at Slot `11b` on the resident `SeatHost` VM.
+    pub fn evaluate_wild_director(
+        &self,
+        input: &WildDirectorInput,
+    ) -> Result<Vec<WildDirectorDecision>, LuaHostError> {
+        let chunk = self
+            .verified_chunks
+            .get("directors/wild_director.lua")
+            .ok_or_else(|| LuaHostError::MissingScript("directors/wild_director.lua".to_string()))?;
+        let module: Table = eval_verified_chunk(
+            &self.seat_vm,
+            &self.seat_gas,
+            "directors/wild_director.lua",
+            chunk,
+            DEFAULT_HOOK_GAS_INSTRUCTIONS,
+        )?;
+        let eval_fn: Function = module.get("evaluate_month").map_err(|e| {
+            LuaHostError::Lua(format!("directors/wild_director.lua missing evaluate_month: {e}"))
+        })?;
+
+        let ctx_tbl = self
+            .seat_vm
+            .create_table()
+            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("enabled", input.enabled).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("awakened", input.awakened).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("month", i64::from(input.month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("composite_power", input.composite_power).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("avg_tech_fom_bp", input.avg_tech_fom_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("swarm_active_or_tremors", input.swarm_active_or_tremors).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("max_half_slots", i64::from(input.max_half_slots)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        ctx_tbl.set("used_half_slots", i64::from(input.used_half_slots)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+
+        let rq_tbl = self
+            .seat_vm
+            .create_table_with_capacity(input.rotation_queue.len(), 0)
+            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        for (i, fid) in input.rotation_queue.iter().enumerate() {
+            rq_tbl.raw_set((i + 1) as i64, fid.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        }
+        ctx_tbl.set("rotation_queue", rq_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+
+        let fac_tbl = self
+            .seat_vm
+            .create_table_with_capacity(0, input.factions.len())
+            .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        for (fid, f) in &input.factions {
+            let row = self
+                .seat_vm
+                .create_table()
+                .map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.set("id", f.id.as_str()).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.set("purged", f.purged).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.set("ready_to_launch", f.ready_to_launch).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.set("half_slot_cost", i64::from(f.half_slot_cost)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.set("resurgence_due_month", i64::from(f.resurgence_due_month)).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            row.set("resurgence_roll_bp", f.resurgence_roll_bp).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+            fac_tbl.set(fid.as_str(), row).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+        }
+        ctx_tbl.set("factions", fac_tbl).map_err(|e| LuaHostError::Lua(e.to_string()))?;
+
+        self.seat_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+        let raw: Value = eval_fn.call(ctx_tbl).map_err(|e| {
+            LuaHostError::Lua(format!("directors/wild_director.lua evaluate_month failed: {e}"))
+        })?;
+        from_lua_value(&self.seat_vm, raw)
     }
 
     /// Run deterministic month-end GC sweep on the single resident `SeatHost` VM (`< 0.2 ms`).

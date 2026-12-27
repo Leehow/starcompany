@@ -873,6 +873,25 @@ pub fn household_deposit(w: &WorldV2, id: &str) -> Milli {
         .unwrap_or_default()
 }
 
+/// Merge a defeated polity's bank ledger (deposits & loan books) into its successor polity's bank
+/// after cash balances have already been transferred via the authoritative ledger.
+pub(crate) fn merge_defeated_bank(w: &mut WorldV2, dead_pid: &str, succ_pid: &str) {
+    let Some(dead_bank) = w.ledger.banks.remove(dead_pid) else {
+        return;
+    };
+    let succ_bank = w.ledger.banks.entry(succ_pid.to_string()).or_default();
+    for (acc, dep) in dead_bank.deposits {
+        let mapped = match acc {
+            AccountId::Households(ref p) if p == dead_pid => {
+                AccountId::Households(succ_pid.to_string())
+            }
+            AccountId::Polity(ref p) if p == dead_pid => AccountId::Polity(succ_pid.to_string()),
+            other => other,
+        };
+        *succ_bank.deposits.entry(mapped).or_default() += dep;
+    }
+}
+
 fn insolvent(w: &WorldV2, id: &str) -> bool {
     view(
         w,

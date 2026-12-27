@@ -1190,10 +1190,12 @@ pub fn execute_domestic_fill(
     };
 
     // --- [p3-blindbox-century] Zero-BFS O(planets) fast-path for daily fleet/ship micro-resupply ---
+    // Late-game capital/titan hulls with 100k–500k crew consume up to ~15–30 units/day of food/energy;
+    // cap at `50_000` m-units so large warships never fall through into per-ship full-galaxy BFS!
     if !enforce_local_pref
         && exclude_firm_id.is_none()
         && allow_market_buffer
-        && req_qty <= Milli(2_500)
+        && req_qty <= Milli(50_000)
         && matches!(buyer_acc, AccountId::Polity(_) | AccountId::NobleHouse(_))
     {
         let eff_budget = max_budget.min(world.ledger.balance(buyer_acc));
@@ -3446,20 +3448,42 @@ fn settle_open_market_bilateral_spillover(
         "consumer_goods",
         "luxury_goods",
     ];
+    let now_month = world.clock.month_index() as usize;
     for buyer_pol in polity_ids {
-        let partners = vic3_economy::open_market_partners(world, buyer_pol);
+        let mut partners = vic3_economy::open_market_partners(world, buyer_pol);
         if partners.is_empty() {
             continue;
+        }
+        // Balance-of-payments living-reserve guard (Hume price-specie-flow):
+        // Households only spend surplus cash ABOVE domestic living reserves (`banking::surplus`)
+        // on cross-border imports, capped at 12% of surplus per month across all partners/goods
+        // so TradePacts never drain smaller polities' domestic tax & consumption base to zero.
+        let buyer_surplus = super::banking::surplus(world, buyer_pol);
+        let mut rem_import_budget = buyer_surplus.mul_bp_floor(1_200);
+        if rem_import_budget.raw() < 1_000 {
+            continue;
+        }
+        // Deterministic rotation removes permanent alphabetical trade-partner priority bias.
+        if partners.len() > 1 {
+            let rot = (now_month + buyer_pol.bytes().map(usize::from).sum::<usize>()) % partners.len();
+            partners.rotate_left(rot);
         }
         let grand_exch = has_completed_wonder(world, buyer_pol, EmpireWonderKind::GrandExchange);
         let trade_cap_mult = if grand_exch { 12_500i64 } else { 10_000i64 };
 
         for partner_pol in partners {
+            if rem_import_budget.raw() < 1_000 {
+                break;
+            }
             for res in goods {
+                if rem_import_budget.raw() < 1_000 {
+                    break;
+                }
                 let Some(sector) = sector_for_commodity(res) else {
                     continue;
                 };
-                // Check if buyer polity has higher domestic price (shortage) & partner has surplus finished inventory
+                // Require genuine comparative-advantage discount (landed < 96% of domestic price),
+                // preventing equal/overpriced imports from draining M0 into a single surplus hegemon.
                 let p_buyer = vic3_economy::domestic_price(world, buyer_pol, res);
                 let (landed, tariff_unit, _ship) =
                     vic3_economy::partner_import_quote(world, buyer_pol, &partner_pol, res);
@@ -3473,7 +3497,7 @@ fn settle_open_market_bilateral_spillover(
                     .get(&partner_pol)
                     .and_then(|p| p.fiscal.tariffs.get(res))
                     .is_some_and(|t| t.export_embargo);
-                if imp_emb || exp_emb || landed.raw() <= 0 || landed.raw() >= p_buyer.mul_bp_floor(10_500).raw() {
+                if imp_emb || exp_emb || landed.raw() <= 0 || landed.raw() >= p_buyer.mul_bp_floor(9_600).raw() {
                     continue;
                 }
 
@@ -3504,12 +3528,13 @@ fn settle_open_market_bilateral_spillover(
                 };
                 let max_qty = surplus.mul_bp_floor(3_500).mul_bp_floor(trade_cap_mult);
                 let buyer_pool = AccountId::Households(buyer_pol.clone());
-                let avail_cash = world.ledger.balance(&buyer_pool).mul_bp_floor(400);
+                let avail_cash = rem_import_budget.min(buyer_surplus.mul_bp_floor(400));
                 let take = max_qty.min(milli_div_floor(avail_cash, landed));
                 if take.raw() < 1_000 {
                     continue;
                 }
                 let total_cost = milli_mul_ceil(take, landed).min(avail_cash);
+                rem_import_budget = (rem_import_budget - total_cost).max(Milli::ZERO);
                 let tariff_amt = if tariff_unit.raw() > 0 {
                     milli_mul(take, tariff_unit).min(total_cost)
                 } else {
@@ -3619,6 +3644,7 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
             )?;
             if let Some(c) = world.corps.get_mut(&world.player_corp_id) {
                 c.monthly_revenue_acc += corp_div;
+                c.science.maintenance_summary.last_month_passive_other_revenue += corp_div;
             }
         }
         if parent_div.raw() > 0 {
@@ -3747,7 +3773,12 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
         let Some(ref pol_id) = pl.owner_polity else {
             continue;
         };
+        let host_corp_hq = world
+            .host_corp_id_for_polity(pol_id)
+            .and_then(|cid| world.corps.get(&cid))
+            .map(|c| c.hq_system_id.as_str());
         let can_buy_escorts = *pol_id == world.player_polity_id
+            || host_corp_hq.is_some()
             || (world.charter.arms_export
                 && matches!(
                     world
@@ -3759,8 +3790,14 @@ pub fn settle_post_tax_dividends_capex_and_ma(world: &mut WorldV2) -> Result<Vec
         if !can_buy_escorts {
             continue;
         }
-        if !corp_hq_sys.is_empty()
-            && !system_hop_distance(world, &world.player_polity_id, &corp_hq_sys, &pl.system_id)
+        let yard_hq_sys = host_corp_hq.unwrap_or(corp_hq_sys.as_str());
+        let yard_pol = if host_corp_hq.is_some() {
+            pol_id.as_str()
+        } else {
+            world.player_polity_id.as_str()
+        };
+        if !yard_hq_sys.is_empty()
+            && !system_hop_distance(world, yard_pol, yard_hq_sys, &pl.system_id)
                 .is_some_and(|h| h <= 12)
         {
             continue;

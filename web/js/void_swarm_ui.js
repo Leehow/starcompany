@@ -147,9 +147,13 @@ export function renderLordVoidSwarmCrisisHtml(view, myFleets = []) {
           </div>
         </div>
         <div class="v2-row" style="gap:6px;flex-wrap:wrap">
+          ${num(vs.cycle_count) > 0 ? `<span class="v2-pill v2-pill-purple v2-mono">第 ${fmtInt(vs.cycle_count)} 轮虫潮</span>` : ''}
+          ${vs.active_strain_label_zh ? `<span class="v2-pill v2-pill-warn v2-mono">🧬 ${escapeHtml(vs.active_strain_label_zh)}</span>` : ''}
+          ${num(vs.dynamic_scale_bp) > 0 ? `<span class="v2-pill v2-mono">强度 ${fmtBpPct(vs.dynamic_scale_bp)}</span>` : ''}
           <span class="${acc.pillClass} v2-mono">生存威胁 ${fmtBpPct(vs.viewer_threat_bp)}</span>
           <span class="v2-pill v2-pill-cyan v2-mono">最近距离 ${escapeHtml(hopsText)}</span>
           ${vs.stage === 'subspace_tremors' ? `<span class="v2-pill v2-pill-gold v2-mono">破界倒计时 ${fmtInt(vs.months_until_breach)} 月</span>` : ''}
+          ${vs.stage === 'purged' && vs.next_trigger_month ? `<span class="v2-pill v2-pill-gold v2-mono">深空潜伏复发：第 ${fmtInt(vs.next_trigger_month)} 月</span>` : ''}
           <span class="v2-pill v2-mono">累计歼灭虫舰 ${fmtInt(vs.brood_ships_destroyed_by_civs)}</span>
         </div>
       </div>

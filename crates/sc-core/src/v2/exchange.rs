@@ -788,6 +788,7 @@ pub fn distribute(
     {
         amount = Milli::ZERO
     }
+    let host_polity = c.host_polity_id.clone();
     let mut tx = vec![];
     let mut paid = BTreeMap::new();
     let mut rem = amount;
@@ -798,7 +799,7 @@ pub fn distribute(
             rem -= part;
             tx.push(Posting {
                 from: a.clone(),
-                to: account(id, &w.player_polity_id),
+                to: account(id, &host_polity),
                 amount: part,
                 reason: "股东分红".into(),
                 external_kind: None,

@@ -3840,6 +3840,45 @@ fn settle_vendors_pnl_rd_and_dividends_month(
             )
         };
 
+        let home_pid = if world
+            .polities
+            .get(&home_pid)
+            .is_some_and(|p| !p.defeated)
+        {
+            home_pid
+        } else {
+            let fallback = holder_corp
+                .as_ref()
+                .and_then(|cid| world.corps.get(cid))
+                .map(|c| c.host_polity_id.clone())
+                .filter(|pid| world.polities.get(pid).is_some_and(|p| !p.defeated))
+                .or_else(|| {
+                    world
+                        .polities
+                        .values()
+                        .filter(|p| {
+                            !p.defeated && !crate::v2::wild_factions::is_non_civilized_polity(&p.id)
+                        })
+                        .min_by(|a, b| {
+                            let ba = world
+                                .ledger
+                                .balance(&AccountId::Households(a.id.clone()))
+                                .raw();
+                            let bb = world
+                                .ledger
+                                .balance(&AccountId::Households(b.id.clone()))
+                                .raw();
+                            ba.cmp(&bb).then_with(|| a.id.cmp(&b.id))
+                        })
+                        .map(|p| p.id.clone())
+                })
+                .unwrap_or(home_pid);
+            if let Some(v) = world.contracts.patent_ecosystem.vendors.get_mut(&vid) {
+                v.home_polity_id = fallback.clone();
+            }
+            fallback
+        };
+
         let hh_acc = AccountId::Households(home_pid.clone());
         let pol_acc = AccountId::Polity(home_pid.clone());
 
@@ -3915,6 +3954,8 @@ fn settle_vendors_pnl_rd_and_dividends_month(
                         corp_div_paid = want_corp_div;
                         if let Some(c) = world.corps.get_mut(cid) {
                             c.monthly_revenue_acc += want_corp_div;
+                            c.science.maintenance_summary.last_month_passive_other_revenue +=
+                                want_corp_div;
                         }
                         world
                             .contracts

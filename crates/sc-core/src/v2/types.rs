@@ -2686,6 +2686,8 @@ pub struct CorpMaintenanceSummary {
     pub vendor_sourced_active_parts: u32,
     pub destroyed_or_scrapped_parts_total: u32,
     pub last_month_sla_revenue: Milli,
+    #[serde(default)]
+    pub last_month_passive_other_revenue: Milli,
     pub last_month_vendor_part_upkeep: Milli,
     pub last_month_inhouse_service_cost: Milli,
     pub cumulative_sla_revenue: Milli,

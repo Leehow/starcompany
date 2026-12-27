@@ -1627,8 +1627,11 @@ fn react_polity_daily_with_routes(
 
 /// Pure-Rust daily tactical reactor (0 Lua calls!).
 ///
-/// Minimum AI polity count for parallelizing multi-agent AI evaluation across CPU cores.
+/// Minimum AI polity count for parallelizing multi-agent monthly AI evaluation across CPU cores.
 const PAR_MONTHLY_AI_THRESHOLD: usize = 6;
+/// Daily tactical AI does far lighter per-polity work, so parallelize only on large maps (`>= 12`)
+/// to avoid per-day OS thread wake-up/park jitter on 7-civ worlds while preserving multi-core scale.
+const PAR_DAILY_AI_THRESHOLD: usize = 12;
 
 /// Evaluates AI Corps and AI Polities cleanly: sequential for small polity counts (zero Rayon
 /// barrier overhead), or parallel via `rayon::join` + `par_iter()` when scaling to large worlds,
@@ -1656,7 +1659,7 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
     let (mut corp_buckets, mut polity_buckets): (
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
-    ) = if ai_polities.len() >= PAR_MONTHLY_AI_THRESHOLD {
+    ) = if ai_polities.len() >= PAR_DAILY_AI_THRESHOLD {
         rayon::join(
             || {
                 ai_corps
@@ -2103,7 +2106,7 @@ fn plan_corp_month(
             }
 
             let pol_bal = world.ledger.balance(&AccountId::Polity(ship_pid.clone()));
-            if pol_bal < Milli::from_int(750) {
+            if pol_bal < Milli::from_int(150) {
                 continue;
             }
 

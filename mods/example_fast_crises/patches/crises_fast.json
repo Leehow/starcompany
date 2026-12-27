@@ -1,0 +1,8 @@
+{
+  "target": "/crises/void_swarm",
+  "set": {
+    "recurrence_min_months": 480,
+    "recurrence_max_months": 720,
+    "scale_cap_bp": 6200
+  }
+}

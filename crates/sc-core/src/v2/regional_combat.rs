@@ -1768,11 +1768,22 @@ fn step_dockyard_regional_repairs_for_ship(
     world: &mut WorldV2,
     ship_id: &str,
 ) -> Result<Option<String>, CoreError> {
-    let needs_work = world
-        .assets
-        .ship_damage_profiles
-        .get(ship_id)
-        .is_some_and(|st| st.limp_home.is_some() || st.has_any_regional_damage());
+    let has_part_fault = world.assets.ship_maintenance.get(ship_id).is_some_and(|m| {
+        m.active_parts.iter().any(|p| {
+            matches!(
+                p.condition,
+                InstalledPartCondition::Malfunctioning
+                    | InstalledPartCondition::Damaged
+                    | InstalledPartCondition::Destroyed
+            )
+        })
+    });
+    let needs_work = has_part_fault
+        || world
+            .assets
+            .ship_damage_profiles
+            .get(ship_id)
+            .is_some_and(|st| st.limp_home.is_some() || st.has_any_regional_damage());
     if !needs_work {
         return Ok(None);
     }
@@ -1958,6 +1969,7 @@ fn step_dockyard_regional_repairs_for_ship(
             if let AccountId::Corp(ref ycid) = recipient_acc {
                 if let Some(c) = world.corps.get_mut(ycid) {
                     c.monthly_revenue_acc += actual_pay;
+                    c.science.maintenance_summary.last_month_passive_other_revenue += actual_pay;
                 }
             }
             if let OwnerId::Polity(ref pid) = ship_snap.owner {
@@ -1968,23 +1980,36 @@ fn step_dockyard_regional_repairs_for_ship(
         }
     }
 
-    if spares_used == Milli::ZERO && paid_fee == Milli::ZERO {
-        return Ok(None);
-    }
+    let emergency_starport_only = spares_used == Milli::ZERO && paid_fee == Milli::ZERO;
 
     // Repair rate: faster in major shipyard (`+2,600 bp`/day), standard in planetary starport (`+1,600 bp`/day).
+    // During treasury liquidity crunches, unblockaded friendly starports still perform slow damage-control
+    // patching (`+350 bp`/day up to `7,000 bp`) and clear temporary `Malfunctioning` faults so veteran ships
+    // are never permanently immobilized with 12% firepower across centuries!
     let base_step_bp: u16 = if local_yard_corp.is_some() { 2_600 } else { 1_600 };
-    let funding_ratio_bp: u32 = if paid_fee >= daily_fee_target || spares_used >= Milli::from_int(1)
-    {
-        10_000
+    let repair_bp: u16 = if emergency_starport_only {
+        350
     } else {
-        5_500
+        let funding_ratio_bp: u32 =
+            if paid_fee >= daily_fee_target || spares_used >= Milli::from_int(1) {
+                10_000
+            } else {
+                5_500
+            };
+        (((base_step_bp as u32) * funding_ratio_bp) / 10_000).max(600) as u16
     };
-    let repair_bp = (((base_step_bp as u32) * funding_ratio_bp) / 10_000).max(600) as u16;
+    let region_cap_bp: u16 = if emergency_starport_only {
+        7_000
+    } else {
+        MAX_INTEGRITY_BP
+    };
 
-    if let Some(sh) = world.assets.ships.get_mut(ship_id) {
-        let hp_add = ((sh.specs.max_hp_milli as i128 * (repair_bp as i128)) / 10_000).max(1) as i64;
-        sh.hp_milli = (sh.hp_milli + hp_add).min(sh.specs.max_hp_milli);
+    if !emergency_starport_only {
+        if let Some(sh) = world.assets.ships.get_mut(ship_id) {
+            let hp_add =
+                ((sh.specs.max_hp_milli as i128 * (repair_bp as i128)) / 10_000).max(1) as i64;
+            sh.hp_milli = (sh.hp_milli + hp_add).min(sh.specs.max_hp_milli);
+        }
     }
 
     if let Some(deck_rt) = world.assets.ship_deck_states.get_mut(ship_id) {
@@ -1992,16 +2017,21 @@ fn step_dockyard_regional_repairs_for_ship(
     }
 
     let mut completed_limp_overhaul = false;
+    let mut all_operational = true;
     if let Some(st) = world.assets.ship_damage_profiles.get_mut(ship_id) {
         for r in DamageRegion::ALL {
             let cur = st.region_bp(r);
-            let nxt = cur.saturating_add(repair_bp).min(MAX_INTEGRITY_BP);
-            st.region_integrity_bp.insert(r, nxt);
+            if cur < region_cap_bp {
+                let nxt = cur.saturating_add(repair_bp).min(region_cap_bp);
+                st.region_integrity_bp.insert(r, nxt);
+            }
         }
-        st.keel_integrity_bp = st
-            .keel_integrity_bp
-            .saturating_add(repair_bp / 2)
-            .min(MAX_INTEGRITY_BP);
+        if st.keel_integrity_bp < region_cap_bp {
+            st.keel_integrity_bp = st
+                .keel_integrity_bp
+                .saturating_add(repair_bp / 2)
+                .min(region_cap_bp);
+        }
         for val in st.cell_damage_bp.values_mut() {
             *val = val.saturating_sub(repair_bp);
         }
@@ -2012,7 +2042,7 @@ fn step_dockyard_regional_repairs_for_ship(
         }
         st.refresh_threshold_flags();
 
-        let all_operational = DamageRegion::ALL.iter().all(|&r| st.region_bp(r) >= 8_500);
+        all_operational = DamageRegion::ALL.iter().all(|&r| st.region_bp(r) >= 8_500);
         if st.limp_home.is_some() && (limp_arrived_today || all_operational) {
             if all_operational {
                 st.limp_home = None;
@@ -2027,6 +2057,71 @@ fn step_dockyard_regional_repairs_for_ship(
                 );
                 completed_limp_overhaul = true;
             }
+        }
+    }
+
+    // Recondition or replace faulted installed parts in friendly port:
+    // - Even emergency port calls clear temporary `Malfunctioning` interlocks.
+    // - Paid/spares-backed dockyard calls recondition `Damaged` parts once their region reaches >= 7,000 bp,
+    //   and once all 5 hull regions are operational (>= 8,500 bp), scrap `Destroyed` parts and fit fresh `Active`
+    //   spares so veteran warships do not stay locked at 12% firepower / immobilized forever.
+    if let Some(maint) = world.assets.ship_maintenance.get_mut(ship_id) {
+        let mut replacements: Vec<crate::v2::types::ShipInstalledPartRecord> = Vec::new();
+        let base_idx = maint.active_parts.len();
+        let mut replaced_any = false;
+        for part in &mut maint.active_parts {
+            match part.condition {
+                InstalledPartCondition::Malfunctioning => {
+                    part.condition = InstalledPartCondition::Active;
+                }
+                InstalledPartCondition::Damaged if !emergency_starport_only => {
+                    let reg = map_part_to_damage_region(part.category, &part.subtype);
+                    let reg_bp = world
+                        .assets
+                        .ship_damage_profiles
+                        .get(ship_id)
+                        .map(|st| st.region_bp(reg))
+                        .unwrap_or(MAX_INTEGRITY_BP);
+                    if reg_bp >= 7_000 {
+                        part.condition = InstalledPartCondition::Active;
+                        part.wear_bp = part.wear_bp.saturating_sub(1_000);
+                    }
+                }
+                InstalledPartCondition::Destroyed
+                    if !emergency_starport_only && all_operational =>
+                {
+                    let qty = part.quantity.max(1);
+                    part.condition = InstalledPartCondition::Scrapped;
+                    part.last_month_upkeep_paid = Milli::ZERO;
+                    maint.retired_parts_count = maint.retired_parts_count.saturating_add(qty);
+                    let next_idx = base_idx + replacements.len();
+                    replacements.push(crate::v2::types::ShipInstalledPartRecord {
+                        part_instance_id: format!("{ship_id}:dr{next_idx}:r{}", part.revision),
+                        slot_or_region: part.slot_or_region.clone(),
+                        category: part.category,
+                        component_id: part.component_id.clone(),
+                        component_name: part.component_name.clone(),
+                        subtype: part.subtype.clone(),
+                        revision: part.revision,
+                        quantity: qty,
+                        source_vendor_id: part.source_vendor_id.clone(),
+                        reliability_bp: part.reliability_bp,
+                        wear_bp: 0,
+                        condition: InstalledPartCondition::Active,
+                        operating_months: 0,
+                        base_unit_upkeep_milli: part.base_unit_upkeep_milli,
+                        last_month_upkeep_paid: Milli::ZERO,
+                    });
+                    replaced_any = true;
+                }
+                _ => {}
+            }
+        }
+        if !replacements.is_empty() {
+            maint.active_parts.extend(replacements);
+        }
+        if replaced_any {
+            maint.deferred_months = 0;
         }
     }
 

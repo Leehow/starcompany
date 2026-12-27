@@ -3074,12 +3074,14 @@ fn step_day_v2_inner(
         notes.extend(super::regional_shipyards::settle_regional_shipyards_month(world)?);
         // --- [p4c-rebellion-parliament] ---
         notes.extend(super::rebellion_regime::settle_rebellion_and_parliament_month(world)?);
-        // --- [p5a-swarm-multicorp] ---
+        // --- [p5a-swarm-multicorp] Slot 9a: Lua SwarmDirector (authorizes Cycle 1 & 2+ strain/scale/breach) + Slot 9b: Rust settlement ---
+        notes.extend(super::void_swarm::run_swarm_director_month(world, host)?);
         notes.extend(super::void_swarm::settle_void_swarm_month(world)?);
-        // --- [ground-boarding-multi-branch] ---
+        // --- [ground-boarding-multi-branch] Slot 10: Ground warfare settlement (updates colony ownership!) ---
         notes.extend(super::ground_warfare::settle_ground_warfare_month(world)?);
-        // --- [wild-deep-space-factions] ---
-        notes.extend(super::wild_factions::settle_wild_factions_month(world)?);
+        // --- [wild-deep-space-factions] Slot 11a: Rust ecology/purge + Slot 11b: Lua WildDirector ---
+        notes.extend(super::wild_factions::settle_wild_factions_month_core(world)?);
+        notes.extend(super::wild_factions::run_wild_director_month(world, host)?);
 
         // Multi-empire & AI partner monthly strategic planning (Rayon parallel!)
         let mut monthly_cmds = ai::plan_month_ai(world, ai_weights);

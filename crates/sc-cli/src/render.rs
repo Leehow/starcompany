@@ -2953,11 +2953,26 @@ fn render_diplomacy(out: &mut String, view: &Value) {
     out.push_str("[DIPLOMACY]\n");
     // --- [p5a-swarm-multicorp] ---
     if let Some(vs) = view.get("void_swarm").filter(|v| v.is_object() && b(v, "/enabled")) {
+        let strain = s(vs, "/active_strain_label_zh");
+        let strain_tag = if strain.is_empty() {
+            String::new()
+        } else {
+            format!(" strain={strain}")
+        };
+        let next_tag = vs
+            .get("next_trigger_month")
+            .and_then(Value::as_i64)
+            .map(|m| format!(" next_cycle_m={m}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "  [VOID SWARM CRISIS] stage={} ({}) trigger_month={} threat={} hives={} peak_sys={} ships={} kills={} autopsy={} (samples={} kin={} thm={}) | {}\n",
+            "  [VOID SWARM CRISIS] cycle={} stage={} ({}) trigger_month={}{}{} scale={} threat={} hives={} peak_sys={} ships={} kills={} autopsy={} (samples={} kin={} thm={}) | {}\n",
+            i(vs, "/cycle_count"),
             s(vs, "/stage_label_zh"),
             s(vs, "/stage"),
             i(vs, "/trigger_month"),
+            strain_tag,
+            next_tag,
+            fmt_bp(i(vs, "/dynamic_scale_bp")),
             fmt_bp(i(vs, "/viewer_threat_bp")),
             vs.get("hive_system_ids").and_then(Value::as_array).map_or(0, Vec::len),
             i(vs, "/peak_swarm_systems"),
@@ -2971,11 +2986,24 @@ fn render_diplomacy(out: &mut String, view: &Value) {
         ));
     }
     if let Some(wf) = view.get("wild_factions").filter(|v| v.is_object() && b(v, "/enabled")) {
+        let rot = wf
+            .get("rotation_queue")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("->")
+            })
+            .unwrap_or_default();
         out.push_str(&format!(
-            "  [WILD DEEP-SPACE FACTIONS] awakened={} wake_month={} purges={}\n",
+            "  [WILD DEEP-SPACE FACTIONS] awakened={} wake_month={} purges={} resurgences={} scale={} rotation=[{}]\n",
             b(wf, "/awakened"),
             i(wf, "/wake_month"),
             i(wf, "/total_purges_performed"),
+            i(wf, "/total_resurgences"),
+            fmt_bp(i(wf, "/wild_power_scale_bp")),
+            rot,
         ));
         if let Some(fs) = wf.get("factions").and_then(Value::as_array) {
             for f in fs {
@@ -2994,8 +3022,13 @@ fn render_diplomacy(out: &mut String, view: &Value) {
                 } else {
                     String::new()
                 };
+                let resurg_tag = f
+                    .get("resurgence_due_month")
+                    .and_then(Value::as_i64)
+                    .map(|m| format!(" resurgence_due_m={m}"))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "    {} ({}) phase={} enclave={} ({}) ships={} held_pl={} garrison={} [{}] stock={} crusades={} raids={} contracts={}{}{} war={} purged={} primary_action={}\n",
+                    "    {} ({}) phase={} enclave={} ({}) ships={} held_pl={} garrison={} [{}] stock={} crusades={} resurg={} raids={} contracts={}{}{}{} war={} purged={} primary_action={}\n",
                     s(f, "/faction_id"),
                     s(f, "/name_zh"),
                     s(f, "/invasion_phase"),
@@ -3007,10 +3040,12 @@ fn render_diplomacy(out: &mut String, view: &Value) {
                     s(f, "/garrison_summary_zh"),
                     i(f, "/ecological_stock"),
                     i(f, "/crusades_launched"),
+                    i(f, "/resurgence_count"),
                     i(f, "/raids_launched"),
                     i(f, "/contracts_fulfilled"),
                     target_tag,
                     souls_tag,
+                    resurg_tag,
                     b(f, "/at_war_with_viewer"),
                     b(f, "/purged"),
                     s(f, "/primary_action"),

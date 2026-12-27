@@ -2363,10 +2363,18 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         // A1 / M7: Re-anchored fixed monthly payroll across 3 Scaled Assembly Yards + 7 Mode-Aware Workshops.
         // Day-0 (2S+1M yards = 155, 7xLv1 Flexible = 84, HQ = 35 -> 274/m; switching to OemOutsource cuts opex!).
         // Only a whole quiet month qualifies for standby. HQ and research stay funded.
-        // Licensing a patent does not restart idle assembly lines.
-        let standby = !overtime && revenue == world.corps[cid].science.royalties_this_month && cogs == Milli::ZERO
+        // Passive income (patent royalties, Fleet SLA aftermarket service fees, vendor/firm equity dividends,
+        // promenade rent) and aftermarket part-SLA pass-through COGS do NOT restart idle assembly drydocks.
+        let standby = !overtime
             && world.corps.get(cid).is_some_and(|c| {
-                !c.assembly_yards.is_empty()
+                let passive_rev = c.science.royalties_this_month
+                    + c.science.maintenance_summary.last_month_sla_revenue
+                    + c.science.maintenance_summary.last_month_passive_other_revenue;
+                let aftermarket_cogs = c.science.maintenance_summary.last_month_vendor_part_upkeep
+                    + c.science.maintenance_summary.last_month_inhouse_service_cost;
+                revenue <= passive_rev
+                    && cogs <= aftermarket_cogs
+                    && !c.assembly_yards.is_empty()
                     && c.factory_jobs.is_empty()
                     && c.shipyard_jobs
                         .iter()
@@ -2377,7 +2385,25 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                             .any(|j| j.id == t.ship_job_id && !j.materials_due.is_empty() && j.completed_labor == 0)
                     })
             });
-        let (plant, base_opex, monthly_fixed_opex) = fixed_operating_costs(&world.corps[cid], standby);
+        let (plant, base_opex, raw_monthly_fixed_opex) = fixed_operating_costs(&world.corps[cid], standby);
+        let in_idle_receivership = world
+            .corps
+            .get(cid)
+            .is_some_and(|c| c.receivership_active)
+            && standby;
+        // Court-administered receivership furlough: an idle bankrupt yard does not compound
+        // infinite unpaid back-wages for decades (caps unpaid arrears at 6x active fixed opex).
+        let active_fixed_cap = Milli(
+            fixed_operating_costs(&world.corps[cid], false)
+                .2
+                .raw()
+                .saturating_mul(6),
+        );
+        let monthly_fixed_opex = if in_idle_receivership && prev_wages_payable >= active_fixed_cap {
+            Milli::ZERO
+        } else {
+            raw_monthly_fixed_opex
+        };
 
         // 5a. Wages paid to Households (shortfall accrues to wages_payable, triggers receivership at distress >= 3)
         let total_wages_due = monthly_fixed_opex + prev_wages_payable;
@@ -2645,6 +2671,7 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
             c.monthly_revenue_acc = Milli::ZERO;
             c.science.royalties_this_month = Milli::ZERO;
+            c.science.maintenance_summary.last_month_passive_other_revenue = Milli::ZERO;
             c.monthly_state_rev_acc = Milli::ZERO;
             c.monthly_cogs_acc = Milli::ZERO;
             c.monthly_rd_acc = Milli::ZERO;
@@ -2656,10 +2683,19 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         if crate::v2::wild_factions::is_non_civilized_polity(pid) {
             continue;
         }
-        let Some(p) = world.polities.get_mut(pid) else { continue };
-        let cap_sys_id = p.capital_system_id.clone();
+        let Some((already_defeated, cap_sys_id, bonds_before)) = world
+            .polities
+            .get(pid)
+            .map(|p| (p.defeated, p.capital_system_id.clone(), p.war_bonds_issued))
+        else {
+            continue;
+        };
+        if already_defeated {
+            continue;
+        }
         let pol_acc = AccountId::Polity(pid.clone());
         let bond_default = super::mobilization::close_month(world, pid)?;
+        let unpaid_interest = super::mobilization::has_unpaid_interest(world, pid);
 
         let cap_occupied = world
             .galaxy
@@ -2670,7 +2706,12 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
         let treas_after = world.ledger.balance(&pol_acc);
 
         let mut defeat_msg: Option<String> = None;
+        let mut relocated_cap: Option<(String, String, String, String)> = None;
+        let mut restructure_debt_polity: Option<String> = None;
         if let Some(p) = world.polities.get_mut(pid) {
+            if p.defeated {
+                continue;
+            }
             if cap_occupied {
                 p.capital_occupied_months += 1;
             } else {
@@ -2678,32 +2719,105 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             }
 
             let at_bond_cap = p.war_bonds_issued.raw() >= p.war_bond_cap.raw();
+            let orderly_amortizing = !unpaid_interest
+                && p.war_bonds_issued < bonds_before
+                && p.last_monthly_tax_revenue.raw() > p.last_monthly_expense.raw();
             if treas_after.raw() == 0
                 && at_bond_cap
+                && !orderly_amortizing
                 && (bond_default || p.last_monthly_expense.raw() > p.last_monthly_tax_revenue.raw())
             {
                 p.insolvent_months += 1;
-            } else if treas_after.raw() > 0 || !at_bond_cap {
+            } else if treas_after.raw() > 0 || !at_bond_cap || orderly_amortizing {
                 p.insolvent_months = 0;
             }
 
             if p.capital_occupied_months >= 6 {
-                p.defeated = true;
-                defeat_msg = Some(format!("政权 {} 首都沦陷满 6 个月，国家覆灭", p.name));
+                // Emergency wartime capital relocation: a multi-system empire with surviving unoccupied
+                // operational worlds relocates its court instead of instantaneously vanishing!
+                let fallback_planet = world
+                    .galaxy
+                    .planets
+                    .values()
+                    .filter(|pl| {
+                        pl.owner_polity.as_deref() == Some(pid.as_str())
+                            && pl.stage == ColonizationStage::Operational
+                            && pl.system_id != cap_sys_id
+                            && world
+                                .galaxy
+                                .systems
+                                .get(&pl.system_id)
+                                .is_some_and(|s| s.occupied_by.is_none())
+                            && world
+                                .governance
+                                .ground_warfare
+                                .planet_forces
+                                .get(&pl.id)
+                                .and_then(|pf| pf.surface_controller.as_ref())
+                                .is_none()
+                    })
+                    .max_by(|a, b| a.population.cmp(&b.population).then_with(|| b.id.cmp(&a.id)))
+                    .map(|pl| (pl.system_id.clone(), pl.id.clone(), pl.name.clone()));
+                if let Some((new_sys, new_pl, new_pl_name)) = fallback_planet {
+                    let pname = p.name.clone();
+                    p.capital_system_id = new_sys.clone();
+                    p.capital_planet_id = new_pl.clone();
+                    p.capital_occupied_months = 0;
+                    relocated_cap = Some((pname, new_sys, new_pl, new_pl_name));
+                } else {
+                    p.defeated = true;
+                    defeat_msg = Some(format!("政权 {} 首都沦陷满 6 个月，国家覆灭", p.name));
+                }
             } else if p.insolvent_months >= 6 {
-                p.defeated = true;
-                defeat_msg = Some(format!(
-                    "政权 {} 触发主权债务破产（国库枯竭且战债触顶满 6 个月）",
-                    p.name
-                ));
+                let is_human_player = pid == &world.player_polity_id
+                    && matches!(p.controller, ControllerKind::Human { .. });
+                let has_operational_world = world.galaxy.planets.values().any(|pl| {
+                    pl.owner_polity.as_deref() == Some(pid.as_str())
+                        && pl.stage == ColonizationStage::Operational
+                });
+                if is_human_player || !has_operational_world {
+                    p.defeated = true;
+                    defeat_msg = Some(format!(
+                        "政权 {} 触发主权债务破产（国库枯竭且战债触顶满 6 个月）",
+                        p.name
+                    ));
+                } else {
+                    // AI sovereigns with living operational worlds restructure domestic war bonds
+                    // (stability shock + internal IOU haircut) instead of dissolving into thin air.
+                    p.insolvent_months = 0;
+                    restructure_debt_polity = Some(p.name.clone());
+                }
             }
+        }
+        if let Some(pname) = restructure_debt_polity {
+            let haircut = super::mobilization::restructure_overdue_domestic_bonds(world, pid);
+            for pl in world.galaxy.planets.values_mut() {
+                if pl.owner_polity.as_deref() == Some(pid.as_str())
+                    && pl.stage == ColonizationStage::Operational
+                {
+                    pl.stability_bp = pl.stability_bp.saturating_sub(1_200).max(2_000);
+                }
+            }
+            logs.push(format!(
+                "【主权债重整】政权 {pname} 实施国内战债违约重整（核减逾期国内债权 {}），全境稳定度受损并恢复财政运转",
+                fmt_milli(haircut)
+            ));
+        }
+        if let Some((pname, new_sys, new_pl, new_pl_name)) = relocated_cap {
+            if let Some(pl) = world.galaxy.planets.get_mut(&new_pl) {
+                pl.stability_bp = pl.stability_bp.saturating_sub(1_500).max(2_500);
+            }
+            logs.push(format!(
+                "【战时紧急迁都】政权 {pname} 原首都星系沦陷满 6 个月，残余星庭迁都至 {new_pl_name}({new_sys}) 继续抵抗！"
+            ));
         }
 
         if let Some(msg) = defeat_msg {
             logs.push(msg.clone());
-            // Clear active human wars against the fallen polity and re-host any Chartered MegaCorp
-            // hosted there to the occupying conqueror (or strongest surviving civilized polity).
-            let conqueror_opt = world
+            // Clear active human wars against the fallen polity and pick a living civilized successor
+            // (actual civilized conqueror if capital was occupied by one, otherwise the smallest living
+            // civilized polity to preserve multi-polar balance and eliminate 400-year zombie dead zones).
+            let civilized_conqueror = world
                 .galaxy
                 .systems
                 .get(&cap_sys_id)
@@ -2712,15 +2826,30 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                     occ != pid
                         && !crate::v2::wild_factions::is_non_civilized_polity(occ)
                         && world.polities.get(occ).is_some_and(|op| !op.defeated)
-                })
-                .or_else(|| {
+                });
+            let conqueror_opt = civilized_conqueror.clone().or_else(|| {
                     world
                         .polities
                         .values()
-                        .find(|op| {
+                        .filter(|op| {
                             op.id != *pid
                                 && !crate::v2::wild_factions::is_non_civilized_polity(&op.id)
                                 && !op.defeated
+                        })
+                        .min_by(|a, b| {
+                            let ca = world
+                                .galaxy
+                                .systems
+                                .values()
+                                .filter(|s| s.owner_polity.as_deref() == Some(a.id.as_str()))
+                                .count();
+                            let cb = world
+                                .galaxy
+                                .systems
+                                .values()
+                                .filter(|s| s.owner_polity.as_deref() == Some(b.id.as_str()))
+                                .count();
+                            ca.cmp(&cb).then_with(|| a.id.cmp(&b.id))
                         })
                         .map(|op| op.id.clone())
                 });
@@ -2740,6 +2869,183 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
                         corp.host_polity_id = new_host.clone();
                     }
                 }
+                // Transfer remaining territory, pop_pools, houses, governors, surviving ships/fleets
+                // and treasury balance with strict 0 mCr & 0 persons conservation so fallen empires
+                // never leave permanent dead-zone zombie systems across 400-year multi-crisis arcs!
+                let succ_cap_sys = world
+                    .polities
+                    .get(new_host)
+                    .map(|p| p.capital_system_id.clone())
+                    .unwrap_or_default();
+                for sys in world.galaxy.systems.values_mut() {
+                    if sys.owner_polity.as_deref() == Some(pid.as_str()) {
+                        sys.owner_polity = Some(new_host.clone());
+                    }
+                    if sys.occupied_by.as_deref() == Some(pid.as_str()) {
+                        sys.occupied_by = None;
+                    }
+                }
+                let mut moved_planets = Vec::new();
+                for pl in world.galaxy.planets.values_mut() {
+                    if pl.owner_polity.as_deref() == Some(pid.as_str()) {
+                        pl.owner_polity = Some(new_host.clone());
+                        moved_planets.push(pl.id.clone());
+                    }
+                }
+                for house in world.governance.houses.values_mut() {
+                    if &house.polity_id == pid {
+                        house.polity_id = new_host.clone();
+                    }
+                }
+                for gov in world.governance.governors.values_mut() {
+                    if &gov.polity_id == pid {
+                        gov.polity_id = new_host.clone();
+                    }
+                }
+                let moved_sids: Vec<String> = world
+                    .assets
+                    .ships
+                    .values()
+                    .filter(|s| s.owner == OwnerId::Polity(pid.clone()))
+                    .map(|s| s.id.clone())
+                    .collect();
+                for sid in moved_sids {
+                    let _ = world
+                        .assets
+                        .transfer_ship_owner(&sid, OwnerId::Polity(new_host.clone()));
+                }
+                let (moved_pools, moved_fleets) = if let Some(fallen) = world.polities.get_mut(pid) {
+                    (
+                        std::mem::take(&mut fallen.pop_pools),
+                        std::mem::take(&mut fallen.fleets),
+                    )
+                } else {
+                    (BTreeMap::new(), BTreeMap::new())
+                };
+                if let Some(succ) = world.polities.get_mut(new_host) {
+                    for (pl_id, pool) in moved_pools {
+                        crate::v2::ship_cohorts::merge_planet_pop_pool(
+                            &mut succ.pop_pools,
+                            pl_id,
+                            pool,
+                        );
+                    }
+                    for pl_id in moved_planets {
+                        succ.fiscal.planet_routing.entry(pl_id).or_insert_with(|| {
+                            crate::v2::types::PlanetaryResourceRouting {
+                                depot_system_id: succ_cap_sys.clone(),
+                                store_depot_bp: 0,
+                                sell_domestic_bp: 10_000,
+                                export_intl_bp: 0,
+                            }
+                        });
+                    }
+                    for (fid, mut flt) in moved_fleets {
+                        flt.owner_polity = new_host.clone();
+                        flt.route.clear();
+                        flt.travel_days_left = 0;
+                        succ.fleets.insert(fid, flt);
+                    }
+                }
+                for yard in world.contracts.regional_shipyards.yards.values_mut() {
+                    if &yard.polity_id == pid {
+                        yard.polity_id = new_host.clone();
+                    }
+                }
+                if let Some(fallen) = world.polities.get_mut(pid) {
+                    fallen.war_bonds_issued = Milli::ZERO;
+                }
+                world.ledger.mobilization.remove(pid);
+                // Crisis-defeat refugee savings scatter proportionally by operational planet count across
+                // ALL living civilized polities (preventing single-polity M0 hoarding while neighbors starve!);
+                // civilized conquest transfers households cleanly to the conqueror.
+                let hh_src = AccountId::Households(pid.clone());
+                let hh_bal = world.ledger.balance(&hh_src);
+                if hh_bal.raw() > 0 {
+                    if civilized_conqueror.is_some() {
+                        world.ledger.transfer(
+                            hh_src,
+                            AccountId::Households(new_host.clone()),
+                            hh_bal,
+                            "覆灭政权居民储蓄并入征服国",
+                            None,
+                        )?;
+                    } else {
+                        let mut living_weights: Vec<(String, i64)> = world
+                            .polities
+                            .values()
+                            .filter(|op| {
+                                op.id != *pid
+                                    && !op.defeated
+                                    && !crate::v2::wild_factions::is_non_civilized_polity(&op.id)
+                            })
+                            .map(|op| {
+                                let w = world
+                                    .galaxy
+                                    .planets
+                                    .values()
+                                    .filter(|pl| {
+                                        pl.owner_polity.as_deref() == Some(op.id.as_str())
+                                            && pl.stage == ColonizationStage::Operational
+                                    })
+                                    .count()
+                                    .max(1) as i64;
+                                (op.id.clone(), w)
+                            })
+                            .collect();
+                        living_weights.sort_by(|a, b| a.0.cmp(&b.0));
+                        let total_w: i64 = living_weights.iter().map(|(_, w)| *w).sum::<i64>().max(1);
+                        let mut rem_hh = hh_bal.raw();
+                        for (idx, (lp_id, w)) in living_weights.iter().enumerate() {
+                            let share = if idx + 1 == living_weights.len() {
+                                rem_hh
+                            } else {
+                                (((hh_bal.raw() as i128) * (*w as i128)) / (total_w as i128)) as i64
+                            };
+                            let pay = share.min(rem_hh);
+                            if pay > 0 {
+                                rem_hh -= pay;
+                                world.ledger.transfer(
+                                    hh_src.clone(),
+                                    AccountId::Households(lp_id.clone()),
+                                    Milli(pay),
+                                    "危机难民储蓄按星域比例疏散并入",
+                                    None,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                for (src_acc, dst_acc, reason) in [
+                    (
+                        AccountId::Polity(pid.clone()),
+                        AccountId::Polity(new_host.clone()),
+                        "覆灭政权残余国库承继",
+                    ),
+                    (
+                        AccountId::DomesticCorpPool(pid.clone()),
+                        AccountId::DomesticCorpPool(new_host.clone()),
+                        "覆灭政权实业资本池并入继承国",
+                    ),
+                    (
+                        AccountId::SurveyAgency(pid.clone()),
+                        AccountId::SurveyAgency(new_host.clone()),
+                        "覆灭政权勘探局账户并入继承国",
+                    ),
+                    (
+                        AccountId::Bank(pid.clone()),
+                        AccountId::Bank(new_host.clone()),
+                        "覆灭政权国家银行资产并入继承国",
+                    ),
+                ] {
+                    let rem_bal = world.ledger.balance(&src_acc);
+                    if rem_bal.raw() > 0 {
+                        world
+                            .ledger
+                            .transfer(src_acc, dst_acc, rem_bal, reason, None)?;
+                    }
+                }
+                super::banking::merge_defeated_bank(world, pid, new_host);
             }
 
             let human_lord_defeated = pid == &world.player_polity_id
@@ -2753,6 +3059,67 @@ pub fn settle_monthly_markets_and_charter(world: &mut WorldV2) -> Result<Vec<Str
             if (human_lord_defeated || all_civilizations_extinct) && world.game_over_reason.is_none()
             {
                 world.game_over_reason = Some(msg);
+            }
+        }
+    }
+
+    // 7. Zero-zombie-money sweep: route any residual cash that landed in already-defeated polities'
+    //    accounts (e.g., late royalties/refunds) cleanly into the most liquidity-constrained living polity
+    //    (100% SFC conserved, 0 External drift).
+    let dead_pids: Vec<String> = world
+        .polities
+        .values()
+        .filter(|p| p.defeated && !crate::v2::wild_factions::is_non_civilized_polity(&p.id))
+        .map(|p| p.id.clone())
+        .collect();
+    if !dead_pids.is_empty() {
+        let poorest_living = world
+            .polities
+            .values()
+            .filter(|p| !p.defeated && !crate::v2::wild_factions::is_non_civilized_polity(&p.id))
+            .min_by(|a, b| {
+                let la = world.ledger.balance(&AccountId::Households(a.id.clone())).raw()
+                    + world.ledger.balance(&AccountId::Polity(a.id.clone())).raw();
+                let lb = world.ledger.balance(&AccountId::Households(b.id.clone())).raw()
+                    + world.ledger.balance(&AccountId::Polity(b.id.clone())).raw();
+                la.cmp(&lb).then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|p| p.id.clone());
+        if let Some(ref succ) = poorest_living {
+            for dpid in dead_pids {
+                for (src_acc, dst_acc, reason) in [
+                    (
+                        AccountId::Polity(dpid.clone()),
+                        AccountId::Polity(succ.clone()),
+                        "亡国残余国库入账清扫",
+                    ),
+                    (
+                        AccountId::Households(dpid.clone()),
+                        AccountId::Households(succ.clone()),
+                        "亡国残余居民储蓄疏散",
+                    ),
+                    (
+                        AccountId::DomesticCorpPool(dpid.clone()),
+                        AccountId::DomesticCorpPool(succ.clone()),
+                        "亡国残余实业池并入",
+                    ),
+                    (
+                        AccountId::SurveyAgency(dpid.clone()),
+                        AccountId::SurveyAgency(succ.clone()),
+                        "亡国残余勘探经费并入",
+                    ),
+                    (
+                        AccountId::Bank(dpid.clone()),
+                        AccountId::Bank(succ.clone()),
+                        "亡国残余银行现金并入",
+                    ),
+                ] {
+                    let bal = world.ledger.balance(&src_acc);
+                    if bal.raw() > 0 {
+                        world.ledger.transfer(src_acc, dst_acc, bal, reason, None)?;
+                    }
+                }
+                super::banking::merge_defeated_bank(world, &dpid, succ);
             }
         }
     }

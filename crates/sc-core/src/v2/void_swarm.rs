@@ -133,6 +133,26 @@ pub struct VoidSwarmBook {
     /// Total live `VisceralSample` organs extracted from living Bio-Leviathans & delivered to friendly ships.
     #[serde(default)]
     pub bio_excision_samples_extracted: u32,
+    // --- [P1 400-year Recurring Dual-Tier Crises & Per-Cycle Strain Mutation] ---
+    /// Number of Void Bio-Swarm invasion cycles launched (`1` = first cycle, `2+` = recurring cycles).
+    #[serde(default)]
+    pub cycle_count: u32,
+    /// Active biological mutation strain key in `data/v2/crises/swarm_strains.json`.
+    #[serde(default)]
+    pub active_strain_id: String,
+    /// Scheduled month for the next recurring 50–100y Swarm breach (`None` if unscheduled or active).
+    #[serde(default)]
+    pub next_trigger_month: Option<u32>,
+    /// Latest Lua-computed dynamic wave scale (`bp`), updated monthly by `swarm_director.lua`.
+    #[serde(default)]
+    pub dynamic_scale_bp: i64,
+    /// Devoured planets scheduled to recover biosphere back to `Uncolonized` after 360 months.
+    #[serde(default)]
+    pub devoured_planet_recovery_month: BTreeMap<PlanetId, u32>,
+    #[serde(default)]
+    pub total_cycles_purged: u32,
+    #[serde(default)]
+    pub total_waves_all_cycles: u32,
 }
 
 impl Default for VoidSwarmBook {
@@ -156,6 +176,13 @@ impl Default for VoidSwarmBook {
             peak_swarm_systems: 0,
             galaxy_bio_excision_bonus_bp: 0,
             bio_excision_samples_extracted: 0,
+            cycle_count: 0,
+            active_strain_id: String::new(),
+            next_trigger_month: None,
+            dynamic_scale_bp: 0,
+            devoured_planet_recovery_month: BTreeMap::new(),
+            total_cycles_purged: 0,
+            total_waves_all_cycles: 0,
         }
     }
 }
@@ -328,88 +355,78 @@ fn scale_stat_bp(base: i64, scale_bp: i128) -> i64 {
     (((base as i128) * scale_bp + 5_000) / 10_000).clamp(1_000, i64::MAX as i128 / 4) as i64
 }
 
-/// Build uniform biological organism specs (`噬星撕裂战虫`, `酸蚀喷吐巨虫`, `利维坦母巢巨兽`)
-/// scaled deterministically to current civilized galaxy power × `intensity_bp / 10_000`.
-fn build_bio_caste_specs(hull_class: HullClass, scale_bp: i128) -> FrozenShipSpecs {
-    let (
-        base_armor,
-        base_fire,
-        base_kin,
-        base_thm,
-        base_mis,
-        base_pd,
-        base_pen,
-        base_hp,
-        accel_milli,
-        dv_milli,
-        evasion_bp,
-        kin_res_bp,
-        thm_res_bp,
-        doc,
-    ) = match hull_class {
-        // 噬星撕裂战虫: fast organic swarmer + bio-spine barrage (vulnerable to thermal sweepers & PD!)
-        HullClass::Corvette | HullClass::Destroyer => (
-            38_000_i64,
-            54_000_i64,
-            26_000_i64,
-            6_000_i64,
-            22_000_i64,
-            6_000_i64,
-            36_000_i64,
-            210_000_i64,
-            2_300_i64,
-            9_000_i64,
-            2_100_u32,
-            1_400_u32,
-            250_u32,
-            "missile",
-        ),
-        // 酸蚀喷吐巨虫: mid-range bio-plasma & corrosive spore artillery
-        HullClass::Cruiser => (
-            115_000_i64,
-            185_000_i64,
-            65_000_i64,
-            55_000_i64,
-            65_000_i64,
-            18_000_i64,
-            105_000_i64,
-            760_000_i64,
-            1_450_i64,
-            9_000_i64,
-            950_u32,
-            1_800_u32,
-            350_u32,
-            "laser",
-        ),
-        // 利维坦母巢巨兽: massive synapse bio-hive carrier
-        _ => (
-            240_000_i64,
-            390_000_i64,
-            140_000_i64,
-            120_000_i64,
-            130_000_i64,
-            48_000_i64,
-            175_000_i64,
-            1_750_000_i64,
-            1_050_i64,
-            9_000_i64,
-            450_u32,
-            2_400_u32,
-            500_u32,
-            "railgun",
-        ),
+/// Build uniform biological organism specs from Layer-1 JSON (`void_swarm.json` + `swarm_strains.json`)
+/// scaled deterministically by `scale_bp` and mutated by `strain_id` (bounded by anti-inflation ceilings!).
+fn build_bio_caste_specs_for_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    hull_class: HullClass,
+    scale_bp: i128,
+    strain_id: &str,
+) -> FrozenShipSpecs {
+    let caste_key = match hull_class {
+        HullClass::Corvette | HullClass::Destroyer => "ripper",
+        HullClass::Cruiser => "acid_spitter",
+        _ => "leviathan",
     };
+    let caste = data
+        .void_swarm
+        .castes
+        .get(caste_key)
+        .or_else(|| sc_v2_data::types::CompiledV2Data::official_base_static().void_swarm.castes.get(caste_key))
+        .expect("void_swarm.json must define ripper/acid_spitter/leviathan");
+    let strain_opt = data.swarm_strains.get(strain_id);
+    let mul_strain = |base: i64, mult_bp: i64| -> i64 {
+        ((base as i128 * mult_bp as i128) / 10_000).max(1) as i64
+    };
+    let (
+        armor_m,
+        hp_m,
+        kin_m,
+        thm_m,
+        mis_m,
+        ev_m,
+        kres_d,
+        tres_d,
+        ew_d,
+    ) = if let Some(st) = strain_opt {
+        (
+            st.armor_bp,
+            st.hp_bp,
+            st.kinetic_fp_bp,
+            st.thermal_fp_bp,
+            st.missile_fp_bp,
+            st.evasion_bp,
+            st.kinetic_resist_delta_bp,
+            st.thermal_resist_delta_bp,
+            st.ew_delta_bp,
+        )
+    } else {
+        (10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 0, 0, 0)
+    };
+
+    let eff_kin = scale_stat_bp(mul_strain(caste.kinetic_firepower_milli, kin_m), scale_bp);
+    let eff_thm = scale_stat_bp(mul_strain(caste.thermal_firepower_milli, thm_m), scale_bp);
+    let eff_mis = scale_stat_bp(mul_strain(caste.missile_firepower_milli, mis_m), scale_bp);
+    let eff_fire = eff_kin.saturating_add(eff_thm).saturating_add(eff_mis).min(45_000_000);
+    let eff_hp = scale_stat_bp(mul_strain(caste.max_hp_milli, hp_m), scale_bp).min(140_000_000);
+    let eff_armor = scale_stat_bp(mul_strain(caste.armor_milli, armor_m), scale_bp);
+    let eff_pd = scale_stat_bp(caste.pd_intercept_milli, scale_bp);
+    let eff_pen = scale_stat_bp(caste.penetration_milli, scale_bp);
+    let eff_ev = ((i64::from(caste.evasion_bp) * ev_m) / 10_000).clamp(200, 5_500) as u32;
+    let eff_kres = (caste.kinetic_resist_bp as i32 + kres_d).clamp(0, 6_000) as u32;
+    let eff_tres = (caste.thermal_resist_bp as i32 + tres_d).clamp(0, 5_000) as u32;
+    let eff_ew = (900 + ew_d).clamp(0, 2_400) as u32;
 
     FrozenShipSpecs {
         hull_class,
         dry_mass_milli: 120_000,
         wet_mass_milli: 150_000,
-        accel_milli,
-        delta_v_milli: dv_milli,
-        armor_milli: scale_stat_bp(base_armor, scale_bp),
-        firepower_milli: scale_stat_bp(base_fire, scale_bp),
-        penetration_milli: scale_stat_bp(base_pen, scale_bp),
-        max_hp_milli: scale_stat_bp(base_hp, scale_bp),
+        accel_milli: caste.accel_milli,
+        delta_v_milli: 9_000,
+        armor_milli: eff_armor,
+        firepower_milli: eff_fire,
+        penetration_milli: eff_pen,
+        max_hp_milli: eff_hp,
         reliability_bp: 9_600,
         // Alien biological entity: ZERO human crew!
         crew_nominal: 0,
@@ -428,18 +445,18 @@ fn build_bio_caste_specs(hull_class: HullClass, scale_bp: i128) -> FrozenShipSpe
         mining_yield_bp: 0,
         colony_speed_bp: 0,
         screen_bonus_bp: if hull_class.is_small_screen() { 1_200 } else { 0 },
-        weapon_doctrine: doc.to_string(),
+        weapon_doctrine: caste.doctrine.clone(),
         part_bom: BTreeMap::new(),
         valid: true,
         validation_errors: Vec::new(),
-        kinetic_firepower_milli: scale_stat_bp(base_kin, scale_bp),
-        thermal_firepower_milli: scale_stat_bp(base_thm, scale_bp),
-        missile_firepower_milli: scale_stat_bp(base_mis, scale_bp),
-        pd_intercept_milli: scale_stat_bp(base_pd, scale_bp),
-        kinetic_resist_bp: kin_res_bp,
-        thermal_resist_bp: thm_res_bp,
-        evasion_bp,
-        ew_power_bp: 900,
+        kinetic_firepower_milli: eff_kin,
+        thermal_firepower_milli: eff_thm,
+        missile_firepower_milli: eff_mis,
+        pd_intercept_milli: eff_pd,
+        kinetic_resist_bp: eff_kres,
+        thermal_resist_bp: eff_tres,
+        evasion_bp: eff_ev,
+        ew_power_bp: eff_ew,
         ew_resist_bp: 2_200,
         damage_control_bp: 2_400,
         fleet_cmd_bp: if hull_class.is_capital() { 1_800 } else { 0 },
@@ -447,6 +464,15 @@ fn build_bio_caste_specs(hull_class: HullClass, scale_bp: i128) -> FrozenShipSpe
         sustained_duty_bp: 9_500,
         supply_save_bp: 10_000,
     }
+}
+
+fn build_bio_caste_specs(hull_class: HullClass, scale_bp: i128) -> FrozenShipSpecs {
+    build_bio_caste_specs_for_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        hull_class,
+        scale_bp,
+        "",
+    )
 }
 
 /// Caste counts `(rippers, acid_spitters, leviathans)` for a single homogeneous brood fleet:
@@ -577,9 +603,11 @@ pub fn spawn_homogeneous_brood_fleet(
     let wave_no = world.governance.void_swarm.brood_waves_spawned + 1;
     let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
 
-    let ripper_specs = build_bio_caste_specs(HullClass::Corvette, scale_bp);
-    let spitter_specs = build_bio_caste_specs(HullClass::Cruiser, scale_bp);
-    let leviathan_specs = build_bio_caste_specs(HullClass::Battleship, scale_bp);
+    let strain_id = world.governance.void_swarm.active_strain_id.clone();
+    let data = world.data();
+    let ripper_specs = build_bio_caste_specs_for_data(data, HullClass::Corvette, scale_bp, &strain_id);
+    let spitter_specs = build_bio_caste_specs_for_data(data, HullClass::Cruiser, scale_bp, &strain_id);
+    let leviathan_specs = build_bio_caste_specs_for_data(data, HullClass::Battleship, scale_bp, &strain_id);
 
     let fleet_id = world.ids.alloc("flt");
     let mut ship_ids = Vec::with_capacity((r_cnt + s_cnt + l_cnt) as usize);
@@ -669,6 +697,11 @@ pub fn spawn_homogeneous_brood_fleet(
     }
 
     world.governance.void_swarm.brood_waves_spawned = wave_no;
+    world.governance.void_swarm.total_waves_all_cycles = world
+        .governance
+        .void_swarm
+        .total_waves_all_cycles
+        .saturating_add(1);
     let cur_power = current_void_swarm_fleet_power(world);
     if cur_power > world.governance.void_swarm.peak_swarm_power {
         world.governance.void_swarm.peak_swarm_power = cur_power;
@@ -748,7 +781,14 @@ fn trigger_brood_invasion(world: &mut WorldV2) -> Result<Vec<String>, CoreError>
     world.governance.void_swarm.stage = VoidSwarmStage::BroodInvasion;
     world.governance.void_swarm.hive_biomass_units = init_biomass;
 
-    let scale_bp = compute_brood_wave_scale_bp(world, breach_systems.len());
+    let scale_bp = if world.governance.void_swarm.dynamic_scale_bp >= 1_200 {
+        world.governance.void_swarm.dynamic_scale_bp as i128
+    } else {
+        compute_brood_wave_scale_bp(world, breach_systems.len())
+    };
+    if world.governance.void_swarm.cycle_count == 0 {
+        world.governance.void_swarm.cycle_count = 1;
+    }
     let mut sys_labels = Vec::new();
 
     for sid in &breach_systems {
@@ -931,7 +971,7 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                 continue;
             }
 
-            let daily_pop_bite: i64 = (4 + (swarm_ships_here as i64) / 3).clamp(4, 24);
+            let base_pop_bite: i64 = (4 + (swarm_ships_here as i64) / 3).clamp(4, 24);
             let mut persons_devoured: i64 = 0;
             let mut delta_pop: i64 = 0;
             let mut surface_stripped = false;
@@ -939,6 +979,8 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             if let Some(pol) = world.polities.get_mut(&pl_owner) {
                 if let Some(pool) = pol.pop_pools.get_mut(&pl_id) {
                     let avail_whole_pops = pool.civilian_persons / PERSONS_PER_POP;
+                    let pct_bite: i64 = (avail_whole_pops / 180).clamp(0, 5_000);
+                    let daily_pop_bite = base_pop_bite.max(pct_bite);
                     let take_pops = avail_whole_pops.min(daily_pop_bite);
                     if take_pops > 0 {
                         let prev_total = pool.total_persons();
@@ -974,8 +1016,13 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
             }
             if persons_devoured > 0 {
                 super::policy::record_casualties(world, &pl_owner, &pl_id, persons_devoured);
-                // Each 10 civilian persons (1 pop) yields +3 hive biomass units (~1 full wave per 1,000-pop colony)
-                let bio_gain = ((persons_devoured / PERSONS_PER_POP).max(1)) * 3;
+                // Each 10 civilian persons (1 pop) yields +3 hive biomass units (~1 full wave per 1,000-pop colony),
+                // capped at `base_pop_bite * 3` per planet-day so billion-scale late-game worlds strip cleanly
+                // without printing infinite instant waves in a single day!
+                let bio_pops = (persons_devoured / PERSONS_PER_POP)
+                    .min(base_pop_bite)
+                    .max(1);
+                let bio_gain = bio_pops * 3;
                 world.governance.void_swarm.hive_biomass_units = world
                     .governance
                     .void_swarm
@@ -989,11 +1036,18 @@ fn harvest_infested_planets_day(world: &mut WorldV2) -> Result<Vec<String>, Core
                     .devoured_planet_ids
                     .contains(&pl_id)
             {
+                let rec_months = world.data().void_swarm.devoured_planet_recovery_months;
+                let recover_at = world.clock.month_index().saturating_add(rec_months.max(12));
                 world
                     .governance
                     .void_swarm
                     .devoured_planet_ids
                     .insert(pl_id.clone());
+                world
+                    .governance
+                    .void_swarm
+                    .devoured_planet_recovery_month
+                    .insert(pl_id.clone(), recover_at);
                 world.governance.void_swarm.planets_devoured += 1;
                 notes.push(format!(
                     "【殖民星遭虫潮吞噬】{sys_name} 星系「{pl_name}」地表生态与平民生物质遭噬星母巢吞噬殆尽，化为外环虫巢孵化温床！"
@@ -1203,7 +1257,10 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     {
         return Ok(Vec::new());
     }
-    if world.governance.void_swarm.hive_biomass_units < BROOD_WAVE_BIOMASS_COST {
+    let wave_bio_cost = world.data().void_swarm.brood_wave_biomass_cost.max(100);
+    let max_active_ships = world.data().void_swarm.max_active_ships.max(20) as usize;
+    let max_total_waves = world.data().void_swarm.max_waves_per_cycle.max(1);
+    if world.governance.void_swarm.hive_biomass_units < wave_bio_cost {
         return Ok(notes);
     }
 
@@ -1221,13 +1278,17 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
     let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(world.governance.void_swarm.intensity_bp);
     let wave_ships = (r_cnt + s_cnt + l_cnt) as usize;
     let active_ships = count_total_active_swarm_ships(world);
-    if active_ships + wave_ships > MAX_ACTIVE_SWARM_SHIPS
-        || world.governance.void_swarm.brood_waves_spawned >= MAX_TOTAL_SWARM_WAVES
+    if active_ships + wave_ships > max_active_ships
+        || world.governance.void_swarm.brood_waves_spawned >= max_total_waves
     {
         return Ok(notes);
     }
 
-    let scale_bp = compute_brood_wave_scale_bp(world, hive_list.len().clamp(2, 4));
+    let scale_bp = if world.governance.void_swarm.dynamic_scale_bp >= 1_200 {
+        world.governance.void_swarm.dynamic_scale_bp as i128
+    } else {
+        compute_brood_wave_scale_bp(world, hive_list.len().clamp(2, 4))
+    };
     // During Act 1–2 before coalition cracks 65% bio-autopsy, allow up to 2 synchronized brood waves
     // per cooldown across distinct hives when biomass is plentiful!
     let max_per_cycle: usize = if world.governance.void_swarm.weakness_intel_bp < 6_500 {
@@ -1236,9 +1297,9 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
         1
     };
     let mut spawned = 0usize;
-    while world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST
-        && count_total_active_swarm_ships(world) + wave_ships <= MAX_ACTIVE_SWARM_SHIPS
-        && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
+    while world.governance.void_swarm.hive_biomass_units >= wave_bio_cost
+        && count_total_active_swarm_ships(world) + wave_ships <= max_active_ships
+        && world.governance.void_swarm.brood_waves_spawned < max_total_waves
         && spawned < max_per_cycle
     {
         let idx = (world.governance.void_swarm.brood_waves_spawned as usize) % hive_list.len();
@@ -1249,7 +1310,7 @@ fn try_replicate_brood_waves_from_biomass(world: &mut WorldV2) -> Result<Vec<Str
         {
             break;
         }
-        world.governance.void_swarm.hive_biomass_units -= BROOD_WAVE_BIOMASS_COST;
+        world.governance.void_swarm.hive_biomass_units -= wave_bio_cost;
         spawn_homogeneous_brood_fleet(world, spawn_sys, scale_bp)?;
         spawned += 1;
         let sname = world
@@ -1280,15 +1341,24 @@ fn check_and_transition_swarm_purged(world: &mut WorldV2) -> Vec<String> {
         return Vec::new();
     }
     let hives_left = !world.governance.void_swarm.hive_system_ids.is_empty();
+    let max_total_waves = world.data().void_swarm.max_waves_per_cycle.max(1);
+    let wave_bio_cost = world.data().void_swarm.brood_wave_biomass_cost.max(100);
     let can_still_spawn = hives_left
-        && world.governance.void_swarm.brood_waves_spawned < MAX_TOTAL_SWARM_WAVES
-        && world.governance.void_swarm.hive_biomass_units >= BROOD_WAVE_BIOMASS_COST;
+        && world.governance.void_swarm.brood_waves_spawned < max_total_waves
+        && world.governance.void_swarm.hive_biomass_units >= wave_bio_cost;
     if can_still_spawn {
         return Vec::new();
     }
 
     // All swarm bio-ships destroyed and hives purged / biomass exhausted -> Purged!
     world.governance.void_swarm.stage = VoidSwarmStage::Purged;
+    world.governance.void_swarm.total_cycles_purged = world
+        .governance
+        .void_swarm
+        .total_cycles_purged
+        .saturating_add(1);
+    world.governance.void_swarm.next_trigger_month = None;
+    world.governance.void_swarm.tremor_system_ids.clear();
     world.governance.void_swarm.hive_system_ids.clear();
     world.governance.void_swarm.hive_biomass_units = 0;
 
@@ -1340,16 +1410,18 @@ pub fn step_void_swarm_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
     let tremor_day = (tremor_month as u64) * DAYS_PER_MONTH_V2;
     let breach_day = (trigger_month as u64) * DAYS_PER_MONTH_V2;
 
-    if world.governance.void_swarm.stage == VoidSwarmStage::Dormant {
-        if now_day >= breach_day {
+    if world.governance.void_swarm.next_trigger_month.is_none() {
+        if world.governance.void_swarm.stage == VoidSwarmStage::Dormant {
+            if now_day >= breach_day {
+                notes.extend(trigger_brood_invasion(world)?);
+            } else if now_day >= tremor_day {
+                notes.extend(trigger_subspace_tremors(world));
+            }
+        } else if world.governance.void_swarm.stage == VoidSwarmStage::SubspaceTremors
+            && now_day >= breach_day
+        {
             notes.extend(trigger_brood_invasion(world)?);
-        } else if now_day >= tremor_day {
-            notes.extend(trigger_subspace_tremors(world));
         }
-    } else if world.governance.void_swarm.stage == VoidSwarmStage::SubspaceTremors
-        && now_day >= breach_day
-    {
-        notes.extend(trigger_brood_invasion(world)?);
     }
 
     if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
@@ -1393,16 +1465,20 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
     let trigger_month = world.governance.void_swarm.trigger_month;
     let tremor_month = trigger_month.saturating_sub(SUBSPACE_TREMOR_LEAD_MONTHS);
 
-    if world.governance.void_swarm.stage == VoidSwarmStage::Dormant {
-        if now_month >= trigger_month {
+    // Cycle 2+ recurring transitions (`next_trigger_month.is_some()`) are strictly authorized
+    // by Slot 9b `run_swarm_director_month` so strain mutation & 15% gene baseline reset run atomically!
+    if world.governance.void_swarm.next_trigger_month.is_none() {
+        if world.governance.void_swarm.stage == VoidSwarmStage::Dormant {
+            if now_month >= trigger_month {
+                notes.extend(trigger_brood_invasion(world)?);
+            } else if now_month >= tremor_month {
+                notes.extend(trigger_subspace_tremors(world));
+            }
+        } else if world.governance.void_swarm.stage == VoidSwarmStage::SubspaceTremors
+            && now_month >= trigger_month
+        {
             notes.extend(trigger_brood_invasion(world)?);
-        } else if now_month >= tremor_month {
-            notes.extend(trigger_subspace_tremors(world));
         }
-    } else if world.governance.void_swarm.stage == VoidSwarmStage::SubspaceTremors
-        && now_month >= trigger_month
-    {
-        notes.extend(trigger_brood_invasion(world)?);
     }
 
     if world.governance.void_swarm.stage == VoidSwarmStage::BroodInvasion {
@@ -1427,7 +1503,204 @@ pub fn settle_void_swarm_month(world: &mut WorldV2) -> Result<Vec<String>, CoreE
         notes.extend(check_and_transition_swarm_purged(world));
     }
 
+    // 400-Year Sustainability: recover devoured planet biospheres after 360 months (30 years)
+    // so long-horizon galaxies remain re-colonizable with 0 human cohort drift!
+    let recovered_pls: Vec<PlanetId> = world
+        .governance
+        .void_swarm
+        .devoured_planet_recovery_month
+        .iter()
+        .filter(|(_, &due_m)| now_month >= due_m)
+        .map(|(pid, _)| pid.clone())
+        .collect();
+    for pl_id in recovered_pls {
+        world
+            .governance
+            .void_swarm
+            .devoured_planet_recovery_month
+            .remove(&pl_id);
+        world.governance.void_swarm.devoured_planet_ids.remove(&pl_id);
+        if let Some(pl) = world.galaxy.planets.get_mut(&pl_id) {
+            if pl.population == 0 && pl.owner_polity.is_none() {
+                pl.stage = ColonizationStage::Unexplored;
+                pl.stability_bp = pl.stability_bp.max(5_000);
+            }
+        }
+    }
+
     Ok(notes)
+}
+
+/// Slot `9b` Layer-2 Lua Director (`scripts/v2/directors/swarm_director.lua`) + Rust `ValidatedAction`:
+/// Drives 50–100y recurring Void Bio-Swarm cycles, 5-strain biological mutations, 15% archived-gene
+/// autopsy baseline resets, and dynamic galactic composite power Lanchester scaling!
+pub fn run_swarm_director_month(
+    world: &mut WorldV2,
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+) -> Result<Vec<String>, CoreError> {
+    if !world.governance.void_swarm.enabled {
+        return Ok(Vec::new());
+    }
+    let power_snap = crate::v2::crisis_budget::refresh_galactic_power_ratchet(world);
+    let now_month = world.clock.month_index();
+    let sw = &world.governance.void_swarm;
+    let (r_cnt, s_cnt, l_cnt) = brood_fleet_caste_counts(sw.intensity_bp);
+    let base_r = ship_composite_power(&build_bio_caste_specs_for_data(
+        world.data(),
+        HullClass::Corvette,
+        10_000,
+        &sw.active_strain_id,
+    )) as i128;
+    let base_s = ship_composite_power(&build_bio_caste_specs_for_data(
+        world.data(),
+        HullClass::Cruiser,
+        10_000,
+        &sw.active_strain_id,
+    )) as i128;
+    let base_l = ship_composite_power(&build_bio_caste_specs_for_data(
+        world.data(),
+        HullClass::Battleship,
+        10_000,
+        &sw.active_strain_id,
+    )) as i128;
+    let unscaled_wave_power = (base_r * (r_cnt as i128)
+        + base_s * (s_cnt as i128)
+        + base_l * (l_cnt as i128))
+        .min(i64::MAX as i128) as i64;
+
+    let mut rng = crate::v2::types::DetRng::from_parts(
+        &world.rng_secret,
+        "v2_swarm_director",
+        u64::from(now_month).wrapping_mul(17).wrapping_add(u64::from(sw.cycle_count)),
+    );
+    let recurrence_roll_bp = rng.range_i64(0, 10_000);
+    let strain_roll_bp = rng.range_i64(0, 10_000);
+
+    let input = crate::v2::policy_host::SwarmDirectorInput {
+        enabled: sw.enabled,
+        month: now_month,
+        stage: sw.stage.as_str().to_string(),
+        trigger_month: sw.trigger_month,
+        next_trigger_month: sw.next_trigger_month.unwrap_or(0),
+        cycle_count: sw.cycle_count,
+        intensity_bp: sw.intensity_bp,
+        active_strain_id: sw.active_strain_id.clone(),
+        active_warship_power: power_snap.active_warship_power,
+        composite_power: power_snap.composite_power,
+        avg_tech_fom_bp: power_snap.avg_tech_fom_bp,
+        unscaled_wave_power,
+        wave_divider: sw
+            .hive_system_ids
+            .len()
+            .max(sw.tremor_system_ids.len())
+            .clamp(2, 4) as i64,
+        recurrence_roll_bp,
+        strain_roll_bp,
+    };
+
+    let decision = host.evaluate_swarm_director(&input)?;
+    apply_swarm_director_decision(world, decision)
+}
+
+fn apply_swarm_director_decision(
+    world: &mut WorldV2,
+    decision: crate::v2::policy_host::SwarmDirectorDecision,
+) -> Result<Vec<String>, CoreError> {
+    use crate::v2::policy_host::SwarmDirectorDecision;
+
+    let cfg = world.data().void_swarm.clone();
+    let valid_strain = |sid: &str| -> String {
+        if world.data().swarm_strains.contains_key(sid) {
+            sid.to_string()
+        } else {
+            world
+                .data()
+                .swarm_strains
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "chitin_carapace".to_string())
+        }
+    };
+
+    match decision {
+        SwarmDirectorDecision::None => Ok(Vec::new()),
+        SwarmDirectorDecision::UpdateScale { scale_bp } => {
+            world.governance.void_swarm.dynamic_scale_bp =
+                scale_bp.clamp(cfg.scale_floor_bp, cfg.scale_cap_bp.max(world.rules_cfg.void_swarm_scale_cap_bp as i64));
+            Ok(Vec::new())
+        }
+        SwarmDirectorDecision::ScheduleNextCycle {
+            next_trigger_month,
+            strain_id,
+            intensity_bp,
+        } => {
+            if world.governance.void_swarm.stage != VoidSwarmStage::Purged {
+                return Ok(Vec::new());
+            }
+            let now_m = world.clock.month_index();
+            let clamped_next = next_trigger_month.clamp(
+                now_m.saturating_add(cfg.recurrence_min_months),
+                now_m.saturating_add(cfg.recurrence_max_months.max(cfg.recurrence_min_months)),
+            );
+            let strain = valid_strain(&strain_id);
+            world.governance.void_swarm.next_trigger_month = Some(clamped_next);
+            world.governance.void_swarm.active_strain_id = strain;
+            world.governance.void_swarm.intensity_bp =
+                intensity_bp.clamp(2_500, cfg.max_intensity_bp);
+            Ok(Vec::new())
+        }
+        SwarmDirectorDecision::TriggerTremors { strain_id }
+        | SwarmDirectorDecision::TriggerRecurringTremors { strain_id } => {
+            let strain = valid_strain(&strain_id);
+            world.governance.void_swarm.active_strain_id = strain;
+            if let Some(next_m) = world.governance.void_swarm.next_trigger_month {
+                world.governance.void_swarm.trigger_month = next_m;
+            }
+            world.governance.void_swarm.tremor_system_ids.clear();
+            Ok(trigger_subspace_tremors(world))
+        }
+        SwarmDirectorDecision::LaunchBreach {
+            strain_id,
+            scale_bp,
+            archived_gene_baseline_bp,
+        }
+        | SwarmDirectorDecision::LaunchRecurringBreach {
+            strain_id,
+            scale_bp,
+            archived_gene_baseline_bp,
+        } => {
+            let strain = valid_strain(&strain_id);
+            let strain_label = world
+                .data()
+                .swarm_strains
+                .get(&strain)
+                .map(|s| s.label_zh.clone())
+                .unwrap_or_else(|| strain.clone());
+            let next_cycle = world.governance.void_swarm.cycle_count.saturating_add(1);
+            world.governance.void_swarm.cycle_count = next_cycle;
+            world.governance.void_swarm.active_strain_id = strain;
+            world.governance.void_swarm.dynamic_scale_bp =
+                scale_bp.clamp(cfg.scale_floor_bp, cfg.scale_cap_bp.max(world.rules_cfg.void_swarm_scale_cap_bp as i64));
+            world.governance.void_swarm.brood_waves_spawned = 0;
+            world.governance.void_swarm.next_trigger_month = None;
+            // On Cycle 2+, mutated biological strain resets coalition bio-autopsy to 15% archived gene baseline!
+            if next_cycle > 1 {
+                let baseline = archived_gene_baseline_bp.min(3_000);
+                world.governance.void_swarm.weakness_intel_bp =
+                    world.governance.void_swarm.weakness_intel_bp.min(baseline);
+                world.governance.void_swarm.galaxy_bio_excision_bonus_bp =
+                    world.governance.void_swarm.galaxy_bio_excision_bonus_bp.min(600);
+            }
+            let mut notes = trigger_brood_invasion(world)?;
+            notes.push(format!(
+                "【第 {next_cycle} 轮噬星虫潮变异株系】深空母巢演化出「{strain_label}」（动态强度倍率 {}%，联军解剖基线回落至 {}%）！",
+                world.governance.void_swarm.dynamic_scale_bp / 100,
+                world.governance.void_swarm.weakness_intel_bp / 100
+            ));
+            Ok(notes)
+        }
+    }
 }
 
 /// Shortest hyperlane hop distance from any star system owned by `polity_id` (or its capital)
@@ -1579,6 +1852,20 @@ pub struct ViewVoidSwarmCrisis {
     pub effective_kinetic_mult_bp: i64,
     #[serde(default)]
     pub effective_thermal_mult_bp: i64,
+    #[serde(default)]
+    pub cycle_count: u32,
+    #[serde(default)]
+    pub active_strain_id: String,
+    #[serde(default)]
+    pub active_strain_label_zh: String,
+    #[serde(default)]
+    pub next_trigger_month: Option<u32>,
+    #[serde(default)]
+    pub dynamic_scale_bp: i64,
+    #[serde(default)]
+    pub total_cycles_purged: u32,
+    #[serde(default)]
+    pub recovering_devoured_planets: u32,
     pub advisory_zh: String,
 }
 
@@ -1753,6 +2040,16 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
         ),
     };
 
+    let active_strain_label_zh = if book.active_strain_id.is_empty() {
+        String::new()
+    } else {
+        world
+            .data()
+            .swarm_strains
+            .get(&book.active_strain_id)
+            .map(|s| s.label_zh.clone())
+            .unwrap_or_else(|| book.active_strain_id.clone())
+    };
     ViewVoidSwarmCrisis {
         enabled: book.enabled,
         stage: book.stage.as_str().to_string(),
@@ -1785,6 +2082,13 @@ pub fn project_void_swarm_crisis(world: &WorldV2, seat: &Seat) -> ViewVoidSwarmC
         act_label_zh,
         effective_kinetic_mult_bp: swarm_mods.kinetic_mult_bp as i64,
         effective_thermal_mult_bp: swarm_mods.thermal_mult_bp as i64,
+        cycle_count: book.cycle_count,
+        active_strain_id: book.active_strain_id.clone(),
+        active_strain_label_zh,
+        next_trigger_month: book.next_trigger_month,
+        dynamic_scale_bp: book.dynamic_scale_bp,
+        total_cycles_purged: book.total_cycles_purged,
+        recovering_devoured_planets: book.devoured_planet_recovery_month.len() as u32,
         advisory_zh,
     }
 }
@@ -2425,6 +2729,106 @@ mod tests {
                 "biological void_swarm ship {sid} must not be initialized as a human space city"
             );
         }
+        verify_all_ship_cohorts_conserved(&world).unwrap();
+        world.ledger.verify_invariants().unwrap();
+    }
+
+    #[cfg(feature = "lua-runtime")]
+    #[test]
+    fn p1_recurring_swarm_cycle2_mutates_strain_resets_autopsy_15pct_and_recovers_devoured_planet() {
+        let mut world = make_7civ_world("p1_swarm_recurring_cycle2");
+        let mut host = crate::v2::policy_host::V2LuaPolicyHost::compile_and_bake(
+            sc_v2_data::types::CompiledV2Data::official_base(),
+        )
+        .unwrap();
+
+        // Simulate Cycle 1 already Purged with 100% bio-autopsy and one devoured planet
+        let devoured_pl = world
+            .galaxy
+            .planets
+            .values()
+            .find(|p| p.owner_polity.is_none() && p.population == 0)
+            .map(|p| p.id.clone())
+            .expect("need an unowned planet for biosphere recovery check");
+        if let Some(pl) = world.galaxy.planets.get_mut(&devoured_pl) {
+            pl.stage = ColonizationStage::Claimed;
+        }
+        world.clock.day = 600 * DAYS_PER_MONTH_V2;
+        world.governance.void_swarm.enabled = true;
+        world.governance.void_swarm.stage = VoidSwarmStage::Purged;
+        world.governance.void_swarm.cycle_count = 1;
+        world.governance.void_swarm.total_cycles_purged = 1;
+        world.governance.void_swarm.active_strain_id = "chitin_carapace".to_string();
+        world.governance.void_swarm.weakness_intel_bp = 10_000;
+        world.governance.void_swarm.galaxy_bio_excision_bonus_bp = 2_400;
+        world.governance.void_swarm.devoured_planet_ids.insert(devoured_pl.clone());
+        world
+            .governance
+            .void_swarm
+            .devoured_planet_recovery_month
+            .insert(devoured_pl.clone(), 600 + 360);
+
+        // 1. Slot 9a schedules Cycle 2 within [600..1200] months and picks a DIFFERENT biological strain!
+        run_swarm_director_month(&mut world, &mut host).unwrap();
+        let next_m = world
+            .governance
+            .void_swarm
+            .next_trigger_month
+            .expect("Cycle 2 must be scheduled");
+        assert!(
+            next_m >= 600 + 600 && next_m <= 600 + 1200,
+            "Cycle 2 next_trigger_month={next_m} outside 50-100y window"
+        );
+        assert_ne!(
+            world.governance.void_swarm.active_strain_id,
+            "chitin_carapace",
+            "Cycle 2 must mutate to a different strain"
+        );
+
+        // 2. Advance 360 months -> devoured planet recovers biosphere cleanly with 0 cohort drift!
+        world.clock.day = (600 + 360) * DAYS_PER_MONTH_V2;
+        settle_void_swarm_month(&mut world).unwrap();
+        assert!(!world.governance.void_swarm.devoured_planet_ids.contains(&devoured_pl));
+        assert_eq!(world.galaxy.planets[&devoured_pl].stage, ColonizationStage::Unexplored);
+
+        // 3. Advance to next_m -> Cycle 2 launches with mutated strain & 15% archived gene baseline!
+        world.clock.day = u64::from(next_m) * DAYS_PER_MONTH_V2;
+        let notes = run_swarm_director_month(&mut world, &mut host).unwrap();
+        assert_eq!(world.governance.void_swarm.stage, VoidSwarmStage::BroodInvasion);
+        assert_eq!(world.governance.void_swarm.cycle_count, 2);
+        assert!(
+            world.governance.void_swarm.weakness_intel_bp <= 1_500,
+            "Cycle 2 autopsy must reset to <= 15% archived baseline, got {}",
+            world.governance.void_swarm.weakness_intel_bp
+        );
+        assert!(notes.iter().any(|n| n.contains("第 2 轮噬星虫潮变异株系")));
+
+        // 4. Verify example_fast_crises 20-line Mod shrinks recurrence window without recompiling Rust!
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let mod_data = sc_v2_data::types::CompiledV2Data::load_from_dirs(
+            &repo_root.join("data/v2"),
+            &repo_root.join("scripts/v2"),
+            &[repo_root.join("mods/example_fast_crises")],
+        )
+        .expect("mods/example_fast_crises must compile cleanly");
+        assert_eq!(mod_data.void_swarm.recurrence_min_months, 480);
+        assert_eq!(mod_data.void_swarm.recurrence_max_months, 720);
+        use crate::v2::policy_host::PolicyHost;
+        let mut mod_world = make_7civ_world("p1_fast_mod_runtime");
+        let mut mod_host = crate::v2::policy_host::V2LuaPolicyHost::compile_and_bake(mod_data.clone()).unwrap();
+        mod_world.bind_runtime(mod_data, mod_host.luts());
+        mod_world.clock.day = 400 * DAYS_PER_MONTH_V2;
+        mod_world.governance.void_swarm.stage = VoidSwarmStage::Purged;
+        mod_world.governance.void_swarm.cycle_count = 1;
+        run_swarm_director_month(&mut mod_world, &mut mod_host).unwrap();
+        let mod_next = mod_world.governance.void_swarm.next_trigger_month.unwrap();
+        assert!(
+            (880..=1120).contains(&mod_next),
+            "20-line Mod must shorten Swarm recurrence to [880..1120], got {mod_next}"
+        );
+
         verify_all_ship_cohorts_conserved(&world).unwrap();
         world.ledger.verify_invariants().unwrap();
     }

@@ -1,0 +1,67 @@
+{
+  "chitin_carapace": {
+    "id": "chitin_carapace",
+    "label_zh": "硅化甲壳株系",
+    "armor_bp": 11400,
+    "hp_bp": 10300,
+    "kinetic_fp_bp": 10000,
+    "thermal_fp_bp": 8800,
+    "missile_fp_bp": 9200,
+    "kinetic_resist_delta_bp": 550,
+    "thermal_resist_delta_bp": -200,
+    "evasion_bp": 8400,
+    "ew_delta_bp": 0
+  },
+  "plasma_acid_gland": {
+    "id": "plasma_acid_gland",
+    "label_zh": "灼蚀酸腺株系",
+    "armor_bp": 8600,
+    "hp_bp": 9100,
+    "kinetic_fp_bp": 9000,
+    "thermal_fp_bp": 11800,
+    "missile_fp_bp": 10600,
+    "kinetic_resist_delta_bp": -200,
+    "thermal_resist_delta_bp": 250,
+    "evasion_bp": 10200,
+    "ew_delta_bp": 150
+  },
+  "synapse_spore_cloud": {
+    "id": "synapse_spore_cloud",
+    "label_zh": "神经孢雾株系",
+    "armor_bp": 9000,
+    "hp_bp": 9200,
+    "kinetic_fp_bp": 8600,
+    "thermal_fp_bp": 9600,
+    "missile_fp_bp": 11500,
+    "kinetic_resist_delta_bp": 100,
+    "thermal_resist_delta_bp": 100,
+    "evasion_bp": 10800,
+    "ew_delta_bp": 500
+  },
+  "hyper_metabolic_brood": {
+    "id": "hyper_metabolic_brood",
+    "label_zh": "超代谢暴食株系",
+    "armor_bp": 8400,
+    "hp_bp": 9400,
+    "kinetic_fp_bp": 11400,
+    "thermal_fp_bp": 9000,
+    "missile_fp_bp": 9800,
+    "kinetic_resist_delta_bp": 100,
+    "thermal_resist_delta_bp": -250,
+    "evasion_bp": 10600,
+    "ew_delta_bp": 0
+  },
+  "void_mimic_membrane": {
+    "id": "void_mimic_membrane",
+    "label_zh": "虚空拟态膜株系",
+    "armor_bp": 9000,
+    "hp_bp": 9000,
+    "kinetic_fp_bp": 9400,
+    "thermal_fp_bp": 10400,
+    "missile_fp_bp": 10000,
+    "kinetic_resist_delta_bp": -400,
+    "thermal_resist_delta_bp": 350,
+    "evasion_bp": 11000,
+    "ew_delta_bp": 350
+  }
+}

@@ -1645,9 +1645,24 @@ pub fn set_diplomacy(
                             .planets
                             .get(&pid)
                             .and_then(|p| p.owner_polity.clone());
-                        if old_own.is_some() {
+                        if let Some(ref prev_owner) = old_own {
                             if let Some(pl) = world.galaxy.planets.get_mut(&pid) {
                                 pl.owner_polity = Some(new_owner.clone());
+                            }
+                            if prev_owner != &new_owner {
+                                if let Some(moved_pool) = world
+                                    .polities
+                                    .get_mut(prev_owner)
+                                    .and_then(|p| p.pop_pools.remove(&pid))
+                                {
+                                    if let Some(np) = world.polities.get_mut(&new_owner) {
+                                        crate::v2::ship_cohorts::merge_planet_pop_pool(
+                                            &mut np.pop_pools,
+                                            pid.clone(),
+                                            moved_pool,
+                                        );
+                                    }
+                                }
                             }
                             crate::v2::corporate_market::on_planet_owner_changed(
                                 world,
@@ -3046,11 +3061,16 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             let idle_friendly_port =
                 in_friendly_sys && !is_blockaded && !is_in_transit && !in_combat;
             let can_market_resupply = (in_friendly_sys || has_supply_line) && !is_blockaded;
-            // A docked AI fleet (or docked feudal Noble House home garrison) may draw down stores
-            // but cannot spend its civil-development / emergency floor at market while idle in friendly port.
-            // Shortfalls still drain actual fuel and readiness. Transit, combat and human fleets are unaffected.
+            let polity_at_war = fighting_void_swarm
+                || world.polities[pid]
+                    .diplomacy
+                    .values()
+                    .any(|d| matches!(d, DiplomaticState::War { .. }));
+            // A docked peacetime AI fleet (or docked feudal Noble House home garrison) may draw down stores
+            // but cannot spend its civil-development floor at market while idle in friendly port.
+            // During active war / Void Swarm crisis, royal war fleets MUST be free to refuel and sortie!
             // --- [gov-charter-dev] ---
-            let protected_cash = if idle_friendly_port {
+            let protected_cash = if idle_friendly_port && !polity_at_war {
                 if owner_house.is_some() {
                     Milli::from_int(460)
                 } else if matches!(
@@ -3247,26 +3267,25 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let target_sup = ((food_ratio as u64 * 6 + alloy_ratio as u64 * 4) / 10)
                     .clamp(1_500, 10_000) as u32;
 
-                // Passive port repair if damaged, friendly, not blockaded, and alloys available.
+                // Passive port repair if damaged, friendly, and not blockaded:
+                // buy real alloys via `draw_or_procure` (depot first, then domestic/allied market!) for 5% HP/day;
+                // during liquidity crunches, unblockaded starbase damage-control crews still patch structural hull
+                // up to a 60% emergency sortie floor (1% HP/day) so one damaged hull never bricks a fleet for a century.
                 let mut repair_hp = 0i64;
                 if in_friendly_sys
                     && !blockaded_systems.contains(&sys_id)
                     && !active_battle_systems.contains(&sys_id)
                     && cur_hp < max_hp
-                    && !supply_locs.is_empty()
                 {
-                    let (_, rep_ratio) = consume_from_locations(
-                        world,
-                        &supply_owner,
-                        &supply_locs,
-                        "alloys",
-                        Milli::from_int(2),
-                    );
+                    let rep_ratio = draw_or_procure(world, "alloys", Milli::from_int(2));
                     if rep_ratio > 0 {
                         repair_hp = round_div_i128(
                             max_hp as i128 * 500 * rep_ratio as i128,
                             10_000 * 10_000,
                         ) as i64;
+                    } else if cur_hp * 100 < max_hp * 60 {
+                        let cap_hp = (max_hp * 60) / 100;
+                        repair_hp = (max_hp / 100).max(1).min(cap_hp.saturating_sub(cur_hp));
                     }
                 }
 
@@ -3283,7 +3302,11 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
 
                     if energy_ratio >= 8_000 && (in_friendly_sys || has_supply_line) {
                         ship.fuel_ratio_bp = (ship.fuel_ratio_bp + 2_000).min(10_000);
-                    } else if energy_ratio < 10_000 {
+                    } else if idle_friendly_port && ship.fuel_ratio_bp < 5_500 {
+                        // Unblockaded friendly starbase stellar collectors trickle-charge docked ships
+                        // up to a 55% emergency local-defense sortie floor (full range still requires energy market buys!).
+                        ship.fuel_ratio_bp = (ship.fuel_ratio_bp + 350).min(5_500);
+                    } else if energy_ratio < 10_000 && !idle_friendly_port {
                         let deficit = 10_000u32.saturating_sub(energy_ratio);
                         let drain = ((deficit as u64 * 100 + 5_000) / 10_000) as u32;
                         ship.fuel_ratio_bp = ship.fuel_ratio_bp.saturating_sub(drain);
@@ -4240,14 +4263,23 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             continue;
         };
 
-        // Check if owner has any active loyal royal ships (or loyal noble house ships) in system.
+        // Check if owner has any combat-capable loyal royal warships (or loyal noble house warships) in system.
+        let fleet_has_combat_warship = |f: &FleetV2| -> bool {
+            f.ship_ids.iter().any(|ship_id| {
+                world.assets.ships.get(ship_id).is_some_and(|s| {
+                    s.hp_milli > 0
+                        && is_warship(s.specs.hull_class)
+                        && s.crew_assigned >= s.specs.crew_min
+                })
+            })
+        };
         let owner_ships_present = world
             .polities
             .get(&owner_pid)
             .map(|p| {
                 p.fleets
                     .values()
-                    .any(|f| f.system_id == sid && f.owner_house.is_none() && !f.ship_ids.is_empty())
+                    .any(|f| f.system_id == sid && f.owner_house.is_none() && fleet_has_combat_warship(f))
             })
             .unwrap_or(false);
         let loyal_house_ships_present = world
@@ -4256,7 +4288,7 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             .map(|p| {
                 p.fleets.values().any(|f| {
                     f.system_id == sid
-                        && !f.ship_ids.is_empty()
+                        && fleet_has_combat_warship(f)
                         && f.owner_house.as_ref().is_some_and(|hid| {
                             world
                                 .governance

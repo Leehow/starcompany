@@ -307,9 +307,10 @@ fn joint_escort(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let busy = super::mobilization::capacity(w, pol) - super::mobilization::free(w, pol);
     let Some(cap) = yard
         .blueprints
-        .get("bp_freighter_mk1")
+        .values()
+        .filter(|bp| bp.hull_class == HullClass::Freighter && bp.specs.cargo_cap_milli > 0)
         .map(|bp| bp.specs.cargo_cap_milli)
-        .filter(|c| *c > 0)
+        .max()
     else {
         return Ok(false);
     };
