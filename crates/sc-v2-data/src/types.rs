@@ -1950,7 +1950,7 @@ impl CompiledV2Data {
             }
         }
 
-        let lut_registry: LutRegistrySpec = serde_json::from_value(
+        let mut lut_registry: LutRegistrySpec = serde_json::from_value(
             merged_json_root
                 .pointer("/formulas")
                 .cloned()
@@ -1965,6 +1965,27 @@ impl CompiledV2Data {
             pointer: "/formulas".to_string(),
             message: format!("invalid LutRegistrySpec: {e}"),
         })?;
+        if let Some(formulas_obj) = merged_json_root.pointer("/formulas").and_then(Value::as_object)
+        {
+            for (sub_k, sub_v) in formulas_obj {
+                if sub_k.starts_with("luts_") && sub_k != "luts_1d" && sub_k != "luts_2d" {
+                    let extra_reg: LutRegistrySpec =
+                        serde_json::from_value(sub_v.clone()).map_err(|e| {
+                            DataCompileError::Validation {
+                                file: format!("formulas/{sub_k}.json"),
+                                pointer: format!("/formulas/{sub_k}"),
+                                message: format!("invalid shard LutRegistrySpec: {e}"),
+                            }
+                        })?;
+                    for (k, v) in extra_reg.luts_1d {
+                        lut_registry.luts_1d.insert(k, v);
+                    }
+                    for (k, v) in extra_reg.luts_2d {
+                        lut_registry.luts_2d.insert(k, v);
+                    }
+                }
+            }
+        }
         for (name, spec) in &lut_registry.luts_1d {
             if spec.x_max <= spec.x_min || spec.y_max < spec.y_min || spec.max_residual_bp < 0 {
                 return Err(DataCompileError::Validation {

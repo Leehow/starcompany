@@ -708,63 +708,84 @@ pub fn bake_luts_on_transient_truth_host(
         verified_chunks.insert(rel_path.clone(), bc);
     }
 
-    // 2. Call `formulas/daily_curves.lua` ONCE to collect `FormulaExprDag` definitions.
-    let curves_bc = verified_chunks
-        .get("formulas/daily_curves.lua")
-        .ok_or_else(|| LuaHostError::MissingScript("formulas/daily_curves.lua".to_string()))?;
-    let curves_mod: Table = eval_verified_chunk(
-        &truth_vm,
-        &truth_gas,
-        "formulas/daily_curves.lua",
-        curves_bc,
-        DEFAULT_HOOK_GAS_INSTRUCTIONS,
-    )?;
-    let build_all: Function = curves_mod
-        .get("build_all")
-        .map_err(|e| LuaHostError::Lua(format!("formulas/daily_curves.lua missing build_all: {e}")))?;
-
-    truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
-    let raw_defs: Value = build_all
-        .call(())
-        .map_err(|e| LuaHostError::Lua(format!("formulas/daily_curves.lua build_all failed: {e}")))?;
-    let defs: Vec<LuaBakedCurveDef> = from_lua_value(&truth_vm, raw_defs)?;
-
+    // 2. Call `formulas/daily_curves.lua` + any shard `formulas/curves_*.lua` to collect `FormulaExprDag` & matrix definitions.
+    let mut curve_script_paths = vec!["formulas/daily_curves.lua".to_string()];
+    for rel_path in verified_chunks.keys() {
+        if rel_path.starts_with("formulas/curves_") && rel_path.ends_with(".lua") {
+            curve_script_paths.push(rel_path.clone());
+        }
+    }
+    let mut defs: Vec<LuaBakedCurveDef> = Vec::new();
     let mut defs_2d: Vec<LuaBakedCurveDef> = Vec::new();
-    if let Ok(build_all_2d) = curves_mod.get::<Function>("build_all_2d") {
-        truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
-        let raw_2d: Value = build_all_2d.call(()).map_err(|e| {
-            LuaHostError::Lua(format!("formulas/daily_curves.lua build_all_2d failed: {e}"))
-        })?;
-        defs_2d = from_lua_value(&truth_vm, raw_2d)?;
-    }
-
     let mut matrix_defs: Vec<LuaBakedMatrixDef> = Vec::new();
-    if let Ok(build_matrices) = curves_mod.get::<Function>("build_matrices") {
-        truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
-        let raw_mats: Value = build_matrices.call(()).map_err(|e| {
-            LuaHostError::Lua(format!("formulas/daily_curves.lua build_matrices failed: {e}"))
-        })?;
-        matrix_defs = from_lua_value(&truth_vm, raw_mats)?;
-    }
 
-    let mut baked_rules = serde_json::Value::Object(Default::default());
-    if let Some(rules_bc) = verified_chunks.get("formulas/baked_rules.lua") {
-        let rules_mod: Table = eval_verified_chunk(
+    for cpath in &curve_script_paths {
+        let curves_bc = verified_chunks
+            .get(cpath)
+            .ok_or_else(|| LuaHostError::MissingScript(cpath.clone()))?;
+        let curves_mod: Table = eval_verified_chunk(
             &truth_vm,
             &truth_gas,
-            "formulas/baked_rules.lua",
-            rules_bc,
+            cpath,
+            curves_bc,
             DEFAULT_HOOK_GAS_INSTRUCTIONS,
         )?;
-        let build_fn: Function = rules_mod.get("build_baked_rules").map_err(|e| {
-            LuaHostError::Lua(format!("formulas/baked_rules.lua missing build_baked_rules: {e}"))
-        })?;
-        truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
-        let raw_rules: Value = build_fn.call(()).map_err(|e| {
-            LuaHostError::Lua(format!("formulas/baked_rules.lua build_baked_rules failed: {e}"))
-        })?;
-        baked_rules = from_lua_value(&truth_vm, raw_rules)?;
+        if let Ok(build_all) = curves_mod.get::<Function>("build_all") {
+            truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+            let raw_defs: Value = build_all
+                .call(())
+                .map_err(|e| LuaHostError::Lua(format!("{cpath} build_all failed: {e}")))?;
+            let mut sub_defs: Vec<LuaBakedCurveDef> = from_lua_value(&truth_vm, raw_defs)?;
+            defs.append(&mut sub_defs);
+        } else if cpath == "formulas/daily_curves.lua" {
+            return Err(LuaHostError::Lua(format!("{cpath} missing build_all")));
+        }
+
+        if let Ok(build_all_2d) = curves_mod.get::<Function>("build_all_2d") {
+            truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+            let raw_2d: Value = build_all_2d
+                .call(())
+                .map_err(|e| LuaHostError::Lua(format!("{cpath} build_all_2d failed: {e}")))?;
+            let mut sub_2d: Vec<LuaBakedCurveDef> = from_lua_value(&truth_vm, raw_2d)?;
+            defs_2d.append(&mut sub_2d);
+        }
+
+        if let Ok(build_matrices) = curves_mod.get::<Function>("build_matrices") {
+            truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+            let raw_mats: Value = build_matrices
+                .call(())
+                .map_err(|e| LuaHostError::Lua(format!("{cpath} build_matrices failed: {e}")))?;
+            let mut sub_mats: Vec<LuaBakedMatrixDef> = from_lua_value(&truth_vm, raw_mats)?;
+            matrix_defs.append(&mut sub_mats);
+        }
     }
+
+    let mut baked_rules_map = serde_json::Map::new();
+    for (rel_path, rules_bc) in &verified_chunks {
+        if rel_path.starts_with("formulas/baked_") && rel_path.ends_with(".lua") {
+            let rules_mod: Table = eval_verified_chunk(
+                &truth_vm,
+                &truth_gas,
+                rel_path,
+                rules_bc,
+                DEFAULT_HOOK_GAS_INSTRUCTIONS,
+            )?;
+            let build_fn: Function = rules_mod.get("build_baked_rules").map_err(|e| {
+                LuaHostError::Lua(format!("{rel_path} missing build_baked_rules: {e}"))
+            })?;
+            truth_gas.reset(DEFAULT_HOOK_GAS_INSTRUCTIONS);
+            let raw_rules: Value = build_fn.call(()).map_err(|e| {
+                LuaHostError::Lua(format!("{rel_path} build_baked_rules failed: {e}"))
+            })?;
+            let val: serde_json::Value = from_lua_value(&truth_vm, raw_rules)?;
+            if let serde_json::Value::Object(obj) = val {
+                for (k, v) in obj {
+                    baked_rules_map.insert(k, v);
+                }
+            }
+        }
+    }
+    let baked_rules = serde_json::Value::Object(baked_rules_map);
 
     // 3. Drop Lua VM execution context and batch-bake all LUTs purely in native Rust!
     drop(truth_vm);
