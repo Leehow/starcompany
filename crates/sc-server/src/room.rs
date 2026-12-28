@@ -536,7 +536,12 @@ pub enum RoomMsg {
         weights: V2AiWeights,
         data: Arc<CompiledV2Data>,
         luts: Arc<BakedLutBank>,
-        force_apply: bool,
+        coord: Arc<std::sync::Mutex<ReloadBatchCoord>>,
+        reply: std::sync::mpsc::SyncSender<Result<PreviousRoomBundle, String>>,
+    },
+    RollbackUpdateRules {
+        failed_rev: u64,
+        prev: PreviousRoomBundle,
         reply: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     QuoteShipBuild {
@@ -561,6 +566,17 @@ pub enum RoomMsg {
 }
 
 type PreviewBundle = (Arc<CompiledV2Data>, Arc<BakedLutBank>);
+type PreviousRoomBundle = (
+    V2RulesConfig,
+    V2AiWeights,
+    Arc<CompiledV2Data>,
+    Arc<BakedLutBank>,
+);
+
+#[derive(Debug, Default)]
+pub struct ReloadBatchCoord {
+    aborted: bool,
+}
 
 struct RoomSharedSnapshot {
     preview_bundle: PreviewBundle,
@@ -1310,6 +1326,7 @@ impl RoomManager {
         let next_rev = prev_cache.revision.max(max_room_rev) + 1;
         rules.lua_revision = next_rev;
 
+        let coord = Arc::new(std::sync::Mutex::new(ReloadBatchCoord::default()));
         let mut pending_acks = Vec::with_capacity(room_handles.len());
         let mut send_err: Option<String> = None;
         for (rid, handle) in &room_handles {
@@ -1319,53 +1336,81 @@ impl RoomManager {
                 weights: weights.clone(),
                 data: staged_data.clone(),
                 luts: staged_luts.clone(),
-                force_apply: false,
+                coord: Arc::clone(&coord),
                 reply: tx,
             }) {
                 Ok(()) => pending_acks.push((rid.clone(), handle.clone(), rx)),
                 Err(e) => {
+                    if let Ok(mut g) = coord.lock() {
+                        g.aborted = true;
+                    }
                     send_err = Some(format!("房间 {rid} 投递热重载消息失败: {e}"));
                     break;
                 }
             }
         }
 
-        let mut applied_rooms: Vec<RoomHandle> = Vec::new();
+        let mut applied_rooms: Vec<(String, RoomHandle, PreviousRoomBundle)> = Vec::new();
+        let mut timed_out_rooms: Vec<(
+            String,
+            RoomHandle,
+            std::sync::mpsc::Receiver<Result<PreviousRoomBundle, String>>,
+        )> = Vec::new();
         let mut ack_err: Option<String> = send_err;
         for (rid, handle, rx) in pending_acks {
             match rx.recv_timeout(std::time::Duration::from_secs(15)) {
-                Ok(Ok(())) => applied_rooms.push(handle),
+                Ok(Ok(prev_room)) => applied_rooms.push((rid, handle, prev_room)),
                 Ok(Err(err)) => {
+                    if let Ok(mut g) = coord.lock() {
+                        g.aborted = true;
+                    }
                     if ack_err.is_none() {
                         ack_err = Some(format!("房间 {rid} 应用或持久化热重载失败: {err}"));
                     }
                 }
                 Err(err) => {
+                    if let Ok(mut g) = coord.lock() {
+                        g.aborted = true;
+                    }
                     if ack_err.is_none() {
                         ack_err = Some(format!("房间 {rid} 确认热重载超时或断开: {err}"));
                     }
+                    timed_out_rooms.push((rid, handle, rx));
                 }
             }
         }
 
-        if let Some(err) = ack_err {
-            // Roll back any sibling rooms that already applied `next_rev` before returning error,
-            // and leave `self.rules_cache` untouched (`M3` global consistency)!
-            for handle in applied_rooms {
-                let (rb_tx, rb_rx) = std::sync::mpsc::sync_channel(1);
-                if handle
-                    .send(RoomMsg::UpdateRules {
-                        rules: prev_cache.rules.clone(),
-                        weights: prev_cache.weights.clone(),
-                        data: prev_cache.data.clone(),
-                        luts: prev_cache.luts.clone(),
-                        force_apply: true,
-                        reply: rb_tx,
-                    })
-                    .is_ok()
-                {
-                    let _ = rb_rx.recv_timeout(std::time::Duration::from_secs(10));
+        if let Some(mut err) = ack_err {
+            if let Ok(mut g) = coord.lock() {
+                g.aborted = true;
+            }
+            // Linearized drain: any room that committed before `g.aborted = true` placed `Ok(prev_room)`
+            // into its bounded channel while holding `coord.lock()`, so `try_recv()` is guaranteed to see it;
+            // any room acquiring `coord.lock()` afterwards observes `g.aborted == true` and self-rolls-back!
+            for (rid, handle, rx) in timed_out_rooms {
+                if let Ok(Ok(prev_room)) = rx.try_recv() {
+                    applied_rooms.push((rid, handle, prev_room));
                 }
+            }
+            // Roll back every room that applied `next_rev` to its OWN exact pre-reload bundle (`M3`)!
+            let mut rb_failures: Vec<String> = Vec::new();
+            for (rid, handle, prev_room) in applied_rooms {
+                let (rb_tx, rb_rx) = std::sync::mpsc::sync_channel(1);
+                match handle.send(RoomMsg::RollbackUpdateRules {
+                    failed_rev: next_rev,
+                    prev: prev_room,
+                    reply: rb_tx,
+                }) {
+                    Ok(()) => match rb_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(rb_e)) => rb_failures.push(format!("{rid}: {rb_e}")),
+                        Err(rb_e) => rb_failures.push(format!("{rid}: 回滚确认超时 ({rb_e})")),
+                    },
+                    Err(rb_e) => rb_failures.push(format!("{rid}: 回滚投递失败 ({rb_e})")),
+                }
+            }
+            if !rb_failures.is_empty() {
+                err.push_str(&format!("；兄弟房间回滚异常：[{}]", rb_failures.join(", ")));
             }
             return Err(err);
         }
@@ -2964,12 +3009,25 @@ impl RoomActor {
                 weights,
                 data,
                 luts,
-                force_apply,
+                coord,
                 reply,
             } => {
+                if coord.lock().map(|g| g.aborted).unwrap_or(true) {
+                    let _ = reply.send(Err("热重载批次已中止".to_string()));
+                    return true;
+                }
                 let rev = rules.lua_revision;
-                if !force_apply && rev < self.world.rules_cfg.lua_revision {
-                    let _ = reply.send(Ok(()));
+                let prev_bundle: PreviousRoomBundle = (
+                    self.world.rules_cfg.clone(),
+                    self.ai_weights.clone(),
+                    self.world.data_arc(),
+                    self.world
+                        .runtime_luts
+                        .clone()
+                        .unwrap_or_else(sc_core::v2::policy_host::official_base_luts),
+                );
+                if rev < self.world.rules_cfg.lua_revision {
+                    let _ = reply.send(Ok(prev_bundle));
                     return true;
                 }
                 let new_host = match V2LuaPolicyHost::from_compiled_with_luts(
@@ -2991,6 +3049,12 @@ impl RoomActor {
                 let prev_weights = self.ai_weights.clone();
                 update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
                 self.ai_weights = weights;
+                if coord.lock().map(|g| g.aborted).unwrap_or(true) {
+                    self.world = prev_world;
+                    self.ai_weights = prev_weights;
+                    let _ = reply.send(Err("热重载批次在落盘前已中止".to_string()));
+                    return true;
+                }
                 if let Err(err) = self
                     .store
                     .save_live_state_with_bundle_atomic(&self.world, &self.room_name, &data)
@@ -3005,8 +3069,106 @@ impl RoomActor {
                     let _ = reply.send(Err(msg));
                     return true;
                 }
+                if coord.lock().map(|g| g.aborted).unwrap_or(true) {
+                    self.world = prev_world;
+                    self.ai_weights = prev_weights;
+                    let rb_err = self
+                        .store
+                        .save_live_state_with_bundle_atomic(
+                            &self.world,
+                            &self.room_name,
+                            &prev_bundle.2,
+                        )
+                        .err();
+                    let msg = match rb_err {
+                        Some(e) => format!("热重载批次已中止，且自回滚落盘失败: {e}"),
+                        None => "热重载批次已中止并已完成自回滚".to_string(),
+                    };
+                    let _ = reply.send(Err(msg));
+                    return true;
+                }
                 self.policy_host = new_host;
+                self.broadcast_seat_updates(Vec::new(), false);
+                // Strictly linearize final ack vs coordinator timeout/abort under `coord.lock()`.
+                let committed = match coord.lock() {
+                    Ok(g) if !g.aborted => {
+                        let _ = reply.send(Ok(prev_bundle.clone()));
+                        true
+                    }
+                    _ => false,
+                };
+                if !committed {
+                    self.world = prev_world;
+                    self.ai_weights = prev_weights;
+                    if let Ok(prev_host) = V2LuaPolicyHost::from_compiled_with_luts(
+                        prev_bundle.2.clone(),
+                        prev_bundle.3.clone(),
+                    ) {
+                        self.policy_host = prev_host;
+                    }
+                    let rb_err = self
+                        .store
+                        .save_live_state_with_bundle_atomic(
+                            &self.world,
+                            &self.room_name,
+                            &prev_bundle.2,
+                        )
+                        .err();
+                    self.broadcast_seat_updates(Vec::new(), false);
+                    let msg = match rb_err {
+                        Some(e) => format!("热重载批次已中止，且自回滚落盘失败: {e}"),
+                        None => "热重载批次已中止并已完成自回滚".to_string(),
+                    };
+                    let _ = reply.send(Err(msg));
+                    return true;
+                }
                 let msg = ServerWsMsg::LuaReloaded { revision: rev };
+                self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
+                self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
+            }
+
+            RoomMsg::RollbackUpdateRules {
+                failed_rev,
+                prev: (prev_rules, prev_weights, prev_data, prev_luts),
+                reply,
+            } => {
+                if self.world.rules_cfg.lua_revision != failed_rev {
+                    let _ = reply.send(Ok(()));
+                    return true;
+                }
+                let restored_host = match V2LuaPolicyHost::from_compiled_with_luts(
+                    prev_data.clone(),
+                    prev_luts.clone(),
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = reply.send(Err(format!("回滚宿主重建失败: {err}")));
+                        return true;
+                    }
+                };
+                let cur_world = self.world.clone();
+                let cur_weights = self.ai_weights.clone();
+                let restored_rev = prev_rules.lua_revision;
+                update_runtime_bundle_v2(
+                    &mut self.world,
+                    prev_data.clone(),
+                    prev_luts,
+                    prev_rules,
+                );
+                self.ai_weights = prev_weights;
+                if let Err(err) = self
+                    .store
+                    .save_live_state_with_bundle_atomic(&self.world, &self.room_name, &prev_data)
+                {
+                    self.world = cur_world;
+                    self.ai_weights = cur_weights;
+                    let _ = reply.send(Err(format!("回滚持久化失败: {err}")));
+                    return true;
+                }
+                self.policy_host = restored_host;
+                let msg = ServerWsMsg::LuaReloaded {
+                    revision: restored_rev,
+                };
                 self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.broadcast_seat_updates(Vec::new(), false);

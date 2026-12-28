@@ -566,6 +566,59 @@ impl V2LuaRuntime {
         {
             return Err(LuaHostError::Lua("invalid regional atrophy table".into()));
         }
+        let rat_out = runtime.eval_json_policy_value(
+            "shipbuilding/maintenance_and_trials.lua",
+            "allocate_convex_maintenance_rationing",
+            &serde_json::json!({
+                "target_budget_milli": 50000,
+                "parts": [
+                    {"id": "p1", "category": "cabin", "quantity": 1, "billable": true, "full_fee_milli": 40000},
+                    {"id": "p2", "category": "reactor", "quantity": 1, "billable": true, "full_fee_milli": 40000}
+                ]
+            }),
+        )?;
+        let valid_int_arr = |v: Option<&serde_json::Value>, len: usize| -> bool {
+            v.and_then(serde_json::Value::as_array)
+                .is_some_and(|a| a.len() == len && a.iter().all(|x| x.as_i64().is_some()))
+        };
+        if !valid_int_arr(rat_out.get("funding_bp"), 2)
+            || !valid_int_arr(rat_out.get("effective_perf_bp"), 2)
+            || rat_out
+                .get("hull_deferred_maint_perf_bp")
+                .and_then(serde_json::Value::as_i64)
+                .is_none()
+        {
+            return Err(LuaHostError::Lua(
+                "shipbuilding/maintenance_and_trials.lua:allocate_convex_maintenance_rationing returned invalid schema"
+                    .into(),
+            ));
+        }
+        let duane_out = runtime.eval_json_policy_value(
+            "shipbuilding/maintenance_and_trials.lua",
+            "compute_duane_reliability",
+            &serde_json::json!({
+                "initial_rel_bp": 7000,
+                "target_mature_rel_bp": 9600,
+                "bench_cycles": 2,
+                "sea_trial_cycles": 1,
+                "combat_cycles": 0,
+                "service_part_months": 48
+            }),
+        )?;
+        if duane_out
+            .get("matured_rel_bp")
+            .and_then(serde_json::Value::as_i64)
+            .is_none()
+            || duane_out
+                .get("maturity_bp")
+                .and_then(serde_json::Value::as_i64)
+                .is_none()
+        {
+            return Err(LuaHostError::Lua(
+                "shipbuilding/maintenance_and_trials.lua:compute_duane_reliability returned invalid schema"
+                    .into(),
+            ));
+        }
         for (script, name, input, field) in [
             (
                 "shipbuilding/maintenance_and_trials.lua",

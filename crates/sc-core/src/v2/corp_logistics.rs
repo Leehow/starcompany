@@ -18,7 +18,7 @@ use crate::v2::military::{is_warship};
 use crate::v2::types::{
     base_hull_monthly_sla_milli_with_data, base_part_unit_monthly_upkeep_milli_with_data,
     component_category_key, part_maint_criticality_weight_with_data,
-    part_maint_perf_from_funding_bp_with_bundle, reliability_upkeep_mult_bp_with_bundle,
+    reliability_upkeep_mult_bp_with_bundle,
     AccountId, BranchFacilityKind, BranchFacilityV2, ColonizationStage, ComponentCategory,
     ComponentDevStage, ConcessionStatus, CorpDoctrine, CorpState, DiplomaticState, HouseDealOffer,
     HouseStance, HullClass, InstalledComponentSnapV2, InstalledPartCondition, ItemKey, LocationId,
@@ -2721,14 +2721,14 @@ fn parse_maintenance_rationing_result(
 /// against the exact `CompiledV2Data` bundle bound to `world` (honoring mods & live hot-reloads!).
 ///
 /// Strictly called only at month boundary / UI inspection (NEVER inside daily hot loops!).
-pub fn allocate_hull_part_maintenance_rationing_lua(
+pub fn try_allocate_hull_part_maintenance_rationing_lua(
     world: &WorldV2,
     parts: &[ShipInstalledPartRecord],
     full_fees: &[Milli],
     target_budget: Milli,
-) -> (Vec<u32>, Vec<u32>, u32) {
+) -> Result<(Vec<u32>, Vec<u32>, u32), CoreError> {
     if parts.is_empty() {
-        return (Vec::new(), Vec::new(), 10_000);
+        return Ok((Vec::new(), Vec::new(), 10_000));
     }
     let perf_floor_bp = world
         .data()
@@ -2742,10 +2742,69 @@ pub fn allocate_hull_part_maintenance_rationing_lua(
         "shipbuilding/maintenance_and_trials.lua",
         "allocate_convex_maintenance_rationing",
         &ctx,
-    )
-    .expect("maintenance_and_trials.lua::allocate_convex_maintenance_rationing must evaluate cleanly");
-    parse_maintenance_rationing_result(&val, parts.len(), perf_floor_bp)
-        .expect("allocate_convex_maintenance_rationing returned malformed rationing output")
+    )?;
+    parse_maintenance_rationing_result(&val, parts.len(), perf_floor_bp).ok_or_else(|| {
+        CoreError::InvalidAction(
+            "maintenance_and_trials.lua::allocate_convex_maintenance_rationing returned malformed rationing output"
+                .into(),
+        )
+    })
+}
+
+pub fn allocate_hull_part_maintenance_rationing_lua(
+    world: &WorldV2,
+    parts: &[ShipInstalledPartRecord],
+    full_fees: &[Milli],
+    target_budget: Milli,
+) -> (Vec<u32>, Vec<u32>, u32) {
+    try_allocate_hull_part_maintenance_rationing_lua(world, parts, full_fees, target_budget)
+        .unwrap_or_else(|_| {
+            let full_sum: i128 = full_fees
+                .iter()
+                .zip(parts.iter())
+                .map(|(f, p)| {
+                    if p.condition.bills_monthly_upkeep() {
+                        i128::from(f.raw().max(0))
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            let ratio_bp = if full_sum > 0 {
+                ((i128::from(target_budget.raw().max(0)) * 10_000) / full_sum).clamp(0, 10_000)
+                    as u32
+            } else {
+                10_000
+            };
+            let perf_floor_bp = world
+                .data()
+                .maintenance_and_reliability
+                .convex_rationing
+                .perf_floor_bp
+                .min(10_000);
+            let funding: Vec<u32> = parts
+                .iter()
+                .map(|p| {
+                    if p.condition.bills_monthly_upkeep() {
+                        ratio_bp
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let perf = ratio_bp.max(perf_floor_bp);
+            let perfs: Vec<u32> = parts
+                .iter()
+                .map(|p| {
+                    if p.condition.bills_monthly_upkeep() {
+                        perf
+                    } else {
+                        perf_floor_bp
+                    }
+                })
+                .collect();
+            (funding, perfs, perf)
+        })
 }
 
 /// Standalone Dynamic Convex Marginal-Impact Maintenance Rationing (`MEL`), delegating directly
@@ -2766,16 +2825,16 @@ pub fn allocate_hull_part_maintenance_rationing(
         .perf_floor_bp
         .min(10_000);
     let ctx = build_maintenance_rationing_ctx(parts, full_fees, target_budget);
-    let val = crate::v2::policy_host::eval_data_lua_policy(
+    crate::v2::policy_host::eval_data_lua_policy(
         &base_data,
         "shipbuilding/maintenance_and_trials.lua",
         "allocate_convex_maintenance_rationing",
         &ctx,
     )
-    .expect("maintenance_and_trials.lua::allocate_convex_maintenance_rationing must evaluate cleanly");
-    parse_maintenance_rationing_result(&val, parts.len(), perf_floor_bp)
-        .expect("allocate_convex_maintenance_rationing returned malformed rationing output")
-        .0
+    .ok()
+    .and_then(|val| parse_maintenance_rationing_result(&val, parts.len(), perf_floor_bp))
+    .map(|t| t.0)
+    .unwrap_or_else(|| vec![10_000; parts.len()])
 }
 
 /// Criticality-weighted hull operational performance multiplier (`perf_floor_bp..=10_000 bp`) derived from
@@ -3173,12 +3232,12 @@ pub fn settle_fleet_and_component_maintenance_month(
         let needs_rationing =
             !is_own_builder_hull && buyer_acc.is_some() && total_full_part_cost > part_budget_cap;
         let (allocated_funding_bp, allocated_perf_bp, lua_hull_perf_bp) = if needs_rationing {
-            let (f, p, h) = allocate_hull_part_maintenance_rationing_lua(
+            let (f, p, h) = try_allocate_hull_part_maintenance_rationing_lua(
                 world,
                 &rec.active_parts,
                 &full_fees,
                 part_budget_cap,
-            );
+            )?;
             (f, Some(p), Some(h))
         } else {
             (vec![10_000u32; rec.active_parts.len()], None, None)
@@ -3297,9 +3356,7 @@ pub fn settle_fleet_and_component_maintenance_month(
                     let p_bp = allocated_perf_bp
                         .as_ref()
                         .and_then(|v| v.get(idx).copied())
-                        .unwrap_or_else(|| {
-                            part_maint_perf_from_funding_bp_with_bundle(&data, &luts, f_bp)
-                        });
+                        .unwrap_or(10_000);
                     (f_bp, p_bp)
                 } else {
                     let f_bp = if full_fee.raw() > 0 {
@@ -3308,8 +3365,7 @@ pub fn settle_fleet_and_component_maintenance_month(
                     } else {
                         10_000
                     };
-                    let p_bp = part_maint_perf_from_funding_bp_with_bundle(&data, &luts, f_bp);
-                    (f_bp, p_bp)
+                    (f_bp, 10_000)
                 };
             part.maint_funding_bp = actual_funding_bp;
             part.effective_perf_bp = eff_perf_bp;
@@ -3351,44 +3407,44 @@ pub fn settle_fleet_and_component_maintenance_month(
             }
         }
 
-        rec.deferred_maint_perf_bp = match (lua_hull_perf_bp, any_corp_liquidity_shortfall) {
-            (Some(h), false) => h,
-            (None, false) => 10_000,
-            (_, true) => {
-                let realized_parts: Vec<serde_json::Value> = rec
-                    .active_parts
-                    .iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "category": component_category_key(p.category),
-                            "quantity": i64::from(p.quantity.max(1)),
-                            "billable": p.condition.bills_monthly_upkeep(),
-                            "funding_bp": i64::from(p.maint_funding_bp),
-                        })
+        rec.deferred_maint_perf_bp = if is_own_builder_hull || rec.active_parts.is_empty() {
+            10_000
+        } else if let (Some(h), false) = (lua_hull_perf_bp, any_corp_liquidity_shortfall) {
+            h
+        } else {
+            let realized_parts: Vec<serde_json::Value> = rec
+                .active_parts
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "category": component_category_key(p.category),
+                        "quantity": i64::from(p.quantity.max(1)),
+                        "billable": p.condition.bills_monthly_upkeep(),
+                        "funding_bp": i64::from(p.maint_funding_bp),
                     })
-                    .collect();
-                let realized_out = crate::v2::policy_host::eval_world_lua_policy(
-                    world,
-                    "shipbuilding/maintenance_and_trials.lua",
-                    "evaluate_realized_maintenance_perf",
-                    &serde_json::json!({ "parts": realized_parts }),
-                )?;
-                if let Some(arr) = realized_out
-                    .get("effective_perf_bp")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    for (p, item) in rec.active_parts.iter_mut().zip(arr.iter()) {
-                        if let Some(v) = item.as_i64() {
-                            p.effective_perf_bp = v.clamp(i64::from(perf_floor_bp), 10_000) as u32;
-                        }
+                })
+                .collect();
+            let realized_out = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "shipbuilding/maintenance_and_trials.lua",
+                "evaluate_realized_maintenance_perf",
+                &serde_json::json!({ "parts": realized_parts }),
+            )?;
+            if let Some(arr) = realized_out
+                .get("effective_perf_bp")
+                .and_then(serde_json::Value::as_array)
+            {
+                for (p, item) in rec.active_parts.iter_mut().zip(arr.iter()) {
+                    if let Some(v) = item.as_i64() {
+                        p.effective_perf_bp = v.clamp(i64::from(perf_floor_bp), 10_000) as u32;
                     }
                 }
-                realized_out
-                    .get("hull_deferred_maint_perf_bp")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(10_000)
-                    .clamp(i64::from(perf_floor_bp), 10_000) as u32
             }
+            realized_out
+                .get("hull_deferred_maint_perf_bp")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(10_000)
+                .clamp(i64::from(perf_floor_bp), 10_000) as u32
         };
 
         let weighted_rel = compute_weighted_hull_reliability_bp_with_world(

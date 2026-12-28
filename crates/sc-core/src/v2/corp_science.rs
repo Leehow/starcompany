@@ -3639,31 +3639,47 @@ pub fn record_component_operating_telemetry_with_bundle(
         tel.fleet_operating_part_months = tel
             .fleet_operating_part_months
             .saturating_add(add_service_part_months);
-        let init = tel
-            .initial_teething_rel_bp
-            .clamp(duane_cfg.min_init_bp, duane_cfg.max_rel_bp) as i128;
-        let target = tel
-            .target_mature_rel_bp
-            .max(tel.initial_teething_rel_bp)
-            .clamp(duane_cfg.min_target_bp, duane_cfg.max_rel_bp) as i128;
-        let m = if target <= init {
-            init as u32
+        let m = if !policy_host::is_in_daily_sim_phase() {
+            let data_arc = data_arc_from_ref(data);
+            policy_host::eval_data_lua_policy(
+                &data_arc,
+                "shipbuilding/maintenance_and_trials.lua",
+                "compute_duane_reliability",
+                &serde_json::json!({
+                    "initial_rel_bp": i64::from(tel.initial_teething_rel_bp),
+                    "target_mature_rel_bp": i64::from(tel.target_mature_rel_bp),
+                    "bench_cycles": i64::from(tel.bench_test_cycles),
+                    "sea_trial_cycles": i64::from(tel.sea_trial_cycles),
+                    "combat_cycles": i64::from(tel.combat_stress_cycles),
+                    "service_part_months": tel.fleet_operating_part_months.min(i64::MAX as u64) as i64,
+                }),
+            )
+            .ok()
+            .and_then(|v| v.get("matured_rel_bp").and_then(serde_json::Value::as_i64))
+            .map(|v| v.clamp(0, duane_cfg.max_rel_bp as i64) as u32)
+            .unwrap_or_else(|| {
+                compute_duane_matured_reliability_bp_with_bundle(
+                    data,
+                    luts,
+                    tel.initial_teething_rel_bp,
+                    tel.target_mature_rel_bp,
+                    tel.bench_test_cycles,
+                    tel.sea_trial_cycles,
+                    tel.combat_stress_cycles,
+                    tel.fleet_operating_part_months,
+                )
+            })
         } else {
-            let e: u128 = (tel.bench_test_cycles as u128) * (duane_cfg.bench_cycle_weight as u128)
-                + (tel.sea_trial_cycles as u128) * (duane_cfg.sea_trial_cycle_weight as u128)
-                + (tel.combat_stress_cycles as u128) * (duane_cfg.combat_cycle_weight as u128)
-                + (tel.fleet_operating_part_months.min(duane_cfg.max_service_part_months) as u128)
-                    * (duane_cfg.service_part_month_weight as u128);
-            let e_clamped = e.min(360) as i64;
-            let maturity_bp = luts
-                .eval_1d("duane_maturity_progress_1d", e_clamped)
-                .map(|v| v as i128)
-                .unwrap_or_else(|| {
-                    ((((e * 100).isqrt() as i128) * (duane_cfg.maturity_isqrt_scale as i128))
-                        / (duane_cfg.maturity_isqrt_div.max(1) as i128))
-                        .clamp(0, 10_000)
-                });
-            (init + ((target - init) * maturity_bp) / 10_000) as u32
+            compute_duane_matured_reliability_bp_with_bundle(
+                data,
+                luts,
+                tel.initial_teething_rel_bp,
+                tel.target_mature_rel_bp,
+                tel.bench_test_cycles,
+                tel.sea_trial_cycles,
+                tel.combat_stress_cycles,
+                tel.fleet_operating_part_months,
+            )
         };
         tel.current_matured_rel_bp = m;
         m
@@ -6402,9 +6418,22 @@ mod tests {
         book_base.reliability_telemetry.insert(comp_id.clone(), tel.clone());
         book_mod.reliability_telemetry.insert(comp_id.clone(), tel);
 
-        // Increase `sea_trial_cycle_weight` from 28 -> 240 in a modified Layer-1 data bundle.
+        // Increase `sea_trial_cycle_weight` from 28 -> 240 in a modified Layer-1 data bundle
+        // (updating both `merged_json_root` for live Lua `DATA` and typed struct + `bundle_hash`).
         let mut mod_data = (*base_data).clone();
+        mod_data.bundle_hash = format!("{}-duane-weight-240", mod_data.bundle_hash);
         mod_data.maintenance_and_reliability.duane_reliability.sea_trial_cycle_weight = 240;
+        *mod_data
+            .merged_json_root
+            .pointer_mut(
+                "/shipbuilding/maintenance_and_reliability/duane_reliability/sea_trial_cycle_weight",
+            )
+            .expect("duane sea_trial_cycle_weight pointer must exist") = serde_json::json!(240);
+        let mod_luts = policy_host::V2LuaPolicyHost::compile_and_bake(std::sync::Arc::new(
+            mod_data.clone(),
+        ))
+        .unwrap()
+        .luts();
 
         let rel_base = record_component_operating_telemetry_with_bundle(
             &mut book_base,
@@ -6419,7 +6448,7 @@ mod tests {
         let rel_mod = record_component_operating_telemetry_with_bundle(
             &mut book_mod,
             &mod_data,
-            &base_luts,
+            &mod_luts,
             &comp_id,
             1,
             0,
