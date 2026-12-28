@@ -58,7 +58,7 @@ impl DetRng {
             return;
         }
         for i in (1..items.len()).rev() {
-            let j = (self.next_u64() as usize) % (i + 1);
+            let j = (self.next_u64() % ((i + 1) as u64)) as usize;
             items.swap(i, j);
         }
     }

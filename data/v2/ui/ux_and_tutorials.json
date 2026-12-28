@@ -13,6 +13,84 @@
     "【深空引力震颤预警】",
     "【深空噬星虫潮全面入侵】"
   ],
+  "command_flags": {
+    "lord_fiscal_cmds": [
+      "set_poll_tax_tier",
+      "toggle_consumption_tax",
+      "set_resource_tariff",
+      "set_commodity_tariff_fine",
+      "set_planet_tax",
+      "set_sector_tax",
+      "set_city_consumption_tax",
+      "subsidize_firm",
+      "subsidize_player_corp",
+      "build_imperial_project",
+      "start_empire_wonder",
+      "set_local_industry_policy",
+      "set_planet_routing",
+      "list_concession_auction"
+    ],
+    "lord_military_cmds": [
+      "draft_and_train_crew",
+      "move_fleet",
+      "assign_ship_crew",
+      "recruit_ground_regiment",
+      "launch_marine_boarding_assault",
+      "launch_planetary_invasion"
+    ],
+    "lord_court_cmds": [
+      "enfeoff_noble",
+      "appoint_governor",
+      "set_governor_retention",
+      "audit_planet",
+      "build_planet_district",
+      "build_planet_building",
+      "appease_house",
+      "revoke_house",
+      "purge_governor",
+      "reply_kickback",
+      "review_voyage_charter",
+      "respond_peace_petition",
+      "propose_parliament_bill",
+      "whip_parliament_vote"
+    ],
+    "corp_science_cmds": [
+      "configure_science_budgets",
+      "set_active_rd_frontiers",
+      "schedule_science_probe"
+    ],
+    "corp_proto_cmds": [
+      "design_component_prototype",
+      "run_component_bench_test",
+      "iterate_component_prototype"
+    ],
+    "corp_bp_cmds": [
+      "save_blueprint",
+      "design_macro_block_blueprint",
+      "design_multi_deck_blueprint",
+      "clone_blueprint_block"
+    ],
+    "corp_workshop_cmds": [
+      "configure_production_line",
+      "upgrade_workshop",
+      "expand_assembly_yard",
+      "expand_shipyard_bay",
+      "unlock_tooling_improvement",
+      "market_trade"
+    ],
+    "corp_build_cmds": [
+      "start_ship_build",
+      "submit_rfq_quote",
+      "pitch_blueprint_to_polity",
+      "build_demonstrator"
+    ],
+    "corp_patent_cmds": [
+      "register_patent",
+      "publish_patent_listing",
+      "license_vendor_patent",
+      "bid_concession"
+    ]
+  },
   "lord_tutorial": {
     "graduation_reward_cr": 500,
     "steps": [

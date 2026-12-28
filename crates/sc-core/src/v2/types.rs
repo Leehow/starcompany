@@ -1084,40 +1084,48 @@ pub struct Vic3FiscalPolicy {
     pub rd_monthly_subsidy: Milli,
 }
 
-fn default_sector_tax_map() -> BTreeMap<FirmSector, u16> {
+fn default_sector_tax_map_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+) -> BTreeMap<FirmSector, u16> {
     let mut map = BTreeMap::new();
     for s in FirmSector::ALL {
-        map.insert(s, s.default_tax_bp());
+        map.insert(s, s.default_tax_bp_with_data(data));
     }
     map
 }
 
-impl Default for Vic3FiscalPolicy {
-    fn default() -> Self {
+fn default_sector_tax_map() -> BTreeMap<FirmSector, u16> {
+    default_sector_tax_map_with_data(sc_v2_data::types::CompiledV2Data::official_base_static())
+}
+
+impl Vic3FiscalPolicy {
+    pub fn from_data(data: &sc_v2_data::types::CompiledV2Data) -> Self {
         let mut tariffs = BTreeMap::new();
-        for res in [
-            "minerals",
-            "energy",
-            "food",
-            "rare_gas",
-            "alloys",
-            "consumer_goods",
-            "luxury_goods",
-            "composites",
-            "superconductors",
-            "armor_plate",
-        ] {
-            tariffs.insert(res.to_string(), ResourceTariffConfig::default());
+        let commodities = crate::v2::vic3_economy::commodity_ids_with_data(data);
+        for res in commodities {
+            tariffs.insert(res, ResourceTariffConfig::default());
         }
+        let city_consumption_tax_bp = data
+            .u32_at(
+                "/rules/genesis_and_engine/default_fiscal/city_consumption_tax_bp",
+                1_000,
+            )
+            .min(u32::from(u16::MAX)) as u16;
         Self {
             poll_tax_tier: PollTaxTier::Medium,
             consumption_tax_goods: BTreeSet::new(),
-            city_consumption_tax_bp: 1_000,
-            sector_tax_bp: default_sector_tax_map(),
+            city_consumption_tax_bp,
+            sector_tax_bp: default_sector_tax_map_with_data(data),
             tariffs,
             planet_routing: BTreeMap::new(),
             rd_monthly_subsidy: Milli::ZERO,
         }
+    }
+}
+
+impl Default for Vic3FiscalPolicy {
+    fn default() -> Self {
+        Self::from_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 }
 
@@ -2797,7 +2805,13 @@ pub fn compute_duane_matured_reliability_bp_with_bundle(
         + (combat_cycles as u128) * (cfg.combat_cycle_weight as u128)
         + (service_part_months.min(cfg.max_service_part_months) as u128)
             * (cfg.service_part_month_weight as u128);
-    let e_clamped = e.min(360) as i64;
+    let max_exposure = data
+        .i64_at(
+            "/shipbuilding/maintenance_and_reliability/duane_reliability/max_weighted_exposure",
+            360,
+        )
+        .max(1) as u128;
+    let e_clamped = e.min(max_exposure) as i64;
     let maturity_bp = luts
         .eval_1d("duane_maturity_progress_1d", e_clamped)
         .map(|v| v as i128)
@@ -3032,6 +3046,48 @@ impl DomainObservationState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedBenchOutcomeV2 {
+    pub bundle_hash: String,
+    pub cosmos_genesis_id: String,
+    pub reserved_sample_seq: u64,
+    pub revision: u16,
+    pub intensity_bp: u16,
+    pub tuning_bp: u16,
+    pub material_idx: u8,
+    pub process_id: String,
+    pub truth_u1: i64,
+    pub truth_u2: i64,
+    pub noise_roll_bp: i64,
+    pub outcome: super::policy_host::ObservationOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingObsKindV2 {
+    Wreckage,
+    SeaTrial {
+        pub_u1: i64,
+        pub_u2: i64,
+        truth_u1: i64,
+        truth_u2: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDailyScienceObsV2 {
+    pub domain_id: String,
+    pub x1_bp: i64,
+    pub x2_bp: i64,
+    pub scale_bp: i64,
+    pub material_family: MaterialFamily,
+    pub noise_roll_bp: i64,
+    pub noise_tier: u8,
+    pub grant_w: u32,
+    pub day: u64,
+    pub kind: PendingObsKindV2,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorpScienceBook {
     #[serde(default)]
@@ -3065,6 +3121,12 @@ pub struct CorpScienceBook {
     /// P2: Cumulative wreckage observation weight per `"{enemy_blueprint_tech_hash}:{domain_id}"` (capped at `15_000 bp`).
     #[serde(default)]
     pub wreckage_domain_weight_bp: BTreeMap<String, u32>,
+    /// Persisted pre-staged bench-test `TruthHost` outcomes keyed by `design_id` (zero process-global static map).
+    #[serde(default)]
+    pub staged_bench_outcomes: BTreeMap<String, StagedBenchOutcomeV2>,
+    /// Persisted daily wreckage & daily-completing sea-trial observations awaiting month-end `TruthHost` batch flush.
+    #[serde(default)]
+    pub pending_daily_observations: Vec<PendingDailyScienceObsV2>,
 }
 
 impl Default for CorpScienceBook {
@@ -3085,6 +3147,8 @@ impl Default for CorpScienceBook {
             domain_states: BTreeMap::new(),
             probe_idempotency_keys: BTreeSet::new(),
             wreckage_domain_weight_bp: BTreeMap::new(),
+            staged_bench_outcomes: BTreeMap::new(),
+            pending_daily_observations: Vec::new(),
         }
     }
 }
@@ -6009,6 +6073,16 @@ impl WorldV2 {
         }
         self.runtime_data = Some(data);
         self.runtime_luts = Some(luts);
+        if !crate::v2::policy_host::is_in_daily_sim_phase()
+            && self.corps.values().any(|c| {
+                c.science.components.values().any(|d| {
+                    matches!(d.stage, ComponentDevStage::BenchTesting { .. })
+                        && !c.science.staged_bench_outcomes.contains_key(&d.id)
+                })
+            })
+        {
+            crate::v2::corp_science::refresh_pending_bench_outcomes_for_world(self);
+        }
     }
 
     /// Bind embedded official base data + pre-baked LUTs (used by `new_world_v2` & test fixtures).
@@ -6037,6 +6111,16 @@ impl WorldV2 {
         self.bundle_hash = data.bundle_hash.clone();
         self.runtime_data = Some(data);
         self.runtime_luts = Some(luts);
+        if !crate::v2::policy_host::is_in_daily_sim_phase()
+            && self.corps.values().any(|c| {
+                c.science.components.values().any(|d| {
+                    matches!(d.stage, ComponentDevStage::BenchTesting { .. })
+                        && !c.science.staged_bench_outcomes.contains_key(&d.id)
+                })
+            })
+        {
+            crate::v2::corp_science::refresh_pending_bench_outcomes_for_world(&mut self);
+        }
         Ok(self)
     }
 

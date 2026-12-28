@@ -1,6 +1,5 @@
 //! Voluntary disclosure only. No process, parts list, costs or unpublished designs.
 use super::{
-    military::{HOP_DELTA_V_COST_MILLI},
     types::*,
     vic3_economy::open_market_partners,
 };
@@ -97,6 +96,12 @@ pub fn publish(
         }
     }
     let s = &bp.specs;
+    let hop_dv_cost = rules_data
+        .i64_at(
+            "/combat/naval_and_regional/movement_and_logistics/hop_delta_v_cost_milli",
+            550,
+        )
+        .max(1);
     let card = Demo {
         house_recipients,
         blueprint_id: bid.into(),
@@ -114,7 +119,7 @@ pub fn publish(
             .is_some_and(|day| *day <= w.clock.day),
         maturity_bp: bp.maturity_bp,
         hull: s.hull_class,
-        round_trip_hops: s.delta_v_milli / (2 * HOP_DELTA_V_COST_MILLI),
+        round_trip_hops: s.delta_v_milli / (2 * hop_dv_cost),
         days_per_hop: crate::v2::military::hop_travel_days_for_data(&rules_data, s.accel_milli),
         firepower_milli: s.firepower_milli,
         armor_milli: s.armor_milli,

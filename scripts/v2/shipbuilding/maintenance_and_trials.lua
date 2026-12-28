@@ -134,6 +134,42 @@ function M.allocate_convex_maintenance_rationing(ctx)
   }
 end
 
+-- 1b. 基于实际到账出资率向量求解单件与整舰维保效能 (`evaluate_realized_maintenance_perf`)
+function M.evaluate_realized_maintenance_perf(ctx)
+  local r = DATA.shipbuilding.maintenance_and_reliability.convex_rationing
+  local parts = ctx.parts or {}
+  local n = #parts
+  local perfs = {}
+  local w_num = 0
+  local w_den = 0
+
+  for i = 1, n do
+    local p = parts[i]
+    local perf = 10000
+    if p.billable == true then
+      perf = perf_from_funding(p.funding_bp or 0)
+      local qty = p.quantity or 1
+      if qty < 1 then qty = 1 end
+      local cw = base_weight_of(p.category) * qty
+      w_num = w_num + cw * perf
+      w_den = w_den + cw
+    else
+      perf = r.perf_floor_bp
+    end
+    perfs[i] = perf
+  end
+
+  local hull_perf = 10000
+  if w_den > 0 then
+    hull_perf = CTX.clamp(w_num // w_den, r.perf_floor_bp, 10000)
+  end
+
+  return {
+    effective_perf_bp = perfs,
+    hull_deferred_maint_perf_bp = hull_perf,
+  }
+end
+
 -- 2. Duane / Crow-AMSAA 可靠性成熟曲线
 function M.compute_duane_reliability(ctx)
   local cfg = DATA.shipbuilding.maintenance_and_reliability.duane_reliability

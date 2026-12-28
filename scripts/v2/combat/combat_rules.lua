@@ -13,11 +13,11 @@ function M.classify_counter_strategy(ctx)
   if depth < cfg.classify_min_depth_bp then
     return { tag = "balanced_recon" }
   end
-  if (ctx.observed_missile_bp or 0) >= 3200 then
+  if (ctx.observed_missile_bp or 0) >= cfg.classify_missile_min_bp then
     return { tag = "anti_missile_swarm" }
-  elseif (ctx.observed_thermal_bp or 0) >= 3500 then
+  elseif (ctx.observed_thermal_bp or 0) >= cfg.classify_thermal_min_bp then
     return { tag = "anti_thermal_beam" }
-  elseif (ctx.observed_kinetic_bp or 0) >= 4500 or (ctx.observed_heavy_armor_bp or 0) >= 4000 then
+  elseif (ctx.observed_kinetic_bp or 0) >= cfg.classify_kinetic_min_bp or (ctx.observed_heavy_armor_bp or 0) >= cfg.classify_armor_min_bp then
     return { tag = "anti_kinetic_heavy" }
   else
     return { tag = "anti_boarding_assault" }
@@ -265,9 +265,17 @@ function M.evaluate_draft_and_demob_policy(ctx)
   local civilian_persons = ctx.civilian_persons or 0
   local already_drafted = ctx.monthly_drafted_persons or 0
   local max_draft_rate_bp = ctx.max_draft_rate_bp or 500
-  local reserved_labor_bp = ctx.reserved_labor_bp or cd.ai_default_reserved_labor_bp
-  if reserved_labor_bp < cd.survival_workforce_floor_bp then
-    reserved_labor_bp = cd.survival_workforce_floor_bp
+  local surv_floor_bp = cd.survival_workforce_floor_bp or 2500
+
+  local protected_bp = ctx.reserved_labor_bp
+  if protected_bp == nil then
+    local res_bp = cd.ai_default_reserved_labor_bp or 2000
+    if ctx.is_player_polity == true then
+      res_bp = ctx.charter_reserved_labor_bp or 0
+    end
+    protected_bp = CTX.clamp(surv_floor_bp + res_bp, surv_floor_bp, 9500)
+  else
+    protected_bp = CTX.clamp(protected_bp, surv_floor_bp, 9500)
   end
 
   local monthly_cap = (total_persons * max_draft_rate_bp) // 10000
@@ -275,21 +283,29 @@ function M.evaluate_draft_and_demob_policy(ctx)
   if remaining_cap < 0 then
     remaining_cap = 0
   end
-  local protected_floor = (total_persons * reserved_labor_bp) // 10000
+  local protected_floor = (total_persons * protected_bp + 9999) // 10000
   local draftable_civ = civilian_persons - protected_floor
   if draftable_civ < 0 then
     draftable_civ = 0
   end
   local req = ctx.requested_persons or 0
-  local actual = req
-  if remaining_cap < actual then actual = remaining_cap end
-  if draftable_civ < actual then actual = draftable_civ end
-  actual = (actual // 1000) * 1000
-  if actual < 0 then actual = 0 end
+  local exceeds_monthly_cap = (already_drafted + req) > monthly_cap
+  local below_protected_floor = (civilian_persons - req) < protected_floor
 
+  local clamped = req
+  if remaining_cap < clamped then clamped = remaining_cap end
+  if draftable_civ < clamped then clamped = draftable_civ end
+  if clamped < 0 then clamped = 0 end
+
+  local actual = req
+  if req <= 0 or exceeds_monthly_cap or below_protected_floor then
+    actual = 0
+  end
+
+  local rate = math.max(1, cd.training_cost_per_1k_persons_milli or 15000)
   local fee_milli = 0
   if actual > 0 then
-    fee_milli = (actual * cd.training_cost_per_1k_persons_milli + 999) // 1000
+    fee_milli = (actual * rate + 999) // 1000
     if fee_milli < 1000 then
       fee_milli = 1000
     end
@@ -297,7 +313,11 @@ function M.evaluate_draft_and_demob_policy(ctx)
 
   return {
     monthly_cap = monthly_cap,
+    protected_bp = protected_bp,
     protected_floor = protected_floor,
+    exceeds_monthly_cap = exceeds_monthly_cap,
+    below_protected_floor = below_protected_floor,
+    clamped_persons = clamped,
     actual_persons = actual,
     fee_milli = fee_milli,
     training_duration_days = cd.training_duration_days,
@@ -327,11 +347,21 @@ end
 -- 10. 外交停战、附庸与战争目标切换规则
 function M.evaluate_diplomacy_and_peace(ctx)
   local cd = DATA.combat.naval_and_regional.commands_and_diplomacy
-  local war_score_bp = ctx.actor_war_score_bp or 0
+  local war_score_a = ctx.actor_war_score_bp or 0
+  local war_score_b = ctx.target_war_score_bp or (-war_score_a)
+  local occ_a = ctx.actor_occupied_systems or 0
+  local occ_b = ctx.target_occupied_systems or 0
+  local goal_a = ctx.actor_goal or "defeat_invader"
+  local goal_b = ctx.target_goal or "defeat_invader"
+  local thresh = cd.vassal_war_score_threshold_bp
+  local actor_vassal_ok = (goal_a == "vassalize") and (occ_a > 0 or war_score_a >= thresh)
+  local target_vassal_ok = (not actor_vassal_ok) and (goal_b == "vassalize") and (occ_b > 0 or war_score_b >= thresh)
   return {
     truce_duration_months = cd.truce_duration_months,
-    vassal_eligible = war_score_bp >= cd.vassal_war_score_threshold_bp,
-    vassal_war_score_threshold_bp = cd.vassal_war_score_threshold_bp,
+    vassal_eligible = (occ_a > 0 or war_score_a >= thresh),
+    actor_vassal_eligible = actor_vassal_ok,
+    target_vassal_eligible = target_vassal_ok,
+    vassal_war_score_threshold_bp = thresh,
     vassal_tribute_bp = cd.vassal_tribute_bp,
     vassal_duration_months = cd.vassal_duration_months,
     peace_starbase_restore_div = cd.peace_starbase_restore_div,
@@ -362,17 +392,31 @@ end
 -- 12. 战时金融与前线集结月结规则 (`mobilization::close_month`)
 function M.evaluate_mobilization_month(ctx)
   local mob = DATA.combat.intel_and_mobilization.mobilization
-  local gdp_milli = ctx.monthly_gdp_milli or 1
-  if gdp_milli < 1 then gdp_milli = 1 end
-  local mandate_milli = ctx.mandate_spending_milli or 0
-  local mandate_bp = CTX.clamp((mandate_milli * 10000) // gdp_milli, 0, 10000)
-  local base_infl = ctx.base_inflation_bp or 0
-  local max_infl = ctx.max_inflation_bp or 2500
-  local inflation_bp = CTX.clamp(
-    base_infl + (mandate_bp * base_infl) // mob.mandate_weight_den,
-    0,
-    max_infl
-  )
+  local prev_basket = ctx.prev_basket_milli or 0
+  local cur_basket = ctx.cur_basket_milli or 0
+  local inflation_bp = 0
+  if prev_basket > 0 then
+    local diff = cur_basket - prev_basket
+    local raw_infl = 0
+    if (diff < 0) then
+      raw_infl = -(((-diff) * 10000) // prev_basket)
+    else
+      raw_infl = (diff * 10000) // prev_basket
+    end
+    inflation_bp = CTX.clamp(raw_infl, -10000, 10000)
+  elseif ctx.base_inflation_bp ~= nil then
+    local gdp_milli = ctx.monthly_gdp_milli or 1
+    if gdp_milli < 1 then gdp_milli = 1 end
+    local mandate_milli = ctx.mandate_spending_milli or 0
+    local mandate_bp = CTX.clamp((mandate_milli * 10000) // gdp_milli, 0, 10000)
+    local base_infl = ctx.base_inflation_bp or 0
+    local max_infl = ctx.max_inflation_bp or 2500
+    inflation_bp = CTX.clamp(
+      base_infl + (mandate_bp * base_infl) // math.max(1, mob.mandate_weight_den),
+      0,
+      max_infl
+    )
+  end
 
   local tax_milli = ctx.last_monthly_tax_milli or 0
   local cap_milli = tax_milli * mob.war_bond_cap_tax_months
@@ -384,9 +428,20 @@ function M.evaluate_mobilization_month(ctx)
   local max_sub_bp = ctx.max_household_sub_bp or 3500
   local sub_limit_milli = (hh_bal_milli * max_sub_bp) // 10000
 
+  local offer_milli = ctx.monthly_offer_milli or 0
+  local net_wage = ctx.net_wage_milli or 0
+  local eff_offer = offer_milli
+  if net_wage < eff_offer then
+    eff_offer = net_wage
+  end
+  if eff_offer < 0 then
+    eff_offer = 0
+  end
+
   return {
     inflation_bp = inflation_bp,
     war_bond_cap_milli = cap_milli,
+    effective_offer_milli = eff_offer,
     household_sub_limit_milli = sub_limit_milli,
     unmatured_haircut_bp = mob.unmatured_haircut_bp,
     legacy_migration_coupon_bp = mob.legacy_migration_coupon_bp,

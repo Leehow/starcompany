@@ -36,7 +36,8 @@ use crate::v2::types::{
     ComponentSpecsV2, ComponentTestReport, ControllerKind, CorpDoctrine, CorpScienceBook,
     CorpState, DetRng, DomainObservationState, EmpiricalSamplePoint, HullClass, ItemKey,
     JitProcurementChannel, LocationId, MaterialFamily, MaterialScienceState, OwnerId,
-    PatentPolicy, PatentRecordV2, PhysicsDomain, PhysicsLawState, WorldV2,
+    PatentPolicy, PatentRecordV2, PendingDailyScienceObsV2, PendingObsKindV2, PhysicsDomain,
+    PhysicsLawState, StagedBenchOutcomeV2, WorldV2,
 };
 use crate::v2::vic3_economy;
 
@@ -568,6 +569,8 @@ pub fn init_corp_science_with_data(rng_secret: &str, data: &CompiledV2Data) -> C
         domain_states,
         probe_idempotency_keys: BTreeSet::new(),
         wreckage_domain_weight_bp: BTreeMap::new(),
+        staged_bench_outcomes: BTreeMap::new(),
+        pending_daily_observations: Vec::new(),
     };
 
     for def in data.gen0_components.components.values() {
@@ -652,18 +655,173 @@ pub fn init_corp_science_with_data(rng_secret: &str, data: &CompiledV2Data) -> C
     book
 }
 
-fn eval_law_prior_lua(
-    data: &std::sync::Arc<CompiledV2Data>,
+#[inline]
+fn sci_val<'a>(
+    data: &'a CompiledV2Data,
+    luts: Option<&'a BakedLutBank>,
+    lut_suffix: &str,
+    data_suffix: &str,
+) -> Option<&'a serde_json::Value> {
+    let lut_ptr = format!("/science_daily{lut_suffix}");
+    let data_ptr = format!("/physics/subtypes_and_fitting{data_suffix}");
+    luts.and_then(|l| l.rule_at(&lut_ptr))
+        .or_else(|| data.section(&data_ptr))
+}
+
+#[inline]
+fn sci_i64(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    suffix: &str,
+    fallback: i64,
+) -> i64 {
+    sci_val(data, luts, suffix, suffix)
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(fallback)
+}
+
+#[inline]
+fn opt_luts_for_data(data: &CompiledV2Data) -> Option<std::sync::Arc<BakedLutBank>> {
+    if data.bundle_hash == CompiledV2Data::official_base_static().bundle_hash {
+        Some(policy_host::official_base_luts())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn trunc_div_i64(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        0
+    } else {
+        a / b
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LawPriorEval {
+    estimated_sweet_spot_bp: i64,
+    uncertainty_band_bp: u32,
+    estimated_safe_intensity_bp: i64,
+    law_yield_bp: i64,
+    curve_points: Vec<LawCurveSampleView>,
+}
+
+fn lookup_process_val<'a>(
+    data: &'a CompiledV2Data,
+    luts: Option<&'a BakedLutBank>,
+    process_id: &str,
+) -> Option<&'a serde_json::Value> {
+    if !process_id.is_empty() {
+        let p = format!("/processes/{process_id}");
+        if let Some(v) = sci_val(data, luts, &p, &p) {
+            return Some(v);
+        }
+    }
+    sci_val(data, luts, "/processes/proc_standard", "/processes/proc_standard")
+}
+
+fn compute_sweet_spot_bp_baked(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    domain_index: i64,
+    best_sample_tuning_bp: Option<u16>,
+) -> i64 {
+    let min_bp = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_min_bp", 1_500);
+    let max_bp = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_max_bp", 9_200);
+    if let Some(best) = best_sample_tuning_bp {
+        return i64::from(best).clamp(min_bp, max_bp);
+    }
+    let base_bp = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_prior_base_bp", 5_200);
+    let step_bp = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_prior_step_bp", 350);
+    let prior_min = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_prior_min_bp", 2_000);
+    (base_bp + domain_index * step_bp).clamp(prior_min, max_bp)
+}
+
+fn compute_safe_intensity_bp_baked(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    mat_char_bp: u32,
+    process_id: &str,
+) -> i64 {
+    let proc_bonus = lookup_process_val(data, luts, process_id)
+        .and_then(|v| v.get("safe_intensity_bonus_bp"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let char_bp = i64::from(mat_char_bp).clamp(0, 10_000);
+    let base = sci_i64(data, luts, "/law_and_spec_curves/safe_intensity_base_bp", 5_200);
+    let pct = sci_i64(data, luts, "/law_and_spec_curves/safe_intensity_char_pct", 35);
+    let min_bp = sci_i64(data, luts, "/law_and_spec_curves/safe_intensity_min_bp", 4_500);
+    let max_bp = sci_i64(data, luts, "/law_and_spec_curves/safe_intensity_max_bp", 9_800);
+    (base + (char_bp * pct).div_euclid(100) + proc_bonus).clamp(min_bp, max_bp)
+}
+
+fn compute_prior_law_yield_bp_baked(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    sweet_bp: i64,
+    intensity_bp: i64,
+    tuning_bp: i64,
+) -> i64 {
+    use sc_v2_data::ops::math as v2math;
+
+    let min_inten = sci_i64(data, luts, "/law_and_spec_curves/law_yield_min_inten_bp", 1_800);
+    let inten = intensity_bp.clamp(min_inten, 10_000);
+    let tune = tuning_bp.clamp(0, 10_000);
+
+    let eff_floor = sci_i64(data, luts, "/law_and_spec_curves/law_yield_eff_floor_bp", 2_000);
+    let eff_inten = eff_floor.max(inten);
+    let base_gain_c = sci_i64(data, luts, "/law_and_spec_curves/law_yield_base_gain_bp", 9_200);
+    let lin_pct = sci_i64(data, luts, "/law_and_spec_curves/law_yield_linear_pct", 22);
+    let sqrt_mult = sci_i64(data, luts, "/law_and_spec_curves/law_yield_sqrt_mult", 16);
+    let slope_bp = sci_i64(data, luts, "/law_and_spec_curves/law_yield_slope_bp", 10_000);
+
+    let base_gain = base_gain_c
+        + ((eff_inten - eff_floor) * lin_pct).div_euclid(100)
+        + v2math::isqrt_i64(eff_inten) * sqrt_mult;
+    let scaled_gain = v2math::mul_div_round(base_gain, slope_bp, 10_000);
+
+    let diff = (tune - sweet_bp).abs();
+    let res_peak = sci_i64(data, luts, "/law_and_spec_curves/law_yield_res_peak_bp", 10_200);
+    let quad_div = sci_i64(data, luts, "/law_and_spec_curves/law_yield_res_quad_div", 14_000).max(1);
+    let lin_div = sci_i64(data, luts, "/law_and_spec_curves/law_yield_res_lin_div", 16).max(1);
+    let res_min = sci_i64(data, luts, "/law_and_spec_curves/law_yield_res_min_bp", 6_800);
+    let res_raw = res_peak - ((diff * diff).div_euclid(quad_div)) - (diff.div_euclid(lin_div));
+    let res_mult_bp = res_raw.clamp(res_min, res_peak);
+
+    let knee = sci_i64(data, luts, "/law_and_spec_curves/law_yield_knee_bp", 7_200);
+    let over_knee = (inten - knee).max(0);
+    let knee_turb_bp = if over_knee > 0 {
+        let turb_max = sci_i64(data, luts, "/law_and_spec_curves/law_yield_turb_max_bp", 2_800);
+        let turb_off = sci_i64(data, luts, "/law_and_spec_curves/law_yield_turb_offset_bp", 400);
+        let turb_div = sci_i64(data, luts, "/law_and_spec_curves/law_yield_turb_div", 2_400).max(1);
+        turb_max.min((over_knee * (diff + turb_off)).div_euclid(turb_div))
+    } else {
+        0
+    };
+
+    let raw_yield = v2math::mul_div_round(scaled_gain, res_mult_bp, 10_000) - knee_turb_bp;
+    let y_min = sci_i64(data, luts, "/law_and_spec_curves/law_yield_min_bp", 3_000);
+    let y_max = sci_i64(data, luts, "/law_and_spec_curves/law_yield_max_bp", 16_800);
+    raw_yield.clamp(y_min, y_max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_law_prior_baked(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
     law: Option<&PhysicsLawState>,
     mat_char_bp: u32,
     process_id: &str,
     intensity_bp: u16,
     tuning_bp: u16,
     include_curve: bool,
-) -> serde_json::Value {
+) -> LawPriorEval {
+    use sc_v2_data::ops::math as v2math;
+
     let (dom_idx, fit_bp, best_opt) = match law {
         Some(l) => (
-            l.domain.index(),
+            l.domain.index() as i64,
             l.fit_precision_bp,
             l.samples
                 .iter()
@@ -672,23 +830,650 @@ fn eval_law_prior_lua(
         ),
         None => (0, 3_000, None),
     };
-    policy_host::eval_data_lua_policy(
+    let sweet = compute_sweet_spot_bp_baked(data, luts, dom_idx, best_opt);
+    let fit_clamped = i64::from(fit_bp).clamp(0, 10_000);
+    let band_min = sci_i64(data, luts, "/law_and_spec_curves/uncertainty_band_min_bp", 50);
+    let band_pct = sci_i64(data, luts, "/law_and_spec_curves/uncertainty_band_pct", 26);
+    let band = band_min.max(((10_000 - fit_clamped) * band_pct).div_euclid(100));
+    let safe_inten = compute_safe_intensity_bp_baked(data, luts, mat_char_bp, process_id);
+    let y_bp = compute_prior_law_yield_bp_baked(
         data,
-        "science/component_and_lab.lua",
-        "evaluate_law_prior_and_curve",
-        &serde_json::json!({
-            "domain_index": dom_idx,
-            "has_best_sample": best_opt.is_some(),
-            "best_sample_tuning_bp": best_opt.unwrap_or(5_200),
-            "fit_precision_bp": fit_bp,
-            "mat_characterization_bp": mat_char_bp,
-            "process_id": process_id,
-            "intensity_bp": intensity_bp,
-            "tuning_bp": tuning_bp,
-            "include_curve": include_curve,
-        }),
+        luts,
+        sweet,
+        i64::from(intensity_bp),
+        i64::from(tuning_bp),
+    );
+
+    let mut pts = Vec::new();
+    if include_curve {
+        let x_start = sci_i64(data, luts, "/law_and_spec_curves/curve_view_x_start_bp", 2_000);
+        let x_end = sci_i64(data, luts, "/law_and_spec_curves/curve_view_x_end_bp", 10_000);
+        let x_step = sci_i64(data, luts, "/law_and_spec_curves/curve_view_x_step_bp", 500).max(1);
+        let reg_base = sci_i64(data, luts, "/law_and_spec_curves/curve_view_regime_base_bp", 7_000);
+        let reg_pct = sci_i64(data, luts, "/law_and_spec_curves/curve_view_regime_x_pct", 60);
+        let min_lo = sci_i64(data, luts, "/law_and_spec_curves/curve_view_min_lower_bp", 3_000);
+        let mut x = x_start;
+        while x <= x_end {
+            let pred = compute_prior_law_yield_bp_baked(data, luts, sweet, x, sweet);
+            let regime_scale_bp = reg_base + (x * reg_pct).div_euclid(100);
+            let local_err = v2math::mul_div_round(band, regime_scale_bp, 10_000);
+            pts.push(LawCurveSampleView {
+                intensity_bp: x.clamp(0, u16::MAX as i64) as u16,
+                predicted_yield_bp: pred,
+                lower_bound_bp: min_lo.max(pred - local_err),
+                upper_bound_bp: pred + local_err,
+            });
+            x += x_step;
+        }
+    }
+
+    LawPriorEval {
+        estimated_sweet_spot_bp: sweet,
+        uncertainty_band_bp: band.max(0) as u32,
+        estimated_safe_intensity_bp: safe_inten,
+        law_yield_bp: y_bp,
+        curve_points: pts,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_law_prior_with_bundle(
+    data: &std::sync::Arc<CompiledV2Data>,
+    luts: Option<&BakedLutBank>,
+    law: Option<&PhysicsLawState>,
+    mat_char_bp: u32,
+    process_id: &str,
+    intensity_bp: u16,
+    tuning_bp: u16,
+    include_curve: bool,
+) -> LawPriorEval {
+    if !policy_host::is_in_daily_sim_phase() {
+        let (dom_idx, fit_bp, best_opt) = match law {
+            Some(l) => (
+                l.domain.index(),
+                l.fit_precision_bp,
+                l.samples
+                    .iter()
+                    .max_by_key(|s| (s.measured_yield_bp, s.day))
+                    .map(|s| s.tuning_bp),
+            ),
+            None => (0, 3_000, None),
+        };
+        if let Ok(out) = policy_host::eval_data_lua_policy(
+            data,
+            "science/component_and_lab.lua",
+            "evaluate_law_prior_and_curve",
+            &serde_json::json!({
+                "domain_index": dom_idx,
+                "has_best_sample": best_opt.is_some(),
+                "best_sample_tuning_bp": best_opt.unwrap_or(5_200),
+                "fit_precision_bp": fit_bp,
+                "mat_characterization_bp": mat_char_bp,
+                "process_id": process_id,
+                "intensity_bp": intensity_bp,
+                "tuning_bp": tuning_bp,
+                "include_curve": include_curve,
+            }),
+        ) {
+            let mut pts = Vec::new();
+            if include_curve {
+                if let Some(arr) = out["curve_points"].as_array() {
+                    for item in arr {
+                        pts.push(LawCurveSampleView {
+                            intensity_bp: item["intensity_bp"].as_u64().unwrap_or(2_000) as u16,
+                            predicted_yield_bp: item["predicted_yield_bp"]
+                                .as_i64()
+                                .unwrap_or(10_000),
+                            lower_bound_bp: item["lower_bound_bp"].as_i64().unwrap_or(3_000),
+                            upper_bound_bp: item["upper_bound_bp"].as_i64().unwrap_or(13_000),
+                        });
+                    }
+                }
+            }
+            return LawPriorEval {
+                estimated_sweet_spot_bp: out["estimated_sweet_spot_bp"].as_i64().unwrap_or(5_200),
+                uncertainty_band_bp: out["uncertainty_band_bp"].as_u64().unwrap_or(50) as u32,
+                estimated_safe_intensity_bp: out["estimated_safe_intensity_bp"]
+                    .as_i64()
+                    .unwrap_or(6_500),
+                law_yield_bp: out["law_yield_bp"].as_i64().unwrap_or(10_000),
+                curve_points: pts,
+            };
+        }
+    }
+    eval_law_prior_baked(
+        data,
+        luts,
+        law,
+        mat_char_bp,
+        process_id,
+        intensity_bp,
+        tuning_bp,
+        include_curve,
     )
-    .expect("component_and_lab.lua:evaluate_law_prior_and_curve must evaluate cleanly")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BakedScienceGains {
+    law_gain_bp: u32,
+    mat_gain_bp: u32,
+    next_law_fit_bp: u32,
+    next_mat_char_bp: u32,
+    next_mat_grade: u8,
+    next_emp_fit_bp: u32,
+}
+
+fn evaluate_bench_or_probe_gains_baked(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    event_kind: &str,
+    is_skunkworks: bool,
+    law_fit_bp: u32,
+    mat_char_bp: u32,
+    prev_emp_fit_bp: u32,
+) -> BakedScienceGains {
+    let lr_i64 = |field: &str, fb: i64| -> i64 {
+        sci_i64(data, luts, &format!("/lab_and_royalties/{field}"), fb)
+    };
+    let law_fit = i64::from(law_fit_bp).clamp(0, 10_000);
+    let mat_char = i64::from(mat_char_bp).clamp(0, 10_000);
+    let law_rem = 10_000 - law_fit;
+    let mat_rem = 10_000 - mat_char;
+
+    let (law_gain, mat_gain) = if event_kind == "bench" {
+        let skunk_pct = if is_skunkworks {
+            lr_i64("bench_skunkworks_gain_pct", 125)
+        } else {
+            100
+        };
+        let lg = law_rem.min(
+            ((lr_i64("bench_law_base_gain_bp", 420)
+                + law_rem.div_euclid(lr_i64("bench_law_rem_div", 8).max(1)))
+                * skunk_pct)
+                .div_euclid(100),
+        );
+        let mg = mat_rem.min(
+            ((lr_i64("bench_mat_base_gain_bp", 380)
+                + mat_rem.div_euclid(lr_i64("bench_mat_rem_div", 9).max(1)))
+                * skunk_pct)
+                .div_euclid(100),
+        );
+        (lg, mg)
+    } else if event_kind == "probe" {
+        let lg = law_rem.min(
+            lr_i64("probe_law_base_gain_bp", 280)
+                + law_rem.div_euclid(lr_i64("probe_law_rem_div", 12).max(1)),
+        );
+        let mg = mat_rem.min(
+            lr_i64("probe_mat_base_gain_bp", 240)
+                + mat_rem.div_euclid(lr_i64("probe_mat_rem_div", 14).max(1)),
+        );
+        (lg, mg)
+    } else {
+        let lg = law_rem.min(
+            lr_i64("sea_trial_law_base_gain_bp", 360)
+                + law_rem.div_euclid(lr_i64("sea_trial_law_rem_div", 10).max(1)),
+        );
+        (lg, 0)
+    };
+
+    let next_law = (law_fit + law_gain).clamp(0, 10_000) as u32;
+    let next_mat = (mat_char + mat_gain).clamp(0, 10_000) as u32;
+    let emp_boost = lr_i64("bench_emp_boost_base_bp", 2_600)
+        + i64::from(next_law).div_euclid(lr_i64("bench_emp_boost_law_div", 3).max(1))
+        + i64::from(next_mat).div_euclid(lr_i64("bench_emp_boost_mat_div", 4).max(1));
+    let next_emp_fit = (i64::from(prev_emp_fit_bp) + emp_boost).clamp(0, 10_000) as u32;
+    let next_grade = material_grade_for_bp_with_data(data, next_mat);
+
+    BakedScienceGains {
+        law_gain_bp: law_gain.max(0) as u32,
+        mat_gain_bp: mat_gain.max(0) as u32,
+        next_law_fit_bp: next_law,
+        next_mat_char_bp: next_mat,
+        next_mat_grade: next_grade,
+        next_emp_fit_bp: next_emp_fit,
+    }
+}
+
+/// Pure-integer sanitized cosmic observation evaluator matching `scripts/v2/cosmos/eval.lua::evaluate_sample`
+/// bit-for-bit (`0` Lua VM calls, preserving 0-bit low-energy `x1_bp <= 6_000` side-channel isolation).
+fn sample_cosmic_observation_from_truth_baked(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    truth: &CosmicLawTruth,
+    req: &CosmosSampleRequest,
+) -> ObservationOutcome {
+    use sc_v2_data::ops::math as v2math;
+
+    let tier = req.noise_tier.min(3);
+    let default_sigma = match tier {
+        0 => 60,
+        1 => 160,
+        2 => 340,
+        _ => 520,
+    };
+    let sigma = luts
+        .and_then(|l| l.rule_at(&format!("/science_daily/noise_sigma_by_tier/{tier}")))
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            data.section(&format!("/physics/noise_tiers/{tier}"))
+                .and_then(serde_json::Value::as_i64)
+        })
+        .unwrap_or(default_sigma);
+
+    let (y_true, h_true, i_true, failure_code) =
+        if let Some(dom) = truth.domains.get(&req.domain_id) {
+            let x1 = req.x1_bp.clamp(0, 10_000);
+            let x2 = req.x2_bp.clamp(0, 10_000);
+            let mat_id = if req.material_id.is_empty() {
+                "superalloy"
+            } else {
+                req.material_id.as_str()
+            };
+
+            let mut y_bp = 10_000 + v2math::mul_div_round(x1 - 2_400, dom.low_slope_bp, 36_000);
+            let mut heat_bp = dom.base_heat_bp;
+            let mut instab_bp = 120i64;
+            let mut fail_code = 0u8;
+
+            if x1 > 3_500 {
+                let dm = x1 - 3_500;
+                let dm2 = dm * dm;
+                let m_ramp = v2math::mul_div_round(dm2, 10_000, dm2 + 360_000);
+                let mid_rise = v2math::mul_div_round(dm2, 550, dm2 + 2_000_000);
+                let mid_lor = v2math::lorentzian_2d_bp(
+                    x1,
+                    dom.mid_peak_x1_bp,
+                    dom.mid_width_x1_bp,
+                    x2,
+                    dom.mid_peak_x2_bp,
+                    dom.mid_width_x2_bp,
+                );
+                let mid_peak = v2math::mul_bp(v2math::mul_bp(dom.mid_gain_bp, mid_lor), m_ramp);
+                y_bp += mid_rise + mid_peak;
+                heat_bp += v2math::mul_div_round(dm.clamp(0, 2_500), 850, 2_500);
+                instab_bp += v2math::mul_div_round(dm.clamp(0, 2_500), 300, 2_500);
+            }
+
+            if x1 > 6_000 {
+                let dx = x1 - 6_000;
+                let dx2 = dx * dx;
+                let ramp_bp = v2math::mul_div_round(dx2, 10_000, dx2 + 360_000);
+
+                let scale_bp = req.scale_bp.clamp(2_000, 35_000);
+                let pol = dom.scale_polarity;
+                let scale_shift = (pol * (scale_bp - 10_000)).div_euclid(25);
+                let scale_amp_bp =
+                    (10_000 + (pol * (scale_bp - 10_000)).div_euclid(12)).clamp(8_200, 12_200);
+                let amp = v2math::mul_bp(dom.high_amp_bp, scale_amp_bp);
+
+                let (delta_x1, delta_x2, therm_lim) = dom
+                    .material_offsets
+                    .get(mat_id)
+                    .map(|m| (m.delta_x1_bp, m.delta_x2_bp, m.thermal_limit_bp))
+                    .unwrap_or((0, 0, 9_000));
+                let eff_x1 = x1 + delta_x1;
+                let eff_x2 = x2 + delta_x2;
+
+                let (mut delta_y, mut delta_heat, mut delta_instab) =
+                    match dom.surface_family.as_str() {
+                        "monotone_saturation" => {
+                            let x_sat = v2math::sigmoid_alg_bp(
+                                eff_x1,
+                                dom.high_x1_bp + scale_shift,
+                                900,
+                            );
+                            let x2_aln = 6_000
+                                + v2math::mul_bp(
+                                    4_000,
+                                    v2math::lorentzian_1d_bp(
+                                        eff_x2,
+                                        dom.high_x2_bp,
+                                        dom.high_width_x2_bp,
+                                    ),
+                                );
+                            (
+                                v2math::mul_bp(
+                                    v2math::mul_bp(amp, v2math::mul_bp(x_sat, x2_aln)),
+                                    ramp_bp,
+                                ),
+                                v2math::mul_bp(v2math::mul_div_round(dx, 1_400, 4_000), ramp_bp),
+                                v2math::mul_bp(v2math::mul_div_round(dx, 750, 4_000), ramp_bp),
+                            )
+                        }
+                        "power_cliff" => {
+                            let eff_cliff = dom.cliff_x1_bp + scale_shift;
+                            let x2_aln = 5_500
+                                + v2math::mul_bp(
+                                    4_500,
+                                    v2math::lorentzian_1d_bp(
+                                        eff_x2,
+                                        dom.high_x2_bp,
+                                        dom.high_width_x2_bp,
+                                    ),
+                                );
+                            if eff_x1 <= eff_cliff {
+                                let span = (eff_cliff - 6_000).max(600);
+                                let prog_bp = v2math::mul_div_round(eff_x1 - 6_000, 10_000, span)
+                                    .clamp(0, 10_000);
+                                let pow_rise = v2math::pow_bp(10_000 + prog_bp, 13_000) - 10_000;
+                                let shape_x1 = v2math::mul_div_round(pow_rise, 10_000, 14_623)
+                                    .clamp(0, 10_000);
+                                (
+                                    v2math::mul_bp(
+                                        v2math::mul_bp(amp, v2math::mul_bp(shape_x1, x2_aln)),
+                                        ramp_bp,
+                                    ),
+                                    v2math::mul_bp(
+                                        v2math::mul_div_round(prog_bp, 1_650, 10_000),
+                                        ramp_bp,
+                                    ),
+                                    v2math::mul_bp(
+                                        v2math::mul_div_round(
+                                            v2math::mul_bp(prog_bp, prog_bp),
+                                            900,
+                                            10_000,
+                                        ),
+                                        ramp_bp,
+                                    ),
+                                )
+                            } else {
+                                let over = eff_x1 - eff_cliff;
+                                let cliff_drop =
+                                    v2math::mul_div_round(over, dom.cliff_severity_bp, 450);
+                                if over > 200 {
+                                    fail_code = 2;
+                                }
+                                (
+                                    v2math::mul_bp(v2math::mul_bp(amp, x2_aln) - cliff_drop, ramp_bp),
+                                    v2math::mul_bp(2_400 + over * 4, ramp_bp),
+                                    v2math::mul_bp(3_400 + over * 5, ramp_bp),
+                                )
+                            }
+                        }
+                        "phase_step" => {
+                            let eff_phase = dom.phase_x1_bp + scale_shift;
+                            let step_x1 = v2math::sigmoid_alg_bp(eff_x1, eff_phase, 180);
+                            let win_x2 = v2math::lorentzian_1d_bp(
+                                eff_x2,
+                                dom.phase_x2_bp,
+                                dom.phase_width_x2_bp,
+                            );
+                            let phase_lock = v2math::mul_bp(step_x1, win_x2);
+                            let pre_rise = v2math::mul_div_round(dx, 650, 4_000);
+                            let off_win = v2math::mul_bp(step_x1, 10_000 - win_x2);
+                            (
+                                v2math::mul_bp(pre_rise + v2math::mul_bp(amp, phase_lock), ramp_bp),
+                                v2math::mul_bp(
+                                    v2math::mul_div_round(dx, 1_850, 4_000)
+                                        - v2math::mul_bp(dom.phase_heat_drop_bp, phase_lock),
+                                    ramp_bp,
+                                ),
+                                v2math::mul_bp(
+                                    420 + v2math::mul_div_round(off_win, 2_600, 10_000),
+                                    ramp_bp,
+                                ),
+                            )
+                        }
+                        _ => {
+                            let eff_p2 = dom.high_x1_bp + scale_shift;
+                            let valley_c1 = (eff_p2 - 1_250).clamp(6_400, 8_000);
+                            let valley = v2math::lorentzian_1d_bp(eff_x1, valley_c1, 520);
+                            let peak2 = v2math::lorentzian_2d_bp(
+                                eff_x1,
+                                eff_p2,
+                                dom.high_width_x1_bp,
+                                eff_x2,
+                                dom.high_x2_bp,
+                                dom.high_width_x2_bp,
+                            );
+                            let raw_twin = v2math::mul_bp(amp, peak2)
+                                - v2math::mul_bp(v2math::mul_bp(amp, 2_200), valley);
+                            (
+                                v2math::mul_bp(raw_twin, ramp_bp),
+                                v2math::mul_bp(
+                                    v2math::mul_div_round(dx, 1_500, 4_000)
+                                        + v2math::mul_bp(850, valley),
+                                    ramp_bp,
+                                ),
+                                v2math::mul_bp(
+                                    480 + v2math::mul_bp(1_600, valley)
+                                        + v2math::mul_div_round(10_000 - peak2, 850, 10_000),
+                                    ramp_bp,
+                                ),
+                            )
+                        }
+                    };
+
+                let mut in_slot = 0u8;
+                for edge in &truth.couplings {
+                    if edge.dst_domain_id == req.domain_id {
+                        in_slot += 1;
+                        let u_val = match in_slot {
+                            1 => req.u1_bp.clamp(0, 10_000),
+                            2 => req.u2_bp.clamp(0, 10_000),
+                            _ => 0,
+                        };
+                        let w = edge.weight_bp;
+                        if w > 0 {
+                            delta_y += v2math::mul_bp(
+                                v2math::mul_bp(v2math::mul_div_round(w, u_val, 10_000), 3_200),
+                                ramp_bp,
+                            );
+                            delta_heat -= v2math::mul_bp(
+                                v2math::mul_div_round(w, u_val, 35_000),
+                                ramp_bp,
+                            );
+                        } else if w < 0 {
+                            let neg_w = -w;
+                            delta_y -= v2math::mul_bp(
+                                v2math::mul_div_round(neg_w, u_val, 35_000),
+                                ramp_bp,
+                            );
+                            delta_heat += v2math::mul_bp(
+                                v2math::mul_div_round(neg_w, u_val, 30_000),
+                                ramp_bp,
+                            );
+                            delta_instab += v2math::mul_bp(
+                                v2math::mul_div_round(neg_w, u_val, 40_000),
+                                ramp_bp,
+                            );
+                        }
+                    }
+                }
+
+                if x1 > therm_lim {
+                    let over_t = x1 - therm_lim;
+                    delta_heat += over_t * 3;
+                    delta_instab += over_t * 4;
+                    if over_t > 600 && fail_code == 0 {
+                        fail_code = 1;
+                    }
+                }
+
+                y_bp += delta_y;
+                heat_bp += delta_heat;
+                instab_bp += delta_instab;
+            }
+
+            if y_bp > 15_800 {
+                let ov = y_bp - 15_800;
+                y_bp = 15_800 + v2math::mul_div_round(ov, 1_000, ov + 1_000);
+            }
+            y_bp = y_bp.clamp(3_000, 16_800);
+            heat_bp = heat_bp.clamp(5_000, 28_000);
+            instab_bp = instab_bp.clamp(0, 10_000);
+
+            if instab_bp >= 6_500 && fail_code == 0 {
+                fail_code = 3;
+            } else if heat_bp >= 16_500 && fail_code == 0 {
+                fail_code = 1;
+            }
+            (y_bp, heat_bp, instab_bp, fail_code)
+        } else {
+            (10_000, 10_000, 0, 0)
+        };
+
+    let roll = req.noise_roll_bp.clamp(-10_000, 10_000);
+    let y_noise = v2math::mul_bp(sigma, roll);
+    let h_noise = y_noise.div_euclid(2);
+    let i_noise = y_noise.div_euclid(3);
+
+    ObservationOutcome {
+        measured_y_bp: (y_true + y_noise).clamp(2_500, 17_500),
+        measured_heat_bp: (h_true + h_noise).clamp(4_500, 29_000),
+        measured_instability_bp: (i_true + i_noise).clamp(0, 10_000),
+        noise_tier: tier,
+        failure_code,
+    }
+}
+
+/// Pre-compute and persist deterministic `ObservationOutcome` inside `corp.science.staged_bench_outcomes`
+/// for all active `BenchTesting` components in `world` against `world.data().bundle_hash` (`B2`, `M1`).
+pub fn refresh_pending_bench_outcomes_for_world(world: &mut WorldV2) {
+    if policy_host::is_in_daily_sim_phase() {
+        return;
+    }
+    let Ok(truth) = ensure_world_cosmic_truth(world) else {
+        return;
+    };
+    let data = world.data_arc();
+    let luts = world.runtime_luts.clone();
+    let rng_secret = world.rng_secret.clone();
+    let cosmos_genesis_id = world.cosmos_genesis_id.clone();
+    let corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+
+    struct PendingJobMeta {
+        corp_id: String,
+        design_id: String,
+        reserved_sample_seq: u64,
+        revision: u16,
+        intensity_bp: u16,
+        tuning_bp: u16,
+        material_idx: u8,
+        process_id: String,
+        truth_u1: i64,
+        truth_u2: i64,
+        noise_roll_bp: i64,
+    }
+
+    let mut pending: Vec<(PendingJobMeta, CosmosSampleRequest)> = Vec::new();
+    for cid in &corp_ids {
+        let active_jobs: Vec<(ComponentDesignV2, u64)> = {
+            let Some(corp) = world.corps.get_mut(cid) else {
+                continue;
+            };
+            ensure_corp_domain_states(&mut corp.science);
+            corp.science.staged_bench_outcomes.retain(|comp_id, _| {
+                corp.science
+                    .components
+                    .get(comp_id)
+                    .is_some_and(|d| matches!(d.stage, ComponentDevStage::BenchTesting { .. }))
+            });
+            let active_comps: Vec<ComponentDesignV2> = corp
+                .science
+                .components
+                .values()
+                .filter(|d| matches!(d.stage, ComponentDevStage::BenchTesting { .. }))
+                .cloned()
+                .collect();
+            let mut jobs = Vec::with_capacity(active_comps.len());
+            for snap in active_comps {
+                let cosmic_dom = cosmic_domain_for_category(snap.category);
+                let existing_seq = corp
+                    .science
+                    .staged_bench_outcomes
+                    .get(&snap.id)
+                    .filter(|st| st.revision == snap.revision && st.reserved_sample_seq > 0)
+                    .map(|st| st.reserved_sample_seq);
+                let reserved_seq = if let Some(seq) = existing_seq {
+                    if let Some(ds) = corp.science.domain_states.get_mut(cosmic_dom) {
+                        ds.sample_seq = ds.sample_seq.max(seq);
+                    }
+                    seq
+                } else {
+                    let ds = corp.science.domain_states.get_mut(cosmic_dom).unwrap();
+                    ds.sample_seq = ds.sample_seq.saturating_add(1);
+                    ds.sample_seq
+                };
+                jobs.push((snap, reserved_seq));
+            }
+            jobs
+        };
+
+        for (snap, reserved_seq) in active_jobs {
+            let cosmic_dom = cosmic_domain_for_category(snap.category);
+            let mut rng = DetRng::from_parts(
+                &rng_secret,
+                "v2_sci_sample",
+                hash_sample_seed(cid, cosmic_dom, reserved_seq),
+            );
+            let noise_roll_bp = rng.range_i64(-10_000, 10_000);
+            let (truth_u1, truth_u2) =
+                truth_coupling_inputs_for_eval(world, &truth, cid, cosmic_dom);
+            let req = CosmosSampleRequest {
+                domain_id: cosmic_dom.to_string(),
+                x1_bp: snap.intensity_bp as i64,
+                x2_bp: snap.tuning_bp as i64,
+                scale_bp: 10_000,
+                material_id: material_slug(snap.material_family).to_string(),
+                u1_bp: truth_u1,
+                u2_bp: truth_u2,
+                noise_roll_bp,
+                noise_tier: 1,
+            };
+            let meta = PendingJobMeta {
+                corp_id: cid.clone(),
+                design_id: snap.id,
+                reserved_sample_seq: reserved_seq,
+                revision: snap.revision,
+                intensity_bp: snap.intensity_bp,
+                tuning_bp: snap.tuning_bp,
+                material_idx: snap.material_family.index() as u8,
+                process_id: snap.process_id,
+                truth_u1,
+                truth_u2,
+                noise_roll_bp,
+            };
+            pending.push((meta, req));
+        }
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+
+    let reqs: Vec<CosmosSampleRequest> = pending.iter().map(|(_, r)| r.clone()).collect();
+    let outcomes = policy_host::sample_cosmic_observations_batch_transient(&data, &truth, &reqs)
+        .unwrap_or_else(|_| {
+            reqs.iter()
+                .map(|r| {
+                    sample_cosmic_observation_from_truth_baked(&data, luts.as_deref(), &truth, r)
+                })
+                .collect()
+        });
+
+    for ((meta, _), outcome) in pending.into_iter().zip(outcomes.into_iter()) {
+        if let Some(corp) = world.corps.get_mut(&meta.corp_id) {
+            corp.science.staged_bench_outcomes.insert(
+                meta.design_id,
+                StagedBenchOutcomeV2 {
+                    bundle_hash: data.bundle_hash.clone(),
+                    cosmos_genesis_id: cosmos_genesis_id.clone(),
+                    reserved_sample_seq: meta.reserved_sample_seq,
+                    revision: meta.revision,
+                    intensity_bp: meta.intensity_bp,
+                    tuning_bp: meta.tuning_bp,
+                    material_idx: meta.material_idx,
+                    process_id: meta.process_id,
+                    truth_u1: meta.truth_u1,
+                    truth_u2: meta.truth_u2,
+                    noise_roll_bp: meta.noise_roll_bp,
+                    outcome,
+                },
+            );
+        }
+    }
 }
 
 /// Strictly empirical or classical-prior estimated sweet-spot tuning coordinate (`0..=10_000 bp`).
@@ -697,8 +1482,18 @@ pub fn estimated_law_sweet_spot_bp_with_data(
     data: &std::sync::Arc<CompiledV2Data>,
     law: &PhysicsLawState,
 ) -> i64 {
-    let out = eval_law_prior_lua(data, Some(law), 3_800, "proc_standard", 2_400, 5_000, false);
-    out["estimated_sweet_spot_bp"].as_i64().unwrap_or(5_200)
+    let luts = opt_luts_for_data(data);
+    eval_law_prior_with_bundle(
+        data,
+        luts.as_deref(),
+        Some(law),
+        3_800,
+        "proc_standard",
+        2_400,
+        5_000,
+        false,
+    )
+    .estimated_sweet_spot_bp
 }
 
 pub fn estimated_law_sweet_spot_bp(law: &PhysicsLawState) -> i64 {
@@ -724,14 +1519,8 @@ pub fn estimated_domain_sweet_spot_bp_with_bundle(
                 0,
                 &fit_cfg,
             );
-            let lo = data.i64_at(
-                "/physics/subtypes_and_fitting/law_and_spec_curves/sweet_spot_min_bp",
-                1_500,
-            );
-            let hi = data.i64_at(
-                "/physics/subtypes_and_fitting/law_and_spec_curves/sweet_spot_max_bp",
-                9_200,
-            );
+            let lo = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_min_bp", 1_500);
+            let hi = sci_i64(data, luts, "/law_and_spec_curves/sweet_spot_max_bp", 9_200);
             return best_x2.clamp(lo, hi);
         }
     }
@@ -739,7 +1528,19 @@ pub fn estimated_domain_sweet_spot_bp_with_bundle(
     science
         .physics_laws
         .get(&dom)
-        .map(|l| estimated_law_sweet_spot_bp_with_data(data, l))
+        .map(|l| {
+            eval_law_prior_with_bundle(
+                data,
+                luts,
+                Some(l),
+                3_800,
+                "proc_standard",
+                2_400,
+                5_000,
+                false,
+            )
+            .estimated_sweet_spot_bp
+        })
         .unwrap_or(5_200)
 }
 
@@ -758,8 +1559,18 @@ pub fn law_uncertainty_band_bp_with_data(
     data: &std::sync::Arc<CompiledV2Data>,
     law: &PhysicsLawState,
 ) -> u32 {
-    let out = eval_law_prior_lua(data, Some(law), 3_800, "proc_standard", 2_400, 5_000, false);
-    out["uncertainty_band_bp"].as_u64().unwrap_or(50) as u32
+    let luts = opt_luts_for_data(data);
+    eval_law_prior_with_bundle(
+        data,
+        luts.as_deref(),
+        Some(law),
+        3_800,
+        "proc_standard",
+        2_400,
+        5_000,
+        false,
+    )
+    .uncertainty_band_bp
 }
 
 pub fn law_uncertainty_band_bp(law: &PhysicsLawState) -> u32 {
@@ -774,16 +1585,18 @@ pub fn estimated_safe_intensity_bp_with_data(
     mat: &MaterialScienceState,
     process_id: &str,
 ) -> i64 {
-    let out = eval_law_prior_lua(
+    let luts = opt_luts_for_data(data);
+    eval_law_prior_with_bundle(
         data,
+        luts.as_deref(),
         None,
         mat.characterization_bp,
         process_id,
         2_400,
         5_000,
         false,
-    );
-    out["estimated_safe_intensity_bp"].as_i64().unwrap_or(6_500)
+    )
+    .estimated_safe_intensity_bp
 }
 
 pub fn estimated_safe_intensity_bp(
@@ -803,16 +1616,18 @@ pub fn compute_law_yield_bp_with_data(
     intensity_bp: u16,
     tuning_bp: u16,
 ) -> i64 {
-    let out = eval_law_prior_lua(
+    let luts = opt_luts_for_data(data);
+    eval_law_prior_with_bundle(
         data,
+        luts.as_deref(),
         Some(law),
         3_800,
         "proc_standard",
         intensity_bp,
         tuning_bp,
         false,
-    );
-    out["law_yield_bp"].as_i64().unwrap_or(10_000)
+    )
+    .law_yield_bp
 }
 
 pub fn compute_law_yield_bp(
@@ -830,19 +1645,18 @@ pub fn sample_law_curve_for_view_with_data(
     data: &std::sync::Arc<CompiledV2Data>,
     law: &PhysicsLawState,
 ) -> Vec<LawCurveSampleView> {
-    let out = eval_law_prior_lua(data, Some(law), 3_800, "proc_standard", 2_400, 5_000, true);
-    let mut pts = Vec::new();
-    if let Some(arr) = out["curve_points"].as_array() {
-        for item in arr {
-            pts.push(LawCurveSampleView {
-                intensity_bp: item["intensity_bp"].as_u64().unwrap_or(2_000) as u16,
-                predicted_yield_bp: item["predicted_yield_bp"].as_i64().unwrap_or(10_000),
-                lower_bound_bp: item["lower_bound_bp"].as_i64().unwrap_or(3_000),
-                upper_bound_bp: item["upper_bound_bp"].as_i64().unwrap_or(13_000),
-            });
-        }
-    }
-    pts
+    let luts = opt_luts_for_data(data);
+    eval_law_prior_with_bundle(
+        data,
+        luts.as_deref(),
+        Some(law),
+        3_800,
+        "proc_standard",
+        2_400,
+        5_000,
+        true,
+    )
+    .curve_points
 }
 
 pub fn sample_law_curve_for_view(law: &PhysicsLawState) -> Vec<LawCurveSampleView> {
@@ -905,8 +1719,8 @@ pub fn evaluate_component_specs_with_outcome(
     )
 }
 
-/// Core pure-integer subsystem specification synthesizer delegating all 28 subtype engineering
-/// formulas and BOM tables to `scripts/v2/science/component_and_lab.lua` + `subtypes_and_fitting.json`.
+/// Core pure-integer subsystem specification synthesizer consuming Lua-baked `science_daily`
+/// engineering formulas & BOM tables (`0` daily Lua VM calls, 100% bit-exact parity with `component_and_lab.lua`).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_component_specs_with_outcome_and_bundle(
     data: &std::sync::Arc<CompiledV2Data>,
@@ -920,16 +1734,29 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
     tuning_bp: u16,
     outcome: Option<&ObservationOutcome>,
 ) -> ComponentSpecsV2 {
+    use sc_v2_data::ops::math as v2math;
+
+    let fallback_luts = if luts.is_none() {
+        opt_luts_for_data(data)
+    } else {
+        None
+    };
+    let eff_luts = luts.or(fallback_luts.as_deref());
+
     let law_dom = category.governing_law();
     let cosmic_dom = cosmic_domain_for_category(category);
-    let init_law_fit = data.u32_at(
-        "/physics/subtypes_and_fitting/fees_and_gates/init_law_fit_precision_bp",
+    let init_law_fit = sci_i64(
+        data,
+        eff_luts,
+        "/fees_and_gates/init_law_fit_precision_bp",
         3_000,
-    );
-    let init_mat_char = data.u32_at(
-        "/physics/subtypes_and_fitting/fees_and_gates/init_material_char_bp",
+    ) as u32;
+    let init_mat_char = sci_i64(
+        data,
+        eff_luts,
+        "/fees_and_gates/init_material_char_bp",
         3_800,
-    );
+    ) as u32;
     let (law_fit_bp, best_sample_opt) = match science.physics_laws.get(&law_dom) {
         Some(l) => (
             l.fit_precision_bp,
@@ -945,13 +1772,14 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
         .get(&material_family)
         .map_or(init_mat_char, |m| m.characterization_bp);
 
-    let inten = i64::from(intensity_bp.clamp(1_800, 10_000));
-    let tune = i64::from(tuning_bp.min(10_000));
+    let min_inten = sci_i64(data, eff_luts, "/law_and_spec_curves/law_yield_min_inten_bp", 1_800);
+    let inten = i64::from(intensity_bp).clamp(min_inten, 10_000);
+    let tune = i64::from(tuning_bp).clamp(0, 10_000);
 
     let fitted_pred_opt = if outcome.is_none() {
         science.domain_states.get(cosmic_dom).and_then(|ds| {
             if ds.fitted.n_ok_observations > 0 {
-                let fit_cfg = FittingConfig::from_bundle(data, luts);
+                let fit_cfg = FittingConfig::from_bundle(data, eff_luts);
                 let p = ds.fitted.predict_point_with_cfg(
                     &ds.pool,
                     inten,
@@ -971,89 +1799,357 @@ pub fn evaluate_component_specs_with_outcome_and_bundle(
         None
     };
 
-    let lua_out = policy_host::eval_data_lua_policy(
-        data,
-        "science/component_and_lab.lua",
-        "evaluate_component_specs",
-        &serde_json::json!({
-            "category": category_slug(category),
-            "subtype": subtype,
-            "material_family": material_slug(material_family),
-            "process_id": process_id,
-            "intensity_bp": intensity_bp,
-            "tuning_bp": tuning_bp,
-            "law_domain_index": law_dom.index(),
-            "law_fit_precision_bp": law_fit_bp,
-            "has_best_sample": best_sample_opt.is_some(),
-            "best_sample_tuning_bp": best_sample_opt.unwrap_or(5_200),
-            "mat_characterization_bp": mat_char_bp,
-            "has_fitted_pred": fitted_pred_opt.is_some(),
-            "fitted_y_bp": fitted_pred_opt.unwrap_or(10_000),
-            "has_outcome": outcome.is_some(),
-            "measured_y_bp": outcome.map_or(10_000, |o| o.measured_y_bp),
-            "measured_heat_bp": outcome.map_or(10_000, |o| o.measured_heat_bp),
-            "measured_instability_bp": outcome.map_or(0, |o| o.measured_instability_bp),
-            "failure_code": outcome.map_or(0, |o| o.failure_code),
-        }),
-    )
-    .expect("component_and_lab.lua:evaluate_component_specs must evaluate cleanly");
+    if !policy_host::is_in_daily_sim_phase() {
+        if let Ok(lua_out) = policy_host::eval_data_lua_policy(
+            data,
+            "science/component_and_lab.lua",
+            "evaluate_component_specs",
+            &serde_json::json!({
+                "category": category_slug(category),
+                "subtype": subtype,
+                "material_family": material_slug(material_family),
+                "process_id": process_id,
+                "intensity_bp": intensity_bp,
+                "tuning_bp": tuning_bp,
+                "law_domain_index": law_dom.index(),
+                "law_fit_precision_bp": law_fit_bp,
+                "has_best_sample": best_sample_opt.is_some(),
+                "best_sample_tuning_bp": best_sample_opt.unwrap_or(5_200),
+                "mat_characterization_bp": mat_char_bp,
+                "has_fitted_pred": fitted_pred_opt.is_some(),
+                "fitted_y_bp": fitted_pred_opt.unwrap_or(10_000),
+                "has_outcome": outcome.is_some(),
+                "measured_y_bp": outcome.map_or(10_000, |o| o.measured_y_bp),
+                "measured_heat_bp": outcome.map_or(10_000, |o| o.measured_heat_bp),
+                "measured_instability_bp": outcome.map_or(0, |o| o.measured_instability_bp),
+                "failure_code": outcome.map_or(0, |o| o.failure_code),
+            }),
+        ) {
+            let mut bom = BTreeMap::new();
+            if let Some(arr) = lua_out["bom_lines"].as_array() {
+                for item in arr {
+                    let res = item["resource_id"].as_str().unwrap_or_default().to_string();
+                    let qty = Milli(item["qty_milli"].as_i64().unwrap_or(0));
+                    if !res.is_empty() && qty.raw() > 0 {
+                        bom.insert(res, qty);
+                    }
+                }
+            }
+            return ComponentSpecsV2 {
+                mass_milli: lua_out["mass_milli"].as_i64().unwrap_or(10_000),
+                thrust_milli: lua_out["thrust_milli"].as_i64().unwrap_or(0),
+                isp_milli: lua_out["isp_milli"].as_i64().unwrap_or(0),
+                power_gen_milli: lua_out["power_gen_milli"].as_i64().unwrap_or(0),
+                power_draw_milli: lua_out["power_draw_milli"].as_i64().unwrap_or(0),
+                heat_gen_milli: lua_out["heat_gen_milli"].as_i64().unwrap_or(0),
+                heat_diss_milli: lua_out["heat_diss_milli"].as_i64().unwrap_or(0),
+                armor_milli: lua_out["armor_milli"].as_i64().unwrap_or(0),
+                hp_bonus_milli: lua_out["hp_bonus_milli"].as_i64().unwrap_or(0),
+                struct_cap_bonus_milli: lua_out["struct_cap_bonus_milli"].as_i64().unwrap_or(0),
+                firepower_milli: lua_out["firepower_milli"].as_i64().unwrap_or(0),
+                penetration_milli: lua_out["penetration_milli"].as_i64().unwrap_or(0),
+                screen_bonus_bp: lua_out["screen_bonus_bp"].as_u64().unwrap_or(0) as u32,
+                accuracy_bonus_bp: lua_out["accuracy_bonus_bp"].as_i64().unwrap_or(0) as i32,
+                crew_reduction_bp: lua_out["crew_reduction_bp"].as_u64().unwrap_or(0) as u32,
+                fuel_cap_milli: lua_out["fuel_cap_milli"].as_i64().unwrap_or(0),
+                cargo_cap_milli: lua_out["cargo_cap_milli"].as_i64().unwrap_or(0),
+                mining_yield_bp: lua_out["mining_yield_bp"].as_u64().unwrap_or(0) as u32,
+                colony_speed_bp: lua_out["colony_speed_bp"].as_u64().unwrap_or(0) as u32,
+                reliability_bp: lua_out["reliability_bp"].as_u64().unwrap_or(8_800) as u32,
+                innovation_score_bp: lua_out["innovation_score_bp"].as_u64().unwrap_or(10_000)
+                    as u32,
+                unit_labor_hours: lua_out["unit_labor_hours"].as_u64().unwrap_or(12) as u32,
+                unit_bom: bom,
+                kinetic_resist_bp: lua_out["kinetic_resist_bp"].as_u64().unwrap_or(0) as u32,
+                thermal_resist_bp: lua_out["thermal_resist_bp"].as_u64().unwrap_or(0) as u32,
+                evasion_bp: lua_out["evasion_bp"].as_i64().unwrap_or(0) as i32,
+                ew_power_bp: lua_out["ew_power_bp"].as_u64().unwrap_or(0) as u32,
+                ew_resist_bp: lua_out["ew_resist_bp"].as_i64().unwrap_or(0) as i32,
+                damage_control_bp: lua_out["damage_control_bp"].as_u64().unwrap_or(0) as u32,
+                fleet_cmd_bp: lua_out["fleet_cmd_bp"].as_u64().unwrap_or(0) as u32,
+                supply_save_bp: lua_out["supply_save_bp"].as_u64().unwrap_or(0) as u32,
+                burst_capacity_bp: lua_out["burst_capacity_bp"].as_u64().unwrap_or(0) as u32,
+                pd_intercept_milli: lua_out["pd_intercept_milli"].as_i64().unwrap_or(0),
+            };
+        }
+    }
 
+    let y_min = sci_i64(data, eff_luts, "/law_and_spec_curves/law_yield_min_bp", 3_000);
+    let y_max = sci_i64(data, eff_luts, "/law_and_spec_curves/law_yield_max_bp", 16_800);
+    let yield_bp = if let Some(out) = outcome {
+        out.measured_y_bp.clamp(y_min, y_max)
+    } else if let Some(fy) = fitted_pred_opt {
+        fy.clamp(y_min, y_max)
+    } else {
+        let sweet =
+            compute_sweet_spot_bp_baked(data, eff_luts, law_dom.index() as i64, best_sample_opt);
+        compute_prior_law_yield_bp_baked(data, eff_luts, sweet, inten, tune)
+    };
+
+    let cat_key = category_slug(category);
+    let cat_path = format!("/subtypes/{cat_key}");
+    let cat_tbl = sci_val(data, eff_luts, &cat_path, &cat_path)
+        .or_else(|| sci_val(data, eff_luts, "/subtypes/thruster", "/subtypes/thruster"));
+    let def_sub = cat_tbl
+        .and_then(|t| t.get("default_subtype"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ion_hall");
+    let req_sub_raw = if subtype.is_empty() { def_sub } else { subtype };
+    let resolved_sub = cat_tbl
+        .and_then(|t| t.get("aliases"))
+        .and_then(|a| a.get(req_sub_raw))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(req_sub_raw);
+    let entry = cat_tbl
+        .and_then(|t| t.get("entries"))
+        .and_then(|e| e.get(resolved_sub).or_else(|| e.get(def_sub)));
+
+    let proc_val = lookup_process_val(data, eff_luts, process_id);
+    let proc_i64 = |field: &str, fb: i64| -> i64 {
+        proc_val
+            .and_then(|v| v.get(field))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fb)
+    };
+
+    let mat_char = i64::from(mat_char_bp).clamp(0, 10_000);
+    let law_fit = i64::from(law_fit_bp).clamp(0, 10_000);
+    let safe_ceil = compute_safe_intensity_bp_baked(data, eff_luts, mat_char_bp, process_id);
+    let over_stress = (inten - safe_ceil).max(0);
+
+    let fam_mass_pct = if material_family == MaterialFamily::Nanocomposite {
+        sci_i64(data, eff_luts, "/law_and_spec_curves/nanocomposite_mass_bonus_pct", 18)
+    } else {
+        sci_i64(data, eff_luts, "/law_and_spec_curves/other_material_mass_bonus_pct", 10)
+    };
+    let fam_mass_bonus = (mat_char * fam_mass_pct).div_euclid(100);
+    let min_eff_mass = sci_i64(data, eff_luts, "/law_and_spec_curves/min_eff_mass_bp", 6_200);
+    let eff_mass_bp = min_eff_mass.max(proc_i64("mass_bp", 10_000) - fam_mass_bonus);
+
+    let min_eff_perf = sci_i64(data, eff_luts, "/law_and_spec_curves/min_eff_perf_bp", 4_000);
+    let max_eff_perf = sci_i64(data, eff_luts, "/law_and_spec_curves/max_eff_perf_bp", 18_500);
+    let scale_val = |base: i64, bp: i64| -> i64 { v2math::mul_div_round(base, bp, 10_000) };
+    let eff_perf_bp =
+        scale_val(yield_bp, proc_i64("perf_bp", 10_000)).clamp(min_eff_perf, max_eff_perf);
+
+    let sh_num = sci_i64(data, eff_luts, "/law_and_spec_curves/stress_heat_num", 3);
+    let sh_den = sci_i64(data, eff_luts, "/law_and_spec_curves/stress_heat_den", 2).max(1);
+    let stress_heat_mult_bp = 10_000 + (over_stress * sh_num).div_euclid(sh_den);
+    let base_heat_term = if let Some(out) = outcome {
+        let h_min = sci_i64(data, eff_luts, "/law_and_spec_curves/obs_heat_min_bp", 5_000);
+        let h_max = sci_i64(data, eff_luts, "/law_and_spec_curves/obs_heat_max_bp", 28_000);
+        out.measured_heat_bp.clamp(h_min, h_max)
+    } else {
+        let ph_base = sci_i64(data, eff_luts, "/law_and_spec_curves/prior_heat_base_bp", 8_200);
+        let ph_pct = sci_i64(data, eff_luts, "/law_and_spec_curves/prior_heat_inten_pct", 36);
+        ph_base + (inten * ph_pct).div_euclid(100)
+    };
+    let eff_heat_bp = scale_val(
+        scale_val(base_heat_term, proc_i64("heat_bp", 10_000)),
+        stress_heat_mult_bp,
+    );
+
+    let base_rel = sci_i64(data, eff_luts, "/law_and_spec_curves/base_rel_const_bp", 7_900)
+        + (mat_char * sci_i64(data, eff_luts, "/law_and_spec_curves/base_rel_mat_pct", 11))
+            .div_euclid(100)
+        + (law_fit * sci_i64(data, eff_luts, "/law_and_spec_curves/base_rel_law_pct", 8))
+            .div_euclid(100)
+        + proc_i64("rel_delta_bp", 0);
+    let sr_num = sci_i64(data, eff_luts, "/law_and_spec_curves/stress_rel_pen_num", 4);
+    let sr_den = sci_i64(data, eff_luts, "/law_and_spec_curves/stress_rel_pen_den", 5).max(1);
+    let stress_rel_pen = (over_stress * sr_num).div_euclid(sr_den);
+    let obs_instab_pen = if let Some(out) = outcome {
+        let inst_floor =
+            sci_i64(data, eff_luts, "/law_and_spec_curves/obs_instab_rel_floor_bp", 1_200);
+        let inst_num = sci_i64(data, eff_luts, "/law_and_spec_curves/obs_instab_rel_num", 2);
+        let inst_den = sci_i64(data, eff_luts, "/law_and_spec_curves/obs_instab_rel_den", 5).max(1);
+        let instab = (out.measured_instability_bp - inst_floor).max(0);
+        let inst_pen = (instab * inst_num).div_euclid(inst_den);
+        let fail_pen = if out.failure_code != 0 {
+            sci_i64(data, eff_luts, "/law_and_spec_curves/obs_failure_rel_pen_bp", 1_800)
+        } else {
+            0
+        };
+        inst_pen + fail_pen
+    } else {
+        0
+    };
+    let min_rel = sci_i64(data, eff_luts, "/law_and_spec_curves/min_component_rel_bp", 4_500);
+    let max_rel = sci_i64(data, eff_luts, "/law_and_spec_curves/max_component_rel_bp", 9_920);
+    let mut reliability_bp = (base_rel - stress_rel_pen - obs_instab_pen).clamp(min_rel, max_rel);
+
+    let entry_opt_i64 = |field: &str| -> Option<i64> {
+        entry
+            .and_then(|e| e.get(field))
+            .and_then(serde_json::Value::as_i64)
+    };
+    if let Some(sub_rel) = entry_opt_i64("reliability_sub_bp") {
+        reliability_bp = (reliability_bp - sub_rel).max(0);
+    }
+
+    let eval_scaled_entry = |scaled_field: &str| -> Option<i64> {
+        let sc = entry.and_then(|e| e.get(scaled_field))?;
+        let b = sc.get("base")?.as_i64()?;
+        let lo = sc.get("min")?.as_i64()?;
+        let hi = sc.get("max")?.as_i64()?;
+        Some(scale_val(b, eff_perf_bp).clamp(lo, hi))
+    };
+
+    let mass_milli = scale_val(entry_opt_i64("mass_milli").unwrap_or(10_000), eff_mass_bp);
+    let thrust_milli = entry_opt_i64("thrust_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let isp_milli = entry_opt_i64("isp_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let power_gen_milli = entry_opt_i64("power_gen_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let mut power_draw_milli = entry_opt_i64("power_draw_milli").unwrap_or(0);
+    if let Some(div) = entry_opt_i64("power_draw_inten_div").filter(|&d| d > 0) {
+        let pd_bp =
+            entry_opt_i64("power_draw_inten_base_bp").unwrap_or(8_500) + trunc_div_i64(inten, div);
+        power_draw_milli = scale_val(power_draw_milli, pd_bp);
+    }
+    let heat_gen_milli = entry_opt_i64("heat_gen_milli").map_or(0, |v| scale_val(v, eff_heat_bp));
+    let heat_diss_milli = entry_opt_i64("heat_diss_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let armor_milli = entry_opt_i64("armor_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let hp_bonus_milli = entry_opt_i64("hp_bonus_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let struct_cap_bonus_milli =
+        entry_opt_i64("struct_cap_bonus_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let firepower_milli = entry_opt_i64("firepower_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let penetration_milli =
+        entry_opt_i64("penetration_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let pd_intercept_milli =
+        entry_opt_i64("pd_intercept_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let fuel_cap_milli = entry_opt_i64("fuel_cap_milli").map_or(0, |v| scale_val(v, eff_perf_bp));
+    let cargo_cap_milli = if let Some(v) = entry_opt_i64("cargo_cap_milli") {
+        scale_val(v, eff_perf_bp)
+    } else {
+        entry_opt_i64("cargo_cap_fixed_milli").unwrap_or(0)
+    };
+
+    let kinetic_resist_bp = eval_scaled_entry("kinetic_resist_scaled")
+        .or_else(|| entry_opt_i64("kinetic_resist_bp"))
+        .unwrap_or(0)
+        .max(0) as u32;
+    let thermal_resist_bp = eval_scaled_entry("thermal_resist_scaled")
+        .or_else(|| entry_opt_i64("thermal_resist_bp"))
+        .unwrap_or(0)
+        .max(0) as u32;
+    let evasion_bp = eval_scaled_entry("evasion_scaled")
+        .or_else(|| entry_opt_i64("evasion_bp"))
+        .unwrap_or(0) as i32;
+    let accuracy_bonus_bp = eval_scaled_entry("accuracy_scaled")
+        .or_else(|| entry_opt_i64("accuracy_bonus_bp"))
+        .unwrap_or(0) as i32;
+    let crew_reduction_bp = eval_scaled_entry("crew_reduction_scaled")
+        .or_else(|| entry_opt_i64("crew_reduction_bp"))
+        .unwrap_or(0)
+        .max(0) as u32;
+    let ew_power_bp = eval_scaled_entry("ew_power_scaled")
+        .or_else(|| entry_opt_i64("ew_power_bp"))
+        .unwrap_or(0)
+        .max(0) as u32;
+    let ew_resist_bp = entry_opt_i64("ew_resist_bp").unwrap_or(0) as i32;
+    let screen_bonus_bp = entry_opt_i64("screen_bonus_bp").unwrap_or(0).max(0) as u32;
+    let burst_capacity_bp = entry_opt_i64("burst_capacity_bp").unwrap_or(0).max(0) as u32;
+    let supply_save_bp = eval_scaled_entry("supply_save_scaled").unwrap_or(0).max(0) as u32;
+    let damage_control_bp =
+        eval_scaled_entry("damage_control_scaled").unwrap_or(0).max(0) as u32;
+    let fleet_cmd_bp = eval_scaled_entry("fleet_cmd_scaled").unwrap_or(0).max(0) as u32;
+    let mining_yield_bp = eval_scaled_entry("mining_yield_scaled").unwrap_or(0).max(0) as u32;
+    let colony_speed_bp = eval_scaled_entry("colony_speed_scaled").unwrap_or(0).max(0) as u32;
+
+    let min_bom = sci_i64(data, eff_luts, "/law_and_spec_curves/min_unit_bom_milli", 100);
+    let proc_bom_bp = proc_i64("bom_bp", 10_000);
     let mut bom = BTreeMap::new();
-    if let Some(arr) = lua_out["bom_lines"].as_array() {
-        for item in arr {
-            let res = item["resource_id"].as_str().unwrap_or_default().to_string();
-            let qty = Milli(item["qty_milli"].as_i64().unwrap_or(0));
-            if !res.is_empty() && qty.raw() > 0 {
-                bom.insert(res, qty);
+    if let Some(bom_obj) = entry
+        .and_then(|e| e.get("bom_milli"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (res, base_val) in bom_obj {
+            if let Some(base_m) = base_val.as_i64() {
+                let q = min_bom.max(scale_val(base_m, proc_bom_bp));
+                if q > 0 {
+                    *bom.entry(res.clone()).or_insert(Milli::ZERO) += Milli(q);
+                }
+            }
+        }
+    }
+    if material_family == MaterialFamily::Superconductor {
+        if let Some(extra_sc) = entry_opt_i64("superconductor_extra_bom_milli") {
+            let extra_q = min_bom.max(scale_val(extra_sc, proc_bom_bp));
+            if extra_q > 0 {
+                *bom.entry("superconductors".to_string())
+                    .or_insert(Milli::ZERO) += Milli(extra_q);
             }
         }
     }
 
+    let min_labor = sci_i64(data, eff_luts, "/law_and_spec_curves/min_unit_labor_hours", 4);
+    let unit_labor_hours = min_labor
+        .max(scale_val(
+            entry_opt_i64("base_labor").unwrap_or(12),
+            proc_i64("labor_bp", 10_000),
+        ))
+        .max(1) as u32;
+
+    let mass_bonus_bp = (10_000 - eff_mass_bp).clamp(
+        sci_i64(data, eff_luts, "/law_and_spec_curves/inno_mass_bonus_min_bp", -2_000),
+        sci_i64(data, eff_luts, "/law_and_spec_curves/inno_mass_bonus_max_bp", 2_500),
+    );
+    let rel_ref = sci_i64(data, eff_luts, "/law_and_spec_curves/inno_rel_ref_bp", 8_800);
+    let rel_bonus_bp = (reliability_bp - rel_ref).clamp(
+        sci_i64(data, eff_luts, "/law_and_spec_curves/inno_rel_bonus_min_bp", -2_500),
+        sci_i64(data, eff_luts, "/law_and_spec_curves/inno_rel_bonus_max_bp", 1_200),
+    );
+    let innovation_score_bp = (eff_perf_bp
+        + trunc_div_i64(mass_bonus_bp, 2)
+        + trunc_div_i64(rel_bonus_bp, 2))
+    .clamp(
+        sci_i64(data, eff_luts, "/law_and_spec_curves/min_innovation_score_bp", 5_000),
+        sci_i64(data, eff_luts, "/law_and_spec_curves/max_innovation_score_bp", 19_500),
+    )
+    .max(0) as u32;
+
     ComponentSpecsV2 {
-        mass_milli: lua_out["mass_milli"].as_i64().unwrap_or(10_000),
-        thrust_milli: lua_out["thrust_milli"].as_i64().unwrap_or(0),
-        isp_milli: lua_out["isp_milli"].as_i64().unwrap_or(0),
-        power_gen_milli: lua_out["power_gen_milli"].as_i64().unwrap_or(0),
-        power_draw_milli: lua_out["power_draw_milli"].as_i64().unwrap_or(0),
-        heat_gen_milli: lua_out["heat_gen_milli"].as_i64().unwrap_or(0),
-        heat_diss_milli: lua_out["heat_diss_milli"].as_i64().unwrap_or(0),
-        armor_milli: lua_out["armor_milli"].as_i64().unwrap_or(0),
-        hp_bonus_milli: lua_out["hp_bonus_milli"].as_i64().unwrap_or(0),
-        struct_cap_bonus_milli: lua_out["struct_cap_bonus_milli"].as_i64().unwrap_or(0),
-        firepower_milli: lua_out["firepower_milli"].as_i64().unwrap_or(0),
-        penetration_milli: lua_out["penetration_milli"].as_i64().unwrap_or(0),
-        screen_bonus_bp: lua_out["screen_bonus_bp"].as_u64().unwrap_or(0) as u32,
-        accuracy_bonus_bp: lua_out["accuracy_bonus_bp"].as_i64().unwrap_or(0) as i32,
-        crew_reduction_bp: lua_out["crew_reduction_bp"].as_u64().unwrap_or(0) as u32,
-        fuel_cap_milli: lua_out["fuel_cap_milli"].as_i64().unwrap_or(0),
-        cargo_cap_milli: lua_out["cargo_cap_milli"].as_i64().unwrap_or(0),
-        mining_yield_bp: lua_out["mining_yield_bp"].as_u64().unwrap_or(0) as u32,
-        colony_speed_bp: lua_out["colony_speed_bp"].as_u64().unwrap_or(0) as u32,
-        reliability_bp: lua_out["reliability_bp"].as_u64().unwrap_or(8_800) as u32,
-        innovation_score_bp: lua_out["innovation_score_bp"].as_u64().unwrap_or(10_000) as u32,
-        unit_labor_hours: lua_out["unit_labor_hours"].as_u64().unwrap_or(12) as u32,
+        mass_milli,
+        thrust_milli,
+        isp_milli,
+        power_gen_milli,
+        power_draw_milli,
+        heat_gen_milli,
+        heat_diss_milli,
+        armor_milli,
+        hp_bonus_milli,
+        struct_cap_bonus_milli,
+        firepower_milli,
+        penetration_milli,
+        screen_bonus_bp,
+        accuracy_bonus_bp,
+        crew_reduction_bp,
+        fuel_cap_milli,
+        cargo_cap_milli,
+        mining_yield_bp,
+        colony_speed_bp,
+        reliability_bp: reliability_bp.max(0) as u32,
+        innovation_score_bp,
+        unit_labor_hours,
         unit_bom: bom,
-        kinetic_resist_bp: lua_out["kinetic_resist_bp"].as_u64().unwrap_or(0) as u32,
-        thermal_resist_bp: lua_out["thermal_resist_bp"].as_u64().unwrap_or(0) as u32,
-        evasion_bp: lua_out["evasion_bp"].as_i64().unwrap_or(0) as i32,
-        ew_power_bp: lua_out["ew_power_bp"].as_u64().unwrap_or(0) as u32,
-        ew_resist_bp: lua_out["ew_resist_bp"].as_i64().unwrap_or(0) as i32,
-        damage_control_bp: lua_out["damage_control_bp"].as_u64().unwrap_or(0) as u32,
-        fleet_cmd_bp: lua_out["fleet_cmd_bp"].as_u64().unwrap_or(0) as u32,
-        supply_save_bp: lua_out["supply_save_bp"].as_u64().unwrap_or(0) as u32,
-        burst_capacity_bp: lua_out["burst_capacity_bp"].as_u64().unwrap_or(0) as u32,
-        pd_intercept_milli: lua_out["pd_intercept_milli"].as_i64().unwrap_or(0),
+        kinetic_resist_bp,
+        thermal_resist_bp,
+        evasion_bp,
+        ew_power_bp,
+        ew_resist_bp,
+        damage_control_bp,
+        fleet_cmd_bp,
+        supply_save_bp,
+        burst_capacity_bp,
+        pd_intercept_milli,
     }
 }
 
-/// Compute the objective physical Figure-of-Merit (`FoM`, in `bp` where `10_000 = 1.00x` Mk.0 baseline,
-/// asymptotically bounded to `8_500..=13_450 bp`) via `component_and_lab.lua`.
-pub fn compute_component_physical_fom_bp_with_data(
+fn eval_component_physical_fom_bp_lua(
     data: &std::sync::Arc<CompiledV2Data>,
     specs: &ComponentSpecsV2,
     category: ComponentCategory,
-) -> i64 {
-    let lua_out = policy_host::eval_data_lua_policy(
+) -> Option<i64> {
+    policy_host::eval_data_lua_policy(
         data,
         "science/component_and_lab.lua",
         "compute_component_physical_fom_bp",
@@ -1086,8 +2182,163 @@ pub fn compute_component_physical_fom_bp_with_data(
             "reliability_bp": specs.reliability_bp,
         }),
     )
-    .expect("component_and_lab.lua:compute_component_physical_fom_bp must evaluate cleanly");
-    lua_out["fom_bp"].as_i64().unwrap_or(10_000)
+    .ok()
+    .and_then(|v| v["fom_bp"].as_i64())
+}
+
+fn compute_component_physical_fom_bp_baked_inner(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    specs: &ComponentSpecsV2,
+    category: ComponentCategory,
+) -> i64 {
+    let f_i64 = |field: &str, fb: i64| -> i64 {
+        sci_i64(data, luts, &format!("/fom_formulas/{field}"), fb)
+    };
+    let min_mass = f_i64("min_mass_milli", 1_000);
+    let mass_t = 1.max(min_mass.max(specs.mass_milli).div_euclid(1_000));
+
+    let raw_route_bp = match category {
+        ComponentCategory::Thruster => {
+            let isp_ref = f_i64("thruster_isp_ref", 4_200).max(1);
+            let tpt_ref = f_i64("thruster_thrust_per_ton_ref", 2_000).max(1);
+            let pw = f_i64("thruster_primary_weight_pct", 70);
+            let sw = f_i64("thruster_secondary_weight_pct", 30);
+            let isp_idx = (specs.isp_milli.max(0) * 10_000).div_euclid(isp_ref);
+            let thrust_per_ton = specs.thrust_milli.max(0).div_euclid(mass_t);
+            let thrust_idx = (thrust_per_ton * 10_000).div_euclid(tpt_ref);
+            let high_isp = (isp_idx * pw + thrust_idx * sw).div_euclid(100);
+            let high_thrust = (thrust_idx * pw + isp_idx * sw).div_euclid(100);
+            high_isp.max(high_thrust)
+        }
+        ComponentCategory::HullShell => {
+            let stiff_num = specs.struct_cap_bonus_milli.max(0)
+                + specs.hp_bonus_milli.max(0) * f_i64("hull_stiff_hp_mult", 2);
+            let stiff_ref = (mass_t * f_i64("hull_stiff_per_ton_ref", 22_000)).max(1);
+            let stiff_idx = (stiff_num * 10_000).div_euclid(stiff_ref);
+            let max_res =
+                i64::from(specs.kinetic_resist_bp.max(specs.thermal_resist_bp));
+            let tough_num = specs.armor_milli.max(0) * f_i64("hull_tough_armor_mult", 3)
+                + specs.hp_bonus_milli.max(0)
+                + max_res * f_i64("hull_tough_resist_mult", 18);
+            let tough_idx =
+                (tough_num * 10_000).div_euclid(f_i64("hull_tough_ref", 210_000).max(1));
+            stiff_idx.max(tough_idx)
+        }
+        ComponentCategory::Reactor => {
+            let net_pwr = f_i64("reactor_min_net_pwr", 1_000).max(
+                specs.power_gen_milli.max(0) * f_i64("reactor_pwr_mult", 2)
+                    - specs.heat_gen_milli.max(0) * f_i64("reactor_heat_mult", 1)
+                    + i64::from(specs.burst_capacity_bp) * f_i64("reactor_burst_mult", 8),
+            );
+            let denom = (mass_t * f_i64("reactor_per_ton_ref", 4_200)).max(1);
+            (net_pwr * 10_000).div_euclid(denom)
+        }
+        ComponentCategory::Radiator => {
+            let cool = specs.heat_diss_milli.max(0)
+                + i64::from(specs.burst_capacity_bp) * f_i64("radiator_burst_mult", 6);
+            let denom = (mass_t * f_i64("radiator_per_ton_ref", 4_500)).max(1);
+            (cool * 10_000).div_euclid(denom)
+        }
+        ComponentCategory::Weapon => {
+            let fp = specs.firepower_milli.max(0);
+            let kin_idx = ((fp + specs.penetration_milli.max(0)) * 10_000)
+                .div_euclid(f_i64("weapon_kin_ref", 82_000).max(1));
+            let beam_num = fp
+                + specs.pd_intercept_milli.max(0) * f_i64("weapon_pd_mult", 2)
+                + i64::from(specs.accuracy_bonus_bp).max(0) * f_i64("weapon_acc_mult", 12);
+            let beam_idx =
+                (beam_num * 10_000).div_euclid(f_i64("weapon_beam_pd_ref", 72_000).max(1));
+            kin_idx.max(beam_idx)
+        }
+        ComponentCategory::Control => {
+            let gain_num = f_i64("control_gain_num", 3);
+            let gain_den = f_i64("control_gain_den", 2).max(1);
+            let auto_excess = (i64::from(specs.crew_reduction_bp)
+                * f_i64("control_auto_crew_mult", 2)
+                + i64::from(specs.accuracy_bonus_bp).max(0) * f_i64("control_auto_acc_mult", 1)
+                - f_i64("control_auto_floor", 3_200))
+            .max(0);
+            let auto_idx = 10_000 + (auto_excess * gain_num).div_euclid(gain_den);
+            let ew_mult = f_i64("control_ew_mult", 1);
+            let ew_excess = (i64::from(specs.ew_power_bp) * ew_mult
+                + i64::from(specs.ew_resist_bp) * ew_mult
+                - f_i64("control_ew_floor", 2_400))
+            .max(0);
+            let ew_idx = 10_000 + (ew_excess * gain_num).div_euclid(gain_den);
+            auto_idx.max(ew_idx)
+        }
+        ComponentCategory::Cabin => {
+            let col_equiv = (i64::from(specs.colony_speed_bp) * f_i64("cabin_colony_pct", 100))
+                .div_euclid(100);
+            let bio_base = i64::from(specs.supply_save_bp).max(col_equiv);
+            let bio_idx = 10_000
+                + ((bio_base - f_i64("cabin_bio_floor", 1_500)).max(0)
+                    * f_i64("cabin_bio_gain_num", 2))
+                .div_euclid(f_i64("cabin_bio_gain_den", 1).max(1));
+            let dc_excess = (i64::from(specs.damage_control_bp) * f_i64("cabin_dc_mult", 1)
+                + i64::from(specs.fleet_cmd_bp) * f_i64("cabin_cmd_mult", 1)
+                - f_i64("cabin_dc_floor", 2_000))
+            .max(0);
+            let dc_idx = 10_000
+                + (dc_excess * f_i64("cabin_dc_gain_num", 3))
+                    .div_euclid(f_i64("cabin_dc_gain_den", 2).max(1));
+            let cargo_idx = (specs.cargo_cap_milli.max(0) * 10_000)
+                .div_euclid(f_i64("cabin_cargo_ref", 180_000).max(1));
+            bio_idx.max(dc_idx.max(cargo_idx))
+        }
+    };
+
+    let rel_ref = f_i64("rel_ref_bp", 8_800);
+    let rel_clamped = (i64::from(specs.reliability_bp) - rel_ref).clamp(
+        f_i64("rel_delta_min_bp", -2_000),
+        f_i64("rel_delta_max_bp", 1_200),
+    );
+    let rel_adj = trunc_div_i64(rel_clamped, f_i64("rel_adj_div", 3).max(1));
+    let combined = f_i64("min_fom_bp", 8_500).max(raw_route_bp + rel_adj);
+    if combined > 10_000 {
+        let excess = combined - 10_000;
+        let headroom = f_i64("asymptote_headroom_bp", 3_800);
+        let half_ex = f_i64("asymptote_half_excess_bp", 4_200).max(1);
+        let mapped = 10_000 + (excess * headroom).div_euclid(excess + half_ex);
+        mapped.clamp(10_000, f_i64("max_fom_bp", 13_450))
+    } else {
+        combined
+    }
+}
+
+/// Compute objective physical Figure-of-Merit (`FoM`, `8_500..=13_450 bp`) via live
+/// `component_and_lab.lua::compute_component_physical_fom_bp` outside daily ticks and baked
+/// `science_daily.fom_formulas` inside daily ticks (`0` daily Lua VM calls).
+pub fn compute_component_physical_fom_bp_with_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    specs: &ComponentSpecsV2,
+    category: ComponentCategory,
+) -> i64 {
+    if !policy_host::is_in_daily_sim_phase() {
+        let arc = data_arc_from_ref(data);
+        if let Some(fom) = eval_component_physical_fom_bp_lua(&arc, specs, category) {
+            return fom;
+        }
+    }
+    compute_component_physical_fom_bp_baked_inner(data, luts, specs, category)
+}
+
+/// Compute the objective physical Figure-of-Merit (`FoM`, in `bp` where `10_000 = 1.00x` Mk.0 baseline,
+/// asymptotically bounded to `8_500..=13_450 bp`, `0` daily Lua VM calls).
+pub fn compute_component_physical_fom_bp_with_data(
+    data: &std::sync::Arc<CompiledV2Data>,
+    specs: &ComponentSpecsV2,
+    category: ComponentCategory,
+) -> i64 {
+    if !policy_host::is_in_daily_sim_phase() {
+        if let Some(fom) = eval_component_physical_fom_bp_lua(data, specs, category) {
+            return fom;
+        }
+    }
+    let luts = opt_luts_for_data(data);
+    compute_component_physical_fom_bp_baked_inner(data, luts.as_deref(), specs, category)
 }
 
 pub fn compute_component_physical_fom_bp(
@@ -1522,16 +2773,64 @@ pub fn run_component_bench_test(
             )
             .max(1)
     };
+    let rng_secret = world.rng_secret.clone();
+    let cosmos_genesis_id = world.cosmos_genesis_id.clone();
     if let Some(corp) = world.corps.get_mut(corp_id) {
+        ensure_corp_domain_states(&mut corp.science);
         corp.monthly_rd_acc += cash_fee + mat_paid;
         corp.tutorial.prototype_tested = true;
-        if let Some(d) = corp.science.components.get_mut(design_id) {
+        let reserved_info = if let Some(d) = corp.science.components.get_mut(design_id) {
             d.stage = ComponentDevStage::BenchTesting {
                 days_left: test_days,
                 total_days: test_days,
             };
+            Some((
+                cosmic_domain_for_category(d.category),
+                d.revision,
+                d.intensity_bp,
+                d.tuning_bp,
+                d.material_family.index() as u8,
+                d.process_id.clone(),
+            ))
+        } else {
+            None
+        };
+        if let Some((cosmic_dom, d_rev, d_inten, d_tune, d_mat_idx, d_proc)) = reserved_info {
+            let ds = corp.science.domain_states.get_mut(cosmic_dom).unwrap();
+            ds.sample_seq = ds.sample_seq.saturating_add(1);
+            let reserved_seq = ds.sample_seq;
+            let mut rng = DetRng::from_parts(
+                &rng_secret,
+                "v2_sci_sample",
+                hash_sample_seed(corp_id, cosmic_dom, reserved_seq),
+            );
+            let noise_roll_bp = rng.range_i64(-10_000, 10_000);
+            corp.science.staged_bench_outcomes.insert(
+                design_id.to_string(),
+                StagedBenchOutcomeV2 {
+                    bundle_hash: String::new(),
+                    cosmos_genesis_id,
+                    reserved_sample_seq: reserved_seq,
+                    revision: d_rev,
+                    intensity_bp: d_inten,
+                    tuning_bp: d_tune,
+                    material_idx: d_mat_idx,
+                    process_id: d_proc,
+                    truth_u1: 0,
+                    truth_u2: 0,
+                    noise_roll_bp,
+                    outcome: ObservationOutcome {
+                        measured_y_bp: 10_000,
+                        measured_heat_bp: 10_000,
+                        measured_instability_bp: 120,
+                        noise_tier: 1,
+                        failure_code: 0,
+                    },
+                },
+            );
         }
     }
+    refresh_pending_bench_outcomes_for_world(world);
 
     Ok(format!(
         "原型机「{d_name}」(Rev.{rev}) 已按实时料价 {} 订购样件并装上试车台（含试车费 {}），预计 {test_days} 日出实测报告",
@@ -1642,6 +2941,7 @@ pub fn iterate_component_prototype(
         "/physics/subtypes_and_fitting/fees_and_gates/iterate_lineage_keep_bp",
         7_000,
     ) as u64;
+    corp.science.staged_bench_outcomes.remove(design_id);
     let d = corp.science.components.get_mut(design_id).unwrap();
     d.intensity_bp = inten;
     d.tuning_bp = tune;
@@ -1744,52 +3044,115 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
         )
         .max(4) as usize;
 
-    // Pass 2: lazily ensure world.cosmic_truth and prepare ONE transient TruthHost batch.
-    let truth = match ensure_world_cosmic_truth(world) {
-        Ok(t) => t,
-        Err(_) => return notes,
+    // Pass 2: resolve pre-staged outcomes (keyed by `data.bundle_hash`) or evaluate from
+    // `world.cosmic_truth` + `world.luts()` with STRICTLY ZERO daily Lua VM calls (`B01`).
+    let truth_opt = if let Some(ref t) = world.cosmic_truth {
+        Some(t.clone())
+    } else if !policy_host::is_in_daily_sim_phase() {
+        ensure_world_cosmic_truth(world).ok()
+    } else {
+        None
     };
     let rng_secret = world.rng_secret.clone();
+    let cosmos_genesis_id = world.cosmos_genesis_id.clone();
 
-    let mut reqs: Vec<CosmosSampleRequest> = Vec::with_capacity(completed.len());
+    let mut outcomes: Vec<ObservationOutcome> = Vec::with_capacity(completed.len());
     let mut pub_coords: Vec<(i64, i64)> = Vec::with_capacity(completed.len());
     for (cid, snapshot) in &completed {
         let cosmic_dom = cosmic_domain_for_category(snapshot.category);
-        let sample_seq = {
-            let corp = world.corps.get_mut(cid).unwrap();
-            ensure_corp_domain_states(&mut corp.science);
-            let ds = corp.science.domain_states.get_mut(cosmic_dom).unwrap();
-            ds.sample_seq = ds.sample_seq.saturating_add(1);
-            ds.sample_seq
-        };
-        let mut rng = DetRng::from_parts(
-            &rng_secret,
-            "v2_sci_sample",
-            hash_sample_seed(cid, cosmic_dom, sample_seq),
-        );
-        let noise_roll_bp = rng.range_i64(-10_000, 10_000);
-        let (truth_u1, truth_u2) = truth_coupling_inputs_for_eval(world, &truth, cid, cosmic_dom);
         let (pub_u1, pub_u2) = public_upstream_slice_coords(world, cid, cosmic_dom);
         pub_coords.push((pub_u1, pub_u2));
-        reqs.push(CosmosSampleRequest {
-            domain_id: cosmic_dom.to_string(),
-            x1_bp: snapshot.intensity_bp as i64,
-            x2_bp: snapshot.tuning_bp as i64,
-            scale_bp: 10_000,
-            material_id: material_slug(snapshot.material_family).to_string(),
-            u1_bp: truth_u1,
-            u2_bp: truth_u2,
-            noise_roll_bp,
-            noise_tier: 1,
-        });
-    }
 
-    let outcomes =
-        match policy_host::sample_cosmic_observations_batch_transient(&data, &truth, &reqs)
-        {
-        Ok(v) if v.len() == completed.len() => v,
-        _ => return notes,
-    };
+        let staged_opt = world.corps.get_mut(cid).and_then(|corp| {
+            ensure_corp_domain_states(&mut corp.science);
+            corp.science.staged_bench_outcomes.remove(&snapshot.id)
+        });
+
+        let eval_fallback =
+            |world: &mut WorldV2, reserved_seq_opt: Option<u64>| -> ObservationOutcome {
+                let sample_seq = if let Some(seq) = reserved_seq_opt {
+                    let corp = world.corps.get_mut(cid).unwrap();
+                    let ds = corp.science.domain_states.get_mut(cosmic_dom).unwrap();
+                    ds.sample_seq = ds.sample_seq.max(seq);
+                    seq
+                } else {
+                    let corp = world.corps.get_mut(cid).unwrap();
+                    let ds = corp.science.domain_states.get_mut(cosmic_dom).unwrap();
+                    ds.sample_seq = ds.sample_seq.saturating_add(1);
+                    ds.sample_seq
+                };
+                let mut rng = DetRng::from_parts(
+                    &rng_secret,
+                    "v2_sci_sample",
+                    hash_sample_seed(cid, cosmic_dom, sample_seq),
+                );
+                let noise_roll_bp = rng.range_i64(-10_000, 10_000);
+                let (truth_u1, truth_u2) = truth_opt
+                    .as_ref()
+                    .map(|t| truth_coupling_inputs_for_eval(world, t, cid, cosmic_dom))
+                    .unwrap_or((0, 0));
+                if let Some(ref truth) = truth_opt {
+                    let req = CosmosSampleRequest {
+                        domain_id: cosmic_dom.to_string(),
+                        x1_bp: snapshot.intensity_bp as i64,
+                        x2_bp: snapshot.tuning_bp as i64,
+                        scale_bp: 10_000,
+                        material_id: material_slug(snapshot.material_family).to_string(),
+                        u1_bp: truth_u1,
+                        u2_bp: truth_u2,
+                        noise_roll_bp,
+                        noise_tier: 1,
+                    };
+                    if !policy_host::is_in_daily_sim_phase() {
+                        policy_host::sample_cosmic_observation_transient(&data, truth, &req)
+                            .unwrap_or_else(|_| {
+                                sample_cosmic_observation_from_truth_baked(
+                                    &data,
+                                    Some(&luts),
+                                    truth,
+                                    &req,
+                                )
+                            })
+                    } else {
+                        sample_cosmic_observation_from_truth_baked(&data, Some(&luts), truth, &req)
+                    }
+                } else {
+                    ObservationOutcome {
+                        measured_y_bp: 10_000,
+                        measured_heat_bp: 10_000,
+                        measured_instability_bp: 120,
+                        noise_tier: 1,
+                        failure_code: 0,
+                    }
+                }
+            };
+
+        let outcome = if let Some(st) = staged_opt {
+            if let Some(corp) = world.corps.get_mut(cid) {
+                if let Some(ds) = corp.science.domain_states.get_mut(cosmic_dom) {
+                    ds.sample_seq = ds.sample_seq.max(st.reserved_sample_seq);
+                }
+            }
+            let matches_active = st.reserved_sample_seq > 0
+                && st.bundle_hash == data.bundle_hash
+                && st.cosmos_genesis_id == cosmos_genesis_id
+                && st.revision == snapshot.revision
+                && st.intensity_bp == snapshot.intensity_bp
+                && st.tuning_bp == snapshot.tuning_bp
+                && st.material_idx == snapshot.material_family.index() as u8
+                && st.process_id == snapshot.process_id;
+            if matches_active {
+                st.outcome
+            } else {
+                let reuse_seq = (st.revision == snapshot.revision && st.reserved_sample_seq > 0)
+                    .then_some(st.reserved_sample_seq);
+                eval_fallback(world, reuse_seq)
+            }
+        } else {
+            eval_fallback(world, None)
+        };
+        outcomes.push(outcome);
+    }
 
     let mut bench_feedback: Vec<(String, ComponentCategory, String, ComponentSpecsV2, bool)> =
         Vec::new();
@@ -1925,7 +3288,7 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             (cov, hint)
         };
 
-        // 3. Sync legacy PhysicsLawState & MaterialScienceState strictly via Lua rule!
+        // 3. Sync legacy PhysicsLawState & MaterialScienceState via baked `science_daily` rule (`0` daily Lua calls)!
         let cur_law_fit = corp
             .science
             .physics_laws
@@ -1936,29 +3299,22 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
             .materials
             .get(&mat_fam)
             .map_or(3_800, |m| m.characterization_bp);
-        let gain_out = policy_host::eval_data_lua_policy(
+        let gains = evaluate_bench_or_probe_gains_baked(
             &data,
-            "science/component_and_lab.lua",
-            "evaluate_lab_monthly_and_royalties",
-            &serde_json::json!({
-                "mode": "bench_or_probe_gains",
-                "event_kind": "bench",
-                "is_skunkworks": corp.doctrine == CorpDoctrine::SkunkWorks,
-                "law_fit_bp": cur_law_fit,
-                "mat_char_bp": cur_mat_char,
-                "prev_emp_fit_bp": snapshot.empirical_fit_bp,
-            }),
-        )
-        .expect("component_and_lab.lua:bench_or_probe_gains must evaluate cleanly");
+            Some(&luts),
+            "bench",
+            corp.doctrine == CorpDoctrine::SkunkWorks,
+            cur_law_fit,
+            cur_mat_char,
+            snapshot.empirical_fit_bp,
+        );
 
-        let law_fit_gain = gain_out["law_gain_bp"].as_u64().unwrap_or(0) as u32;
-        let mat_fit_gain = gain_out["mat_gain_bp"].as_u64().unwrap_or(0) as u32;
-        let next_emp_fit = gain_out["next_emp_fit_bp"].as_u64().unwrap_or(10_000) as u32;
+        let law_fit_gain = gains.law_gain_bp;
+        let mat_fit_gain = gains.mat_gain_bp;
+        let next_emp_fit = gains.next_emp_fit_bp;
 
         if let Some(law) = corp.science.physics_laws.get_mut(&law_dom) {
-            law.fit_precision_bp =
-                gain_out["next_law_fit_bp"].as_u64().unwrap_or(u64::from(law.fit_precision_bp))
-                    as u32;
+            law.fit_precision_bp = gains.next_law_fit_bp;
             law.empirical_test_count += 1;
             law.samples.push(EmpiricalSamplePoint {
                 intensity_bp: snapshot.intensity_bp,
@@ -1972,12 +3328,9 @@ pub fn step_science_bench_tests_day(world: &mut WorldV2) -> Vec<String> {
         }
 
         if let Some(mat) = corp.science.materials.get_mut(&mat_fam) {
-            mat.characterization_bp = gain_out["next_mat_char_bp"]
-                .as_u64()
-                .unwrap_or(u64::from(mat.characterization_bp))
-                as u32;
+            mat.characterization_bp = gains.next_mat_char_bp;
             mat.empirical_test_count += 1;
-            mat.grade_unlocked = gain_out["next_mat_grade"].as_u64().unwrap_or(1) as u8;
+            mat.grade_unlocked = gains.next_mat_grade;
             mat.samples.push(EmpiricalSamplePoint {
                 intensity_bp: snapshot.intensity_bp,
                 tuning_bp: snapshot.tuning_bp,
@@ -2731,21 +4084,18 @@ pub fn record_whole_ship_sea_trial_feedback(
             continue;
         };
         if let Some(law) = corp.science.physics_laws.get_mut(&dom) {
-            let gain_out = policy_host::eval_data_lua_policy(
+            let base_luts = policy_host::official_base_luts();
+            let gains = evaluate_bench_or_probe_gains_baked(
                 &base,
-                "science/component_and_lab.lua",
-                "evaluate_lab_monthly_and_royalties",
-                &serde_json::json!({
-                    "mode": "bench_or_probe_gains",
-                    "event_kind": "sea_trial",
-                    "law_fit_bp": law.fit_precision_bp,
-                }),
-            )
-            .expect("component_and_lab.lua:sea_trial must evaluate cleanly");
-            let gain = gain_out["law_gain_bp"].as_u64().unwrap_or(0) as u32;
-            law.fit_precision_bp =
-                gain_out["next_law_fit_bp"].as_u64().unwrap_or(u64::from(law.fit_precision_bp))
-                    as u32;
+                Some(&base_luts),
+                "sea_trial",
+                corp.doctrine == CorpDoctrine::SkunkWorks,
+                law.fit_precision_bp,
+                3_800,
+                0,
+            );
+            let gain = gains.law_gain_bp;
+            law.fit_precision_bp = gains.next_law_fit_bp;
             law.empirical_test_count += 1;
             let y = compute_law_yield_bp_with_data(&base, law, obs_inten, obs_tune);
             law.samples.push(EmpiricalSamplePoint {
@@ -2808,10 +4158,97 @@ pub fn record_whole_ship_sea_trial_feedback_world(
         ensure_corp_domain_states(&mut corp.science);
     }
 
+    let luts_opt = world.runtime_luts.clone();
+    let rng_secret = world.rng_secret.clone();
+    let sea_w = data.u32_at(
+        "/physics/subtypes_and_fitting/fees_and_gates/sea_trial_obs_weight_bp",
+        12_000,
+    );
+    let sample_cap = data
+        .u32_at(
+            "/physics/subtypes_and_fitting/fees_and_gates/legacy_sample_history_cap",
+            24,
+        )
+        .max(4) as usize;
+
+    if policy_host::is_in_daily_sim_phase() {
+        let truth_opt = world.cosmic_truth.clone();
+        let mut staged_daily = Vec::with_capacity(domain_entries.len());
+        for (&dom_id, &(inten, tune, mat_fam)) in &domain_entries {
+            let seq = {
+                let ds = world
+                    .corps
+                    .get_mut(corp_id)
+                    .unwrap()
+                    .science
+                    .domain_states
+                    .get_mut(dom_id)
+                    .unwrap();
+                ds.sample_seq = ds.sample_seq.saturating_add(1);
+                ds.sample_seq
+            };
+            let mut rng = DetRng::from_parts(
+                &rng_secret,
+                "v2_sci_sample",
+                hash_sample_seed(corp_id, dom_id, seq),
+            );
+            let noise_roll_bp = rng.range_i64(-10_000, 10_000);
+            let (truth_u1, truth_u2) = truth_opt
+                .as_ref()
+                .map(|t| truth_coupling_inputs_for_eval(world, t, corp_id, dom_id))
+                .unwrap_or((0, 0));
+            let (pub_u1, pub_u2) = public_upstream_slice_coords(world, corp_id, dom_id);
+            staged_daily.push((
+                dom_id,
+                PendingDailyScienceObsV2 {
+                    domain_id: dom_id.to_string(),
+                    x1_bp: inten as i64,
+                    x2_bp: tune as i64,
+                    scale_bp,
+                    material_family: mat_fam,
+                    noise_roll_bp,
+                    noise_tier: 0,
+                    grant_w: sea_w,
+                    day,
+                    kind: PendingObsKindV2::SeaTrial {
+                        pub_u1,
+                        pub_u2,
+                        truth_u1,
+                        truth_u2,
+                    },
+                },
+            ));
+        }
+
+        let mut total_gain = 0u32;
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            let is_skunk = corp.doctrine == CorpDoctrine::SkunkWorks;
+            for (dom_id, pending_obs) in staged_daily {
+                corp.science.pending_daily_observations.push(pending_obs);
+                let pdom = physics_domain_for_cosmic_domain(dom_id);
+                if let Some(law) = corp.science.physics_laws.get_mut(&pdom) {
+                    let gains = evaluate_bench_or_probe_gains_baked(
+                        &data,
+                        luts_opt.as_deref(),
+                        "sea_trial",
+                        is_skunk,
+                        law.fit_precision_bp,
+                        3_800,
+                        0,
+                    );
+                    law.fit_precision_bp = gains.next_law_fit_bp;
+                    law.empirical_test_count += 1;
+                    total_gain += gains.law_gain_bp;
+                }
+            }
+            sync_science_unlocked_tags_with_data(&data, corp);
+        }
+        return total_gain;
+    }
+
     let Ok(truth) = ensure_world_cosmic_truth(world) else {
         return 0;
     };
-    let rng_secret = world.rng_secret.clone();
 
     let mut reqs = Vec::with_capacity(domain_entries.len());
     let mut meta = Vec::with_capacity(domain_entries.len());
@@ -2857,19 +4294,9 @@ pub fn record_whole_ship_sea_trial_feedback_world(
     };
 
     let fit_cfg = fitting_cfg_for_world(world);
-    let sea_w = data.u32_at(
-        "/physics/subtypes_and_fitting/fees_and_gates/sea_trial_obs_weight_bp",
-        12_000,
-    );
-    let sample_cap = data
-        .u32_at(
-            "/physics/subtypes_and_fitting/fees_and_gates/legacy_sample_history_cap",
-            24,
-        )
-        .max(4) as usize;
-
     let mut total_gain = 0u32;
     if let Some(corp) = world.corps.get_mut(corp_id) {
+        let is_skunk = corp.doctrine == CorpDoctrine::SkunkWorks;
         for ((dom_id, inten, tune, mat_fam, pub_u1, pub_u2), outcome) in
             meta.into_iter().zip(outcomes.into_iter())
         {
@@ -2896,22 +4323,17 @@ pub fn record_whole_ship_sea_trial_feedback_world(
             }
             let pdom = physics_domain_for_cosmic_domain(dom_id);
             if let Some(law) = corp.science.physics_laws.get_mut(&pdom) {
-                let gain_out = policy_host::eval_data_lua_policy(
+                let gains = evaluate_bench_or_probe_gains_baked(
                     &data,
-                    "science/component_and_lab.lua",
-                    "evaluate_lab_monthly_and_royalties",
-                    &serde_json::json!({
-                        "mode": "bench_or_probe_gains",
-                        "event_kind": "sea_trial",
-                        "law_fit_bp": law.fit_precision_bp,
-                    }),
-                )
-                .expect("component_and_lab.lua:sea_trial must evaluate cleanly");
-                let gain = gain_out["law_gain_bp"].as_u64().unwrap_or(0) as u32;
-                law.fit_precision_bp = gain_out["next_law_fit_bp"]
-                    .as_u64()
-                    .unwrap_or(u64::from(law.fit_precision_bp))
-                    as u32;
+                    luts_opt.as_deref(),
+                    "sea_trial",
+                    is_skunk,
+                    law.fit_precision_bp,
+                    3_800,
+                    0,
+                );
+                let gain = gains.law_gain_bp;
+                law.fit_precision_bp = gains.next_law_fit_bp;
                 law.empirical_test_count += 1;
                 law.samples.push(EmpiricalSamplePoint {
                     intensity_bp: inten,
@@ -3249,21 +4671,44 @@ pub fn record_wreckage_science_observation(
         (grant, ds.sample_seq)
     };
 
-    let Ok(truth) = ensure_world_cosmic_truth(world) else {
-        return false;
-    };
-    let data = world.data();
     let mut rng = DetRng::from_parts(
         &world.rng_secret,
         "v2_sci_sample",
         hash_sample_seed(corp_id, domain_id, sample_seq),
     );
     let noise_roll_bp = rng.range_i64(-10_000, 10_000);
+    let clamped_x1 = x1_bp.clamp(1_800, 10_000);
+    let clamped_x2 = x2_bp.clamp(0, 10_000);
+    let clamped_scale = scale_bp.clamp(2_000, 35_000);
+    let day = world.clock.day;
+
+    // Inside daily combat (`DailyLuaCalls == 0`), persist wreckage observation directly inside
+    // `corp.science.pending_daily_observations` and flush in batch during `settle_science_and_patents_month` (`B2`)!
+    if policy_host::is_in_daily_sim_phase() {
+        if let Some(corp) = world.corps.get_mut(corp_id) {
+            corp.science
+                .pending_daily_observations
+                .push(PendingDailyScienceObsV2 {
+                    domain_id: domain_id.to_string(),
+                    x1_bp: clamped_x1,
+                    x2_bp: clamped_x2,
+                    scale_bp: clamped_scale,
+                    material_family,
+                    noise_roll_bp,
+                    noise_tier: 3,
+                    grant_w,
+                    day,
+                    kind: PendingObsKindV2::Wreckage,
+                });
+        }
+        return true;
+    }
+
     let req = CosmosSampleRequest {
         domain_id: domain_id.to_string(),
-        x1_bp: x1_bp.clamp(1_800, 10_000),
-        x2_bp: x2_bp.clamp(0, 10_000),
-        scale_bp: scale_bp.clamp(2_000, 35_000),
+        x1_bp: clamped_x1,
+        x2_bp: clamped_x2,
+        scale_bp: clamped_scale,
         material_id: material_slug(material_family).to_string(),
         // Unknown enemy coupling state: conservatively pass 0 to avoid leaking enemy tech coupling.
         u1_bp: 0,
@@ -3271,11 +4716,15 @@ pub fn record_wreckage_science_observation(
         noise_roll_bp,
         noise_tier: 3,
     };
+
+    let Ok(truth) = ensure_world_cosmic_truth(world) else {
+        return false;
+    };
+    let data = world.data();
     let Ok(outcome) = policy_host::sample_cosmic_observation_transient(&data, &truth, &req) else {
         return false;
     };
 
-    let day = world.clock.day;
     let fit_cfg = fitting_cfg_for_world(world);
     if let Some(corp) = world.corps.get_mut(corp_id) {
         if let Some(ds) = corp.science.domain_states.get_mut(domain_id) {
@@ -3459,7 +4908,10 @@ fn build_corp_science_ai_input(
 ) -> CorpScienceAiInput {
     let corp_acc = AccountId::Corp(corp.id.clone());
     let cash_milli = world.ledger.balance(&corp_acc).raw();
-    let active_opex = crate::v2::vic3_economy::fixed_operating_costs_with_data(world.data(), corp, false).2.raw();
+    let active_opex =
+        crate::v2::vic3_economy::fixed_operating_costs_for_world(world, corp, false)
+            .2
+            .raw();
     let cash_floor_milli = (active_opex.saturating_mul(5) + corp.wages_payable.raw()).max(320_000);
     let probe_cost_milli = Milli::from_int(world.data().i64_at(
         "/physics/subtypes_and_fitting/fees_and_gates/science_probe_cash_cost_cr",
@@ -3920,9 +5372,132 @@ pub fn run_corp_science_ai_month(
 }
 
 /// Monthly settlement of Basic Science law fitting, Materials Science constitutive fitting,
-/// and Open-License Patent Royalties (`NpcEco -> Corp`, strictly SFC zero-sum!).
+/// queued combat wreckage observations, and Open-License Patent Royalties (`NpcEco -> Corp`, strictly SFC zero-sum!).
 pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<String>, CoreError> {
-    let rules_data = world.data_arc();
+    refresh_pending_bench_outcomes_for_world(world);
+    let flush_corp_ids: Vec<String> = world.corps.keys().cloned().collect();
+    let mut queued_daily_obs: Vec<(String, PendingDailyScienceObsV2)> = Vec::new();
+    for cid in &flush_corp_ids {
+        if let Some(corp) = world.corps.get(cid) {
+            for item in &corp.science.pending_daily_observations {
+                queued_daily_obs.push((cid.clone(), item.clone()));
+            }
+        }
+    }
+    if !queued_daily_obs.is_empty() {
+        let truth = ensure_world_cosmic_truth(world)?;
+        let reqs: Vec<CosmosSampleRequest> = queued_daily_obs
+            .iter()
+            .map(|(_, q)| {
+                let (u1_bp, u2_bp) = match q.kind {
+                    PendingObsKindV2::Wreckage => (0, 0),
+                    PendingObsKindV2::SeaTrial {
+                        truth_u1, truth_u2, ..
+                    } => (truth_u1, truth_u2),
+                };
+                CosmosSampleRequest {
+                    domain_id: q.domain_id.clone(),
+                    x1_bp: q.x1_bp,
+                    x2_bp: q.x2_bp,
+                    scale_bp: q.scale_bp,
+                    material_id: material_slug(q.material_family).to_string(),
+                    u1_bp,
+                    u2_bp,
+                    noise_roll_bp: q.noise_roll_bp,
+                    noise_tier: q.noise_tier,
+                }
+            })
+            .collect();
+        let outcomes =
+            policy_host::sample_cosmic_observations_batch_transient(world.data(), &truth, &reqs)?;
+        let fit_cfg = fitting_cfg_for_world(world);
+        let sample_cap = world
+            .data()
+            .u32_at(
+                "/physics/subtypes_and_fitting/fees_and_gates/legacy_sample_history_cap",
+                24,
+            )
+            .max(4) as usize;
+        for ((cid, q), outcome) in queued_daily_obs.into_iter().zip(outcomes.into_iter()) {
+            if let Some(corp) = world.corps.get_mut(&cid) {
+                ensure_corp_domain_states(&mut corp.science);
+                match q.kind {
+                    PendingObsKindV2::Wreckage => {
+                        if let Some(ds) = corp.science.domain_states.get_mut(&q.domain_id) {
+                            let obs = Observation {
+                                x1_bp: q.x1_bp,
+                                x2_bp: q.x2_bp,
+                                scale_bp: q.scale_bp,
+                                material_idx: q.material_family.index() as u8,
+                                u1_bp: 0,
+                                u2_bp: 0,
+                                y_bp: outcome.measured_y_bp,
+                                heat_bp: outcome.measured_heat_bp,
+                                instability_bp: outcome.measured_instability_bp,
+                                failure_code: outcome.failure_code,
+                                noise_tier: outcome.noise_tier,
+                                weight_bp: q.grant_w,
+                                source_kind: SOURCE_WRECKAGE,
+                                day: q.day,
+                            };
+                            ds.pool.insert_with_cfg(obs, false, &fit_cfg);
+                            ds.fitted = refit_domain_model_with_cfg(
+                                &ds.pool,
+                                Some(&ds.fitted),
+                                &fit_cfg,
+                            );
+                        }
+                    }
+                    PendingObsKindV2::SeaTrial { pub_u1, pub_u2, .. } => {
+                        if let Some(ds) = corp.science.domain_states.get_mut(&q.domain_id) {
+                            let obs = Observation {
+                                x1_bp: q.x1_bp,
+                                x2_bp: q.x2_bp,
+                                scale_bp: q.scale_bp,
+                                material_idx: q.material_family.index() as u8,
+                                u1_bp: pub_u1,
+                                u2_bp: pub_u2,
+                                y_bp: outcome.measured_y_bp,
+                                heat_bp: outcome.measured_heat_bp,
+                                instability_bp: outcome.measured_instability_bp,
+                                failure_code: outcome.failure_code,
+                                noise_tier: outcome.noise_tier,
+                                weight_bp: q.grant_w,
+                                source_kind: SOURCE_SEA_TRIAL,
+                                day: q.day,
+                            };
+                            ds.pool.insert_with_cfg(obs, true, &fit_cfg);
+                            ds.fitted = refit_domain_model_with_cfg(
+                                &ds.pool,
+                                Some(&ds.fitted),
+                                &fit_cfg,
+                            );
+                            ds.last_slice_scale_bp = q.scale_bp.max(0) as u32;
+                        }
+                        let pdom = physics_domain_for_cosmic_domain(&q.domain_id);
+                        if let Some(law) = corp.science.physics_laws.get_mut(&pdom) {
+                            law.samples.push(EmpiricalSamplePoint {
+                                intensity_bp: q.x1_bp.clamp(0, u16::MAX as i64) as u16,
+                                tuning_bp: q.x2_bp.clamp(0, u16::MAX as i64) as u16,
+                                measured_yield_bp: outcome.measured_y_bp,
+                                day: q.day,
+                            });
+                            if law.samples.len() > sample_cap {
+                                law.samples.remove(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Only clear persisted daily observation queues AFTER TruthHost evaluation and pool commit succeed!
+        for cid in &flush_corp_ids {
+            if let Some(corp) = world.corps.get_mut(cid) {
+                corp.science.pending_daily_observations.clear();
+            }
+        }
+    }
+
     let mut notes = Vec::new();
     let data = world.data_arc();
     let luts = world
@@ -4034,7 +5609,8 @@ pub fn settle_science_and_patents_month(world: &mut WorldV2) -> Result<Vec<Strin
             .corps
             .get(&cid)
             .map(|c| {
-                let active_opex = crate::v2::vic3_economy::fixed_operating_costs_with_data(&rules_data, c, false).2;
+                let active_opex =
+                    crate::v2::vic3_economy::fixed_operating_costs_for_world(world, c, false).2;
                 (Milli(active_opex.raw().saturating_mul(wage_opex_mult)) + c.wages_payable)
                     .max(Milli::from_int(min_wage_res_cr))
             })
@@ -4854,6 +6430,249 @@ mod tests {
             rel_mod > rel_base + 500,
             "Overriding duane_reliability.sea_trial_cycle_weight (28 -> 240) must significantly raise matured reliability: base={rel_base} vs mod={rel_mod}"
         );
+    }
+
+    #[test]
+    fn b2_m1_concurrent_bench_tests_and_daily_observations_persist_across_serde_and_lua_reload() {
+        let spec = GalaxySpec {
+            map_seed: "b2_m1_persisted_bench_and_daily_obs_seed".into(),
+            system_count: 24,
+            empire_count: 3,
+            use_static_test_map: false,
+        };
+        let mut world = new_world_v2(
+            "room_b2_m1_persist".into(),
+            &spec,
+            "星穹皇室".into(),
+            "天工实验动力厂".into(),
+            false,
+            false,
+            V2RulesConfig::default(),
+        )
+        .expect("new_world_v2 should succeed");
+        let cid = world.player_corp_id.clone();
+
+        // Design two distinct prototypes in the SAME physics domain (`magnetic_torch_propulsion`).
+        design_component_prototype(
+            &mut world,
+            &cid,
+            "青鸾-A 磁炬试车件".into(),
+            ComponentCategory::Thruster,
+            "plasma_pinch".into(),
+            MaterialFamily::Superalloy,
+            "proc_standard".into(),
+            6_200,
+            5_400,
+        )
+        .unwrap();
+        design_component_prototype(
+            &mut world,
+            &cid,
+            "青鸾-B 磁炬试车件".into(),
+            ComponentCategory::Thruster,
+            "plasma_pinch".into(),
+            MaterialFamily::Superalloy,
+            "proc_standard".into(),
+            6_600,
+            5_800,
+        )
+        .unwrap();
+
+        let comp_a_id = world.corps[&cid]
+            .science
+            .components
+            .values()
+            .find(|c| c.name == "青鸾-A 磁炬试车件")
+            .unwrap()
+            .id
+            .clone();
+        let comp_b_id = world.corps[&cid]
+            .science
+            .components
+            .values()
+            .find(|c| c.name == "青鸾-B 磁炬试车件")
+            .unwrap()
+            .id
+            .clone();
+
+        // Start BOTH bench tests concurrently in the same week & same domain.
+        run_component_bench_test(&mut world, &cid, &comp_a_id).unwrap();
+        run_component_bench_test(&mut world, &cid, &comp_b_id).unwrap();
+
+        let st_a_before = world.corps[&cid].science.staged_bench_outcomes[&comp_a_id].clone();
+        let st_b_before = world.corps[&cid].science.staged_bench_outcomes[&comp_b_id].clone();
+        assert_eq!(st_a_before.reserved_sample_seq, 1);
+        assert_eq!(st_b_before.reserved_sample_seq, 2);
+        assert_ne!(
+            st_a_before.reserved_sample_seq,
+            st_b_before.reserved_sample_seq
+        );
+        assert_ne!(st_a_before.outcome.measured_y_bp, 14_777);
+        assert_ne!(st_b_before.outcome.measured_y_bp, 14_777);
+        assert_eq!(
+            world.corps[&cid].science.domain_states["magnetic_torch_propulsion"].sample_seq,
+            2
+        );
+
+        // Record daily wreckage & daily sea-trial observations inside daily sim phase (`0` Lua calls!).
+        let (wreck_ok, wreck_lua_calls) = policy_host::run_in_daily_sim_phase(|| {
+            record_wreckage_science_observation(
+                &mut world,
+                &cid,
+                "enemy_bp_b2_persist",
+                "heavy_naval_ordnance",
+                6_400,
+                5_100,
+                MaterialFamily::Superalloy,
+                12_000,
+            )
+        });
+        assert!(wreck_ok);
+        assert_eq!(wreck_lua_calls, 0);
+
+        let sample_bp = world.corps[&cid]
+            .blueprints
+            .values()
+            .next()
+            .expect("starter blueprint present")
+            .clone();
+        let (sea_gain, sea_lua_calls) = policy_host::run_in_daily_sim_phase(|| {
+            record_whole_ship_sea_trial_feedback_world(&mut world, &cid, &sample_bp)
+        });
+        assert!(sea_gain > 0);
+        assert_eq!(sea_lua_calls, 0);
+        let pending_count_before = world.corps[&cid].science.pending_daily_observations.len();
+        assert!(pending_count_before >= 2);
+
+        // Advance 3 ordinary days mid-test with 0 daily Lua calls.
+        for _ in 0..3 {
+            world.clock.day += 1;
+            let (notes, daily_lua) = policy_host::run_in_daily_sim_phase(|| {
+                step_science_bench_tests_day(&mut world)
+            });
+            assert!(notes.is_empty());
+            assert_eq!(daily_lua, 0);
+        }
+
+        // Full `serde_json` save/reload round-trip mid-test (proving zero reliance on process-global statics!).
+        let saved_json = serde_json::to_string(&world).expect("WorldV2 serialize");
+        let mut reloaded: WorldV2 = serde_json::from_str(&saved_json).expect("WorldV2 deserialize");
+        reloaded.bind_official_base();
+
+        assert_eq!(
+            reloaded.corps[&cid].science.staged_bench_outcomes[&comp_a_id].reserved_sample_seq,
+            1
+        );
+        assert_eq!(
+            reloaded.corps[&cid].science.staged_bench_outcomes[&comp_b_id].reserved_sample_seq,
+            2
+        );
+        assert_eq!(
+            reloaded.corps[&cid].science.pending_daily_observations.len(),
+            pending_count_before
+        );
+
+        // Hot-reload a custom `cosmos/eval.lua` override mid-test (`update_runtime_bundle_v2` -> `refresh_pending_bench_outcomes_for_world`).
+        let mut mod_data = (*CompiledV2Data::official_base()).clone();
+        mod_data.bundle_hash.push_str("-b2-m1-custom-eval");
+        let eval_src = mod_data
+            .lua_sources
+            .get_mut("cosmos/eval.lua")
+            .expect("cosmos/eval.lua present");
+        *eval_src = eval_src.replace(
+            "measured_y_bp = CTX.clamp(y_true + y_noise, 2500, 17500),",
+            "measured_y_bp = 14777,",
+        );
+        let rules_clone = reloaded.rules_cfg.clone();
+        crate::v2::engine::update_runtime_bundle_v2(
+            &mut reloaded,
+            std::sync::Arc::new(mod_data),
+            policy_host::official_base_luts(),
+            rules_clone,
+        );
+
+        // Reserved sequence numbers must be reused without inflation, and outcomes updated to custom `eval.lua`!
+        assert_eq!(
+            reloaded.corps[&cid].science.staged_bench_outcomes[&comp_a_id].reserved_sample_seq,
+            1
+        );
+        assert_eq!(
+            reloaded.corps[&cid].science.staged_bench_outcomes[&comp_b_id].reserved_sample_seq,
+            2
+        );
+        assert_eq!(
+            reloaded.corps[&cid].science.staged_bench_outcomes[&comp_a_id]
+                .outcome
+                .measured_y_bp,
+            14_777
+        );
+        assert_eq!(
+            reloaded.corps[&cid].science.staged_bench_outcomes[&comp_b_id]
+                .outcome
+                .measured_y_bp,
+            14_777
+        );
+
+        // Complete the remaining 5 bench-test days strictly inside daily sim phase (`0` daily Lua calls!).
+        let mut completed_notes = Vec::new();
+        for _ in 0..5 {
+            reloaded.clock.day += 1;
+            let (notes, daily_lua) = policy_host::run_in_daily_sim_phase(|| {
+                step_science_bench_tests_day(&mut reloaded)
+            });
+            assert_eq!(
+                daily_lua, 0,
+                "bench test completion day must execute strictly 0 daily Lua VM calls"
+            );
+            completed_notes.extend(notes);
+        }
+        assert!(!completed_notes.is_empty());
+        assert!(reloaded.corps[&cid].science.staged_bench_outcomes.is_empty());
+        assert_eq!(
+            reloaded.corps[&cid].science.components[&comp_a_id]
+                .last_report
+                .as_ref()
+                .expect("comp_a report")
+                .measured_yield_bp,
+            14_777
+        );
+        assert_eq!(
+            reloaded.corps[&cid].science.components[&comp_b_id]
+                .last_report
+                .as_ref()
+                .expect("comp_b report")
+                .measured_yield_bp,
+            14_777
+        );
+
+        // Flush persisted daily wreckage & sea-trial observations at month-end through custom `cosmos/eval.lua`!
+        settle_science_and_patents_month(&mut reloaded).unwrap();
+        assert!(
+            reloaded.corps[&cid]
+                .science
+                .pending_daily_observations
+                .is_empty()
+        );
+        let wreck_obs = reloaded.corps[&cid].science.domain_states["heavy_naval_ordnance"]
+            .pool
+            .all_observations();
+        assert!(
+            wreck_obs
+                .iter()
+                .any(|o| o.source_kind == SOURCE_WRECKAGE && o.y_bp == 14_777),
+            "persisted daily wreckage observation must flush via month-end TruthHost custom eval.lua"
+        );
+        let has_sea_trial_flushed = reloaded.corps[&cid]
+            .science
+            .domain_states
+            .values()
+            .flat_map(|ds| ds.pool.all_observations())
+            .any(|o| o.source_kind == SOURCE_SEA_TRIAL && o.y_bp == 14_777);
+        assert!(
+            has_sea_trial_flushed,
+            "persisted daily sea-trial observation must flush via month-end TruthHost custom eval.lua"
+        );
+        reloaded.ledger.verify_invariants().unwrap();
     }
 }
 

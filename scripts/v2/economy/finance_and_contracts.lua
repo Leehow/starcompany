@@ -118,11 +118,15 @@ end
 
 local function lookup_price_milli(prices_tbl, res_id)
   local dp = DATA.economy.finance_contracts_supply.default_market_prices_milli
+  local prm_dp = DATA.ai.prm_and_pricing.default_base_prices_milli
   if prices_tbl and prices_tbl[res_id] then
     return prices_tbl[res_id]
   end
   if dp[res_id] then
     return dp[res_id]
+  end
+  if prm_dp and prm_dp[res_id] then
+    return prm_dp[res_id]
   end
   return dp.fallback
 end
@@ -1181,7 +1185,11 @@ function M.evaluate_hauler_economics(ctx)
     CTX.mul_bp(ctx.contractor_cost_raw_milli or 0, hl.contractor_margin_bp)
   )
   local reserve = math.max(ctx.player_quote_milli or 0, contractor_price) + CTX.mul_bp(operating, hl.operating_reserve_bp)
-  local dividend = math.max(0, (ctx.balance_after_tax_milli or 0) - reserve)
+  local post_tax_bal = ctx.balance_after_tax_milli
+  if post_tax_bal == nil then
+    post_tax_bal = math.max(0, opening - operating - tax)
+  end
+  local dividend = math.max(0, post_tax_bal - reserve)
 
   return {
     revenue_milli = revenue,

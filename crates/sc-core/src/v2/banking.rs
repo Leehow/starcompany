@@ -444,26 +444,58 @@ fn defense_credit_eval(w: &WorldV2, id: &str) -> (Milli, String, u64) {
     }
     let recurring = super::public_finance::recurring_expense(w, p);
     let support_scale_bp = super::policy::support_bp(w, id).clamp(0, 10_000);
-    let Ok(lua_out) = crate::v2::policy_host::eval_world_lua_policy(
-        w,
-        "economy/finance_and_contracts.lua",
-        "evaluate_defense_credit",
-        &serde_json::json!({
-            "last_monthly_tax_milli": p.last_monthly_tax_revenue.raw(),
-            "recurring_expense_milli": recurring.raw(),
-            "war_bonds_issued_milli": p.war_bonds_issued.raw(),
-            "support_scale_bp": support_scale_bp,
-            "equity_milli": credit.equity.raw(),
-            "available_milli": credit.available.raw(),
-        }),
-    ) else {
-        return (Milli::ZERO, "卫国授信评估异常".into(), default_days);
+    let (limit, loan_days) = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        let d = w.data();
+        let luts = w.try_luts();
+        let rule_bk = |field: &str, fb: i64| -> i64 {
+            luts.and_then(|l| l.rule_at(&format!("/contracts_daily/defense_credit/{field}")))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    d.i64_at(
+                        &format!("/economy/finance_contracts_supply/banking/{field}"),
+                        fb,
+                    )
+                })
+        };
+        let haircut_bp = rule_bk("defense_revenue_haircut_bp", 7_500);
+        let fiscal_months_bp = rule_bk("defense_fiscal_months_bp", 60_000);
+        let equity_cap_bp = rule_bk("defense_equity_cap_bp", 5_000);
+        let loan_days = rule_bk("defense_loan_days", default_days as i64).max(1) as u64;
+
+        let mul_bp_trunc = |raw: i64, bp: i64| -> i64 {
+            (((raw as i128) * (bp as i128)) / 10_000)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        };
+        let net =
+            mul_bp_trunc(p.last_monthly_tax_revenue.raw(), haircut_bp) - recurring.raw().max(0);
+        let fiscal = mul_bp_trunc(net.max(0), fiscal_months_bp) - p.war_bonds_issued.raw();
+        let half_eq = mul_bp_trunc(credit.equity.raw(), equity_cap_bp);
+        let mandate = mul_bp_trunc(half_eq, support_scale_bp);
+        let limit = Milli(0.max(credit.available.raw().min(fiscal.min(mandate))));
+        (limit, loan_days)
+    } else {
+        let Ok(lua_out) = crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "economy/finance_and_contracts.lua",
+            "evaluate_defense_credit",
+            &serde_json::json!({
+                "last_monthly_tax_milli": p.last_monthly_tax_revenue.raw(),
+                "recurring_expense_milli": recurring.raw(),
+                "war_bonds_issued_milli": p.war_bonds_issued.raw(),
+                "support_scale_bp": support_scale_bp,
+                "equity_milli": credit.equity.raw(),
+                "available_milli": credit.available.raw(),
+            }),
+        ) else {
+            return (Milli::ZERO, "卫国授信评估异常".into(), default_days);
+        };
+        let limit = Milli(lua_out["limit_milli"].as_i64().unwrap_or(0)).max(Milli::ZERO);
+        let loan_days = lua_out["loan_days"]
+            .as_i64()
+            .unwrap_or(default_days as i64)
+            .max(1) as u64;
+        (limit, loan_days)
     };
-    let limit = Milli(lua_out["limit_milli"].as_i64().unwrap_or(0)).max(Milli::ZERO);
-    let loan_days = lua_out["loan_days"]
-        .as_i64()
-        .unwrap_or(default_days as i64)
-        .max(1) as u64;
     if limit <= Milli::ZERO {
         (
             Milli::ZERO,

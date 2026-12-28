@@ -26,6 +26,10 @@
   "human_wreckage_intel": {
     "min_active_depth_bp": 500,
     "classify_min_depth_bp": 1200,
+    "classify_missile_min_bp": 3200,
+    "classify_thermal_min_bp": 3500,
+    "classify_kinetic_min_bp": 4500,
+    "classify_armor_min_bp": 4000,
     "smooth_old_weight_pct": 65,
     "smooth_new_weight_pct": 35,
     "resist_asymmetry_threshold_bp": 600,

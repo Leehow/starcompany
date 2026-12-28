@@ -176,8 +176,17 @@ pub fn effective_swarm_weakness_intel_bp(world: &WorldV2, polity_id: &str) -> u3
     best.clamp(0, 10_000)
 }
 
+#[inline]
+fn ci_rule_i64(world: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64) -> i64 {
+    world
+        .try_luts()
+        .and_then(|l| l.rule_at(baked_ptr))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| world.data().i64_at(data_ptr, fallback))
+}
+
 /// Commit an extracted Void Bio-Swarm `VisceralSample` into the polity's & galaxy's 3-Act Weakness Autopsy ledger.
-/// Driven directly by `scripts/v2/combat/combat_rules.lua::compute_bio_excision_gain`!
+/// Driven directly by baked `/intel_mob/bio_excision/*` rules (`baked_combat.lua`, `DailyLuaCalls == 0`)!
 /// Returns `(applied_gain_bp, new_effective_intel_bp)`.
 pub fn record_bio_excision_sample(
     world: &mut WorldV2,
@@ -191,26 +200,64 @@ pub fn record_bio_excision_sample(
         .get(&(polity_id.to_string(), VOID_SWARM_POLITY_ID.to_string()))
         .map(|r| r.bio_excision_bonus_bp)
         .unwrap_or(0);
-    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/combat_rules.lua",
-        "compute_bio_excision_gain",
-        &serde_json::json!({
-            "is_battleship": matches!(hull_class, crate::v2::types::HullClass::Battleship),
+    let bio_u32 = |key: &str, fb: i64| -> u32 {
+        ci_rule_i64(
+            world,
+            &format!("/intel_mob/bio_excision/{key}"),
+            &format!("/combat/combat_formulas/bio_excision/{key}"),
+            fb,
+        )
+        .max(0) as u32
+    };
+    let raw = if matches!(hull_class, crate::v2::types::HullClass::Battleship) {
+        bio_u32("battleship_raw_bp", 1_400)
+    } else {
+        bio_u32("other_hull_raw_bp", 900)
+    };
+    let act1_th = bio_u32("act1_threshold_bp", 4_000);
+    let act1_ceil = bio_u32("act1_ceiling_bp", 4_500);
+    let act2_th = bio_u32("act2_threshold_bp", 7_500);
+    let act2_ceil = bio_u32("act2_ceiling_bp", 8_000);
+    let rem_act = if eff_before < act1_th {
+        act1_ceil.saturating_sub(eff_before)
+    } else if eff_before < act2_th {
+        act2_ceil.saturating_sub(eff_before)
+    } else {
+        0
+    };
+    let gal_cap = bio_u32("galaxy_crisis_cap_bp", 3_600);
+    let pol_cap = bio_u32("polity_crisis_cap_bp", 2_400);
+    let prop_pct = bio_u32("global_propagation_pct", 65);
+    let rem_galaxy = gal_cap.saturating_sub(world.governance.void_swarm.galaxy_bio_excision_bonus_bp);
+    let rem_polity = pol_cap.saturating_sub(polity_used);
+    let (gain, global_step) = if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        let is_battleship = matches!(hull_class, crate::v2::types::HullClass::Battleship);
+        let ctx = serde_json::json!({
+            "is_battleship": is_battleship,
             "eff_before_bp": eff_before,
             "galaxy_used_bp": world.governance.void_swarm.galaxy_bio_excision_bonus_bp,
             "polity_used_bp": polity_used,
-        }),
-    )
-    .unwrap_or_else(|_| serde_json::json!({ "gain_bp": 0, "global_step_bp": 0 }));
-    let gain = lua_out
-        .get("gain_bp")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let global_step = lua_out
-        .get("global_step_bp")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
+        });
+        if let Ok(res) = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "combat/combat_rules.lua",
+            "compute_bio_excision_gain",
+            &ctx,
+        ) {
+            (
+                res["gain_bp"].as_u64().unwrap_or(0) as u32,
+                res["global_step_bp"].as_u64().unwrap_or(0) as u32,
+            )
+        } else {
+            (
+                raw.min(rem_polity).min(rem_galaxy).min(rem_act),
+                (raw.min(rem_polity).min(rem_galaxy).min(rem_act).saturating_mul(prop_pct)) / 100,
+            )
+        }
+    } else {
+        let g = raw.min(rem_polity).min(rem_galaxy).min(rem_act);
+        (g, (g.saturating_mul(prop_pct)) / 100)
+    };
     let now_day = world.clock.day;
 
     world.governance.void_swarm.bio_excision_samples_extracted = world
@@ -483,49 +530,89 @@ pub fn record_battle_round_wreckage_intel(
     let now_day = world.clock.day;
     let is_swarm = enemy_polity == VOID_SWARM_POLITY_ID;
 
-    let gain_out = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/combat_rules.lua",
-        "compute_wreckage_depth_gain",
-        &serde_json::json!({
-            "is_void_swarm": is_swarm,
-            "enemy_hulls_destroyed": enemy_hulls_destroyed,
-            "own_hulls_lost": own_hulls_lost,
-            "obs_mult_bp": 10_000,
-        }),
-    )
-    .unwrap_or_else(|_| {
-        serde_json::json!({
-            "samples_added": 1,
-            "depth_gain_bp": 45,
-            "global_gain_bp": 25,
-            "smooth_old_pct": 65,
-            "smooth_new_pct": 35,
-        })
-    });
-    let samples_added = gain_out
-        .get("samples_added")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as u32;
-    let depth_gain = gain_out
-        .get("depth_gain_bp")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(45) as u32;
-    let global_gain = gain_out
-        .get("global_gain_bp")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let old_w = gain_out
-        .get("smooth_old_pct")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(65) as u32;
-    let new_w = gain_out
-        .get("smooth_new_pct")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(35) as u32;
+    let hi_i64 = |w: &WorldV2, key: &str, fb: i64| -> i64 {
+        ci_rule_i64(
+            w,
+            &format!("/intel_mob/human_intel/{key}"),
+            &format!("/combat/combat_formulas/human_wreckage_intel/{key}"),
+            fb,
+        )
+    };
+    let baked_gain = |w: &WorldV2| -> (u32, u32, u32, u32, u32) {
+        let kills = i64::from(enemy_hulls_destroyed);
+        let losses = i64::from(own_hulls_lost);
+        let samples_added = (1 + kills * 2 + losses.clamp(0, 2)).max(1) as u32;
+        let old_w = hi_i64(w, "smooth_old_weight_pct", 65).max(0) as u32;
+        let new_w = hi_i64(w, "smooth_new_weight_pct", 35).max(0) as u32;
+        let (depth_gain, global_gain) = if is_swarm {
+            let raw = hi_i64(w, "swarm_round_base_depth_gain", 110)
+                + kills * hi_i64(w, "swarm_round_kill_depth_gain", 35)
+                + losses * hi_i64(w, "swarm_round_loss_depth_gain", 40);
+            let cap = hi_i64(w, "swarm_round_depth_cap", 450).max(1);
+            let dg = raw.clamp(1, cap);
+            let share_pct = hi_i64(w, "swarm_global_share_pct", 60).max(0);
+            let min_glob = hi_i64(w, "swarm_global_min_gain", 25).max(0);
+            let gg = ((dg * share_pct) / 100).max(min_glob);
+            (dg as u32, gg as u32)
+        } else {
+            let raw = hi_i64(w, "human_round_base_depth_gain", 95)
+                + kills * hi_i64(w, "human_round_kill_depth_gain", 55)
+                + losses * hi_i64(w, "human_round_loss_depth_gain", 45);
+            let cap = hi_i64(w, "human_round_depth_cap", 380).max(1);
+            (raw.clamp(1, cap) as u32, 0u32)
+        };
+        (samples_added, depth_gain, global_gain, old_w, new_w)
+    };
+    let (samples_added, depth_gain, global_gain, old_w, new_w) =
+        if crate::v2::policy_host::is_in_daily_sim_phase() {
+            baked_gain(world)
+        } else {
+            match crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "combat/combat_rules.lua",
+                "compute_wreckage_depth_gain",
+                &serde_json::json!({
+                    "is_void_swarm": is_swarm,
+                    "enemy_hulls_destroyed": enemy_hulls_destroyed,
+                    "own_hulls_lost": own_hulls_lost,
+                    "obs_mult_bp": 10_000,
+                }),
+            ) {
+                Ok(gain_out) => {
+                    let sa = gain_out
+                        .get("samples_added")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1) as u32;
+                    let dg = gain_out
+                        .get("depth_gain_bp")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(45) as u32;
+                    let gg = gain_out
+                        .get("global_gain_bp")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    let ow = gain_out
+                        .get("smooth_old_pct")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(65) as u32;
+                    let nw = gain_out
+                        .get("smooth_new_pct")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(35) as u32;
+                    (sa, dg, gg, ow, nw)
+                }
+                Err(_) => baked_gain(world),
+            }
+        };
+
+    let classify_min_depth = hi_i64(world, "classify_min_depth_bp", 1_500).max(0) as u32;
+    let classify_mis = hi_i64(world, "classify_missile_bp", 3_200).max(0) as u32;
+    let classify_thm = hi_i64(world, "classify_thermal_bp", 3_500).max(0) as u32;
+    let classify_kin = hi_i64(world, "classify_kinetic_bp", 4_500).max(0) as u32;
+    let classify_arm = hi_i64(world, "classify_heavy_armor_bp", 4_000).max(0) as u32;
 
     let key = (observer_polity.to_string(), enemy_polity.to_string());
-    let classify_ctx = {
+    {
         let rec = world
             .governance
             .combat_intel
@@ -588,27 +675,63 @@ pub fn record_battle_round_wreckage_intel(
             new_w,
         );
         rec.last_updated_day = now_day;
-        serde_json::json!({
-            "is_void_swarm": is_swarm,
-            "intel_depth_bp": rec.intel_depth_bp,
-            "observed_kinetic_bp": rec.observed_kinetic_bp,
-            "observed_thermal_bp": rec.observed_thermal_bp,
-            "observed_missile_bp": rec.observed_missile_bp,
-            "observed_heavy_armor_bp": rec.observed_heavy_armor_bp,
-        })
-    };
-
-    let tag_str = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/combat_rules.lua",
-        "classify_counter_strategy",
-        &classify_ctx,
-    )
-    .ok()
-    .and_then(|v| v.get("tag").and_then(|t| t.as_str()).map(str::to_string))
-    .unwrap_or_else(|| "balanced_recon".to_string());
-    if let Some(rec) = world.governance.combat_intel.get_mut(&key) {
-        rec.recommended_counter = CounterStrategyTag::from_lua_tag(&tag_str);
+        let baked_counter = if is_swarm {
+            CounterStrategyTag::AntiBioSwarmThermalPd
+        } else if rec.intel_depth_bp < classify_min_depth {
+            CounterStrategyTag::BalancedRecon
+        } else if rec.observed_missile_bp >= classify_mis {
+            CounterStrategyTag::AntiMissileSwarm
+        } else if rec.observed_thermal_bp >= classify_thm {
+            CounterStrategyTag::AntiThermalBeam
+        } else if rec.observed_kinetic_bp >= classify_kin
+            || rec.observed_heavy_armor_bp >= classify_arm
+        {
+            CounterStrategyTag::AntiKineticHeavy
+        } else {
+            CounterStrategyTag::AntiBoardingAssault
+        };
+        let (obs_depth, obs_mis, obs_thm, obs_kin, obs_arm) = (
+            rec.intel_depth_bp,
+            rec.observed_missile_bp,
+            rec.observed_thermal_bp,
+            rec.observed_kinetic_bp,
+            rec.observed_heavy_armor_bp,
+        );
+        let counter_tag = if !crate::v2::policy_host::is_in_daily_sim_phase() {
+            crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "combat/combat_rules.lua",
+                "classify_counter_strategy",
+                &serde_json::json!({
+                    "is_void_swarm": is_swarm,
+                    "intel_depth_bp": obs_depth,
+                    "observed_missile_bp": obs_mis,
+                    "observed_thermal_bp": obs_thm,
+                    "observed_kinetic_bp": obs_kin,
+                    "observed_heavy_armor_bp": obs_arm,
+                }),
+            )
+            .ok()
+            .and_then(|v| match v["tag"].as_str()? {
+                "anti_bio_swarm_thermal_pd" => Some(CounterStrategyTag::AntiBioSwarmThermalPd),
+                "balanced_recon" => Some(CounterStrategyTag::BalancedRecon),
+                "anti_missile_swarm" => Some(CounterStrategyTag::AntiMissileSwarm),
+                "anti_thermal_beam" => Some(CounterStrategyTag::AntiThermalBeam),
+                "anti_kinetic_heavy" => Some(CounterStrategyTag::AntiKineticHeavy),
+                "anti_boarding_assault" => Some(CounterStrategyTag::AntiBoardingAssault),
+                _ => None,
+            })
+            .unwrap_or(baked_counter)
+        } else {
+            baked_counter
+        };
+        if let Some(rec_mut) = world
+            .governance
+            .combat_intel
+            .get_mut(&(observer_polity.to_string(), enemy_polity.to_string()))
+        {
+            rec_mut.recommended_counter = counter_tag;
+        }
     }
 
     if is_swarm {
@@ -706,7 +829,7 @@ pub fn advance_lab_and_allied_combat_intel_month(
         world.governance.void_swarm.stage,
         crate::v2::void_swarm::VoidSwarmStage::BroodInvasion
     );
-    let _lab_policy = crate::v2::policy_host::eval_world_lua_policy(
+    let lab_policy = crate::v2::policy_host::eval_world_lua_policy(
         world,
         "combat/combat_rules.lua",
         "evaluate_intel_lab_month",
@@ -717,7 +840,19 @@ pub fn advance_lab_and_allied_combat_intel_month(
         }),
     )
     .ok();
+    let lp_u32 = |key: &str, fb: u32| -> u32 {
+        lab_policy
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as u32)
+            .unwrap_or(fb)
+    };
     if is_swarm_active {
+        let swarm_passive = lp_u32("swarm_passive_gain_bp", 0);
+        let eff_swarm_boost = lab_boost_bp.saturating_add(swarm_passive);
+        let share_num = lp_u32("trade_pact_share_num", 0);
+        let share_den = lp_u32("trade_pact_share_den", 100).max(1);
         let swarm_share_pct = world
             .data()
             .combat_formulas
@@ -734,18 +869,60 @@ pub fn advance_lab_and_allied_combat_intel_month(
                 recommended_counter: CounterStrategyTag::AntiBioSwarmThermalPd,
                 ..Default::default()
             });
-        rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(lab_boost_bp).min(10_000);
+        rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(eff_swarm_boost).min(10_000);
         world.governance.void_swarm.weakness_intel_bp = world
             .governance
             .void_swarm
             .weakness_intel_bp
-            .saturating_add((lab_boost_bp.saturating_mul(swarm_share_pct)) / 100)
+            .saturating_add((eff_swarm_boost.saturating_mul(swarm_share_pct)) / 100)
             .min(10_000);
+
+        if share_num > 0 {
+            let shared_gain = (eff_swarm_boost.saturating_mul(share_num)) / share_den;
+            if shared_gain > 0 {
+                let allies: Vec<String> = world
+                    .polities
+                    .get(polity_id)
+                    .map(|p| {
+                        p.diplomacy
+                            .iter()
+                            .filter_map(|(aid, rel)| {
+                                matches!(rel, crate::v2::types::DiplomaticState::TradePact)
+                                    .then_some(aid.clone())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for ally_id in allies {
+                    let ally_rec = world
+                        .governance
+                        .combat_intel
+                        .entry((ally_id.clone(), VOID_SWARM_POLITY_ID.to_string()))
+                        .or_insert_with(|| EnemyCombatIntel {
+                            observer_polity: ally_id,
+                            enemy_polity: VOID_SWARM_POLITY_ID.to_string(),
+                            recommended_counter: CounterStrategyTag::AntiBioSwarmThermalPd,
+                            ..Default::default()
+                        });
+                    ally_rec.intel_depth_bp = ally_rec
+                        .intel_depth_bp
+                        .saturating_add(shared_gain)
+                        .min(10_000);
+                }
+            }
+        }
     } else {
+        let min_samples = lp_u32("human_refinement_min_samples", 1).max(1);
+        let max_depth = lp_u32("human_refinement_max_depth_bp", 10_000).min(10_000);
+        let ref_gain = lp_u32("human_refinement_gain_bp", 0);
+        let eff_gain = lab_boost_bp.max(ref_gain);
         // Advance analysis on any active enemy dossiers with collected wreckage
         for ((obs, _enemy), rec) in world.governance.combat_intel.iter_mut() {
-            if obs == polity_id && rec.wreckage_samples > 0 && rec.intel_depth_bp < 10_000 {
-                rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(lab_boost_bp).min(10_000);
+            if obs == polity_id
+                && rec.wreckage_samples >= min_samples
+                && rec.intel_depth_bp < max_depth
+            {
+                rec.intel_depth_bp = rec.intel_depth_bp.saturating_add(eff_gain).min(max_depth);
             }
         }
     }
@@ -1019,10 +1196,19 @@ mod tests {
 
         let mut custom = (*sc_v2_data::types::CompiledV2Data::official_base()).clone();
         custom.bundle_hash = format!("{}-combat-rules-lua-override", custom.bundle_hash);
-        *custom
-            .merged_json_root
-            .pointer_mut("/combat/combat_formulas/bio_excision/battleship_raw_bp")
-            .expect("battleship_raw_bp pointer must exist") = serde_json::json!(1_750);
+        let script_src = custom
+            .lua_sources
+            .get_mut("combat/combat_rules.lua")
+            .expect("combat/combat_rules.lua must exist in bundle");
+        *script_src = script_src
+            .replace(
+                "function M.compute_bio_excision_gain(ctx)",
+                "function M.compute_bio_excision_gain(ctx)\n  if true then return { gain_bp = 1925, global_step_bp = 888 } end",
+            )
+            .replace(
+                "function M.classify_counter_strategy(ctx)",
+                "function M.classify_counter_strategy(ctx)\n  if not ctx.is_void_swarm then return { tag = \"anti_thermal_beam\" } end",
+            );
         let custom_arc = Arc::new(custom);
         let host = V2LuaPolicyHost::compile_and_bake(custom_arc.clone()).unwrap();
         w.bundle_hash = custom_arc.bundle_hash.clone();
@@ -1031,8 +1217,32 @@ mod tests {
         let (gain_bp, _) =
             record_bio_excision_sample(&mut w, &pid, crate::v2::types::HullClass::Battleship);
         assert_eq!(
-            gain_bp, 1_750,
-            "record_bio_excision_sample must evaluate combat_rules.lua::compute_bio_excision_gain"
+            gain_bp, 1_925,
+            "record_bio_excision_sample must evaluate live hot-reloaded combat_rules.lua::compute_bio_excision_gain"
+        );
+
+        let rival_id = "empire_99";
+        record_battle_round_wreckage_intel(
+            &mut w,
+            &pid,
+            rival_id,
+            ObservedFleetProfile {
+                kin_bp: 9_000,
+                thm_bp: 500,
+                mis_bp: 500,
+                kin_resist_bp: 4_000,
+                thm_resist_bp: 1_000,
+                pd_ratio_bp: 1_000,
+                heavy_armor_bp: 5_000,
+            },
+            2,
+            0,
+        );
+        let rec = &w.governance.combat_intel[&(pid, rival_id.to_string())];
+        assert_eq!(
+            rec.recommended_counter,
+            CounterStrategyTag::AntiThermalBeam,
+            "record_battle_round_wreckage_intel must evaluate live hot-reloaded combat_rules.lua::classify_counter_strategy"
         );
     }
 }

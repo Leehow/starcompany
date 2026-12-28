@@ -3173,7 +3173,11 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
         };
 
         if ship_ids.len() >= PAR_SHIP_THRESHOLD {
-            ship_ids.par_iter().map(classify_ship).collect()
+            let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+            ship_ids
+                .par_iter()
+                .map(|sid| daily_tok.run(|| classify_ship(sid)))
+                .collect()
         } else {
             ship_ids.iter().map(classify_ship).collect()
         }
@@ -3327,7 +3331,11 @@ pub fn step_space_city_day(world: &mut WorldV2) -> Result<Vec<String>, CoreError
 
             let prechecks: Vec<PortSystemPrecheck> =
                 if active_port_systems.len() >= PAR_PORT_SYS_THRESHOLD {
-                    active_port_systems.par_iter().map(precheck_sys).collect()
+                    let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+                    active_port_systems
+                        .par_iter()
+                        .map(|sys| daily_tok.run(|| precheck_sys(sys)))
+                        .collect()
                 } else {
                     active_port_systems.iter().map(precheck_sys).collect()
                 };
@@ -4317,6 +4325,56 @@ pub fn inspect_ship_component_workshop_capacity(
     inspect_ship_component_workshop_capacity_with_params(world, ship_id, &cfg)
 }
 
+/// Cache-only ship macro layout & evaluation resolver for daily hot paths (`DailyLuaCalls == 0`, `B10`).
+/// Reads `world.assets.ship_block_layouts` / `ship_block_evals` or frozen blueprint `block_layout` / `block_eval`
+/// without ever invoking live `evaluate_macro_block_layout_with_data`.
+fn resolve_cached_ship_macro_state(
+    world: &WorldV2,
+    ship_id: &str,
+) -> Option<(ship_blocks::MacroBlockLayout, ship_blocks::MacroBlockEvaluation)> {
+    if let (Some(l), Some(ev)) = (
+        world.assets.ship_block_layouts.get(ship_id),
+        world.assets.ship_block_evals.get(ship_id),
+    ) {
+        return Some((l.clone(), ev.clone()));
+    }
+    let ship = world.assets.ships.get(ship_id)?;
+    let bp = world
+        .corps
+        .values()
+        .find_map(|c| c.blueprints.get(&ship.blueprint_id))?;
+    let mut layout = world
+        .assets
+        .ship_block_layouts
+        .get(ship_id)
+        .cloned()
+        .or_else(|| bp.block_layout.clone())?;
+    if !world.assets.ship_block_layouts.contains_key(ship_id) {
+        if let Some(overrides) = world.assets.ship_fitouts.get(ship_id) {
+            if !overrides.is_empty() {
+                let data = world.data();
+                for (&cell_id, &new_fo) in overrides {
+                    for blk in &mut layout.blocks {
+                        if blk
+                            .covered_cells_with_data(data, layout.chassis)
+                            .is_ok_and(|cov| cov.contains(&cell_id))
+                        {
+                            blk.fitout = Some(new_fo);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eval = world
+        .assets
+        .ship_block_evals
+        .get(ship_id)
+        .cloned()
+        .or_else(|| bp.block_eval.clone())?;
+    Some((layout, eval))
+}
+
 fn inspect_ship_component_workshop_capacity_with_params(
     world: &WorldV2,
     ship_id: &str,
@@ -4328,7 +4386,7 @@ fn inspect_ship_component_workshop_capacity_with_params(
     if ship.hp_milli <= 0 || ship.specs.hull_class != crate::v2::types::HullClass::Battleship {
         return (0, 0, 0);
     }
-    let Some((layout, eval)) = ship_blocks::resolve_ship_macro_state(world, ship_id) else {
+    let Some((layout, eval)) = resolve_cached_ship_macro_state(world, ship_id) else {
         return (0, 0, 0);
     };
     if !FitOutKind::ShipboardComponentWorkshop.is_chassis_compatible_with_data(world.data(), layout.chassis) {

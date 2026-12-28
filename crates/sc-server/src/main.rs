@@ -231,28 +231,20 @@ struct BlueprintPreviewReq {
     #[serde(default)]
     token: Option<String>,
     hull_class: sc_core::v2::types::HullClass,
-    #[serde(default = "default_preview_tier")]
-    thruster_tier: u8,
-    #[serde(default = "default_preview_tier")]
-    armor_tier: u8,
-    #[serde(default = "default_preview_tier")]
-    weapon_tier: u8,
     #[serde(default)]
-    automation_tier: u8,
-    #[serde(default = "default_preview_proc")]
-    process_id: String,
+    thruster_tier: Option<u8>,
+    #[serde(default)]
+    armor_tier: Option<u8>,
+    #[serde(default)]
+    weapon_tier: Option<u8>,
+    #[serde(default)]
+    automation_tier: Option<u8>,
+    #[serde(default)]
+    process_id: Option<String>,
     #[serde(default)]
     slots: Option<Vec<sc_core::v2::types::BlueprintSlotInstallV2>>,
     #[serde(default)]
     auto_preset: Option<String>,
-}
-
-fn default_preview_tier() -> u8 {
-    1
-}
-
-fn default_preview_proc() -> String {
-    "proc_standard".to_string()
 }
 
 /// Authoritative Pure-Rust V2 Blueprint CAD Preview (`ZERO` math in frontend JS!).
@@ -267,16 +259,57 @@ async fn v2_blueprint_preview(
 
     let layout =
         sc_core::v2::corp_industry::hull_slot_layout_with_data(&active_data, req.hull_class);
+    let max_tier = active_data
+        .u32_at(
+            "/shipbuilding/workshops_and_yards/preview_defaults/max_legacy_tier",
+            3,
+        )
+        .clamp(1, 6) as u8;
+    let default_tier = active_data
+        .u32_at(
+            "/shipbuilding/workshops_and_yards/preview_defaults/default_legacy_tier",
+            1,
+        )
+        .clamp(1, u32::from(max_tier)) as u8;
+    let default_auto_tier = active_data
+        .u32_at(
+            "/shipbuilding/workshops_and_yards/preview_defaults/default_automation_tier",
+            0,
+        )
+        .min(u32::from(max_tier)) as u8;
+    let thruster_tier = req.thruster_tier.unwrap_or(default_tier);
+    let armor_tier = req.armor_tier.unwrap_or(default_tier);
+    let weapon_tier = req.weapon_tier.unwrap_or(default_tier);
+    let automation_tier = req.automation_tier.unwrap_or(default_auto_tier);
+    let process_id = req.process_id.unwrap_or_else(|| {
+        active_data
+            .str_at(
+                "/shipbuilding/workshops_and_yards/preview_defaults/default_process_id",
+                "proc_standard",
+            )
+            .to_string()
+    });
+    let heavy_armor_min_tier = active_data
+        .u32_at(
+            "/shipbuilding/workshops_and_yards/preview_defaults/heavy_armor_role_min_tier",
+            2,
+        )
+        .max(1) as u8;
+    let high_auto_min_tier = active_data
+        .u32_at(
+            "/shipbuilding/workshops_and_yards/preview_defaults/high_auto_role_min_tier",
+            2,
+        )
+        .max(1) as u8;
     let (used_slots, specs) = if let Some(preset) = req.auto_preset.as_deref() {
-        let role = match preset {
-            "heavy_armor" | "heavy_brawler" => "heavy_brawler",
-            "high_auto" | "automated_expedition" => "automated_expedition",
-            "stealth_raider" => "stealth_raider",
-            "laser_hunter" => "laser_hunter",
-            "mirror_escort" => "mirror_escort",
-            "missile_barrage" => "missile_barrage",
-            _ => "balanced",
-        };
+        let unknown_fb = active_data.str_at(
+            "/shipbuilding/workshops_and_yards/preview_defaults/unknown_preset_fallback_role",
+            "balanced",
+        );
+        let mapped_ptr = format!(
+            "/shipbuilding/workshops_and_yards/preview_defaults/preset_to_role/{preset}"
+        );
+        let role = active_data.str_at(&mapped_ptr, unknown_fb);
         let synth = sc_core::v2::corp_industry::synthesize_slots_for_role_with_data(
             &active_data,
             corp_state.as_ref(),
@@ -288,7 +321,7 @@ async fn v2_blueprint_preview(
             corp_state.as_ref(),
             req.hull_class,
             &synth,
-            &req.process_id,
+            &process_id,
         );
         (synth, s)
     } else if let Some(ref custom_slots) = req.slots {
@@ -297,16 +330,25 @@ async fn v2_blueprint_preview(
             corp_state.as_ref(),
             req.hull_class,
             custom_slots,
-            &req.process_id,
+            &process_id,
         );
         (custom_slots.clone(), s)
     } else {
-        let role = if req.armor_tier >= 2 {
-            "heavy_brawler"
-        } else if req.automation_tier >= 2 {
-            "automated_expedition"
+        let role = if armor_tier >= heavy_armor_min_tier {
+            active_data.str_at(
+                "/shipbuilding/workshops_and_yards/preview_defaults/heavy_armor_role",
+                "heavy_brawler",
+            )
+        } else if automation_tier >= high_auto_min_tier {
+            active_data.str_at(
+                "/shipbuilding/workshops_and_yards/preview_defaults/high_auto_role",
+                "automated_expedition",
+            )
         } else {
-            "balanced"
+            active_data.str_at(
+                "/shipbuilding/workshops_and_yards/preview_defaults/default_role",
+                "balanced",
+            )
         };
         let synth = sc_core::v2::corp_industry::synthesize_slots_for_role_with_data(
             &active_data,
@@ -317,11 +359,11 @@ async fn v2_blueprint_preview(
         let s = sc_core::v2::military::compute_frozen_blueprint_specs_for_data(
             &active_data,
             req.hull_class,
-            req.thruster_tier.clamp(1, 3),
-            req.armor_tier.clamp(1, 3),
-            req.weapon_tier.clamp(1, 3),
-            req.automation_tier.clamp(0, 3),
-            &req.process_id,
+            thruster_tier.clamp(1, max_tier),
+            armor_tier.clamp(1, max_tier),
+            weapon_tier.clamp(1, max_tier),
+            automation_tier.clamp(0, max_tier),
+            &process_id,
         );
         (synth, s)
     };
@@ -343,8 +385,8 @@ struct ComponentPreviewReq {
     category: sc_core::v2::types::ComponentCategory,
     subtype: String,
     material_family: sc_core::v2::types::MaterialFamily,
-    #[serde(default = "default_preview_proc")]
-    process_id: String,
+    #[serde(default)]
+    process_id: Option<String>,
     intensity_bp: u16,
     tuning_bp: u16,
 }
@@ -356,13 +398,21 @@ async fn v2_component_preview(
 ) -> impl IntoResponse {
     let ((active_data, active_luts), corp_state) =
         st.rooms.preview_context(req.room_id.as_deref(), req.token.as_deref());
+    let process_id = req.process_id.unwrap_or_else(|| {
+        active_data
+            .str_at(
+                "/shipbuilding/workshops_and_yards/preview_defaults/default_process_id",
+                "proc_standard",
+            )
+            .to_string()
+    });
     let resp = sc_core::v2::corp_science::preview_component_design_with_bundle(
         &active_data, Some(&active_luts),
         corp_state.as_ref(),
         req.category,
         &req.subtype,
         req.material_family,
-        &req.process_id,
+        &process_id,
         req.intensity_bp,
         req.tuning_bp,
     );

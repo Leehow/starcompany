@@ -65,14 +65,34 @@ pub fn commodity_ids_with_data(data: &sc_v2_data::types::CompiledV2Data) -> Vec<
         .collect()
 }
 
-pub fn resource_zh(res: &str) -> &'static str {
+pub fn resource_zh_with_data<'a>(
+    data: &'a sc_v2_data::types::CompiledV2Data,
+    res: &str,
+) -> &'a str {
     let ptr = format!("/economy/macro_and_sectors/commodities/{res}/label_zh");
-    sc_v2_data::types::CompiledV2Data::official_base_static().str_at(&ptr, "战略物资")
+    data.str_at(&ptr, "战略物资")
+}
+
+pub fn resource_category_with_data<'a>(
+    data: &'a sc_v2_data::types::CompiledV2Data,
+    res: &str,
+) -> &'a str {
+    let ptr = format!("/economy/macro_and_sectors/commodities/{res}/category");
+    data.str_at(&ptr, "consumer")
+}
+
+pub fn resource_zh(res: &str) -> &'static str {
+    resource_zh_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        res,
+    )
 }
 
 pub fn resource_category(res: &str) -> &'static str {
-    let ptr = format!("/economy/macro_and_sectors/commodities/{res}/category");
-    sc_v2_data::types::CompiledV2Data::official_base_static().str_at(&ptr, "consumer")
+    resource_category_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        res,
+    )
 }
 
 pub fn poll_tax_zh(tier: PollTaxTier) -> &'static str {
@@ -654,7 +674,7 @@ pub fn toggle_consumption_tax(
     if !is_consumption_tax_allowed(world, res) {
         return Err(CoreError::InvalidAction(format!(
             "不支持对「{}」征收消费税（仅支持民用消费品 / 战略粮食 / 贵族奢侈品）",
-            resource_zh(res)
+            resource_zh_with_data(world.data(), res)
         )));
     }
     let polity = world
@@ -677,7 +697,7 @@ pub fn toggle_consumption_tax(
     Ok(format!(
         "已{}对「{}」加征 {}% 精准消费税",
         if enabled { "开启" } else { "取消" },
-        resource_zh(res),
+        resource_zh_with_data(world.data(), res),
         rate_pct
     ))
 }
@@ -737,7 +757,7 @@ pub fn set_resource_tariff(
     );
     Ok(format!(
         "已更新「{}」关税：进口 {} / 出口 {}",
-        resource_zh(res),
+        resource_zh_with_data(world.data(), res),
         fmt_signed_pct_from_bp(import_bp),
         fmt_signed_pct_from_bp(export_bp)
     ))
@@ -814,7 +834,7 @@ pub fn set_commodity_tariff_fine(
     };
     Ok(format!(
         "已细调「{}」海关税则：进口 {} / 出口 {}",
-        resource_zh(res),
+        resource_zh_with_data(world.data(), res),
         imp_str,
         exp_str
     ))
@@ -1024,7 +1044,10 @@ pub fn jit_quote_material_line_with_budget(
             note: if disconnected && !tariff_cfg.import_embargo {
                 "无可通航的贸易伙伴".into()
             } else {
-                format!("帝国海关已对{}实施硬进口禁运（不可绕过）", resource_zh(res))
+                format!(
+                    "帝国海关已对{}实施硬进口禁运（不可绕过）",
+                    resource_zh_with_data(world.data(), res)
+                )
             },
         };
     }
@@ -1198,6 +1221,35 @@ pub fn jit_quote_materials_batch(
     Ok((lines, total_cash_due, net_tariff_total))
 }
 
+/// Pre-validate that every quoted JIT material line is unblocked and passes mobilization freight capacity
+/// BEFORE any caller collects repair/refit service fees (`B3` atomicity guard).
+pub fn ensure_jit_quote_lines_executable(
+    world: &WorldV2,
+    corp_id: &str,
+    lines: &[MaterialQuoteLineV2],
+) -> Result<(), CoreError> {
+    let rules_data = world.data_arc();
+    let corp = world
+        .corps
+        .get(corp_id)
+        .ok_or_else(|| CoreError::InvalidAction(format!("找不到公司: {corp_id}")))?;
+    for line in lines {
+        if line.channel == "blocked" {
+            return Err(CoreError::InvalidAction(format!(
+                "即时订货受阻（{}）：{}",
+                resource_zh_with_data(&rules_data, &line.resource_id),
+                line.note
+            )));
+        }
+    }
+    let mut space = super::mobilization::free(world, &corp.host_polity_id);
+    for l in lines {
+        super::mobilization::plan(world, &corp.host_polity_id, &corp.hq_system_id, l, &mut space)
+            .map_err(CoreError::InvalidAction)?;
+    }
+    Ok(())
+}
+
 /// Atomically execute Just-In-Time (JIT) material procurement at live market prices upon build/test confirmation.
 pub fn jit_procure_materials(
     world: &mut WorldV2,
@@ -1255,7 +1307,7 @@ pub(super) fn settle_jit(
         if line.channel == "blocked" {
             return Err(CoreError::InvalidAction(format!(
                 "即时订货受阻（{}）：{}",
-                resource_zh(&line.resource_id),
+                resource_zh_with_data(&rules_data, &line.resource_id),
                 line.note
             )));
         }
@@ -1298,7 +1350,7 @@ pub(super) fn settle_jit(
                 if fhave < rem {
                     return Err(CoreError::InvalidAction(format!(
                         "即时抵扣预检失败：{} 自产矿余额不足",
-                        resource_zh(&line.resource_id)
+                        resource_zh_with_data(&rules_data, &line.resource_id)
                     )));
                 }
                 stock_removals.push((line.resource_id.clone(), None, rem));
@@ -1651,7 +1703,7 @@ pub fn execute_corp_market_trade(
             if fill.qty_filled.raw() <= 0 {
                 return Err(CoreError::InvalidAction(format!(
                     "国内市场当前「{}」可售企业现货库存不足或余额不够（请等待国内企业月结产货或扩产/签署互开市场进口）",
-                    resource_zh(res)
+                    resource_zh_with_data(&data_arc, res)
                 )));
             }
             world.assets.add_costed_stock(
@@ -1676,7 +1728,7 @@ pub fn execute_corp_market_trade(
             }
             return Ok(format!(
                 "国内市场向各星实体企业买入「{}」{} 单位（零关税），支付 {} 信用币",
-                resource_zh(res),
+                resource_zh_with_data(&data_arc, res),
                 fmt_milli(fill.qty_filled),
                 fmt_milli(fill.total_spent)
             ));
@@ -1685,7 +1737,7 @@ pub fn execute_corp_market_trade(
             if have.raw() < qty.raw() {
                 return Err(CoreError::InvalidAction(format!(
                     "公司库存不足：{} 仅有 {}，欲售 {}",
-                    resource_zh(res),
+                    resource_zh_with_data(&data_arc, res),
                     fmt_milli(have),
                     fmt_milli(qty)
                 )));
@@ -1693,13 +1745,14 @@ pub fn execute_corp_market_trade(
             let pool_bal = world.ledger.balance(&corp_pool_acc);
             let from_pool = gross.min(pool_bal);
             let rem = gross - from_pool;
+            let res_label = resource_zh_with_data(&data_arc, res);
             let mut postings = Vec::new();
             if from_pool.raw() > 0 {
                 postings.push(Posting {
                     from: corp_pool_acc,
                     to: corp_acc.clone(),
                     amount: from_pool,
-                    reason: format!("国内产业市场出售 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    reason: format!("国内产业市场出售 {res_label} x{}", fmt_milli(qty)),
                     external_kind: None,
                 });
             }
@@ -1708,7 +1761,7 @@ pub fn execute_corp_market_trade(
                     from: hh_acc,
                     to: corp_acc.clone(),
                     amount: rem,
-                    reason: format!("国内市场居民承接 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    reason: format!("国内市场居民承接 {res_label} x{}", fmt_milli(qty)),
                     external_kind: None,
                 });
             }
@@ -1730,8 +1783,7 @@ pub fn execute_corp_market_trade(
                 corp.monthly_revenue_acc += gross;
             }
             return Ok(format!(
-                "国内市场售出「{}」{} 单位（零关税），实收 {} 信用币",
-                resource_zh(res),
+                "国内市场售出「{res_label}」{} 单位（零关税），实收 {} 信用币",
                 fmt_milli(qty),
                 fmt_milli(gross)
             ));
@@ -1807,16 +1859,15 @@ pub fn execute_corp_market_trade(
         .and_then(|p| p.fiscal.tariffs.get(res))
         .cloned()
         .unwrap_or_default();
+    let res_label = resource_zh_with_data(&data_arc, res);
     if side == "buy" && tariff_cfg.import_embargo {
         return Err(CoreError::InvalidAction(format!(
-            "帝国海关已对「{}」实施硬进口禁运，不可绕过（请转向国内市场）",
-            resource_zh(res)
+            "帝国海关已对「{res_label}」实施硬进口禁运，不可绕过（请转向国内市场）",
         )));
     }
     if side == "sell" && tariff_cfg.export_embargo {
         return Err(CoreError::InvalidAction(format!(
-            "帝国海关已对「{}」实施硬出口禁令，仅限国内市场流通",
-            resource_zh(res)
+            "帝国海关已对「{res_label}」实施硬出口禁令，仅限国内市场流通",
         )));
     }
 
@@ -1847,7 +1898,7 @@ pub fn execute_corp_market_trade(
                     from: polity_acc.clone(),
                     to: corp_acc.clone(),
                     amount: sub_actual,
-                    reason: format!("进口补贴 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    reason: format!("进口补贴 {res_label} x{}", fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = -sub_actual;
@@ -1856,7 +1907,7 @@ pub fn execute_corp_market_trade(
                 from: corp_acc.clone(),
                 to: partner_pool_acc,
                 amount: partner_leg - ship_total,
-                reason: format!("从「{partner_name}」星际进口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                reason: format!("从「{partner_name}」星际进口 {res_label} x{}", fmt_milli(qty)),
                 external_kind: None,
             });
         } else {
@@ -1864,7 +1915,7 @@ pub fn execute_corp_market_trade(
                 from: corp_acc.clone(),
                 to: partner_pool_acc,
                 amount: partner_leg - ship_total,
-                reason: format!("从「{partner_name}」星际进口 {} x{}", resource_zh(res), fmt_milli(qty)),
+                reason: format!("从「{partner_name}」星际进口 {res_label} x{}", fmt_milli(qty)),
                 external_kind: None,
             });
             if tariff_total.raw() > 0 {
@@ -1872,7 +1923,7 @@ pub fn execute_corp_market_trade(
                     from: corp_acc.clone(),
                     to: polity_acc,
                     amount: tariff_total,
-                    reason: format!("星际进口关税 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    reason: format!("星际进口关税 {res_label} x{}", fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = tariff_total;
@@ -1922,8 +1973,7 @@ pub fn execute_corp_market_trade(
         }
         super::mobilization::reserve(world, &host_pid, qty, u64::from(hops) * hop_days);
         Ok(format!(
-            "从「{partner_name}」星际进口「{}」{} 单位：货款+运费 {}，关税/补贴 {}，净支出 {}",
-            resource_zh(res),
+            "从「{partner_name}」星际进口「{res_label}」{} 单位：货款+运费 {}，关税/补贴 {}，净支出 {}",
             fmt_milli(qty),
             fmt_milli(partner_leg),
             fmt_milli(net_tariff_polity),
@@ -1933,8 +1983,7 @@ pub fn execute_corp_market_trade(
         let have = world.assets.total_owner_stock(&corp_owner, res);
         if have.raw() < qty.raw() {
             return Err(CoreError::InvalidAction(format!(
-                "公司库存不足：{} 仅有 {}，欲出口 {}",
-                resource_zh(res),
+                "公司库存不足：{res_label} 仅有 {}，欲出口 {}",
                 fmt_milli(have),
                 fmt_milli(qty)
             )));
@@ -1981,7 +2030,7 @@ pub fn execute_corp_market_trade(
                     from: corp_acc,
                     to: polity_acc,
                     amount: tax,
-                    reason: format!("星际出口关税 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    reason: format!("星际出口关税 {res_label} x{}", fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = tax;
@@ -1994,7 +2043,7 @@ pub fn execute_corp_market_trade(
                     from: polity_acc,
                     to: corp_acc,
                     amount: rebate_actual,
-                    reason: format!("星际出口退税补贴 {} x{}", resource_zh(res), fmt_milli(qty)),
+                    reason: format!("星际出口退税补贴 {res_label} x{}", fmt_milli(qty)),
                     external_kind: None,
                 });
                 net_tariff_polity = -rebate_actual;
@@ -2037,8 +2086,7 @@ pub fn execute_corp_market_trade(
         }
         super::mobilization::reserve(world, &host_pid, qty, u64::from(hops) * hop_days);
         Ok(format!(
-            "向「{partner_name}」星际出口「{}」{} 单位：毛外汇 {}，关税/退税 {}，净入账 {}",
-            resource_zh(res),
+            "向「{partner_name}」星际出口「{res_label}」{} 单位：毛外汇 {}，关税/退税 {}，净入账 {}",
             fmt_milli(qty),
             fmt_milli(partner_proceeds),
             fmt_milli(net_tariff_polity),
@@ -2562,55 +2610,33 @@ fn evaluate_capital_siege_policy(
     })
 }
 
-pub(super) fn fixed_operating_costs_with_data(
+pub(crate) fn fixed_operating_costs_with_bundle(
     data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
     c: &super::types::CorpState,
     standby: bool,
 ) -> (Milli, Milli, Milli) {
-    let fallback_bay_cr = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/fallback_bay_opex_cr",
-        110,
-    );
-    let oem_base = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/oem_outsource_base_cr",
-        6,
-    );
-    let oem_extra = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/oem_outsource_per_extra_lv_cr",
-        0,
-    );
-    let flex_base = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/flexible_base_cr",
-        12,
-    );
-    let flex_extra = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/flexible_per_extra_lv_cr",
-        24,
-    );
-    let flow_base = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/flow_line_base_cr",
-        16,
-    );
-    let flow_extra = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/flow_line_per_extra_lv_cr",
-        28,
-    );
-    let standby_bp = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/standby_plant_mult_bp",
-        1_000,
-    );
-    let rd_team_cr = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/rd_team_monthly_opex_cr",
-        60,
-    );
-    let hq_base_cr = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/hq_base_opex_cr",
-        35,
-    );
-    let overtime_bp = data.i64_at(
-        "/economy/macro_and_sectors/corp_monthly_filing/overtime_mult_bp",
-        14_500,
-    );
+    use sc_v2_data::ops::math as v2math;
+
+    let opex_i64 = |field: &str, fb: i64| -> i64 {
+        let lp = format!("/vic3_daily/corp_fixed_opex/{field}");
+        let dp = format!("/economy/macro_and_sectors/corp_monthly_filing/{field}");
+        luts.and_then(|l| l.rule_at(&lp))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| data.i64_at(&dp, fb))
+    };
+
+    let fallback_bay_cr = opex_i64("fallback_bay_opex_cr", 110);
+    let oem_base = opex_i64("oem_outsource_base_cr", 6);
+    let oem_extra = opex_i64("oem_outsource_per_extra_lv_cr", 0);
+    let flex_base = opex_i64("flexible_base_cr", 12);
+    let flex_extra = opex_i64("flexible_per_extra_lv_cr", 24);
+    let flow_base = opex_i64("flow_line_base_cr", 16);
+    let flow_extra = opex_i64("flow_line_per_extra_lv_cr", 28);
+    let standby_bp = opex_i64("standby_plant_mult_bp", 1_000);
+    let rd_team_cr = opex_i64("rd_team_monthly_opex_cr", 60);
+    let hq_base_cr = opex_i64("hq_base_opex_cr", 35);
+    let overtime_bp = opex_i64("overtime_mult_bp", 14_500);
 
     let rd_teams = c.rd_projects.iter().map(|p| p.assigned_teams).sum::<u32>();
     let y_opex: i64 = if c.assembly_yards.is_empty() {
@@ -2618,7 +2644,22 @@ pub(super) fn fixed_operating_costs_with_data(
     } else {
         c.assembly_yards
             .values()
-            .map(|y| (y.berths as i64) * y.scale.monthly_opex_per_berth_with_data(data))
+            .map(|y| {
+                let scale_key = match y.scale {
+                    super::types::YardScale::Small => "small",
+                    super::types::YardScale::Medium => "medium",
+                    super::types::YardScale::Capital => "capital",
+                };
+                let per_berth = luts
+                    .and_then(|l| {
+                        l.rule_at(&format!(
+                            "/vic3_daily/yard_scale_monthly_opex_per_berth_cr/{scale_key}"
+                        ))
+                    })
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_else(|| y.scale.monthly_opex_per_berth_with_data(data));
+                (y.berths as i64) * per_berth
+            })
             .sum()
     };
     let w_opex: i64 = c
@@ -2633,16 +2674,44 @@ pub(super) fn fixed_operating_costs_with_data(
             }
         })
         .sum();
-    let plant = Milli::from_int(y_opex + w_opex);
-    let plant = if standby { plant.mul_bp(standby_bp) } else { plant };
-    let base_opex = plant + Milli::from_int((rd_teams as i64) * rd_team_cr + hq_base_cr);
-    let monthly_fixed_opex = if c.overtime_shift {
-        base_opex.mul_bp(overtime_bp)
+    let mut plant_milli = (y_opex + w_opex) * 1_000;
+    if standby {
+        plant_milli = v2math::mul_bp(plant_milli, standby_bp);
+    }
+    let base_opex_milli = plant_milli + ((rd_teams as i64) * rd_team_cr + hq_base_cr) * 1_000;
+    let monthly_fixed_opex_milli = if c.overtime_shift {
+        v2math::mul_bp(base_opex_milli, overtime_bp)
     } else {
-        base_opex
+        base_opex_milli
     };
 
-    (plant, base_opex, monthly_fixed_opex)
+    (
+        Milli(plant_milli),
+        Milli(base_opex_milli),
+        Milli(monthly_fixed_opex_milli),
+    )
+}
+
+pub(crate) fn fixed_operating_costs_for_world(
+    world: &WorldV2,
+    c: &super::types::CorpState,
+    standby: bool,
+) -> (Milli, Milli, Milli) {
+    fixed_operating_costs_with_bundle(world.data(), world.try_luts(), c, standby)
+}
+
+pub(super) fn fixed_operating_costs_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    c: &super::types::CorpState,
+    standby: bool,
+) -> (Milli, Milli, Milli) {
+    let base = sc_v2_data::types::CompiledV2Data::official_base_static();
+    if data.bundle_hash == base.bundle_hash {
+        let luts = crate::v2::policy_host::official_base_luts();
+        fixed_operating_costs_with_bundle(data, Some(&luts), c, standby)
+    } else {
+        fixed_operating_costs_with_bundle(data, None, c, standby)
+    }
 }
 
 /// Shared by working-capital check before buying inputs.

@@ -29,7 +29,6 @@ use crate::v2::ship::layout::{
     SystemGroupMountHealth,
 };
 use crate::v2::ship::networks::evaluate_ship_networks_baked;
-use crate::v2::ship::physics::evaluate_deck_layout_with_data;
 use crate::v2::ship_cohorts::ShipOriginCohort;
 use crate::v2::types::ComponentCategory;
 
@@ -92,7 +91,63 @@ pub fn init_ship_deck_runtime_state_with_data(
     ship_cohorts: &[ShipOriginCohort],
 ) -> ShipDeckRuntimeState {
     let geo = build_deck_geometry_with_data(data, layout.chassis);
-    let ev = evaluate_deck_layout_with_data(data, &layout);
+    let cell_comp = build_cell_comp_map(data, &geo, &layout);
+    let shield_by_skin = luts
+        .rule_at("/industry_daily/deck_face_shield_pool_milli")
+        .and_then(|v| v.get(layout.chassis.as_str()));
+    let mut max_shield_pool_milli = 0i64;
+    for cdef in &geo.cells {
+        if cell_comp
+            .get(&cdef.cell_id)
+            .is_some_and(|c| c.is_sealed_legacy())
+        {
+            continue;
+        }
+        for &dir in &cdef.exposed_dirs {
+            let face = FaceId {
+                cell: cdef.cell_id,
+                dir,
+            };
+            let skin = layout
+                .surface_mounts
+                .get(&face)
+                .copied()
+                .unwrap_or(SurfaceMountKind::BareReinforcedHull);
+            let face_sh = shield_by_skin
+                .and_then(|m| m.get(skin.as_str()))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    // Fallback purely from active JSON data if baked table absent (0 Lua calls!)
+                    let base_sh = skin.base_shield_points_with_data(data);
+                    if base_sh <= 0 {
+                        0
+                    } else {
+                        let topo = data.hull_topologies.chassis.get(layout.chassis.as_str());
+                        let scale_div = i128::from(
+                            topo.map(|t| t.deck_scale_divisor_bp)
+                                .unwrap_or(10_000)
+                                .max(1),
+                        );
+                        let fusion_gain = i128::from(
+                            topo.map(|t| t.fusion_scale_bp).unwrap_or(10_000),
+                        );
+                        let mass_scale = i128::from(data.i64_at(
+                            &format!(
+                                "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/mass_scale",
+                                layout.chassis.as_str()
+                            ),
+                            1,
+                        ));
+                        let mult = i128::from(data.i64_at(
+                            "/shipbuilding/modules_3d_catalog/physics_synthesis_3d/shield_face_mult",
+                            1,
+                        ));
+                        (round_div_i128(base_sh * fusion_gain * mass_scale, scale_div) * mult) as i64
+                    }
+                });
+            max_shield_pool_milli = max_shield_pool_milli.saturating_add(face_sh);
+        }
+    }
     let n = geo.cell_count as usize;
     let cell_hp_bp = vec![10_000u16; n];
 
@@ -121,18 +176,18 @@ pub fn init_ship_deck_runtime_state_with_data(
         cell_hp_bp,
         face_hp_bp,
         mount_hp_bp,
-        shield_pool_milli: ev.surface_summary.max_shield_pool_milli,
-        max_shield_pool_milli: ev.surface_summary.max_shield_pool_milli,
+        shield_pool_milli: max_shield_pool_milli,
+        max_shield_pool_milli,
         cell_ordnance_milli,
         cell_cohorts,
         depressurized_blocks: Vec::new(),
         cooked_off_cells: Vec::new(),
         breached_entry_cells: Vec::new(),
         dirty_networks: false,
-        weapon_gear: ev.network_eval.weapon_gear,
-        shield_online: ev.network_eval.shield_online,
-        power_available_bp: ev.network_eval.power_available_bp,
-        cooling_available_bp: ev.network_eval.cooling_available_bp,
+        weapon_gear: PowerHeatGear::Full100,
+        shield_online: true,
+        power_available_bp: 10_000,
+        cooling_available_bp: 10_000,
         mobility: MobilityState::default(),
         system_groups: Vec::new(),
         recent_hit_events: Vec::new(),
@@ -1028,11 +1083,30 @@ pub fn recompute_end_of_round_systems_with_data(
         effective_thrust_bp = aux_escape_floor_bp;
     }
 
-    let immobilized = effective_thrust_bp <= THRUSTER_IMMOBILIZED_THRESHOLD_BP;
+    let thruster_immob_bp = luts
+        .rule_i64(
+            "/regional/thresholds/thruster_immobilized_bp",
+            data.i64_at(
+                "/combat/naval_and_regional/regional_combat/thruster_immobilized_bp",
+                i64::from(THRUSTER_IMMOBILIZED_THRESHOLD_BP),
+            ),
+        )
+        .clamp(0, 10_000) as u16;
+    let limp_home_subsys_bp = luts
+        .rule_i64(
+            "/regional/thresholds/limp_home_subsystem_bp",
+            data.i64_at(
+                "/combat/naval_and_regional/regional_combat/limp_home_subsystem_bp",
+                i64::from(LIMP_HOME_SUBSYSTEM_THRESHOLD_BP),
+            ),
+        )
+        .clamp(0, 10_000) as u16;
+
+    let immobilized = effective_thrust_bp <= thruster_immob_bp;
     let limp_home_eligible = !immobilized
-        && (effective_thrust_bp <= LIMP_HOME_SUBSYSTEM_THRESHOLD_BP
+        && (effective_thrust_bp <= limp_home_subsys_bp
             || state.weapon_gear == PowerHeatGear::Offline0
-            || state.power_available_bp <= LIMP_HOME_SUBSYSTEM_THRESHOLD_BP);
+            || state.power_available_bp <= limp_home_subsys_bp);
 
     state.mobility = MobilityState {
         structural_safe_thrust_bp,

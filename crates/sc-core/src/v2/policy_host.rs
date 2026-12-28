@@ -4,12 +4,108 @@
 //!   + immutable `Arc<CompiledV2Data>` + immutable `Arc<BakedLutBank>` (L2 cache `< 650 KB`).
 //! - `NullPolicyHost`: zero-Lua benchmark harness reusing pre-baked LUTs for daily-tick isolation tests.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use sc_v2_data::ops::lut::BakedLutBank;
 use sc_v2_data::types::CompiledV2Data;
 
 use crate::hooks::CoreError;
+
+thread_local! {
+    static THREAD_DAILY_LUA_COUNTER: std::cell::RefCell<Option<Arc<AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+static TRACE_DAILY_LUA_ENABLED: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn trace_daily_lua_enabled() -> bool {
+    *TRACE_DAILY_LUA_ENABLED.get_or_init(|| std::env::var_os("SC_TRACE_DAILY_LUA").is_some())
+}
+
+/// Scoped token propagating an active daily-simulation Lua-call counter into child Rayon closures
+/// without ever cross-talking across concurrent `WorldV2` instances or parallel `cargo test` threads.
+#[derive(Clone, Default)]
+pub(crate) struct DailyPhaseToken(Option<Arc<AtomicU64>>);
+
+impl DailyPhaseToken {
+    #[inline]
+    pub(crate) fn capture() -> Self {
+        Self(THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow().clone()))
+    }
+
+    #[inline]
+    pub(crate) fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(ref counter) = self.0 else {
+            return f();
+        };
+        let prev = THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow_mut().replace(Arc::clone(counter)));
+        struct RestoreGuard(Option<Arc<AtomicU64>>);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                let prev = self.0.take();
+                THREAD_DAILY_LUA_COUNTER.with(|c| {
+                    *c.borrow_mut() = prev;
+                });
+            }
+        }
+        let _guard = RestoreGuard(prev);
+        f()
+    }
+}
+
+/// Returns `true` whenever the current thread (or a Rayon worker spawned via `DailyPhaseToken`)
+/// is executing inside `step_day_v2_inner` daily phases (Steps 1–5, before the monthly boundary).
+#[inline]
+pub fn is_in_daily_sim_phase() -> bool {
+    THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow().is_some())
+}
+
+/// Record any live Lua VM entry (`SeatHost`, thread-local `BUNDLE_LUA_RUNTIMES`, or transient `TruthHost`)
+/// occurring while inside `run_in_daily_sim_phase` — covering BOTH the step thread and child Rayon workers!
+#[inline]
+pub(crate) fn record_live_lua_vm_call(label: &str) {
+    let hit_local = THREAD_DAILY_LUA_COUNTER.with(|c| {
+        if let Some(counter) = c.borrow().as_ref() {
+            counter.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    });
+    if hit_local && trace_daily_lua_enabled() {
+        eprintln!("[DAILY-LUA-CROSSING] {label}");
+    }
+}
+
+struct DailyPhaseScopeGuard {
+    prev_local: Option<Arc<AtomicU64>>,
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for DailyPhaseScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev_local.take();
+        THREAD_DAILY_LUA_COUNTER.with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Execute `f` inside an instrumented daily-simulation scope and return `(result, live_lua_vm_calls)`.
+pub(crate) fn run_in_daily_sim_phase<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let counter = Arc::new(AtomicU64::new(0));
+    let prev_local = THREAD_DAILY_LUA_COUNTER.with(|c| c.borrow_mut().replace(Arc::clone(&counter)));
+    let scope_guard = DailyPhaseScopeGuard {
+        prev_local,
+        counter: Arc::clone(&counter),
+    };
+    let res = f();
+    let count = scope_guard.counter.load(Ordering::Relaxed);
+    drop(scope_guard);
+    (res, count)
+}
 
 pub use sc_v2_lua::cosmos::{
     ChosenScienceProbe, CorpScienceAiCandidate, CorpScienceAiInput, CorpScienceAiPlan,
@@ -159,6 +255,7 @@ impl PolicyHost for V2LuaPolicyHost {
         &mut self,
         input: &MonthlyNarrativeInput,
     ) -> Result<Vec<String>, CoreError> {
+        record_live_lua_vm_call("SeatHost::evaluate_monthly_narrative");
         self.runtime
             .evaluate_monthly_narrative(input)
             .map_err(|e| CoreError::InvalidAction(format!("Lua monthly narrative error: {e}")))
@@ -168,6 +265,7 @@ impl PolicyHost for V2LuaPolicyHost {
         &mut self,
         input: &SwarmDirectorInput,
     ) -> Result<SwarmDirectorDecision, CoreError> {
+        record_live_lua_vm_call("SeatHost::evaluate_swarm_director");
         self.runtime
             .evaluate_swarm_director(input)
             .map_err(|e| CoreError::InvalidAction(format!("Lua swarm_director error: {e}")))
@@ -177,6 +275,7 @@ impl PolicyHost for V2LuaPolicyHost {
         &mut self,
         input: &WildDirectorInput,
     ) -> Result<Vec<WildDirectorDecision>, CoreError> {
+        record_live_lua_vm_call("SeatHost::evaluate_wild_director");
         self.runtime
             .evaluate_wild_director(input)
             .map_err(|e| CoreError::InvalidAction(format!("Lua wild_director error: {e}")))
@@ -186,6 +285,7 @@ impl PolicyHost for V2LuaPolicyHost {
         &mut self,
         input: &CorpScienceAiInput,
     ) -> Result<CorpScienceAiPlan, CoreError> {
+        record_live_lua_vm_call("SeatHost::evaluate_corp_science_ai");
         self.runtime
             .evaluate_corp_science_ai(input)
             .map_err(|e| CoreError::InvalidAction(format!("Lua corp_science_ai error: {e}")))
@@ -197,6 +297,7 @@ impl PolicyHost for V2LuaPolicyHost {
         fn_name: &str,
         ctx_json: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, CoreError> {
+        record_live_lua_vm_call(&format!("{script_path}:{fn_name}"));
         self.runtime
             .eval_json_policy_value(script_path, fn_name, ctx_json)
             .map(Some)
@@ -269,6 +370,7 @@ pub fn eval_data_lua_policy(
     fn_name: &str,
     ctx_json: &serde_json::Value,
 ) -> Result<serde_json::Value, CoreError> {
+    record_live_lua_vm_call(&format!("{script_path}:{fn_name}"));
     #[cfg(test)]
     POLICY_CALLS.with(|c| {
         if let Some(trace) = c.borrow_mut().as_mut() {
@@ -314,11 +416,19 @@ pub fn eval_world_lua_policy(
     eval_data_lua_policy(&world.data_arc(), script_path, fn_name, ctx_json)
 }
 
+/// Non-initializing check returning `Some(Arc<BakedLutBank>)` only if `OFFICIAL_BASE_LUTS`
+/// has already been baked in this process (never triggers a lazy `TruthHost` bake!).
+#[inline]
+pub fn try_official_base_luts() -> Option<Arc<BakedLutBank>> {
+    OFFICIAL_BASE_LUTS.get().cloned()
+}
+
 /// Process-wide cached official base `Arc<BakedLutBank>` baked ONCE from `scripts/v2/formulas/daily_curves.lua`
 /// and `scripts/v2/formulas/baked_rules.lua`.
 pub fn official_base_luts() -> Arc<BakedLutBank> {
     OFFICIAL_BASE_LUTS
         .get_or_init(|| {
+            record_live_lua_vm_call("TruthHost::bake_official_base_luts");
             let data = CompiledV2Data::official_base();
             let (bank, _) = sc_v2_lua::host::bake_luts_on_transient_truth_host(&data)
                 .expect("official_base daily_curves.lua & baked_rules.lua must bake cleanly");
@@ -335,6 +445,7 @@ pub fn generate_cosmic_truth_transient(
     map_seed: &str,
     rng_secret: &str,
 ) -> Result<CosmicLawTruth, CoreError> {
+    record_live_lua_vm_call("TruthHost::generate_cosmic_truth_transient");
     sc_v2_lua::cosmos::generate_cosmic_truth_transient(
         data,
         cosmos_genesis_id,
@@ -350,6 +461,7 @@ pub fn sample_cosmic_observation_transient(
     truth: &CosmicLawTruth,
     req: &CosmosSampleRequest,
 ) -> Result<ObservationOutcome, CoreError> {
+    record_live_lua_vm_call("TruthHost::sample_cosmic_observation_transient");
     sc_v2_lua::cosmos::sample_cosmic_observation_transient(data, truth, req)
         .map_err(|e| CoreError::InvalidAction(format!("TruthHost cosmos sample failed: {e}")))
 }
@@ -363,10 +475,50 @@ pub fn sample_cosmic_observations_batch_transient(
     if reqs.is_empty() {
         return Ok(Vec::new());
     }
+    record_live_lua_vm_call("TruthHost::sample_cosmic_observations_batch_transient");
     let batch = sc_v2_lua::cosmos::TransientTruthBatch::for_eval_only(data).map_err(|e| {
         CoreError::InvalidAction(format!("TruthHost batch bootstrap failed: {e}"))
     })?;
     batch
         .sample_cosmic_observations_batch(truth, reqs)
         .map_err(|e| CoreError::InvalidAction(format!("TruthHost batch sample failed: {e}")))
+}
+
+#[cfg(test)]
+mod daily_counter_tests {
+    use super::*;
+    use rayon::prelude::*;
+
+    #[test]
+    fn daily_sim_phase_counter_catches_direct_and_rayon_worker_lua_calls() {
+        let data = CompiledV2Data::official_base();
+        let _ = official_base_luts();
+        assert!(try_official_base_luts().is_some());
+        let ((), calls) = run_in_daily_sim_phase(|| {
+            assert!(is_in_daily_sim_phase());
+            let _ = eval_data_lua_policy(
+                &data,
+                "ui/tutorials_and_keyframes.lua",
+                "classify_tutorial_command",
+                &serde_json::json!({ "seat_role": "lord", "cmd_kind": "move_fleet" }),
+            )
+            .unwrap();
+            let daily_tok = DailyPhaseToken::capture();
+            let items = [1u8, 2u8];
+            items.par_iter().for_each(|_| {
+                daily_tok.run(|| {
+                    assert!(is_in_daily_sim_phase());
+                    let _ = eval_data_lua_policy(
+                        &data,
+                        "ui/tutorials_and_keyframes.lua",
+                        "classify_tutorial_command",
+                        &serde_json::json!({ "seat_role": "corp", "cmd_kind": "save_blueprint" }),
+                    )
+                    .unwrap();
+                });
+            });
+        });
+        assert!(!is_in_daily_sim_phase());
+        assert_eq!(calls, 3, "Must count 1 direct + 2 Rayon worker Lua VM crossings");
+    }
 }

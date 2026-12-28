@@ -773,12 +773,7 @@ fn react_polity_daily_with_routes(
     let homeland_urgent =
         super::policy::homeland_threatened(world, &polity.id) || reinf_hops.is_some();
     if homeland_urgent {
-        let pol_report = super::policy::report(world, &polity.id);
-        let cur_plan = pol_report
-            .state
-            .pending
-            .as_ref()
-            .unwrap_or(&pol_report.state.active);
+        let cur_plan = super::policy::active_or_pending_plan(world, &polity.id);
         if !cur_plan.defense_credit || cur_plan.mode != "war" {
             cmds.push((
                 seat.clone(),
@@ -1888,27 +1883,30 @@ pub fn react_daily(world: &WorldV2) -> Vec<(Seat, SeatCommand)> {
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
         Vec<(String, Vec<(Seat, SeatCommand)>)>,
     ) = if ai_polities.len() >= PAR_DAILY_AI_THRESHOLD {
+        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
         rayon::join(
             || {
                 ai_corps
                     .par_iter()
-                    .map(|c| (c.id.clone(), react_corp_daily(world, c, &weights)))
+                    .map(|c| daily_tok.run(|| (c.id.clone(), react_corp_daily(world, c, &weights))))
                     .collect()
             },
             || {
                 ai_polities
                     .par_iter()
                     .map(|p| {
-                        (
-                            p.id.clone(),
-                            react_polity_daily_with_routes(
-                                world,
-                                p,
-                                &routes,
-                                &routes.0,
-                                &geo_eval,
-                            ),
-                        )
+                        daily_tok.run(|| {
+                            (
+                                p.id.clone(),
+                                react_polity_daily_with_routes(
+                                    world,
+                                    p,
+                                    &routes,
+                                    &routes.0,
+                                    &geo_eval,
+                                ),
+                            )
+                        })
                     })
                     .collect()
             },
@@ -2349,7 +2347,12 @@ fn plan_corp_month(
                     .science
                     .physics_laws
                     .get(&law_dom)
-                    .map(crate::v2::corp_science::estimated_law_sweet_spot_bp)
+                    .map(|law| {
+                        crate::v2::corp_science::estimated_law_sweet_spot_bp_with_data(
+                            &world.data_arc(),
+                            law,
+                        )
+                    })
                     .unwrap_or(6_500) as u16;
                 let safe_int = corp
                     .science
@@ -2411,7 +2414,12 @@ fn plan_corp_month(
                 .science
                 .physics_laws
                 .get(&cat.governing_law())
-                .map(crate::v2::corp_science::estimated_law_sweet_spot_bp)
+                .map(|law| {
+                    crate::v2::corp_science::estimated_law_sweet_spot_bp_with_data(
+                        &world.data_arc(),
+                        law,
+                    )
+                })
                 .unwrap_or(6_200) as u16;
             cmds.push((
                 seat.clone(),
@@ -3680,7 +3688,11 @@ fn plan_polity_month_with_routes(
         .get("max_new_surveys_per_month")
         .and_then(|v| v.as_u64())
         .unwrap_or(2) as usize;
-    let survey_fee = Milli::from_int(crate::v2::survey::SURVEY_STANDARD_FEE);
+    let survey_fee_cr = world.data().i64_at(
+        "/world/survey_and_galaxy/survey/tiers/standard/base_fee_cr",
+        crate::v2::survey::SURVEY_STANDARD_FEE,
+    );
+    let survey_fee = Milli::from_int(survey_fee_cr);
     if spendable >= survey_fee {
         let active_survey_systems: BTreeSet<String> = world
             .survey_agencies

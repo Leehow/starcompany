@@ -1820,7 +1820,6 @@ pub fn recruit_ground_regiment(
             def.label_zh
         )));
     }
-    let batches = count_k.clamp(1, 5);
     let (pl_name, pl_sys) = {
         let pl = world
             .galaxy
@@ -1844,46 +1843,120 @@ pub fn recruit_ground_regiment(
         .cloned()
         .unwrap_or_default();
 
-    let rec_policy = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/boarding_and_ground.lua",
-        "evaluate_ground_recruitment",
-        &serde_json::json!({
-            "is_gene_paladin": is_gene_paladin,
-            "training_rigor": doctrine.training_rigor.as_str(),
-            "requested_batches": count_k,
-            "person_quantum": MILITARY_PERSON_QUANTUM,
-            "base_recruit_cost_mcr": def.recruit_cost_mcr,
-            "base_train_days": def.train_days,
-        }),
-    )?;
-    let max_concurrent = rec_policy
-        .get("max_concurrent_batches")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(if is_gene_paladin { 1 } else { 3 }) as usize;
-    let eff_batches = rec_policy
-        .get("eff_batches")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(if is_gene_paladin { 1 } else { batches as u64 }) as u32;
-    let draft_persons = rec_policy
-        .get("draft_persons")
-        .and_then(|v| v.as_i64())
-        .unwrap_or((eff_batches as i64) * MILITARY_PERSON_QUANTUM);
-    let output_heads = rec_policy
-        .get("output_heads")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(if is_gene_paladin { 100 } else { draft_persons });
-    let total_cost = Milli(
-        rec_policy
-            .get("total_cost_milli")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(def.recruit_cost_mcr),
-    );
-    let total_days = rec_policy
-        .get("train_days")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(def.train_days as u64)
-        .max(1) as u32;
+    let (max_concurrent, eff_batches, draft_persons, output_heads, total_cost, total_days) =
+        if crate::v2::policy_host::is_in_daily_sim_phase() {
+            let gw_baked_i64 = |rel: &str, fb: i64| -> i64 {
+                world
+                    .try_luts()
+                    .and_then(|l| l.rule_at(&format!("/ground/rules/{rel}")))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_else(|| {
+                        world.data().i64_at(
+                            &format!("/combat/boarding_and_ground/ground_warfare/{rel}"),
+                            fb,
+                        )
+                    })
+            };
+            let rigor_key = doctrine.training_rigor.as_str();
+            let mult_bp = gw_baked_i64(
+                &format!("training_rigor/{rigor_key}/time_and_cost_mult_bp"),
+                doctrine
+                    .training_rigor
+                    .time_and_cost_mult_bp_for_data(world.data()) as i64,
+            );
+            let max_cmd = gw_baked_i64("max_batches_per_command", 5).max(1);
+            let clamped_batches = i64::from(count_k).clamp(1, max_cmd);
+            let (max_concurrent, eff_batches, draft_persons, output_heads) = if is_gene_paladin {
+                (
+                    gw_baked_i64("paladin_max_concurrent_batches", 1).max(1) as usize,
+                    1u32,
+                    MILITARY_PERSON_QUANTUM,
+                    gw_baked_i64("paladin_crucible_output_heads", 100).max(1),
+                )
+            } else {
+                let eb = clamped_batches as u32;
+                let dp = clamped_batches * MILITARY_PERSON_QUANTUM;
+                (
+                    gw_baked_i64("standard_max_concurrent_batches", 3).max(1) as usize,
+                    eb,
+                    dp,
+                    dp,
+                )
+            };
+            let total_cost_milli = ((i128::from(def.recruit_cost_mcr)
+                * i128::from(eff_batches)
+                * i128::from(mult_bp)
+                + 5_000)
+                / 10_000) as i64;
+            let total_cost = Milli(total_cost_milli.max(0));
+            let raw_days =
+                ((i128::from(def.train_days) * i128::from(mult_bp) + 5_000) / 10_000) as i64;
+            let min_days = gw_baked_i64("train_days_min", 1).max(1);
+            let max_days = gw_baked_i64("train_days_max", 900).max(min_days);
+            let total_days = raw_days.clamp(min_days, max_days) as u32;
+            (
+                max_concurrent,
+                eff_batches,
+                draft_persons,
+                output_heads,
+                total_cost,
+                total_days,
+            )
+        } else {
+            let rec_policy = crate::v2::policy_host::eval_world_lua_policy(
+                world,
+                "combat/boarding_and_ground.lua",
+                "evaluate_ground_recruitment",
+                &serde_json::json!({
+                    "is_gene_paladin": is_gene_paladin,
+                    "training_rigor": doctrine.training_rigor.as_str(),
+                    "requested_batches": count_k,
+                    "person_quantum": MILITARY_PERSON_QUANTUM,
+                    "base_recruit_cost_mcr": def.recruit_cost_mcr,
+                    "base_train_days": def.train_days,
+                }),
+            )?;
+            let max_concurrent = rec_policy
+                .get("max_concurrent_batches")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(if is_gene_paladin { 1 } else { 3 })
+                as usize;
+            let eff_batches = rec_policy
+                .get("eff_batches")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(if is_gene_paladin {
+                    1
+                } else {
+                    u64::from(count_k.clamp(1, 5))
+                }) as u32;
+            let draft_persons = rec_policy
+                .get("draft_persons")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(i64::from(eff_batches) * MILITARY_PERSON_QUANTUM);
+            let output_heads = rec_policy
+                .get("output_heads")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(if is_gene_paladin { 100 } else { draft_persons });
+            let total_cost = Milli(
+                rec_policy
+                    .get("total_cost_milli")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(def.recruit_cost_mcr),
+            );
+            let total_days = rec_policy
+                .get("train_days")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::from(def.train_days))
+                .max(1) as u32;
+            (
+                max_concurrent,
+                eff_batches,
+                draft_persons,
+                output_heads,
+                total_cost,
+                total_days,
+            )
+        };
 
     // Per-planet training slot cap (preventing infinite parallel GenePaladin spam — Codex M3!)
     let (active_paladin, active_std) = world
@@ -2764,15 +2837,37 @@ pub fn conclude_ground_campaign(
                 }
 
                 // Deduplicated war score via boarding_and_ground.lua::evaluate_planet_surface_captured
-                let surface_ws_bp = crate::v2::policy_host::eval_world_lua_policy(
-                    world,
-                    "combat/boarding_and_ground.lua",
-                    "evaluate_planet_surface_captured",
-                    &serde_json::json!({ "planet_id": pl_id }),
-                )
-                .ok()
-                .and_then(|v| v.get("war_score_delta_bp").and_then(|x| x.as_i64()))
-                .unwrap_or(800) as i32;
+                // outside daily ticks, or baked `/intel_mob/occupation/planet_surface_capture_war_score_bp` (`DailyLuaCalls == 0`)
+                let baked_surface_ws_bp = |w: &WorldV2| -> i32 {
+                    w.try_luts()
+                        .and_then(|l| {
+                            l.rule_at("/intel_mob/occupation/planet_surface_capture_war_score_bp")
+                        })
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or_else(|| {
+                            w.data().i64_at(
+                                "/combat/intel_and_mobilization/occupation/planet_surface_capture_war_score_bp",
+                                800,
+                            )
+                        }) as i32
+                };
+                let surface_ws_bp = if crate::v2::policy_host::is_in_daily_sim_phase() {
+                    baked_surface_ws_bp(world)
+                } else {
+                    crate::v2::policy_host::eval_world_lua_policy(
+                        world,
+                        "combat/boarding_and_ground.lua",
+                        "evaluate_planet_surface_captured",
+                        &serde_json::json!({ "planet_id": pl_id }),
+                    )
+                    .ok()
+                    .and_then(|v| {
+                        v.get("war_score_delta_bp")
+                            .and_then(serde_json::Value::as_i64)
+                    })
+                    .map(|v| v as i32)
+                    .unwrap_or_else(|| baked_surface_ws_bp(world))
+                };
                 crate::v2::occupation::award_unique_war_score(
                     world,
                     &camp.attacker_polity,
@@ -3738,7 +3833,7 @@ fn choose_ai_branch_for_target(
 ) -> GroundUnitKind {
     let (th, vt) = target_planet_id
         .and_then(|pid| world.galaxy.planets.get(pid))
-        .map(resolve_planet_theater)
+        .map(|pl| resolve_planet_theater_with_data(world.data(), pl))
         .unwrap_or((CombatTheater::UrbanMetropolis, false));
     let facing_entropy = defender_polity == Some("inversewake_covenant");
     let paladins = existing_by_kind
@@ -5199,8 +5294,9 @@ pub struct ViewGroundWarfareSummary {
     pub counter_matrix: Vec<ViewGroundCounterTip>,
 }
 
-/// Pure-Rust optimal branch advisor for a given `(CombatTheater, vacuum_toxic)` pair (zero JS heuristics!).
-pub fn recommend_best_branch_for_theater(
+/// Pure-Rust optimal branch advisor bound to active `data` for a given `(CombatTheater, vacuum_toxic)` pair (zero JS heuristics!).
+pub fn recommend_best_branch_for_theater_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
     theater: CombatTheater,
     vacuum_toxic: bool,
     facing_entropy_or_corridor: bool,
@@ -5208,7 +5304,7 @@ pub fn recommend_best_branch_for_theater(
     if facing_entropy_or_corridor {
         return (
             GroundUnitKind::GenePaladin,
-            theater_adaptability_bp(GroundUnitKind::GenePaladin, theater) as i64,
+            unit_theater_adaptability_bp(data, GroundUnitKind::GenePaladin.as_str(), theater) as i64,
             "狭廊高密接舷 / 抗裂隙熵蚀恐惧：曜髓基因禁卫免疫士气冲击且狭廊战力拉满".into(),
         );
     }
@@ -5216,8 +5312,11 @@ pub fn recommend_best_branch_for_theater(
         return (
             GroundUnitKind::ExoHazmatRanger,
             round_div_i128(
-                theater_adaptability_bp(GroundUnitKind::ExoHazmatRanger, theater)
-                    * vacuum_survival_bp(GroundUnitKind::ExoHazmatRanger, true),
+                unit_theater_adaptability_bp(
+                    data,
+                    GroundUnitKind::ExoHazmatRanger.as_str(),
+                    theater,
+                ) * unit_vacuum_survival_bp(data, GroundUnitKind::ExoHazmatRanger.as_str(), true),
                 10_000,
             ) as i64,
             "真空/毒瘴独立生存门禁生效：全密封极境游骑兵享有 1.10× 环境优势，未密封步兵攻防暴跌至 35%".into(),
@@ -5226,30 +5325,52 @@ pub fn recommend_best_branch_for_theater(
     match theater {
         CombatTheater::ShipCorridorZeroG => (
             GroundUnitKind::VoidBreacher,
-            theater_adaptability_bp(GroundUnitKind::VoidBreacher, theater) as i64,
+            unit_theater_adaptability_bp(data, GroundUnitKind::VoidBreacher.as_str(), theater)
+                as i64,
             "舰内狭廊（战宽6，禁止装甲/重炮）：破壁突击队 1.50× 或曜髓基因禁卫 1.55× 主宰通道".into(),
         ),
         CombatTheater::OpenPlainsArid => (
             GroundUnitKind::MechanizedArmor,
-            theater_adaptability_bp(GroundUnitKind::MechanizedArmor, theater) as i64,
+            unit_theater_adaptability_bp(data, GroundUnitKind::MechanizedArmor.as_str(), theater)
+                as i64,
             "开阔平原（战宽40）：岩盾重装装甲团 1.40× 配远震重炮 1.35× 形成碾压火力，反杀开阔地基因禁卫".into(),
         ),
         CombatTheater::ExtremeCold | CombatTheater::ExtremeHeatVolcanic => (
             GroundUnitKind::ExoHazmatRanger,
-            theater_adaptability_bp(GroundUnitKind::ExoHazmatRanger, theater) as i64,
+            unit_theater_adaptability_bp(data, GroundUnitKind::ExoHazmatRanger.as_str(), theater)
+                as i64,
             "极端寒热战区：寂空极境游骑兵 1.40–1.45× 全天候恒温适配，远胜常规步军".into(),
         ),
         CombatTheater::SubterraneanCavern => (
             GroundUnitKind::SubterraneanSapper,
-            theater_adaptability_bp(GroundUnitKind::SubterraneanSapper, theater) as i64,
+            unit_theater_adaptability_bp(
+                data,
+                GroundUnitKind::SubterraneanSapper.as_str(),
+                theater,
+            ) as i64,
             "地下溶洞（战宽18）：穴城工兵旅 1.55× 坑道爆破，专克重装机甲与装甲团".into(),
         ),
         CombatTheater::UrbanMetropolis => (
             GroundUnitKind::LineInfantry,
-            theater_adaptability_bp(GroundUnitKind::LineInfantry, theater) as i64,
+            unit_theater_adaptability_bp(data, GroundUnitKind::LineInfantry.as_str(), theater)
+                as i64,
             "温带都市（战宽30）：驻界步军 1.15× 高控地性价比稳守蜂巢巷战，可混编工兵防装甲".into(),
         ),
     }
+}
+
+/// Pure-Rust optimal branch advisor for a given `(CombatTheater, vacuum_toxic)` pair (zero JS heuristics!).
+pub fn recommend_best_branch_for_theater(
+    theater: CombatTheater,
+    vacuum_toxic: bool,
+    facing_entropy_or_corridor: bool,
+) -> (GroundUnitKind, i64, String) {
+    recommend_best_branch_for_theater_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        theater,
+        vacuum_toxic,
+        facing_entropy_or_corridor,
+    )
 }
 
 pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewGroundWarfareSummary {
@@ -5320,7 +5441,8 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
             .and_then(|p| p.pop_pools.get(&pl.id))
             .map(|pp| pp.naval_reserve_persons)
             .unwrap_or(0);
-        let (rec_kind, rec_adapt_bp, rec_reason) = recommend_best_branch_for_theater(th, vt, false);
+        let (rec_kind, rec_adapt_bp, rec_reason) =
+            recommend_best_branch_for_theater_with_data(data, th, vt, false);
         let readiness = if tot >= 4_000 {
             "防务稳固"
         } else if tot >= 1_000 {
@@ -5476,7 +5598,8 @@ pub fn project_ground_warfare_summary(world: &WorldV2, polity_id: &str) -> ViewG
         let has_dread = def_units
             .keys()
             .any(|uid| lookup_ground_unit_def(data, uid).is_some_and(|d| d.inflicts_entropy_dread));
-        let (rec_branch, _, rec_reason) = recommend_best_branch_for_theater(th, vt, has_dread);
+        let (rec_branch, _, rec_reason) =
+            recommend_best_branch_for_theater_with_data(data, th, vt, has_dread);
 
         // Pick best viewer fleet (prefer one already in orbit with embarked forces, else fleet with most embarked forces)
         let best_flt = own_fleets

@@ -12,6 +12,8 @@ fn fmt_milli_2dp(m: Milli) -> String {
 }
 
 pub(super) fn ask(w: &WorldV2, cid: &str, s: &FrozenShipSpecs) -> Milli {
+    use sc_v2_data::ops::math as v2math;
+
     let home = &w.corps[cid].host_polity_id;
     let reference = contracts::build_npc_anchor_quote(
         w,
@@ -27,19 +29,50 @@ pub(super) fn ask(w: &WorldV2, cid: &str, s: &FrozenShipSpecs) -> Milli {
             price_cap_per_ship: Milli::ZERO,
         },
     );
-    crate::v2::policy_host::eval_world_lua_policy(
-        w,
-        "economy/finance_and_contracts.lua",
-        "evaluate_commercial_ship_ask",
-        &serde_json::json!({
-            "estimated_cost_milli": s.estimated_cost.raw(),
-            "reference_price_milli": reference.unit_price.raw(),
-        }),
-    )
-    .ok()
-    .and_then(|v| v["ask_milli"].as_i64())
-    .map(Milli)
-    .unwrap_or(reference.unit_price)
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        if let Some(ask_milli) = crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "economy/finance_and_contracts.lua",
+            "evaluate_commercial_ship_ask",
+            &serde_json::json!({
+                "estimated_cost_milli": s.estimated_cost.raw(),
+                "reference_price_milli": reference.unit_price.raw(),
+            }),
+        )
+        .ok()
+        .and_then(|v| v["ask_milli"].as_i64())
+        {
+            return Milli(ask_milli);
+        }
+    }
+    let est = s.estimated_cost.raw();
+    let ref_p = reference.unit_price.raw();
+    if est <= 0 {
+        return reference.unit_price;
+    }
+    let d = w.data();
+    let luts = w.try_luts();
+    let ask_min_bp = luts
+        .and_then(|l| l.rule_at("/contracts_daily/buyers/ask_min_markup_bp"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| {
+            d.i64_at(
+                "/economy/finance_contracts_supply/buyers/ask_min_markup_bp",
+                11_000,
+            )
+        });
+    let ask_cost_bp = luts
+        .and_then(|l| l.rule_at("/contracts_daily/buyers/ask_cost_markup_bp"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| {
+            d.i64_at(
+                "/economy/finance_contracts_supply/buyers/ask_cost_markup_bp",
+                13_500,
+            )
+        });
+    let ask_raw =
+        v2math::mul_bp(est, ask_min_bp).max(ref_p.min(v2math::mul_bp(est, ask_cost_bp)));
+    Milli(ask_raw)
 }
 
 fn listed<'a>(w: &'a WorldV2, id: &str) -> Option<(&'a str, &'a ShipInstance)> {
@@ -90,8 +123,19 @@ pub(super) fn reachable(
     }) {
         return false;
     }
+    let hop_dv_cost = w
+        .try_luts()
+        .and_then(|l| l.rule_at("/contracts_daily/hop_delta_v_cost_milli"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| {
+            w.data().i64_at(
+                "/combat/naval_and_regional/movement_and_logistics/hop_delta_v_cost_milli",
+                military::HOP_DELTA_V_COST_MILLI,
+            )
+        });
     system_hop_distance(w, home, from, dest)
-        .is_some_and(|h| ship.remaining_dv_milli >= i64::from(h) * military::HOP_DELTA_V_COST_MILLI)
+        .is_some_and(|h| ship.remaining_dv_milli >= i64::from(h) * hop_dv_cost)
 }
 
 /// Finished, listed ships owned by `cid` that already satisfy an RFQ spec and can

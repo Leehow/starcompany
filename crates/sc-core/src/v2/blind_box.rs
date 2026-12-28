@@ -1006,19 +1006,22 @@ pub fn compute_blind_box_weights(
     )
 }
 
-/// Evaluate `world/blind_box_and_voyagers.lua::roll_encounter_weights` on the resident `PolicyHost` VM.
+/// Evaluate `world/blind_box_and_voyagers.lua::roll_encounter_weights` on the resident `PolicyHost` VM
+/// with the full 5-tuple `(route_remoteness_bp, cargo_and_ship_value_cr, thermal_signature_bp, self_gravity_mass, sensor_rating_bp)`.
 /// Returns `[safe_weight, pirate_weight, leviathan_weight, derelict_weight, storm_weight]`.
-pub fn roll_blind_box_weights_with_host(
+pub fn roll_blind_box_weights_full_with_host(
     host: &mut dyn crate::v2::policy_host::PolicyHost,
     route_remoteness_bp: i64,
     cargo_and_ship_value_cr: i64,
     thermal_signature_bp: i64,
+    self_gravity_mass: i64,
     sensor_rating_bp: i64,
 ) -> Option<[i64; 5]> {
     let ctx = serde_json::json!({
         "route_remoteness_bp": route_remoteness_bp,
         "cargo_and_ship_value_cr": cargo_and_ship_value_cr,
         "thermal_signature_bp": thermal_signature_bp,
+        "self_gravity_mass": self_gravity_mass,
         "sensor_rating_bp": sensor_rating_bp,
     });
     let val = host
@@ -1035,6 +1038,25 @@ pub fn roll_blind_box_weights_with_host(
         val.get("derelict_weight").and_then(|v| v.as_i64())?,
         val.get("storm_weight").and_then(|v| v.as_i64())?,
     ])
+}
+
+/// Evaluate `world/blind_box_and_voyagers.lua::roll_encounter_weights` on the resident `PolicyHost` VM
+/// (zero-gravity convenience wrapper preserving existing signature).
+pub fn roll_blind_box_weights_with_host(
+    host: &mut dyn crate::v2::policy_host::PolicyHost,
+    route_remoteness_bp: i64,
+    cargo_and_ship_value_cr: i64,
+    thermal_signature_bp: i64,
+    sensor_rating_bp: i64,
+) -> Option<[i64; 5]> {
+    roll_blind_box_weights_full_with_host(
+        host,
+        route_remoteness_bp,
+        cargo_and_ship_value_cr,
+        thermal_signature_bp,
+        0,
+        sensor_rating_bp,
+    )
 }
 
 /// Evaluate `world/blind_box_and_voyagers.lua::choose_ai_anomaly_option` on the resident `PolicyHost` VM
@@ -3281,21 +3303,58 @@ mod tests {
         );
 
         let mut host = crate::v2::policy_host::V2LuaPolicyHost::official_base().unwrap();
-        // Below min_remoteness_bp => safe only, zero hazard weights
+        // Below min_remoteness_bp => safe only, zero hazard weights, 100% identical to baked `encounter_weights`
+        let below_rem = bcfg.min_remoteness_bp.saturating_sub(100);
         let safe_only = roll_blind_box_weights_with_host(
             &mut host,
-            i64::from(bcfg.min_remoteness_bp) - 100,
+            i64::from(below_rem),
             8_000,
             6_000,
             6_000,
         )
         .expect("V2LuaPolicyHost must return blind-box encounter weights");
-        assert_eq!(safe_only, [10_000, 0, 0, 0, 0]);
+        let baked_below =
+            encounter_weights(w.luts(), None, below_rem, Milli::from_int(8_000), 6_000, 0, 6_000);
+        assert_eq!(
+            safe_only,
+            [
+                baked_below.safe_passage_weight as i64,
+                0,
+                0,
+                0,
+                0
+            ]
+        );
 
-        // Above min_remoteness_bp => matches JSON safe_passage_base_weight & positive archetype weights
-        let remote_w = roll_blind_box_weights_with_host(&mut host, 8_500, 8_000, 6_000, 6_000)
-            .expect("V2LuaPolicyHost must return remote blind-box encounter weights");
-        assert_eq!(remote_w[0], bcfg.safe_passage_base_weight);
+        // Above min_remoteness_bp => Lua `roll_encounter_weights` and baked `encounter_weights` agree 100% bit-for-bit (incl. gravity)!
+        let remote_w = roll_blind_box_weights_full_with_host(
+            &mut host,
+            8_500,
+            8_000,
+            6_000,
+            180_000,
+            6_000,
+        )
+        .expect("V2LuaPolicyHost must return remote blind-box encounter weights");
+        let baked_remote = encounter_weights(
+            w.luts(),
+            None,
+            8_500,
+            Milli::from_int(8_000),
+            6_000,
+            180_000,
+            6_000,
+        );
+        assert_eq!(
+            remote_w,
+            [
+                baked_remote.safe_passage_weight as i64,
+                baked_remote.pirate_ambush_weight as i64,
+                baked_remote.void_leviathan_weight as i64,
+                baked_remote.ancient_derelict_weight as i64,
+                baked_remote.radiation_storm_weight as i64,
+            ]
+        );
         assert!(remote_w[1] > 0 && remote_w[2] > 0 && remote_w[3] > 0 && remote_w[4] > 0);
 
         // Verify Lua AI anomaly option selector across archetypes

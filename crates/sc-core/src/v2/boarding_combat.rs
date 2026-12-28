@@ -862,7 +862,7 @@ struct ResolvedTopologyCell {
 #[derive(Debug, Clone)]
 struct ResolvedShipTopology {
     chassis: BlockChassisTier,
-    eval: MacroBlockEvaluation,
+    eval: Option<MacroBlockEvaluation>,
     cells: Vec<ResolvedTopologyCell>,
     adj: Vec<Vec<u8>>,
     edges: Vec<(u8, u8)>,
@@ -911,8 +911,75 @@ pub fn resolve_or_synthesize_ship_macro_state(
     Some((layout, eval))
 }
 
+/// Zero-Lua layout resolver for daily boarding topology (`DailyLuaCalls == 0`), reusing cached
+/// `MacroBlockEvaluation` when available without invoking live Lua macro evaluation on legacy or refitted hulls.
+fn resolve_ship_macro_layout_no_lua(
+    world: &WorldV2,
+    ship_id: &str,
+) -> Option<(MacroBlockLayout, Option<MacroBlockEvaluation>)> {
+    if let Some(l) = world.assets.ship_block_layouts.get(ship_id) {
+        return Some((l.clone(), world.assets.ship_block_evals.get(ship_id).cloned()));
+    }
+    let ship = world.assets.ships.get(ship_id)?;
+    if let Some(bp) = world
+        .corps
+        .values()
+        .find_map(|c| c.blueprints.get(&ship.blueprint_id))
+    {
+        if let Some(mut layout) = bp.block_layout.clone() {
+            let mut had_overrides = false;
+            if let Some(overrides) = world.assets.ship_fitouts.get(ship_id) {
+                if !overrides.is_empty() {
+                    had_overrides = true;
+                    for (&cid, &fo) in overrides {
+                        for blk in &mut layout.blocks {
+                            if blk
+                                .covered_cells_with_data(world.data(), layout.chassis)
+                                .is_ok_and(|cov| cov.contains(&cid))
+                            {
+                                blk.fitout = Some(fo);
+                            }
+                        }
+                    }
+                }
+            }
+            let ev = if had_overrides {
+                None
+            } else {
+                bp.block_eval.clone()
+            };
+            return Some((layout, ev));
+        }
+    }
+    let (chassis, preset) = match ship.specs.hull_class {
+        HullClass::Battleship => (BlockChassisTier::Capital, "dreadnought"),
+        HullClass::Cruiser | HullClass::Destroyer => (BlockChassisTier::Medium, "escort"),
+        HullClass::Colony => (BlockChassisTier::Medium, "armed_star_liner"),
+        HullClass::Freighter | HullClass::Mining => {
+            (BlockChassisTier::Small, "armed_merchantman")
+        }
+        HullClass::Corvette | HullClass::Survey => (BlockChassisTier::Small, "escort"),
+    };
+    let mut layout =
+        crate::v2::ship_blocks::synthesize_preset_layout_with_data(world.data(), chassis, preset);
+    layout.preferred_hull_class = Some(ship.specs.hull_class);
+    if let Some(overrides) = world.assets.ship_fitouts.get(ship_id) {
+        for (&cid, &fo) in overrides {
+            for blk in &mut layout.blocks {
+                if blk
+                    .covered_cells_with_data(world.data(), layout.chassis)
+                    .is_ok_and(|cov| cov.contains(&cid))
+                {
+                    blk.fitout = Some(fo);
+                }
+            }
+        }
+    }
+    Some((layout, None))
+}
+
 fn build_ship_topology(world: &WorldV2, ship_id: &str) -> Option<ResolvedShipTopology> {
-    let (layout, eval) = resolve_or_synthesize_ship_macro_state(world, ship_id)?;
+    let (layout, eval) = resolve_ship_macro_layout_no_lua(world, ship_id)?;
     let chassis = layout.chassis;
     let catalog = crate::v2::ship_blocks::chassis_cell_catalog_with_data(world.data(), chassis);
     let cell_count = chassis.cell_count_with_data(world.data()) as usize;
@@ -1097,8 +1164,11 @@ fn build_ship_topology(world: &WorldV2, ship_id: &str) -> Option<ResolvedShipTop
 
 /// Select up to 2 deterministic perimeter entry breach cells (preferring midship flanks,
 /// empty skeleton apertures, `OpenMegaBay` hangars/promenades, or `ExteriorApertureBay`).
-fn choose_perimeter_breach_entries(topo: &ResolvedShipTopology) -> BTreeSet<u8> {
-    let rows = topo.chassis.grid_rows();
+fn choose_perimeter_breach_entries(
+    world: &WorldV2,
+    topo: &ResolvedShipTopology,
+) -> BTreeSet<u8> {
+    let rows = topo.chassis.grid_rows_with_data(world.data());
     let mid_row = rows / 2;
 
     let mut candidates: Vec<(i32, u8)> = Vec::new();
@@ -1107,41 +1177,89 @@ fn choose_perimeter_breach_entries(topo: &ResolvedShipTopology) -> BTreeSet<u8> 
             continue;
         }
         let shell_score: i32 = match c.shell {
-            None => bd_static_i64("compartment_topology/legacy_breach_entry_weights/empty_score", 900) as i32,
+            None => bd_world_i64(
+                world,
+                "compartment_topology/legacy_breach_entry_weights/empty_score",
+                900,
+            ) as i32,
             Some(HullShellKind::OpenMegaBay) => match c.fitout {
-                Some(FitOutKind::AssaultShuttleHangar) => {
-                    bd_static_i64("compartment_topology/legacy_breach_entry_weights/open_hangar_score", 820) as i32
-                }
-                Some(FitOutKind::StarCommercialPromenade) => {
-                    bd_static_i64("compartment_topology/legacy_breach_entry_weights/open_promenade_score", 780) as i32
-                }
-                _ => bd_static_i64("compartment_topology/legacy_breach_entry_weights/open_default_score", 740) as i32,
+                Some(FitOutKind::AssaultShuttleHangar) => bd_world_i64(
+                    world,
+                    "compartment_topology/legacy_breach_entry_weights/open_hangar_score",
+                    820,
+                ) as i32,
+                Some(FitOutKind::StarCommercialPromenade) => bd_world_i64(
+                    world,
+                    "compartment_topology/legacy_breach_entry_weights/open_promenade_score",
+                    780,
+                ) as i32,
+                _ => bd_world_i64(
+                    world,
+                    "compartment_topology/legacy_breach_entry_weights/open_default_score",
+                    740,
+                ) as i32,
             },
             Some(HullShellKind::ExteriorApertureBay) => {
                 if c.fitout == Some(FitOutKind::ArmoredCommandBridge) {
-                    bd_static_i64("compartment_topology/legacy_breach_entry_weights/aperture_bridge_score", 260) as i32
+                    bd_world_i64(
+                        world,
+                        "compartment_topology/legacy_breach_entry_weights/aperture_bridge_score",
+                        260,
+                    ) as i32
                 } else {
-                    bd_static_i64("compartment_topology/legacy_breach_entry_weights/aperture_default_score", 580) as i32
+                    bd_world_i64(
+                        world,
+                        "compartment_topology/legacy_breach_entry_weights/aperture_default_score",
+                        580,
+                    ) as i32
                 }
             }
             Some(HullShellKind::HoneycombCellDeck) => {
                 if c.fitout == Some(FitOutKind::HeavyMarineBarracks) {
-                    bd_static_i64("compartment_topology/legacy_breach_entry_weights/honeycomb_barracks_score", 300) as i32
+                    bd_world_i64(
+                        world,
+                        "compartment_topology/legacy_breach_entry_weights/honeycomb_barracks_score",
+                        300,
+                    ) as i32
                 } else {
-                    bd_static_i64("compartment_topology/legacy_breach_entry_weights/honeycomb_default_score", 420) as i32
+                    bd_world_i64(
+                        world,
+                        "compartment_topology/legacy_breach_entry_weights/honeycomb_default_score",
+                        420,
+                    ) as i32
                 }
             }
-            Some(HullShellKind::ArmoredCitadelVault) => {
-                bd_static_i64("compartment_topology/legacy_breach_entry_weights/citadel_score", 220) as i32
-            }
-            Some(HullShellKind::SternNozzleBay) => {
-                bd_static_i64("compartment_topology/legacy_breach_entry_weights/stern_nozzle_score", 120) as i32
-            }
+            Some(HullShellKind::ArmoredCitadelVault) => bd_world_i64(
+                world,
+                "compartment_topology/legacy_breach_entry_weights/citadel_score",
+                220,
+            ) as i32,
+            Some(HullShellKind::SternNozzleBay) => bd_world_i64(
+                world,
+                "compartment_topology/legacy_breach_entry_weights/stern_nozzle_score",
+                120,
+            ) as i32,
         };
-        let flank_base = bd_static_i64("compartment_topology/legacy_breach_entry_weights/flank_base_bonus", 160) as i32;
-        let flank_pen = bd_static_i64("compartment_topology/legacy_breach_entry_weights/flank_row_penalty", 35) as i32;
-        let center_bonus = bd_static_i64("compartment_topology/legacy_breach_entry_weights/center_col_bonus", 40) as i32;
-        let non_obj_val = bd_static_i64("compartment_topology/legacy_breach_entry_weights/non_objective_bonus", 250) as i32;
+        let flank_base = bd_world_i64(
+            world,
+            "compartment_topology/legacy_breach_entry_weights/flank_base_bonus",
+            160,
+        ) as i32;
+        let flank_pen = bd_world_i64(
+            world,
+            "compartment_topology/legacy_breach_entry_weights/flank_row_penalty",
+            35,
+        ) as i32;
+        let center_bonus = bd_world_i64(
+            world,
+            "compartment_topology/legacy_breach_entry_weights/center_col_bonus",
+            40,
+        ) as i32;
+        let non_obj_val = bd_world_i64(
+            world,
+            "compartment_topology/legacy_breach_entry_weights/non_objective_bonus",
+            250,
+        ) as i32;
         let flank_bonus: i32 = if c.coord.col == 0 || c.coord.col == 2 {
             flank_base - ((c.coord.row as i32 - mid_row as i32).abs() * flank_pen)
         } else {
@@ -1249,7 +1367,10 @@ fn recompute_contested_frontline_graph(
 }
 
 /// Build a pure-integer `BoardingGraph` adapter for legacy `MacroBlockLayout` ships without `ship_deck_states`.
-fn build_boarding_graph_from_legacy_topology(topo: &ResolvedShipTopology) -> BoardingGraph {
+fn build_boarding_graph_from_legacy_topology(
+    data: &sc_v2_data::types::CompiledV2Data,
+    topo: &ResolvedShipTopology,
+) -> BoardingGraph {
     let cell_count = topo.cells.len().min(64) as u8;
     let mut valid_cells_mask = 0u64;
     let mut enclosed_core_mask = 0u64;
@@ -1273,7 +1394,7 @@ fn build_boarding_graph_from_legacy_topology(topo: &ResolvedShipTopology) -> Boa
     let mut ventable_mask = 0u64;
     let mut cell_compartments: Vec<Option<FixedCompartment>> = vec![None; cell_count as usize];
 
-    let rows = topo.chassis.grid_rows();
+    let rows = topo.chassis.grid_rows_with_data(data);
     for c in &topo.cells {
         let cid = c.coord.cell_id;
         let bit = BoardingGraph::cell_bit(cid);
@@ -1459,7 +1580,8 @@ pub fn resolve_ship_boarding_graph(world: &WorldV2, ship_id: &str) -> Option<Boa
     if let Some(rt) = world.assets.ship_deck_states.get(ship_id) {
         return Some(crate::v2::ship::build_boarding_graph_from_deck_layout_with_data(world.data(), &rt.layout));
     }
-    build_ship_topology(world, ship_id).map(|t| build_boarding_graph_from_legacy_topology(&t))
+    build_ship_topology(world, ship_id)
+        .map(|t| build_boarding_graph_from_legacy_topology(world.data(), &t))
 }
 
 fn mask_from_cell_set(cells: &BTreeSet<u8>) -> u64 {
@@ -2400,9 +2522,24 @@ fn ensure_fleet_boarding_marines_ready(
         let cap = build_ship_topology(world, sid)
             .map(|t| {
                 if t.barracks_cells > 0 {
-                    t.eval.marine_capacity_persons.max(1_000)
+                    t.eval
+                        .as_ref()
+                        .map(|e| e.marine_capacity_persons)
+                        .unwrap_or((t.barracks_cells as i64) * 1_000)
+                        .max(1_000)
                 } else {
-                    (t.eval.synthesized_specs.crew_nominal as i64).max(1_000)
+                    t.eval
+                        .as_ref()
+                        .map(|e| e.synthesized_specs.crew_nominal as i64)
+                        .or_else(|| {
+                            world
+                                .assets
+                                .ships
+                                .get(sid)
+                                .map(|s| s.specs.crew_nominal as i64)
+                        })
+                        .unwrap_or(1_000)
+                        .max(1_000)
                 }
             })
             .unwrap_or(1_000);
@@ -2737,23 +2874,61 @@ fn compute_batch_pd_losses_with_world(
     if n_batch <= 0 || d_batch <= 0 {
         return 0;
     }
-    let get_param = |rel: &str, fb: i64| -> i128 {
-        match world {
-            Some(w) => bd_world_i64(w, rel, fb) as i128,
-            None => bd_static_i64(rel, fb) as i128,
+    let base_luts_arc;
+    let luts_opt: Option<&sc_v2_data::ops::lut::BakedLutBank> = match world {
+        Some(w) => w.try_luts(),
+        None => {
+            base_luts_arc = crate::v2::policy_host::official_base_luts();
+            Some(base_luts_arc.as_ref())
         }
     };
-    let tier_armor_per_head: i128 = match armor_tier {
-        3.. => get_param("shuttle_and_pd/shuttle_armor_per_head/t3_heavy", 180),
-        2 => get_param("shuttle_and_pd/shuttle_armor_per_head/t2_armored", 110),
-        _ => get_param("shuttle_and_pd/shuttle_armor_per_head/t1_standard", 60),
+    let lut_key = match armor_tier {
+        3.. => "/boarding/pd_loss_t3",
+        2 => "/boarding/pd_loss_t2",
+        _ => "/boarding/pd_loss_t1",
     };
-    let min_bp = get_param("shuttle_and_pd/pd_loss_min_bp", 200);
-    let max_bp = get_param("shuttle_and_pd/pd_loss_max_bp", 4_800).max(min_bp);
-    let e_batch: i128 = ((n_batch as i128) * tier_armor_per_head) / 100;
     let d_i128 = d_batch as i128;
-    let denom = (d_i128 + e_batch).max(1);
-    let loss_bp: i128 = ((10_000i128 * d_i128) / denom).clamp(min_bp, max_bp);
+    let lut_loss_bp: Option<i128> = luts_opt.and_then(|luts| {
+        let arr = luts.baked_rules.pointer(lut_key)?.as_array()?;
+        if arr.is_empty() {
+            return None;
+        }
+        let step = luts.rule_i64("/boarding/pd_loss_step", 2).max(1) as i128;
+        let step_milli = step * 1_000;
+        let r_milli = (100_000i128 * d_i128) / (n_batch as i128);
+        let max_idx = arr.len() - 1;
+        if r_milli <= 0 {
+            Some(arr[0].as_i64()? as i128)
+        } else if r_milli >= (max_idx as i128) * step_milli {
+            Some(arr[max_idx].as_i64()? as i128)
+        } else {
+            let idx = (r_milli / step_milli) as usize;
+            let rem_m = r_milli % step_milli;
+            let y0 = arr[idx].as_i64()? as i128;
+            let y1 = arr[(idx + 1).min(max_idx)].as_i64()? as i128;
+            Some(y0 + ((y1 - y0) * rem_m) / step_milli)
+        }
+    });
+    let loss_bp: i128 = if let Some(v) = lut_loss_bp {
+        v
+    } else {
+        let get_param = |rel: &str, fb: i64| -> i128 {
+            match world {
+                Some(w) => bd_world_i64(w, rel, fb) as i128,
+                None => bd_static_i64(rel, fb) as i128,
+            }
+        };
+        let tier_armor_per_head: i128 = match armor_tier {
+            3.. => get_param("shuttle_and_pd/shuttle_armor_per_head/t3_heavy", 180),
+            2 => get_param("shuttle_and_pd/shuttle_armor_per_head/t2_armored", 110),
+            _ => get_param("shuttle_and_pd/shuttle_armor_per_head/t1_standard", 60),
+        };
+        let min_bp = get_param("shuttle_and_pd/pd_loss_min_bp", 200);
+        let max_bp = get_param("shuttle_and_pd/pd_loss_max_bp", 4_800).max(min_bp);
+        let e_batch: i128 = ((n_batch as i128) * tier_armor_per_head) / 100;
+        let denom = (d_i128 + e_batch).max(1);
+        ((10_000i128 * d_i128) / denom).clamp(min_bp, max_bp)
+    };
     let total_num: i128 = (n_batch as i128) * loss_bp + (*rem as i128);
     let dead = (total_num / 10_000).clamp(0, n_batch as i128) as i64;
     *rem = (total_num % 10_000) as u32;
@@ -3043,7 +3218,7 @@ fn choose_graph_breach_entries(
 ) -> BTreeSet<u8> {
     if !world.assets.ship_deck_states.contains_key(target_ship_id) {
         if let Some(topo) = legacy_topo {
-            let mut picked = choose_perimeter_breach_entries(topo);
+            let mut picked = choose_perimeter_breach_entries(world, topo);
             picked.retain(|&c| (graph.enclosed_core_mask & BoardingGraph::cell_bit(c)) == 0);
             if !picked.is_empty() {
                 return picked;
@@ -4082,49 +4257,102 @@ pub fn trigger_boarding_emergency(
 
     let graph = resolve_ship_boarding_graph(world, target_ship_id)
         .ok_or_else(|| CoreError::InvalidAction("无法解析目标舰拓扑".into()))?;
-    let em_policy = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/boarding_and_ground.lua",
-        "evaluate_boarding_emergency",
-        &serde_json::json!({
-            "total_cells": graph.cell_count.max(1),
-            "seized_cells": camp_snap.seized_cells.len(),
-            "hold_objectives_days": camp_snap.hold_objectives_days,
-        }),
-    )?;
-    let vent_max_cells = em_policy
-        .get("vent_max_cells")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3)
-        .max(1) as usize;
-    let vent_supply_cost_bp = em_policy
-        .get("vent_supply_cost_bp")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(500) as u32;
-    let vent_disable_days = em_policy
-        .get("vent_disable_days")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10) as u8;
-    let vent_cooldown_days = em_policy
-        .get("vent_cooldown_days")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(12) as u8;
-    let seal_core_duration_days = em_policy
-        .get("seal_core_duration_days")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3) as u8;
-    let seal_core_cooldown_days = em_policy
-        .get("seal_core_cooldown_days")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10) as u8;
-    let scuttle_fuse_days = em_policy
-        .get("scuttle_fuse_days")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3) as u8;
-    let scuttle_eligible = em_policy
-        .get("scuttle_eligible")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let (
+        vent_max_cells,
+        vent_supply_cost_bp,
+        vent_disable_days,
+        vent_cooldown_days,
+        seal_core_duration_days,
+        seal_core_cooldown_days,
+        scuttle_fuse_days,
+        scuttle_eligible,
+    ) = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        let total_cells = i64::from(graph.cell_count.max(1));
+        let seized_cells = camp_snap.seized_cells.len() as i64;
+        let hold_days = camp_snap.hold_objectives_days;
+        let vent_max_cells =
+            bd_world_i64(world, "emergency_actions/vent_max_cells", 3).max(1) as usize;
+        let vent_supply_cost_bp =
+            bd_world_i64(world, "emergency_actions/vent_supply_cost_bp", 500).max(0) as u32;
+        let vent_disable_days =
+            bd_world_i64(world, "emergency_actions/vent_disable_days", 10).max(0) as u8;
+        let vent_cooldown_days =
+            bd_world_i64(world, "emergency_actions/vent_cooldown_days", 12).max(0) as u8;
+        let seal_core_duration_days =
+            bd_world_i64(world, "emergency_actions/seal_core_duration_days", 3).max(0) as u8;
+        let seal_core_cooldown_days =
+            bd_world_i64(world, "emergency_actions/seal_core_cooldown_days", 10).max(0) as u8;
+        let scuttle_seized_pct_threshold =
+            bd_world_i64(world, "emergency_actions/scuttle_seized_pct_threshold", 50).max(1);
+        let scuttle_fuse_days =
+            bd_world_i64(world, "emergency_actions/scuttle_fuse_days", 3).max(0) as u8;
+        let scuttle_eligible =
+            (seized_cells * 100 >= total_cells * scuttle_seized_pct_threshold) || (hold_days >= 1);
+        (
+            vent_max_cells,
+            vent_supply_cost_bp,
+            vent_disable_days,
+            vent_cooldown_days,
+            seal_core_duration_days,
+            seal_core_cooldown_days,
+            scuttle_fuse_days,
+            scuttle_eligible,
+        )
+    } else {
+        let em_policy = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "combat/boarding_and_ground.lua",
+            "evaluate_boarding_emergency",
+            &serde_json::json!({
+                "total_cells": graph.cell_count.max(1),
+                "seized_cells": camp_snap.seized_cells.len(),
+                "hold_objectives_days": camp_snap.hold_objectives_days,
+            }),
+        )?;
+        let vent_max_cells = em_policy
+            .get("vent_max_cells")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(3)
+            .max(1) as usize;
+        let vent_supply_cost_bp = em_policy
+            .get("vent_supply_cost_bp")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(500) as u32;
+        let vent_disable_days = em_policy
+            .get("vent_disable_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(10) as u8;
+        let vent_cooldown_days = em_policy
+            .get("vent_cooldown_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(12) as u8;
+        let seal_core_duration_days = em_policy
+            .get("seal_core_duration_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(3) as u8;
+        let seal_core_cooldown_days = em_policy
+            .get("seal_core_cooldown_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(10) as u8;
+        let scuttle_fuse_days = em_policy
+            .get("scuttle_fuse_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(3) as u8;
+        let scuttle_eligible = em_policy
+            .get("scuttle_eligible")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        (
+            vent_max_cells,
+            vent_supply_cost_bp,
+            vent_disable_days,
+            vent_cooldown_days,
+            seal_core_duration_days,
+            seal_core_cooldown_days,
+            scuttle_fuse_days,
+            scuttle_eligible,
+        )
+    };
 
     match action {
         BoardingEmergencyAction::VentFrontline => {
@@ -4832,35 +5060,129 @@ fn auto_dispatch_ai_boarding_reinforcements(world: &mut WorldV2) {
     }
 }
 
-/// Evaluate `scripts/v2/combat/combat_rules.lua::select_boarding_assault_plan` directly against `world.runtime_data`!
+/// Evaluate `scripts/v2/combat/combat_rules.lua::select_boarding_assault_plan` outside daily ticks,
+/// or from baked `/boarding/boarding_tactics/*` & `/boarding/bio_excision/*` during daily simulation (`DailyLuaCalls == 0`)!
 pub(crate) fn eval_boarding_assault_plan_via_lua(
     world: &WorldV2,
     ctx_json: &serde_json::Value,
 ) -> BoardingMissionPlan {
-    let tag = world
-        .runtime_data
-        .as_ref()
-        .and_then(|d| {
-            crate::v2::policy_host::eval_data_lua_policy(
-                d,
-                "combat/combat_rules.lua",
-                "select_boarding_assault_plan",
-                ctx_json,
-            )
-            .ok()
-        })
-        .and_then(|v| v.get("plan").and_then(|p| p.as_str()).map(str::to_string))
-        .unwrap_or_else(|| "capture_intact".to_string());
-    match tag.as_str() {
-        "visceral_sample" => BoardingMissionPlan::SabotageSpecial {
-            target: SabotageTarget::VisceralSample,
-        },
-        "capture_intact" => BoardingMissionPlan::CaptureHull,
-        "sabotage_propulsion" => BoardingMissionPlan::SabotageSpecial {
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "combat/combat_rules.lua",
+            "select_boarding_assault_plan",
+            ctx_json,
+        ) {
+            if let Some(tag) = val.get("plan").and_then(serde_json::Value::as_str) {
+                return match tag {
+                    "visceral_sample" => BoardingMissionPlan::SabotageSpecial {
+                        target: SabotageTarget::VisceralSample,
+                    },
+                    "capture_intact" => BoardingMissionPlan::CaptureHull,
+                    "sabotage_propulsion" => BoardingMissionPlan::SabotageSpecial {
+                        target: SabotageTarget::EngineRoom,
+                    },
+                    "destroy_magazine" => BoardingMissionPlan::DestroyShip,
+                    _ => BoardingMissionPlan::DelayPinning,
+                };
+            }
+        }
+    }
+    let bt_i64 = |key: &str, fb: i64| -> i64 {
+        world
+            .try_luts()
+            .and_then(|l| l.rule_at(&format!("/boarding/boarding_tactics/{key}")))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                world
+                    .data()
+                    .i64_at(&format!("/combat/combat_formulas/boarding_tactics/{key}"), fb)
+            })
+    };
+    let bio_i64 = |key: &str, fb: i64| -> i64 {
+        world
+            .try_luts()
+            .and_then(|l| l.rule_at(&format!("/boarding/bio_excision/{key}")))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                world
+                    .data()
+                    .i64_at(&format!("/combat/combat_formulas/bio_excision/{key}"), fb)
+            })
+    };
+    let is_void_swarm = ctx_json
+        .get("is_void_swarm")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if is_void_swarm {
+        let sample_done = ctx_json
+            .get("sample_done")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let eff_intel = ctx_json
+            .get("eff_swarm_intel_bp")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let gal_excision = ctx_json
+            .get("galaxy_bio_excision_bp")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if !sample_done
+            && eff_intel < bio_i64("act2_threshold_bp", 7_500)
+            && gal_excision < bio_i64("galaxy_crisis_cap_bp", 3_600)
+        {
+            return BoardingMissionPlan::SabotageSpecial {
+                target: SabotageTarget::VisceralSample,
+            };
+        }
+        return BoardingMissionPlan::DestroyShip;
+    }
+
+    let cmd_sz = ctx_json
+        .get("target_cmd_size")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(1);
+    let target_accel = ctx_json
+        .get("target_accel_milli")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let enemy_fp_ratio_bp = ctx_json
+        .get("enemy_fp_ratio_bp")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(10_000);
+    let attacker_is_wild = ctx_json
+        .get("attacker_is_wild")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let already_sabotaged = ctx_json
+        .get("already_sabotaged")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let can_capture = ctx_json
+        .get("can_capture_hull")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+
+    let capture_min_cmd = bt_i64("capture_min_cmd_size", 4);
+    let destroy_fp_ratio = bt_i64("destroy_magazine_fp_ratio_bp", 13_500);
+    let sab_accel_thresh = bt_i64("sabotage_accel_threshold_milli", 2_600);
+
+    if attacker_is_wild {
+        if can_capture && cmd_sz >= capture_min_cmd {
+            return BoardingMissionPlan::CaptureHull;
+        }
+        return BoardingMissionPlan::DestroyShip;
+    }
+    if can_capture && cmd_sz >= capture_min_cmd && enemy_fp_ratio_bp < destroy_fp_ratio {
+        BoardingMissionPlan::CaptureHull
+    } else if !already_sabotaged && target_accel >= sab_accel_thresh {
+        BoardingMissionPlan::SabotageSpecial {
             target: SabotageTarget::EngineRoom,
-        },
-        "destroy_magazine" => BoardingMissionPlan::DestroyShip,
-        _ => BoardingMissionPlan::DelayPinning,
+        }
+    } else if enemy_fp_ratio_bp >= destroy_fp_ratio {
+        BoardingMissionPlan::DestroyShip
+    } else {
+        BoardingMissionPlan::DelayPinning
     }
 }
 
@@ -6263,7 +6585,8 @@ fn advance_single_boarding_campaign_day(
             } else {
                 def_target_mask
             };
-            if let Some(nb) = graph.bfs_next_hop_active(
+            if let Some(nb) = graph.bfs_next_hop_active_with_luts(
+                world.luts(),
                 cid,
                 eff_def_target,
                 0,
@@ -8291,7 +8614,7 @@ fn polity_tactical_color_hex(world: &WorldV2, polity_id: &str, is_attacker: bool
     }
 }
 
-fn quantize_troop_dots(heads: i64, chassis: BlockChassisTier) -> u8 {
+fn quantize_troop_dots(world: &WorldV2, heads: i64, chassis: BlockChassisTier) -> u8 {
     if heads <= 0 {
         return 0;
     }
@@ -8301,7 +8624,8 @@ fn quantize_troop_dots(heads: i64, chassis: BlockChassisTier) -> u8 {
         BlockChassisTier::Capital => ("capital_dot_step", 600),
         BlockChassisTier::Titan => ("titan_dot_step", 1_200),
     };
-    let step: i64 = bd_static_i64(&format!("compartment_topology/chassis_limits/{field}"), fb).max(1);
+    let step: i64 =
+        bd_world_i64(world, &format!("compartment_topology/chassis_limits/{field}"), fb).max(1);
     ((heads + step - 1) / step).clamp(1, 10) as u8
 }
 
@@ -8690,9 +9014,9 @@ fn build_view_cutaway_cells_for_ship(
         let def_heads: i64 = def_slices_opt
             .map(|v| v.iter().map(|s| s.heads.max(0)).sum())
             .unwrap_or(0);
-        let att_dots = quantize_troop_dots(att_heads, graph.chassis);
+        let att_dots = quantize_troop_dots(world, att_heads, graph.chassis);
         let def_dots = if visible_now {
-            quantize_troop_dots(def_heads, graph.chassis)
+            quantize_troop_dots(world, def_heads, graph.chassis)
         } else {
             0
         };
@@ -9006,7 +9330,8 @@ fn project_available_reinforcement_options(
             };
             let mut dummy_rem = 0u32;
             let sample_n = avail_heads.min(shuttle_cap).clamp(100, 3_000);
-            let est_dead = compute_batch_pd_losses_pure(sample_n, est_d, tier, &mut dummy_rem);
+            let est_dead =
+                compute_batch_pd_losses_with_world(Some(world), sample_n, est_d, tier, &mut dummy_rem);
             let est_pct = ((est_dead * 100) / sample_n.max(1)).clamp(0, 100) as u8;
             out.push(ViewBoardingReinforceOption {
                 fleet_id: fid.clone(),
@@ -9690,20 +10015,24 @@ pub fn project_ship_cutaway_summary(
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "capital".to_string());
+    let eval = match topo.eval {
+        Some(ref ev) => ev.clone(),
+        None => resolve_or_synthesize_ship_macro_state(world, ship_id)?.1,
+    };
 
     Some(ViewShipCutawaySummary {
         ship_id: ship.id.clone(),
         ship_name: ship.name.clone(),
         chassis_tier,
-        chassis_label_zh: topo.chassis.label_zh().to_string(),
-        dynamic_class_name: topo.eval.dynamic_class_name.clone(),
+        chassis_label_zh: topo.chassis.label_zh_with_data(world.data()).to_string(),
+        dynamic_class_name: eval.dynamic_class_name.clone(),
         grid_rows: topo.chassis.grid_rows_with_data(world.data()),
         grid_cols: topo.chassis.grid_cols_with_data(world.data()),
         has_deep_core: topo.chassis.has_deep_core_with_data(world.data()),
         keel_integrity_bp,
         keel_integrity_pct: ((keel_integrity_bp as u32) / 100).min(100) as u8,
-        structural_max_util_bp: topo.eval.structural.max_edge_util_bp,
-        launch_safe: topo.eval.structural.launch_safe,
+        structural_max_util_bp: eval.structural.max_edge_util_bp,
+        launch_safe: eval.structural.launch_safe,
         limp_home_status_zh,
         five_regions,
         cells,
@@ -9714,7 +10043,7 @@ pub fn project_ship_cutaway_summary(
         passenger_persons: pax_cnt,
         prisoner_persons: pri_cnt,
         total_persons: tot_cnt,
-        suggested_ransom_price: compute_suggested_ransom_price(pri_cnt),
+        suggested_ransom_price: compute_suggested_ransom_price_for_world(world, pri_cnt),
         is_captured_foreign_prize: captured_src.is_some(),
         captured_from_polity: captured_src.clone(),
         already_reverse_engineered: already_re,

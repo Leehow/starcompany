@@ -80,6 +80,11 @@ pub const VOYAGER_DISTRESSED_DISSOLVE_MONTHS: u8 = 6;
 pub const VOYAGER_TITAN_COMMISSION_THRESHOLD_CR: i64 = 16_000;
 pub const VOYAGER_TITAN_WORKING_RESERVE_CR: i64 = 3_500;
 
+/// Active-bundle Voyager seed and 6-month operating reserve in `Milli` (`M125`).
+pub fn voyager_seed_and_reserve_milli_with_data(data: &CompiledV2Data) -> Milli {
+    Milli::from_int(data.world_systems.voyagers.voyager_seed_and_6m_reserve_cr)
+}
+
 fn default_voyager_tech_gen() -> u16 {
     1
 }
@@ -167,43 +172,137 @@ fn fmt_milli_int(m: Milli) -> String {
     format!("{sign}{whole}.{frac:02}")
 }
 
+pub fn compute_voyage_charter_fee_with_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    voyage_due_bp: u16,
+) -> Milli {
+    let voy_i64 = |field: &str, fb: i64| -> i64 {
+        let lp = format!("/voyager_daily/{field}");
+        luts.and_then(|l| l.rule_at(&lp))
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| voyage_rules(data).get(field).and_then(serde_json::Value::as_i64))
+            .unwrap_or(fb)
+    };
+    let min_due = voy_i64("min_voyage_due_bp", 1_500);
+    let max_due = voy_i64("max_voyage_due_bp", 5_500);
+    let base_cr = voy_i64("charter_fee_base_cr", 350);
+    let span_cr = voy_i64("charter_fee_span_cr", 450);
+    let span = (max_due - min_due).max(1);
+    let clamped = (max_due - i64::from(voyage_due_bp)).clamp(0, span);
+    let weight_bp = (clamped * 10_000).div_euclid(span);
+    let fee_milli = base_cr * 1_000 + ((span_cr * 1_000 * weight_bp).div_euclid(10_000));
+    Milli(fee_milli)
+}
+
 pub fn compute_voyage_charter_fee_with_data(
     data: &Arc<CompiledV2Data>,
     voyage_due_bp: u16,
 ) -> Milli {
-    let out = eval_data_lua_policy(
-        data,
-        "world/blind_box_and_voyagers.lua",
-        "compute_voyage_charter_fee",
-        &json!({ "voyage_due_bp": voyage_due_bp }),
-    )
-    .expect("voyage charter fee");
-    Milli(out["fee_milli"].as_i64().unwrap())
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        if let Some(fee) = eval_data_lua_policy(
+            data,
+            "world/blind_box_and_voyagers.lua",
+            "compute_voyage_charter_fee",
+            &json!({ "voyage_due_bp": voyage_due_bp }),
+        )
+        .ok()
+        .and_then(|out| out["fee_milli"].as_i64())
+        {
+            return Milli(fee);
+        }
+    }
+    let base = CompiledV2Data::official_base();
+    if data.bundle_hash == base.bundle_hash {
+        let luts = crate::v2::policy_host::official_base_luts();
+        compute_voyage_charter_fee_with_bundle(data, Some(&luts), voyage_due_bp)
+    } else {
+        compute_voyage_charter_fee_with_bundle(data, None, voyage_due_bp)
+    }
 }
 
 pub fn compute_voyage_charter_fee(voyage_due_bp: u16) -> Milli {
     compute_voyage_charter_fee_with_data(&CompiledV2Data::official_base(), voyage_due_bp)
 }
 
+pub fn voyage_charter_fee_schedule_with_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+) -> BTreeMap<u16, Milli> {
+    if let Some(arr) = luts
+        .and_then(|l| l.rule_at("/voyager_daily/charter_fee_schedule"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut out = BTreeMap::new();
+        for entry in arr {
+            if let (Some(bp), Some(fee)) = (
+                entry.get(0).and_then(serde_json::Value::as_u64),
+                entry.get(1).and_then(serde_json::Value::as_i64),
+            ) {
+                out.insert(bp as u16, Milli(fee));
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let vr = voyage_rules(data);
+    let min_due = vr["min_voyage_due_bp"].as_u64().unwrap_or(1_500) as u16;
+    let max_due = vr["max_voyage_due_bp"].as_u64().unwrap_or(5_500) as u16;
+    let def_due = vr["default_voyage_due_bp"].as_u64().unwrap_or(2_500) as u16;
+    let mut cands = vec![min_due, def_due, max_due];
+    if let Some(arr) = vr.get("schedule_due_bps").and_then(serde_json::Value::as_array) {
+        for v in arr {
+            if let Some(bp) = v.as_u64() {
+                cands.push(bp as u16);
+            }
+        }
+    } else {
+        cands.extend([1_500, 2_000, 2_500, 3_000, 3_500, 4_500, 5_500]);
+    }
+    let mut out = BTreeMap::new();
+    for bp in cands {
+        if bp >= min_due && bp <= max_due {
+            out.entry(bp)
+                .or_insert_with(|| compute_voyage_charter_fee_with_bundle(data, luts, bp));
+        }
+    }
+    out
+}
+
 pub fn voyage_charter_fee_schedule_with_data(data: &Arc<CompiledV2Data>) -> BTreeMap<u16, Milli> {
-    let out = eval_data_lua_policy(
-        data,
-        "world/blind_box_and_voyagers.lua",
-        "compute_voyage_charter_fee",
-        &json!({ "include_schedule": true }),
-    )
-    .expect("voyage charter schedule");
-    out["schedule"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            (
-                entry[0].as_u64().unwrap() as u16,
-                Milli(entry[1].as_i64().unwrap()),
-            )
-        })
-        .collect()
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        if let Some(sched) = eval_data_lua_policy(
+            data,
+            "world/blind_box_and_voyagers.lua",
+            "compute_voyage_charter_fee",
+            &json!({ "include_schedule": true }),
+        )
+        .ok()
+        .and_then(|out| {
+            out["schedule"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        Some((
+                            entry.get(0)?.as_u64()? as u16,
+                            Milli(entry.get(1)?.as_i64()?),
+                        ))
+                    })
+                    .collect::<BTreeMap<u16, Milli>>()
+            })
+        }) {
+            if !sched.is_empty() {
+                return sched;
+            }
+        }
+    }
+    let base = CompiledV2Data::official_base();
+    if data.bundle_hash == base.bundle_hash {
+        let luts = crate::v2::policy_host::official_base_luts();
+        voyage_charter_fee_schedule_with_bundle(data, Some(&luts))
+    } else {
+        voyage_charter_fee_schedule_with_bundle(data, None)
+    }
 }
 
 pub fn voyage_charter_fee_schedule() -> BTreeMap<u16, Milli> {
@@ -2032,6 +2131,35 @@ pub fn accept_voyager_or_nomad_commission(
     let mut next = world.clone();
     let chosen_bp_id =
         ensure_capital_ark_blueprint(&mut next, corp_id, blueprint_id, &comm.preferred_layout)?;
+    {
+        let need_eval = next
+            .corps
+            .get(corp_id)
+            .and_then(|c| c.blueprints.get(&chosen_bp_id))
+            .is_some_and(|b| b.block_layout.is_none() || b.block_eval.is_none());
+        if need_eval {
+            let rules_data = next.data_arc();
+            let lay = next
+                .corps
+                .get(corp_id)
+                .and_then(|c| c.blueprints.get(&chosen_bp_id))
+                .and_then(|b| b.block_layout.clone())
+                .unwrap_or_else(|| comm.preferred_layout.clone());
+            let ev = evaluate_macro_block_layout_with_data(
+                &rules_data,
+                next.corps.get(corp_id),
+                &lay,
+            );
+            if let Some(corp) = next.corps.get_mut(corp_id) {
+                if let Some(bp_mut) = corp.blueprints.get_mut(&chosen_bp_id) {
+                    if bp_mut.block_layout.is_none() {
+                        bp_mut.block_layout = Some(lay);
+                    }
+                    bp_mut.block_eval = Some(ev);
+                }
+            }
+        }
+    }
 
     let escrow_contract_id = format!("vesc_{}", comm.commission_id);
     let esc_adv = AccountId::Escrow {
@@ -2466,7 +2594,7 @@ pub fn complete_voyager_embarkation(
         }
     }
 
-    // Remove the embarked Voyager House from capital `exchange.families` and spawn a replacement capital candidate noble!
+    // Remove the embarked Voyager House from capital `exchange.families` and immediately spawn a replacement capital candidate noble (`0` daily Lua calls via `/dynasty_daily/*`).
     world.ledger.exchange.families.remove(house_id);
     world.ledger.dynasties.displaced.remove(house_id);
     let spawned = super::dynasty::spawn_capital_candidate_noble(world, &polity_id)?;
@@ -2560,11 +2688,39 @@ pub fn complete_voyager_or_nomad_ship_delivery(
     let layout = bp
         .block_layout
         .clone()
+        .or_else(|| world.assets.ship_block_layouts.get(ship_id).cloned())
         .unwrap_or_else(|| synthesize_voyager_ark_layout_with_data(&data));
-    let eval = bp.block_eval.clone().unwrap_or_else(|| {
-        evaluate_macro_block_layout_with_data(&world.data_arc(), world.corps.get(corp_id), &layout)
-    });
-    attach_ship_macro_state(world, ship_id, layout, eval);
+    let cached_eval_opt = bp
+        .block_eval
+        .clone()
+        .or_else(|| world.assets.ship_block_evals.get(ship_id).cloned())
+        .or_else(|| {
+            world.corps.get(corp_id).and_then(|c| {
+                c.blueprints
+                    .values()
+                    .find_map(|b| b.block_eval.as_ref().filter(|e| e.chassis == layout.chassis).cloned())
+            })
+        })
+        .or_else(|| {
+            world
+                .assets
+                .ship_block_evals
+                .values()
+                .find(|e| e.chassis == layout.chassis)
+                .cloned()
+        });
+    if let Some(eval) = cached_eval_opt {
+        attach_ship_macro_state(world, ship_id, layout, eval);
+    } else if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        let eval =
+            evaluate_macro_block_layout_with_data(&world.data_arc(), world.corps.get(corp_id), &layout);
+        attach_ship_macro_state(world, ship_id, layout, eval);
+    } else {
+        world
+            .assets
+            .ship_block_layouts
+            .insert(ship_id.to_string(), layout);
+    }
 
     let host_polity = world
         .corps
@@ -2703,7 +2859,9 @@ pub fn complete_voyager_or_nomad_ship_delivery(
             sh.location = LocationId::System(voy_cap_sys);
             sh.fleet_id = None;
         }
-        let vcfg = world.data().world_systems.voyagers.clone();
+        let data_arc = world.data_arc();
+        let luts_arc = world.runtime_luts.clone();
+        let vcfg = data_arc.world_systems.voyagers.clone();
         if let Some(rec) = world.governance.voyager_book.charters.get_mut(client_id) {
             let due_bp = rec
                 .state
@@ -2713,7 +2871,17 @@ pub fn complete_voyager_or_nomad_ship_delivery(
                 VoyageCharterStage::Shipbuilding {
                     charter_fee_paid, ..
                 } => *charter_fee_paid,
-                _ => compute_voyage_charter_fee_with_data(&data, due_bp),
+                _ => {
+                    if crate::v2::policy_host::is_in_daily_sim_phase() {
+                        compute_voyage_charter_fee_with_bundle(
+                            &data_arc,
+                            luts_arc.as_deref(),
+                            due_bp,
+                        )
+                    } else {
+                        compute_voyage_charter_fee_with_data(&data_arc, due_bp)
+                    }
+                }
             };
             rec.state = VoyageCharterStage::Embarking {
                 voyage_due_bp: due_bp,
@@ -3102,16 +3270,13 @@ fn execute_port_arbitrage_trades(
             continue;
         }
 
-        // Physical stock held by `trader_owner` at `LocationId::System(system_id)` (if tracked in AssetRegistry).
+        // Physical stock held by `trader_owner` at `LocationId::System(system_id)` — strictly cap sales by
+        // real available inventory so payment can NEVER occur without transferring physical stock (`B17`)!
         let item = ItemKey::resource(&res);
         let ship_loc = LocationId::System(system_id.to_string());
         let phys_avail = world.assets.stock(trader_owner, &ship_loc, &item, None);
-        let sellable_qty = if phys_avail.raw() > 0 {
-            held_qty.min(phys_avail)
-        } else {
-            held_qty
-        };
-        if sellable_qty.raw() <= 0 {
+        let sellable_qty = held_qty.min(phys_avail.max(Milli::ZERO));
+        if sellable_qty <= Milli::ZERO {
             continue;
         }
 
@@ -3133,7 +3298,10 @@ fn execute_port_arbitrage_trades(
             ((i128::from(max_buyer_cash.raw()) * 1_000) / i128::from(sell_unit_price.raw().max(1)))
                 .min(i128::from(sellable_qty.raw())) as i64,
         );
-        if affordable_qty.raw() < arb["min_sale_milli"].as_i64().unwrap() {
+        if affordable_qty.raw() < arb["min_sale_milli"].as_i64().unwrap()
+            || affordable_qty <= Milli::ZERO
+            || phys_avail < affordable_qty
+        {
             continue;
         }
 
@@ -3143,6 +3311,18 @@ fn execute_port_arbitrage_trades(
         if gross_proceeds.raw() <= 0 || gross_proceeds > max_buyer_cash {
             continue;
         }
+
+        // Transfer physical commodity into destination Domestic Market BEFORE/atomically with cash settlement!
+        world.assets.transfer_stock(
+            trader_owner,
+            &ship_loc,
+            None,
+            OwnerId::Market(port_polity.clone()),
+            LocationId::System(cap_sys.clone()),
+            None,
+            &item,
+            affordable_qty,
+        )?;
 
         let from_pool = gross_proceeds.min(pool_avail);
         let from_hh = gross_proceeds - from_pool;
@@ -3162,20 +3342,6 @@ fn execute_port_arbitrage_trades(
                 from_hh,
                 format!("{label_prefix} 远洋奢华特产零售结算 ({res})"),
                 None,
-            )?;
-        }
-
-        // Transfer physical commodity into destination Domestic Market if tracked in AssetRegistry.
-        if phys_avail >= affordable_qty {
-            world.assets.transfer_stock(
-                trader_owner,
-                &ship_loc,
-                None,
-                OwnerId::Market(port_polity.clone()),
-                LocationId::System(cap_sys.clone()),
-                None,
-                &item,
-                affordable_qty,
             )?;
         }
 

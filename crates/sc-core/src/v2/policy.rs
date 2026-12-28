@@ -14,21 +14,24 @@ pub struct Plan {
 }
 impl Default for Plan {
     fn default() -> Self {
-        let base = sc_v2_data::types::CompiledV2Data::official_base();
-        if let Some(first) = base
-            .merged_json_root
-            .pointer("/governance/court_dynasty_policy/policy/presets/0")
-        {
-            if let Some(p) = parse_plan_preset_json(first) {
-                return p;
-            }
+        plan_default_from_data(&sc_v2_data::types::CompiledV2Data::official_base())
+    }
+}
+
+pub fn plan_default_from_data(data: &sc_v2_data::types::CompiledV2Data) -> Plan {
+    if let Some(first) = data
+        .merged_json_root
+        .pointer("/governance/court_dynasty_policy/policy/presets/0")
+    {
+        if let Some(p) = parse_plan_preset_json(first) {
+            return p;
         }
-        Self {
-            mode: "peace".into(),
-            rates: [1500, 1000, 500, 1000, 1500, 2000, 2500, 3000],
-            security: Milli::ZERO,
-            defense_credit: false,
-        }
+    }
+    Plan {
+        mode: "peace".into(),
+        rates: [1500, 1000, 500, 1000, 1500, 2000, 2500, 3000],
+        security: Milli::ZERO,
+        defense_credit: false,
     }
 }
 
@@ -182,6 +185,35 @@ pub struct State {
     pub planets: BTreeMap<String, Pressure>,
 }
 
+pub type PolicyState = State;
+
+pub fn policy_state_from_data(data: &sc_v2_data::types::CompiledV2Data) -> State {
+    State {
+        active: plan_default_from_data(data),
+        ..Default::default()
+    }
+}
+
+/// Zero-Lua active or pending policy plan lookup safe for ordinary-day tactical AI (`DailyLuaCalls == 0`).
+pub fn active_or_pending_plan(w: &WorldV2, id: &str) -> Plan {
+    if let Some(b) = w.ledger.mobilization.get(id) {
+        b.policy
+            .pending
+            .clone()
+            .unwrap_or_else(|| b.policy.active.clone())
+    } else {
+        plan_default_from_data(w.data())
+    }
+}
+
+fn ensure_mob_book<'a>(w: &'a mut WorldV2, id: &str) -> &'a mut super::mobilization::Book {
+    if !w.ledger.mobilization.contains_key(id) {
+        let init = super::mobilization::book_from_data(w.data());
+        w.ledger.mobilization.insert(id.to_string(), init);
+    }
+    w.ledger.mobilization.get_mut(id).unwrap()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     #[serde(flatten)]
@@ -210,7 +242,7 @@ pub fn report(w: &WorldV2, id: &str) -> Report {
         .mobilization
         .get(id)
         .map(|b| b.policy.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| policy_state_from_data(w.data()));
     let all_presets = presets_with_data(w.data());
     let custom = all_presets
         .iter()
@@ -268,12 +300,7 @@ pub fn schedule(
     plan.security = security;
     plan.defense_credit = defense_credit;
     let emergency_home_defense = defense_credit && homeland_threatened(w, id);
-    let policy = &mut w
-        .ledger
-        .mobilization
-        .entry(id.into())
-        .or_default()
-        .policy;
+    let policy = &mut ensure_mob_book(w, id).policy;
     if emergency_home_defense {
         // Emergency homeland defense credit authorization takes effect immediately when home
         // territory is already under active attack/occupation/blockade; fiscal tax/tariff schedules
@@ -311,14 +338,12 @@ pub struct Sentiment {
 }
 
 pub(super) fn declared(w: &mut WorldV2, defender: &str, attacker: &str) {
-    w.ledger
-        .mobilization
-        .entry(defender.into())
-        .or_default()
+    let day = w.clock.day;
+    ensure_mob_book(w, defender)
         .policy
         .sentiment
         .incoming
-        .insert(attacker.into(), w.clock.day);
+        .insert(attacker.into(), day);
 }
 
 /// Apply an immediate war-support shock (e.g., defender switching war goal during counter-offensive).
@@ -328,13 +353,7 @@ pub(super) fn apply_war_goal_shock(w: &mut WorldV2, id: &str, shock_bp: i64) {
     }
     let old = support_bp(w, id);
     let next = (old - shock_bp).clamp(0, 10_000);
-    let s = &mut w
-        .ledger
-        .mobilization
-        .entry(id.into())
-        .or_default()
-        .policy
-        .sentiment;
+    let s = &mut ensure_mob_book(w, id).policy.sentiment;
     s.current = Some(next);
     s.change_bp = next - old;
     s.goal_shock_total_bp = s.goal_shock_total_bp.saturating_add(old - next);
@@ -375,12 +394,7 @@ pub(super) fn record_casualties(w: &mut WorldV2, polity_id: &str, planet_id: &st
         drag_add
     };
 
-    let policy = &mut w
-        .ledger
-        .mobilization
-        .entry(polity_id.into())
-        .or_default()
-        .policy;
+    let policy = &mut ensure_mob_book(w, polity_id).policy;
     let p = policy.planets.entry(planet_id.into()).or_default();
     p.monthly_casualties = p.monthly_casualties.saturating_add(crew_lost);
     p.cumulative_casualties = p.cumulative_casualties.saturating_add(crew_lost);
@@ -745,12 +759,7 @@ pub(super) fn advance_support(w: &mut WorldV2) {
         s.change_bp = value - old;
         s.current = Some(value);
         s.last_day = Some(day);
-        w.ledger
-            .mobilization
-            .entry(id)
-            .or_default()
-            .policy
-            .sentiment = s;
+        ensure_mob_book(w, &id).policy.sentiment = s;
     }
 }
 
@@ -1107,12 +1116,7 @@ pub(super) fn advance_planet_demographics(
         .and_then(|v| v.as_i64())
         .unwrap_or(10_000);
 
-    let policy = &mut w
-        .ledger
-        .mobilization
-        .entry(polity_id.into())
-        .or_default()
-        .policy;
+    let policy = &mut ensure_mob_book(w, polity_id).policy;
     let pressure = policy.planets.entry(planet_id.into()).or_default();
 
     pressure.youth_cohorts.push(actual_births);

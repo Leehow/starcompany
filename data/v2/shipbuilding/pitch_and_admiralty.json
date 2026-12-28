@@ -62,6 +62,7 @@
   },
   "coupling_and_uncertainty": {
     "process_coupling_shifts_bp": {
+      "proc_standard": 0,
       "proc_budget_cast": -220,
       "proc_mil_spec": 120,
       "proc_precision_light": 80,

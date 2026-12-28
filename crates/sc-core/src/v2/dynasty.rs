@@ -33,8 +33,15 @@ fn dynasty_i64(w: &WorldV2, key: &str, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
+fn dynasty_daily_i64(w: &WorldV2, baked_key: &str, json_key: &str, fallback: i64) -> i64 {
+    w.try_luts()
+        .and_then(|l| l.rule_at(&format!("/dynasty_daily/{baked_key}")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| dynasty_i64(w, json_key, fallback))
+}
+
 fn max_capital_families(w: &WorldV2) -> usize {
-    dynasty_i64(w, "max_capital_families", 6).max(1) as usize
+    dynasty_daily_i64(w, "max_capital_families", "max_capital_families", 6).max(1) as usize
 }
 
 fn candidate_noble_names(w: &WorldV2) -> Vec<String> {
@@ -150,66 +157,112 @@ pub fn parcel_income(w: &WorldV2, id: &str) -> Milli {
 
 /// Pure-integer equilibrium capital political influence (`0..=10_000 bp`) for a family or house.
 /// Landed houses far from the capital and displaced/landless ex-lords have sharply lower court pull.
+/// Driven 100% by baked `/dynasty_daily/*` rules (`baked_ai.lua`, `DailyLuaCalls == 0`).
 pub fn target_influence_bp(w: &WorldV2, id: &str) -> i32 {
     let net_raw = wealth(w, id).raw().max(0);
-    let house_opt = w
+    let w_cap = dynasty_daily_i64(w, "wealth_cap_milli", "wealth_cap_milli", 10_000_000).max(1);
+    let w_max_bp = dynasty_daily_i64(w, "wealth_max_score_bp", "wealth_max_score_bp", 4_500);
+    let wealth_score = ((i128::from(net_raw.min(w_cap)) * i128::from(w_max_bp)) / i128::from(w_cap)) as i64;
+
+    if let Some(h) = w
         .governance
         .houses
         .get(id)
-        .filter(|h| h.polity_id == w.player_polity_id);
-    let is_player_house = house_opt.is_some();
-    let (active_fief, effective_hops, honors_bp, stance_str) = if let Some(h) = house_opt {
-        let fief = matches!(
+        .filter(|h| h.polity_id == w.player_polity_id)
+    {
+        let active_fief = matches!(
             w.governance.planets.get(&h.planet_id).map(|r| &r.governance),
             Some(PlanetGovernance::FeudalFief { house_id, .. }) if house_id == id
         );
-        let hops = w
-            .governance
-            .planets
-            .get(&h.planet_id)
-            .map(|r| r.effective_hops)
-            .unwrap_or(2);
-        let st = match h.stance {
-            HouseStance::Revolting => "revolting",
-            HouseStance::Defiant => "defiant",
-            HouseStance::Ultimatum { .. } => "ultimatum",
-            HouseStance::Restive => "restive",
-            HouseStance::Loyal => "loyal",
-        };
-        (fief, hops, h.honors_bp, st)
-    } else {
-        (false, 2, 0, "loyal")
-    };
-    let b = &w.ledger.exchange;
-    let is_cap_fam = b.families.contains_key(id);
-    let is_disp = w.ledger.dynasties.displaced.contains(id);
-    let owned_sh = b.owners.get(id).copied().unwrap_or(0).max(0);
-    let holds_right = b.right.as_ref().is_some_and(|r| r.buyer == id);
+        if active_fief {
+            let raw_hops = i64::from(
+                w.governance
+                    .planets
+                    .get(&h.planet_id)
+                    .map(|r| r.effective_hops)
+                    .unwrap_or(2),
+            );
+            let max_hops = dynasty_daily_i64(w, "fief_max_hops", "fief_max_hops", 8).max(0);
+            let hops = raw_hops.clamp(0, max_hops);
+            let d_cap = hops.min(dynasty_daily_i64(w, "fief_dist_hop_cap", "fief_dist_hop_cap", 6));
+            let decay_per_hop =
+                dynasty_daily_i64(w, "fief_dist_decay_per_hop_bp", "fief_dist_decay_per_hop_bp", 1_100);
+            let min_w =
+                dynasty_daily_i64(w, "fief_dist_min_weight_bp", "fief_dist_min_weight_bp", 3_000);
+            let dist_w = (10_000 - d_cap * decay_per_hop).clamp(min_w, 10_000);
+            let prest_base =
+                dynasty_daily_i64(w, "fief_prestige_base_bp", "fief_prestige_base_bp", 2_500);
+            let prest_hop =
+                dynasty_daily_i64(w, "fief_prestige_per_hop_bp", "fief_prestige_per_hop_bp", 550);
+            let prestige = (prest_base - hops * prest_hop).max(0);
+            let honors_cap =
+                dynasty_daily_i64(w, "fief_honors_cap_bp", "fief_honors_cap_bp", 1_200);
+            let honors = i64::from(h.honors_bp).clamp(0, honors_cap);
+            let mut target = (wealth_score * dist_w) / 10_000 + prestige + honors;
+            match h.stance {
+                HouseStance::Revolting => target = 0,
+                HouseStance::Defiant | HouseStance::Ultimatum { .. } => {
+                    let div =
+                        dynasty_daily_i64(w, "stance_defiant_div", "stance_defiant_div", 3).max(1);
+                    target /= div;
+                }
+                HouseStance::Restive => {
+                    let rest_bp =
+                        dynasty_daily_i64(w, "stance_restive_bp", "stance_restive_bp", 7_500);
+                    target = (target * rest_bp) / 10_000;
+                }
+                HouseStance::Loyal => {}
+            }
+            return target.clamp(0, 10_000) as i32;
+        }
+        if h.stance == HouseStance::Revolting {
+            return 0;
+        }
+        let unlanded_div =
+            dynasty_daily_i64(w, "unlanded_house_div", "unlanded_house_div", 4).max(1);
+        let unlanded_cap =
+            dynasty_daily_i64(w, "unlanded_house_cap_bp", "unlanded_house_cap_bp", 1_500);
+        return (wealth_score / unlanded_div).clamp(0, unlanded_cap) as i32;
+    }
 
-    let ctx = serde_json::json!({
-        "mode": "influence",
-        "wealth_milli": net_raw,
-        "is_player_house": is_player_house,
-        "active_fief": active_fief,
-        "effective_hops": effective_hops,
-        "honors_bp": honors_bp,
-        "stance": stance_str,
-        "is_capital_family": is_cap_fam,
-        "is_displaced": is_disp,
-        "issued_shares": b.issued,
-        "owned_shares": owned_sh,
-        "holds_tax_right": holds_right,
-    });
-    crate::v2::policy_host::eval_world_lua_policy(
-        w,
-        "governance/court_and_policy.lua",
-        "evaluate_dynasty_influence",
-        &ctx,
-    )
-    .ok()
-    .and_then(|v| v.get("target_influence_bp").and_then(serde_json::Value::as_i64))
-    .unwrap_or(0)
-    .clamp(0, 10_000) as i32
+    let b = &w.ledger.exchange;
+    if b.families.contains_key(id) {
+        if w.ledger.dynasties.displaced.contains(id) {
+            let disp_div =
+                dynasty_daily_i64(w, "displaced_family_div", "displaced_family_div", 3).max(1);
+            let disp_cap =
+                dynasty_daily_i64(w, "displaced_family_cap_bp", "displaced_family_cap_bp", 1_500);
+            return (wealth_score / disp_div).clamp(0, disp_cap) as i32;
+        }
+        let pres_full = dynasty_daily_i64(
+            w,
+            "capital_presence_full_milli",
+            "capital_presence_full_milli",
+            700_000,
+        )
+        .max(1);
+        let pres_max =
+            dynasty_daily_i64(w, "capital_presence_max_bp", "capital_presence_max_bp", 2_000);
+        let cap_pres = if net_raw < pres_full {
+            ((i128::from(net_raw) * i128::from(pres_max)) / i128::from(pres_full)) as i64
+        } else {
+            pres_max
+        };
+        let base_sh = dynasty_daily_i64(w, "base_shares", "base_shares", 10_000);
+        let total_sh = (base_sh + i64::from(b.issued)).max(1);
+        let owned_sh = i64::from(b.owners.get(id).copied().unwrap_or(0)).max(0);
+        let sh_max = dynasty_daily_i64(w, "shares_max_bonus_bp", "shares_max_bonus_bp", 1_500);
+        let sh_bonus =
+            sh_max.min(((i128::from(owned_sh) * i128::from(sh_max)) / i128::from(total_sh)) as i64);
+        let right_bonus = if b.right.as_ref().is_some_and(|r| r.buyer == id) {
+            dynasty_daily_i64(w, "tax_right_bonus_bp", "tax_right_bonus_bp", 1_000)
+        } else {
+            0
+        };
+        return (wealth_score + cap_pres + sh_bonus + right_bonus).clamp(0, 10_000) as i32;
+    }
+
+    0
 }
 
 /// Current stored political influence (`0..=10_000 bp`), defaulting to initial equilibrium before first tick.
@@ -459,27 +512,36 @@ pub(crate) fn spawn_capital_candidate_noble(
         .unwrap_or_else(|| format!("首都新晋家族·{seq_idx}"));
 
     let surplus = banking::surplus(w, polity_id);
-    let seed_eval = crate::v2::policy_host::eval_world_lua_policy(
+    let high_milli = w
+        .try_luts()
+        .and_then(|l| l.rule_at("/dynasty_daily/candidate_surplus_high_milli"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| dynasty_i64(w, "candidate_surplus_high_cr", 1_000) * 1_000);
+    let seed_bp = dynasty_daily_i64(w, "candidate_seed_bp", "candidate_seed_bp", 1_000);
+    let min_seed_milli = w
+        .try_luts()
+        .and_then(|l| l.rule_at("/dynasty_daily/candidate_seed_min_milli"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| dynasty_i64(w, "candidate_seed_min_cr", 1_500) * 1_000);
+    let max_seed_milli = w
+        .try_luts()
+        .and_then(|l| l.rule_at("/dynasty_daily/candidate_seed_max_milli"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| dynasty_i64(w, "candidate_seed_max_cr", 2_500) * 1_000);
+    let surplus_raw = surplus.raw().max(0);
+    let seed_raw = if surplus_raw >= high_milli {
+        let raw_seed = ((i128::from(surplus_raw) * i128::from(seed_bp)) / 10_000) as i64;
+        max_seed_milli.min(surplus_raw.min(min_seed_milli.max(raw_seed)))
+    } else {
+        surplus_raw.min(high_milli)
+    };
+    let seed = Milli(seed_raw.max(0)).min(surplus);
+    let floor_bp = dynasty_daily_i64(
         w,
-        "governance/court_and_policy.lua",
-        "evaluate_dynasty_influence",
-        &serde_json::json!({
-            "mode": "candidate_seed",
-            "surplus_milli": surplus.raw(),
-        }),
-    )?;
-    let seed = Milli(
-        seed_eval
-            .get("seed_milli")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0),
-    )
-    .min(surplus);
-    let floor_bp = seed_eval
-        .get("init_inf_floor_bp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(800) as i32;
+        "candidate_init_inf_floor_bp",
+        "candidate_init_inf_floor_bp",
+        800,
+    ) as i32;
 
     let id = w.ids.alloc("family");
     if seed.raw() > 0 {

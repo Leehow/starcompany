@@ -316,17 +316,50 @@ pub fn on_starbase_destroyed(
     let req_planets = required_ground_planets_in_system(world, sys_id);
     let has_inhabited =
         world.rules_cfg.require_ground_invasion_for_operational_planets && !req_planets.is_empty();
-    let score_delta_bp = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/combat_rules.lua",
-        "evaluate_starbase_destroyed_war_score",
-        &serde_json::json!({
-            "has_inhabited_planets": has_inhabited,
-        }),
-    )
-    .ok()
-    .and_then(|v| v.get("war_score_delta_bp").and_then(serde_json::Value::as_i64))
-    .unwrap_or(if has_inhabited { 500 } else { 1_500 }) as i32;
+    let baked_score_delta_bp = |w: &WorldV2| -> i32 {
+        (if has_inhabited {
+            w.try_luts()
+                .and_then(|l| l.rule_at("/intel_mob/occupation/orbital_supremacy_war_score_bp"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    w.data().i64_at(
+                        "/combat/intel_and_mobilization/occupation/orbital_supremacy_war_score_bp",
+                        500,
+                    )
+                })
+        } else {
+            w.try_luts()
+                .and_then(|l| {
+                    l.rule_at("/intel_mob/occupation/starbase_capture_empty_war_score_bp")
+                })
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    w.data().i64_at(
+                        "/combat/intel_and_mobilization/occupation/starbase_capture_empty_war_score_bp",
+                        1_500,
+                    )
+                })
+        }) as i32
+    };
+    let score_delta_bp = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        baked_score_delta_bp(world)
+    } else {
+        crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "combat/combat_rules.lua",
+            "evaluate_starbase_destroyed_war_score",
+            &serde_json::json!({
+                "has_inhabited_planets": has_inhabited,
+            }),
+        )
+        .ok()
+        .and_then(|v| {
+            v.get("war_score_delta_bp")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .map(|v| v as i32)
+        .unwrap_or_else(|| baked_score_delta_bp(world))
+    };
 
     if !has_inhabited {
         let occ = derive_system_occupation(world, sys_id);

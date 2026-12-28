@@ -31,6 +31,7 @@ fn naval_rule_i64(world: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i6
         .unwrap_or_else(|| world.data().i64_at(data_ptr, fallback))
 }
 
+#[allow(dead_code)]
 #[inline]
 fn training_cost_milli_at_rate(persons: i64, rate_per_1k_milli: i64) -> Milli {
     if persons <= 0 {
@@ -699,63 +700,125 @@ pub fn draft_and_train_crew(
         }
     };
 
-    let monthly_cap = ((total_persons as i128 * world.rules_cfg.max_monthly_draft_bp as i128)
-        / 10_000) as i64;
-    if monthly_drafted + persons > monthly_cap {
+    let is_player = polity_id == world.player_polity_id;
+    let charter_res_bp = i64::from(world.charter.reserved_labor_bp);
+    let max_draft_bp = i64::from(world.rules_cfg.max_monthly_draft_bp);
+
+    let (
+        monthly_cap,
+        protected_floor,
+        exceeds_monthly_cap,
+        below_protected_floor,
+        actual_persons,
+        fee_milli,
+        train_days,
+    ) = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        let cd_i64 = |field: &str, fb: i64| -> i64 {
+            naval_rule_i64(
+                world,
+                &format!("/naval/commands_and_diplomacy/{field}"),
+                &format!("/combat/naval_and_regional/commands_and_diplomacy/{field}"),
+                fb,
+            )
+        };
+        let surv_floor_bp = cd_i64("survival_workforce_floor_bp", 2_500);
+        let res_bp = if is_player {
+            charter_res_bp
+        } else {
+            cd_i64("ai_default_reserved_labor_bp", 2_000)
+        };
+        let protected_bp = (surv_floor_bp + res_bp).clamp(surv_floor_bp, 9_500);
+        let m_cap = ((total_persons as i128 * max_draft_bp as i128) / 10_000) as i64;
+        let p_floor = ((total_persons as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
+        let ex_cap = monthly_drafted + persons > m_cap;
+        let bel_floor = civilian_persons - persons < p_floor;
+        let act = if persons <= 0 || ex_cap || bel_floor {
+            0
+        } else {
+            persons
+        };
+        let rate = cd_i64(
+            "training_cost_per_1k_persons_milli",
+            TRAINING_COST_PER_1K_PERSONS_MILLI,
+        )
+        .max(1);
+        let fee = if act > 0 {
+            (((act as i128 * rate as i128 + 999) / 1_000) as i64).max(1_000)
+        } else {
+            0
+        };
+        let t_days = cd_i64("training_duration_days", 60).max(1) as u32;
+        (m_cap, p_floor, ex_cap, bel_floor, act, fee, t_days)
+    } else {
+        let draft_lua = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "combat/combat_rules.lua",
+            "evaluate_draft_and_demob_policy",
+            &serde_json::json!({
+                "total_persons": total_persons,
+                "civilian_persons": civilian_persons,
+                "monthly_drafted_persons": monthly_drafted,
+                "max_draft_rate_bp": max_draft_bp,
+                "is_player_polity": is_player,
+                "charter_reserved_labor_bp": charter_res_bp,
+                "requested_persons": persons,
+            }),
+        )?;
+        let m_cap = draft_lua
+            .get("monthly_cap")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(((total_persons as i128 * max_draft_bp as i128) / 10_000) as i64);
+        let p_floor = draft_lua
+            .get("protected_floor")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let ex_cap = draft_lua
+            .get("exceeds_monthly_cap")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(monthly_drafted + persons > m_cap);
+        let bel_floor = draft_lua
+            .get("below_protected_floor")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(civilian_persons - persons < p_floor);
+        let act = draft_lua
+            .get("actual_persons")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(persons);
+        let fee = draft_lua
+            .get("fee_milli")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let t_days = draft_lua
+            .get("training_duration_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(60)
+            .max(1) as u32;
+        (m_cap, p_floor, ex_cap, bel_floor, act, fee, t_days)
+    };
+
+    if exceeds_monthly_cap {
         return Err(CoreError::InvalidAction(format!(
             "{planet_name} 超过月度征兵上限：本月已征 {monthly_drafted}，上限 {monthly_cap}，申请 {persons}"
         )));
     }
-
-    let surv_floor_bp = world.data().i64_at(
-        "/combat/naval_and_regional/commands_and_diplomacy/survival_workforce_floor_bp",
-        2_500,
-    );
-    let ai_res_bp = world.data().i64_at(
-        "/combat/naval_and_regional/commands_and_diplomacy/ai_default_reserved_labor_bp",
-        2_000,
-    );
-    let reserved_bp: i64 = if polity_id == world.player_polity_id {
-        world.charter.reserved_labor_bp as i64
-    } else {
-        ai_res_bp
-    };
-    let protected_bp = (surv_floor_bp + reserved_bp).clamp(surv_floor_bp, 9_500);
-    let protected_floor = ((total_persons as i128 * protected_bp as i128 + 9_999) / 10_000) as i64;
-    if civilian_persons - persons < protected_floor {
+    if below_protected_floor {
         return Err(CoreError::InvalidAction(format!(
             "{planet_name} 受宪章免征工位与最低生存人口保护（底线 {protected_floor} 人），当前民口 {civilian_persons} 无法再征 {persons} 人"
         )));
     }
+    if actual_persons <= 0 {
+        return Err(CoreError::InvalidAction(format!(
+            "{planet_name} 征兵申请人数无效 ({persons})"
+        )));
+    }
 
-    let draft_lua = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "combat/combat_rules.lua",
-        "evaluate_draft_and_demob_policy",
-        &serde_json::json!({
-            "total_persons": total_persons,
-            "civilian_persons": civilian_persons,
-            "monthly_drafted_persons": monthly_drafted,
-            "max_draft_rate_bp": world.rules_cfg.max_monthly_draft_bp,
-            "reserved_labor_bp": protected_bp,
-            "requested_persons": persons,
-        }),
-    )?;
-    let train_rate = world.data().i64_at(
-        "/combat/naval_and_regional/commands_and_diplomacy/training_cost_per_1k_persons_milli",
-        TRAINING_COST_PER_1K_PERSONS_MILLI,
-    );
-    let train_days = draft_lua
-        .get("training_duration_days")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(60) as u32;
-
-    let cost = training_cost_milli_at_rate(persons, train_rate);
+    let cost = Milli(fee_milli);
     world.ledger.transfer(
         AccountId::Polity(polity_id.to_string()),
         AccountId::Households(polity_id.to_string()),
         cost,
-        format!("海军征兵训练费 ({planet_name}, {persons}人)"),
+        format!("海军征兵训练费 ({planet_name}, {actual_persons}人)"),
         None,
     )?;
 
@@ -769,19 +832,19 @@ pub fn draft_and_train_crew(
             ..Default::default()
         });
 
-    pool.civilian_persons -= persons;
-    pool.training_persons += persons;
-    pool.monthly_drafted_persons += persons;
+    pool.civilian_persons -= actual_persons;
+    pool.training_persons += actual_persons;
+    pool.monthly_drafted_persons += actual_persons;
     pool.training_cohorts.push(TrainingCohort {
         id: cohort_id,
         planet_id: planet_id.to_string(),
-        persons,
+        persons: actual_persons,
         days_left: train_days,
         target_training_bp: 10_000,
     });
 
     Ok(format!(
-        "{planet_name} 征召 {persons} 名新兵进入 {train_days} 天训练营（花费 {} 贸易额）",
+        "{planet_name} 征召 {actual_persons} 名新兵进入 {train_days} 天训练营（花费 {} 贸易额）",
         cost.raw() / 1_000
     ))
 }
@@ -1774,33 +1837,114 @@ pub fn set_diplomacy(
                 Some(DiplomaticState::War { war_score_bp }) => war_score_bp,
                 _ => -war_score_a,
             };
-            let peace_lua = crate::v2::policy_host::eval_world_lua_policy(
-                world,
-                "combat/combat_rules.lua",
-                "evaluate_diplomacy_and_peace",
-                &serde_json::json!({ "actor_war_score_bp": war_score_a }),
-            )?;
-            let truce_dur = peace_lua
-                .get("truce_duration_months")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(36) as u32;
-            let vassal_thresh_bp = peace_lua
-                .get("vassal_war_score_threshold_bp")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(2_500) as i32;
-            let vassal_trib_bp = peace_lua
-                .get("vassal_tribute_bp")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1_500) .min(10_000) as u16;
-            let vassal_dur_m = peace_lua
-                .get("vassal_duration_months")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(60) as u32;
-            let sb_restore_div = peace_lua
-                .get("peace_starbase_restore_div")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(2)
-                .max(1);
+            let war_opt = world.ledger.wars.remove(&canonical_war_key(polity_id, target));
+            let goal_of = |who: &str| -> WarGoal {
+                match &war_opt {
+                    Some(war) if war.initiator == who => war.initiator_goal,
+                    Some(war) if war.defender == who => war.defender_goal,
+                    _ => WarGoal::DefeatInvader,
+                }
+            };
+            let goal_slug = |g: WarGoal| -> &'static str {
+                match g {
+                    WarGoal::DefeatInvader => "defeat_invader",
+                    WarGoal::Annex => "annex",
+                    WarGoal::Vassalize => "vassalize",
+                }
+            };
+            let mut a_occ_pre = 0i64;
+            let mut b_occ_pre = 0i64;
+            for sys in world.galaxy.systems.values() {
+                if sys.owner_polity.as_deref() == Some(target)
+                    && sys.occupied_by.as_deref() == Some(polity_id)
+                {
+                    a_occ_pre += 1;
+                } else if sys.owner_polity.as_deref() == Some(polity_id)
+                    && sys.occupied_by.as_deref() == Some(target)
+                {
+                    b_occ_pre += 1;
+                }
+            }
+            let (
+                truce_dur,
+                vassal_trib_bp,
+                vassal_dur_m,
+                sb_restore_div,
+                actor_vassal_ok,
+                target_vassal_ok,
+            ) = if crate::v2::policy_host::is_in_daily_sim_phase() {
+                let cd_i64 = |field: &str, fb: i64| -> i64 {
+                    naval_rule_i64(
+                        world,
+                        &format!("/naval/commands_and_diplomacy/{field}"),
+                        &format!("/combat/naval_and_regional/commands_and_diplomacy/{field}"),
+                        fb,
+                    )
+                };
+                let tr = cd_i64("truce_duration_months", 36).max(1) as u32;
+                let thresh = cd_i64("vassal_war_score_threshold_bp", 2_500) as i32;
+                let trib = cd_i64("vassal_tribute_bp", 1_500).clamp(0, 10_000) as u16;
+                let v_dur = cd_i64("vassal_duration_months", 60).max(1) as u32;
+                let sb_div = cd_i64("peace_starbase_restore_div", 2).max(1);
+                let a_ok = goal_of(polity_id) == WarGoal::Vassalize
+                    && (a_occ_pre > 0 || war_score_a >= thresh);
+                let b_ok = !a_ok
+                    && goal_of(target) == WarGoal::Vassalize
+                    && (b_occ_pre > 0 || war_score_b >= thresh);
+                (tr, trib, v_dur, sb_div, a_ok, b_ok)
+            } else {
+                let peace_lua = crate::v2::policy_host::eval_world_lua_policy(
+                    world,
+                    "combat/combat_rules.lua",
+                    "evaluate_diplomacy_and_peace",
+                    &serde_json::json!({
+                        "actor_war_score_bp": war_score_a,
+                        "target_war_score_bp": war_score_b,
+                        "actor_occupied_systems": a_occ_pre,
+                        "target_occupied_systems": b_occ_pre,
+                        "actor_goal": goal_slug(goal_of(polity_id)),
+                        "target_goal": goal_slug(goal_of(target)),
+                    }),
+                )?;
+                let tr = peace_lua
+                    .get("truce_duration_months")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(36) as u32;
+                let thresh = peace_lua
+                    .get("vassal_war_score_threshold_bp")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(2_500) as i32;
+                let trib = peace_lua
+                    .get("vassal_tribute_bp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1_500)
+                    .min(10_000) as u16;
+                let v_dur = peace_lua
+                    .get("vassal_duration_months")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(60) as u32;
+                let sb_div = peace_lua
+                    .get("peace_starbase_restore_div")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(2)
+                    .max(1);
+                let a_ok = peace_lua
+                    .get("actor_vassal_eligible")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(
+                        goal_of(polity_id) == WarGoal::Vassalize
+                            && (a_occ_pre > 0 || war_score_a >= thresh),
+                    );
+                let b_ok = peace_lua
+                    .get("target_vassal_eligible")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(
+                        !a_ok
+                            && goal_of(target) == WarGoal::Vassalize
+                            && (b_occ_pre > 0 || war_score_b >= thresh),
+                    );
+                (tr, trib, v_dur, sb_div, a_ok, b_ok)
+            };
 
             let truce_until = now_month + truce_dur;
             world
@@ -1824,23 +1968,9 @@ pub fn set_diplomacy(
             crate::v2::boarding_combat::conclude_boardings_for_war_pair(world, polity_id, target);
             crate::v2::ground_warfare::conclude_ground_campaigns_for_war_pair(world, polity_id, target);
 
-            // Consume bilateral WarRecord and settle borders strictly according to each side's war goal:
-            // - DefeatInvader NEVER auto-annexes enemy border systems; occupied enemy systems return cleanly.
-            // - Annex transfers occupied non-capital enemy systems to the occupier.
-            // - Vassalize returns occupied enemy systems and establishes a tributary vassal agreement when victorious.
-            let war_opt = world.ledger.wars.remove(&canonical_war_key(polity_id, target));
-            let goal_of = |who: &str| -> WarGoal {
-                match &war_opt {
-                    Some(war) if war.initiator == who => war.initiator_goal,
-                    Some(war) if war.defender == who => war.defender_goal,
-                    _ => WarGoal::DefeatInvader,
-                }
-            };
-
             let cap_a = world.polities[polity_id].capital_system_id.clone();
             let cap_b = world.polities[target].capital_system_id.clone();
             let mut transfers: Vec<(String, String)> = Vec::new();
-            let mut occupied_enemy_counts: BTreeMap<String, usize> = BTreeMap::new();
 
             for sys in world.galaxy.systems.values_mut() {
                 let is_pair = (sys.owner_polity.as_deref() == Some(polity_id)
@@ -1849,7 +1979,6 @@ pub fn set_diplomacy(
                         && sys.occupied_by.as_deref() == Some(polity_id));
                 if is_pair {
                     if let Some(occ) = sys.occupied_by.take() {
-                        *occupied_enemy_counts.entry(occ.clone()).or_insert(0) += 1;
                         let may_annex = goal_of(&occ) == WarGoal::Annex
                             && sys.id != cap_a
                             && sys.id != cap_b;
@@ -1907,11 +2036,7 @@ pub fn set_diplomacy(
             crate::v2::occupation::clear_war_pair_occupations(world, polity_id, target);
 
             let mut vassal_note = String::new();
-            let a_occ = occupied_enemy_counts.get(polity_id).copied().unwrap_or(0);
-            let b_occ = occupied_enemy_counts.get(target).copied().unwrap_or(0);
-            if goal_of(polity_id) == WarGoal::Vassalize
-                && (a_occ > 0 || war_score_a >= vassal_thresh_bp)
-            {
+            if actor_vassal_ok {
                 world.ledger.vassals.insert(
                     target.to_string(),
                     VassalAgreement {
@@ -1925,9 +2050,7 @@ pub fn set_diplomacy(
                     "，{target_name} 确立附庸朝贡条约（{vassal_dur_m}月·{}%税贡）",
                     vassal_trib_bp / 100
                 );
-            } else if goal_of(target) == WarGoal::Vassalize
-                && (b_occ > 0 || war_score_b >= vassal_thresh_bp)
-            {
+            } else if target_vassal_ok {
                 world.ledger.vassals.insert(
                     polity_id.to_string(),
                     VassalAgreement {
@@ -2220,6 +2343,7 @@ fn compute_round_crew_casualties_with_lethality(
     delta.min(crew_assigned)
 }
 
+#[allow(dead_code)]
 fn compute_round_crew_casualties(
     prev_hp: i64,
     next_hp: i64,
@@ -2390,7 +2514,12 @@ struct CombatShipSnap {
 }
 
 impl CombatShipSnap {
-    fn from_ship(ship: &crate::v2::types::ShipInstance, fleet_id: String, doctrine: FleetDoctrine) -> Self {
+    fn from_ship_with_data(
+        data: &sc_v2_data::types::CompiledV2Data,
+        ship: &crate::v2::types::ShipInstance,
+        fleet_id: String,
+        doctrine: FleetDoctrine,
+    ) -> Self {
         let s = &ship.specs;
         let has_split =
             s.kinetic_firepower_milli > 0 || s.thermal_firepower_milli > 0 || s.missile_firepower_milli > 0;
@@ -2412,7 +2541,7 @@ impl CombatShipSnap {
             fleet_id,
             doctrine,
             hull_class: s.hull_class,
-            command_size: s.hull_class.command_size(),
+            command_size: s.hull_class.command_size_with_data(data),
             accel_milli: s.accel_milli,
             armor_milli: s.armor_milli,
             firepower_milli: s.firepower_milli,
@@ -2447,6 +2576,15 @@ impl CombatShipSnap {
         }
     }
 
+    fn from_ship(ship: &crate::v2::types::ShipInstance, fleet_id: String, doctrine: FleetDoctrine) -> Self {
+        Self::from_ship_with_data(
+            sc_v2_data::types::CompiledV2Data::official_base_static(),
+            ship,
+            fleet_id,
+            doctrine,
+        )
+    }
+
     // --- [p3-damage-limphome] ---
     fn from_ship_with_regional(
         world: &WorldV2,
@@ -2454,7 +2592,7 @@ impl CombatShipSnap {
         fleet_id: String,
         doctrine: FleetDoctrine,
     ) -> Self {
-        let mut snap = Self::from_ship(ship, fleet_id, doctrine);
+        let mut snap = Self::from_ship_with_data(world.data(), ship, fleet_id, doctrine);
         let mods = crate::v2::regional_combat::compute_ship_combat_modifiers(world, &ship.id);
         let peacetime_ready_bp =
             crate::v2::peacetime_ops::peacetime_combat_readiness_mult_bp(world, &ship.id);
@@ -2546,6 +2684,7 @@ struct NavalCombatKernelParams {
     missile_hit_max_bp: i128,
     wounded_focus_weight_max: i128,
     damage_control_cap_bp: u32,
+    hull_crew_lethality_bp: i128,
 }
 
 impl NavalCombatKernelParams {
@@ -2584,12 +2723,14 @@ impl NavalCombatKernelParams {
             missile_hit_max_bp: g("missile_hit_max_bp", 9_500) as i128,
             wounded_focus_weight_max: g("wounded_focus_weight_max", 380) as i128,
             damage_control_cap_bp: g("damage_control_cap_bp", 2_500) as u32,
+            hull_crew_lethality_bp: g("hull_crew_lethality_bp", COMBAT_HULL_CREW_LETHALITY_BP as i64)
+                .max(0) as i128,
         }
     }
 }
 
 /// Shared pure-integer weapon readiness & duty-cycle output scale (in bp, `10000 = 1.00x`).
-/// Uses pre-baked 101-point `readiness_x2_bp` table from `baked_combat.lua` (`0` daily Lua calls!).
+/// Linearly interpolates pre-baked 101-point `readiness_x2_bp` table from `baked_combat.lua` (`0` daily Lua calls!).
 fn compute_ship_readiness_bp_with_luts(
     att: &CombatShipSnap,
     theater_phi_bp: i128,
@@ -2601,15 +2742,20 @@ fn compute_ship_readiness_bp_with_luts(
     } else {
         10_000
     };
-    let g_bp: i128 = if (x_bp % 100) == 0 {
-        let pct = (x_bp / 100).clamp(0, 100) as usize;
-        luts.and_then(|l| l.rule_at(&format!("/naval/readiness_x2_bp/{pct}")))
-            .and_then(serde_json::Value::as_i64)
-            .map(|v| v as i128)
-            .unwrap_or((x_bp * x_bp) / 10_000)
-    } else {
-        (x_bp * x_bp) / 10_000
-    };
+    let clamped_x = x_bp.clamp(0, 10_000);
+    let g_bp: i128 = luts
+        .and_then(|l| l.baked_rules.pointer("/naval/readiness_x2_bp")?.as_array())
+        .and_then(|arr| {
+            if arr.len() < 101 {
+                return None;
+            }
+            let idx = (clamped_x / 100) as usize;
+            let rem = clamped_x % 100;
+            let y0 = arr[idx].as_i64()? as i128;
+            let y1 = arr[(idx + 1).min(100)].as_i64()? as i128;
+            Some(y0 + ((y1 - y0) * rem) / 100)
+        })
+        .unwrap_or((clamped_x * clamped_x) / 10_000);
     let train_bp: i128 = (att.training_bp.clamp(7_000, 13_000)) as i128;
     let sup_bp: i128 = (att.supply_ratio_bp.clamp(1_500, 10_000)) as i128;
     let rel_eff_bp: i128 =
@@ -2668,9 +2814,10 @@ pub fn fleet_combat_power(world: &WorldV2, fleet: &FleetV2) -> i64 {
         .fold(0_i64, i64::saturating_add)
 }
 
-fn compute_theater_modifiers_with_params(
+fn compute_theater_modifiers_with_luts(
     ships: &[CombatShipSnap],
     engagement_width: u32,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
     overflow_w_bp: i128,
     screen_ratio_bp: i128,
 ) -> (i128, bool) {
@@ -2679,8 +2826,35 @@ fn compute_theater_modifiers_with_params(
     let phi_bp: i128 = if c_total <= w || c_total == 0 {
         10_000
     } else {
-        let num = (w as i128) * 10_000 + overflow_w_bp * ((c_total - w) as i128);
-        (num / (c_total as i128)).min(10_000)
+        let ratio_bp: i128 = ((c_total as i128) * 10_000) / (w as i128);
+        luts.and_then(|l| l.baked_rules.pointer("/naval/crowding_phi_bp")?.as_array())
+            .and_then(|arr| {
+                if arr.is_empty() {
+                    return None;
+                }
+                let max_idx = arr.len() - 1;
+                let max_over_bp = (max_idx as i128) * 100;
+                let over_bp = (ratio_bp - 10_000).max(0);
+                if over_bp >= max_over_bp {
+                    if ratio_bp > 10_000 + max_over_bp {
+                        let min_phi = arr[max_idx].as_i64()? as i128;
+                        let num = 100_000_000i128 + overflow_w_bp * over_bp;
+                        Some((num / ratio_bp).clamp(min_phi.min(2_500), 10_000))
+                    } else {
+                        Some(arr[max_idx].as_i64()? as i128)
+                    }
+                } else {
+                    let idx = (over_bp / 100) as usize;
+                    let rem = over_bp % 100;
+                    let y0 = arr[idx].as_i64()? as i128;
+                    let y1 = arr[(idx + 1).min(max_idx)].as_i64()? as i128;
+                    Some(y0 + ((y1 - y0) * rem) / 100)
+                }
+            })
+            .unwrap_or_else(|| {
+                let num = (w as i128) * 10_000 + overflow_w_bp * ((c_total - w) as i128);
+                (num / (c_total as i128)).min(10_000)
+            })
     };
 
     let small_cmd: u32 = ships
@@ -2697,14 +2871,38 @@ fn compute_theater_modifiers_with_params(
     (phi_bp, screened)
 }
 
+#[allow(dead_code)]
+fn compute_theater_modifiers_with_params(
+    ships: &[CombatShipSnap],
+    engagement_width: u32,
+    overflow_w_bp: i128,
+    screen_ratio_bp: i128,
+) -> (i128, bool) {
+    compute_theater_modifiers_with_luts(
+        ships,
+        engagement_width,
+        None,
+        overflow_w_bp,
+        screen_ratio_bp,
+    )
+}
+
 fn compute_theater_modifiers(ships: &[CombatShipSnap], engagement_width: u32) -> (i128, bool) {
-    compute_theater_modifiers_with_params(ships, engagement_width, 3_500, 4_000)
+    let base_luts = crate::v2::policy_host::official_base_luts();
+    compute_theater_modifiers_with_luts(
+        ships,
+        engagement_width,
+        Some(base_luts.as_ref()),
+        3_500,
+        4_000,
+    )
 }
 
 fn target_weight_with_focus(
     attacker: &CombatShipSnap,
     target: &CombatShipSnap,
     target_screened: bool,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
     wounded_focus_max: i128,
 ) -> i128 {
     let mut w = (target.command_size as i128) * 100;
@@ -2731,9 +2929,29 @@ fn target_weight_with_focus(
         }
     }
     if target.cur_hp_milli > 0 && target.cur_hp_milli < target.max_hp_milli {
-        let missing_bp = (((target.max_hp_milli - target.cur_hp_milli) as i128) * 10_000)
-            / (target.max_hp_milli.max(1) as i128);
-        let focus_mult_pct = 100 + (missing_bp * wounded_focus_max) / 10_000;
+        let max_h = target.max_hp_milli.max(1) as i128;
+        let hp_bp = (((target.cur_hp_milli as i128) * 10_000) / max_h).clamp(0, 10_000);
+        let bonus_pct = luts
+            .and_then(|l| {
+                l.baked_rules
+                    .pointer("/naval/wounded_focus_bonus")?
+                    .as_array()
+            })
+            .and_then(|arr| {
+                if arr.len() < 101 {
+                    return None;
+                }
+                let idx = (hp_bp / 100) as usize;
+                let rem = hp_bp % 100;
+                let y0 = arr[idx].as_i64()? as i128;
+                let y1 = arr[(idx + 1).min(100)].as_i64()? as i128;
+                Some(y0 + ((y1 - y0) * rem) / 100)
+            })
+            .unwrap_or_else(|| {
+                let missing_bp = 10_000 - hp_bp;
+                (missing_bp * wounded_focus_max) / 10_000
+            });
+        let focus_mult_pct = (100 + bonus_pct).max(1);
         w = (w * focus_mult_pct) / 100;
     }
     w.max(10)
@@ -2904,7 +3122,13 @@ fn compute_side_volley_submilli(
         let weights: Vec<i128> = defenders
             .iter()
             .map(|def| {
-                target_weight_with_focus(att, def, defender_screened, kp.wounded_focus_weight_max)
+                target_weight_with_focus(
+                    att,
+                    def,
+                    defender_screened,
+                    luts,
+                    kp.wounded_focus_weight_max,
+                )
             })
             .collect();
         let w_sum: i128 = weights.iter().copied().sum::<i128>().max(1);
@@ -3287,7 +3511,11 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
             (pid.to_string(), fid.to_string(), imm)
         };
         if moving_jobs.len() >= PAR_MOVING_FLEET_THRESHOLD {
-            moving_jobs.par_iter().map(eval_one).collect()
+            let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+            moving_jobs
+                .par_iter()
+                .map(|j| daily_tok.run(|| eval_one(j)))
+                .collect()
         } else {
             moving_jobs.iter().map(eval_one).collect()
         }
@@ -3714,7 +3942,11 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         };
 
         if polity_ids.len() >= PAR_POLITY_LOGISTICS_THRESHOLD {
-            polity_ids.par_iter().map(plan_one_polity).collect()
+            let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+            polity_ids
+                .par_iter()
+                .map(|pid| daily_tok.run(|| plan_one_polity(pid)))
+                .collect()
         } else {
             polity_ids.iter().map(plan_one_polity).collect()
         }
@@ -4160,7 +4392,11 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 ((*sys_id).to_string(), faction.clone(), snap)
             };
             if snap_jobs.len() >= PAR_COMBAT_SNAP_THRESHOLD {
-                snap_jobs.par_iter().map(build_snap).collect()
+                let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+                snap_jobs
+                    .par_iter()
+                    .map(|j| daily_tok.run(|| build_snap(j)))
+                    .collect()
             } else {
                 snap_jobs.iter().map(build_snap).collect()
             }
@@ -4392,15 +4628,17 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
     let heavy_armor = world.luts().rule_at("/naval/combat/observed_heavy_armor_milli")
         .and_then(serde_json::Value::as_i64).expect("observed heavy armor threshold");
     let eval_one = |task: &BattleEvalTask| {
-        let (att_phi, att_screened) = compute_theater_modifiers_with_params(
+        let (att_phi, att_screened) = compute_theater_modifiers_with_luts(
             &task.att_snaps,
             task.engagement_width,
+            runtime_luts,
             kernel_params.crowding_overflow_weight_bp,
             kernel_params.screening_ratio_bp,
         );
-        let (def_phi, def_screened) = compute_theater_modifiers_with_params(
+        let (def_phi, def_screened) = compute_theater_modifiers_with_luts(
             &task.def_snaps,
             task.engagement_width,
+            runtime_luts,
             kernel_params.crowding_overflow_weight_bp,
             kernel_params.screening_ratio_bp,
         );
@@ -4446,7 +4684,11 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
         }
     };
     let mut eval_results: Vec<BattleEvalResult> = if eval_tasks.len() >= PAR_BATTLE_THRESHOLD {
-        eval_tasks.par_iter().map(eval_one).collect()
+        let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+        eval_tasks
+            .par_iter()
+            .map(|t| daily_tok.run(|| eval_one(t)))
+            .collect()
     } else {
         eval_tasks.iter().map(eval_one).collect()
     };
@@ -4538,13 +4780,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let mut pending_cohort_loss: Option<(bool, u32)> = None;
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
                     let next_hp = reg_out.effective_next_hp_milli;
-                    let crew_killed = compute_round_crew_casualties(
+                    let crew_killed = compute_round_crew_casualties_with_lethality(
                         prev_hp,
                         next_hp,
                         ship.specs.max_hp_milli,
                         ship.specs.crew_nominal,
                         ship.crew_assigned,
                         snap.damage_control_bp,
+                        kernel_params.hull_crew_lethality_bp,
+                        kernel_params.damage_control_cap_bp,
                     );
                     if has_cohorts {
                         pending_cohort_loss = Some((reg_out.hull_destroyed, crew_killed));
@@ -4579,6 +4823,14 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         )
                         .unwrap_or_default();
                         att_crew_loss_round += lost_map.values().copied().sum::<i64>();
+                        crate::v2::force_transfer::sync_ship_deck_cell_cohorts(
+                            world,
+                            &snap.ship_id,
+                        );
+                        crate::v2::ground_warfare::reconcile_ship_ground_slices(
+                            world,
+                            &snap.ship_id,
+                        );
                     }
                 }
             }
@@ -4628,13 +4880,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                 let mut pending_cohort_loss: Option<(bool, u32)> = None;
                 if let Some(ship) = world.assets.ships.get_mut(&snap.ship_id) {
                     let next_hp = reg_out.effective_next_hp_milli;
-                    let crew_killed = compute_round_crew_casualties(
+                    let crew_killed = compute_round_crew_casualties_with_lethality(
                         prev_hp,
                         next_hp,
                         ship.specs.max_hp_milli,
                         ship.specs.crew_nominal,
                         ship.crew_assigned,
                         snap.damage_control_bp,
+                        kernel_params.hull_crew_lethality_bp,
+                        kernel_params.damage_control_cap_bp,
                     );
                     if has_cohorts {
                         pending_cohort_loss = Some((reg_out.hull_destroyed, crew_killed));
@@ -4669,6 +4923,14 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                         )
                         .unwrap_or_default();
                         def_crew_loss_round += lost_map.values().copied().sum::<i64>();
+                        crate::v2::force_transfer::sync_ship_deck_cell_cohorts(
+                            world,
+                            &snap.ship_id,
+                        );
+                        crate::v2::ground_warfare::reconcile_ship_ground_slices(
+                            world,
+                            &snap.ship_id,
+                        );
                     }
                 }
             }
@@ -5146,8 +5408,12 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             && ship.fuel_ratio_bp > 0
                             && ship.crew_assigned >= ship.specs.crew_min
                         {
-                            let mut snap =
-                                CombatShipSnap::from_ship(ship, flt.id.clone(), flt.doctrine);
+                            let mut snap = CombatShipSnap::from_ship_with_data(
+                                world.data(),
+                                ship,
+                                flt.id.clone(),
+                                flt.doctrine,
+                            );
                             let maint_bp = ship_deferred_maint_perf_bp(world, &ship.id) as i128;
                             if maint_bp < 10_000 {
                                 snap.firepower_milli =
@@ -5217,7 +5483,8 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                                         && ship.fuel_ratio_bp > 0
                                         && ship.crew_assigned >= ship.specs.crew_min
                                     {
-                                        let mut snap = CombatShipSnap::from_ship(
+                                        let mut snap = CombatShipSnap::from_ship_with_data(
+                                            world.data(),
                                             ship,
                                             flt.id.clone(),
                                             flt.doctrine,
@@ -5250,7 +5517,17 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                             "/combat/naval_and_regional/naval_combat/starbase_armor_milli",
                             120_000,
                         ) as i128;
-                        let (phi_bp, _) = compute_theater_modifiers(&royal_snaps, width);
+                        let siege_kp = NavalCombatKernelParams::from_luts_and_data(
+                            world.try_luts(),
+                            world.data(),
+                        );
+                        let (phi_bp, _) = compute_theater_modifiers_with_luts(
+                            &royal_snaps,
+                            width,
+                            world.try_luts(),
+                            siege_kp.crowding_overflow_weight_bp,
+                            siege_kp.screening_ratio_bp,
+                        );
                         let mut total_sb_dmg: i64 = 0;
                         for att in &royal_snaps {
                             let readiness_bp =
@@ -5324,7 +5601,15 @@ pub fn step_military_day(world: &mut WorldV2) -> Vec<String> {
                     "/combat/naval_and_regional/naval_combat/starbase_armor_milli",
                     120_000,
                 ) as i128;
-                let (phi_bp, _) = compute_theater_modifiers(&att_snaps, width);
+                let siege_kp =
+                    NavalCombatKernelParams::from_luts_and_data(world.try_luts(), world.data());
+                let (phi_bp, _) = compute_theater_modifiers_with_luts(
+                    &att_snaps,
+                    width,
+                    world.try_luts(),
+                    siege_kp.crowding_overflow_weight_bp,
+                    siege_kp.screening_ratio_bp,
+                );
                 let mut total_sb_dmg: i64 = 0;
                 for att in &att_snaps {
                     let readiness_bp =

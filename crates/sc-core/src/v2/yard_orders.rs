@@ -1,6 +1,6 @@
 //! Clear prepaid input deliveries before opening new keels. Manual and
 //! automatic builds use the same binding price and construction checks.
-use super::quote_ship_build_jit;
+use super::{quote_ship_build_jit_daily, start_ship_build_v2_daily};
 use crate::v2::{locked_supply, types::*, vic3_economy as market};
 use crate::{hooks::CoreError, milli::Milli};
 use std::collections::BTreeMap;
@@ -128,7 +128,7 @@ fn backlog(w: &WorldV2, c: &CorpState) -> Vec<Order> {
             if count == 0 || bp.hull_class != p.hull_class || !bp.specs.valid || berths == 0 {
                 return None;
             }
-            let quote = quote_ship_build_jit(w, &c.id, &bp.id, Some(&p.id), None, DOMESTIC);
+            let quote = quote_ship_build_jit_daily(w, &c.id, &bp.id, Some(&p.id), None, DOMESTIC);
             if quote.hq_blockaded || quote.material_lines.is_empty() {
                 return None;
             }
@@ -497,14 +497,16 @@ pub(super) fn stage(w: &mut WorldV2, cid: &str, notes: &mut Vec<String>) -> Resu
             // once any keel starts, requote so stock, workshop backlog, and berths match `quote_hash`.
             let quote = match first_quote.take() {
                 Some(q) => q,
-                None => quote_ship_build_jit(w, cid, &order.blueprint, Some(&order.id), None, DOMESTIC),
+                None => {
+                    quote_ship_build_jit_daily(w, cid, &order.blueprint, Some(&order.id), None, DOMESTIC)
+                }
             };
             let limit = committed_cash(w, &w.corps[cid]);
             if !(quote.valid || quote.can_stage) || quote.grand_total_cash_due > limit {
                 break;
             }
             let before = w.ledger.balance(&buyer);
-            let receipt = super::start_ship_build_v2(
+            let receipt = start_ship_build_v2_daily(
                 w,
                 cid,
                 &order.blueprint,

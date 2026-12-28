@@ -2059,15 +2059,17 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         .union(&active_sensor_sys)
         .cloned()
         .collect();
-    let territory_layout = if is_system {
-        crate::v2::territory_geom::compute_galaxy_territories(&world.galaxy, &world.polities)
-    } else {
-        crate::v2::territory_geom::compute_galaxy_territories_filtered(
+    let territory_layout =
+        crate::v2::territory_geom::compute_galaxy_territories_filtered_with_data(
+            world.data(),
             &world.galaxy,
             &world.polities,
-            Some(&known_for_territory),
-        )
-    };
+            if is_system {
+                None
+            } else {
+                Some(&known_for_territory)
+            },
+        );
 
     let mut contacted_polities: BTreeSet<String> = BTreeSet::new();
     contacted_polities.insert(viewer_polity_id.to_string());
@@ -2130,7 +2132,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                     }
                 })
                 .unwrap_or_else(|| ord.system_id.clone());
-            let daily_rate_bp = crate::v2::survey::compute_order_daily_rate_bp(ag, ord);
+            let daily_rate_bp =
+                crate::v2::survey::compute_order_daily_rate_bp_with_luts(world.luts(), ag, ord);
             let rem_bp = 10_000u32.saturating_sub(ord.progress_bp);
             let eta_days = rem_bp.div_ceil(daily_rate_bp.max(1));
             let assigned_ship_name = ord.assigned_ship_id.as_deref().and_then(|sid| {
@@ -2375,11 +2378,19 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                                 PlanetGovernance::DirectRule | PlanetGovernance::Vacancy { .. }
                             )
                         });
+                    let default_fief_due_bp = world
+                        .data()
+                        .u32_at(
+                            "/governance/court_dynasty_policy/court/default_new_fief_due_bp",
+                            u32::from(crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP),
+                        )
+                        .min(u32::from(u16::MAX))
+                        as u16;
                     let p_enfeoff_fee_default = if can_preview_enfeoff {
                         crate::v2::governance::compute_operational_fief_charter_fee_with_bundle(
                             &world.data_arc(),
                             p_district_cnt,
-                            crate::v2::governance::DEFAULT_NEW_FIEF_DUE_BP,
+                            default_fief_due_bp,
                         )
                     } else {
                         Milli::ZERO
@@ -2421,7 +2432,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                         deposits: deposits_view,
                         endowment: pl.endowment.clone(),
                         surface: Some(pl.surface.clone().unwrap_or_else(|| {
-                            crate::v2::planet_surface::generate_planet_surface(
+                            crate::v2::planet_surface::generate_planet_surface_with_data(
+                                world.data(),
                                 &world.galaxy.report.map_seed,
                                 &pl.id,
                                 &pl.planet_class,
@@ -2434,7 +2446,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                             > (world.clock.month_index() as u64),
                         max_districts: pl.dev.max_districts,
                         used_districts: crate::v2::planetary::used_districts(&pl.dev),
-                        max_building_slots: crate::v2::planetary::max_building_slots(&pl.dev),
+                        max_building_slots: crate::v2::planetary::max_building_slots_with_data(
+                            &pl.dev,
+                            world.data(),
+                        ),
                         used_building_slots: crate::v2::planetary::used_building_slots(&pl.dev),
                         districts: pl.dev.districts.clone(),
                         buildings: pl.dev.buildings.clone(),
@@ -2769,7 +2784,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let district_catalog: Vec<ViewDistrictSpec> = PlanetDistrictKind::ALL
         .iter()
         .map(|&dk| {
-            let sp = crate::v2::planetary::district_spec(dk);
+            let sp = crate::v2::planetary::district_spec_with_data(dk, world.data());
             ViewDistrictSpec {
                 kind: dk,
                 name: dk.zh_name().to_string(),
@@ -2786,7 +2801,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let building_catalog: Vec<ViewBuildingSpec> = PlanetBuildingKind::ALL
         .iter()
         .map(|&bk| {
-            let sp = crate::v2::planetary::building_spec(bk);
+            let sp = crate::v2::planetary::building_spec_with_data(bk, world.data());
             ViewBuildingSpec {
                 kind: bk,
                 name: bk.zh_name().to_string(),
@@ -2809,7 +2824,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let sector_catalog: Vec<ViewFirmSectorSpec> = FirmSector::ALL
         .iter()
         .map(|&sec| {
-            let sp = crate::v2::planetary::firm_sector_spec(sec);
+            let sp = crate::v2::planetary::firm_sector_spec_with_data(sec, world.data());
             ViewFirmSectorSpec {
                 sector: sec,
                 name: sec.zh_name().to_string(),
@@ -2823,7 +2838,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let civic_project_catalog: Vec<ViewImperialProjectSpec> = ImperialProjectKind::ALL
         .iter()
         .map(|&pk| {
-            let sp = crate::v2::planetary::imperial_project_spec(pk);
+            let sp = crate::v2::planetary::imperial_project_spec_with_data(pk, world.data());
             ViewImperialProjectSpec {
                 kind: pk,
                 name: pk.zh_name().to_string(),
@@ -2837,7 +2852,7 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let wonder_catalog: Vec<ViewEmpireWonderSpec> = EmpireWonderKind::ALL
         .iter()
         .map(|&wk| {
-            let sp = crate::v2::planetary::empire_wonder_spec(wk);
+            let sp = crate::v2::planetary::empire_wonder_spec_with_data(wk, world.data());
             ViewEmpireWonderSpec {
                 kind: wk,
                 name: wk.zh_name().to_string(),
@@ -2850,15 +2865,41 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let survey_cost = viewer_tier_quotes
         .first()
         .map(|q| q.fee)
-        .unwrap_or_else(|| Milli::from_int(40));
+        .unwrap_or_else(|| crate::v2::survey::compute_standard_survey_cost_milli(world));
+    let viewer_has_beacon = world
+        .polities
+        .get(viewer_polity_id)
+        .and_then(|p| p.wonders.get(&EmpireWonderKind::AstralBeacon))
+        .is_some_and(|w| w.completed);
+    let exp_quotes = super::policy_host::eval_world_lua_policy(
+        world,
+        "combat/combat_rules.lua",
+        "evaluate_frontier_expansion_cost",
+        &serde_json::json!({ "has_astral_beacon": viewer_has_beacon }),
+    )
+    .ok();
+    let claim_cost = Milli(
+        exp_quotes
+            .as_ref()
+            .and_then(|v| v.get("claim_fee_milli").and_then(serde_json::Value::as_i64))
+            .unwrap_or(150_000)
+            .max(0),
+    );
+    let colonize_cost = Milli(
+        exp_quotes
+            .as_ref()
+            .and_then(|v| v.get("colonize_fee_milli").and_then(serde_json::Value::as_i64))
+            .unwrap_or(350_000)
+            .max(0),
+    );
     let galaxy = ViewGalaxy {
         system_count: world.galaxy.report.system_count,
         empire_count: world.galaxy.report.empire_count,
         map_hash: world.galaxy.report.map_hash.clone(),
         chokepoint_count: world.galaxy.report.chokepoint_count,
         survey_cost,
-        claim_cost: Milli::from_int(150),
-        colonize_cost: Milli::from_int(350),
+        claim_cost,
+        colonize_cost,
         surveyed_count: surveyed_sys.len() as u32,
         spiral_arms: world.galaxy.report.spiral_arms,
         spiral_base_angle_milli: world.galaxy.report.spiral_base_angle_milli,
@@ -3356,7 +3397,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 .iter()
                 .map(|(res, cfg)| ViewTariffRow {
                     resource_id: res.clone(),
-                    category: crate::v2::vic3_economy::resource_category(res).to_string(),
+                    category: crate::v2::vic3_economy::resource_category_with_data(
+                        world.data(),
+                        res,
+                    )
+                    .to_string(),
                     import_policy: cfg.import_policy,
                     export_policy: cfg.export_policy,
                     import_bp: cfg.import_bp,
@@ -3610,7 +3655,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
             let Some(f) = pl.dev.firms.get(&sector) else {
                 continue;
             };
-            let spec = crate::v2::corporate_market::continuous_sector_spec(sector);
+            let spec =
+                crate::v2::corporate_market::continuous_sector_spec_with_world(world, sector);
             let primary_res = spec
                 .outputs_per_scale
                 .first()
@@ -3811,7 +3857,8 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
         };
         market_rows.push(ViewMarketRow {
             resource_id: res.clone(),
-            category: crate::v2::vic3_economy::resource_category(&res).to_string(),
+            category: crate::v2::vic3_economy::resource_category_with_data(world.data(), &res)
+                .to_string(),
             base_price,
             domestic_price: dom_price,
             international_price: intl_price,
@@ -3932,7 +3979,11 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 } else {
                     None
                 },
-                capabilities: crate::v2::ship_blocks::blueprint_capabilities(bp),
+                capabilities: crate::v2::ship_blocks::blueprint_capabilities_with_data(
+                    world.data(),
+                    Some(c),
+                    bp,
+                ),
             })
             .collect();
 
@@ -4280,7 +4331,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
                 patents,
                 maintenance_summary: c.science.maintenance_summary.clone(),
                 law_epoch: world.law_epoch,
-                probe_cost_cr: crate::v2::corp_science::SCIENCE_PROBE_CASH_COST_TRADE,
+                probe_cost_cr: world.data().i64_at(
+                    "/physics/subtypes_and_fitting/fees_and_gates/science_probe_cash_cost_cr",
+                    crate::v2::corp_science::SCIENCE_PROBE_CASH_COST_TRADE,
+                ),
                 cosmic_domains,
             })
         } else {
@@ -4931,7 +4985,10 @@ pub fn project_seat_view(world: &WorldV2, seat: &Seat) -> SeatView {
     let pitch_book = {
         use crate::v2::ship_pitch::{compute_slipway_economics_comparison, PitchStage};
         let pb = &world.contracts.pitch_book;
-        let cred_bp = pb.credibility_bp(&world.player_corp_id);
+        let cred_bp = pb.credibility_bp_with_policy(
+            &world.player_corp_id,
+            &world.data().peacetime_and_pitch.pitch,
+        );
         let proposals: Vec<ViewPitchProposal> = pb
             .proposals
             .values()

@@ -1194,6 +1194,43 @@ pub fn evaluate_modular_blueprint_specs(
     )
 }
 
+/// Zero-Lua daily-safe series learning evaluator reading pre-baked Lua maturity arrays from
+/// `BakedLutBank` (`/industry_daily/maturity_profiles`), falling back to `workshops_and_yards.json`.
+pub fn blueprint_maturity_profile_with_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    hull_class: HullClass,
+    prototype_tested: bool,
+    series_index: u32,
+) -> (u32, i64, u32) {
+    let is_small = hull_class.yard_scale() == YardScale::Small;
+    if let Some(mp) = luts.and_then(|l| l.rule_at("/industry_daily/maturity_profiles")) {
+        if !prototype_tested && series_index == 0 {
+            let p_labor = mp
+                .get("prototype_labor_mult_bp")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(data.workshops_and_yards.prototype_labor_mult_bp);
+            return (0, p_labor, 0);
+        }
+        let arr_key = if is_small { "small" } else { "large" };
+        if let Some(arr) = mp.get(arr_key).and_then(serde_json::Value::as_array) {
+            if !arr.is_empty() {
+                let idx = (series_index as usize).min(arr.len() - 1);
+                let row = &arr[idx];
+                if let (Some(m), Some(l), Some(r)) = (
+                    row.get("maturity_bp").and_then(serde_json::Value::as_i64),
+                    row.get("labor_mult_bp").and_then(serde_json::Value::as_i64),
+                    row.get("reliability_bonus_bp")
+                        .and_then(serde_json::Value::as_i64),
+                ) {
+                    return (m.max(0) as u32, l, r.max(0) as u32);
+                }
+            }
+        }
+    }
+    blueprint_maturity_profile_baked(data, hull_class, prototype_tested, series_index)
+}
+
 /// Zero-Lua daily-safe series learning evaluator reading directly from `workshops_and_yards.json`.
 pub fn blueprint_maturity_profile_baked(
     data: &CompiledV2Data,
@@ -1225,13 +1262,17 @@ pub fn blueprint_maturity_profile_baked(
     (mat_bp, labor_mult_bp, rel_bonus_bp)
 }
 
-/// Series Production Learning Curve evaluated via `scripts/v2/shipbuilding/workshops_and_quotes.lua`.
+/// Series Production Learning Curve evaluated via `scripts/v2/shipbuilding/workshops_and_quotes.lua`
+/// (automatically zero-Lua during daily simulation ticks!).
 pub fn blueprint_maturity_profile_with_data(
     data: &Arc<CompiledV2Data>,
     hull_class: HullClass,
     prototype_tested: bool,
     series_index: u32,
 ) -> (u32, i64, u32) {
+    if crate::v2::policy_host::is_in_daily_sim_phase() {
+        return blueprint_maturity_profile_baked(data, hull_class, prototype_tested, series_index);
+    }
     let ctx = serde_json::json!({
         "is_small_yard": hull_class.yard_scale() == YardScale::Small,
         "prototype_tested": prototype_tested,
@@ -2129,6 +2170,400 @@ pub fn clone_blueprint_block(
     ))
 }
 
+fn evaluate_ship_quote_terms_baked(
+    data: &CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    ctx: &serde_json::Value,
+) -> serde_json::Value {
+    use sc_v2_data::ops::math::{clamp_i64, mul_bp, mul_div_round};
+
+    let qcfg = luts.and_then(|l| l.rule_at("/industry_daily/quote_terms"));
+    let gi = |k: &str, data_ptr: &str, fb: i64| -> i64 {
+        let df = data.i64_at(data_ptr, fb);
+        qcfg.and_then(|v| v.get(k))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(df)
+    };
+
+    let is_small = ctx
+        .get("is_small_yard")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let built_count = ctx
+        .get("built_count")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let max_series_steps = gi(
+        "max_series_steps",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/max_series_steps",
+        10,
+    );
+    let small_surcharge_step_bp = gi(
+        "small_series_surcharge_step_bp",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/small_series_surcharge_step_bp",
+        300,
+    );
+    let capped_built = built_count.min(max_series_steps);
+    let series_surcharge_mult_bp = if is_small {
+        10_000 - capped_built * small_surcharge_step_bp
+    } else {
+        10_000
+    };
+
+    let min_ref_milli = gi(
+        "component_min_ref_value_cr",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/component_min_ref_value_cr",
+        5,
+    )
+    .saturating_mul(1_000);
+    let min_shop_labor = gi(
+        "min_component_shop_labor_hours",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_component_shop_labor_hours",
+        1,
+    );
+    let flex_markup_bp = gi(
+        "flexible_job_shop_markup_bp",
+        "/shipbuilding/workshops_and_yards/flexible_job_shop_markup_bp",
+        10_800,
+    );
+    let flex_labor_bp = gi(
+        "flexible_job_shop_labor_mult_bp",
+        "/shipbuilding/workshops_and_yards/flexible_job_shop_labor_mult_bp",
+        10_000,
+    );
+    let flow_labor_bp = gi(
+        "flow_line_labor_mult_bp",
+        "/shipbuilding/workshops_and_yards/flow_line_labor_mult_bp",
+        7_500,
+    );
+    let flow_mat_bp = gi(
+        "flow_line_material_mult_bp",
+        "/shipbuilding/workshops_and_yards/flow_line_material_mult_bp",
+        9_200,
+    );
+    let oem_out_markup_bp = gi(
+        "oem_outsource_markup_bp",
+        "/shipbuilding/workshops_and_yards/oem_outsource_markup_bp",
+        12_500,
+    );
+    let oem_prop_markup_bp = gi(
+        "oem_proprietary_markup_bp",
+        "/shipbuilding/workshops_and_yards/oem_proprietary_markup_bp",
+        14_500,
+    );
+    let oem_prop_labor_bp = gi(
+        "oem_proprietary_labor_mult_bp",
+        "/shipbuilding/workshops_and_yards/oem_proprietary_labor_mult_bp",
+        11_500,
+    );
+
+    let mut out_lines = Vec::new();
+    let mut new_shop_labor: BTreeMap<String, i64> = BTreeMap::new();
+    let mut total_oem_surcharge_milli = 0i64;
+    let mut total_labor_saved = 0i64;
+    let mut process_match_hits = 0i64;
+
+    if let Some(comps) = ctx.get("components").and_then(serde_json::Value::as_array) {
+        for c in comps {
+            if c.get("proc_matches")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                process_match_hits += 1;
+            }
+            let unit_ref = c
+                .get("comp_ref_val_milli")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(min_ref_milli);
+            let mode = c
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("flexible_job_shop");
+            let locked_here = c
+                .get("locked_here")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let retool_active = c
+                .get("retool_active")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let is_gen0 = c
+                .get("is_baseline_gen0")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+
+            let (source_kind, surcharge_bp, labor_save_bp, mat_disc_bp, shop_labor_bp, uses_queue) =
+                if mode == "dedicated_flow_line" && locked_here && !retool_active {
+                    (
+                        "inhouse_dedicated_line",
+                        0,
+                        10_000 - flow_labor_bp,
+                        10_000 - flow_mat_bp,
+                        flow_labor_bp,
+                        true,
+                    )
+                } else if mode == "oem_outsource" && is_gen0 {
+                    (
+                        "external_oem",
+                        oem_out_markup_bp - 10_000,
+                        0,
+                        0,
+                        0,
+                        false,
+                    )
+                } else if mode == "oem_outsource" && !is_gen0 {
+                    (
+                        "artisan_prototype_batch",
+                        oem_prop_markup_bp - 10_000,
+                        0,
+                        0,
+                        oem_prop_labor_bp,
+                        true,
+                    )
+                } else {
+                    (
+                        "inhouse_flexible_line",
+                        flex_markup_bp - 10_000,
+                        10_000 - flex_labor_bp,
+                        0,
+                        flex_labor_bp,
+                        true,
+                    )
+                };
+
+            let qty = c
+                .get("quantity")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
+            let unit_surcharge = mul_bp(mul_bp(unit_ref, surcharge_bp), series_surcharge_mult_bp);
+            let subtotal_surcharge = unit_surcharge * qty;
+            total_oem_surcharge_milli += subtotal_surcharge;
+
+            let raw_comp_labor = c
+                .get("unit_labor_hours")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                * qty;
+            let labor_saved = (raw_comp_labor * labor_save_bp) / 10_000;
+            total_labor_saved += labor_saved;
+
+            let mut shop_labor = 0i64;
+            if uses_queue {
+                shop_labor = ((raw_comp_labor * shop_labor_bp) / 10_000).max(min_shop_labor);
+                let sid = c
+                    .get("workshop_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                *new_shop_labor.entry(sid).or_insert(0) += shop_labor;
+            }
+
+            out_lines.push(serde_json::json!({
+                "source_kind": source_kind,
+                "unit_surcharge_milli": unit_surcharge,
+                "subtotal_surcharge_milli": subtotal_surcharge,
+                "labor_saved_hours": labor_saved,
+                "workshop_labor_hours": shop_labor,
+                "mat_disc_bp": mat_disc_bp,
+            }));
+        }
+    }
+
+    let fb_daily = gi(
+        "fallback_workshop_daily_labor",
+        "/shipbuilding/workshops_and_yards/fallback_workshop_daily_labor",
+        10,
+    );
+    let backlogs = ctx.get("shop_backlogs").and_then(serde_json::Value::as_object);
+    let dailies = ctx
+        .get("shop_daily_labors")
+        .and_then(serde_json::Value::as_object);
+    let mut shop_waits = serde_json::Map::new();
+    let mut workshop_wait_days = 0i64;
+    let mut bottleneck_workshop_id = String::new();
+    for (shop_id, add_labor) in &new_shop_labor {
+        let existing_q = backlogs
+            .and_then(|b| b.get(shop_id))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let daily = dailies
+            .and_then(|d| d.get(shop_id))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fb_daily)
+            .max(1);
+        let wait_d = (existing_q + *add_labor + daily - 1) / daily;
+        shop_waits.insert(shop_id.clone(), serde_json::json!(wait_d));
+        if wait_d > workshop_wait_days {
+            workshop_wait_days = wait_d;
+            bottleneck_workshop_id = shop_id.clone();
+        }
+    }
+
+    let min_hits = gi(
+        "process_match_min_hits",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/process_match_min_hits",
+        2,
+    );
+    let process_match_bonus = process_match_hits >= min_hits;
+    let proc_bonus_bp = if process_match_bonus {
+        gi(
+            "process_match_labor_mult_bp",
+            "/shipbuilding/workshops_and_yards/process_match_labor_mult_bp",
+            9_000,
+        )
+    } else {
+        10_000
+    };
+    let jig_bp = if ctx
+        .get("has_quick_jig")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        gi(
+            "quick_jig_labor_mult_bp",
+            "/shipbuilding/workshops_and_yards/quick_jig_labor_mult_bp",
+            9_200,
+        )
+    } else {
+        10_000
+    };
+    let doc_bp = if ctx
+        .get("is_defense_prime_contract")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        gi(
+            "defense_prime_labor_mult_bp",
+            "/shipbuilding/workshops_and_yards/defense_prime_labor_mult_bp",
+            9_000,
+        )
+    } else {
+        10_000
+    };
+
+    let time_scale_bp = clamp_i64(
+        ctx.get("ship_build_time_scale_bp")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(10_000),
+        gi(
+            "time_scale_min_bp",
+            "/shipbuilding/workshops_and_yards/maturity_and_quote/time_scale_min_bp",
+            500,
+        ),
+        gi(
+            "time_scale_max_bp",
+            "/shipbuilding/workshops_and_yards/maturity_and_quote/time_scale_max_bp",
+            30_000,
+        ),
+    );
+    let min_scaled_labor = gi(
+        "min_scaled_bp_labor_hours",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_scaled_bp_labor_hours",
+        40,
+    );
+    let scaled_bp_labor = min_scaled_labor.max(mul_bp(
+        ctx.get("bp_labor_hours")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(40),
+        time_scale_bp,
+    ));
+    let max_saved_div = gi(
+        "max_labor_saved_divisor",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/max_labor_saved_divisor",
+        3,
+    )
+    .max(1);
+    let capped_saved = total_labor_saved.min(scaled_bp_labor / max_saved_div);
+    let net_base_labor = min_scaled_labor.max(scaled_bp_labor - capped_saved);
+    let step1 = mul_bp(
+        net_base_labor,
+        ctx.get("series_learning_bp")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(10_000),
+    );
+    let mult_triple = proc_bonus_bp * jig_bp * doc_bp;
+    let min_eff_labor = gi(
+        "min_effective_labor_hours",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_effective_labor_hours",
+        30,
+    );
+    let effective_labor_hours =
+        min_eff_labor.max(mul_div_round(step1, mult_triple, 1_000_000_000_000));
+    let yard_daily = ctx
+        .get("yard_daily_labor")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
+    let min_asm_days = gi(
+        "min_assembly_days",
+        "/shipbuilding/workshops_and_yards/maturity_and_quote/min_assembly_days",
+        3,
+    );
+    let assembly_days = min_asm_days.max((effective_labor_hours + yard_daily - 1) / yard_daily);
+
+    serde_json::json!({
+        "lines": out_lines,
+        "shop_waits": shop_waits,
+        "workshop_wait_days": workshop_wait_days,
+        "bottleneck_workshop_id": bottleneck_workshop_id,
+        "components_oem_surcharge_milli": total_oem_surcharge_milli,
+        "process_match_bonus": process_match_bonus,
+        "effective_labor_hours": effective_labor_hours,
+        "assembly_days": assembly_days,
+        "estimated_build_days": workshop_wait_days + assembly_days,
+    })
+}
+
+fn compute_staging_deadline_day_baked(
+    data: &CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    now_day: u64,
+    ctr_deadline: Option<u64>,
+    estimated_build_days: u32,
+) -> u64 {
+    let scfg = luts.and_then(|l| l.rule_at("/industry_daily/staging_deadline"));
+    let gi = |k: &str, data_ptr: &str, fb: i64| -> i64 {
+        let df = data.i64_at(data_ptr, fb);
+        scfg.and_then(|v| v.get(k))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(df)
+    };
+    let now = now_day as i64;
+    let dpm = crate::v2::types::DAYS_PER_MONTH_V2 as i64;
+    let def_months = gi(
+        "default_staging_months",
+        "/shipbuilding/workshops_and_yards/staging_and_salvage/default_staging_months",
+        2,
+    );
+    let base = now + def_months * dpm;
+    let Some(cd_u64) = ctr_deadline else {
+        return base.max(0) as u64;
+    };
+    let ctr = cd_u64 as i64;
+    if ctr <= now {
+        return base.max(0) as u64;
+    }
+    let safe_stage = (ctr - i64::from(estimated_build_days)).max(0);
+    if ctr > base {
+        return base.max(safe_stage).max(0) as u64;
+    }
+    let tight_min_m = gi(
+        "tight_staging_min_months",
+        "/shipbuilding/workshops_and_yards/staging_and_salvage/tight_staging_min_months",
+        1,
+    );
+    let tight_extra_d = gi(
+        "tight_staging_extra_days",
+        "/shipbuilding/workshops_and_yards/staging_and_salvage/tight_staging_extra_days",
+        5,
+    );
+    let tight_floor = now + tight_min_m * dpm + tight_extra_d;
+    ctr.min(safe_stage.max(tight_floor)).max(0) as u64
+}
+
 /// Pure-Rust Authoritative JIT Ship Build Quote (`OrderIntent -> QuotePlan`, zero side effects!):
 /// Computes exact live prices, workshop queue lead times, bottleneck workshop, Small-hull learning curve,
 /// shared decreasing Polity subsidy budget, and deterministic `quote_hash` (B1/B3/B5)!
@@ -2166,7 +2601,7 @@ pub fn quote_ship_build_jit(
             Some(mat_avail + svc_avail)
         })
         .unwrap_or(Milli::ZERO);
-    quote_with_advance(
+    quote_with_advance_ex(
         world,
         corp_id,
         blueprint_id,
@@ -2174,14 +2609,111 @@ pub fn quote_ship_build_jit(
         deployment_mode,
         channel_pref,
         posted_stage0_advance,
+        crate::v2::policy_host::is_in_daily_sim_phase(),
+    )
+}
+
+/// Zero-Lua autonomous daily quote entry point for `yard_orders` & daily AI (`DailyLuaCalls == 0`).
+pub(super) fn quote_ship_build_jit_daily(
+    world: &WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    channel_pref: JitProcurementChannel,
+) -> ShipBuildQuoteV2 {
+    let posted_stage0_advance = contract_id
+        .and_then(|cid| world.contracts.procurements.get(cid))
+        .filter(|pc| {
+            pc.status == ProcurementStatus::Active
+                && pc.settlement_mode == SettlementMode::RollingMilestone
+        })
+        .and_then(|pc| {
+            let st0 = pc.milestone_schedule.as_ref()?.stages.first()?;
+            if !st0.funded {
+                return None;
+            }
+            let mat_avail = (st0.material_pass_through - st0.material_released)
+                .max(Milli::ZERO)
+                .min(world.ledger.balance(&contracts::mat_escrow_account(&pc.id)));
+            let open_svc_bp = world.data().i64_at(
+                "/shipbuilding/workshops_and_yards/maturity_and_quote/rolling_stage0_open_service_bp",
+                2_000,
+            );
+            let open_svc =
+                Milli(((st0.service_fee.raw() as i128 * open_svc_bp as i128) / 10_000) as i64);
+            let svc_avail = (open_svc - st0.service_released)
+                .max(Milli::ZERO)
+                .min(world.ledger.balance(&contracts::svc_escrow_account(&pc.id)));
+            Some(mat_avail + svc_avail)
+        })
+        .unwrap_or(Milli::ZERO);
+    quote_with_advance_ex(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        deployment_mode,
+        channel_pref,
+        posted_stage0_advance,
+        true,
     )
 }
 
 // Bid feasibility may count the first prepaid hull. Execution always calls
 // the public wrapper, so only real posted funds can pay the suppliers.
 pub(super) fn quote_with_advance(
-    world: &WorldV2, corp_id: &str, blueprint_id: &str, contract_id: Option<&str>,
-    deployment_mode: Option<&str>, channel_pref: JitProcurementChannel, advance: Milli
+    world: &WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    channel_pref: JitProcurementChannel,
+    advance: Milli,
+) -> ShipBuildQuoteV2 {
+    quote_with_advance_ex(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        deployment_mode,
+        channel_pref,
+        advance,
+        crate::v2::policy_host::is_in_daily_sim_phase(),
+    )
+}
+
+pub(super) fn quote_with_advance_daily(
+    world: &WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    channel_pref: JitProcurementChannel,
+    advance: Milli,
+) -> ShipBuildQuoteV2 {
+    quote_with_advance_ex(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        deployment_mode,
+        channel_pref,
+        advance,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quote_with_advance_ex(
+    world: &WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    channel_pref: JitProcurementChannel,
+    advance: Milli,
+    force_baked: bool,
 ) -> ShipBuildQuoteV2 {
     let empty_err = |msg: String| ShipBuildQuoteV2 {
         blueprint_id: blueprint_id.to_string(),
@@ -2303,8 +2835,22 @@ pub(super) fn quote_with_advance(
         .count() as u32;
     let series_index = bp.built_count.saturating_add(queued_same_bp);
     let is_prototype_trial = !bp.prototype_tested && series_index == 0;
-    let (_mat_bp, series_learning_bp_i64, _rel_bonus) =
-        blueprint_maturity_profile_with_data(&data_arc, bp.hull_class, bp.prototype_tested, bp.built_count);
+    let (_mat_bp, series_learning_bp_i64, _rel_bonus) = if force_baked {
+        blueprint_maturity_profile_with_bundle(
+            world.data(),
+            world.try_luts(),
+            bp.hull_class,
+            bp.prototype_tested,
+            bp.built_count,
+        )
+    } else {
+        blueprint_maturity_profile_with_data(
+            &data_arc,
+            bp.hull_class,
+            bp.prototype_tested,
+            bp.built_count,
+        )
+    };
 
     // Evaluate every mounted component against its dedicated 1:1 Component Workshop via Layer-2 Lua!
     let mut adjusted_bom = bp.specs.material_bom.clone();
@@ -2391,13 +2937,17 @@ pub(super) fn quote_with_advance(
         "shop_backlogs": shop_backlogs_i64,
         "shop_daily_labors": shop_daily_map,
     });
-    let quote_terms = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "shipbuilding/workshops_and_quotes.lua",
-        "evaluate_ship_quote_terms",
-        &quote_lua_ctx,
-    )
-    .expect("shipbuilding/workshops_and_quotes.lua:evaluate_ship_quote_terms must evaluate");
+    let quote_terms = if force_baked {
+        evaluate_ship_quote_terms_baked(world.data(), world.try_luts(), &quote_lua_ctx)
+    } else {
+        crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "shipbuilding/workshops_and_quotes.lua",
+            "evaluate_ship_quote_terms",
+            &quote_lua_ctx,
+        )
+        .expect("shipbuilding/workshops_and_quotes.lua:evaluate_ship_quote_terms must evaluate")
+    };
 
     let min_adj_bom_milli = world.data().i64_at(
         "/shipbuilding/workshops_and_yards/maturity_and_quote/min_adjusted_bom_qty_milli",
@@ -2658,6 +3208,67 @@ pub fn start_ship_build_v2(
     max_quote_total: Option<Milli>,
     expected_quote_hash: Option<&str>,
 ) -> Result<String, CoreError> {
+    start_ship_build_v2_ex(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        lot_id,
+        house_deal_id,
+        deployment_mode,
+        hull_custom_name,
+        procurement_channel,
+        max_quote_total,
+        expected_quote_hash,
+        crate::v2::policy_host::is_in_daily_sim_phase(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_ship_build_v2_daily(
+    world: &mut WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    lot_id: Option<&str>,
+    house_deal_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    hull_custom_name: Option<&str>,
+    procurement_channel: Option<JitProcurementChannel>,
+    max_quote_total: Option<Milli>,
+    expected_quote_hash: Option<&str>,
+) -> Result<String, CoreError> {
+    start_ship_build_v2_ex(
+        world,
+        corp_id,
+        blueprint_id,
+        contract_id,
+        lot_id,
+        house_deal_id,
+        deployment_mode,
+        hull_custom_name,
+        procurement_channel,
+        max_quote_total,
+        expected_quote_hash,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_ship_build_v2_ex(
+    world: &mut WorldV2,
+    corp_id: &str,
+    blueprint_id: &str,
+    contract_id: Option<&str>,
+    lot_id: Option<&str>,
+    house_deal_id: Option<&str>,
+    deployment_mode: Option<&str>,
+    hull_custom_name: Option<&str>,
+    procurement_channel: Option<JitProcurementChannel>,
+    max_quote_total: Option<Milli>,
+    expected_quote_hash: Option<&str>,
+    force_baked: bool,
+) -> Result<String, CoreError> {
     let rng_secret = world.rng_secret.clone();
     let migration_data = world.data_arc();
     if let Some(c) = world.corps.get_mut(corp_id) {
@@ -2665,14 +3276,25 @@ pub fn start_ship_build_v2(
     }
 
     let channel_pref = procurement_channel.unwrap_or(JitProcurementChannel::AutoCheapest);
-    let quote = quote_ship_build_jit(
-        world,
-        corp_id,
-        blueprint_id,
-        contract_id,
-        deployment_mode,
-        channel_pref,
-    );
+    let quote = if force_baked {
+        quote_ship_build_jit_daily(
+            world,
+            corp_id,
+            blueprint_id,
+            contract_id,
+            deployment_mode,
+            channel_pref,
+        )
+    } else {
+        quote_ship_build_jit(
+            world,
+            corp_id,
+            blueprint_id,
+            contract_id,
+            deployment_mode,
+            channel_pref,
+        )
+    };
 
     // B1: Strict QuoteHash binding check BEFORE any state mutation!
     if let Some(exp_hash) = expected_quote_hash {
@@ -2744,23 +3366,33 @@ pub fn start_ship_build_v2(
     let ctr_deadline = contract_id
         .and_then(|cid| world.contracts.procurements.get(cid))
         .map(|ctr| ctr.deadline_day);
-    let stage_ctx = serde_json::json!({
-        "now_day": now_day as i64,
-        "days_per_month": crate::v2::types::DAYS_PER_MONTH_V2 as i64,
-        "has_contract": ctr_deadline.is_some(),
-        "contract_deadline_day": ctr_deadline.unwrap_or(0) as i64,
-        "estimated_build_days": i64::from(quote.estimated_build_days),
-    });
-    let staging_deadline_day = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "shipbuilding/workshops_and_quotes.lua",
-        "compute_staging_deadline_day",
-        &stage_ctx,
-    )?
-    .get("staging_deadline_day")
-    .and_then(|v| v.as_i64())
-    .unwrap_or((now_day + 2 * crate::v2::types::DAYS_PER_MONTH_V2) as i64)
-    .max(0) as u64;
+    let staging_deadline_day = if force_baked {
+        compute_staging_deadline_day_baked(
+            world.data(),
+            world.try_luts(),
+            now_day,
+            ctr_deadline,
+            quote.estimated_build_days,
+        )
+    } else {
+        let stage_ctx = serde_json::json!({
+            "now_day": now_day as i64,
+            "days_per_month": crate::v2::types::DAYS_PER_MONTH_V2 as i64,
+            "has_contract": ctr_deadline.is_some(),
+            "contract_deadline_day": ctr_deadline.unwrap_or(0) as i64,
+            "estimated_build_days": i64::from(quote.estimated_build_days),
+        });
+        crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "shipbuilding/workshops_and_quotes.lua",
+            "compute_staging_deadline_day",
+            &stage_ctx,
+        )?
+        .get("staging_deadline_day")
+        .and_then(|v| v.as_i64())
+        .unwrap_or((now_day + 2 * crate::v2::types::DAYS_PER_MONTH_V2) as i64)
+        .max(0) as u64
+    };
 
     let job_id = world.ids.alloc("sjob");
     // --- [phase0-clock-ledger] ---
@@ -3838,8 +4470,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                             was_first_proto = true;
                         }
                         live_bp.built_count = live_bp.built_count.saturating_add(1);
-                        let (mat_bp, _, _) = blueprint_maturity_profile_baked(
+                        let (mat_bp, _, _) = blueprint_maturity_profile_with_bundle(
                             &data_arc,
+                            Some(&rules_luts),
                             live_bp.hull_class,
                             live_bp.prototype_tested,
                             live_bp.built_count,
@@ -3860,8 +4493,9 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     if let Some(mut snap) = base_bp {
                         snap.built_count = series_built_count;
                         snap.prototype_tested = series_proto_tested;
-                        let (mat_bp, _, rel_bonus) = blueprint_maturity_profile_baked(
+                        let (mat_bp, _, rel_bonus) = blueprint_maturity_profile_with_bundle(
                             &data_arc,
+                            Some(&rules_luts),
                             snap.hull_class,
                             snap.prototype_tested,
                             snap.built_count,
@@ -3952,9 +4586,16 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                     &[],
                 );
                 world.assets.ship_deck_states.insert(ship_id.clone(), rt);
+                let eval = bp.block_eval.clone().unwrap_or_else(|| {
+                    crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(
+                        &rules_data,
+                        world.corps.get(&cid),
+                        &layout,
+                    )
+                });
                 world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
-            }
-            if let Some(eval) = bp.block_eval.clone() {
+                world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+            } else if let Some(eval) = bp.block_eval.clone() {
                 world.assets.ship_block_evals.insert(ship_id.clone(), eval);
             }
             crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(
@@ -4077,8 +4718,13 @@ pub fn step_corp_industry_day(world: &mut WorldV2) -> Result<Vec<String>, CoreEr
                             "总装厂交付贵族私军舰「{ship_name}」予 {house_name}，订单已付清"
                         ));
                     } else {
-                        let _ = crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(
+                        crate::v2::ship_cohorts::disembark_all_cohorts_to_origin_pools(
                             world, &ship_id,
+                        )?;
+                        crate::v2::force_transfer::finalize_ship_removal(
+                            world,
+                            &ship_id,
+                            "house_civilian_infra_delivery",
                         );
                         world.assets.ships.remove(&ship_id);
                         world.assets.ship_cohorts.remove(&ship_id);
@@ -4463,9 +5109,16 @@ pub fn foreclose_layup_hull(
         let rt =
             crate::v2::ship::init_ship_deck_runtime_state_with_data(&rules_data, &rules_luts, deck_l, i64::from(deck_default_integrity_bp), &[]);
         world.assets.ship_deck_states.insert(ship_id.clone(), rt);
+        let eval = bp.block_eval.clone().unwrap_or_else(|| {
+            crate::v2::ship_blocks::evaluate_macro_block_layout_with_data(
+                &rules_data,
+                world.corps.get(corp_id),
+                &layout,
+            )
+        });
         world.assets.ship_block_layouts.insert(ship_id.clone(), layout);
-    }
-    if let Some(eval) = bp.block_eval.clone() {
+        world.assets.ship_block_evals.insert(ship_id.clone(), eval);
+    } else if let Some(eval) = bp.block_eval.clone() {
         world.assets.ship_block_evals.insert(ship_id.clone(), eval);
     }
     crate::v2::corp_logistics::register_or_refresh_ship_maintenance_ledger(

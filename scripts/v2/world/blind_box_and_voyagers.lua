@@ -42,12 +42,16 @@ local function voy_cfg(key, fallback)
 end
 
 -- 1. 深空盲盒 5 元组（航线偏远度、船货总值、热辐射、船体自引力质量、传感器评分）确定性权重公式
+-- 与 `formulas/baked_governance.lua::blind_box_daily` 及 `blind_box::encounter_weights` 保持 100% 同源数学等价。
 function M.roll_encounter_weights(ctx)
+  local bbr = bb_root()
+  local wcfg = bbr.weights or {}
+  local sigcfg = bbr.signature or {}
   local remote = CTX.clamp(ctx.route_remoteness_bp or 0, 0, 10000)
   local min_rem = bb_cfg("min_remoteness_bp", 2500)
   if remote < min_rem then
     return {
-      safe_weight = 10000,
+      safe_weight = wcfg.safe_below_min_weight or 100000,
       pirate_weight = 0,
       leviathan_weight = 0,
       derelict_weight = 0,
@@ -55,25 +59,62 @@ function M.roll_encounter_weights(ctx)
     }
   end
 
-  local wcfg = bb_root().weights or {}
-  local span = math.max(1, 10000 - min_rem)
-  local scale_bp = CTX.clamp(((remote - min_rem) * 10000) // span, 500, 10000)
   local val_cr = math.max(0, ctx.cargo_and_ship_value_cr or ctx.ship_and_cargo_value_cr or 0)
-  local therm = math.max(0, ctx.thermal_signature_bp or ctx.thermal_signature_from_blocks or 5000)
+  local therm = math.max(0, ctx.thermal_signature_bp or ctx.thermal_signature_from_blocks or 0)
   local grav = math.max(0, ctx.self_gravity_mass or ctx.self_gravity_mass_from_blocks or 0)
-  local sens = math.max(0, ctx.sensor_rating_bp or 5000)
+  local min_sens = sigcfg.min_sensor_bp or 0
+  local sens = CTX.clamp(math.max(0, ctx.sensor_rating_bp or 0), min_sens, 10000)
 
-  local val_boost = CTX.clamp(val_cr // 25, 0, 900)
-  local heat_boost = CTX.clamp(therm // 10, 0, 900)
-  local grav_lev_boost = CTX.clamp(grav // math.max(1, wcfg.lev_grav_div or 35000), 0, wcfg.lev_grav_cap or 1850)
-  local sensor_boost = CTX.clamp(sens // 12, 0, 800)
-  local grav_storm_boost = CTX.clamp(grav // math.max(1, wcfg.storm_grav_div or 140), 0, wcfg.storm_grav_cap or 450)
+  local safe_base = math.max(1, bb_cfg("safe_passage_base_weight", 7200))
+  local safe_target = wcfg.safe_scale_target or 96000
+  local safe_ref = math.max(1, wcfg.safe_ref_base or 7200)
+  local w_safe = (safe_base * safe_target) // safe_ref
 
-  local w_pirate = CTX.mul_bp(bb_cfg("pirate_base_weight", 950) + val_boost, scale_bp)
-  local w_lev = CTX.mul_bp(bb_cfg("leviathan_base_weight", 750) + heat_boost + grav_lev_boost, scale_bp)
-  local w_der = CTX.mul_bp(bb_cfg("derelict_base_weight", 600) + sensor_boost, scale_bp)
-  local w_storm = CTX.mul_bp(bb_cfg("storm_base_weight", 500) + (remote // 25) + grav_storm_boost, scale_bp)
-  local w_safe = bb_cfg("safe_passage_base_weight", 7200)
+  local function scale_archetype(raw, lo, hi, base_w, ref_w)
+    local eff_hi = math.max(lo, hi)
+    local scaled = (raw * remote) // 10000
+    local clamped = CTX.clamp(scaled, lo, eff_hi)
+    return (clamped * math.max(0, base_w)) // math.max(1, ref_w)
+  end
+
+  local pirate_raw = (wcfg.pirate_base_term or 260)
+    + math.min(val_cr // math.max(1, wcfg.pirate_val_div_cr or 45), wcfg.pirate_val_cap or 1150)
+  local lev_raw = (wcfg.lev_base_term or 35)
+    + math.min(therm // math.max(1, wcfg.lev_therm_div or 1200), wcfg.lev_therm_cap or 1550)
+    + math.min(grav // math.max(1, wcfg.lev_grav_div or 35000), wcfg.lev_grav_cap or 1850)
+  local der_raw = (wcfg.der_base_term or 110)
+    + ((sens * (wcfg.der_sensor_mult or 580)) // 10000)
+  local storm_raw = (wcfg.storm_base_term or 180)
+    + math.min(grav // math.max(1, wcfg.storm_grav_div or 140), wcfg.storm_grav_cap or 450)
+
+  local w_pirate = scale_archetype(
+    pirate_raw,
+    wcfg.pirate_min or 45,
+    wcfg.pirate_max or 1400,
+    bb_cfg("pirate_base_weight", 950),
+    wcfg.pirate_ref_base or 950
+  )
+  local w_lev = scale_archetype(
+    lev_raw,
+    wcfg.lev_min or 20,
+    wcfg.lev_max or 3200,
+    bb_cfg("leviathan_base_weight", 750),
+    wcfg.lev_ref_base or 750
+  )
+  local w_der = scale_archetype(
+    der_raw,
+    wcfg.der_min or 30,
+    wcfg.der_max or 720,
+    bb_cfg("derelict_base_weight", 600),
+    wcfg.der_ref_base or 600
+  )
+  local w_storm = scale_archetype(
+    storm_raw,
+    wcfg.storm_min or 40,
+    wcfg.storm_max or 680,
+    bb_cfg("storm_base_weight", 500),
+    wcfg.storm_ref_base or 500
+  )
 
   return {
     safe_weight = w_safe,

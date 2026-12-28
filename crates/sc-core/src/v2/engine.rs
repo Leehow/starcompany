@@ -35,6 +35,7 @@ pub fn new_world_v2(
     rules_cfg: V2RulesConfig,
 ) -> Result<WorldV2, CoreError> {
     let base_data = sc_v2_data::types::CompiledV2Data::official_base();
+    let _ = crate::v2::policy_host::official_base_luts();
     let base_luts = super::policy_host::official_base_luts();
     new_world_v2_with_bundle(
         room_id,
@@ -273,7 +274,7 @@ pub fn new_world_v2_with_bundle(
 
         // Initialize population pools & domestic-closed default routing
         let mut pop_pools = BTreeMap::new();
-        let mut fiscal = Vic3FiscalPolicy::default();
+        let mut fiscal = Vic3FiscalPolicy::from_data(&base_data);
         for (pl_id, _sid, pop, ring) in &settled_planets {
             let total_persons = *pop * PERSONS_PER_POP;
             let raw_reserve = if *ring == 0 {
@@ -708,6 +709,16 @@ pub fn new_world_v2_with_bundle(
     )
     .ok();
 
+    let mut governance_book = GovernanceBook::default();
+    governance_book.void_swarm = crate::v2::void_swarm::void_swarm_default_from_data(&base_data);
+    for pid in &polity_ids {
+        ledger
+            .mobilization
+            .insert(pid.clone(), crate::v2::mobilization::book_from_data(&base_data));
+    }
+    let start_year =
+        base_data.i64_at("/rules/genesis_and_engine/genesis_balances/start_year", 2200) as i32;
+
     let mut world = WorldV2 {
         schema_version: V2_SCHEMA_VERSION,
         room_id,
@@ -716,7 +727,7 @@ pub fn new_world_v2_with_bundle(
         ids,
         clock: SimClock {
             day: 0,
-            start_year: 2200,
+            start_year,
         },
         player_polity_id: player_polity_id.clone(),
         player_corp_id,
@@ -726,7 +737,7 @@ pub fn new_world_v2_with_bundle(
         polities,
         corps,
         charter: ImperialCharter::default(),
-        governance: GovernanceBook::default(),
+        governance: governance_book,
         contracts: ContractBook::default(),
         survey_agencies: BTreeMap::new(),
         markets,
@@ -844,6 +855,7 @@ pub fn update_runtime_bundle_v2(
     world.script_epoch = world.script_epoch.saturating_add(1);
     world.runtime_data = Some(data);
     world.runtime_luts = Some(luts);
+    corp_science::refresh_pending_bench_outcomes_for_world(world);
     update_rules_v2(world, rules_cfg);
 }
 
@@ -930,58 +942,123 @@ fn apply_command_core(
         Ok(msg) => {
             match seat {
                 Seat::Lord { polity_id } => {
-                    if polity_id == &world.player_polity_id {
-                        if let Ok(flags) = super::policy_host::eval_world_lua_policy(
-                            world,
-                            "ui/tutorials_and_keyframes.lua",
-                            "classify_tutorial_command",
-                            &serde_json::json!({
-                                "seat_role": "lord",
-                                "cmd_kind": cmd.kind_name(),
-                            }),
-                        ) {
-                            if flags.get("fiscal_action_done").and_then(|v| v.as_bool()) == Some(true) {
-                                world.lord_tutorial.fiscal_action_done = true;
-                            }
-                            if flags.get("draft_or_sortie_done").and_then(|v| v.as_bool()) == Some(true) {
-                                world.lord_tutorial.draft_or_sortie_done = true;
-                            }
-                            if flags.get("court_action_done").and_then(|v| v.as_bool()) == Some(true) {
-                                world.lord_tutorial.court_action_done = true;
-                            }
+                    if !is_internal && polity_id == &world.player_polity_id {
+                        let mask = if !crate::v2::policy_host::is_in_daily_sim_phase() {
+                            crate::v2::policy_host::eval_world_lua_policy(
+                                world,
+                                "ui/tutorials_and_keyframes.lua",
+                                "classify_tutorial_command",
+                                &serde_json::json!({
+                                    "seat_role": "lord",
+                                    "cmd_kind": cmd.kind_name(),
+                                }),
+                            )
+                            .ok()
+                            .map(|v| {
+                                let mut m = 0i64;
+                                if v["fiscal_action_done"].as_bool() == Some(true) {
+                                    m |= 1;
+                                }
+                                if v["draft_or_sortie_done"].as_bool() == Some(true) {
+                                    m |= 2;
+                                }
+                                if v["court_action_done"].as_bool() == Some(true) {
+                                    m |= 4;
+                                }
+                                m
+                            })
+                            .unwrap_or_else(|| {
+                                world.luts().rule_i64(
+                                    &format!("/ui_tutorial/lord_cmd_mask/{}", cmd.kind_name()),
+                                    0,
+                                )
+                            })
+                        } else {
+                            world.luts().rule_i64(
+                                &format!("/ui_tutorial/lord_cmd_mask/{}", cmd.kind_name()),
+                                0,
+                            )
+                        };
+                        if (mask & 1) != 0 {
+                            world.lord_tutorial.fiscal_action_done = true;
+                        }
+                        if (mask & 2) != 0 {
+                            world.lord_tutorial.draft_or_sortie_done = true;
+                        }
+                        if (mask & 4) != 0 {
+                            world.lord_tutorial.court_action_done = true;
                         }
                     }
                     // --- [p4c-rebellion-parliament] Reactive grievance drivers ---
                     super::rebellion_regime::on_lord_command_applied(world, polity_id, cmd);
                 }
                 Seat::Corp { corp_id } => {
-                    if let Ok(flags) = super::policy_host::eval_world_lua_policy(
-                        world,
-                        "ui/tutorials_and_keyframes.lua",
-                        "classify_tutorial_command",
-                        &serde_json::json!({
-                            "seat_role": "corp",
-                            "cmd_kind": cmd.kind_name(),
-                        }),
-                    ) {
-                        if let Some(c) = world.corps.get_mut(corp_id) {
-                            if flags.get("science_configured").and_then(|v| v.as_bool()) == Some(true) {
-                                c.tutorial.science_configured = true;
-                            }
-                            if flags.get("prototype_tested").and_then(|v| v.as_bool()) == Some(true) {
-                                c.tutorial.prototype_tested = true;
-                            }
-                            if flags.get("blueprint_saved").and_then(|v| v.as_bool()) == Some(true) {
-                                c.tutorial.blueprint_saved = true;
-                            }
-                            if flags.get("workshop_or_trade_done").and_then(|v| v.as_bool()) == Some(true) {
-                                c.tutorial.workshop_or_trade_done = true;
-                            }
-                            if flags.get("order_or_build_done").and_then(|v| v.as_bool()) == Some(true) {
-                                c.tutorial.order_or_build_done = true;
-                            }
-                            if flags.get("patent_or_concession_done").and_then(|v| v.as_bool()) == Some(true) {
-                                c.tutorial.patent_or_concession_done = true;
+                    if !is_internal {
+                        let mask = if !crate::v2::policy_host::is_in_daily_sim_phase() {
+                            crate::v2::policy_host::eval_world_lua_policy(
+                                world,
+                                "ui/tutorials_and_keyframes.lua",
+                                "classify_tutorial_command",
+                                &serde_json::json!({
+                                    "seat_role": "corp",
+                                    "cmd_kind": cmd.kind_name(),
+                                }),
+                            )
+                            .ok()
+                            .map(|v| {
+                                let mut m = 0i64;
+                                if v["science_configured"].as_bool() == Some(true) {
+                                    m |= 1;
+                                }
+                                if v["prototype_tested"].as_bool() == Some(true) {
+                                    m |= 2;
+                                }
+                                if v["blueprint_saved"].as_bool() == Some(true) {
+                                    m |= 4;
+                                }
+                                if v["workshop_or_trade_done"].as_bool() == Some(true) {
+                                    m |= 8;
+                                }
+                                if v["order_or_build_done"].as_bool() == Some(true) {
+                                    m |= 16;
+                                }
+                                if v["patent_or_concession_done"].as_bool() == Some(true) {
+                                    m |= 32;
+                                }
+                                m
+                            })
+                            .unwrap_or_else(|| {
+                                world.luts().rule_i64(
+                                    &format!("/ui_tutorial/corp_cmd_mask/{}", cmd.kind_name()),
+                                    0,
+                                )
+                            })
+                        } else {
+                            world.luts().rule_i64(
+                                &format!("/ui_tutorial/corp_cmd_mask/{}", cmd.kind_name()),
+                                0,
+                            )
+                        };
+                        if mask != 0 {
+                            if let Some(c) = world.corps.get_mut(corp_id) {
+                                if (mask & 1) != 0 {
+                                    c.tutorial.science_configured = true;
+                                }
+                                if (mask & 2) != 0 {
+                                    c.tutorial.prototype_tested = true;
+                                }
+                                if (mask & 4) != 0 {
+                                    c.tutorial.blueprint_saved = true;
+                                }
+                                if (mask & 8) != 0 {
+                                    c.tutorial.workshop_or_trade_done = true;
+                                }
+                                if (mask & 16) != 0 {
+                                    c.tutorial.order_or_build_done = true;
+                                }
+                                if (mask & 32) != 0 {
+                                    c.tutorial.patent_or_concession_done = true;
+                                }
                             }
                         }
                     }
@@ -1108,34 +1185,22 @@ fn dispatch_command_inner(
                 tax_bp,
                 planet_id,
             },
-        ) => {
-            let res = crate::v2::planetary::set_sector_tax(
-                world,
-                polity_id,
-                *sector,
-                *tax_bp,
-                planet_id.as_deref(),
-            )?;
-            if polity_id == &world.player_polity_id {
-                world.lord_tutorial.fiscal_action_done = true;
-            }
-            Ok(res)
-        }
+        ) => crate::v2::planetary::set_sector_tax(
+            world,
+            polity_id,
+            *sector,
+            *tax_bp,
+            planet_id.as_deref(),
+        ),
         (
             Seat::Lord { polity_id },
             SeatCommand::SetCityConsumptionTax { tax_bp, planet_id },
-        ) => {
-            let res = crate::v2::planetary::set_city_consumption_tax(
-                world,
-                polity_id,
-                *tax_bp,
-                planet_id.as_deref(),
-            )?;
-            if polity_id == &world.player_polity_id {
-                world.lord_tutorial.fiscal_action_done = true;
-            }
-            Ok(res)
-        }
+        ) => crate::v2::planetary::set_city_consumption_tax(
+            world,
+            polity_id,
+            *tax_bp,
+            planet_id.as_deref(),
+        ),
         (
             Seat::Lord { polity_id },
             SeatCommand::SubsidizeFirm {
@@ -1143,15 +1208,7 @@ fn dispatch_command_inner(
                 sector,
                 amount,
             },
-        ) => {
-            let res = crate::v2::planetary::subsidize_firm(
-                world, polity_id, planet_id, *sector, *amount,
-            )?;
-            if polity_id == &world.player_polity_id {
-                world.lord_tutorial.fiscal_action_done = true;
-            }
-            Ok(res)
-        }
+        ) => crate::v2::planetary::subsidize_firm(world, polity_id, planet_id, *sector, *amount),
         (Seat::Lord { polity_id }, SeatCommand::SubsidizePlayerCorp { amount }) => {
             crate::v2::planetary::subsidize_player_corp(world, polity_id, *amount)
         }
@@ -1172,22 +1229,16 @@ fn dispatch_command_inner(
                 enable_anti_takeover,
                 protected_sector,
             },
-        ) => {
-            let res = crate::v2::corporate_market::set_local_industry_policy(
-                world,
-                polity_id,
-                planet_id,
-                *import_barrier_bp,
-                *local_preference_bp,
-                *enable_anti_takeover,
-                *protected_sector,
-                false,
-            )?;
-            if polity_id == &world.player_polity_id {
-                world.lord_tutorial.fiscal_action_done = true;
-            }
-            Ok(res)
-        }
+        ) => crate::v2::corporate_market::set_local_industry_policy(
+            world,
+            polity_id,
+            planet_id,
+            *import_barrier_bp,
+            *local_preference_bp,
+            *enable_anti_takeover,
+            *protected_sector,
+            false,
+        ),
         (
             Seat::Lord { polity_id },
             SeatCommand::SetPlanetRouting {
@@ -1696,7 +1747,6 @@ fn dispatch_command_inner(
                 .corps
                 .get_mut(corp_id)
                 .ok_or_else(|| CoreError::InvalidAction("未知公司".into()))?;
-            corp.tutorial.blueprint_saved = true;
             corp.blueprints.insert(bp_id.clone(), bp);
             // --- [p4b-regional-yards] Register new Corp blueprint into 2A 450-day sharing pool ---
             let _ = crate::v2::regional_shipyards::register_imperial_corp_blueprint_for_sharing(
@@ -1713,14 +1763,7 @@ fn dispatch_command_inner(
                 blueprint_id,
                 unit_price,
             },
-        ) => {
-            let msg =
-                contracts::submit_rfq_quote(world, corp_id, contract_id, blueprint_id, *unit_price)?;
-            if let Some(c) = world.corps.get_mut(corp_id) {
-                c.tutorial.order_or_build_done = true;
-            }
-            Ok(msg)
-        }
+        ) => contracts::submit_rfq_quote(world, corp_id, contract_id, blueprint_id, *unit_price),
         (
             Seat::Corp { corp_id },
             SeatCommand::StartShipBuild {
@@ -1809,14 +1852,7 @@ fn dispatch_command_inner(
                 upfront_bid,
                 committed_output,
             },
-        ) => {
-            let msg =
-                contracts::bid_concession(world, corp_id, auction_id, *upfront_bid, *committed_output)?;
-            if let Some(c) = world.corps.get_mut(corp_id) {
-                c.tutorial.patent_or_concession_done = true;
-            }
-            Ok(msg)
-        }
+        ) => contracts::bid_concession(world, corp_id, auction_id, *upfront_bid, *committed_output),
         (Seat::Corp { corp_id }, SeatCommand::UpgradeConcessionInfra { concession_id }) => {
             contracts::upgrade_concession_infra(world, corp_id, concession_id)
         }
@@ -3341,94 +3377,99 @@ fn step_day_v2_inner(
     }
     let mut notes = Vec::new();
 
-    // 1. Corp daily test-stand firing, prototype sea-trial calibration, 4-workshop manufacturing, drydock builds & physical logistics convoys!
-    let t0 = prof_mark!();
-    notes.extend(corp_science::step_science_bench_tests_day(world));
-    // --- [prototype-pitch-ai] ---
-    notes.extend(super::ship_pitch::step_ship_pitch_day(world)?);
-    notes.extend(corp_industry::step_corp_industry_day(world)?);
-    notes.extend(corp_logistics::step_corp_logistics_day(world)?);
-    if !world.ledger.demos.is_empty() {
-        super::catalog::refresh(world);
-    }
-    notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
-    prof_add!(t0, corp_us);
-
-    // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
-    // --- [p3-blindbox-century] ---
-    let t0 = prof_mark!();
-    consolidate_idle_retreat_splinter_fleets(world);
-    notes.extend(military::step_military_day(world));
-    prof_add!(t0, military_us);
-    let t0 = prof_mark!();
-    notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
-    prof_add!(t0, boarding_us);
-    // --- [ground-boarding-multi-branch] ---
-    let t0 = prof_mark!();
-    notes.extend(super::ground_warfare::step_ground_warfare_day(world)?);
-    prof_add!(t0, ground_us);
-    // --- [phase2-space-city] ---
-    let t0 = prof_mark!();
-    notes.extend(super::space_city::step_space_city_day(world)?);
-    prof_add!(t0, space_city_us);
-    // --- [p3-damage-limphome] ---
-    let t0 = prof_mark!();
-    notes.extend(super::regional_combat::step_regional_combat_day(world)?);
-    prof_add!(t0, regional_combat_us);
-    // --- [peacetime-dual-use-ops] ---
-    let t0 = prof_mark!();
-    notes.extend(super::peacetime_ops::step_peacetime_ship_ops_day(world));
-    super::policy::advance_support(world);
-    prof_add!(t0, peacetime_policy_us);
-
-    // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
-    let t0 = prof_mark!();
-    notes.extend(survey::tick_survey_agencies_day(world)?);
-    // --- [phase2-voyager-nomads] ---
-    notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
-    // --- [p3-blindbox-century] ---
-    notes.extend(super::blind_box::step_blind_box_day(world)?);
-    // --- [p4b-regional-yards] ---
-    notes.extend(super::regional_shipyards::step_regional_shipyards_day(world)?);
-    // --- [p4c-rebellion-parliament] ---
-    notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
-    prof_add!(t0, world_systems_us);
-    // --- [p5a-swarm-multicorp] ---
-    let t0 = prof_mark!();
-    notes.extend(super::void_swarm::step_void_swarm_day(world)?);
-    // --- [wild-deep-space-factions] ---
-    notes.extend(super::wild_factions::step_wild_factions_day(world)?);
-    prof_add!(t0, wild_swarm_us);
-
-    // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
-    let t0 = prof_mark!();
-    let mut daily_ai_cmds = ai::react_daily(world);
-    prof_add!(t0, ai_react_us);
-    let t0 = prof_mark!();
-    daily_ai_cmds.extend(super::ground_warfare::step_ai_daily_ground_invasions(world));
-    prof_add!(t0, ai_ground_us);
-    let t0 = prof_mark!();
-    for (seat, cmd) in daily_ai_cmds {
-        // Guarded AI commands (e.g. insufficient cash or duplicate bid) may legitimately reject;
-        // strictly use `apply_internal_command` so internal AI NEVER touches external `last_applied_seq`!
-        let is_war_decl = matches!(
-            &cmd,
-            SeatCommand::SetDiplomacy { action, .. } if action == "declare_war"
-        );
-        let rec = apply_internal_command(world, &seat, &cmd);
-        if rec.ok && is_war_decl && !rec.message.is_empty() {
-            notes.push(rec.message);
-        } else if !rec.ok && std::env::var_os("SC_DEBUG_AI").is_some() {
-            eprintln!("[ai-daily] rejected iseq={}: {}", rec.server_seq, rec.message);
+    let (daily_res, day_lua_calls) = super::policy_host::run_in_daily_sim_phase(|| -> Result<(), CoreError> {
+        // 1. Corp daily test-stand firing, prototype sea-trial calibration, 4-workshop manufacturing, drydock builds & physical logistics convoys!
+        let t0 = prof_mark!();
+        notes.extend(corp_science::step_science_bench_tests_day(world));
+        // --- [prototype-pitch-ai] ---
+        notes.extend(super::ship_pitch::step_ship_pitch_day(world)?);
+        notes.extend(corp_industry::step_corp_industry_day(world)?);
+        notes.extend(corp_logistics::step_corp_logistics_day(world)?);
+        if !world.ledger.demos.is_empty() {
+            super::catalog::refresh(world);
         }
-    }
-    prof_add!(t0, ai_apply_us);
+        notes.extend(contracts::settle_npc_procurement_deliveries(world)?);
+        prof_add!(t0, corp_us);
 
-    // 5. Advance calendar day
-    let t0 = prof_mark!();
-    world.clock.day += 1;
-    notes.extend(super::banking::settle(world)?);
-    prof_add!(t0, banking_us);
+        // 3. Military daily tick (Rayon parallel multi-system auto-combat, training, supply, retreat)
+        // --- [p3-blindbox-century] ---
+        let t0 = prof_mark!();
+        consolidate_idle_retreat_splinter_fleets(world);
+        notes.extend(military::step_military_day(world));
+        prof_add!(t0, military_us);
+        let t0 = prof_mark!();
+        notes.extend(super::boarding_combat::step_boarding_combat_day(world)?);
+        prof_add!(t0, boarding_us);
+        // --- [ground-boarding-multi-branch] ---
+        let t0 = prof_mark!();
+        notes.extend(super::ground_warfare::step_ground_warfare_day(world)?);
+        prof_add!(t0, ground_us);
+        // --- [phase2-space-city] ---
+        let t0 = prof_mark!();
+        notes.extend(super::space_city::step_space_city_day(world)?);
+        prof_add!(t0, space_city_us);
+        // --- [p3-damage-limphome] ---
+        let t0 = prof_mark!();
+        notes.extend(super::regional_combat::step_regional_combat_day(world)?);
+        prof_add!(t0, regional_combat_us);
+        // --- [peacetime-dual-use-ops] ---
+        let t0 = prof_mark!();
+        notes.extend(super::peacetime_ops::step_peacetime_ship_ops_day(world));
+        super::policy::advance_support(world);
+        prof_add!(t0, peacetime_policy_us);
+
+        // 3b. Independent Survey Agencies daily exploration progress & survey ship order generation
+        let t0 = prof_mark!();
+        notes.extend(survey::tick_survey_agencies_day(world)?);
+        // --- [phase2-voyager-nomads] ---
+        notes.extend(super::voyagers::step_voyagers_and_nomads_day(world)?);
+        // --- [p3-blindbox-century] ---
+        notes.extend(super::blind_box::step_blind_box_day(world)?);
+        // --- [p4b-regional-yards] ---
+        notes.extend(super::regional_shipyards::step_regional_shipyards_day(world)?);
+        // --- [p4c-rebellion-parliament] ---
+        notes.extend(super::rebellion_regime::step_rebellion_regime_day(world)?);
+        prof_add!(t0, world_systems_us);
+        // --- [p5a-swarm-multicorp] ---
+        let t0 = prof_mark!();
+        notes.extend(super::void_swarm::step_void_swarm_day(world)?);
+        // --- [wild-deep-space-factions] ---
+        notes.extend(super::wild_factions::step_wild_factions_day(world)?);
+        prof_add!(t0, wild_swarm_us);
+
+        // 4. Pure-Rust daily tactical AI reactor (adaptive Rayon parallelism)
+        let t0 = prof_mark!();
+        let mut daily_ai_cmds = ai::react_daily(world);
+        prof_add!(t0, ai_react_us);
+        let t0 = prof_mark!();
+        daily_ai_cmds.extend(super::ground_warfare::step_ai_daily_ground_invasions(world));
+        prof_add!(t0, ai_ground_us);
+        let t0 = prof_mark!();
+        for (seat, cmd) in daily_ai_cmds {
+            // Guarded AI commands (e.g. insufficient cash or duplicate bid) may legitimately reject;
+            // strictly use `apply_internal_command` so internal AI NEVER touches external `last_applied_seq`!
+            let is_war_decl = matches!(
+                &cmd,
+                SeatCommand::SetDiplomacy { action, .. } if action == "declare_war"
+            );
+            let rec = apply_internal_command(world, &seat, &cmd);
+            if rec.ok && is_war_decl && !rec.message.is_empty() {
+                notes.push(rec.message);
+            } else if !rec.ok && std::env::var_os("SC_DEBUG_AI").is_some() {
+                eprintln!("[ai-daily] rejected iseq={}: {}", rec.server_seq, rec.message);
+            }
+        }
+        prof_add!(t0, ai_apply_us);
+
+        // 5. Advance calendar day
+        let t0 = prof_mark!();
+        world.clock.day += 1;
+        notes.extend(super::banking::settle(world)?);
+        prof_add!(t0, banking_us);
+        Ok(())
+    });
+    world.daily_lua_calls = world.daily_lua_calls.saturating_add(day_lua_calls);
+    daily_res?;
 
     // 6. Monthly 1st Macro Boundary
     let t0_month = prof_mark!();

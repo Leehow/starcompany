@@ -202,6 +202,22 @@ pub fn compute_galaxy_territories_filtered(
     polities: &BTreeMap<PolityId, PolityState>,
     visible_systems: Option<&BTreeSet<SystemId>>,
 ) -> GalaxyTerritoryLayout {
+    compute_galaxy_territories_filtered_with_data(
+        sc_v2_data::types::CompiledV2Data::official_base_static(),
+        galaxy,
+        polities,
+        visible_systems,
+    )
+}
+
+/// Active-bundle-aware fog-filtered Voronoi territory builder: reads canvas dimensions,
+/// padding margin, influence-radius bounds, and fallback ownership color from `data`.
+pub fn compute_galaxy_territories_filtered_with_data(
+    data: &sc_v2_data::types::CompiledV2Data,
+    galaxy: &GalaxyState,
+    polities: &BTreeMap<PolityId, PolityState>,
+    visible_systems: Option<&BTreeSet<SystemId>>,
+) -> GalaxyTerritoryLayout {
     let n = galaxy.systems.len();
     if n == 0 {
         return GalaxyTerritoryLayout {
@@ -210,10 +226,36 @@ pub fn compute_galaxy_territories_filtered(
         };
     }
 
+    let world_min_x = WORLD_MIN_X;
+    let world_min_y = WORLD_MIN_Y;
+    let world_max_x = data
+        .i64_at("/world/survey_and_galaxy/galaxy/canvas/width", WORLD_MAX_X as i64)
+        .max(1_000) as f64;
+    let world_max_y = data
+        .i64_at("/world/survey_and_galaxy/galaxy/canvas/height", WORLD_MAX_Y as i64)
+        .max(1_000) as f64;
+    let clip_margin = data
+        .i64_at("/world/survey_and_galaxy/galaxy/canvas/territory_clip_margin", 120)
+        .max(0) as f64;
+    let r_scale = data
+        .i64_at("/world/survey_and_galaxy/galaxy/canvas/voronoi_radius_scale_milli", 940)
+        .max(100) as f64
+        / 1_000.0;
+    let r_min = data
+        .i64_at("/world/survey_and_galaxy/galaxy/canvas/voronoi_radius_min", 760)
+        .max(100) as f64;
+    let r_max = data
+        .i64_at("/world/survey_and_galaxy/galaxy/canvas/voronoi_radius_max", 1_550)
+        .max(r_min as i64) as f64;
+    let fallback_color = data.str_at(
+        "/world/survey_and_galaxy/galaxy/canvas/fallback_territory_color",
+        "#d4a84f",
+    );
+
     // Influence disk radius tuned so adjacent 1-hop empire stars merge into lush contiguous
     // territories while leaving real neutral voids in unclaimed deep space.
-    let area = (WORLD_MAX_X - WORLD_MIN_X) * (WORLD_MAX_Y - WORLD_MIN_Y);
-    let r_inf = (0.94 * (area / (n as f64)).sqrt()).clamp(760.0, 1_550.0);
+    let area = (world_max_x - world_min_x) * (world_max_y - world_min_y);
+    let r_inf = (r_scale * (area / (n as f64)).sqrt()).clamp(r_min, r_max);
     let max_neighbor_dist_sq = (2.05 * r_inf) * (2.05 * r_inf);
 
     // Deterministic sorted list of systems.
@@ -243,10 +285,10 @@ pub fn compute_galaxy_territories_filtered(
         let mut poly = initial_disk_polygon(sx, sy, r_inf);
 
         // Clip to padded world bounds so cells never spill outside the map canvas.
-        poly = clip_polygon_half_plane(&poly, -1.0, 0.0, -(WORLD_MIN_X + 120.0), None);
-        poly = clip_polygon_half_plane(&poly, 1.0, 0.0, WORLD_MAX_X - 120.0, None);
-        poly = clip_polygon_half_plane(&poly, 0.0, -1.0, -(WORLD_MIN_Y + 120.0), None);
-        poly = clip_polygon_half_plane(&poly, 0.0, 1.0, WORLD_MAX_Y - 120.0, None);
+        poly = clip_polygon_half_plane(&poly, -1.0, 0.0, -(world_min_x + clip_margin), None);
+        poly = clip_polygon_half_plane(&poly, 1.0, 0.0, world_max_x - clip_margin, None);
+        poly = clip_polygon_half_plane(&poly, 0.0, -1.0, -(world_min_y + clip_margin), None);
+        poly = clip_polygon_half_plane(&poly, 0.0, 1.0, world_max_y - clip_margin, None);
 
         // Clip against every neighboring system within 2.05 * R_inf via exact perpendicular bisector:
         //   2*(pj - pi) · x <= ||pj||^2 - ||pi||^2
@@ -311,7 +353,7 @@ pub fn compute_galaxy_territories_filtered(
         let color = polities
             .get(&pid)
             .map(|p| p.color.clone())
-            .unwrap_or_else(|| "#d4a84f".to_string());
+            .unwrap_or_else(|| fallback_color.to_string());
 
         let mut frontier_edges = Vec::new();
         for sid in &sys_ids {

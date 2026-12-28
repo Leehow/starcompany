@@ -57,28 +57,26 @@ fn eval_public_yard_lot_line(
         "line_value_milli": line_value.raw(),
         "line_qty_milli": line_qty.raw(),
     });
-    if let Ok(val) = crate::v2::policy_host::eval_world_lua_policy(
+    let val = crate::v2::policy_host::eval_world_lua_policy(
         w,
         "shipbuilding/workshops_and_quotes.lua",
         "compute_public_yard_lot_demand",
         &ctx,
-    ) {
-        if let (Some(dq), Some(dv), Some(rq)) = (
-            val.get("demand_qty_milli").and_then(|v| v.as_i64()),
-            val.get("demand_value_milli").and_then(|v| v.as_i64()),
-            val.get("stage_request_qty_milli").and_then(|v| v.as_i64()),
-        ) {
-            return (Milli(dq), Milli(dv), Milli(rq));
-        }
-    }
-    let share = Milli(
-        (line_value.raw() as i128 * cash.raw().min(tot) as i128 / tot as i128) as i64,
-    );
-    (
-        Milli(line_qty.raw() / m),
-        share,
-        Milli((line_qty.raw() + m - 1) / m),
     )
+    .expect("workshops_and_quotes.lua::compute_public_yard_lot_demand must evaluate cleanly");
+    let dq = val
+        .get("demand_qty_milli")
+        .and_then(|v| v.as_i64())
+        .expect("compute_public_yard_lot_demand missing demand_qty_milli");
+    let dv = val
+        .get("demand_value_milli")
+        .and_then(|v| v.as_i64())
+        .expect("compute_public_yard_lot_demand missing demand_value_milli");
+    let rq = val
+        .get("stage_request_qty_milli")
+        .and_then(|v| v.as_i64())
+        .expect("compute_public_yard_lot_demand missing stage_request_qty_milli");
+    (Milli(dq), Milli(dv), Milli(rq))
 }
 
 struct Plan {

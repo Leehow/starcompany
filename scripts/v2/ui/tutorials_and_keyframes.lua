@@ -1,113 +1,40 @@
 -- StarCompany V2 新手引导完成判定、指令进度映射与关键帧自动降速规则 (`scripts/v2/ui/tutorials_and_keyframes.lua`)
--- 结合 `data/v2/ui/ux_and_tutorials.json`：
+-- 单一真源来自 `data/v2/ui/ux_and_tutorials.json`，由 `scripts/v2/formulas/baked_ui.lua` 同步预烘焙。
 -- 修改引导达成条件、指令分类、毕业奖励或关键帧自动降速规则后，运行 `sc-cli lua-reload` 即刻生效。
 
 local M = {}
 
-local LORD_FISCAL_CMDS = {
-  set_poll_tax_tier = true,
-  toggle_consumption_tax = true,
-  set_resource_tariff = true,
-  set_commodity_tariff_fine = true,
-  set_planet_tax = true,
-  set_sector_tax = true,
-  set_city_consumption_tax = true,
-  subsidize_firm = true,
-  subsidize_player_corp = true,
-  build_imperial_project = true,
-  start_empire_wonder = true,
-  set_local_industry_policy = true,
-  set_planet_routing = true,
-  list_concession_auction = true,
-}
-
-local LORD_MILITARY_CMDS = {
-  draft_and_train_crew = true,
-  move_fleet = true,
-  assign_ship_crew = true,
-  recruit_ground_regiment = true,
-  launch_marine_boarding_assault = true,
-  launch_planetary_invasion = true,
-}
-
-local LORD_COURT_CMDS = {
-  enfeoff_noble = true,
-  appoint_governor = true,
-  set_governor_retention = true,
-  audit_planet = true,
-  build_planet_district = true,
-  build_planet_building = true,
-  appease_house = true,
-  revoke_house = true,
-  purge_governor = true,
-  reply_kickback = true,
-  review_voyage_charter = true,
-  respond_peace_petition = true,
-  propose_parliament_bill = true,
-  whip_parliament_vote = true,
-}
-
-local CORP_SCIENCE_CMDS = {
-  configure_science_budgets = true,
-  set_active_rd_frontiers = true,
-  schedule_science_probe = true,
-}
-
-local CORP_PROTO_CMDS = {
-  design_component_prototype = true,
-  run_component_bench_test = true,
-  iterate_component_prototype = true,
-  certify_component = true,
-}
-
-local CORP_BP_CMDS = {
-  save_blueprint = true,
-  design_macro_block_blueprint = true,
-  design_multi_deck_blueprint = true,
-  clone_blueprint_block = true,
-}
-
-local CORP_WORKSHOP_CMDS = {
-  configure_production_line = true,
-  upgrade_workshop = true,
-  expand_assembly_yard = true,
-  expand_shipyard_bay = true,
-  unlock_tooling_improvement = true,
-  market_trade = true,
-}
-
-local CORP_BUILD_CMDS = {
-  start_ship_build = true,
-  submit_rfq_quote = true,
-  pitch_blueprint_to_polity = true,
-  build_demonstrator = true,
-}
-
-local CORP_PATENT_CMDS = {
-  register_patent = true,
-  publish_patent_listing = true,
-  license_vendor_patent = true,
-  bid_concession = true,
-}
+local function list_contains(arr, needle)
+  if arr == nil then
+    return false
+  end
+  for i = 1, #arr do
+    if tostring(arr[i] or "") == needle then
+      return true
+    end
+  end
+  return false
+end
 
 function M.classify_tutorial_command(ctx)
   local cmd = tostring(ctx.cmd_kind or "")
   local role = tostring(ctx.seat_role or "")
+  local cf = DATA.ui.ux_and_tutorials.command_flags
   if role == "lord" then
     return {
-      fiscal_action_done = LORD_FISCAL_CMDS[cmd] == true,
-      draft_or_sortie_done = LORD_MILITARY_CMDS[cmd] == true,
-      court_action_done = LORD_COURT_CMDS[cmd] == true,
+      fiscal_action_done = list_contains(cf.lord_fiscal_cmds, cmd),
+      draft_or_sortie_done = list_contains(cf.lord_military_cmds, cmd),
+      court_action_done = list_contains(cf.lord_court_cmds, cmd),
     }
   end
   if role == "corp" then
     return {
-      science_configured = CORP_SCIENCE_CMDS[cmd] == true,
-      prototype_tested = CORP_PROTO_CMDS[cmd] == true,
-      blueprint_saved = CORP_BP_CMDS[cmd] == true,
-      workshop_or_trade_done = CORP_WORKSHOP_CMDS[cmd] == true,
-      order_or_build_done = CORP_BUILD_CMDS[cmd] == true,
-      patent_or_concession_done = CORP_PATENT_CMDS[cmd] == true,
+      science_configured = list_contains(cf.corp_science_cmds, cmd),
+      prototype_tested = list_contains(cf.corp_proto_cmds, cmd),
+      blueprint_saved = list_contains(cf.corp_bp_cmds, cmd),
+      workshop_or_trade_done = list_contains(cf.corp_workshop_cmds, cmd),
+      order_or_build_done = list_contains(cf.corp_build_cmds, cmd),
+      patent_or_concession_done = list_contains(cf.corp_patent_cmds, cmd),
     }
   end
   return {}

@@ -269,7 +269,6 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
             "player_quote_milli": quote.raw(),
             "contractor_cost_raw_milli": raw_contractor_cost.raw(),
             "std_estimated_cost_milli": specs.estimated_cost.raw(),
-            "balance_after_tax_milli": 0,
         }),
     )?;
 
@@ -301,12 +300,36 @@ fn settle_inner(w: &mut WorldV2, id: &str, c: &mut Carrier) -> Result<(), CoreEr
     pol.last_monthly_tax_revenue += tax;
     pol.last_domestic_corp_tax += tax;
 
+    let post_tax_bal = w.ledger.balance(&acc);
+    let expected_post_tax = (opening - operating - tax).max(Milli::ZERO);
+    let wf = if post_tax_bal == expected_post_tax {
+        wf
+    } else {
+        crate::v2::policy_host::eval_world_lua_policy(
+            w,
+            "economy/finance_and_contracts.lua",
+            "evaluate_hauler_economics",
+            &serde_json::json!({
+                "mode": "monthly_waterfall",
+                "opening_milli": opening.raw(),
+                "closing_milli": c.closing.raw(),
+                "capital_industry_tax_bp": ind_tax_bp,
+                "prior_profit_milli": c.prior_profit.raw(),
+                "player_quote_milli": quote.raw(),
+                "contractor_cost_raw_milli": raw_contractor_cost.raw(),
+                "std_estimated_cost_milli": specs.estimated_cost.raw(),
+                "balance_after_tax_milli": post_tax_bal.raw(),
+            }),
+        )?
+    };
+
     let profit = Milli(wf["profit_milli"].as_i64().unwrap_or(0));
     c.prior_profit = profit;
     let sustainable = Milli(wf["sustainable_milli"].as_i64().unwrap_or(0));
     let price = Milli(wf["contractor_price_milli"].as_i64().unwrap_or(0));
-    let reserve = Milli(wf["reserve_milli"].as_i64().unwrap_or(0));
-    let dividend = (w.ledger.balance(&acc) - reserve).max(Milli::ZERO);
+    let dividend = Milli(wf["dividend_milli"].as_i64().unwrap_or(0))
+        .max(Milli::ZERO)
+        .min(post_tax_bal);
     w.ledger.transfer(
         acc.clone(),
         AccountId::Households(id.into()),

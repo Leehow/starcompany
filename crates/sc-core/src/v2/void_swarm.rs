@@ -157,35 +157,44 @@ pub struct VoidSwarmBook {
     pub total_waves_all_cycles: u32,
 }
 
+pub type VoidSwarmState = VoidSwarmBook;
+
+pub fn void_swarm_default_from_data(data: &sc_v2_data::types::CompiledV2Data) -> VoidSwarmBook {
+    let trig = data
+        .i64_at("/crises/void_swarm/default_trigger_month", 900)
+        .max(0) as u32;
+    VoidSwarmBook {
+        enabled: true,
+        trigger_month: trig,
+        intensity_bp: 10_000,
+        stage: VoidSwarmStage::Dormant,
+        tremor_system_ids: Vec::new(),
+        hive_system_ids: BTreeSet::new(),
+        hive_biomass_units: 0,
+        brood_waves_spawned: 0,
+        planets_devoured: 0,
+        brood_ships_destroyed_by_civs: 0,
+        peak_swarm_power: 0,
+        devoured_planet_ids: BTreeSet::new(),
+        last_wave_spawn_day: 0,
+        weakness_intel_bp: 0,
+        wreckage_samples_collected: 0,
+        peak_swarm_systems: 0,
+        galaxy_bio_excision_bonus_bp: 0,
+        bio_excision_samples_extracted: 0,
+        cycle_count: 0,
+        active_strain_id: String::new(),
+        next_trigger_month: None,
+        dynamic_scale_bp: 0,
+        devoured_planet_recovery_month: BTreeMap::new(),
+        total_cycles_purged: 0,
+        total_waves_all_cycles: 0,
+    }
+}
+
 impl Default for VoidSwarmBook {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            trigger_month: default_trigger_month(),
-            intensity_bp: 10_000,
-            stage: VoidSwarmStage::Dormant,
-            tremor_system_ids: Vec::new(),
-            hive_system_ids: BTreeSet::new(),
-            hive_biomass_units: 0,
-            brood_waves_spawned: 0,
-            planets_devoured: 0,
-            brood_ships_destroyed_by_civs: 0,
-            peak_swarm_power: 0,
-            devoured_planet_ids: BTreeSet::new(),
-            last_wave_spawn_day: 0,
-            weakness_intel_bp: 0,
-            wreckage_samples_collected: 0,
-            peak_swarm_systems: 0,
-            galaxy_bio_excision_bonus_bp: 0,
-            bio_excision_samples_extracted: 0,
-            cycle_count: 0,
-            active_strain_id: String::new(),
-            next_trigger_month: None,
-            dynamic_scale_bp: 0,
-            devoured_planet_recovery_month: BTreeMap::new(),
-            total_cycles_purged: 0,
-            total_waves_all_cycles: 0,
-        }
+        void_swarm_default_from_data(sc_v2_data::types::CompiledV2Data::official_base_static())
     }
 }
 
@@ -599,7 +608,7 @@ pub(crate) fn ensure_void_swarm_polity_and_war_state(world: &mut WorldV2, primar
                 capital_planet_id: cap_planet,
                 war_bonds_issued: Milli::ZERO,
                 war_bond_cap: Milli::ZERO,
-                fiscal: Vic3FiscalPolicy::default(),
+                fiscal: Vic3FiscalPolicy::from_data(world.data()),
                 diplomacy: BTreeMap::new(),
                 pop_pools: BTreeMap::new(),
                 fleets: BTreeMap::new(),
@@ -3190,7 +3199,7 @@ mod tests {
                 capital_planet_id: target_pl.clone(),
                 war_bonds_issued: Milli::ZERO,
                 war_bond_cap: Milli::ZERO,
-                fiscal: Vic3FiscalPolicy::default(),
+                fiscal: Vic3FiscalPolicy::from_data(world.data()),
                 diplomacy: BTreeMap::new(),
                 pop_pools: breakaway_pools,
                 fleets: BTreeMap::new(),

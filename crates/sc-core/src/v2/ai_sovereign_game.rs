@@ -52,7 +52,7 @@ use crate::v2::types::{
 };
 use crate::v2::vic3_economy::poll_tax_rate_bp;
 use crate::v2::voyagers::{
-    compute_voyage_charter_fee_with_data, VoyageCharterStage, VOYAGER_SEED_AND_6M_RESERVE_CR,
+    compute_voyage_charter_fee_with_data, VoyageCharterStage,
 };
 
 /// Canonical ID of the alien biological crisis faction (`深空噬星虫潮`).
@@ -2764,8 +2764,12 @@ pub fn plan_stackelberg_internal_governance(
         .clamp(min_v_due, max_v_due);
         let house_cash = world.ledger.balance(&AccountId::NobleHouse(rec.house_id.clone()));
         let fee = compute_voyage_charter_fee_with_data(&world.data_arc(), desired_due);
-        let can_afford =
-            house_cash >= fee + Milli::from_int(VOYAGER_SEED_AND_6M_RESERVE_CR / 2);
+        let voyager_res_cr = world
+            .data()
+            .world_systems
+            .voyagers
+            .voyager_seed_and_6m_reserve_cr;
+        let can_afford = house_cash >= fee + Milli::from_int(voyager_res_cr / 2);
         voyage_petitions.push(json!({
             "house_id": rec.house_id,
             "proposed_due_bp": proposed_due_bp,

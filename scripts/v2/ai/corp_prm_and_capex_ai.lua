@@ -1066,14 +1066,123 @@ function M.score_comparative_advantage_frontiers(ctx)
   local p_div = ctx.owned_planets_count or 1
   if p_div < 1 then p_div = 1 end
 
-  local min_sc = trunc_div(ctx.mineral_score_sum or 0, p_div)
-  local gas_sc = trunc_div(ctx.rare_gas_score_sum or 0, p_div)
-  local eng_sc = trunc_div(ctx.energy_score_sum or 0, p_div)
-  local agr_sc = trunc_div(ctx.agri_score_sum or 0, p_div)
+  local mineral_sum = ctx.mineral_score_sum or 0
+  local rare_gas_sum = ctx.rare_gas_score_sum or 0
+  local energy_sum = ctx.energy_score_sum or 0
+  local agri_sum = ctx.agri_score_sum or 0
   local alloy_f = ctx.alloy_firm_score or 0
   local hitech_f = ctx.hitech_firm_score or 0
-  local padv = ctx.price_adv or {}
   local biomes = ctx.biome_bonus or { 0, 0, 0, 0, 0, 0 }
+  local padv = ctx.price_adv or {}
+
+  if ctx.owned_planets ~= nil then
+    local pls = ctx.owned_planets
+    p_div = #pls
+    if p_div < 1 then p_div = 1 end
+    mineral_sum = 0
+    rare_gas_sum = 0
+    energy_sum = 0
+    agri_sum = 0
+    alloy_f = 0
+    hitech_f = 0
+    biomes = { 0, 0, 0, 0, 0, 0 }
+
+    local min_div = math.max(1, ca.endowment_mineral_div)
+    local gas_div = math.max(1, ca.endowment_rare_gas_div)
+    local eng_div = math.max(1, ca.endowment_energy_div)
+    local agr_div = math.max(1, ca.endowment_agri_div)
+    local firm_cap = ca.firm_scale_cap
+    local firm_mult = ca.firm_flow_mult
+
+    for pi = 1, #pls do
+      local pl = pls[pi]
+      mineral_sum = mineral_sum + trunc_div((pl.mineral_flow_milli or 0) * (pl.mineral_grade_bp or 0), min_div)
+      rare_gas_sum = rare_gas_sum + trunc_div((pl.rare_gas_flow_milli or 0) * (pl.rare_gas_grade_bp or 0), gas_div)
+      energy_sum = energy_sum + trunc_div((pl.energy_flow_milli or 0) * (pl.energy_grade_bp or 0), eng_div)
+      agri_sum = agri_sum + trunc_div((pl.agri_flow_milli or 0) * (pl.agri_grade_bp or 0), agr_div)
+
+      local pc = pl.planet_class or ""
+      if pc == "continental" or pc == "ocean" or pc == "gaia" or pc == "tropical" then
+        biomes[6] = biomes[6] + ca.biome_temperate_biosphere
+        biomes[4] = biomes[4] + ca.biome_temperate_fire_control
+      elseif pc == "arid" or pc == "desert" or pc == "savanna" then
+        biomes[2] = biomes[2] + ca.biome_arid_propulsion
+        biomes[5] = biomes[5] + ca.biome_arid_ordnance
+      elseif pc == "tundra" or pc == "arctic" or pc == "alpine" or pc == "cryo" then
+        biomes[3] = biomes[3] + ca.biome_cryo_thermal
+        biomes[4] = biomes[4] + ca.biome_cryo_fire_control
+      else
+        biomes[1] = biomes[1] + ca.biome_rock_keel
+        biomes[5] = biomes[5] + ca.biome_rock_ordnance
+      end
+
+      local sc = pl.star_class or ""
+      if sc ~= "" then
+        if sc == "O" or sc == "B" or sc == "A" then
+          biomes[3] = biomes[3] + ca.star_oba_thermal
+        elseif sc == "F" or sc == "G" then
+          biomes[6] = biomes[6] + ca.star_fg_biosphere
+        elseif sc == "K" then
+          biomes[1] = biomes[1] + ca.star_k_keel
+        elseif sc == "M" then
+          biomes[2] = biomes[2] + ca.star_m_propulsion
+        else
+          biomes[4] = biomes[4] + ca.star_other_fire_control
+        end
+      end
+
+      local firms = pl.firms or {}
+      for fi_idx = 1, #firms do
+        local fm = firms[fi_idx]
+        local scale_pts = CTX.clamp(trunc_div(fm.installed_scale_milli or 0, 1000), 0, firm_cap)
+        local sec = fm.sector or ""
+        if sec == "mining" or sec == "heavy_alloy" then
+          alloy_f = alloy_f + scale_pts
+        elseif sec == "hi_tech" or sec == "luxury_atelier" then
+          hitech_f = hitech_f + scale_pts
+        elseif sec == "rare_gas" then
+          rare_gas_sum = rare_gas_sum + scale_pts * firm_mult
+        elseif sec == "energy_grid" then
+          energy_sum = energy_sum + scale_pts * firm_mult
+        elseif sec == "agri_food" or sec == "light_consumer" then
+          agri_sum = agri_sum + scale_pts * firm_mult
+        end
+      end
+    end
+  end
+
+  if ctx.market_prices ~= nil then
+    padv = {}
+    local mp = ctx.market_prices
+    local res_list = {
+      "alloys",
+      "composites",
+      "rare_gas",
+      "energy",
+      "superconductors",
+      "luxury_goods",
+      "armor_plate",
+      "food",
+      "consumer_goods",
+    }
+    for ri = 1, #res_list do
+      local rname = res_list[ri]
+      local row = mp[rname]
+      if row ~= nil then
+        local base_m = math.max(1, row.base_milli or 4000)
+        local dom_m = math.max(1, row.dom_milli or base_m)
+        local raw_adv = trunc_div((base_m - dom_m) * ca.price_adv_scale, base_m)
+        padv[rname] = CTX.clamp(raw_adv, ca.price_adv_min, ca.price_adv_max)
+      else
+        padv[rname] = 0
+      end
+    end
+  end
+
+  local min_sc = trunc_div(mineral_sum, p_div)
+  local gas_sc = trunc_div(rare_gas_sum, p_div)
+  local eng_sc = trunc_div(energy_sum, p_div)
+  local agr_sc = trunc_div(agri_sum, p_div)
 
   local f_inputs = ctx.frontiers or {}
   local rows = {}
@@ -1123,7 +1232,13 @@ function M.score_comparative_advantage_frontiers(ctx)
       end
       local unmet_royalty = civ_roy + scarcity
 
-      local crowding = fi.crowding_penalty or 0
+      local crowding = fi.crowding_penalty
+      if crowding == nil then
+        crowding = (fi.vendor_gen_lead_sum or 0) * ca.crowd_vendor_per_gen
+          + (fi.rival_same_or_higher_count or 0) * ca.crowd_rival_same_or_higher_base
+          + (fi.rival_gen_lead_sum or 0) * ca.crowd_rival_per_gen
+          + (fi.rival_lower_count or 0) * ca.crowd_rival_lower_base
+      end
       local momentum = trunc_div((fi.progress_pct_bp or 0) * ca.momentum_pct_div, 100)
       if fi.is_currently_active_with_progress == true then
         momentum = momentum + ca.momentum_active_bonus

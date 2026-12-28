@@ -164,6 +164,29 @@
     "min_delivery_days_over_month": 30,
     "min_smoothing_months": 1
   },
+  "preview_defaults": {
+    "default_legacy_tier": 1,
+    "default_automation_tier": 0,
+    "default_process_id": "proc_standard",
+    "unknown_preset_fallback_role": "balanced",
+    "max_legacy_tier": 3,
+    "heavy_armor_role_min_tier": 2,
+    "high_auto_role_min_tier": 2,
+    "heavy_armor_role": "heavy_brawler",
+    "high_auto_role": "automated_expedition",
+    "default_role": "balanced",
+    "preset_to_role": {
+      "heavy_armor": "heavy_brawler",
+      "heavy_brawler": "heavy_brawler",
+      "high_auto": "automated_expedition",
+      "automated_expedition": "automated_expedition",
+      "stealth_raider": "stealth_raider",
+      "laser_hunter": "laser_hunter",
+      "mirror_escort": "mirror_escort",
+      "missile_barrage": "missile_barrage",
+      "balanced": "balanced"
+    }
+  },
   "hull_processes": {
     "proc_standard": {
       "mass_bp": 10000,

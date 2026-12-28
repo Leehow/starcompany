@@ -138,43 +138,119 @@ fn leak_static_recipe(rows: Vec<(String, i64)>) -> &'static [(&'static str, i64)
     Box::leak(mapped.into_boxed_slice())
 }
 
+fn build_continuous_sector_specs_for_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+) -> [ContinuousSectorSpec; 8] {
+    let build_one = |sec: FirmSector| -> ContinuousSectorSpec {
+        let key = sec.key();
+        let lut_base = format!("/market_tables/sectors/{key}");
+        let data_base = format!("/economy/macro_and_sectors/sectors/{key}");
+        let jobs_per_scale = luts
+            .and_then(|l| l.rule_at(&format!("{lut_base}/jobs_per_scale")))
+            .or_else(|| data.section(&format!("{data_base}/jobs_per_scale")))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(350);
+        let half_cap_per_scale = luts
+            .and_then(|l| l.rule_at(&format!("{lut_base}/half_cap_per_scale")))
+            .or_else(|| data.section(&format!("{data_base}/half_cap_per_scale")))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(220);
+        let inputs = leak_static_recipe(parse_recipe_rows(
+            luts.and_then(|l| l.rule_at(&format!("{lut_base}/inputs_per_scale")))
+                .or_else(|| data.section(&format!("{data_base}/inputs_per_scale"))),
+        ));
+        let outputs = leak_static_recipe(parse_recipe_rows(
+            luts.and_then(|l| l.rule_at(&format!("{lut_base}/outputs_per_scale")))
+                .or_else(|| data.section(&format!("{data_base}/outputs_per_scale"))),
+        ));
+        let capex = leak_static_recipe(parse_recipe_rows(
+            luts.and_then(|l| l.rule_at(&format!("{lut_base}/capex_materials_per_100cr")))
+                .or_else(|| data.section(&format!("{data_base}/capex_materials_per_100cr"))),
+        ));
+        ContinuousSectorSpec {
+            sector: sec,
+            jobs_per_scale,
+            half_cap_per_scale,
+            inputs_per_scale: inputs,
+            outputs_per_scale: outputs,
+            capex_materials_per_100cr: capex,
+        }
+    };
+    [
+        build_one(FirmSector::Mining),
+        build_one(FirmSector::EnergyGrid),
+        build_one(FirmSector::AgriFood),
+        build_one(FirmSector::RareGas),
+        build_one(FirmSector::HeavyAlloy),
+        build_one(FirmSector::HiTech),
+        build_one(FirmSector::LightConsumer),
+        build_one(FirmSector::LuxuryAtelier),
+    ]
+}
+
+/// Active-bundle `ContinuousSectorSpec` accessor honoring room-specific `CompiledV2Data` + `BakedLutBank` (`B14`),
+/// interned once per distinct recipe fingerprint so zero memory leaks across ticks/projections.
+pub fn continuous_sector_spec_with_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    sector: FirmSector,
+) -> ContinuousSectorSpec {
+    static BUNDLE_SECTOR_SPECS: std::sync::Mutex<BTreeMap<String, [ContinuousSectorSpec; 8]>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let luts_sec = luts.and_then(|l| l.rule_at("/market_tables/sectors"));
+    let data_sec = data.section("/economy/macro_and_sectors/sectors");
+    let cache_key = format!(
+        "{}|{}|{}",
+        data.bundle_hash,
+        luts_sec
+            .and_then(|v| serde_json::to_string(v).ok())
+            .unwrap_or_default(),
+        if luts_sec.is_some() {
+            String::new()
+        } else {
+            data_sec
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_default()
+        }
+    );
+    if let Ok(mut guard) = BUNDLE_SECTOR_SPECS.lock() {
+        if let Some(table) = guard.get(&cache_key) {
+            return table[sector_idx(sector)];
+        }
+        let built = build_continuous_sector_specs_for_bundle(data, luts);
+        guard.insert(cache_key, built);
+        return built[sector_idx(sector)];
+    }
+    build_continuous_sector_specs_for_bundle(data, luts)[sector_idx(sector)]
+}
+
+pub fn continuous_sector_spec_with_data(
+    data: &CompiledV2Data,
+    sector: FirmSector,
+) -> ContinuousSectorSpec {
+    let base = CompiledV2Data::official_base_static();
+    if data.bundle_hash == base.bundle_hash {
+        let luts = crate::v2::policy_host::official_base_luts();
+        continuous_sector_spec_with_bundle(data, Some(&luts), sector)
+    } else {
+        continuous_sector_spec_with_bundle(data, None, sector)
+    }
+}
+
+pub fn continuous_sector_spec_with_world(
+    world: &WorldV2,
+    sector: FirmSector,
+) -> ContinuousSectorSpec {
+    continuous_sector_spec_with_bundle(world.data(), world.try_luts(), sector)
+}
+
 pub fn continuous_sector_spec(sector: FirmSector) -> ContinuousSectorSpec {
     static OFFICIAL_SECTOR_SPECS: OnceLock<[ContinuousSectorSpec; 8]> = OnceLock::new();
     let table = OFFICIAL_SECTOR_SPECS.get_or_init(|| {
         let data = CompiledV2Data::official_base_static();
-        let build_one = |sec: FirmSector| -> ContinuousSectorSpec {
-            let key = sec.key();
-            let base = format!("/economy/macro_and_sectors/sectors/{key}");
-            let jobs_per_scale = data.i64_at(&format!("{base}/jobs_per_scale"), 350);
-            let half_cap_per_scale = data.i64_at(&format!("{base}/half_cap_per_scale"), 220);
-            let inputs = leak_static_recipe(parse_recipe_rows(
-                data.section(&format!("{base}/inputs_per_scale")),
-            ));
-            let outputs = leak_static_recipe(parse_recipe_rows(
-                data.section(&format!("{base}/outputs_per_scale")),
-            ));
-            let capex = leak_static_recipe(parse_recipe_rows(
-                data.section(&format!("{base}/capex_materials_per_100cr")),
-            ));
-            ContinuousSectorSpec {
-                sector: sec,
-                jobs_per_scale,
-                half_cap_per_scale,
-                inputs_per_scale: inputs,
-                outputs_per_scale: outputs,
-                capex_materials_per_100cr: capex,
-            }
-        };
-        [
-            build_one(FirmSector::Mining),
-            build_one(FirmSector::EnergyGrid),
-            build_one(FirmSector::AgriFood),
-            build_one(FirmSector::RareGas),
-            build_one(FirmSector::HeavyAlloy),
-            build_one(FirmSector::HiTech),
-            build_one(FirmSector::LightConsumer),
-            build_one(FirmSector::LuxuryAtelier),
-        ]
+        let luts = crate::v2::policy_host::official_base_luts();
+        build_continuous_sector_specs_for_bundle(data, Some(&luts))
     });
     table[sector_idx(sector)]
 }
@@ -533,9 +609,24 @@ impl MarketBakedConfig {
             max_tenure_bonus_bp: mkt_i64(data, luts, "/learning_and_valuation/max_tenure_bonus_bp", 1_000),
             max_total_learning_bp: mkt_i64(data, luts, "/learning_and_valuation/max_total_learning_bp", 4_500),
             idle_learning_decay_bp: mkt_i64(data, luts, "/learning_and_valuation/idle_learning_decay_bp", 30).max(0) as u32,
-            valuation_book_capital_bp: mkt_i64(data, luts, "/learning_and_valuation/valuation_book_capital_bp", 6_500),
-            valuation_profit_months_mult: mkt_i64(data, luts, "/learning_and_valuation/valuation_profit_months_mult", 18),
-            min_valuation_milli: mkt_i64(data, luts, "/learning_and_valuation/min_valuation_milli", 120_000),
+            valuation_book_capital_bp: luts
+                .and_then(|l| l.rule_at("/market_tables/firm_valuation/book_capital_bp"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    mkt_i64(data, luts, "/learning_and_valuation/valuation_book_capital_bp", 6_500)
+                }),
+            valuation_profit_months_mult: luts
+                .and_then(|l| l.rule_at("/market_tables/firm_valuation/profit_months_mult"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    mkt_i64(data, luts, "/learning_and_valuation/valuation_profit_months_mult", 18)
+                }),
+            min_valuation_milli: luts
+                .and_then(|l| l.rule_at("/market_tables/firm_valuation/min_valuation_milli"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_else(|| {
+                    mkt_i64(data, luts, "/learning_and_valuation/min_valuation_milli", 120_000)
+                }),
             max_shift_bp: mkt_i64(data, luts, "/production_and_pricing/max_shift_bp", 30_000),
             min_l_star: mkt_i64(data, luts, "/production_and_pricing/min_l_star", 20),
             min_l_plan: mkt_i64(data, luts, "/production_and_pricing/min_l_plan", 5),
@@ -1184,6 +1275,170 @@ pub(in crate::v2) fn domestic_monthly_capacity(world: &WorldV2, id: &str, res: &
     Milli(total_raw)
 }
 
+/// Authoritative domestic firm valuation: delegates to live `economy/macro_and_market.lua::compute_firm_valuation`
+/// whenever `!is_in_daily_sim_phase()`, and uses pre-baked `MarketBakedConfig` inside daily ticks (`0` daily Lua calls).
+pub(super) fn evaluate_firm_valuation_with_data(
+    data: &std::sync::Arc<CompiledV2Data>,
+    cfg: &MarketBakedConfig,
+    firm: &DomesticFirm,
+    cash_bal: Milli,
+) -> Milli {
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        let val_ctx = serde_json::json!({
+            "capital_stock_milli": firm.capital_stock.raw(),
+            "cash_milli": cash_bal.raw(),
+            "last_net_profit_milli": firm.last_net_profit.raw(),
+        });
+        if let Some(val) = crate::v2::policy_host::eval_data_lua_policy(
+            data,
+            "economy/macro_and_market.lua",
+            "compute_firm_valuation",
+            &val_ctx,
+        )
+        .ok()
+        .and_then(|v| v.get("valuation_milli").and_then(serde_json::Value::as_i64))
+        {
+            return Milli(val);
+        }
+    }
+    cfg.eval_firm_valuation(firm, cash_bal)
+}
+
+/// Single unified authoritative domestic firm valuation shared by `corporate_market`, `patrimony`,
+/// M&A, and player equity quotes (`M43`, `M83`).
+pub fn evaluate_firm_valuation_for_world(world: &WorldV2, firm: &DomesticFirm) -> Milli {
+    let cash_bal = world
+        .ledger
+        .balance(&AccountId::DomesticFirm(firm.id.clone()));
+    let cfg = MarketBakedConfig::from_world(world);
+    if crate::v2::policy_host::is_in_daily_sim_phase() {
+        cfg.eval_firm_valuation(firm, cash_bal)
+    } else {
+        let data = world.data_arc();
+        evaluate_firm_valuation_with_data(&data, &cfg, firm, cash_bal)
+    }
+}
+
+/// Live Lua NPC public shipyard lot settlement (`economy/finance_and_contracts.lua::evaluate_npc_yard_settlement`)
+/// invoked outside daily ticks, delegating to zero-Lua `public_finance::settle_yard` inside daily ticks.
+pub(super) fn settle_npc_public_yard_lot_lua(
+    w: &mut WorldV2,
+    contract: &crate::v2::types::ProcurementContract,
+    specs: &crate::v2::types::FrozenShipSpecs,
+    proceeds: Milli,
+    supplier: Option<(OwnerId, Milli)>,
+    prepaid: Option<Milli>,
+) -> Result<(), CoreError> {
+    if crate::v2::policy_host::is_in_daily_sim_phase() {
+        return super::public_finance::settle_yard(w, contract, specs, proceeds, supplier, prepaid);
+    }
+    let rules_data = w.data_arc();
+    let id = super::contracts::producer(contract).to_owned();
+    let yard = AccountId::NpcEco(contract.seller_id.clone());
+    let households = AccountId::Households(id.clone());
+    let avail_yard = w.ledger.balance(&yard);
+    let sector = FirmSector::HeavyAlloy;
+    let rate = w
+        .polities
+        .get(&id)
+        .and_then(|p| p.fiscal.sector_tax_bp.get(&sector).copied())
+        .unwrap_or_else(|| sector.default_tax_bp_with_data(&rules_data));
+
+    let (has_supplier, sup_cid_opt, sup_price) = match supplier {
+        Some((OwnerId::Corp(cid), price)) => (true, Some(cid), price),
+        _ => (false, None, Milli::ZERO),
+    };
+    let (has_prepaid, prepaid_val) = match prepaid {
+        Some(materials) => (true, materials),
+        None => (false, Milli::ZERO),
+    };
+
+    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+        w,
+        "economy/finance_and_contracts.lua",
+        "evaluate_npc_yard_settlement",
+        &serde_json::json!({
+            "avail_yard_milli": avail_yard.raw(),
+            "proceeds_milli": proceeds.raw(),
+            "estimated_cost_milli": specs.estimated_cost.raw(),
+            "labor_hours": specs.labor_hours,
+            "has_supplier": has_supplier,
+            "supplier_price_milli": sup_price.raw(),
+            "has_prepaid": has_prepaid,
+            "prepaid_milli": prepaid_val.raw(),
+            "sector_tax_bp": rate,
+        }),
+    )?;
+
+    let pay_supplier = Milli(lua_out["pay_supplier_milli"].as_i64().unwrap_or(0));
+    let wages = Milli(lua_out["wages_milli"].as_i64().unwrap_or(0));
+    let local_parts = Milli(lua_out["local_parts_milli"].as_i64().unwrap_or(0));
+    let tax = Milli(lua_out["tax_milli"].as_i64().unwrap_or(0));
+    let dividend = Milli(lua_out["dividend_milli"].as_i64().unwrap_or(0));
+
+    if let Some(cid) = sup_cid_opt {
+        if pay_supplier > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                AccountId::Corp(cid.clone()),
+                pay_supplier,
+                "总包船厂采购现舰",
+                None,
+            )?;
+        }
+        if let Some(c) = w.corps.get_mut(&cid) {
+            c.monthly_revenue_acc += pay_supplier;
+            c.total_deliveries += 1;
+        }
+    } else if has_prepaid {
+        if wages > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                households.clone(),
+                wages,
+                "长单总装与检验",
+                None,
+            )?;
+            super::mobilization::withhold(w, &id, wages)?;
+        }
+    } else {
+        if local_parts > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                AccountId::DomesticCorpPool(id.clone()),
+                local_parts,
+                "总包船厂本地配套采购",
+                None,
+            )?;
+        }
+        if wages > Milli::ZERO {
+            w.ledger.transfer(
+                yard.clone(),
+                households.clone(),
+                wages,
+                "总包船厂装配人工",
+                None,
+            )?;
+            super::mobilization::withhold(w, &id, wages)?;
+        }
+    }
+
+    if tax > Milli::ZERO {
+        w.ledger.transfer(
+            yard.clone(),
+            AccountId::NpcEco(format!("yard_profit_tax:{id}")),
+            tax,
+            "总包船厂已交付批次利润税",
+            None,
+        )?;
+    }
+    if dividend > Milli::ZERO {
+        w.ledger
+            .transfer(yard, households, dividend, "总包船厂税后分红", None)?;
+    }
+    Ok(())
+}
+
 pub fn sector_for_commodity(res: &str) -> Option<FirmSector> {
     sector_for_commodity_with_bundle(
         CompiledV2Data::official_base_static(),
@@ -1192,7 +1447,7 @@ pub fn sector_for_commodity(res: &str) -> Option<FirmSector> {
     )
 }
 
-pub(super) fn sector_for_commodity_with_bundle(
+pub fn sector_for_commodity_with_bundle(
     data: &CompiledV2Data,
     luts: Option<&BakedLutBank>,
     res: &str,
@@ -1649,9 +1904,15 @@ pub fn compute_learning_bonus_bp(
     )
 }
 
-/// Compute pure-integer firm valuation from `macro_and_sectors.json::learning_and_valuation`.
+/// Compute pure-integer firm valuation from `macro_and_market.lua::compute_firm_valuation` (or baked config inside daily ticks).
 pub fn compute_firm_valuation(firm: &DomesticFirm, cash_bal: Milli) -> Milli {
-    MarketBakedConfig::official_base().eval_firm_valuation(firm, cash_bal)
+    let cfg = MarketBakedConfig::official_base();
+    if crate::v2::policy_host::is_in_daily_sim_phase() {
+        cfg.eval_firm_valuation(firm, cash_bal)
+    } else {
+        let base = CompiledV2Data::official_base();
+        evaluate_firm_valuation_with_data(&base, &cfg, firm, cash_bal)
+    }
 }
 
 /// Ensure all 8 independent per-planet corporate entities exist, have real SFC `AccountId::DomesticFirm`
@@ -4904,7 +5165,11 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 .is_some_and(|pl| pl.owner_polity.as_deref() == Some(c.host_polity_id.as_str()))
             {
                 *yard_jobs_by_planet.entry(first_pid.clone()).or_insert(0) +=
-                    super::corp_industry::staff_need(c);
+                    super::corp_industry::staff_need_with_bundle(
+                        world.data(),
+                        world.try_luts(),
+                        c,
+                    );
             }
         }
     }
@@ -6175,7 +6440,9 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
                 .districts
                 .iter()
                 .map(|(&dk, &cnt)| {
-                    (cnt as i64) * crate::v2::planetary::district_spec(dk).housing_persons
+                    (cnt as i64)
+                        * crate::v2::planetary::district_spec_with_data(dk, world_ref.data())
+                            .housing_persons
                 })
                 .sum();
             let acad_lv =
@@ -6335,22 +6602,54 @@ pub fn settle_competitive_corporate_month(world: &mut WorldV2) -> Result<Vec<Str
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(0);
         if migrants > 0 && !mig_src.is_empty() && !mig_dst.is_empty() && mig_src != mig_dst {
-            if let Some(sp) = world.galaxy.planets.get_mut(mig_src) {
-                sp.population -= migrants;
-                sp.dev.economy.pop_growth_delta -= migrants;
-            }
-            if let Some(dp) = world.galaxy.planets.get_mut(mig_dst) {
-                dp.population += migrants;
-                dp.dev.economy.pop_growth_delta += migrants;
-            }
-            if let Some(pol) = world.polities.get_mut(&owner_polity) {
-                let persons = migrants * PERSONS_PER_POP;
-                if let Some(spool) = pol.pop_pools.get_mut(mig_src) {
-                    spool.civilian_persons =
-                        (spool.civilian_persons - persons).max(PERSONS_PER_POP);
-                }
-                if let Some(dpool) = pol.pop_pools.get_mut(mig_dst) {
-                    dpool.civilian_persons += persons;
+            let max_pop_by_planet = world
+                .galaxy
+                .planets
+                .get(mig_src)
+                .map(|sp| (sp.population - cfg.min_planet_pop.max(1)).max(0))
+                .unwrap_or(0);
+            let has_dst_planet = world.galaxy.planets.contains_key(mig_dst);
+            if has_dst_planet && max_pop_by_planet > 0 {
+                let bounded_pop = migrants.min(max_pop_by_planet);
+                let (actual_persons, actual_pop) =
+                    if let Some(pol) = world.polities.get_mut(&owner_polity) {
+                        let has_both_pools = pol.pop_pools.contains_key(mig_src)
+                            && pol.pop_pools.contains_key(mig_dst);
+                        if has_both_pools {
+                            let persons = bounded_pop.saturating_mul(PERSONS_PER_POP);
+                            let max_transfer = pol
+                                .pop_pools
+                                .get(mig_src)
+                                .map(|spool| (spool.civilian_persons - PERSONS_PER_POP).max(0))
+                                .unwrap_or(0);
+                            let actual_p = persons.min(max_transfer);
+                            if actual_p > 0 {
+                                if let Some(spool) = pol.pop_pools.get_mut(mig_src) {
+                                    spool.civilian_persons -= actual_p;
+                                }
+                                if let Some(dpool) = pol.pop_pools.get_mut(mig_dst) {
+                                    dpool.civilian_persons += actual_p;
+                                }
+                            }
+                            let pop_equiv = ((actual_p + PERSONS_PER_POP / 2) / PERSONS_PER_POP)
+                                .min(bounded_pop);
+                            (actual_p, pop_equiv)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                let _ = actual_persons;
+                if actual_pop > 0 {
+                    if let Some(sp) = world.galaxy.planets.get_mut(mig_src) {
+                        sp.population -= actual_pop;
+                        sp.dev.economy.pop_growth_delta -= actual_pop;
+                    }
+                    if let Some(dp) = world.galaxy.planets.get_mut(mig_dst) {
+                        dp.population += actual_pop;
+                        dp.dev.economy.pop_growth_delta += actual_pop;
+                    }
                 }
             }
         }
@@ -8272,23 +8571,10 @@ pub fn invest_in_domestic_firm(
         becomes_controlling,
     )?;
 
+    let rules_data = world.data_arc();
     let firm_acc = AccountId::DomesticFirm(target.id.clone());
     let firm_bal = world.ledger.balance(&firm_acc);
-    let val_ctx = serde_json::json!({
-        "capital_stock_milli": target.capital_stock.raw(),
-        "cash_milli": firm_bal.raw(),
-        "last_net_profit_milli": target.last_net_profit.raw(),
-    });
-    let valuation = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "economy/macro_and_market.lua",
-        "compute_firm_valuation",
-        &val_ctx,
-    )
-    .ok()
-    .and_then(|v| v.get("valuation_milli").and_then(serde_json::Value::as_i64))
-    .map(Milli)
-    .unwrap_or_else(|| cfg.eval_firm_valuation(&target, firm_bal));
+    let valuation = evaluate_firm_valuation_with_data(&rules_data, &cfg, &target, firm_bal);
     let equity_cost = valuation
         .mul_bp_floor(actual_buy as i64)
         .max(Milli::from_int(cfg.player_min_equity_cost_cr));
@@ -8395,7 +8681,7 @@ pub fn invest_in_domestic_firm(
             fm.suspended = false;
             fm.distress_months = 0;
             fm.cash = new_firm_bal;
-            fm.valuation = cfg.eval_firm_valuation(fm, new_firm_bal);
+            fm.valuation = evaluate_firm_valuation_with_data(&rules_data, &cfg, fm, new_firm_bal);
         }
     }
 

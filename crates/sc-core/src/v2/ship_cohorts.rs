@@ -463,10 +463,18 @@ pub fn disembark_all_cohorts_to_origin_pools(
     world: &mut WorldV2,
     ship_id: &str,
 ) -> Result<(), CoreError> {
-    let Some(cohorts) = world.assets.ship_cohorts.remove(ship_id) else {
+    let Some(existing) = world.assets.ship_cohorts.get(ship_id) else {
+        if let Some(ship) = world.assets.ships.get_mut(ship_id) {
+            if matches!(&ship.owner, OwnerId::Polity(pid) if !crate::v2::wild_factions::is_non_civilized_polity(pid)) {
+                ship.crew_assigned = 0;
+            }
+        }
         return Ok(());
     };
-    for c in cohorts {
+
+    // Pre-validate every origin pool and required `assigned_ship_persons` balance BEFORE any mutation (`B26`).
+    let mut planned_by_planet: BTreeMap<PlanetId, (PolityId, i64)> = BTreeMap::new();
+    for c in existing {
         if c.persons <= 0 {
             continue;
         }
@@ -476,24 +484,46 @@ pub fn disembark_all_cohorts_to_origin_pools(
                 c.origin_planet
             ))
         })?;
+        let entry = planned_by_planet
+            .entry(c.origin_planet.clone())
+            .or_insert_with(|| (pol_id, 0));
+        entry.1 += c.persons;
+    }
+    for (pl_id, (pol_id, need)) in &planned_by_planet {
         let pool = world
             .polities
-            .get_mut(&pol_id)
-            .and_then(|p| p.pop_pools.get_mut(&c.origin_planet))
+            .get(pol_id)
+            .and_then(|p| p.pop_pools.get(pl_id))
             .ok_or_else(|| {
-                CoreError::InvalidAction(format!(
-                    "找不到来源星球 `{}` 的人口池",
-                    c.origin_planet
-                ))
+                CoreError::InvalidAction(format!("找不到来源星球 `{pl_id}` 的人口池"))
             })?;
-        let give = pool.assigned_ship_persons.min(c.persons);
-        pool.assigned_ship_persons -= give;
+        if pool.assigned_ship_persons < *need {
+            return Err(CoreError::InvalidAction(format!(
+                "来源星球 `{pl_id}` 在舰人口账本余额不足：仅有 {} 人，需退回 {} 人",
+                pool.assigned_ship_persons, need
+            )));
+        }
+    }
+
+    // Commit removal and origin credits atomically.
+    let cohorts = world.assets.ship_cohorts.remove(ship_id).unwrap_or_default();
+    for c in cohorts {
+        if c.persons <= 0 {
+            continue;
+        }
+        let (pol_id, _) = &planned_by_planet[&c.origin_planet];
+        let pool = world
+            .polities
+            .get_mut(pol_id)
+            .and_then(|p| p.pop_pools.get_mut(&c.origin_planet))
+            .expect("origin pool pre-validated above");
+        pool.assigned_ship_persons -= c.persons;
         match c.role {
             ShipCohortRole::NavalCrew | ShipCohortRole::Marine | ShipCohortRole::Prisoner => {
-                pool.naval_reserve_persons += give;
+                pool.naval_reserve_persons += c.persons;
             }
             ShipCohortRole::Civilian | ShipCohortRole::Passenger => {
-                pool.civilian_persons += give;
+                pool.civilian_persons += c.persons;
             }
         }
     }
@@ -861,15 +891,51 @@ pub fn apply_cohort_casualties_by_origin(
     }
 
     let mut lost_by_planet: BTreeMap<PlanetId, i64> = BTreeMap::new();
-    for (c, &loss) in cohorts.iter_mut().zip(losses.iter()) {
+    for (c, &loss) in cohorts.iter().zip(losses.iter()) {
         if loss > 0 {
-            c.persons -= loss;
             *lost_by_planet.entry(c.origin_planet.clone()).or_insert(0) += loss;
         }
     }
-    normalize_cohorts(cohorts);
-    if cohorts.is_empty() {
-        world.assets.ship_cohorts.remove(ship_id);
+
+    // Pre-validate every affected origin pool BEFORE mutating shipboard cohorts or planetary pools (`B26`).
+    let mut validated_origins: BTreeMap<PlanetId, PolityId> = BTreeMap::new();
+    for (origin_planet, &lost) in &lost_by_planet {
+        if lost <= 0 {
+            continue;
+        }
+        let pol_id = find_polity_for_origin_pool(world, origin_planet).ok_or_else(|| {
+            CoreError::InvalidAction(format!(
+                "阵亡结算失败：找不到来源星球 `{origin_planet}` 对应的人口池政权"
+            ))
+        })?;
+        let pool = world
+            .polities
+            .get(&pol_id)
+            .and_then(|p| p.pop_pools.get(origin_planet))
+            .ok_or_else(|| {
+                CoreError::InvalidAction(format!(
+                    "阵亡结算失败：找不到来源星球 `{origin_planet}` 的人口池"
+                ))
+            })?;
+        if pool.assigned_ship_persons < lost {
+            return Err(CoreError::InvalidAction(format!(
+                "阵亡结算失败：来源星球 `{origin_planet}` 在舰人口账本余额不足（仅有 {} 人，需核销 {} 人）",
+                pool.assigned_ship_persons, lost
+            )));
+        }
+        validated_origins.insert(origin_planet.clone(), pol_id);
+    }
+
+    if let Some(cohorts_mut) = world.assets.ship_cohorts.get_mut(ship_id) {
+        for (c, &loss) in cohorts_mut.iter_mut().zip(losses.iter()) {
+            if loss > 0 {
+                c.persons -= loss;
+            }
+        }
+        normalize_cohorts(cohorts_mut);
+        if cohorts_mut.is_empty() {
+            world.assets.ship_cohorts.remove(ship_id);
+        }
     }
 
     // Deduct each planet's casualties from its exact PlanetPopPool::assigned_ship_persons,
@@ -880,18 +946,15 @@ pub fn apply_cohort_casualties_by_origin(
         if lost <= 0 {
             continue;
         }
-        if let Some(pol_id) = find_polity_for_origin_pool(world, origin_planet) {
+        if let Some(pol_id) = validated_origins.get(origin_planet).cloned() {
             let mut delta_pop: i64 = 0;
-            let mut actual_taken: i64 = 0;
             if let Some(pol) = world.polities.get_mut(&pol_id) {
                 if let Some(pool) = pol.pop_pools.get_mut(origin_planet) {
                     let prev_total = pool.total_persons();
-                    let take = pool.assigned_ship_persons.min(lost);
-                    pool.assigned_ship_persons -= take;
+                    pool.assigned_ship_persons -= lost;
                     let next_total = pool.total_persons();
                     delta_pop = prev_total.div_euclid(PERSONS_PER_POP)
                         - next_total.div_euclid(PERSONS_PER_POP);
-                    actual_taken = take;
                 }
             }
             if delta_pop > 0 {
@@ -899,9 +962,7 @@ pub fn apply_cohort_casualties_by_origin(
                     pl.population = (pl.population - delta_pop).max(0);
                 }
             }
-            if actual_taken > 0 {
-                recorded_policy.push((pol_id, origin_planet.clone(), actual_taken));
-            }
+            recorded_policy.push((pol_id, origin_planet.clone(), lost));
         }
     }
 
@@ -1021,6 +1082,21 @@ pub fn verify_all_ship_cohorts_conserved(world: &WorldV2) -> Result<(), CoreErro
                 "在舰人口守恒失败：舰船 `{sid}` 的 NavalCrew 队列合计 ({nav_sum}) != crew_assigned ({})",
                 ship.crew_assigned
             )));
+        }
+    }
+
+    // Verify civilized sovereign Polity ships with no `ship_cohorts` entry cannot hold positive `crew_assigned` (`B25`).
+    for (sid, ship) in &world.assets.ships {
+        if let OwnerId::Polity(ref pid) = ship.owner {
+            if !crate::v2::wild_factions::is_non_civilized_polity(pid)
+                && ship.crew_assigned > 0
+                && !world.assets.ship_cohorts.contains_key(sid)
+            {
+                return Err(CoreError::InvalidAction(format!(
+                    "在舰人口守恒失败：主权舰船 `{sid}` (owner={pid}) crew_assigned={} 但缺少 ship_cohorts 队列记录",
+                    ship.crew_assigned
+                )));
+            }
         }
     }
 

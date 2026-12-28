@@ -301,12 +301,18 @@ impl SplitMix64 {
 /// Deterministically generate a planet's authoritative tectonic, climate, and regional terrain profile
 /// bound to `data` (`scripts/v2/world/survey_and_galaxy.lua::evaluate_planet_surface`).
 pub fn generate_planet_surface_with_data(
-    data: &Arc<CompiledV2Data>,
+    data: &CompiledV2Data,
     map_seed: &str,
     planet_id: &str,
     planet_class: &str,
     habitable: bool,
 ) -> PlanetSurfaceProfile {
+    let data_arc: Arc<CompiledV2Data> =
+        if data.bundle_hash == CompiledV2Data::official_base_static().bundle_hash {
+            CompiledV2Data::official_base()
+        } else {
+            Arc::new(data.clone())
+        };
     let cls = planet_class.trim().to_ascii_lowercase();
     let seed_key = format!("surface:v1:{map_seed}:{planet_id}:{cls}");
     let terrain_seed = fnv1a64(seed_key.as_bytes());
@@ -327,7 +333,7 @@ pub fn generate_planet_surface_with_data(
         "rng_draws": rng_draws,
     });
     let out = eval_data_lua_policy(
-        data,
+        &data_arc,
         "world/survey_and_galaxy.lua",
         "evaluate_planet_surface",
         &ctx,
@@ -470,6 +476,17 @@ pub fn generate_planet_surface_with_data(
     }
 }
 
+/// Alias for active-bundle surface synthesis used by live projections and migration paths.
+pub fn synthesize_planet_surface_with_data(
+    data: &CompiledV2Data,
+    map_seed: &str,
+    planet_id: &str,
+    planet_class: &str,
+    habitable: bool,
+) -> PlanetSurfaceProfile {
+    generate_planet_surface_with_data(data, map_seed, planet_id, planet_class, habitable)
+}
+
 /// Deterministically generate a planet's authoritative tectonic, climate, and regional terrain profile.
 pub fn generate_planet_surface(
     map_seed: &str,
@@ -478,7 +495,7 @@ pub fn generate_planet_surface(
     habitable: bool,
 ) -> PlanetSurfaceProfile {
     generate_planet_surface_with_data(
-        &CompiledV2Data::official_base(),
+        CompiledV2Data::official_base_static(),
         map_seed,
         planet_id,
         planet_class,

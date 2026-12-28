@@ -39,6 +39,7 @@
     "min_term_months": 24,
     "min_handover_months": 12,
     "initial_gov_hops": 2,
+    "default_new_fief_due_bp": 3000,
     "min_fief_due_bp": 1500,
     "max_fief_due_bp": 7000,
     "max_colony_due_bp": 6000,

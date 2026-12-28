@@ -2,6 +2,31 @@
 use super::{banking, mobilization, types::*, vic3_economy::domestic_price};
 use crate::{hooks::CoreError, milli::Milli};
 
+#[inline]
+fn pf_rule_i64(w: &WorldV2, field: &str, banking_alias: Option<&str>, fallback: i64) -> i64 {
+    let contracts_ptr = format!("/contracts_daily/public_finance/{field}");
+    if let Some(v) = w
+        .try_luts()
+        .and_then(|l| l.rule_at(&contracts_ptr))
+        .and_then(serde_json::Value::as_i64)
+    {
+        return v;
+    }
+    if let Some(alias) = banking_alias {
+        if let Some(v) = w
+            .try_luts()
+            .and_then(|l| l.rule_at(alias))
+            .and_then(serde_json::Value::as_i64)
+        {
+            return v;
+        }
+    }
+    w.data().i64_at(
+        &format!("/economy/finance_contracts_supply/public_finance/{field}"),
+        fallback,
+    )
+}
+
 pub(super) fn settle_yard(
     w: &mut WorldV2,
     contract: &ProcurementContract,
@@ -31,28 +56,38 @@ pub(super) fn settle_yard(
         None => (false, Milli::ZERO),
     };
 
-    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
-        w,
-        "economy/finance_and_contracts.lua",
-        "evaluate_npc_yard_settlement",
-        &serde_json::json!({
-            "avail_yard_milli": avail_yard.raw(),
-            "proceeds_milli": proceeds.raw(),
-            "estimated_cost_milli": specs.estimated_cost.raw(),
-            "labor_hours": specs.labor_hours,
-            "has_supplier": has_supplier,
-            "supplier_price_milli": sup_price.raw(),
-            "has_prepaid": has_prepaid,
-            "prepaid_milli": prepaid_val.raw(),
-            "sector_tax_bp": rate,
-        }),
-    )?;
+    // Zero-Lua daily-safe settlement matching `finance_and_contracts.lua::evaluate_npc_yard_settlement`.
+    let wage_rate = pf_rule_i64(w, "npc_yard_labor_wage_milli", None, 60);
+    let avail = avail_yard.raw().max(0);
+    let proc_raw = proceeds.raw().max(0);
+    let labor_bill = i64::from(specs.labor_hours).saturating_mul(wage_rate);
 
-    let pay_supplier = Milli(lua_out["pay_supplier_milli"].as_i64().unwrap_or(0));
-    let wages = Milli(lua_out["wages_milli"].as_i64().unwrap_or(0));
-    let local_parts = Milli(lua_out["local_parts_milli"].as_i64().unwrap_or(0));
-    let tax = Milli(lua_out["tax_milli"].as_i64().unwrap_or(0));
-    let dividend = Milli(lua_out["dividend_milli"].as_i64().unwrap_or(0));
+    let (pay_sup_raw, wages_raw, local_parts_raw, rem_proceeds, cost) = if has_supplier {
+        let ps = sup_price.raw().max(0).min(avail);
+        let rem = ps.max(proc_raw.min(avail));
+        (ps, 0, 0, rem, ps)
+    } else if has_prepaid {
+        let mat_paid = prepaid_val.raw().max(0).min(proc_raw);
+        let rem = avail.min((proc_raw - mat_paid).max(0));
+        let wg = rem.min(labor_bill);
+        (0, wg, 0, rem, wg)
+    } else {
+        let rem = proc_raw.min(avail);
+        let cst = rem.min(specs.estimated_cost.raw().max(0));
+        let wg = cst.min(labor_bill);
+        let lp = (cst - wg).max(0);
+        (0, wg, lp, rem, cst)
+    };
+
+    let profit = (rem_proceeds - cost).max(0);
+    let tax_raw = ((profit as i128 * i128::from(rate)) / 10_000) as i64;
+    let div_raw = (profit - tax_raw).max(0);
+
+    let pay_supplier = Milli(pay_sup_raw);
+    let wages = Milli(wages_raw);
+    let local_parts = Milli(local_parts_raw);
+    let tax = Milli(tax_raw);
+    let dividend = Milli(div_raw);
 
     if let Some(cid) = sup_cid_opt {
         if pay_supplier > Milli::ZERO {
@@ -190,22 +225,45 @@ fn fleet_ships_json(w: &WorldV2, p: &PolityState) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Zero-Lua daily-safe fleet upkeep projection consuming pre-baked `/banking_daily/pf_*` rules
-/// from `scripts/v2/formulas/baked_finance_science.lua` (`DailyLuaCalls == 0` inside `ai::react_daily`).
+/// Zero-Lua daily-safe fleet upkeep projection consuming shared `/contracts_daily/public_finance/*`
+/// and `/banking_daily/pf_*` rules (`DailyLuaCalls == 0` inside `ai::react_daily`, identical to
+/// `finance_and_contracts.lua::evaluate_polity_upkeep_and_payroll`).
 fn monthly_upkeep(w: &WorldV2, p: &PolityState) -> Milli {
     use super::vic3_economy::mul_milli;
     let sla_upkeep = compute_sla_upkeep(w, p);
-    let luts = w.luts();
-    let e_div = luts
-        .rule_i64("/banking_daily/pf_ship_daily_energy_supply_div", 12)
-        .max(1);
-    let e_min = luts.rule_i64("/banking_daily/pf_ship_daily_min_energy_milli", 50);
-    let f_per_1k = luts.rule_i64("/banking_daily/pf_ship_daily_food_per_1k_crew_milli", 8);
-    let a_add = luts.rule_i64("/banking_daily/pf_ship_daily_alloys_round_add", 40_000);
-    let a_div = luts
-        .rule_i64("/banking_daily/pf_ship_daily_alloys_div", 80_000)
-        .max(1);
-    let month_days = luts.rule_i64("/banking_daily/pf_month_days", 30).max(1);
+    let e_div = pf_rule_i64(
+        w,
+        "ship_daily_energy_supply_div",
+        Some("/banking_daily/pf_ship_daily_energy_supply_div"),
+        12,
+    )
+    .max(1);
+    let e_min = pf_rule_i64(
+        w,
+        "ship_daily_min_energy_milli",
+        Some("/banking_daily/pf_ship_daily_min_energy_milli"),
+        50,
+    );
+    let f_per_1k = pf_rule_i64(
+        w,
+        "ship_daily_food_per_1k_crew_milli",
+        Some("/banking_daily/pf_ship_daily_food_per_1k_crew_milli"),
+        8,
+    );
+    let a_add = pf_rule_i64(
+        w,
+        "ship_daily_alloys_round_add",
+        Some("/banking_daily/pf_ship_daily_alloys_round_add"),
+        40_000,
+    );
+    let a_div = pf_rule_i64(
+        w,
+        "ship_daily_alloys_div",
+        Some("/banking_daily/pf_ship_daily_alloys_div"),
+        80_000,
+    )
+    .max(1);
+    let month_days = pf_rule_i64(w, "month_days", Some("/banking_daily/pf_month_days"), 30).max(1);
 
     let owner = OwnerId::Polity(p.id.clone());
     let mut food = Milli::ZERO;

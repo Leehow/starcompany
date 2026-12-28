@@ -32,19 +32,19 @@ function M.build_baked_rules()
     wounded_focus_bonus[hp_pct + 1] = ((100 - hp_pct) * wmax) // 100
   end
 
-  -- 3. 战场拥挤度衰减表 `crowding_phi_bp[1..40]` (ratio_tenths = 1..40, 即 10%..400%)
+  -- 3. 战场拥挤度衰减表 `crowding_phi_bp[1..401]` (ratio_pct = 100..500, 步长 100 bp = 1%, 线性插值)
+  -- 公式: `phi(ratio_bp) = clamp((10000 * 10000 + cw * (ratio_bp - 10000)) // ratio_bp, min_phi, 10000)`
   local cw = nr.naval_combat.crowding_overflow_weight_bp
   local min_phi = nr.naval_combat.crowding_min_phi_bp
   local crowding_phi_bp = {}
-  for rt = 1, 40 do
-    local ratio_bp = rt * 1000
+  for idx = 0, 400 do
+    local ratio_bp = 10000 + idx * 100
     if ratio_bp <= 10000 then
-      crowding_phi_bp[rt] = 10000
+      crowding_phi_bp[idx + 1] = 10000
     else
-      local overflow_bp = ((ratio_bp - 10000) * cw) // 10000
-      local denom = 10000 + overflow_bp
-      local phi = 100000000 // denom
-      crowding_phi_bp[rt] = CTX.clamp(phi, min_phi, 10000)
+      local num = 100000000 + cw * (ratio_bp - 10000)
+      local phi = num // ratio_bp
+      crowding_phi_bp[idx + 1] = CTX.clamp(phi, min_phi, 10000)
     end
   end
 
@@ -88,7 +88,7 @@ function M.build_baked_rules()
     )
   end
 
-  -- 6. 跳帮突击艇防空拦截折损 1D 查找表 (ratio_hundredths = 100 * d_batch // n_batch, k = 0..80, 步长 10)
+  -- 6. 跳帮突击艇防空拦截折损 1D 查找表 (ratio_hundredths = 100 * d_batch // n_batch, k = 0..400, 步长 2, 覆盖 r = 0..800)
   local spd = bg.shuttle_and_pd
   local pd_loss_t1 = {}
   local pd_loss_t2 = {}
@@ -96,12 +96,12 @@ function M.build_baked_rules()
   local a1 = spd.shuttle_armor_per_head.t1_standard
   local a2 = spd.shuttle_armor_per_head.t2_armored
   local a3 = spd.shuttle_armor_per_head.t3_heavy
-  for k = 0, 80 do
-    local r = k * 10
+  for k = 0, 400 do
+    local r = k * 2
     if r <= 0 then
-      pd_loss_t1[k + 1] = 0
-      pd_loss_t2[k + 1] = 0
-      pd_loss_t3[k + 1] = 0
+      pd_loss_t1[k + 1] = spd.pd_loss_min_bp
+      pd_loss_t2[k + 1] = spd.pd_loss_min_bp
+      pd_loss_t3[k + 1] = spd.pd_loss_min_bp
     else
       pd_loss_t1[k + 1] = CTX.clamp((r * 10000) // (r + a1), spd.pd_loss_min_bp, spd.pd_loss_max_bp)
       pd_loss_t2[k + 1] = CTX.clamp((r * 10000) // (r + a2), spd.pd_loss_min_bp, spd.pd_loss_max_bp)
@@ -217,6 +217,7 @@ function M.build_baked_rules()
       evasion_min_hit_bp = cf.regional_damage_and_malfunction.evasion_min_hit_bp,
       movement = nr.movement_and_logistics,
       combat = nr.naval_combat,
+      commands_and_diplomacy = nr.commands_and_diplomacy,
       blueprint_processes = nr.blueprint_processes,
       hull_baselines = nr.hull_baselines,
       blueprint_engineering = nr.blueprint_engineering,
@@ -247,8 +248,12 @@ function M.build_baked_rules()
       pd_loss_t1 = pd_loss_t1,
       pd_loss_t2 = pd_loss_t2,
       pd_loss_t3 = pd_loss_t3,
+      pd_loss_step = 2,
       corridor_combat = bg.corridor_combat,
       boarding_tactics = cf.boarding_tactics,
+      emergency_actions = bg.emergency_actions,
+      prisoners_and_reverse_engineering = bg.prisoners_and_reverse_engineering,
+      bio_excision = cf.bio_excision,
     },
     ground = {
       fort_def_power_lut = fort_def_power_lut,
@@ -259,8 +264,27 @@ function M.build_baked_rules()
       wild_capture_evac_loss_bp = im.force_transfer.wild_capture_evac_loss_bp,
       mobilization = im.mobilization,
       occupation = im.occupation,
+      bio_excision = cf.bio_excision,
+      intel_lab = cf.intel_lab_and_sharing,
       human_intel = {
         min_active_depth_bp = hw.min_active_depth_bp,
+        classify_min_depth_bp = hw.classify_min_depth_bp,
+        classify_missile_bp = 3200,
+        classify_thermal_bp = 3500,
+        classify_kinetic_bp = 4500,
+        classify_heavy_armor_bp = 4000,
+        smooth_old_weight_pct = hw.smooth_old_weight_pct,
+        smooth_new_weight_pct = hw.smooth_new_weight_pct,
+        swarm_round_base_depth_gain = hw.swarm_round_base_depth_gain,
+        swarm_round_kill_depth_gain = hw.swarm_round_kill_depth_gain,
+        swarm_round_loss_depth_gain = hw.swarm_round_loss_depth_gain,
+        swarm_round_depth_cap = hw.swarm_round_depth_cap,
+        swarm_global_share_pct = hw.swarm_global_share_pct,
+        swarm_global_min_gain = hw.swarm_global_min_gain,
+        human_round_base_depth_gain = hw.human_round_base_depth_gain,
+        human_round_kill_depth_gain = hw.human_round_kill_depth_gain,
+        human_round_loss_depth_gain = hw.human_round_loss_depth_gain,
+        human_round_depth_cap = hw.human_round_depth_cap,
         resist_asymmetry_threshold_bp = hw.resist_asymmetry_threshold_bp,
         thin_pd_threshold_bp = hw.thin_pd_threshold_bp,
         max_volley_mult_bp = hw.max_volley_mult_bp,
@@ -270,6 +294,10 @@ function M.build_baked_rules()
         thin_pd_mis_add_lut = thin_pd_mis_add_lut,
         incoming_mit_lut = human_incoming_mit_lut,
       },
+    },
+    wild_interactions = {
+      enclave_capture_mat_char_bp = wf.interactions.enclave_capture_mat_char_bp,
+      enclave_capture_frontier_work_milli = wf.interactions.enclave_capture_frontier_work_cr * 1000,
     },
     swarm_castes = swarm_castes,
     swarm_daily = {

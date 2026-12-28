@@ -1472,7 +1472,9 @@ pub(in crate::v2) fn deliver_priority_queue(
         }
         // 3b. Other operational domestic firms in the same polity (nearest hops first)
         if remaining > Milli::ZERO {
-            if let Some(sector) = corporate_market::sector_for_commodity(&res) {
+            if let Some(sector) =
+                corporate_market::sector_for_commodity_with_bundle(w.data(), w.try_luts(), &res)
+            {
                 let mut alt_firms: Vec<(u32, String, String)> = w
                     .galaxy
                     .planets

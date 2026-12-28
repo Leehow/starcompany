@@ -798,21 +798,30 @@ pub fn on_enclave_surface_captured(
     // Tangible real-goods salvage / relic R&D reward (ZERO External credit conjuring!)
     let mut note = format!("彻底肃清「{}」据点！", kind.name_zh());
     if let Some(cid) = world.host_corp_id_for_polity(victor_polity_id) {
-        let cap_lua = crate::v2::policy_host::eval_world_lua_policy(
-            world,
-            "combat/crisis_and_wild_rules.lua",
-            "evaluate_wild_interaction",
-            &serde_json::json!({ "action": "enclave_capture" }),
-        )?;
-        let mat_char_bp = cap_lua
-            .get("enclave_capture_mat_char_bp")
+        let mat_char_bp = world
+            .try_luts()
+            .and_then(|l| l.rule_at("/wild_interactions/enclave_capture_mat_char_bp"))
             .and_then(serde_json::Value::as_i64)
-            .unwrap_or(400)
+            .unwrap_or_else(|| {
+                world.data().i64_at(
+                    "/crises/wild_factions/interactions/enclave_capture_mat_char_bp",
+                    400,
+                )
+            })
             .max(0) as u16;
-        let fr_work_milli = cap_lua
-            .get("enclave_capture_frontier_work_milli")
+        let fr_work_milli = world
+            .try_luts()
+            .and_then(|l| l.rule_at("/wild_interactions/enclave_capture_frontier_work_milli"))
             .and_then(serde_json::Value::as_i64)
-            .unwrap_or(140_000)
+            .unwrap_or_else(|| {
+                world
+                    .data()
+                    .i64_at(
+                        "/crises/wild_factions/interactions/enclave_capture_frontier_work_cr",
+                        140,
+                    )
+                    * 1_000
+            })
             .max(0);
         if kind == WildFactionKind::SilicantConcord {
             if let Some(c) = world.corps.get_mut(&cid) {
@@ -1005,15 +1014,27 @@ fn build_wild_ship_specs_scaled_for_world(
     let is_cruiser = !matches!(hull_class, HullClass::Corvette);
     let is_battleship = matches!(hull_class, HullClass::Battleship);
     let fid = kind.polity_id();
-    let tmpl_key = if is_cruiser {
+    let use_baked_bs = is_battleship
+        && luts
+            .and_then(|l| l.rule_at(&format!("/wild_ships/{fid}/battleship_template")))
+            .is_some();
+    let tmpl_key = if use_baked_bs {
+        "battleship_template"
+    } else if is_cruiser {
+        "cruiser_template"
+    } else {
+        "corvette_template"
+    };
+    let json_tmpl_key = if is_cruiser {
         "cruiser_template"
     } else {
         "corvette_template"
     };
     let get_stat = |field: &str, fb: i64| -> i64 {
         let bptr = format!("/wild_ships/{fid}/{tmpl_key}/{field}");
-        let dptr = format!("/crises/wild_factions/factions/{fid}/{tmpl_key}/{field}");
-        luts.map(|l| l.rule_i64(&bptr, fb))
+        let dptr = format!("/crises/wild_factions/factions/{fid}/{json_tmpl_key}/{field}");
+        luts.and_then(|l| l.rule_at(&bptr))
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or_else(|| data.i64_at(&dptr, fb))
     };
     let armor = get_stat("armor", 22_000);
@@ -1028,10 +1049,17 @@ fn build_wild_ship_specs_scaled_for_world(
     let kres = get_stat("kres", 1_800) as u32;
     let tres = get_stat("tres", 600) as u32;
     let ew = get_stat("ew", 200) as u32;
-    let doc = data.str_at(
-        &format!("/crises/wild_factions/factions/{fid}/{tmpl_key}/doctrine"),
-        "railgun",
-    );
+    let doc = luts
+        .and_then(|l| l.rule_at(&format!("/wild_ships/{fid}/{tmpl_key}/doctrine")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            data.str_at(
+                &format!("/crises/wild_factions/factions/{fid}/{json_tmpl_key}/doctrine"),
+                "railgun",
+            )
+            .to_string()
+        });
 
     let bs_scale_bp = data
         .wild_factions
@@ -1055,7 +1083,7 @@ fn build_wild_ship_specs_scaled_for_world(
     ) as u32;
 
     let scale = |v: i64| -> i64 {
-        let base_s = if is_battleship {
+        let base_s = if is_battleship && !use_baked_bs {
             (v as i128 * bs_scale_bp) / 10_000
         } else {
             v as i128
@@ -1068,7 +1096,7 @@ fn build_wild_ship_specs_scaled_for_world(
     let eff_mis = scale(mis);
     let eff_pd = scale(pd);
     let eff_pen = {
-        let bp_p = if is_battleship {
+        let bp_p = if is_battleship && !use_baked_bs {
             (pen as i128 * bs_pen_bp) / 10_000
         } else {
             pen as i128
@@ -1077,12 +1105,12 @@ fn build_wild_ship_specs_scaled_for_world(
     };
     let eff_hp = scale(hp).min(140_000_000);
     let eff_fire = eff_kin.saturating_add(eff_thm).saturating_add(eff_mis).min(45_000_000);
-    let eff_accel = if is_battleship {
+    let eff_accel = if is_battleship && !use_baked_bs {
         ((accel as i128 * bs_accel_bp) / 10_000) as i64
     } else {
         accel
     };
-    let eff_ev = if is_battleship {
+    let eff_ev = if is_battleship && !use_baked_bs {
         (ev * bs_ev_pct) / 100
     } else {
         ev
@@ -1296,7 +1324,7 @@ pub fn spawn_wild_factions_now(world: &mut WorldV2) -> Result<Vec<String>, CoreE
                 capital_planet_id: pl_id.clone(),
                 war_bonds_issued: Milli::ZERO,
                 war_bond_cap: Milli::ZERO,
-                fiscal: Vic3FiscalPolicy::default(),
+                fiscal: Vic3FiscalPolicy::from_data(world.data()),
                 diplomacy: BTreeMap::new(),
                 pop_pools: BTreeMap::new(),
                 fleets: BTreeMap::new(),

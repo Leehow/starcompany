@@ -18,6 +18,7 @@
     "赤焰边疆特许造船厂"
   ],
   "genesis_balances": {
+    "start_year": 2200,
     "player_treasury_cr": 26000,
     "ai_treasury_cr": 22000,
     "households_cr": 14000,
@@ -105,6 +106,9 @@
     "precision_electronics": 1800,
     "civilian_mfg": 1500,
     "luxury_guild": 2200
+  },
+  "default_fiscal": {
+    "city_consumption_tax_bp": 1000
   },
   "demonstrator": {
     "max_lead_days": 3600,

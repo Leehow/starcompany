@@ -25,6 +25,7 @@
     "combat_cycle_weight": 10,
     "service_part_month_weight": 1,
     "max_service_part_months": 500000,
+    "max_weighted_exposure": 360,
     "maturity_isqrt_scale": 560,
     "maturity_isqrt_div": 10
   },

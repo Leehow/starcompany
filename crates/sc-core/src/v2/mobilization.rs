@@ -67,6 +67,22 @@ pub struct Report {
 }
 
 #[inline]
+pub fn book_from_data(data: &sc_v2_data::types::CompiledV2Data) -> Book {
+    Book {
+        policy: super::policy::policy_state_from_data(data),
+        ..Default::default()
+    }
+}
+
+fn ensure_book<'a>(w: &'a mut WorldV2, id: &str) -> &'a mut Book {
+    if !w.ledger.mobilization.contains_key(id) {
+        let init = book_from_data(w.data());
+        w.ledger.mobilization.insert(id.to_string(), init);
+    }
+    w.ledger.mobilization.get_mut(id).unwrap()
+}
+
+#[inline]
 fn mob_rule_i64(w: &WorldV2, baked_ptr: &str, data_ptr: &str, fallback: i64) -> i64 {
     w.try_luts()
         .map(|l| l.rule_i64(baked_ptr, fallback))
@@ -106,7 +122,7 @@ fn limit(w: &WorldV2, id: &str) -> Milli {
         .min((target - p.war_bonds_issued).max(Milli::ZERO))
 }
 pub fn report(w: &WorldV2, id: &str) -> Report {
-    let blank = Book::default();
+    let blank = book_from_data(w.data());
     let b = w.ledger.mobilization.get(id).unwrap_or(&blank);
     let due = b.lots.iter().map(|l| l.due).min();
     let sum = |m: u32| {
@@ -148,10 +164,11 @@ fn migrate(w: &mut WorldV2, id: &str) {
         100,
     );
     let outstanding = w.polities[id].war_bonds_issued;
-    let b = w.ledger.mobilization.entry(id.into()).or_default();
+    let next_due = w.clock.month_index() + w.rules_cfg.bond_months;
+    let b = ensure_book(w, id);
     if outstanding.raw() > 0 && b.lots.is_empty() {
         b.lots.push(Lot {
-            due: w.clock.month_index() + w.rules_cfg.bond_months,
+            due: next_due,
             principal: outstanding,
             bp: mig_bp,
         });
@@ -190,8 +207,8 @@ pub fn issue(w: &mut WorldV2, id: &str, amount: Milli) -> Result<(), CoreError> 
     Ok(())
 }
 pub fn withhold(w: &mut WorldV2, id: &str, gross: Milli) -> Result<Milli, CoreError> {
-    let b = w.ledger.mobilization.entry(id.into()).or_default();
-    let tax = gross.mul_bp_floor(b.tax_bp as i64);
+    let tax_bp = ensure_book(w, id).tax_bp;
+    let tax = gross.mul_bp_floor(tax_bp as i64);
     if tax.raw() > 0 {
         w.ledger.transfer(
             AccountId::Households(id.into()),
@@ -259,34 +276,47 @@ pub fn close_month(w: &mut WorldV2, id: &str) -> Result<bool, CoreError> {
     let basket = domestic_price(w, id, "food") + domestic_price(w, id, "consumer_goods");
     let a = AccountId::Polity(id.into());
     let cash = w.ledger.balance(&a);
-    let next_tax_rev = {
+    let (prev_basket, next_tax_rev, monthly_offer_snap_net) = {
         let b = w.ledger.mobilization.get(id).unwrap();
-        w.polities[id].last_monthly_tax_revenue + b.tax
+        (
+            b.basket,
+            w.polities[id].last_monthly_tax_revenue + b.tax,
+            (b.monthly_offer, b.net),
+        )
     };
     let lua_mob = crate::v2::policy_host::eval_world_lua_policy(
         w,
         "combat/combat_rules.lua",
         "evaluate_mobilization_month",
         &serde_json::json!({
+            "prev_basket_milli": prev_basket.raw(),
+            "cur_basket_milli": basket.raw(),
             "last_monthly_tax_milli": next_tax_rev.raw(),
             "households_balance_milli": w.ledger.balance(&AccountId::Households(id.into())).raw(),
+            "monthly_offer_milli": monthly_offer_snap_net.0.raw(),
+            "net_wage_milli": monthly_offer_snap_net.1.raw(),
         }),
     )?;
     let cap_milli = lua_mob
         .get("war_bond_cap_milli")
         .and_then(serde_json::Value::as_i64)
         .unwrap_or_else(|| next_tax_rev.raw().saturating_mul(12).max(5_000_000));
+    let lua_inflation_bp = lua_mob
+        .get("inflation_bp")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .clamp(-10_000, 10_000);
+    let lua_eff_offer = lua_mob
+        .get("effective_offer_milli")
+        .and_then(serde_json::Value::as_i64)
+        .map(|v| Milli(v.max(0)));
 
     let b = w.ledger.mobilization.get_mut(id).unwrap();
-    b.inflation_bp = if b.basket.raw() > 0 {
-        (((basket - b.basket).raw() as i128 * 10000) / b.basket.raw() as i128).clamp(-10000, 10000)
-            as i64
-    } else {
-        0
-    };
+    b.inflation_bp = lua_inflation_bp;
     b.basket = basket;
     b.last_tax = std::mem::take(&mut b.tax);
-    let offer = b.monthly_offer.min(std::mem::take(&mut b.net));
+    let raw_net = std::mem::take(&mut b.net);
+    let offer = lua_eff_offer.unwrap_or_else(|| b.monthly_offer.min(raw_net));
     let p = w.polities.get_mut(id).unwrap();
     p.last_monthly_tax_revenue += b.last_tax;
     p.war_bond_cap = Milli(cap_milli.max(0));
@@ -493,11 +523,12 @@ pub fn reserve_with_cap(
         };
         qty >= cur_free
     };
-    let book = w.ledger.mobilization.entry(id.into()).or_default();
+    let now_day = w.clock.day;
+    let book = ensure_book(w, id);
     book.carrier.saturated |= full;
     let trips = &mut book.trips;
-    trips.retain(|day, _| *day > w.clock.day);
-    *trips.entry(w.clock.day + days).or_default() += qty;
+    trips.retain(|day, _| *day > now_day);
+    *trips.entry(now_day + days).or_default() += qty;
 }
 
 pub fn reserve(w: &mut WorldV2, id: &str, qty: Milli, days: u64) {
@@ -601,12 +632,13 @@ pub(super) fn request(w: &mut WorldV2, cid: &str, bp: &str, quote: &ShipBuildQuo
         2,
     )
     .max(1) as u64;
-    let book = w.ledger.mobilization.entry(id).or_default();
-    book.requests.retain(|_, r| r.expires > w.clock.day);
+    let now_day = w.clock.day;
+    let book = ensure_book(w, &id);
+    book.requests.retain(|_, r| r.expires > now_day);
     book.requests.insert(
         format!("{cid}/{bp}"),
         Request {
-            expires: w.clock.day + exp_months * DAYS_PER_MONTH_V2,
+            expires: now_day + exp_months * DAYS_PER_MONTH_V2,
             quantities,
         },
     );
@@ -811,12 +843,13 @@ fn domestic_loads(
 }
 
 pub fn extend_trip(w: &mut WorldV2, id: &str, qty: Milli, until: u64, delay: u64) {
-    let trips = &mut w.ledger.mobilization.entry(id.into()).or_default().trips;
+    let now_day = w.clock.day;
+    let trips = &mut ensure_book(w, id).trips;
     if let Some(old) = trips.get_mut(&until) {
         *old = (*old - qty).max(Milli::ZERO);
     }
     trips.retain(|_, v| v.raw() > 0);
-    *trips.entry(until.max(w.clock.day) + delay).or_default() += qty;
+    *trips.entry(until.max(now_day) + delay).or_default() += qty;
 }
 
 #[cfg(test)]

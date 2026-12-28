@@ -5,6 +5,37 @@
 
 local M = {}
 
+local function compute_baked_charter_fee_milli(voy, due_bp)
+  local min_due = voy.min_voyage_due_bp or 1500
+  local max_due = voy.max_voyage_due_bp or 5500
+  local base_cr = voy.charter_fee_base_cr or 350
+  local span_cr = voy.charter_fee_span_cr or 450
+  local span = math.max(1, max_due - min_due)
+  local weight_bp = (CTX.clamp(max_due - due_bp, 0, span) * 10000) // span
+  return base_cr * 1000 + ((span_cr * 1000 * weight_bp) // 10000)
+end
+
+local function build_baked_charter_schedule(voy)
+  local min_due = voy.min_voyage_due_bp or 1500
+  local max_due = voy.max_voyage_due_bp or 5500
+  local def_due = voy.default_voyage_due_bp or 2500
+  local raw_bps = voy.schedule_due_bps or { 1500, 2000, 2500, 3000, 3500, 4500, 5500 }
+  local cands = { min_due, def_due, max_due }
+  for i = 1, #raw_bps do
+    cands[#cands + 1] = raw_bps[i]
+  end
+  local out = {}
+  local seen = {}
+  for i = 1, #cands do
+    local bp = cands[i]
+    if bp >= min_due and bp <= max_due and not seen[bp] then
+      seen[bp] = true
+      out[#out + 1] = { bp, compute_baked_charter_fee_milli(voy, bp) }
+    end
+  end
+  return out
+end
+
 function M.build_baked_rules()
   local cdp = DATA.governance.court_dynasty_policy
   local pol = cdp.policy
@@ -180,6 +211,13 @@ function M.build_baked_rules()
       trade_rev_div_milli = math.max(1, vrd.trade_rev_div_milli),
       trade_rev_max_pts = vrd.trade_rev_max_pts,
       ws_cash_floor_cr = vrd.ws_cash_floor_cr,
+      voyager_seed_and_6m_reserve_cr = voy.voyager_seed_and_6m_reserve_cr,
+      min_voyage_due_bp = voy.min_voyage_due_bp,
+      max_voyage_due_bp = voy.max_voyage_due_bp,
+      default_voyage_due_bp = voy.default_voyage_due_bp,
+      charter_fee_base_cr = voy.charter_fee_base_cr,
+      charter_fee_span_cr = voy.charter_fee_span_cr,
+      charter_fee_schedule = build_baked_charter_schedule(voy),
     },
     survey_daily = {
       base_daily_rate_bp = sv.base_daily_rate_bp,
@@ -198,6 +236,24 @@ function M.build_baked_rules()
       offer_expiry_days = svo.offer_expiry_days,
       min_capability_bp = svo.min_capability_bp,
       commercial_ship_cap_bp = svo.commercial_ship_cap_bp,
+      standard_base_fee_cr = (sv.tiers and sv.tiers.standard and sv.tiers.standard.base_fee_cr) or 40,
+      astral_beacon_fee_mult_bp = sv.astral_beacon_fee_mult_bp or 6000,
+      astral_beacon_min_fee_cr = sv.astral_beacon_min_fee_cr or 10,
+      blueprint_capability = {
+        base_bp = (sv.blueprint_capability and sv.blueprint_capability.base_bp) or 10500,
+        max_bp = (sv.blueprint_capability and sv.blueprint_capability.max_bp) or 18000,
+        dv_cap_bp = (sv.blueprint_capability and sv.blueprint_capability.dv_cap_bp) or 3000,
+        dv_floor_milli = (sv.blueprint_capability and sv.blueprint_capability.dv_floor_milli) or 3500,
+        dv_div = math.max(1, (sv.blueprint_capability and sv.blueprint_capability.dv_div) or 2),
+        accel_cap_bp = (sv.blueprint_capability and sv.blueprint_capability.accel_cap_bp) or 1500,
+        accel_floor_milli = (sv.blueprint_capability and sv.blueprint_capability.accel_floor_milli) or 1200,
+        accel_div = math.max(1, (sv.blueprint_capability and sv.blueprint_capability.accel_div) or 2),
+        ew_cap_bp = (sv.blueprint_capability and sv.blueprint_capability.ew_cap_bp) or 1500,
+        ew_div = math.max(1, (sv.blueprint_capability and sv.blueprint_capability.ew_div) or 2),
+        rel_cap_bp = (sv.blueprint_capability and sv.blueprint_capability.rel_cap_bp) or 1500,
+        rel_floor_bp = (sv.blueprint_capability and sv.blueprint_capability.rel_floor_bp) or 8000,
+        rel_div = math.max(1, (sv.blueprint_capability and sv.blueprint_capability.rel_div) or 2),
+      },
     },
   }
 end

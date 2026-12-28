@@ -888,19 +888,38 @@ impl HullArchitectureStyle {
         data: &CompiledV2Data,
         chassis: BlockChassisTier,
     ) -> Vec<String> {
-        let ptr = format!(
-            "/shipbuilding/alien_and_damage/hull_styles/{}/deck_layer_labels_zh/{}",
-            self.as_str(),
-            chassis.as_str()
+        let map_ptr = format!(
+            "/shipbuilding/alien_and_damage/hull_styles/{}/deck_layer_labels_zh",
+            self.as_str()
         );
-        data.section(&ptr)
+        if let Some(arr) = data
+            .section(&map_ptr)
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get(chassis.as_str()))
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
+        {
+            return arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(topo) = data.hull_topologies.chassis.get(chassis.as_str()) {
+            return topo
+                .deck_zs
+                .iter()
+                .map(|&z| {
+                    let z_key = z.to_string();
+                    topo.deck_labels_zh.get(&z_key).cloned().unwrap_or_else(|| {
+                        if z > 0 {
+                            format!("甲板层 D+{z}")
+                        } else {
+                            format!("甲板层 D{z}")
+                        }
+                    })
+                })
+                .collect();
+        }
+        Vec::new()
     }
 
     pub fn deck_layer_labels_zh(self, chassis: BlockChassisTier) -> Vec<String> {
@@ -908,8 +927,16 @@ impl HullArchitectureStyle {
     }
 
     pub fn from_polity_id_with_data(data: &CompiledV2Data, polity_id: &str) -> Self {
-        let ptr = format!("/shipbuilding/alien_and_damage/polity_to_hull_style/{polity_id}");
-        let k = data.str_at(&ptr, "imperial_modular");
+        let default_key = data.str_at(
+            "/shipbuilding/alien_and_damage/default_hull_style",
+            "imperial_modular",
+        );
+        let k = data
+            .section("/shipbuilding/alien_and_damage/polity_to_hull_style")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get(polity_id))
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_key);
         Self::from_key(k).unwrap_or(Self::ImperialModular)
     }
 

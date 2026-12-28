@@ -320,28 +320,121 @@ pub fn compute_survey_tier_quotes(
     Vec::new()
 }
 
-/// Compute survey vessel capability in bp bound to `data` via `world/survey_and_galaxy.lua`.
+/// Compute standard survey fee in `Milli` from pre-baked `survey_daily` rules or active `CompiledV2Data` (`0` Lua calls).
+pub fn compute_standard_survey_cost_milli(world: &WorldV2) -> Milli {
+    let base_cr = world
+        .try_luts()
+        .and_then(|l| l.rule_at("/survey_daily/standard_base_fee_cr"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| {
+            world.data().i64_at(
+                "/world/survey_and_galaxy/survey/tiers/standard/base_fee_cr",
+                40,
+            )
+        });
+    Milli::from_int(base_cr.max(0))
+}
+
+/// Compute polity-specific standard survey fee in `Milli` (honoring `AstralBeacon` discount, `0` Lua calls).
+pub fn compute_standard_survey_cost_for_polity_milli(world: &WorldV2, polity_id: &str) -> Milli {
+    let raw = compute_standard_survey_cost_milli(world).raw();
+    if crate::v2::planetary::has_completed_wonder(world, polity_id, EmpireWonderKind::AstralBeacon)
+    {
+        let mult_bp = world
+            .try_luts()
+            .and_then(|l| l.rule_at("/survey_daily/astral_beacon_fee_mult_bp"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                world.data().i64_at(
+                    "/world/survey_and_galaxy/survey/astral_beacon_fee_mult_bp",
+                    6_000,
+                )
+            });
+        let min_cr = world
+            .try_luts()
+            .and_then(|l| l.rule_at("/survey_daily/astral_beacon_min_fee_cr"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| {
+                world.data().i64_at(
+                    "/world/survey_and_galaxy/survey/astral_beacon_min_fee_cr",
+                    10,
+                )
+            });
+        let disc = sc_v2_data::ops::math::mul_bp(raw, mult_bp);
+        Milli((min_cr.max(0) * 1_000).max(disc))
+    } else {
+        Milli(raw)
+    }
+}
+
+/// Compute survey vessel capability in bp from pre-baked `survey_daily.blueprint_capability` rules (`0` Lua calls).
+pub fn compute_blueprint_survey_capability_bp_with_bundle(
+    data: &CompiledV2Data,
+    luts: Option<&BakedLutBank>,
+    specs: &FrozenShipSpecs,
+) -> u32 {
+    let bc_i64 = |field: &str, fb: i64| -> i64 {
+        let lp = format!("/survey_daily/blueprint_capability/{field}");
+        let dp = format!("/world/survey_and_galaxy/survey/blueprint_capability/{field}");
+        luts.and_then(|l| l.rule_at(&lp))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| data.i64_at(&dp, fb))
+    };
+    let base_bp = bc_i64("base_bp", 10_500);
+    let max_bp = bc_i64("max_bp", 18_000);
+    let dv_bonus = bc_i64("dv_cap_bp", 3_000).min(
+        0.max(specs.delta_v_milli - bc_i64("dv_floor_milli", 3_500))
+            .div_euclid(bc_i64("dv_div", 2).max(1)),
+    );
+    let accel_bonus = bc_i64("accel_cap_bp", 1_500).min(
+        0.max(specs.accel_milli - bc_i64("accel_floor_milli", 1_200))
+            .div_euclid(bc_i64("accel_div", 2).max(1)),
+    );
+    let ew_bonus = bc_i64("ew_cap_bp", 1_500).min(
+        0.max(i64::from(specs.ew_power_bp))
+            .div_euclid(bc_i64("ew_div", 2).max(1)),
+    );
+    let rel_bonus = bc_i64("rel_cap_bp", 1_500).min(
+        0.max(i64::from(specs.reliability_bp) - bc_i64("rel_floor_bp", 8_000))
+            .div_euclid(bc_i64("rel_div", 2).max(1)),
+    );
+    (base_bp + dv_bonus + accel_bonus + ew_bonus + rel_bonus)
+        .clamp(base_bp, max_bp)
+        .max(0) as u32
+}
+
+/// Compute survey vessel capability in bp bound to `data`: delegates to live
+/// `world/survey_and_galaxy.lua::compute_blueprint_survey_capability` outside daily ticks
+/// and baked `survey_daily.blueprint_capability` rules inside daily ticks (`0` daily Lua calls).
 pub fn compute_blueprint_survey_capability_bp_with_data(
     data: &Arc<CompiledV2Data>,
     specs: &FrozenShipSpecs,
 ) -> u32 {
-    let ctx = serde_json::json!({
-        "delta_v_milli": specs.delta_v_milli,
-        "accel_milli": specs.accel_milli,
-        "ew_power_bp": specs.ew_power_bp,
-        "reliability_bp": specs.reliability_bp,
-    });
-    if let Ok(out) = eval_data_lua_policy(
-        data,
-        "world/survey_and_galaxy.lua",
-        "compute_blueprint_survey_capability",
-        &ctx,
-    ) {
-        if let Some(cap) = out.get("capability_bp").and_then(|v| v.as_u64()) {
-            return cap as u32;
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        let ctx = serde_json::json!({
+            "delta_v_milli": specs.delta_v_milli,
+            "accel_milli": specs.accel_milli,
+            "ew_power_bp": specs.ew_power_bp,
+            "reliability_bp": specs.reliability_bp,
+        });
+        if let Ok(out) = eval_data_lua_policy(
+            data,
+            "world/survey_and_galaxy.lua",
+            "compute_blueprint_survey_capability",
+            &ctx,
+        ) {
+            if let Some(cap) = out.get("capability_bp").and_then(serde_json::Value::as_u64) {
+                return cap as u32;
+            }
         }
     }
-    10_500
+    let base = CompiledV2Data::official_base();
+    if data.bundle_hash == base.bundle_hash {
+        let luts = crate::v2::policy_host::official_base_luts();
+        compute_blueprint_survey_capability_bp_with_bundle(data, Some(&luts), specs)
+    } else {
+        compute_blueprint_survey_capability_bp_with_bundle(data, None, specs)
+    }
 }
 
 /// Compute survey vessel capability in bp (`10_500..=18_000`) derived strictly from real ship specs.
@@ -928,13 +1021,31 @@ fn start_survey_build(
                 HullClass::Survey,
                 "survey_scout",
             );
-            let specs = crate::v2::corp_industry::evaluate_modular_blueprint_specs_with_data(
-                &rules_data,
-                world.corps.get(corp_id),
-                HullClass::Survey,
-                &slots,
-                "proc_budget_cast",
-            );
+            let specs = if crate::v2::policy_host::is_in_daily_sim_phase() {
+                super::contracts::build_npc_anchor_quote(
+                    world,
+                    &polity_id,
+                    &crate::v2::types::RfqSpec {
+                        hull_class: HullClass::Survey,
+                        quantity: 1,
+                        min_armor_milli: 0,
+                        min_firepower_milli: 0,
+                        min_delta_v_milli: 0,
+                        max_crew_nominal: 0,
+                        deadline_day: world.clock.day,
+                        price_cap_per_ship: Milli::ZERO,
+                    },
+                )
+                .specs
+            } else {
+                crate::v2::corp_industry::evaluate_modular_blueprint_specs_with_data(
+                    &rules_data,
+                    world.corps.get(corp_id),
+                    HullClass::Survey,
+                    &slots,
+                    "proc_budget_cast",
+                )
+            };
             let bid = world.ids.alloc("bp");
             if let Some(c) = world.corps.get_mut(corp_id) {
                 c.blueprints.insert(
@@ -1095,8 +1206,15 @@ pub fn complete_survey_ship_delivery(
     settle_legacy_order(world, corp_id, escrow_key)?;
     world.corps.get_mut(corp_id).unwrap().total_deliveries += 1;
 
-    let capability_bp =
-        compute_blueprint_survey_capability_bp_with_data(&world.data_arc(), &bp.specs);
+    let capability_bp = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        compute_blueprint_survey_capability_bp_with_bundle(
+            world.data(),
+            world.try_luts(),
+            &bp.specs,
+        )
+    } else {
+        compute_blueprint_survey_capability_bp_with_data(&world.data_arc(), &bp.specs)
+    };
     world.assets.ships.remove(ship_id);
     world.assets.ship_cohorts.remove(ship_id);
 

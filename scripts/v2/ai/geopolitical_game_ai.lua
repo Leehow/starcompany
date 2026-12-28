@@ -21,10 +21,6 @@ local function trunc_div(a, b)
   return -((-a) // b)
 end
 
-local function mul_bp_trunc(a, b)
-  return trunc_div(a * b, 10000)
-end
-
 local function mul_bp_floor(a, b)
   return (a * b) // 10000
 end

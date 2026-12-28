@@ -533,19 +533,8 @@ impl ImperialShipyardHealth {
             daily(&crate::v2::policy_host::official_base_luts()),
         );
     }
-    fn refresh(&mut self, data: &Arc<CompiledV2Data>, cfg: &Value) {
-        let out = ops(
-            data,
-            json!({
-                "mode": "refresh_atrophy_only",
-                "cap_prof_bp": self.prof(cfg,YardScale::Capital),
-                "med_prof_bp": self.prof(cfg,YardScale::Medium),
-                "cap_idle_months": self.idle_months_by_scale.get(&YardScale::Capital),
-                "med_idle_months": self.idle_months_by_scale.get(&YardScale::Medium),
-                "lost_main_contracts": self.main_fleet_contracts_lost_to_regional,
-            }),
-        );
-        self.atrophy_stage = serde_json::from_value(out["atrophy_stage"].clone()).unwrap();
+    fn refresh(&mut self, _data: &Arc<CompiledV2Data>, cfg: &Value) {
+        self.refresh_after_delivery(cfg);
     }
     fn refresh_after_delivery(&mut self, cfg: &Value) {
         let peak = self
@@ -1710,15 +1699,19 @@ pub fn clamp_regional_specs_to_t3_ceiling(
     hull_class: HullClass,
     specs: &mut FrozenShipSpecs,
 ) {
-    synthesize(world, hull_class, specs, json!({"mode":"clamp_t3"}));
+    clamp_for_diffusion(world, hull_class, specs);
 }
 fn clamp_for_diffusion(world: &WorldV2, hull_class: HullClass, specs: &mut FrozenShipSpecs) {
     let cfg = daily(world.luts());
     let mut t3_ref = t3(world, hull_class);
     if !military::is_warship(hull_class) {
-        let fl = &cfg["civilian_t3_ref_floors"][hull_class.key()];
+        let fl_tbl = &cfg["civilian_t3_ref_floors"];
+        let fl = fl_tbl
+            .get(hull_class.key())
+            .unwrap_or_else(|| &fl_tbl["fallback"]);
         t3_ref.armor_milli = t3_ref.armor_milli.max(num(fl, "armor_milli"));
         t3_ref.firepower_milli = t3_ref.firepower_milli.max(num(fl, "firepower_milli"));
+        t3_ref.kinetic_firepower_milli = t3_ref.firepower_milli;
         t3_ref.penetration_milli = t3_ref.penetration_milli.max(num(fl, "penetration_milli"));
         t3_ref.max_hp_milli = t3_ref.max_hp_milli.max(num(fl, "max_hp_milli"));
         t3_ref.delta_v_milli = t3_ref.delta_v_milli.max(num(fl, "delta_v_milli"));
@@ -2170,18 +2163,23 @@ pub fn refresh_all_open_rfq_regional_anchors_parallel(
 
     for (pid, tid, best_reg, fallback_opt) in results {
         if let Some((quote, shared_eid)) = best_reg {
+            let mut replaced = false;
             if let Some(t) = world.contracts.tenders.get_mut(&tid) {
                 let replace = !t.npc_anchor.npc_id.starts_with("partner_yard:")
                     || quote.unit_price <= t.npc_anchor.unit_price;
                 if replace {
                     t.npc_anchor = quote;
+                    replaced = true;
                 }
             }
-            let sbook = ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &pid);
-            if let Some(eid) = shared_eid {
-                sbook.tender_shared_entry_by_id.insert(tid, eid);
-            } else {
-                sbook.tender_shared_entry_by_id.remove(&tid);
+            if replaced {
+                let sbook =
+                    ensure_polity_sharing_book(&mut world.contracts.regional_shipyards, &pid);
+                if let Some(eid) = shared_eid {
+                    sbook.tender_shared_entry_by_id.insert(tid, eid);
+                } else {
+                    sbook.tender_shared_entry_by_id.remove(&tid);
+                }
             }
         } else if let Some(fallback) = fallback_opt {
             if let Some(t) = world.contracts.tenders.get_mut(&tid) {

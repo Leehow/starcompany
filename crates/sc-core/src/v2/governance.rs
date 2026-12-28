@@ -1120,7 +1120,11 @@ pub fn refresh_capital_distances(world: &mut WorldV2) {
     };
     let per_polity_maps: Vec<(String, BTreeMap<String, u32>, BTreeMap<String, u32>)> =
         if polity_caps.len() >= PAR_BFS_POLITY_THRESHOLD {
-            polity_caps.par_iter().map(bfs_one).collect()
+            let daily_tok = crate::v2::policy_host::DailyPhaseToken::capture();
+            polity_caps
+                .par_iter()
+                .map(|pc| daily_tok.run(|| bfs_one(pc)))
+                .collect()
         } else {
             polity_caps.iter().map(bfs_one).collect()
         };

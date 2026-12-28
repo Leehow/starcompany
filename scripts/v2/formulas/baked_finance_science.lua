@@ -10,8 +10,30 @@ function M.build_baked_rules()
   local bk = fcs.banking
   local pf = fcs.public_finance
   local dp = fcs.default_market_prices_milli
-  local fit = DATA.physics.subtypes_and_fitting.fitting
-  local rsy = DATA.shipbuilding.vendors_and_regional_yards.regional_shipyards
+  local sf = DATA.physics.subtypes_and_fitting
+  local fit = sf.fitting
+  local vry = DATA.shipbuilding.vendors_and_regional_yards
+  local pe = vry.patent_ecosystem
+  local cs = vry.civilian_sectors
+  local rds = DATA.shipbuilding.shipbuilding_formulas.rd_specialization.fom_gen_thresholds_bp
+  local th5 = { 10600, 11300, 12050, 12750, 13400 }
+  if #rds >= 6 then
+    th5 = { rds[2], rds[3], rds[4], rds[5], rds[6] }
+  end
+  local init_civ = pe.initial_civilian_hulls
+  local init_haul = cs.hauling.base_target + cs.hauling.per_planet + (1 // cs.hauling.pop_factor_div)
+  local init_mine = cs.mining.base_target + cs.mining.per_planet + (1 // cs.mining.pop_factor_div)
+  local init_solar = cs.solar_harvest.base_target + cs.solar_harvest.per_planet + (1 // cs.solar_harvest.pop_factor_div)
+  local init_surv = cs.deep_survey.base_target + ((1 + cs.deep_survey.planet_add) // cs.deep_survey.planet_div)
+  local init_attr = 1
+  local init_active = math.max(0, init_civ)
+  if init_active >= pe.civilian_attrition_min_hulls and init_attr >= pe.civilian_attrition_months then
+    init_attr = 0
+    local retire = math.max(1, init_active // pe.civilian_attrition_retire_div)
+    init_active = math.max(0, init_active - retire)
+  end
+  local init_net_demand = math.max(0, (init_haul + init_mine + init_solar + init_surv) - init_active)
+  local rsy = vry.regional_shipyards
   local pdef = rsy.proficiency_defaults_bp
   local sbon = rsy.specialization_bonuses
   local smg = rsy.scale_margins_and_gains
@@ -214,6 +236,63 @@ function M.build_baked_rules()
       best_op_default_x1_bp = fit.best_op_default_x1_bp,
       best_op_unc_div = fit.best_op_unc_div,
       best_op_extrap_pen_bp = fit.best_op_extrap_pen_bp,
+    },
+    science_daily = {
+      fom_formulas = sf.fom_formulas,
+      law_and_spec_curves = sf.law_and_spec_curves,
+      processes = sf.processes,
+      subtypes = sf.subtypes,
+      init_law_fit_precision_bp = sf.fees_and_gates.init_law_fit_precision_bp,
+      init_material_char_bp = sf.fees_and_gates.init_material_char_bp,
+      max_tech_gen = pe.max_tech_gen,
+      fom_gen_thresholds_bp = th5,
+      vendor_proven_min_part_months = pe.vendor_proven_min_part_months,
+      probe_fom_min_step_bp = pe.probe_fom_min_step_bp,
+      probe_fom_step_pct = pe.probe_fom_step_pct,
+      frontier_unlock = {
+        keel_nano_base_bp = 5200,
+        keel_meta_base_bp = 6400,
+        torch_mag_law_base_bp = 5200,
+        thermal_supercond_base_bp = 5800,
+        ordnance_superalloy_base_bp = 5400,
+        sku_inten_base_bp = 4600,
+        sku_inten_fom_span_bp = 3600,
+        sku_inten_cap_bp = 8800,
+        sku_tuning_bp = 6600,
+        fom_clamp_min_bp = 10000,
+        fom_clamp_max_bp = 13500,
+        target_mature_base_bp = 9350,
+        target_mature_per_gen_bp = 80,
+        target_mature_cap_bp = 9880,
+        init_teething_base_bp = 8200,
+        init_teething_per_gen_over_2_bp = 120,
+        init_teething_min_bp = 7550,
+        init_teething_max_bp = 8250,
+        own_sample_part_months_mult = 3,
+      },
+      probe_cosmos_fom = {
+        instab_knee_bp = 1800,
+        instab_low_div = 12,
+        instab_knee_pen_bp = 150,
+        instab_high_div = 2,
+        heat_high_ref_bp = 12500,
+        heat_high_div = 5,
+        heat_low_ref_bp = 9500,
+        heat_low_div = 10,
+        fom_floor_bp = 7000,
+        excess_num = 92,
+        excess_den = 100,
+        sat_knee_bp = 12800,
+        sat_headroom_bp = 650,
+        fom_cap_bp = 13450,
+      },
+      initial_civilian_demand = {
+        target_hauling_hulls = init_haul,
+        target_mining_hulls = init_mine,
+        target_solar_hulls = init_solar,
+        target_survey_hulls = init_surv,
+        net_demand = init_net_demand,
+      },
     },
   }
 end

@@ -11,7 +11,7 @@
 //!   room clock, persists an audit incident, emits a critical alert, and rolls back to
 //!   the last verified snapshot without panicking.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -536,6 +536,8 @@ pub enum RoomMsg {
         weights: V2AiWeights,
         data: Arc<CompiledV2Data>,
         luts: Arc<BakedLutBank>,
+        force_apply: bool,
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     QuoteShipBuild {
         corp_id: String,
@@ -627,6 +629,7 @@ impl RoomHandle {
 
 // ============================= RoomManager =============================
 
+#[derive(Clone)]
 struct RulesCache {
     rules: V2RulesConfig,
     weights: V2AiWeights,
@@ -636,10 +639,11 @@ struct RulesCache {
 }
 
 pub struct RoomManager {
-    rooms: RwLock<HashMap<String, RoomHandle>>,
+    rooms: RwLock<BTreeMap<String, RoomHandle>>,
     db_path: PathBuf,
     scripts_dir: PathBuf,
     rules_cache: RwLock<RulesCache>,
+    reload_lock: std::sync::Mutex<()>,
 }
 
 impl RoomManager {
@@ -655,7 +659,7 @@ impl RoomManager {
             });
         let revision = rules.lua_revision.max(1);
         let mgr = Self {
-            rooms: RwLock::new(HashMap::new()),
+            rooms: RwLock::new(BTreeMap::new()),
             db_path,
             scripts_dir,
             rules_cache: RwLock::new(RulesCache {
@@ -665,6 +669,7 @@ impl RoomManager {
                 luts,
                 revision,
             }),
+            reload_lock: std::sync::Mutex::new(()),
         };
         mgr.restore_persisted_rooms();
         mgr
@@ -698,6 +703,7 @@ impl RoomManager {
             let cache = self.rules_cache.read().unwrap_or_else(|err| err.into_inner());
             (cache.data.clone(), cache.luts.clone())
         };
+        let mut max_restored_rev: u64 = 0;
 
         for meta in metas {
             // Prefer exact live state ("走到哪存到哪") if invariant-clean; fall back to latest verified monthly snapshot.
@@ -739,6 +745,7 @@ impl RoomManager {
                 (active_data.clone(), active_luts.clone())
             };
             let ai_weights = V2AiWeights::from_data(&room_data.ai_weights);
+            max_restored_rev = max_restored_rev.max(world.rules_cfg.lua_revision);
             world.bind_runtime(room_data, room_luts);
             sc_core::v2::wild_factions::ensure_alien_ship_deck_states_migrated(&mut world);
             let Ok(mut room_store) = open_store(&self.db_path) else {
@@ -775,6 +782,14 @@ impl RoomManager {
             ) {
                 if let Ok(mut rooms) = self.rooms.write() {
                     rooms.insert(meta.room_id, handle);
+                }
+            }
+        }
+        if max_restored_rev > 0 {
+            if let Ok(mut cache) = self.rules_cache.write() {
+                if max_restored_rev > cache.revision {
+                    cache.revision = max_restored_rev;
+                    cache.rules.lua_revision = max_restored_rev;
                 }
             }
         }
@@ -1246,40 +1261,127 @@ impl RoomManager {
     /// 2. Bytecode gate + batch LUT baking + 0-Tick smoke test on a throwaway validation VM,
     /// 3. Atomic push to all active rooms (never mutating active warships or `cosmos_genesis_id`).
     pub fn reload_lua_all(&self) -> Result<u64, String> {
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .map_err(|_| "热重载互斥锁已损坏".to_string())?;
+
         let (staged_data, staged_luts, mut rules, weights) =
             sc_script::v2::load_v2_compiled_bundle(&self.scripts_dir)
                 .map_err(|e| e.to_string())?;
 
-        let new_rev = {
-            let mut cache = self
+        // Pre-validate resident PolicyHost construction BEFORE committing cache or notifying rooms!
+        V2LuaPolicyHost::from_compiled_with_luts(staged_data.clone(), staged_luts.clone())
+            .map_err(|e| format!("热重载宿主预校验失败: {e}"))?;
+
+        let prev_cache = {
+            let cache = self
                 .rules_cache
-                .write()
-                .map_err(|_| "规则缓存写锁已损坏".to_string())?;
+                .read()
+                .map_err(|_| "规则缓存读锁已损坏".to_string())?;
             cache
                 .data
                 .check_hot_reload_compatible(&staged_data)
                 .map_err(|e| e.to_string())?;
-            cache.revision += 1;
-            let rev = cache.revision;
-            rules.lua_revision = rev;
-            cache.rules = rules.clone();
-            cache.weights = weights.clone();
-            cache.data = staged_data.clone();
-            cache.luts = staged_luts.clone();
-            rev
+            cache.clone()
         };
 
-        if let Ok(rooms) = self.rooms.read() {
-            for handle in rooms.values() {
-                let _ = handle.send(RoomMsg::UpdateRules {
-                    rules: rules.clone(),
-                    weights: weights.clone(),
-                    data: staged_data.clone(),
-                    luts: staged_luts.clone(),
-                });
+        let room_handles: Vec<(String, RoomHandle)> = {
+            let rooms_guard = self
+                .rooms
+                .read()
+                .map_err(|_| "房间表读锁已损坏".to_string())?;
+            rooms_guard
+                .iter()
+                .map(|(rid, h)| (rid.clone(), h.clone()))
+                .collect()
+        };
+
+        let max_room_rev = room_handles
+            .iter()
+            .filter_map(|(_, h)| {
+                h.shared
+                    .read()
+                    .ok()
+                    .and_then(|s| s.lord_view.get("lua_revision").and_then(Value::as_u64))
+            })
+            .max()
+            .unwrap_or(0);
+        let next_rev = prev_cache.revision.max(max_room_rev) + 1;
+        rules.lua_revision = next_rev;
+
+        let mut pending_acks = Vec::with_capacity(room_handles.len());
+        let mut send_err: Option<String> = None;
+        for (rid, handle) in &room_handles {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            match handle.send(RoomMsg::UpdateRules {
+                rules: rules.clone(),
+                weights: weights.clone(),
+                data: staged_data.clone(),
+                luts: staged_luts.clone(),
+                force_apply: false,
+                reply: tx,
+            }) {
+                Ok(()) => pending_acks.push((rid.clone(), handle.clone(), rx)),
+                Err(e) => {
+                    send_err = Some(format!("房间 {rid} 投递热重载消息失败: {e}"));
+                    break;
+                }
             }
         }
-        Ok(new_rev)
+
+        let mut applied_rooms: Vec<RoomHandle> = Vec::new();
+        let mut ack_err: Option<String> = send_err;
+        for (rid, handle, rx) in pending_acks {
+            match rx.recv_timeout(std::time::Duration::from_secs(15)) {
+                Ok(Ok(())) => applied_rooms.push(handle),
+                Ok(Err(err)) => {
+                    if ack_err.is_none() {
+                        ack_err = Some(format!("房间 {rid} 应用或持久化热重载失败: {err}"));
+                    }
+                }
+                Err(err) => {
+                    if ack_err.is_none() {
+                        ack_err = Some(format!("房间 {rid} 确认热重载超时或断开: {err}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = ack_err {
+            // Roll back any sibling rooms that already applied `next_rev` before returning error,
+            // and leave `self.rules_cache` untouched (`M3` global consistency)!
+            for handle in applied_rooms {
+                let (rb_tx, rb_rx) = std::sync::mpsc::sync_channel(1);
+                if handle
+                    .send(RoomMsg::UpdateRules {
+                        rules: prev_cache.rules.clone(),
+                        weights: prev_cache.weights.clone(),
+                        data: prev_cache.data.clone(),
+                        luts: prev_cache.luts.clone(),
+                        force_apply: true,
+                        reply: rb_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ = rb_rx.recv_timeout(std::time::Duration::from_secs(10));
+                }
+            }
+            return Err(err);
+        }
+
+        {
+            let mut cache = self
+                .rules_cache
+                .write()
+                .map_err(|_| "规则缓存写锁已损坏".to_string())?;
+            cache.revision = next_rev;
+            cache.rules = rules;
+            cache.weights = weights;
+            cache.data = staged_data;
+            cache.luts = staged_luts;
+        }
+        Ok(next_rev)
     }
 
     /// HTTP fallback / health inspection: strictly scoped to the seat matching `token`.
@@ -1826,7 +1928,7 @@ struct RoomActor {
     corp_rev: u64,
     next_server_seq: u64,
     last_saved_months_settled: u32,
-    nonce_receipts: HashMap<(Seat, u64), CommandReceipt>,
+    nonce_receipts: BTreeMap<(Seat, u64), CommandReceipt>,
     nonce_order: VecDeque<(Seat, u64)>,
     frozen_fault: Option<String>,
     shared: Arc<RwLock<RoomSharedSnapshot>>,
@@ -1877,7 +1979,7 @@ impl RoomActor {
             corp_rev: 1,
             next_server_seq,
             last_saved_months_settled,
-            nonce_receipts: HashMap::new(),
+            nonce_receipts: BTreeMap::new(),
             nonce_order: VecDeque::new(),
             frozen_fault: None,
             shared,
@@ -2332,26 +2434,16 @@ impl RoomActor {
                 }
 
                 // Day-boundary smart keyframe slowdown: drop any >1× speed vote down to 1×
-                // whenever a stepped day emits a critical decision event (evaluated via Lua!).
+                // whenever a stepped day emits a critical decision event (read directly from active
+                // hot-reloaded `ux_and_tutorials.critical_keyframe_tags` with 0 ordinary-day VM calls!).
                 let new_lord_evs = &lord_events[prev_lord_len..];
                 let new_corp_evs = &corp_events[prev_corp_len..];
                 if !new_lord_evs.is_empty() || !new_corp_evs.is_empty() {
-                    let mut all_new: Vec<&str> =
-                        Vec::with_capacity(new_lord_evs.len() + new_corp_evs.len());
-                    all_new.extend(new_lord_evs.iter().map(String::as_str));
-                    all_new.extend(new_corp_evs.iter().map(String::as_str));
-                    let ctx = serde_json::json!({ "events": all_new });
-                    let has_critical_keyframe = self
-                        .policy_host
-                        .eval_json_policy(
-                            "ui/tutorials_and_keyframes.lua",
-                            "should_trigger_keyframe_slowdown",
-                            &ctx,
-                        )
-                        .ok()
-                        .flatten()
-                        .and_then(|v| v.get("trigger").and_then(Value::as_bool))
-                        .unwrap_or(false);
+                    let tags = &self.world.data().ux_and_tutorials.critical_keyframe_tags;
+                    let has_critical_keyframe = new_lord_evs
+                        .iter()
+                        .chain(new_corp_evs.iter())
+                        .any(|ev| tags.iter().any(|t| !t.is_empty() && ev.contains(t.as_str())));
                     if has_critical_keyframe {
                         let _ = self.clock.drop_speed_to_baseline();
                     }
@@ -2872,28 +2964,53 @@ impl RoomActor {
                 weights,
                 data,
                 luts,
+                force_apply,
+                reply,
             } => {
                 let rev = rules.lua_revision;
-                if let Ok(new_host) =
-                    V2LuaPolicyHost::from_compiled_with_luts(data.clone(), luts.clone())
-                {
-                    self.policy_host = new_host;
+                if !force_apply && rev < self.world.rules_cfg.lua_revision {
+                    let _ = reply.send(Ok(()));
+                    return true;
                 }
+                let new_host = match V2LuaPolicyHost::from_compiled_with_luts(
+                    data.clone(),
+                    luts.clone(),
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let msg = format!(
+                            "[room:{}] refused UpdateRules rev={rev} due to PolicyHost init failure: {err}",
+                            self.room_id
+                        );
+                        eprintln!("{msg}");
+                        let _ = reply.send(Err(msg));
+                        return true;
+                    }
+                };
+                let prev_world = self.world.clone();
+                let prev_weights = self.ai_weights.clone();
                 update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
                 self.ai_weights = weights;
                 if let Err(err) = self
                     .store
                     .save_live_state_with_bundle_atomic(&self.world, &self.room_name, &data)
                 {
-                    eprintln!(
+                    self.world = prev_world;
+                    self.ai_weights = prev_weights;
+                    let msg = format!(
                         "[room:{}] failed to persist hot-reload epoch: {err}",
                         self.room_id
                     );
+                    eprintln!("{msg}");
+                    let _ = reply.send(Err(msg));
+                    return true;
                 }
+                self.policy_host = new_host;
                 let msg = ServerWsMsg::LuaReloaded { revision: rev };
                 self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                 self.broadcast_seat_updates(Vec::new(), false);
+                let _ = reply.send(Ok(()));
             }
 
             RoomMsg::QuoteShipBuild {

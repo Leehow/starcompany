@@ -1,6 +1,6 @@
 //! Fief investment acquires a fraction of the residual local shareholder pool.
 //! Corporate/parent stakes have already been taken out before any split here.
-use super::{corporate_market::MarketBakedConfig, types::*};
+use super::{corporate_market::evaluate_firm_valuation_for_world, types::*};
 use crate::{hooks::CoreError, milli::Milli};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,7 +50,7 @@ fn free(f: &DomesticFirm) -> i64 {
         .saturating_sub(f.ownership.parent_firm_bp) as i64
 }
 fn price(w: &WorldV2, f: &DomesticFirm) -> Milli {
-    MarketBakedConfig::from_world(w).eval_firm_valuation(f, w.ledger.balance(&AccountId::DomesticFirm(f.id.clone())))
+    evaluate_firm_valuation_for_world(w, f)
 }
 fn current<'a>(w: &'a WorldV2, fid: &str, pos: &Position) -> Option<&'a DomesticFirm> {
     if landed(w, &pos.planet)?.id != pos.house {

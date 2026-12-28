@@ -760,6 +760,7 @@ pub fn return_detached_slices_with_report(
         }
 
         // 3. Fallback: return survivors cleanly to `origin_planet`'s `PlanetPopPool::naval_reserve_persons` (`0` drift!)
+        let mut actual_moved = 0i64;
         if let Some(pid) = find_polity_for_origin_pool(world, &sl.origin_planet) {
             if let Some(pool) = world
                 .polities
@@ -770,14 +771,16 @@ pub fn return_detached_slices_with_report(
                     let mv = pool.ground_garrison_persons.min(sl.heads);
                     pool.ground_garrison_persons -= mv;
                     pool.naval_reserve_persons += mv;
+                    actual_moved = mv;
                 } else {
                     let mv = pool.assigned_ship_persons.min(sl.heads);
                     pool.assigned_ship_persons -= mv;
                     pool.naval_reserve_persons += mv;
+                    actual_moved = mv;
                 }
             }
         }
-        report.to_pool_heads = report.to_pool_heads.saturating_add(heads);
+        report.to_pool_heads = report.to_pool_heads.saturating_add(actual_moved);
     }
     report
 }
@@ -868,6 +871,7 @@ pub fn evacuate_human_ship_for_wild_capture(world: &mut WorldV2, ship_id: &str) 
             total_dead += dead;
         }
         if surv > 0 {
+            let mut actual_evac = 0i64;
             if let Some(pid) = find_polity_for_origin_pool(world, &c.origin_planet) {
                 if let Some(pool) = world
                     .polities
@@ -884,9 +888,10 @@ pub fn evacuate_human_ship_for_wild_capture(world: &mut WorldV2, ship_id: &str) 
                             pool.naval_reserve_persons += mv;
                         }
                     }
+                    actual_evac = mv;
                 }
             }
-            total_evacuated += surv;
+            total_evacuated += actual_evac;
         }
     }
     (total_dead, total_evacuated)

@@ -62,18 +62,73 @@ fn market_price_for(world: &WorldV2, polity_id: &str, res: &str) -> Milli {
         .and_then(|b| b.prices.get(res).copied())
         .or_else(|| world.markets.international.prices.get(res).copied())
         .unwrap_or_else(|| {
+            if let Some(v) = world
+                .try_luts()
+                .and_then(|l| {
+                    l.rule_at(&format!(
+                        "/contracts_daily/default_market_prices_milli/{res}"
+                    ))
+                })
+                .and_then(serde_json::Value::as_i64)
+            {
+                return Milli(v);
+            }
             let d = world.data();
+            if let Some(v) = d
+                .section(&format!(
+                    "/economy/finance_contracts_supply/default_market_prices_milli/{res}"
+                ))
+                .and_then(serde_json::Value::as_i64)
+            {
+                return Milli(v);
+            }
+            if let Some(&v) = d.prm_and_pricing.default_base_prices_milli.get(res) {
+                return Milli(v);
+            }
             let fb = d.i64_at(
                 "/economy/finance_contracts_supply/default_market_prices_milli/fallback",
-                3_000,
+                d.prm_and_pricing
+                    .default_base_prices_milli
+                    .get("fallback")
+                    .copied()
+                    .unwrap_or(3_000),
             );
-            Milli(d.i64_at(
-                &format!(
-                    "/economy/finance_contracts_supply/default_market_prices_milli/{res}"
-                ),
-                fb,
-            ))
+            Milli(fb)
         })
+}
+
+#[inline]
+fn contracts_rule_i64(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    lut_ptr: &str,
+    data_ptr: &str,
+    fallback: i64,
+) -> i64 {
+    luts.and_then(|l| l.rule_at(lut_ptr))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| data.i64_at(data_ptr, fallback))
+}
+
+#[inline]
+fn contracts_rule_str<'a>(
+    data: &'a sc_v2_data::types::CompiledV2Data,
+    luts: Option<&'a sc_v2_data::ops::lut::BakedLutBank>,
+    lut_ptr: &str,
+    data_ptr: &str,
+    fallback: &'a str,
+) -> &'a str {
+    luts.and_then(|l| l.rule_at(lut_ptr))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| data.str_at(data_ptr, fallback))
+}
+
+#[inline]
+fn mul_div_trunc_i64(a: i64, b: i64, d: i64) -> i64 {
+    if d <= 0 || a == 0 || b == 0 {
+        return 0;
+    }
+    (((a as i128) * (b as i128)) / (d as i128)).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 pub(super) fn build_npc_anchor_quote(
@@ -81,16 +136,54 @@ pub(super) fn build_npc_anchor_quote(
     polity_id: &str,
     spec: &RfqSpec,
 ) -> NpcShipyardQuote {
+    use sc_v2_data::ops::math as v2math;
+
     let d = world.data();
+    let luts = world.try_luts();
     let hkey = hull_class_key(spec.hull_class);
-    let base_armor = d.i64_at(
-        &format!("/economy/finance_contracts_supply/npc_anchor_hulls/{hkey}/base_armor_milli"),
-        35_000,
-    );
-    let base_fire = d.i64_at(
-        &format!("/economy/finance_contracts_supply/npc_anchor_hulls/{hkey}/base_fire_milli"),
-        45_000,
-    );
+
+    let hull_i64 = |field: &str, fb: i64| -> i64 {
+        let lp = format!("/contracts_daily/npc_anchor_hulls/{hkey}/{field}");
+        let dp = format!("/economy/finance_contracts_supply/npc_anchor_hulls/{hkey}/{field}");
+        luts.and_then(|l| l.rule_at(&lp))
+            .or_else(|| d.section(&dp))
+            .or_else(|| {
+                luts.and_then(|l| {
+                    l.rule_at(&format!("/contracts_daily/npc_anchor_hulls/corvette/{field}"))
+                })
+            })
+            .or_else(|| {
+                d.section(&format!(
+                    "/economy/finance_contracts_supply/npc_anchor_hulls/corvette/{field}"
+                ))
+            })
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(fb)
+    };
+    let com_i64 = |field: &str, fb: i64| -> i64 {
+        contracts_rule_i64(
+            d,
+            luts,
+            &format!("/contracts_daily/npc_anchor_common/{field}"),
+            &format!("/economy/finance_contracts_supply/npc_anchor_common/{field}"),
+            fb,
+        )
+    };
+
+    let base_armor = hull_i64("base_armor_milli", 35_000);
+    let base_fire = hull_i64("base_fire_milli", 45_000);
+    let base_pen = hull_i64("base_pen_milli", 32_000);
+    let base_hp = hull_i64("base_hp_milli", 180_000);
+    let base_dv = hull_i64("base_dv_milli", 4_800);
+    let base_accel_h = hull_i64("base_accel_milli", 1_800);
+    let raw_days_per_ship = hull_i64("raw_days_per_ship", 135);
+    let raw_labor_hours = hull_i64("raw_labor_hours", 4_050);
+    let base_price_cr = hull_i64("base_price_cr", 950);
+    let alloys_cr = hull_i64("alloys_cr", 45);
+    let energy_cr = hull_i64("energy_cr", 25);
+    let armor_plate_cr = hull_i64("armor_plate_cr", 20);
+    let composites_cr = hull_i64("composites_cr", 15);
+
     let eff_armor = base_armor.max(spec.min_armor_milli);
     let eff_fire = base_fire.max(spec.min_firepower_milli);
 
@@ -127,114 +220,289 @@ pub(super) fn build_npc_anchor_quote(
         None
     };
 
-    let mut price_keys: BTreeSet<String> = [
-        "alloys",
-        "energy",
-        "armor_plate",
-        "composites",
-        "minerals",
-        "food",
-        "consumer_goods",
-        "superconductors",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    if let Some(ref drv) = drive {
-        for r in drv.material_bom.keys() {
-            price_keys.insert(r.clone());
-        }
-    }
-    let mut prices_obj = serde_json::Map::new();
-    for r in price_keys {
-        prices_obj.insert(
-            r.clone(),
-            serde_json::json!(market_price_for(world, polity_id, &r).raw()),
-        );
-    }
-
-    let drive_bom_json: Vec<serde_json::Value> = drive
-        .as_ref()
-        .map(|drv| {
-            drv.material_bom
-                .iter()
-                .map(|(r, q)| {
-                    serde_json::json!({
-                        "resource_id": r,
-                        "qty_milli": q.raw(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     let diff_bp = world
         .host_corp_id_for_polity(polity_id)
         .and_then(|cid| world.corps.get(&cid))
         .map(|c| c.science.npc_tech_diffusion_bp as i64)
         .unwrap_or(0);
 
-    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "economy/finance_and_contracts.lua",
-        "build_npc_anchor_quote",
-        &serde_json::json!({
-            "hull_class": hkey,
-            "ship_build_time_scale_bp": world.rules_cfg.ship_build_time_scale_bp,
-            "min_armor_milli": spec.min_armor_milli,
-            "min_firepower_milli": spec.min_firepower_milli,
-            "base_crew_nominal": spec.hull_class.base_crew_nominal_with_data(world.data()),
-            "max_crew_nominal": spec.max_crew_nominal,
-            "command_size": spec.hull_class.command_size_with_data(world.data()),
-            "npc_tech_diffusion_bp": diff_bp,
-            "has_drive": drive.is_some(),
-            "drive_dv_milli": drive.as_ref().map_or(0, |s| s.delta_v_milli),
-            "drive_accel_milli": drive.as_ref().map_or(0, |s| s.accel_milli),
-            "drive_dry_mass_milli": drive.as_ref().map_or(0, |s| s.dry_mass_milli),
-            "drive_wet_mass_milli": drive.as_ref().map_or(0, |s| s.wet_mass_milli),
-            "drive_struct_mass_milli": drive.as_ref().map_or(0, |s| s.max_structural_mass_milli),
-            "drive_bom": drive_bom_json,
-            "prices": serde_json::Value::Object(prices_obj),
-        }),
-    )
-    .expect("finance_and_contracts.lua:build_npc_anchor_quote must evaluate cleanly");
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        let mut price_keys: BTreeSet<String> = [
+            "alloys",
+            "energy",
+            "armor_plate",
+            "composites",
+            "minerals",
+            "food",
+            "consumer_goods",
+            "superconductors",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        if let Some(ref drv) = drive {
+            for r in drv.material_bom.keys() {
+                price_keys.insert(r.clone());
+            }
+        }
+        let mut prices_obj = serde_json::Map::new();
+        for r in price_keys {
+            prices_obj.insert(
+                r.clone(),
+                serde_json::json!(market_price_for(world, polity_id, &r).raw()),
+            );
+        }
+        let drive_bom_json: Vec<serde_json::Value> = drive
+            .as_ref()
+            .map(|drv| {
+                drv.material_bom
+                    .iter()
+                    .map(|(r, q)| {
+                        serde_json::json!({
+                            "resource_id": r,
+                            "qty_milli": q.raw(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Ok(lua_out) = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "economy/finance_and_contracts.lua",
+            "build_npc_anchor_quote",
+            &serde_json::json!({
+                "hull_class": hkey,
+                "ship_build_time_scale_bp": world.rules_cfg.ship_build_time_scale_bp,
+                "min_armor_milli": spec.min_armor_milli,
+                "min_firepower_milli": spec.min_firepower_milli,
+                "base_crew_nominal": spec.hull_class.base_crew_nominal_with_data(world.data()),
+                "max_crew_nominal": spec.max_crew_nominal,
+                "command_size": spec.hull_class.command_size_with_data(world.data()),
+                "npc_tech_diffusion_bp": diff_bp,
+                "has_drive": drive.is_some(),
+                "drive_dv_milli": drive.as_ref().map_or(0, |s| s.delta_v_milli),
+                "drive_accel_milli": drive.as_ref().map_or(0, |s| s.accel_milli),
+                "drive_dry_mass_milli": drive.as_ref().map_or(0, |s| s.dry_mass_milli),
+                "drive_wet_mass_milli": drive.as_ref().map_or(0, |s| s.wet_mass_milli),
+                "drive_struct_mass_milli": drive.as_ref().map_or(0, |s| s.max_structural_mass_milli),
+                "drive_bom": drive_bom_json,
+                "prices": serde_json::Value::Object(prices_obj),
+            }),
+        ) {
+            let mut bom: BTreeMap<String, Milli> = BTreeMap::new();
+            if let Some(arr) = lua_out["bom_lines"].as_array() {
+                for item in arr {
+                    let r = item["resource_id"].as_str().unwrap_or_default().to_string();
+                    let q = Milli(item["qty_milli"].as_i64().unwrap_or(0));
+                    if !r.is_empty() && q.raw() > 0 {
+                        bom.insert(r, q);
+                    }
+                }
+            }
+            let specs = FrozenShipSpecs {
+                hull_class: spec.hull_class,
+                dry_mass_milli: lua_out["dry_mass_milli"].as_i64().unwrap_or(120_000),
+                wet_mass_milli: lua_out["wet_mass_milli"].as_i64().unwrap_or(180_000),
+                accel_milli: lua_out["accel_milli"].as_i64().unwrap_or(1_500),
+                delta_v_milli: lua_out["delta_v_milli"].as_i64().unwrap_or(4_800),
+                armor_milli: lua_out["armor_milli"].as_i64().unwrap_or(eff_armor),
+                firepower_milli: lua_out["firepower_milli"].as_i64().unwrap_or(eff_fire),
+                penetration_milli: lua_out["penetration_milli"].as_i64().unwrap_or(eff_fire / 2),
+                max_hp_milli: lua_out["max_hp_milli"].as_i64().unwrap_or(180_000),
+                reliability_bp: lua_out["reliability_bp"].as_u64().unwrap_or(8_800) as u32,
+                crew_nominal: lua_out["crew_nominal"].as_u64().unwrap_or(20) as u32,
+                crew_min: lua_out["crew_min"].as_u64().unwrap_or(10) as u32,
+                automation_bp: 0,
+                supply_per_day_milli: lua_out["supply_per_day_milli"].as_i64().unwrap_or(600),
+                labor_hours: lua_out["labor_hours"].as_u64().unwrap_or(120) as u32,
+                material_bom: bom,
+                estimated_cost: Milli(lua_out["estimated_cost_milli"].as_i64().unwrap_or(0)),
+                max_structural_mass_milli: lua_out["max_structural_mass_milli"]
+                    .as_i64()
+                    .unwrap_or(300_000),
+                power_gen_milli: lua_out["power_gen_milli"].as_i64().unwrap_or(52_000),
+                power_draw_milli: lua_out["power_draw_milli"].as_i64().unwrap_or(40_000),
+                heat_gen_milli: lua_out["heat_gen_milli"].as_i64().unwrap_or(32_000),
+                heat_diss_milli: lua_out["heat_diss_milli"].as_i64().unwrap_or(45_000),
+                cargo_cap_milli: 0,
+                mining_yield_bp: 0,
+                colony_speed_bp: 0,
+                screen_bonus_bp: 0,
+                weapon_doctrine: lua_out["weapon_doctrine"]
+                    .as_str()
+                    .unwrap_or("railgun")
+                    .to_string(),
+                part_bom: BTreeMap::new(),
+                valid: true,
+                validation_errors: Vec::new(),
+                kinetic_firepower_milli: lua_out["kinetic_firepower_milli"]
+                    .as_i64()
+                    .unwrap_or(eff_fire),
+                thermal_firepower_milli: 0,
+                missile_firepower_milli: 0,
+                pd_intercept_milli: 0,
+                kinetic_resist_bp: lua_out["kinetic_resist_bp"].as_u64().unwrap_or(1_200) as u32,
+                thermal_resist_bp: lua_out["thermal_resist_bp"].as_u64().unwrap_or(500) as u32,
+                evasion_bp: lua_out["evasion_bp"].as_u64().unwrap_or(800) as u32,
+                ew_power_bp: 0,
+                ew_resist_bp: lua_out["ew_resist_bp"].as_u64().unwrap_or(1_200) as u32,
+                damage_control_bp: 0,
+                fleet_cmd_bp: 0,
+                burst_rounds: 0,
+                sustained_duty_bp: lua_out["sustained_duty_bp"].as_u64().unwrap_or(10_000) as u32,
+                supply_save_bp: 0,
+                spec_revision: 1,
+                law_epoch: 1,
+            };
+            return NpcShipyardQuote {
+                npc_id: lua_out["npc_id"]
+                    .as_str()
+                    .unwrap_or("npc_shipyard_general")
+                    .to_string(),
+                npc_name: lua_out["npc_name_zh"]
+                    .as_str()
+                    .unwrap_or("星区通用造船局")
+                    .to_string(),
+                unit_price: Milli(lua_out["unit_price_milli"].as_i64().unwrap_or(950_000)),
+                delivery_days_per_ship: lua_out["delivery_days_per_ship"]
+                    .as_u64()
+                    .unwrap_or(135) as u32,
+                specs,
+            };
+        }
+    }
+
+    let min_time_scale_bp = com_i64("min_time_scale_bp", 500);
+    let max_time_scale_bp = com_i64("max_time_scale_bp", 30_000);
+    let min_days_per_ship = com_i64("min_days_per_ship", 8);
+    let min_labor_hours = com_i64("min_labor_hours", 120);
+    let min_nominal_crew = com_i64("min_nominal_crew", 10);
+    let spec_ratio_min_bp = com_i64("spec_ratio_min_bp", 10_000);
+    let spec_ratio_max_bp = com_i64("spec_ratio_max_bp", 25_000);
+    let labor_wage_per_hour_milli = com_i64("labor_wage_per_hour_milli", 60);
+    let cost_markup_bp = com_i64("cost_markup_bp", 12_000);
+    let dry_mass_mult = com_i64("dry_mass_mult", 2_000);
+    let wet_mass_mult = com_i64("wet_mass_mult", 2_500);
+    let struct_mass_mult = com_i64("struct_mass_mult", 3_200);
+    let hp_armor_mult = com_i64("hp_armor_mult", 5);
+    let pen_fire_div = com_i64("pen_fire_div", 2).max(1);
+
+    let time_scale_bp = i64::from(world.rules_cfg.ship_build_time_scale_bp)
+        .clamp(min_time_scale_bp, max_time_scale_bp);
+    let days_per_ship = min_days_per_ship
+        .max((raw_days_per_ship.saturating_mul(time_scale_bp)).div_euclid(10_000))
+        as u32;
+    let labor_hours = min_labor_hours
+        .max((raw_labor_hours.saturating_mul(time_scale_bp)).div_euclid(10_000))
+        as u32;
+
+    let (eff_dv, base_accel) = if let Some(ref drv) = drive {
+        (drv.delta_v_milli, drv.accel_milli)
+    } else {
+        (base_dv, base_accel_h)
+    };
+
+    let base_crew = i64::from(spec.hull_class.base_crew_nominal_with_data(d));
+    let max_crew_req = i64::from(spec.max_crew_nominal);
+    let nominal_crew = if max_crew_req > 0 {
+        min_nominal_crew.max(base_crew.min(max_crew_req))
+    } else {
+        base_crew
+    };
+    let crew_min = (nominal_crew + 1).div_euclid(2);
+
+    let armor_ratio_bp = mul_div_trunc_i64(eff_armor, 10_000, base_armor.max(1))
+        .clamp(spec_ratio_min_bp, spec_ratio_max_bp);
+    let fire_ratio_bp = mul_div_trunc_i64(eff_fire, 10_000, base_fire.max(1))
+        .clamp(spec_ratio_min_bp, spec_ratio_max_bp);
+    let spec_mult_bp = (armor_ratio_bp + fire_ratio_bp).div_euclid(2);
 
     let mut bom: BTreeMap<String, Milli> = BTreeMap::new();
-    if let Some(arr) = lua_out["bom_lines"].as_array() {
-        for item in arr {
-            let r = item["resource_id"].as_str().unwrap_or_default().to_string();
-            let q = Milli(item["qty_milli"].as_i64().unwrap_or(0));
-            if !r.is_empty() && q.raw() > 0 {
-                bom.insert(r, q);
+    for (r, q) in [
+        ("alloys", v2math::mul_bp(alloys_cr * 1_000, spec_mult_bp)),
+        ("energy", energy_cr * 1_000),
+        (
+            "armor_plate",
+            v2math::mul_bp(armor_plate_cr * 1_000, armor_ratio_bp),
+        ),
+        ("composites", composites_cr * 1_000),
+    ] {
+        if q > 0 {
+            bom.insert(r.to_string(), Milli(q));
+        }
+    }
+    if let Some(ref drv) = drive {
+        for (r, &q) in &drv.material_bom {
+            let cur = bom.get(r).copied().unwrap_or(Milli::ZERO);
+            if q > cur {
+                bom.insert(r.clone(), q);
             }
         }
     }
 
+    let mut bom_val = 0i64;
+    for (r, &qty) in &bom {
+        let p = market_price_for(world, polity_id, r);
+        bom_val = bom_val.saturating_add(mul_milli(qty, p).raw());
+    }
+
+    let labor_cost = raw_labor_hours.saturating_mul(labor_wage_per_hour_milli);
+    let estimated_cost = bom_val.saturating_add(labor_cost);
+    let unit_price = v2math::mul_bp(base_price_cr * 1_000, spec_mult_bp)
+        .max(v2math::mul_bp(estimated_cost, cost_markup_bp));
+
+    let diff_mult_bp = 10_000 + diff_bp;
+    let sum_dry = alloys_cr + armor_plate_cr + composites_cr;
+    let sum_wet = sum_dry + energy_cr;
+    let (dry_mass, wet_mass, struct_mass) = if let Some(ref drv) = drive {
+        (
+            drv.dry_mass_milli,
+            drv.wet_mass_milli,
+            drv.max_structural_mass_milli,
+        )
+    } else {
+        (
+            sum_dry.saturating_mul(dry_mass_mult),
+            sum_wet.saturating_mul(wet_mass_mult),
+            sum_wet.saturating_mul(struct_mass_mult),
+        )
+    };
+
+    let armor_scaled = mul_div_trunc_i64(eff_armor, diff_mult_bp, 10_000);
+    let fire_scaled = mul_div_trunc_i64(eff_fire, diff_mult_bp, 10_000);
+    let pen_scaled = base_pen.max(eff_fire / pen_fire_div);
+    let hp_scaled = mul_div_trunc_i64(
+        base_hp.max(eff_armor.saturating_mul(hp_armor_mult)),
+        diff_mult_bp,
+        10_000,
+    );
+    let cmd_size = i64::from(spec.hull_class.command_size_with_data(d));
+
     let specs = FrozenShipSpecs {
         hull_class: spec.hull_class,
-        dry_mass_milli: lua_out["dry_mass_milli"].as_i64().unwrap_or(120_000),
-        wet_mass_milli: lua_out["wet_mass_milli"].as_i64().unwrap_or(180_000),
-        accel_milli: lua_out["accel_milli"].as_i64().unwrap_or(1_500),
-        delta_v_milli: lua_out["delta_v_milli"].as_i64().unwrap_or(4_800),
-        armor_milli: lua_out["armor_milli"].as_i64().unwrap_or(eff_armor),
-        firepower_milli: lua_out["firepower_milli"].as_i64().unwrap_or(eff_fire),
-        penetration_milli: lua_out["penetration_milli"].as_i64().unwrap_or(eff_fire / 2),
-        max_hp_milli: lua_out["max_hp_milli"].as_i64().unwrap_or(180_000),
-        reliability_bp: lua_out["reliability_bp"].as_u64().unwrap_or(8_800) as u32,
-        crew_nominal: lua_out["crew_nominal"].as_u64().unwrap_or(20) as u32,
-        crew_min: lua_out["crew_min"].as_u64().unwrap_or(10) as u32,
+        dry_mass_milli: dry_mass,
+        wet_mass_milli: wet_mass,
+        accel_milli: base_accel,
+        delta_v_milli: eff_dv,
+        armor_milli: armor_scaled,
+        firepower_milli: fire_scaled,
+        penetration_milli: pen_scaled,
+        max_hp_milli: hp_scaled,
+        reliability_bp: com_i64("reliability_bp", 8_800) as u32,
+        crew_nominal: nominal_crew as u32,
+        crew_min: crew_min as u32,
         automation_bp: 0,
-        supply_per_day_milli: lua_out["supply_per_day_milli"].as_i64().unwrap_or(600),
-        labor_hours: lua_out["labor_hours"].as_u64().unwrap_or(120) as u32,
+        supply_per_day_milli: cmd_size
+            .saturating_mul(com_i64("supply_per_cmd_size_milli", 600)),
+        labor_hours,
         material_bom: bom,
-        estimated_cost: Milli(lua_out["estimated_cost_milli"].as_i64().unwrap_or(0)),
-        max_structural_mass_milli: lua_out["max_structural_mass_milli"]
-            .as_i64()
-            .unwrap_or(300_000),
-        power_gen_milli: lua_out["power_gen_milli"].as_i64().unwrap_or(52_000),
-        power_draw_milli: lua_out["power_draw_milli"].as_i64().unwrap_or(40_000),
-        heat_gen_milli: lua_out["heat_gen_milli"].as_i64().unwrap_or(32_000),
-        heat_diss_milli: lua_out["heat_diss_milli"].as_i64().unwrap_or(45_000),
+        estimated_cost: Milli(estimated_cost),
+        max_structural_mass_milli: struct_mass,
+        power_gen_milli: com_i64("power_gen_milli", 52_000),
+        power_draw_milli: com_i64("power_draw_milli", 40_000),
+        heat_gen_milli: com_i64("heat_gen_milli", 32_000),
+        heat_diss_milli: com_i64("heat_diss_milli", 45_000),
         cargo_cap_milli: 0,
         mining_yield_bp: 0,
         colony_speed_bp: 0,
@@ -243,39 +511,46 @@ pub(super) fn build_npc_anchor_quote(
         part_bom: BTreeMap::new(),
         valid: true,
         validation_errors: Vec::new(),
-        kinetic_firepower_milli: lua_out["kinetic_firepower_milli"]
-            .as_i64()
-            .unwrap_or(eff_fire),
+        kinetic_firepower_milli: fire_scaled,
         thermal_firepower_milli: 0,
         missile_firepower_milli: 0,
         pd_intercept_milli: 0,
-        kinetic_resist_bp: lua_out["kinetic_resist_bp"].as_u64().unwrap_or(1_200) as u32,
-        thermal_resist_bp: lua_out["thermal_resist_bp"].as_u64().unwrap_or(500) as u32,
-        evasion_bp: lua_out["evasion_bp"].as_u64().unwrap_or(800) as u32,
+        kinetic_resist_bp: com_i64("kinetic_resist_bp", 1_200) as u32,
+        thermal_resist_bp: com_i64("thermal_resist_bp", 500) as u32,
+        evasion_bp: com_i64("evasion_bp", 800) as u32,
         ew_power_bp: 0,
-        ew_resist_bp: lua_out["ew_resist_bp"].as_u64().unwrap_or(1_200) as u32,
+        ew_resist_bp: com_i64("ew_resist_bp", 1_200) as u32,
         damage_control_bp: 0,
         fleet_cmd_bp: 0,
         burst_rounds: 0,
-        sustained_duty_bp: lua_out["sustained_duty_bp"].as_u64().unwrap_or(10_000) as u32,
+        sustained_duty_bp: com_i64("sustained_duty_bp", 10_000) as u32,
         supply_save_bp: 0,
         spec_revision: 1,
         law_epoch: 1,
     };
 
+    let npc_id = contracts_rule_str(
+        d,
+        luts,
+        "/contracts_daily/npc_anchor_common/npc_id",
+        "/economy/finance_contracts_supply/npc_anchor_common/npc_id",
+        "npc_shipyard_general",
+    )
+    .to_string();
+    let npc_name = contracts_rule_str(
+        d,
+        luts,
+        "/contracts_daily/npc_anchor_common/npc_name_zh",
+        "/economy/finance_contracts_supply/npc_anchor_common/npc_name_zh",
+        "星区通用造船局",
+    )
+    .to_string();
+
     NpcShipyardQuote {
-        npc_id: lua_out["npc_id"]
-            .as_str()
-            .unwrap_or("npc_shipyard_general")
-            .to_string(),
-        npc_name: lua_out["npc_name_zh"]
-            .as_str()
-            .unwrap_or("星区通用造船局")
-            .to_string(),
-        unit_price: Milli(lua_out["unit_price_milli"].as_i64().unwrap_or(950_000)),
-        delivery_days_per_ship: lua_out["delivery_days_per_ship"]
-            .as_u64()
-            .unwrap_or(135) as u32,
+        npc_id,
+        npc_name,
+        unit_price: Milli(unit_price),
+        delivery_days_per_ship: days_per_ship,
         specs,
     }
 }
@@ -1116,35 +1391,106 @@ fn build_rolling_milestone_schedule_with_data(
     })
 }
 
+pub fn split_price_into_three_rolling_stages_with_bundle(
+    data: &sc_v2_data::types::CompiledV2Data,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
+    total_price: Milli,
+) -> [(Milli, Milli); 3] {
+    let min_total = contracts_rule_i64(
+        data,
+        luts,
+        "/contracts_daily/rolling_milestone/min_total_milli",
+        "/economy/finance_contracts_supply/rolling_milestone/min_total_milli",
+        6,
+    );
+    let min_stage = contracts_rule_i64(
+        data,
+        luts,
+        "/contracts_daily/rolling_milestone/min_stage_milli",
+        "/economy/finance_contracts_supply/rolling_milestone/min_stage_milli",
+        2,
+    );
+    let st0_bp = contracts_rule_i64(
+        data,
+        luts,
+        "/contracts_daily/rolling_milestone/stage0_share_bp",
+        "/economy/finance_contracts_supply/rolling_milestone/stage0_share_bp",
+        3_500,
+    );
+    let st1_bp = contracts_rule_i64(
+        data,
+        luts,
+        "/contracts_daily/rolling_milestone/stage1_share_bp",
+        "/economy/finance_contracts_supply/rolling_milestone/stage1_share_bp",
+        3_500,
+    );
+    let mat_bp = contracts_rule_i64(
+        data,
+        luts,
+        "/contracts_daily/rolling_milestone/material_share_bp",
+        "/economy/finance_contracts_supply/rolling_milestone/material_share_bp",
+        7_000,
+    );
+
+    let tot = min_total.max(total_price.raw());
+    let st0_tot = min_stage.max(mul_div_trunc_i64(tot, st0_bp, 10_000));
+    let st1_tot = min_stage.max(mul_div_trunc_i64(tot, st1_bp, 10_000));
+    let st2_tot = min_stage.max(tot - st0_tot - st1_tot);
+
+    let mut out = [(Milli(1), Milli(1)); 3];
+    for (i, st) in [st0_tot, st1_tot, st2_tot].into_iter().enumerate() {
+        let hi = (st - 1).max(1);
+        let m = mul_div_trunc_i64(st, mat_bp, 10_000).clamp(1, hi);
+        let s = (st - m).max(1);
+        out[i] = (Milli(m), Milli(s));
+    }
+    out
+}
+
 fn split_price_into_three_rolling_stages_with_data(
     data: &std::sync::Arc<sc_v2_data::types::CompiledV2Data>,
     total_price: Milli,
 ) -> [(Milli, Milli); 3] {
-    let lua_out = crate::v2::policy_host::eval_data_lua_policy(
-        data,
-        "economy/finance_and_contracts.lua",
-        "split_rolling_milestone_stages",
-        &serde_json::json!({ "total_price_milli": total_price.raw() }),
-    )
-    .expect("finance_and_contracts.lua:split_rolling_milestone_stages must evaluate cleanly");
-    let mut out = [(Milli(1), Milli(1)); 3];
-    if let Some(arr) = lua_out["stages"].as_array() {
-        for (i, item) in arr.iter().take(3).enumerate() {
-            out[i] = (
-                Milli(item["m_milli"].as_i64().unwrap_or(1)),
-                Milli(item["s_milli"].as_i64().unwrap_or(1)),
-            );
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        if let Ok(lua_out) = crate::v2::policy_host::eval_data_lua_policy(
+            data,
+            "economy/finance_and_contracts.lua",
+            "split_rolling_milestone_stages",
+            &serde_json::json!({ "total_price_milli": total_price.raw() }),
+        ) {
+            if let Some(arr) = lua_out["stages"].as_array() {
+                if arr.len() >= 3 {
+                    let mut out = [(Milli(1), Milli(1)); 3];
+                    for (i, item) in arr.iter().take(3).enumerate() {
+                        out[i] = (
+                            Milli(item["m_milli"].as_i64().unwrap_or(1)),
+                            Milli(item["s_milli"].as_i64().unwrap_or(1)),
+                        );
+                    }
+                    return out;
+                }
+            }
         }
     }
-    out
+    let base = sc_v2_data::types::CompiledV2Data::official_base();
+    if data.bundle_hash == base.bundle_hash {
+        let luts = crate::v2::policy_host::official_base_luts();
+        split_price_into_three_rolling_stages_with_bundle(data, Some(&luts), total_price)
+    } else {
+        split_price_into_three_rolling_stages_with_bundle(data, None, total_price)
+    }
 }
 
 pub(crate) fn split_price_into_three_rolling_stages_for_world(
     world: &WorldV2,
     total_price: Milli,
 ) -> [(Milli, Milli); 3] {
-    let data = world.data_arc();
-    split_price_into_three_rolling_stages_with_data(&data, total_price)
+    if crate::v2::policy_host::is_in_daily_sim_phase() {
+        split_price_into_three_rolling_stages_with_bundle(world.data(), world.try_luts(), total_price)
+    } else {
+        let data = world.data_arc();
+        split_price_into_three_rolling_stages_with_data(&data, total_price)
+    }
 }
 
 /// Deterministically split `total_price` into 3 `RollingMilestone` stages (`35% / 35% / 30%`,
@@ -1404,7 +1750,8 @@ pub fn release_rolling_stage_payouts(
         world.ledger.close_account(&mat_esc)?;
     }
 
-    // 2. Service fee S_k releases via `compute_rolling_service_release` in Lua.
+    // 2. Service fee S_k releases via baked `rolling_milestone` rules during daily ticks (`0` daily Lua calls)
+    //    and authoritative `compute_rolling_service_release` in Lua outside daily ticks.
     let mut l_u = stage_work_total.max(1);
     let mut w_u = stage_work_done.min(l_u);
     let max_safe_l = (i64::MAX as u128) / 16_384;
@@ -1412,19 +1759,51 @@ pub fn release_rolling_stage_payouts(
         l_u >>= 1;
         w_u >>= 1;
     }
-    let lua_out = crate::v2::policy_host::eval_world_lua_policy(
-        world,
-        "economy/finance_and_contracts.lua",
-        "compute_rolling_service_release",
-        &serde_json::json!({
-            "service_fee_milli": s_k.raw(),
-            "service_released_milli": s_rel.raw(),
-            "stage_completed": stage_completed,
-            "work_done": w_u as i64,
-            "work_total": l_u.max(1) as i64,
-        }),
-    )?;
-    let delta_s = Milli(lua_out["delta_service_milli"].as_i64().unwrap_or(0))
+    let raw_delta_s = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        let target_s = if stage_completed {
+            s_k.raw()
+        } else {
+            let open_bp = contracts_rule_i64(
+                world.data(),
+                world.try_luts(),
+                "/contracts_daily/rolling_milestone/service_open_bp",
+                "/economy/finance_contracts_supply/rolling_milestone/service_open_bp",
+                2_000,
+            );
+            let prog_bp = contracts_rule_i64(
+                world.data(),
+                world.try_luts(),
+                "/contracts_daily/rolling_milestone/service_progress_bp",
+                "/economy/finance_contracts_supply/rolling_milestone/service_progress_bp",
+                7_000,
+            );
+            let s_raw = s_k.raw();
+            let l_k = (l_u.max(1) as i64).max(1);
+            let w_k = (w_u as i64).clamp(0, l_k);
+            let open_part = mul_div_trunc_i64(s_raw, open_bp, 10_000);
+            let s_prog_pool = mul_div_trunc_i64(s_raw, prog_bp, 10_000);
+            let s_rem_bp = ((s_raw as i128 * prog_bp as i128).rem_euclid(10_000)) as i64;
+            let prog_part = mul_div_trunc_i64(s_prog_pool, w_k, l_k)
+                + (((s_rem_bp as i128 * w_k as i128) / (10_000i128 * l_k as i128)) as i64);
+            s_raw.min(open_part.saturating_add(prog_part))
+        };
+        Milli((target_s - s_rel.raw()).max(0))
+    } else {
+        let lua_out = crate::v2::policy_host::eval_world_lua_policy(
+            world,
+            "economy/finance_and_contracts.lua",
+            "compute_rolling_service_release",
+            &serde_json::json!({
+                "service_fee_milli": s_k.raw(),
+                "service_released_milli": s_rel.raw(),
+                "stage_completed": stage_completed,
+                "work_done": w_u as i64,
+                "work_total": l_u.max(1) as i64,
+            }),
+        )?;
+        Milli(lua_out["delta_service_milli"].as_i64().unwrap_or(0))
+    };
+    let delta_s = raw_delta_s
         .max(Milli::ZERO)
         .min(world.ledger.balance(&svc_esc));
     if delta_s > Milli::ZERO {
@@ -1725,8 +2104,12 @@ pub fn settle_npc_procurement_deliveries(world: &mut WorldV2) -> Result<Vec<Stri
                         lot.unit_price,
                         prepaid,
                     )?;
-                } else {
+                } else if crate::v2::policy_host::is_in_daily_sim_phase() {
                     super::public_finance::settle_yard(
+                        world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
+                    )?;
+                } else {
+                    super::corporate_market::settle_npc_public_yard_lot_lua(
                         world, &pc, &tender.npc_anchor.specs, lot.unit_price, supplier, prepaid,
                     )?;
                 }

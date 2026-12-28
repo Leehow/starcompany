@@ -2029,9 +2029,11 @@ pub fn evaluate_blueprint_counter_utility_bp_with_luts(
 }
 
 /// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout via Layer-2 Lua
-/// (`corp_prm_and_capex_ai.lua::evaluate_blueprint_counter_utility`).
-pub fn evaluate_blueprint_counter_utility_bp_with_data(
+/// (`corp_prm_and_capex_ai.lua::evaluate_blueprint_counter_utility`), falling back to the active
+/// `luts` bank when provided.
+pub fn evaluate_blueprint_counter_utility_bp_with_bundle(
     data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    luts: Option<&sc_v2_data::ops::lut::BakedLutBank>,
     doctrine: AiShipDoctrine,
     eval_opt: Option<&MacroBlockEvaluation>,
     specs: &crate::v2::types::FrozenShipSpecs,
@@ -2060,8 +2062,40 @@ pub fn evaluate_blueprint_counter_utility_bp_with_data(
             return u;
         }
     }
-    evaluate_blueprint_counter_utility_bp_with_luts(
-        &crate::v2::policy_host::official_base_luts(),
+    if let Some(active_luts) = luts {
+        evaluate_blueprint_counter_utility_bp_with_luts(
+            active_luts,
+            doctrine,
+            eval_opt,
+            specs,
+            threat,
+            own_tech_bonuses_bp,
+        )
+    } else {
+        evaluate_blueprint_counter_utility_bp_with_luts(
+            &crate::v2::policy_host::official_base_luts(),
+            doctrine,
+            eval_opt,
+            specs,
+            threat,
+            own_tech_bonuses_bp,
+        )
+    }
+}
+
+/// Evaluate counter-utility (`i64` basis points) of an evaluated blueprint/layout via Layer-2 Lua
+/// (`corp_prm_and_capex_ai.lua::evaluate_blueprint_counter_utility`).
+pub fn evaluate_blueprint_counter_utility_bp_with_data(
+    data: &Arc<sc_v2_data::types::CompiledV2Data>,
+    doctrine: AiShipDoctrine,
+    eval_opt: Option<&MacroBlockEvaluation>,
+    specs: &crate::v2::types::FrozenShipSpecs,
+    threat: &ObservedThreatVector,
+    own_tech_bonuses_bp: &[i64; 5],
+) -> i64 {
+    evaluate_blueprint_counter_utility_bp_with_bundle(
+        data,
+        None,
         doctrine,
         eval_opt,
         specs,
@@ -2310,8 +2344,9 @@ fn build_pitch_candidates_json(
             .as_ref()
             .is_some_and(|l| l.chassis == BlockChassisTier::Titan);
         let bp_doc = blueprint_doctrine_with_data(&data_arc, bp);
-        let counter_u = evaluate_blueprint_counter_utility_bp_with_data(
+        let counter_u = evaluate_blueprint_counter_utility_bp_with_bundle(
             &data_arc,
+            world.try_luts(),
             bp_doc,
             bp.block_eval.as_ref(),
             &bp.specs,
@@ -2506,8 +2541,9 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
             synthesize_doctrine_macro_layout(Some(world), Some(corp), tier, d_star);
         let valid = cand_eval.synthesized_specs.valid && cand_eval.structural.launch_safe;
         let new_util = if valid {
-            evaluate_blueprint_counter_utility_bp_with_data(
+            evaluate_blueprint_counter_utility_bp_with_bundle(
                 &data_arc,
+                world.try_luts(),
                 d_star,
                 Some(&cand_eval),
                 &cand_eval.synthesized_specs,
@@ -2529,8 +2565,9 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
                 && b.block_layout.is_some()
                 && blueprint_chassis_tier(b) == tier
                 && blueprint_doctrine_with_data(&data_arc, b) == d_star
-                && evaluate_blueprint_counter_utility_bp_with_data(
+                && evaluate_blueprint_counter_utility_bp_with_bundle(
                     &data_arc,
+                    world.try_luts(),
                     d_star,
                     b.block_eval.as_ref(),
                     &b.specs,
@@ -2544,8 +2581,9 @@ pub fn plan_corp_prm_plus_ship_design_and_sales_month(
             .values()
             .filter(|b| b.specs.valid && b.block_layout.is_some() && blueprint_chassis_tier(b) == tier)
             .map(|b| {
-                evaluate_blueprint_counter_utility_bp_with_data(
+                evaluate_blueprint_counter_utility_bp_with_bundle(
                     &data_arc,
+                    world.try_luts(),
                     blueprint_doctrine_with_data(&data_arc, b),
                     b.block_eval.as_ref(),
                     &b.specs,
@@ -3619,105 +3657,52 @@ fn build_frontier_scoring_ctx_json(
     chosen_ship_doctrine: AiShipDoctrine,
 ) -> serde_json::Value {
     let [doc_f1, doc_f2] = chosen_ship_doctrine.primary_frontiers();
-    let d = world.data();
-    let ca_i64 = |k: &str, fb: i64| -> i64 {
-        d.i64_at(
-            &format!("/ai/corp_doctrine_templates/comparative_advantage_and_vendors/{k}"),
-            fb,
-        )
-    };
 
-    let min_div = (ca_i64("mineral_flow_div", 280) * 1_000).max(1) as i128;
-    let gas_div = (ca_i64("rare_gas_flow_div", 110) * 1_000).max(1) as i128;
-    let eng_div = (ca_i64("energy_flow_div", 320) * 1_000).max(1) as i128;
-    let agr_div = (ca_i64("agri_flow_div", 240) * 1_000).max(1) as i128;
-    let firm_cap = ca_i64("firm_scale_cap_pts", 400);
-    let firm_flow_mult = ca_i64("firm_flow_mult", 8);
-
-    let mut mineral_score_sum: i64 = 0;
-    let mut rare_gas_score_sum: i64 = 0;
-    let mut energy_score_sum: i64 = 0;
-    let mut agri_score_sum: i64 = 0;
-    let mut alloy_firm_score: i64 = 0;
-    let mut hitech_firm_score: i64 = 0;
-    let mut biome_bonus: [i64; 6] = [0; 6];
-    let mut owned_planets = 0i64;
-
+    let mut owned_planets_json = Vec::new();
     for pl in world.galaxy.planets.values() {
         if pl.owner_polity.as_deref() != Some(corp.host_polity_id.as_str()) {
             continue;
         }
-        owned_planets += 1;
         let e = &pl.endowment;
-        mineral_score_sum +=
-            ((e.mineral_flow_cap.raw() as i128 * e.mineral_grade_bp as i128) / min_div) as i64;
-        rare_gas_score_sum +=
-            ((e.rare_gas_flow_cap.raw() as i128 * e.rare_gas_grade_bp as i128) / gas_div) as i64;
-        energy_score_sum +=
-            ((e.energy_flow_cap.raw() as i128 * e.energy_grade_bp as i128) / eng_div) as i64;
-        agri_score_sum +=
-            ((e.agri_flow_cap.raw() as i128 * e.agri_grade_bp as i128) / agr_div) as i64;
-
-        match pl.planet_class.as_str() {
-            "continental" | "ocean" | "gaia" | "tropical" => {
-                biome_bonus[5] += ca_i64("biome_temperate_biosphere", 420);
-                biome_bonus[3] += ca_i64("biome_temperate_fire_control", 180);
-            }
-            "arid" | "desert" | "savanna" => {
-                biome_bonus[1] += ca_i64("biome_arid_propulsion", 420);
-                biome_bonus[4] += ca_i64("biome_arid_ordnance", 240);
-            }
-            "tundra" | "arctic" | "alpine" | "cryo" => {
-                biome_bonus[2] += ca_i64("biome_cryo_thermal", 480);
-                biome_bonus[3] += ca_i64("biome_cryo_fire_control", 240);
-            }
-            _ => {
-                biome_bonus[0] += ca_i64("biome_rock_keel", 450);
-                biome_bonus[4] += ca_i64("biome_rock_ordnance", 280);
-            }
-        }
-        if let Some(sys) = world.galaxy.systems.get(&pl.system_id) {
-            match sys.star_class.as_str() {
-                "O" | "B" | "A" => biome_bonus[2] += ca_i64("star_oba_thermal", 360),
-                "F" | "G" => biome_bonus[5] += ca_i64("star_fg_biosphere", 280),
-                "K" => biome_bonus[0] += ca_i64("star_k_keel", 280),
-                "M" => biome_bonus[1] += ca_i64("star_m_propulsion", 340),
-                _ => biome_bonus[3] += ca_i64("star_other_fire_control", 220),
-            }
-        }
+        let star_class = world
+            .galaxy
+            .systems
+            .get(&pl.system_id)
+            .map(|s| s.star_class.as_str())
+            .unwrap_or("");
+        let mut firms_json = Vec::with_capacity(pl.dev.firms.len());
         for fm in pl.dev.firms.values() {
-            let scale_pts = (fm.installed_scale.raw() / 1_000).clamp(0, firm_cap);
-            match fm.sector {
-                FirmSector::Mining | FirmSector::HeavyAlloy => alloy_firm_score += scale_pts,
-                FirmSector::HiTech | FirmSector::LuxuryAtelier => hitech_firm_score += scale_pts,
-                FirmSector::RareGas => rare_gas_score_sum += scale_pts * firm_flow_mult,
-                FirmSector::EnergyGrid => energy_score_sum += scale_pts * firm_flow_mult,
-                FirmSector::AgriFood | FirmSector::LightConsumer => {
-                    agri_score_sum += scale_pts * firm_flow_mult;
-                }
-            }
+            let sector_slug = match fm.sector {
+                FirmSector::Mining => "mining",
+                FirmSector::HeavyAlloy => "heavy_alloy",
+                FirmSector::HiTech => "hi_tech",
+                FirmSector::LuxuryAtelier => "luxury_atelier",
+                FirmSector::RareGas => "rare_gas",
+                FirmSector::EnergyGrid => "energy_grid",
+                FirmSector::AgriFood => "agri_food",
+                FirmSector::LightConsumer => "light_consumer",
+            };
+            firms_json.push(serde_json::json!({
+                "sector": sector_slug,
+                "installed_scale_milli": fm.installed_scale.raw(),
+            }));
         }
+        owned_planets_json.push(serde_json::json!({
+            "planet_class": pl.planet_class,
+            "star_class": star_class,
+            "mineral_flow_milli": e.mineral_flow_cap.raw(),
+            "mineral_grade_bp": e.mineral_grade_bp,
+            "rare_gas_flow_milli": e.rare_gas_flow_cap.raw(),
+            "rare_gas_grade_bp": e.rare_gas_grade_bp,
+            "energy_flow_milli": e.energy_flow_cap.raw(),
+            "energy_grade_bp": e.energy_grade_bp,
+            "agri_flow_milli": e.agri_flow_cap.raw(),
+            "agri_grade_bp": e.agri_grade_bp,
+            "firms": firms_json,
+        }));
     }
 
-    let p_scale = ca_i64("price_adv_scale", 900) as i128;
-    let p_min = ca_i64("price_adv_min", -600) as i128;
-    let p_max = ca_i64("price_adv_max", 900) as i128;
-    let price_adv_fn = |res: &str| -> i64 {
-        let base = world
-            .markets
-            .international
-            .base_prices
-            .get(res)
-            .copied()
-            .unwrap_or(Milli::from_int(4))
-            .raw()
-            .max(1);
-        let dom = vic3_economy::domestic_price(world, &corp.host_polity_id, res)
-            .raw()
-            .max(1);
-        (((base - dom) as i128 * p_scale) / (base as i128)).clamp(p_min, p_max) as i64
-    };
-    let mut price_adv_map = serde_json::Map::new();
+    let mut market_prices_map = serde_json::Map::new();
     for res in [
         "alloys",
         "composites",
@@ -3729,7 +3714,25 @@ fn build_frontier_scoring_ctx_json(
         "food",
         "consumer_goods",
     ] {
-        price_adv_map.insert(res.to_string(), serde_json::json!(price_adv_fn(res)));
+        let base = world
+            .markets
+            .international
+            .base_prices
+            .get(res)
+            .copied()
+            .unwrap_or_else(|| vic3_economy::default_base_price_with_data(world.data(), res))
+            .raw()
+            .max(1);
+        let dom = vic3_economy::domestic_price(world, &corp.host_polity_id, res)
+            .raw()
+            .max(1);
+        market_prices_map.insert(
+            res.to_string(),
+            serde_json::json!({
+                "base_milli": base,
+                "dom_milli": dom,
+            }),
+        );
     }
 
     let book = &world.contracts.patent_ecosystem;
@@ -3757,11 +3760,6 @@ fn build_frontier_scoring_ctx_json(
             .or_insert(0) += st.target_survey_hulls as i64;
     }
 
-    let crowd_eq_base = ca_i64("crowding_equal_or_higher_base", 340);
-    let crowd_per_gen = ca_i64("crowding_per_gen_lead", 260);
-    let crowd_low = ca_i64("crowding_lower_gen", 100);
-    let crowd_v_gen = ca_i64("crowding_vendor_per_gen_lead", 320);
-
     let mut frontiers_map = serde_json::Map::new();
     for f in TechFrontier::ALL {
         let own_prog = plan_opt.and_then(|p| p.frontiers.get(&f));
@@ -3769,7 +3767,7 @@ fn build_frontier_scoring_ctx_json(
 
         let mut local_primary = 0i64;
         let mut local_secondary = 0i64;
-        let mut crowding_penalty = 0i64;
+        let mut vendor_gen_lead_sum = 0i64;
 
         for v in book.vendors.values() {
             if v.home_polity_id == corp.host_polity_id {
@@ -3780,7 +3778,7 @@ fn build_frontier_scoring_ctx_json(
                 }
             }
             if !v.embargo_foreign && v.serves_frontier(f) && v.tech_gen > own_gen {
-                crowding_penalty += i64::from(v.tech_gen - own_gen) * crowd_v_gen;
+                vendor_gen_lead_sum += i64::from(v.tech_gen - own_gen);
             }
         }
 
@@ -3789,11 +3787,15 @@ fn build_frontier_scoring_ctx_json(
             .values()
             .filter(|l| l.active && !l.in_public_pool && l.frontier == f && l.owner_corp_id != corp.id)
             .collect();
+        let mut rival_same_or_higher_count = 0i64;
+        let mut rival_gen_lead_sum = 0i64;
+        let mut rival_lower_count = 0i64;
         for l in &active_rival_listings {
             if l.tech_gen >= own_gen {
-                crowding_penalty += crowd_eq_base + i64::from(l.tech_gen - own_gen) * crowd_per_gen;
+                rival_same_or_higher_count += 1;
+                rival_gen_lead_sum += i64::from(l.tech_gen - own_gen);
             } else {
-                crowding_penalty += crowd_low;
+                rival_lower_count += 1;
             }
         }
 
@@ -3873,7 +3875,10 @@ fn build_frontier_scoring_ctx_json(
                 "matches_ship_doctrine": f == doc_f1 || f == doc_f2,
                 "rival_listing_count": active_rival_listings.len() as i64,
                 "civ_demand_hulls": civ_demand_by_frontier.get(&f).copied().unwrap_or(10),
-                "crowding_penalty": crowding_penalty,
+                "vendor_gen_lead_sum": vendor_gen_lead_sum,
+                "rival_same_or_higher_count": rival_same_or_higher_count,
+                "rival_gen_lead_sum": rival_gen_lead_sum,
+                "rival_lower_count": rival_lower_count,
                 "progress_pct_bp": progress_pct_bp,
                 "is_currently_active_with_progress": is_active_prog,
                 "n_observations": n_obs,
@@ -3886,15 +3891,9 @@ fn build_frontier_scoring_ctx_json(
     }
 
     serde_json::json!({
-        "owned_planets_count": owned_planets.max(1),
-        "mineral_score_sum": mineral_score_sum,
-        "rare_gas_score_sum": rare_gas_score_sum,
-        "energy_score_sum": energy_score_sum,
-        "agri_score_sum": agri_score_sum,
-        "alloy_firm_score": alloy_firm_score,
-        "hitech_firm_score": hitech_firm_score,
-        "biome_bonus": biome_bonus,
-        "price_adv": price_adv_map,
+        "owned_planets_count": (owned_planets_json.len() as i64).max(1),
+        "owned_planets": owned_planets_json,
+        "market_prices": market_prices_map,
         "frontiers": frontiers_map,
     })
 }

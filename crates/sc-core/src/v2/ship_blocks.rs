@@ -135,6 +135,10 @@ impl BlockChassisTier {
         data.u16_at(&self.ptr("grid_rows"), 2).max(1) as u8
     }
 
+    pub fn rows_with_data(self, data: &CompiledV2Data) -> u8 {
+        self.grid_rows_with_data(data)
+    }
+
     pub fn grid_rows(self) -> u8 {
         self.grid_rows_with_data(CompiledV2Data::official_base_static())
     }
@@ -829,18 +833,20 @@ impl MacroBlockPlacement {
                 sr, sc
             ));
         }
-        let dc_id = data.u16_at(
-            &format!(
-                "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/deep_core_cell_id",
-                chassis.as_str()
-            ),
-            15,
-        ) as u8;
-        if chassis.has_deep_core_with_data(data) && self.anchor_cell == dc_id {
-            if sr != 1 || sc != 1 {
-                return Err(format!("泰坦深层核心井 (#{dc_id}) 仅支持 1×1 独立舱段"));
+        if chassis.has_deep_core_with_data(data) {
+            let dc_id = data.u16_at(
+                &format!(
+                    "/shipbuilding/macro_blocks_and_presets/chassis_2d/{}/deep_core_cell_id",
+                    chassis.as_str()
+                ),
+                15,
+            ) as u8;
+            if self.anchor_cell == dc_id {
+                if sr != 1 || sc != 1 {
+                    return Err(format!("泰坦深层核心井 (#{dc_id}) 仅支持 1×1 独立舱段"));
+                }
+                return Ok(vec![dc_id]);
             }
-            return Ok(vec![dc_id]);
         }
         let rows = chassis.grid_rows_with_data(data);
         let cols = chassis.grid_cols_with_data(data);
@@ -1641,7 +1647,11 @@ fn select_best_certified_component(
             .as_ref()
             .unwrap_or(&comp.predicted_specs);
         let fom_bp = i64::from(specs.innovation_score_bp)
-            .max(crate::v2::corp_science::compute_component_physical_fom_bp_with_data(data, specs, category))
+            .max(
+                crate::v2::patent_ecosystem::compute_component_physical_fom_bp_from_data(
+                    data, specs, category,
+                ),
+            )
             .clamp(10_000, 13_500);
         let role_tie_bonus = if preferred_subtypes
             .iter()
@@ -2187,13 +2197,17 @@ pub fn evaluate_macro_block_layout_with_data(
         "skus": skus_json,
     });
 
-    let syn = crate::v2::policy_host::eval_data_lua_policy(
-        data,
-        "shipbuilding/macro_block_eval.lua",
-        "evaluate_macro_block_synthesis",
-        &ctx_json,
-    )
-    .expect("macro_block_eval.lua::evaluate_macro_block_synthesis must succeed");
+    let syn = if crate::v2::policy_host::is_in_daily_sim_phase() {
+        evaluate_macro_block_synthesis_baked(data, &ctx_json)
+    } else {
+        crate::v2::policy_host::eval_data_lua_policy(
+            data,
+            "shipbuilding/macro_block_eval.lua",
+            "evaluate_macro_block_synthesis",
+            &ctx_json,
+        )
+        .expect("macro_block_eval.lua::evaluate_macro_block_synthesis must succeed")
+    };
 
     if let Some(arr) = syn.get("extra_validation_errors").and_then(Value::as_array) {
         for item in arr {
@@ -2559,6 +2573,1682 @@ pub fn evaluate_macro_block_layout_with_data(
         scale_breakthroughs,
         synthesized_specs,
     }
+}
+
+/// Zero-Lua-call baked evaluator for `evaluate_macro_block_synthesis` used during daily simulation
+/// ticks (`DailyLuaCalls == 0`) while reading 100% of parameters from active `data`.
+fn evaluate_macro_block_synthesis_baked(data: &CompiledV2Data, ctx: &Value) -> Value {
+    use sc_v2_data::ops::math::{clamp_i64, isqrt_i64, mul_div_round};
+
+    fn ln_milli_ratio_baked(num: i64, den: i64) -> i64 {
+        if den <= 0 || num <= den {
+            return 0;
+        }
+        let one: i128 = 1_073_741_824;
+        let mut k: i128 = 0;
+        let mut n = i128::from(num);
+        let mut d = i128::from(den);
+        while n >= d * 2 {
+            d *= 2;
+            k += 1;
+        }
+        while n > 4_000_000_000 {
+            n /= 2;
+            d /= 2;
+        }
+        if d <= 0 {
+            return 0;
+        }
+        let r = (n * one) / d;
+        let y = ((r - one) * one) / (r + one);
+        let y2 = (y * y) / one;
+        let mut term = y;
+        let mut s = y;
+        for denom in [3i128, 5, 7, 9, 11] {
+            term = (term * y2) / one;
+            s += term / denom;
+        }
+        let ln_rem = s * 2;
+        let ln2_q30: i128 = 744_261_118;
+        let total_q30 = k * ln2_q30 + ln_rem;
+        ((total_q30 * 1_000 + (one / 2)) / one) as i64
+    }
+
+    let gi = |v: Option<&Value>, k: &str, fb: i64| -> i64 {
+        v.and_then(|x| x.get(k)).and_then(Value::as_i64).unwrap_or(fb)
+    };
+    let gs = |v: Option<&Value>, k: &str| -> String {
+        v.and_then(|x| x.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mb = data.section("/shipbuilding/macro_blocks_and_presets");
+    let chassis = ctx.get("chassis").and_then(Value::as_str).unwrap_or("capital");
+    let ch_cfg = mb
+        .and_then(|m| m.get("chassis_2d"))
+        .and_then(|c| c.get(chassis));
+    let cfg = mb.and_then(|m| m.get("macro_eval_params"));
+    let shells_cfg = mb.and_then(|m| m.get("hull_shells"));
+    let fitouts_cfg = mb.and_then(|m| m.get("fitouts"));
+    let mass_scale = gi(ch_cfg, "mass_scale", 1);
+    let cell_count = gi(ch_cfg, "cell_count", 6) as usize;
+
+    #[derive(Clone)]
+    struct CellFact {
+        cell_id: usize,
+        col: i64,
+        is_spine: bool,
+        block_idx: i64,
+        shell: String,
+        fitout: String,
+        span_cells: i64,
+        dry_mass_units: i64,
+        wet_mass_units: i64,
+    }
+
+    let mut cells: Vec<CellFact> = Vec::new();
+    let mut cell_by_id: BTreeMap<usize, CellFact> = BTreeMap::new();
+    if let Some(arr) = ctx.get("cells").and_then(Value::as_array) {
+        for item in arr {
+            let cf = CellFact {
+                cell_id: item.get("cell_id").and_then(Value::as_i64).unwrap_or(0).max(0) as usize,
+                col: item.get("col").and_then(Value::as_i64).unwrap_or(0),
+                is_spine: item.get("is_spine").and_then(Value::as_bool).unwrap_or(false),
+                block_idx: item.get("block_idx").and_then(Value::as_i64).unwrap_or(-1),
+                shell: item
+                    .get("shell")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                fitout: item
+                    .get("fitout")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                span_cells: item.get("span_cells").and_then(Value::as_i64).unwrap_or(1),
+                dry_mass_units: item.get("dry_mass_units").and_then(Value::as_i64).unwrap_or(0),
+                wet_mass_units: item.get("wet_mass_units").and_then(Value::as_i64).unwrap_or(0),
+            };
+            cell_by_id.insert(cf.cell_id, cf.clone());
+            cells.push(cf);
+        }
+    }
+
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    if let Some(arr) = ctx.get("edges_topo").and_then(Value::as_array) {
+        for pair in arr {
+            if let Some(p) = pair.as_array() {
+                if p.len() >= 2 {
+                    let u = p[0].as_i64().unwrap_or(0).max(0) as usize;
+                    let v = p[1].as_i64().unwrap_or(0).max(0) as usize;
+                    edges.push((u, v));
+                }
+            }
+        }
+    }
+
+    let mut empty_corridor_cells: Vec<i64> = Vec::new();
+    let mut engine = 0i64;
+    let mut reactor = 0i64;
+    let mut bridge = 0i64;
+    let mut radiator = 0i64;
+    let mut heavy_gun = 0i64;
+    let mut spinal_supergun = 0i64;
+    let mut pd = 0i64;
+    let mut cargo = 0i64;
+    let mut factory = 0i64;
+    let mut comp_workshop = 0i64;
+    let mut promenade = 0i64;
+    let mut hangar = 0i64;
+    let mut refinery = 0i64;
+    let mut habitat = 0i64;
+    let mut marine = 0i64;
+    let mut firecontrol = 0i64;
+    let mut hospital = 0i64;
+    let mut honeycomb_shell = 0i64;
+    let mut open_bay_shell = 0i64;
+    let mut citadel_shell = 0i64;
+    let mut port_eng_u = 0i64;
+    let mut spine_eng_u = 0i64;
+    let mut stbd_eng_u = 0i64;
+    let mut civilian_cap_persons = 0i64;
+    let mut marine_cap_persons = 0i64;
+    let mut raw_watch_crew = 0i64;
+    let mut total_dry_units = 0i64;
+    let mut total_payload_and_prop_units = 0i64;
+
+    let watch_per_cell = gi(ch_cfg, "watch_crew_per_cell", 500);
+    let hab_per_cell = gi(ch_cfg, "habitat_persons_per_cell", 1_000);
+    let mar_per_cell = gi(ch_cfg, "marine_persons_per_cell", 1_000);
+    let span4_bp = gi(cfg, "span_4_mult_bp", 10_000);
+    let span2_bp = gi(cfg, "span_2_mult_bp", 10_000);
+
+    for cell in &cells {
+        total_dry_units += cell.dry_mass_units;
+        total_payload_and_prop_units += (cell.wet_mass_units - cell.dry_mass_units).max(0);
+        if cell.block_idx < 0 {
+            empty_corridor_cells.push(cell.cell_id as i64);
+        }
+        match cell.shell.as_str() {
+            "honeycomb_cell_deck" => honeycomb_shell += 1,
+            "open_mega_bay" => open_bay_shell += 1,
+            "armored_citadel_vault" => citadel_shell += 1,
+            _ => {}
+        }
+        let span_mult_bp = if cell.span_cells == 4 {
+            span4_bp
+        } else if cell.span_cells == 2 {
+            span2_bp
+        } else {
+            10_000
+        };
+        if !cell.fitout.is_empty() {
+            let fspec = fitouts_cfg.and_then(|f| f.get(&cell.fitout));
+            let w_bp = gi(fspec, "watch_weight_bp", 10_000);
+            raw_watch_crew += (watch_per_cell * w_bp) / 10_000;
+            match cell.fitout.as_str() {
+                "magnetic_torch_engine" => {
+                    engine += 1;
+                    let ut = (1_000 * span_mult_bp) / 10_000;
+                    if cell.col == 0 {
+                        port_eng_u += ut;
+                    } else if cell.col == 1 {
+                        spine_eng_u += ut;
+                    } else {
+                        stbd_eng_u += ut;
+                    }
+                }
+                "fusion_reactor_core" => reactor += 1,
+                "armored_command_bridge" => bridge += 1,
+                "thermal_radiator_wing" => radiator += 1,
+                "heavy_turret_or_spinal_mount" => {
+                    heavy_gun += 1;
+                    if cell.span_cells >= 2 && cell.is_spine {
+                        spinal_supergun += 1;
+                    }
+                }
+                "point_defense_array" => pd += 1,
+                "bulk_cargo_racks" => cargo += 1,
+                "shipboard_arms_factory" => factory += 1,
+                "shipboard_component_workshop" => comp_workshop += 1,
+                "star_commercial_promenade" => promenade += 1,
+                "assault_shuttle_hangar" => hangar += 1,
+                "heavy_ore_solar_refinery" => refinery += 1,
+                "civilian_habitat_city" => {
+                    habitat += 1;
+                    let p_raw = (hab_per_cell * span_mult_bp) / 10_000;
+                    civilian_cap_persons += ((p_raw + 500) / 1_000).max(1) * 1_000;
+                }
+                "heavy_marine_barracks" => {
+                    marine += 1;
+                    let m_raw = (mar_per_cell * span_mult_bp) / 10_000;
+                    marine_cap_persons += ((m_raw + 500) / 1_000).max(1) * 1_000;
+                }
+                "fire_control_supercomputer" => firecontrol += 1,
+                "field_hospital_bio_lab" => hospital += 1,
+                _ => {}
+            }
+        }
+    }
+
+    let mut extra_errors: Vec<String> = Vec::new();
+    if engine == 0 {
+        extra_errors.push(
+            "缺少推进动力：须在舰尾「尾部承推喷管井」安装至少 1 组磁喷管聚变火炬引擎".to_string(),
+        );
+    }
+    if reactor == 0 {
+        extra_errors.push(
+            "缺少主反应堆：须在「重装甲核心井」安装至少 1 座高功率聚变反应堆核心".to_string(),
+        );
+    }
+    if bridge == 0 {
+        extra_errors
+            .push("缺少指挥舰桥：须安装至少 1 座「重装甲中央指挥舰桥」".to_string());
+    }
+
+    let mut neighbors_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for cell in &cells {
+        neighbors_of.insert(cell.cell_id, Vec::new());
+    }
+    for &(u, v) in &edges {
+        neighbors_of.entry(u).or_default().push(v);
+        neighbors_of.entry(v).or_default().push(u);
+    }
+
+    let is_ind_consumer = |fo: &str| fo == "shipboard_arms_factory" || fo == "shipboard_component_workshop";
+    let is_ind_supplier = |fo: &str| {
+        fo == "bulk_cargo_racks" || fo == "heavy_ore_solar_refinery" || fo == "shipboard_arms_factory"
+    };
+    let is_heat_buffer = |fo: &str| {
+        matches!(
+            fo,
+            "field_hospital_bio_lab"
+                | "shipboard_arms_factory"
+                | "shipboard_component_workshop"
+                | "bulk_cargo_racks"
+                | "thermal_radiator_wing"
+                | "star_commercial_promenade"
+        )
+    };
+
+    let mut links: Vec<Value> = Vec::new();
+    let mut cookoff_set: BTreeSet<usize> = BTreeSet::new();
+    let mut direct_hot_hab: BTreeSet<usize> = BTreeSet::new();
+    let mut weapon_direct_feed_bp = 0i64;
+    let mut engine_direct_feed_bp = 0i64;
+    let mut habitat_heat_disc_bp = 0i64;
+    let mut habitat_heating_bon_bp = 0i64;
+    let mut industrial_feed_bon_bp = 0i64;
+
+    for &(u, v) in &edges {
+        let (Some(cu), Some(cv)) = (cell_by_id.get(&u), cell_by_id.get(&v)) else {
+            continue;
+        };
+        let same_blk = cu.block_idx >= 0 && cu.block_idx == cv.block_idx;
+        if !same_blk {
+            for (src_id, src_fo, dst_id, dst_fo) in [
+                (u, cu.fitout.as_str(), v, cv.fitout.as_str()),
+                (v, cv.fitout.as_str(), u, cu.fitout.as_str()),
+            ] {
+                if src_fo == "fusion_reactor_core" {
+                    cookoff_set.insert(dst_id);
+                    if dst_fo == "heavy_turret_or_spinal_mount" || dst_fo == "point_defense_array" {
+                        let step = gi(cfg, "weapon_direct_feed_step_bp", 1_200);
+                        weapon_direct_feed_bp = (weapon_direct_feed_bp + step)
+                            .min(gi(cfg, "weapon_direct_feed_cap_bp", 2_400));
+                        links.push(json!({
+                            "from_cell": src_id,
+                            "to_cell": dst_id,
+                            "kind": "golden_direct_feed",
+                            "effect_bp": step,
+                            "cookoff_warning": true,
+                            "note_zh": format!("反应堆 #{src_id} → 武备 #{dst_id} 金色直连快充 (+12% 充能火力；注意核心击穿殉爆波及圈)"),
+                        }));
+                    } else if dst_fo == "magnetic_torch_engine" {
+                        let step = gi(cfg, "engine_direct_feed_step_bp", 900);
+                        engine_direct_feed_bp = (engine_direct_feed_bp + step)
+                            .min(gi(cfg, "engine_direct_feed_cap_bp", 1_800));
+                        links.push(json!({
+                            "from_cell": src_id,
+                            "to_cell": dst_id,
+                            "kind": "golden_direct_feed",
+                            "effect_bp": step,
+                            "cookoff_warning": true,
+                            "note_zh": format!("反应堆 #{src_id} → 火炬引擎 #{dst_id} 等离子直连导流 (+9% 推力转换率；注意殉爆波及圈)"),
+                        }));
+                    } else if dst_fo == "civilian_habitat_city" {
+                        direct_hot_hab.insert(dst_id);
+                        let step = gi(cfg, "habitat_heat_discomfort_step_bp", 1_500);
+                        habitat_heat_disc_bp += step;
+                        links.push(json!({
+                            "from_cell": src_id,
+                            "to_cell": dst_id,
+                            "kind": "habitat_heat_discomfort",
+                            "effect_bp": -step,
+                            "cookoff_warning": true,
+                            "note_zh": format!("反应堆 #{src_id} 紧贴居住舱 #{dst_id}：舱壁高温辐射降低宜居与客运估值 (-15%，建议中间隔一格医院/工坊/货舱转余热供暖)"),
+                        }));
+                    }
+                }
+            }
+            let fu = cu.fitout.as_str();
+            let fv = cv.fitout.as_str();
+            let is_ind = ((is_ind_consumer(fu) && is_ind_supplier(fv))
+                || (is_ind_supplier(fu) && is_ind_consumer(fv)))
+                && fu != fv;
+            if is_ind {
+                let step = gi(cfg, "industrial_feed_step_bp", 1_500);
+                industrial_feed_bon_bp =
+                    (industrial_feed_bon_bp + step).min(gi(cfg, "industrial_feed_cap_bp", 3_000));
+                links.push(json!({
+                    "from_cell": u,
+                    "to_cell": v,
+                    "kind": "industrial_feed_loop",
+                    "effect_bp": step,
+                    "cookoff_warning": false,
+                    "note_zh": format!("工业舱 #{u} ↔ #{v} 合金超导直供流水线 (+15% 随舰精密部件与损管备件自造率)"),
+                }));
+            }
+        }
+    }
+
+    for hc in &cells {
+        let hid = hc.cell_id;
+        if hc.fitout == "civilian_habitat_city" && !direct_hot_hab.contains(&hid) {
+            let mut buffered_from: Option<usize> = None;
+            if let Some(nbs) = neighbors_of.get(&hid) {
+                for &bid in nbs {
+                    if let Some(bc) = cell_by_id.get(&bid) {
+                        if is_heat_buffer(&bc.fitout) {
+                            let touches_reactor = neighbors_of.get(&bid).is_some_and(|bnbs| {
+                                bnbs.iter().any(|&rid| {
+                                    cell_by_id
+                                        .get(&rid)
+                                        .is_some_and(|rc| rc.fitout == "fusion_reactor_core")
+                                })
+                            });
+                            if touches_reactor {
+                                buffered_from = Some(bid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(bf) = buffered_from {
+                let step = gi(cfg, "habitat_heating_step_bp", 800);
+                habitat_heating_bon_bp =
+                    (habitat_heating_bon_bp + step).min(gi(cfg, "habitat_heating_cap_bp", 1_600));
+                links.push(json!({
+                    "from_cell": bf,
+                    "to_cell": hid,
+                    "kind": "waste_heat_district_heating",
+                    "effect_bp": step,
+                    "cookoff_warning": false,
+                    "note_zh": format!("缓冲舱 #{bf} 将反应堆余热导入居住社区 #{hid} (+8% 维生舒适度与补给节能)"),
+                }));
+            }
+        }
+    }
+
+    let cookoff_cells: Vec<i64> = (0..cell_count)
+        .filter(|cid| cookoff_set.contains(cid))
+        .map(|cid| cid as i64)
+        .collect();
+    let has_cookoff = !cookoff_cells.is_empty();
+
+    let skus = ctx.get("skus");
+    let get_sku = |key: &str, fb_id: &str| -> (String, String, i64) {
+        if let Some(node) = skus.and_then(|s| s.get(key)).filter(|v| v.is_object()) {
+            (
+                gs(Some(node), "id"),
+                gs(Some(node), "subtype"),
+                gi(Some(node), "fom_bp", 10_000),
+            )
+        } else {
+            (fb_id.to_string(), String::new(), 10_000)
+        }
+    };
+    let s_thruster = get_sku("thruster", "comp_gen0_thruster");
+    let s_reactor = get_sku("reactor", "comp_gen0_fusion_reactor");
+    let mut s_hull = get_sku("hull_honeycomb", "comp_gen0_shell_ceramic");
+    if honeycomb_shell < open_bay_shell
+        && skus.and_then(|s| s.get("hull_open")).is_some_and(Value::is_object)
+    {
+        s_hull = get_sku("hull_open", "comp_gen0_shell_open");
+    }
+    let s_radiator = get_sku("radiator", "comp_gen0_radiator");
+    let s_control = get_sku("control", "comp_gen0_avionics");
+    let s_heavy_w = get_sku("heavy_weapon", "comp_gen0_railgun");
+    let s_pd_w = get_sku("pd_weapon", "comp_gen0_pd");
+    let s_hab = get_sku("hab_cabin", "comp_gen0_crew_hab");
+    let s_cargo = get_sku("cargo_cabin", "comp_gen0_cargo");
+
+    let thruster_d = clamp_i64(s_thruster.2 - 10_000, 0, 3_500);
+    let reactor_d = clamp_i64(s_reactor.2 - 10_000, 0, 3_500);
+    let hull_d = clamp_i64(s_hull.2 - 10_000, 0, 3_500);
+    let radiator_d = clamp_i64(s_radiator.2 - 10_000, 0, 3_500);
+    let control_d = clamp_i64(s_control.2 - 10_000, 0, 3_500);
+    let heavy_w_d = clamp_i64(s_heavy_w.2 - 10_000, 0, 3_500);
+    let pd_w_d = clamp_i64(s_pd_w.2 - 10_000, 0, 3_500);
+    let cabin_d = clamp_i64(s_hab.2 - 10_000, 0, 3_500);
+
+    let fo_val = |fo_key: &str, field: &str, fb: i64| -> i64 {
+        gi(fitouts_cfg.and_then(|f| f.get(fo_key)), field, fb)
+    };
+    let cell_total = cells.len() as i64;
+    let power_unit = (((gi(cfg, "reactor_base_power_milli", 0)
+        * mass_scale
+        * gi(ch_cfg, "reactor_scale_density_bp", 10_000))
+        / 10_000)
+        * (10_000 + reactor_d))
+        / 10_000;
+    let power_gen_milli =
+        (reactor * power_unit + refinery * (gi(cfg, "refinery_aux_power_milli", 0) * mass_scale))
+            .max(0);
+
+    let unit_to_milli_tons = gi(cfg, "unit_to_milli_tons", 1_000);
+    let ws_pwr_u = fo_val("shipboard_component_workshop", "power_draw_unit_milli", 0);
+    let ws_heat_u = fo_val("shipboard_component_workshop", "heat_gen_unit_milli", 0);
+    let ws_dry_u = fo_val("shipboard_component_workshop", "equip_dry_mass_units", 0);
+    let ws_pay_u = fo_val("shipboard_component_workshop", "payload_mass_units", 0);
+    let workshop_power_draw_milli = comp_workshop * ws_pwr_u * mass_scale;
+    let workshop_heat_gen_milli = comp_workshop * ws_heat_u * mass_scale;
+    let workshop_industrial_mass_milli =
+        comp_workshop * (ws_dry_u + ws_pay_u) * mass_scale * unit_to_milli_tons;
+    let fab_base = match chassis {
+        "capital" => fo_val("shipboard_component_workshop", "daily_component_fab_capital_milli", 0),
+        "titan" => fo_val("shipboard_component_workshop", "daily_component_fab_titan_milli", 0),
+        _ => 0,
+    };
+    let daily_component_fab_rating_milli =
+        ((comp_workshop * fab_base) * (10_000 + industrial_feed_bon_bp)) / 10_000;
+
+    let base_power_draw_milli = ((gi(cfg, "base_hull_power_draw_milli", 0)
+        + engine * fo_val("magnetic_torch_engine", "power_draw_unit_milli", 0)
+        + bridge * fo_val("armored_command_bridge", "power_draw_unit_milli", 0)
+        + firecontrol * fo_val("fire_control_supercomputer", "power_draw_unit_milli", 0)
+        + habitat * fo_val("civilian_habitat_city", "power_draw_unit_milli", 0)
+        + promenade * fo_val("star_commercial_promenade", "power_draw_unit_milli", 0)
+        + factory * fo_val("shipboard_arms_factory", "power_draw_unit_milli", 0)
+        + comp_workshop * ws_pwr_u
+        + refinery * fo_val("heavy_ore_solar_refinery", "power_draw_unit_milli", 0)
+        + hangar * fo_val("assault_shuttle_hangar", "power_draw_unit_milli", 0)
+        + hospital * fo_val("field_hospital_bio_lab", "power_draw_unit_milli", 0)
+        + marine * fo_val("heavy_marine_barracks", "power_draw_unit_milli", 0)
+        + radiator * fo_val("thermal_radiator_wing", "power_draw_unit_milli", 0))
+        * mass_scale)
+        .max(1_000);
+    let weapon_power_draw_milli = ((heavy_gun
+        * fo_val("heavy_turret_or_spinal_mount", "power_draw_unit_milli", 0)
+        + spinal_supergun * gi(cfg, "spinal_extra_power_milli", 0)
+        + pd * fo_val("point_defense_array", "power_draw_unit_milli", 0))
+        * mass_scale)
+        .max(0);
+
+    let passive_cooling = (gi(cfg, "passive_cooling_base_milli", 0)
+        + cell_total * gi(cfg, "passive_cooling_per_cell_milli", 0))
+        * mass_scale;
+    let rad_unit_cool = (((gi(cfg, "radiator_base_cooling_milli", 0)
+        * mass_scale
+        * gi(ch_cfg, "radiator_scale_eff_bp", 10_000))
+        / 10_000)
+        * (10_000 + ((radiator_d * 115) / 100)))
+        / 10_000;
+    let heat_diss_milli = (passive_cooling + radiator * rad_unit_cool).max(1_000);
+
+    let reactor_heat_u = (((fo_val("fusion_reactor_core", "heat_gen_unit_milli", 0)
+        * gi(ch_cfg, "reactor_waste_heat_scale_bp", 10_000))
+        / 10_000)
+        * (10_000 - ((reactor_d * 35) / 100)))
+        / 10_000;
+    let base_heat_gen_milli = ((gi(cfg, "base_hull_heat_milli", 0)
+        + reactor * reactor_heat_u
+        + engine * fo_val("magnetic_torch_engine", "heat_gen_unit_milli", 0)
+        + firecontrol * fo_val("fire_control_supercomputer", "heat_gen_unit_milli", 0)
+        + factory * fo_val("shipboard_arms_factory", "heat_gen_unit_milli", 0)
+        + comp_workshop * ws_heat_u
+        + refinery * fo_val("heavy_ore_solar_refinery", "heat_gen_unit_milli", 0)
+        + habitat * fo_val("civilian_habitat_city", "heat_gen_unit_milli", 0))
+        * mass_scale)
+        .max(1_000);
+    let weapon_heat_gen_milli = ((heavy_gun
+        * fo_val("heavy_turret_or_spinal_mount", "heat_gen_unit_milli", 0)
+        + spinal_supergun * gi(cfg, "spinal_extra_heat_milli", 0)
+        + pd * fo_val("point_defense_array", "heat_gen_unit_milli", 0))
+        * mass_scale)
+        .max(0);
+
+    let power_duty_bp = if weapon_power_draw_milli == 0 {
+        if power_gen_milli < base_power_draw_milli {
+            clamp_i64(
+                (power_gen_milli * 10_000) / base_power_draw_milli.max(1),
+                400,
+                10_000,
+            )
+        } else {
+            10_000
+        }
+    } else if power_gen_milli <= base_power_draw_milli {
+        clamp_i64(
+            (power_gen_milli * 1_200) / base_power_draw_milli.max(1),
+            250,
+            1_200,
+        )
+    } else {
+        clamp_i64(
+            ((power_gen_milli - base_power_draw_milli) * 10_000) / weapon_power_draw_milli,
+            400,
+            10_000,
+        )
+    };
+    let thermal_duty_bp = if weapon_heat_gen_milli > 0 {
+        if heat_diss_milli <= base_heat_gen_milli {
+            clamp_i64(
+                (heat_diss_milli * 1_800) / base_heat_gen_milli.max(1),
+                350,
+                1_800,
+            )
+        } else {
+            clamp_i64(
+                ((heat_diss_milli - base_heat_gen_milli) * 10_000) / weapon_heat_gen_milli,
+                500,
+                10_000,
+            )
+        }
+    } else {
+        10_000
+    };
+    let duty_cycle_bp = power_duty_bp.min(thermal_duty_bp);
+
+    let prop_units = cell_total * gi(cfg, "propellant_per_cell_units", 0)
+        + engine * gi(cfg, "propellant_per_engine_units", 0)
+        + reactor * gi(cfg, "propellant_per_reactor_units", 0);
+    let cargo_payload_units = (total_payload_and_prop_units
+        - engine * fo_val("magnetic_torch_engine", "payload_mass_units", 0)
+        - reactor * fo_val("fusion_reactor_core", "payload_mass_units", 0))
+        .max(0);
+    let dry_mass_milli = (total_dry_units * mass_scale * unit_to_milli_tons).max(25_000);
+    let propellant_milli = (prop_units * mass_scale * unit_to_milli_tons).max(15_000);
+    let cargo_mass_milli = (cargo_payload_units * mass_scale * unit_to_milli_tons).max(0);
+    let wet_mass_milli = dry_mass_milli + propellant_milli;
+    let full_loaded_wet_milli = wet_mass_milli + cargo_mass_milli;
+
+    let raw_eng_u = port_eng_u + spine_eng_u + stbd_eng_u;
+    let asym_u = (port_eng_u - stbd_eng_u).abs();
+    let trim_loss_bp = if raw_eng_u > 0 {
+        clamp_i64(
+            (asym_u * gi(cfg, "trim_asym_mult_bp", 0)) / raw_eng_u,
+            0,
+            gi(cfg, "trim_max_bp", 3_500),
+        )
+    } else {
+        0
+    };
+    let trim_note_zh = if trim_loss_bp >= gi(cfg, "trim_note_min_bp", 100) {
+        format!(
+            "偏心推力自动降推纠偏：左舷 ({port_eng_u}) 与右舷 ({stbd_eng_u}) 喷管推力不对称，矢量配平损失 -{}.{}% 直线推力",
+            trim_loss_bp / 100,
+            (trim_loss_bp % 100) / 10
+        )
+    } else {
+        String::new()
+    };
+
+    let eng_pow_need =
+        (engine * gi(cfg, "engine_power_need_per_cell_milli", 1) * mass_scale).max(1);
+    let eng_pow_cov_bp = clamp_i64((power_gen_milli * 10_000) / eng_pow_need, 1_500, 11_500);
+    let (ve_rd_bp, thrust_rd_bp) = if thruster_d > 0 {
+        if s_thruster.1 == "ion_cruiser" || s_thruster.1.starts_with("ion") {
+            (10_000 + thruster_d, 10_000 + (thruster_d * 40) / 100)
+        } else {
+            (10_000 + (thruster_d * 45) / 100, 10_000 + thruster_d)
+        }
+    } else {
+        (10_000, 10_000)
+    };
+    let exhaust_vel_milli =
+        (((gi(ch_cfg, "base_ve_milli", 1_000) * (10_000 + (engine_direct_feed_bp / 3))) / 10_000)
+            * ve_rd_bp)
+            / 10_000;
+    let raw_thrust_milli = if engine > 0 {
+        let bt = i128::from(raw_eng_u)
+            * i128::from(mass_scale)
+            * i128::from(gi(cfg, "base_thrust_per_unit", 0));
+        let ps1 = (bt * i128::from(eng_pow_cov_bp)) / 10_000;
+        let ps2 = (ps1 * i128::from(gi(ch_cfg, "nozzle_scale_bonus_bp", 10_000))) / 10_000;
+        let ps3 = (ps2 * i128::from(10_000 + engine_direct_feed_bp)) / 10_000;
+        ((ps3 * i128::from(thrust_rd_bp)) / 10_000) as i64
+    } else {
+        0
+    };
+    let eff_thrust_milli =
+        ((i128::from(raw_thrust_milli) * i128::from(10_000 - trim_loss_bp)) / 10_000) as i64;
+    let (accel_milli, loaded_accel_milli, ln_ratio_milli) = if engine > 0 {
+        (
+            clamp_i64(
+                ((i128::from(eff_thrust_milli) * 1_000) / i128::from(wet_mass_milli.max(1))) as i64,
+                500,
+                18_000,
+            ),
+            clamp_i64(
+                ((i128::from(eff_thrust_milli) * 1_000) / i128::from(full_loaded_wet_milli.max(1)))
+                    as i64,
+                400,
+                18_000,
+            ),
+            ln_milli_ratio_baked(wet_mass_milli, dry_mass_milli.max(1)),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let delta_v_milli = mul_div_round(exhaust_vel_milli, ln_ratio_milli, 1_000).max(0);
+    let cruise_speed_milli = accel_milli + (delta_v_milli * 2) / 5;
+    let single_hop_days = if accel_milli > 0 {
+        (gi(cfg, "hop_base_days", 12) - (accel_milli / gi(cfg, "hop_accel_div", 1_000).max(1)))
+            .max(gi(cfg, "hop_min_days", 2))
+    } else {
+        30
+    };
+    let max_full_load_hops = delta_v_milli / gi(cfg, "hop_dv_cost_milli", 550).max(1);
+    let angular_agility_bp = if engine > 0 {
+        clamp_i64(
+            (accel_milli * gi(cfg, "agility_accel_mult", 1_000))
+                / (gi(ch_cfg, "radius_gyration_sq", 1).max(1) * 1_000),
+            180,
+            9_800,
+        )
+    } else {
+        0
+    };
+
+    let (ctrl_auto_bp, ctrl_ew_bp, ctrl_cmd_bp, ctrl_acc_bp) = if control_d > 0 {
+        if s_control.1.contains("ew") || s_control.1.contains("manual") {
+            (
+                (control_d * 20) / 100,
+                (control_d * 45) / 100,
+                control_d / 4,
+                10_000 + (control_d * 20) / 100,
+            )
+        } else {
+            (
+                (control_d * 55) / 100,
+                control_d / 4,
+                control_d / 8,
+                10_000 + (control_d * 30) / 100,
+            )
+        }
+    } else {
+        (0, 0, 0, 10_000)
+    };
+    let fc_per = gi(cfg, "firecontrol_auto_per_cell_bp", 1_200);
+    let eff_auto_cut_bp = if ctrl_auto_bp > 0 {
+        (firecontrol * fc_per + ctrl_auto_bp).min(gi(cfg, "firecontrol_auto_rd_cap_bp", 4_800))
+    } else {
+        (firecontrol * fc_per).min(gi(cfg, "firecontrol_auto_base_cap_bp", 3_600))
+    };
+    let total_watch_crew =
+        ((((raw_watch_crew * (10_000 - eff_auto_cut_bp)) / 10_000) + 500) / 1_000).max(1) * 1_000;
+    let pop_cap = civilian_cap_persons + marine_cap_persons + total_watch_crew;
+
+    let is_thermal_route = heavy_w_d > 0
+        && (s_heavy_w.1.contains("laser") || s_heavy_w.1.contains("point_defense"));
+    let weapon_rd_fp_bp = if heavy_w_d > 0 {
+        10_000 + (heavy_w_d * if is_thermal_route { 75 } else { 85 }) / 100
+    } else {
+        10_000
+    };
+    let w_fp_bp = gi(ch_cfg, "weapon_scale_fp_bp", 10_000);
+    let raw_peak_base = ((heavy_gun * ((gi(cfg, "gun_fire_base_milli", 0) * mass_scale * w_fp_bp) / 10_000)
+        + spinal_supergun * ((gi(cfg, "spinal_fire_extra_milli", 0) * mass_scale * w_fp_bp) / 10_000)
+        + pd * ((gi(cfg, "pd_fire_base_milli", 0) * mass_scale * w_fp_bp) / 10_000)
+        + hangar * ((gi(cfg, "hangar_fire_base_milli", 0) * mass_scale * w_fp_bp) / 10_000))
+        * (10_000 + weapon_direct_feed_bp))
+        / 10_000;
+    let raw_peak_fp = (((raw_peak_base * weapon_rd_fp_bp) / 10_000) * ctrl_acc_bp) / 10_000;
+    let sustained_fp = (raw_peak_fp * duty_cycle_bp) / 10_000;
+
+    let (armor_rd_bp, hp_rd_bp, hull_kin_res_bon) = if hull_d > 0 {
+        if s_hull.1.contains("nanoweave") {
+            (10_000 + (hull_d * 35) / 100, 10_000 + (hull_d * 40) / 100, hull_d / 8)
+        } else {
+            (10_000 + hull_d, 10_000 + (hull_d * 85) / 100, hull_d / 4)
+        }
+    } else {
+        (10_000, 10_000, 0)
+    };
+    let occupied_cnt = cell_total - (empty_corridor_cells.len() as i64);
+    let armor_milli = (((((gi(cfg, "armor_base_milli", 0)
+        + citadel_shell * gi(cfg, "armor_citadel_milli", 0)
+        + honeycomb_shell * gi(cfg, "armor_honeycomb_milli", 0)
+        + occupied_cnt * gi(cfg, "armor_occupied_cell_milli", 0))
+        * mass_scale)
+        * gi(ch_cfg, "armor_scale_bp", 10_000))
+        / 10_000)
+        * armor_rd_bp
+        / 10_000)
+        .max(10_000);
+    let max_hp_milli = (((((gi(cfg, "hp_base_milli", 0)
+        + honeycomb_shell * gi(cfg, "hp_honeycomb_milli", 0)
+        + citadel_shell * gi(cfg, "hp_citadel_milli", 0)
+        + open_bay_shell * gi(cfg, "hp_open_bay_milli", 0)
+        + occupied_cnt * gi(cfg, "hp_occupied_cell_milli", 0))
+        * mass_scale)
+        * gi(ch_cfg, "hp_scale_bp", 10_000))
+        / 10_000)
+        * hp_rd_bp
+        / 10_000)
+        .max(60_000);
+
+    let cargo_cube_bp = gi(ch_cfg, "cargo_cube_scale_bp", 10_000);
+    let cargo_cap_milli = (((cargo * gi(cfg, "cargo_racks_cap_milli", 0)
+        + promenade * gi(cfg, "cargo_promenade_cap_milli", 0)
+        + refinery * gi(cfg, "cargo_refinery_cap_milli", 0)
+        + factory * gi(cfg, "cargo_factory_cap_milli", 0)
+        + comp_workshop * gi(cfg, "cargo_workshop_cap_milli", 0))
+        * mass_scale)
+        * cargo_cube_bp)
+        / 10_000;
+    let comm_inc_milli =
+        ((promenade * gi(cfg, "promenade_port_income_milli", 0) * mass_scale) * cargo_cube_bp)
+            / 10_000;
+    let underway_repair_bp = clamp_i64(
+        ((factory * gi(cfg, "underway_repair_factory_bp", 0)
+            + comp_workshop * gi(cfg, "underway_repair_workshop_bp", 0)
+            + refinery * gi(cfg, "underway_repair_refinery_bp", 0))
+            * (10_000 + industrial_feed_bon_bp))
+            / 10_000,
+        0,
+        12_000,
+    );
+
+    // BOM & cost
+    let proc_id = ctx.get("process_id").and_then(Value::as_str).unwrap_or("proc_standard");
+    let keel_id = ctx.get("keel_material").and_then(Value::as_str).unwrap_or("standard_steel");
+    let proc_spec = mb
+        .and_then(|m| m.get("processes"))
+        .and_then(|p| p.get(proc_id).or_else(|| p.get("proc_standard")));
+    let keel_spec = mb
+        .and_then(|m| m.get("keel_materials"))
+        .and_then(|k| k.get(keel_id).or_else(|| k.get("standard_steel")));
+    let girder_alloy_bp = if ctx
+        .get("reinforce_steel_girders")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        gi(
+            mb.and_then(|m| m.get("structural_graph_params")),
+            "girder_alloy_cost_bp",
+            10_000,
+        )
+    } else {
+        10_000
+    };
+    let mut alloys_m = gi(cfg, "bom_base_alloys", 0) * mass_scale;
+    let mut armor_m = gi(cfg, "bom_base_armor", 0) * mass_scale;
+    let mut comp_m = gi(cfg, "bom_base_composites", 0) * mass_scale;
+    let mut sc_m = gi(cfg, "bom_base_sc", 0) * mass_scale;
+    let mut energy_m = gi(cfg, "bom_base_energy", 0) * mass_scale;
+    let mut cg_m = 0i64;
+    let mut labor_h = gi(ch_cfg, "base_labor_hours", 60);
+    let labor_scale = isqrt_i64(mass_scale * 4) * gi(ch_cfg, "cell_labor_mult", 1);
+    for c in &cells {
+        if !c.shell.is_empty() {
+            let ss = shells_cfg.and_then(|s| s.get(&c.shell));
+            alloys_m += gi(ss, "bom_alloys", 0) * mass_scale;
+            armor_m += gi(ss, "bom_armor", 0) * mass_scale;
+            comp_m += gi(ss, "bom_composites", 0) * mass_scale;
+            labor_h += gi(ss, "bom_labor", 0) * labor_scale;
+        }
+        if !c.fitout.is_empty() {
+            let bw = fitouts_cfg
+                .and_then(|f| f.get(&c.fitout))
+                .and_then(|f| f.get("bom_weights"));
+            alloys_m += gi(bw, "alloys", 0) * mass_scale;
+            armor_m += gi(bw, "armor", 0) * mass_scale;
+            comp_m += gi(bw, "composites", 0) * mass_scale;
+            sc_m += gi(bw, "superconductors", 0) * mass_scale;
+            energy_m += gi(bw, "energy", 0) * mass_scale;
+            cg_m += gi(bw, "consumer_goods", 0) * mass_scale;
+            labor_h += gi(bw, "labor", 0) * labor_scale;
+        }
+    }
+    comp_m = (comp_m * gi(keel_spec, "composites_mult_bp", 10_000)) / 10_000;
+    sc_m += gi(keel_spec, "extra_sc_per_scale", 0) * mass_scale;
+    alloys_m = (alloys_m * girder_alloy_bp) / 10_000;
+    let p_bp = gi(proc_spec, "cost_mult_bp", 10_000);
+    let k_bp = gi(keel_spec, "cost_mult_bp", 10_000);
+    let h_bp = gi(ch_cfg, "hull_economy_cost_bp", 10_000);
+    let scale3 = |m: i64| -> i64 {
+        ((((((m * p_bp) / 10_000) * k_bp) / 10_000) * h_bp) / 10_000).max(1_000)
+    };
+    let al_q = scale3(alloys_m);
+    let ar_q = scale3(armor_m);
+    let co_q = scale3(comp_m);
+    let sc_q = scale3(sc_m);
+    let en_q = scale3(energy_m);
+    let cg_q = if cg_m > 0 { scale3(cg_m) } else { 0 };
+    let mut bom_milli = serde_json::Map::new();
+    bom_milli.insert("alloys".to_string(), json!(al_q));
+    bom_milli.insert("armor_plate".to_string(), json!(ar_q));
+    bom_milli.insert("composites".to_string(), json!(co_q));
+    bom_milli.insert("superconductors".to_string(), json!(sc_q));
+    bom_milli.insert("energy".to_string(), json!(en_q));
+    if cg_q > 0 {
+        bom_milli.insert("consumer_goods".to_string(), json!(cg_q));
+    }
+    let final_labor = clamp_i64((labor_h * p_bp) / 10_000, 60, 4_000_000);
+    let bom_cost_raw = al_q * gi(cfg, "price_alloys", 0)
+        + ar_q * gi(cfg, "price_armor_plate", 0)
+        + co_q * gi(cfg, "price_composites", 0)
+        + sc_q * gi(cfg, "price_superconductors", 0)
+        + en_q * gi(cfg, "price_energy", 0)
+        + cg_q * gi(cfg, "price_consumer_goods", 0);
+    let estimated_cost_milli =
+        (bom_cost_raw + final_labor * gi(cfg, "price_labor_hour", 0))
+            .max(gi(cfg, "min_estimated_cost_milli", 10_000));
+
+    let launch_safe = ctx.get("launch_safe").and_then(Value::as_bool).unwrap_or(false);
+    let max_edge_util_bp = ctx.get("max_edge_util_bp").and_then(Value::as_i64).unwrap_or(0);
+    let rows = gi(ch_cfg, "grid_rows", 2) as usize;
+
+    // Frontline sim
+    let fcfg = cfg.and_then(|c| c.get("frontline_sim"));
+    let salvo_per_col = gi(fcfg, "salvo_per_col", 0) * mass_scale;
+    let missile_salvo = (gi(fcfg, "missile_salvo_base", 0) * mass_scale
+        - pd * gi(fcfg, "pd_missile_intercept", 0) * mass_scale)
+        .max(0);
+    let mut fl_breached_set: BTreeSet<usize> = BTreeSet::new();
+    let mut fl_depress_set: BTreeSet<usize> = BTreeSet::new();
+    let mut core_intact = true;
+    let mut empty_penetrations = 0i64;
+    for col in 0..3usize {
+        let mut rem = salvo_per_col + (missile_salvo / 3);
+        for row in 0..rows {
+            if rem <= 0 {
+                break;
+            }
+            let cid = row * 3 + col;
+            let cell = cell_by_id.get(&cid);
+            let sh = cell.map(|c| c.shell.as_str()).unwrap_or("");
+            if sh.is_empty() {
+                if row == 0 {
+                    empty_penetrations += 1;
+                }
+            } else {
+                let stop_power =
+                    gi(shells_cfg.and_then(|s| s.get(sh)), "frontline_stop_power_factor", 80)
+                        * mass_scale;
+                if rem > stop_power {
+                    fl_breached_set.insert(cid);
+                    if sh == "open_mega_bay" {
+                        fl_depress_set.insert(cid);
+                    }
+                    let fo = cell.map(|c| c.fitout.as_str()).unwrap_or("");
+                    if fo == "fusion_reactor_core" || fo == "armored_command_bridge" {
+                        core_intact = false;
+                    }
+                    rem -= stop_power;
+                } else {
+                    rem = 0;
+                }
+            }
+        }
+    }
+    let fl_breached: Vec<i64> = (0..cell_count)
+        .filter(|c| fl_breached_set.contains(c))
+        .map(|c| c as i64)
+        .collect();
+    let fl_depress: Vec<i64> = (0..cell_count)
+        .filter(|c| fl_depress_set.contains(c))
+        .map(|c| c as i64)
+        .collect();
+    let lock_mult_bp = gi(fcfg, "lock_base_bp", 10_000)
+        + bridge.min(2) * gi(fcfg, "lock_bridge_bp", 0)
+        + firecontrol.min(2) * gi(fcfg, "lock_firecontrol_bp", 0);
+    let round1_fp = if duty_cycle_bp < gi(fcfg, "burst_min_duty_bp", 8_500) {
+        (raw_peak_fp * duty_cycle_bp * 13) / 100_000
+    } else {
+        raw_peak_fp
+    };
+    let six_round_avg_fp = (round1_fp + sustained_fp * 5) / 6;
+    let effective_dps = (six_round_avg_fp * lock_mult_bp) / 10_000;
+    let breach_pen = (fl_breached.len() as i64) * gi(fcfg, "breach_pen_bp", 0)
+        + (fl_depress.len() as i64) * gi(fcfg, "depress_pen_bp", 0);
+    let core_pen = if core_intact { 0 } else { gi(fcfg, "core_lost_pen_bp", 0) };
+    let struct_pen = if launch_safe { 0 } else { gi(fcfg, "unsafe_pen_bp", 0) };
+    let fl_survival_bp =
+        clamp_i64((10_000 - (breach_pen + core_pen + struct_pen)).max(0), 800, 9_900);
+    let ref_peer_dps =
+        ((gi(fcfg, "ref_peer_dps_base", 1) * mass_scale * w_fp_bp) / 10_000).max(1);
+    let dps_ratio_bp = clamp_i64((effective_dps * 6_500) / ref_peer_dps, 0, 8_500);
+    let fl_score_bp = clamp_i64(
+        (fl_survival_bp * gi(fcfg, "survival_weight_pct", 50)
+            + dps_ratio_bp * gi(fcfg, "dps_weight_pct", 50))
+            / 100,
+        400,
+        10_000,
+    );
+    let mut fl_highlights = Vec::new();
+    if duty_cycle_bp < 7_500 && raw_peak_fp > 0 {
+        fl_highlights.push(format!(
+            "供能/排热不足：火炮轮流降频开火（持续占空比仅 {}.{}%），有效持续火力大幅缩水",
+            duty_cycle_bp / 100,
+            (duty_cycle_bp % 100) / 10
+        ));
+    } else if raw_peak_fp > 0 {
+        fl_highlights.push(format!(
+            "供电与热控充沛：6 回合主炮持续占空比 {}.{}%，有效火力 {} kMW",
+            duty_cycle_bp / 100,
+            (duty_cycle_bp % 100) / 10,
+            effective_dps / 1_000
+        ));
+    }
+    if empty_penetrations > 0 {
+        fl_highlights.push(format!(
+            "舰首存在 {empty_penetrations} 处留空骨架走廊，敌方穿甲弹零阻挡直穿内层舱段！"
+        ));
+    }
+    if has_cookoff && !core_intact {
+        fl_highlights.push("核心井遭重创触发邻舱高能殉爆波及警告！".to_string());
+    } else if core_intact {
+        fl_highlights.push("正面装甲与蜂窝隔舱成功遮挡中轴反应堆与中央舰桥。".to_string());
+    }
+    let fl_sim = json!({
+        "scenario_id": "frontline_battle",
+        "title_zh": "正面主力交火",
+        "score_bp": fl_score_bp,
+        "survival_bp": fl_survival_bp,
+        "payload_or_dps_metric": effective_dps.max(0),
+        "core_or_bridge_held": core_intact,
+        "breached_cells": fl_breached,
+        "depressurized_cells": fl_depress,
+        "highlights": fl_highlights,
+    });
+
+    // Boarding sim
+    let bcfg = cfg.and_then(|c| c.get("boarding_sim"));
+    let intercept_bp = clamp_i64(
+        pd * gi(bcfg, "pd_intercept_bp", 0)
+            + hangar * gi(bcfg, "hangar_intercept_bp", 0)
+            + (sustained_fp / (gi(bcfg, "fp_intercept_div", 1) * mass_scale).max(1))
+                * gi(bcfg, "fp_intercept_step_bp", 0),
+        0,
+        gi(bcfg, "max_intercept_bp", 8_000),
+    );
+    let raiders_landed = (10_000 - intercept_bp).max(2_200);
+    let mut bd_breached: Vec<i64> = Vec::new();
+    let mut bd_depress_set: BTreeSet<usize> = BTreeSet::new();
+    let mut corridor_rush_pen = 0i64;
+    let mut honeycomb_choke_def = 0i64;
+    let mut civ_exposed_loss = 0i64;
+    let mid_row = rows / 2;
+    for flank_col in [0usize, 2usize] {
+        let entry_cid = mid_row * 3 + flank_col;
+        bd_breached.push(entry_cid as i64);
+        let entry = cell_by_id.get(&entry_cid);
+        let sh = entry.map(|c| c.shell.as_str()).unwrap_or("");
+        if sh.is_empty() {
+            corridor_rush_pen += gi(bcfg, "empty_corridor_rush_pen", 0);
+        } else if sh == "open_mega_bay" {
+            bd_depress_set.insert(entry_cid);
+            corridor_rush_pen += gi(
+                shells_cfg.and_then(|s| s.get("open_mega_bay")),
+                "boarding_corridor_rush_pen",
+                0,
+            );
+            let fo = entry.map(|c| c.fitout.as_str()).unwrap_or("");
+            if fo == "star_commercial_promenade" {
+                civ_exposed_loss += gi(bcfg, "promenade_civ_loss", 0);
+            } else if fo == "bulk_cargo_racks" {
+                civ_exposed_loss += gi(bcfg, "cargo_civ_loss", 0);
+            }
+            if let (Some(e_cell), Some(nbs)) = (entry, neighbors_of.get(&entry_cid)) {
+                for &nb_id in nbs {
+                    if let Some(nb_c) = cell_by_id.get(&nb_id) {
+                        if e_cell.block_idx >= 0 && nb_c.block_idx == e_cell.block_idx {
+                            bd_depress_set.insert(nb_id);
+                        }
+                    }
+                }
+            }
+        } else {
+            honeycomb_choke_def +=
+                gi(shells_cfg.and_then(|s| s.get(sh)), "boarding_choke_def", 850);
+        }
+    }
+    let bd_depress: Vec<i64> = (0..cell_count)
+        .filter(|c| bd_depress_set.contains(c))
+        .map(|c| c as i64)
+        .collect();
+    let spine_honeycomb = cells
+        .iter()
+        .filter(|c| c.col == 1 && c.shell == "honeycomb_cell_deck")
+        .count() as i64;
+    let garrison = gi(bcfg, "base_garrison", 0)
+        + marine * gi(bcfg, "marine_garrison", 0)
+        + honeycomb_choke_def
+        + spine_honeycomb * gi(bcfg, "spine_honeycomb_garrison", 0)
+        + hospital * gi(bcfg, "hospital_garrison", 0);
+    let eff_push = (raiders_landed + corridor_rush_pen).max(1_000);
+    let bridge_held = garrison * 11 >= eff_push * 8;
+    let repelled_bp = clamp_i64((garrison * 8_500) / (eff_push + 2_500), 1_000, 9_900);
+    let med_mit_bp = if hospital > 0 {
+        gi(bcfg, "hospital_mitigation_bp", 10_000)
+    } else {
+        10_000
+    };
+    let net_civ_loss = ((civ_exposed_loss + (10_000 - repelled_bp) / 2) * med_mit_bp) / 10_000;
+    let bd_survival_bp = clamp_i64(10_000 - net_civ_loss, 1_200, 9_900);
+    let bonus_pts = if bridge_held {
+        gi(bcfg, "bridge_held_bonus_pts", 0)
+    } else {
+        0
+    };
+    let bd_score_bp = clamp_i64((repelled_bp * 50 + bd_survival_bp * 50 + bonus_pts) / 100, 500, 10_000);
+    let mut bd_highlights = Vec::new();
+    if !bd_depress.is_empty() {
+        let dep_str: Vec<String> = bd_depress.iter().map(|x| x.to_string()).collect();
+        bd_highlights.push(format!(
+            "侧舷通高巨舱 [{}] 破口后整舱瞬间失压且缺乏掩体，跳帮敌军快速突入！",
+            dep_str.join(", ")
+        ));
+    } else {
+        bd_highlights.push("外舷蜂窝隔舱/装甲平台破口自动闭锁，成功阻断失压蔓延。".to_string());
+    }
+    if marine > 0 {
+        bd_highlights.push(format!(
+            "舰上 {marine} 座重装陆战队兵营依托气密闸门反击，跳帮击退率 {}.{}%",
+            repelled_bp / 100,
+            (repelled_bp % 100) / 10
+        ));
+    }
+    if hospital > 0 {
+        bd_highlights.push("战地医院及时救治失压与巷战伤员，乘员与货损大幅降低 -45%。".to_string());
+    }
+    let bd_sim = json!({
+        "scenario_id": "pirate_boarding",
+        "title_zh": "海盗侧舷破舱跳帮",
+        "score_bp": bd_score_bp,
+        "survival_bp": bd_survival_bp,
+        "payload_or_dps_metric": repelled_bp,
+        "core_or_bridge_held": bridge_held,
+        "breached_cells": bd_breached,
+        "depressurized_cells": bd_depress,
+        "highlights": bd_highlights,
+    });
+
+    // Escape sim
+    let ecfg = cfg.and_then(|c| c.get("escape_sim"));
+    let speed_bp = clamp_i64(
+        (loaded_accel_milli * gi(ecfg, "speed_num", 1)) / gi(ecfg, "speed_den", 1).max(1),
+        600,
+        9_800,
+    );
+    let range_bp = clamp_i64(
+        (max_full_load_hops * gi(ecfg, "range_num", 1)) / gi(ecfg, "range_den", 1).max(1),
+        800,
+        9_800,
+    );
+    let trim_pen_bp = (trim_loss_bp * 3) / 4;
+    let struct_pen_bp = if max_edge_util_bp > 10_000 {
+        gi(ecfg, "crack_shock_pen_bp", 0)
+    } else if max_edge_util_bp > 9_000 {
+        gi(ecfg, "orange_shock_pen_bp", 0)
+    } else {
+        0
+    };
+    let thermal_pen_bp = if heat_diss_milli < base_heat_gen_milli {
+        gi(ecfg, "thermal_plume_pen_bp", 0)
+    } else {
+        0
+    };
+    let evade_bonus =
+        hospital * gi(ecfg, "hospital_evade_bp", 0) + pd * gi(ecfg, "pd_evade_bp", 0);
+    let raw_escape = ((speed_bp * 52 + range_bp * 48) / 100) + evade_bonus
+        - trim_pen_bp
+        - struct_pen_bp
+        - thermal_pen_bp;
+    let delivered_bp = clamp_i64(raw_escape, 800, 9_900);
+    let escaped_cleanly =
+        delivered_bp >= gi(ecfg, "clean_escape_min_bp", 5_000) && max_edge_util_bp <= 10_000;
+    let mut esc_highlights = vec![format!(
+        "满载紧急加速 {}.{:02}g · 满仓可迂回 {} 跳，货物与居民安全交付率 {}.{}%",
+        loaded_accel_milli / 1_000,
+        (loaded_accel_milli.abs() % 1_000) / 10,
+        max_full_load_hops,
+        delivered_bp / 100,
+        (delivered_bp % 100) / 10
+    )];
+    if trim_loss_bp >= 400 {
+        esc_highlights.push("偏心喷管导致紧急规避时发生横滚降推，拖慢脱离速度！".to_string());
+    }
+    if max_edge_util_bp > 10_000 {
+        esc_highlights
+            .push("主龙骨剪切超限：满载强行拉起过载时发生结构裂纹损伤！".to_string());
+    }
+    let esc_sim = json!({
+        "scenario_id": "leviathan_escape",
+        "title_zh": "满载遭遇巨兽逃逸",
+        "score_bp": delivered_bp,
+        "survival_bp": delivered_bp,
+        "payload_or_dps_metric": loaded_accel_milli,
+        "core_or_bridge_held": escaped_cleanly,
+        "breached_cells": Vec::<i64>::new(),
+        "depressurized_cells": Vec::<i64>::new(),
+        "highlights": esc_highlights,
+    });
+
+    // Classify title
+    let pref_hc = ctx
+        .get("preferred_hull_class")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let fac_c = factory + comp_workshop;
+    let armed = (heavy_gun + pd) > 0;
+    let trade_score = cargo * 3 + promenade * 3;
+    let liner_score = habitat * 3;
+    let assault_score = hangar * 4 + marine * 3;
+    let ind_score = fac_c * 4 + refinery * 4;
+    let war_score = heavy_gun * 4 + pd * 2 + (fl_score_bp / 2_500);
+    let (dyn_name, role_arch, mapped_hc): (&str, &str, &str) = match chassis {
+        "titan" => {
+            if pop_cap >= 1_500_000 && liner_score >= heavy_gun * 2 {
+                ("星海移动都会泰坦", "space_city_titan", "battleship")
+            } else if ind_score >= 8 {
+                ("深空铸造工业泰坦", "industrial_titan", "battleship")
+            } else if assault_score >= 10 {
+                ("星际远征跳帮母舰泰坦", "assault_titan", "battleship")
+            } else {
+                ("天穹决战主力泰坦", "dreadnought_titan", "battleship")
+            }
+        }
+        "capital" => {
+            if trade_score >= liner_score
+                && trade_score >= ind_score
+                && trade_score >= assault_score
+                && (cargo + promenade) >= 2
+            {
+                (
+                    if armed { "巨型远洋武装商船" } else { "远洋巨型重货方舟" },
+                    "armed_merchantman",
+                    "battleship",
+                )
+            } else if liner_score > trade_score
+                && liner_score >= ind_score
+                && liner_score >= assault_score
+                && habitat >= 2
+            {
+                (
+                    if armed { "装甲星际客轮" } else { "星际远洋移民邮轮" },
+                    "armed_star_liner",
+                    "battleship",
+                )
+            } else if assault_score >= war_score && hangar >= 1 && marine >= 1 {
+                ("跳帮突击母舰", "assault_carrier", "battleship")
+            } else if ind_score >= 4 {
+                (
+                    if fac_c >= refinery && hangar > 0 {
+                        "远征军火突击母舰"
+                    } else {
+                        "深空工业母舰"
+                    },
+                    "industrial_ark",
+                    "battleship",
+                )
+            } else {
+                ("主力决战巨舰", "dreadnought", "battleship")
+            }
+        }
+        "medium" => {
+            if habitat >= 2 && liner_score >= trade_score && heavy_gun <= 1 {
+                (
+                    if armed { "武装星际移民客轮" } else { "边疆生态殖民方舟" },
+                    "armed_star_liner",
+                    if !pref_hc.is_empty() { pref_hc } else { "colony" },
+                )
+            } else if trade_score >= 5 {
+                ("中型远洋武装商船", "armed_merchantman", "cruiser")
+            } else if assault_score >= 6 {
+                ("两栖跳帮突击巡洋舰", "assault_carrier", "cruiser")
+            } else if ind_score >= 4 {
+                ("随队军火支援母舰", "industrial_ark", "cruiser")
+            } else {
+                ("重装主力巡洋舰", "cruiser_combatant", "cruiser")
+            }
+        }
+        _ => {
+            if refinery >= 1 && heavy_gun == 0 {
+                (
+                    "深空采掘精炼船",
+                    "mining_vessel",
+                    if !pref_hc.is_empty() { pref_hc } else { "mining" },
+                )
+            } else if (cargo + promenade) >= 2 && heavy_gun <= 1 {
+                (
+                    if armed { "轻型武装快运货船" } else { "星际标准物流货船" },
+                    "armed_freighter",
+                    if !pref_hc.is_empty() { pref_hc } else { "freighter" },
+                )
+            } else if heavy_gun == 0 && pd <= 1 {
+                (
+                    "远航深空勘探艇",
+                    "survey_cutter",
+                    if !pref_hc.is_empty() { pref_hc } else { "survey" },
+                )
+            } else if heavy_gun >= 2 {
+                (
+                    "重火力突击驱逐舰",
+                    "strike_destroyer",
+                    if !pref_hc.is_empty() { pref_hc } else { "destroyer" },
+                )
+            } else {
+                (
+                    "高速近防护航舰",
+                    "escort_corvette",
+                    if !pref_hc.is_empty() { pref_hc } else { "corvette" },
+                )
+            }
+        }
+    };
+
+    // Quotes
+    let qcfg = cfg.and_then(|c| c.get("customer_quotes"));
+    let cell_scale_bp = ((cell_count as i64) * 10_000) / 6;
+    let mono_bp = gi(ch_cfg, "monopoly_tier_mult_bp", 10_000);
+    let unsafe_bp = if launch_safe {
+        10_000
+    } else {
+        gi(qcfg, "unsafe_mult_bp", 5_000)
+    };
+    let gun_pen_bp = if (heavy_gun + pd) > 0
+        && duty_cycle_bp < gi(qcfg, "gun_waste_duty_threshold_bp", 8_000)
+    {
+        ((gi(qcfg, "gun_waste_duty_threshold_bp", 8_000) - duty_cycle_bp)
+            * gi(qcfg, "gun_waste_slope_pct", 50))
+            / 100
+    } else {
+        0
+    };
+    let cost_raw = estimated_cost_milli.max(1_000);
+
+    let navy_perf = ((fl_score_bp * gi(qcfg, "navy_w_frontline", 50)
+        + bd_score_bp * gi(qcfg, "navy_w_boarding", 25)
+        + delivered_bp * gi(qcfg, "navy_w_escape", 25))
+        / 100)
+        + (underway_repair_bp / 5)
+        - gun_pen_bp;
+    let navy_rating = clamp_i64(navy_perf, 500, 14_500);
+    let navy_anchor = (((gi(qcfg, "navy_anchor_base", 400_000) * mass_scale * cell_scale_bp)
+        / 10_000)
+        * mono_bp)
+        / 10_000;
+    let navy_wtp = ((((navy_anchor * navy_rating) / gi(qcfg, "navy_rating_den", 5_800).max(1))
+        * unsafe_bp)
+        / 10_000)
+        .max(10_000);
+    let navy_margin = clamp_i64(mul_div_round(navy_wtp - cost_raw, 10_000, cost_raw), -9_500, 35_000);
+    let mut navy_reasons = vec![format!(
+        "正面主力交火评分 {}.{}% · 侧舷反跳帮评分 {}.{}%",
+        fl_score_bp / 100,
+        (fl_score_bp % 100) / 10,
+        bd_score_bp / 100,
+        (bd_score_bp % 100) / 10
+    )];
+    if gun_pen_bp > 0 {
+        navy_reasons.push(format!(
+            "扣减虚高无电火炮溢价 (-{}.{}%)：持续供电/散热占空比仅 {}.{}%",
+            gun_pen_bp / 100,
+            (gun_pen_bp % 100) / 10,
+            duty_cycle_bp / 100,
+            (duty_cycle_bp % 100) / 10
+        ));
+    }
+    if underway_repair_bp > 0 {
+        navy_reasons.push(format!(
+            "随舰兵工自造弹药备件增益 +{}.{}%",
+            underway_repair_bp / 100,
+            (underway_repair_bp % 100) / 10
+        ));
+    }
+
+    let cargo_score = clamp_i64(
+        ((cargo_cap_milli * 3_200) / (280_000 * mass_scale).max(1))
+            + ((comm_inc_milli * 2_400) / (150_000 * mass_scale).max(1)),
+        0,
+        7_200,
+    );
+    let merch_perf = ((cargo_score * gi(qcfg, "merch_w_cargo", 50)
+        + delivered_bp * gi(qcfg, "merch_w_escape", 28)
+        + bd_score_bp * gi(qcfg, "merch_w_boarding", 22))
+        / 100)
+        - (gun_pen_bp / 2)
+        - (habitat_heat_disc_bp / 3);
+    let merch_rating = clamp_i64(merch_perf, 400, 14_500);
+    let merch_anchor = (((gi(qcfg, "merch_anchor_base", 360_000) * mass_scale * cell_scale_bp)
+        / 10_000)
+        * mono_bp)
+        / 10_000;
+    let merch_wtp = ((((merch_anchor * merch_rating)
+        / gi(qcfg, "merch_rating_den", 5_800).max(1))
+        * unsafe_bp)
+        / 10_000)
+        .max(10_000);
+    let merch_margin = clamp_i64(
+        mul_div_round(merch_wtp - cost_raw, 10_000, cost_raw),
+        -9_500,
+        35_000,
+    );
+    let mut merch_reasons = vec![format!(
+        "有效远洋货舱 {} 吨 · 巨兽逃逸货物保全率 {}.{}%",
+        cargo_cap_milli / 1_000,
+        delivered_bp / 100,
+        (delivered_bp % 100) / 10
+    )];
+    if comm_inc_milli > 0 {
+        merch_reasons.push(format!(
+            "星际商业街靠港创收 +{} Cr/港次",
+            comm_inc_milli / 1_000
+        ));
+    }
+    if gun_pen_bp > 0 {
+        merch_reasons.push("无效无电炮塔挤占货舱净空并拖累满载逃逸航速，商团大幅压价".to_string());
+    }
+
+    let pop_ref = (hab_per_cell * 3).max(1);
+    let pax_score = clamp_i64((pop_cap * 5_600) / pop_ref, 0, 7_600);
+    let voy_perf = ((pax_score * gi(qcfg, "voy_w_pax", 42)
+        + bd_score_bp * gi(qcfg, "voy_w_boarding", 30)
+        + delivered_bp * gi(qcfg, "voy_w_escape", 28))
+        / 100)
+        + (habitat_heating_bon_bp / 2)
+        - habitat_heat_disc_bp
+        - (gun_pen_bp / 2);
+    let voy_rating = clamp_i64(voy_perf, 400, 14_500);
+    let voy_anchor = (((gi(qcfg, "voy_anchor_base", 415_000) * mass_scale * cell_scale_bp)
+        / 10_000)
+        * mono_bp)
+        / 10_000;
+    let voy_wtp = ((((voy_anchor * voy_rating) / gi(qcfg, "voy_rating_den", 5_800).max(1))
+        * unsafe_bp)
+        / 10_000)
+        .max(10_000);
+    let voy_margin = clamp_i64(mul_div_round(voy_wtp - cost_raw, 10_000, cost_raw), -9_500, 35_000);
+    let mut voy_reasons = vec![format!(
+        "可承载舰城总人口 {pop_cap} 人 · 跳帮与失压乘员存活率 {}.{}%",
+        bd_survival_bp / 100,
+        (bd_survival_bp % 100) / 10
+    )];
+    if habitat_heat_disc_bp > 0 {
+        voy_reasons.push("反应堆紧贴居住社区引发高温不适，世家与移民团扣减宜居溢价".to_string());
+    } else if habitat_heating_bon_bp > 0 {
+        voy_reasons.push("缓冲舱余热供暖提升深空宜居度，获远洋客运溢价".to_string());
+    }
+
+    let quotes = json!({
+        "navy_quote": {
+            "buyer_id": "imperial_admiralty",
+            "buyer_name_zh": "帝国海军部",
+            "willingness_to_pay_milli": navy_wtp,
+            "estimated_build_cost_milli": estimated_cost_milli,
+            "projected_margin_bp": navy_margin,
+            "rating_bp": navy_rating,
+            "verdict_zh": format!("定名评估：「{dyn_name}」舰队作战价值"),
+            "reasons": navy_reasons,
+        },
+        "merchant_quote": {
+            "buyer_id": "merchant_consortium",
+            "buyer_name_zh": "星际远洋贸易财团",
+            "willingness_to_pay_milli": merch_wtp,
+            "estimated_build_cost_milli": estimated_cost_milli,
+            "projected_margin_bp": merch_margin,
+            "rating_bp": merch_rating,
+            "verdict_zh": format!("定名评估：「{dyn_name}」干线货运与商业价值"),
+            "reasons": merch_reasons,
+        },
+        "voyager_quote": {
+            "buyer_id": "chartered_voyager_houses",
+            "buyer_name_zh": "行商世家与远洋移民船团",
+            "willingness_to_pay_milli": voy_wtp,
+            "estimated_build_cost_milli": estimated_cost_milli,
+            "projected_margin_bp": voy_margin,
+            "rating_bp": voy_rating,
+            "verdict_zh": format!("定名评估：「{dyn_name}」移动舰城与武装远航价值"),
+            "reasons": voy_reasons,
+        },
+    });
+
+    let pen_rd_bp = if heavy_w_d > 0 {
+        if is_thermal_route {
+            10_000 + (heavy_w_d * 40) / 100
+        } else {
+            10_000 + heavy_w_d
+        }
+    } else {
+        10_000
+    };
+    let pen_milli = ((((((45_000 + heavy_gun * 28_000 + spinal_supergun * 56_000 + firecontrol * 12_000)
+        * isqrt_i64(mass_scale * 100)
+        / 10)
+        * gi(ch_cfg, "weapon_scale_pen_bp", 10_000))
+        / 10_000)
+        * pen_rd_bp)
+        / 10_000)
+        .max(15_000);
+
+    let pd_rd_bp = if pd_w_d > 0 {
+        if s_pd_w.1.contains("laser") || s_pd_w.1.contains("point_defense") {
+            10_000 + (pd_w_d * 115) / 100
+        } else {
+            10_000 + (pd_w_d * 50) / 100
+        }
+    } else {
+        10_000
+    };
+    let pd_intercept_milli = ((pd * 42_000 * mass_scale + hangar * 18_000 * mass_scale) * pd_rd_bp) / 10_000;
+
+    let (kin_share, therm_share) = if is_thermal_route {
+        (18i64, 64i64)
+    } else if !s_heavy_w.1.contains("missile") {
+        let therm_tech_d = radiator_d.max(reactor_d);
+        let w_kin = (24 + spinal_supergun * 18 + heavy_gun * 8 + (heavy_w_d / 55)).max(10);
+        let w_thm = (22 + radiator * 12 + pd * 7 + (therm_tech_d / 45) + (pd_w_d / 80)).max(10);
+        let w_mis = (22
+            + firecontrol * 15
+            + hangar * 11
+            + (control_d / 45)
+            + if heavy_gun == 0 { 14 } else { 0 })
+        .max(10);
+        let w_sum = (w_kin + w_thm + w_mis).max(1);
+        let ks = clamp_i64((w_kin * 100) / w_sum, 14, 68);
+        let ts = clamp_i64((w_thm * 100) / w_sum, 14, 68).min(86 - ks);
+        (ks, ts)
+    } else {
+        (18, 18)
+    };
+    let kinetic_fp = ((sustained_fp * kin_share) / 100).max(0);
+    let thermal_fp = ((sustained_fp * therm_share) / 100).max(0);
+    let missile_fp = (sustained_fp - kinetic_fp - thermal_fp).max(0);
+
+    let (cab_dc_bp, cab_rel_bp, cab_sup_bp, cab_col_bp) = if cabin_d > 0 {
+        if s_hab.1.contains("damage") {
+            ((cabin_d * 50) / 100, cabin_d / 10, cabin_d / 4, cabin_d / 5)
+        } else {
+            (cabin_d / 6, cabin_d / 16, (cabin_d * 65) / 100, (cabin_d * 55) / 100)
+        }
+    } else {
+        (0, 0, 0, 0)
+    };
+    let over_stress_pen = ((max_edge_util_bp - 8_500).max(0) / 5).min(2_500);
+    let brownout_pen = if power_gen_milli < base_power_draw_milli { 900 } else { 0 };
+    let reliability_bp = clamp_i64(
+        (9_350 - over_stress_pen - brownout_pen).max(0) + (hospital * 80).min(250) + cab_rel_bp,
+        5_200,
+        9_920,
+    );
+    let base_sup_save = (habitat_heating_bon_bp / 2) + (underway_repair_bp / 4) + hospital * 400;
+    let supply_save_bp = if cab_sup_bp == 0 {
+        base_sup_save.min(4_800)
+    } else {
+        (base_sup_save + cab_sup_bp).min(6_500)
+    };
+    let base_supply = clamp_i64(
+        ((1_100 * mass_scale + (pop_cap / 45)) * gi(ch_cfg, "supply_economy_scale_bp", 10_000))
+            / 10_000,
+        450,
+        450_000,
+    );
+    let supply_per_day_milli = ((base_supply * (10_000 - supply_save_bp)) / 10_000).max(300);
+
+    let mut part_bom: BTreeMap<String, i64> = BTreeMap::new();
+    if engine > 0 {
+        *part_bom.entry(s_thruster.0).or_insert(0) += engine.max(1);
+    }
+    if reactor > 0 {
+        *part_bom.entry(s_reactor.0).or_insert(0) += reactor.max(1);
+    }
+    *part_bom.entry(s_hull.0).or_insert(0) += 1;
+    if bridge > 0 {
+        *part_bom.entry(s_control.0).or_insert(0) += 1;
+    }
+    if radiator > 0 {
+        *part_bom.entry(s_radiator.0).or_insert(0) += radiator;
+    }
+    if heavy_gun > 0 {
+        *part_bom.entry(s_heavy_w.0).or_insert(0) += heavy_gun;
+    }
+    if pd > 0 {
+        *part_bom.entry(s_pd_w.0).or_insert(0) += pd;
+    }
+    if cargo > 0 {
+        *part_bom.entry(s_cargo.0).or_insert(0) += cargo;
+    }
+    if habitat > 0 {
+        *part_bom.entry(s_hab.0).or_insert(0) += habitat;
+    }
+
+    let max_structural_mass_milli = if max_edge_util_bp > 0 {
+        ((wet_mass_milli * 10_000) / max_edge_util_bp).max(wet_mass_milli / 2)
+    } else {
+        wet_mass_milli * 2
+    };
+    let rad_thm_bon = radiator_d / 4;
+    let res_scale = gi(ch_cfg, "resist_scale_bonus_bp", 0);
+    let kin_res_cap = ((if hull_kin_res_bon == 0 { 4_800 } else { 5_650 }) + res_scale).min(6_800);
+    let thm_res_cap = ((if rad_thm_bon == 0 { 4_500 } else { 5_400 }) + res_scale).min(6_400);
+    let ew_cap = if ctrl_ew_bp == 0 { 4_500 } else { 5_800 };
+    let dc_cap = if cab_dc_bp == 0 { 4_500 } else { 5_800 };
+    let cmd_cap = if ctrl_cmd_bp == 0 { 2_400 } else { 3_300 };
+
+    let can_fight = (heavy_gun + pd + hangar) > 0 || sustained_fp >= 8_000;
+    let can_board = hangar > 0 || marine > 0 || marine_cap_persons >= 1_000;
+    let can_haul = cargo > 0 || promenade > 0 || cargo_cap_milli > 0;
+    let can_mine = refinery > 0;
+    let can_colonize = habitat > 0 && civilian_cap_persons >= 10_000;
+    let can_survey = firecontrol > 0 || (bridge > 0 && heavy_gun == 0 && delta_v_milli >= 4_000);
+    let can_voyage_flagship = matches!(chassis, "medium" | "capital" | "titan")
+        && open_bay_shell >= 1
+        && honeycomb_shell >= 1;
+    let mut role_tags_zh = Vec::new();
+    if can_fight {
+        role_tags_zh.push("武装作战");
+    }
+    if can_board {
+        role_tags_zh.push("跳帮突击");
+    }
+    if can_haul {
+        role_tags_zh.push("远洋货运");
+    }
+    if can_mine {
+        role_tags_zh.push("深空采掘");
+    }
+    if can_colonize {
+        role_tags_zh.push("客运殖民");
+    }
+    if can_survey {
+        role_tags_zh.push("深空勘探");
+    }
+    if can_voyage_flagship {
+        role_tags_zh.push("可改行商旗舰");
+    }
+
+    let combat_out = i128::from(sustained_fp)
+        + i128::from(max_hp_milli / 8)
+        + i128::from((armor_milli * 3) / 4)
+        + i128::from(pen_milli / 2);
+    let util_out =
+        i128::from(cargo_cap_milli / 2) + i128::from(pop_cap * 14) + i128::from(comm_inc_milli / 2);
+    let dv_reach_bp = clamp_i64(9_000 + (delta_v_milli / 8), 8_500, 22_000);
+    let cost_efficiency_index_bp = clamp_i64(
+        ((((combat_out + util_out) * i128::from(dv_reach_bp)) / 10_000)
+            * i128::from(gi(cfg, "cost_efficiency_scale_num", 20_000))
+            / i128::from(estimated_cost_milli.max(1_000))) as i64,
+        2_000,
+        99_900,
+    );
+
+    let breakthroughs: Vec<String> = ch_cfg
+        .and_then(|c| c.get("scale_breakthroughs_zh"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "mapped_hull_class": mapped_hc,
+        "dynamic_class_name": dyn_name,
+        "role_archetype": role_arch,
+        "capabilities": {
+            "can_fight": can_fight,
+            "can_board": can_board,
+            "can_haul": can_haul,
+            "can_mine": can_mine,
+            "can_colonize": can_colonize,
+            "can_survey": can_survey,
+            "can_voyage_flagship": can_voyage_flagship,
+            "skeleton_immutable": true,
+            "role_tags_zh": role_tags_zh,
+        },
+        "empty_corridor_cells": empty_corridor_cells,
+        "population_capacity_persons": pop_cap,
+        "civilian_capacity_persons": civilian_cap_persons,
+        "marine_capacity_persons": marine_cap_persons,
+        "commercial_income_per_port_milli": comm_inc_milli,
+        "underway_ammo_repair_bp": underway_repair_bp,
+        "component_workshop_cells": clamp_i64(comp_workshop, 0, 255),
+        "workshop_power_draw_milli": workshop_power_draw_milli,
+        "workshop_heat_gen_milli": workshop_heat_gen_milli,
+        "workshop_industrial_mass_milli": workshop_industrial_mass_milli,
+        "daily_component_fab_rating_milli": daily_component_fab_rating_milli,
+        "cruise_speed_milli": cruise_speed_milli,
+        "accel_milli": accel_milli,
+        "loaded_accel_milli": loaded_accel_milli,
+        "delta_v_milli": delta_v_milli,
+        "exhaust_vel_milli": exhaust_vel_milli,
+        "single_hop_days": single_hop_days,
+        "max_full_load_hops": max_full_load_hops,
+        "angular_agility_bp": angular_agility_bp,
+        "trim_loss_bp": trim_loss_bp,
+        "trim_note_zh": trim_note_zh,
+        "power_gen_milli": power_gen_milli,
+        "base_power_draw_milli": base_power_draw_milli,
+        "weapon_power_draw_milli": weapon_power_draw_milli,
+        "heat_diss_milli": heat_diss_milli,
+        "base_heat_gen_milli": base_heat_gen_milli,
+        "weapon_heat_gen_milli": weapon_heat_gen_milli,
+        "duty_cycle_bp": duty_cycle_bp,
+        "cookoff_splash_cells": cookoff_cells,
+        "adjacency_links": links,
+        "frontline_battle_sim": fl_sim,
+        "pirate_boarding_sim": bd_sim,
+        "leviathan_escape_sim": esc_sim,
+        "customer_quotes": quotes,
+        "cost_efficiency_index_bp": cost_efficiency_index_bp,
+        "scale_breakthroughs": breakthroughs,
+        "extra_validation_errors": extra_errors,
+        "specs": {
+            "dry_mass_milli": dry_mass_milli,
+            "wet_mass_milli": wet_mass_milli,
+            "armor_milli": armor_milli,
+            "firepower_milli": sustained_fp.max(0),
+            "penetration_milli": pen_milli,
+            "max_hp_milli": max_hp_milli,
+            "reliability_bp": reliability_bp,
+            "crew_nominal": total_watch_crew,
+            "crew_min": (total_watch_crew + 1) / 2,
+            "automation_bp": eff_auto_cut_bp,
+            "supply_per_day_milli": supply_per_day_milli,
+            "labor_hours": final_labor,
+            "material_bom_milli": bom_milli,
+            "estimated_cost_milli": estimated_cost_milli,
+            "max_structural_mass_milli": max_structural_mass_milli,
+            "cargo_cap_milli": cargo_cap_milli,
+            "mining_yield_bp": (refinery * 2_200).min(8_800),
+            "colony_speed_bp": if habitat > 0 { (habitat * 2_400 + cab_col_bp).min(9_900) } else { 0 },
+            "screen_bonus_bp": (pd * 1_400).min(5_600),
+            "part_bom": part_bom,
+            "kinetic_firepower_milli": kinetic_fp,
+            "thermal_firepower_milli": thermal_fp,
+            "missile_firepower_milli": missile_fp,
+            "pd_intercept_milli": pd_intercept_milli,
+            "kinetic_resist_bp": (1_200 + citadel_shell * 550 + honeycomb_shell * 350 + res_scale + hull_kin_res_bon).min(kin_res_cap),
+            "thermal_resist_bp": (800 + radiator * 550 + res_scale + rad_thm_bon).min(thm_res_cap),
+            "evasion_bp": clamp_i64(angular_agility_bp / 4, 120, 2_800),
+            "ew_power_bp": (firecontrol * 1_650 + ctrl_ew_bp).min(ew_cap),
+            "ew_resist_bp": (1_200 + bridge * 600 + firecontrol * 900 + ctrl_ew_bp).min(ew_cap),
+            "damage_control_bp": (honeycomb_shell * 450 + factory * 700 + comp_workshop * 550 + hospital * 500 + cab_dc_bp).min(dc_cap),
+            "fleet_cmd_bp": (bridge * 450 + firecontrol * 450 + ctrl_cmd_bp).min(cmd_cap),
+            "burst_rounds": if reactor >= 2 || duty_cycle_bp >= 9_500 { 2 } else { 1 },
+            "supply_save_bp": supply_save_bp,
+        },
+    })
 }
 
 /// Authoritative Pure-Integer 4-Constraint Evaluator (`evaluate_macro_block_layout`).
@@ -3468,23 +5158,44 @@ pub fn resolve_ship_capabilities(
     }
 }
 
-/// Resolve authoritative module-driven `ShipCapabilities` for any `BlueprintV2`.
-pub fn blueprint_capabilities(bp: &BlueprintV2) -> ShipCapabilities {
+/// Resolve authoritative module-driven `ShipCapabilities` for any `BlueprintV2` against active `data`.
+pub fn blueprint_capabilities_with_data(
+    data: &CompiledV2Data,
+    corp: Option<&CorpState>,
+    bp: &BlueprintV2,
+) -> ShipCapabilities {
     if let Some(ev) = bp.block_eval.as_ref() {
-        if !ev.capabilities.role_tags_zh.is_empty() || ev.capabilities.skeleton_immutable {
-            return ev.capabilities.clone();
+        let c = &ev.capabilities;
+        let has_any_cap = c.can_fight
+            || c.can_board
+            || c.can_haul
+            || c.can_mine
+            || c.can_colonize
+            || c.can_survey
+            || c.can_voyage_flagship;
+        if has_any_cap && !c.role_tags_zh.is_empty() {
+            return c.clone();
         }
     }
     if let Some(layout) = bp.block_layout.as_ref() {
-        return evaluate_macro_block_layout(None, layout).capabilities;
+        let data_arc = crate::v2::corp_science::data_arc_from_ref(data);
+        return evaluate_macro_block_layout_with_data(&data_arc, corp, layout).capabilities;
     }
+    let min_fight_fp = data.i64_at(
+        "/shipbuilding/workshops_and_yards/blueprint_spec_eval/civilian_min_firepower_milli",
+        8_000,
+    );
+    let min_survey_dv = data.i64_at(
+        "/world/survey_and_galaxy/survey/blueprint_capability/dv_floor_milli",
+        5_500,
+    );
     let can_fight =
-        crate::v2::military::is_warship(bp.hull_class) || bp.specs.firepower_milli >= 8_000;
+        crate::v2::military::is_warship(bp.hull_class) || bp.specs.firepower_milli >= min_fight_fp;
     let can_haul = bp.specs.cargo_cap_milli > 0 || bp.hull_class == HullClass::Freighter;
     let can_mine = bp.specs.mining_yield_bp > 0 || bp.hull_class == HullClass::Mining;
     let can_colonize = bp.specs.colony_speed_bp > 0 || bp.hull_class == HullClass::Colony;
     let can_survey = bp.hull_class == HullClass::Survey
-        || (bp.specs.delta_v_milli >= 5_500 && bp.hull_class == HullClass::Corvette);
+        || (bp.specs.delta_v_milli >= min_survey_dv && bp.hull_class == HullClass::Corvette);
     let can_voyage_flagship = matches!(
         bp.hull_class,
         HullClass::Cruiser | HullClass::Battleship | HullClass::Colony
@@ -3519,6 +5230,11 @@ pub fn blueprint_capabilities(bp: &BlueprintV2) -> ShipCapabilities {
         skeleton_immutable: true,
         role_tags_zh,
     }
+}
+
+/// Resolve authoritative module-driven `ShipCapabilities` for any `BlueprintV2`.
+pub fn blueprint_capabilities(bp: &BlueprintV2) -> ShipCapabilities {
+    blueprint_capabilities_with_data(CompiledV2Data::official_base_static(), None, bp)
 }
 
 /// Refit an existing docked ship's interior `FitOutKind` into a Chartered Voyager Merchant-Ark
@@ -3610,29 +5326,168 @@ pub fn refit_existing_ship_to_voyager_interior(
     world
         .assets
         .ship_block_layouts
-        .insert(ship_id.to_string(), next_layout);
+        .insert(ship_id.to_string(), next_layout.clone());
     world
         .assets
         .ship_block_evals
         .insert(ship_id.to_string(), next_eval);
-    if let Some(rt) = world.assets.ship_deck_states.get_mut(ship_id) {
-        if let Ok(updated_deck) = crate::v2::ship::validate_deck_interior_refit_delta_with_data(
-            &data,
-            &rt.layout,
-            &new_fitout_map,
-        ) {
-            rt.layout = updated_deck;
-            crate::v2::ship::recompute_end_of_round_systems_with_data(&data, &luts, rt);
-        }
-    }
+    sync_ship_deck_runtime_after_interior_refit(
+        &data,
+        &luts,
+        &mut world.assets.ship_deck_states,
+        ship_id,
+        &next_layout,
+        &new_fitout_map,
+    );
     crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
     Ok((old_class, new_class))
+}
+
+fn sync_ship_deck_runtime_after_interior_refit(
+    data: &Arc<CompiledV2Data>,
+    luts: &sc_v2_data::ops::lut::BakedLutBank,
+    deck_states: &mut BTreeMap<String, crate::v2::ship::ShipDeckRuntimeState>,
+    ship_id: &str,
+    next_macro: &MacroBlockLayout,
+    fitout_delta: &BTreeMap<u8, FitOutKind>,
+) {
+    let Some(rt) = deck_states.get_mut(ship_id) else {
+        return;
+    };
+    if rt.layout.legacy_topology_v1 {
+        rt.layout = crate::v2::ship::deck_layout_from_legacy_with_data(data, next_macro);
+        crate::v2::ship::recompute_end_of_round_systems_with_data(data, luts, rt);
+        return;
+    }
+    if !crate::v2::policy_host::is_in_daily_sim_phase() {
+        if let Ok(updated_deck) = crate::v2::ship::validate_deck_interior_refit_delta_with_data(
+            data,
+            &rt.layout,
+            fitout_delta,
+        ) {
+            rt.layout = updated_deck;
+            crate::v2::ship::recompute_end_of_round_systems_with_data(data, luts, rt);
+            return;
+        }
+    }
+    let mut changed_any = false;
+    for (&cid, &new_fo) in fitout_delta {
+        if let Some(blk) = rt.layout.blocks.iter_mut().find(|b| b.anchor_cell == cid) {
+            if let crate::v2::ship::FixedCompartment::SpaceBay { shell, fitout, .. } =
+                &mut blk.compartment
+            {
+                if shell.compatible_with_fitout_with_data(data, new_fo)
+                    && new_fo.is_chassis_compatible_with_data(data, rt.layout.chassis)
+                {
+                    *fitout = Some(new_fo);
+                    changed_any = true;
+                }
+            }
+        }
+    }
+    if changed_any {
+        crate::v2::ship::recompute_end_of_round_systems_with_data(data, luts, rt);
+    }
+}
+
+/// Read-only family-matched consumption plan for `shipboard_component_stock` during interior refit.
+/// Shared between `preview_ship_interior_refit` and `refit_ship_interior_fitout` so preview and
+/// execution always quote identical material credit and never mutate stock before payment validation (`B23`).
+fn plan_shipboard_fitout_refit_consumption(
+    world: &WorldV2,
+    ship_id: &str,
+    target_fitouts: &[FitOutKind],
+) -> (u32, Vec<String>) {
+    if target_fitouts.is_empty() {
+        return (0, Vec::new());
+    }
+    let Some(mut sim_stock) = world
+        .assets
+        .space_cities
+        .get(ship_id)
+        .map(|c| c.shipboard_component_stock.clone())
+    else {
+        return (0, Vec::new());
+    };
+    if sim_stock.values().all(|&v| v == 0) {
+        return (0, Vec::new());
+    }
+    let mut key_families: BTreeMap<String, &'static str> = BTreeMap::new();
+    for k in sim_stock.keys() {
+        if let Some(fam) = crate::v2::space_city::canonical_family_for_component_id(world, k) {
+            key_families.insert(k.clone(), fam);
+        }
+    }
+    let mut keys_to_consume = Vec::new();
+    for &fo in target_fitouts {
+        let want_family = crate::v2::space_city::canonical_workshop_component_for_fitout(fo);
+        let picked_key = if sim_stock.get(want_family).copied().unwrap_or(0) > 0 {
+            Some(want_family.to_string())
+        } else {
+            sim_stock
+                .iter()
+                .find(|(k, &cnt)| {
+                    cnt > 0 && key_families.get(k.as_str()).copied() == Some(want_family)
+                })
+                .map(|(k, _)| k.clone())
+        };
+        if let Some(k) = picked_key {
+            if let Some(cnt) = sim_stock.get_mut(&k) {
+                *cnt = cnt.saturating_sub(1);
+                keys_to_consume.push(k);
+            }
+        }
+    }
+    (keys_to_consume.len() as u32, keys_to_consume)
+}
+
+fn apply_planned_fitout_stock_to_demands(
+    used: u32,
+    total_changed: u32,
+    refit_demands: &mut BTreeMap<String, Milli>,
+) {
+    if total_changed == 0 || refit_demands.is_empty() || used == 0 {
+        return;
+    }
+    if used >= total_changed {
+        refit_demands.clear();
+    } else {
+        let rem_num = i128::from(total_changed - used);
+        let den = i128::from(total_changed);
+        for qty in refit_demands.values_mut() {
+            let raw = i128::from(qty.raw().max(0));
+            let scaled = if raw == 0 {
+                0
+            } else {
+                ((raw * rem_num + den - 1) / den) as i64
+            };
+            *qty = Milli(scaled);
+        }
+        refit_demands.retain(|_, q| q.raw() > 0);
+    }
+}
+
+fn commit_planned_fitout_stock_consumption(
+    world: &mut WorldV2,
+    ship_id: &str,
+    keys_to_consume: &[String],
+) {
+    if keys_to_consume.is_empty() {
+        return;
+    }
+    if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
+        for k in keys_to_consume {
+            if let Some(cnt) = city.shipboard_component_stock.get_mut(k) {
+                *cnt = cnt.saturating_sub(1);
+            }
+        }
+        city.shipboard_component_stock.retain(|_, &mut cnt| cnt > 0);
+    }
 }
 
 struct InteriorRefitQuoteLua {
     refit_ratio_bp: i64,
     min_material_demand_milli: i64,
-    onboard_credit_bp: i64,
     labor_fee_milli: i64,
     turnkey_markup_bp: i64,
     mode_label_zh: String,
@@ -3646,6 +5501,43 @@ fn eval_interior_refit_quote_lua(
     estimated_cost_milli: i64,
     onboard_stock_qty: i64,
 ) -> InteriorRefitQuoteLua {
+    if crate::v2::policy_host::is_in_daily_sim_phase() {
+        let rcfg = data.section("/shipbuilding/macro_blocks_and_presets/interior_refit");
+        let gi = |k: &str, fb: i64| -> i64 {
+            rcfg.and_then(|v| v.get(k)).and_then(Value::as_i64).unwrap_or(fb)
+        };
+        let gs = |k: &str| -> String {
+            rcfg.and_then(|v| v.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let tot = total_blocks.max(1);
+        if changed_blocks <= 0 {
+            return InteriorRefitQuoteLua {
+                refit_ratio_bp: 0,
+                min_material_demand_milli: gi("min_material_demand_milli", 500),
+                labor_fee_milli: 0,
+                turnkey_markup_bp: gi("turnkey_markup_bp", 12_800),
+                mode_label_zh: gs("mode_label_zh"),
+                mode_note_zh: gs("mode_note_zh"),
+            };
+        }
+        let ratio = (gi("ratio_base_bp", 450)
+            + (changed_blocks * gi("ratio_slope_bp", 1_050)) / tot)
+            .clamp(gi("ratio_min_bp", 500), gi("ratio_max_bp", 1_500));
+        let labor_ratio_bp = ratio / gi("labor_ratio_div", 3).max(1);
+        let labor_fee_milli = ((estimated_cost_milli.max(0) * labor_ratio_bp) / 10_000)
+            .max(gi("min_labor_fee_milli", 15_000));
+        return InteriorRefitQuoteLua {
+            refit_ratio_bp: ratio,
+            min_material_demand_milli: gi("min_material_demand_milli", 500),
+            labor_fee_milli,
+            turnkey_markup_bp: gi("turnkey_markup_bp", 12_800),
+            mode_label_zh: gs("mode_label_zh"),
+            mode_note_zh: gs("mode_note_zh"),
+        };
+    }
     let ctx_json = json!({
         "changed_blocks": changed_blocks,
         "total_blocks": total_blocks,
@@ -3668,10 +5560,6 @@ fn eval_interior_refit_quote_lua(
             .get("min_material_demand_milli")
             .and_then(Value::as_i64)
             .unwrap_or(500),
-        onboard_credit_bp: res
-            .get("onboard_credit_bp")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
         labor_fee_milli: res
             .get("labor_fee_milli")
             .and_then(Value::as_i64)
@@ -3822,12 +5710,19 @@ pub fn refit_ship_interior_fitout(
 
     let total_blocks = next_layout.blocks.len().max(1) as i64;
     let changed_cnt = changed_blocks.len() as i64;
+    let ordered_target_fitouts: Vec<FitOutKind> = changed_blocks
+        .iter()
+        .filter_map(|&b_idx| next_layout.blocks.get(b_idx).and_then(|b| b.fitout))
+        .collect();
+    let (onboard_parts_used, keys_to_consume) =
+        plan_shipboard_fitout_refit_consumption(world, ship_id, &ordered_target_fitouts);
+
     let quote = eval_interior_refit_quote_lua(
         &data,
         changed_cnt,
         total_blocks,
         next_eval.synthesized_specs.estimated_cost.raw(),
-        0,
+        i64::from(onboard_parts_used),
     );
     let refit_ratio_bp = quote.refit_ratio_bp;
 
@@ -3846,30 +5741,39 @@ pub fn refit_ship_interior_fitout(
         JitProcurementChannel::AutoCheapest,
         None,
     )?;
-    let onboard_parts_used = crate::v2::space_city::consume_shipboard_components_for_fitout_refit(
-        world,
-        ship_id,
-        &changed_target_fitouts,
+    apply_planned_fitout_stock_to_demands(
+        onboard_parts_used,
+        ordered_target_fitouts.len() as u32,
         &mut refit_demands,
     );
 
     let est_jit_mat_cost = if refit_demands.is_empty() {
         Milli::ZERO
     } else {
-        vic3_economy::jit_quote_materials_batch(
+        let (lines, cost, _) = vic3_economy::jit_quote_materials_batch(
             world,
             corp_id,
             &refit_demands,
             JitProcurementChannel::AutoCheapest,
             None,
-        )?
-        .1
+        )?;
+        vic3_economy::ensure_jit_quote_lines_executable(world, corp_id, &lines)?;
+        cost
     };
     let bom_credit_saved = (baseline_jit_mat_cost - est_jit_mat_cost).max(Milli::ZERO);
     let labor_wage_fee = Milli(quote.labor_fee_milli);
     let total_corp_outlay_est = est_jit_mat_cost + labor_wage_fee;
 
+    // Validate all payer AND corp liquidity requirements BEFORE any ledger transfer or stock mutation (`B23`/`B3`),
+    // and checkpoint `world.ledger` + Corp revenue accumulators so any post-fee JIT procurement rejection
+    // (e.g. host treasury subsidy depletion) rolls back the fee transfer atomically!
     let corp_acc = AccountId::Corp(corp_id.to_string());
+    let corp_bal_before = world.ledger.balance(&corp_acc);
+    let ledger_checkpoint = world.ledger.clone();
+    let rev_checkpoint = world
+        .corps
+        .get(corp_id)
+        .map(|c| (c.monthly_revenue_acc, c.monthly_state_rev_acc));
     match &ship_owner {
         OwnerId::Polity(pid) => {
             let crown_fee = total_corp_outlay_est.mul_bp(quote.turnkey_markup_bp);
@@ -3878,6 +5782,12 @@ pub fn refit_ship_interior_fitout(
                 return Err(CoreError::InvalidAction(format!(
                     "帝国国库余额不足以支付港口内部快改费 {}",
                     fmt_milli(crown_fee)
+                )));
+            }
+            if corp_bal_before + crown_fee < total_corp_outlay_est {
+                return Err(CoreError::InvalidAction(format!(
+                    "承建公司现金与合同款不足以覆盖内部快改料工支出 {}",
+                    fmt_milli(total_corp_outlay_est)
                 )));
             }
             world.ledger.transfer(
@@ -3901,6 +5811,12 @@ pub fn refit_ship_interior_fitout(
                     fmt_milli(house_fee)
                 )));
             }
+            if corp_bal_before + house_fee < total_corp_outlay_est {
+                return Err(CoreError::InvalidAction(format!(
+                    "承建公司现金与合同款不足以覆盖内部快改料工支出 {}",
+                    fmt_milli(total_corp_outlay_est)
+                )));
+            }
             world.ledger.transfer(
                 house_acc,
                 corp_acc.clone(),
@@ -3921,6 +5837,12 @@ pub fn refit_ship_interior_fitout(
                     fmt_milli(eco_fee)
                 )));
             }
+            if corp_bal_before + eco_fee < total_corp_outlay_est {
+                return Err(CoreError::InvalidAction(format!(
+                    "承建公司现金与合同款不足以覆盖内部快改料工支出 {}",
+                    fmt_milli(total_corp_outlay_est)
+                )));
+            }
             world.ledger.transfer(
                 eco_acc,
                 corp_acc.clone(),
@@ -3933,11 +5855,11 @@ pub fn refit_ship_interior_fitout(
             }
         }
         _ => {
-            if world.ledger.balance(&corp_acc) < total_corp_outlay_est {
+            if corp_bal_before < total_corp_outlay_est {
                 return Err(CoreError::InvalidAction(format!(
                     "公司现金不足以支付内部重装修物料与技工费 {}（当前余额 {}）",
                     fmt_milli(total_corp_outlay_est),
-                    fmt_milli(world.ledger.balance(&corp_acc))
+                    fmt_milli(corp_bal_before)
                 )));
             }
         }
@@ -3946,16 +5868,28 @@ pub fn refit_ship_interior_fitout(
     let mat_paid = if refit_demands.is_empty() {
         Milli::ZERO
     } else {
-        vic3_economy::jit_procure_materials(
+        match vic3_economy::jit_procure_materials(
             world,
             corp_id,
             &refit_demands,
             JitProcurementChannel::AutoCheapest,
             None,
             &format!("港口内部快改 {ship_id}"),
-        )?
-        .0
+        ) {
+            Ok((paid, _, _)) => paid,
+            Err(err) => {
+                world.ledger = ledger_checkpoint;
+                if let (Some((prev_rev, prev_state_rev)), Some(c)) =
+                    (rev_checkpoint, world.corps.get_mut(corp_id))
+                {
+                    c.monthly_revenue_acc = prev_rev;
+                    c.monthly_state_rev_acc = prev_state_rev;
+                }
+                return Err(err);
+            }
+        }
     };
+    commit_planned_fitout_stock_consumption(world, ship_id, &keys_to_consume);
     if bom_credit_saved > Milli::ZERO {
         if let Some(city) = world.assets.space_cities.get_mut(ship_id) {
             city.cumulative_refit_bom_saved += bom_credit_saved;
@@ -3992,16 +5926,29 @@ pub fn refit_ship_interior_fitout(
         sh.hp_milli = ((i128::from(sh.specs.max_hp_milli) * hp_ratio_bp) / 10_000) as i64;
         sh.remaining_dv_milli = sh.remaining_dv_milli.min(sh.specs.delta_v_milli);
     }
+    let luts = world
+        .runtime_luts
+        .clone()
+        .unwrap_or_else(crate::v2::policy_host::official_base_luts);
     world
         .assets
         .ship_block_layouts
-        .insert(ship_id.to_string(), next_layout);
+        .insert(ship_id.to_string(), next_layout.clone());
     world
         .assets
         .ship_block_evals
         .insert(ship_id.to_string(), next_eval);
+    sync_ship_deck_runtime_after_interior_refit(
+        &data,
+        &luts,
+        &mut world.assets.ship_deck_states,
+        ship_id,
+        &next_layout,
+        cell_fitouts,
+    );
     crate::v2::space_city::ensure_ship_space_city_initialized(world, ship_id);
     crate::v2::ship_intel::on_ship_interior_refitted(world, ship_id);
+    let _ = changed_target_fitouts;
 
     let workshop_note = if onboard_parts_used > 0 {
         format!(
@@ -4499,24 +6446,19 @@ pub fn preview_ship_interior_refit(
     let total_blocks = next_layout.blocks.len().max(1) as u32;
     let changed_cnt = changed_blocks.len() as u32;
 
-    let onboard_stock_qty = world
-        .assets
-        .space_cities
-        .get(ship_id)
-        .map(|sc| {
-            sc.shipboard_component_stock
-                .values()
-                .map(|&v| i64::from(v))
-                .sum::<i64>()
-        })
-        .unwrap_or(0);
+    let ordered_target_fitouts: Vec<FitOutKind> = changed_blocks
+        .iter()
+        .filter_map(|&b_idx| next_layout.blocks.get(b_idx).and_then(|b| b.fitout))
+        .collect();
+    let (onboard_parts_used, _) =
+        plan_shipboard_fitout_refit_consumption(world, ship_id, &ordered_target_fitouts);
 
     let quote = eval_interior_refit_quote_lua(
         &data,
         i64::from(changed_cnt),
         i64::from(total_blocks),
         next_eval.synthesized_specs.estimated_cost.raw(),
-        onboard_stock_qty,
+        i64::from(onboard_parts_used),
     );
     let refit_ratio_bp = quote.refit_ratio_bp;
 
@@ -4551,12 +6493,30 @@ pub fn preview_ship_interior_refit(
         })
     };
 
-    let onboard_saved_milli = if quote.onboard_credit_bp > 0 && changed_cnt > 0 {
-        baseline_mat_cost.mul_bp_floor(quote.onboard_credit_bp)
-    } else {
+    let mut net_refit_demands = refit_demands.clone();
+    apply_planned_fitout_stock_to_demands(
+        onboard_parts_used,
+        ordered_target_fitouts.len() as u32,
+        &mut net_refit_demands,
+    );
+    let est_mat_milli = if net_refit_demands.is_empty() {
         Milli::ZERO
+    } else {
+        vic3_economy::jit_quote_materials_batch(
+            world,
+            &corp_id,
+            &net_refit_demands,
+            JitProcurementChannel::AutoCheapest,
+            None,
+        )
+        .map(|(_, c, _)| c)
+        .unwrap_or_else(|_| {
+            let rem = i128::from(ordered_target_fitouts.len() as u32 - onboard_parts_used);
+            let den = i128::from((ordered_target_fitouts.len() as u32).max(1));
+            Milli(((i128::from(baseline_mat_cost.raw()) * rem + den - 1) / den) as i64)
+        })
     };
-    let est_mat_milli = (baseline_mat_cost - onboard_saved_milli).max(Milli::ZERO);
+    let onboard_saved_milli = (baseline_mat_cost - est_mat_milli).max(Milli::ZERO);
     let labor_fee_milli = Milli(quote.labor_fee_milli);
     let corp_outlay = est_mat_milli + labor_fee_milli;
 
