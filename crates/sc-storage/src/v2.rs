@@ -54,6 +54,17 @@ pub struct V2AuditIncident {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRoomEpochRow {
+    pub epoch_seq: u64,
+    pub effective_day: u64,
+    pub bundle_hash: String,
+    pub data_hash: String,
+    pub script_hash: String,
+    pub mod_stack_json: String,
+    pub created_at: String,
+}
+
 pub struct V2Store {
     conn: Connection,
 }
@@ -434,36 +445,64 @@ impl V2Store {
         Ok(())
     }
 
-    /// Check whether `(room_id, epoch_seq)` already has a recorded row in `v2_room_epochs`.
-    pub fn has_room_epoch(&self, room_id: &str, epoch_seq: u64) -> Result<bool, StorageError> {
+    /// Exact pre-existing `v2_room_epochs` row snapshot so an aborted Phase-1 stage
+    /// restores `(room_id, staged_epoch_seq)` byte-for-byte without touching any other epoch!
+    pub fn get_room_epoch_row(
+        &self,
+        room_id: &str,
+        epoch_seq: u64,
+    ) -> Result<Option<SavedRoomEpochRow>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT epoch_seq, effective_day, bundle_hash, data_hash, script_hash, mod_stack_json, created_at
+                 FROM v2_room_epochs
+                 WHERE room_id = ?1 AND epoch_seq = ?2",
+                params![room_id, epoch_seq as i64],
+                |r| {
+                    Ok(SavedRoomEpochRow {
+                        epoch_seq: non_neg_u64(r.get::<_, i64>(0)?),
+                        effective_day: non_neg_u64(r.get::<_, i64>(1)?),
+                        bundle_hash: r.get(2)?,
+                        data_hash: r.get(3)?,
+                        script_hash: r.get(4)?,
+                        mod_stack_json: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+    }
+
+    pub fn has_bundle_blob(&self, bundle_hash: &str) -> Result<bool, StorageError> {
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM v2_room_epochs WHERE room_id = ?1 AND epoch_seq = ?2",
-                params![room_id, epoch_seq as i64],
+                "SELECT 1 FROM v2_bundle_blobs WHERE bundle_hash = ?1",
+                params![bundle_hash],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(found.is_some())
     }
 
-    /// Atomically undo a Phase-1 staged hot-reload epoch in ONE `IMMEDIATE` transaction:
-    /// restores `v2_live_state` to `prev_world`, deletes any rejected `v2_room_epochs` row (`epoch_seq > prev_epoch_seq`),
-    /// restores or cleans `prev_epoch_seq` depending on `prev_had_target_epoch_row`, and purges any
-    /// unreferenced `rejected_bundle_hash` from `v2_bundle_blobs`.
+    /// Atomically undo a Phase-1 staged hot-reload write in ONE `IMMEDIATE` transaction:
+    /// restores `v2_live_state` to `prev_world`, restores or deletes ONLY the single row
+    /// `(room_id, staged_epoch_seq)` (never touching earlier `prev_epoch` or later accepted epochs
+    /// preserved across snapshot rewinds!), and deletes `staged_bundle_hash` only if newly inserted
+    /// and unreferenced.
     pub fn rollback_staged_reload_atomic(
         &mut self,
         prev_world: &WorldV2,
         room_name: &str,
-        prev_bundle: &sc_v2_data::types::CompiledV2Data,
-        prev_had_target_epoch_row: bool,
-        rejected_epoch_seq: u64,
-        rejected_bundle_hash: &str,
+        prev_row_at_staged_seq: Option<&SavedRoomEpochRow>,
+        staged_epoch_seq: u64,
+        staged_bundle_hash: &str,
+        had_staged_blob_before: bool,
     ) -> Result<(), StorageError> {
         let ts = now_iso();
         let state_json = serde_json::to_string(prev_world)?;
-        let prev_epoch_seq = prev_world.script_epoch.max(1) as i64;
-        let rej_seq = rejected_epoch_seq.max(1) as i64;
+        let staged_seq_i64 = staged_epoch_seq.max(1) as i64;
 
         let tx = self
             .conn
@@ -486,22 +525,7 @@ impl V2Store {
             ],
         )?;
 
-        if rej_seq > prev_epoch_seq {
-            tx.execute(
-                "DELETE FROM v2_room_epochs WHERE room_id = ?1 AND epoch_seq >= ?2",
-                params![prev_world.room_id, rej_seq],
-            )?;
-        }
-
-        if prev_had_target_epoch_row {
-            let archive_blob = prev_bundle.to_archive_blob();
-            let blob_json = serde_json::to_string(&archive_blob)?;
-            let mod_stack_json = serde_json::to_string(&prev_bundle.mod_stack)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO v2_bundle_blobs(bundle_hash, compression, blob_json, created_at)
-                 VALUES(?1, 'none', ?2, ?3)",
-                params![prev_bundle.bundle_hash, blob_json, ts],
-            )?;
+        if let Some(old) = prev_row_at_staged_seq {
             tx.execute(
                 "INSERT INTO v2_room_epochs(
                     room_id, epoch_seq, effective_day, bundle_hash, data_hash, script_hash, mod_stack_json, created_at
@@ -511,22 +535,23 @@ impl V2Store {
                     bundle_hash = excluded.bundle_hash,
                     data_hash = excluded.data_hash,
                     script_hash = excluded.script_hash,
-                    mod_stack_json = excluded.mod_stack_json",
+                    mod_stack_json = excluded.mod_stack_json,
+                    created_at = excluded.created_at",
                 params![
                     prev_world.room_id,
-                    prev_epoch_seq,
-                    prev_world.clock.day as i64,
-                    prev_bundle.bundle_hash,
-                    prev_bundle.data_hash,
-                    prev_bundle.script_hash,
-                    mod_stack_json,
-                    ts,
+                    old.epoch_seq as i64,
+                    old.effective_day as i64,
+                    old.bundle_hash,
+                    old.data_hash,
+                    old.script_hash,
+                    old.mod_stack_json,
+                    old.created_at,
                 ],
             )?;
         } else {
             tx.execute(
                 "DELETE FROM v2_room_epochs WHERE room_id = ?1 AND epoch_seq = ?2",
-                params![prev_world.room_id, prev_epoch_seq],
+                params![prev_world.room_id, staged_seq_i64],
             )?;
         }
 
@@ -549,12 +574,14 @@ impl V2Store {
             ],
         )?;
 
-        tx.execute(
-            "DELETE FROM v2_bundle_blobs
-             WHERE bundle_hash = ?1
-               AND NOT EXISTS (SELECT 1 FROM v2_room_epochs WHERE bundle_hash = ?1)",
-            params![rejected_bundle_hash],
-        )?;
+        if !had_staged_blob_before {
+            tx.execute(
+                "DELETE FROM v2_bundle_blobs
+                 WHERE bundle_hash = ?1
+                   AND NOT EXISTS (SELECT 1 FROM v2_room_epochs WHERE bundle_hash = ?1)",
+                params![staged_bundle_hash],
+            )?;
+        }
 
         tx.commit()?;
         Ok(())

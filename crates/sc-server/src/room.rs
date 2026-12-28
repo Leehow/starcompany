@@ -538,7 +538,7 @@ pub enum RoomMsg {
         luts: Arc<BakedLutBank>,
         prep_reply: std::sync::mpsc::SyncSender<Result<(), String>>,
         decision_rx: std::sync::mpsc::Receiver<bool>,
-        done_reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+        done_reply: std::sync::mpsc::SyncSender<Result<bool, String>>,
     },
     QuoteShipBuild {
         corp_id: String,
@@ -1312,7 +1312,7 @@ impl RoomManager {
             String,
             std::sync::mpsc::SyncSender<bool>,
             std::sync::mpsc::Receiver<Result<(), String>>,
-            std::sync::mpsc::Receiver<Result<(), String>>,
+            std::sync::mpsc::Receiver<Result<bool, String>>,
         )> = Vec::with_capacity(room_handles.len());
         let mut prep_err: Option<String> = None;
 
@@ -1337,14 +1337,16 @@ impl RoomManager {
             }
         }
 
-        // Barrier Phase 1: Wait for every dispatched room to stage & persist WITHOUT publishing or resuming!
+        // Barrier Phase 1: ONE shared batch deadline across ALL dispatched rooms (no per-room cumulative drift!).
+        let prep_deadline = Instant::now() + std::time::Duration::from_secs(15);
         let mut prepared: Vec<(
             String,
             std::sync::mpsc::SyncSender<bool>,
-            std::sync::mpsc::Receiver<Result<(), String>>,
+            std::sync::mpsc::Receiver<Result<bool, String>>,
         )> = Vec::with_capacity(dispatched.len());
         for (rid, dec_tx, prep_rx, done_rx) in dispatched {
-            match prep_rx.recv_timeout(std::time::Duration::from_secs(15)) {
+            let rem = prep_deadline.saturating_duration_since(Instant::now());
+            match prep_rx.recv_timeout(rem) {
                 Ok(Ok(())) => prepared.push((rid, dec_tx, done_rx)),
                 Ok(Err(err)) => {
                     if prep_err.is_none() {
@@ -1356,8 +1358,8 @@ impl RoomManager {
                     if prep_err.is_none() {
                         prep_err = Some(format!("房间 {rid} 准备热重载超时或断开: {err}"));
                     }
-                    // Signal abort and drop sender so any late Phase-1 completion immediately self-aborts
-                    // and purges its tentative SQLite epoch before ever resuming!
+                    // Signal abort and drop sender so any late Phase-1 completion immediately unblocks
+                    // `decision_rx.recv()` and purges its tentative SQLite epoch before ever resuming!
                     let _ = dec_tx.send(false);
                     drop(dec_tx);
                 }
@@ -1375,7 +1377,8 @@ impl RoomManager {
             let mut rb_failures: Vec<String> = Vec::new();
             for (rid, done_rx) in abort_waiters {
                 match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(false)) => {}
+                    Ok(Ok(true)) => rb_failures.push(format!("{rid}: 收到中止指令但异常返回已提交")),
                     Ok(Err(rb_e)) => rb_failures.push(format!("{rid}: {rb_e}")),
                     Err(rb_e) => rb_failures.push(format!("{rid}: 中止回滚确认超时 ({rb_e})")),
                 }
@@ -1386,16 +1389,22 @@ impl RoomManager {
             return Err(err);
         }
 
+        let commit_deadline = Instant::now() + std::time::Duration::from_secs(10);
         let mut commit_waiters = Vec::with_capacity(prepared.len());
-        for (rid, dec_tx, done_rx) in prepared {
-            let _ = dec_tx.send(true);
-            drop(dec_tx);
-            commit_waiters.push((rid, done_rx));
-        }
         let mut commit_failures: Vec<String> = Vec::new();
+        for (rid, dec_tx, done_rx) in prepared {
+            if dec_tx.send(true).is_err() {
+                commit_failures.push(format!("{rid}: 二阶段提交指令投递失败（房间线程已断开）"));
+            } else {
+                drop(dec_tx);
+                commit_waiters.push((rid, done_rx));
+            }
+        }
         for (rid, done_rx) in commit_waiters {
-            match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                Ok(Ok(())) => {}
+            let rem = commit_deadline.saturating_duration_since(Instant::now());
+            match done_rx.recv_timeout(rem) {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => commit_failures.push(format!("{rid}: 二阶段提交被房间判定为中止回滚")),
                 Ok(Err(ce)) => commit_failures.push(format!("{rid}: {ce}")),
                 Err(ce) => commit_failures.push(format!("{rid}: 提交发布超时 ({ce})")),
             }
@@ -3018,8 +3027,8 @@ impl RoomActor {
                 let rev = rules.lua_revision;
                 if rev < self.world.rules_cfg.lua_revision {
                     let _ = prep_reply.send(Ok(()));
-                    let _ = decision_rx.recv_timeout(Duration::from_secs(30));
-                    let _ = done_reply.send(Ok(()));
+                    let should_commit = matches!(decision_rx.recv(), Ok(true));
+                    let _ = done_reply.send(Ok(should_commit));
                     return true;
                 }
                 let new_host = match V2LuaPolicyHost::from_compiled_with_luts(
@@ -3039,13 +3048,25 @@ impl RoomActor {
                 };
                 let prev_world = self.world.clone();
                 let prev_weights = self.ai_weights.clone();
-                let prev_bundle_data = self.world.data_arc();
-                let prev_epoch_seq = prev_world.script_epoch.max(1);
-                let prev_had_epoch_row = match self.store.has_room_epoch(&self.room_id, prev_epoch_seq) {
-                    Ok(v) => v,
-                    Err(err) => {
+
+                // Phase 1 (Prepare): stage in memory, snapshot the exact pre-existing `(room_id, staged_epoch_seq)`
+                // row (preserving any accepted epoch history across snapshot rewinds!), and persist SQLite WITHOUT
+                // swapping `policy_host`, WITHOUT updating `shared` / WS, and WITHOUT resuming actor processing!
+                update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
+                self.ai_weights = weights;
+                let staged_epoch_seq = self.world.script_epoch.max(1);
+                let staged_bundle_hash = data.bundle_hash.clone();
+
+                let (prev_row_at_staged_seq, had_staged_blob_before) = match (
+                    self.store.get_room_epoch_row(&self.room_id, staged_epoch_seq),
+                    self.store.has_bundle_blob(&staged_bundle_hash),
+                ) {
+                    (Ok(row), Ok(had_blob)) => (row, had_blob),
+                    (Err(err), _) | (_, Err(err)) => {
+                        self.world = prev_world;
+                        self.ai_weights = prev_weights;
                         let msg = format!(
-                            "[room:{}] failed reading v2_room_epochs before hot-reload: {err}",
+                            "[room:{}] failed reading SQLite epoch metadata before hot-reload: {err}",
                             self.room_id
                         );
                         eprintln!("{msg}");
@@ -3053,13 +3074,6 @@ impl RoomActor {
                         return true;
                     }
                 };
-
-                // Phase 1 (Prepare): stage in memory & SQLite WITHOUT swapping `policy_host`,
-                // WITHOUT updating `shared` / WebSocket subscribers, and WITHOUT resuming actor processing!
-                update_runtime_bundle_v2(&mut self.world, data.clone(), luts, rules);
-                self.ai_weights = weights;
-                let staged_epoch_seq = self.world.script_epoch.max(1);
-                let staged_bundle_hash = data.bundle_hash.clone();
 
                 if let Err(err) = self
                     .store
@@ -3076,12 +3090,12 @@ impl RoomActor {
                     return true;
                 }
 
-                // Hold barrier inside `UpdateRules` until coordinator decides across ALL sibling rooms:
-                // zero commands and zero ticks can run under tentative rules!
+                // Hold barrier inside `UpdateRules` driven strictly by coordinator's `dec_tx`
+                // (RAII-dropped on coordinator timeout/exit — zero actor self-timeout split-brain!).
                 let should_commit = if prep_reply.send(Ok(())).is_err() {
                     false
                 } else {
-                    matches!(decision_rx.recv_timeout(Duration::from_secs(30)), Ok(true))
+                    matches!(decision_rx.recv(), Ok(true))
                 };
 
                 if should_commit {
@@ -3090,10 +3104,10 @@ impl RoomActor {
                     let msg = ServerWsMsg::LuaReloaded { revision: rev };
                     self.lord_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
                     self.corp_subs.retain(|_, tx| tx.send(msg.clone()).is_ok());
-                    let _ = done_reply.send(Ok(()));
+                    let _ = done_reply.send(Ok(true));
                 } else {
                     // Exact pre-reload restoration (`script_epoch` and `law_epoch` untouched!)
-                    // + atomic SQLite purge of the rejected epoch & unreferenced archive blob.
+                    // + exact single-row restoration/purge of `(room_id, staged_epoch_seq)` in SQLite.
                     self.world = prev_world;
                     self.ai_weights = prev_weights;
                     let res = self
@@ -3101,11 +3115,12 @@ impl RoomActor {
                         .rollback_staged_reload_atomic(
                             &self.world,
                             &self.room_name,
-                            &prev_bundle_data,
-                            prev_had_epoch_row,
+                            prev_row_at_staged_seq.as_ref(),
                             staged_epoch_seq,
                             &staged_bundle_hash,
+                            had_staged_blob_before,
                         )
+                        .map(|()| false)
                         .map_err(|e| {
                             format!(
                                 "[room:{}] failed to purge aborted hot-reload epoch from SQLite: {e}",
@@ -4315,6 +4330,63 @@ mod tests {
                     .map(|e| e.0)
                     .collect::<Vec<_>>(),
                 vec![1, 2, 3]
+            );
+        }
+
+        // 4. Snapshot-rewind history preservation (`M2`): rewind `first_room` back to its initial
+        // verified snapshot (`script_epoch == 1`) while `v2_room_epochs` holds accepted `[1, 2, 3]`,
+        // then trigger an aborted reload (`first_room` stages over `epoch_seq = 2` while `second_room`
+        // fails on `epoch_seq = 4`), and assert `first_room`'s accepted `[1, 2, 3]` history
+        // (including `effective_day` & `bundle_hash`) is preserved byte-for-byte!
+        let accepted_history_before = {
+            let store = V2Store::open(&tmp_db).unwrap();
+            store.list_room_epochs(&first_room.room_id).unwrap()
+        };
+        assert_eq!(accepted_history_before.len(), 3);
+        mgr.get_room_handle(&first_room.room_id)
+            .unwrap()
+            .send(RoomMsg::RollbackLastVerified {
+                reason: "test_rewind_to_epoch1".into(),
+            })
+            .expect("send rollback to last verified");
+        // Sync barrier on `first_room` to ensure `RollbackLastVerified` finished before next reload.
+        let _ = mgr
+            .step_days_sync(RoomStepReq {
+                room_id: first_room.room_id.clone(),
+                token: first_room.lord_token.clone(),
+                days: 1,
+                pause_first: true,
+            })
+            .await
+            .expect("step after rollback");
+        {
+            let store = V2Store::open(&tmp_db).unwrap();
+            let rewound = store.load_live_state(&first_room.room_id).unwrap().unwrap();
+            assert_eq!(rewound.script_epoch, 1);
+            store
+                .exec_raw_sql_for_test(&format!(
+                    "CREATE TRIGGER fail_second_room_epoch4
+                     BEFORE INSERT ON v2_room_epochs
+                     WHEN NEW.room_id = '{}' AND NEW.epoch_seq = 4
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_second_room_epoch4_fault');
+                     END;",
+                    second_room.room_id
+                ))
+                .unwrap();
+        }
+        doc1["procurement_horizon_days"] = json!(380);
+        std::fs::write(&rules_path, serde_json::to_string_pretty(&doc1).unwrap()).unwrap();
+        let err4 = mgr
+            .reload_lua_all()
+            .expect_err("reload after rewind must abort when second_room fails epoch 4");
+        assert!(err4.contains("injected_second_room_epoch4_fault"));
+        {
+            let store = V2Store::open(&tmp_db).unwrap();
+            let accepted_history_after = store.list_room_epochs(&first_room.room_id).unwrap();
+            assert_eq!(
+                accepted_history_after, accepted_history_before,
+                "aborted reload after snapshot rewind must preserve ALL previously accepted epochs [1, 2, 3] and their effective_day/bundle_hash verbatim!"
             );
         }
 
